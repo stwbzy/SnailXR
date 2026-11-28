@@ -7,6 +7,7 @@ use snail_core::Pose;
 pub struct DecodedStereoProjection {
     head: Pose,
     headset_fov: bool,
+    ipd_meters: f32,
 }
 
 impl DecodedStereoProjection {
@@ -25,6 +26,7 @@ impl DecodedStereoProjection {
         Some(Self {
             head,
             headset_fov: false,
+            ipd_meters: 0.064,
         })
     }
 
@@ -33,14 +35,22 @@ impl DecodedStereoProjection {
         self
     }
 
+    pub fn with_ipd_meters(mut self, ipd_meters: f32) -> Self {
+        if ipd_meters.is_finite() && (0.045..=0.085).contains(&ipd_meters) {
+            self.ipd_meters = ipd_meters;
+        }
+        self
+    }
+
     pub const fn uses_headset_fov(self) -> bool {
         self.headset_fov
     }
 
     pub fn eye_pose(self, eye: usize) -> Option<Pose> {
+        let half = self.ipd_meters * 0.5;
         let x = match eye {
-            0 => -0.032,
-            1 => 0.032,
+            0 => -half,
+            1 => half,
             _ => return None,
         };
         let [qx, qy, qz, qw] = self.head.orientation;
@@ -92,6 +102,9 @@ mod tests {
         let right = projection.eye_pose(1).unwrap();
         assert!((left.position[2] - 3.032).abs() < 0.0001);
         assert!((right.position[2] - 2.968).abs() < 0.0001);
+        let wide = projection.with_ipd_meters(0.068);
+        assert!((wide.eye_pose(0).unwrap().position[2] - 3.034).abs() < 0.0001);
+        assert!((wide.eye_pose(1).unwrap().position[2] - 2.966).abs() < 0.0001);
         assert_eq!(projection.source_x_range(0, 640), Some((0, 320)));
         assert_eq!(projection.source_x_range(1, 640), Some((320, 640)));
         assert_eq!(projection.source_x_range(0, 2_560), Some((0, 1_280)));

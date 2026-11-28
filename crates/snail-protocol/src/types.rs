@@ -234,6 +234,9 @@ impl CapabilityFlags {
     /// `ControllerState.buttons` and the PC moves the world accordingly
     /// (`v0.13`). No new messages. Bit 15 stays reserved for `BODY_V1`.
     pub const SPACE_DRAG_V1: Self = Self(1 << 17);
+    /// Headset reports its measured OpenXR IPD and per-eye FOV via
+    /// `HeadsetOptics` (`v0.14`).
+    pub const OPTICS_V1: Self = Self(1 << 18);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

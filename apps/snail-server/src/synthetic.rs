@@ -1080,7 +1080,8 @@ impl M7SyntheticServer {
                 .union(CapabilityFlags::COMPACT_VIDEO_FEC)
                 .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
                 .union(CapabilityFlags::SSW_V1)
-                .union(CapabilityFlags::SPACE_DRAG_V1);
+                .union(CapabilityFlags::SPACE_DRAG_V1)
+                .union(CapabilityFlags::OPTICS_V1);
             if self.settings.is_some() {
                 features = features.union(CapabilityFlags::SETTINGS_V1);
             }
@@ -1315,6 +1316,7 @@ impl M7SyntheticServer {
             match session.control.try_receive() {
                 Ok(ControlReceiveOutcome::Frame(frame)) => {
                     let mut settings_request = None;
+                    let mut handled_optics = false;
                     let matched_ready = decode_message(frame).ok().and_then(|envelope| {
                         (envelope.version == version && envelope.session_id == session.session_id)
                             .then_some(envelope.message)
@@ -1324,6 +1326,25 @@ impl M7SyntheticServer {
                                         && ready.config_revision == active_config_revision =>
                                 {
                                     Some(ready)
+                                }
+                                Message::HeadsetOptics(update) => {
+                                    if let Some(ctrl) = &dynamic_ctrl {
+                                        ctrl.set_headset_optics(update.optics);
+                                        eprintln!(
+                                            "snail-server: headset optics ipd={:.2}mm left_fov=[{:.4},{:.4},{:.4},{:.4}] right_fov=[{:.4},{:.4},{:.4},{:.4}]",
+                                            update.optics.ipd_meters * 1000.0,
+                                            update.optics.left_fov_rad[0],
+                                            update.optics.left_fov_rad[1],
+                                            update.optics.left_fov_rad[2],
+                                            update.optics.left_fov_rad[3],
+                                            update.optics.right_fov_rad[0],
+                                            update.optics.right_fov_rad[1],
+                                            update.optics.right_fov_rad[2],
+                                            update.optics.right_fov_rad[3],
+                                        );
+                                        handled_optics = true;
+                                    }
+                                    None
                                 }
                                 // A headset may ask for settings before the
                                 // stream is ready.
@@ -1344,7 +1365,10 @@ impl M7SyntheticServer {
                         Some(request) => {
                             self.submit_settings(&mut session, request, &mut next_control_sequence)?
                         }
-                        None => invalid_control_frames = invalid_control_frames.saturating_add(1),
+                        None if !handled_optics => {
+                            invalid_control_frames = invalid_control_frames.saturating_add(1)
+                        }
+                        None => {}
                     }
                 }
                 Ok(ControlReceiveOutcome::WouldBlock) => {
@@ -1620,6 +1644,23 @@ impl M7SyntheticServer {
                                     } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::HeadsetOptics(update) => {
+                                    if let Some(ctrl) = &dynamic_ctrl {
+                                        ctrl.set_headset_optics(update.optics);
+                                        eprintln!(
+                                            "snail-server: headset optics ipd={:.2}mm left_fov=[{:.4},{:.4},{:.4},{:.4}] right_fov=[{:.4},{:.4},{:.4},{:.4}]",
+                                            update.optics.ipd_meters * 1000.0,
+                                            update.optics.left_fov_rad[0],
+                                            update.optics.left_fov_rad[1],
+                                            update.optics.left_fov_rad[2],
+                                            update.optics.left_fov_rad[3],
+                                            update.optics.right_fov_rad[0],
+                                            update.optics.right_fov_rad[1],
+                                            update.optics.right_fov_rad[2],
+                                            update.optics.right_fov_rad[3],
+                                        );
                                     }
                                 }
                                 Message::StreamReady(ready)
@@ -5859,7 +5900,10 @@ mod tests {
         assert!(published);
         let shard_deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            assert!(Instant::now() < shard_deadline, "timed out waiting for layer VideoShard");
+            assert!(
+                Instant::now() < shard_deadline,
+                "timed out waiting for layer VideoShard"
+            );
             let (len, _) = udp.recv_from(&mut rx_buf).unwrap();
             let env = decode_message(&rx_buf[..len]).unwrap();
             if let Message::VideoShard(pkt) = env.message {
@@ -5886,7 +5930,10 @@ mod tests {
         );
         let idr_deadline = Instant::now() + Duration::from_secs(1);
         while !desktop.layer_frames().take_idr_request() {
-            assert!(Instant::now() < idr_deadline, "layer KeyframeRequest was not routed");
+            assert!(
+                Instant::now() < idr_deadline,
+                "layer KeyframeRequest was not routed"
+            );
             thread::sleep(Duration::from_millis(2));
         }
 
@@ -5894,7 +5941,10 @@ mod tests {
         desktop.set_layer(None);
         let stopped = receive_control(&mut control);
         let Message::DesktopLayerStream(stop_msg) = stopped.message else {
-            panic!("expected DesktopLayerStream stop, got {:?}", stopped.message);
+            panic!(
+                "expected DesktopLayerStream stop, got {:?}",
+                stopped.message
+            );
         };
         assert_eq!(stop_msg.stream, None);
 

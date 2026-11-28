@@ -30,13 +30,13 @@ vr_methods! {
 
     fn GetProjectionMatrix(state: &VrClientState, eEye: EVREye, fNearZ: f32, fFarZ: f32) -> HmdMatrix44_t {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad[idx]);
+        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
         compose_projection(l, r, t, b, fNearZ, fFarZ)
     }
 
     fn GetProjectionRaw(state: &VrClientState, eEye: EVREye, pfLeft: *mut f32, pfRight: *mut f32, pfTop: *mut f32, pfBottom: *mut f32) -> () {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad[idx]);
+        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
         // SAFETY: caller provides non-null writable f32 out-pointers.
         unsafe {
             if !pfLeft.is_null() { *pfLeft = l; }

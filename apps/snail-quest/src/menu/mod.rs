@@ -523,7 +523,10 @@ impl MenuOverlay {
             panel_generation: None,
             vr_desktop_open: false,
             vr_desktop_pose: RigidPose::IDENTITY,
-            vr_desktop_size: [VR_DESKTOP_DEFAULT_WIDTH, VR_DESKTOP_DEFAULT_WIDTH * 9.0 / 16.0],
+            vr_desktop_size: [
+                VR_DESKTOP_DEFAULT_WIDTH,
+                VR_DESKTOP_DEFAULT_WIDTH * 9.0 / 16.0,
+            ],
             vr_desktop_generation: None,
             vr_desktop_session_gen: None,
             vr_desktop_grab: None,
@@ -847,7 +850,9 @@ impl MenuOverlay {
                 ui.dragging = Some((drag_hand, stop));
                 ui.hover = Some(Control::Length);
                 if stop != prev_stop {
-                    output.haptics.push(pulse_hand(controller(drag_hand), 0.1, 4));
+                    output
+                        .haptics
+                        .push(pulse_hand(controller(drag_hand), 0.1, 4));
                     ui.local = Some(StreamersValues {
                         seconds: stop,
                         ..values
@@ -1055,10 +1060,7 @@ impl MenuOverlay {
     /// Reads what the PC reported when the settings handle changed.
     fn refresh_streamers(&mut self, now: f64) {
         let ui = &mut self.streamers;
-        if ui
-            .save_done_at
-            .is_some_and(|done_at| now - done_at >= 6.0)
-        {
+        if ui.save_done_at.is_some_and(|done_at| now - done_at >= 6.0) {
             ui.save = SaveView::Idle;
             ui.save_done_at = None;
         }
@@ -1345,13 +1347,9 @@ impl MenuOverlay {
         let mut cursor_quad = None;
         if let Some(aim) = input.aim[buttons.hand].filter(|_| input.focused) {
             let direction = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
-            let hit = geometry::ray_hit_quad(
-                aim.position,
-                direction,
-                self.panel_pose,
-                rocio::GOO_SIZE_M,
-            )
-            .filter(|hit| hit.inside);
+            let hit =
+                geometry::ray_hit_quad(aim.position, direction, self.panel_pose, rocio::GOO_SIZE_M)
+                    .filter(|hit| hit.inside);
             if let Some(hit) = hit {
                 target = self.rocio.target(rocio::from_layer_local(hit.local), now);
             }
@@ -1396,7 +1394,11 @@ impl MenuOverlay {
             self.stick_armed = false;
             let active = self.rocio.active();
             let current = self.stick_focus.or(self.rocio.hovered()).unwrap_or(active);
-            let step = if flick > 0.0 { 1 } else { Bubble::ALL.len() - 1 };
+            let step = if flick > 0.0 {
+                1
+            } else {
+                Bubble::ALL.len() - 1
+            };
             let mut idx = (current.index() + step) % Bubble::ALL.len();
             if Bubble::ALL[idx] == active {
                 idx = (idx + step) % Bubble::ALL.len();
@@ -1488,7 +1490,9 @@ impl MenuOverlay {
                 uniforms
             }
             _ => {
-                let scene = self.rocio.scene(self.menu_theme.current(), &atlas.layout, now);
+                let scene = self
+                    .rocio
+                    .scene(self.menu_theme.current(), &atlas.layout, now);
                 let lens = rocio::to_layer(Point::default());
                 self.menu_theme.apply(scene, lens, now).uniforms()
             }
@@ -1677,7 +1681,9 @@ impl MenuOverlay {
         self.release_keyboard();
         self.aim_filter.reset();
         self.publish_vr_desktop(true);
-        output.haptics.push(pulse_hand(ControllerId::LEFT, 0.25, 25));
+        output
+            .haptics
+            .push(pulse_hand(ControllerId::LEFT, 0.25, 25));
         log::info!("SnailXR in-VR desktop overlay closed");
     }
 
@@ -1787,7 +1793,9 @@ impl MenuOverlay {
 
         // 2. Collapsed keyboard bubble hover & tap (either hand can tap it).
         let bubble_hovered = presence.accepts_bubble_input
-            && targets.iter().any(|t| matches!(t, DesktopTarget::Bubble(_)));
+            && targets
+                .iter()
+                .any(|t| matches!(t, DesktopTarget::Bubble(_)));
         self.keyboard_presence
             .set_bubble_hovered(bubble_hovered, now_s);
         if presence.accepts_bubble_input {
@@ -1929,8 +1937,8 @@ impl MenuOverlay {
             } else {
                 0
             };
-            if let Some(aim) = input.aim[mouse_hand]
-                .filter(|_| input.focused && !on_kbd_or_bubble[mouse_hand])
+            if let Some(aim) =
+                input.aim[mouse_hand].filter(|_| input.focused && !on_kbd_or_bubble[mouse_hand])
             {
                 let hit = match targets[mouse_hand] {
                     DesktopTarget::Screen(h) => Some(h),
@@ -1990,7 +1998,10 @@ impl MenuOverlay {
 
                     if !in_vr_overlay || click.cursor.is_some() {
                         let tip = click.cursor.map(|c| c.point).unwrap_or_else(|| {
-                            geometry::add(aim.position, geometry::scale(direction, BEAM_IDLE_LENGTH))
+                            geometry::add(
+                                aim.position,
+                                geometry::scale(direction, BEAM_IDLE_LENGTH),
+                            )
                         });
                         if let Some((pose, length)) = geometry::beam_pose(aim.position, tip, eye) {
                             beams[mouse_hand] =
@@ -2376,6 +2387,12 @@ fn entry_button_mask(ctrl: Option<snail_core::ControllerInputSnapshot>) -> u8 {
 }
 
 impl OverlayClient for MenuOverlay {
+    fn on_headset_optics(&mut self, optics: snail_core::HeadsetOptics) {
+        if let Some(video) = &self.video {
+            video.set_headset_optics(optics);
+        }
+    }
+
     fn layer_specs(&self) -> Vec<OverlayLayerSpec> {
         let spec = |width, height| OverlayLayerSpec { width, height };
         vec![
@@ -2469,12 +2486,16 @@ impl OverlayClient for MenuOverlay {
             self.renderer.set_rocio(input.goo_available);
             log::info!(
                 "SnailXR menu layout: {}",
-                if input.goo_available { "Rocío" } else { "panel (no «Gota» layer)" }
+                if input.goo_available {
+                    "Rocío"
+                } else {
+                    "panel (no «Gota» layer)"
+                }
             );
         }
 
-        let grip_pressed =
-            [LEFT, RIGHT].map(|hand| input.focused && input.inputs[hand].is_some_and(|c| c.grip >= GRAB_PRESS));
+        let grip_pressed = [LEFT, RIGHT]
+            .map(|hand| input.focused && input.inputs[hand].is_some_and(|c| c.grip >= GRAB_PRESS));
 
         let mut toggle_vr_desktop_requested = false;
         let mut toggle_keyboard_requested = false;
@@ -2566,19 +2587,23 @@ impl OverlayClient for MenuOverlay {
         if self.open && self.panel_generation != Some(raw.reference_space_generation) {
             self.place_panel(raw);
         }
-        let streamers = self.frame_streamers(raw, watch.claimed.is_none() && !watch.monitor, output);
+        let streamers =
+            self.frame_streamers(raw, watch.claimed.is_none() && !watch.monitor, output);
         let pointing = (watch.claimed.is_some() || watch.monitor || streamers.claimed.is_some())
             .then(|| {
-            let mut pointing = *raw;
-            pointing.aim = [None; 2];
-            pointing.inputs = [None; 2];
-            pointing
-        });
+                let mut pointing = *raw;
+                pointing.aim = [None; 2];
+                pointing.inputs = [None; 2];
+                pointing
+            });
         let input = pointing.as_ref().unwrap_or(raw);
 
         // Close the in-VR desktop overlay automatically if the session ended,
         // reconnected between frames, or switched into standalone desktop mode.
-        let current_session_gen = self.desktop.as_ref().map(|desktop| desktop.session_generation());
+        let current_session_gen = self
+            .desktop
+            .as_ref()
+            .map(|desktop| desktop.session_generation());
         let session_changed = self.vr_desktop_session_gen.is_some()
             && self.vr_desktop_session_gen != current_session_gen;
         if self.vr_desktop_open
@@ -2748,9 +2773,7 @@ impl OverlayClient for MenuOverlay {
                 .filter(|_| presence.accepts_bubble_input)
                 .and_then(|a| presence.bubble.map(|b| a.rendered_bubble(b)));
             let targets = classify_desktop_targets(input, shape, kbd_hit, bubble_hit);
-            self.point_desktop(
-                input, anchor, presence, targets, dt, now_s, output, false,
-            );
+            self.point_desktop(input, anchor, presence, targets, dt, now_s, output, false);
         } else if self.vr_desktop_open {
             // Every desktop laser (mouse, keyboard, bubble, screen grab) uses the
             // smoothed ray.
@@ -3467,7 +3490,10 @@ mod tests {
 
     /// World point of a menu-plane point (metres from the lens centre, y down).
     fn on_menu(menu: &MenuOverlay, point: Point) -> [f32; 3] {
-        let local = [point.x - rocio::LAYER_CENTER.x, -(point.y - rocio::LAYER_CENTER.y)];
+        let local = [
+            point.x - rocio::LAYER_CENTER.x,
+            -(point.y - rocio::LAYER_CENTER.y),
+        ];
         offset_pose(menu.panel_pose, local[0], -local[1]).position
     }
 
@@ -3730,10 +3756,7 @@ mod tests {
         assert_eq!(menu.streamers.save, SaveView::Idle);
 
         // Dragging the slider off-panel still commits CLIP_SECONDS on trigger release.
-        let slider_start = on_menu(
-            &menu,
-            StreamersBubble::panel_point(Point::new(50.0, 190.0)),
-        );
+        let slider_start = on_menu(&menu, StreamersBubble::panel_point(Point::new(50.0, 190.0)));
         ms += 10;
         step(&mut menu, &rocio_input(ms, 0, 0.0, slider_start));
         ms += 10;
@@ -3779,9 +3802,16 @@ mod tests {
         assert_eq!(output.goo.len(), 1);
         assert_eq!(output.goo[0].layer, GOO_MENU);
         assert_eq!(output.goo[0].pose, menu.panel_pose);
-        let panel = output.quads.iter().find(|quad| quad.layer == PANEL).unwrap();
+        let panel = output
+            .quads
+            .iter()
+            .find(|quad| quad.layer == PANEL)
+            .unwrap();
         let shift = geometry::sub(panel.pose.position, menu.panel_pose.position);
-        assert!((shift[0] + rocio::LAYER_CENTER.x).abs() < 1e-4, "lens right of the drops");
+        assert!(
+            (shift[0] + rocio::LAYER_CENTER.x).abs() < 1e-4,
+            "lens right of the drops"
+        );
 
         // Let the opening pop settle, then point at Audio and pull.
         ms += 2_000;
@@ -4620,9 +4650,7 @@ mod tests {
             events.last(),
             Some(&DesktopEvent::Button(PointerButtonId::Left, false))
         );
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, DesktopEvent::Motion(_))));
+        assert!(events.iter().any(|e| matches!(e, DesktopEvent::Motion(_))));
     }
 
     #[test]
@@ -4667,9 +4695,7 @@ mod tests {
             .collect();
         assert_eq!(buttons.len(), 4, "{events:?}");
         assert!(
-            events
-                .iter()
-                .all(|e| !matches!(e, DesktopEvent::Motion(_))),
+            events.iter().all(|e| !matches!(e, DesktopEvent::Motion(_))),
             "double-click with tremor must stay on one pixel: {events:?}"
         );
 
@@ -4936,7 +4962,10 @@ mod tests {
 
         // Latch Ctrl, then click Hide -> Ctrl must be released immediately.
         step(&mut menu, &frame(10, aim_ctrl, 0.9));
-        assert_eq!(desktop.take_key_event(), Some((keyboard::KEY_LEFTCTRL, true)));
+        assert_eq!(
+            desktop.take_key_event(),
+            Some((keyboard::KEY_LEFTCTRL, true))
+        );
         step(&mut menu, &frame(30, aim_ctrl, 0.0));
         step(&mut menu, &frame(50, aim_hide, 0.9));
         assert_eq!(
@@ -4952,7 +4981,10 @@ mod tests {
         let fading = step(&mut menu, &frame(150, aim_ctrl, 0.9));
         let kbd_quad = fading.quads.iter().find(|q| q.layer == KEYBOARD).unwrap();
         assert!(kbd_quad.opacity < 1.0 && kbd_quad.opacity > 0.0);
-        assert!(desktop.take_key_event().is_none(), "no key events during fade");
+        assert!(
+            desktop.take_key_event().is_none(),
+            "no key events during fade"
+        );
         assert_eq!(menu.last_keyboard_visual, visual_after_hide);
 
         // After > 220 ms: keyboard gone, KEYBOARD_BUBBLE appears.
@@ -5017,8 +5049,8 @@ mod tests {
             position: [0.1, 1.5, -0.3],
             orientation: geometry::yaw_rotation(core::f32::consts::FRAC_PI_2),
         };
-        let make_frame = |ms: u64, left_btn: u16, right_aim: RigidPose, right_grip: f32| {
-            OverlayFrameInput {
+        let make_frame =
+            |ms: u64, left_btn: u16, right_aim: RigidPose, right_grip: f32| OverlayFrameInput {
                 display_time: TimestampNs::new(ClockDomain::Headset, ms * 1_000_000),
                 reference_space_generation: ReferenceSpaceGeneration::INITIAL,
                 focused: true,
@@ -5043,8 +5075,7 @@ mod tests {
                 grip: [None; 2],
                 goo_available: false,
                 opacity_available: true,
-            }
-        };
+            };
 
         // Open VR desktop with a Menu tap, then collapse keyboard to bubble.
         step(&mut menu, &make_frame(0, MENU, aim_away, 0.0));
@@ -5320,12 +5351,21 @@ mod tests {
         // Both hands on keyboard -> both blocked, both beams/cursors shown.
         let both = step(&mut menu, &make_frame(360, 0, aim_kbd, aim_kbd, 0.0, 0.0));
         assert_eq!(layers(&both), [KEYBOARD, BEAM, BEAM_2, CURSOR, CURSOR_2]);
-        assert_eq!(both.forwarded_inputs[LEFT], Some(ControllerInputSnapshot::ZERO));
-        assert_eq!(both.forwarded_inputs[RIGHT], Some(ControllerInputSnapshot::ZERO));
+        assert_eq!(
+            both.forwarded_inputs[LEFT],
+            Some(ControllerInputSnapshot::ZERO)
+        );
+        assert_eq!(
+            both.forwarded_inputs[RIGHT],
+            Some(ControllerInputSnapshot::ZERO)
+        );
 
         // Left on keyboard, right away -> only left blocked; right trigger passes through.
         let one = step(&mut menu, &make_frame(400, 0, aim_kbd, aim_away, 0.0, 0.8));
-        assert_eq!(one.forwarded_inputs[LEFT], Some(ControllerInputSnapshot::ZERO));
+        assert_eq!(
+            one.forwarded_inputs[LEFT],
+            Some(ControllerInputSnapshot::ZERO)
+        );
         assert_eq!(one.forwarded_inputs[RIGHT].unwrap().trigger, 0.8);
     }
 
@@ -5401,6 +5441,10 @@ mod tests {
         }
         let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
         let ratio = rms(&sent_dev) / rms(&raw_dev);
-        assert!(ratio <= 0.5, "cursor kept {:.0} % of the tremor", ratio * 100.0);
+        assert!(
+            ratio <= 0.5,
+            "cursor kept {:.0} % of the tremor",
+            ratio * 100.0
+        );
     }
 }

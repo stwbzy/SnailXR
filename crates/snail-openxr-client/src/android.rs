@@ -2372,6 +2372,7 @@ where
     let mut last_remote_synthetic = None;
     let mut last_decoded_remote_frame_id = None;
 
+    let mut current_optics: Option<snail_core::HeadsetOptics> = None;
     let loop_result = (|| -> Result<(), BootstrapError> {
         'application: loop {
             let timeout = if lifecycle.is_running() {
@@ -2737,6 +2738,40 @@ where
                 report.frames_skipped = report.frames_skipped.saturating_add(1);
                 continue;
             }
+            if located_views.len() >= 2 {
+                let l = located_views[0];
+                let r = located_views[1];
+                let dx = r.pose.position.x - l.pose.position.x;
+                let dy = r.pose.position.y - l.pose.position.y;
+                let dz = r.pose.position.z - l.pose.position.z;
+                let live_optics = snail_core::HeadsetOptics {
+                    ipd_meters: (dx * dx + dy * dy + dz * dz).sqrt(),
+                    left_fov_rad: [
+                        l.fov.angle_left,
+                        l.fov.angle_right,
+                        l.fov.angle_up,
+                        l.fov.angle_down,
+                    ],
+                    right_fov_rad: [
+                        r.fov.angle_left,
+                        r.fov.angle_right,
+                        r.fov.angle_up,
+                        r.fov.angle_down,
+                    ],
+                };
+                if live_optics.is_valid()
+                    && current_optics.is_none_or(|prev| live_optics.significantly_differs(&prev))
+                {
+                    log::info!(
+                        "Quest OpenXR live optics: ipd={:.2}mm left_fov={:?} right_fov={:?}",
+                        live_optics.ipd_meters * 1000.0,
+                        live_optics.left_fov_rad,
+                        live_optics.right_fov_rad,
+                    );
+                    current_optics = Some(live_optics);
+                    overlay.on_headset_optics(live_optics);
+                }
+            }
 
             // The native producer/GPU can complete while xrWaitFrame paces us.
             // Poll again without waiting, before selecting this frame's source
@@ -3068,6 +3103,11 @@ where
                 let located = &located_views[index];
                 let rendered = decoded.and_then(|(image, _)| image.projection);
                 let (pose, fov) = if let Some(rendered) = rendered {
+                    let rendered = if let Some(optics) = current_optics {
+                        rendered.with_ipd_meters(optics.ipd_meters)
+                    } else {
+                        rendered
+                    };
                     let eye = rendered
                         .eye_pose(index)
                         .expect("two validated controlled stereo eyes");

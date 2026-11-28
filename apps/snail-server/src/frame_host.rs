@@ -19,10 +19,11 @@ use snail_gpu::{
 };
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn,
-    LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, SlotSnapshot,
-    SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState, MAX_COMPOSITOR_OVERLAY_SLOTS,
-    MAX_RAW_UPLOAD_BYTES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_HEAD_RELATIVE,
-    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, ServerOpticsMsg,
+    SlotSnapshot, SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState,
+    MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
+    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
+    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 use snail_protocol::{
     CodecId, CodecSet, FrameFlags, FrameMetadata, Sequence, StreamContent, StreamId,
@@ -260,6 +261,8 @@ struct ControllerState {
     configured_refresh_millihz: u32,
     /// Negotiated ceiling advertised by the connected headset (`FX-4`).
     headset_refresh_ceiling_millihz: Option<u32>,
+    /// Live headset optical parameters (`OPTICS_V1`), paired with a monotonic revision.
+    headset_optics: Option<(u64, snail_core::HeadsetOptics)>,
     supported_codecs: CodecSet,
     render_override: RenderTargetOverride,
     confirmed: Option<(StreamId, u32)>,
@@ -374,6 +377,7 @@ impl DynamicStreamController {
                 active,
                 configured_refresh_millihz: refresh_millihz,
                 headset_refresh_ceiling_millihz: None,
+                headset_optics: None,
                 supported_codecs,
                 render_override: RenderTargetOverride {
                     recommended_eye_width: eye_width,
@@ -479,6 +483,24 @@ impl DynamicStreamController {
 
     pub fn active_config(&self) -> DynamicStreamConfig {
         self.inner.lock().expect("controller lock").active
+    }
+
+    /// Records the connected headset's measured OpenXR IPD and per-eye FOV (`OPTICS_V1`).
+    pub fn set_headset_optics(&self, optics: snail_core::HeadsetOptics) {
+        if !optics.is_valid() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            let next_rev = guard
+                .headset_optics
+                .map_or(1, |(rev, _)| rev.saturating_add(1));
+            guard.headset_optics = Some((next_rev, optics));
+        }
+    }
+
+    /// Returns the latest live headset optics and its monotonic revision.
+    pub fn headset_optics(&self) -> Option<(u64, snail_core::HeadsetOptics)> {
+        self.inner.lock().ok().and_then(|g| g.headset_optics)
     }
 
     /// Builds Canal B feedback including any Level 2 Auto-DRS render target scale + CAS sharpness.
@@ -1415,6 +1437,7 @@ impl HostCompositorState {
         hmd_pose: &Pose,
         ctrls: &[TouchPlusControllerState; 2],
         has_scene_eyes: bool,
+        optics: Option<snail_core::HeadsetOptics>,
     ) -> CompositorRenderParams {
         let mut active: Vec<&OverlayLayerMsg> = self
             .overlays
@@ -1429,17 +1452,21 @@ impl HostCompositorState {
             .map(|o| resolve_overlay_quad(o, hmd_pose, ctrls))
             .collect();
 
+        let defaults = CompositorRenderParams::default();
         CompositorRenderParams {
             has_scene_eyes,
             scene_fade_rgba: self.visuals.scene_fade_rgba,
             bg_fade_rgba: self.visuals.bg_fade_rgba,
             grid_alpha: self.visuals.grid_alpha,
+            left_fov_tan: optics.map_or(defaults.left_fov_tan, |o| o.left_fov_tan()),
+            right_fov_tan: optics.map_or(defaults.right_fov_tan, |o| o.right_fov_tan()),
             hmd_pos: hmd_pose.position,
+            half_ipd: optics.map_or(defaults.half_ipd, |o| o.ipd_meters * 0.5),
             hmd_quat: hmd_pose.orientation,
             skybox_image_ids: self.visuals.skybox_image_ids,
             skybox_count: self.visuals.skybox_count,
             overlays,
-            ..CompositorRenderParams::default()
+            ..defaults
         }
     }
 }
@@ -1713,6 +1740,7 @@ fn run_frame_host_worker(
     );
 
     let mut conn: Option<FrameIpcServerConn> = None;
+    let mut sent_optics_revision = 0_u64;
     let mut pending_left: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pending_right: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
@@ -1866,13 +1894,8 @@ fn run_frame_host_worker(
                         synced_refresh_millihz = effective_refresh;
                         last_published_frame = None;
                         mailbox.request_idr();
-                        let _ = drs.rebase(
-                            eye_width,
-                            eye_height,
-                            effective_refresh,
-                            true,
-                            &controller,
-                        );
+                        let _ =
+                            drs.rebase(eye_width, eye_height, effective_refresh, true, &controller);
                         let scale = drs.controller.current_scale();
                         let rec = drs.controller.sampling_recommendation();
                         drs.apply_scale(
@@ -2348,8 +2371,7 @@ fn run_frame_host_worker(
                                     layer_idr = false;
                                     layer_encode_errors = 0;
                                     link.set_layer(None);
-                                    layer_retry_after =
-                                        Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                                    layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
                                     comp_state.dirty = true;
                                 }
                             }
@@ -2425,6 +2447,12 @@ fn run_frame_host_worker(
                     );
                     let fb = controller.current_feedback(0, dropped_late_frames);
                     let _ = send_feedback_with_retry(&c, fb);
+                    sent_optics_revision = 0;
+                    if let Some((rev, optics)) = controller.headset_optics() {
+                        if send_optics_with_retry(&c, ServerOpticsMsg { optics }) {
+                            sent_optics_revision = rev;
+                        }
+                    }
                     conn = Some(c);
                     last_published_frame = None;
                     mailbox.request_idr();
@@ -2459,6 +2487,13 @@ fn run_frame_host_worker(
         ) {
             let fb = controller.current_feedback(0, dropped_late_frames);
             let _ = send_feedback_with_retry(active_conn, fb);
+        }
+        if let Some((rev, optics)) = controller.headset_optics() {
+            if rev != sent_optics_revision
+                && send_optics_with_retry(active_conn, ServerOpticsMsg { optics })
+            {
+                sent_optics_revision = rev;
+            }
         }
 
         // 4. Drain all queued Canal B messages (`FX-3`), applying every non-eye
@@ -2577,10 +2612,13 @@ fn run_frame_host_worker(
                 let fid = FrameId::new(next_frame_num);
                 next_frame_num = next_frame_num.saturating_add(1);
                 let force_idr = last_published_frame.is_none() || mailbox.take_idr_request();
+                let live_optics_entry = controller.headset_optics();
+                let live_optics = live_optics_entry.map(|(_, o)| o);
                 let mut params = comp_state.build_render_params(
                     &prepared.pose.head.pose,
                     &controllers_latest,
                     !comp_state.visuals.rendering_suspended,
+                    live_optics,
                 );
                 if let Some(quad) = active_vr_desktop_quad {
                     append_desktop_overlay(&mut params, quad);
@@ -2605,7 +2643,7 @@ fn run_frame_host_worker(
                     // media engine encodes this frame.
                     |luma| {
                         if let Some(frame) = ssw_frame {
-                            ssw_submitted = ssw.submit(&gpu, luma, frame);
+                            ssw_submitted = ssw.submit(&gpu, luma, frame, live_optics_entry);
                         }
                     },
                 ) {
@@ -2769,10 +2807,12 @@ fn run_frame_host_worker(
                     } else {
                         (None, None, latest_pose)
                     };
+                    let live_optics = controller.headset_optics().map(|(_, o)| o);
                     let mut params = comp_state.build_render_params(
                         &pose_for_meta.head.pose,
                         &controllers_latest,
                         opt_l.is_some() && opt_r.is_some(),
+                        live_optics,
                     );
                     if let Some(quad) = active_vr_desktop_quad {
                         append_desktop_overlay(&mut params, quad);
@@ -2876,6 +2916,8 @@ struct HostSsw {
     estimator: Option<GpuMotionEstimator>,
     /// SBS stream extent the estimator was built for.
     extent: (u32, u32),
+    /// Headset optics revision the estimator was built for (`0` = defaults).
+    optics_rev: u64,
     chain: SswChain,
     stats: SswSendStats,
     /// Stream extent at which the estimator failed; it is not retried for
@@ -2892,17 +2934,22 @@ impl HostSsw {
         gpu: &GpuDevice,
         luma: &ImportedDmaBufImage,
         frame: SswFrame,
+        live_optics: Option<(u64, snail_core::HeadsetOptics)>,
     ) -> Option<bool> {
         let extent = (luma.width, luma.height);
+        let optics_rev = live_optics.map_or(0, |(rev, _)| rev);
         if self.failed_at == Some(extent) {
             return None;
         }
-        if self.estimator.is_none() || self.extent != extent {
+        if self.estimator.is_none() || self.extent != extent || self.optics_rev != optics_rev {
             self.chain.clear();
             self.estimator = None;
             let (eye_w, eye_h) = ((luma.width / 4) as usize, (luma.height / 2) as usize);
-            // The FOV the compositor uses for the stream (vrclient defaults).
-            let fov = CompositorRenderParams::default();
+            let defaults = CompositorRenderParams::default();
+            let (left_fov_tan, right_fov_tan) = live_optics.map_or(
+                (defaults.left_fov_tan, defaults.right_fov_tan),
+                |(_, optics)| (optics.left_fov_tan(), optics.right_fov_tan()),
+            );
             let eye = |t: [f32; 4]| EyeIntrinsics {
                 tan_left: t[0],
                 tan_right: t[1],
@@ -2915,14 +2962,11 @@ impl HostSsw {
                 scan: Scan::Parallel,
                 ..EstimatorConfig::default()
             };
-            match GpuMotionEstimator::new(
-                gpu,
-                &[eye(fov.left_fov_tan), eye(fov.right_fov_tan)],
-                config,
-            ) {
+            match GpuMotionEstimator::new(gpu, &[eye(left_fov_tan), eye(right_fov_tan)], config) {
                 Ok(estimator) => {
                     self.estimator = Some(estimator);
                     self.extent = extent;
+                    self.optics_rev = optics_rev;
                 }
                 Err(error) => {
                     self.fail(extent, &error.to_string());
@@ -3228,6 +3272,22 @@ fn send_feedback_with_retry(conn: &FrameIpcServerConn, fb: ServerFrameFeedbackMs
     let started = std::time::Instant::now();
     loop {
         match conn.send_feedback(fb, true) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() >= FEEDBACK_FLUSH_TIMEOUT {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn send_optics_with_retry(conn: &FrameIpcServerConn, msg: ServerOpticsMsg) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        match conn.send_optics(msg, true) {
             Ok(()) => return true,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if started.elapsed() >= FEEDBACK_FLUSH_TIMEOUT {

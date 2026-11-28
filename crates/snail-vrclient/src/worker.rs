@@ -9,17 +9,18 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use snail_core::HeadsetOptics;
 use snail_local_ipc::{
-    CompositorVisualsMsg, FrameIpcClient, HapticPulseCmd, OverlayLayerMsg, PoseCursor,
-    PoseReplyState, PoseV2Client, PoseV2Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
-    SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
+    CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HapticPulseCmd, OverlayLayerMsg,
+    PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply, RegisterImageMsg,
+    ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
 use crate::abi::{
-    VREvent_Data_t, VREvent_SteamVRSectionSettingChanged, VREvent_TrackedDeviceActivated,
-    VREvent_TrackedDeviceDeactivated, VREvent_TrackedDeviceUserInteractionStarted, VREvent_t,
-    K_TRACKED_DEVICE_INDEX_HMD,
+    VREvent_Data_t, VREvent_IpdChanged, VREvent_SteamVRSectionSettingChanged,
+    VREvent_TrackedDeviceActivated, VREvent_TrackedDeviceDeactivated,
+    VREvent_TrackedDeviceUserInteractionStarted, VREvent_t, K_TRACKED_DEVICE_INDEX_HMD,
 };
 
 const MAX_HAPTIC_QUEUE: usize = 16;
@@ -40,6 +41,18 @@ pub(crate) fn push_section_setting_changed(events: &Mutex<VecDeque<VREvent_t>>) 
         events,
         VREvent_t {
             eventType: VREvent_SteamVRSectionSettingChanged as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t::default(),
+        },
+    );
+}
+
+pub(crate) fn push_ipd_changed(events: &Mutex<VecDeque<VREvent_t>>) {
+    push_event_bounded(
+        events,
+        VREvent_t {
+            eventType: VREvent_IpdChanged as u32,
             trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
             eventAgeSeconds: 0.0,
             data: VREvent_Data_t::default(),
@@ -156,7 +169,13 @@ pub struct SharedRuntimeFeedback {
     pub dropped_late_frames: AtomicU64,
     pub last_render_work_ns: AtomicU64,
     pub last_deadline_missed: AtomicBool,
-    pub ipd_milli_tenths: AtomicU32, // 630 = 63.0 mm (0.063 m)
+    pub ipd_milli_tenths: AtomicU32, // 640 = 64.0 mm (0.064 m)
+    left_fov_bits: [AtomicU32; 4],
+    right_fov_bits: [AtomicU32; 4],
+    ipd_env_override: bool,
+    left_fov_env_override: bool,
+    right_fov_env_override: bool,
+    pub optics_ready: AtomicBool,
     pub visuals: Mutex<CompositorVisualSync>,
 }
 
@@ -165,6 +184,11 @@ impl Default for SharedRuntimeFeedback {
         let w = env_u32("SNAILXR_EYE_WIDTH", 1440).max(64);
         let h = env_u32("SNAILXR_EYE_HEIGHT", 1584).max(64);
         let hz = env_u32("SNAILXR_REFRESH_MILLIHZ", 90_000).clamp(60_000, 120_000);
+        let (ipd_tenths, ipd_env_override) = env_ipd_tenths(640);
+        let defaults = HeadsetOptics::QUEST_3S_DEFAULT;
+        let (left_fov, left_fov_env_override) = env_fov4("SNAILXR_FOV_LEFT", defaults.left_fov_rad);
+        let (right_fov, right_fov_env_override) =
+            env_fov4("SNAILXR_FOV_RIGHT", defaults.right_fov_rad);
         Self {
             base_eye_width: AtomicU32::new(w),
             base_eye_height: AtomicU32::new(h),
@@ -180,7 +204,13 @@ impl Default for SharedRuntimeFeedback {
             dropped_late_frames: AtomicU64::new(0),
             last_render_work_ns: AtomicU64::new(0),
             last_deadline_missed: AtomicBool::new(false),
-            ipd_milli_tenths: AtomicU32::new(env_ipd_tenths(640)),
+            ipd_milli_tenths: AtomicU32::new(ipd_tenths),
+            left_fov_bits: left_fov.map(|v| AtomicU32::new(v.to_bits())),
+            right_fov_bits: right_fov.map(|v| AtomicU32::new(v.to_bits())),
+            ipd_env_override,
+            left_fov_env_override,
+            right_fov_env_override,
+            optics_ready: AtomicBool::new(false),
             visuals: Mutex::new(CompositorVisualSync::default()),
         }
     }
@@ -246,6 +276,51 @@ impl SharedRuntimeFeedback {
 
     pub fn ipd_meters(&self) -> f32 {
         self.ipd_milli_tenths.load(Ordering::Acquire) as f32 * 0.0001
+    }
+
+    /// Current OpenXR per-eye FOV in radians (`[left, right, up, down]`).
+    pub fn eye_fov_rad(&self, eye_idx: usize) -> [f32; 4] {
+        let src = if eye_idx == 0 {
+            &self.left_fov_bits
+        } else {
+            &self.right_fov_bits
+        };
+        std::array::from_fn(|i| f32::from_bits(src[i].load(Ordering::Acquire)))
+    }
+
+    /// Applies live headset optics from `snail-server`, returning `true` when IPD or FOV changed.
+    pub fn apply_optics(&self, msg: ServerOpticsMsg) -> bool {
+        if !msg.is_well_formed() {
+            return false;
+        }
+        let mut changed = false;
+        if !self.ipd_env_override {
+            let tenths = (msg.optics.ipd_meters * 10_000.0).round() as u32;
+            let prev = self.ipd_milli_tenths.swap(tenths, Ordering::AcqRel);
+            if prev != tenths {
+                changed = true;
+            }
+        }
+        if !self.left_fov_env_override {
+            for i in 0..4 {
+                let bits = msg.optics.left_fov_rad[i].to_bits();
+                let prev = self.left_fov_bits[i].swap(bits, Ordering::AcqRel);
+                if (f32::from_bits(prev) - msg.optics.left_fov_rad[i]).abs() > 0.0005 {
+                    changed = true;
+                }
+            }
+        }
+        if !self.right_fov_env_override {
+            for i in 0..4 {
+                let bits = msg.optics.right_fov_rad[i].to_bits();
+                let prev = self.right_fov_bits[i].swap(bits, Ordering::AcqRel);
+                if (f32::from_bits(prev) - msg.optics.right_fov_rad[i]).abs() > 0.0005 {
+                    changed = true;
+                }
+            }
+        }
+        self.optics_ready.store(true, Ordering::Release);
+        changed
     }
 }
 
@@ -440,6 +515,7 @@ impl IpcWorkers {
                 .ok()
         };
 
+        let has_frame_socket = frame_socket.is_some();
         let frame_thread = {
             let stop = stop.clone();
             let queue = frame_queue.clone();
@@ -450,6 +526,15 @@ impl IpcWorkers {
                 .spawn(move || run_frame_worker(frame_socket, stop, queue, fb, ev))
                 .ok()
         };
+
+        // Wait briefly so initial GetProjectionMatrix/GetEyeToHeadTransform during VR_Init
+        // already sees the connected headset's measured IPD and per-eye FOV.
+        if has_frame_socket {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while !feedback.optics_ready.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
 
         Self {
             stop,
@@ -737,11 +822,11 @@ fn run_frame_worker(
             }
         }
 
-        // Drain nonblocking server feedback packets even if app isn't currently submitting.
+        // Drain nonblocking server feedback & optics packets even if app isn't currently submitting.
         if let Some(ref c) = client {
             loop {
-                match c.try_recv_feedback() {
-                    Ok(Some(msg)) => {
+                match c.try_recv_server_message() {
+                    Ok(Some(FrameServerMessage::Feedback(msg))) => {
                         if feedback.apply_feedback(msg) {
                             push_section_setting_changed(&events);
                             if log_enabled {
@@ -751,6 +836,19 @@ fn run_frame_worker(
                                     msg.recommended_eye_height,
                                     msg.config_revision,
                                     msg.sharpness_mille
+                                );
+                            }
+                        }
+                    }
+                    Ok(Some(FrameServerMessage::Optics(msg))) => {
+                        if feedback.apply_optics(msg) {
+                            push_ipd_changed(&events);
+                            if log_enabled {
+                                eprintln!(
+                                    "[snail-vrclient] live headset optics -> ipd={:.2}mm left_fov={:?} right_fov={:?}",
+                                    feedback.ipd_meters() * 1000.0,
+                                    feedback.eye_fov_rad(0),
+                                    feedback.eye_fov_rad(1),
                                 );
                             }
                         }
@@ -836,12 +934,39 @@ fn env_u32(name: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-fn env_ipd_tenths(default: u32) -> u32 {
-    std::env::var("SNAILXR_IPD_MM")
+fn env_ipd_tenths(default: u32) -> (u32, bool) {
+    match std::env::var("SNAILXR_IPD_MM")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
-        .filter(|mm| mm.is_finite() && (50.0..=80.0).contains(mm))
-        .map_or(default, |mm| (mm * 10.0).round() as u32)
+        .filter(|mm| mm.is_finite() && (45.0..=85.0).contains(mm))
+    {
+        Some(mm) => ((mm * 10.0).round() as u32, true),
+        None => (default, false),
+    }
+}
+
+fn env_fov4(var: &str, default: [f32; 4]) -> ([f32; 4], bool) {
+    let Ok(raw) = std::env::var(var) else {
+        return (default, false);
+    };
+    let mut vals = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+    if let (Some(l), Some(r), Some(u), Some(d), None) = (
+        vals.next(),
+        vals.next(),
+        vals.next(),
+        vals.next(),
+        vals.next(),
+    ) {
+        if [l, r, u, d].iter().all(|v| v.is_finite() && v.abs() < 1.55)
+            && l < 0.0
+            && r > 0.0
+            && u > 0.0
+            && d < 0.0
+        {
+            return ([l, r, u, d], true);
+        }
+    }
+    (default, false)
 }
 
 #[cfg(test)]

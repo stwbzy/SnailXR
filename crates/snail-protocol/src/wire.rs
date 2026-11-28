@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 13;
+pub const PROTOCOL_MINOR: u16 = 14;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -51,6 +51,9 @@ pub const STREAMERS_MINOR: u16 = 12;
 /// First minor with the synthetic space drag button bits (`SPACE_DRAG_V1`).
 /// No new messages: the bits ride in `ControllerState.buttons`.
 pub const SPACE_DRAG_MINOR: u16 = 13;
+
+/// First minor with live headset optics (`HeadsetOptics`, `OPTICS_V1`).
+pub const OPTICS_MINOR: u16 = 14;
 
 /// Exact encoded size of the common envelope.
 pub const HEADER_LEN: usize = 32;
@@ -188,6 +191,10 @@ pub const CLIP_COMMAND_LEN: usize = 4 + 1 + 3;
 /// Exact payload length of [`crate::StreamersStatus`].
 pub const STREAMERS_STATUS_LEN: usize = 4 + 1 + 1 + 1 + 1 + 4 + 4 + 4 + 2 + 2;
 
+/// Exact payload length of [`crate::HeadsetOpticsUpdate`] (`sequence u32`, `ipd_meters f32`,
+/// `left_fov_rad [f32; 4]`, `right_fov_rad [f32; 4]`).
+pub const HEADSET_OPTICS_LEN: usize = 4 + 4 + 16 + 16;
+
 pub(crate) const FLAG_REQUIRES_NEWER_MINOR: u8 = 1 << 0;
 pub(crate) const KNOWN_HEADER_FLAGS: u8 = FLAG_REQUIRES_NEWER_MINOR;
 
@@ -269,6 +276,8 @@ pub enum MessageType {
     ClipCommand = 37,
     /// [`crate::StreamersStatus`]
     StreamersStatus = 38,
+    /// [`crate::HeadsetOpticsUpdate`]
+    HeadsetOptics = 39,
 }
 
 impl MessageType {
@@ -311,6 +320,7 @@ impl MessageType {
             Message::KeyEvent(_) => Self::KeyEvent,
             Message::ClipCommand(_) => Self::ClipCommand,
             Message::StreamersStatus(_) => Self::StreamersStatus,
+            Message::HeadsetOptics(_) => Self::HeadsetOptics,
         }
     }
 
@@ -352,6 +362,7 @@ impl MessageType {
             34 => Some(Self::KeyEvent),
             37 => Some(Self::ClipCommand),
             38 => Some(Self::StreamersStatus),
+            39 => Some(Self::HeadsetOptics),
             _ => None,
         }
     }
@@ -391,6 +402,7 @@ impl MessageType {
             Self::DesktopLayerStream => DESKTOP_LAYER_MINOR,
             Self::KeyEvent => KEYBOARD_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
+            Self::HeadsetOptics => OPTICS_MINOR,
             _ => 1,
         }
     }
@@ -414,6 +426,7 @@ impl MessageType {
             Self::DesktopLayerStream => CapabilityFlags::DESKTOP_LAYER_V1,
             Self::KeyEvent => CapabilityFlags::KEYBOARD_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
+            Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             _ => CapabilityFlags::NONE,
         }
     }

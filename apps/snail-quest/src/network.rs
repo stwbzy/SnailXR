@@ -372,6 +372,8 @@ struct VideoHandoffShared {
     desktop_source: AtomicU32,
     /// Active headset display refresh rate in millihertz (`0` = unset / use default).
     headset_refresh_millihz: AtomicU32,
+    /// Measured OpenXR physical IPD and per-eye FOV (`(revision, optics)`).
+    headset_optics: Mutex<Option<(u64, snail_core::HeadsetOptics)>>,
     /// Motion fields that accompany the frames (SSW, RFC-0007).
     ssw: crate::ssw::SswLink,
 }
@@ -423,6 +425,7 @@ impl VideoHandoff {
                 clock_map_failures: AtomicU64::new(0),
                 desktop_source: AtomicU32::new(0),
                 headset_refresh_millihz: AtomicU32::new(0),
+                headset_optics: Mutex::new(None),
                 ssw: crate::ssw::SswLink::default(),
             }),
         }
@@ -435,6 +438,22 @@ impl VideoHandoff {
                 .headset_refresh_millihz
                 .store(millihz, Ordering::Release);
         }
+    }
+
+    /// Records the live OpenXR physical IPD and per-eye FOV (`OPTICS_V1`).
+    pub(crate) fn set_headset_optics(&self, optics: snail_core::HeadsetOptics) {
+        if !optics.is_valid() {
+            return;
+        }
+        if let Ok(mut slot) = self.shared.headset_optics.lock() {
+            let next_rev = slot.map_or(1, |(rev, _)| rev.saturating_add(1));
+            *slot = Some((next_rev, optics));
+        }
+    }
+
+    /// Latest live OpenXR optics and its monotonic revision.
+    pub(crate) fn headset_optics(&self) -> Option<(u64, snail_core::HeadsetOptics)> {
+        self.shared.headset_optics.lock().ok().and_then(|s| *s)
     }
 
     /// Observed headset display refresh rate in millihertz, or `0` if unset.
@@ -1732,6 +1751,7 @@ where
     let mut clock_estimator = ClockSyncEstimator::new(ClockDomain::Headset, sync_config);
     let mut settings_sequence = Sequence::new(0);
     let mut desktop_overlay_sequence = Sequence::new(0);
+    let mut sent_optics_revision = 0_u64;
     let mut uplink_mic_sequence = Sequence::new(0);
     let audio_negotiated = capability_negotiated(
         session.version,
@@ -1743,7 +1763,8 @@ where
         session.negotiated_features,
         CapabilityFlags::MIC_V1,
     );
-    let audio_runtime = snail_audio::QuestAudioRuntime::start_with(audio_negotiated, mic_negotiated);
+    let audio_runtime =
+        snail_audio::QuestAudioRuntime::start_with(audio_negotiated, mic_negotiated);
     let mut was_streaming = false;
     video_handoff.clear_clock_mapper();
 
@@ -1873,6 +1894,12 @@ where
             }
             Ok(ControlReceiveOutcome::WouldBlock) => {}
             Err(error) => return Err(error.into()),
+        }
+        if let Some((rev, optics)) = video_handoff.headset_optics() {
+            if rev != sent_optics_revision {
+                send_headset_optics(session, optics, &mut settings_sequence, config, handoff)?;
+                sent_optics_revision = rev;
+            }
         }
         if let Some(source_id) = desktop.take_selection() {
             send_source_select(session, source_id, &mut settings_sequence, config, handoff)?;
@@ -2527,6 +2554,35 @@ fn send_pointer_button(
     )
 }
 
+fn send_headset_optics(
+    session: &mut NetworkSession,
+    optics: snail_core::HeadsetOptics,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let next = Sequence::new(sequence.get().wrapping_add(1));
+    let message = Message::HeadsetOptics(snail_protocol::HeadsetOpticsUpdate {
+        sequence: next,
+        optics,
+    });
+    if !message_permitted(session.version, session.negotiated_features, &message) {
+        return Ok(());
+    }
+    *sequence = next;
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
 fn send_key_event(
     session: &mut NetworkSession,
     key: u16,
@@ -2664,7 +2720,9 @@ fn sync_ssw_settings_from_message(ssw: &crate::ssw::SswLink, message: &Message<'
     for descriptor in snapshot.settings.iter() {
         if let (SettingId::SSW_MODE, SettingValue::Enum(index)) = (descriptor.id, descriptor.value)
         {
-            ssw.set_mode(snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off));
+            ssw.set_mode(
+                snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off),
+            );
         }
     }
 }
@@ -3496,7 +3554,8 @@ fn capabilities_for_refresh(
             .union(CapabilityFlags::KEYBOARD_V1)
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::STREAMERS_V1)
-            .union(CapabilityFlags::SPACE_DRAG_V1);
+            .union(CapabilityFlags::SPACE_DRAG_V1)
+            .union(CapabilityFlags::OPTICS_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }

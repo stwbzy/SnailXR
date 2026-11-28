@@ -8,6 +8,7 @@ mod codec_v09;
 mod codec_v10;
 mod codec_v11;
 mod codec_v12;
+mod codec_v14;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -41,16 +42,16 @@ pub use list::{ListItem, WireList, WireListIter};
 pub use messages::{
     AudioPacket, ClientHello, ClientTelemetry, ClipCommand, ClockSyncComplete, ClockSyncRequest,
     ClockSyncResponse, DesktopLayerConfig, DesktopLayerStream, DesktopOverlay, Disconnect,
-    Envelope, HapticFeedback, Heartbeat, KeyEvent, KeyframeRequest, Message, MotionFieldChunk,
-    PairingChallenge, PairingResponse, PointerButton, PointerMotion, PointerScroll, ServerHello,
-    SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect,
-    SswTelemetry, StreamReady, StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles,
-    TrackingPacket, VideoFeedback, VideoPacket, VideoShardPacket,
+    Envelope, HapticFeedback, HeadsetOpticsUpdate, Heartbeat, KeyEvent, KeyframeRequest, Message,
+    MotionFieldChunk, PairingChallenge, PairingResponse, PointerButton, PointerMotion,
+    PointerScroll, ServerHello, SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate,
+    SourceList, SourceSelect, SswTelemetry, StreamReady, StreamStart, StreamStop, StreamersStatus,
+    TelemetryQuantiles, TrackingPacket, VideoFeedback, VideoPacket, VideoShardPacket,
 };
 pub use settings::{
-    DESKTOP_BITRATE_DEFAULT_KBPS, DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS,
-    DESKTOP_RESOLUTION_RANGE, RejectReason, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind,
-    SettingOutcome, SettingRange, SettingResult, SettingValue,
+    RejectReason, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind,
+    SettingOutcome, SettingRange, SettingResult, SettingValue, DESKTOP_BITRATE_DEFAULT_KBPS,
+    DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS, DESKTOP_RESOLUTION_RANGE,
 };
 pub use ssw::{
     motion_field_decoded_len, motion_field_decoded_len_checked, MotionFieldEncoding,
@@ -84,7 +85,10 @@ pub use wire::{
     OLDEST_NEGOTIATED_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     SETTINGS_DESKTOP_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
-pub use wire::{CLIP_COMMAND_LEN, SPACE_DRAG_MINOR, STREAMERS_MINOR, STREAMERS_STATUS_LEN};
+pub use wire::{
+    CLIP_COMMAND_LEN, HEADSET_OPTICS_LEN, OPTICS_MINOR, SPACE_DRAG_MINOR, STREAMERS_MINOR,
+    STREAMERS_STATUS_LEN,
+};
 pub use wire::{
     DESKTOP_LAYER_MINOR, DESKTOP_LAYER_STREAM_LEN, DESKTOP_OVERLAY_LEN, KEYBOARD_MINOR,
     KEY_EVENT_LEN, MAX_KEY_CODE, MAX_MOTION_CHUNKS, MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES,

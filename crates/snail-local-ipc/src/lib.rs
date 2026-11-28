@@ -32,11 +32,11 @@ pub use capture_ipc::{
 pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
 pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, CompositorVisualsMsg, FrameClientMessage,
-    FrameIpcClient, FrameIpcListener, FrameIpcServerConn, ImageTable, OverlayLayerMsg,
-    RegisterImageMsg, ServerFrameFeedbackMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
-    FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION, FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS,
-    MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM, MAX_REGISTERED_IMAGES,
-    OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
+    FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,
+    OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg,
+    UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,
+    FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM,
+    MAX_REGISTERED_IMAGES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
     OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
     OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };

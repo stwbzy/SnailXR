@@ -490,6 +490,10 @@ pub trait OverlayClient {
     fn desktop_anchor(&self, head: RigidPose) -> RigidPose {
         crate::desktop_anchor(head)
     }
+
+    /// Called whenever OpenXR reports initial or changed physical headset
+    /// optics (IPD and per-eye FOV).
+    fn on_headset_optics(&mut self, _optics: snail_core::HeadsetOptics) {}
 }
 
 /// Overlay that draws nothing and forwards input unchanged.
@@ -556,6 +560,12 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
         match self {
             Some(overlay) => overlay.desktop_anchor(head),
             None => crate::desktop_anchor(head),
+        }
+    }
+
+    fn on_headset_optics(&mut self, optics: snail_core::HeadsetOptics) {
+        if let Some(overlay) = self {
+            overlay.on_headset_optics(optics);
         }
     }
 }

@@ -1,6 +1,6 @@
 //! SnailXR M2 message contracts.
 
-use snail_core::{FrameId, SessionId, TimestampNs};
+use snail_core::{FrameId, HeadsetOptics, SessionId, TimestampNs};
 
 use crate::audio::{AudioCodecId, AudioDirection};
 use crate::desktop::{PointerButtonId, Source, StreamContent};
@@ -763,6 +763,17 @@ pub struct StreamersStatus {
     pub saved_clips: u16,
 }
 
+/// Measured OpenXR headset optics sent from headset to PC (`v0.14`, `OPTICS_V1`).
+///
+/// Sent right after handshake and whenever physical IPD or per-eye FOV changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadsetOpticsUpdate {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Physical IPD and per-eye OpenXR FOV bounds.
+    pub optics: HeadsetOptics,
+}
+
 /// Any message implemented by the current SnailXR protocol schema.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Message<'a> {
@@ -838,6 +849,8 @@ pub enum Message<'a> {
     ClipCommand(ClipCommand),
     /// «Streamers» state report (`v0.12`, `STREAMERS_V1`, RFC-0010).
     StreamersStatus(StreamersStatus),
+    /// Live headset IPD and per-eye FOV (`v0.14`, `OPTICS_V1`).
+    HeadsetOptics(HeadsetOpticsUpdate),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

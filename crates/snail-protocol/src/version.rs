@@ -11,7 +11,7 @@ use crate::messages::Message;
 use crate::types::{CapabilityFlags, ProtocolVersion};
 use crate::wire::{
     MessageType, AUDIO_MINOR, DESKTOP_LAYER_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
-    OLDEST_NEGOTIATED_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
+    OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
     SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR,
 };
 
@@ -132,7 +132,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 17] = [
+    const KNOWN: [(CapabilityFlags, u16); 18] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -153,6 +153,7 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::KEYBOARD_V1, KEYBOARD_MINOR),
         (CapabilityFlags::STREAMERS_V1, STREAMERS_MINOR),
         (CapabilityFlags::SPACE_DRAG_V1, SPACE_DRAG_MINOR),
+        (CapabilityFlags::OPTICS_V1, OPTICS_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -243,12 +244,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.12} × server {0.5 exact, 0.6 … 0.12}:
+    /// Client {0.5 … 0.14} × server {0.5 exact, 0.6 … 0.14}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v13() {
+    fn compatibility_matrix_v05_to_v14() {
         assert_eq!(
-            PROTOCOL_MINOR, SPACE_DRAG_MINOR,
+            PROTOCOL_MINOR, OPTICS_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -261,6 +262,7 @@ mod tests {
             Server::Negotiating(11),
             Server::Negotiating(12),
             Server::Negotiating(13),
+            Server::Negotiating(14),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -285,7 +287,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 81);
+        assert_eq!(pairs, 100);
     }
 
     #[test]

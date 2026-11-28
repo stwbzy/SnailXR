@@ -13,6 +13,7 @@ use crate::codec_v09;
 use crate::codec_v10;
 use crate::codec_v11;
 use crate::codec_v12;
+use crate::codec_v14;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -497,6 +498,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::ClipCommand(_) | Message::StreamersStatus(_) => (
             MessageType::of(&envelope.message),
             codec_v12::payload_len(&envelope.message)?,
+        ),
+        Message::HeadsetOptics(_) => (
+            MessageType::of(&envelope.message),
+            codec_v14::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1048,6 +1053,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         Message::DesktopLayerStream(_) => codec_v10::write(writer, message),
         Message::KeyEvent(_) => codec_v11::write(writer, message),
         Message::ClipCommand(_) | Message::StreamersStatus(_) => codec_v12::write(writer, message),
+        Message::HeadsetOptics(_) => codec_v14::write(writer, message),
     }
 }
 
@@ -1415,6 +1421,7 @@ fn read_message<'a>(
         MessageType::ClipCommand | MessageType::StreamersStatus => {
             codec_v12::read(reader, message_type)
         }
+        MessageType::HeadsetOptics => codec_v14::read(reader, message_type),
     }
 }
 

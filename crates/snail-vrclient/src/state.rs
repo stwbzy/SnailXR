@@ -273,30 +273,6 @@ fn resolve_ipc_socket(env_vars: &[&str], filename: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn env_fov4(var: &str, default: [f32; 4]) -> [f32; 4] {
-    let Ok(raw) = std::env::var(var) else {
-        return default;
-    };
-    let mut vals = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
-    if let (Some(l), Some(r), Some(u), Some(d), None) = (
-        vals.next(),
-        vals.next(),
-        vals.next(),
-        vals.next(),
-        vals.next(),
-    ) {
-        if [l, r, u, d].iter().all(|v| v.is_finite() && v.abs() < 1.55)
-            && l < 0.0
-            && r > 0.0
-            && u > 0.0
-            && d < 0.0
-        {
-            return [l, r, u, d];
-        }
-    }
-    default
-}
-
 fn monotonic_now_ns() -> u64 {
     snail_local_ipc::SystemMonotonicClock
         .now()
@@ -371,7 +347,6 @@ pub struct VrClientState {
     pub tracking_origin: AtomicU32,
     pub frame_index: AtomicU64,
     pub timing_mode: AtomicU32,
-    pub eye_fov_rad: [[f32; 4]; 2], // [Left, Right] OpenXR order [left, right, up, down]
     pub feedback: Arc<SharedRuntimeFeedback>,
     workers: Mutex<Option<IpcWorkers>>,
     compositor: Mutex<CompositorFrameState>,
@@ -420,26 +395,6 @@ impl VrClientState {
         let events = Arc::new(Mutex::new(initial_events));
         let workers = IpcWorkers::start(pose_sock, frame_sock, feedback.clone(), events.clone());
 
-        // Quest 3S measured OpenXR panel FOV in radians ([left, right, up, down]).
-        let left_fov = env_fov4(
-            "SNAILXR_FOV_LEFT",
-            [
-                -0.855_211_3_f32,
-                std::f32::consts::FRAC_PI_4,
-                0.837_758_06,
-                -0.872_664_63,
-            ],
-        );
-        let right_fov = env_fov4(
-            "SNAILXR_FOV_RIGHT",
-            [
-                -std::f32::consts::FRAC_PI_4,
-                0.855_211_3,
-                0.837_758_06,
-                -0.872_664_63,
-            ],
-        );
-
         warn_legacy_ctrl_env();
 
         Self {
@@ -449,7 +404,6 @@ impl VrClientState {
             tracking_origin: AtomicU32::new(TrackingUniverseStanding as u32),
             frame_index: AtomicU64::new(0),
             timing_mode: AtomicU32::new(VRCompositorTimingMode_Implicit as u32),
-            eye_fov_rad: [left_fov, right_fov],
             feedback,
             workers: Mutex::new(Some(workers)),
             compositor: Mutex::new(CompositorFrameState::default()),
@@ -1061,6 +1015,10 @@ impl VrClientState {
 
     pub fn get_eye_to_head(&self, eye: EVREye) -> HmdMatrix34_t {
         eye_to_head_transform(eye, self.feedback.ipd_meters())
+    }
+
+    pub fn eye_fov_rad(&self, eye_idx: usize) -> [f32; 4] {
+        self.feedback.eye_fov_rad(eye_idx)
     }
 
     pub fn tracked_device_class(&self, idx: TrackedDeviceIndex_t) -> ETrackedDeviceClass {

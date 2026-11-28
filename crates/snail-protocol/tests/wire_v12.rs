@@ -219,7 +219,10 @@ fn clip_command_status_vector_and_validation_edge_cases() {
     for msg in [&bytes, &report] {
         for cut in HEADER_LEN..msg.len() {
             assert!(
-                matches!(decode_message(&msg[..cut]), Err(DecodeError::Truncated { .. })),
+                matches!(
+                    decode_message(&msg[..cut]),
+                    Err(DecodeError::Truncated { .. })
+                ),
                 "cut {cut}"
             );
         }
@@ -227,9 +230,12 @@ fn clip_command_status_vector_and_validation_edge_cases() {
         trailing.push(0xaa);
         let payload_len = u32::try_from(trailing.len() - HEADER_LEN).unwrap();
         trailing[12..16].copy_from_slice(&payload_len.to_le_bytes());
-        assert_eq!(decode_message(&trailing), Err(DecodeError::TrailingBytes(1)));
-        // Forward-compatible optional suffix at v(14).
-        trailing[6..8].copy_from_slice(&14_u16.to_le_bytes());
+        assert_eq!(
+            decode_message(&trailing),
+            Err(DecodeError::TrailingBytes(1))
+        );
+        // Forward-compatible optional suffix at a future minor (> PROTOCOL_MINOR).
+        trailing[6..8].copy_from_slice(&(snail_protocol::PROTOCOL_MINOR + 1).to_le_bytes());
         assert!(decode_message_prefix(&trailing).is_ok());
     }
 
