@@ -105,8 +105,26 @@ pub struct CaptureReport {
     pub skipped_vblanks: u64,
 }
 
+struct TimerPacing {
+    period: Duration,
+    next_tick: Instant,
+}
+
+fn timer_period(refresh_millihz: u32, max_fps: u16) -> Duration {
+    let cap_millihz = u32::from(max_fps).saturating_mul(1_000);
+    let effective_millihz = match (refresh_millihz, cap_millihz) {
+        (0, 0) => 60_000,
+        (r, 0) => r,
+        (0, c) => c,
+        (r, c) => r.min(c),
+    }
+    .max(1_000);
+    Duration::from_nanos(1_000_000_000_000_u64 / u64::from(effective_millihz))
+}
+
 struct Capturing {
     output: OutputPlanes,
+    max_fps: u16,
     pacer: Pacer,
     table: BufferTable,
     sequence: u64,
@@ -116,6 +134,9 @@ struct Capturing {
     source: [u32; 4],
     /// Last status sent while not producing frames (sent once).
     idle_status: Option<CaptureStatus>,
+    /// Monotonic-timer fallback when the DRM driver does not support
+    /// `DRM_IOCTL_WAIT_VBLANK` (e.g. `nvidia-drm` returning `EOPNOTSUPP`).
+    timer_pacing: Option<TimerPacing>,
 }
 
 /// Serves one connection until the server leaves.
@@ -179,6 +200,7 @@ fn handle(
             // A new start re-registers everything with the server.
             *capturing = Some(Capturing {
                 output,
+                max_fps,
                 pacer: Pacer::new(max_fps),
                 table: BufferTable::default(),
                 sequence: 0,
@@ -186,6 +208,7 @@ fn handle(
                 cursor_buffer: None,
                 source: [0; 4],
                 idle_status: None,
+                timer_pacing: None,
             });
             Ok(())
         }
@@ -204,16 +227,42 @@ fn step(
     state: &mut Capturing,
     report: &mut CaptureReport,
 ) -> io::Result<Result<(), CaptureStatus>> {
-    let vblank = match card.wait_vblank(state.output.pipe) {
-        Ok(vblank) => vblank,
-        Err(error) => {
-            // The CRTC is off (DPMS) or gone: wait and look again.
-            idle(conn, state, CaptureStatus::CrtcInactive)?;
-            if error.raw_os_error() != Some(libc::EINVAL) {
-                eprintln!("snail-capture: vblank wait failed: {error}");
+    let vblank = if let Some(timer) = state.timer_pacing.as_mut() {
+        let now = Instant::now();
+        if let Some(remaining) = timer.next_tick.checked_duration_since(now) {
+            std::thread::sleep(remaining);
+        }
+        let after = Instant::now();
+        timer.next_tick = (timer.next_tick + timer.period).max(after);
+        drm::Vblank {
+            time_ns: drm::monotonic_ns(),
+        }
+    } else {
+        match card.wait_vblank(state.output.pipe) {
+            Ok(vblank) => vblank,
+            Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                let period = timer_period(state.output.info.refresh_millihz, state.max_fps);
+                eprintln!(
+                    "snail-capture: DRM vblank unsupported ({error}); falling back to {:.1} Hz timer pacing",
+                    1e9 / period.as_nanos() as f64
+                );
+                state.timer_pacing = Some(TimerPacing {
+                    period,
+                    next_tick: Instant::now() + period,
+                });
+                drm::Vblank {
+                    time_ns: drm::monotonic_ns(),
+                }
             }
-            std::thread::sleep(Duration::from_millis(200));
-            return Ok(Ok(()));
+            Err(error) => {
+                // The CRTC is off (DPMS) or gone: wait and look again.
+                idle(conn, state, CaptureStatus::CrtcInactive)?;
+                if error.raw_os_error() != Some(libc::EINVAL) {
+                    eprintln!("snail-capture: vblank wait failed: {error}");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                return Ok(Ok(()));
+            }
         }
     };
     report.vblanks += 1;
@@ -453,4 +502,18 @@ fn dmabuf_size(file: &std::fs::File) -> u64 {
     let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(0));
     size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_period_caps_to_monitor_and_max_fps() {
+        assert_eq!(timer_period(60_000, 60), Duration::from_nanos(16_666_666));
+        assert_eq!(timer_period(144_000, 60), Duration::from_nanos(16_666_666));
+        assert_eq!(timer_period(60_000, 90), Duration::from_nanos(16_666_666));
+        assert_eq!(timer_period(0, 72), Duration::from_nanos(13_888_888));
+        assert_eq!(timer_period(0, 0), Duration::from_nanos(16_666_666));
+    }
 }

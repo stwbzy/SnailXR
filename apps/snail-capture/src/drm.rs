@@ -618,6 +618,21 @@ fn mode_of(mode: &DrmModeModeInfo) -> Mode {
     }
 }
 
+/// Current `CLOCK_MONOTONIC` timestamp in nanoseconds.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000
+            + u64::try_from(ts.tv_nsec).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Plane role from its properties.
 pub fn plane_type(properties: &[(String, u64)]) -> Option<PlaneType> {
     let (_, value) = properties.iter().find(|(name, _)| name == "type")?;
