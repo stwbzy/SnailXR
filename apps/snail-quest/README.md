@@ -137,8 +137,8 @@ With a Quest in developer mode visible to ADB:
 
 ```sh
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-adb shell am force-stop com.snailxr.quest.bootstrap
-adb shell monkey -p com.snailxr.quest.bootstrap 1
+adb shell am force-stop io.github.stwbzy.snailxr
+adb shell monkey -p io.github.stwbzy.snailxr 1
 adb logcat -s SnailXR
 ```
 

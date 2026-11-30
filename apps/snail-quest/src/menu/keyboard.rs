@@ -9,16 +9,37 @@
 //! one or two controllers.
 
 use snail_ui::{
-    draw_icon, Align, Appearance, Canvas, Color, Fonts, GooField, GooShape, Icon, Point, Rect,
-    TextStyle, Theme, Weight,
+    draw_icon, Align, Appearance, Canvas, Color, Fonts, GooField, GooShape, Icon, Language, Point,
+    Rect, TextId, TextStyle, Theme, Weight,
 };
 
-/// Keyboard quad texture dimensions (3:1 aspect ratio).
+use super::rocio::{paint_liquid, paint_pool};
+use super::toast::sanitize_latin1;
+use crate::settings::KeyboardLayout;
+
+/// Keyboard quad texture dimensions (top 64 px bar + 480 px key grid).
 pub(crate) const KEYBOARD_WIDTH: u32 = 1440;
-pub(crate) const KEYBOARD_HEIGHT: u32 = 480;
+pub(crate) const KEYBOARD_HEIGHT: u32 = 544;
 pub(crate) const KEYBOARD_ASPECT: f32 = KEYBOARD_WIDTH as f32 / KEYBOARD_HEIGHT as f32;
+pub(crate) const TOP_BAR_HEIGHT: f32 = 64.0;
 /// Collapsed keyboard bubble texture dimensions (square).
 pub(crate) const KEYBOARD_BUBBLE_SIZE: u32 = 192;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum KeyboardMode {
+    #[default]
+    Pc,
+    VrcChat,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyboardTopAction {
+    ModePc,
+    ModeVrc,
+    ToggleLayout,
+    ChatClear,
+    ChatSend,
+}
 
 // Linux evdev key codes (<linux/input-event-codes.h>).
 pub(crate) const KEY_ESC: u16 = 1;
@@ -128,12 +149,17 @@ pub(crate) struct KeySpec {
 }
 
 /// Snapshot of keyboard visual highlights passed to the background painter.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeyboardVisualState {
     pub hovered: [Option<usize>; 2],
     pub pressed: [Option<usize>; 2],
     pub modifiers: u8,
     pub caps_lock: bool,
+    pub mode: KeyboardMode,
+    pub layout: KeyboardLayout,
+    pub language: Language,
+    pub chat_buffer: String,
+    pub hovered_top: [Option<KeyboardTopAction>; 2],
 }
 
 /// Visual state of the collapsed keyboard bubble passed to the background painter.
@@ -149,6 +175,9 @@ pub(crate) struct KeyboardFrameOutput {
     pub events: Vec<(u16, bool)>,
     pub hide_requested: bool,
     pub key_pressed_haptic: bool,
+    pub top_action: Option<KeyboardTopAction>,
+    pub chatbox_send: Option<String>,
+    pub chatbox_typing: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -332,17 +361,17 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
     ];
 
     let pad_x = 18.0_f32;
-    let pad_y = 16.0_f32;
+    let pad_y = 14.0_f32;
     let key_gap = 7.0_f32;
     let total_units = 18.5_f32;
     let inner_w = KEYBOARD_WIDTH as f32 - pad_x * 2.0;
-    let inner_h = KEYBOARD_HEIGHT as f32 - pad_y * 2.0;
+    let inner_h = KEYBOARD_HEIGHT as f32 - TOP_BAR_HEIGHT - pad_y * 2.0;
     let unit_w = inner_w / total_units;
     let row_h = (inner_h - key_gap * 5.0) / 6.0;
 
     let mut specs = Vec::with_capacity(90);
     for (row_idx, row) in rows.iter().enumerate() {
-        let y = pad_y + row_idx as f32 * (row_h + key_gap);
+        let y = TOP_BAR_HEIGHT + pad_y + row_idx as f32 * (row_h + key_gap);
         let mut x = pad_x;
         for entry in *row {
             let span = entry.width_units * unit_w;
@@ -370,10 +399,111 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
 #[derive(Clone, Copy, Debug, Default)]
 struct HandKeys {
     hovered: Option<usize>,
+    hovered_top: Option<KeyboardTopAction>,
     /// Key currently held down by this hand's trigger: `(layout_index, evdev_code)`.
     held: Option<(usize, u16)>,
     /// Trigger state from previous frame for rising/falling edge detection.
     prev_trigger: bool,
+}
+
+fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopAction)> {
+    let mut out = vec![
+        (
+            Rect::new(18.0, 12.0, 134.0, 44.0),
+            KeyboardTopAction::ModePc,
+        ),
+        (
+            Rect::new(160.0, 12.0, 140.0, 44.0),
+            KeyboardTopAction::ModeVrc,
+        ),
+        (
+            Rect::new(312.0, 12.0, 82.0, 44.0),
+            KeyboardTopAction::ToggleLayout,
+        ),
+    ];
+    if mode == KeyboardMode::VrcChat {
+        out.push((
+            Rect::new(1176.0, 12.0, 114.0, 44.0),
+            KeyboardTopAction::ChatClear,
+        ));
+        out.push((
+            Rect::new(1298.0, 12.0, 124.0, 44.0),
+            KeyboardTopAction::ChatSend,
+        ));
+    }
+    out
+}
+
+fn top_bar_hit_test(pixel: [f32; 2], mode: KeyboardMode) -> Option<KeyboardTopAction> {
+    let pt = Point::new(pixel[0], pixel[1]);
+    top_bar_buttons(mode)
+        .into_iter()
+        .find(|(rect, _)| rect.contains(pt))
+        .map(|(_, action)| action)
+}
+
+fn localized_labels(
+    spec: &KeySpec,
+    layout: KeyboardLayout,
+    shift_active: bool,
+    letters_upper: bool,
+) -> &'static str {
+    if layout == KeyboardLayout::Es {
+        if let KeyKind::Normal(code) = spec.kind {
+            match code {
+                KEY_SEMICOLON => return if letters_upper { "Ñ" } else { "ñ" },
+                KEY_MINUS => return if shift_active { "?" } else { "'" },
+                KEY_EQUAL => return if shift_active { "¿" } else { "¡" },
+                KEY_SLASH => return if shift_active { "_" } else { "-" },
+                KEY_2 => return if shift_active { "\"" } else { "2" },
+                KEY_6 => return if shift_active { "&" } else { "6" },
+                KEY_7 => return if shift_active { "/" } else { "7" },
+                KEY_8 => return if shift_active { "(" } else { "8" },
+                KEY_9 => return if shift_active { ")" } else { "9" },
+                KEY_0 => return if shift_active { "=" } else { "0" },
+                _ => {}
+            }
+        }
+    }
+    if spec.is_letter {
+        if letters_upper {
+            spec.shifted_label
+        } else {
+            spec.label
+        }
+    } else if shift_active {
+        spec.shifted_label
+    } else {
+        spec.label
+    }
+}
+
+fn chatbox_char_for_key(
+    spec: &KeySpec,
+    layout: KeyboardLayout,
+    shift_active: bool,
+    letters_upper: bool,
+) -> Option<&'static str> {
+    let KeyKind::Normal(code) = spec.kind else {
+        return None;
+    };
+    match code {
+        KEY_SPACE => Some(" "),
+        KEY_TAB => Some("  "),
+        KEY_A | KEY_B | KEY_C | KEY_D | KEY_E | KEY_F | KEY_G | KEY_H | KEY_I | KEY_J | KEY_K
+        | KEY_L | KEY_M | KEY_N | KEY_O | KEY_P | KEY_Q | KEY_R | KEY_S | KEY_T | KEY_U | KEY_V
+        | KEY_W | KEY_X | KEY_Y | KEY_Z => Some(if letters_upper {
+            spec.shifted_label
+        } else {
+            spec.label
+        }),
+        KEY_1 | KEY_2 | KEY_3 | KEY_4 | KEY_5 | KEY_6 | KEY_7 | KEY_8 | KEY_9 | KEY_0
+        | KEY_MINUS | KEY_EQUAL | KEY_LEFTBRACE | KEY_RIGHTBRACE | KEY_BACKSLASH
+        | KEY_SEMICOLON | KEY_APOSTROPHE | KEY_GRAVE | KEY_COMMA | KEY_DOT | KEY_SLASH => {
+            Some(localized_labels(spec, layout, shift_active, letters_upper))
+        }
+        _ => None,
+    }
 }
 
 /// Stack-allocated reference counter for held evdev keycodes (at most 2 hands
@@ -433,6 +563,11 @@ pub(crate) struct KeyboardState {
     /// `[Shift, Ctrl, Alt, Meta]`.
     latched_mod_codes: [Option<u16>; 4],
     caps_lock: bool,
+    mode: KeyboardMode,
+    layout_lang: KeyboardLayout,
+    ui_language: Language,
+    chat_buffer: String,
+    typing_notified: bool,
 }
 
 impl Default for KeyboardState {
@@ -449,7 +584,28 @@ impl KeyboardState {
             held_count: HeldCounts::default(),
             latched_mod_codes: [None; 4],
             caps_lock: false,
+            mode: KeyboardMode::Pc,
+            layout_lang: KeyboardLayout::En,
+            ui_language: Language::English,
+            chat_buffer: String::new(),
+            typing_notified: false,
         }
+    }
+
+    pub(crate) fn set_keyboard_layout(&mut self, layout: KeyboardLayout) {
+        self.layout_lang = layout;
+    }
+
+    pub(crate) fn keyboard_layout(&self) -> KeyboardLayout {
+        self.layout_lang
+    }
+
+    pub(crate) fn set_ui_language(&mut self, language: Language) {
+        self.ui_language = language;
+    }
+
+    pub(crate) fn mode(&self) -> KeyboardMode {
+        self.mode
     }
 
     pub(crate) fn visual_state(&self) -> KeyboardVisualState {
@@ -467,6 +623,11 @@ impl KeyboardState {
             ],
             modifiers,
             caps_lock: self.caps_lock,
+            mode: self.mode,
+            layout: self.layout_lang,
+            language: self.ui_language,
+            chat_buffer: self.chat_buffer.clone(),
+            hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
         }
     }
 
@@ -519,7 +680,9 @@ impl KeyboardState {
             return out;
         }
         let hovered = pixel.and_then(|p| self.hit_test(p));
+        let hovered_top = pixel.and_then(|p| top_bar_hit_test(p, self.mode));
         self.hands[hand].hovered = hovered;
+        self.hands[hand].hovered_top = hovered_top;
 
         let rising = trigger && !self.hands[hand].prev_trigger;
         let falling = !trigger && self.hands[hand].prev_trigger;
@@ -531,7 +694,108 @@ impl KeyboardState {
         }
 
         if rising {
+            if let Some(action) = hovered_top {
+                out.top_action = Some(action);
+                out.key_pressed_haptic = true;
+                match action {
+                    KeyboardTopAction::ModePc => {
+                        if self.mode != KeyboardMode::Pc {
+                            self.latched_mod_codes = [None; 4];
+                            self.mode = KeyboardMode::Pc;
+                            if self.typing_notified {
+                                self.typing_notified = false;
+                                out.chatbox_typing = Some(false);
+                            }
+                        }
+                    }
+                    KeyboardTopAction::ModeVrc => {
+                        if self.mode != KeyboardMode::VrcChat {
+                            out.events
+                                .extend(self.release_all_keys_keeping_trigger(hand));
+                            self.latched_mod_codes = [None; 4];
+                            self.mode = KeyboardMode::VrcChat;
+                        }
+                    }
+                    KeyboardTopAction::ToggleLayout => {
+                        self.layout_lang = self.layout_lang.toggled();
+                    }
+                    KeyboardTopAction::ChatClear => {
+                        self.chat_buffer.clear();
+                        if self.typing_notified {
+                            self.typing_notified = false;
+                            out.chatbox_typing = Some(false);
+                        }
+                    }
+                    KeyboardTopAction::ChatSend => {
+                        if !self.chat_buffer.is_empty() {
+                            out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
+                        }
+                        if self.typing_notified {
+                            self.typing_notified = false;
+                            out.chatbox_typing = Some(false);
+                        }
+                    }
+                }
+                return out;
+            }
             if let Some(idx) = hovered {
+                if self.mode == KeyboardMode::VrcChat {
+                    match self.layout[idx].kind {
+                        KeyKind::Hide => {
+                            out.hide_requested = true;
+                            out.key_pressed_haptic = true;
+                        }
+                        KeyKind::StickyModifier { mask, .. } => {
+                            if mask == MOD_SHIFT {
+                                if self.latched_mod_codes[0].take().is_none() {
+                                    self.latched_mod_codes[0] = Some(KEY_LEFTSHIFT);
+                                }
+                                out.key_pressed_haptic = true;
+                            }
+                        }
+                        KeyKind::CapsLock => {
+                            self.caps_lock = !self.caps_lock;
+                            out.key_pressed_haptic = true;
+                        }
+                        KeyKind::Normal(code) => {
+                            let shift_active = self.latched_mod_codes[0].is_some();
+                            let letters_upper = shift_active ^ self.caps_lock;
+                            if code == KEY_BACKSPACE {
+                                self.chat_buffer.pop();
+                                if self.chat_buffer.is_empty() && self.typing_notified {
+                                    self.typing_notified = false;
+                                    out.chatbox_typing = Some(false);
+                                }
+                            } else if code == KEY_ENTER {
+                                if !self.chat_buffer.is_empty() {
+                                    out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
+                                }
+                                if self.typing_notified {
+                                    self.typing_notified = false;
+                                    out.chatbox_typing = Some(false);
+                                }
+                            } else if let Some(ch_str) = chatbox_char_for_key(
+                                &self.layout[idx],
+                                self.layout_lang,
+                                shift_active,
+                                letters_upper,
+                            ) {
+                                if self.chat_buffer.len() + ch_str.len()
+                                    <= snail_protocol::MAX_CHATBOX_BYTES
+                                {
+                                    self.chat_buffer.push_str(ch_str);
+                                }
+                                if !self.typing_notified {
+                                    self.typing_notified = true;
+                                    out.chatbox_typing = Some(true);
+                                }
+                            }
+                            self.latched_mod_codes[0] = None;
+                            out.key_pressed_haptic = true;
+                        }
+                    }
+                    return out;
+                }
                 match self.layout[idx].kind {
                     KeyKind::Normal(code) => {
                         self.release_held_for_hand(hand, &mut out.events);
@@ -573,6 +837,29 @@ impl KeyboardState {
         out
     }
 
+    fn release_all_keys_keeping_trigger(&mut self, active_hand: usize) -> Vec<(u16, bool)> {
+        let mut events = Vec::new();
+        for hand in 0..self.hands.len() {
+            if let Some((_, code)) = self.hands[hand].held.take() {
+                if self.held_count.decrement(code) {
+                    events.push((code, false));
+                }
+            }
+            if hand != active_hand {
+                self.hands[hand].prev_trigger = false;
+            }
+        }
+        self.held_count.clear();
+        for slot in &mut self.latched_mod_codes {
+            if let Some(mod_code) = slot.take() {
+                if self.mode == KeyboardMode::Pc {
+                    events.push((mod_code, false));
+                }
+            }
+        }
+        events
+    }
+
     /// Releases any key held by `hand` (applying the shared sticky-modifier
     /// unlatch rule) and clears its hover and trigger state.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -598,22 +885,61 @@ impl KeyboardState {
                 }
             }
             self.hands[hand].hovered = None;
+            self.hands[hand].hovered_top = None;
             self.hands[hand].prev_trigger = false;
         }
         self.held_count.clear();
         for slot in &mut self.latched_mod_codes {
             if let Some(mod_code) = slot.take() {
-                events.push((mod_code, false));
+                if self.mode == KeyboardMode::Pc {
+                    events.push((mod_code, false));
+                }
             }
         }
         events
     }
 }
 
+fn is_typing_island(kind: KeyKind, is_letter: bool) -> bool {
+    if is_letter {
+        return true;
+    }
+    matches!(
+        kind,
+        KeyKind::Normal(
+            KEY_1
+                | KEY_2
+                | KEY_3
+                | KEY_4
+                | KEY_5
+                | KEY_6
+                | KEY_7
+                | KEY_8
+                | KEY_9
+                | KEY_0
+                | KEY_MINUS
+                | KEY_EQUAL
+                | KEY_BACKSPACE
+                | KEY_LEFTBRACE
+                | KEY_RIGHTBRACE
+                | KEY_ENTER
+                | KEY_SEMICOLON
+                | KEY_APOSTROPHE
+                | KEY_GRAVE
+                | KEY_BACKSLASH
+                | KEY_COMMA
+                | KEY_DOT
+                | KEY_SLASH
+                | KEY_SPACE
+        )
+    )
+}
+
 /// Renders the virtual keyboard canvas on the menu background thread.
 pub(crate) struct KeyboardPainter {
     canvas: Canvas,
     fonts: Fonts,
+    appearance: Appearance,
     theme: Theme,
     layout: Vec<KeySpec>,
 }
@@ -623,6 +949,7 @@ impl KeyboardPainter {
         Ok(Self {
             canvas: Canvas::new(KEYBOARD_WIDTH, KEYBOARD_HEIGHT),
             fonts: Fonts::with_set(appearance.font_category().set())?,
+            appearance,
             theme: appearance.theme(),
             layout: build_layout(),
         })
@@ -632,9 +959,154 @@ impl KeyboardPainter {
         self.canvas.clear(Color::TRANSPARENT);
         let bounds = self.canvas.bounds();
         self.canvas
-            .fill_rounded_rect(bounds, 22.0, self.theme.background);
+            .fill_rounded_rect(bounds, 28.0, self.appearance.lens_plate());
+        self.canvas.stroke_rounded_rect(
+            bounds.inset(1.0),
+            27.0,
+            1.5,
+            self.theme.liquid_rim.with_alpha(110),
+        );
+        let sheen = Rect::new(bounds.x + 28.0, bounds.y + 4.0, bounds.w - 56.0, 2.5);
         self.canvas
-            .stroke_rounded_rect(bounds.inset(1.0), 21.0, 2.0, self.theme.border);
+            .fill_rounded_rect(sheen, 1.25, Color::WHITE.with_alpha(50));
+
+        // Unified sunken segmented pool enclosing the PC Keys / VRC Chat mode pills.
+        let mode_pool = Rect::new(14.0, 8.0, 290.0, 52.0);
+        paint_pool(&mut self.canvas, &self.theme, mode_pool, mode_pool.h * 0.5);
+
+        // Top bar: PC / VRC Chat mode, EN / ES layout, and Chatbox buffer + Send/Clear.
+        for (rect, action) in top_bar_buttons(state.mode) {
+            let active = matches!(
+                (action, state.mode),
+                (KeyboardTopAction::ModePc, KeyboardMode::Pc)
+                    | (KeyboardTopAction::ModeVrc, KeyboardMode::VrcChat)
+            );
+            let hovered = state.hovered_top.contains(&Some(action));
+            let pill_r = rect.h * 0.5;
+            let fg = match action {
+                KeyboardTopAction::ModePc | KeyboardTopAction::ModeVrc => {
+                    if active {
+                        paint_liquid(&mut self.canvas, &self.theme, rect, pill_r);
+                        if hovered {
+                            self.canvas.fill_rounded_rect(
+                                rect,
+                                pill_r,
+                                Color::WHITE.with_alpha(28),
+                            );
+                        }
+                        self.theme.liquid_ink
+                    } else if hovered {
+                        self.canvas
+                            .fill_rounded_rect(rect, pill_r, self.theme.surface_hover);
+                        self.theme.text
+                    } else {
+                        self.theme.text_dim
+                    }
+                }
+                KeyboardTopAction::ToggleLayout | KeyboardTopAction::ChatClear => {
+                    paint_pool(&mut self.canvas, &self.theme, rect, 16.0);
+                    if hovered {
+                        self.canvas
+                            .fill_rounded_rect(rect, 16.0, self.theme.surface_hover);
+                        self.canvas.stroke_rounded_rect(
+                            rect,
+                            16.0,
+                            1.5,
+                            self.theme.liquid_rim.with_alpha(160),
+                        );
+                    }
+                    self.theme.text
+                }
+                KeyboardTopAction::ChatSend => {
+                    if !state.chat_buffer.is_empty() {
+                        paint_liquid(&mut self.canvas, &self.theme, rect, pill_r);
+                        if hovered {
+                            self.canvas.fill_rounded_rect(
+                                rect,
+                                pill_r,
+                                Color::WHITE.with_alpha(28),
+                            );
+                        }
+                        self.theme.liquid_ink
+                    } else {
+                        paint_pool(&mut self.canvas, &self.theme, rect, pill_r);
+                        if hovered {
+                            self.canvas
+                                .fill_rounded_rect(rect, pill_r, self.theme.surface_hover);
+                            self.theme.text
+                        } else {
+                            self.theme.text_dim
+                        }
+                    }
+                }
+            };
+            let text = match action {
+                KeyboardTopAction::ModePc => TextId::KeyboardModePc.text(state.language),
+                KeyboardTopAction::ModeVrc => TextId::KeyboardModeVrc.text(state.language),
+                KeyboardTopAction::ToggleLayout => match state.layout {
+                    KeyboardLayout::En => "EN",
+                    KeyboardLayout::Es => "ES",
+                },
+                KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
+                KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
+            };
+            self.fonts.draw_in(
+                &mut self.canvas,
+                TextStyle::new(18.0, Weight::Bold, fg),
+                rect,
+                Align::Center,
+                text,
+            );
+        }
+
+        if state.mode == KeyboardMode::VrcChat {
+            let box_rect = Rect::new(406.0, 12.0, 758.0, 44.0);
+            paint_pool(&mut self.canvas, &self.theme, box_rect, 16.0);
+            let char_count = state.chat_buffer.chars().count();
+            let count_str = format!("{char_count}/144");
+            let count_color = if char_count >= 128 {
+                self.theme.warning
+            } else {
+                self.theme.text_dim
+            };
+            self.fonts.draw_in(
+                &mut self.canvas,
+                TextStyle::new(15.0, Weight::Bold, count_color),
+                Rect::new(box_rect.right() - 94.0, box_rect.y, 80.0, box_rect.h),
+                Align::End,
+                &count_str,
+            );
+
+            let (display, color) = if state.chat_buffer.is_empty() {
+                (
+                    TextId::ChatboxPlaceholder.text(state.language).to_owned(),
+                    self.theme.text_dim,
+                )
+            } else {
+                (sanitize_latin1(&state.chat_buffer), self.theme.text)
+            };
+            let style = TextStyle::new(19.0, Weight::Medium, color);
+            let text_w = box_rect.w - 116.0;
+            let fit = self.fonts.ellipsize(style, &display, text_w);
+            self.fonts.draw_in(
+                &mut self.canvas,
+                style,
+                Rect::new(box_rect.x + 14.0, box_rect.y, text_w, box_rect.h),
+                Align::Start,
+                &fit,
+            );
+        }
+
+        self.canvas.fill_rounded_rect(
+            Rect::new(
+                18.0,
+                TOP_BAR_HEIGHT - 1.0,
+                KEYBOARD_WIDTH as f32 - 36.0,
+                1.0,
+            ),
+            0.5,
+            self.theme.border.with_alpha(95),
+        );
 
         let shift_active = state.modifiers & MOD_SHIFT != 0;
         let letters_upper = shift_active ^ state.caps_lock;
@@ -648,47 +1120,58 @@ impl KeyboardPainter {
                 _ => false,
             };
             let is_hide = matches!(spec.kind, KeyKind::Hide);
+            let radius = 12.0;
 
-            let (fill, border, text_color) = if is_pressed {
-                (
-                    self.theme.accent,
-                    self.theme.accent_hover,
-                    self.theme.on_accent,
-                )
+            let text_color = if is_pressed {
+                self.canvas
+                    .fill_rounded_rect(spec.rect, radius, self.theme.accent);
+                self.canvas
+                    .stroke_rounded_rect(spec.rect, radius, 1.5, self.theme.accent_hover);
+                self.theme.on_accent
             } else if is_latched {
-                (
-                    self.theme.accent.with_alpha(90),
-                    self.theme.accent,
-                    self.theme.text,
-                )
+                paint_liquid(&mut self.canvas, &self.theme, spec.rect, radius);
+                self.theme.liquid_ink
             } else if is_hide {
-                let bg = if is_hovered {
-                    self.theme.danger.with_alpha(200)
+                if is_hovered {
+                    self.canvas.fill_rounded_rect(
+                        spec.rect,
+                        radius,
+                        self.theme.danger.with_alpha(210),
+                    );
+                    self.theme.on_accent
                 } else {
-                    self.theme.danger.with_alpha(120)
-                };
-                (bg, self.theme.danger, self.theme.text)
-            } else if is_hovered {
-                (self.theme.surface_hover, self.theme.accent, self.theme.text)
-            } else {
-                (self.theme.surface, self.theme.border, self.theme.text)
-            };
-
-            self.canvas.fill_rounded_rect(spec.rect, 10.0, fill);
-            self.canvas
-                .stroke_rounded_rect(spec.rect, 10.0, 1.5, border);
-
-            let label = if spec.is_letter {
-                if letters_upper {
-                    spec.shifted_label
-                } else {
-                    spec.label
+                    self.canvas.fill_rounded_rect(
+                        spec.rect,
+                        radius,
+                        self.theme.danger.with_alpha(48),
+                    );
+                    self.theme.danger
                 }
-            } else if shift_active {
-                spec.shifted_label
+            } else if is_hovered {
+                self.canvas
+                    .fill_rounded_rect(spec.rect, radius, self.theme.surface_hover);
+                self.canvas
+                    .stroke_rounded_rect(spec.rect, radius, 1.5, self.theme.liquid_rim);
+                self.theme.text
+            } else if is_typing_island(spec.kind, spec.is_letter) {
+                self.canvas
+                    .fill_rounded_rect(spec.rect, radius, self.theme.surface);
+                let cap_sheen = Rect::new(
+                    spec.rect.x + 8.0,
+                    spec.rect.y + 1.5,
+                    (spec.rect.w - 16.0).max(4.0),
+                    2.0,
+                );
+                self.canvas
+                    .fill_rounded_rect(cap_sheen, 1.0, Color::WHITE.with_alpha(26));
+                self.theme.text
             } else {
-                spec.label
+                self.canvas
+                    .fill_rounded_rect(spec.rect, radius, self.theme.text.with_alpha(20));
+                self.theme.text.with_alpha(215)
             };
+
+            let label = localized_labels(spec, state.layout, shift_active, letters_upper);
 
             let font_size = if label.len() <= 1 {
                 26.0
@@ -738,14 +1221,8 @@ impl KeyboardBubblePainter {
         field.push(GooShape::circle(center, 78.0));
         self.canvas.goo(&field, &self.appearance.liquid());
         if state.hovered {
-            self.canvas.stroke_arc(
-                center,
-                85.0,
-                5.0,
-                0.0,
-                1.0,
-                self.appearance.theme().accent,
-            );
+            self.canvas
+                .stroke_arc(center, 85.0, 5.0, 0.0, 1.0, self.appearance.theme().accent);
         }
         draw_icon(
             &mut self.canvas,
@@ -984,11 +1461,16 @@ mod tests {
         let mut idle_hashes = Vec::new();
         for appearance in Appearance::ALL {
             let mut bp = KeyboardBubblePainter::new(appearance);
-            let h_idle = snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: false }));
-            let h_hover = snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: true }));
+            let h_idle =
+                snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: false }));
+            let h_hover =
+                snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: true }));
             assert_ne!(h_idle, h_hover, "{appearance:?} hover must repaint");
             // Corners stay transparent so the liquid drop floats cleanly.
-            assert_eq!(bp.paint(KeyboardBubbleVisualState::default()).pixel(0, 0), [0; 4]);
+            assert_eq!(
+                bp.paint(KeyboardBubbleVisualState::default()).pixel(0, 0),
+                [0; 4]
+            );
             idle_hashes.push(h_idle);
         }
         for i in 0..idle_hashes.len() {
@@ -996,5 +1478,159 @@ mod tests {
                 assert_ne!(idle_hashes[i], idle_hashes[j]);
             }
         }
+    }
+
+    #[test]
+    fn vrc_chat_mode_and_spanish_layout_type_into_chatbox_buffer() {
+        let mut kb = KeyboardState::new();
+        let vrc_btn = top_bar_buttons(KeyboardMode::Pc)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ModeVrc)
+            .unwrap()
+            .0
+            .center();
+        let lang_btn = top_bar_buttons(KeyboardMode::VrcChat)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ToggleLayout)
+            .unwrap()
+            .0
+            .center();
+        let send_btn = top_bar_buttons(KeyboardMode::VrcChat)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ChatSend)
+            .unwrap()
+            .0
+            .center();
+
+        assert_eq!(
+            kb.update(0, Some([vrc_btn.x, vrc_btn.y]), true).top_action,
+            Some(KeyboardTopAction::ModeVrc)
+        );
+        kb.update(0, Some([vrc_btn.x, vrc_btn.y]), false);
+        assert_eq!(kb.mode(), KeyboardMode::VrcChat);
+
+        kb.update(0, Some([lang_btn.x, lang_btn.y]), true);
+        kb.update(0, Some([lang_btn.x, lang_btn.y]), false);
+        assert_eq!(kb.keyboard_layout(), KeyboardLayout::Es);
+
+        let n_tilde = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_SEMICOLON)));
+        let a_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+
+        let out = kb.update(0, Some(n_tilde), true);
+        assert!(
+            out.events.is_empty(),
+            "VRC mode should not emit OS evdev keys"
+        );
+        assert_eq!(out.chatbox_typing, Some(true));
+        kb.update(0, Some(n_tilde), false);
+
+        kb.update(0, Some(a_pt), true);
+        kb.update(0, Some(a_pt), false);
+        assert_eq!(kb.visual_state().chat_buffer, "ña");
+
+        let sent = kb.update(0, Some([send_btn.x, send_btn.y]), true);
+        assert_eq!(sent.chatbox_send.as_deref(), Some("ña"));
+        assert_eq!(sent.chatbox_typing, Some(false));
+        assert!(kb.visual_state().chat_buffer.is_empty());
+    }
+
+    #[test]
+    fn keyboard_painter_renders_all_appearances_in_pc_and_vrc_modes() {
+        let mut hashes = Vec::new();
+        for appearance in Appearance::ALL {
+            let mut painter = KeyboardPainter::new(appearance).unwrap();
+            let pc_hash = snail_ui::canvas_hash(painter.paint(KeyboardVisualState {
+                modifiers: MOD_SHIFT,
+                hovered: [Some(18), None],
+                pressed: [None, Some(22)],
+                ..KeyboardVisualState::default()
+            }));
+            let vrc_hash = snail_ui::canvas_hash(painter.paint(KeyboardVisualState {
+                mode: KeyboardMode::VrcChat,
+                language: Language::Spanish,
+                chat_buffer: "Hola VRChat".to_owned(),
+                hovered_top: [Some(KeyboardTopAction::ChatSend), None],
+                ..KeyboardVisualState::default()
+            }));
+            assert_ne!(pc_hash, vrc_hash);
+            hashes.push(vrc_hash);
+        }
+        for i in 0..hashes.len() {
+            for j in (i + 1)..hashes.len() {
+                assert_ne!(hashes[i], hashes[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn vrc_chat_sticky_modifiers_do_not_corrupt_or_leak_into_pc_mode() {
+        let mut kb = KeyboardState::new();
+        let vrc_btn = top_bar_buttons(KeyboardMode::Pc)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ModeVrc)
+            .unwrap()
+            .0
+            .center();
+        let pc_btn = top_bar_buttons(KeyboardMode::VrcChat)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ModePc)
+            .unwrap()
+            .0
+            .center();
+        let shift_pt = key_center(&kb, |k| {
+            matches!(
+                k.kind,
+                KeyKind::StickyModifier {
+                    mask: MOD_SHIFT,
+                    ..
+                }
+            )
+        });
+        let ctrl_pt = key_center(&kb, |k| {
+            matches!(k.kind, KeyKind::StickyModifier { mask: MOD_CTRL, .. })
+        });
+        let alt_pt = key_center(&kb, |k| {
+            matches!(k.kind, KeyKind::StickyModifier { mask: MOD_ALT, .. })
+        });
+        let meta_pt = key_center(&kb, |k| {
+            matches!(k.kind, KeyKind::StickyModifier { mask: MOD_META, .. })
+        });
+        let a_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+
+        // Switch to VrcChat mode.
+        kb.update(0, Some([vrc_btn.x, vrc_btn.y]), true);
+        kb.update(0, Some([vrc_btn.x, vrc_btn.y]), false);
+        assert_eq!(kb.mode(), KeyboardMode::VrcChat);
+
+        // Ctrl/Alt/Meta must not latch in VrcChat mode.
+        for pt in [ctrl_pt, alt_pt, meta_pt] {
+            let out = kb.update(0, Some(pt), true);
+            assert!(out.events.is_empty());
+            kb.update(0, Some(pt), false);
+            assert_eq!(kb.visual_state().modifiers, 0);
+        }
+
+        // Shift latches visually in VrcChat without emitting OS key events.
+        let out = kb.update(0, Some(shift_pt), true);
+        assert!(out.events.is_empty());
+        kb.update(0, Some(shift_pt), false);
+        assert_eq!(kb.visual_state().modifiers, MOD_SHIFT);
+
+        // Switching back to Pc clears latched VrcChat modifiers without spurious key-ups.
+        let switch_out = kb.update(0, Some([pc_btn.x, pc_btn.y]), true);
+        assert_eq!(kb.mode(), KeyboardMode::Pc);
+        assert!(
+            switch_out.events.is_empty(),
+            "switching VrcChat -> Pc must not emit spurious key-ups: {:?}",
+            switch_out.events
+        );
+        assert_eq!(kb.visual_state().modifiers, 0);
+        kb.update(0, Some([pc_btn.x, pc_btn.y]), false);
+
+        // Typing a normal key in Pc mode only emits that key's down/up.
+        let down = kb.update(0, Some(a_pt), true);
+        assert_eq!(down.events, vec![(KEY_A, true)]);
+        let up = kb.update(0, Some(a_pt), false);
+        assert_eq!(up.events, vec![(KEY_A, false)]);
     }
 }

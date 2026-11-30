@@ -52,10 +52,44 @@ pub enum Icon {
     Broadcast,
     /// Save-clip button: a filled dot inside a ring (record).
     Clip,
+    /// Padlock closed.
+    Lock,
+    /// Padlock opened.
+    Unlock,
+    /// Curved screen arc icon.
+    Curve,
+    /// Opacity checkerboard / drop transparency slider icon.
+    Opacity,
+    /// World-anchored pin/globe icon.
+    PinWorld,
+    /// Head-anchored headset icon.
+    PinHead,
+    /// Hand-anchored wrist/controller icon.
+    PinHand,
+    /// Media play triangle.
+    Play,
+    /// Media pause bars.
+    Pause,
+    /// Media next track.
+    SkipNext,
+    /// Media previous track.
+    SkipPrev,
+    /// Muted speaker with slash.
+    VolumeMute,
+    /// Notification bell.
+    Bell,
+    /// Chat bubble for VRChat OSC.
+    Chat,
+    /// Plus sign (`+`).
+    Plus,
+    /// Minus sign (`-`).
+    Minus,
+    /// Circular rotation arrow around a pivot.
+    Rotate,
 }
 
 impl Icon {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 36] = [
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -75,6 +109,23 @@ impl Icon {
         Self::Keyboard,
         Self::Broadcast,
         Self::Clip,
+        Self::Lock,
+        Self::Unlock,
+        Self::Curve,
+        Self::Opacity,
+        Self::PinWorld,
+        Self::PinHead,
+        Self::PinHand,
+        Self::Play,
+        Self::Pause,
+        Self::SkipNext,
+        Self::SkipPrev,
+        Self::VolumeMute,
+        Self::Bell,
+        Self::Chat,
+        Self::Plus,
+        Self::Minus,
+        Self::Rotate,
     ];
 }
 
@@ -280,6 +331,108 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
         Icon::Clip => {
             canvas.stroke_arc(p(0.0, 0.0), 0.82 * s, stroke, 0.0, 1.0, color);
             canvas.fill_circle(p(0.0, 0.0), 0.46 * s, color);
+        }
+        Icon::Lock => {
+            canvas.stroke_rounded_rect(r(-0.66, -0.1, 0.66, 0.88), 0.18 * s, stroke, color);
+            canvas.stroke_arc(p(0.0, -0.35), 0.40 * s, stroke, 0.75, 0.50, color);
+            canvas.line(p(-0.40, -0.35), p(-0.40, -0.10), stroke, color);
+            canvas.line(p(0.40, -0.35), p(0.40, -0.10), stroke, color);
+            canvas.fill_circle(p(0.0, 0.36), 0.14 * s, color);
+        }
+        Icon::Unlock => {
+            canvas.stroke_rounded_rect(r(-0.66, -0.1, 0.66, 0.88), 0.18 * s, stroke, color);
+            canvas.stroke_arc(p(0.18, -0.38), 0.40 * s, stroke, 0.75, 0.42, color);
+            canvas.line(p(-0.22, -0.38), p(-0.22, -0.10), stroke, color);
+            canvas.fill_circle(p(0.0, 0.36), 0.14 * s, color);
+        }
+        Icon::Curve => {
+            // Concave curved horizon frame.
+            canvas.stroke_arc(p(0.0, 0.72), 1.18 * s, stroke, 0.895, 0.21, color);
+            canvas.stroke_arc(p(0.0, 1.32), 1.18 * s, stroke, 0.895, 0.21, color);
+            canvas.line(p(-0.74, -0.22), p(-0.74, 0.38), stroke, color);
+            canvas.line(p(0.74, -0.22), p(0.74, 0.38), stroke, color);
+        }
+        Icon::Opacity => {
+            // Half-filled circle ring.
+            canvas.stroke_arc(center, 0.78 * s, stroke, 0.0, 1.0, color);
+            canvas.fill_circle(p(-0.24, 0.0), 0.36 * s, color);
+            canvas.fill_circle(p(0.26, -0.24), 0.14 * s, color);
+            canvas.fill_circle(p(0.26, 0.24), 0.14 * s, color);
+        }
+        Icon::PinWorld => {
+            canvas.stroke_arc(center, 0.78 * s, stroke, 0.0, 1.0, color);
+            canvas.line(p(-0.78, 0.0), p(0.78, 0.0), stroke, color);
+            canvas.line(p(0.0, -0.78), p(0.0, 0.78), stroke, color);
+            canvas.stroke_arc(p(-0.42, 0.0), 0.68 * s, stroke, 0.12, 0.26, color);
+            canvas.stroke_arc(p(0.42, 0.0), 0.68 * s, stroke, 0.62, 0.26, color);
+        }
+        Icon::PinHead => {
+            canvas.stroke_arc(p(0.0, 0.06), 0.62 * s, stroke, 0.68, 0.64, color);
+            canvas.stroke_rounded_rect(r(-0.78, -0.32, 0.78, 0.28), 0.16 * s, stroke, color);
+        }
+        Icon::PinHand => {
+            canvas.stroke_rounded_rect(r(-0.62, -0.22, 0.62, 0.82), 0.22 * s, stroke, color);
+            for fx in [-0.42_f32, -0.14, 0.14, 0.42] {
+                canvas.line(p(fx, -0.22), p(fx, -0.78), stroke, color);
+            }
+        }
+        Icon::Play => {
+            let tri = [p(-0.54, -0.76), p(0.76, 0.0), p(-0.54, 0.76)];
+            canvas.fill_polygon(&tri, color);
+        }
+        Icon::Pause => {
+            canvas.fill_rounded_rect(r(-0.62, -0.72, -0.16, 0.72), 0.12 * s, color);
+            canvas.fill_rounded_rect(r(0.16, -0.72, 0.62, 0.72), 0.12 * s, color);
+        }
+        Icon::SkipNext => {
+            let tri = [p(-0.68, -0.66), p(0.32, 0.0), p(-0.68, 0.66)];
+            canvas.fill_polygon(&tri, color);
+            canvas.fill_rounded_rect(r(0.44, -0.66, 0.72, 0.66), 0.08 * s, color);
+        }
+        Icon::SkipPrev => {
+            let tri = [p(0.68, -0.66), p(-0.32, 0.0), p(0.68, 0.66)];
+            canvas.fill_polygon(&tri, color);
+            canvas.fill_rounded_rect(r(-0.72, -0.66, -0.44, 0.66), 0.08 * s, color);
+        }
+        Icon::VolumeMute => {
+            let cone = [
+                (-0.9, -0.28),
+                (-0.5, -0.28),
+                (-0.06, -0.72),
+                (-0.06, 0.72),
+                (-0.5, 0.28),
+                (-0.9, 0.28),
+            ];
+            canvas.fill_polygon(&cone.map(|(x, y)| p(x, y)), color);
+            canvas.line(p(0.22, -0.34), p(0.84, 0.34), stroke, color);
+            canvas.line(p(0.22, 0.34), p(0.84, -0.34), stroke, color);
+        }
+        Icon::Bell => {
+            canvas.stroke_arc(p(0.0, -0.1), 0.56 * s, stroke, 0.75, 0.50, color);
+            canvas.line(p(-0.56, -0.1), p(-0.74, 0.52), stroke, color);
+            canvas.line(p(0.56, -0.1), p(0.74, 0.52), stroke, color);
+            canvas.line(p(-0.74, 0.52), p(0.74, 0.52), stroke, color);
+            canvas.fill_circle(p(0.0, 0.78), 0.16 * s, color);
+        }
+        Icon::Chat => {
+            canvas.stroke_rounded_rect(r(-0.84, -0.68, 0.84, 0.44), 0.24 * s, stroke, color);
+            polyline(canvas, &[(-0.4, 0.44), (-0.52, 0.84), (0.04, 0.44)]);
+            for dx in [-0.36_f32, 0.0, 0.36] {
+                canvas.fill_circle(p(dx, -0.12), 0.10 * s, color);
+            }
+        }
+        Icon::Plus => {
+            canvas.line(p(-0.68, 0.0), p(0.68, 0.0), stroke * 1.15, color);
+            canvas.line(p(0.0, -0.68), p(0.0, 0.68), stroke * 1.15, color);
+        }
+        Icon::Minus => {
+            canvas.line(p(-0.68, 0.0), p(0.68, 0.0), stroke * 1.15, color);
+        }
+        Icon::Rotate => {
+            canvas.stroke_arc(center, 0.70 * s, stroke, 0.22, 0.78, color);
+            let tip = [p(0.22, -0.70), p(-0.10, -0.94), p(-0.10, -0.46)];
+            canvas.fill_polygon(&tip, color);
+            canvas.fill_circle(center, 0.14 * s, color);
         }
     }
 }

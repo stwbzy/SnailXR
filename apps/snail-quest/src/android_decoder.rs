@@ -43,6 +43,16 @@ const KEY_OPERATING_RATE: &CStr = c"operating-rate";
 const REALTIME_PRIORITY: i32 = 0;
 /// Above the 120 Hz Quest 3S maximum so decode clocks never throttle.
 const LOW_LATENCY_OPERATING_RATE: i32 = 240;
+/// Presentation-time step between access units (one 120 Hz frame).
+///
+/// Qualcomm `msm_vidc` derives each session's frame rate from input
+/// timestamp deltas and admits new decoder sessions against the summed
+/// macroblock rate. A 1 µs step made the main stream look like ~960 fps
+/// (2560×1440 → 13.8 M MB/s, above the 7.8 M MB/s budget), so the native
+/// desktop layer decoder could never open while the VR stream ran. PTS only
+/// correlates outputs (exact match, strictly increasing), so any monotonic
+/// step is valid.
+const PRESENTATION_TIME_STEP_US: i64 = 8_333;
 const INPUT_CAPACITY: usize = 8;
 const OUTPUT_CAPACITY: usize = 8;
 const PENDING_CAPACITY: usize = 32;
@@ -526,7 +536,7 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
             .ok_or(AndroidDecoderError::CorrelationCapacityExhausted)?;
         let pts = self.next_presentation_time_us;
         let next_pts = pts
-            .checked_add(1)
+            .checked_add(PRESENTATION_TIME_STEP_US)
             .ok_or(AndroidDecoderError::GenerationExhausted)?;
         let codec = self.codec()?;
         // SAFETY: this exact native input lease is transferred back once.

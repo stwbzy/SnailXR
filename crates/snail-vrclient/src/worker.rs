@@ -1,5 +1,9 @@
 //! Nonblocking background IPC workers for Canal A (`PoseV2Client`) and Canal B (`FrameIpcClient`).
 //! OpenVR callbacks only read atomics / `try_lock` cached state and enqueue via `try_send`.
+//!
+//! Canal A is spoken in v3 (v2 + body trackers) when the server supports it.
+//! A server that predates v3 closes the connection on the first v3 request;
+//! the worker then reconnects in v2 and the body trackers stay absent.
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
@@ -9,17 +13,19 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use snail_core::HeadsetOptics;
 use snail_local_ipc::{
-    CompositorVisualsMsg, FrameIpcClient, HapticPulseCmd, OverlayLayerMsg, PoseCursor,
-    PoseReplyState, PoseV2Client, PoseV2Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
-    SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
+    BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HapticPulseCmd,
+    OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply, PoseV3Reply,
+    RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg,
+    UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
 use crate::abi::{
-    VREvent_Data_t, VREvent_SteamVRSectionSettingChanged, VREvent_TrackedDeviceActivated,
-    VREvent_TrackedDeviceDeactivated, VREvent_TrackedDeviceUserInteractionStarted, VREvent_t,
-    K_TRACKED_DEVICE_INDEX_HMD,
+    VREvent_Data_t, VREvent_IpdChanged, VREvent_SteamVRSectionSettingChanged,
+    VREvent_TrackedDeviceActivated, VREvent_TrackedDeviceDeactivated,
+    VREvent_TrackedDeviceUserInteractionStarted, VREvent_t, K_TRACKED_DEVICE_INDEX_HMD,
 };
 
 const MAX_HAPTIC_QUEUE: usize = 16;
@@ -43,6 +49,20 @@ pub(crate) fn push_section_setting_changed(events: &Mutex<VecDeque<VREvent_t>>) 
             trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
             eventAgeSeconds: 0.0,
             data: VREvent_Data_t::default(),
+        },
+    );
+}
+
+pub(crate) fn push_ipd_changed(events: &Mutex<VecDeque<VREvent_t>>, ipd_meters: f32) {
+    let mut raw = [0u8; 48];
+    raw[..4].copy_from_slice(&ipd_meters.to_le_bytes());
+    push_event_bounded(
+        events,
+        VREvent_t {
+            eventType: VREvent_IpdChanged as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t { raw },
         },
     );
 }
@@ -156,8 +176,17 @@ pub struct SharedRuntimeFeedback {
     pub dropped_late_frames: AtomicU64,
     pub last_render_work_ns: AtomicU64,
     pub last_deadline_missed: AtomicBool,
-    pub ipd_milli_tenths: AtomicU32, // 630 = 63.0 mm (0.063 m)
+    pub ipd_milli_tenths: AtomicU32, // 640 = 64.0 mm (0.064 m)
+    left_fov_bits: [AtomicU32; 4],
+    right_fov_bits: [AtomicU32; 4],
+    ipd_env_override: bool,
+    left_fov_env_override: bool,
+    right_fov_env_override: bool,
+    pub optics_ready: AtomicBool,
     pub visuals: Mutex<CompositorVisualSync>,
+    /// Body tracker roles ever activated in this process (bit `role - 1`).
+    /// Like SteamVR, a tracker keeps its class once it has existed.
+    pub body_trackers_seen: AtomicU32,
 }
 
 impl Default for SharedRuntimeFeedback {
@@ -165,6 +194,11 @@ impl Default for SharedRuntimeFeedback {
         let w = env_u32("SNAILXR_EYE_WIDTH", 1440).max(64);
         let h = env_u32("SNAILXR_EYE_HEIGHT", 1584).max(64);
         let hz = env_u32("SNAILXR_REFRESH_MILLIHZ", 90_000).clamp(60_000, 120_000);
+        let (ipd_tenths, ipd_env_override) = env_ipd_tenths(640);
+        let defaults = HeadsetOptics::QUEST_3S_DEFAULT;
+        let (left_fov, left_fov_env_override) = env_fov4("SNAILXR_FOV_LEFT", defaults.left_fov_rad);
+        let (right_fov, right_fov_env_override) =
+            env_fov4("SNAILXR_FOV_RIGHT", defaults.right_fov_rad);
         Self {
             base_eye_width: AtomicU32::new(w),
             base_eye_height: AtomicU32::new(h),
@@ -180,8 +214,15 @@ impl Default for SharedRuntimeFeedback {
             dropped_late_frames: AtomicU64::new(0),
             last_render_work_ns: AtomicU64::new(0),
             last_deadline_missed: AtomicBool::new(false),
-            ipd_milli_tenths: AtomicU32::new(env_ipd_tenths(640)),
+            ipd_milli_tenths: AtomicU32::new(ipd_tenths),
+            left_fov_bits: left_fov.map(|v| AtomicU32::new(v.to_bits())),
+            right_fov_bits: right_fov.map(|v| AtomicU32::new(v.to_bits())),
+            ipd_env_override,
+            left_fov_env_override,
+            right_fov_env_override,
+            optics_ready: AtomicBool::new(false),
             visuals: Mutex::new(CompositorVisualSync::default()),
+            body_trackers_seen: AtomicU32::new(0),
         }
     }
 }
@@ -246,6 +287,51 @@ impl SharedRuntimeFeedback {
 
     pub fn ipd_meters(&self) -> f32 {
         self.ipd_milli_tenths.load(Ordering::Acquire) as f32 * 0.0001
+    }
+
+    /// Current OpenXR per-eye FOV in radians (`[left, right, up, down]`).
+    pub fn eye_fov_rad(&self, eye_idx: usize) -> [f32; 4] {
+        let src = if eye_idx == 0 {
+            &self.left_fov_bits
+        } else {
+            &self.right_fov_bits
+        };
+        std::array::from_fn(|i| f32::from_bits(src[i].load(Ordering::Acquire)))
+    }
+
+    /// Applies live headset optics from `snail-server`, returning `true` when IPD or FOV changed.
+    pub fn apply_optics(&self, msg: ServerOpticsMsg) -> bool {
+        if !msg.is_well_formed() {
+            return false;
+        }
+        let mut changed = false;
+        if !self.ipd_env_override {
+            let tenths = (msg.optics.ipd_meters * 10_000.0).round() as u32;
+            let prev = self.ipd_milli_tenths.swap(tenths, Ordering::AcqRel);
+            if prev != tenths {
+                changed = true;
+            }
+        }
+        if !self.left_fov_env_override {
+            for i in 0..4 {
+                let bits = msg.optics.left_fov_rad[i].to_bits();
+                let prev = self.left_fov_bits[i].swap(bits, Ordering::AcqRel);
+                if (f32::from_bits(prev) - msg.optics.left_fov_rad[i]).abs() > 0.0005 {
+                    changed = true;
+                }
+            }
+        }
+        if !self.right_fov_env_override {
+            for i in 0..4 {
+                let bits = msg.optics.right_fov_rad[i].to_bits();
+                let prev = self.right_fov_bits[i].swap(bits, Ordering::AcqRel);
+                if (f32::from_bits(prev) - msg.optics.right_fov_rad[i]).abs() > 0.0005 {
+                    changed = true;
+                }
+            }
+        }
+        self.optics_ready.store(true, Ordering::Release);
+        changed
     }
 }
 
@@ -407,7 +493,8 @@ impl FrameQueue {
 
 pub struct IpcWorkers {
     stop: Arc<AtomicBool>,
-    latest_pose: Arc<Mutex<Option<PoseV2Reply>>>,
+    frame_enabled: Arc<AtomicBool>,
+    latest_pose: Arc<Mutex<Option<PoseV3Reply>>>,
     haptic_tx: mpsc::SyncSender<HapticPulseCmd>,
     /// Single FIFO queue shared with the frame worker so `RegisterImage` / `UnregisterImage`
     /// preserve exact order relative to `SubmitEye` and wake the worker immediately.
@@ -421,10 +508,12 @@ impl IpcWorkers {
     pub fn start(
         pose_socket: Option<PathBuf>,
         frame_socket: Option<PathBuf>,
+        frame_enabled: bool,
         feedback: Arc<SharedRuntimeFeedback>,
         events: Arc<Mutex<VecDeque<VREvent_t>>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let frame_enabled = Arc::new(AtomicBool::new(frame_enabled));
         let latest_pose = Arc::new(Mutex::new(None));
         let (haptic_tx, haptic_rx) = mpsc::sync_channel(MAX_HAPTIC_QUEUE);
         let frame_queue = Arc::new((Mutex::new(FrameQueue::default()), Condvar::new()));
@@ -440,19 +529,31 @@ impl IpcWorkers {
                 .ok()
         };
 
+        let has_frame_socket = frame_socket.is_some();
         let frame_thread = {
             let stop = stop.clone();
+            let frame_enabled = frame_enabled.clone();
             let queue = frame_queue.clone();
             let fb = feedback.clone();
             let ev = events;
             thread::Builder::new()
                 .name("snail-vrclient-frame".into())
-                .spawn(move || run_frame_worker(frame_socket, stop, queue, fb, ev))
+                .spawn(move || run_frame_worker(frame_socket, stop, frame_enabled, queue, fb, ev))
                 .ok()
         };
 
+        // Wait briefly so initial GetProjectionMatrix/GetEyeToHeadTransform during VR_Init
+        // already sees the connected headset's measured IPD and per-eye FOV.
+        if has_frame_socket {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while !feedback.optics_ready.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         Self {
             stop,
+            frame_enabled,
             latest_pose,
             haptic_tx,
             frame_queue,
@@ -462,7 +563,30 @@ impl IpcWorkers {
         }
     }
 
-    pub fn latest_pose_snapshot(&self) -> Option<PoseV2Reply> {
+    pub fn is_frame_enabled(&self) -> bool {
+        self.frame_enabled.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables the Canal B (`frame.sock`) connection for this runtime instance.
+    /// Non-scene applications (`VRApplication_Background`, `Utility`, etc.) must not open
+    /// `frame.sock` because `snail-server` switches out of desktop streaming on accept.
+    pub fn set_frame_enabled(&self, enabled: bool) {
+        let (lock, cvar) = &*self.frame_queue;
+        let was_enabled = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let was = self.frame_enabled.swap(enabled, Ordering::AcqRel);
+            if was && !enabled {
+                q.clear();
+            }
+            was
+        };
+        if was_enabled != enabled {
+            cvar.notify_all();
+        }
+    }
+
+    /// Latest reply; `body` is empty when the server only speaks v2.
+    pub fn latest_pose_snapshot(&self) -> Option<PoseV3Reply> {
         self.latest_pose.lock().ok().and_then(|g| *g)
     }
 
@@ -472,12 +596,18 @@ impl IpcWorkers {
 
     /// Frame items (`SubmitEye`, overlays, visuals, raw uploads) are droppable when the queue
     /// is full and return `false`. `RegisterImage` / `UnregisterImage` are never dropped (`true`
-    /// unless the worker is shutting down).
+    /// unless the worker is shutting down or Canal B is disabled for a non-scene app).
     pub fn enqueue_frame(&self, item: FrameWorkItem) -> bool {
+        if !self.frame_enabled.load(Ordering::Acquire) {
+            return false;
+        }
         let (lock, cvar) = &*self.frame_queue;
         let Ok(mut q) = lock.lock() else {
             return false;
         };
+        if !self.frame_enabled.load(Ordering::Acquire) {
+            return false;
+        }
         let ok = q.enqueue(item);
         if ok {
             cvar.notify_one();
@@ -512,7 +642,7 @@ impl Drop for IpcWorkers {
 fn run_pose_worker(
     socket: Option<PathBuf>,
     stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<PoseV2Reply>>>,
+    latest: Arc<Mutex<Option<PoseV3Reply>>>,
     haptic_rx: mpsc::Receiver<HapticPulseCmd>,
     feedback: Arc<SharedRuntimeFeedback>,
     events: Arc<Mutex<VecDeque<VREvent_t>>>,
@@ -533,6 +663,13 @@ fn run_pose_worker(
     let mut logged_first_updated = false;
     let mut logged_invalidated = false;
     let mut prev_ctrl_connected = [false; 2];
+    // v3 unless disabled; probed again on every reconnect so an upgraded
+    // server is picked up without restarting the game.
+    let v3_wanted = v3_enabled();
+    let mut probe_v3 = v3_wanted;
+    let mut conn_v3 = false;
+    let mut conn_answered = false;
+    let mut prev_tracker_mask = 0_u32;
 
     while !stop.load(Ordering::Acquire) {
         if client.is_none() {
@@ -540,10 +677,16 @@ fn run_pose_worker(
                 match PoseV2Client::connect_timeout(&path, Duration::from_millis(50)) {
                     Ok(c) => {
                         if log_enabled {
-                            eprintln!("[snail-vrclient] connected pose IPC: {}", path.display());
+                            eprintln!(
+                                "[snail-vrclient] connected pose IPC ({}): {}",
+                                if probe_v3 { "v3" } else { "v2" },
+                                path.display()
+                            );
                         }
                         client = Some(c);
                         cursor = PoseCursor::EMPTY;
+                        conn_v3 = probe_v3;
+                        conn_answered = false;
                         logged_connect_err = false;
                         logged_first_updated = false;
                         logged_invalidated = false;
@@ -574,33 +717,31 @@ fn run_pose_worker(
             pending_haptics.push_back(cmd);
         }
 
-        let io_res = if let Some(cmd) = pending_haptics.pop_front() {
-            c.send_haptic_timeout(cursor, cmd, Duration::from_millis(20))
-        } else {
-            c.request_latest_timeout(cursor, Duration::from_millis(20))
-        };
+        let io_res = exchange(c, conn_v3, cursor, pending_haptics.pop_front());
 
         match io_res {
             Ok(reply) => {
-                if matches!(reply.head.state, PoseReplyState::Busy) {
+                conn_answered = true;
+                if matches!(reply.v2.head.state, PoseReplyState::Busy) {
                     // Transient server slot contention: retain last valid pose and session state
                     // instead of clobbering `latest` with an invalid identity frame.
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                cursor = cursor.after(reply.head);
+                cursor = cursor.after(reply.v2.head);
                 if log_enabled {
-                    match reply.head.state {
+                    match reply.v2.head.state {
                         PoseReplyState::Updated(u) => {
                             logged_invalidated = false;
                             if !logged_first_updated {
                                 eprintln!(
-                                    "[snail-vrclient] pose IPC first Updated seq={} pos={:?} ori={:?} left={} right={}",
+                                    "[snail-vrclient] pose IPC first Updated seq={} pos={:?} ori={:?} left={} right={} trackers={}",
                                     u.sequence,
                                     u.head.pose.position,
                                     u.head.pose.orientation,
-                                    reply.left.connected,
-                                    reply.right.connected
+                                    reply.v2.left.connected,
+                                    reply.v2.right.connected,
+                                    reply.body.count
                                 );
                                 logged_first_updated = true;
                             }
@@ -621,7 +762,7 @@ fn run_pose_worker(
                     }
                 }
                 let live = matches!(
-                    reply.head.state,
+                    reply.v2.head.state,
                     PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                 );
                 let was_live = feedback.session_active.swap(live, Ordering::AcqRel);
@@ -637,49 +778,67 @@ fn run_pose_worker(
                         },
                     );
                 }
-                let curr_ctrl_connected = [reply.left.connected, reply.right.connected];
+                let curr_ctrl_connected = [reply.v2.left.connected, reply.v2.right.connected];
                 for (i, (&was, &now)) in prev_ctrl_connected
                     .iter()
                     .zip(curr_ctrl_connected.iter())
                     .enumerate()
                 {
                     if was != now {
-                        push_event_bounded(
-                            &events,
-                            VREvent_t {
-                                eventType: if now {
-                                    VREvent_TrackedDeviceActivated as u32
-                                } else {
-                                    VREvent_TrackedDeviceDeactivated as u32
-                                },
-                                trackedDeviceIndex: (i + 1) as u32,
-                                eventAgeSeconds: 0.0,
-                                data: VREvent_Data_t::default(),
-                            },
-                        );
+                        push_device_event(&events, (i + 1) as u32, now);
                     }
                 }
                 prev_ctrl_connected = curr_ctrl_connected;
+                // Trackers follow live replies only: during a Wi-Fi blip the
+                // runtime holds the last body, so they must not flap.
+                if live {
+                    let mask = crate::devices::tracker_mask(&reply.body);
+                    if mask != prev_tracker_mask {
+                        feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
+                        if log_enabled {
+                            eprintln!(
+                                "[snail-vrclient] body trackers {} (mask 0x{mask:02x})",
+                                mask.count_ones()
+                            );
+                        }
+                        for (idx, on) in crate::devices::tracker_changes(prev_tracker_mask, mask) {
+                            push_device_event(&events, idx, on);
+                        }
+                        prev_tracker_mask = mask;
+                    }
+                }
                 if let Ok(mut guard) = latest.lock() {
                     *guard = Some(reply);
                 }
             }
             Err(err) => {
-                if log_enabled {
-                    eprintln!("[snail-vrclient] pose IPC disconnected: {err}");
+                if conn_v3 && !conn_answered && closed_by_peer(&err) {
+                    // Old server: it drops the connection on a v3 request.
+                    if log_enabled {
+                        eprintln!(
+                            "[snail-vrclient] server has no Canal A v3 ({err}); using v2, no body trackers"
+                        );
+                    }
+                    probe_v3 = false;
+                    next_connect = Instant::now();
+                } else {
+                    if log_enabled {
+                        eprintln!("[snail-vrclient] pose IPC disconnected: {err}");
+                    }
+                    probe_v3 = v3_wanted;
+                    next_connect = Instant::now() + Duration::from_millis(25);
                 }
                 client = None;
                 cursor = PoseCursor::EMPTY;
                 feedback.session_active.store(false, Ordering::Release);
-                next_connect = Instant::now() + Duration::from_millis(25);
             }
         }
 
         // Flush remaining burst haptics while socket is healthy.
         while let (Some(ref mut c), Some(cmd)) = (&mut client, pending_haptics.pop_front()) {
-            if let Ok(reply) = c.send_haptic_timeout(cursor, cmd, Duration::from_millis(20)) {
-                if !matches!(reply.head.state, PoseReplyState::Busy) {
-                    cursor = cursor.after(reply.head);
+            if let Ok(reply) = exchange(c, conn_v3, cursor, Some(cmd)) {
+                if !matches!(reply.v2.head.state, PoseReplyState::Busy) {
+                    cursor = cursor.after(reply.v2.head);
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(reply);
                     }
@@ -694,9 +853,65 @@ fn run_pose_worker(
     }
 }
 
+/// `SNAILXR_POSE_V3=0` forces Canal A v2 (no body trackers).
+fn v3_enabled() -> bool {
+    std::env::var("SNAILXR_POSE_V3").map_or(true, |v| v != "0")
+}
+
+fn closed_by_peer(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+/// One Canal A exchange in the connection's version. A v2 reply carries an
+/// empty body.
+fn exchange(
+    c: &mut PoseV2Client,
+    v3: bool,
+    cursor: PoseCursor,
+    haptic: Option<HapticPulseCmd>,
+) -> std::io::Result<PoseV3Reply> {
+    const TIMEOUT: Duration = Duration::from_millis(20);
+    let v2_only = |v2: PoseV2Reply| PoseV3Reply {
+        v2,
+        body: BodySnapshot::EMPTY,
+    };
+    match (haptic, v3) {
+        (Some(cmd), true) => c.send_haptic_v3_timeout(cursor, cmd, TIMEOUT),
+        (Some(cmd), false) => c.send_haptic_timeout(cursor, cmd, TIMEOUT).map(v2_only),
+        (None, true) => c.request_latest_v3_timeout(cursor, TIMEOUT),
+        (None, false) => c.request_latest_timeout(cursor, TIMEOUT).map(v2_only),
+    }
+}
+
+fn push_device_event(
+    events: &Mutex<VecDeque<VREvent_t>>,
+    idx: crate::abi::TrackedDeviceIndex_t,
+    activated: bool,
+) {
+    push_event_bounded(
+        events,
+        VREvent_t {
+            eventType: if activated {
+                VREvent_TrackedDeviceActivated as u32
+            } else {
+                VREvent_TrackedDeviceDeactivated as u32
+            },
+            trackedDeviceIndex: idx,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t::default(),
+        },
+    );
+}
+
 fn run_frame_worker(
     socket: Option<PathBuf>,
     stop: Arc<AtomicBool>,
+    frame_enabled: Arc<AtomicBool>,
     queue: Arc<(Mutex<FrameQueue>, Condvar)>,
     feedback: Arc<SharedRuntimeFeedback>,
     events: Arc<Mutex<VecDeque<VREvent_t>>>,
@@ -722,6 +937,24 @@ fn run_frame_worker(
     let log_enabled = std::env::var_os("SNAILXR_LOG").is_some_and(|v| v != "0");
 
     while !stop.load(Ordering::Acquire) {
+        if !frame_enabled.load(Ordering::Acquire) {
+            if client.take().is_some() {
+                next_connect = Instant::now();
+                if log_enabled {
+                    eprintln!("[snail-vrclient] disconnected frame IPC (non-scene app_type)");
+                }
+            }
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            if !q.closed && !stop.load(Ordering::Acquire) && !frame_enabled.load(Ordering::Acquire)
+            {
+                let _ = cvar
+                    .wait_timeout(q, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            continue;
+        }
+
         if client.is_none() && Instant::now() >= next_connect {
             match FrameIpcClient::connect_timeout(&path, Duration::from_millis(50)) {
                 Ok(c) => {
@@ -737,11 +970,11 @@ fn run_frame_worker(
             }
         }
 
-        // Drain nonblocking server feedback packets even if app isn't currently submitting.
+        // Drain nonblocking server feedback & optics packets even if app isn't currently submitting.
         if let Some(ref c) = client {
             loop {
-                match c.try_recv_feedback() {
-                    Ok(Some(msg)) => {
+                match c.try_recv_server_message() {
+                    Ok(Some(FrameServerMessage::Feedback(msg))) => {
                         if feedback.apply_feedback(msg) {
                             push_section_setting_changed(&events);
                             if log_enabled {
@@ -751,6 +984,19 @@ fn run_frame_worker(
                                     msg.recommended_eye_height,
                                     msg.config_revision,
                                     msg.sharpness_mille
+                                );
+                            }
+                        }
+                    }
+                    Ok(Some(FrameServerMessage::Optics(msg))) => {
+                        if feedback.apply_optics(msg) {
+                            push_ipd_changed(&events, feedback.ipd_meters());
+                            if log_enabled {
+                                eprintln!(
+                                    "[snail-vrclient] live headset optics -> ipd={:.2}mm left_fov={:?} right_fov={:?}",
+                                    feedback.ipd_meters() * 1000.0,
+                                    feedback.eye_fov_rad(0),
+                                    feedback.eye_fov_rad(1),
                                 );
                             }
                         }
@@ -836,12 +1082,39 @@ fn env_u32(name: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-fn env_ipd_tenths(default: u32) -> u32 {
-    std::env::var("SNAILXR_IPD_MM")
+fn env_ipd_tenths(default: u32) -> (u32, bool) {
+    match std::env::var("SNAILXR_IPD_MM")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
-        .filter(|mm| mm.is_finite() && (50.0..=80.0).contains(mm))
-        .map_or(default, |mm| (mm * 10.0).round() as u32)
+        .filter(|mm| mm.is_finite() && (45.0..=85.0).contains(mm))
+    {
+        Some(mm) => ((mm * 10.0).round() as u32, true),
+        None => (default, false),
+    }
+}
+
+fn env_fov4(var: &str, default: [f32; 4]) -> ([f32; 4], bool) {
+    let Ok(raw) = std::env::var(var) else {
+        return (default, false);
+    };
+    let mut vals = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+    if let (Some(l), Some(r), Some(u), Some(d), None) = (
+        vals.next(),
+        vals.next(),
+        vals.next(),
+        vals.next(),
+        vals.next(),
+    ) {
+        if [l, r, u, d].iter().all(|v| v.is_finite() && v.abs() < 1.55)
+            && l < 0.0
+            && r > 0.0
+            && u > 0.0
+            && d < 0.0
+        {
+            return ([l, r, u, d], true);
+        }
+    }
+    (default, false)
 }
 
 #[cfg(test)]
@@ -935,5 +1208,153 @@ mod tests {
             Some(FrameWorkItem::SubmitEye { msg, .. }) if msg.image_id == 1
         ));
         assert_eq!(q.droppable_len, 0);
+    }
+
+    struct PrivateTempDir(PathBuf);
+
+    impl PrivateTempDir {
+        fn new(prefix: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}_{}_{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for PrivateTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn non_scene_worker_does_not_connect_to_frame_ipc_and_drops_enqueued_items() {
+        let dir = PrivateTempDir::new("sxr_ns");
+        let sock = dir.0.join("frame.sock");
+        let listener = snail_local_ipc::FrameIpcListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let feedback = Arc::new(SharedRuntimeFeedback::default());
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let mut workers = IpcWorkers::start(None, Some(sock), false, feedback, events);
+
+        assert!(!workers.is_frame_enabled());
+        assert!(!workers.enqueue_frame(submit(1)));
+        assert!(!workers.enqueue_frame(reg(2)));
+
+        thread::sleep(Duration::from_millis(150));
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("non-scene worker unexpectedly connected to frame.sock"),
+            Err(err) => panic!("unexpected accept error: {err}"),
+        }
+
+        workers.shutdown();
+    }
+
+    #[test]
+    fn enabling_and_disabling_frame_ipc_connects_receives_feedback_and_disconnects() {
+        let dir = PrivateTempDir::new("sxr_sc");
+        let sock = dir.0.join("frame.sock");
+        let listener = snail_local_ipc::FrameIpcListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let feedback = Arc::new(SharedRuntimeFeedback::default());
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let mut workers = IpcWorkers::start(None, Some(sock), false, feedback.clone(), events);
+
+        thread::sleep(Duration::from_millis(80));
+        assert!(matches!(
+            listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+
+        workers.set_frame_enabled(true);
+        assert!(workers.is_frame_enabled());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let server_conn = loop {
+            match listener.accept() {
+                Ok(conn) => break conn,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for frame IPC connect"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected accept error: {err}"),
+            }
+        };
+
+        server_conn
+            .send_feedback(
+                ServerFrameFeedbackMsg {
+                    config_revision: 2,
+                    recommended_eye_width: 1280,
+                    recommended_eye_height: 720,
+                    active_refresh_millihz: 90_000,
+                    released_image_id: 1,
+                    dropped_late_frames: 0,
+                    sharpness_mille: 0,
+                    mip_lod_bias_mille: 0,
+                    pace_divisor: 0,
+                },
+                false,
+            )
+            .unwrap();
+
+        let fb_deadline = Instant::now() + Duration::from_secs(2);
+        while feedback.recommended_eye_size() != (1280, 720) {
+            assert!(
+                Instant::now() < fb_deadline,
+                "timed out waiting for ServerFrameFeedbackMsg"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        workers.set_frame_enabled(false);
+        assert!(!workers.is_frame_enabled());
+
+        let eof_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match server_conn.recv_message(true) {
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < eof_deadline,
+                        "timed out waiting for clean EOF on frame IPC disable"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected recv error waiting for EOF: {err}"),
+            }
+        }
+
+        workers.shutdown();
+    }
+
+    #[test]
+    fn push_ipd_changed_writes_ipd_meters_to_event_data() {
+        let events = Mutex::new(VecDeque::new());
+        let expected_ipd = 0.0645_f32;
+        push_ipd_changed(&events, expected_ipd);
+
+        let evt = events.lock().unwrap().pop_front().unwrap();
+        let event_type = evt.eventType;
+        let device_index = evt.trackedDeviceIndex;
+        let raw = unsafe { evt.data.raw };
+        assert_eq!(event_type, VREvent_IpdChanged as u32);
+        assert_eq!(device_index, K_TRACKED_DEVICE_INDEX_HMD);
+        assert_eq!(
+            f32::from_le_bytes(raw[..4].try_into().unwrap()),
+            expected_ipd
+        );
+        assert!(raw[4..].iter().all(|&b| b == 0));
     }
 }

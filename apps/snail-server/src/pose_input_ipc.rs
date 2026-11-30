@@ -17,6 +17,7 @@ use snail_protocol::ControllerState;
 use snail_runtime::{RuntimeTracking, TrackingSink, TrackingSubmit};
 
 use crate::controller_guard::ControllerGuard;
+use crate::slimevr::SlimeVrInputHandle;
 use crate::socket_guard::{validate_private_socket_parent, OwnedSocketPath};
 use crate::{
     IpcTrackingReport, LatestTracking, LiveTrackingSink, PoseServiceReport, PoseSourceBinding,
@@ -203,6 +204,7 @@ pub struct PoseInputTrackingSink {
     safeguards: Option<Arc<AtomicBool>>,
     guard: ControllerGuard,
     guard_epoch: Instant,
+    slimevr: Option<SlimeVrInputHandle>,
 }
 
 impl PoseInputTrackingSink {
@@ -218,7 +220,14 @@ impl PoseInputTrackingSink {
             safeguards: None,
             guard: ControllerGuard::new(),
             guard_epoch: Instant::now(),
+            slimevr: None,
         }
+    }
+
+    /// Streams live head + controller poses nonblockingly to a [`crate::slimevr::SlimeVrBridge`].
+    pub fn with_slimevr(mut self, handle: SlimeVrInputHandle) -> Self {
+        self.slimevr = Some(handle);
+        self
     }
 
     /// Reads the controller tracking-loss safeguards switch (setting 37) from
@@ -389,6 +398,14 @@ impl TrackingSink for PoseInputTrackingSink {
         };
         self.sync_controller_poses_from_runtime(&tracking);
         let controllers = self.guarded_controllers(&tracking.source.head);
+        if let Some(slimevr) = &self.slimevr {
+            slimevr.update(
+                tracking.sequence,
+                tracking.pose_time_pc.as_nanos(),
+                tracking.source.head,
+                controllers,
+            );
+        }
         let _ = self
             .slot
             .try_publish_controllers(controllers[0], controllers[1]);
@@ -413,6 +430,9 @@ impl TrackingSink for PoseInputTrackingSink {
     fn clear_tracking(&mut self) {
         self.latest_controllers = [TouchPlusControllerState::DISCONNECTED; 2];
         self.guard.reset();
+        if let Some(slimevr) = &self.slimevr {
+            slimevr.clear();
+        }
         self.slot.invalidate(InvalidationReason::TrackingExpired);
         self.report.clears = self.report.clears.saturating_add(1);
     }

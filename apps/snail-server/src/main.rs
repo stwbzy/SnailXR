@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use snail_core::{ReferenceSpaceGeneration, SessionId};
 use snail_local_ipc::default_capture_socket;
+use snail_pairing::{format_id, PairedHeadsets};
 use snail_protocol::{valid_server_name, CodecId, CodecSet, DISCOVERY_PORT, MAX_SERVER_NAME_BYTES};
 use snail_runtime::{CalibrationPolicy, MockRuntime};
 use snail_server::control::{
@@ -19,13 +20,13 @@ use snail_server::control::{
     COMMAND_HELP,
 };
 use snail_server::{
-    clear_stale_socket, default_ipc_dir, default_server_id_path, default_server_name,
-    format_bind_io_error, format_operator_error, format_server_id, lan_ipv4,
+    clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
+    default_server_name, format_bind_io_error, format_operator_error, format_server_id, lan_ipv4,
     load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
     supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService,
     CalibrationIpcService, CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig,
     DynamicStreamController, FrameHostConfig, FrameIpcHostService, I420Frame, I420Geometry,
-    I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer,
+    I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer, PairingGate,
     PoseInputIpcService, PoseInputTrackingSink, PoseIpcService, PoseSourceBinding, ReceiverConfig,
     ResampleQuality, ServerConfig, SswMode, SswRecordAction, SswRecordRequest, SswSendStats,
     SyntheticImpairment, SyntheticServerConfig, VaapiCodec, VideoSourceProfile,
@@ -66,6 +67,12 @@ fn run() -> Result<(), String> {
     }
     if command == "ctl" {
         return run_ctl(&mut arguments, &executable);
+    }
+    if command == "pairings" {
+        let path = default_paired_headsets_path()
+            .ok_or("cannot locate ~/.config: set HOME or XDG_CONFIG_HOME")?;
+        let arguments: Vec<String> = arguments.collect();
+        return run_pairings(&arguments, &path, &mut std::io::stdout(), &executable);
     }
     if command == "pcvr-pose-fixture" {
         let socket = arguments.next().ok_or_else(|| usage(&executable))?;
@@ -520,6 +527,8 @@ struct ZeroCopyOptions {
     cli: Vec<SettingChange>,
     /// LAN beacon (`serve`).
     beacon: Option<BeaconOptions>,
+    /// Who may start a session (`serve`; the lab commands do not pair).
+    pairing: Option<PairingGate>,
     /// Desktop capture helper socket (`serve`, UX-11).
     capture_socket: Option<PathBuf>,
     /// `--ssw-record DIR` with its length and delay (SSW plan PR-4).
@@ -550,6 +559,7 @@ impl ZeroCopyOptions {
             base: Vec::new(),
             cli: Vec::new(),
             beacon: None,
+            pairing: None,
             capture_socket: None,
             ssw_record_dir: None,
             ssw_record_seconds: DEFAULT_SSW_RECORD_SECONDS,
@@ -681,6 +691,10 @@ fn run_pcvr_zero_copy(
 /// application is connected, and switches to the application when one
 /// connects (UX-11; `--no-desktop` keeps it immersive only).
 ///
+/// Headsets must pair before anything of a session starts;
+/// `--allow-unpaired` also admits, with restricted capabilities, those too old
+/// to pair.
+///
 /// Fixed defaults instead of positional arguments: listens on `0.0.0.0`
 /// 39451/39452, keeps the IPC sockets in the private directory `vrclient`
 /// finds by itself, loads and saves `~/.config/snailxr/server.conf`, runs
@@ -693,6 +707,7 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
     let mut name = None;
     let mut ipc_dir = None;
     let mut desktop = true;
+    let mut allow_unpaired = false;
     let mut capture_socket = None;
     let mut options = ZeroCopyOptions::new(
         SocketAddr::new(bind_ip, control_port),
@@ -739,6 +754,7 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
             "--ipc-dir" => ipc_dir = Some(PathBuf::from(value("directory")?)),
             "--capture-socket" => capture_socket = Some(PathBuf::from(value("path")?)),
             "--no-desktop" => desktop = false,
+            "--allow-unpaired" => allow_unpaired = true,
             _ => return Err(usage(executable)),
         }
     }
@@ -777,11 +793,16 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
         );
     }
 
+    // Pairing binds secrets to this identity, with or without the beacon.
+    let id_path = default_server_id_path()
+        .ok_or("cannot locate ~/.config for server_id: set HOME or XDG_CONFIG_HOME")?;
+    let server_id = load_or_create_server_id(&id_path)
+        .map_err(|e| format!("server identity {}: {e}", id_path.display()))?;
+    let secrets_path = default_paired_headsets_path()
+        .ok_or("cannot locate ~/.config for paired headsets: set HOME or XDG_CONFIG_HOME")?;
+    options.pairing =
+        Some(PairingGate::new(server_id, secrets_path).allow_unpaired(allow_unpaired));
     if let Some(port) = discovery_port {
-        let id_path = default_server_id_path()
-            .ok_or("cannot locate ~/.config for server_id: set HOME or XDG_CONFIG_HOME")?;
-        let server_id = load_or_create_server_id(&id_path)
-            .map_err(|e| format!("server identity {}: {e}", id_path.display()))?;
         options.beacon = Some(BeaconOptions {
             name: name.unwrap_or_else(default_server_name),
             server_id,
@@ -911,6 +932,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         base,
         cli,
         beacon: beacon_options,
+        pairing,
         capture_socket,
         ssw_record_dir,
         ssw_record_seconds,
@@ -1016,6 +1038,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         supported_codecs,
     )?;
     let controller_safeguards = Arc::new(AtomicBool::new(settings.controller_safeguards));
+    let slimevr_bridge = snail_server::slimevr::slimevr_enabled()
+        .then(|| snail_server::slimevr::SlimeVrBridge::start_default(Arc::clone(&pose_slot)));
     let mut sink = PoseInputTrackingSink::new(
         Arc::clone(&pose_slot),
         PoseSourceBinding {
@@ -1027,6 +1051,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     .with_udp_haptics()
     .with_dynamic_generation()
     .with_controller_safeguards(Arc::clone(&controller_safeguards));
+    if let Some(bridge) = &slimevr_bridge {
+        sink = sink.with_slimevr(bridge.input_handle());
+    }
     // Streamers (RFC-0010): clips and the OBS mirror, off until the user
     // turns them on. The link costs one idle writer thread.
     let streamers_link = match snail_server::streamers::default_clip_dir()
@@ -1163,6 +1190,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     if let Some(link) = &desktop_link {
         server = server.with_desktop(Arc::clone(link));
     }
+    let pairing_status = pairing.as_ref().map(PairingGate::describe);
+    if let Some(gate) = pairing {
+        server = server.with_pairing(gate);
+    }
     #[cfg(target_os = "linux")]
     if let Some(ref audio) = audio_runtime {
         server = server.with_audio(Arc::clone(audio));
@@ -1172,6 +1203,19 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     }
     if let Some(link) = &streamers_link {
         server = server.with_streamers(link.clone());
+    }
+    let host_telemetry = snail_server::host_telemetry::HostTelemetryService::start(
+        slimevr_bridge.as_ref().map(|b| b.tracker_count()),
+    );
+    let notifications = snail_server::notifications::NotificationService::start();
+    let osc_chatbox = snail_server::osc_chatbox::OscChatboxSender::default_vrchat()
+        .ok()
+        .map(Arc::new);
+    server = server
+        .with_host_telemetry(host_telemetry)
+        .with_notifications(notifications);
+    if let Some(osc) = osc_chatbox {
+        server = server.with_osc_chatbox(osc);
     }
     // The OBS mirror thread listens only while the mirror setting is on.
     let _mirror_host =
@@ -1257,6 +1301,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             }
         }
         _ => warn_if_unspecified_bind(endpoints.control, endpoints.realtime),
+    }
+    if let Some(status) = pairing_status {
+        println!("{status}");
     }
     if let Some(socket) = &capture_socket {
         println!(
@@ -1582,6 +1629,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         link.clips().shutdown();
     }
     let host_report = frame_host.shutdown().map_err(|e| e.to_string())?;
+    if let Some(bridge) = slimevr_bridge {
+        bridge.shutdown();
+    }
     let pose_report = pose_service.shutdown().map_err(|e| e.to_string())?;
     if let Some(beacon) = beacon {
         println!("SnailXR LAN beacon report: {:?}", beacon.shutdown());
@@ -1757,8 +1807,131 @@ fn bind_address_hint() -> &'static str {
 Quest conf must use the PC's Wi-Fi IP, not 0.0.0.0"
 }
 
+/// `snail-server pairings list|forget <id>|reset`: the headsets `serve`
+/// accepts. A running server reads the file again on every connection.
+fn run_pairings(
+    arguments: &[String],
+    path: &Path,
+    out: &mut impl Write,
+    executable: &str,
+) -> Result<(), String> {
+    let load = || {
+        PairedHeadsets::load(path).map_err(|e| {
+            format!(
+                "{}: {e}\n'{executable} pairings reset' empties it (headsets must pair again)",
+                path.display()
+            )
+        })
+    };
+    let save = |paired: &PairedHeadsets| {
+        paired
+            .save(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let written = match arguments.as_slice() {
+        ["--help"] | ["-h"] | ["help"] => writeln!(
+            out,
+            "usage: {executable} pairings list | forget <client-id or prefix> | reset"
+        ),
+        ["list"] => {
+            let paired = load()?;
+            if paired.entries().is_empty() {
+                writeln!(out, "No paired headsets.")
+            } else {
+                paired.entries().iter().try_for_each(|headset| {
+                    writeln!(out, "{}  {}", format_id(&headset.client_id), headset.name)
+                })
+            }
+        }
+        ["forget", prefix] => {
+            let mut paired = load()?;
+            let removed = paired
+                .forget_prefix(prefix)
+                .map_err(|e| format!("pairings forget {prefix}: {e}"))?;
+            save(&paired)?;
+            writeln!(
+                out,
+                "Forgot \"{}\" ({}). It cannot start new sessions; an open one is not closed.",
+                removed.name,
+                format_id(&removed.client_id)
+            )
+        }
+        ["reset"] => {
+            save(&PairedHeadsets::default())?;
+            writeln!(
+                out,
+                "Removed every paired headset. Open sessions are not closed."
+            )
+        }
+        _ => {
+            return Err(format!(
+                "usage: {executable} pairings list | forget <client-id or prefix> | reset"
+            ))
+        }
+    };
+    written.map_err(|e| e.to_string())
+}
+
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snail_pairing::Secret;
+
+    fn run(arguments: &[&str], path: &Path) -> Result<String, String> {
+        let arguments: Vec<String> = arguments.iter().map(|&text| text.to_owned()).collect();
+        let mut out = Vec::new();
+        run_pairings(&arguments, path, &mut out, "snail-server")?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn pairings_command_lists_forgets_and_resets() {
+        let directory =
+            std::env::temp_dir().join(format!("snail-pairings-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("paired_headsets");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(run(&["list"], &path).unwrap(), "No paired headsets.\n");
+
+        let mut paired = PairedHeadsets::default();
+        paired.insert([0xab; 16], Secret::from_bytes([1; 32]), "Quest A");
+        paired.insert([0xac; 16], Secret::from_bytes([2; 32]), "Quest B");
+        paired.save(&path).unwrap();
+        let listed = run(&["list"], &path).unwrap();
+        assert_eq!(
+            listed,
+            format!(
+                "{}  Quest A\n{}  Quest B\n",
+                "ab".repeat(16),
+                "ac".repeat(16)
+            )
+        );
+        // The secret never reaches the terminal.
+        assert!(!listed.contains("0101"));
+
+        assert!(run(&["forget", "a"], &path).is_err());
+        assert!(run(&["forget", "ff"], &path).is_err());
+        assert!(run(&["forget", "AB"], &path).unwrap().contains("Quest A"));
+        assert!(!run(&["list"], &path).unwrap().contains("Quest A"));
+
+        std::fs::write(&path, "garbage\n").unwrap();
+        assert!(run(&["list"], &path)
+            .unwrap_err()
+            .contains("pairings reset"));
+        assert!(run(&["forget", "ac"], &path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "garbage\n");
+        run(&["reset"], &path).unwrap();
+        assert_eq!(run(&["list"], &path).unwrap(), "No paired headsets.\n");
+
+        assert!(run(&[], &path).is_err());
+        assert!(run(&["remove", "x"], &path).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

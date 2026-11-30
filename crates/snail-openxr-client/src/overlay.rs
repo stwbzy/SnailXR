@@ -26,7 +26,7 @@ pub use snail_ui::GooUniforms;
 /// Most quad layers an application may declare. Quest composes 16 layers per
 /// frame including the projection; with the [`MAX_GOO_LAYERS`] and the desktop
 /// layer this still keeps a margin.
-pub const MAX_OVERLAY_LAYERS: usize = 8;
+pub const MAX_OVERLAY_LAYERS: usize = 10;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.
@@ -248,6 +248,10 @@ pub struct SurfaceLayerRequest {
     pub pose: RigidPose,
     /// Width and height in metres.
     pub size: [f32; 2],
+    /// Present as a curved cylinder (`XR_KHR_composition_layer_cylinder`) when supported.
+    pub curved: bool,
+    /// Opacity in `0.0..=1.0` applied when `XR_KHR_composition_layer_color_scale_bias` is supported.
+    pub opacity: f32,
     /// Compose the quad this frame (the surface stays alive either way).
     pub visible: bool,
 }
@@ -482,6 +486,10 @@ pub trait OverlayClient {
     /// runtime refused it); frames rendered into the old window are lost.
     fn surface_layer_destroyed(&mut self) {}
 
+    /// The OpenXR runtime refused to create the surface swapchain for the
+    /// native desktop layer; fall back to PC eye-compositing if available.
+    fn surface_layer_unavailable(&mut self) {}
+
     /// Anchor of the desktop screen (UX-11) recentred in front of `head`:
     /// when the desktop first shows and on
     /// [`OverlayFrameOutput::desktop_recenter`]. The screen goes `distance`
@@ -490,6 +498,10 @@ pub trait OverlayClient {
     fn desktop_anchor(&self, head: RigidPose) -> RigidPose {
         crate::desktop_anchor(head)
     }
+
+    /// Called whenever OpenXR reports initial or changed physical headset
+    /// optics (IPD and per-eye FOV).
+    fn on_headset_optics(&mut self, _optics: snail_core::HeadsetOptics) {}
 }
 
 /// Overlay that draws nothing and forwards input unchanged.
@@ -552,10 +564,22 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
         }
     }
 
+    fn surface_layer_unavailable(&mut self) {
+        if let Some(overlay) = self {
+            overlay.surface_layer_unavailable();
+        }
+    }
+
     fn desktop_anchor(&self, head: RigidPose) -> RigidPose {
         match self {
             Some(overlay) => overlay.desktop_anchor(head),
             None => crate::desktop_anchor(head),
+        }
+    }
+
+    fn on_headset_optics(&mut self, optics: snail_core::HeadsetOptics) {
+        if let Some(overlay) = self {
+            overlay.on_headset_optics(optics);
         }
     }
 }

@@ -4,9 +4,11 @@ use crate::codec::{DecodeError, EncodeError, Reader, Writer};
 use crate::desktop::{PointerButtonId, Source, SourceKind};
 use crate::list::{ListItem, WireList};
 use crate::messages::{
-    Message, PairingChallenge, PairingResponse, PointerButton, PointerMotion, PointerScroll,
-    SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect,
+    Message, PairingChallenge, PairingResponse, PairingResult, PointerButton, PointerMotion,
+    PointerScroll, SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, SourceList,
+    SourceSelect,
 };
+use crate::pairing::{PairingKind, PairingStatus};
 use crate::settings::{
     SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind, SettingOutcome,
     SettingRange, SettingResult, SettingValue,
@@ -20,6 +22,8 @@ use crate::wire::{
 const SETTINGS_HEADER_LEN: usize = 4 + 4 + 1;
 const SETTINGS_RESULT_HEADER_LEN: usize = 4 + 4 + 4 + 1;
 const SOURCE_LIST_HEADER_LEN: usize = 4 + 1;
+const PAIRING_RESPONSE_LEN: usize = 4 + 16 + 1 + 16 + 32;
+const PAIRING_RESULT_LEN: usize = 4 + 1 + 2 + 32 + 32;
 
 /// Validates a v0.7 message and returns its payload length.
 pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
@@ -104,7 +108,14 @@ pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
             Ok(4 + 4 + 4)
         }
         Message::PairingChallenge(_) => Ok(4 + 16 + 16),
-        Message::PairingResponse(_) => Ok(4 + 16 + 32),
+        Message::PairingResponse(value) => {
+            check_pairing_response(value).map_err(EncodeError::InvalidField)?;
+            Ok(PAIRING_RESPONSE_LEN)
+        }
+        Message::PairingResult(value) => {
+            check_pairing_result(value).map_err(EncodeError::InvalidField)?;
+            Ok(PAIRING_RESULT_LEN)
+        }
         _ => Err(EncodeError::InvalidField("message")),
     }
 }
@@ -188,7 +199,16 @@ pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>) {
         Message::PairingResponse(value) => {
             writer.write_u32(value.sequence.get());
             writer.write_bytes(&value.client_id);
+            writer.write_u8(value.kind as u8);
+            writer.write_bytes(&value.client_nonce);
             writer.write_bytes(&value.mac);
+        }
+        Message::PairingResult(value) => {
+            writer.write_u32(value.sequence.get());
+            writer.write_u8(value.status as u8);
+            writer.write_u16(value.retry_after_secs);
+            writer.write_bytes(&value.server_proof);
+            writer.write_bytes(&value.wrapped_secret);
         }
         _ => debug_assert!(false, "not a v0.7 message"),
     }
@@ -320,14 +340,66 @@ pub(crate) fn read<'a>(
             nonce: reader.read_array()?,
             server_id: reader.read_array()?,
         }),
-        MessageType::PairingResponse => Message::PairingResponse(PairingResponse {
-            sequence,
-            client_id: reader.read_array()?,
-            mac: reader.read_array()?,
-        }),
+        MessageType::PairingResponse => {
+            let value = PairingResponse {
+                sequence,
+                client_id: reader.read_array()?,
+                kind: PairingKind::from_wire(reader.read_u8()?)
+                    .ok_or(DecodeError::InvalidField("pairing_response.kind"))?,
+                client_nonce: reader.read_array()?,
+                mac: reader.read_array()?,
+            };
+            check_pairing_response(&value).map_err(DecodeError::InvalidField)?;
+            Message::PairingResponse(value)
+        }
+        MessageType::PairingResult => {
+            let value = PairingResult {
+                sequence,
+                status: PairingStatus::from_wire(reader.read_u8()?)
+                    .ok_or(DecodeError::InvalidField("pairing_result.status"))?,
+                retry_after_secs: reader.read_u16()?,
+                server_proof: reader.read_array()?,
+                wrapped_secret: reader.read_array()?,
+            };
+            check_pairing_result(&value).map_err(DecodeError::InvalidField)?;
+            Message::PairingResult(value)
+        }
         _ => return Err(DecodeError::UnknownMessageType(message_type as u8)),
     };
     Ok(message)
+}
+
+/// Shared by encoder and decoder; the error names the offending field.
+fn check_pairing_response(value: &PairingResponse) -> Result<(), &'static str> {
+    if value.client_id == [0; 16] {
+        return Err("pairing_response.client_id");
+    }
+    if value.kind == PairingKind::RequestCode && value.mac != [0; 32] {
+        return Err("pairing_response.mac");
+    }
+    Ok(())
+}
+
+/// Every field a status does not use must be zero.
+fn check_pairing_result(value: &PairingResult) -> Result<(), &'static str> {
+    let (retry_after, proof, secret) = match value.status {
+        PairingStatus::Authenticated => (false, true, false),
+        PairingStatus::Paired => (false, true, true),
+        PairingStatus::NotPaired | PairingStatus::CodeShown | PairingStatus::WrongCode => {
+            (false, false, false)
+        }
+        PairingStatus::Locked => (true, false, false),
+    };
+    if (value.retry_after_secs != 0) != retry_after {
+        return Err("pairing_result.retry_after_secs");
+    }
+    if !proof && value.server_proof != [0; 32] {
+        return Err("pairing_result.server_proof");
+    }
+    if !secret && value.wrapped_secret != [0; 32] {
+        return Err("pairing_result.wrapped_secret");
+    }
+    Ok(())
 }
 
 pub(crate) fn read_setting_entry(reader: &mut Reader<'_>) -> Result<SettingEntry, DecodeError> {

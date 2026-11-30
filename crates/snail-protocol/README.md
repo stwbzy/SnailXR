@@ -22,8 +22,8 @@ version negotiation and interleaved XOR parity. v0.7 adds, each behind its own
 capability bit, the settings messages (`SettingsQuery`, `SettingsSnapshot`,
 `SettingsUpdate`, `SettingsResult`), desktop sources (`SourceList`,
 `SourceSelect`), the pointer (`PointerMotion`, `PointerButton`,
-`PointerScroll`), pairing (`PairingChallenge`, `PairingResponse`) and the
-`StreamContent` suffix of `StreamStart`. Lists inside those messages are
+`PointerScroll`), pairing (`PairingChallenge`, `PairingResponse`,
+`PairingResult`) and the `StreamContent` suffix of `StreamStart`. Lists inside those messages are
 `WireList` values: a borrowed slice when encoding, the validated bytes when
 decoding, so decoding still allocates nothing. `message_permitted` tells an
 application whether a message may be sent in its session.

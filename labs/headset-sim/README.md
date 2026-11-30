@@ -30,6 +30,7 @@ bash tools/test_without_headset.sh --live-gpu
 # Discover running servers
 cargo run -p headset-sim -- discover
 
-# Run interactively with live mpv video window against a running `snail-server serve`
+# Run interactively with live mpv video window against a running
+# `snail-server serve --allow-unpaired` (headset-sim cannot pair)
 cargo run -p headset-sim -- --discover --motion figure8 --input scroll --preview --interactive
 ```

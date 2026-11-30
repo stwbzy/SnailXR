@@ -17,8 +17,8 @@ use snail_ui::motion::{
     SwapCue, SwapSpec, ACTIVE_FLOAT, CLUSTER_FLOAT, HOVER_SCALE,
 };
 use snail_ui::{
-    draw_icon, Align, Appearance, Canvas, Fonts, GooField, GooScene, GooShape, GooSprite, Icon,
-    Language, Point, Rect, TextId, TextStyle, Weight,
+    draw_icon, Align, Appearance, Canvas, Color, Fonts, GooField, GooScene, GooShape, GooSprite,
+    Gradient, Icon, Language, Point, Rect, TextId, TextStyle, Theme, Weight,
 };
 
 use super::model::Tab;
@@ -719,6 +719,64 @@ fn to_layer_rect(rect: Rect) -> Rect {
 /// its centre, `+y` up, as `geometry::QuadHit::local`).
 pub(crate) fn from_layer_local(local: [f32; 2]) -> Point {
     Point::new(local[0] + LAYER_CENTER.x, -local[1] + LAYER_CENTER.y)
+}
+
+/// Rim thickness shared by «Gota» liquid controls.
+pub(crate) const LIQUID_RIM_PX: f32 = 2.0;
+
+/// Sunken translucent «Gota» pool that holds liquid controls, inputs, or knobs.
+pub(crate) fn paint_pool(canvas: &mut Canvas, theme: &Theme, rect: Rect, radius: f32) {
+    if rect.is_empty() {
+        return;
+    }
+    let text = theme.text;
+    canvas.fill_rounded_rect(rect, radius, text.with_alpha(18));
+    let shadow = Gradient::linear(
+        Point::new(rect.x, rect.y),
+        Point::new(rect.x, rect.y + 8.0),
+        &[text.with_alpha(28), text.with_alpha(0)],
+    );
+    let band = Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, 10.0);
+    let previous = canvas.set_clip(band.intersect(canvas.clip()));
+    canvas.fill_rounded_rect_paint(rect, radius, shadow);
+    canvas.set_clip(previous);
+}
+
+/// Active «Gota» liquid fill with diagonal 3-stop gradient, top-left specular
+/// glare, and `theme.liquid_rim` border.
+pub(crate) fn paint_liquid(canvas: &mut Canvas, theme: &Theme, rect: Rect, radius: f32) {
+    if rect.is_empty() {
+        return;
+    }
+    let slant = rect.h * 0.36;
+    let paint = Gradient::linear(
+        Point::new(rect.center().x - slant, rect.y),
+        Point::new(rect.center().x + slant, rect.bottom()),
+        &theme.liquid,
+    );
+    canvas.fill_rounded_rect_paint(rect, radius, paint);
+    let glare = Gradient::radial(
+        Point::new(rect.x + rect.w * 0.3, rect.y + rect.h * 0.26),
+        rect.h * 0.9,
+        &[Color::WHITE.with_alpha(70), Color::WHITE.with_alpha(0)],
+    );
+    canvas.fill_rounded_rect_paint(rect, radius, glare);
+    canvas.stroke_rounded_rect(rect, radius, LIQUID_RIM_PX, theme.liquid_rim);
+}
+
+/// Glossy pale droplet knob for «Gota» sliders and toggles.
+pub(crate) fn paint_knob(canvas: &mut Canvas, theme: &Theme, center: Point, radius: f32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let shadow = theme.text.with_alpha(45);
+    canvas.fill_circle(Point::new(center.x, center.y + 2.5), radius, shadow);
+    let paint = Gradient::radial(
+        Point::new(center.x - radius * 0.32, center.y - radius * 0.44),
+        radius * 1.5,
+        &[Color::WHITE, Color::hex(0xF4F6FA), Color::hex(0xD7D9DC)],
+    );
+    canvas.fill_circle_paint(center, radius, paint);
 }
 
 #[cfg(test)]

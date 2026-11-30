@@ -4,6 +4,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("snail-local-ipc currently supports Linux hosts only");
 
+pub mod body;
 pub mod calibration;
 pub mod capture_ipc;
 #[allow(unsafe_code)]
@@ -23,6 +24,10 @@ pub mod frame_ipc;
 pub mod input;
 pub mod mirror;
 
+pub use body::{
+    body_flags, body_roles, BodySnapshot, BodyTrackerState, BODY_BLOCK_LEN, BODY_TRACKER_WIRE_LEN,
+    MAX_BODY_TRACKERS,
+};
 pub use capture_ipc::{
     capture_pair, default_capture_socket, BufferInfo, BufferKind, CaptureClient, CaptureConn,
     CaptureEvent, CaptureFrame, CaptureListener, CaptureRequest, CaptureStatus, OutputInfo,
@@ -32,18 +37,19 @@ pub use capture_ipc::{
 pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
 pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, CompositorVisualsMsg, FrameClientMessage,
-    FrameIpcClient, FrameIpcListener, FrameIpcServerConn, ImageTable, OverlayLayerMsg,
-    RegisterImageMsg, ServerFrameFeedbackMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
-    FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION, FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS,
-    MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM, MAX_REGISTERED_IMAGES,
-    OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
+    FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,
+    OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg,
+    UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,
+    FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM,
+    MAX_REGISTERED_IMAGES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
     OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
     OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 pub use input::{
     bind_v2_listener, serve_v2_connection_until, touch_plus_buttons, HapticPulseCmd,
-    LatestPoseInputSlot, PoseV2Client, PoseV2Reply, TouchPlusControllerState, MAX_HAPTIC_COMMANDS,
-    PROTOCOL_VERSION_V2, REQUEST_V2_LEN, RESPONSE_V2_LEN,
+    LatestPoseInputSlot, PoseV2Client, PoseV2Reply, PoseV3Reply, TouchPlusControllerState,
+    MAX_HAPTIC_COMMANDS, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, REQUEST_V2_LEN, REQUEST_V3_LEN,
+    RESPONSE_V2_LEN, RESPONSE_V3_LEN,
 };
 pub use model::{InvalidationReason, PoseSource, PoseUpdate};
 pub use slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot, SlotStats};

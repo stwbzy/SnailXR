@@ -23,6 +23,8 @@ mod discovery;
 mod generation_hold;
 #[cfg(any(target_os = "android", test))]
 mod image_layout;
+#[cfg(all(test, target_os = "linux"))]
+mod interop_tests;
 #[cfg(target_os = "android")]
 mod layer_decoder;
 #[cfg(any(target_os = "android", test))]
@@ -33,6 +35,10 @@ mod native_handoff;
 mod native_image_probe;
 #[cfg(any(target_os = "android", test))]
 mod network;
+#[cfg(any(target_os = "android", test))]
+mod overlay_ex;
+#[cfg(any(target_os = "android", test))]
+mod pairing;
 #[cfg(any(target_os = "android", test))]
 mod remote_settings;
 #[cfg(any(target_os = "android", test))]
@@ -73,6 +79,8 @@ pub fn android_main(app: AndroidApp) {
     );
 
     let settings_directory = app.internal_data_path();
+    // Pairings live with the settings, even when those are not saved back.
+    let pairing = pairing::PairingHandle::new(settings_directory.clone());
     let loaded = settings_directory
         .as_deref()
         .map(settings::load_settings)
@@ -234,6 +242,7 @@ pub fn android_main(app: AndroidApp) {
         ),
     }
     let target = connection::ServerTargetHandle::new(startup_target);
+    target.set_with_id(startup_target, startup_target.and(settings.server_id));
     let result = match worker_profile {
         Ok(mut config) => {
             // Seed the headset display refresh ceiling before connecting (`FX-4`):
@@ -244,7 +253,7 @@ pub fn android_main(app: AndroidApp) {
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
             let spawn_layer_decoder = config.desktop_layer_supported;
-            match network::spawn_network_worker_with_target(config, target, || {
+            match network::spawn_network_worker_with_pairing(config, target, pairing.clone(), || {
                 snail_openxr_client::headset_monotonic_now().map_err(|error| error.to_string())
             }) {
                 Ok(worker) => {
@@ -273,6 +282,8 @@ pub fn android_main(app: AndroidApp) {
                         discovery: discovery.as_ref().map(discovery::DiscoveryListener::handle),
                         video: Some(video_handoff.clone()),
                         desktop: Some(worker.desktop()),
+                        overlay_ex: Some(worker.overlay_ex()),
+                        pairing: Some(pairing.clone()),
                     }));
                     let ready_generation =
                         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));

@@ -28,6 +28,7 @@ use snail_protocol::{
 };
 
 use crate::desktop_layer::LayerMailbox;
+use crate::monitor_layout::MonitorLayout;
 
 /// Image IDs of captured buffers in the encoder's image table. VR
 /// applications and overlay uploads use other ranges.
@@ -142,6 +143,8 @@ struct LinkState {
     last_overlay_sequence: Option<Sequence>,
     /// The session negotiated `DESKTOP_LAYER_V1`.
     session_layer: bool,
+    /// The headset reported that `DESKTOP_LAYER_V1` cannot be presented on its runtime.
+    layer_disabled_by_client: bool,
     /// Monotonic counter bumped on every `set_session_layer` call so the frame
     /// host always notices a new session even if it reconnects before the host
     /// closed the previous session's `LayerEncoder`.
@@ -151,12 +154,15 @@ struct LinkState {
     /// `DesktopLayerStream` the control loop still has to send.
     unsent_layer: Option<Option<DesktopLayerConfig>>,
     video: DesktopVideoSettings,
+    layout: MonitorLayout,
+    layout_updated_at: Option<Instant>,
+    layout_refreshing: bool,
 }
 
 /// State shared by the frame host and the control loop.
 #[derive(Debug, Default)]
 pub struct DesktopLink {
-    state: Mutex<LinkState>,
+    state: std::sync::Arc<Mutex<LinkState>>,
     layer_frames: LayerMailbox,
 }
 
@@ -184,9 +190,25 @@ impl DesktopLink {
     pub fn set_session_layer(&self, layer: bool) {
         let mut state = self.lock();
         state.session_layer = layer;
+        state.layer_disabled_by_client = false;
         state.layer_session_generation = state.layer_session_generation.wrapping_add(1);
         state.unsent_layer = None;
         state.layer = None;
+        drop(state);
+        self.layer_frames.clear();
+    }
+
+    /// Marks the native desktop layer unavailable for the remainder of the
+    /// session so the server composites the desktop quad into the eyes.
+    pub fn disable_layer_for_session(&self) {
+        let mut state = self.lock();
+        if state.layer_disabled_by_client {
+            return;
+        }
+        state.layer_disabled_by_client = true;
+        if state.layer.take().is_some() {
+            state.unsent_layer = Some(None);
+        }
         drop(state);
         self.layer_frames.clear();
     }
@@ -197,10 +219,14 @@ impl DesktopLink {
     }
 
     /// The in-VR desktop should travel as its own layer stream: the session
-    /// negotiated `DESKTOP_LAYER_V1` and the headset shows the desktop.
+    /// negotiated `DESKTOP_LAYER_V1`, the headset did not reject it, and the
+    /// headset shows the desktop.
     pub fn layer_wanted(&self) -> bool {
         let state = self.lock();
-        state.session_desktop && state.session_layer && state.overlay.visible
+        state.session_desktop
+            && state.session_layer
+            && !state.layer_disabled_by_client
+            && state.overlay.visible
     }
 
     /// The frame host started (`Some`) or stopped (`None`) the layer stream;
@@ -322,14 +348,100 @@ impl DesktopLink {
     }
 
     pub fn publish(&self, sources: Vec<DesktopSource>, active: Option<u32>) {
-        let mut state = self.lock();
-        if state.listing.sources != sources || state.listing.active != active {
-            state.listing = SourceListing {
-                revision: state.listing.revision.wrapping_add(1).max(1),
-                sources,
-                active,
-            };
+        let should_refresh = {
+            let mut state = self.lock();
+            let changed = state.listing.sources != sources || state.listing.active != active;
+            if changed {
+                state.listing = SourceListing {
+                    revision: state.listing.revision.wrapping_add(1).max(1),
+                    sources,
+                    active,
+                };
+            }
+            let multi = state.listing.sources.len() > 1;
+            let stale = state
+                .layout_updated_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+            if multi && (changed || stale) && !state.layout_refreshing {
+                state.layout_refreshing = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_refresh {
+            self.spawn_layout_refresh();
         }
+    }
+
+    /// Explicitly sets the multi-monitor pointer layout (used by tests or synchronous refresh).
+    pub fn set_monitor_layout(&self, layout: MonitorLayout) {
+        let mut state = self.lock();
+        state.layout = layout;
+        state.layout_updated_at = Some(Instant::now());
+        state.layout_refreshing = false;
+    }
+
+    /// Returns the currently active desktop source ID, if any.
+    pub fn active_source_id(&self) -> Option<u32> {
+        self.lock().listing.active
+    }
+
+    /// Maps monitor-local pointer `(u, v)` coordinates for `source_id` into
+    /// combined virtual-desktop `(u, v)` coordinates for Linux `/dev/uinput`.
+    pub fn map_pointer_uv(&self, source_id: u32, u: f32, v: f32) -> (f32, f32) {
+        let (target_id, connector_name, layout, should_refresh) = {
+            let mut state = self.lock();
+            // When in overlay follow-active mode (`overlay.source_id == 0`) or
+            // standalone desktop mode, prefer the server's currently streamed active monitor.
+            let target_id = if (state.in_desktop || state.overlay.source_id == 0)
+                && state.listing.active.is_some()
+            {
+                state.listing.active.unwrap_or(source_id)
+            } else if source_id != 0
+                && state.listing.sources.iter().any(|s| s.id == source_id)
+            {
+                source_id
+            } else {
+                state.listing.active.unwrap_or(source_id)
+            };
+            let name = state
+                .listing
+                .sources
+                .iter()
+                .find(|s| s.id == target_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let refresh = state.listing.sources.len() > 1
+                && state
+                    .layout_updated_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+                && !state.layout_refreshing;
+            if refresh {
+                state.layout_refreshing = true;
+            }
+            (target_id, name, state.layout.clone(), refresh)
+        };
+        if should_refresh {
+            self.spawn_layout_refresh();
+        }
+        let _ = target_id;
+        layout.map_uv(&connector_name, u, v)
+    }
+
+    fn spawn_layout_refresh(&self) {
+        let shared = std::sync::Arc::clone(&self.state);
+        let _ = std::thread::Builder::new()
+            .name("snailxr-mon-layout".into())
+            .spawn(move || {
+                let detected = MonitorLayout::detect();
+                let mut state = shared
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state.layout = detected;
+                state.layout_updated_at = Some(Instant::now());
+                state.layout_refreshing = false;
+            });
     }
 }
 
@@ -379,8 +491,17 @@ pub struct CaptureTargets<'a> {
     pub layer: Option<&'a mut ZeroCopyVideoSession>,
 }
 
+enum LayerRegisterOutcome {
+    Ok,
+    LayerFailed(String),
+}
+
 impl CaptureTargets<'_> {
-    fn register(&mut self, msg: &RegisterImageMsg, fd: std::os::fd::OwnedFd) -> Result<(), String> {
+    fn register(
+        &mut self,
+        msg: &RegisterImageMsg,
+        fd: std::os::fd::OwnedFd,
+    ) -> Result<LayerRegisterOutcome, String> {
         let layer_fd = match self.layer {
             Some(_) => Some(fd.try_clone().map_err(|error| error.to_string())?),
             None => None,
@@ -390,11 +511,12 @@ impl CaptureTargets<'_> {
             .map_err(|error| error.to_string())?;
         if let (Some(layer), Some(fd)) = (self.layer.as_deref_mut(), layer_fd) {
             if let Err(error) = layer.register_image(msg, fd) {
-                let _ = self.main.unregister_image(msg.image_id);
-                return Err(format!("desktop layer: {error}"));
+                return Ok(LayerRegisterOutcome::LayerFailed(format!(
+                    "desktop layer: {error}"
+                )));
             }
         }
-        Ok(())
+        Ok(LayerRegisterOutcome::Ok)
     }
 
     fn unregister(&mut self, image_id: u64) {
@@ -430,6 +552,7 @@ pub struct DesktopCapture {
     latest: Option<DesktopFrame>,
     issue: Option<DesktopIssue>,
     warned_overlays: bool,
+    layer_import_failed: Option<String>,
 }
 
 impl DesktopCapture {
@@ -449,7 +572,14 @@ impl DesktopCapture {
             latest: None,
             issue: None,
             warned_overlays: false,
+            layer_import_failed: None,
         }
+    }
+
+    /// Returns and clears any deferred layer DMA-BUF import failure so the frame
+    /// host can fall back to eye compositing without interrupting main capture.
+    pub fn take_layer_import_failed(&mut self) -> Option<String> {
+        self.layer_import_failed.take()
     }
 
     /// The monitor that desktop mode would stream, once the helper listed it.
@@ -637,7 +767,7 @@ impl DesktopCapture {
         };
         let msg = register_message(&info, image_id, format);
         match session.register(&msg, fd) {
-            Ok(()) => {
+            Ok(outcome) => {
                 self.imported.insert(
                     info.buffer_id,
                     Imported {
@@ -646,6 +776,9 @@ impl DesktopCapture {
                         height: info.height,
                     },
                 );
+                if let LayerRegisterOutcome::LayerFailed(err) = outcome {
+                    self.layer_import_failed = Some(err);
+                }
             }
             Err(error) => self.set_issue(Some(DesktopIssue::Unsupported(format!(
                 "import of {fourcc} modifier {:#x}: {error}",

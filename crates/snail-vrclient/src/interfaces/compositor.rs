@@ -438,6 +438,9 @@ fn submit_texture_common(
     pBounds: *const VRTextureBounds_t,
     nSubmitFlags: EVRSubmitFlags,
 ) -> EVRCompositorError {
+    if !state.is_scene_app() {
+        return VRCompositorError_IsNotSceneApplication;
+    }
     if pTexture.is_null() {
         return VRCompositorError_InvalidTexture;
     }
@@ -771,4 +774,24 @@ pub fn get_fn_table(version: &str) -> Result<*mut c_void, EVRInitError> {
         _ => return Err(VRInitError_Init_InterfaceNotFound),
     };
     Ok(ptr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_rejects_non_scene_application() {
+        let state = VrClientState::new_with_sockets(VRApplication_Background, None, None);
+        let err = submit_texture_common(
+            &state,
+            Eye_Left,
+            std::ptr::null(),
+            None,
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(err, VRCompositorError_IsNotSceneApplication);
+        state.shutdown();
+    }
 }

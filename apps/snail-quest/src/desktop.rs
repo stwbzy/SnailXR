@@ -35,6 +35,8 @@ pub(crate) struct DesktopView {
     pub monitors: Vec<DesktopMonitor>,
     /// Monitor on screen right now (`None` in immersive mode).
     pub showing: Option<u32>,
+    /// Selected or active monitor ID (preserved across immersive overlay toggles).
+    pub active_source: Option<u32>,
     /// Changes whenever anything above changes.
     pub revision: u64,
 }
@@ -119,6 +121,7 @@ impl DesktopHandle {
             view.keyboard_available = false;
             view.monitors.clear();
             view.showing = None;
+            view.active_source = None;
         });
     }
 
@@ -196,6 +199,8 @@ impl DesktopHandle {
             state.overlay_visible.then(|| {
                 if state.overlay_source_id != 0 {
                     state.overlay_source_id
+                } else if let Some(active) = state.view.active_source {
+                    active
                 } else {
                     state
                         .view
@@ -296,7 +301,21 @@ impl DesktopHandle {
 
     /// The stream now shows desktop `source_id`, or immersive content.
     pub(crate) fn set_showing(&self, source_id: Option<u32>) {
-        self.change(|view| view.showing = source_id);
+        self.change(|view| {
+            view.showing = source_id;
+            if let Some(id) = source_id {
+                view.active_source = Some(id);
+            }
+        });
+    }
+
+    /// Records the active monitor reported by the desktop layer stream.
+    pub(crate) fn set_active_source(&self, source_id: Option<u32>) {
+        self.change(|view| {
+            if let Some(id) = source_id {
+                view.active_source = Some(id);
+            }
+        });
     }
 
     pub(crate) fn view(&self) -> DesktopView {
@@ -305,15 +324,24 @@ impl DesktopHandle {
 
     /// The user picked `source_id`; false when it is not listed.
     pub(crate) fn select(&self, source_id: u32) -> bool {
-        let mut state = self.lock();
-        let listed = state.view.available
-            && state
-                .view
-                .monitors
-                .iter()
-                .any(|monitor| monitor.id == source_id);
+        let listed = {
+            let mut state = self.lock();
+            let listed = state.view.available
+                && state
+                    .view
+                    .monitors
+                    .iter()
+                    .any(|monitor| monitor.id == source_id);
+            if listed {
+                state.select = Some(source_id);
+                if state.overlay_visible {
+                    state.overlay_source_id = source_id;
+                }
+            }
+            listed
+        };
         if listed {
-            state.select = Some(source_id);
+            self.change(|view| view.active_source = Some(source_id));
         }
         listed
     }

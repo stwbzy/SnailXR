@@ -47,6 +47,8 @@ pub enum TouchPlusSource {
     ButtonClick(HandSide, u64),
     ButtonTouch(HandSide, u64),
     PoseRaw(HandSide),
+    /// Pose of a body tracker (`/user/waist/pose/raw`, ...): its role id.
+    TrackerPose(u8),
     Haptic(HandSide),
     Skeleton(HandSide),
     HeadProximity,
@@ -831,7 +833,7 @@ impl InputActionRegistry {
                     ("button", "click")
                 }
                 TouchPlusSource::ButtonTouch(_, _) => ("button", "touch"),
-                TouchPlusSource::PoseRaw(_) => ("pose", "pose"),
+                TouchPlusSource::PoseRaw(_) | TouchPlusSource::TrackerPose(_) => ("pose", "pose"),
                 TouchPlusSource::Haptic(_) => ("haptic", "haptic"),
                 TouchPlusSource::Skeleton(_) => ("skeleton", "skeleton"),
             };
@@ -949,6 +951,14 @@ impl InputActionRegistry {
                 .copied()
                 .unwrap_or(origin);
             Some((root, 2, component_name_for_path(path)))
+        } else if let Some(t) = crate::devices::tracker_for_path(path) {
+            let root = self
+                .sources_by_path
+                .get(t.input_path)
+                .copied()
+                .unwrap_or(origin);
+            let idx = crate::devices::tracker_index(t.role)?;
+            Some((root, idx, component_name_for_path(path)))
         } else if path.starts_with("/user/head") {
             let root = self
                 .sources_by_path
@@ -1054,7 +1064,7 @@ fn src_side(src: TouchPlusSource) -> Option<HandSide> {
         | TouchPlusSource::PoseRaw(s)
         | TouchPlusSource::Haptic(s)
         | TouchPlusSource::Skeleton(s) => Some(s),
-        TouchPlusSource::HeadProximity => None,
+        TouchPlusSource::HeadProximity | TouchPlusSource::TrackerPose(_) => None,
     }
 }
 
@@ -1101,6 +1111,7 @@ fn eval_source(src: TouchPlusSource, ctrl: &TouchPlusControllerState) -> EvalRes
         TouchPlusSource::PoseRaw(_)
         | TouchPlusSource::Haptic(_)
         | TouchPlusSource::Skeleton(_)
+        | TouchPlusSource::TrackerPose(_)
         | TouchPlusSource::HeadProximity => EvalResult::Pose,
     }
 }
@@ -1113,6 +1124,10 @@ fn map_touch_source_path(
     let lower = path.to_ascii_lowercase();
     if lower.contains("/user/head") && lower.contains("proximity") {
         return Some(TouchPlusSource::HeadProximity);
+    }
+    if let Some(t) = crate::devices::tracker_for_path(&lower) {
+        let pose = lower.contains("/pose/") || slot.eq_ignore_ascii_case("pose");
+        return pose.then_some(TouchPlusSource::TrackerPose(t.role));
     }
     let side = if lower.contains("/user/hand/left") {
         HandSide::Left

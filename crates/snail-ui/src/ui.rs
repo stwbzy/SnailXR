@@ -914,12 +914,35 @@ impl<'a> Ui<'a> {
         total
     }
 
-    /// 4×3 keypad for IPs and pairing codes: digits, `.` and a drawn
-    /// backspace key. Edits `text` up to `max_len` characters.
+    /// 4×3 keypad for IPs: digits, `.` and a drawn backspace key. Edits
+    /// `text` up to `max_len` characters.
     pub fn keypad(&mut self, key: &str, rect: Rect, text: &mut String, max_len: usize) -> Response {
+        self.key_grid(key, rect, ".", text, max_len)
+    }
+
+    /// [`Self::keypad`] for pairing codes: the cell of the `.` is empty.
+    pub fn digit_pad(
+        &mut self,
+        key: &str,
+        rect: Rect,
+        text: &mut String,
+        max_len: usize,
+    ) -> Response {
+        self.key_grid(key, rect, "", text, max_len)
+    }
+
+    /// The keys of a pad; `dot` is the key left of the zero, empty for none.
+    fn key_grid(
+        &mut self,
+        key: &str,
+        rect: Rect,
+        dot: &str,
+        text: &mut String,
+        max_len: usize,
+    ) -> Response {
         const BACKSPACE: &str = "backspace";
-        const KEYS: [&str; 12] = [
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", BACKSPACE,
+        let keys: [&str; 12] = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", dot, "0", BACKSPACE,
         ];
         let mut total = Response::default();
         let gap = self.theme.gap;
@@ -928,7 +951,10 @@ impl<'a> Ui<'a> {
             for (row_index, row) in rows.iter().enumerate() {
                 let cells = row.columns::<3>(gap);
                 for (column, cell) in cells.iter().enumerate() {
-                    let label = KEYS[row_index * 3 + column];
+                    let label = keys[row_index * 3 + column];
+                    if label.is_empty() {
+                        continue;
+                    }
                     let response = if label == BACKSPACE {
                         ui.icon_button(label, *cell, Icon::Backspace)
                     } else {
@@ -1671,6 +1697,32 @@ mod tests {
         frame(&mut panel, at(300.0, 10.0, true));
         frame(&mut panel, at(10.0, 10.0, false));
         assert_eq!(clicks, 1, "clicks are reported once, in the interact pass");
+    }
+
+    #[test]
+    fn digit_pad_types_digits_only_up_to_its_length() {
+        let mut panel = panel();
+        let mut code = String::new();
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let gap = panel.theme().gap;
+        let rows = rect.rows::<4>(gap);
+        let cell = |row: usize, column: usize| rows[row].columns::<3>(gap)[column].center();
+        let press = |panel: &mut Panel, code: &mut String, point: crate::geom::Point| {
+            for down in [true, false] {
+                panel.frame(at(point.x, point.y, down), |ui| {
+                    ui.digit_pad("pad", rect, code, 4);
+                });
+            }
+        };
+        // The empty cell left of the zero does nothing.
+        press(&mut panel, &mut code, cell(3, 0));
+        assert_eq!(code, "");
+        for (row, column) in [(0, 0), (1, 1), (3, 1), (2, 2), (0, 1)] {
+            press(&mut panel, &mut code, cell(row, column));
+        }
+        assert_eq!(code, "1509");
+        press(&mut panel, &mut code, cell(3, 2));
+        assert_eq!(code, "150");
     }
 
     #[test]

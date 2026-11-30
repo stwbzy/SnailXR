@@ -1,0 +1,226 @@
+# Installing SnailXR
+
+*[Versión en español](INSTALL.es.md)*
+
+SnailXR streams PCVR from a Linux PC to a Meta Quest over your local network. There are two parts:
+the **PC side** (this tarball) and the **headset app** (an APK). Neither needs Rust or the source code.
+
+## What has been tested
+
+This is an **alpha**. It has been tested on exactly one setup:
+
+| Part | Tested | Experimental (may not work at all) |
+| --- | --- | --- |
+| Headset | Meta Quest 3S | Quest 3, Quest Pro, Quest 2, other headsets |
+| GPU | Intel Arc A750 | other Intel GPUs, AMD (VA-API), NVIDIA (NVENC) |
+| Desktop | Hyprland (Wayland), Arch-based distribution | KDE, GNOME, other compositors, X11, other distributions |
+| Steam | native package | Flatpak Steam, Steam Snap |
+
+Reports from other setups are welcome; include the output of `snailxr-doctor`.
+
+## Requirements
+
+- x86_64 Linux with glibc (the minimum version is checked by the installer).
+- A GPU with hardware video encoding and a Vulkan driver.
+  - Intel/AMD: `libva` plus the VA-API driver (`intel-media-driver`, or the Mesa VA-API driver).
+  - NVIDIA: the proprietary driver, a build that includes NVENC, and `libva` (`snail-server` dynamically links `libva.so.2` and `libva-drm.so.2`).
+- PipeWire with `pipewire-pulse`, or PulseAudio, and `pactl` (for audio and microphone).
+- Steam with Proton, for OpenVR games. SteamVR is not used.
+- PC and headset on the same local network. A wired PC and a 5 GHz or 6 GHz Wi-Fi are strongly
+  recommended.
+- Optional: `notify-send` (shows the pairing code as a notification), `ffmpeg` (clips as `.mp4`),
+  `libva-utils` (lets the doctor check the encoder).
+
+## 1. Install the PC side
+
+Download `snailxr-<version>-linux-x86_64.tar.gz` and its `.sha256` from the
+[releases page](https://github.com/stwbzy/SnailXR/releases), then:
+
+```sh
+sha256sum -c snailxr-<version>-linux-x86_64.tar.gz.sha256
+tar -xzf snailxr-<version>-linux-x86_64.tar.gz
+cd snailxr-<version>
+./install.sh --enable
+```
+
+Do **not** use `sudo`. The installer works only inside your home directory:
+
+| What | Where |
+| --- | --- |
+| Programs and OpenVR runtime | `~/.local/share/snailxr/` |
+| Commands `snail-server`, `snailxr-doctor`, `snailxr-uninstall` | `~/.local/bin/` |
+| Service | `~/.config/systemd/user/snailxr.service` |
+| OpenVR registration | `~/.config/openvr/openvrpaths.vrpath` (the previous file is saved) |
+
+`--enable` starts the server now and at every login. Without it, start it when you want to play with
+`systemctl --user start snailxr`, or run `snail-server serve` in a terminal (type `quit` or press
+Ctrl+C to stop). `./install.sh --help` lists the other options.
+
+While a headset is connected, the server makes its virtual devices the default audio output and
+microphone, and restores your previous ones afterwards.
+
+### Optional features that need root
+
+Each one is off unless you ask for it. The installer prints the exact commands before running them
+with `sudo`. You can add them later by running `~/.local/share/snailxr/current/install.sh` with the
+flag.
+
+- `--with-capture`: see your PC monitor inside VR. Installs a small helper in
+  `/usr/local/libexec/snailxr/` with the `cap_sys_admin` capability (a broad capability; the helper
+  only reads screen buffers and only accepts programs of your own user).
+- `--with-uinput-rule`: control the PC mouse and keyboard from VR. Adds a udev rule so that your
+  session can write `/dev/uinput`. Note that any program you run can then inject input too.
+
+### Check the PC
+
+```sh
+snailxr-doctor
+```
+
+Every `FAIL` or `WARN` line comes with a suggested fix. (If the command is not found, use
+`~/.local/bin/snailxr-doctor`.)
+
+## 2. Install the headset app
+
+1. **Enable developer mode** (once). Create a developer organization at
+   <https://developers.meta.com/horizon/> with the Meta account of the headset, then in the Meta
+   Horizon phone app open your headset's settings and turn on *Developer mode*.
+2. Connect the Quest to the PC with a USB-C data cable, put the headset on and accept
+   *Allow USB debugging*.
+3. Download `snailxr-<version>-quest.apk` and its `.sha256` from the same release and install it,
+   either with **SideQuest** (drag the APK onto the window) or with **adb** (package
+   `android-tools` on Arch and Fedora, `adb` on Debian/Ubuntu):
+
+```sh
+sha256sum -c snailxr-<version>-quest.apk.sha256
+adb devices
+adb install -r snailxr-<version>-quest.apk
+```
+
+4. In the headset, open the app library and start **SnailXR** (look under *Unknown sources*).
+
+Use the APK and the PC tarball of the **same release**.
+
+## 3. Connect and pair
+
+The first time, the headset has to be paired with the PC. This stops other devices on your network
+from connecting.
+
+1. Start the server on the PC.
+2. In the headset, the SnailXR menu opens by itself when no PC is connected (later: hold **B** on the
+   right controller for 3 seconds). Choose your PC under *PCs on your network*, or use *Manual IP*.
+3. The headset shows *Pair with this PC* and the **PC shows a 4-digit code**: as a desktop
+   notification, in the terminal where `snail-server serve` runs, or, with the service, in the log:
+
+```sh
+journalctl --user -u snailxr -f
+```
+
+4. Type the code in the headset. It is valid for 120 seconds and works once. After 3 wrong attempts
+   pairing is locked for 60 seconds, and the wait doubles each time (up to 15 minutes).
+
+Next time the headset connects without asking. To manage paired headsets on the PC:
+
+```sh
+snail-server pairings list
+snail-server pairings forget <client_id or prefix>
+snail-server pairings reset
+```
+
+**Limits of pairing:** it does not encrypt the stream. Someone who records your network traffic while
+you pair can recover the secret, and it does not protect against an attacker who intercepts or
+spoofs traffic. Use SnailXR on networks you trust and never expose its ports to the internet.
+
+The menu language (English or Spanish) is the *Language* option in the menu's settings.
+
+## 4. Firewall
+
+If your PC has a firewall, allow these ports **from your local network only**:
+
+| Port | Use |
+| --- | --- |
+| 39450/udp | discovery |
+| 39451/tcp | control |
+| 39452/udp | video, audio, tracking |
+
+Replace `192.168.0.0/24` with your network (see `ip -4 route`).
+
+ufw:
+
+```sh
+sudo ufw allow from 192.168.0.0/24 to any port 39450 proto udp
+sudo ufw allow from 192.168.0.0/24 to any port 39451 proto tcp
+sudo ufw allow from 192.168.0.0/24 to any port 39452 proto udp
+```
+
+firewalld (use the zone of your home network):
+
+```sh
+sudo firewall-cmd --permanent --zone=home --add-port=39450/udp --add-port=39451/tcp --add-port=39452/udp
+sudo firewall-cmd --reload
+```
+
+The installer never changes the firewall.
+
+## 5. Play
+
+Start the server, connect the headset, and launch an OpenVR game from Steam (with Proton). Normally
+**no Steam launch options are needed**. If something fails:
+
+| Case | Launch options (game > Properties) |
+| --- | --- |
+| Get a runtime log to report a problem | `SNAILXR_LOG=1 %command%` |
+| SteamVR keeps taking the OpenVR registration back | `VR_OVERRIDE="$HOME/.local/share/snailxr/current/openvr" %command%` |
+
+SteamVR registers itself again when it starts. To give the registration back to SnailXR:
+
+```sh
+~/.local/share/snailxr/current/install.sh --register-only
+```
+
+**Flatpak Steam** (experimental, untested): the installer also registers the runtime inside
+`~/.var/app/com.valvesoftware.Steam/` and runs `flatpak override --user` so that Steam can read the
+SnailXR directories. Restart Steam afterwards. `--no-flatpak-steam` skips this.
+
+## Settings
+
+- Server options for the service go in `~/.config/snailxr/service.env`, then
+  `systemctl --user restart snailxr`. For example, on a PC with two GPUs:
+
+```sh
+SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129
+```
+
+- Stream settings changed from the headset are stored in `~/.config/snailxr/server.conf`.
+- The OBS Studio mirror plugin is not part of this tarball; it is built from the source repository.
+
+## Troubleshooting
+
+| Symptom | Try |
+| --- | --- |
+| The headset does not list the PC | same network and subnet, firewall, no "client isolation" on the router; use *Manual IP* |
+| The service does not start | `journalctl --user -u snailxr -n 50`; another `snail-server` may already be running |
+| `journalctl --user` shows nothing | some systems keep no user journal; run `snail-server serve` in a terminal |
+| The game starts on the monitor, not in VR | `snailxr-doctor` (OpenVR runtime section), then restart the game |
+| Warning about the send buffer | `sudo sysctl -w net.core.wmem_max=8388608` |
+| No desktop view in VR | `--with-capture`, then `systemctl --user restart snailxr` |
+
+## Update
+
+Unpack the new release and run its `./install.sh` again, then `systemctl --user restart snailxr`.
+Install the new APK with `adb install -r`. Your settings and pairings are kept. If you use the capture
+helper, add `--with-capture` to update it too.
+
+## Uninstall
+
+```sh
+snailxr-uninstall          # keeps settings and paired headsets
+snailxr-uninstall --purge  # deletes them too
+```
+
+It stops the service, removes what the installer added (asking before using `sudo` for the root
+parts) and restores your previous OpenVR runtime. If another program changed `openvrpaths.vrpath`
+after the installation, only the SnailXR entry is removed. Firewall rules you added yourself stay.
+
+On the headset: remove SnailXR from the app library, or run
+`adb uninstall io.github.stwbzy.snailxr`.

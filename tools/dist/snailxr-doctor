@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# SnailXR: checks this PC and says what to fix. Read-only: changes nothing.
+set -uo pipefail
+
+SOURCE_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+# shellcheck source=lib/common.sh
+. "$SOURCE_DIR/lib/common.sh"
+
+case "${1:-}" in
+    "") ;;
+    -h | --help)
+        cat <<'EOF'
+Usage: snailxr-doctor
+
+Checks GPU, video encoder, OpenVR registration, network ports and firewall,
+uinput, desktop capture helper, audio and the systemd service. Read-only.
+Exit status: 0 if nothing failed, 1 otherwise (warnings do not fail).
+EOF
+        exit 0
+        ;;
+    *)
+        echo "unknown argument: $1 (see --help)" >&2
+        exit 2
+        ;;
+esac
+
+FAILURES=0
+WARNINGS=0
+
+section() { printf '\n%s\n' "$1"; }
+ok() { printf '  [ OK ] %s\n' "$*"; }
+note() { printf '  [INFO] %s\n' "$*"; }
+warn() {
+    printf '  [WARN] %s\n' "$*"
+    WARNINGS=$((WARNINGS + 1))
+}
+fail() {
+    printf '  [FAIL] %s\n' "$*"
+    FAILURES=$((FAILURES + 1))
+}
+fix() { printf '         fix: %s\n' "$*"; }
+
+sx_init_paths
+CURRENT=$SX_DATA/current
+INSTALLER=$CURRENT/install.sh
+RENDER_NODE=$SX_DEV/dri/renderD128
+
+# The render node the service is configured to use, if any.
+if [ -f "$SX_CONFIG/service.env" ]; then
+    configured=$(sed -n 's/^SNAILXR_SERVE_ARGS=.*--render-node[ =]\([^ "'\'']*\).*/\1/p' \
+        "$SX_CONFIG/service.env" | head -n 1)
+    [ -n "$configured" ] && RENDER_NODE=$configured
+fi
+
+check_installation() {
+    section "Installation"
+    if [ ! -x "$CURRENT/bin/snail-server" ]; then
+        fail "SnailXR is not installed for this user ($CURRENT/bin/snail-server is missing)"
+        fix "unpack the release tarball and run ./install.sh"
+        return
+    fi
+    ok "version $(head -n 1 "$CURRENT/VERSION" 2>/dev/null || echo unknown) in $CURRENT"
+
+    local glibc needed key binary missing
+    glibc=$(sx_host_glibc)
+    for key in glibc_server glibc_vrclient; do
+        needed=$(sx_release_value "$CURRENT/release-info" "$key")
+        if [ -n "$needed" ] && [ -n "$glibc" ] && ! sx_version_ge "$glibc" "$needed"; then
+            fail "${key#glibc_} needs glibc $needed, this system has $glibc"
+            fix "update your distribution or build SnailXR from source"
+        fi
+    done
+    for binary in bin/snail-server openvr/bin/linux64/vrclient.so; do
+        missing=$(sx_missing_libs "$CURRENT/$binary")
+        if [ -n "$missing" ]; then
+            fail "$binary cannot load: $(printf '%s' "$missing" | tr '\n' ' ')"
+            fix "install the missing libraries (libva and libva-drm come from your distribution's libva package)"
+        fi
+    done
+    sx_has_lib libva.so.2 || {
+        fail "libva.so.2 not found"
+        fix "Arch: libva; Debian/Ubuntu: libva2 libva-drm2; Fedora: libva"
+    }
+    sx_has_lib libvulkan.so.1 || {
+        fail "libvulkan.so.1 not found"
+        fix "install the Vulkan loader and your GPU's Vulkan driver"
+    }
+}
+
+vendor_name() {
+    local id
+    id=$(cat "/sys/class/drm/${1##*/}/device/vendor" 2>/dev/null || true)
+    case "$id" in
+        0x8086) echo Intel ;;
+        0x1002) echo AMD ;;
+        0x10de) echo NVIDIA ;;
+        "") echo unknown ;;
+        *) echo "vendor $id" ;;
+    esac
+}
+
+check_gpu() {
+    section "GPU"
+    local node count=0
+    for node in "$SX_DEV"/dri/renderD*; do
+        [ -e "$node" ] || continue
+        count=$((count + 1))
+        if [ -r "$node" ] && [ -w "$node" ]; then
+            ok "$node ($(vendor_name "$node"))"
+        else
+            fail "$node is not accessible by your user"
+            fix "log in on the local graphical session, or add yourself to the 'render' group"
+        fi
+    done
+    if [ "$count" -eq 0 ]; then
+        fail "no render node in $SX_DEV/dri"
+        fix "install your GPU's kernel and Mesa/NVIDIA drivers"
+        return
+    fi
+    if [ ! -e "$RENDER_NODE" ]; then
+        fail "the server would use $RENDER_NODE, which does not exist"
+        fix "set SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderDxxx in $SX_CONFIG/service.env"
+    elif [ "$count" -gt 1 ]; then
+        note "several GPUs: the server uses $RENDER_NODE ($(vendor_name "$RENDER_NODE"))"
+        note "to choose another: SNAILXR_SERVE_ARGS=--render-node <node> in $SX_CONFIG/service.env"
+    fi
+}
+
+check_encoder() {
+    section "Video encoder"
+    [ -e "$RENDER_NODE" ] || {
+        note "skipped: no render node"
+        return
+    }
+    if [ "$(vendor_name "$RENDER_NODE")" = NVIDIA ]; then
+        if [ "$(sx_release_value "$CURRENT/release-info" nvenc)" = no ]; then
+            fail "this build was made without NVENC support"
+            fix "use a build with NVENC or build from source with ffnvcodec-headers"
+        elif sx_has_lib libnvidia-encode.so.1; then
+            ok "NVENC library found (NVIDIA is experimental and untested)"
+        else
+            fail "libnvidia-encode.so.1 not found"
+            fix "install the proprietary NVIDIA driver with its encode/CUDA libraries"
+        fi
+        return
+    fi
+    if ! sx_have vainfo; then
+        warn "cannot check VA-API encoding: vainfo is not installed"
+        fix "install libva-utils and run: vainfo --display drm --device $RENDER_NODE"
+        return
+    fi
+    local report codecs
+    if ! report=$(vainfo --display drm --device "$RENDER_NODE" 2>/dev/null); then
+        fail "vainfo cannot open $RENDER_NODE: no working VA-API driver"
+        fix "Intel: intel-media-driver; AMD: the Mesa VA-API driver (libva-mesa-driver / mesa-va-drivers)"
+        return
+    fi
+    codecs=$(printf '%s\n' "$report" |
+        sed -n 's/^[[:space:]]*VAProfile\(H264\|HEVC\|AV1\)[A-Za-z0-9_]*[[:space:]]*:[[:space:]]*VAEntrypointEncSlice.*/\1/p' |
+        sort -u | tr '\n' ' ')
+    case "$codecs" in
+        *HEVC*) ok "VA-API encoders: $codecs" ;;
+        "")
+            fail "VA-API has no H.264/HEVC/AV1 encoder on $RENDER_NODE"
+            fix "install the full driver (some distributions ship Mesa without HEVC/H.264 encoding)"
+            ;;
+        *) warn "VA-API encoders: $codecs(HEVC, the default codec, is missing)" ;;
+    esac
+}
+
+# check_vrpath FILE LABEL
+check_vrpath() {
+    local file=$1 label=$2 listing first
+    if [ ! -f "$file" ]; then
+        fail "$label: $file does not exist, games cannot find SnailXR"
+        fix "$INSTALLER --register-only"
+        return
+    fi
+    if ! listing=$(sx_vr_list "$file"); then
+        fail "$label: $file is not valid JSON"
+        fix "move it aside and run: $INSTALLER --register-only"
+        return
+    fi
+    first=$(printf '%s\n' "$listing" | head -n 1)
+    if [ -n "$first" ] && sx_vr_same "$first" "$SX_RUNTIME_ENTRY"; then
+        ok "$label: SnailXR is the OpenVR runtime"
+    else
+        fail "$label: the OpenVR runtime is '$(sx_json_decode "$first")', not SnailXR"
+        fix "$INSTALLER --register-only   (SteamVR takes it back when it starts)"
+    fi
+}
+
+check_openvr() {
+    section "OpenVR runtime"
+    if [ ! -f "$SX_RUNTIME_ENTRY/bin/linux64/vrclient.so" ]; then
+        fail "$SX_RUNTIME_ENTRY/bin/linux64/vrclient.so is missing"
+        fix "run install.sh again"
+    fi
+    check_vrpath "$SX_OPENVR_FILE" "Steam/Proton"
+    if sx_flatpak_steam_present; then
+        warn "Steam from Flathub detected: experimental, never tested with SnailXR"
+        check_vrpath "$SX_FLATPAK_HOME/.config/openvr/openvrpaths.vrpath" "Flatpak Steam"
+        if [ -f "$SX_FLATPAK_HOME/config/openvr/openvrpaths.vrpath" ]; then
+            check_vrpath "$SX_FLATPAK_HOME/config/openvr/openvrpaths.vrpath" "Flatpak Steam (config)"
+        fi
+    fi
+    if [ -n "${VR_OVERRIDE:-}" ]; then
+        warn "VR_OVERRIDE is set to $VR_OVERRIDE and wins over the registration"
+    fi
+}
+
+check_network() {
+    section "Network"
+    note "SnailXR uses UDP 39450 (discovery), TCP 39451 (control) and UDP 39452 (video)"
+    if sx_have ss; then
+        local udp tcp port busy=""
+        udp=$(ss -H -lun 2>/dev/null || true)
+        tcp=$(ss -H -ltn 2>/dev/null || true)
+        if printf '%s\n' "$tcp" | grep -Eq '[:.]39451[[:space:]]'; then
+            ok "a server is listening on TCP 39451"
+        else
+            for port in 39450 39452; do
+                if printf '%s\n' "$udp" | grep -Eq "[:.]$port[[:space:]]"; then
+                    busy="$busy $port"
+                fi
+            done
+            if [ -n "$busy" ]; then
+                warn "UDP port(s)$busy already in use by another program"
+                fix "find it with: ss -lunp"
+            else
+                note "nothing is listening on TCP 39451 (the server is not running)"
+            fi
+        fi
+    fi
+
+    local firewall=0 ports
+    if [ -r "$SX_SYSCONF/ufw/ufw.conf" ] && grep -qi '^ENABLED=yes' "$SX_SYSCONF/ufw/ufw.conf"; then
+        firewall=1
+        if [ -r "$SX_SYSCONF/ufw/user.rules" ] &&
+            grep -q 39450 "$SX_SYSCONF/ufw/user.rules" &&
+            grep -q 39451 "$SX_SYSCONF/ufw/user.rules" &&
+            grep -q 39452 "$SX_SYSCONF/ufw/user.rules"; then
+            ok "ufw is enabled and has rules mentioning the three ports"
+        else
+            warn "ufw is enabled; cannot confirm that the ports are open (check: sudo ufw status)"
+            fix "sudo ufw allow from <your LAN, e.g. 192.168.0.0/24> to any port 39450,39452 proto udp"
+            fix "sudo ufw allow from <your LAN> to any port 39451 proto tcp"
+        fi
+    fi
+    if sx_have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+        firewall=1
+        if ports=$(firewall-cmd --list-ports 2>/dev/null); then
+            if [[ $ports == *39450/udp* && $ports == *39451/tcp* && $ports == *39452/udp* ]]; then
+                ok "firewalld allows the three ports in the default zone"
+            else
+                warn "firewalld is running and the default zone does not list all three ports"
+                fix "sudo firewall-cmd --permanent --add-port=39450/udp --add-port=39451/tcp --add-port=39452/udp && sudo firewall-cmd --reload"
+            fi
+        else
+            warn "firewalld is running; its rules cannot be read without privileges"
+            fix "check: sudo firewall-cmd --list-all"
+        fi
+    fi
+    if [ "$firewall" -eq 0 ]; then
+        note "no active ufw or firewalld found (nftables/iptables rules are not checked)"
+    fi
+
+    local wmem
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    if [ "$wmem" -gt 0 ] && [ "$wmem" -lt 8388608 ]; then
+        note "net.core.wmem_max is $wmem; if the server warns about the send buffer:"
+        note "  sudo sysctl -w net.core.wmem_max=8388608"
+    fi
+}
+
+check_uinput() {
+    section "Mouse and keyboard from VR (/dev/uinput)"
+    if [ ! -e "$SX_DEV/uinput" ]; then
+        warn "$SX_DEV/uinput does not exist: you cannot control the PC from VR"
+        fix "$INSTALLER --with-uinput-rule"
+    elif [ -w "$SX_DEV/uinput" ]; then
+        ok "$SX_DEV/uinput is writable"
+    else
+        warn "no write access to $SX_DEV/uinput: you cannot control the PC from VR"
+        fix "$INSTALLER --with-uinput-rule"
+    fi
+}
+
+check_capture() {
+    section "Desktop capture helper (PC monitor inside VR)"
+    local helper=$SX_CAPTURE_PREFIX/snail-capture capabilities socket getcap_bin
+    if [ ! -x "$helper" ]; then
+        note "not installed (optional): $INSTALLER --with-capture"
+        return
+    fi
+    capabilities=""
+    if getcap_bin=$(sx_find_sbin getcap); then
+        capabilities=$("$getcap_bin" "$helper" 2>/dev/null || true)
+        case "$capabilities" in
+            *cap_sys_admin*) ok "$helper has cap_sys_admin" ;;
+            *)
+                fail "$helper lacks cap_sys_admin"
+                fix "$INSTALLER --with-capture"
+                ;;
+        esac
+    else
+        warn "getcap not found: cannot check the capability"
+    fi
+    if [ -f "$CURRENT/bin/snail-capture" ] && ! cmp -s "$helper" "$CURRENT/bin/snail-capture"; then
+        warn "the helper differs from the installed release"
+        fix "$INSTALLER --with-capture"
+    fi
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        socket=$XDG_RUNTIME_DIR/snailxr/capture.sock
+    else
+        socket=$SX_IPC_DIR/capture.sock
+    fi
+    if [ -S "$socket" ]; then
+        ok "helper socket present: $socket"
+    else
+        warn "the helper is not running (no $socket)"
+        fix "systemctl --user start snailxr-capture   (or run: $helper serve)"
+    fi
+}
+
+check_audio() {
+    section "Audio"
+    if ! sx_have pactl; then
+        fail "pactl not found: no audio or microphone"
+        fix "Arch: libpulse; Debian/Ubuntu: pulseaudio-utils; Fedora: pulseaudio-utils"
+        return
+    fi
+    if pactl info >/dev/null 2>&1; then
+        ok "pactl can reach the sound server"
+    else
+        warn "pactl cannot reach the sound server (PipeWire-Pulse or PulseAudio)"
+        fix "run this from your desktop session; with PipeWire install pipewire-pulse"
+    fi
+    sx_has_lib libpulse-simple.so.0 || {
+        fail "libpulse-simple.so.0 not found"
+        fix "install the PulseAudio client library (libpulse / libpulse0)"
+    }
+    if ! sx_have ffmpeg; then
+        note "ffmpeg not installed: saved clips are .mov instead of .mp4"
+    fi
+}
+
+check_service() {
+    section "Service"
+    if [ ! -f "$SX_UNIT_DIR/snailxr.service" ] &&
+        ! { sx_have systemctl && systemctl --user cat snailxr.service >/dev/null 2>&1; }; then
+        note "no snailxr.service; start the server by hand: $CURRENT/bin/snail-server serve"
+        return
+    fi
+    if ! sx_have systemctl; then
+        warn "systemctl not found"
+        return
+    fi
+    local active enabled
+    active=$(systemctl --user is-active snailxr.service 2>/dev/null)
+    enabled=$(systemctl --user is-enabled snailxr.service 2>/dev/null)
+    case "$active" in
+        active) ok "snailxr.service is running (enabled: ${enabled:-no})" ;;
+        failed)
+            fail "snailxr.service failed"
+            fix "journalctl --user -u snailxr -n 50"
+            ;;
+        *)
+            warn "snailxr.service is not running (state: ${active:-unknown})"
+            fix "systemctl --user start snailxr"
+            ;;
+    esac
+    note "pairing code and logs: journalctl --user -u snailxr -f"
+}
+
+printf 'SnailXR doctor\n'
+check_installation
+check_gpu
+check_encoder
+check_openvr
+check_network
+check_uinput
+check_capture
+check_audio
+check_service
+printf '\n%d failure(s), %d warning(s)\n' "$FAILURES" "$WARNINGS"
+[ "$FAILURES" -eq 0 ]

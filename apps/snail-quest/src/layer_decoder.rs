@@ -21,6 +21,15 @@ const KEY_HEIGHT: &CStr = c"height";
 const KEY_MAX_INPUT_SIZE: &CStr = c"max-input-size";
 const KEY_LOW_LATENCY: &CStr = c"low-latency";
 const KEY_QTI_LOW_LATENCY: &CStr = c"vendor.qti-ext-dec-low-latency.enable";
+/// `MediaFormat.KEY_PRIORITY`: 0 = realtime. Best effort let the vendor
+/// scheduler delay layer frames behind the VR stream (visible judder).
+const KEY_PRIORITY: &CStr = c"priority";
+const REALTIME_PRIORITY: i32 = 0;
+/// PTS step between layer frames (one 120 Hz frame). `msm_vidc` derives the
+/// session frame rate from timestamp deltas and admits sessions against the
+/// summed macroblock rate; the former 1 ms step looked like 1000 fps and
+/// pushed the decoder past its budget.
+const LAYER_PTS_STEP_US: u64 = 8_333;
 /// Largest encoded layer frame accepted.
 const MAX_INPUT_BYTES: i32 = 2 * 1024 * 1024;
 /// How long a frame may wait for a free codec input buffer.
@@ -35,6 +44,10 @@ const ACTIVE_TAIL: Duration = Duration::from_millis(250);
 const KEYFRAME_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// Pause after a codec failure before trying again.
 const ERROR_BACKOFF: Duration = Duration::from_millis(250);
+/// Consecutive open/decode failures before declaring the native layer unavailable.
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Max time to wait for a freshly opened layer decoder to output its first frame.
+const FIRST_FRAME_WATCHDOG: Duration = Duration::from_millis(3500);
 
 /// The running decoder thread.
 pub(crate) struct LayerDecoderThread {
@@ -92,6 +105,7 @@ impl Drop for ActiveDecoderGuard<'_> {
 
 fn run(link: &DesktopLayerLink) {
     log::info!("SnailXR desktop layer decoder thread started");
+    let mut consecutive_failures = 0_u32;
     while !link.is_stopping() {
         let Some(target) = link.wait_for_target(Duration::from_millis(200)) else {
             continue;
@@ -120,7 +134,18 @@ fn run(link: &DesktopLayerLink) {
             }
         };
         if failed {
-            link.wait_backoff(ERROR_BACKOFF);
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                log::warn!(
+                    "SnailXR desktop layer failed {consecutive_failures} times; falling back to PC compositing"
+                );
+                link.mark_unavailable();
+                consecutive_failures = 0;
+            } else {
+                link.wait_backoff(ERROR_BACKOFF);
+            }
+        } else {
+            consecutive_failures = 0;
         }
     }
     log::info!(
@@ -135,10 +160,20 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
     let revision = target.stream.config_revision;
     let mut awaiting_keyframe = true;
     let mut in_flight = 0_u64;
+    let opened_at = Instant::now();
+    let mut rendered_any = false;
     let mut last_input_at = Instant::now();
     let mut last_kf_req_at = Instant::now();
     let mut last_log = Instant::now();
     loop {
+        if !rendered_any && opened_at.elapsed() >= FIRST_FRAME_WATCHDOG {
+            log::warn!(
+                "SnailXR desktop layer rendered no frame within {} ms; falling back to PC compositing",
+                FIRST_FRAME_WATCHDOG.as_millis()
+            );
+            link.mark_unavailable();
+            return false;
+        }
         let wait = if in_flight > 0 || last_input_at.elapsed() < ACTIVE_TAIL {
             ACTIVE_IDLE_WAIT
         } else {
@@ -191,6 +226,7 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
         match codec.render_ready() {
             Ok(rendered) => {
                 if rendered > 0 {
+                    rendered_any = true;
                     in_flight = in_flight.saturating_sub(rendered);
                     link.rendered_batch(revision, rendered);
                 }
@@ -217,6 +253,18 @@ struct Codec {
 
 impl Codec {
     fn open(target: &DecoderTarget) -> Result<Self, String> {
+        match Self::open_with_hints(target, true) {
+            Ok(codec) => Ok(codec),
+            Err(first_err) => {
+                log::warn!(
+                    "SnailXR desktop layer low-latency open failed ({first_err}); retrying without low-latency hints"
+                );
+                Self::open_with_hints(target, false)
+            }
+        }
+    }
+
+    fn open_with_hints(target: &DecoderTarget, low_latency: bool) -> Result<Self, String> {
         let mime: &CStr = match target.stream.codec {
             VideoCodec::Avc => c"video/avc",
             VideoCodec::Hevc => c"video/hevc",
@@ -233,8 +281,11 @@ impl Codec {
             ndk_sys::AMediaFormat_setInt32(f, KEY_WIDTH.as_ptr(), width);
             ndk_sys::AMediaFormat_setInt32(f, KEY_HEIGHT.as_ptr(), height);
             ndk_sys::AMediaFormat_setInt32(f, KEY_MAX_INPUT_SIZE.as_ptr(), MAX_INPUT_BYTES);
-            ndk_sys::AMediaFormat_setInt32(f, KEY_LOW_LATENCY.as_ptr(), 1);
-            ndk_sys::AMediaFormat_setInt32(f, KEY_QTI_LOW_LATENCY.as_ptr(), 1);
+            ndk_sys::AMediaFormat_setInt32(f, KEY_PRIORITY.as_ptr(), REALTIME_PRIORITY);
+            if low_latency {
+                ndk_sys::AMediaFormat_setInt32(f, KEY_LOW_LATENCY.as_ptr(), 1);
+                ndk_sys::AMediaFormat_setInt32(f, KEY_QTI_LOW_LATENCY.as_ptr(), 1);
+            }
         }
         // SAFETY: permanent MIME string; checked for null.
         let codec =
@@ -315,7 +366,7 @@ impl Codec {
             std::ptr::copy_nonoverlapping(frame.bytes.as_ptr(), buffer, frame.bytes.len());
         }
         let pts = self.next_pts_us;
-        self.next_pts_us = self.next_pts_us.saturating_add(1_000);
+        self.next_pts_us = self.next_pts_us.saturating_add(LAYER_PTS_STEP_US);
         // SAFETY: queues the filled buffer back to its codec.
         let status = unsafe {
             ndk_sys::AMediaCodec_queueInputBuffer(

@@ -81,6 +81,10 @@ struct State {
     keyframe_wanted: bool,
     /// Revision whose frames reached the surface, if any.
     rendered_revision: Option<u32>,
+    /// Native layer failed to initialize or decode; fall back to PC compositing.
+    unavailable: bool,
+    /// Pending fallback notification (`Some(stream_id)`) to send to the PC.
+    fallback_report_pending: Option<u32>,
     stopping: bool,
     report: LayerReport,
 }
@@ -118,7 +122,32 @@ impl DesktopLayerLink {
         state.frames.clear();
         state.keyframe_wanted = false;
         state.rendered_revision = None;
+        state.unavailable = false;
+        state.fallback_report_pending = None;
         self.changed(state);
+    }
+
+    /// Marks the native layer as unusable for the remainder of the session and
+    /// schedules a `UnavailableFallback` status report to the PC.
+    pub(crate) fn mark_unavailable(&self) {
+        let mut state = self.lock();
+        if state.unavailable {
+            return;
+        }
+        state.unavailable = true;
+        state.frames.clear();
+        state.keyframe_wanted = false;
+        state.rendered_revision = None;
+        state.fallback_report_pending = Some(state.stream.map_or(0, |stream| stream.stream_id));
+        self.changed(state);
+    }
+
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.lock().unavailable
+    }
+
+    pub(crate) fn take_fallback_report(&self) -> Option<u32> {
+        self.lock().fallback_report_pending.take()
     }
 
     pub(crate) fn available(&self) -> bool {
@@ -182,6 +211,9 @@ impl DesktopLayerLink {
     /// Size of the surface the layer stream needs, while one runs.
     pub(crate) fn wanted_surface(&self) -> Option<(u32, u32)> {
         let state = self.lock();
+        if state.unavailable {
+            return None;
+        }
         state.stream.map(|stream| (stream.width, stream.height))
     }
 
@@ -233,6 +265,9 @@ impl DesktopLayerLink {
     /// shown.
     pub(crate) fn showing(&self) -> bool {
         let state = self.lock();
+        if state.unavailable {
+            return false;
+        }
         match (state.stream, state.rendered_revision) {
             (Some(stream), Some(revision)) => stream.config_revision == revision,
             _ => false,
@@ -391,6 +426,9 @@ impl DesktopLayerLink {
 }
 
 fn target_of(state: &State) -> Option<DecoderTarget> {
+    if state.unavailable {
+        return None;
+    }
     let stream = state.stream?;
     let (window, width, height) = state.window.as_ref()?;
     (stream.width == *width && stream.height == *height).then(|| DecoderTarget {
@@ -542,5 +580,23 @@ mod tests {
         });
         assert!(link.clear_window_and_wait(Duration::from_millis(500)));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn mark_unavailable_hides_layer_and_emits_fallback_report_once() {
+        let link = DesktopLayerLink::default();
+        link.begin_session(true);
+        link.set_stream(Some(stream(1)));
+        link.rendered(1);
+        assert!(link.showing());
+        assert_eq!(link.wanted_surface(), Some((1920, 1080)));
+        link.mark_unavailable();
+        assert!(link.is_unavailable());
+        assert!(!link.showing());
+        assert_eq!(link.wanted_surface(), None);
+        assert_eq!(link.take_fallback_report(), Some(7));
+        assert_eq!(link.take_fallback_report(), None);
+        link.begin_session(true);
+        assert!(!link.is_unavailable());
     }
 }

@@ -618,6 +618,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "snail-pairing"
+version = "0.1.0"
+dependencies = [
+ "snail-core",
+ "snail-protocol",
+]
+
+[[package]]
 name = "snail-protocol"
 version = "0.1.0"
 dependencies = [
@@ -637,7 +645,10 @@ dependencies = [
  "snail-codec",
  "snail-core",
  "snail-openxr-client",
+ "snail-pairing",
  "snail-protocol",
+ "snail-runtime",
+ "snail-server",
  "snail-ssw",
  "snail-telemetry",
  "snail-timing",
@@ -662,6 +673,7 @@ dependencies = [
  "snail-core",
  "snail-gpu",
  "snail-local-ipc",
+ "snail-pairing",
  "snail-protocol",
  "snail-runtime",
  "snail-ssw",

@@ -390,12 +390,83 @@ impl ClockFormat {
     }
 }
 
+/// Face glance layout of the controller watch (`watch_layout=`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WatchLayout {
+    #[default]
+    Standard,
+    Music,
+    Performance,
+    Compact,
+}
+
+impl WatchLayout {
+    pub const ALL: [Self; 4] = [
+        Self::Standard,
+        Self::Music,
+        Self::Performance,
+        Self::Compact,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Music => "music",
+            Self::Performance => "performance",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "standard" => Some(Self::Standard),
+            "music" => Some(Self::Music),
+            "performance" => Some(Self::Performance),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+}
+
+/// Active keycap layout on the virtual keyboard (`keyboard_layout=`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum KeyboardLayout {
+    #[default]
+    En,
+    Es,
+}
+
+impl KeyboardLayout {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Es => "es",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" => Some(Self::En),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn toggled(self) -> Self {
+        match self {
+            Self::En => Self::Es,
+            Self::Es => Self::En,
+        }
+    }
+}
+
 /// The controller watch (BUB-7).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WatchSettings {
     pub mode: WatchMode,
     pub hand: WatchHand,
     pub clock: ClockFormat,
+    pub layout: WatchLayout,
 }
 
 /// The desktop screen (UX-11), in decimetres so the settings stay `Eq`.
@@ -497,7 +568,7 @@ impl ServerEndpoints {
 }
 
 /// User-visible settings shared by every startup path.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QuestSettings {
     /// `None` means "not configured": the app starts without networking.
     pub server: Option<ServerEndpoints>,
@@ -527,6 +598,41 @@ pub(crate) struct QuestSettings {
     /// Hold Menu and move the left controller to drag the VR world (MB-2).
     /// Local to the headset: off means it never sends the drag bits.
     pub space_drag: bool,
+    /// In-VR desktop panel opacity percent (`25..=100`, default `100`).
+    pub vr_desktop_opacity: u8,
+    /// In-VR desktop panel uses curved cylinder surface (`false` default).
+    pub vr_desktop_curved: bool,
+    /// In-VR desktop panel grab lock (`false` default).
+    pub vr_desktop_locked: bool,
+    /// Virtual keyboard layout (`en` | `es`).
+    pub keyboard_layout: KeyboardLayout,
+}
+
+impl Default for QuestSettings {
+    fn default() -> Self {
+        Self {
+            server: None,
+            video: VideoProfile::default(),
+            optics: Optics::default(),
+            language: Language::default(),
+            menu_hold: MenuHold::default(),
+            debug: DebugFlags::default(),
+            autoconnect: AutoConnect::default(),
+            server_id: None,
+            refresh_hz: None,
+            desktop: DesktopScreen::default(),
+            same_frame_ahb: SameFrameAhb::default(),
+            watch: WatchSettings::default(),
+            appearance: Appearance::default(),
+            reduce_motion: false,
+            brightness: Brightness::default(),
+            space_drag: false,
+            vr_desktop_opacity: 100,
+            vr_desktop_curved: false,
+            vr_desktop_locked: false,
+            keyboard_layout: KeyboardLayout::default(),
+        }
+    }
 }
 
 impl QuestSettings {
@@ -671,10 +777,15 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut watch_mode = None;
     let mut watch_hand = None;
     let mut clock = None;
+    let mut watch_layout = None;
     let mut appearance = None;
     let mut reduce_motion = None;
     let mut brightness = None;
     let mut space_drag = None;
+    let mut vr_desktop_opacity = None;
+    let mut vr_desktop_curved = None;
+    let mut vr_desktop_locked = None;
+    let mut keyboard_layout = None;
     for (index, raw) in input.lines().enumerate() {
         let line_number = index + 1;
         let line = strip_comment(raw).trim();
@@ -776,6 +887,39 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value = ClockFormat::parse(value).ok_or_else(|| invalid("clock"))?;
                 set_once(&mut clock, "clock", value)?;
             }
+            "watch_layout" => {
+                let value = WatchLayout::parse(value).ok_or_else(|| invalid("watch_layout"))?;
+                set_once(&mut watch_layout, "watch_layout", value)?;
+            }
+            "vr_desktop_opacity" => {
+                let value = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| (25..=100).contains(v))
+                    .ok_or_else(|| invalid("vr_desktop_opacity"))?;
+                set_once(&mut vr_desktop_opacity, "vr_desktop_opacity", value)?;
+            }
+            "vr_desktop_curved" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("vr_desktop_curved")),
+                };
+                set_once(&mut vr_desktop_curved, "vr_desktop_curved", value)?;
+            }
+            "vr_desktop_locked" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("vr_desktop_locked")),
+                };
+                set_once(&mut vr_desktop_locked, "vr_desktop_locked", value)?;
+            }
+            "keyboard_layout" => {
+                let value =
+                    KeyboardLayout::parse(value).ok_or_else(|| invalid("keyboard_layout"))?;
+                set_once(&mut keyboard_layout, "keyboard_layout", value)?;
+            }
             "appearance" => {
                 let value = Appearance::from_key(value).ok_or_else(|| invalid("appearance"))?;
                 set_once(&mut appearance, "appearance", value)?;
@@ -846,11 +990,16 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
             mode: watch_mode.unwrap_or_default(),
             hand: watch_hand.unwrap_or_default(),
             clock: clock.unwrap_or_default(),
+            layout: watch_layout.unwrap_or_default(),
         },
         appearance: appearance.unwrap_or_default(),
         reduce_motion: reduce_motion.unwrap_or(false),
         brightness: brightness.unwrap_or_default(),
         space_drag: space_drag.unwrap_or(false),
+        vr_desktop_opacity: vr_desktop_opacity.unwrap_or(100),
+        vr_desktop_curved: vr_desktop_curved.unwrap_or(false),
+        vr_desktop_locked: vr_desktop_locked.unwrap_or(false),
+        keyboard_layout: keyboard_layout.unwrap_or_default(),
     };
     // Reject unusable endpoints now rather than at worker start.
     parsed
@@ -911,6 +1060,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             reduce_motion: false,
             brightness: Brightness::default(),
             space_drag: false,
+            ..QuestSettings::default()
         },
         file_version: 0,
         ignored_keys: Vec::new(),
@@ -972,6 +1122,27 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     }
     if watch.clock != defaults.clock {
         output.push_str(&format!("clock={}\n", watch.clock.name()));
+    }
+    if watch.layout != defaults.layout {
+        output.push_str(&format!("watch_layout={}\n", watch.layout.name()));
+    }
+    if settings.vr_desktop_opacity != 100 {
+        output.push_str(&format!(
+            "vr_desktop_opacity={}\n",
+            settings.vr_desktop_opacity.clamp(25, 100)
+        ));
+    }
+    if settings.vr_desktop_curved {
+        output.push_str("vr_desktop_curved=on\n");
+    }
+    if settings.vr_desktop_locked {
+        output.push_str("vr_desktop_locked=on\n");
+    }
+    if settings.keyboard_layout != KeyboardLayout::default() {
+        output.push_str(&format!(
+            "keyboard_layout={}\n",
+            settings.keyboard_layout.name()
+        ));
     }
     if settings.appearance != Appearance::default() {
         output.push_str(&format!("appearance={}\n", settings.appearance.key()));
@@ -1301,11 +1472,16 @@ mod tests {
                     mode: WatchMode::Always,
                     hand: WatchHand::Left,
                     clock: ClockFormat::H12,
+                    layout: WatchLayout::Performance,
                 },
                 appearance: Appearance::CreamBubbles,
                 reduce_motion: true,
                 brightness: Brightness::from_percent(35.0).unwrap(),
                 space_drag: true,
+                vr_desktop_opacity: 80,
+                vr_desktop_curved: true,
+                vr_desktop_locked: true,
+                keyboard_layout: KeyboardLayout::Es,
             },
             QuestSettings {
                 watch: WatchSettings {
@@ -1438,6 +1614,12 @@ mod tests {
             "brightness=85.5",
             "brightness=83",
             "brightness=-50",
+            "watch_layout=grid",
+            "vr_desktop_opacity=10",
+            "vr_desktop_opacity=150",
+            "vr_desktop_curved=maybe",
+            "vr_desktop_locked=maybe",
+            "keyboard_layout=fr",
             "brightness=abc",
             "space_drag=maybe",
         ] {

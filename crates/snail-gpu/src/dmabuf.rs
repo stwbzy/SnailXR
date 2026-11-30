@@ -368,7 +368,9 @@ impl ExportedDmaBufRgba {
                 gpu.0.device.destroy_image(image, None);
                 gpu.0.device.free_memory(memory, None);
             }
-            return Err(GpuError::Invalid("invalid linear canvas subresource layout"));
+            return Err(GpuError::Invalid(
+                "invalid linear canvas subresource layout",
+            ));
         }
         Ok(Self {
             gpu: gpu.clone(),
@@ -393,9 +395,15 @@ impl ExportedDmaBufRgba {
         }
         let row_bytes = self.width as usize * 4;
         let span = u64::from(self.offset)
-            .saturating_add(u64::from(self.height.saturating_sub(1)).saturating_mul(u64::from(self.stride)))
+            .saturating_add(
+                u64::from(self.height.saturating_sub(1)).saturating_mul(u64::from(self.stride)),
+            )
             .saturating_add(row_bytes as u64);
-        if usize::try_from(self.stride).ok().is_none_or(|s| s < row_bytes) || span > self.mem_size {
+        if usize::try_from(self.stride)
+            .ok()
+            .is_none_or(|s| s < row_bytes)
+            || span > self.mem_size
+        {
             return Err(GpuError::Invalid("canvas stride/size out of bounds"));
         }
         out.resize(row_bytes * self.height as usize, 0);
@@ -4267,7 +4275,13 @@ mod tests {
         assert_eq!(session.sampling_stats().last_sharpness_mille, 0);
 
         // Dark diagonal stripes, where sRGB and linear values differ the most.
-        let stripes = |x: u32, y: u32| if ((x + 2 * y) / 7).is_multiple_of(2) { 20 } else { 45 };
+        let stripes = |x: u32, y: u32| {
+            if ((x + 2 * y) / 7).is_multiple_of(2) {
+                20
+            } else {
+                45
+            }
+        };
         let _plain = register_gray(&gpu, &mut session, 2, size, unorm, stripes);
         let _srgb = register_gray(
             &gpu,
@@ -4857,6 +4871,77 @@ mod tests {
             )
             .expect("NVENC HEVC IDR must be AUD-delimited");
         }
+    }
+
+    #[test]
+    fn two_concurrent_nvenc_sessions_encode_shared_dmabuf_desktop() {
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        if !gpu.is_nvidia() || !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264) {
+            return;
+        }
+        let mut main = ZeroCopyVideoSession::open_nvenc(
+            &gpu,
+            crate::VaapiCodec::H264,
+            1280,
+            720,
+            90,
+            20_000_000,
+        )
+        .expect("main NVENC session opens");
+
+        let gpu_layer = gpu.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = ZeroCopyVideoSession::open_nvenc(
+                &gpu_layer,
+                crate::VaapiCodec::H264,
+                640,
+                360,
+                45,
+                30_000_000,
+            );
+            let _ = tx.send(res);
+        });
+        let mut layer = rx
+            .recv()
+            .expect("layer opener thread replies")
+            .expect("second concurrent NVENC session opens on RTX 3060 Ti");
+
+        let rgba = solid_rgba(640, 360, [40, 180, 240, 255]);
+        let tex = ExportedDmaBufRgba::create_and_upload(&gpu, 640, 360, &rgba).unwrap();
+        let (reg, fd_main) = tex.export_dmabuf(10).unwrap();
+        let fd_layer = fd_main.try_clone().unwrap();
+        main.register_image(&reg, fd_main).unwrap();
+        layer.register_image(&reg, fd_layer).unwrap();
+
+        let params = CompositorRenderParams {
+            desktop: Some(DesktopCompose {
+                image_id: 10,
+                source_uv: [0.0, 0.0, 1.0, 1.0],
+                cursor: None,
+            }),
+            ..CompositorRenderParams::default()
+        };
+        let (au, _) = layer
+            .compose_and_encode_composited_gop(
+                None,
+                None,
+                None,
+                None,
+                FrameId::new(1),
+                TimestampNs::new(ClockDomain::Pc, 3_000_000),
+                &params,
+                true,
+                true,
+            )
+            .expect("layer NVENC session encodes shared DMA-BUF IDR");
+        assert_eq!(
+            au.dependency,
+            snail_codec::AccessUnitDependency::Independent
+        );
+        verify_avc_bt709_vui(&au, Duration::from_secs(5)).unwrap();
     }
 
     #[test]

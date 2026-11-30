@@ -85,8 +85,10 @@ else
     mkdir -p "$IPC_DIR"
     chmod 700 "$IPC_DIR"
 
+    # headset-sim does not implement pairing.
     "$SERVER_BIN" serve --bind 127.0.0.1 --control-port 39751 --realtime-port 39752 \
         --discovery-port 39750 --ipc-dir "$IPC_DIR" --no-desktop --no-audio --no-mic --ssw auto \
+        --allow-unpaired \
         >"$TMP_DIR/serve.log" 2>&1 &
     SERVER_PID=$!
     PIDS+=("$SERVER_PID")

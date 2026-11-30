@@ -24,6 +24,9 @@ pub(crate) enum ConnectionPhase {
     /// TCP connect and protocol handshake in progress.
     #[default]
     Connecting,
+    /// The PC was reached and waits for the user to pair: no reconnection
+    /// until then. The details are in `PairingHandle`.
+    AwaitingPairing,
     /// Waiting before the next attempt; see [`ConnectionStatus::issue`].
     Retrying,
     /// Session open, first clock samples not accepted yet.
@@ -88,9 +91,11 @@ impl ConnectionIssue {
         match error {
             NetworkWorkerError::HandshakeTimeout => Self::ServerNotResponding,
             NetworkWorkerError::InvalidServerHello
+            | NetworkWorkerError::InvalidPairingMessage
             | NetworkWorkerError::MissingServerTrackingCapability => Self::IncompatibleServer,
             NetworkWorkerError::PeerTimedOut => Self::ConnectionLost,
             NetworkWorkerError::PeerDisconnected
+            | NetworkWorkerError::ClosedBeforeResult
             | NetworkWorkerError::Transport(TransportError::ConnectionClosed) => {
                 Self::ServerClosedSession
             }
@@ -163,6 +168,9 @@ impl ConnectionStatus {
         match (&self.phase, &self.issue) {
             (ConnectionPhase::Idle, _) => "Not connected: choose a PC in the menu".to_owned(),
             (ConnectionPhase::Connecting, _) => format!("Connecting to {server}…"),
+            (ConnectionPhase::AwaitingPairing, _) => {
+                format!("{server} needs pairing: open the menu (hold B)")
+            }
             (ConnectionPhase::Retrying, Some(issue)) => {
                 format!("Cannot connect to {server}: {issue}. Retrying…")
             }
@@ -254,7 +262,14 @@ impl ConnectionStatusHandle {
 
 struct TargetShared {
     revision: AtomicU64,
-    target: Mutex<Option<ServerEndpoints>>,
+    target: Mutex<Target>,
+}
+
+#[derive(Default)]
+struct Target {
+    endpoints: Option<ServerEndpoints>,
+    /// Discovery's `server_id` of that PC, for the pairing anti-downgrade.
+    server_id: Option<[u8; 16]>,
 }
 
 /// The PC the network worker connects to (UX-9). The menu changes it; the
@@ -271,7 +286,10 @@ impl ServerTargetHandle {
         Self {
             shared: Arc::new(TargetShared {
                 revision: AtomicU64::new(0),
-                target: Mutex::new(target.filter(|endpoints| endpoints.is_usable())),
+                target: Mutex::new(Target {
+                    endpoints: target.filter(|endpoints| endpoints.is_usable()),
+                    server_id: None,
+                }),
             }),
         }
     }
@@ -284,25 +302,46 @@ impl ServerTargetHandle {
     /// Revision and target read together.
     pub(crate) fn get(&self) -> (u64, Option<ServerEndpoints>) {
         let target = self.lock();
-        (self.revision(), *target)
+        (self.revision(), target.endpoints)
+    }
+
+    /// The `server_id` announced for the current target, if known.
+    pub(crate) fn server_id(&self) -> Option<[u8; 16]> {
+        self.lock().server_id
     }
 
     /// Points the worker at `target`. Returns false when nothing changed or
     /// the endpoints cannot be connected to (unspecified IP or port 0).
     pub(crate) fn set(&self, target: Option<ServerEndpoints>) -> bool {
+        self.set_with_id(target, None)
+    }
+
+    /// [`Self::set`] with the `server_id` discovery announced for that PC,
+    /// both seen at once by the worker.
+    pub(crate) fn set_with_id(
+        &self,
+        target: Option<ServerEndpoints>,
+        server_id: Option<[u8; 16]>,
+    ) -> bool {
         if target.is_some_and(|endpoints| !endpoints.is_usable()) {
             return false;
         }
         let mut current = self.lock();
-        if *current == target {
+        if current.endpoints == target {
+            if server_id.is_some() {
+                current.server_id = server_id;
+            }
             return false;
         }
-        *current = target;
+        *current = Target {
+            endpoints: target,
+            server_id,
+        };
         self.shared.revision.fetch_add(1, Ordering::Release);
         true
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ServerEndpoints>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Target> {
         self.shared
             .target
             .lock()

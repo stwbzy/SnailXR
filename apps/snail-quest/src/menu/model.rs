@@ -18,6 +18,7 @@ use snail_ui::{Appearance, Language, TextId, ToastKind};
 use super::screen::MenuStatus;
 use crate::connection::ConnectionPhase;
 use crate::discovery::DiscoveredServer;
+use crate::pairing::{PairingCommand, PairingPhase, PairingView};
 use crate::remote_settings::RemoteSettings;
 use crate::settings::{
     Brightness, ClockFormat, MenuHold, ServerEndpoints, WatchHand, WatchMode, WatchSettings,
@@ -477,6 +478,7 @@ pub(crate) struct MenuModel {
     pub watch_mode: usize,
     pub watch_hand: usize,
     pub clock: usize,
+    pub watch_layout: usize,
     /// The drops stop floating and bouncing (HUD-8).
     pub reduce_motion: bool,
     /// VR brightness in percent, 20–100 (brightness plan).
@@ -484,6 +486,51 @@ pub(crate) struct MenuModel {
     /// The brightness changed and is not saved yet: it is saved once the
     /// trigger dragging the slider is released.
     pub brightness_unsaved: bool,
+    pub pairing: PairingModel,
+}
+
+/// The pairing flow of the current PC as the menu shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PairingModel {
+    /// What the network worker published.
+    pub view: PairingView,
+    /// Digits of the code typed so far.
+    pub code: String,
+    /// «Other PCs»: the user left the pairing page.
+    pub dismissed: bool,
+    /// «Forget this PC» was pressed once and waits for the second press.
+    pub confirm_forget: bool,
+}
+
+impl PairingModel {
+    /// Takes the worker's new view. Returns whether anything changed.
+    pub(crate) fn update(&mut self, view: PairingView) -> bool {
+        if view == self.view {
+            return false;
+        }
+        if view.prompt != self.view.prompt {
+            // A new reason to bother the user.
+            self.dismissed = false;
+            self.code.clear();
+        }
+        if view.phase != self.view.phase {
+            self.confirm_forget = false;
+            // The digits stay only while they are being typed or checked.
+            if !matches!(
+                view.phase,
+                PairingPhase::EnterCode(None) | PairingPhase::Submitting
+            ) {
+                self.code.clear();
+            }
+        }
+        self.view = view;
+        true
+    }
+
+    /// The pairing page takes the place of the PC page.
+    pub(crate) fn page_open(&self) -> bool {
+        !self.dismissed && self.view.phase.needs_attention()
+    }
 }
 
 /// The Desktop page (UX-11): the PC's monitors and the screen's shape.
@@ -516,9 +563,11 @@ impl Default for MenuModel {
             watch_mode: 0,
             watch_hand: 0,
             clock: 0,
+            watch_layout: 0,
             reduce_motion: false,
             brightness: Brightness::default().percent(),
             brightness_unsaved: false,
+            pairing: PairingModel::default(),
         }
         .with_watch(WatchSettings::default())
     }
@@ -566,6 +615,10 @@ impl MenuModel {
                 .get(self.clock)
                 .copied()
                 .unwrap_or(defaults.clock),
+            layout: crate::settings::WatchLayout::ALL
+                .get(self.watch_layout)
+                .copied()
+                .unwrap_or(defaults.layout),
         }
     }
 
@@ -575,6 +628,11 @@ impl MenuModel {
         self.watch_mode = index(WatchMode::ALL.iter().position(|m| *m == watch.mode));
         self.watch_hand = index(WatchHand::ALL.iter().position(|h| *h == watch.hand));
         self.clock = index(ClockFormat::ALL.iter().position(|c| *c == watch.clock));
+        self.watch_layout = index(
+            crate::settings::WatchLayout::ALL
+                .iter()
+                .position(|l| *l == watch.layout),
+        );
         self
     }
 
@@ -614,6 +672,8 @@ pub(crate) struct ScreenActions {
     pub toggle_vr_desktop: bool,
     /// Toggle the virtual keyboard anchored below the desktop screen (`KEYBOARD_V1`).
     pub toggle_keyboard: bool,
+    /// What the user asked of the pairing flow.
+    pub pairing: Option<PairingCommand>,
 }
 
 #[cfg(test)]
@@ -625,6 +685,7 @@ mod tests {
 
     use super::*;
     use crate::connection::ConnectionStatus;
+    use crate::pairing::PairingError;
     use crate::remote_settings::{PendingUpdate, RemoteSnapshot, UpdateResult};
 
     fn descriptor(id: SettingId, value: SettingValue, range: SettingRange) -> SettingDescriptor {
@@ -868,5 +929,44 @@ mod tests {
         assert_eq!(samples[0], Some(10.0), "the ten oldest fell off");
         assert_eq!(samples.last(), Some(&Some(99.0)));
         assert_eq!(samples[4], None, "gaps stay where they were");
+    }
+
+    #[test]
+    fn the_typed_code_and_confirmations_do_not_outlive_their_state() {
+        let view = |phase, prompt| PairingView {
+            phase,
+            stored: false,
+            prompt,
+        };
+        let mut pairing = PairingModel::default();
+        assert!(!pairing.page_open());
+
+        assert!(pairing.update(view(PairingPhase::Required(None), 1)));
+        assert!(pairing.page_open());
+        assert!(!pairing.update(view(PairingPhase::Required(None), 1)));
+        pairing.dismissed = true;
+        assert!(!pairing.page_open());
+        // The same request stays dismissed; a new one shows again.
+        pairing.update(view(PairingPhase::Requesting, 1));
+        assert!(!pairing.page_open());
+        pairing.update(view(PairingPhase::Required(None), 2));
+        assert!(pairing.page_open());
+
+        pairing.update(view(PairingPhase::EnterCode(None), 2));
+        pairing.code = "4071".into();
+        // Kept while it is checked.
+        pairing.update(view(PairingPhase::Submitting, 2));
+        assert_eq!(pairing.code, "4071");
+        // Wrong: typed again from the start.
+        pairing.update(view(
+            PairingPhase::EnterCode(Some(PairingError::WrongCode)),
+            2,
+        ));
+        assert_eq!(pairing.code, "");
+
+        pairing.confirm_forget = true;
+        pairing.update(view(PairingPhase::Paired, 2));
+        assert!(!pairing.confirm_forget);
+        assert!(!pairing.page_open());
     }
 }

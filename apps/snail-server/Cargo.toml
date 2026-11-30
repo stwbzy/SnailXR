@@ -13,6 +13,7 @@ snail-codec = { path = "../../crates/snail-codec" }
 snail-core = { path = "../../crates/snail-core" }
 snail-gpu = { path = "../../crates/snail-gpu" }
 snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-pairing = { path = "../../crates/snail-pairing" }
 snail-protocol = { path = "../../crates/snail-protocol" }
 snail-runtime = { path = "../../crates/snail-runtime" }
 snail-ssw = { path = "../../crates/snail-ssw" }

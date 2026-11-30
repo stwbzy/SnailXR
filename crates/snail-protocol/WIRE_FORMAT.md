@@ -29,6 +29,8 @@ v0.5. v0.6 adds no message tag. v0.7 adds `SettingsQuery=18`,
 `SourceList=22`, `SourceSelect=23`, `PointerMotion=24`, `PointerButton=25`,
 `PointerScroll=26`, `PairingChallenge=27` and `PairingResponse=28`
 ([RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIATION-SETTINGS-DESKTOP.md));
+`PairingResult=39` completes the v0.7 pairing exchange (added before any build
+advertised `PAIRING_V1`);
 see "v0.7 settings, desktop, pointer and pairing" below. v0.8 adds
 `MotionFieldChunk=29` and `SswTelemetry=30`
 ([RFC-0007](../../docs/rfcs/RFC-0007-SYNCHRONOUS-SPACEWARP.md)); see "v0.8 SSW
@@ -321,14 +323,54 @@ Window IDs are only valid during the current session.
 | PointerButton | TCP | control sequence, button `u8` (`Left=0`, `Right=1`, `Middle=2`), pressed `u8` (0 or 1) | 6 |
 | PointerScroll | TCP | control sequence, dx `f32`, dy `f32` (finite wheel notches; positive right/down) | 12 |
 
-The PC ignores the pointer until pairing succeeded.
+A server that requires pairing ends the session before any pointer message when
+pairing fails. A server that allows headsets without `PAIRING_V1` does not
+advertise nor accept the pointer for them.
 
 ### Pairing (`PAIRING_V1`)
 
-| Message | Ordered payload fields | Size |
-| --- | --- | ---: |
-| PairingChallenge | control sequence, nonce `[u8;16]`, server ID `[u8;16]` | 36 |
-| PairingResponse | control sequence, client ID `[u8;16]`, MAC `[u8;32]` | 52 |
+| Message | Direction | Ordered payload fields | Size |
+| --- | --- | --- | ---: |
+| PairingChallenge | PC → headset | control sequence, nonce `[u8;16]`, server ID `[u8;16]` | 36 |
+| PairingResponse | headset → PC | control sequence, client ID `[u8;16]` (nonzero), kind `u8`, client nonce `[u8;16]`, MAC `[u8;32]` | 69 |
+| PairingResult | PC → headset | control sequence, status `u8`, retry after seconds `u16`, server proof `[u8;32]`, wrapped secret `[u8;32]` | 71 |
+
+Pairing runs on TCP right after `ServerHello`, only when both hellos carried
+`PAIRING_V1`: one challenge, one response, one result. The server echoes the
+response sequence in its result.
+
+Kind: `Authenticate=0`, `RequestCode=1`, `SubmitCode=2`. `RequestCode` carries
+an all-zero MAC.
+
+| Status | Value | `retry_after` | `server_proof` | `wrapped_secret` | Connection |
+| --- | ---: | --- | --- | --- | --- |
+| `Authenticated` | 0 | 0 | set | zero | session continues |
+| `Paired` | 1 | 0 | set | set | session continues |
+| `NotPaired` | 2 | 0 | zero | zero | server closes |
+| `CodeShown` | 3 | 0 | zero | zero | server closes |
+| `WrongCode` | 4 | 0 | zero | zero | server closes |
+| `Locked` | 5 | nonzero | zero | zero | server closes |
+
+The codec rejects unknown kinds and statuses, a zero client ID, a `RequestCode`
+with a MAC, and any unused result field that is not zero.
+
+The MACs are HMAC-SHA256 over
+`T = nonce ‖ session ID (16 bytes, as in the envelope) ‖ client ID ‖ client nonce`
+(64 bytes), with ASCII labels and no terminator. `code_key =
+HMAC(code, "snailxr-pair-key" ‖ server ID)`, where `code` is the 4 ASCII digits
+shown by the PC.
+
+| Value | Definition |
+| --- | --- |
+| `Authenticate` MAC | `HMAC(secret, "snailxr-auth-client" ‖ T)` |
+| `Authenticated` proof | `HMAC(secret, "snailxr-auth-server" ‖ T)` |
+| `SubmitCode` MAC | `HMAC(code_key, "snailxr-pair-client" ‖ T)` |
+| `wrapped_secret` | `secret XOR HMAC(code_key, "snailxr-pair-wrap" ‖ T)` |
+| `Paired` proof | `HMAC(code_key, "snailxr-pair-server" ‖ T ‖ wrapped_secret)` |
+
+The headset must verify the proof before it trusts the server or stores the
+secret. `crates/snail-pairing` implements the exchange and holds fixed vectors
+of these values.
 
 ### Reliable frame size
 

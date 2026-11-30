@@ -2129,6 +2129,7 @@ where
     extensions.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
     extensions.khr_composition_layer_color_scale_bias =
         available.khr_composition_layer_color_scale_bias;
+    extensions.fb_composition_layer_settings = available.fb_composition_layer_settings;
     extensions.khr_android_surface_swapchain = available.khr_android_surface_swapchain;
 
     let instance = create_android_instance(&entry, &app, &extensions)?;
@@ -2339,14 +2340,16 @@ where
         desktop_layer::DesktopLayer::create(&vulkan, format, decoded_blit_filter)?;
     let cylinder_available = available.khr_composition_layer_cylinder;
     let fade_available = available.khr_composition_layer_color_scale_bias;
+    let layer_settings_available = available.fb_composition_layer_settings;
     let surface_swapchain_available = available.khr_android_surface_swapchain;
     log::info!(
-        "UX-11 desktop layer: cylinder={cylinder_available} fade={fade_available} surface_swapchain={surface_swapchain_available}"
+        "UX-11 desktop layer: cylinder={cylinder_available} fade={fade_available} layer_settings={layer_settings_available} surface_swapchain={surface_swapchain_available}"
     );
     let application_vm = app.vm_as_ptr();
     let mut surface_layer: Option<surface_layer::SurfaceLayer> = None;
     // A refused size is not retried every frame.
     let mut surface_layer_refused: Option<(u32, u32)> = None;
+    let mut last_surface_curved: Option<bool> = None;
     let mut presenting_desktop = false;
     let mut presentation_changed_at = Instant::now();
     let mut desktop_anchor: Option<crate::RigidPose> = None;
@@ -2372,6 +2375,7 @@ where
     let mut last_remote_synthetic = None;
     let mut last_decoded_remote_frame_id = None;
 
+    let mut current_optics: Option<snail_core::HeadsetOptics> = None;
     let loop_result = (|| -> Result<(), BootstrapError> {
         'application: loop {
             let timeout = if lifecycle.is_running() {
@@ -2619,6 +2623,7 @@ where
                                 log::error!("SnailXR surface layer unavailable: {error}");
                                 surface_layer_refused = Some((width, height));
                                 overlay.surface_layer_destroyed();
+                                overlay.surface_layer_unavailable();
                             }
                         }
                     }
@@ -2736,6 +2741,40 @@ where
                 sequence.end_frame_without_image()?;
                 report.frames_skipped = report.frames_skipped.saturating_add(1);
                 continue;
+            }
+            if located_views.len() >= 2 {
+                let l = located_views[0];
+                let r = located_views[1];
+                let dx = r.pose.position.x - l.pose.position.x;
+                let dy = r.pose.position.y - l.pose.position.y;
+                let dz = r.pose.position.z - l.pose.position.z;
+                let live_optics = snail_core::HeadsetOptics {
+                    ipd_meters: (dx * dx + dy * dy + dz * dz).sqrt(),
+                    left_fov_rad: [
+                        l.fov.angle_left,
+                        l.fov.angle_right,
+                        l.fov.angle_up,
+                        l.fov.angle_down,
+                    ],
+                    right_fov_rad: [
+                        r.fov.angle_left,
+                        r.fov.angle_right,
+                        r.fov.angle_up,
+                        r.fov.angle_down,
+                    ],
+                };
+                if live_optics.is_valid()
+                    && current_optics.is_none_or(|prev| live_optics.significantly_differs(&prev))
+                {
+                    log::info!(
+                        "Quest OpenXR live optics: ipd={:.2}mm left_fov={:?} right_fov={:?}",
+                        live_optics.ipd_meters * 1000.0,
+                        live_optics.left_fov_rad,
+                        live_optics.right_fov_rad,
+                    );
+                    current_optics = Some(live_optics);
+                    overlay.on_headset_optics(live_optics);
+                }
             }
 
             // The native producer/GPU can complete while xrWaitFrame paces us.
@@ -2904,12 +2943,29 @@ where
                         .iter()
                         .map(|quad| quad_color_scale_bias(quad, fade_available))
                         .collect();
+                let quad_settings: Vec<Option<xr::sys::CompositionLayerSettingsFB>> =
+                    submittable_quads
+                        .iter()
+                        .zip(quad_biases.iter())
+                        .map(|(quad, bias)| {
+                            ui_quad_layer_settings(quad, bias.as_ref(), layer_settings_available)
+                        })
+                        .collect();
+                let fg_quad_settings: Vec<Option<xr::sys::CompositionLayerSettingsFB>> =
+                    submittable_fg_quads
+                        .iter()
+                        .zip(fg_quad_biases.iter())
+                        .map(|(quad, bias)| {
+                            ui_quad_layer_settings(quad, bias.as_ref(), layer_settings_available)
+                        })
+                        .collect();
                 let quads = prepare_overlay_quads(
                     &submittable_quads,
                     &overlay_layers,
                     &overlay_specs,
                     &local_space,
                     &quad_biases,
+                    &quad_settings,
                 );
                 let fg_quads = prepare_overlay_quads(
                     &submittable_fg_quads,
@@ -2917,6 +2973,7 @@ where
                     &overlay_specs,
                     &local_space,
                     &fg_quad_biases,
+                    &fg_quad_settings,
                 );
                 let mut layout = overlay_output.desktop_layout;
                 layout.curved &= cylinder_available;
@@ -2938,6 +2995,11 @@ where
                         )
                     },
                 );
+                let desktop_settings = (layer_settings_available && shape.is_some())
+                    .then(|| layer_settings_chain(fade_next, true));
+                let desktop_next = desktop_settings.as_ref().map_or(fade_next, |entry| {
+                    (entry as *const xr::sys::CompositionLayerSettingsFB).cast()
+                });
                 let mut cylinder = None;
                 let mut flat = None;
                 match shape {
@@ -2959,10 +3021,10 @@ where
                             .central_angle(central_angle)
                             .aspect_ratio(aspect_ratio)
                             .into_raw();
-                        raw.next = fade_next;
+                        raw.next = desktop_next;
                         // SAFETY: the raw layer came from the builder above with
-                        // live handles; `next` points at `color_scale_bias`,
-                        // which outlives the xrEndFrame call below.
+                        // live handles; `next` points at `desktop_settings` / `color_scale_bias`,
+                        // which outlive the xrEndFrame call below.
                         cylinder = Some(unsafe { xr::CompositionLayerCylinderKHR::from_raw(raw) });
                     }
                     Some((crate::DesktopShape::Quad { pose, size }, sub_image)) => {
@@ -2976,7 +3038,7 @@ where
                                 height: size[1],
                             })
                             .into_raw();
-                        raw.next = fade_next;
+                        raw.next = desktop_next;
                         // SAFETY: as for the cylinder above.
                         flat = Some(unsafe { xr::CompositionLayerQuad::from_raw(raw) });
                     }
@@ -3068,6 +3130,11 @@ where
                 let located = &located_views[index];
                 let rendered = decoded.and_then(|(image, _)| image.projection);
                 let (pose, fov) = if let Some(rendered) = rendered {
+                    let rendered = if let Some(optics) = current_optics {
+                        rendered.with_ipd_meters(optics.ipd_meters)
+                    } else {
+                        rendered
+                    };
                     let eye = rendered
                         .eye_pose(index)
                         .expect("two validated controlled stereo eyes");
@@ -3171,12 +3238,28 @@ where
                     .iter()
                     .map(|quad| quad_color_scale_bias(quad, fade_available))
                     .collect();
+            let quad_settings: Vec<Option<xr::sys::CompositionLayerSettingsFB>> = submittable_quads
+                .iter()
+                .zip(quad_biases.iter())
+                .map(|(quad, bias)| {
+                    ui_quad_layer_settings(quad, bias.as_ref(), layer_settings_available)
+                })
+                .collect();
+            let fg_quad_settings: Vec<Option<xr::sys::CompositionLayerSettingsFB>> =
+                submittable_fg_quads
+                    .iter()
+                    .zip(fg_quad_biases.iter())
+                    .map(|(quad, bias)| {
+                        ui_quad_layer_settings(quad, bias.as_ref(), layer_settings_available)
+                    })
+                    .collect();
             let quads = prepare_overlay_quads(
                 &submittable_quads,
                 &overlay_layers,
                 &overlay_specs,
                 &local_space,
                 &quad_biases,
+                &quad_settings,
             );
             let fg_quads = prepare_overlay_quads(
                 &submittable_fg_quads,
@@ -3184,16 +3267,10 @@ where
                 &overlay_specs,
                 &local_space,
                 &fg_quad_biases,
+                &fg_quad_settings,
             );
-            // The native desktop layer is opaque: brightness scales its colour.
-            let surface_bias = brightness
-                .dimmed()
-                .filter(|_| fade_available)
-                .map(|scale| scale_bias([scale, scale, scale, 1.0]));
-            let surface_next = surface_bias.as_ref().map_or(ptr::null(), |bias| {
-                (bias as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
-            });
-            let surface_quad = overlay_output
+            // The native desktop layer supports opacity + brightness scaling + quality sharpening.
+            let surface_request = overlay_output
                 .surface_layer
                 .filter(|request| request.visible)
                 .zip(surface_layer.as_ref())
@@ -3202,23 +3279,95 @@ where
                         &crate::OverlayQuad::new(0, request.pose, request.size),
                         1,
                     )
+                });
+            let surface_alpha = surface_request
+                .map(|(req, _)| {
+                    if req.opacity.is_finite() {
+                        req.opacity.clamp(0.05, 1.0)
+                    } else {
+                        1.0
+                    }
                 })
-                .map(|(request, layer)| {
-                    let mut raw = xr::CompositionLayerQuad::new()
+                .unwrap_or(1.0);
+            let surface_scale = brightness.scale();
+            let surface_bias = (fade_available && (surface_alpha < 0.999 || surface_scale < 0.999))
+                .then(|| {
+                    let c = surface_scale * surface_alpha;
+                    scale_bias([c, c, c, surface_alpha])
+                });
+            let surface_bias_next = surface_bias.as_ref().map_or(ptr::null(), |bias| {
+                (bias as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
+            });
+            let surface_settings = (layer_settings_available && surface_request.is_some())
+                .then(|| layer_settings_chain(surface_bias_next, true));
+            let surface_next = surface_settings
+                .as_ref()
+                .map_or(surface_bias_next, |entry| {
+                    (entry as *const xr::sys::CompositionLayerSettingsFB).cast()
+                });
+            let surface_flags = if fade_available && surface_alpha < 0.999 {
+                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+            } else {
+                xr::CompositionLayerFlags::EMPTY
+            };
+            let mut surface_quad = None;
+            let mut surface_cylinder = None;
+            if let Some((request, layer)) = surface_request {
+                let sub_image = xr::SwapchainSubImage::new()
+                    .swapchain(layer.swapchain())
+                    .image_array_index(0)
+                    .image_rect(xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: layer.width as i32,
+                            height: layer.height as i32,
+                        },
+                    });
+                let submitting_cylinder =
+                    request.curved && cylinder_available && request.size[1] > 1e-4;
+                if last_surface_curved != Some(submitting_cylinder) {
+                    log::info!(
+                        "SnailXR surface layer mode: curved_requested={} submitting_cylinder={} cylinder_available={} size={:?}",
+                        request.curved,
+                        submitting_cylinder,
+                        cylinder_available,
+                        request.size
+                    );
+                    last_surface_curved = Some(submitting_cylinder);
+                }
+                if submitting_cylinder {
+                    let w = request.size[0];
+                    let h = request.size[1];
+                    let crate::DesktopShape::Cylinder {
+                        pose: axis_pose,
+                        radius,
+                        central_angle,
+                        aspect_ratio,
+                    } = crate::surface_layer_cylinder_shape(request.pose, [w, h])
+                    else {
+                        unreachable!()
+                    };
+                    let mut raw = xr::CompositionLayerCylinderKHR::new()
+                        .layer_flags(surface_flags)
                         .space(&local_space)
                         .eye_visibility(xr::EyeVisibility::BOTH)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(layer.swapchain())
-                                .image_array_index(0)
-                                .image_rect(xr::Rect2Di {
-                                    offset: xr::Offset2Di { x: 0, y: 0 },
-                                    extent: xr::Extent2Di {
-                                        width: layer.width as i32,
-                                        height: layer.height as i32,
-                                    },
-                                }),
-                        )
+                        .sub_image(sub_image)
+                        .pose(xr_pose(axis_pose))
+                        .radius(radius)
+                        .central_angle(central_angle)
+                        .aspect_ratio(aspect_ratio)
+                        .into_raw();
+                    raw.next = surface_next;
+                    // SAFETY: built above with live handles; `next` points at
+                    // `surface_bias`, which outlives the xrEndFrame call below.
+                    surface_cylinder =
+                        Some(unsafe { xr::CompositionLayerCylinderKHR::from_raw(raw) });
+                } else {
+                    let mut raw = xr::CompositionLayerQuad::new()
+                        .layer_flags(surface_flags)
+                        .space(&local_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(sub_image)
                         .pose(xr_pose(request.pose))
                         .size(xr::Extent2Df {
                             width: request.size[0],
@@ -3228,12 +3377,18 @@ where
                     raw.next = surface_next;
                     // SAFETY: built above with live handles; `next` points at
                     // `surface_bias`, which outlives the xrEndFrame call below.
-                    unsafe { xr::CompositionLayerQuad::from_raw(raw) }
-                });
+                    surface_quad = Some(unsafe { xr::CompositionLayerQuad::from_raw(raw) });
+                }
+            } else {
+                last_surface_curved = None;
+            }
             let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
                 2 + goo_quads.len() + quads.len() + fg_goo_quads.len() + fg_quads.len(),
             );
             layers.push(&projection);
+            if let Some(cyl) = &surface_cylinder {
+                layers.push(cyl);
+            }
             if let Some(quad) = &surface_quad {
                 layers.push(quad);
             }
@@ -4595,17 +4750,50 @@ fn quad_color_scale_bias(
     crate::quad_color_scale(quad.opacity, quad.brightness).map(scale_bias)
 }
 
+fn layer_settings_chain(
+    next: *const std::ffi::c_void,
+    quality: bool,
+) -> xr::sys::CompositionLayerSettingsFB {
+    let layer_flags = if quality {
+        xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING
+            | xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING
+    } else {
+        xr::sys::CompositionLayerSettingsFlagsFB::NORMAL_SUPER_SAMPLING
+            | xr::sys::CompositionLayerSettingsFlagsFB::NORMAL_SHARPENING
+    };
+    xr::sys::CompositionLayerSettingsFB {
+        ty: xr::sys::CompositionLayerSettingsFB::TYPE,
+        next,
+        layer_flags,
+    }
+}
+
+fn ui_quad_layer_settings(
+    quad: &crate::OverlayQuad,
+    bias: Option<&xr::sys::CompositionLayerColorScaleBiasKHR>,
+    layer_settings_available: bool,
+) -> Option<xr::sys::CompositionLayerSettingsFB> {
+    if !layer_settings_available || quad.size[0].max(quad.size[1]) < 0.10 {
+        return None;
+    }
+    let next = bias.map_or(ptr::null(), |entry| {
+        (entry as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
+    });
+    Some(layer_settings_chain(next, false))
+}
+
 fn prepare_overlay_quads<'a>(
     quads: &[crate::OverlayQuad],
     overlay_layers: &'a overlay_layers::OverlayLayers,
     overlay_specs: &[crate::OverlayLayerSpec],
     local_space: &'a xr::Space,
     biases: &'a [Option<xr::sys::CompositionLayerColorScaleBiasKHR>],
+    settings: &'a [Option<xr::sys::CompositionLayerSettingsFB>],
 ) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
     quads
         .iter()
-        .zip(biases.iter())
-        .map(|(quad, bias)| {
+        .zip(biases.iter().zip(settings.iter()))
+        .map(|(quad, (bias, setting))| {
             let mut raw = xr::CompositionLayerQuad::new()
                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                 .space(local_space)
@@ -4628,11 +4816,16 @@ fn prepare_overlay_quads<'a>(
                     height: quad.size[1],
                 })
                 .into_raw();
-            raw.next = bias.as_ref().map_or(ptr::null(), |entry| {
-                (entry as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
-            });
+            raw.next = setting.as_ref().map_or_else(
+                || {
+                    bias.as_ref().map_or(ptr::null(), |entry| {
+                        (entry as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
+                    })
+                },
+                |entry| (entry as *const xr::sys::CompositionLayerSettingsFB).cast(),
+            );
             // SAFETY: `raw` came from the builder above with handles valid for `'a`,
-            // and `raw.next` points into `biases` whose slice lives for `'a`.
+            // and `raw.next` points into `settings`/`biases` whose slices live for `'a`.
             unsafe { xr::CompositionLayerQuad::from_raw(raw) }
         })
         .collect()

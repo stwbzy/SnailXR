@@ -218,7 +218,10 @@ fn layer_stream_requires_the_capability() {
 
 #[test]
 fn desktop_settings_ranges_are_stable() {
-    assert_eq!(DESKTOP_RESOLUTION_HEIGHTS, [None, Some(900), Some(720), Some(540)]);
+    assert_eq!(
+        DESKTOP_RESOLUTION_HEIGHTS,
+        [None, Some(900), Some(720), Some(540)]
+    );
     assert_eq!(DESKTOP_RESOLUTION_RANGE, SettingRange::Enum { options: 4 });
     assert_eq!(
         DESKTOP_BITRATE_RANGE,
@@ -228,5 +231,5 @@ fn desktop_settings_ranges_are_stable() {
             step: 1_000
         }
     );
-    assert_eq!(DESKTOP_BITRATE_DEFAULT_KBPS, 20_000);
+    assert_eq!(DESKTOP_BITRATE_DEFAULT_KBPS, 30_000);
 }

@@ -5,6 +5,8 @@
 use std::ffi::{c_char, c_void, CStr};
 
 use crate::abi::*;
+use crate::actions_json::HandSide;
+use crate::devices::DeviceSlot;
 use crate::interfaces::{c_str_opt, write_c_str_out, CxxObject};
 use crate::math::{
     apply_transform_pose, compose_projection, fov_to_raw_tangents, identity_matrix34,
@@ -30,13 +32,13 @@ vr_methods! {
 
     fn GetProjectionMatrix(state: &VrClientState, eEye: EVREye, fNearZ: f32, fFarZ: f32) -> HmdMatrix44_t {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad[idx]);
+        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
         compose_projection(l, r, t, b, fNearZ, fFarZ)
     }
 
     fn GetProjectionRaw(state: &VrClientState, eEye: EVREye, pfLeft: *mut f32, pfRight: *mut f32, pfTop: *mut f32, pfBottom: *mut f32) -> () {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad[idx]);
+        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
         // SAFETY: caller provides non-null writable f32 out-pointers.
         unsafe {
             if !pfLeft.is_null() { *pfLeft = l; }
@@ -163,14 +165,7 @@ vr_methods! {
     }
 
     fn GetSortedTrackedDeviceIndicesOfClass(state: &VrClientState, eTrackedDeviceClass: ETrackedDeviceClass, punTrackedDeviceIndexArray: *mut TrackedDeviceIndex_t, unTrackedDeviceIndexArrayCount: u32, _unRelativeToTrackedDeviceIndex: TrackedDeviceIndex_t) -> u32 {
-        let mut matches = [0_u32; 3];
-        let mut found = 0_usize;
-        for idx in 0..3_u32 {
-            if state.tracked_device_class(idx) == eTrackedDeviceClass && state.is_device_connected(idx) {
-                matches[found] = idx;
-                found += 1;
-            }
-        }
+        let (matches, found) = state.connected_devices_of_class(eTrackedDeviceClass);
         if !punTrackedDeviceIndexArray.is_null() && unTrackedDeviceIndexArrayCount > 0 {
             let copy_n = found.min(unTrackedDeviceIndexArrayCount as usize);
             // SAFETY: caller array holds at least `unTrackedDeviceIndexArrayCount` entries.
@@ -212,10 +207,11 @@ vr_methods! {
         }
     }
 
-    fn GetControllerRoleForTrackedDeviceIndex(_state: &VrClientState, unDeviceIndex: TrackedDeviceIndex_t) -> ETrackedControllerRole {
-        match unDeviceIndex {
-            1 => TrackedControllerRole_LeftHand,
-            2 => TrackedControllerRole_RightHand,
+    fn GetControllerRoleForTrackedDeviceIndex(state: &VrClientState, unDeviceIndex: TrackedDeviceIndex_t) -> ETrackedControllerRole {
+        match state.device(unDeviceIndex) {
+            Some(DeviceSlot::Controller(HandSide::Left)) => TrackedControllerRole_LeftHand,
+            Some(DeviceSlot::Controller(HandSide::Right)) => TrackedControllerRole_RightHand,
+            Some(DeviceSlot::Tracker(_)) => TrackedControllerRole_OptOut,
             _ => TrackedControllerRole_Invalid,
         }
     }

@@ -13,6 +13,8 @@ use crate::codec_v09;
 use crate::codec_v10;
 use crate::codec_v11;
 use crate::codec_v12;
+use crate::codec_v14;
+use crate::codec_v15;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -474,7 +476,8 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         | Message::PointerButton(_)
         | Message::PointerScroll(_)
         | Message::PairingChallenge(_)
-        | Message::PairingResponse(_) => (
+        | Message::PairingResponse(_)
+        | Message::PairingResult(_) => (
             MessageType::of(&envelope.message),
             codec_v07::payload_len(&envelope.message)?,
         ),
@@ -497,6 +500,18 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::ClipCommand(_) | Message::StreamersStatus(_) => (
             MessageType::of(&envelope.message),
             codec_v12::payload_len(&envelope.message)?,
+        ),
+        Message::HeadsetOptics(_) => (
+            MessageType::of(&envelope.message),
+            codec_v14::payload_len(&envelope.message)?,
+        ),
+        Message::HostTelemetry(_)
+        | Message::MediaCommand(_)
+        | Message::VrNotification(_)
+        | Message::ChatboxText(_)
+        | Message::DesktopLayerStatus(_) => (
+            MessageType::of(&envelope.message),
+            codec_v15::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1038,7 +1053,8 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         | Message::PointerButton(_)
         | Message::PointerScroll(_)
         | Message::PairingChallenge(_)
-        | Message::PairingResponse(_) => codec_v07::write(writer, message),
+        | Message::PairingResponse(_)
+        | Message::PairingResult(_) => codec_v07::write(writer, message),
         Message::MotionFieldChunk(_) | Message::SswTelemetry(_) => {
             codec_v08::write(writer, message);
         }
@@ -1048,6 +1064,12 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         Message::DesktopLayerStream(_) => codec_v10::write(writer, message),
         Message::KeyEvent(_) => codec_v11::write(writer, message),
         Message::ClipCommand(_) | Message::StreamersStatus(_) => codec_v12::write(writer, message),
+        Message::HeadsetOptics(_) => codec_v14::write(writer, message),
+        Message::HostTelemetry(_)
+        | Message::MediaCommand(_)
+        | Message::VrNotification(_)
+        | Message::ChatboxText(_)
+        | Message::DesktopLayerStatus(_) => codec_v15::write(writer, message),
     }
 }
 
@@ -1403,7 +1425,8 @@ fn read_message<'a>(
         | MessageType::PointerButton
         | MessageType::PointerScroll
         | MessageType::PairingChallenge
-        | MessageType::PairingResponse => codec_v07::read(reader, message_type),
+        | MessageType::PairingResponse
+        | MessageType::PairingResult => codec_v07::read(reader, message_type),
         MessageType::MotionFieldChunk | MessageType::SswTelemetry => {
             codec_v08::read(reader, message_type)
         }
@@ -1415,6 +1438,12 @@ fn read_message<'a>(
         MessageType::ClipCommand | MessageType::StreamersStatus => {
             codec_v12::read(reader, message_type)
         }
+        MessageType::HeadsetOptics => codec_v14::read(reader, message_type),
+        MessageType::HostTelemetry
+        | MessageType::MediaCommand
+        | MessageType::VrNotification
+        | MessageType::ChatboxText
+        | MessageType::DesktopLayerStatus => codec_v15::read(reader, message_type),
     }
 }
 

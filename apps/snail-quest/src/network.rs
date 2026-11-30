@@ -19,10 +19,10 @@ use snail_protocol::{
     AudioCodecId, AudioDirection, AudioPacket, CapabilityFlags, ClientHello, ClientTelemetry,
     ClockSyncComplete, ClockSyncRequest, CodecId, CodecSet, ControllerState, Disconnect,
     DisconnectReason, EndpointCapabilities, Envelope, FrameFlags, Heartbeat, KeyframeReason,
-    KeyframeRequest, Message, ProtocolVersion, Sequence, SettingId, SettingValue, SettingsQuery,
-    SettingsUpdate, StreamReady, StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback,
-    ViewLayout, WireList, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ,
-    MAX_RELIABLE_MESSAGE_BYTES,
+    KeyframeRequest, Message, PairingChallenge, PairingResult, ProtocolVersion, Sequence,
+    ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate, StreamReady, StreamStart,
+    TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
+    DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ, MAX_RELIABLE_MESSAGE_BYTES,
 };
 use snail_telemetry::{E2eLatencyHooks, E2eLatencySnapshot, LatencySummary};
 use snail_timing::{
@@ -33,6 +33,7 @@ use crate::connection::{
     ConnectionIssue, ConnectionPhase, ConnectionStatusHandle, ServerTargetHandle,
 };
 use crate::desktop::{DesktopHandle, DesktopMonitor};
+use crate::pairing::{PairingAttempt, PairingGate, PairingHandle, PairingStop};
 use crate::remote_settings::{Outgoing, RemoteSettingsHandle};
 use crate::settings::ServerEndpoints;
 use crate::video::{
@@ -372,6 +373,8 @@ struct VideoHandoffShared {
     desktop_source: AtomicU32,
     /// Active headset display refresh rate in millihertz (`0` = unset / use default).
     headset_refresh_millihz: AtomicU32,
+    /// Measured OpenXR physical IPD and per-eye FOV (`(revision, optics)`).
+    headset_optics: Mutex<Option<(u64, snail_core::HeadsetOptics)>>,
     /// Motion fields that accompany the frames (SSW, RFC-0007).
     ssw: crate::ssw::SswLink,
 }
@@ -423,6 +426,7 @@ impl VideoHandoff {
                 clock_map_failures: AtomicU64::new(0),
                 desktop_source: AtomicU32::new(0),
                 headset_refresh_millihz: AtomicU32::new(0),
+                headset_optics: Mutex::new(None),
                 ssw: crate::ssw::SswLink::default(),
             }),
         }
@@ -435,6 +439,22 @@ impl VideoHandoff {
                 .headset_refresh_millihz
                 .store(millihz, Ordering::Release);
         }
+    }
+
+    /// Records the live OpenXR physical IPD and per-eye FOV (`OPTICS_V1`).
+    pub(crate) fn set_headset_optics(&self, optics: snail_core::HeadsetOptics) {
+        if !optics.is_valid() {
+            return;
+        }
+        if let Ok(mut slot) = self.shared.headset_optics.lock() {
+            let next_rev = slot.map_or(1, |(rev, _)| rev.saturating_add(1));
+            *slot = Some((next_rev, optics));
+        }
+    }
+
+    /// Latest live OpenXR optics and its monotonic revision.
+    pub(crate) fn headset_optics(&self) -> Option<(u64, snail_core::HeadsetOptics)> {
+        self.shared.headset_optics.lock().ok().and_then(|s| *s)
     }
 
     /// Observed headset display refresh rate in millihertz, or `0` if unset.
@@ -1088,6 +1108,7 @@ pub(crate) struct NetworkWorkerHandle {
     connection: ConnectionStatusHandle,
     remote_settings: RemoteSettingsHandle,
     desktop: DesktopHandle,
+    overlay_ex: crate::overlay_ex::OverlayExHandle,
     target: ServerTargetHandle,
     report_rx: mpsc::Receiver<NetworkWorkerReport>,
     join: Option<JoinHandle<()>>,
@@ -1125,6 +1146,12 @@ impl NetworkWorkerHandle {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn desktop(&self) -> DesktopHandle {
         self.desktop.clone()
+    }
+
+    /// Host telemetry, VR notifications, and VRChat OSC chatbox (`OVERLAY_EX_V1`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn overlay_ex(&self) -> crate::overlay_ex::OverlayExHandle {
+        self.overlay_ex.clone()
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -1187,12 +1214,28 @@ where
     spawn_network_worker_with_target(config, target, clock)
 }
 
-/// Creates exactly one worker and its one-slot publisher. The worker connects
-/// to whatever `target` holds (and stays idle while it holds nothing); the
-/// endpoints inside `config` are ignored.
+/// [`spawn_network_worker_with_pairing`] without a place to store pairings:
+/// only servers that do not pair can be used.
+#[cfg_attr(not(test), allow(dead_code))] // The app always pairs.
 pub(crate) fn spawn_network_worker_with_target<F>(
     config: NetworkWorkerConfig,
     target: ServerTargetHandle,
+    clock: F,
+) -> Result<NetworkWorkerHandle, NetworkWorkerError>
+where
+    F: Fn() -> Result<TimestampNs, String> + Send + Sync + 'static,
+{
+    spawn_network_worker_with_pairing(config, target, PairingHandle::new(None), clock)
+}
+
+/// Creates exactly one worker and its one-slot publisher. The worker connects
+/// to whatever `target` holds (and stays idle while it holds nothing); the
+/// endpoints inside `config` are ignored. `pairing` carries the user's orders
+/// and where the secrets live.
+pub(crate) fn spawn_network_worker_with_pairing<F>(
+    config: NetworkWorkerConfig,
+    target: ServerTargetHandle,
+    pairing: PairingHandle,
     clock: F,
 ) -> Result<NetworkWorkerHandle, NetworkWorkerError>
 where
@@ -1229,6 +1272,8 @@ where
     let worker_remote_settings = remote_settings.clone();
     let desktop = DesktopHandle::default();
     let worker_desktop = desktop.clone();
+    let overlay_ex = crate::overlay_ex::OverlayExHandle::default();
+    let worker_overlay_ex = overlay_ex.clone();
     let (report_tx, report_rx) = mpsc::sync_channel(1);
     let join = thread::Builder::new()
         .name("snailxr-m6-network".to_owned())
@@ -1241,7 +1286,9 @@ where
                 &worker_connection,
                 &worker_remote_settings,
                 &worker_desktop,
+                &worker_overlay_ex,
                 &worker_target,
+                &pairing,
                 &clock,
             );
             let _ = report_tx.send(report);
@@ -1256,6 +1303,7 @@ where
         connection,
         remote_settings,
         desktop,
+        overlay_ex,
         target,
         report_rx,
         join: Some(join),
@@ -1271,7 +1319,9 @@ fn run_worker<F>(
     connection: &ConnectionStatusHandle,
     remote_settings: &RemoteSettingsHandle,
     desktop: &DesktopHandle,
+    overlay_ex: &crate::overlay_ex::OverlayExHandle,
     target: &ServerTargetHandle,
+    pairing: &PairingHandle,
     clock: &F,
 ) -> NetworkWorkerReport
 where
@@ -1280,12 +1330,20 @@ where
     let mut report = NetworkWorkerReport::default();
     let mut proposal = current_version();
     let mut aimed_revision = None;
+    let mut last_target: Option<(IpAddr, Option<[u8; 16]>)> = None;
+    let mut gate = PairingGate::new(pairing.clone());
     while !handoff.should_stop() {
         let (target_revision, endpoints) = target.get();
         if aimed_revision != Some(target_revision) {
+            // Execute any pending Forget/Reset for the previous PC before switching away.
+            if let Some((prev_addr, prev_hint)) = last_target {
+                gate.flush_ending_command(prev_addr, prev_hint);
+            }
             // A new PC: forget the old one's protocol and failure.
             aimed_revision = Some(target_revision);
+            last_target = endpoints.map(|e| (e.control.ip(), target.server_id()));
             proposal = current_version();
+            gate.reset();
             connection.update(|status| {
                 status.server = endpoints.map(|endpoints| endpoints.control);
                 status.negotiated = None;
@@ -1299,14 +1357,39 @@ where
             continue;
         };
         let config = config.aimed_at(endpoints);
+        let address = endpoints.control.ip();
+        let server_id = target.server_id();
+        gate.turn(address, server_id, Instant::now());
+        if gate.holding() {
+            // Waiting for the user: nothing is sent to the PC meanwhile.
+            connection.update(|status| {
+                status.phase = ConnectionPhase::AwaitingPairing;
+                status.negotiated = None;
+                status.compatibility_mode = false;
+                status.issue = None;
+            });
+            handoff.wait_for_stop_or_timeout(config.reconnect_backoff);
+            continue;
+        }
+        let mut attempt_pairing = gate.attempt(address, server_id);
         report.connection_attempts = report.connection_attempts.saturating_add(1);
         let attempt = report.connection_attempts;
         connection.update(|status| {
             status.phase = ConnectionPhase::Connecting;
             status.attempt = attempt;
         });
-        match connect_session(config, proposal, handoff, video_handoff, &mut report) {
+        match connect_session(
+            config,
+            proposal,
+            &mut attempt_pairing,
+            handoff,
+            video_handoff,
+            target,
+            target_revision,
+            &mut report,
+        ) {
             Ok(mut session) => {
+                gate.succeeded(&attempt_pairing);
                 // A downgraded session re-probes the newest version next time so
                 // an updated PC is used without restarting the app.
                 proposal = current_version();
@@ -1367,6 +1450,11 @@ where
                         .negotiated_features
                         .contains(CapabilityFlags::COMPACT_VIDEO_FEC),
                 );
+                overlay_ex.begin_session(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::OVERLAY_EX_V1,
+                ));
                 let result = run_session(
                     config,
                     handoff,
@@ -1374,8 +1462,10 @@ where
                     haptic_handoff,
                     remote_settings,
                     desktop,
+                    overlay_ex,
                     target,
                     target_revision,
+                    pairing,
                     clock,
                     &mut session,
                     &mut report,
@@ -1385,6 +1475,7 @@ where
                 video_handoff.ssw().end_session();
                 desktop.layer().begin_session(false);
                 desktop.end_session();
+                overlay_ex.begin_session(false);
                 video_handoff.set_desktop_source(None);
                 match result {
                     Ok(()) => {}
@@ -1405,7 +1496,31 @@ where
                 video_handoff.clear_clock_mapper();
                 haptic_handoff.clear();
             }
+            Err(NetworkWorkerError::Pairing(stop)) => {
+                // The PC was reached: neither a failure nor an old protocol.
+                proposal = current_version();
+                gate.stopped(&attempt_pairing, stop, Instant::now());
+                connection.update(|status| {
+                    status.phase = ConnectionPhase::AwaitingPairing;
+                    status.issue = None;
+                });
+                continue;
+            }
             Err(error) => {
+                if matches!(error, NetworkWorkerError::ClosedBeforeResult) {
+                    if gate.closed_without_result(&attempt_pairing) {
+                        report.handshake_failures = report.handshake_failures.saturating_add(1);
+                        report.terminal_error = Some(error.to_string());
+                        proposal = current_version();
+                        connection.update(|status| {
+                            status.phase = ConnectionPhase::AwaitingPairing;
+                            status.issue = None;
+                        });
+                        continue;
+                    }
+                } else {
+                    gate.failed(&attempt_pairing);
+                }
                 report.handshake_failures = report.handshake_failures.saturating_add(1);
                 let mut issue = ConnectionIssue::from_error(&error);
                 if matches!(error, NetworkWorkerError::HandshakeClosedByPeer) {
@@ -1434,7 +1549,8 @@ where
                 report.terminal_error = Some(error.to_string());
             }
         }
-        if !handoff.should_stop() && target.revision() == target_revision {
+        if !handoff.should_stop() && target.revision() == target_revision && !pairing.ends_session()
+        {
             handoff.wait_for_stop_or_timeout(config.reconnect_backoff);
         }
     }
@@ -1585,14 +1701,20 @@ enum SessionControl {
     Invalid,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_session(
     config: NetworkWorkerConfig,
     proposed: ProtocolVersion,
+    pairing: &mut PairingAttempt,
     handoff: &TrackingHandoff,
     video_handoff: &VideoHandoff,
+    target: &ServerTargetHandle,
+    target_revision: u64,
     report: &mut NetworkWorkerReport,
 ) -> Result<NetworkSession, NetworkWorkerError> {
-    let client_caps = capabilities_for_refresh(config, video_handoff.headset_refresh_millihz());
+    let mut client_caps = capabilities_for_refresh(config, video_handoff.headset_refresh_millihz());
+    // Always announced: this app has no unpaired mode.
+    client_caps.features = client_caps.features.union(CapabilityFlags::PAIRING_V1);
     let mut control = TcpControlStream::connect_timeout(
         config.control_address,
         CONTROL_FRAME_LIMIT,
@@ -1617,7 +1739,7 @@ fn connect_session(
 
     let started = Instant::now();
     let server_hello = loop {
-        if handoff.should_stop() {
+        if handoff.should_stop() || target.revision() != target_revision {
             return Err(NetworkWorkerError::Stopped);
         }
         if started.elapsed() >= config.handshake_timeout {
@@ -1673,6 +1795,27 @@ fn connect_session(
     let negotiated_codecs = client_caps
         .codecs
         .intersection(server_hello.capabilities.codecs);
+    // Before anything of the session is used.
+    if capability_negotiated(
+        server_hello.accepted_version,
+        negotiated_features,
+        CapabilityFlags::PAIRING_V1,
+    ) {
+        pair(
+            config,
+            &mut control,
+            &server_hello,
+            pairing,
+            handoff,
+            target,
+            target_revision,
+            report,
+        )?;
+    } else {
+        pairing
+            .without_pairing()
+            .map_err(NetworkWorkerError::Pairing)?;
+    }
     let bind_address = match config.realtime_address {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -1693,6 +1836,127 @@ fn connect_session(
     })
 }
 
+/// The pairing exchange that follows `ServerHello` (RFC-0006). It either
+/// grants the session on this connection or ends it.
+#[allow(clippy::too_many_arguments)]
+fn pair(
+    config: NetworkWorkerConfig,
+    control: &mut TcpControlStream,
+    hello: &ServerHello,
+    pairing: &mut PairingAttempt,
+    handoff: &TrackingHandoff,
+    target: &ServerTargetHandle,
+    target_revision: u64,
+    report: &mut NetworkWorkerReport,
+) -> Result<(), NetworkWorkerError> {
+    let challenge = match receive_pairing(
+        config,
+        control,
+        hello,
+        handoff,
+        target,
+        target_revision,
+        report,
+    )? {
+        PairingMessage::Challenge(challenge) => challenge,
+        PairingMessage::Result(_) => return Err(NetworkWorkerError::InvalidPairingMessage),
+    };
+    let response = pairing
+        .answer(&challenge, hello.session_id, Sequence::new(1))
+        .map_err(NetworkWorkerError::Pairing)?;
+    send_control(
+        control,
+        Envelope {
+            version: hello.accepted_version,
+            session_id: hello.session_id,
+            message: Message::PairingResponse(response),
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )?;
+    let result = match receive_pairing(
+        config,
+        control,
+        hello,
+        handoff,
+        target,
+        target_revision,
+        report,
+    ) {
+        Ok(PairingMessage::Result(result)) => result,
+        Ok(PairingMessage::Challenge(_)) => return Err(NetworkWorkerError::InvalidPairingMessage),
+        // For instance a PC that cannot read its own pairing file.
+        Err(error) if peer_hung_up(&error) => return Err(NetworkWorkerError::ClosedBeforeResult),
+        Err(error) => return Err(error),
+    };
+    pairing
+        .conclude(&result)
+        .map_err(NetworkWorkerError::Pairing)
+}
+
+/// The other side closed the control stream.
+fn peer_hung_up(error: &NetworkWorkerError) -> bool {
+    let error = match error {
+        NetworkWorkerError::Transport(snail_transport::TransportError::ConnectionClosed) => {
+            return true
+        }
+        NetworkWorkerError::Transport(snail_transport::TransportError::Io(error))
+        | NetworkWorkerError::Io(error) => error,
+        _ => return false,
+    };
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+    )
+}
+
+enum PairingMessage {
+    Challenge(PairingChallenge),
+    Result(PairingResult),
+}
+
+fn receive_pairing(
+    config: NetworkWorkerConfig,
+    control: &mut TcpControlStream,
+    hello: &ServerHello,
+    handoff: &TrackingHandoff,
+    target: &ServerTargetHandle,
+    target_revision: u64,
+    report: &mut NetworkWorkerReport,
+) -> Result<PairingMessage, NetworkWorkerError> {
+    let started = Instant::now();
+    loop {
+        if handoff.should_stop() || target.revision() != target_revision {
+            return Err(NetworkWorkerError::Stopped);
+        }
+        if started.elapsed() >= config.handshake_timeout {
+            return Err(NetworkWorkerError::HandshakeTimeout);
+        }
+        // A close here says nothing about the protocol version: it must not
+        // become `HandshakeClosedByPeer`, which would try an older one.
+        match control.try_receive()? {
+            ControlReceiveOutcome::Frame(frame) => {
+                let envelope = decode_message(frame)?;
+                if envelope.session_id == hello.session_id {
+                    match envelope.message {
+                        Message::PairingChallenge(challenge) => {
+                            return Ok(PairingMessage::Challenge(challenge));
+                        }
+                        Message::PairingResult(result) => {
+                            return Ok(PairingMessage::Result(result));
+                        }
+                        _ => {}
+                    }
+                }
+                report.invalid_control_frames = report.invalid_control_frames.saturating_add(1);
+                return Err(NetworkWorkerError::InvalidPairingMessage);
+            }
+            ControlReceiveOutcome::WouldBlock => thread::sleep(config.poll_interval),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session<F>(
     config: NetworkWorkerConfig,
@@ -1701,8 +1965,10 @@ fn run_session<F>(
     haptic_handoff: &HapticHandoff,
     remote_settings: &RemoteSettingsHandle,
     desktop: &DesktopHandle,
+    overlay_ex: &crate::overlay_ex::OverlayExHandle,
     target: &ServerTargetHandle,
     target_revision: u64,
+    pairing: &PairingHandle,
     clock: &F,
     session: &mut NetworkSession,
     report: &mut NetworkWorkerReport,
@@ -1732,6 +1998,7 @@ where
     let mut clock_estimator = ClockSyncEstimator::new(ClockDomain::Headset, sync_config);
     let mut settings_sequence = Sequence::new(0);
     let mut desktop_overlay_sequence = Sequence::new(0);
+    let mut sent_optics_revision = 0_u64;
     let mut uplink_mic_sequence = Sequence::new(0);
     let audio_negotiated = capability_negotiated(
         session.version,
@@ -1743,7 +2010,8 @@ where
         session.negotiated_features,
         CapabilityFlags::MIC_V1,
     );
-    let audio_runtime = snail_audio::QuestAudioRuntime::start_with(audio_negotiated, mic_negotiated);
+    let audio_runtime =
+        snail_audio::QuestAudioRuntime::start_with(audio_negotiated, mic_negotiated);
     let mut was_streaming = false;
     video_handoff.clear_clock_mapper();
 
@@ -1756,7 +2024,8 @@ where
         phases.observe(report, is_streaming);
         // Stopping the app and choosing another PC end the session the same
         // way: the PC is told, so it frees the headset slot at once.
-        if handoff.should_stop() || target.revision() != target_revision {
+        // So does forgetting this PC.
+        if handoff.should_stop() || target.revision() != target_revision || pairing.ends_session() {
             finish_stream(&mut active_stream, video_handoff, report);
             video_handoff.clear_clock_mapper();
             let _ = try_send_disconnect(session, config.poll_interval);
@@ -1842,6 +2111,50 @@ where
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
                     }
+                } else if let Message::HostTelemetry(tel) = &envelope.message {
+                    last_peer_response = Instant::now();
+                    if message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) {
+                        overlay_ex.set_telemetry(crate::overlay_ex::HostTelemetryState {
+                            cpu_percent: tel.cpu_percent,
+                            gpu_percent: tel.gpu_percent,
+                            vram_used_mb: tel.vram_used_mb,
+                            vram_total_mb: tel.vram_total_mb,
+                            host_fps_tenths: tel.host_fps_tenths,
+                            media_flags: tel.media_flags,
+                            media_volume_pct: tel.media_volume_pct,
+                            tracker_count: tel.tracker_count,
+                            media_title: tel.media_title.to_owned(),
+                            media_artist: tel.media_artist.to_owned(),
+                            media_app: tel.media_app.to_owned(),
+                        });
+                    } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
+                } else if let Message::VrNotification(notif) = &envelope.message {
+                    last_peer_response = Instant::now();
+                    if message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) {
+                        overlay_ex.push_notification(crate::overlay_ex::VrNotificationItem {
+                            id: notif.id,
+                            timeout_ms: notif.timeout_ms,
+                            urgency: notif.urgency,
+                            app_name: notif.app_name.to_owned(),
+                            title: notif.title.to_owned(),
+                            body: notif.body.to_owned(),
+                            received_at: Instant::now(),
+                        });
+                    } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
                 } else {
                     let message = match envelope.message {
                         // Desktop content only in sessions that negotiated
@@ -1873,6 +2186,12 @@ where
             }
             Ok(ControlReceiveOutcome::WouldBlock) => {}
             Err(error) => return Err(error.into()),
+        }
+        if let Some((rev, optics)) = video_handoff.headset_optics() {
+            if rev != sent_optics_revision {
+                send_headset_optics(session, optics, &mut settings_sequence, config, handoff)?;
+                sent_optics_revision = rev;
+            }
         }
         if let Some(source_id) = desktop.take_selection() {
             send_source_select(session, source_id, &mut settings_sequence, config, handoff)?;
@@ -2068,6 +2387,72 @@ where
                 layer.loss_pending = true;
             }
             request_layer_keyframe(layer, config, handoff, session)?;
+        }
+        if let Some(stream_id) = desktop.layer().take_fallback_report() {
+            let next = Sequence::new(settings_sequence.get().wrapping_add(1));
+            let message = Message::DesktopLayerStatus(snail_protocol::DesktopLayerStatus {
+                sequence: next,
+                stream_id,
+                state: snail_protocol::DesktopLayerState::UnavailableFallback,
+            });
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                settings_sequence = next;
+                send_control(
+                    &mut session.control,
+                    Envelope {
+                        version: session.version,
+                        session_id: session.session_id,
+                        message,
+                    },
+                    config.handshake_timeout,
+                    config.poll_interval,
+                    handoff,
+                )?;
+            }
+        }
+        while let Some((action, value)) = overlay_ex.take_media_command() {
+            let next = Sequence::new(settings_sequence.get().wrapping_add(1));
+            let message = Message::MediaCommand(snail_protocol::MediaCommand {
+                sequence: next,
+                action,
+                value,
+            });
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                settings_sequence = next;
+                send_control(
+                    &mut session.control,
+                    Envelope {
+                        version: session.version,
+                        session_id: session.session_id,
+                        message,
+                    },
+                    config.handshake_timeout,
+                    config.poll_interval,
+                    handoff,
+                )?;
+            }
+        }
+        while let Some(item) = overlay_ex.take_chatbox() {
+            let next = Sequence::new(settings_sequence.get().wrapping_add(1));
+            let message = Message::ChatboxText(snail_protocol::ChatboxText {
+                sequence: next,
+                flags: item.flags,
+                text: &item.text,
+            });
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                settings_sequence = next;
+                send_control(
+                    &mut session.control,
+                    Envelope {
+                        version: session.version,
+                        session_id: session.session_id,
+                        message,
+                    },
+                    config.handshake_timeout,
+                    config.poll_interval,
+                    handoff,
+                )?;
+            }
         }
 
         if pending_sync
@@ -2527,6 +2912,35 @@ fn send_pointer_button(
     )
 }
 
+fn send_headset_optics(
+    session: &mut NetworkSession,
+    optics: snail_core::HeadsetOptics,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let next = Sequence::new(sequence.get().wrapping_add(1));
+    let message = Message::HeadsetOptics(snail_protocol::HeadsetOpticsUpdate {
+        sequence: next,
+        optics,
+    });
+    if !message_permitted(session.version, session.negotiated_features, &message) {
+        return Ok(());
+    }
+    *sequence = next;
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
 fn send_key_event(
     session: &mut NetworkSession,
     key: u16,
@@ -2664,7 +3078,9 @@ fn sync_ssw_settings_from_message(ssw: &crate::ssw::SswLink, message: &Message<'
     for descriptor in snapshot.settings.iter() {
         if let (SettingId::SSW_MODE, SettingValue::Enum(index)) = (descriptor.id, descriptor.value)
         {
-            ssw.set_mode(snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off));
+            ssw.set_mode(
+                snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off),
+            );
         }
     }
 }
@@ -3075,6 +3491,7 @@ fn handle_desktop_layer_stream(
         last_keyframe_request: None,
         loss_pending: false,
     });
+    desktop.set_active_source(Some(config.source_id));
     desktop.layer().set_stream(Some(stream));
     Ok(())
 }
@@ -3496,7 +3913,9 @@ fn capabilities_for_refresh(
             .union(CapabilityFlags::KEYBOARD_V1)
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::STREAMERS_V1)
-            .union(CapabilityFlags::SPACE_DRAG_V1);
+            .union(CapabilityFlags::SPACE_DRAG_V1)
+            .union(CapabilityFlags::OPTICS_V1)
+            .union(CapabilityFlags::OVERLAY_EX_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }
@@ -3663,6 +4082,12 @@ pub(crate) enum NetworkWorkerError {
     /// The server closed the control stream before `ServerHello`.
     HandshakeClosedByPeer,
     MissingServerTrackingCapability,
+    /// Something else arrived during the pairing exchange.
+    InvalidPairingMessage,
+    /// The PC closed the control stream instead of sending `PairingResult`.
+    ClosedBeforeResult,
+    /// Pairing ended the connection; the worker waits for the user.
+    Pairing(PairingStop),
     HandshakeTimeout,
     InvalidTrackingClock,
     TrackingDeadlineOverflow,
@@ -3704,6 +4129,11 @@ impl fmt::Display for NetworkWorkerError {
             Self::MissingServerTrackingCapability => {
                 formatter.write_str("server did not negotiate head tracking")
             }
+            Self::InvalidPairingMessage => formatter.write_str("invalid pairing message"),
+            Self::ClosedBeforeResult => {
+                formatter.write_str("the PC closed the connection during pairing")
+            }
+            Self::Pairing(stop) => write!(formatter, "pairing: {stop:?}"),
             Self::HandshakeTimeout => formatter.write_str("M6 handshake timed out"),
             Self::InvalidTrackingClock => {
                 formatter.write_str("tracking timestamp is not in the headset clock")
@@ -3771,9 +4201,14 @@ mod tests {
     use snail_core::{
         ControllerPoseSample, Pose, PoseSample, PoseValidity, ReferenceSpaceGeneration,
     };
+    use snail_pairing::{HostEvent, HostReply, PairingCode, PairingHost, SystemRandom};
     use snail_protocol::{ClockSyncResponse, ServerHello};
+    use std::path::PathBuf;
 
     use super::*;
+    use crate::pairing::tests::TempDir;
+    use crate::pairing::{PairingCommand, PairingError, PairingPhase};
+    use crate::settings::ServerEndpoints;
 
     const IMMERSIVE: snail_protocol::StreamContent = snail_protocol::StreamContent::Immersive;
 
@@ -4886,6 +5321,389 @@ mod tests {
         );
     }
 
+    /// What a server without pairing would echo of the headset's features.
+    fn unpaired(features: CapabilityFlags) -> CapabilityFlags {
+        CapabilityFlags::from_bits(features.bits() & !CapabilityFlags::PAIRING_V1.bits())
+    }
+
+    const PAIRING_PC: [u8; 16] = [9; 16];
+
+    /// A PC for the pairing tests: real sockets and the real `PairingHost`.
+    struct PairingPc {
+        listener: TcpListener,
+        udp: UdpSocket,
+        host: PairingHost,
+        store: PathBuf,
+        sessions: u128,
+    }
+
+    impl PairingPc {
+        fn new(directory: &std::path::Path) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            Self {
+                listener,
+                udp,
+                host: PairingHost::new(PAIRING_PC),
+                store: directory.join("paired_headsets"),
+                sessions: 100,
+            }
+        }
+
+        fn endpoints(&self) -> ServerEndpoints {
+            ServerEndpoints {
+                control: self.listener.local_addr().unwrap(),
+                realtime: self.udp.local_addr().unwrap(),
+            }
+        }
+
+        /// The worker stays away for a while.
+        fn assert_left_alone(&self) {
+            thread::sleep(Duration::from_millis(60));
+            let error = self.listener.accept().expect_err("no new connection");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+
+        /// Accepts one connection and answers its `ClientHello`.
+        fn accept(&mut self, pairing: bool) -> (TcpControlStream, SessionId) {
+            let started = Instant::now();
+            let stream = loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                        assert!(started.elapsed() < Duration::from_secs(2), "no connection");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut control = TcpControlStream::from_stream(stream, CONTROL_FRAME_LIMIT).unwrap();
+            let announced = loop {
+                match control.try_receive().unwrap() {
+                    ControlReceiveOutcome::Frame(frame) => {
+                        let Message::ClientHello(hello) = decode_message(frame).unwrap().message
+                        else {
+                            panic!("expected ClientHello");
+                        };
+                        break hello.capabilities.features;
+                    }
+                    ControlReceiveOutcome::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            assert!(announced.contains(CapabilityFlags::PAIRING_V1));
+            self.sessions += 1;
+            let session_id = SessionId::new(self.sessions);
+            let mut capabilities = quest_capabilities();
+            if pairing {
+                capabilities.features = capabilities.features.union(CapabilityFlags::PAIRING_V1);
+            }
+            send_test_control(
+                &mut control,
+                Envelope {
+                    version: current_version(),
+                    session_id,
+                    message: Message::ServerHello(ServerHello {
+                        sequence: Sequence::new(1),
+                        accepted_version: current_version(),
+                        session_id,
+                        capabilities,
+                    }),
+                },
+            );
+            (control, session_id)
+        }
+
+        /// A PC with a damaged pairing file: it reads the response and
+        /// closes without a result.
+        fn hang_up_after_response(&mut self) {
+            let (mut control, session_id) = self.accept(true);
+            let issued = self
+                .host
+                .challenge(session_id, Sequence::new(2), &mut SystemRandom)
+                .unwrap();
+            send_test_control(
+                &mut control,
+                Envelope {
+                    version: current_version(),
+                    session_id,
+                    message: Message::PairingChallenge(issued.message()),
+                },
+            );
+            let started = Instant::now();
+            loop {
+                match control.try_receive().unwrap() {
+                    ControlReceiveOutcome::Frame(frame) => {
+                        assert!(matches!(
+                            decode_message(frame).unwrap().message,
+                            Message::PairingResponse(_)
+                        ));
+                        return;
+                    }
+                    ControlReceiveOutcome::WouldBlock => {
+                        assert!(started.elapsed() < Duration::from_secs(2));
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
+        /// Challenges the headset; `None` when it hangs up without answering.
+        fn exchange(&mut self) -> (TcpControlStream, Option<HostReply>) {
+            let (mut control, session_id) = self.accept(true);
+            let issued = self
+                .host
+                .challenge(session_id, Sequence::new(2), &mut SystemRandom)
+                .unwrap();
+            send_test_control(
+                &mut control,
+                Envelope {
+                    version: current_version(),
+                    session_id,
+                    message: Message::PairingChallenge(issued.message()),
+                },
+            );
+            let started = Instant::now();
+            let response = loop {
+                match control.try_receive() {
+                    Ok(ControlReceiveOutcome::Frame(frame)) => {
+                        let Message::PairingResponse(response) =
+                            decode_message(frame).unwrap().message
+                        else {
+                            panic!("expected PairingResponse");
+                        };
+                        break response;
+                    }
+                    Ok(ControlReceiveOutcome::WouldBlock) => {
+                        assert!(started.elapsed() < Duration::from_secs(2));
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => return (control, None),
+                }
+            };
+            let reply = self
+                .host
+                .respond_with_store(
+                    issued,
+                    &response,
+                    &self.store,
+                    "Quest",
+                    Instant::now(),
+                    &mut SystemRandom,
+                )
+                .unwrap();
+            send_test_control(
+                &mut control,
+                Envelope {
+                    version: current_version(),
+                    session_id,
+                    message: Message::PairingResult(reply.result),
+                },
+            );
+            (control, Some(reply))
+        }
+
+        /// The session is in use: its first clock sync request arrives.
+        fn expect_session(&self, session_id: u128) {
+            let started = Instant::now();
+            let mut buffer = [0_u8; DATAGRAM_LIMIT];
+            loop {
+                assert!(started.elapsed() < Duration::from_secs(2));
+                let (bytes, _) = self.udp.recv_from(&mut buffer).expect("datagram");
+                let envelope = decode_message(&buffer[..bytes]).unwrap();
+                if envelope.session_id.get() == session_id {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn pairing_worker(endpoints: ServerEndpoints, pairing: PairingHandle) -> NetworkWorkerHandle {
+        let config = NetworkWorkerConfig {
+            connect_timeout: Duration::from_millis(100),
+            handshake_timeout: Duration::from_secs(2),
+            reconnect_backoff: Duration::from_millis(5),
+            clock_sync_interval: Duration::from_millis(10),
+            heartbeat_interval: Duration::from_millis(50),
+            ..NetworkWorkerConfig::m6_debug(endpoints.control, endpoints.realtime)
+        };
+        let ticks = AtomicU64::new(1_000_000);
+        spawn_network_worker_with_pairing(
+            config,
+            ServerTargetHandle::new(Some(endpoints)),
+            pairing,
+            move || {
+                Ok(TimestampNs::new(
+                    ClockDomain::Headset,
+                    ticks.fetch_add(1_000, Ordering::Relaxed),
+                ))
+            },
+        )
+        .expect("worker starts")
+    }
+
+    fn wait_for_phase(pairing: &PairingHandle, phase: PairingPhase) {
+        let started = Instant::now();
+        while pairing.view().phase != phase {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?} instead of {phase:?}",
+                pairing.view().phase
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn shown_code(reply: Option<HostReply>) -> PairingCode {
+        let Some(HostReply {
+            event: HostEvent::CodeShown { code, .. },
+            ..
+        }) = reply
+        else {
+            panic!("expected a code");
+        };
+        code
+    }
+
+    #[test]
+    fn worker_pairs_only_on_request_and_then_authenticates_by_itself() {
+        let directory = TempDir::new("net-pairing");
+        let mut pc = PairingPc::new(&directory.0);
+        let pairing = PairingHandle::new(Some(directory.0.clone()));
+        let worker = pairing_worker(pc.endpoints(), pairing.clone());
+
+        // Unpaired: nothing is sent and the worker does not come back.
+        let (_control, reply) = pc.exchange();
+        assert!(reply.is_none());
+        wait_for_phase(&pairing, PairingPhase::Required(None));
+        pc.assert_left_alone();
+        assert_eq!(
+            worker.connection_status().snapshot().phase,
+            ConnectionPhase::AwaitingPairing
+        );
+
+        pairing.send(PairingCommand::RequestCode);
+        let (_control, reply) = pc.exchange();
+        let code = shown_code(reply);
+        wait_for_phase(&pairing, PairingPhase::EnterCode(None));
+        pc.assert_left_alone();
+
+        let wrong = if code.as_str() == "0000" {
+            "1111"
+        } else {
+            "0000"
+        };
+        pairing.send(PairingCommand::SubmitCode(
+            PairingCode::parse(wrong).unwrap(),
+        ));
+        let (_control, reply) = pc.exchange();
+        assert!(matches!(reply.unwrap().event, HostEvent::WrongCode { .. }));
+        wait_for_phase(
+            &pairing,
+            PairingPhase::EnterCode(Some(PairingError::WrongCode)),
+        );
+        pc.assert_left_alone();
+
+        pairing.send(PairingCommand::SubmitCode(code));
+        let (control, reply) = pc.exchange();
+        assert!(matches!(reply.unwrap().event, HostEvent::Paired { .. }));
+        wait_for_phase(&pairing, PairingPhase::Paired);
+        assert!(pairing.view().stored);
+        // The session continues on that connection.
+        pc.expect_session(pc.sessions);
+
+        // The next connection needs nothing from the user.
+        drop(control);
+        let (control, reply) = pc.exchange();
+        assert_eq!(reply.unwrap().event, HostEvent::Authenticated);
+        pc.expect_session(pc.sessions);
+
+        // The same PC without pairing is refused.
+        drop(control);
+        let (_control, _) = pc.accept(false);
+        wait_for_phase(&pairing, PairingPhase::Downgrade);
+        pc.assert_left_alone();
+
+        // Until the user forgets it.
+        pairing.send(PairingCommand::Forget);
+        let (control, _) = pc.accept(false);
+        pc.expect_session(pc.sessions);
+        assert!(!pairing.view().stored);
+
+        drop(control);
+        worker
+            .shutdown(Duration::from_secs(1))
+            .expect("worker stops");
+    }
+
+    #[test]
+    fn forgetting_the_pc_ends_the_session_and_asks_to_pair_again() {
+        let directory = TempDir::new("net-forget");
+        let mut pc = PairingPc::new(&directory.0);
+        let pairing = PairingHandle::new(Some(directory.0.clone()));
+        let worker = pairing_worker(pc.endpoints(), pairing.clone());
+
+        let (_control, _) = pc.exchange();
+        wait_for_phase(&pairing, PairingPhase::Required(None));
+        pairing.send(PairingCommand::RequestCode);
+        let (_control, reply) = pc.exchange();
+        pairing.send(PairingCommand::SubmitCode(shown_code(reply)));
+        let (_control, _) = pc.exchange();
+        wait_for_phase(&pairing, PairingPhase::Paired);
+        pc.expect_session(pc.sessions);
+
+        pairing.send(PairingCommand::Forget);
+        let (_control, reply) = pc.exchange();
+        assert!(reply.is_none(), "a forgotten PC gets no proof");
+        wait_for_phase(&pairing, PairingPhase::Required(None));
+        pc.assert_left_alone();
+        assert!(!pairing.view().stored);
+
+        worker
+            .shutdown(Duration::from_secs(1))
+            .expect("worker stops");
+    }
+
+    #[test]
+    fn a_pc_that_hangs_up_instead_of_answering_is_shown_not_looped() {
+        let directory = TempDir::new("net-hang-up");
+        let mut pc = PairingPc::new(&directory.0);
+        let pairing = PairingHandle::new(Some(directory.0.clone()));
+        let worker = pairing_worker(pc.endpoints(), pairing.clone());
+
+        let (_control, _) = pc.exchange();
+        wait_for_phase(&pairing, PairingPhase::Required(None));
+        pairing.send(PairingCommand::RequestCode);
+        pc.hang_up_after_response();
+        wait_for_phase(&pairing, PairingPhase::HostError);
+        pc.assert_left_alone();
+
+        // A paired headset authenticates without an order: a few closes in
+        // a row stop it too.
+        pairing.send(PairingCommand::Retry);
+        let (_control, _) = pc.exchange();
+        wait_for_phase(&pairing, PairingPhase::Required(None));
+        pairing.send(PairingCommand::RequestCode);
+        let (_control, reply) = pc.exchange();
+        pairing.send(PairingCommand::SubmitCode(shown_code(reply)));
+        let (control, _) = pc.exchange();
+        wait_for_phase(&pairing, PairingPhase::Paired);
+        pc.expect_session(pc.sessions);
+        drop(control);
+        for _ in 0..3 {
+            pc.hang_up_after_response();
+        }
+        wait_for_phase(&pairing, PairingPhase::HostError);
+        pc.assert_left_alone();
+        assert!(pairing.view().stored);
+
+        worker
+            .shutdown(Duration::from_secs(1))
+            .expect("worker stops");
+    }
+
     fn send_test_control(control: &mut TcpControlStream, envelope: Envelope<'_>) {
         let mut bytes = [0_u8; CONTROL_FRAME_LIMIT];
         let written = encode_message(&envelope, &mut bytes).unwrap();
@@ -5193,7 +6011,7 @@ mod tests {
                     let Message::ClientHello(hello) = decode_message(frame).unwrap().message else {
                         panic!("expected ClientHello");
                     };
-                    break hello.capabilities.features;
+                    break unpaired(hello.capabilities.features);
                 }
                 ControlReceiveOutcome::WouldBlock => {
                     assert!(started.elapsed() < Duration::from_secs(1));
@@ -5477,7 +6295,7 @@ mod tests {
                     let Message::ClientHello(ch) = env.message else {
                         panic!("expected ClientHello");
                     };
-                    break ch.capabilities.features;
+                    break unpaired(ch.capabilities.features);
                 }
                 ControlReceiveOutcome::WouldBlock => {
                     assert!(started.elapsed() < Duration::from_secs(1));
@@ -5695,7 +6513,7 @@ mod tests {
                             panic!("expected ClientHello");
                         };
                         assert_eq!(env.version, ch.version);
-                        break (ch.version, ch.capabilities.features);
+                        break (ch.version, unpaired(ch.capabilities.features));
                     }
                     ControlReceiveOutcome::WouldBlock => {
                         assert!(started.elapsed() < Duration::from_secs(1));
@@ -6151,7 +6969,7 @@ mod tests {
                     let Message::ClientHello(hello) = env.message else {
                         panic!("expected ClientHello");
                     };
-                    break hello.capabilities.features;
+                    break unpaired(hello.capabilities.features);
                 }
                 ControlReceiveOutcome::WouldBlock => {
                     assert!(started.elapsed() < Duration::from_secs(2));

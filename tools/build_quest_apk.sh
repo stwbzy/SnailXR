@@ -10,7 +10,7 @@ export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk}"
 VARIANT="debug"
 INSTALL_IP=""
 PROBES=0
-PACKAGE="com.snailxr.quest.bootstrap"
+PACKAGE="io.github.stwbzy.snailxr"
 CONTROL_PORT="39451"
 REALTIME_PORT="39452"
 
@@ -77,13 +77,17 @@ if [ "$VARIANT" = "release" ] && [ -n "$INSTALL_IP" ]; then
     "$GRADLE_BIN" assembleDebug -PrustRelease
     APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 elif [ "$VARIANT" = "release" ]; then
+    RELEASE_DIR="$ANDROID_DIR/app/build/outputs/apk/release"
+    # Sin restos de una compilación anterior: así se sabe si esta salió firmada
+    # (variables SNAILXR_KEYSTORE_*, ver app/build.gradle) o sin firmar.
+    rm -f "$RELEASE_DIR"/app-release.apk "$RELEASE_DIR"/app-release-unsigned.apk "$RELEASE_DIR"/app-release-debugsigned.apk
     "$GRADLE_BIN" assembleRelease
-    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
-    [ -f "$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk" ] && APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+    APK_PATH="$RELEASE_DIR/app-release.apk"
+    [ -f "$APK_PATH" ] || APK_PATH="$RELEASE_DIR/app-release-unsigned.apk"
     if [[ "$APK_PATH" == *-unsigned.apk ]]; then
-        APKSIGNER_BIN="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort | tail -n 1 || true)"
+        APKSIGNER_BIN="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
         if [ -n "$APKSIGNER_BIN" ] && [ -f "$HOME/.android/debug.keystore" ]; then
-            SIGNED_APK="$ANDROID_DIR/app/build/outputs/apk/release/app-release-debugsigned.apk"
+            SIGNED_APK="$RELEASE_DIR/app-release-debugsigned.apk"
             cp -f "$APK_PATH" "$SIGNED_APK"
             "$APKSIGNER_BIN" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android "$SIGNED_APK"
             APK_PATH="$SIGNED_APK"

@@ -1,0 +1,178 @@
+# Release desde una etiqueta v*. Solo se ejecuta en el repo público y deja la
+# release en BORRADOR y marcada como pre-release: publicarla es siempre manual.
+# Pasos del mantenedor: docs/RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  # Steam Runtime 3 "sniper" SDK (Debian 11, glibc 2.31), fijado por digest.
+  SNIPER_IMAGE: registry.gitlab.steamos.cloud/steamrt/sniper/sdk@sha256:bb30053d3cd19d35c76ae69b2790dbaa1430448006f8240cb6d7e723f2d1940e
+
+jobs:
+  version:
+    name: Validar etiqueta
+    if: github.repository == 'stwbzy/SnailXR'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: bash .github/scripts/release-version.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+  host:
+    name: Host Linux (sniper)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compilar y verificar dentro de sniper
+        run: |
+          mkdir -p "$RUNNER_TEMP/host-bin"
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$RUNNER_TEMP/host-bin:/out" \
+            --workdir /src \
+            --env RUST_VERSION="$RUSTUP_TOOLCHAIN" \
+            "$SNIPER_IMAGE" \
+            bash .github/scripts/build-host-sniper.sh /out
+      - name: Empaquetar
+        run: |
+          bash tools/dist/package.sh --version "$VERSION" \
+            --bin-dir "$RUNNER_TEMP/host-bin" --out "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c "snailxr-$VERSION-linux-x86_64.tar.gz.sha256"
+          tar -tzf "snailxr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/contents.txt"
+          cat "$RUNNER_TEMP/contents.txt"
+          for entry in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so \
+              openvr/bin/version.txt install.sh uninstall.sh THIRD_PARTY_NOTICES.md INSTALL.md; do
+            grep -qE "^(\./)?snailxr-$VERSION/$entry\$" "$RUNNER_TEMP/contents.txt" \
+              || { echo "falta $entry en el paquete" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: host
+          path: |
+            ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  apk:
+    name: APK firmado
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      VERSION_CODE: ${{ needs.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Comprobar que están los secretos de firma
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SNAILXR_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SNAILXR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SNAILXR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SNAILXR_KEY_PASSWORD }}
+        run: |
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!name}" ] || { echo "falta el secreto SNAILXR_$name" >&2; exit 1; }
+          done
+      - name: SDK, NDK, Rust y Gradle
+        run: |
+          (set +o pipefail; yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null)
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;35.0.0" "ndk;29.0.14206865" >/dev/null
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          bash .github/scripts/install-gradle.sh
+      - name: Compilar y firmar
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SNAILXR_KEYSTORE_BASE64 }}
+          SNAILXR_KEYSTORE_PASSWORD: ${{ secrets.SNAILXR_KEYSTORE_PASSWORD }}
+          SNAILXR_KEY_ALIAS: ${{ secrets.SNAILXR_KEY_ALIAS }}
+          SNAILXR_KEY_PASSWORD: ${{ secrets.SNAILXR_KEY_PASSWORD }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export SNAILXR_KEYSTORE_FILE="$RUNNER_TEMP/snailxr-release.keystore"
+          export SNAILXR_VERSION_NAME="$VERSION" SNAILXR_VERSION_CODE="$VERSION_CODE"
+          (umask 077; printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$SNAILXR_KEYSTORE_FILE")
+          cd apps/snail-quest/android
+          "$GRADLE_BIN" --no-daemon assembleRelease
+      - name: Borrar el keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/snailxr-release.keystore"
+      - name: Verificar y calcular SHA-256
+        env:
+          SNAILXR_CERT_SHA256: ${{ vars.SNAILXR_CERT_SHA256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          apk="snailxr-$VERSION-quest.apk"
+          cp apps/snail-quest/android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/dist/$apk"
+          bash .github/scripts/verify-apk.sh "$RUNNER_TEMP/dist/$apk" "$VERSION" "$VERSION_CODE"
+          cp THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/dist/"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: quest
+          path: |
+            ${{ runner.temp }}/dist/snailxr-*-quest.apk
+            ${{ runner.temp }}/dist/snailxr-*-quest.apk.sha256
+            ${{ runner.temp }}/dist/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+
+  draft-release:
+    name: Release en borrador
+    needs: [version, host, apk]
+    if: github.repository == 'stwbzy/SnailXR'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Crear el borrador
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c ./*.sha256)
+          cat > notes.md <<NOTES
+          Alpha pre-release of SnailXR (wireless PCVR from Linux to Meta Quest).
+
+          - \`snailxr-$VERSION-linux-x86_64.tar.gz\`: Linux host. See \`INSTALL.md\` inside.
+          - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.
+
+          Check your downloads with \`sha256sum -c <file>.sha256\`.
+          Third-party licences: \`THIRD_PARTY_NOTICES.md\`.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --prerelease --verify-tag \
+            --title "SnailXR $VERSION" \
+            --notes-file notes.md

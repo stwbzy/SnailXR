@@ -8,11 +8,14 @@ mod codec_v09;
 mod codec_v10;
 mod codec_v11;
 mod codec_v12;
+mod codec_v14;
+mod codec_v15;
 mod desktop;
 mod discovery;
 pub mod fec;
 mod list;
 mod messages;
+mod pairing;
 mod settings;
 mod ssw;
 mod streamers;
@@ -39,18 +42,23 @@ pub use discovery::{
 };
 pub use list::{ListItem, WireList, WireListIter};
 pub use messages::{
-    AudioPacket, ClientHello, ClientTelemetry, ClipCommand, ClockSyncComplete, ClockSyncRequest,
-    ClockSyncResponse, DesktopLayerConfig, DesktopLayerStream, DesktopOverlay, Disconnect,
-    Envelope, HapticFeedback, Heartbeat, KeyEvent, KeyframeRequest, Message, MotionFieldChunk,
-    PairingChallenge, PairingResponse, PointerButton, PointerMotion, PointerScroll, ServerHello,
-    SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect,
-    SswTelemetry, StreamReady, StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles,
-    TrackingPacket, VideoFeedback, VideoPacket, VideoShardPacket,
+    AudioPacket, ChatboxText, ClientHello, ClientTelemetry, ClipCommand, ClockSyncComplete,
+    ClockSyncRequest, ClockSyncResponse, DesktopLayerConfig, DesktopLayerState, DesktopLayerStatus,
+    DesktopLayerStream, DesktopOverlay, Disconnect, Envelope, HapticFeedback, HeadsetOpticsUpdate,
+    Heartbeat, HostTelemetry, KeyEvent, KeyframeRequest, MediaAction, MediaCommand, Message,
+    MotionFieldChunk, PairingChallenge, PairingResponse, PairingResult, PointerButton,
+    PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult, SettingsSnapshot,
+    SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady, StreamStart, StreamStop,
+    StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback, VideoPacket,
+    VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX, CHATBOX_FLAG_SEND_IMMEDIATELY,
+    CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA,
+    MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
 };
+pub use pairing::{PairingKind, PairingStatus};
 pub use settings::{
-    DESKTOP_BITRATE_DEFAULT_KBPS, DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS,
-    DESKTOP_RESOLUTION_RANGE, RejectReason, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind,
-    SettingOutcome, SettingRange, SettingResult, SettingValue,
+    RejectReason, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind,
+    SettingOutcome, SettingRange, SettingResult, SettingValue, DESKTOP_BITRATE_DEFAULT_KBPS,
+    DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS, DESKTOP_RESOLUTION_RANGE,
 };
 pub use ssw::{
     motion_field_decoded_len, motion_field_decoded_len_checked, MotionFieldEncoding,
@@ -84,7 +92,12 @@ pub use wire::{
     OLDEST_NEGOTIATED_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     SETTINGS_DESKTOP_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
-pub use wire::{CLIP_COMMAND_LEN, SPACE_DRAG_MINOR, STREAMERS_MINOR, STREAMERS_STATUS_LEN};
+pub use wire::{
+    CLIP_COMMAND_LEN, DESKTOP_LAYER_STATUS_LEN, HEADSET_OPTICS_LEN, MAX_CHATBOX_BYTES,
+    MAX_MEDIA_APP_BYTES, MAX_MEDIA_ARTIST_BYTES, MAX_MEDIA_TITLE_BYTES, MAX_NOTIFY_APP_BYTES,
+    MAX_NOTIFY_BODY_BYTES, MAX_NOTIFY_TITLE_BYTES, MEDIA_COMMAND_LEN, OPTICS_MINOR,
+    OVERLAY_EX_MINOR, SPACE_DRAG_MINOR, STREAMERS_MINOR, STREAMERS_STATUS_LEN,
+};
 pub use wire::{
     DESKTOP_LAYER_MINOR, DESKTOP_LAYER_STREAM_LEN, DESKTOP_OVERLAY_LEN, KEYBOARD_MINOR,
     KEY_EVENT_LEN, MAX_KEY_CODE, MAX_MOTION_CHUNKS, MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES,

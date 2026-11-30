@@ -74,6 +74,34 @@ texts! {
     HoldBToOpen => "Hold B for 3 s to open this menu", "Mantén B 3 s para abrir este menú";
     HoldBToToggle => "Hold B to open or close this menu", "Mantén B para abrir o cerrar este menú";
 
+    // Pairing. Nothing here may promise that the PC is authenticated.
+    StateNotPaired => "Not paired", "Sin emparejar";
+    PairedWithPc => "Paired with this PC", "Emparejado con este PC";
+    PairHint => "Pair this headset to use this PC", "Empareja el visor para usar este PC";
+    PairNeededOpenMenu => "Not paired: hold B for 3 s", "Sin emparejar: mantén B 3 s";
+    PairExplain => "Press Pair and SnailXR on the PC will show a 4-digit code to type here.", "Pulsa Emparejar y SnailXR en el PC mostrará un código de 4 cifras para escribirlo aquí.";
+    PairRejected => "The PC no longer accepts this headset. Pair it again.", "El PC ya no acepta este visor. Emparéjalo de nuevo.";
+    PairExpired => "The code expired. Ask for a new one.", "El código caducó. Pide uno nuevo.";
+    PairUnreachable => "No answer from the PC. Is SnailXR running there, and no other headset connected?", "El PC no responde. ¿Está SnailXR abierto y sin otro visor conectado?";
+    PairRequesting => "Asking the PC for a code…", "Pidiendo un código al PC…";
+    PairWrong => "Wrong code. Try again.", "Código incorrecto. Inténtalo otra vez.";
+    PairChecking => "Checking the code…", "Comprobando el código…";
+    PairLocked => "Too many wrong codes. Pairing is blocked for a moment.", "Demasiados códigos erróneos. El emparejamiento está bloqueado un momento.";
+    TryAgainIn => "Try again in", "Reintenta en";
+    PairDisabled => "Pairing is turned off after too many wrong codes. Restart SnailXR on the PC.", "El emparejamiento se desactivó tras demasiados códigos erróneos. Reinicia SnailXR en el PC.";
+    PairDowngrade => "This PC was paired but now offers no pairing, so the headset will not connect. Update SnailXR on the PC, or forget this PC.", "Este PC estaba emparejado y ahora no ofrece emparejamiento, así que el visor no se conecta. Actualiza SnailXR en el PC u olvida este PC.";
+    PairUntrusted => "This PC could not prove that it knows the pairing. Nothing was saved.", "Este PC no pudo demostrar que conoce el emparejamiento. No se ha guardado nada.";
+    PairStorage => "The pairing data on the headset cannot be read or written.", "No se pueden leer o escribir los datos de emparejamiento del visor.";
+    PairHostError => "The PC closed the connection during pairing. Check SnailXR on the PC.", "El PC cortó la conexión al emparejar. Revisa SnailXR en el PC.";
+    Pair => "Pair", "Emparejar";
+    PairAgain => "Pair again", "Reemparejar";
+    Confirm => "Confirm", "Confirmar";
+    ForgetPc => "Forget this PC", "Olvidar este PC";
+    ForgetConfirm => "Yes, forget it", "Sí, olvidarlo";
+    ResetPairing => "Reset pairing data", "Restablecer emparejamiento";
+    TryAgain => "Try again", "Reintentar";
+    OtherPcs => "Other PCs", "Otros PC";
+
     // Tabs
     TabConnect => "Connect", "Conectar";
     TabStream => "Stream", "Stream";
@@ -98,7 +126,7 @@ texts! {
     LastServer => "Last server", "Último servidor";
     AutoConnect => "Connect at startup", "Conectar al iniciar";
     PairingTitle => "Pair with this PC", "Emparejar con este PC";
-    PairingHint => "Enter the 4-digit code shown on the PC", "Escribe el código de 4 dígitos que muestra el PC";
+    PairingHint => "Type the code shown by SnailXR on the PC (terminal or notification).", "Escribe el código que muestra SnailXR en el PC (terminal o notificación).";
 
     // Connection states
     StateSearching => "Searching…", "Buscando…";
@@ -292,6 +320,34 @@ texts! {
     BrightnessKeepsMenu => "This menu and the watch keep their brightness, so you can always raise it again.", "Este menú y el reloj no se oscurecen, así que siempre puedes volver a subirlo.";
     ResetBrightness => "Reset", "Restablecer";
     Version => "Version", "Versión";
+
+    // XSOverlay / WristXR redesign (OVERLAY_EX_V1)
+    WatchLayout => "Watch face layout", "Diseño del reloj";
+    WatchLayoutStandard => "Standard", "Estándar";
+    WatchLayoutMusic => "Music", "Música";
+    WatchLayoutPerformance => "Performance", "Rendimiento";
+    WatchLayoutCompact => "Compact", "Compacto";
+    ToolbarWorld => "World", "Mundo";
+    ToolbarHead => "Head", "Cabeza";
+    ToolbarHand => "Hand", "Mano";
+    ToolbarLocked => "Locked", "Bloqueado";
+    ToolbarUnlocked => "Unlocked", "Libre";
+    ToolbarCurved => "Curved", "Curvo";
+    ToolbarFlat => "Flat", "Plano";
+    ToolbarOpacity => "Opacity", "Opacidad";
+    DesktopLoading => "Connecting screen...", "Conectando pantalla...";
+    NoMediaPlaying => "Nothing playing on PC", "Sin reproducción en el PC";
+    NotificationsTitle => "Notifications", "Notificaciones";
+    NotificationsEmpty => "No new notifications", "Sin notificaciones nuevas";
+    ClearAll => "Clear all", "Limpiar";
+    ShareToVrc => "Share to VRC", "Compartir en VRC";
+    KeyboardModePc => "PC Keys", "Teclas PC";
+    KeyboardModeVrc => "VRC Chat", "Chat VRC";
+    ChatboxPlaceholder => "Type message for VRChat...", "Escribe para VRChat...";
+    ChatboxSend => "Send", "Enviar";
+    ChatboxClear => "Clear", "Borrar";
+    TrackersLabel => "FBT", "Trackers";
+    VramLabel => "VRAM", "VRAM";
 }
 
 #[cfg(test)]

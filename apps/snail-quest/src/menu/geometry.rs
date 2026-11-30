@@ -81,6 +81,22 @@ pub(crate) fn pitch_rotation(pitch: f32) -> Quat {
     [half.sin(), 0.0, 0.0, half.cos()]
 }
 
+/// Rotation of `roll` radians about +Z.
+pub(crate) fn roll_rotation(roll: f32) -> Quat {
+    let half = roll * 0.5;
+    [0.0, 0.0, half.sin(), half.cos()]
+}
+
+/// Normalizes a quaternion to unit length, falling back to identity when degenerate.
+pub(crate) fn normalize_quat(q: Quat) -> Quat {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
 /// Shared vertical gap, forward offset and ergonomic tilt of the anchored
 /// virtual keyboard and its collapsed bubble.
 const KEYBOARD_GAP_M: f32 = 0.04;

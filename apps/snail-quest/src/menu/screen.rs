@@ -12,12 +12,14 @@ use snail_ui::{
 };
 
 use super::model::{
-    parse_manual_ip, ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, StatsView, Tab,
-    LANGUAGES, PRESETS,
+    parse_manual_ip, ConnectRequest, MenuModel, PairingModel, RemoteAvailability, ScreenActions,
+    StatsView, Tab, LANGUAGES, PRESETS,
 };
 use super::rocio::{Bubble, LENS_PX};
 use crate::connection::{ConnectionIssue, ConnectionPhase, ConnectionStatus};
+use crate::pairing::{PairingCommand, PairingError, PairingPhase};
 use crate::settings::{Brightness, MenuHold};
+use snail_pairing::PairingCode;
 
 const RESAMPLE_NAMES: [&str; 4] = ["Lanczos", "Bil. + CAS", "Bilinear", "SGSR"];
 
@@ -109,13 +111,16 @@ pub(crate) fn describe(status: &MenuStatus) -> StatusView {
         ConnectionPhase::Connecting | ConnectionPhase::Retrying => {
             (TextId::StateConnecting, Tone::Neutral)
         }
+        ConnectionPhase::AwaitingPairing => (TextId::StateNotPaired, Tone::Warning),
         ConnectionPhase::SyncingClock => (TextId::StateSyncingClock, Tone::Neutral),
         ConnectionPhase::WaitingForStream => (TextId::StateWaitingForStream, Tone::Neutral),
         ConnectionPhase::Streaming => (TextId::StateStreaming, Tone::Good),
         ConnectionPhase::Idle => (TextId::NotConnected, Tone::Neutral),
         ConnectionPhase::Stopped => (TextId::StateStopped, Tone::Neutral),
     };
-    let notice = if failing {
+    let notice = if status.phase == ConnectionPhase::AwaitingPairing {
+        Some((ToastKind::Info, Message::Text(TextId::PairHint)))
+    } else if failing {
         status
             .issue
             .as_ref()
@@ -349,6 +354,15 @@ pub(crate) fn tab_index(tab: Tab) -> usize {
 
 /// The page of the current tab in `area`.
 fn page(ui: &mut Ui<'_>, area: Rect, model: &mut MenuModel, actions: &mut ScreenActions) {
+    // A PC waiting to be paired takes the place of the connection pages.
+    let connection_page_open = match model.current_tab() {
+        Tab::Connect => true,
+        Tab::Connection => model.rocio,
+        _ => false,
+    };
+    if connection_page_open && model.connect.manual.is_none() && model.pairing.page_open() {
+        return ui.scope("pairing", |ui| pairing_page(ui, area, model, actions));
+    }
     if model.rocio {
         // The lens merges Connect and Connection into the PC screen and
         // shows Stats as Pulso (HUD-6); the flat panel keeps its pages.
@@ -558,6 +572,30 @@ fn current_pc_card(
         }
     }
     inner.take_bottom(theme.gap);
+    if model.pairing.view.phase.needs_attention() {
+        let pair = inner.take_bottom(CONTROL);
+        if ui
+            .primary_button("pair_page", pair, ui.tr(TextId::Pair))
+            .clicked
+        {
+            model.pairing.dismissed = false;
+        }
+        inner.take_bottom(theme.gap);
+    } else if model.pairing.view.stored {
+        let button = inner.take_bottom(CONTROL);
+        let label = ui.tr(forget_label(&model.pairing));
+        if ui.button("forget", button, label).clicked {
+            press_forget(&mut model.pairing, actions);
+        }
+        let line = inner.take_bottom(LABEL);
+        ui.label(
+            line,
+            TextRole::Dim,
+            Align::Start,
+            ui.tr(TextId::PairedWithPc),
+        );
+        inner.take_bottom(theme.gap);
+    }
     if let Some((kind, message)) = &view.notice {
         let notice = inner.take_bottom(inner.h.min(96.0));
         let text = message_text(ui, message);
@@ -629,6 +667,282 @@ fn manual_ip_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &
     if close {
         model.connect.manual = None;
     }
+}
+
+// ---------------------------------------------------------------- Pairing
+
+/// Digits of a pairing code.
+const CODE_DIGITS: usize = snail_pairing::CODE_LEN;
+/// Height of the boxes showing the typed code.
+const CODE_BOX: f32 = 88.0;
+/// Tallest message box of the pairing page (the longest takes five lines).
+const PAIR_NOTICE: f32 = 190.0;
+
+fn forget_label(pairing: &PairingModel) -> TextId {
+    if pairing.confirm_forget {
+        TextId::ForgetConfirm
+    } else {
+        TextId::ForgetPc
+    }
+}
+
+/// «Forget this PC» takes two presses.
+fn press_forget(pairing: &mut PairingModel, actions: &mut ScreenActions) {
+    if pairing.confirm_forget {
+        actions.pairing = Some(PairingCommand::Forget);
+    }
+    pairing.confirm_forget = !pairing.confirm_forget;
+}
+
+/// What the pairing page says in `phase`: the explanation and, apart, what
+/// went wrong.
+pub(crate) fn pairing_texts(phase: PairingPhase) -> (Option<TextId>, Option<(ToastKind, TextId)>) {
+    let error = |error| {
+        let text = match error {
+            PairingError::Rejected => TextId::PairRejected,
+            PairingError::Expired => TextId::PairExpired,
+            PairingError::WrongCode => TextId::PairWrong,
+            PairingError::Unreachable => TextId::PairUnreachable,
+        };
+        (ToastKind::Warning, text)
+    };
+    match phase {
+        PairingPhase::NotApplicable | PairingPhase::Paired => (None, None),
+        PairingPhase::Required(problem) => (Some(TextId::PairExplain), problem.map(error)),
+        PairingPhase::Requesting => (Some(TextId::PairRequesting), None),
+        PairingPhase::EnterCode(problem) => (Some(TextId::PairingHint), problem.map(error)),
+        PairingPhase::Submitting => (Some(TextId::PairChecking), None),
+        PairingPhase::Locked { .. } => (None, Some((ToastKind::Warning, TextId::PairLocked))),
+        PairingPhase::Disabled => (None, Some((ToastKind::Error, TextId::PairDisabled))),
+        PairingPhase::Downgrade => (None, Some((ToastKind::Error, TextId::PairDowngrade))),
+        PairingPhase::Untrusted => (None, Some((ToastKind::Error, TextId::PairUntrusted))),
+        PairingPhase::Storage => (None, Some((ToastKind::Error, TextId::PairStorage))),
+        PairingPhase::HostError => (None, Some((ToastKind::Error, TextId::PairHostError))),
+    }
+}
+
+/// The main button of the pairing page outside code entry.
+fn pairing_action(phase: PairingPhase) -> Option<(TextId, PairingCommand)> {
+    Some(match phase {
+        PairingPhase::Required(_) => (TextId::Pair, PairingCommand::RequestCode),
+        PairingPhase::Disabled => (TextId::TryAgain, PairingCommand::RequestCode),
+        PairingPhase::Downgrade | PairingPhase::HostError => {
+            (TextId::TryAgain, PairingCommand::Retry)
+        }
+        PairingPhase::Untrusted => (TextId::PairAgain, PairingCommand::RequestCode),
+        PairingPhase::Storage => (TextId::ResetPairing, PairingCommand::Reset),
+        PairingPhase::NotApplicable
+        | PairingPhase::Paired
+        | PairingPhase::Requesting
+        | PairingPhase::EnterCode(_)
+        | PairingPhase::Submitting
+        | PairingPhase::Locked { .. } => return None,
+    })
+}
+
+fn pairing_button(
+    ui: &mut Ui<'_>,
+    rocio: bool,
+    key: &str,
+    rect: Rect,
+    label: TextId,
+    primary: bool,
+) -> bool {
+    let label = ui.tr(label);
+    if rocio {
+        ui.liquid_button(key, rect, label, primary).clicked
+    } else if primary {
+        ui.primary_button(key, rect, label).clicked
+    } else {
+        ui.button(key, rect, label).clicked
+    }
+}
+
+/// Pairing with the current PC: what is going on and the buttons on the
+/// left; the code and its pad, or the PC, on the right.
+fn pairing_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut ScreenActions) {
+    let theme = *ui.theme();
+    let rocio = model.rocio;
+    let phase = model.pairing.view.phase;
+    let typing = matches!(phase, PairingPhase::EnterCode(_) | PairingPhase::Submitting);
+    let mut area = rect;
+    let mut left = area.take_left(((area.w - theme.padding) * 0.52).round());
+    area.take_left(theme.padding);
+
+    let pc = model.connect.target.map(|endpoints| {
+        let address = endpoints.control.ip().to_string();
+        let name = model.connect.name_of(endpoints).map(str::to_owned);
+        (name, address)
+    });
+    let title = left.take_top(LABEL + 4.0);
+    ui.label(
+        title,
+        TextRole::BodyStrong,
+        Align::Start,
+        ui.tr(TextId::PairingTitle),
+    );
+    if let Some((name, address)) = &pc {
+        let line = left.take_top(LABEL);
+        let text = match name {
+            Some(name) => format!("{name} · {address}"),
+            None => address.clone(),
+        };
+        ui.label(line, TextRole::Dim, Align::Start, &text);
+    }
+    left.take_top(theme.gap * 2.0);
+
+    // The buttons, from the bottom up.
+    let row = left.take_bottom(CONTROL);
+    let mut command = None;
+    let [secondary, primary] = row.columns::<2>(theme.gap);
+    match phase {
+        PairingPhase::Requesting | PairingPhase::EnterCode(_) | PairingPhase::Submitting => {}
+        _ => {
+            if pairing_button(ui, rocio, "others", secondary, TextId::OtherPcs, false) {
+                model.pairing.dismissed = true;
+            }
+        }
+    }
+    if let Some((label, action)) = pairing_action(phase) {
+        // The long «Reset pairing data» takes the room of the row.
+        let slot = if phase == PairingPhase::Storage {
+            left.take_bottom(theme.gap);
+            left.take_bottom(CONTROL)
+        } else {
+            primary
+        };
+        if pairing_button(ui, rocio, "action", slot, label, true) {
+            command = Some(action);
+        }
+    }
+    if matches!(phase, PairingPhase::Downgrade | PairingPhase::Untrusted)
+        && model.pairing.view.stored
+    {
+        left.take_bottom(theme.gap);
+        let forget = left.take_bottom(CONTROL);
+        let label = forget_label(&model.pairing);
+        if pairing_button(ui, rocio, "forget", forget, label, false) {
+            press_forget(&mut model.pairing, actions);
+        }
+    }
+    // The menu opened by itself: say how it closes and comes back. The
+    // panel layout already says so in its footer.
+    if rocio {
+        left.take_bottom(theme.gap);
+        let hint = left.take_bottom(LABEL);
+        ui.label(
+            hint,
+            TextRole::Dim,
+            Align::Start,
+            ui.tr(TextId::HoldBToToggle),
+        );
+    }
+    left.take_bottom(theme.gap);
+
+    // What is going on.
+    let (explanation, problem) = pairing_texts(phase);
+    if let Some((kind, text)) = problem {
+        let notice = left.take_top(left.h.min(PAIR_NOTICE));
+        // A one-line problem does not need the whole box.
+        let short = matches!(
+            phase,
+            PairingPhase::Required(_) | PairingPhase::EnterCode(_)
+        );
+        let notice = Rect::new(
+            notice.x,
+            notice.y,
+            notice.w,
+            if short { notice.h.min(110.0) } else { notice.h },
+        );
+        ui.notice(notice, kind, ui.tr(text));
+        if short {
+            left = Rect::new(
+                left.x,
+                notice.bottom(),
+                left.w,
+                left.bottom() - notice.bottom(),
+            );
+        }
+        left.take_top(theme.gap);
+    }
+    if let PairingPhase::Locked { remaining_secs } = phase {
+        let line = left.take_top(LABEL + 12.0);
+        let text = format!("{} {remaining_secs} s", ui.tr(TextId::TryAgainIn));
+        ui.label(line, TextRole::BodyStrong, Align::Start, &text);
+    }
+    if let Some(text) = explanation {
+        ui.paragraph(left, TextRole::Body, ui.tr(text));
+    }
+
+    if typing {
+        let mut pad = area;
+        let [cancel, confirm] = pad.take_bottom(CONTROL).columns::<2>(theme.gap);
+        pad.take_bottom(theme.gap);
+        let boxes = pad.take_top(CODE_BOX);
+        pad.take_top(theme.gap);
+        let submitting = phase == PairingPhase::Submitting;
+        // While the PC checks the code the digits do not change.
+        let mut ignored = model.pairing.code.clone();
+        let code = if submitting {
+            &mut ignored
+        } else {
+            &mut model.pairing.code
+        };
+        let height = pad.h.min(KEYPAD);
+        ui.digit_pad(
+            "code",
+            Rect::new(pad.x, pad.y, pad.w, height),
+            code,
+            CODE_DIGITS,
+        );
+        // Drawn after the pad, so a press shows its digit at once.
+        for (index, cell) in boxes.columns::<CODE_DIGITS>(theme.gap).iter().enumerate() {
+            ui.card(*cell);
+            let digit = model.pairing.code.get(index..=index).unwrap_or("");
+            ui.label(*cell, TextRole::Title, Align::Center, digit);
+        }
+        let cancel_clicked = pairing_button(ui, rocio, "cancel", cancel, TextId::Cancel, false);
+        if !submitting && cancel_clicked {
+            command = Some(PairingCommand::Cancel);
+        }
+        let complete = PairingCode::parse(&model.pairing.code);
+        let ready = complete.is_some() && !submitting;
+        if pairing_button(ui, rocio, "confirm", confirm, TextId::Confirm, ready) {
+            if let Some(code) = complete.filter(|_| ready) {
+                command = Some(PairingCommand::SubmitCode(code));
+            }
+        }
+    } else {
+        if phase == PairingPhase::Requesting
+            && pairing_button(ui, rocio, "cancel", row, TextId::Cancel, false)
+        {
+            command = Some(PairingCommand::Cancel);
+        }
+        let name = pc.map_or_else(String::new, |(name, address)| name.unwrap_or(address));
+        if rocio {
+            let side = area.w.min(PC_CORE);
+            let core = Rect::new(
+                area.x + (area.w - side) * 0.5,
+                area.y + (area.h - side) * 0.5,
+                side,
+                side,
+            );
+            ui.liquid_core(core, ui.tr(TextId::StateNotPaired), &name, "");
+        } else {
+            let card = Rect::new(area.x, area.y, area.w, area.h.min(160.0));
+            ui.card(card);
+            let mut inner = card.inset(theme.padding);
+            let state = inner.take_top(48.0);
+            ui.label_colored(
+                state,
+                TextRole::BodyStrong,
+                theme.warning,
+                ui.tr(TextId::StateNotPaired),
+            );
+            ui.label(inner.take_top(LABEL), TextRole::Body, Align::Start, &name);
+        }
+    }
+    actions.pairing = actions.pairing.or(command);
 }
 
 // ----------------------------------------------------------------- Stream
@@ -1840,6 +2154,25 @@ fn settings_screen(
                 .edit(SettingId::CONTROLLER_SAFEGUARDS, SettingValue::Bool(value));
         }
     }
+
+    if area.h >= field_row {
+        let row = area.take_top(field_row);
+        let slot = ui.field_row(row, ui.tr(TextId::WatchLayout), None, SETTINGS_CONTROL);
+        let layouts = [
+            ui.tr(TextId::WatchLayoutStandard),
+            ui.tr(TextId::WatchLayoutMusic),
+            ui.tr(TextId::WatchLayoutPerformance),
+            ui.tr(TextId::WatchLayoutCompact),
+        ];
+        actions.watch_changed |= ui
+            .liquid_select(
+                "watch_layout",
+                slot.inset_xy(0.0, inset),
+                &layouts,
+                &mut model.watch_layout,
+            )
+            .changed;
+    }
 }
 
 /// The Brightness sub-tab of Settings (brightness plan): one slider for
@@ -1985,6 +2318,31 @@ fn pc_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut S
         },
     };
     ui.liquid_core(core, &overline, &title, &caption);
+    // Under the core: back to the pairing page, or forget a paired PC.
+    if model.pairing.view.phase.needs_attention() {
+        let button = left.take_bottom(PC_BAR);
+        if ui
+            .liquid_button("pair_page", button, ui.tr(TextId::Pair), true)
+            .clicked
+        {
+            model.pairing.dismissed = false;
+        }
+        left.take_bottom(theme.gap);
+    } else if model.pairing.view.stored {
+        let button = left.take_bottom(PC_BAR);
+        let label = ui.tr(forget_label(&model.pairing));
+        if ui.liquid_button("forget", button, label, false).clicked {
+            press_forget(&mut model.pairing, actions);
+        }
+        let line = left.take_bottom(32.0);
+        ui.label(
+            line,
+            TextRole::Dim,
+            Align::Center,
+            ui.tr(TextId::PairedWithPc),
+        );
+        left.take_bottom(theme.gap);
+    }
     if let Some((_, message)) = &view.notice {
         left.take_top(theme.gap * 2.0);
         let text = message_text(ui, message);
@@ -2104,6 +2462,7 @@ fn pc_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut S
 /// full and the note under the core says why.
 fn status_state(ui: &Ui<'_>, view: &StatusView) -> &'static str {
     match (view.tone, view.title) {
+        (_, TextId::StateNotPaired) => ui.tr(TextId::StateNotPaired),
         (Tone::Warning, _) => ui.tr(TextId::NotConnected),
         (Tone::Good, _) => ui.tr(TextId::PcConnectedShort),
         (Tone::Neutral, TextId::StateWaitingForStream) => ui.tr(TextId::PcConnectedShort),
@@ -2547,6 +2906,7 @@ mod tests {
 
     use super::*;
     use crate::discovery::DiscoveredServer;
+    use crate::pairing::PairingView;
     use crate::remote_settings::{RemoteSettings, RemoteSnapshot};
     use crate::settings::ServerEndpoints;
 
@@ -2609,6 +2969,7 @@ mod tests {
             merged.desktop_recenter |= actions.desktop_recenter;
             merged.toggle_vr_desktop |= actions.toggle_vr_desktop;
             merged.toggle_keyboard |= actions.toggle_keyboard;
+            merged.pairing = merged.pairing.or(actions.pairing);
         }
         merged
     }
@@ -2881,6 +3242,7 @@ mod tests {
                 monitor(81, "HDMI-A-1", 2_560, 1_440),
             ],
             showing,
+            active_source: showing,
             revision: 3,
         };
         model
@@ -3541,6 +3903,7 @@ mod tests {
                 mode: crate::settings::WatchMode::Always,
                 hand: crate::settings::WatchHand::Left,
                 clock: crate::settings::ClockFormat::H12,
+                layout: crate::settings::WatchLayout::Standard,
             }
         );
 
@@ -3866,6 +4229,182 @@ mod tests {
         }
     }
 
+    fn pairing_model(tab: Tab, phase: PairingPhase, stored: bool) -> MenuModel {
+        let mut model = lens_model(tab);
+        with_session(&mut model);
+        model.status = MenuStatus::Connection(connection(ConnectionPhase::AwaitingPairing));
+        model.pairing.view = PairingView {
+            phase,
+            stored,
+            prompt: 1,
+        };
+        model
+    }
+
+    /// The page area of the lens, split like the pairing page splits it.
+    const PAIR_LEFT: Rect = Rect {
+        x: 144.0,
+        y: 144.0,
+        w: 500.0,
+        h: 600.0,
+    };
+    const PAIR_RIGHT: Rect = Rect {
+        x: 668.0,
+        y: 144.0,
+        w: 468.0,
+        h: 600.0,
+    };
+
+    #[test]
+    fn pairing_page_asks_for_a_code_only_when_pressed() {
+        let mut panel = panel();
+        let mut model = pairing_model(Tab::Connect, PairingPhase::Required(None), false);
+        let actions = frame(&mut panel, &mut model, PointerInput::default());
+        assert_eq!(actions.pairing, None, "nothing happens by itself");
+        // The right half of the bottom row; the left one is «Other PCs».
+        let primary = Rect::new(PAIR_LEFT.x + 270.0, PAIR_LEFT.bottom() - 60.0, 200.0, 50.0);
+        let actions = click_until(&mut panel, &mut model, primary, |_, actions| {
+            actions.pairing.is_some()
+        });
+        assert_eq!(actions.pairing, Some(PairingCommand::RequestCode));
+    }
+
+    #[test]
+    fn pairing_page_types_four_digits_before_confirming() {
+        let mut panel = panel();
+        let mut model = pairing_model(Tab::Connect, PairingPhase::EnterCode(None), false);
+        let bottom = Rect {
+            y: PAIR_RIGHT.bottom() - 60.0,
+            h: 60.0,
+            ..PAIR_RIGHT
+        };
+        let mut seen = Vec::new();
+        let mut x = bottom.x + 4.0;
+        model.pairing.code = "12".into();
+        while x < bottom.right() {
+            seen.extend(click(&mut panel, &mut model, Point::new(x, bottom.y + 30.0)).pairing);
+            x += 24.0;
+        }
+        assert!(!seen.is_empty(), "Cancel works");
+        assert!(
+            seen.iter()
+                .all(|command| *command == PairingCommand::Cancel),
+            "two digits cannot be confirmed: {seen:?}"
+        );
+
+        model.pairing.code.clear();
+        let pad = Rect {
+            y: PAIR_RIGHT.y + CODE_BOX + 20.0,
+            h: 300.0,
+            ..PAIR_RIGHT
+        };
+        click_until(&mut panel, &mut model, pad, |model, _| {
+            model.pairing.code.len() == CODE_DIGITS
+        });
+        let code = PairingCode::parse(&model.pairing.code).unwrap();
+        let actions = click_until(&mut panel, &mut model, bottom, |_, actions| {
+            matches!(actions.pairing, Some(PairingCommand::SubmitCode(_)))
+        });
+        assert_eq!(actions.pairing, Some(PairingCommand::SubmitCode(code)));
+    }
+
+    #[test]
+    fn dismissed_pairing_stays_reachable_from_the_pc_screen() {
+        for rocio in [true, false] {
+            let mut panel = panel();
+            let mut model = pairing_model(Tab::Connect, PairingPhase::Required(None), false);
+            model.rocio = rocio;
+            model.pairing.dismissed = true;
+            frame(&mut panel, &mut model, PointerInput::default());
+            assert!(!model.pairing.page_open());
+            let area = if rocio { PAIR_LEFT } else { CONTENT };
+            click_until(&mut panel, &mut model, area, |model, _| {
+                model.pairing.page_open()
+            });
+        }
+    }
+
+    #[test]
+    fn forgetting_the_pc_takes_two_presses() {
+        for rocio in [true, false] {
+            let mut panel = panel();
+            let mut model = pairing_model(Tab::Connect, PairingPhase::Paired, true);
+            model.rocio = rocio;
+            let area = if rocio { PAIR_LEFT } else { CONTENT };
+            let mut presses = 0;
+            click_until(&mut panel, &mut model, area, |model, actions| {
+                if model.pairing.confirm_forget {
+                    presses += 1;
+                    assert_eq!(actions.pairing, None, "one press only arms it");
+                }
+                actions.pairing == Some(PairingCommand::Forget)
+            });
+            assert!(presses >= 1);
+        }
+    }
+
+    /// With `SNAIL_ROCIO_PREVIEW=<dir>`, writes the pairing screens as
+    /// `pair_<state>_<lang>.ppm` (lens) and `pair_flat_…` (panel).
+    #[test]
+    fn pairing_preview_in_every_state() {
+        use PairingPhase as P;
+        let states = [
+            ("required", P::Required(None), false),
+            ("rejected", P::Required(Some(PairingError::Rejected)), false),
+            ("expired", P::Required(Some(PairingError::Expired)), false),
+            (
+                "unreachable",
+                P::Required(Some(PairingError::Unreachable)),
+                false,
+            ),
+            ("requesting", P::Requesting, false),
+            ("code", P::EnterCode(None), false),
+            ("wrong", P::EnterCode(Some(PairingError::WrongCode)), false),
+            ("submitting", P::Submitting, false),
+            ("locked", P::Locked { remaining_secs: 60 }, false),
+            ("disabled", P::Disabled, false),
+            ("downgrade", P::Downgrade, true),
+            ("untrusted", P::Untrusted, true),
+            ("storage", P::Storage, false),
+            ("host_error", P::HostError, false),
+            ("paired", P::Paired, true),
+            ("dismissed", P::Required(None), true),
+        ];
+        let dir = std::env::var_os("SNAIL_ROCIO_PREVIEW");
+        if let Some(dir) = &dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for rocio in [true, false] {
+            for (language, lang) in [(0, "en"), (1, "es")] {
+                for (name, phase, stored) in states {
+                    let mut panel = panel();
+                    let mut model = pairing_model(Tab::Connect, phase, stored);
+                    model.rocio = rocio;
+                    model.language = language;
+                    model.pairing.dismissed = name == "dismissed";
+                    if matches!(phase, P::Submitting) {
+                        model.pairing.code = "4071".into();
+                    } else if name == "code" {
+                        model.pairing.code = "40".into();
+                    }
+                    if phase == P::Paired {
+                        model.status =
+                            MenuStatus::Connection(connection(ConnectionPhase::Streaming));
+                    }
+                    panel.set_language(model.ui_language());
+                    frame(&mut panel, &mut model, PointerInput::default());
+                    let Some(dir) = &dir else { continue };
+                    let layout = if rocio { "pair" } else { "pair_flat" };
+                    std::fs::write(
+                        std::path::Path::new(dir).join(format!("{layout}_{name}_{lang}.ppm")),
+                        snail_ui::encode_ppm(panel.canvas(), Color::hex(0x2B3036)),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
     fn streaming_stats(latency: f32, frames: f32) -> StatsView {
         StatsView {
             resolution: Some((1_600, 1_792)),
@@ -4026,6 +4565,8 @@ mod tests {
         let button = PC_BUTTON - 2.0 * PC_BAR * 0.5 * 0.6;
         let toggle = PC_TOGGLE - 84.0 - 14.0;
         let core = PC_CORE * 0.8;
+        // Half of the pairing page's left column (about 240 px).
+        let pair_button = 240.0 - 2.0 * CONTROL * 0.5 * 0.6;
         for appearance in snail_ui::Appearance::ALL {
             let mut fonts = snail_ui::Fonts::with_set(appearance.font_category().set()).unwrap();
             let theme = appearance.theme();
@@ -4047,6 +4588,7 @@ mod tests {
                     TextId::StateRetrying,
                     TextId::StateStopped,
                     TextId::NotConnected,
+                    TextId::StateNotPaired,
                 ] {
                     let text = status.text(language);
                     let width = fonts.measure(bold_small, text);
@@ -4054,6 +4596,25 @@ mod tests {
                         width <= pill_inner * 0.4,
                         "{text} in {appearance:?}: {width}"
                     );
+                }
+                // The pairing buttons: two to a row of the page's left
+                // column, and one under the core of the PC screen.
+                for label in [
+                    TextId::OtherPcs,
+                    TextId::Pair,
+                    TextId::PairAgain,
+                    TextId::TryAgain,
+                    TextId::Cancel,
+                    TextId::Confirm,
+                ] {
+                    let text = label.text(language);
+                    let width = fonts.measure(strong, text);
+                    assert!(width <= pair_button, "{text} in {appearance:?}: {width}");
+                }
+                for label in [TextId::ForgetPc, TextId::ForgetConfirm] {
+                    let text = label.text(language);
+                    let width = fonts.measure(strong, text);
+                    assert!(width <= core, "{text} in {appearance:?}: {width}");
                 }
                 for label in [TextId::ManualIp, TextId::Connect, TextId::Disconnect] {
                     let text = label.text(language);

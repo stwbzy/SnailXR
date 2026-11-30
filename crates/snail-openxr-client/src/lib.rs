@@ -9,8 +9,8 @@ mod sequencing;
 #[cfg(any(target_os = "android", test))]
 mod ssw_warp;
 pub use desktop::{
-    desktop_anchor, desktop_shape, fade_scale, DesktopLayout, DesktopShape, DESKTOP_DISTANCE_RANGE,
-    DESKTOP_FADE, DESKTOP_WIDTH_RANGE,
+    desktop_anchor, desktop_shape, fade_scale, surface_layer_cylinder_shape, DesktopLayout,
+    DesktopShape, DESKTOP_DISTANCE_RANGE, DESKTOP_FADE, DESKTOP_WIDTH_RANGE,
 };
 pub use overlay::{
     copy_overlay_pixels, goo_quad_is_submittable, quad_color_scale, quad_is_submittable,

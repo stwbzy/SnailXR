@@ -1,0 +1,556 @@
+#!/usr/bin/env bash
+# Tests of install.sh, uninstall.sh, snailxr-doctor and package.sh in throwaway
+# HOMEs. Fake systemctl, sudo, flatpak, setcap... come first in PATH and every
+# system directory is redirected: nothing outside the temporary directory is
+# touched and nothing runs as root.
+#
+#   tools/dist/test_install.sh
+#   SNAILXR_TEST_BIN_DIR=<release dir> tools/dist/test_install.sh   # also package.sh
+#
+# SNAILXR_TEST_KEEP=1 keeps the temporary directory.
+set -uo pipefail
+
+DIST=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/snailxr-test.XXXXXX")
+cleanup() {
+    if [ "${SNAILXR_TEST_KEEP:-0}" = 1 ]; then
+        echo "kept: $T"
+    else
+        rm -rf "$T"
+    fi
+}
+trap cleanup EXIT
+
+PASSED=0
+FAILED=0
+SCENARIO=""
+scenario() {
+    SCENARIO=$1
+    echo "== $1"
+}
+check() {
+    local description=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        PASSED=$((PASSED + 1))
+    else
+        FAILED=$((FAILED + 1))
+        echo "  FAIL [$SCENARIO] $description"
+    fi
+}
+check_not() {
+    local description=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        FAILED=$((FAILED + 1))
+        echo "  FAIL [$SCENARIO] $description"
+    else
+        PASSED=$((PASSED + 1))
+    fi
+}
+
+# --- fake system --------------------------------------------------------------
+
+FAKES=$T/fakes
+mkdir -p "$FAKES"
+fake() {
+    printf '#!/usr/bin/env bash\n' >"$FAKES/$1"
+    cat >>"$FAKES/$1"
+    chmod 755 "$FAKES/$1"
+}
+fake systemctl <<'EOF'
+echo "systemctl $*" >>"$FAKE_LOG"
+case "$*" in
+    *is-active*)
+        state=inactive
+        [ -e "$FAKE_STATE/active" ] && state=active
+        case "$*" in *--quiet*) ;; *) echo "$state" ;; esac
+        [ "$state" = active ]
+        exit
+        ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+esac
+exit 0
+EOF
+fake sudo <<'EOF'
+echo "sudo $*" >>"$FAKE_LOG"
+for argument in "$@"; do
+    case "$argument" in
+        /etc/* | /usr/*) echo "fake sudo: refusing $argument" >&2; exit 99 ;;
+    esac
+done
+command=$1
+shift
+case "$command" in
+    install)
+        arguments=()
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o | -g) shift 2; continue ;;
+            esac
+            arguments+=("$1")
+            shift
+        done
+        exec /usr/bin/install "${arguments[@]}"
+        ;;
+    rm) exec /usr/bin/rm "$@" ;;
+    rmdir) exec /usr/bin/rmdir "$@" ;;
+    setcap | udevadm | modprobe) exit 0 ;;
+    *) echo "fake sudo: unexpected $command" >&2; exit 98 ;;
+esac
+EOF
+fake setcap <<'EOF'
+exit 1
+EOF
+fake getcap <<'EOF'
+echo "$1 cap_sys_admin=ep"
+EOF
+fake udevadm <<'EOF'
+exit 1
+EOF
+fake modprobe <<'EOF'
+exit 1
+EOF
+fake flatpak <<'EOF'
+echo "flatpak $*" >>"$FAKE_LOG"
+overrides=$HOME/.local/share/flatpak/overrides
+case "$1" in
+    info) exit 1 ;;
+    override)
+        mkdir -p "$overrides"
+        echo "$3" >>"$overrides/${4}"
+        ;;
+esac
+exit 0
+EOF
+fake getconf <<'EOF'
+echo "glibc ${FAKE_GLIBC:-2.99}"
+EOF
+fake ldd <<'EOF'
+if [ -n "${FAKE_LDD_MISSING:-}" ]; then
+    printf '\t%s => not found\n' "$FAKE_LDD_MISSING"
+fi
+EOF
+fake pactl <<'EOF'
+exit 0
+EOF
+fake vainfo <<'EOF'
+# Same layout as libva-utils: a tab follows the colon.
+printf '      VAProfileHEVCMain               :\t%s\n' "${FAKE_VA_ENTRY:-VAEntrypointEncSliceLP}"
+EOF
+fake ss <<'EOF'
+exit 0
+EOF
+fake firewall-cmd <<'EOF'
+exit 1
+EOF
+
+# --- payload and sandbox ------------------------------------------------------
+
+make_payload() { # DIR VERSION
+    local dir=$1 binary
+    rm -rf "$dir"
+    mkdir -p "$dir/bin" "$dir/openvr/bin/linux64" "$dir/lib"
+    cp "$DIST/install.sh" "$DIST/uninstall.sh" "$DIST/snailxr-doctor" "$DIST/snailxr.service" \
+        "$DIST/snailxr-capture.service" "$DIST/INSTALL.md" "$DIST/INSTALL.es.md" "$dir/"
+    cp "$DIST/lib/common.sh" "$dir/lib/"
+    for binary in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so; do
+        printf '#!/bin/sh\necho "fake %s %s"\n' "${binary##*/}" "$2" >"$dir/$binary"
+        chmod 755 "$dir/$binary"
+    done
+    : >"$dir/openvr/bin/version.txt"
+    echo "$2" >"$dir/VERSION"
+    printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_vrclient=2.31\nnvenc=no\n' "$2" \
+        >"$dir/release-info"
+}
+P1=$T/payload1/snailxr-0.1.0-alpha.1
+P2=$T/payload2/snailxr-0.1.0-alpha.2
+make_payload "$P1" 0.1.0-alpha.1
+make_payload "$P2" 0.1.0-alpha.2
+
+new_sandbox() { # NAME [HOMEDIR-NAME]
+    BOX=$T/box/$1
+    H=$BOX/${2:-home}
+    ROOT=$BOX/root
+    LOG=$BOX/fake.log
+    mkdir -p "$H" "$ROOT/dev/dri" "$ROOT/etc" "$BOX/runtime" "$BOX/state" "$BOX/tmp"
+    : >"$ROOT/dev/dri/renderD128"
+    : >"$LOG"
+    DATA=$H/.local/share/snailxr
+    ENTRY=$DATA/current/openvr
+    VRPATH=$H/.config/openvr/openvrpaths.vrpath
+    UNIT=$H/.config/systemd/user/snailxr.service
+    EXTRA=()
+}
+run() { # COMMAND...
+    env -i HOME="$H" PATH="$FAKES:/usr/bin:/bin" TMPDIR="$BOX/tmp" LANG=C.UTF-8 \
+        XDG_RUNTIME_DIR="$BOX/runtime" FAKE_LOG="$LOG" FAKE_STATE="$BOX/state" \
+        SNAILXR_CAPTURE_PREFIX="$ROOT/libexec/snailxr" SNAILXR_SYSCONF_DIR="$ROOT/etc" \
+        SNAILXR_DEV_DIR="$ROOT/dev" "${EXTRA[@]}" "$@" </dev/null
+}
+install_p() { run "$1/install.sh" "${@:2}" >"$BOX/install.out" 2>&1; }
+uninstall() { run "$H/.local/bin/snailxr-uninstall" "$@" >"$BOX/uninstall.out" 2>&1; }
+doctor() { run "$H/.local/bin/snailxr-doctor" >"$BOX/doctor.out" 2>&1; }
+first_runtime() { grep -v '^[[:space:]]*$' "$1" | grep -A1 '"runtime"' | tail -n 1; }
+json_ok() { python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$1"; }
+runtime_is() { # FILE ENTRY...
+    python3 -I -c 'import json,sys
+sys.exit(0 if json.load(open(sys.argv[1])).get("runtime") == sys.argv[2:] else 1)' "$@"
+}
+json_key_is() { # FILE KEY JSON
+    python3 -I -c 'import json,sys
+sys.exit(0 if json.load(open(sys.argv[1])).get(sys.argv[2]) == json.loads(sys.argv[3]) else 1)' "$@"
+}
+
+steamvr_file() { # FILE RUNTIME...
+    local file=$1 separator="" runtime
+    shift
+    mkdir -p "$(dirname "$file")"
+    {
+        printf '{\n\t"config" : \n\t[\n\t\t"/opt/steam/config"\n\t],\n'
+        printf '\t"external_drivers" : null,\n\t"jsonid" : "vrpathreg",\n'
+        printf '\t"log" : \n\t[\n\t\t"/opt/steam/logs"\n\t],\n\t"runtime" : \n\t[\n'
+        for runtime in "$@"; do
+            printf '%s\t\t"%s"' "$separator" "$runtime"
+            separator=$',\n'
+        done
+        printf '\n\t],\n\t"version" : 1\n}\n'
+    } >"$file"
+}
+
+# --- scenarios ----------------------------------------------------------------
+
+scenario "fresh install, idempotent, uninstall"
+new_sandbox fresh
+check "install succeeds" install_p "$P1"
+check "server installed" test -x "$DATA/versions/0.1.0-alpha.1/bin/snail-server"
+check "current link" test "$(readlink "$DATA/current")" = versions/0.1.0-alpha.1
+check "vrclient" test -f "$ENTRY/bin/linux64/vrclient.so"
+check "version.txt" test -f "$ENTRY/bin/version.txt"
+check "command link" test -x "$H/.local/bin/snail-server"
+check "doctor link" test -x "$H/.local/bin/snailxr-doctor"
+check "unit installed" test -f "$UNIT"
+check "unit ExecStart" grep -qF "ExecStart=\"$DATA/current/bin/snail-server\" serve \$SNAILXR_SERVE_ARGS" "$UNIT"
+check "unit env file" grep -qF "EnvironmentFile=-$H/.config/snailxr/service.env" "$UNIT"
+check "daemon-reload" grep -q 'systemctl --user daemon-reload' "$LOG"
+check_not "service not enabled without --enable" grep -q 'enable' "$LOG"
+check_not "no sudo without root flags" grep -q '^sudo' "$LOG"
+check "openvr file created" runtime_is "$VRPATH" "$ENTRY"
+check "absent marker" test -e "$DATA/state/openvr/native/absent"
+check_not "capture unit not installed" test -e "$H/.config/systemd/user/snailxr-capture.service"
+cp "$VRPATH" "$BOX/first.vrpath"
+check "reinstall succeeds" install_p "$P1"
+check "reinstall leaves vrpath untouched" cmp "$VRPATH" "$BOX/first.vrpath"
+check_not "reinstall keeps no staging dirs" sh -c "ls -A '$DATA/versions' | grep -q '^\\.'"
+mkdir -p "$H/.config/snailxr" && echo secret >"$H/.config/snailxr/paired_headsets"
+check "uninstall succeeds" uninstall
+check_not "data removed" test -e "$DATA"
+check_not "unit removed" test -e "$UNIT"
+check_not "links removed" test -L "$H/.local/bin/snail-server"
+check_not "uninstall link removed" test -L "$H/.local/bin/snailxr-uninstall"
+check_not "created vrpath removed" test -e "$VRPATH"
+check_not "created openvr dir removed" test -d "$H/.config/openvr"
+check "settings kept" test -f "$H/.config/snailxr/paired_headsets"
+check "second uninstall from tarball is harmless" run "$P1/uninstall.sh"
+
+scenario "SteamVR registration, upgrade, exact restore"
+new_sandbox steamvr
+steamvr_file "$VRPATH" /opt/steam/steamapps/common/SteamVR
+cp "$VRPATH" "$BOX/original.vrpath"
+check "install succeeds" install_p "$P1"
+check "SnailXR first, SteamVR kept" runtime_is "$VRPATH" "$ENTRY" /opt/steam/steamapps/common/SteamVR
+check "jsonid preserved" json_key_is "$VRPATH" jsonid '"vrpathreg"'
+check "config preserved" json_key_is "$VRPATH" config '["/opt/steam/config"]'
+check "external_drivers preserved" json_key_is "$VRPATH" external_drivers null
+check "original saved" cmp "$DATA/state/openvr/native/original" "$BOX/original.vrpath"
+check "upgrade succeeds" install_p "$P2"
+check "current moved" test "$(readlink "$DATA/current")" = versions/0.1.0-alpha.2
+check_not "old version removed" test -e "$DATA/versions/0.1.0-alpha.1"
+check "original not overwritten" cmp "$DATA/state/openvr/native/original" "$BOX/original.vrpath"
+check_not "not marked diverged" test -e "$DATA/state/openvr/native/diverged"
+check "uninstall succeeds" uninstall
+check "restored byte for byte" cmp "$VRPATH" "$BOX/original.vrpath"
+
+scenario "development SnailXR runtime already registered"
+new_sandbox dev
+mkdir -p "$(dirname "$VRPATH")"
+printf '{"runtime":["/src/SnailXR/target/snailxr-openvr"],"version":1}\n' >"$VRPATH"
+cp "$VRPATH" "$BOX/original.vrpath"
+cp "$VRPATH" "$VRPATH.snailxr-bak"
+check "install succeeds" install_p "$P1"
+check "release runtime first" runtime_is "$VRPATH" "$ENTRY" /src/SnailXR/target/snailxr-openvr
+check "tells about the dev runtime" grep -q 'development SnailXR runtime' "$BOX/install.out"
+check "uninstall succeeds" uninstall
+check "restored byte for byte" cmp "$VRPATH" "$BOX/original.vrpath"
+check "dev backup untouched" cmp "$VRPATH.snailxr-bak" "$BOX/original.vrpath"
+
+scenario "another program edits the file after the install"
+new_sandbox edited
+steamvr_file "$VRPATH" /opt/old-runtime
+check "install succeeds" install_p "$P1"
+steamvr_file "$VRPATH" /opt/SteamVR "$ENTRY" /opt/old-runtime /opt/new-runtime
+check "uninstall succeeds" uninstall
+check "only our entry removed" runtime_is "$VRPATH" /opt/SteamVR /opt/old-runtime /opt/new-runtime
+
+scenario "file replaced without our entry"
+new_sandbox replaced
+steamvr_file "$VRPATH" /opt/old-runtime
+check "install succeeds" install_p "$P1"
+steamvr_file "$VRPATH" /opt/SteamVR
+cp "$VRPATH" "$BOX/theirs.vrpath"
+check "uninstall succeeds" uninstall
+check "left as they wrote it" cmp "$VRPATH" "$BOX/theirs.vrpath"
+
+scenario "register-only after SteamVR took the runtime back"
+new_sandbox retake
+steamvr_file "$VRPATH" /opt/old-runtime
+cp "$VRPATH" "$BOX/original.vrpath"
+check "install succeeds" install_p "$P1"
+steamvr_file "$VRPATH" /opt/SteamVR /opt/old-runtime
+doctor
+check "doctor reports the lost registration" grep -q '\[FAIL\] Steam/Proton' "$BOX/doctor.out"
+check "register-only succeeds" run "$DATA/current/install.sh" --register-only
+check "SnailXR first again" runtime_is "$VRPATH" "$ENTRY" /opt/SteamVR /opt/old-runtime
+check "original kept" cmp "$DATA/state/openvr/native/original" "$BOX/original.vrpath"
+check "uninstall succeeds" uninstall
+check "later changes survive uninstall" runtime_is "$VRPATH" /opt/SteamVR /opt/old-runtime
+
+scenario "empty runtime list after removal falls back to the original"
+new_sandbox fallback
+steamvr_file "$VRPATH" /opt/old-runtime
+check "install succeeds" install_p "$P1"
+steamvr_file "$VRPATH" "$ENTRY"
+check "uninstall succeeds" uninstall
+check "original runtime back" runtime_is "$VRPATH" /opt/old-runtime
+
+scenario "odd JSON: escaped slashes, no runtime key, symlink"
+new_sandbox escaped
+mkdir -p "$(dirname "$VRPATH")" "$H/dotfiles"
+escaped=${ENTRY//\//\\/}
+printf '{"version":1,"runtime":["%s\\/","\\/opt\\/x [1] {y}"]}' "$escaped" >"$VRPATH"
+check "install succeeds" install_p "$P1"
+check "recognised as already registered" grep -q 'already registered' "$BOX/install.out"
+check "uninstall succeeds" uninstall
+check "entry removed" runtime_is "$VRPATH" '/opt/x [1] {y}'
+printf '{\n  "version" : 1\n}\n' >"$H/dotfiles/vrpath"
+rm "$VRPATH"
+ln -s "$H/dotfiles/vrpath" "$VRPATH"
+cp "$H/dotfiles/vrpath" "$BOX/original.vrpath"
+check "install succeeds" install_p "$P1"
+check "symlink kept" test -L "$VRPATH"
+check "runtime added" runtime_is "$VRPATH" "$ENTRY"
+check "uninstall succeeds" uninstall
+check "symlink still there" test -L "$VRPATH"
+check "restored byte for byte" cmp "$H/dotfiles/vrpath" "$BOX/original.vrpath"
+printf '{}\n' >"$H/dotfiles/vrpath"
+check "install with empty object" install_p "$P1"
+check "valid JSON" json_ok "$VRPATH"
+check "runtime added" runtime_is "$VRPATH" "$ENTRY"
+check "uninstall succeeds" uninstall
+
+scenario "corrupt openvrpaths is not touched"
+new_sandbox corrupt
+mkdir -p "$(dirname "$VRPATH")"
+for content in '{"runtime":["/a"' 'not json' '{"runtime":"/a"}' '{"runtime":[1]}' ''; do
+    printf '%s' "$content" >"$VRPATH"
+    cp "$VRPATH" "$BOX/original.vrpath"
+    install_p "$P1"
+    check "install exits 3 for <$content>" test "$?" -eq 3
+    check "untouched <$content>" cmp "$VRPATH" "$BOX/original.vrpath"
+    check "uninstall succeeds" uninstall
+    check "still untouched <$content>" cmp "$VRPATH" "$BOX/original.vrpath"
+done
+
+scenario "HOME with spaces, XDG_DATA_HOME, XDG_CONFIG_HOME"
+new_sandbox spaces "home of someone"
+check "install succeeds" install_p "$P1"
+check "unit quotes the path" grep -qF "ExecStart=\"$DATA/current/bin/snail-server\" serve" "$UNIT"
+check "registered" runtime_is "$VRPATH" "$ENTRY"
+check "uninstall succeeds" uninstall
+check_not "data removed" test -e "$DATA"
+new_sandbox xdg
+EXTRA=(XDG_DATA_HOME="$H/d" XDG_CONFIG_HOME="$H/c")
+check "install succeeds" install_p "$P1"
+check "XDG data used" test -x "$H/d/snailxr/current/bin/snail-server"
+check "XDG config used" runtime_is "$H/c/openvr/openvrpaths.vrpath" "$H/d/snailxr/current/openvr"
+check "XDG unit" test -f "$H/c/systemd/user/snailxr.service"
+check "uninstall succeeds" uninstall
+check_not "XDG data removed" test -e "$H/d/snailxr"
+
+scenario "--enable and running service"
+new_sandbox enable
+check "install succeeds" install_p "$P1" --enable
+check "enable --now" grep -q 'systemctl --user enable --now snailxr.service' "$LOG"
+: >"$BOX/state/active"
+check "upgrade succeeds" install_p "$P2"
+check "restart hint" grep -q 'systemctl --user restart snailxr' "$BOX/install.out"
+check_not "no automatic restart" grep -q 'restart snailxr.service' "$LOG"
+check "uninstall succeeds" uninstall
+check "disable --now" grep -q 'systemctl --user disable --now snailxr.service' "$LOG"
+
+scenario "foreign files are not overwritten"
+new_sandbox foreign
+mkdir -p "$H/.local/bin" "$(dirname "$UNIT")" "$DATA/run"
+echo mine >"$H/.local/bin/snail-server"
+echo "[Service]" >"$UNIT"
+check "install succeeds" install_p "$P1"
+check "command kept" grep -qx mine "$H/.local/bin/snail-server"
+check "unit kept" grep -qxF '[Service]' "$UNIT"
+echo live >"$DATA/run/keep"
+check "uninstall succeeds" uninstall
+check "command still there" grep -qx mine "$H/.local/bin/snail-server"
+check "unit still there" grep -qxF '[Service]' "$UNIT"
+check "IPC directory content kept" test -f "$DATA/run/keep"
+
+scenario "root parts"
+new_sandbox root
+check_not "no terminal and no --yes fails" install_p "$P1" --with-capture --with-uinput-rule
+check_not "no sudo without confirmation" grep -q '^sudo' "$LOG"
+check "commands were shown" grep -qF "sudo setcap cap_sys_admin+ep $ROOT/libexec/snailxr/snail-capture" "$BOX/install.out"
+check "install with --yes" install_p "$P1" --with-capture --with-uinput-rule --yes
+check "helper installed" test -x "$ROOT/libexec/snailxr/snail-capture"
+check "setcap" grep -qF "sudo setcap cap_sys_admin+ep $ROOT/libexec/snailxr/snail-capture" "$LOG"
+check "udev rule" grep -q 'TAG+="uaccess"' "$ROOT/etc/udev/rules.d/60-snailxr-uinput.rules"
+check "modules-load" grep -qx uinput "$ROOT/etc/modules-load.d/snailxr-uinput.conf"
+check "udev reload" grep -q 'sudo udevadm control --reload-rules' "$LOG"
+check "capture unit" grep -qF "ExecStart=\"$ROOT/libexec/snailxr/snail-capture\" serve" "$H/.config/systemd/user/snailxr-capture.service"
+check "capture unit enabled" grep -q 'enable snailxr-capture.service' "$LOG"
+check "reinstall without flags keeps them" install_p "$P2"
+check "stale helper note" grep -q 'differs from this release' "$BOX/install.out"
+: >"$LOG"
+uninstall
+check "uninstall without --yes exits 3 when root parts remain" test "$?" -eq 3
+check "helper kept without confirmation" test -e "$ROOT/libexec/snailxr/snail-capture"
+check "root state preserved" test -f "$DATA/state/root-capture"
+check "manual command printed" grep -q 'sudo rm -f' "$BOX/uninstall.out"
+check "follow-up uninstall --yes finishes root cleanup" uninstall --yes
+check_not "helper removed after follow-up" test -e "$ROOT/libexec/snailxr"
+check_not "udev rule removed after follow-up" test -e "$ROOT/etc/udev/rules.d/60-snailxr-uinput.rules"
+check "install again" install_p "$P1" --with-capture --with-uinput-rule --yes
+mkdir -p "$H/.config/snailxr" && echo secret >"$H/.config/snailxr/paired_headsets"
+check "uninstall --purge --yes" uninstall --purge --yes
+check_not "helper removed" test -e "$ROOT/libexec/snailxr"
+check_not "udev rule removed" test -e "$ROOT/etc/udev/rules.d/60-snailxr-uinput.rules"
+check_not "modules conf removed" test -e "$ROOT/etc/modules-load.d/snailxr-uinput.conf"
+check_not "settings purged" test -e "$H/.config/snailxr"
+check_not "data removed" test -e "$DATA"
+
+scenario "Flatpak Steam"
+new_sandbox flatpak
+FSTEAM=$H/.var/app/com.valvesoftware.Steam
+mkdir -p "$FSTEAM/.local/share/Steam"
+steamvr_file "$FSTEAM/.config/openvr/openvrpaths.vrpath" /opt/SteamVR
+cp "$FSTEAM/.config/openvr/openvrpaths.vrpath" "$BOX/flatpak.vrpath"
+check "install succeeds" install_p "$P1"
+check "native registered" runtime_is "$VRPATH" "$ENTRY"
+check "flatpak registered" runtime_is "$FSTEAM/.config/openvr/openvrpaths.vrpath" "$ENTRY" /opt/SteamVR
+check "override granted" grep -qF "flatpak override --user --filesystem=$DATA com.valvesoftware.Steam" "$LOG"
+# User edits Flatpak overrides after initial install; upgrade + uninstall must not wipe them.
+printf '\n# user override\n[Context]\nfilesystems=/games\n' >>"$H/.local/share/flatpak/overrides/com.valvesoftware.Steam"
+check "reinstall after user edit succeeds" install_p "$P1"
+check "diverged marker recorded" test -f "$DATA/state/flatpak-override/diverged"
+check "uninstall succeeds" uninstall
+check "flatpak vrpath restored" cmp "$FSTEAM/.config/openvr/openvrpaths.vrpath" "$BOX/flatpak.vrpath"
+check "user flatpak override kept" grep -qF 'filesystems=/games' "$H/.local/share/flatpak/overrides/com.valvesoftware.Steam"
+rm -f "$H/.local/share/flatpak/overrides/com.valvesoftware.Steam"
+: >"$LOG"
+check "--no-flatpak-steam" install_p "$P1" --no-flatpak-steam
+check_not "flatpak untouched" grep -q 'flatpak override' "$LOG"
+check "uninstall succeeds" uninstall
+
+scenario "requirement checks"
+new_sandbox checks
+EXTRA=(FAKE_GLIBC=2.35)
+check_not "old glibc rejected" install_p "$P1"
+check "glibc message" grep -q 'needs glibc 2.43' "$BOX/install.out"
+check_not "nothing installed" test -e "$DATA"
+check_not "openvr untouched" test -e "$VRPATH"
+check "--skip-checks installs" install_p "$P1" --skip-checks
+check "uninstall succeeds" uninstall
+EXTRA=(FAKE_LDD_MISSING=libva.so.2)
+check_not "missing libva rejected" install_p "$P1"
+check "libva message" grep -q 'install libva' "$BOX/install.out"
+check_not "nothing installed" test -e "$DATA"
+
+scenario "doctor"
+new_sandbox doctor
+check_not "doctor fails when not installed" run "$P1/snailxr-doctor"
+check "install succeeds" install_p "$P1" --with-capture --yes
+doctor
+check "version shown" grep -q 'version 0.1.0-alpha.1' "$BOX/doctor.out"
+check "encoder found" grep -q '\[ OK \] VA-API encoders: HEVC' "$BOX/doctor.out"
+EXTRA=(FAKE_VA_ENTRY=VAEntrypointVLD)
+doctor
+check "decode-only driver fails" grep -q 'VA-API has no H.264/HEVC/AV1 encoder' "$BOX/doctor.out"
+EXTRA=()
+check "openvr ok" grep -q '\[ OK \] Steam/Proton' "$BOX/doctor.out"
+check "capability ok" grep -q 'has cap_sys_admin' "$BOX/doctor.out"
+check "uinput warning" grep -q 'uinput does not exist' "$BOX/doctor.out"
+check "ports listed" grep -q 'UDP 39450' "$BOX/doctor.out"
+mkdir -p "$ROOT/etc/ufw" && echo ENABLED=yes >"$ROOT/etc/ufw/ufw.conf"
+doctor
+check "ufw warning" grep -q 'ufw is enabled' "$BOX/doctor.out"
+check "doctor changes nothing" runtime_is "$VRPATH" "$ENTRY"
+# Doctor without getcap in PATH warns instead of falsely failing cap_sys_admin.
+mkdir -p "$BOX/no-getcap" "$BOX/sbin-only"
+for tool in "$FAKES"/*; do
+    [ "$(basename "$tool")" = "getcap" ] && continue
+    cp "$tool" "$BOX/no-getcap/"
+done
+for bin in /usr/bin/* /bin/*; do
+    [ -e "$bin" ] || continue
+    name=${bin##*/}
+    [ "$name" = getcap ] && continue
+    [ -e "$BOX/no-getcap/$name" ] || ln -s "$bin" "$BOX/no-getcap/$name"
+done
+cp "$FAKES/getcap" "$BOX/sbin-only/getcap"
+EXTRA=(PATH="$BOX/no-getcap" SNAILXR_SBIN_DIRS="")
+doctor
+check "missing getcap warns" grep -q 'getcap not found' "$BOX/doctor.out"
+check_not "missing getcap does not fail cap_sys_admin" grep -q 'lacks cap_sys_admin' "$BOX/doctor.out"
+# Doctor finds getcap in sbin even when omitted from non-root PATH.
+EXTRA=(PATH="$BOX/no-getcap" SNAILXR_SBIN_DIRS="$BOX/sbin-only")
+doctor
+check "getcap in sbin passes cap_sys_admin" grep -q 'has cap_sys_admin' "$BOX/doctor.out"
+EXTRA=()
+
+# --- real tarball -------------------------------------------------------------
+
+if [ -n "${SNAILXR_TEST_BIN_DIR:-}" ]; then
+    scenario "package.sh with real binaries"
+    new_sandbox package
+    for out in a b; do
+        check "package $out" "$DIST/package.sh" --version 0.1.0-alpha.1 \
+            --bin-dir "$SNAILXR_TEST_BIN_DIR" --out "$BOX/$out" --allow-missing-notices
+    done
+    tarball=snailxr-0.1.0-alpha.1-linux-x86_64.tar.gz
+    check "reproducible" cmp "$BOX/a/$tarball" "$BOX/b/$tarball"
+    check "checksum verifies" sh -c "cd '$BOX/a' && sha256sum -c '$tarball.sha256'"
+    check_not "version with v rejected" "$DIST/package.sh" --version v1.0.0 \
+        --bin-dir "$SNAILXR_TEST_BIN_DIR" --out "$BOX/c" --allow-missing-notices
+    mkdir -p "$BOX/x"
+    check "extracts" tar -xzf "$BOX/a/$tarball" -C "$BOX/x"
+    root=$BOX/x/snailxr-0.1.0-alpha.1
+    for item in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so \
+        openvr/bin/version.txt install.sh uninstall.sh snailxr-doctor lib/common.sh \
+        snailxr.service snailxr-capture.service LICENSE-MIT LICENSE-APACHE INSTALL.md \
+        INSTALL.es.md VERSION release-info; do
+        check "tarball has $item" test -f "$root/$item"
+    done
+    check "only one root" test "$(tar -tzf "$BOX/a/$tarball" | cut -d/ -f1 | sort -u)" = snailxr-0.1.0-alpha.1
+    # Real ldd and glibc for the real binaries.
+    mkdir -p "$BOX/fakes"
+    cp "$FAKES"/{systemctl,sudo,flatpak,pactl} "$BOX/fakes/"
+    EXTRA=(PATH="$BOX/fakes:/usr/bin:/bin")
+    check "real install" install_p "$root"
+    check "real helper runs" run "$DATA/current/bin/snail-capture" help
+    check "real doctor runs" sh -c "[ -x '$H/.local/bin/snailxr-doctor' ]"
+    doctor
+    check "doctor sees the registration" grep -q '\[ OK \] Steam/Proton' "$BOX/doctor.out"
+    check "real uninstall" uninstall
+    check_not "data removed" test -e "$DATA"
+fi
+
+echo
+echo "$PASSED checks passed, $FAILED failed"
+[ "$FAILED" -eq 0 ]

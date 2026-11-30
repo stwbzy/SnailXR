@@ -1,0 +1,89 @@
+# Comprobaciones de PRs y de main. Los runners no tienen GPU: lo que la necesita
+# no se ejecuta (ver .github/scripts/host-tests.sh).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Formato (solo lo nuevo)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - run: bash .github/scripts/fmt-ratchet.sh "$BASE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+
+  host:
+    name: Host (clippy y pruebas)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dependencias del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libva-dev libdrm-dev ffmpeg
+          bash .github/scripts/install-ffnvcodec.sh
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      # openvr-abi-lab necesita libopenvr_api y una GPU.
+      - run: cargo clippy --workspace --all-targets --exclude openvr-abi-lab --locked -- -D warnings
+      - run: bash .github/scripts/host-tests.sh
+      # cargo tree necesita también las dependencias del target Android.
+      - run: bash .github/scripts/check-notices.sh
+
+  android:
+    name: Quest (target Android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: SDK y NDK de Android
+        run: |
+          (set +o pipefail; yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null)
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;35.0.0" "ndk;29.0.14206865" >/dev/null
+      - run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --component clippy --target aarch64-linux-android
+      # Se permiten solo los dos avisos que main ya tiene en este target:
+      # dead_code (snail-openxr-client, overlay_layers.rs) y int_plus_one
+      # (snail-quest, native_image_probe.rs). Quitar los -A al arreglarlos.
+      - name: clippy (aarch64-linux-android)
+        run: |
+          bin="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android29-clang"
+          cargo clippy -p snail-quest --target aarch64-linux-android --locked -- \
+            -D warnings -A dead-code -A clippy::int-plus-one
+      - run: bash .github/scripts/install-gradle.sh
+      - name: APK de depuración (Java, manifiesto y empaquetado)
+        working-directory: apps/snail-quest/android
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$GRADLE_BIN" --no-daemon assembleDebug

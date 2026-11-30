@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 13;
+pub const PROTOCOL_MINOR: u16 = 15;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -51,6 +51,14 @@ pub const STREAMERS_MINOR: u16 = 12;
 /// First minor with the synthetic space drag button bits (`SPACE_DRAG_V1`).
 /// No new messages: the bits ride in `ControllerState.buttons`.
 pub const SPACE_DRAG_MINOR: u16 = 13;
+
+/// First minor with live headset optics (`HeadsetOptics`, `OPTICS_V1`).
+pub const OPTICS_MINOR: u16 = 14;
+
+/// First minor with extended overlay telemetry, MPRIS media controls,
+/// VR toast notifications, VRChat chatbox OSC text, and desktop layer fallback
+/// reporting (`OVERLAY_EX_V1`).
+pub const OVERLAY_EX_MINOR: u16 = 15;
 
 /// Exact encoded size of the common envelope.
 pub const HEADER_LEN: usize = 32;
@@ -188,10 +196,33 @@ pub const CLIP_COMMAND_LEN: usize = 4 + 1 + 3;
 /// Exact payload length of [`crate::StreamersStatus`].
 pub const STREAMERS_STATUS_LEN: usize = 4 + 1 + 1 + 1 + 1 + 4 + 4 + 4 + 2 + 2;
 
+/// Exact payload length of [`crate::HeadsetOpticsUpdate`] (`sequence u32`, `ipd_meters f32`,
+/// `left_fov_rad [f32; 4]`, `right_fov_rad [f32; 4]`).
+pub const HEADSET_OPTICS_LEN: usize = 4 + 4 + 16 + 16;
+
+/// Maximum UTF-8 media title bytes in [`crate::HostTelemetry`].
+pub const MAX_MEDIA_TITLE_BYTES: usize = 80;
+/// Maximum UTF-8 media artist bytes in [`crate::HostTelemetry`].
+pub const MAX_MEDIA_ARTIST_BYTES: usize = 64;
+/// Maximum UTF-8 media app bytes in [`crate::HostTelemetry`].
+pub const MAX_MEDIA_APP_BYTES: usize = 32;
+/// Maximum UTF-8 notification app name bytes in [`crate::VrNotification`].
+pub const MAX_NOTIFY_APP_BYTES: usize = 32;
+/// Maximum UTF-8 notification title bytes in [`crate::VrNotification`].
+pub const MAX_NOTIFY_TITLE_BYTES: usize = 96;
+/// Maximum UTF-8 notification body bytes in [`crate::VrNotification`].
+pub const MAX_NOTIFY_BODY_BYTES: usize = 220;
+/// Maximum UTF-8 VRChat chatbox text bytes in [`crate::ChatboxText`].
+pub const MAX_CHATBOX_BYTES: usize = 144;
+/// Exact payload length of [`crate::MediaCommand`] (`sequence u32`, `action u8`, `value u8`).
+pub const MEDIA_COMMAND_LEN: usize = 4 + 1 + 1;
+/// Exact payload length of [`crate::DesktopLayerStatus`] (`sequence u32`, `stream_id u32`, `state u8`).
+pub const DESKTOP_LAYER_STATUS_LEN: usize = 4 + 4 + 1;
+
 pub(crate) const FLAG_REQUIRES_NEWER_MINOR: u8 = 1 << 0;
 pub(crate) const KNOWN_HEADER_FLAGS: u8 = FLAG_REQUIRES_NEWER_MINOR;
 
-/// Stable wire discriminants through v0.12.
+/// Stable wire discriminants through v0.14.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum MessageType {
@@ -269,6 +300,20 @@ pub enum MessageType {
     ClipCommand = 37,
     /// [`crate::StreamersStatus`]
     StreamersStatus = 38,
+    /// [`crate::PairingResult`]
+    PairingResult = 39,
+    /// [`crate::HeadsetOpticsUpdate`]
+    HeadsetOptics = 40,
+    /// [`crate::HostTelemetry`]
+    HostTelemetry = 41,
+    /// [`crate::MediaCommand`]
+    MediaCommand = 42,
+    /// [`crate::VrNotification`]
+    VrNotification = 43,
+    /// [`crate::ChatboxText`]
+    ChatboxText = 44,
+    /// [`crate::DesktopLayerStatus`]
+    DesktopLayerStatus = 45,
 }
 
 impl MessageType {
@@ -303,6 +348,7 @@ impl MessageType {
             Message::PointerScroll(_) => Self::PointerScroll,
             Message::PairingChallenge(_) => Self::PairingChallenge,
             Message::PairingResponse(_) => Self::PairingResponse,
+            Message::PairingResult(_) => Self::PairingResult,
             Message::MotionFieldChunk(_) => Self::MotionFieldChunk,
             Message::SswTelemetry(_) => Self::SswTelemetry,
             Message::AudioPacket(_) => Self::AudioPacket,
@@ -311,6 +357,12 @@ impl MessageType {
             Message::KeyEvent(_) => Self::KeyEvent,
             Message::ClipCommand(_) => Self::ClipCommand,
             Message::StreamersStatus(_) => Self::StreamersStatus,
+            Message::HeadsetOptics(_) => Self::HeadsetOptics,
+            Message::HostTelemetry(_) => Self::HostTelemetry,
+            Message::MediaCommand(_) => Self::MediaCommand,
+            Message::VrNotification(_) => Self::VrNotification,
+            Message::ChatboxText(_) => Self::ChatboxText,
+            Message::DesktopLayerStatus(_) => Self::DesktopLayerStatus,
         }
     }
 
@@ -352,6 +404,13 @@ impl MessageType {
             34 => Some(Self::KeyEvent),
             37 => Some(Self::ClipCommand),
             38 => Some(Self::StreamersStatus),
+            39 => Some(Self::PairingResult),
+            40 => Some(Self::HeadsetOptics),
+            41 => Some(Self::HostTelemetry),
+            42 => Some(Self::MediaCommand),
+            43 => Some(Self::VrNotification),
+            44 => Some(Self::ChatboxText),
+            45 => Some(Self::DesktopLayerStatus),
             _ => None,
         }
     }
@@ -385,12 +444,19 @@ impl MessageType {
             | Self::PointerButton
             | Self::PointerScroll
             | Self::PairingChallenge
-            | Self::PairingResponse => SETTINGS_DESKTOP_MINOR,
+            | Self::PairingResponse
+            | Self::PairingResult => SETTINGS_DESKTOP_MINOR,
             Self::MotionFieldChunk | Self::SswTelemetry => SSW_MINOR,
             Self::AudioPacket | Self::DesktopOverlay => AUDIO_MINOR,
             Self::DesktopLayerStream => DESKTOP_LAYER_MINOR,
             Self::KeyEvent => KEYBOARD_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
+            Self::HeadsetOptics => OPTICS_MINOR,
+            Self::HostTelemetry
+            | Self::MediaCommand
+            | Self::VrNotification
+            | Self::ChatboxText
+            | Self::DesktopLayerStatus => OVERLAY_EX_MINOR,
             _ => 1,
         }
     }
@@ -407,13 +473,21 @@ impl MessageType {
             Self::PointerMotion | Self::PointerButton | Self::PointerScroll => {
                 CapabilityFlags::POINTER_V1
             }
-            Self::PairingChallenge | Self::PairingResponse => CapabilityFlags::PAIRING_V1,
+            Self::PairingChallenge | Self::PairingResponse | Self::PairingResult => {
+                CapabilityFlags::PAIRING_V1
+            }
             Self::MotionFieldChunk | Self::SswTelemetry => CapabilityFlags::SSW_V1,
             Self::AudioPacket => CapabilityFlags::AUDIO_V1,
             Self::DesktopOverlay => CapabilityFlags::DESKTOP_OVERLAY_V1,
             Self::DesktopLayerStream => CapabilityFlags::DESKTOP_LAYER_V1,
             Self::KeyEvent => CapabilityFlags::KEYBOARD_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
+            Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
+            Self::HostTelemetry
+            | Self::MediaCommand
+            | Self::VrNotification
+            | Self::ChatboxText
+            | Self::DesktopLayerStatus => CapabilityFlags::OVERLAY_EX_V1,
             _ => CapabilityFlags::NONE,
         }
     }

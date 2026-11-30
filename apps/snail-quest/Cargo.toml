@@ -21,11 +21,17 @@ snail-codec = { path = "../../crates/snail-codec" }
 snail-protocol = { path = "../../crates/snail-protocol" }
 snail-ssw = { path = "../../crates/snail-ssw" }
 snail-openxr-client = { path = "../../crates/snail-openxr-client" }
+snail-pairing = { path = "../../crates/snail-pairing" }
 snail-telemetry = { path = "../../crates/snail-telemetry" }
 snail-timing = { path = "../../crates/snail-timing" }
 snail-ui = { path = "../../crates/snail-ui" }
 log = "0.4"
 snail-transport = { path = "../../crates/snail-transport" }
+
+# Only for the headset-PC interoperability test (`src/interop_tests.rs`).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+snail-server = { path = "../snail-server" }
+snail-runtime = { path = "../../crates/snail-runtime" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", default-features = false, features = ["native-activity"] }

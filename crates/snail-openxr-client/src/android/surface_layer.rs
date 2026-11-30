@@ -100,12 +100,11 @@ impl SurfaceLayer {
                 "XR_KHR_android_surface_swapchain is not enabled",
             ));
         };
-        let info = xr::sys::SwapchainCreateInfo {
+        let make_info = |usage_flags| xr::sys::SwapchainCreateInfo {
             ty: xr::sys::SwapchainCreateInfo::TYPE,
             next: ptr::null(),
             create_flags: xr::sys::SwapchainCreateFlags::EMPTY,
-            usage_flags: xr::sys::SwapchainUsageFlags::SAMPLED
-                | xr::sys::SwapchainUsageFlags::COLOR_ATTACHMENT,
+            usage_flags,
             // XR_KHR_android_surface_swapchain requires format, sample,
             // face, array and mip counts to be zero (the producer decides).
             format: 0,
@@ -120,7 +119,11 @@ impl SurfaceLayer {
         let mut surface: xr::sys::platform::jobject = ptr::null_mut();
         // SAFETY: valid session handle, info and out pointers; the extension
         // was enabled at instance creation.
-        let result = unsafe {
+        let mut result = unsafe {
+            let info = make_info(
+                xr::sys::SwapchainUsageFlags::SAMPLED
+                    | xr::sys::SwapchainUsageFlags::COLOR_ATTACHMENT,
+            );
             (ext.create_swapchain_android_surface)(
                 session.as_raw(),
                 &info,
@@ -128,6 +131,23 @@ impl SurfaceLayer {
                 &mut surface,
             )
         };
+        if result.into_raw() < 0 {
+            log::warn!(
+                "create_swapchain_android_surface(SAMPLED|COLOR_ATTACHMENT) failed ({result:?}); retrying with SAMPLED only"
+            );
+            handle = xr::sys::Swapchain::NULL;
+            surface = ptr::null_mut();
+            // SAFETY: as above; retry without COLOR_ATTACHMENT for runtimes that reject it.
+            result = unsafe {
+                let info = make_info(xr::sys::SwapchainUsageFlags::SAMPLED);
+                (ext.create_swapchain_android_surface)(
+                    session.as_raw(),
+                    &info,
+                    &mut handle,
+                    &mut surface,
+                )
+            };
+        }
         if result.into_raw() < 0 {
             return Err(BootstrapError::new(
                 "create surface swapchain",

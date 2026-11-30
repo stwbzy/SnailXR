@@ -1,0 +1,23 @@
+# Installed by SnailXR. Do not edit: options go in service.env, for example
+#   SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129
+[Unit]
+Description=SnailXR PC streaming server
+Documentation=https://github.com/stwbzy/SnailXR
+After=pipewire-pulse.socket pipewire-pulse.service pulseaudio.socket
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+Environment=SNAILXR_SERVE_ARGS=
+EnvironmentFile=-%h/.config/snailxr/service.env
+ExecStart="%h/.local/share/snailxr/current/bin/snail-server" serve $SNAILXR_SERVE_ARGS
+# The server also reads commands from stdin; with none it just keeps running.
+StandardInput=null
+Restart=on-failure
+RestartSec=3
+# SIGTERM makes the server restore the audio defaults before leaving.
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

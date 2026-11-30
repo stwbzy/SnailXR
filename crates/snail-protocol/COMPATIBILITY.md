@@ -39,9 +39,10 @@ explicit owner decision and a note in the release.
 7. **A layout freezes when a build first advertises its capability.** Until some
    build advertises a capability bit, no peer can send or accept its messages,
    so the PR that first advertises it may still adjust them. From then on rules
-   2–4 apply. In v0.7, no build advertises `DESKTOP_V1`, `POINTER_V1` or
-   `PAIRING_V1` yet; `SETTINGS_V1` is advertised from UX-5. In v0.8, no build
-   advertises `SSW_V1` yet; the server and headset start with PR-6/PR-7.
+   2–4 apply. `SETTINGS_V1` is advertised from UX-5. `PAIRING_V1` used this rule
+   once: before any build advertised it, `PairingResponse` gained `kind` and
+   `client_nonce` and `PairingResult` (tag 39) was added, without a new minor.
+   Both layouts are frozen from the first build that advertises `PAIRING_V1`.
 8. **Check before sending.** Applications gate every message with
    `message_permitted(negotiated_version, negotiated_features, &message)`. It
    checks the minor and the capability, including desktop `StreamContent`.
@@ -63,6 +64,21 @@ advertised window is informative: the session still negotiates as usual.
   previous minor, and the previous client with the newest server
   (`apps/snail-server/src/server.rs`, `apps/snail-quest/src/network.rs`).
 - The behavior of a feature when the peer did not negotiate it.
+
+## Pairing and mixed builds (`PAIRING_V1`)
+
+`PAIRING_V1` changes who may open a session, so the two ends apply a policy on
+top of negotiation (RFC-0006):
+
+- `snail-server serve` requires pairing by default: a headset that does not
+  carry `PAIRING_V1`, or fails to pair, gets no session.
+- `--allow-unpaired` also admits headsets whose `ClientHello` does not carry
+  `PAIRING_V1`, but the server neither advertises nor accepts desktop, pointer,
+  keyboard, desktop overlay, desktop layer, microphone, settings or streamers
+  capabilities for them. A headset that carries `PAIRING_V1` must always pair.
+- A new headset with a server without `PAIRING_V1` behaves as before, unless it
+  already stores a secret for that server: then it refuses (no downgrade).
+- `pcvr-zero-copy` and the lab modes do not pair.
 
 ## Capability bits
 

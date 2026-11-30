@@ -205,7 +205,8 @@ impl CapabilityFlags {
     /// Endpoint sends or accepts `PointerMotion`, `PointerButton` and
     /// `PointerScroll` (`v0.7`). A server ignores them until pairing succeeded.
     pub const POINTER_V1: Self = Self(1 << 7);
-    /// Endpoint exchanges `PairingChallenge` and `PairingResponse` (`v0.7`).
+    /// Endpoint exchanges `PairingChallenge`, `PairingResponse` and
+    /// `PairingResult` (`v0.7`).
     pub const PAIRING_V1: Self = Self(1 << 8);
     /// Endpoint exchanges `MotionFieldChunk` and `SswTelemetry` for
     /// synchronous spacewarp (`v0.8`, RFC-0007).
@@ -234,6 +235,14 @@ impl CapabilityFlags {
     /// `ControllerState.buttons` and the PC moves the world accordingly
     /// (`v0.13`). No new messages. Bit 15 stays reserved for `BODY_V1`.
     pub const SPACE_DRAG_V1: Self = Self(1 << 17);
+    /// Headset reports its measured OpenXR IPD and per-eye FOV via
+    /// `HeadsetOptics` (`v0.14`).
+    pub const OPTICS_V1: Self = Self(1 << 18);
+    /// Endpoint exchanges extended overlay telemetry (`HostTelemetry`),
+    /// MPRIS media controls (`MediaCommand`), VR toast notifications
+    /// (`VrNotification`), VRChat OSC chatbox text (`ChatboxText`), and
+    /// desktop layer status/fallback (`DesktopLayerStatus`) (`v0.15`).
+    pub const OVERLAY_EX_V1: Self = Self(1 << 19);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

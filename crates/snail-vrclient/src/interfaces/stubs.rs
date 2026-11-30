@@ -81,6 +81,7 @@ fn overlay_view_allocs() -> &'static Mutex<HashMap<usize, usize>> {
 
 const HMD_MODEL_NAME: &str = "generic_hmd";
 const HMD_HALF_EXTENTS: [f32; 3] = [0.08, 0.05, 0.06];
+const TRACKER_HALF_EXTENTS: [f32; 3] = [0.05, 0.021, 0.05];
 /// The HMD box keeps a small procedural texture; the controllers use
 /// `render_models::{LEFT,RIGHT}_TEXTURE_ID`.
 const HMD_TEXTURE_ID: TextureID_t = 0;
@@ -1207,6 +1208,15 @@ vr_methods! {
                 _indices: indices,
             };
             (owned, (v, nv), (i, ni), HMD_TEXTURE_ID)
+        } else if name == Some(crate::devices::TRACKER_RENDER_MODEL) {
+            let (verts, indices) = build_box_mesh(TRACKER_HALF_EXTENTS);
+            let (v, i) = (verts.as_ptr(), indices.as_ptr());
+            let (nv, ni) = (verts.len(), indices.len());
+            let owned = OwnedRenderModel {
+                _vertices: verts,
+                _indices: indices,
+            };
+            (owned, (v, nv), (i, ni), HMD_TEXTURE_ID)
         } else if let Some(r) = name.and_then(render_models::resolve_controller_model) {
             let (verts, indices) = match r.component {
                 Some(comp) => (&comp.vertices[..], &comp.indices[..]),
@@ -1342,16 +1352,17 @@ vr_methods! {
             0 => write_c_str_out(buf, len, HMD_MODEL_NAME),
             1 => write_c_str_out(buf, len, "oculus_quest2_controller_left"),
             2 => write_c_str_out(buf, len, "oculus_quest2_controller_right"),
+            3 => write_c_str_out(buf, len, crate::devices::TRACKER_RENDER_MODEL),
             _ => 0,
         }
     }
-    fn GetRenderModelCount(_state: &VrClientState) -> u32 { 3 }
+    fn GetRenderModelCount(_state: &VrClientState) -> u32 { 4 }
     fn GetComponentCount(_state: &VrClientState, pchRenderModelName: *const c_char) -> u32 {
         // SAFETY: `pchRenderModelName` is a NUL-terminated caller string when non-null.
         let Some(name) = (unsafe { c_str_opt(pchRenderModelName) }) else {
             return 0;
         };
-        if name == HMD_MODEL_NAME {
+        if name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL {
             return 1;
         }
         match render_models::resolve_controller_model(name) {
@@ -1362,7 +1373,7 @@ vr_methods! {
     fn GetComponentName(_state: &VrClientState, pchRenderModelName: *const c_char, idx: u32, buf: *mut c_char, len: u32) -> u32 {
         // SAFETY: `pchRenderModelName` is a NUL-terminated caller string when non-null.
         let comp = unsafe { c_str_opt(pchRenderModelName) }.and_then(|name| {
-            if name == HMD_MODEL_NAME {
+            if name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL {
                 return (idx == 0).then_some("body");
             }
             let r = render_models::resolve_controller_model(name)?;
@@ -1394,8 +1405,8 @@ vr_methods! {
             write_c_str_out(buf, len, "");
             return 0;
         };
-        if name == HMD_MODEL_NAME && comp == "body" {
-            write_c_str_out(buf, len, HMD_MODEL_NAME)
+        if (name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL) && comp == "body" {
+            write_c_str_out(buf, len, name)
         } else if render_models::controller_component(name, comp).is_some() {
             // Each component is its own render model, e.g. `oculus_quest2_controller_left_trigger`.
             write_c_str_out(buf, len, &format!("{name}_{comp}"))
@@ -1412,7 +1423,7 @@ vr_methods! {
         let (Some(name), Some(comp)) = (unsafe { c_str_opt(pchRenderModelName) }, unsafe { c_str_opt(pchComponentName) }) else {
             return false;
         };
-        let out = if name == HMD_MODEL_NAME && comp == "body" {
+        let out = if (name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL) && comp == "body" {
             static_component_state()
         } else if let Some((model_side, comp)) = render_models::controller_component(name, comp) {
             let side = state
@@ -1442,7 +1453,7 @@ vr_methods! {
         let (Some(name), Some(comp)) = (unsafe { c_str_opt(pchRenderModelName) }, unsafe { c_str_opt(pchComponentName) }) else {
             return false;
         };
-        let out = if name == HMD_MODEL_NAME && comp == "body" {
+        let out = if (name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL) && comp == "body" {
             static_component_state()
         } else if let Some((_, comp)) = render_models::controller_component(name, comp) {
             let input = if pControllerState.is_null() {
@@ -1464,7 +1475,7 @@ vr_methods! {
         let (Some(name), Some(comp)) = (unsafe { c_str_opt(pchRenderModelName) }, unsafe { c_str_opt(pchComponentName) }) else {
             return false;
         };
-        (name == HMD_MODEL_NAME && comp == "body")
+        ((name == HMD_MODEL_NAME || name == crate::devices::TRACKER_RENDER_MODEL) && comp == "body")
             || render_models::controller_component(name, comp).is_some()
     }
     fn GetRenderModelThumbnailURL(_state: &VrClientState, _n: *const c_char, buf: *mut c_char, len: u32, pe: *mut EVRRenderModelError) -> u32 {

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Falla si los binarios del host no sirven para publicarse: sin VA-API o sin
+# NVENC (build.rs los omite en silencio), con una glibc mínima demasiado nueva o
+# sin las entradas que Steam busca en vrclient.so.
+#
+# Uso: verify-host-binaries.sh <target/release>
+# MAX_GLIBC permite relajar el límite al probar el script fuera de sniper.
+set -euo pipefail
+
+release="${1:?falta el directorio release}"
+max_glibc="${MAX_GLIBC:-2.31}"
+server="$release/snail-server"
+capture="$release/snail-capture"
+vrclient="$release/libsnail_vrclient.so"
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+for file in "$server" "$capture" "$vrclient"; do
+    [ -f "$file" ] || fail "no existe $file"
+done
+
+echo "== backends de codificación"
+outputs=("$release"/build/snail-gpu-*/output)
+[ -f "${outputs[0]}" ] || fail "no encuentro la salida del build.rs de snail-gpu"
+for cfg in snail_has_vaapi snail_has_nvenc; do
+    grep -qx "cargo:rustc-cfg=$cfg" "${outputs[@]}" || fail "snail-gpu se compiló sin $cfg"
+done
+needed="$(readelf -d "$server" | grep NEEDED)"
+for lib in libva.so.2 libva-drm.so.2; do
+    grep -qF "[$lib]" <<<"$needed" || fail "snail-server no enlaza $lib"
+done
+grep -aqF libnvidia-encode.so.1 "$server" || fail "snail-server no contiene el backend NVENC"
+echo "VA-API y NVENC presentes"
+
+echo "== glibc mínima (límite $max_glibc)"
+for file in "$server" "$capture" "$vrclient"; do
+    required="$(objdump -T "$file" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
+    [ -n "$required" ] || fail "no pude leer la versión de glibc de $file"
+    echo "$(basename "$file"): GLIBC_$required"
+    [ "$(printf '%s\n%s\n' "$required" "$max_glibc" | sort -V | tail -n 1)" = "$max_glibc" ] \
+        || fail "$(basename "$file") necesita GLIBC_$required > $max_glibc"
+done
+
+echo "== vrclient.so"
+exports="$(nm -D --defined-only "$vrclient")"
+for symbol in VRClientCoreFactory HmdSystemFactory; do
+    grep -qE " T $symbol\$" <<<"$exports" || fail "vrclient.so no exporta $symbol"
+done
+# Dentro del contenedor de Steam solo se pueden dar por hechas las librerías base.
+extra="$(readelf -d "$vrclient" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' \
+    | grep -vE '^(libc|libm|libdl|librt|libpthread|libgcc_s|ld-linux-x86-64)\.so\.[0-9]+$' || true)"
+[ -z "$extra" ] || fail "vrclient.so depende de librerías inesperadas: $extra"
+echo "entradas OpenVR presentes y solo librerías base"

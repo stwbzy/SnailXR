@@ -31,8 +31,9 @@ synchronization samples converge.
 Diagnostic distributions retain only the newest 512 observations. Estimated
 uplink transit and target lead are reported only with the clock mapping
 revision and conservative uncertainty; neither is physical tracking latency
-or motion-to-photon latency. The session ID generator supplies process-local
-uniqueness for this LAN milestone and is not a security or pairing mechanism.
+or motion-to-photon latency. The session ID is random (128 bits); it only binds
+the UDP datagrams to their session and is not authentication (see
+[Pairing](#pairing)).
 
 Run a finite M6 receiver with explicit endpoints:
 
@@ -349,7 +350,8 @@ cargo run --release -p snail-server -- serve
 - announces itself on the LAN: a beacon on UDP 39450 every second and a reply
   to each headset probe (`--name`, default the host name;
   `--discovery-port`; `--no-discovery`). The beacon says when a headset is
-  connected. The server ID is created once in `~/.config/snailxr/server_id`.
+  connected. The server ID is created once in `~/.config/snailxr/server_id`
+  (also with `--no-discovery`: pairing uses it).
 - shows the desktop while no VR application is connected (UX-11): it talks to
   `snail-capture` on `$XDG_RUNTIME_DIR/snailxr/capture.sock` (`--capture-socket`;
   `--no-desktop` turns desktop mode off) and, with a v0.7 headset that
@@ -370,6 +372,53 @@ Scanout buffers are imported with their DRM modifier after asking Vulkan
 whether it can sample it; on the Arc A750 the
 `I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC` buffers of Hyprland can, so the
 VA-API VPP fallback planned for CCS is not needed there.
+
+### Pairing
+
+`serve` only starts a session for a headset that is paired with it. Until then
+there is no video, audio, desktop, input, settings or clips, and the default
+audio output of the PC is not touched. The lab commands and `pcvr-zero-copy` do
+not pair. The design is in
+[RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIATION-SETTINGS-DESKTOP.md),
+the shared code in [`snail-pairing`](../../crates/snail-pairing/README.md).
+
+A new headset asks for a code, only after an action of its user. The server
+prints it on stderr, and as a desktop notification when `notify-send` exists:
+
+```text
+SnailXR pairing code:  1234
+Type it on the headset "Quest 3S" within 120 seconds.
+If you are not pairing a headset, ignore this code.
+```
+
+The code is valid once, for 120 s. Three wrong codes lock pairing for 60 s
+(doubling up to 15 min); the ninth without a successful pairing turns pairing
+off until the server restarts. Paired headsets keep connecting meanwhile.
+
+Paired headsets are in `~/.config/snailxr/paired_headsets` (or under
+`$XDG_CONFIG_HOME`), mode 0600, at most 16; the oldest one leaves when it is
+full. They can be managed while the server runs, but removing one does not
+close a session that is already open:
+
+```sh
+snail-server pairings list
+snail-server pairings forget <client-id or prefix>
+snail-server pairings reset
+```
+
+A damaged file is never overwritten by the server: nobody can pair or
+authenticate until it is fixed, or emptied with `pairings reset`.
+
+`--allow-unpaired` is only for compatibility with headsets (and `headset-sim`)
+that cannot pair. They connect without desktop, pointer, keyboard, desktop
+overlay or layer, microphone, settings or clips; a headset that can pair still
+has to. **Any device on the network can pose as an old headset**: it can take
+the VR session, see its video, send tracking and controller input and hear the
+PC audio.
+
+Pairing keeps other devices on the LAN from connecting without permission. It
+**does not encrypt** anything and does not protect against someone who can
+intercept or forge traffic; see the known limits in RFC-0006.
 
 ## Live Zero-Copy PCVR + Auto-DRS (`pcvr-zero-copy`)
 

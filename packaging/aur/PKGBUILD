@@ -1,0 +1,67 @@
+# SnailXR, binarios de la release pública (variante -bin). Sin publicar en el AUR.
+#
+# El paquete deja el contenido del tarball en /usr/lib/snailxr y cada usuario
+# lo instala en su HOME con "snailxr-setup": pressure-vessel (juegos Proton) no
+# ve el /usr del sistema, así que el runtime OpenVR no puede cargarse desde ahí.
+#
+# Antes de publicar: poner la suma real de la release en sha256sums (está en el
+# fichero .sha256 que genera tools/dist/package.sh).
+
+pkgname=snailxr-bin
+_pkgver=0.1.0-alpha.1
+pkgver=${_pkgver//-/}
+pkgrel=1
+pkgdesc="PCVR streaming from Linux to Meta Quest (prebuilt binaries)"
+arch=('x86_64')
+url="https://github.com/stwbzy/SnailXR"
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'libva' 'libpulse' 'vulkan-icd-loader')
+optdepends=(
+    'intel-media-driver: VA-API encoding on Intel GPUs'
+    'vulkan-driver: Vulkan driver of your GPU'
+    'libva-utils: let snailxr-doctor check the video encoder'
+    'libcap: desktop capture helper (snailxr-setup --with-capture)'
+    'ffmpeg: save clips as .mp4'
+    'libnotify: show the pairing code as a notification'
+    'android-tools: install the headset app with adb'
+)
+provides=('snailxr')
+conflicts=('snailxr')
+options=('!strip' '!debug')
+install=snailxr-bin.install
+source=("$url/releases/download/v$_pkgver/snailxr-$_pkgver-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "$srcdir/snailxr-$_pkgver"
+    local dest="$pkgdir/usr/lib/snailxr" file
+
+    install -d "$dest"
+    cp -R --no-preserve=ownership bin openvr lib "$dest/"
+    for file in install.sh uninstall.sh snailxr-doctor; do
+        install -m755 "$file" "$dest/$file"
+    done
+    for file in snailxr.service snailxr-capture.service VERSION release-info \
+        INSTALL.md INSTALL.es.md; do
+        install -m644 "$file" "$dest/$file"
+    done
+
+    install -d "$pkgdir/usr/bin"
+    cat >"$pkgdir/usr/bin/snailxr-setup" <<'EOF'
+#!/bin/sh
+# Installs (or updates) SnailXR for the current user. Options: --help
+exec /usr/lib/snailxr/install.sh "$@"
+EOF
+    chmod 755 "$pkgdir/usr/bin/snailxr-setup"
+
+    install -Dm644 INSTALL.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.md"
+    install -Dm644 INSTALL.es.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.es.md"
+    install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+    install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+    install -Dm644 THIRD_PARTY_NOTICES.md \
+        "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
+    # install.sh copies these next to each user's installation.
+    for file in LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
+        ln -s "/usr/share/licenses/$pkgname/$file" "$dest/$file"
+    done
+}

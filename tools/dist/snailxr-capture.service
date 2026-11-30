@@ -1,0 +1,22 @@
+# Installed by SnailXR. Do not edit: options go in service.env, for example
+#   SNAILXR_CAPTURE_ARGS=--card /dev/dri/card1
+[Unit]
+Description=SnailXR desktop capture helper
+Documentation=https://github.com/stwbzy/SnailXR
+PartOf=snailxr.service
+Before=snailxr.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=SNAILXR_CAPTURE_ARGS=
+EnvironmentFile=-%h/.config/snailxr/service.env
+ExecStart="/usr/local/libexec/snailxr/snail-capture" serve $SNAILXR_CAPTURE_ARGS
+Restart=on-failure
+RestartSec=5
+# No NoNewPrivileges= or sandboxing here: any of them would drop the file
+# capability (cap_sys_admin) that the helper needs.
+
+[Install]
+WantedBy=snailxr.service

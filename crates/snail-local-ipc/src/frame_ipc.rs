@@ -7,6 +7,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use snail_core::HeadsetOptics;
+
 use crate::connect::{
     accept_seqpacket, bind_seqpacket, connect_seqpacket_timeout, create_memfd_result,
     create_seqpacket_pair, listen_seqpacket, poll_fd_readable, recv_seqpacket_with_fd,
@@ -44,6 +46,7 @@ const MSG_UPLOAD_RAW_IMAGE: u8 = 4;
 const MSG_OVERLAY_LAYER: u8 = 5;
 const MSG_COMPOSITOR_VISUALS: u8 = 6;
 const MSG_SERVER_FEEDBACK: u8 = 10;
+const MSG_SERVER_OPTICS: u8 = 11;
 
 /// GPU backing registration sent once per `VkImage` creation or resize (`+ 1 dmabuf_fd` via `SCM_RIGHTS`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,6 +141,25 @@ impl ServerFrameFeedbackMsg {
     pub fn effective_pace_divisor(&self) -> u8 {
         self.pace_divisor.max(1)
     }
+}
+
+/// Server-to-client Canal B message carrying live headset IPD and per-eye OpenXR FOV.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServerOpticsMsg {
+    pub optics: HeadsetOptics,
+}
+
+impl ServerOpticsMsg {
+    pub fn is_well_formed(&self) -> bool {
+        self.optics.is_valid()
+    }
+}
+
+/// Server-to-client Canal B message received by `snail-vrclient`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FrameServerMessage {
+    Feedback(ServerFrameFeedbackMsg),
+    Optics(ServerOpticsMsg),
 }
 
 /// CPU RGBA8 upload request paired with an `OwnedFd` `memfd` transferred once on overlay/skybox change.
@@ -490,6 +512,24 @@ impl FrameIpcServerConn {
         }
         Ok(())
     }
+
+    pub fn send_optics(&self, msg: ServerOpticsMsg, dontwait: bool) -> io::Result<()> {
+        if !msg.is_well_formed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed server headset optics",
+            ));
+        }
+        let payload = encode_optics(msg);
+        let written = send_seqpacket_with_fd(self.fd.as_raw_fd(), &payload, None, dontwait)?;
+        if written != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short FrameIpc optics write",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Client-side `SOCK_SEQPACKET` connection owned by `snail-vrclient` background worker.
@@ -624,6 +664,31 @@ impl FrameIpcClient {
         }
         let payload = encode_compositor_visuals(msg);
         self.send_client_payload(&payload, None, dontwait, "short CompositorVisualsMsg write")
+    }
+
+    pub fn try_recv_server_message(&self) -> io::Result<Option<FrameServerMessage>> {
+        let mut buf = [0_u8; FRAME_SERVER_MSG_LEN];
+        match recv_seqpacket_with_fd(self.fd.as_raw_fd(), &mut buf, true) {
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "FrameIpc server closed",
+            )),
+            Ok(Some((len, extra_fd))) => {
+                if extra_fd.is_some() {
+                    return Err(invalid_data("unexpected FD on FrameServerMessage"));
+                }
+                if len != FRAME_SERVER_MSG_LEN {
+                    return Err(invalid_data("truncated FrameServerMessage"));
+                }
+                decode_server_message(&buf).map(Some)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn poll_readable(&self, timeout_ms: i32) -> bool {
+        poll_fd_readable(self.fd.as_raw_fd(), timeout_ms)
     }
 
     pub fn try_recv_feedback(&self) -> io::Result<Option<ServerFrameFeedbackMsg>> {
@@ -961,6 +1026,45 @@ fn encode_feedback(msg: ServerFrameFeedbackMsg) -> [u8; FRAME_SERVER_MSG_LEN] {
     out
 }
 
+fn encode_optics(msg: ServerOpticsMsg) -> [u8; FRAME_SERVER_MSG_LEN] {
+    let mut out = [0_u8; FRAME_SERVER_MSG_LEN];
+    out[..4].copy_from_slice(MAGIC);
+    put_u16(&mut out, 4, FRAME_IPC_VERSION);
+    put_u16(&mut out, 6, FRAME_SERVER_MSG_LEN as u16);
+    out[8] = MSG_SERVER_OPTICS;
+    put_u32(&mut out, 12, msg.optics.ipd_meters.to_bits());
+    for i in 0..4 {
+        put_u32(&mut out, 16 + i * 4, msg.optics.left_fov_rad[i].to_bits());
+        put_u32(&mut out, 32 + i * 4, msg.optics.right_fov_rad[i].to_bits());
+    }
+    out
+}
+
+fn decode_server_message(bytes: &[u8; FRAME_SERVER_MSG_LEN]) -> io::Result<FrameServerMessage> {
+    if &bytes[..4] != MAGIC
+        || get_u16(bytes, 4) != FRAME_IPC_VERSION
+        || usize::from(get_u16(bytes, 6)) != FRAME_SERVER_MSG_LEN
+    {
+        return Err(invalid_data("invalid FrameServerMessage header"));
+    }
+    match bytes[8] {
+        MSG_SERVER_FEEDBACK => decode_feedback(bytes).map(FrameServerMessage::Feedback),
+        MSG_SERVER_OPTICS => {
+            let optics = HeadsetOptics {
+                ipd_meters: f32::from_bits(get_u32(bytes, 12)),
+                left_fov_rad: std::array::from_fn(|i| f32::from_bits(get_u32(bytes, 16 + i * 4))),
+                right_fov_rad: std::array::from_fn(|i| f32::from_bits(get_u32(bytes, 32 + i * 4))),
+            };
+            let msg = ServerOpticsMsg { optics };
+            if !msg.is_well_formed() {
+                return Err(invalid_data("malformed ServerOpticsMsg"));
+            }
+            Ok(FrameServerMessage::Optics(msg))
+        }
+        _ => Err(invalid_data("unknown FrameServerMessage kind")),
+    }
+}
+
 fn decode_feedback(bytes: &[u8; FRAME_SERVER_MSG_LEN]) -> io::Result<ServerFrameFeedbackMsg> {
     if &bytes[..4] != MAGIC
         || get_u16(bytes, 4) != FRAME_IPC_VERSION
@@ -1191,6 +1295,23 @@ mod tests {
         drop(client);
         assert!(server.poll_readable(50));
         assert!(server.recv_message(false).unwrap().is_none());
+    }
+
+    #[test]
+    fn seqpacket_transfers_server_optics_roundtrip() {
+        let (client, server) = seqpacket_pair().unwrap();
+        let optics = HeadsetOptics {
+            ipd_meters: 0.068,
+            left_fov_rad: [-0.733, 0.785, 0.838, -0.873],
+            right_fov_rad: [-0.785, 0.733, 0.838, -0.873],
+        };
+        server
+            .send_optics(ServerOpticsMsg { optics }, false)
+            .unwrap();
+        assert_eq!(
+            client.try_recv_server_message().unwrap(),
+            Some(FrameServerMessage::Optics(ServerOpticsMsg { optics }))
+        );
     }
 
     #[test]

@@ -1,0 +1,22 @@
+post_install() {
+    cat <<'EOF'
+==> SnailXR is installed per user. As your normal user (not root) run:
+        snailxr-setup --enable
+    Optional: --with-capture (PC monitor inside VR), --with-uinput-rule
+    (control the PC from VR). Guide: /usr/share/doc/snailxr-bin/INSTALL.md
+EOF
+}
+
+post_upgrade() {
+    cat <<'EOF'
+==> Run "snailxr-setup" as your user to update your SnailXR installation, then
+    systemctl --user restart snailxr
+EOF
+}
+
+pre_remove() {
+    cat <<'EOF'
+==> Removing the package does not undo the per-user installation. Each user
+    should run "snailxr-uninstall" (restores the OpenVR runtime).
+EOF
+}

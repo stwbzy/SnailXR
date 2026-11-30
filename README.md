@@ -12,6 +12,14 @@ SnailXR provides an end-to-end Linux-to-Quest PCVR pipeline:
 - **Bidirectional audio & desktop streaming:** PipeWire / PulseAudio virtual speaker sink & microphone source on Linux, low-latency `AAudio` on Quest (`snail-audio`), and direct DRM/KMS desktop capture (`snail-capture`).
 - **Streamers tools:** In-RAM replay buffer with `.mov`/`.mp4` clip recording (`snail-clip`) and a zero-copy OBS Studio mirror plugin (`integrations/obs-snailxr`).
 
+## Download and install
+
+Pre-built alpha builds (Linux host tarball and Quest APK) are published on the
+[Releases](https://github.com/stwbzy/SnailXR/releases) page. Follow the
+[installation guide](tools/dist/INSTALL.md)
+([español](tools/dist/INSTALL.es.md)). Tested only on Quest 3S, Intel Arc A750
+and Hyprland; other setups are experimental.
+
 ## Workspace packages
 
 ### Applications
@@ -19,7 +27,7 @@ SnailXR provides an end-to-end Linux-to-Quest PCVR pipeline:
 | Package | Purpose |
 | --- | --- |
 | [snail-server](apps/snail-server/README.md) | Linux PCVR host server (`serve`, ABR, Auto-DRS, SSW pacing, desktop/audio/clip host) |
-| [snail-quest](apps/snail-quest/README.md) | Android Meta Quest OpenXR/Vulkan client (`com.snailxr.quest.bootstrap`) |
+| [snail-quest](apps/snail-quest/README.md) | Android Meta Quest OpenXR/Vulkan client (`io.github.stwbzy.snailxr`) |
 | [snail-capture](apps/snail-capture/README.md) | Read-only DRM/KMS desktop DMA-BUF capture helper |
 
 ### Core crates
@@ -28,6 +36,7 @@ SnailXR provides an end-to-end Linux-to-Quest PCVR pipeline:
 | --- | --- |
 | [snail-core](crates/snail-core/README.md) | Runtime-independent shared types and constants |
 | [snail-protocol](crates/snail-protocol/README.md) | Wire protocol, capability negotiation, v0.1–v0.11 messages and codec tests |
+| [snail-pairing](crates/snail-pairing/README.md) | 4-digit pairing state machine, HMAC authentication, and `0600` secret stores |
 | [snail-timing](crates/snail-timing/README.md) | Clock synchronization, mapping, frame timing, and deadline admission |
 | [snail-telemetry](crates/snail-telemetry/README.md) | Latency windows and end-to-end telemetry snapshots |
 | [snail-transport](crates/snail-transport/README.md) | Bounded TCP control and UDP realtime delivery |
@@ -78,6 +87,16 @@ tools/run_pcvr_server.sh
 # Build (and optionally install via adb) the Quest APK
 tools/build_quest_apk.sh --release
 ```
+
+The long-running server (`snail-server serve`) only starts a session for a
+paired headset: the headset asks for a 4-digit code that the server shows on the
+PC. This keeps other devices on the network out; it does not encrypt traffic.
+See [Pairing](apps/snail-server/README.md#pairing).
+
+`tools/run_pcvr_server.sh` is a development mode (`pcvr-zero-copy`) **without
+pairing**: use it only on a network you trust. A headset that has already paired
+with a PC refuses that mode on it; use `serve`, or choose "Forget this PC" in the
+headset menu.
 
 Optional Linux integrations:
 - **Desktop mode capture:** `tools/install_capture_helper.sh` (installs `snail-capture` with `cap_sys_admin` for DRM/KMS `GETFB2`, removable via `tools/uninstall_capture_helper.sh`).

@@ -11,9 +11,10 @@
 //! - [`layer_stream_size`]: encoded size for a monitor and the
 //!   `desktop_resolution` setting.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use snail_codec::AccessUnitDependency;
 use snail_core::{FrameId, TimestampNs};
@@ -129,6 +130,91 @@ impl LayerMailbox {
             replaced: self.0.replaced.load(Ordering::Relaxed),
             taken: self.0.taken.load(Ordering::Relaxed),
             idr_requests: self.0.idr_requests.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Key identifying one desired [`LayerEncoder`] configuration so async opens
+/// match the latest request across monitor switches or session restarts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayerOpenSpec {
+    pub session_gen: u64,
+    pub source_id: u32,
+    pub codec: CodecId,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Nonblocking background opener for [`LayerEncoder`] so initializing a second
+/// Vulkan/NVENC/VA-API session never stalls VR eye encoding (`snailxr-frame-host`).
+#[derive(Default)]
+pub struct AsyncLayerOpener {
+    in_flight: Option<(LayerOpenSpec, mpsc::Receiver<Result<LayerEncoder, String>>)>,
+}
+
+impl AsyncLayerOpener {
+    /// Returns true while an open matching `spec` is already in progress.
+    pub fn is_opening(&self, spec: LayerOpenSpec) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|(active, _)| *active == spec)
+    }
+
+    /// Cancels tracking of any stale open request and spawns a background
+    /// thread to open `config`.
+    pub fn start(
+        &mut self,
+        spec: LayerOpenSpec,
+        gpu: GpuDevice,
+        render_node: PathBuf,
+        config: DesktopLayerConfig,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("snailxr-layer-open".into())
+            .spawn(move || {
+                let res = LayerEncoder::open(&gpu, &render_node, config, fps, bitrate_kbps);
+                let _ = tx.send(res);
+            }) {
+            Ok(_) => {
+                self.in_flight = Some((spec, rx));
+            }
+            Err(error) => {
+                let (fallback_tx, fallback_rx) = mpsc::sync_channel(1);
+                let _ = fallback_tx.send(Err(format!("spawn layer opener: {error}")));
+                self.in_flight = Some((spec, fallback_rx));
+            }
+        }
+    }
+
+    /// Discards any in-flight open result.
+    pub fn cancel(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Polls the background open without blocking. Returns `Some(result)` when
+    /// finished and matching `wanted`. Stale completions are dropped cleanly.
+    pub fn poll_ready(
+        &mut self,
+        wanted: Option<LayerOpenSpec>,
+    ) -> Option<Result<LayerEncoder, String>> {
+        let (spec, rx) = self.in_flight.as_mut()?;
+        if wanted != Some(*spec) {
+            self.in_flight = None;
+            return None;
+        }
+        match rx.try_recv() {
+            Ok(result) => {
+                self.in_flight = None;
+                Some(result)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = None;
+                Some(Err("layer opener thread exited unexpectedly".into()))
+            }
         }
     }
 }

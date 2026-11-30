@@ -6,15 +6,16 @@ use snail_core::FrameId;
 use snail_core::{SessionId, StreamConfiguration};
 use snail_protocol::{
     capability_negotiated, decode_message, encode_message, message_permitted, CapabilityFlags,
-    CodecId, DecodeError, EncodeError, Envelope, Message, PairingChallenge, PairingResponse,
-    PointerButton, PointerButtonId, PointerMotion, PointerScroll, ProtocolVersion, RejectReason,
-    Sequence, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingOutcome,
-    SettingRange, SettingResult, SettingValue, SettingsQuery, SettingsResult, SettingsSnapshot,
-    SettingsUpdate, Source, SourceKind, SourceList, SourceSelect, StreamContent, StreamId,
-    StreamProtocolConfiguration, StreamStart, ViewLayout, WireList, HEADER_LEN,
-    MAX_RELIABLE_MESSAGE_BYTES, MAX_SETTINGS_SNAPSHOT_PAYLOAD_BYTES, MAX_SNAPSHOT_SETTINGS,
-    MAX_SOURCES, MAX_SOURCE_LIST_PAYLOAD_BYTES, MAX_SOURCE_NAME_BYTES, MAX_UPDATE_SETTINGS,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
+    CodecId, DecodeError, EncodeError, Envelope, Message, PairingChallenge, PairingKind,
+    PairingResponse, PairingResult, PairingStatus, PointerButton, PointerButtonId, PointerMotion,
+    PointerScroll, ProtocolVersion, RejectReason, Sequence, SettingApply, SettingDescriptor,
+    SettingEntry, SettingId, SettingOutcome, SettingRange, SettingResult, SettingValue,
+    SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, Source, SourceKind,
+    SourceList, SourceSelect, StreamContent, StreamId, StreamProtocolConfiguration, StreamStart,
+    ViewLayout, WireList, HEADER_LEN, MAX_RELIABLE_MESSAGE_BYTES,
+    MAX_SETTINGS_SNAPSHOT_PAYLOAD_BYTES, MAX_SNAPSHOT_SETTINGS, MAX_SOURCES,
+    MAX_SOURCE_LIST_PAYLOAD_BYTES, MAX_SOURCE_NAME_BYTES, MAX_UPDATE_SETTINGS, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
 };
 
 const SESSION: SessionId = SessionId::new(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
@@ -79,7 +80,7 @@ const SOURCES: [Source<'static>; 1] = [Source {
     name: "DP-1",
 }];
 
-fn messages() -> [Message<'static>; 11] {
+fn messages() -> [Message<'static>; 12] {
     [
         Message::SettingsQuery(SettingsQuery {
             sequence: Sequence::new(19),
@@ -132,7 +133,16 @@ fn messages() -> [Message<'static>; 11] {
         Message::PairingResponse(PairingResponse {
             sequence: Sequence::new(29),
             client_id: [0x33; 16],
+            kind: PairingKind::SubmitCode,
+            client_nonce: [0x55; 16],
             mac: [0x44; 32],
+        }),
+        Message::PairingResult(PairingResult {
+            sequence: Sequence::new(30),
+            status: PairingStatus::Paired,
+            retry_after_secs: 0,
+            server_proof: [0x66; 32],
+            wrapped_secret: [0x77; 32],
         }),
     ]
 }
@@ -261,7 +271,8 @@ fn settings_messages_have_stable_byte_vectors() {
 
 #[test]
 fn desktop_pointer_and_pairing_messages_have_stable_byte_vectors() {
-    let [_, _, _, _, list, select, motion, button, scroll, challenge, response] = messages();
+    let [_, _, _, _, list, select, motion, button, scroll, challenge, response, result] =
+        messages();
 
     #[rustfmt::skip]
     let list_payload = [
@@ -308,8 +319,187 @@ fn desktop_pointer_and_pairing_messages_have_stable_byte_vectors() {
     );
     let mut response_payload = vec![0x1d, 0, 0, 0];
     response_payload.extend_from_slice(&[0x33; 16]);
+    response_payload.push(0x02); // SubmitCode
+    response_payload.extend_from_slice(&[0x55; 16]);
     response_payload.extend_from_slice(&[0x44; 32]);
+    assert_eq!(response_payload.len(), 69);
     assert_golden(envelope(V07, response), &wire(7, 28, 0, &response_payload));
+    let mut result_payload = vec![0x1e, 0, 0, 0];
+    result_payload.push(0x01); // Paired
+    result_payload.extend_from_slice(&[0, 0]); // retry after
+    result_payload.extend_from_slice(&[0x66; 32]);
+    result_payload.extend_from_slice(&[0x77; 32]);
+    assert_eq!(result_payload.len(), 71);
+    assert_golden(envelope(V07, result), &wire(7, 39, 0, &result_payload));
+}
+
+fn pairing_response(kind: PairingKind, mac: [u8; 32]) -> PairingResponse {
+    PairingResponse {
+        sequence: Sequence::new(1),
+        client_id: [0x33; 16],
+        kind,
+        client_nonce: [0x55; 16],
+        mac,
+    }
+}
+
+#[test]
+fn pairing_response_kinds_have_stable_values_and_are_validated() {
+    for (kind, value, mac) in [
+        (PairingKind::Authenticate, 0, [0x44; 32]),
+        (PairingKind::RequestCode, 1, [0; 32]),
+        (PairingKind::SubmitCode, 2, [0x44; 32]),
+    ] {
+        let message = Message::PairingResponse(pairing_response(kind, mac));
+        let mut payload = vec![0x01, 0, 0, 0];
+        payload.extend_from_slice(&[0x33; 16]);
+        payload.push(value);
+        payload.extend_from_slice(&[0x55; 16]);
+        payload.extend_from_slice(&mac);
+        assert_golden(envelope(V07, message), &wire(7, 28, 0, &payload));
+    }
+
+    let valid = encode(&envelope(
+        V07,
+        Message::PairingResponse(pairing_response(PairingKind::RequestCode, [0; 32])),
+    ))
+    .unwrap();
+    // Unknown kind.
+    let mut bytes = valid.clone();
+    bytes[HEADER_LEN + 20] = 3;
+    assert_eq!(
+        decode_message(&bytes),
+        Err(DecodeError::InvalidField("pairing_response.kind"))
+    );
+    // A code request carries no MAC.
+    let mut bytes = valid.clone();
+    *bytes.last_mut().unwrap() = 1;
+    assert_eq!(
+        decode_message(&bytes),
+        Err(DecodeError::InvalidField("pairing_response.mac"))
+    );
+    assert_eq!(
+        encode(&envelope(
+            V07,
+            Message::PairingResponse(pairing_response(PairingKind::RequestCode, [1; 32]))
+        )),
+        Err(EncodeError::InvalidField("pairing_response.mac"))
+    );
+    // The headset identity is never zero.
+    let mut bytes = valid.clone();
+    bytes[HEADER_LEN + 4..HEADER_LEN + 20].fill(0);
+    assert_eq!(
+        decode_message(&bytes),
+        Err(DecodeError::InvalidField("pairing_response.client_id"))
+    );
+    let mut anonymous = pairing_response(PairingKind::Authenticate, [0x44; 32]);
+    anonymous.client_id = [0; 16];
+    assert_eq!(
+        encode(&envelope(V07, Message::PairingResponse(anonymous))),
+        Err(EncodeError::InvalidField("pairing_response.client_id"))
+    );
+}
+
+#[test]
+fn pairing_results_require_unused_fields_to_be_zero() {
+    use PairingStatus::{Authenticated, CodeShown, Locked, NotPaired, Paired, WrongCode};
+    // (status, wire value, uses retry, uses proof, uses wrapped secret)
+    for (status, value, retry, proof, secret) in [
+        (Authenticated, 0, false, true, false),
+        (Paired, 1, false, true, true),
+        (NotPaired, 2, false, false, false),
+        (CodeShown, 3, false, false, false),
+        (WrongCode, 4, false, false, false),
+        (Locked, 5, true, false, false),
+    ] {
+        let mut result = PairingResult::bare(Sequence::new(2), status);
+        result.retry_after_secs = if retry { 0x0384 } else { 0 };
+        result.server_proof = [if proof { 0x66 } else { 0 }; 32];
+        result.wrapped_secret = [if secret { 0x77 } else { 0 }; 32];
+        let mut payload = vec![0x02, 0, 0, 0, value];
+        payload.extend_from_slice(&result.retry_after_secs.to_le_bytes());
+        payload.extend_from_slice(&result.server_proof);
+        payload.extend_from_slice(&result.wrapped_secret);
+        assert_golden(
+            envelope(V07, Message::PairingResult(result)),
+            &wire(7, 39, 0, &payload),
+        );
+
+        let retry_wrong = PairingResult {
+            retry_after_secs: u16::from(!retry),
+            ..result
+        };
+        let mut invalid = vec![(retry_wrong, "pairing_result.retry_after_secs")];
+        if !proof {
+            let value = PairingResult {
+                server_proof: [1; 32],
+                ..result
+            };
+            invalid.push((value, "pairing_result.server_proof"));
+        }
+        if !secret {
+            let value = PairingResult {
+                wrapped_secret: [1; 32],
+                ..result
+            };
+            invalid.push((value, "pairing_result.wrapped_secret"));
+        }
+        for (bad, field) in invalid {
+            assert_eq!(
+                encode(&envelope(V07, Message::PairingResult(bad))),
+                Err(EncodeError::InvalidField(field)),
+                "{status:?}"
+            );
+            let mut bytes = encode(&envelope(V07, Message::PairingResult(result))).unwrap();
+            let body = &mut bytes[HEADER_LEN..];
+            body[5..7].copy_from_slice(&bad.retry_after_secs.to_le_bytes());
+            body[7..39].copy_from_slice(&bad.server_proof);
+            body[39..71].copy_from_slice(&bad.wrapped_secret);
+            assert_eq!(
+                decode_message(&bytes),
+                Err(DecodeError::InvalidField(field)),
+                "{status:?}"
+            );
+        }
+    }
+
+    let mut bytes = encode(&envelope(
+        V07,
+        Message::PairingResult(PairingResult::bare(Sequence::new(2), NotPaired)),
+    ))
+    .unwrap();
+    bytes[HEADER_LEN + 4] = 6;
+    assert_eq!(
+        decode_message(&bytes),
+        Err(DecodeError::InvalidField("pairing_result.status"))
+    );
+}
+
+#[test]
+fn pairing_messages_reject_wrong_lengths_and_never_debug_print_macs() {
+    let [.., response, result] = messages();
+    for message in [response, result] {
+        let valid = encode(&envelope(V07, message)).unwrap();
+        // One byte short and one byte long, with a matching header length.
+        for length in [valid.len() - 1, valid.len() + 1] {
+            let mut bytes = valid.clone();
+            bytes.resize(length, 0);
+            let payload = u32::try_from(length - HEADER_LEN).unwrap();
+            bytes[12..16].copy_from_slice(&payload.to_le_bytes());
+            assert!(decode_message(&bytes).is_err(), "{message:?} {length}");
+        }
+        let printed = format!("{message:?}");
+        for secret in [
+            "mac",
+            "server_proof",
+            "wrapped_secret",
+            "68, 68",
+            "102, 102",
+            "119, 119",
+        ] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+    }
 }
 
 #[test]
@@ -391,7 +581,7 @@ fn permission_needs_the_minor_and_the_capability() {
             "{message:?}"
         );
     }
-    let [query, _, _, _, list, _, motion, _, _, challenge, _] = messages();
+    let [query, _, _, _, list, _, motion, _, _, challenge, response, result] = messages();
     let only =
         |flag: CapabilityFlags| (flag, CapabilityFlags::from_bits(all.bits() & !flag.bits()));
     for (message, flag) in [
@@ -399,6 +589,8 @@ fn permission_needs_the_minor_and_the_capability() {
         (list, CapabilityFlags::DESKTOP_V1),
         (motion, CapabilityFlags::POINTER_V1),
         (challenge, CapabilityFlags::PAIRING_V1),
+        (response, CapabilityFlags::PAIRING_V1),
+        (result, CapabilityFlags::PAIRING_V1),
     ] {
         let (flag, others) = only(flag);
         assert!(message_permitted(V07, flag, &message));

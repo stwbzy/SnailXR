@@ -2,17 +2,40 @@ plugins {
     id "com.android.application"
 }
 
+// Versión publicada. versionCode debe subir en cada release; el workflow de
+// release exige que la etiqueta (sin la "v") coincida con defaultVersionName.
+// SNAILXR_VERSION_NAME y SNAILXR_VERSION_CODE permiten sobrescribirlas.
+def defaultVersionName = "0.1.0-alpha.1"
+def defaultVersionCode = 42
+
+def envValue = { String name -> System.getenv(name) ?: "" }
+
+// Firma de release solo desde el entorno: el keystore nunca vive en el repo.
+// Sin estas variables, assembleRelease produce un APK sin firmar.
+def signingVariables = [
+    "SNAILXR_KEYSTORE_FILE",
+    "SNAILXR_KEYSTORE_PASSWORD",
+    "SNAILXR_KEY_ALIAS",
+    "SNAILXR_KEY_PASSWORD",
+]
+def missingSigningVariables = signingVariables.findAll { envValue(it).isEmpty() }
+def releaseSigningRequested = missingSigningVariables.size() < signingVariables.size()
+if (releaseSigningRequested && !missingSigningVariables.isEmpty()) {
+    throw new GradleException("Release signing is only partly configured; missing: "
+            + missingSigningVariables.join(", "))
+}
+
 android {
-    namespace "com.snailxr.quest.bootstrap"
+    namespace "io.github.stwbzy.snailxr"
     compileSdk 34
     ndkVersion "29.0.14206865"
 
     defaultConfig {
-        applicationId "com.snailxr.quest.bootstrap"
+        applicationId "io.github.stwbzy.snailxr"
         minSdk 29
         targetSdk 34
-        versionCode 41
-        versionName "0.1.0-cal5-continuity"
+        versionCode((envValue("SNAILXR_VERSION_CODE") ?: defaultVersionCode.toString()).toInteger())
+        versionName(envValue("SNAILXR_VERSION_NAME") ?: defaultVersionName)
         ndk {
             abiFilters "arm64-v8a"
         }
@@ -22,12 +45,27 @@ android {
         prefab true
     }
 
+    signingConfigs {
+        if (releaseSigningRequested) {
+            release {
+                // Ruta absoluta (una relativa se resolvería desde app/).
+                storeFile file(envValue("SNAILXR_KEYSTORE_FILE"))
+                storePassword envValue("SNAILXR_KEYSTORE_PASSWORD")
+                keyAlias envValue("SNAILXR_KEY_ALIAS")
+                keyPassword envValue("SNAILXR_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             debuggable true
         }
         release {
             minifyEnabled false
+            if (releaseSigningRequested) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
@@ -35,7 +73,6 @@ android {
         main {
             manifest.srcFile "src/main/AndroidManifest.xml"
             res.srcDirs = ["src/main/res"]
-            jniLibs.srcDir layout.buildDirectory.dir("generated/snailxr-jni")
         }
     }
 
@@ -52,7 +89,15 @@ dependencies {
 
 def repositoryRoot = rootProject.layout.projectDirectory.dir("../../..").asFile
 def rustTargetRoot = layout.buildDirectory.dir("rust-target")
-def generatedJniRoot = layout.buildDirectory.dir("generated/snailxr-jni/arm64-v8a")
+
+// El APK lleva las licencias propias y de terceros en assets/licenses/.
+def licenseAssetsRoot = layout.buildDirectory.dir("generated/snailxr-assets")
+def syncLicenses = tasks.register("syncLicenseAssets", Sync) {
+    from(["THIRD_PARTY_NOTICES.md", "LICENSE-MIT", "LICENSE-APACHE"].collect { new File(repositoryRoot, it) })
+    into licenseAssetsRoot.map { it.dir("licenses") }
+}
+android.sourceSets.main.assets.srcDir(licenseAssetsRoot)
+tasks.named("preBuild") { dependsOn syncLicenses }
 
 def registerRustBuild = { String variant, String cargoProfile ->
     def capitalized = variant.capitalize()
@@ -74,11 +119,16 @@ def registerRustBuild = { String variant, String cargoProfile ->
         environment "CXX_aarch64_linux_android", clangxx.absolutePath
         environment "AR_aarch64_linux_android", llvmAr.absolutePath
 
-        def arguments = ["cargo", "build", "-p", "snail-quest", "--target", "aarch64-linux-android"]
+        def arguments = ["cargo", "build", "--locked", "-p", "snail-quest", "--target", "aarch64-linux-android"]
         if (cargoProfile == "release") {
             arguments.add("--release")
         }
         commandLine arguments
+    }
+
+    def variantJniDir = layout.buildDirectory.dir("generated/snailxr-jni/${variant}")
+    android.sourceSets.named(variant) {
+        jniLibs.srcDir(variantJniDir)
     }
 
     tasks.register("syncRust${capitalized}", Copy) {
@@ -87,7 +137,7 @@ def registerRustBuild = { String variant, String cargoProfile ->
         from rustTargetRoot.map {
             it.file("aarch64-linux-android/${profileDirectory}/libsnail_quest.so")
         }
-        into generatedJniRoot
+        into variantJniDir.map { it.dir("arm64-v8a") }
     }
 }
 

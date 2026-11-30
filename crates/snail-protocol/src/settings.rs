@@ -122,7 +122,7 @@ pub const DESKTOP_RESOLUTION_RANGE: SettingRange = SettingRange::Enum {
 };
 
 /// Default desktop video bitrate in kbps ([`SettingId::DESKTOP_BITRATE_KBPS`]).
-pub const DESKTOP_BITRATE_DEFAULT_KBPS: u32 = 20_000;
+pub const DESKTOP_BITRATE_DEFAULT_KBPS: u32 = 30_000;
 
 /// Advertised range of [`SettingId::DESKTOP_BITRATE_KBPS`].
 pub const DESKTOP_BITRATE_RANGE: SettingRange = SettingRange::U32 {

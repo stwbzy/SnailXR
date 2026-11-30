@@ -128,6 +128,30 @@ pub fn fade_scale(elapsed: Duration) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Curved composition layer (`XR_KHR_composition_layer_cylinder`) matching a
+/// floating panel centred at `pose` with size `[width_m, height_m]` and a
+/// comfortable wrap radius proportional to screen width.
+pub fn surface_layer_cylinder_shape(pose: RigidPose, size: [f32; 2]) -> DesktopShape {
+    let w = size[0].max(0.05);
+    let h = size[1].max(0.05);
+    let radius = (w * 0.85).clamp(0.75, 1.45);
+    let central_angle = (w / radius).clamp(0.25, MAX_CENTRAL_ANGLE);
+    let offset = rotate(pose.orientation, [0.0, 0.0, radius]);
+    DesktopShape::Cylinder {
+        pose: RigidPose {
+            position: [
+                pose.position[0] + offset[0],
+                pose.position[1] + offset[1],
+                pose.position[2] + offset[2],
+            ],
+            orientation: pose.orientation,
+        },
+        radius,
+        central_angle,
+        aspect_ratio: w / h,
+    }
+}
+
 /// Rotation of `yaw` radians about +Y.
 fn yaw_rotation(yaw: f32) -> [f32; 4] {
     let half = yaw * 0.5;
@@ -257,5 +281,26 @@ mod tests {
         assert_eq!(fade_scale(Duration::ZERO), 0.0);
         assert!(close(fade_scale(DESKTOP_FADE / 2), 0.5));
         assert_eq!(fade_scale(DESKTOP_FADE * 2), 1.0);
+    }
+
+    #[test]
+    fn surface_layer_cylinder_offsets_axis_behind_panel() {
+        let pose = RigidPose {
+            position: [0.0, 1.2, -1.5],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let DesktopShape::Cylinder {
+            pose: axis,
+            radius,
+            central_angle,
+            aspect_ratio,
+        } = surface_layer_cylinder_shape(pose, [1.6, 0.9])
+        else {
+            panic!("expected cylinder");
+        };
+        assert!(close(radius, 1.36));
+        assert!(close(axis.position[2], -1.5 + 1.36));
+        assert!(close(central_angle, 1.6 / 1.36));
+        assert!(close(aspect_ratio, 1.6 / 0.9));
     }
 }

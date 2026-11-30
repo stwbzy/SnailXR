@@ -19,10 +19,11 @@ use snail_gpu::{
 };
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn,
-    LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, SlotSnapshot,
-    SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState, MAX_COMPOSITOR_OVERLAY_SLOTS,
-    MAX_RAW_UPLOAD_BYTES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_HEAD_RELATIVE,
-    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, ServerOpticsMsg,
+    SlotSnapshot, SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState,
+    MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
+    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
+    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 use snail_protocol::{
     CodecId, CodecSet, FrameFlags, FrameMetadata, Sequence, StreamContent, StreamId,
@@ -42,7 +43,7 @@ use snail_timing::{
 use crate::desktop::{
     CaptureTargets, DesktopCapture, DesktopFrame, DesktopLink, DesktopOverlayState,
 };
-use crate::desktop_layer::{layer_stream_size, LayerEncoder};
+use crate::desktop_layer::{layer_stream_size, AsyncLayerOpener, LayerEncoder, LayerOpenSpec};
 use crate::live_video::{
     admit_with_expected_codec, live_pcvr_policy, pre_encode_admit, AdmissionError,
 };
@@ -52,6 +53,8 @@ use crate::ssw_send::{LiveMotionField, SswChain, SswFrame, SswSendStats};
 use crate::{LiveEncodedFrame, LiveVideoMailbox};
 
 const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
+const OPTICS_FLUSH_TIMEOUT: Duration = Duration::from_millis(5);
+const OPTICS_SEND_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
 const MAX_DRAIN_MESSAGES_PER_TICK: usize = 64;
 
 type PendingEye = (SubmitEyeMsg, Option<OwnedFd>);
@@ -260,6 +263,8 @@ struct ControllerState {
     configured_refresh_millihz: u32,
     /// Negotiated ceiling advertised by the connected headset (`FX-4`).
     headset_refresh_ceiling_millihz: Option<u32>,
+    /// Live headset optical parameters (`OPTICS_V1`), paired with a monotonic revision.
+    headset_optics: Option<(u64, snail_core::HeadsetOptics)>,
     supported_codecs: CodecSet,
     render_override: RenderTargetOverride,
     confirmed: Option<(StreamId, u32)>,
@@ -374,6 +379,7 @@ impl DynamicStreamController {
                 active,
                 configured_refresh_millihz: refresh_millihz,
                 headset_refresh_ceiling_millihz: None,
+                headset_optics: None,
                 supported_codecs,
                 render_override: RenderTargetOverride {
                     recommended_eye_width: eye_width,
@@ -419,6 +425,33 @@ impl DynamicStreamController {
             unsent.codec = codec;
         }
         Ok(())
+    }
+
+    /// The configuration [`Self::set_active_codec`] and
+    /// [`Self::negotiate_refresh_millihz`] would leave for this headset,
+    /// without changing anything: used before pairing has authenticated it.
+    pub fn preview_for_headset(
+        &self,
+        codec: CodecId,
+        headset_max_millihz: u32,
+    ) -> Result<DynamicStreamConfig, String> {
+        let _ = video_codec_for(codec)?;
+        let guard = self.inner.lock().expect("controller lock");
+        if !guard.supported_codecs.contains(codec) {
+            return Err(format!("codec {codec:?} not in supported_codecs"));
+        }
+        let mut preview = guard.active;
+        preview.codec = codec;
+        if headset_max_millihz != 0 {
+            let mut candidate = preview;
+            candidate.refresh_millihz = guard
+                .configured_refresh_millihz
+                .min(headset_max_millihz.clamp(30_000, 144_000));
+            if candidate.protocol_configuration().is_ok() {
+                preview = candidate;
+            }
+        }
+        Ok(preview)
     }
 
     /// Negotiates the active stream refresh rate against the headset's
@@ -479,6 +512,29 @@ impl DynamicStreamController {
 
     pub fn active_config(&self) -> DynamicStreamConfig {
         self.inner.lock().expect("controller lock").active
+    }
+
+    /// Records the connected headset's measured OpenXR IPD and per-eye FOV (`OPTICS_V1`).
+    pub fn set_headset_optics(&self, optics: snail_core::HeadsetOptics) {
+        if !optics.is_valid() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((_, prev)) = guard.headset_optics {
+                if !optics.significantly_differs(&prev) {
+                    return;
+                }
+            }
+            let next_rev = guard
+                .headset_optics
+                .map_or(1, |(rev, _)| rev.saturating_add(1));
+            guard.headset_optics = Some((next_rev, optics));
+        }
+    }
+
+    /// Returns the latest live headset optics and its monotonic revision.
+    pub fn headset_optics(&self) -> Option<(u64, snail_core::HeadsetOptics)> {
+        self.inner.lock().ok().and_then(|g| g.headset_optics)
     }
 
     /// Builds Canal B feedback including any Level 2 Auto-DRS render target scale + CAS sharpness.
@@ -1415,6 +1471,7 @@ impl HostCompositorState {
         hmd_pose: &Pose,
         ctrls: &[TouchPlusControllerState; 2],
         has_scene_eyes: bool,
+        optics: Option<snail_core::HeadsetOptics>,
     ) -> CompositorRenderParams {
         let mut active: Vec<&OverlayLayerMsg> = self
             .overlays
@@ -1429,17 +1486,21 @@ impl HostCompositorState {
             .map(|o| resolve_overlay_quad(o, hmd_pose, ctrls))
             .collect();
 
+        let defaults = CompositorRenderParams::default();
         CompositorRenderParams {
             has_scene_eyes,
             scene_fade_rgba: self.visuals.scene_fade_rgba,
             bg_fade_rgba: self.visuals.bg_fade_rgba,
             grid_alpha: self.visuals.grid_alpha,
+            left_fov_tan: optics.map_or(defaults.left_fov_tan, |o| o.left_fov_tan()),
+            right_fov_tan: optics.map_or(defaults.right_fov_tan, |o| o.right_fov_tan()),
             hmd_pos: hmd_pose.position,
+            half_ipd: optics.map_or(defaults.half_ipd, |o| o.ipd_meters * 0.5),
             hmd_quat: hmd_pose.orientation,
             skybox_image_ids: self.visuals.skybox_image_ids,
             skybox_count: self.visuals.skybox_count,
             overlays,
-            ..CompositorRenderParams::default()
+            ..defaults
         }
     }
 }
@@ -1713,6 +1774,8 @@ fn run_frame_host_worker(
     );
 
     let mut conn: Option<FrameIpcServerConn> = None;
+    let mut sent_optics_revision = 0_u64;
+    let mut last_optics_send_attempt: Option<(u64, Instant)> = None;
     let mut pending_left: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pending_right: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
@@ -1746,6 +1809,7 @@ fn run_frame_host_worker(
     // Native desktop layer (`DESKTOP_LAYER_V1`): its own encoder while the
     // headset shows the in-VR desktop on a layer of its own.
     let mut layer: Option<LayerEncoder> = None;
+    let mut layer_opener = AsyncLayerOpener::default();
     let mut layer_revision = 0_u32;
     let mut layer_session_gen = 0_u64;
     let mut layer_dirty = false;
@@ -1866,13 +1930,8 @@ fn run_frame_host_worker(
                         synced_refresh_millihz = effective_refresh;
                         last_published_frame = None;
                         mailbox.request_idr();
-                        let _ = drs.rebase(
-                            eye_width,
-                            eye_height,
-                            effective_refresh,
-                            true,
-                            &controller,
-                        );
+                        let _ =
+                            drs.rebase(eye_width, eye_height, effective_refresh, true, &controller);
                         let scale = drs.controller.current_scale();
                         let rec = drs.controller.sampling_recommendation();
                         drs.apply_scale(
@@ -2056,9 +2115,11 @@ fn run_frame_host_worker(
                 Some(&*capture),
             );
             let base_max_fps = u16::try_from(refresh / 1_000).unwrap_or(u16::MAX).max(1);
-            // The layer shares the GPU with the VR application: half the
-            // headset rate is plenty for a desktop (also used for encoder RC).
-            let layer_fps = (base_max_fps / 2).max(LAYER_MIN_FPS);
+            // The layer follows the headset rate (also used for encoder RC):
+            // at half rate a moving cursor, scrolling or video judders on a
+            // 72-120 Hz display. It only encodes when the desktop changes,
+            // so a still screen costs nothing.
+            let layer_fps = base_max_fps.max(LAYER_MIN_FPS);
             let max_fps = if want_layer || layer.is_some() {
                 layer_fps
             } else {
@@ -2072,6 +2133,18 @@ fn run_frame_host_worker(
                 },
                 want_capture.then_some(max_fps),
             );
+            if let Some(error) = capture.take_layer_import_failed() {
+                eprintln!(
+                    "snail-server: closing desktop layer after DMA-BUF import failure ({error}); compositing into the eyes"
+                );
+                layer = None;
+                layer_dirty = false;
+                layer_idr = false;
+                layer_encode_errors = 0;
+                desktop_config.link.set_layer(None);
+                layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                comp_state.dirty = true;
+            }
             // Open, resize or close the layer encoder to match what the
             // headset shows and the desktop settings.
             let current_layer_gen = desktop_config.link.layer_session_generation();
@@ -2086,6 +2159,47 @@ fn run_frame_host_worker(
                             layer_stream_size(output.width, output.height, video.target_height);
                         (output.crtc_id, size, video.bitrate_kbps)
                     });
+            let wanted_spec = layer_target.map(|(source_id, (width, height), _)| LayerOpenSpec {
+                session_gen: current_layer_gen,
+                source_id,
+                codec: active_codec,
+                width,
+                height,
+            });
+            if let Some(open_result) = layer_opener.poll_ready(wanted_spec) {
+                match (open_result, layer_target) {
+                    (Ok(mut encoder), Some((_, (width, height), bitrate_kbps))) => {
+                        eprintln!(
+                            "snail-server: desktop layer stream {} started: {width}x{height}@{layer_fps}fps {:?} {} Mbps",
+                            encoder.config().stream_id.get(),
+                            encoder.config().codec,
+                            bitrate_kbps / 1_000
+                        );
+                        // The helper registers every buffer again, now into both encoders.
+                        capture.restart(&mut CaptureTargets {
+                            main: &mut session,
+                            layer: Some(encoder.session_mut()),
+                        });
+                        last_desktop = None;
+                        layer_dirty = false;
+                        layer_idr = true;
+                        layer_encode_errors = 0;
+                        layer_session_gen = current_layer_gen;
+                        desktop_config.link.set_layer(Some(encoder.config()));
+                        layer = Some(encoder);
+                        layer_retry_after = None;
+                    }
+                    (Err(error), _) => {
+                        eprintln!(
+                            "snail-server: desktop layer unavailable, compositing into the eyes: {error}"
+                        );
+                        desktop_config.link.set_layer(None);
+                        layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                        comp_state.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
             match (layer.as_mut(), layer_target) {
                 (Some(encoder), Some((source_id, (width, height), bitrate_kbps)))
                     if layer_session_gen == current_layer_gen
@@ -2110,66 +2224,59 @@ fn run_frame_host_worker(
                 (_, Some((source_id, (width, height), bitrate_kbps)))
                     if layer_retry_after.is_none_or(|at| Instant::now() >= at) =>
                 {
-                    layer = None;
-                    let opened = controller.allocate_stream_id().and_then(|stream_id| {
-                        layer_revision = layer_revision.wrapping_add(1).max(1);
-                        let layer_config = snail_protocol::DesktopLayerConfig {
-                            stream_id,
-                            config_revision: layer_revision,
-                            initial_frame_id: FrameId::new(1),
-                            codec: active_codec,
-                            width: u16::try_from(width).map_err(|e| e.to_string())?,
-                            height: u16::try_from(height).map_err(|e| e.to_string())?,
-                            source_id,
-                        };
-                        LayerEncoder::open(
-                            &gpu,
-                            &config.render_node,
-                            layer_config,
-                            u32::from(layer_fps),
-                            bitrate_kbps,
-                        )
-                    });
-                    match opened {
-                        Ok(mut encoder) => {
-                            eprintln!(
-                                "snail-server: desktop layer stream {} started: {width}x{height}@{layer_fps}fps {:?} {} Mbps",
-                                encoder.config().stream_id.get(),
-                                encoder.config().codec,
-                                bitrate_kbps / 1_000
-                            );
-                            // The helper registers every buffer again, now
-                            // into both encoders.
-                            capture.restart(&mut CaptureTargets {
-                                main: &mut session,
-                                layer: Some(encoder.session_mut()),
-                            });
-                            last_desktop = None;
-                            layer_dirty = false;
-                            layer_idr = true;
-                            layer_encode_errors = 0;
-                            layer_session_gen = current_layer_gen;
-                            desktop_config.link.set_layer(Some(encoder.config()));
-                            layer = Some(encoder);
-                            layer_retry_after = None;
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "snail-server: desktop layer unavailable, compositing into the eyes: {error}"
-                            );
-                            desktop_config.link.set_layer(None);
-                            layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
-                            comp_state.dirty = true;
+                    if layer.take().is_some() {
+                        layer_dirty = false;
+                        layer_idr = false;
+                        layer_encode_errors = 0;
+                        desktop_config.link.set_layer(None);
+                    }
+                    if let Some(spec) = wanted_spec {
+                        if !layer_opener.is_opening(spec) {
+                            match controller.allocate_stream_id().and_then(|stream_id| {
+                                layer_revision = layer_revision.wrapping_add(1).max(1);
+                                Ok(snail_protocol::DesktopLayerConfig {
+                                    stream_id,
+                                    config_revision: layer_revision,
+                                    initial_frame_id: FrameId::new(1),
+                                    codec: active_codec,
+                                    width: u16::try_from(width).map_err(|e| e.to_string())?,
+                                    height: u16::try_from(height).map_err(|e| e.to_string())?,
+                                    source_id,
+                                })
+                            }) {
+                                Ok(layer_config) => {
+                                    layer_opener.start(
+                                        spec,
+                                        gpu.clone(),
+                                        config.render_node.clone(),
+                                        layer_config,
+                                        u32::from(layer_fps),
+                                        bitrate_kbps,
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "snail-server: desktop layer unavailable, compositing into the eyes: {error}"
+                                    );
+                                    desktop_config.link.set_layer(None);
+                                    layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                                    comp_state.dirty = true;
+                                }
+                            }
                         }
                     }
                 }
                 (Some(_), None) => {
                     layer = None;
+                    layer_opener.cancel();
                     layer_dirty = false;
                     layer_idr = false;
                     layer_encode_errors = 0;
                     desktop_config.link.set_layer(None);
                     eprintln!("snail-server: desktop layer stream stopped");
+                }
+                (_, None) => {
+                    layer_opener.cancel();
                 }
                 _ => {}
             }
@@ -2348,8 +2455,7 @@ fn run_frame_host_worker(
                                     layer_idr = false;
                                     layer_encode_errors = 0;
                                     link.set_layer(None);
-                                    layer_retry_after =
-                                        Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                                    layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
                                     comp_state.dirty = true;
                                 }
                             }
@@ -2425,6 +2531,15 @@ fn run_frame_host_worker(
                     );
                     let fb = controller.current_feedback(0, dropped_late_frames);
                     let _ = send_feedback_with_retry(&c, fb);
+                    sent_optics_revision = 0;
+                    last_optics_send_attempt = None;
+                    if let Some((rev, optics)) = controller.headset_optics() {
+                        if send_optics_with_retry(&c, ServerOpticsMsg { optics }) {
+                            sent_optics_revision = rev;
+                        } else {
+                            last_optics_send_attempt = Some((rev, Instant::now()));
+                        }
+                    }
                     conn = Some(c);
                     last_published_frame = None;
                     mailbox.request_idr();
@@ -2459,6 +2574,19 @@ fn run_frame_host_worker(
         ) {
             let fb = controller.current_feedback(0, dropped_late_frames);
             let _ = send_feedback_with_retry(active_conn, fb);
+        }
+        if let Some((rev, optics)) = controller.headset_optics() {
+            let cooldown_active = last_optics_send_attempt.is_some_and(|(attempted_rev, at)| {
+                attempted_rev == rev && at.elapsed() < OPTICS_SEND_RETRY_COOLDOWN
+            });
+            if rev != sent_optics_revision && !cooldown_active {
+                if send_optics_with_retry(active_conn, ServerOpticsMsg { optics }) {
+                    sent_optics_revision = rev;
+                    last_optics_send_attempt = None;
+                } else {
+                    last_optics_send_attempt = Some((rev, Instant::now()));
+                }
+            }
         }
 
         // 4. Drain all queued Canal B messages (`FX-3`), applying every non-eye
@@ -2577,10 +2705,13 @@ fn run_frame_host_worker(
                 let fid = FrameId::new(next_frame_num);
                 next_frame_num = next_frame_num.saturating_add(1);
                 let force_idr = last_published_frame.is_none() || mailbox.take_idr_request();
+                let live_optics_entry = controller.headset_optics();
+                let live_optics = live_optics_entry.map(|(_, o)| o);
                 let mut params = comp_state.build_render_params(
                     &prepared.pose.head.pose,
                     &controllers_latest,
                     !comp_state.visuals.rendering_suspended,
+                    live_optics,
                 );
                 if let Some(quad) = active_vr_desktop_quad {
                     append_desktop_overlay(&mut params, quad);
@@ -2605,7 +2736,7 @@ fn run_frame_host_worker(
                     // media engine encodes this frame.
                     |luma| {
                         if let Some(frame) = ssw_frame {
-                            ssw_submitted = ssw.submit(&gpu, luma, frame);
+                            ssw_submitted = ssw.submit(&gpu, luma, frame, live_optics_entry);
                         }
                     },
                 ) {
@@ -2769,10 +2900,12 @@ fn run_frame_host_worker(
                     } else {
                         (None, None, latest_pose)
                     };
+                    let live_optics = controller.headset_optics().map(|(_, o)| o);
                     let mut params = comp_state.build_render_params(
                         &pose_for_meta.head.pose,
                         &controllers_latest,
                         opt_l.is_some() && opt_r.is_some(),
+                        live_optics,
                     );
                     if let Some(quad) = active_vr_desktop_quad {
                         append_desktop_overlay(&mut params, quad);
@@ -2876,6 +3009,8 @@ struct HostSsw {
     estimator: Option<GpuMotionEstimator>,
     /// SBS stream extent the estimator was built for.
     extent: (u32, u32),
+    /// Headset optics revision the estimator was built for (`0` = defaults).
+    optics_rev: u64,
     chain: SswChain,
     stats: SswSendStats,
     /// Stream extent at which the estimator failed; it is not retried for
@@ -2892,17 +3027,22 @@ impl HostSsw {
         gpu: &GpuDevice,
         luma: &ImportedDmaBufImage,
         frame: SswFrame,
+        live_optics: Option<(u64, snail_core::HeadsetOptics)>,
     ) -> Option<bool> {
         let extent = (luma.width, luma.height);
+        let optics_rev = live_optics.map_or(0, |(rev, _)| rev);
         if self.failed_at == Some(extent) {
             return None;
         }
-        if self.estimator.is_none() || self.extent != extent {
+        if self.estimator.is_none() || self.extent != extent || self.optics_rev != optics_rev {
             self.chain.clear();
             self.estimator = None;
             let (eye_w, eye_h) = ((luma.width / 4) as usize, (luma.height / 2) as usize);
-            // The FOV the compositor uses for the stream (vrclient defaults).
-            let fov = CompositorRenderParams::default();
+            let defaults = CompositorRenderParams::default();
+            let (left_fov_tan, right_fov_tan) = live_optics.map_or(
+                (defaults.left_fov_tan, defaults.right_fov_tan),
+                |(_, optics)| (optics.left_fov_tan(), optics.right_fov_tan()),
+            );
             let eye = |t: [f32; 4]| EyeIntrinsics {
                 tan_left: t[0],
                 tan_right: t[1],
@@ -2915,14 +3055,11 @@ impl HostSsw {
                 scan: Scan::Parallel,
                 ..EstimatorConfig::default()
             };
-            match GpuMotionEstimator::new(
-                gpu,
-                &[eye(fov.left_fov_tan), eye(fov.right_fov_tan)],
-                config,
-            ) {
+            match GpuMotionEstimator::new(gpu, &[eye(left_fov_tan), eye(right_fov_tan)], config) {
                 Ok(estimator) => {
                     self.estimator = Some(estimator);
                     self.extent = extent;
+                    self.optics_rev = optics_rev;
                 }
                 Err(error) => {
                     self.fail(extent, &error.to_string());
@@ -3231,6 +3368,22 @@ fn send_feedback_with_retry(conn: &FrameIpcServerConn, fb: ServerFrameFeedbackMs
             Ok(()) => return true,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if started.elapsed() >= FEEDBACK_FLUSH_TIMEOUT {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn send_optics_with_retry(conn: &FrameIpcServerConn, msg: ServerOpticsMsg) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        match conn.send_optics(msg, true) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() >= OPTICS_FLUSH_TIMEOUT {
                     return false;
                 }
                 thread::sleep(Duration::from_millis(1));

@@ -1,6 +1,6 @@
 //! SnailXR M2 message contracts.
 
-use snail_core::{FrameId, SessionId, TimestampNs};
+use snail_core::{FrameId, HeadsetOptics, SessionId, TimestampNs};
 
 use crate::audio::{AudioCodecId, AudioDirection};
 use crate::desktop::{PointerButtonId, Source, StreamContent};
@@ -516,14 +516,76 @@ pub struct PairingChallenge {
 }
 
 /// Headset answer to [`PairingChallenge`] (`v0.7`, `PAIRING_V1`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// `Debug` omits `mac`, so logging a whole message never leaks it.
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct PairingResponse {
     /// Reliable-control sequence number.
     pub sequence: Sequence,
-    /// Stable headset identity, used by the server to pick its secret.
+    /// Stable, nonzero headset identity, used by the server to pick its secret.
     pub client_id: [u8; 16],
-    /// Message authentication code over the challenge.
+    /// What the headset asks for.
+    pub kind: crate::PairingKind,
+    /// Fresh random bytes chosen by the headset.
+    pub client_nonce: [u8; 16],
+    /// Message authentication code over the exchange; all zeros for
+    /// [`crate::PairingKind::RequestCode`].
     pub mac: [u8; 32],
+}
+
+impl core::fmt::Debug for PairingResponse {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PairingResponse")
+            .field("sequence", &self.sequence)
+            .field("client_id", &self.client_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Server answer to a [`PairingResponse`] (`v0.7`, `PAIRING_V1`).
+///
+/// Fields a status does not use are zero; the codec enforces it. `Debug` omits
+/// `server_proof` and `wrapped_secret`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct PairingResult {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Outcome.
+    pub status: crate::PairingStatus,
+    /// Seconds before a new code may be tried; nonzero only for
+    /// [`crate::PairingStatus::Locked`].
+    pub retry_after_secs: u16,
+    /// Proof that the server holds the secret (`Authenticated`) or knows the
+    /// code (`Paired`).
+    pub server_proof: [u8; 32],
+    /// The new secret, masked with a key derived from the code (`Paired`).
+    pub wrapped_secret: [u8; 32],
+}
+
+impl PairingResult {
+    /// A result with every optional field zero.
+    pub const fn bare(sequence: Sequence, status: crate::PairingStatus) -> Self {
+        Self {
+            sequence,
+            status,
+            retry_after_secs: 0,
+            server_proof: [0; 32],
+            wrapped_secret: [0; 32],
+        }
+    }
+}
+
+impl core::fmt::Debug for PairingResult {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PairingResult")
+            .field("sequence", &self.sequence)
+            .field("status", &self.status)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One self-describing chunk of a frame's motion field (`v0.8`, `SSW_V1`).
@@ -763,6 +825,158 @@ pub struct StreamersStatus {
     pub saved_clips: u16,
 }
 
+/// Measured OpenXR headset optics sent from headset to PC (`v0.14`, `OPTICS_V1`).
+///
+/// Sent right after handshake and whenever physical IPD or per-eye FOV changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadsetOpticsUpdate {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Physical IPD and per-eye OpenXR FOV bounds.
+    pub optics: HeadsetOptics,
+}
+
+/// Bitmask constants for [`HostTelemetry::media_flags`].
+pub const MEDIA_FLAG_HAS_MEDIA: u8 = 1 << 0;
+pub const MEDIA_FLAG_PLAYING: u8 = 1 << 1;
+pub const MEDIA_FLAG_MUTED: u8 = 1 << 2;
+pub const MEDIA_FLAG_CAN_CONTROL: u8 = 1 << 3;
+
+/// PC host telemetry and now-playing media summary (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostTelemetry<'a> {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Host CPU usage (`0..=100`, or `255` when unavailable).
+    pub cpu_percent: u8,
+    /// Host GPU usage (`0..=100`, or `255` when unavailable).
+    pub gpu_percent: u8,
+    /// Used VRAM in MiB.
+    pub vram_used_mb: u16,
+    /// Total VRAM in MiB (`0` when unavailable).
+    pub vram_total_mb: u16,
+    /// Encoded stream cadence in tenths of Hz (e.g. `720` = `72.0 fps`).
+    pub host_fps_tenths: u16,
+    /// Media state flags (`MEDIA_FLAG_*`).
+    pub media_flags: u8,
+    /// Active player volume (`0..=100`, or `255` when unknown).
+    pub media_volume_pct: u8,
+    /// Active external body tracker count (e.g. SlimeVR).
+    pub tracker_count: u8,
+    /// Playing track title (`0..=`[`crate::MAX_MEDIA_TITLE_BYTES`]).
+    pub media_title: &'a str,
+    /// Playing track artist (`0..=`[`crate::MAX_MEDIA_ARTIST_BYTES`]).
+    pub media_artist: &'a str,
+    /// Playing media player name (`0..=`[`crate::MAX_MEDIA_APP_BYTES`]).
+    pub media_app: &'a str,
+}
+
+/// Action requested from the headset watch or keyboard (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum MediaAction {
+    PlayPause = 1,
+    Next = 2,
+    Previous = 3,
+    VolumeUp = 4,
+    VolumeDown = 5,
+    ToggleMute = 6,
+    SetVolume = 7,
+    ShareNowPlaying = 8,
+}
+
+impl MediaAction {
+    pub(crate) const fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::PlayPause),
+            2 => Some(Self::Next),
+            3 => Some(Self::Previous),
+            4 => Some(Self::VolumeUp),
+            5 => Some(Self::VolumeDown),
+            6 => Some(Self::ToggleMute),
+            7 => Some(Self::SetVolume),
+            8 => Some(Self::ShareNowPlaying),
+            _ => None,
+        }
+    }
+}
+
+/// Media playback / share command sent by the headset (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MediaCommand {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Playback or chatbox share action.
+    pub action: MediaAction,
+    /// Optional parameter (`0..=100` for [`MediaAction::SetVolume`]).
+    pub value: u8,
+}
+
+/// Forwarded desktop notification toast for the headset (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VrNotification<'a> {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Monotonic notification identifier.
+    pub id: u32,
+    /// Display timeout in milliseconds (`1000..=30000`).
+    pub timeout_ms: u16,
+    /// Urgency level (`0` = low, `1` = normal, `2` = critical).
+    pub urgency: u8,
+    /// Source application name (`0..=`[`crate::MAX_NOTIFY_APP_BYTES`]).
+    pub app_name: &'a str,
+    /// Short heading (`0..=`[`crate::MAX_NOTIFY_TITLE_BYTES`]).
+    pub title: &'a str,
+    /// Body text (`0..=`[`crate::MAX_NOTIFY_BODY_BYTES`]).
+    pub body: &'a str,
+}
+
+/// Bitmask constants for [`ChatboxText::flags`].
+pub const CHATBOX_FLAG_SEND_IMMEDIATELY: u8 = 1 << 0;
+pub const CHATBOX_FLAG_PLAY_SFX: u8 = 1 << 1;
+pub const CHATBOX_FLAG_TYPING_ON: u8 = 1 << 2;
+pub const CHATBOX_FLAG_TYPING_OFF: u8 = 1 << 3;
+
+/// Text / typing state sent from the headset keyboard to the PC VRChat OSC bridge (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChatboxText<'a> {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Delivery and typing flags (`CHATBOX_FLAG_*`).
+    pub flags: u8,
+    /// UTF-8 message text (`0..=`[`crate::MAX_CHATBOX_BYTES`]).
+    pub text: &'a str,
+}
+
+/// Runtime status of the native desktop video layer on the headset (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum DesktopLayerState {
+    Ready = 0,
+    UnavailableFallback = 1,
+}
+
+impl DesktopLayerState {
+    pub(crate) const fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Ready),
+            1 => Some(Self::UnavailableFallback),
+            _ => None,
+        }
+    }
+}
+
+/// Native desktop layer status reported by the headset (`v0.15`, `OVERLAY_EX_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesktopLayerStatus {
+    /// Reliable-control sequence number.
+    pub sequence: Sequence,
+    /// Layer stream ID this report refers to (`0` when failed before stream start).
+    pub stream_id: u32,
+    /// Whether the native layer is healthy or requires PC eye-compositing fallback.
+    pub state: DesktopLayerState,
+}
+
 /// Any message implemented by the current SnailXR protocol schema.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Message<'a> {
@@ -822,6 +1036,8 @@ pub enum Message<'a> {
     PairingChallenge(PairingChallenge),
     /// Pairing response (`v0.7`).
     PairingResponse(PairingResponse),
+    /// Pairing result (`v0.7`).
+    PairingResult(PairingResult),
     /// Motion-field chunk (`v0.8`).
     MotionFieldChunk(MotionFieldChunk<'a>),
     /// Synchronous spacewarp counters (`v0.8`).
@@ -838,6 +1054,18 @@ pub enum Message<'a> {
     ClipCommand(ClipCommand),
     /// «Streamers» state report (`v0.12`, `STREAMERS_V1`, RFC-0010).
     StreamersStatus(StreamersStatus),
+    /// Live headset IPD and per-eye FOV (`v0.14`, `OPTICS_V1`).
+    HeadsetOptics(HeadsetOpticsUpdate),
+    /// PC host telemetry & active media summary (`v0.15`, `OVERLAY_EX_V1`).
+    HostTelemetry(HostTelemetry<'a>),
+    /// Headset media playback / share command (`v0.15`, `OVERLAY_EX_V1`).
+    MediaCommand(MediaCommand),
+    /// Desktop notification toast (`v0.15`, `OVERLAY_EX_V1`).
+    VrNotification(VrNotification<'a>),
+    /// VRChat OSC chatbox message / typing state (`v0.15`, `OVERLAY_EX_V1`).
+    ChatboxText(ChatboxText<'a>),
+    /// Headset native desktop layer status / fallback signal (`v0.15`, `OVERLAY_EX_V1`).
+    DesktopLayerStatus(DesktopLayerStatus),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

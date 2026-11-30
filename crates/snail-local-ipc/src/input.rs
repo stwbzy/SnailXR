@@ -1,4 +1,10 @@
-//! Canal A v2: newest head pose + Touch Plus controllers + nonblocking haptic commands.
+//! Canal A v2/v3: newest head pose + Touch Plus controllers + nonblocking
+//! haptic commands; v3 adds the estimated body trackers.
+//!
+//! Both versions share one socket and the same 80-byte request layout. The
+//! server answers each request in the version it was asked in, so an old
+//! `snail-vrclient` (v2) keeps working against a new server, and a new client
+//! falls back to v2 when an old server drops its v3 request.
 
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -9,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use snail_core::{Pose, PoseSample, PoseValidity, SessionId};
 
+use crate::body::{decode_body, encode_body, BodySnapshot, BODY_BLOCK_LEN};
 use crate::model::{InvalidationReason, PoseUpdate};
 use crate::slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot};
 use crate::wire::{
@@ -25,6 +32,12 @@ pub const PROTOCOL_VERSION_V2: u16 = 2;
 pub const REQUEST_V2_LEN: usize = 80;
 /// Fixed response length for Canal A v2 (`RESPONSE_LEN` + 2 controllers * 88 B).
 pub const RESPONSE_V2_LEN: usize = RESPONSE_LEN + 2 * CONTROLLER_WIRE_LEN;
+/// Canal A v3: v2 plus the body block.
+pub const PROTOCOL_VERSION_V3: u16 = 3;
+/// Fixed request length for Canal A v3 (same layout as v2).
+pub const REQUEST_V3_LEN: usize = REQUEST_V2_LEN;
+/// Fixed response length for Canal A v3: the v2 response plus the body block.
+pub const RESPONSE_V3_LEN: usize = RESPONSE_V2_LEN + BODY_BLOCK_LEN;
 /// Bounded nonblocking haptic command ring capacity.
 pub const MAX_HAPTIC_COMMANDS: usize = 16;
 
@@ -171,6 +184,9 @@ pub struct LatestPoseInputSlot {
     head_history_generation: AtomicU64,
     controllers: Mutex<[TouchPlusControllerState; 2]>,
     haptics: Mutex<BoundedHapticRing>,
+    /// `(head_history_generation, snapshot)` so `invalidate()` is lock-free and
+    /// stale body snapshots are never served after an invalidation.
+    body: Mutex<(u64, BodySnapshot)>,
 }
 
 impl LatestPoseInputSlot {
@@ -225,11 +241,59 @@ impl LatestPoseInputSlot {
         Ok(())
     }
 
+    /// Replaces the body block (v3). [`BodySnapshot::EMPTY`] removes the trackers.
+    pub fn try_publish_body(&self, body: BodySnapshot) -> Result<(), SlotError> {
+        if !body.is_well_formed() {
+            return Err(SlotError::InvalidSample);
+        }
+        let generation = self.head_history_generation.load(Ordering::Acquire);
+        let mut guard = match self.body.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(SlotError::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(SlotError::Poisoned),
+        };
+        *guard = (generation, body);
+        Ok(())
+    }
+
+    /// Reads the current body block without re-reading the head slot (for
+    /// callers that already verified head validity).
+    fn try_snapshot_body_unchecked(&self) -> Result<BodySnapshot, SlotError> {
+        let generation = self.head_history_generation.load(Ordering::Acquire);
+        match self.body.try_lock() {
+            Ok(guard) => {
+                if guard.0 == generation
+                    && self.head_history_generation.load(Ordering::Acquire) == generation
+                {
+                    Ok(guard.1)
+                } else {
+                    Ok(BodySnapshot::EMPTY)
+                }
+            }
+            Err(TryLockError::WouldBlock) => Err(SlotError::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(SlotError::Poisoned),
+        }
+    }
+
+    /// Current body block; empty while the head slot holds no sample.
+    pub fn try_snapshot_body(&self) -> Result<BodySnapshot, SlotError> {
+        if matches!(
+            self.head.try_snapshot()?,
+            SlotSnapshot::Empty | SlotSnapshot::Invalidated(_)
+        ) {
+            return Ok(BodySnapshot::EMPTY);
+        }
+        self.try_snapshot_body_unchecked()
+    }
+
     pub fn invalidate(&self, reason: InvalidationReason) {
         self.head.invalidate(reason);
-        self.head_history_generation.fetch_add(1, Ordering::AcqRel);
+        let next_gen = self.head_history_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.controllers.try_lock() {
             *guard = [TouchPlusControllerState::DISCONNECTED; 2];
+        }
+        if let Ok(mut guard) = self.body.try_lock() {
+            *guard = (next_gen, BodySnapshot::EMPTY);
         }
     }
 
@@ -277,6 +341,13 @@ pub struct PoseV2Reply {
     pub right: TouchPlusControllerState,
 }
 
+/// Complete Canal A v3 reply: the v2 reply plus the body trackers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseV3Reply {
+    pub v2: PoseV2Reply,
+    pub body: BodySnapshot,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PoseV2RequestKind {
     GetLatest(PoseCursor),
@@ -286,7 +357,11 @@ enum PoseV2RequestKind {
     },
 }
 
-/// Non-callback worker client for Canal A v2 (`PoseIpc` v2 + controllers + haptics).
+/// Non-callback worker client for Canal A v2/v3 (`PoseIpc` + controllers +
+/// haptics, plus body trackers with the `_v3` methods).
+///
+/// A server that predates v3 closes the connection on a v3 request; the
+/// caller then reconnects and uses the v2 methods.
 pub struct PoseV2Client {
     stream: UnixStream,
 }
@@ -308,7 +383,25 @@ impl PoseV2Client {
         cursor: PoseCursor,
         timeout: Duration,
     ) -> io::Result<PoseV2Reply> {
-        self.exchange(PoseV2RequestKind::GetLatest(cursor), timeout)
+        self.exchange(
+            PoseV2RequestKind::GetLatest(cursor),
+            PROTOCOL_VERSION_V2,
+            timeout,
+        )
+        .map(|reply| reply.v2)
+    }
+
+    /// v3 request: like [`Self::request_latest_timeout`] plus the body block.
+    pub fn request_latest_v3_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        timeout: Duration,
+    ) -> io::Result<PoseV3Reply> {
+        self.exchange(
+            PoseV2RequestKind::GetLatest(cursor),
+            PROTOCOL_VERSION_V3,
+            timeout,
+        )
     }
 
     pub fn send_haptic_timeout(
@@ -323,14 +416,40 @@ impl PoseV2Client {
                 "malformed haptic command",
             ));
         }
-        self.exchange(PoseV2RequestKind::SendHaptic { cursor, cmd }, timeout)
+        self.exchange(
+            PoseV2RequestKind::SendHaptic { cursor, cmd },
+            PROTOCOL_VERSION_V2,
+            timeout,
+        )
+        .map(|reply| reply.v2)
+    }
+
+    /// v3 haptic request: queues `cmd` and returns the latest state with the body.
+    pub fn send_haptic_v3_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        cmd: HapticPulseCmd,
+        timeout: Duration,
+    ) -> io::Result<PoseV3Reply> {
+        if !cmd.is_well_formed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed haptic command",
+            ));
+        }
+        self.exchange(
+            PoseV2RequestKind::SendHaptic { cursor, cmd },
+            PROTOCOL_VERSION_V3,
+            timeout,
+        )
     }
 
     fn exchange(
         &mut self,
         request: PoseV2RequestKind,
+        version: u16,
         timeout: Duration,
-    ) -> io::Result<PoseV2Reply> {
+    ) -> io::Result<PoseV3Reply> {
         if timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -340,18 +459,23 @@ impl PoseV2Client {
         let original_read = self.stream.read_timeout()?;
         let original_write = self.stream.write_timeout()?;
         let started = Instant::now();
-        let encoded = encode_v2_request(request);
+        let encoded = encode_request(request, version);
         let result = (|| {
             write_fixed(&mut self.stream, &encoded, started, Some(timeout))?;
-            let mut response = [0; RESPONSE_V2_LEN];
+            let mut response = [0; RESPONSE_V3_LEN];
+            let len = if version == PROTOCOL_VERSION_V3 {
+                RESPONSE_V3_LEN
+            } else {
+                RESPONSE_V2_LEN
+            };
             read_fixed(
                 &mut self.stream,
-                &mut response,
+                &mut response[..len],
                 started,
                 Some(timeout),
                 false,
             )?;
-            decode_v2_response(&response)
+            decode_response(&response[..len], version)
         })();
         let _ = self.stream.set_read_timeout(original_read);
         let _ = self.stream.set_write_timeout(original_write);
@@ -359,7 +483,8 @@ impl PoseV2Client {
     }
 }
 
-/// Serves one Canal A v2 connection until client disconnect or stop flag.
+/// Serves one Canal A connection until client disconnect or stop flag. Each
+/// request is answered in its own version (v2 or v3).
 pub fn serve_v2_connection_until(
     mut stream: UnixStream,
     server_epoch: ServerEpoch,
@@ -391,7 +516,7 @@ pub fn serve_v2_connection_until(
         }
         report.requests = report.requests.saturating_add(1);
 
-        let request = decode_v2_request(&req_bytes)?;
+        let (request, version) = decode_request(&req_bytes)?;
         let cursor = match request {
             PoseV2RequestKind::GetLatest(cursor) => cursor,
             PoseV2RequestKind::SendHaptic { cursor, cmd } => {
@@ -433,16 +558,51 @@ pub fn serve_v2_connection_until(
             Err(SlotError::InvalidSample) => unreachable!(),
         };
 
-        let encoded = encode_v2_response(PoseV2Reply {
-            head: PoseReply {
-                server_epoch,
-                state: head_state,
-            },
-            left: controllers[0],
-            right: controllers[1],
-        });
+        let mut encoded = [0; RESPONSE_V3_LEN];
+        let len = if version == PROTOCOL_VERSION_V3 {
+            let (head_state_out, controllers_out, body) = match head_state {
+                PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => {
+                    match slot.try_snapshot_body_unchecked() {
+                        Ok(body) => (head_state, controllers, body),
+                        Err(SlotError::Busy | SlotError::Poisoned) => {
+                            report.busy = report.busy.saturating_add(1);
+                            (
+                                PoseReplyState::Busy,
+                                [TouchPlusControllerState::DISCONNECTED; 2],
+                                BodySnapshot::EMPTY,
+                            )
+                        }
+                        Err(SlotError::InvalidSample) => unreachable!(),
+                    }
+                }
+                PoseReplyState::NoSample
+                | PoseReplyState::Invalidated(_)
+                | PoseReplyState::Busy => (head_state, controllers, BodySnapshot::EMPTY),
+            };
+            let v2 = PoseV2Reply {
+                head: PoseReply {
+                    server_epoch,
+                    state: head_state_out,
+                },
+                left: controllers_out[0],
+                right: controllers_out[1],
+            };
+            encode_v3_response(&mut encoded, PoseV3Reply { v2, body });
+            RESPONSE_V3_LEN
+        } else {
+            let v2 = PoseV2Reply {
+                head: PoseReply {
+                    server_epoch,
+                    state: head_state,
+                },
+                left: controllers[0],
+                right: controllers[1],
+            };
+            encoded[..RESPONSE_V2_LEN].copy_from_slice(&encode_v2_response(v2));
+            RESPONSE_V2_LEN
+        };
         let w_timeout = stream.write_timeout()?;
-        write_fixed(&mut stream, &encoded, Instant::now(), w_timeout)?;
+        write_fixed(&mut stream, &encoded[..len], Instant::now(), w_timeout)?;
         let _ = stream.set_write_timeout(w_timeout);
     }
 }
@@ -456,10 +616,10 @@ pub fn bind_v2_listener(path: impl AsRef<Path>) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn encode_v2_request(request: PoseV2RequestKind) -> [u8; REQUEST_V2_LEN] {
+fn encode_request(request: PoseV2RequestKind, version: u16) -> [u8; REQUEST_V2_LEN] {
     let mut bytes = [0; REQUEST_V2_LEN];
     bytes[..4].copy_from_slice(MAGIC);
-    put_u16(&mut bytes, 4, PROTOCOL_VERSION_V2);
+    put_u16(&mut bytes, 4, version);
     put_u16(&mut bytes, 6, REQUEST_V2_LEN as u16);
     match request {
         PoseV2RequestKind::GetLatest(cursor) => {
@@ -479,17 +639,18 @@ fn encode_v2_request(request: PoseV2RequestKind) -> [u8; REQUEST_V2_LEN] {
     bytes
 }
 
-fn decode_v2_request(bytes: &[u8; REQUEST_V2_LEN]) -> io::Result<PoseV2RequestKind> {
+fn decode_request(bytes: &[u8; REQUEST_V2_LEN]) -> io::Result<(PoseV2RequestKind, u16)> {
+    let version = get_u16(bytes, 4);
     if &bytes[..4] != MAGIC
-        || get_u16(bytes, 4) != PROTOCOL_VERSION_V2
+        || !matches!(version, PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3)
         || usize::from(get_u16(bytes, 6)) != REQUEST_V2_LEN
         || !is_zero(&bytes[9..12])
     {
         return Err(invalid_data("invalid pose v2 IPC request header"));
     }
     let cursor = decode_cursor(bytes, 12)?;
-    match bytes[8] {
-        REQUEST_GET_LATEST if is_zero(&bytes[60..]) => Ok(PoseV2RequestKind::GetLatest(cursor)),
+    let kind = match bytes[8] {
+        REQUEST_GET_LATEST if is_zero(&bytes[60..]) => PoseV2RequestKind::GetLatest(cursor),
         REQUEST_SEND_HAPTIC if is_zero(&bytes[61..64]) => {
             let cmd = HapticPulseCmd {
                 controller: bytes[60],
@@ -501,10 +662,11 @@ fn decode_v2_request(bytes: &[u8; REQUEST_V2_LEN]) -> io::Result<PoseV2RequestKi
             if !cmd.is_well_formed() {
                 return Err(invalid_data("malformed haptic pulse command"));
             }
-            Ok(PoseV2RequestKind::SendHaptic { cursor, cmd })
+            PoseV2RequestKind::SendHaptic { cursor, cmd }
         }
-        _ => Err(invalid_data("invalid pose v2 IPC request kind or padding")),
-    }
+        _ => return Err(invalid_data("invalid pose v2 IPC request kind or padding")),
+    };
+    Ok((kind, version))
 }
 
 fn encode_v2_response(reply: PoseV2Reply) -> [u8; RESPONSE_V2_LEN] {
@@ -523,11 +685,44 @@ fn encode_v2_response(reply: PoseV2Reply) -> [u8; RESPONSE_V2_LEN] {
     bytes
 }
 
-fn decode_v2_response(bytes: &[u8; RESPONSE_V2_LEN]) -> io::Result<PoseV2Reply> {
-    let head = decode_response_prefix(bytes, PROTOCOL_VERSION_V2, RESPONSE_V2_LEN)?;
+/// The v2 layout with the v3 version/length in the prefix, then the body.
+fn encode_v3_response(dst: &mut [u8; RESPONSE_V3_LEN], reply: PoseV3Reply) {
+    let prefix =
+        encode_response_with_version(reply.v2.head, PROTOCOL_VERSION_V3, RESPONSE_V3_LEN as u16);
+    dst[..RESPONSE_LEN].copy_from_slice(&prefix);
+    encode_controller(
+        &mut dst[RESPONSE_LEN..RESPONSE_LEN + CONTROLLER_WIRE_LEN],
+        reply.v2.left,
+    );
+    encode_controller(
+        &mut dst[RESPONSE_LEN + CONTROLLER_WIRE_LEN..RESPONSE_V2_LEN],
+        reply.v2.right,
+    );
+    encode_body(&mut dst[RESPONSE_V2_LEN..], &reply.body);
+}
+
+/// Decodes a v2 (`RESPONSE_V2_LEN` bytes) or v3 (`RESPONSE_V3_LEN`) response.
+fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV3Reply> {
+    let total = if version == PROTOCOL_VERSION_V3 {
+        RESPONSE_V3_LEN
+    } else {
+        RESPONSE_V2_LEN
+    };
+    if bytes.len() != total {
+        return Err(invalid_data("pose IPC response has the wrong length"));
+    }
+    let head = decode_response_prefix(bytes, version, total)?;
     let left = decode_controller(&bytes[RESPONSE_LEN..RESPONSE_LEN + CONTROLLER_WIRE_LEN])?;
     let right = decode_controller(&bytes[RESPONSE_LEN + CONTROLLER_WIRE_LEN..RESPONSE_V2_LEN])?;
-    Ok(PoseV2Reply { head, left, right })
+    let body = if version == PROTOCOL_VERSION_V3 {
+        decode_body(&bytes[RESPONSE_V2_LEN..])?
+    } else {
+        BodySnapshot::EMPTY
+    };
+    Ok(PoseV3Reply {
+        v2: PoseV2Reply { head, left, right },
+        body,
+    })
 }
 
 fn encode_controller(dst: &mut [u8], ctrl: TouchPlusControllerState) {
@@ -603,12 +798,18 @@ mod tests {
         let mut s1 = sample_head_update(3);
         s1.session_id = SessionId::new(100);
         slot.try_publish_head(s1).unwrap();
-        assert_eq!(slot.head_pose_by_sequence(3).unwrap().session_id, SessionId::new(100));
+        assert_eq!(
+            slot.head_pose_by_sequence(3).unwrap().session_id,
+            SessionId::new(100)
+        );
         let mut s2 = sample_head_update(1);
         s2.session_id = SessionId::new(200);
         slot.try_publish_head(s2).unwrap();
         assert!(slot.head_pose_by_sequence(3).is_none());
-        assert_eq!(slot.head_pose_by_sequence(1).unwrap().session_id, SessionId::new(200));
+        assert_eq!(
+            slot.head_pose_by_sequence(1).unwrap().session_id,
+            SessionId::new(200)
+        );
     }
 
     fn sample_head_update(seq: u32) -> PoseUpdate {
@@ -711,6 +912,215 @@ mod tests {
         assert_eq!(report.unchanged, 1);
     }
 
+    fn spawn_server(
+        slot: Arc<LatestPoseInputSlot>,
+        epoch: ServerEpoch,
+    ) -> (
+        PoseV2Client,
+        std::thread::JoinHandle<io::Result<crate::PoseIpcReport>>,
+    ) {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv =
+            std::thread::spawn(move || serve_v2_connection_until(server_sock, epoch, &slot, &stop));
+        (
+            PoseV2Client {
+                stream: client_sock,
+            },
+            srv,
+        )
+    }
+
+    #[test]
+    fn new_client_new_server_v3_carries_the_body() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(7);
+        slot.try_publish_head(sample_head_update(4)).unwrap();
+        let body = crate::body::sample_body(6);
+        slot.try_publish_body(body).unwrap();
+        let (mut client, srv) = spawn_server(slot.clone(), epoch);
+
+        let reply = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(reply.v2.head.state, PoseReplyState::Updated(_)));
+        assert_eq!(reply.body, body);
+        // v2 and v3 requests can be mixed on one connection.
+        let v2 = client
+            .request_latest_timeout(
+                PoseCursor::EMPTY.after(reply.v2.head),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(v2.head.server_epoch, epoch);
+        assert!(matches!(v2.head.state, PoseReplyState::Unchanged(_)));
+        let haptic = HapticPulseCmd {
+            controller: 1,
+            start_offset_s: 0.0,
+            duration_s: 0.02,
+            frequency_hz: 100.0,
+            amplitude: 0.3,
+        };
+        let r3 = client
+            .send_haptic_v3_timeout(PoseCursor::EMPTY, haptic, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(r3.body, body);
+        assert_eq!(slot.try_pop_haptic().unwrap(), Some(haptic));
+
+        // Invalidation drops the body with the head.
+        slot.invalidate(InvalidationReason::SessionEnded);
+        let r4 = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(r4.v2.head.state, PoseReplyState::Invalidated(_)));
+        assert_eq!(r4.body, BodySnapshot::EMPTY);
+        drop(client);
+        assert_eq!(srv.join().unwrap().unwrap().requests, 4);
+    }
+
+    #[test]
+    fn old_client_new_server_gets_the_unchanged_v2_bytes() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(8);
+        slot.try_publish_head(sample_head_update(5)).unwrap();
+        slot.try_publish_body(crate::body::sample_body(8)).unwrap();
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_slot = slot.clone();
+        let srv = std::thread::spawn(move || {
+            serve_v2_connection_until(server_sock, epoch, &srv_slot, &stop)
+        });
+        // Exactly what a pre-v3 client writes and reads.
+        let mut sock = client_sock;
+        let request = encode_request(
+            PoseV2RequestKind::GetLatest(PoseCursor::EMPTY),
+            PROTOCOL_VERSION_V2,
+        );
+        write_fixed(
+            &mut sock,
+            &request,
+            Instant::now(),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap();
+        let mut response = [0_u8; RESPONSE_V2_LEN];
+        read_fixed(
+            &mut sock,
+            &mut response,
+            Instant::now(),
+            Some(Duration::from_secs(1)),
+            false,
+        )
+        .unwrap();
+        let (head, controllers) = slot.try_snapshot().unwrap();
+        let SlotSnapshot::Sample(update) = head else {
+            panic!("no sample")
+        };
+        let expected = encode_v2_response(PoseV2Reply {
+            head: PoseReply {
+                server_epoch: epoch,
+                state: PoseReplyState::Updated(update),
+            },
+            left: controllers[0],
+            right: controllers[1],
+        });
+        assert_eq!(response, expected);
+        drop(sock);
+        assert_eq!(srv.join().unwrap().unwrap().requests, 1);
+    }
+
+    /// A pre-v3 server: exact v2 version check, error (connection closed) otherwise.
+    fn old_server(mut stream: UnixStream, slot: &LatestPoseInputSlot, epoch: ServerEpoch) {
+        loop {
+            let mut req = [0_u8; REQUEST_V2_LEN];
+            match read_fixed(&mut stream, &mut req, Instant::now(), None, true) {
+                Ok(true) => {}
+                _ => return,
+            }
+            let Ok((kind, PROTOCOL_VERSION_V2)) = decode_request(&req) else {
+                return;
+            };
+            let _ = kind;
+            let (head, c) = slot.try_snapshot().unwrap();
+            let state = match head {
+                SlotSnapshot::Sample(u) => PoseReplyState::Updated(u),
+                _ => PoseReplyState::NoSample,
+            };
+            let bytes = encode_v2_response(PoseV2Reply {
+                head: PoseReply {
+                    server_epoch: epoch,
+                    state,
+                },
+                left: c[0],
+                right: c[1],
+            });
+            if write_fixed(&mut stream, &bytes, Instant::now(), None).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn new_client_old_server_fails_v3_then_falls_back_to_v2() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(9);
+        slot.try_publish_head(sample_head_update(6)).unwrap();
+        for attempt in 0..2 {
+            let (client_sock, server_sock) = UnixStream::pair().unwrap();
+            let srv_slot = slot.clone();
+            let srv = std::thread::spawn(move || old_server(server_sock, &srv_slot, epoch));
+            let mut client = PoseV2Client {
+                stream: client_sock,
+            };
+            if attempt == 0 {
+                let err = client
+                    .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ),
+                    "{err:?}"
+                );
+            } else {
+                let reply = client
+                    .request_latest_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+                    .unwrap();
+                assert!(matches!(reply.head.state, PoseReplyState::Updated(_)));
+            }
+            drop(client);
+            srv.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_bodies_are_refused_by_the_slot() {
+        let slot = LatestPoseInputSlot::default();
+        let mut body = crate::body::sample_body(3);
+        body.trackers[0].confidence = 2.0;
+        assert_eq!(slot.try_publish_body(body), Err(SlotError::InvalidSample));
+        // No head sample yet: the body reads as empty even when published.
+        slot.try_publish_body(crate::body::sample_body(3)).unwrap();
+        assert_eq!(slot.try_snapshot_body().unwrap(), BodySnapshot::EMPTY);
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+        assert_eq!(slot.try_snapshot_body().unwrap().count, 3);
+    }
+
+    #[test]
+    fn unknown_request_versions_are_rejected() {
+        for version in [1, 4, 0xffff] {
+            let mut req = encode_request(
+                PoseV2RequestKind::GetLatest(PoseCursor::EMPTY),
+                PROTOCOL_VERSION_V2,
+            );
+            put_u16(&mut req, 4, version);
+            assert!(decode_request(&req).is_err(), "version {version}");
+        }
+    }
+
     #[test]
     fn haptic_ring_is_bounded_and_drops_oldest_on_overflow() {
         let slot = LatestPoseInputSlot::default();
@@ -726,5 +1136,53 @@ mod tests {
         }
         let first = slot.try_pop_haptic().unwrap().unwrap();
         assert_eq!(first.duration_s, 4.0);
+    }
+
+    #[test]
+    fn invalidate_drops_stale_body_even_when_body_mutex_is_contended() {
+        let slot = LatestPoseInputSlot::default();
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+        slot.try_publish_body(crate::body::sample_body(3)).unwrap();
+        assert_eq!(slot.try_snapshot_body().unwrap().count, 3);
+
+        // Hold the body lock while invalidating: invalidate() must not block and
+        // the old body must not resurface once a new head sample is published.
+        let held = slot.body.lock().unwrap();
+        slot.invalidate(InvalidationReason::SessionEnded);
+        drop(held);
+
+        slot.try_publish_head(sample_head_update(2)).unwrap();
+        assert_eq!(slot.try_snapshot_body().unwrap(), BodySnapshot::EMPTY);
+    }
+
+    #[test]
+    fn v3_request_returns_busy_when_body_mutex_is_contended() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(11);
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+        slot.try_publish_body(crate::body::sample_body(4)).unwrap();
+        let (mut client, srv) = spawn_server(slot.clone(), epoch);
+
+        let held = slot.body.lock().unwrap();
+        let reply = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        drop(held);
+
+        assert_eq!(reply.v2.head.state, PoseReplyState::Busy);
+        assert_eq!(reply.body, BodySnapshot::EMPTY);
+
+        let reply_after = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(
+            reply_after.v2.head.state,
+            PoseReplyState::Updated(_)
+        ));
+        assert_eq!(reply_after.body.count, 4);
+
+        drop(client);
+        let report = srv.join().unwrap().unwrap();
+        assert_eq!(report.busy, 1);
     }
 }

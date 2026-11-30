@@ -73,6 +73,7 @@ pub type ETrackedControllerRole = i32;
 pub const TrackedControllerRole_Invalid: ETrackedControllerRole = 0;
 pub const TrackedControllerRole_LeftHand: ETrackedControllerRole = 1;
 pub const TrackedControllerRole_RightHand: ETrackedControllerRole = 2;
+pub const TrackedControllerRole_OptOut: ETrackedControllerRole = 3;
 
 pub type EDeviceActivityLevel = i32;
 pub const k_EDeviceActivityLevel_Unknown: EDeviceActivityLevel = -1;
@@ -185,6 +186,10 @@ pub const VRApplication_Scene: EVRApplicationType = 1;
 pub const VRApplication_Overlay: EVRApplicationType = 2;
 pub const VRApplication_Background: EVRApplicationType = 3;
 pub const VRApplication_Utility: EVRApplicationType = 4;
+pub const VRApplication_VRMonitor: EVRApplicationType = 5;
+pub const VRApplication_SteamWatchdog: EVRApplicationType = 6;
+pub const VRApplication_Bootstrapper: EVRApplicationType = 7;
+pub const VRApplication_WebHelper: EVRApplicationType = 8;
 
 pub type EVRCompositorError = i32;
 pub const VRCompositorError_None: EVRCompositorError = 0;

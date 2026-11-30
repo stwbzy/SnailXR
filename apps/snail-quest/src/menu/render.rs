@@ -34,6 +34,7 @@ use super::screen::{self, MenuStatus};
 use crate::connection::{ConnectionPhase, ConnectionStatusHandle, ServerTargetHandle};
 use crate::discovery::DiscoveryHandle;
 use crate::network::VideoHandoff;
+use crate::pairing::{PairingHandle, PairingPhase};
 use crate::remote_settings::{RemoteSettingsHandle, UpdateRefused};
 use crate::settings::{self, AutoConnect, MenuHold, Optics, QuestSettings, WatchSettings};
 
@@ -82,6 +83,8 @@ pub(crate) enum MenuEvent {
     /// The VR brightness slider moved (brightness plan); sent on every step
     /// so the world dims while it is dragged.
     Brightness(crate::settings::Brightness),
+    /// The UI language selector in Settings changed; propagates hot to XR surfaces.
+    Language(snail_ui::Language),
 }
 
 /// The live state the menu shows and drives. `None` when the network worker
@@ -94,6 +97,8 @@ pub(crate) struct MenuLinks {
     pub discovery: Option<DiscoveryHandle>,
     pub video: Option<VideoHandoff>,
     pub desktop: Option<crate::desktop::DesktopHandle>,
+    pub overlay_ex: Option<crate::overlay_ex::OverlayExHandle>,
+    pub pairing: Option<PairingHandle>,
 }
 
 /// What the renderer needs to know at startup.
@@ -117,6 +122,9 @@ struct Inbox {
     ring_step: Option<u16>,
     keyboard_state: Option<super::keyboard::KeyboardVisualState>,
     keyboard_bubble_state: Option<super::keyboard::KeyboardBubbleVisualState>,
+    toolbar_state: Option<super::desktop_toolbar::ToolbarState>,
+    toast_item: Option<crate::overlay_ex::VrNotificationItem>,
+    vr_desktop_prefs: Option<(u8, bool, bool, crate::settings::KeyboardLayout)>,
     display_refresh: Option<DisplayRefresh>,
     /// «Rocío» layout on or off (plan B), from the XR thread.
     rocio: Option<bool>,
@@ -124,6 +132,8 @@ struct Inbox {
     bubble: Option<Bubble>,
     /// The «Space drag» switch of the Streamers bubble (MB-2), to persist.
     space_drag: Option<bool>,
+    /// VR brightness adjusted outside Settings (e.g. Watch dashboard), to sync and persist.
+    brightness: Option<crate::settings::Brightness>,
     dirty: bool,
     shutdown: bool,
 }
@@ -134,6 +144,8 @@ struct Outbox {
     ring: Option<(u16, Arc<OverlayImage>)>,
     keyboard: Option<Arc<OverlayImage>>,
     keyboard_bubble: Option<Arc<OverlayImage>>,
+    toolbar: Option<Arc<OverlayImage>>,
+    toast: Option<Arc<OverlayImage>>,
     atlas: Option<RocioAtlas>,
 }
 
@@ -234,6 +246,11 @@ impl MenuRenderer {
         self.send(|inbox| inbox.space_drag = Some(on));
     }
 
+    /// Syncs and persists VR brightness adjusted outside Settings (e.g. Watch dashboard).
+    pub(crate) fn set_brightness(&self, brightness: crate::settings::Brightness) {
+        self.send(|inbox| inbox.brightness = Some(brightness));
+    }
+
     /// Shows the screen of `bubble` in the lens.
     pub(crate) fn select_bubble(&self, bubble: Bubble) {
         self.send(|inbox| inbox.bubble = Some(bubble));
@@ -263,6 +280,27 @@ impl MenuRenderer {
         self.send(|inbox| inbox.keyboard_bubble_state = Some(state));
     }
 
+    pub(crate) fn request_toolbar(&self, state: super::desktop_toolbar::ToolbarState) {
+        self.send(|inbox| inbox.toolbar_state = Some(state));
+    }
+
+    pub(crate) fn request_toast(&self, item: crate::overlay_ex::VrNotificationItem) {
+        self.send(|inbox| inbox.toast_item = Some(item));
+    }
+
+    pub(crate) fn save_vr_desktop_prefs(
+        &self,
+        opacity: u8,
+        curved: bool,
+        locked: bool,
+        keyboard_layout: crate::settings::KeyboardLayout,
+    ) {
+        self.send(|inbox| {
+            inbox.vr_desktop_prefs =
+                Some((opacity.clamp(25, 100), curved, locked, keyboard_layout));
+        });
+    }
+
     pub(crate) fn try_event(&self) -> Option<MenuEvent> {
         self.events.try_recv().ok()
     }
@@ -282,6 +320,14 @@ impl MenuRenderer {
 
     pub(crate) fn keyboard_bubble_image(&self) -> Option<Arc<OverlayImage>> {
         self.shared.outbox.try_lock().ok()?.keyboard_bubble.clone()
+    }
+
+    pub(crate) fn toolbar_image(&self) -> Option<Arc<OverlayImage>> {
+        self.shared.outbox.try_lock().ok()?.toolbar.clone()
+    }
+
+    pub(crate) fn toast_image(&self) -> Option<Arc<OverlayImage>> {
+        self.shared.outbox.try_lock().ok()?.toast.clone()
     }
 }
 
@@ -415,6 +461,7 @@ struct Live {
     remote_revision: Option<u64>,
     discovery_revision: Option<u64>,
     desktop_revision: Option<u64>,
+    pairing_revision: Option<u64>,
     started: Instant,
     previous_sample: Option<StatsSample>,
     next_stats: Instant,
@@ -429,6 +476,7 @@ impl Live {
             remote_revision: None,
             discovery_revision: None,
             desktop_revision: None,
+            pairing_revision: None,
             started: now,
             previous_sample: None,
             next_stats: now,
@@ -449,6 +497,11 @@ impl Live {
                 .desktop
                 .as_ref()
                 .is_some_and(|desktop| Some(desktop.view().revision) != self.desktop_revision)
+            || self
+                .links
+                .pairing
+                .as_ref()
+                .is_some_and(|pairing| Some(pairing.revision()) != self.pairing_revision)
     }
 
     /// Copies what changed into `model`. Returns whether anything did.
@@ -483,6 +536,13 @@ impl Live {
                 self.desktop_revision = Some(view.revision);
                 model.desktop.view = view;
                 changed = true;
+            }
+        }
+        if let Some(pairing) = &self.links.pairing {
+            let revision = pairing.revision();
+            if Some(revision) != self.pairing_revision {
+                self.pairing_revision = Some(revision);
+                changed |= model.pairing.update(pairing.view());
             }
         }
         changed
@@ -631,11 +691,18 @@ impl Effects<'_> {
         let Some(links) = self.links else {
             return;
         };
-        links.target.set(Some(request.endpoints));
         let same_pc = model.connect.remembered == Some(request.endpoints);
         let server_id = request
             .server_id
             .or(model.connect.remembered_id.filter(|_| same_pc));
+        if links.target.set_with_id(Some(request.endpoints), server_id) {
+            model.pairing.view.phase = PairingPhase::NotApplicable;
+            model.pairing.view.stored = false;
+            model.pairing.code.clear();
+            model.pairing.confirm_forget = false;
+        }
+        // Picking a PC brings its pairing request back.
+        model.pairing.dismissed = false;
         model.connect.target = Some(request.endpoints);
         model.connect.remembered = Some(request.endpoints);
         model.connect.remembered_id = server_id;
@@ -687,6 +754,15 @@ impl Effects<'_> {
         if let Some(request) = actions.connect {
             self.connect(model, request);
         }
+        if let Some(command) = actions.pairing {
+            if let Some(pairing) = self.links.and_then(|links| links.pairing.as_ref()) {
+                // Never the code itself: `Debug` redacts it.
+                log::info!("SnailXR menu: pairing {command:?}");
+                pairing.send(command);
+                // The optimistic state, before the next press is taken.
+                model.pairing.update(pairing.view());
+            }
+        }
         if actions.tab_changed && model.current_tab() == Tab::Stream {
             // Fresh values (and ranges) whenever the page is opened.
             if let Some(links) = self.links {
@@ -695,7 +771,12 @@ impl Effects<'_> {
         }
         if actions.disconnect {
             if let Some(links) = self.links {
-                links.target.set(None);
+                if links.target.set(None) {
+                    model.pairing.view.phase = PairingPhase::NotApplicable;
+                    model.pairing.view.stored = false;
+                    model.pairing.code.clear();
+                    model.pairing.confirm_forget = false;
+                }
                 log::info!("SnailXR menu: disconnected");
             }
             model.connect.target = None;
@@ -728,6 +809,7 @@ impl Effects<'_> {
         }
         if actions.language_changed {
             self.settings.language = to_settings_language(model.language);
+            let _ = self.events.send(MenuEvent::Language(model.ui_language()));
             save = true;
         }
         if let Some(source_id) = actions.desktop_source {
@@ -876,7 +958,9 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             appearance,
             language,
         });
-        shared.atlas_revision.store(atlas_revision, Ordering::Release);
+        shared
+            .atlas_revision
+            .store(atlas_revision, Ordering::Release);
     };
     let mut atlas_needed = false;
     // Tab last shown by each drop, so a drop reopens where it was left.
@@ -888,20 +972,41 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut ring_revision = 0_u64;
     let mut keyboard_revision = 1_u64;
     let mut keyboard_bubble_revision = 1_u64;
+    let mut toolbar_revision = 1_u64;
+    let mut toast_revision = 0_u64;
     let mut painted_ring = None;
-    let mut painted_keyboard = super::keyboard::KeyboardVisualState::default();
+    let mut painted_keyboard = super::keyboard::KeyboardVisualState {
+        layout: setup.settings.keyboard_layout,
+        language: model.ui_language(),
+        ..super::keyboard::KeyboardVisualState::default()
+    };
     let mut painted_keyboard_bubble = super::keyboard::KeyboardBubbleVisualState::default();
-    // Paint the initial keyboard and bubble images right away so they show without flicker.
+    let mut painted_toolbar = super::desktop_toolbar::ToolbarState {
+        locked: settings.vr_desktop_locked,
+        curved: settings.vr_desktop_curved,
+        opacity_pct: settings.vr_desktop_opacity,
+        appearance,
+        language: model.ui_language(),
+        ..super::desktop_toolbar::ToolbarState::default()
+    };
+    // Paint the initial keyboard, bubble, and toolbar images right away so they show without flicker.
     {
-        let image = next_image(None, keyboard.paint(painted_keyboard), keyboard_revision);
+        let image = next_image(
+            None,
+            keyboard.paint(painted_keyboard.clone()),
+            keyboard_revision,
+        );
         let bubble_image = next_image(
             None,
             keyboard_bubble.paint(painted_keyboard_bubble),
             keyboard_bubble_revision,
         );
+        let toolbar_canvas = super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
+        let toolbar_image = next_image(None, &toolbar_canvas, toolbar_revision);
         let mut outbox = lock(&shared.outbox);
         outbox.keyboard = Some(Arc::new(image));
         outbox.keyboard_bubble = Some(Arc::new(bubble_image));
+        outbox.toolbar = Some(Arc::new(toolbar_image));
     }
     // The first image is painted right away so the menu opens instantly.
     let mut paint_hidden = true;
@@ -915,10 +1020,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             ring_step,
             keyboard_state,
             keyboard_bubble_state,
+            toolbar_state,
+            toast_item,
+            vr_desktop_prefs,
             display_refresh,
             layout_rocio,
             bubble,
             space_drag,
+            external_brightness,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -973,10 +1082,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.ring_step,
                 inbox.keyboard_state.take(),
                 inbox.keyboard_bubble_state.take(),
+                inbox.toolbar_state.take(),
+                inbox.toast_item.take(),
+                inbox.vr_desktop_prefs.take(),
                 inbox.display_refresh.take(),
                 inbox.rocio.take(),
                 inbox.bubble.take(),
                 inbox.space_drag.take(),
+                inbox.brightness.take(),
             )
         };
 
@@ -991,13 +1104,29 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         if let Some(state) = keyboard_state.filter(|state| *state != painted_keyboard) {
             let previous = lock(&shared.outbox).keyboard.take();
             keyboard_revision += 1;
-            let image = next_image(previous, keyboard.paint(state), keyboard_revision);
+            let image = next_image(previous, keyboard.paint(state.clone()), keyboard_revision);
             lock(&shared.outbox).keyboard = Some(Arc::new(image));
             painted_keyboard = state;
         }
 
-        if let Some(state) =
-            keyboard_bubble_state.filter(|state| *state != painted_keyboard_bubble)
+        if let Some(state) = toolbar_state.filter(|state| *state != painted_toolbar) {
+            let previous = lock(&shared.outbox).toolbar.take();
+            toolbar_revision += 1;
+            let canvas = super::desktop_toolbar::paint(&mut atlas_fonts, &state);
+            let image = next_image(previous, &canvas, toolbar_revision);
+            lock(&shared.outbox).toolbar = Some(Arc::new(image));
+            painted_toolbar = state;
+        }
+
+        if let Some(item) = toast_item {
+            let previous = lock(&shared.outbox).toast.take();
+            toast_revision += 1;
+            let canvas = super::toast::paint(&mut atlas_fonts, appearance, &item);
+            let image = next_image(previous, &canvas, toast_revision);
+            lock(&shared.outbox).toast = Some(Arc::new(image));
+        }
+
+        if let Some(state) = keyboard_bubble_state.filter(|state| *state != painted_keyboard_bubble)
         {
             let previous = lock(&shared.outbox).keyboard_bubble.take();
             keyboard_bubble_revision += 1;
@@ -1017,10 +1146,37 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             settings_dir: setup.settings_dir.as_deref(),
         };
         let mut model_changed = false;
+        if let Some((opacity, curved, locked, keyboard_layout)) = vr_desktop_prefs {
+            let opacity = opacity.clamp(25, 100);
+            if effects.settings.vr_desktop_opacity != opacity
+                || effects.settings.vr_desktop_curved != curved
+                || effects.settings.vr_desktop_locked != locked
+                || effects.settings.keyboard_layout != keyboard_layout
+            {
+                effects.settings.vr_desktop_opacity = opacity;
+                effects.settings.vr_desktop_curved = curved;
+                effects.settings.vr_desktop_locked = locked;
+                effects.settings.keyboard_layout = keyboard_layout;
+                effects.save();
+            }
+        }
         if let Some(on) = space_drag.filter(|on| *on != effects.settings.space_drag) {
             effects.settings.space_drag = on;
             log::info!("SnailXR menu: space drag {}", if on { "on" } else { "off" });
             effects.save();
+        }
+        if let Some(brightness) = external_brightness {
+            let pct = brightness.percent();
+            if (model.brightness - pct).abs() > 1e-4 {
+                model.brightness = pct;
+                model_changed = true;
+            }
+            if effects.settings.brightness != brightness {
+                effects.settings.brightness = brightness;
+                model.brightness_unsaved = false;
+                log::info!("SnailXR menu: brightness {} %", brightness.percent());
+                effects.save();
+            }
         }
         if let Some(refresh) = display_refresh.filter(|refresh| *refresh != model.display_refresh) {
             model.display_refresh = refresh;
@@ -1076,7 +1232,11 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             if shown != bubble {
                 panel.cancel_fade();
                 drop_tabs[shown.index()] = model.tab;
-                model.tab = drop_tabs[bubble.index()];
+                model.tab = if bubble == Bubble::Pc {
+                    screen::tab_index(Tab::Connect)
+                } else {
+                    drop_tabs[bubble.index()]
+                };
                 model.connect.manual = None;
                 model_changed = true;
                 // Painted while the lens hides it, ready when it comes back.
@@ -1094,6 +1254,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                     }
                     _ => {}
                 }
+            } else if bubble == Bubble::Pc
+                && (model.current_tab() != Tab::Connect || model.connect.manual.is_some())
+            {
+                panel.cancel_fade();
+                model.tab = screen::tab_index(Tab::Connect);
+                model.connect.manual = None;
+                model_changed = true;
+                paint_hidden = true;
             }
         }
         if model_changed {
@@ -1150,7 +1318,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                         keyboard_revision += 1;
                         let image = next_image(
                             previous,
-                            keyboard.paint(painted_keyboard),
+                            keyboard.paint(painted_keyboard.clone()),
                             keyboard_revision,
                         );
                         keyboard_bubble_revision += 1;
@@ -1159,9 +1327,16 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                             keyboard_bubble.paint(painted_keyboard_bubble),
                             keyboard_bubble_revision,
                         );
+                        painted_toolbar.appearance = next;
+                        toolbar_revision += 1;
+                        let prev_tb = lock(&shared.outbox).toolbar.take();
+                        let tb_canvas =
+                            super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
+                        let tb_image = next_image(prev_tb, &tb_canvas, toolbar_revision);
                         let mut outbox = lock(&shared.outbox);
                         outbox.keyboard = Some(Arc::new(image));
                         outbox.keyboard_bubble = Some(Arc::new(bubble_image));
+                        outbox.toolbar = Some(Arc::new(tb_image));
                         atlas_needed = true;
                     }
                     (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
@@ -1175,12 +1350,32 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             let relabel = effects.apply(&mut model, actions);
             let external_change = actions.connect.is_some()
                 || actions.disconnect
+                || actions.pairing.is_some()
                 || actions.refresh_hz.is_some()
                 || (actions.tab_changed && model.current_tab() == Tab::Stats);
             let follow_up =
                 relabel || actions.appearance_changed || external_change || actions.tab_changed;
             if relabel {
-                panel.set_language(model.ui_language());
+                let lang = model.ui_language();
+                panel.set_language(lang);
+                painted_toolbar.language = lang;
+                painted_keyboard.language = lang;
+                let mut outbox = lock(&shared.outbox);
+                let prev_kb = outbox.keyboard.take();
+                let prev_tb = outbox.toolbar.take();
+                drop(outbox);
+                keyboard_revision += 1;
+                let kb_image = next_image(
+                    prev_kb,
+                    keyboard.paint(painted_keyboard.clone()),
+                    keyboard_revision,
+                );
+                toolbar_revision += 1;
+                let tb_canvas = super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
+                let tb_image = next_image(prev_tb, &tb_canvas, toolbar_revision);
+                let mut outbox = lock(&shared.outbox);
+                outbox.keyboard = Some(Arc::new(kb_image));
+                outbox.toolbar = Some(Arc::new(tb_image));
                 if model.rocio {
                     atlas_needed = true;
                 }
@@ -1339,6 +1534,8 @@ mod tests {
             discovery: None,
             video: None,
             desktop: Some(desktop.clone()),
+            overlay_ex: None,
+            pairing: None,
         };
         let mut live = Live::new(links.clone());
         let mut model = MenuModel::default();
@@ -1527,6 +1724,8 @@ mod tests {
             discovery: None,
             video: None,
             desktop: None,
+            overlay_ex: None,
+            pairing: None,
         };
         let (sender, events) = mpsc::channel();
         let mut settings = QuestSettings::default();

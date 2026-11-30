@@ -10,29 +10,32 @@ use snail_core::{
     Capabilities, ClockDomain, ControllerId, FrameId, SessionId, StreamConfiguration, TimestampNs,
 };
 use snail_local_ipc::SystemMonotonicClock;
+use snail_pairing::{IssuedChallenge, Random, SystemRandom};
 use snail_protocol::{
     decode_message, encode_frame_metadata, encode_message, fec, interleaved_fec_negotiated,
     negotiate_version, CapabilityFlags, CodecId, CodecSet, Disconnect, DisconnectReason,
     EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, HapticFeedback, Message,
-    ProtocolVersion, Sequence, ServerHello, StreamId, StreamProtocolConfiguration, StreamStart,
-    StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoPacket, VideoShardPacket,
-    ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_CONTROL_PAYLOAD_BYTES,
-    MAX_RELIABLE_MESSAGE_BYTES, MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME,
-    MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME, MAX_VIDEO_SHARD_BYTES,
+    PairingResponse, ProtocolVersion, Sequence, ServerHello, StreamId, StreamProtocolConfiguration,
+    StreamStart, StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoPacket,
+    VideoShardPacket, ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES,
+    MAX_CONTROL_PAYLOAD_BYTES, MAX_RELIABLE_MESSAGE_BYTES, MAX_VIDEO_DATA_BYTES,
+    MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME,
+    MAX_VIDEO_SHARD_BYTES,
 };
 use snail_runtime::TrackingSink;
 use snail_telemetry::{E2eLatencyHooks, LatencySummary};
 use snail_timing::MonotonicClock;
 use snail_transport::{
     Channel, ControlReceiveOutcome, ControlSendOutcome, RealtimePacket, ReceiveOutcome,
-    SendOutcome, TcpControlStream, TransportError, TransportMetrics, UdpTransport,
+    SendOutcome, TcpControlStream, TransportMetrics, UdpTransport,
 };
 
 use crate::control::{SessionSettings, SettingsReply, SettingsRequest};
 use crate::receiver::DatagramOutcome;
 use crate::{
-    LiveTrackingSink, LiveVideoMailbox, LiveVideoReport, ReceiverConfig, RuntimeBridgeReport,
-    RuntimeTrackingBridge, ServerError, SessionEndReason, SessionReport, TrackingReceiver,
+    LiveTrackingSink, LiveVideoMailbox, LiveVideoReport, PairingGate, ReceiverConfig,
+    RuntimeBridgeReport, RuntimeTrackingBridge, ServerError, SessionEndReason, SessionReport,
+    TrackingReceiver,
 };
 
 const AVC_BYTES: &[u8] = include_bytes!("../../snail-quest/assets/m8_avc_baseline.h264");
@@ -594,7 +597,22 @@ pub struct M7SyntheticServer {
     advertise_mic_v1: bool,
     /// Clips and OBS mirror (`STREAMERS_V1`, RFC-0010).
     streamers: Option<crate::streamers::StreamersLink>,
+    /// Background host telemetry + media controller (`OVERLAY_EX_V1`).
+    host_telemetry: Option<Arc<crate::host_telemetry::HostTelemetryService>>,
+    /// Background Linux/XSOverlay VR notifications (`OVERLAY_EX_V1`).
+    notifications: Option<Arc<crate::notifications::NotificationService>>,
+    /// VRChat OSC chatbox UDP sender (`OVERLAY_EX_V1`).
+    osc_chatbox: Option<Arc<crate::osc_chatbox::OscChatboxSender>>,
+    /// Headsets must pair before a session starts (`serve`, `PAIRING_V1`).
+    pairing: Option<PairingGate>,
 }
+
+/// With pairing, connections that have not authenticated yet are served side
+/// by side, so a silent or slow one cannot hold back a paired headset. Beyond
+/// these limits the oldest one of the busiest address is dropped.
+const MAX_PENDING_HANDSHAKES: usize = 16;
+const MAX_PENDING_HANDSHAKES_PER_IP: usize = 4;
+const MAX_ACCEPTS_PER_TICK: usize = 32;
 
 /// Unsolicited `StreamersStatus` reports are at most this frequent.
 const STREAMERS_STATUS_PERIOD: Duration = Duration::from_millis(500);
@@ -678,10 +696,14 @@ fn apply_pointer_tick(
     motion: Option<snail_protocol::PointerMotion>,
     button: Option<snail_protocol::PointerButton>,
     scroll: Option<snail_protocol::PointerScroll>,
+    desktop: Option<&crate::desktop::DesktopLink>,
 ) {
     if pointer_active {
         if let Some(motion) = motion {
-            pointer.move_abs(motion.u, motion.v);
+            let (u, v) = desktop.map_or((motion.u, motion.v), |link| {
+                link.map_pointer_uv(motion.source_id, motion.u, motion.v)
+            });
+            pointer.move_abs(u, v);
         }
         if let Some(btn) = button {
             pointer.button(btn.button, btn.pressed);
@@ -756,7 +778,20 @@ impl M7SyntheticServer {
             advertise_audio_v1: false,
             advertise_mic_v1: false,
             streamers: None,
+            host_telemetry: None,
+            notifications: None,
+            osc_chatbox: None,
+            pairing: None,
         })
+    }
+
+    /// Requires headsets to pair (RFC-0006): without it, nothing of a session
+    /// (video, audio, desktop, settings, UDP) starts until the headset proves
+    /// it is paired. Lab commands do not set it.
+    #[must_use]
+    pub fn with_pairing(mut self, gate: PairingGate) -> Self {
+        self.pairing = Some(gate);
+        self
     }
 
     /// Serves clip and OBS mirror control (`ClipCommand`, `StreamersStatus`,
@@ -764,6 +799,33 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_streamers(mut self, streamers: crate::streamers::StreamersLink) -> Self {
         self.streamers = Some(streamers);
+        self
+    }
+
+    /// Attaches background host telemetry and MPRIS/volume control (`OVERLAY_EX_V1`).
+    #[must_use]
+    pub fn with_host_telemetry(
+        mut self,
+        telemetry: Arc<crate::host_telemetry::HostTelemetryService>,
+    ) -> Self {
+        self.host_telemetry = Some(telemetry);
+        self
+    }
+
+    /// Attaches background Linux D-Bus + XSOverlay UDP notification listener (`OVERLAY_EX_V1`).
+    #[must_use]
+    pub fn with_notifications(
+        mut self,
+        notifications: Arc<crate::notifications::NotificationService>,
+    ) -> Self {
+        self.notifications = Some(notifications);
+        self
+    }
+
+    /// Attaches a VRChat OSC chatbox UDP sender (`OVERLAY_EX_V1`).
+    #[must_use]
+    pub fn with_osc_chatbox(mut self, osc: Arc<crate::osc_chatbox::OscChatboxSender>) -> Self {
+        self.osc_chatbox = Some(osc);
         self
     }
 
@@ -900,59 +962,62 @@ impl M7SyntheticServer {
             elapsed_ns: 0,
         };
 
+        // Without pairing, one connection at a time, in arrival order.
+        let capacity = if self.pairing.is_some() {
+            MAX_PENDING_HANDSHAKES
+        } else {
+            1
+        };
+        let mut pending: Vec<PendingHandshake> = Vec::new();
         while started.elapsed() < self.config.run_duration && !live_stopped(&live) {
             self.drain_idle_datagrams(&mut report)?;
-            match self.listener.accept() {
-                Ok((stream, peer)) => {
-                    report.handshake_attempts = report.handshake_attempts.saturating_add(1);
-                    let dyn_ctrl = live.as_ref().and_then(|run| run.controller.clone());
-                    match self.handshake_with_controller(stream, peer, started, dyn_ctrl.as_deref())
-                    {
-                        Ok(session) => {
-                            report.sessions_established =
-                                report.sessions_established.saturating_add(1);
-                            if let Some(run) = live.as_mut() {
-                                run.bridge.begin(run.sink.as_tracking_sink_mut());
-                            }
-                            let session_ver = session.receiver.version();
-                            let session_feats = session.receiver.negotiated_features();
-                            let audio_neg = snail_protocol::capability_negotiated(
-                                session_ver,
-                                session_feats,
-                                CapabilityFlags::AUDIO_V1,
-                            );
-                            let mic_neg = snail_protocol::capability_negotiated(
-                                session_ver,
-                                session_feats,
-                                CapabilityFlags::MIC_V1,
-                            );
-                            self.mark_session_active(true, audio_neg, mic_neg);
-                            let result = self.run_session(session, started, &mut live);
-                            self.mark_session_active(false, false, false);
-                            if let Some(desktop) = &self.desktop {
-                                // Back to immersive until the next desktop session.
-                                desktop.set_session_desktop(false);
-                                desktop.set_session_layer(false);
-                            }
-                            if let Some(run) = live.as_mut() {
-                                run.mailbox.set_ssw_peer(false);
-                                run.bridge.end(run.sink.as_tracking_sink_mut());
-                            }
-                            report.last_session = Some(result?);
-                        }
-                        Err(HandshakeError::Rejected) => {
-                            report.handshake_rejections =
-                                report.handshake_rejections.saturating_add(1);
-                        }
-                        Err(HandshakeError::Server(error)) => return Err(error),
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(self.config.poll_interval);
-                }
-                Err(error) => return Err(error.into()),
+            self.accept_pending(&mut pending, capacity, &mut report)?;
+            let dyn_ctrl = live.as_ref().and_then(|run| run.controller.clone());
+            let Some(session) =
+                self.advance_pending(&mut pending, dyn_ctrl.as_deref(), &mut report)?
+            else {
+                std::thread::sleep(self.config.poll_interval);
+                continue;
+            };
+            // The others start over once this session ends.
+            report.handshake_rejections = report
+                .handshake_rejections
+                .saturating_add(pending.len() as u64);
+            pending.clear();
+
+            report.sessions_established = report.sessions_established.saturating_add(1);
+            if let Some(run) = live.as_mut() {
+                run.bridge.begin(run.sink.as_tracking_sink_mut());
             }
+            let session_ver = session.receiver.version();
+            let session_feats = session.receiver.negotiated_features();
+            let audio_neg = snail_protocol::capability_negotiated(
+                session_ver,
+                session_feats,
+                CapabilityFlags::AUDIO_V1,
+            );
+            let mic_neg = snail_protocol::capability_negotiated(
+                session_ver,
+                session_feats,
+                CapabilityFlags::MIC_V1,
+            );
+            self.mark_session_active(true, audio_neg, mic_neg);
+            let result = self.run_session(session, started, &mut live);
+            self.mark_session_active(false, false, false);
+            if let Some(desktop) = &self.desktop {
+                // Back to immersive until the next desktop session.
+                desktop.set_session_desktop(false);
+                desktop.set_session_layer(false);
+            }
+            if let Some(run) = live.as_mut() {
+                run.mailbox.set_ssw_peer(false);
+                run.bridge.end(run.sink.as_tracking_sink_mut());
+            }
+            report.last_session = Some(result?);
         }
+        report.handshake_rejections = report
+            .handshake_rejections
+            .saturating_add(pending.len() as u64);
 
         report.transport = self.udp.metrics();
         report.elapsed_ns = elapsed_ns(started);
@@ -975,7 +1040,74 @@ impl M7SyntheticServer {
         let _ = (audio_negotiated, mic_negotiated);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Takes the connections waiting in the backlog, up to `capacity` pending.
+    fn accept_pending(
+        &mut self,
+        pending: &mut Vec<PendingHandshake>,
+        capacity: usize,
+        report: &mut SyntheticServerReport,
+    ) -> Result<(), ServerError> {
+        for _ in 0..MAX_ACCEPTS_PER_TICK {
+            if capacity == 1 && !pending.is_empty() {
+                break;
+            }
+            let (stream, peer) = match self.listener.accept() {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // The peer gave up while waiting in the backlog.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            report.handshake_attempts = report.handshake_attempts.saturating_add(1);
+            let Ok(handshake) = self.begin_handshake(stream, peer) else {
+                report.handshake_rejections = report.handshake_rejections.saturating_add(1);
+                continue;
+            };
+            if let Some(index) = eviction(pending, peer.ip(), capacity) {
+                pending.remove(index);
+                report.handshake_rejections = report.handshake_rejections.saturating_add(1);
+            }
+            pending.push(handshake);
+        }
+        Ok(())
+    }
+
+    /// Moves every pending handshake as far as the bytes received allow, and
+    /// returns the first that completes.
+    fn advance_pending(
+        &mut self,
+        pending: &mut Vec<PendingHandshake>,
+        controller: Option<&crate::frame_host::DynamicStreamController>,
+        report: &mut SyntheticServerReport,
+    ) -> Result<Option<SyntheticHandshake>, ServerError> {
+        let mut index = 0;
+        while index < pending.len() {
+            let handshake = pending.remove(index);
+            match self.advance_handshake(handshake, controller) {
+                Ok(HandshakeStep::Waiting(handshake)) => {
+                    pending.insert(index, *handshake);
+                    index += 1;
+                }
+                Ok(HandshakeStep::Done(session)) => return Ok(Some(*session)),
+                Err(HandshakeError::Rejected) => {
+                    report.handshake_rejections = report.handshake_rejections.saturating_add(1);
+                }
+                Err(HandshakeError::Server(error)) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     fn handshake(
         &mut self,
         stream: TcpStream,
@@ -985,6 +1117,8 @@ impl M7SyntheticServer {
         self.handshake_with_controller(stream, peer, server_started, None)
     }
 
+    /// Drives one handshake to its end.
+    #[cfg(test)]
     fn handshake_with_controller(
         &mut self,
         stream: TcpStream,
@@ -992,181 +1126,336 @@ impl M7SyntheticServer {
         server_started: Instant,
         controller: Option<&crate::frame_host::DynamicStreamController>,
     ) -> Result<SyntheticHandshake, HandshakeError> {
-        let mut control = TcpControlStream::from_stream(stream, CONTROL_FRAME_LIMIT)
-            .map_err(ServerError::from)
-            .map_err(HandshakeError::Server)?;
-        let handshake_started = Instant::now();
-        let hello = loop {
-            if handshake_started.elapsed() >= self.config.handshake_timeout
-                || server_started.elapsed() >= self.config.run_duration
-            {
+        let mut pending = self.begin_handshake(stream, peer)?;
+        while server_started.elapsed() < self.config.run_duration {
+            match self.advance_handshake(pending, controller)? {
+                HandshakeStep::Waiting(next) => pending = *next,
+                HandshakeStep::Done(session) => return Ok(*session),
+            }
+            std::thread::sleep(self.config.poll_interval);
+        }
+        Err(HandshakeError::Rejected)
+    }
+
+    fn begin_handshake(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+    ) -> Result<PendingHandshake, HandshakeError> {
+        let control = TcpControlStream::from_stream(stream, CONTROL_FRAME_LIMIT)
+            .map_err(|_| HandshakeError::Rejected)?;
+        Ok(PendingHandshake {
+            control,
+            peer,
+            since: Instant::now(),
+            pairing: None,
+        })
+    }
+
+    /// One non-blocking step: `ClientHello`, then, with pairing,
+    /// `PairingResponse`. Each has `handshake_timeout` to arrive. Anything the
+    /// peer does wrong only closes its connection.
+    fn advance_handshake(
+        &mut self,
+        mut pending: PendingHandshake,
+        controller: Option<&crate::frame_host::DynamicStreamController>,
+    ) -> Result<HandshakeStep, HandshakeError> {
+        if pending.since.elapsed() >= self.config.handshake_timeout {
+            return Err(HandshakeError::Rejected);
+        }
+        let frame = match pending.control.try_receive() {
+            Ok(ControlReceiveOutcome::Frame(frame)) => frame,
+            Ok(ControlReceiveOutcome::WouldBlock) => {
+                return Ok(HandshakeStep::Waiting(Box::new(pending)));
+            }
+            Err(_) => return Err(HandshakeError::Rejected),
+        };
+        let envelope = decode_message(frame).map_err(|_| HandshakeError::Rejected)?;
+        match pending.pairing.take() {
+            None => {
+                let Message::ClientHello(message) = envelope.message else {
+                    return Err(HandshakeError::Rejected);
+                };
+                if message.version != envelope.version {
+                    return Err(HandshakeError::Rejected);
+                }
+                let hello = OwnedClientHello {
+                    version: negotiate_version(envelope.version).ok_or(HandshakeError::Rejected)?,
+                    sequence: message.sequence,
+                    client_name: message.client_name.to_owned(),
+                    capabilities: message.capabilities,
+                };
+                self.answer_hello(pending, hello, controller)
+            }
+            Some(exchange) => {
+                let Message::PairingResponse(response) = envelope.message else {
+                    return Err(HandshakeError::Rejected);
+                };
+                if envelope.version != exchange.accepted.hello.version
+                    || envelope.session_id != exchange.accepted.session_id
+                {
+                    return Err(HandshakeError::Rejected);
+                }
+                self.answer_pairing(pending, *exchange, response, controller)
+            }
+        }
+    }
+
+    /// Checks the hello, answers `ServerHello` and, when the headset has to
+    /// pair, the challenge. Nothing outside this connection changes unless the
+    /// session starts here (no pairing asked).
+    fn answer_hello(
+        &mut self,
+        mut pending: PendingHandshake,
+        hello: OwnedClientHello,
+        controller: Option<&crate::frame_host::DynamicStreamController>,
+    ) -> Result<HandshakeStep, HandshakeError> {
+        let offered = hello.capabilities;
+        let codec = if let Some(ctrl) = controller {
+            negotiate_controller_codec(
+                ctrl.active_config().codec,
+                ctrl.supported_codecs(),
+                offered.codecs,
+            )
+            .ok_or(HandshakeError::Rejected)?
+        } else {
+            let required_codec = self.config.source.configuration().codec;
+            if !offered.codecs.contains(required_codec) {
                 return Err(HandshakeError::Rejected);
             }
-            match control.try_receive() {
-                Ok(ControlReceiveOutcome::Frame(frame)) => {
-                    let Ok(envelope) = decode_message(frame) else {
-                        return Err(HandshakeError::Rejected);
-                    };
-                    let Message::ClientHello(message) = envelope.message else {
-                        return Err(HandshakeError::Rejected);
-                    };
-                    let negotiated_controller_codec = if let Some(ctrl) = controller {
-                        let Some(chosen) = negotiate_controller_codec(
-                            ctrl.active_config().codec,
-                            ctrl.supported_codecs(),
-                            message.capabilities.codecs,
-                        ) else {
-                            return Err(HandshakeError::Rejected);
-                        };
-                        Some(chosen)
-                    } else {
-                        let required_codec = self.config.source.configuration().codec;
-                        if !message.capabilities.codecs.contains(required_codec) {
-                            return Err(HandshakeError::Rejected);
-                        }
-                        None
-                    };
-                    let Some(version) = negotiate_version(envelope.version) else {
-                        return Err(HandshakeError::Rejected);
-                    };
-                    if message.version != envelope.version
-                        || !message
-                            .capabilities
-                            .features
-                            .contains(CapabilityFlags::HEAD_POSE)
-                    {
-                        return Err(HandshakeError::Rejected);
-                    }
-                    if let Some(ctrl) = controller {
-                        if let Some(chosen) = negotiated_controller_codec {
-                            ctrl.set_active_codec(chosen)
-                                .map_err(|_| HandshakeError::Rejected)?;
-                        }
-                        let max_refresh = message.capabilities.limits.max_refresh_rate_millihz();
-                        if let Ok(Some(hz)) = ctrl.negotiate_refresh_millihz(max_refresh) {
-                            eprintln!(
-                                "snail-server: negotiated stream refresh rate to {:.3} Hz (headset limit {:.3} Hz)",
-                                f64::from(hz) / 1_000.0,
-                                f64::from(max_refresh) / 1_000.0,
-                            );
-                        }
-                    }
-                    break OwnedClientHello {
-                        version,
-                        sequence: message.sequence,
-                        client_name: message.client_name.to_owned(),
-                        capabilities: message.capabilities,
-                    };
-                }
-                Ok(ControlReceiveOutcome::WouldBlock) => {
-                    std::thread::sleep(self.config.poll_interval);
-                }
-                Err(TransportError::ConnectionClosed) => return Err(HandshakeError::Rejected),
-                Err(error) => return Err(HandshakeError::Server(error.into())),
-            }
+            required_codec
         };
+        if !offered.features.contains(CapabilityFlags::HEAD_POSE) {
+            return Err(HandshakeError::Rejected);
+        }
+        let offers_pairing = offered.features.contains(CapabilityFlags::PAIRING_V1);
+        let mut must_pair = false;
+        let mut restricted = false;
+        if let Some(gate) = &mut self.pairing {
+            if offers_pairing {
+                // A hello older than the pairing messages cannot mean it.
+                if !snail_protocol::capability_negotiated(
+                    hello.version,
+                    offered.features,
+                    CapabilityFlags::PAIRING_V1,
+                ) {
+                    return Err(HandshakeError::Rejected);
+                }
+                must_pair = true;
+            } else if gate.allows_unpaired() {
+                restricted = true;
+            } else {
+                gate.log_legacy_rejected(&hello.client_name, pending.peer.ip());
+                return Err(HandshakeError::Rejected);
+            }
+        }
 
-        let (configuration, capabilities) = if let Some(ctrl) = controller {
+        let max_refresh = offered.limits.max_refresh_rate_millihz();
+        let (configuration, mut capabilities) = if let Some(ctrl) = controller {
             let cfg = ctrl
-                .active_config()
+                .preview_for_headset(codec, max_refresh)
+                .map_err(|_| HandshakeError::Rejected)?
                 .protocol_configuration()
                 .map_err(|_| ServerError::InvalidConfiguration("dynamic initial configuration"))
                 .map_err(HandshakeError::Server)?;
-            // SSW_V1: the live PCVR path estimates motion and sends fields
-            // (RFC-0007); whether it does is setting 15.
-            let mut features = synthetic_capabilities()
-                .features
-                .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT)
-                .union(CapabilityFlags::COMPACT_VIDEO_FEC)
-                .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
-                .union(CapabilityFlags::SSW_V1)
-                .union(CapabilityFlags::SPACE_DRAG_V1);
-            if self.settings.is_some() {
-                features = features.union(CapabilityFlags::SETTINGS_V1);
-            }
-            if self.desktop.is_some() {
-                features = features
-                    .union(CapabilityFlags::DESKTOP_V1)
-                    .union(CapabilityFlags::POINTER_V1)
-                    .union(CapabilityFlags::DESKTOP_OVERLAY_V1)
-                    .union(CapabilityFlags::KEYBOARD_V1);
-                if desktop_layer_enabled() {
-                    features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
-                }
-            }
-            let mut want_audio = self.advertise_audio_v1;
-            let mut want_mic = self.advertise_mic_v1;
-            #[cfg(target_os = "linux")]
-            if self.audio.is_some() {
-                want_audio = true;
-                want_mic = true;
-            }
-            if want_audio {
-                features = features.union(CapabilityFlags::AUDIO_V1);
-            }
-            if want_mic {
-                features = features.union(CapabilityFlags::MIC_V1);
-            }
-            if self.streamers.is_some() {
-                features = features.union(CapabilityFlags::STREAMERS_V1);
-            }
-            let caps = EndpointCapabilities {
-                limits: Capabilities::new(4_096, 2_160, 120_000, 100_000_000)
-                    .expect("dynamic limits are valid"),
-                codecs: ctrl.supported_codecs(),
-                features,
-            };
-            (cfg, caps)
+            (cfg, self.dynamic_capabilities(ctrl))
         } else {
             (
                 self.config.source.configuration(),
                 self.config.source.capabilities(),
             )
         };
-        if !hello.capabilities.supports(configuration) {
+        if must_pair {
+            capabilities.features = capabilities.features.union(CapabilityFlags::PAIRING_V1);
+        } else if restricted {
+            capabilities.features = PairingGate::restrict_unpaired(capabilities.features);
+        }
+        if !offered.supports(configuration) {
             return Err(HandshakeError::Rejected);
         }
-        let session_id = self.session_ids.next().map_err(HandshakeError::Server)?;
-        if let Some(ctrl) = controller {
-            ctrl.set_session_id(session_id);
-        }
-        send_control(
-            &mut control,
-            Envelope {
-                version: hello.version,
-                session_id,
-                message: Message::ServerHello(ServerHello {
-                    sequence: hello.sequence,
-                    accepted_version: hello.version,
-                    session_id,
+        let accepted = AcceptedHello {
+            session_id: self.session_ids.next().map_err(HandshakeError::Server)?,
+            codec,
+            capabilities,
+            hello,
+        };
+        if !must_pair {
+            self.send_handshake(
+                &mut pending.control,
+                &accepted,
+                Message::ServerHello(ServerHello {
+                    sequence: accepted.hello.sequence,
+                    accepted_version: accepted.hello.version,
+                    session_id: accepted.session_id,
                     capabilities,
                 }),
+            )?;
+            if restricted {
+                if let Some(gate) = &self.pairing {
+                    gate.log_legacy_admitted(&accepted.hello.client_name, pending.peer.ip());
+                }
+            }
+            apply_headset(controller, &accepted);
+            return self.accept_session(pending, accepted);
+        }
+        let issued = self
+            .pairing
+            .as_mut()
+            .and_then(|gate| gate.challenge(accepted.session_id, accepted.hello.sequence.next()))
+            .ok_or(HandshakeError::Rejected)?;
+        self.send_handshake(
+            &mut pending.control,
+            &accepted,
+            Message::ServerHello(ServerHello {
+                sequence: accepted.hello.sequence,
+                accepted_version: accepted.hello.version,
+                session_id: accepted.session_id,
+                capabilities,
+            }),
+        )?;
+        self.send_handshake(
+            &mut pending.control,
+            &accepted,
+            Message::PairingChallenge(issued.message()),
+        )?;
+        pending.since = Instant::now();
+        pending.pairing = Some(Box::new(PairingExchange { accepted, issued }));
+        Ok(HandshakeStep::Waiting(Box::new(pending)))
+    }
+
+    /// Sends `PairingResult`; only `Authenticated` and `Paired` keep the
+    /// connection and start the session.
+    fn answer_pairing(
+        &mut self,
+        mut pending: PendingHandshake,
+        exchange: PairingExchange,
+        response: PairingResponse,
+        controller: Option<&crate::frame_host::DynamicStreamController>,
+    ) -> Result<HandshakeStep, HandshakeError> {
+        let PairingExchange { accepted, issued } = exchange;
+        let reply = self
+            .pairing
+            .as_mut()
+            .and_then(|gate| {
+                gate.respond(
+                    issued,
+                    &response,
+                    &accepted.hello.client_name,
+                    pending.peer.ip(),
+                )
+            })
+            .ok_or(HandshakeError::Rejected)?;
+        self.send_handshake(
+            &mut pending.control,
+            &accepted,
+            Message::PairingResult(reply.result),
+        )?;
+        if !reply.grants_session() {
+            return Err(HandshakeError::Rejected);
+        }
+        apply_headset(controller, &accepted);
+        self.accept_session(pending, accepted)
+    }
+
+    fn send_handshake(
+        &self,
+        control: &mut TcpControlStream,
+        accepted: &AcceptedHello,
+        message: Message<'_>,
+    ) -> Result<(), HandshakeError> {
+        send_control(
+            control,
+            Envelope {
+                version: accepted.hello.version,
+                session_id: accepted.session_id,
+                message,
             },
             self.config.handshake_timeout,
             self.config.poll_interval,
         )
-        .map_err(HandshakeError::Server)?;
+        // A peer that closes or stops reading only loses its connection.
+        .map_err(|_| HandshakeError::Rejected)
+    }
 
-        let negotiated_features = hello
+    fn accept_session(
+        &self,
+        pending: PendingHandshake,
+        accepted: AcceptedHello,
+    ) -> Result<HandshakeStep, HandshakeError> {
+        let negotiated_features = accepted
+            .hello
             .capabilities
             .features
-            .intersection(capabilities.features);
+            .intersection(accepted.capabilities.features);
         let receiver = TrackingReceiver::new_negotiated(
             self.config.receiver,
-            hello.version,
-            session_id,
-            peer.ip(),
+            accepted.hello.version,
+            accepted.session_id,
+            pending.peer.ip(),
             negotiated_features,
         )
         .map_err(ServerError::from)
         .map_err(HandshakeError::Server)?;
-        Ok(SyntheticHandshake {
-            control,
-            control_peer: peer,
-            client_name: hello.client_name,
-            session_id,
+        Ok(HandshakeStep::Done(Box::new(SyntheticHandshake {
+            control: pending.control,
+            control_peer: pending.peer,
+            client_name: accepted.hello.client_name,
+            session_id: accepted.session_id,
             receiver,
-        })
+        })))
+    }
+
+    /// What a dynamic PCVR session offers, before any pairing restriction.
+    fn dynamic_capabilities(
+        &self,
+        ctrl: &crate::frame_host::DynamicStreamController,
+    ) -> EndpointCapabilities {
+        // SSW_V1: the live PCVR path estimates motion and sends fields
+        // (RFC-0007); whether it does is setting 15.
+        let mut features = synthetic_capabilities()
+            .features
+            .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT)
+            .union(CapabilityFlags::COMPACT_VIDEO_FEC)
+            .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
+            .union(CapabilityFlags::SSW_V1)
+            .union(CapabilityFlags::SPACE_DRAG_V1)
+            .union(CapabilityFlags::OPTICS_V1)
+            .union(CapabilityFlags::OVERLAY_EX_V1);
+        if self.settings.is_some() {
+            features = features.union(CapabilityFlags::SETTINGS_V1);
+        }
+        if self.desktop.is_some() {
+            features = features
+                .union(CapabilityFlags::DESKTOP_V1)
+                .union(CapabilityFlags::POINTER_V1)
+                .union(CapabilityFlags::DESKTOP_OVERLAY_V1)
+                .union(CapabilityFlags::KEYBOARD_V1);
+            if desktop_layer_enabled() {
+                features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
+            }
+        }
+        let mut want_audio = self.advertise_audio_v1;
+        let mut want_mic = self.advertise_mic_v1;
+        #[cfg(target_os = "linux")]
+        if self.audio.is_some() {
+            want_audio = true;
+            want_mic = true;
+        }
+        if want_audio {
+            features = features.union(CapabilityFlags::AUDIO_V1);
+        }
+        if want_mic {
+            features = features.union(CapabilityFlags::MIC_V1);
+        }
+        if self.streamers.is_some() {
+            features = features.union(CapabilityFlags::STREAMERS_V1);
+        }
+        EndpointCapabilities {
+            limits: Capabilities::new(4_096, 2_160, 120_000, 100_000_000)
+                .expect("dynamic limits are valid"),
+            codecs: ctrl.supported_codecs(),
+            features,
+        }
     }
 
     fn run_session(
@@ -1178,12 +1467,6 @@ impl M7SyntheticServer {
         let version = session.receiver.version();
         self.session_version = version;
         let dynamic_ctrl = live.as_ref().and_then(|run| run.controller.clone());
-        let mut active_stream_id = dynamic_ctrl
-            .as_ref()
-            .map_or(STREAM_ID, |ctrl| ctrl.active_config().stream_id);
-        let mut active_config_revision = dynamic_ctrl
-            .as_ref()
-            .map_or(CONFIG_REVISION, |ctrl| ctrl.active_config().config_revision);
         let desktop_session = self.desktop.is_some()
             && snail_protocol::capability_negotiated(
                 version,
@@ -1218,6 +1501,11 @@ impl M7SyntheticServer {
                 session.receiver.negotiated_features(),
                 CapabilityFlags::KEYBOARD_V1,
             );
+        let overlay_ex_session = snail_protocol::capability_negotiated(
+            version,
+            session.receiver.negotiated_features(),
+            CapabilityFlags::OVERLAY_EX_V1,
+        );
         let streamers_link = self.streamers.clone().filter(|_| {
             snail_protocol::capability_negotiated(
                 version,
@@ -1248,24 +1536,27 @@ impl M7SyntheticServer {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        let initial_content = dynamic_ctrl
-            .as_ref()
-            .map_or(snail_protocol::StreamContent::Immersive, |ctrl| {
-                ctrl.active_config().content
-            });
-        let initial_content = if desktop_session {
-            initial_content
-        } else {
-            snail_protocol::StreamContent::Immersive
-        };
-        let initial_config = if let Some(ctrl) = &dynamic_ctrl {
-            let _ = ctrl.take_pending_stream_start();
-            ctrl.active_config()
-                .protocol_configuration()
-                .map_err(|_| ServerError::InvalidConfiguration("dynamic initial configuration"))?
-        } else {
-            self.config.source.configuration()
-        };
+        let (mut active_stream_id, mut active_config_revision, initial_content, initial_config) =
+            if let Some(ctrl) = &dynamic_ctrl {
+                let _ = ctrl.take_pending_stream_start();
+                let active = ctrl.active_config();
+                let content = if desktop_session {
+                    active.content
+                } else {
+                    snail_protocol::StreamContent::Immersive
+                };
+                let config = active.protocol_configuration().map_err(|_| {
+                    ServerError::InvalidConfiguration("dynamic initial configuration")
+                })?;
+                (active.stream_id, active.config_revision, content, config)
+            } else {
+                (
+                    STREAM_ID,
+                    CONFIG_REVISION,
+                    snail_protocol::StreamContent::Immersive,
+                    self.config.source.configuration(),
+                )
+            };
         let mut active_codec = initial_config.codec;
         let mut next_control_sequence = 1_u32;
         let features = session.receiver.negotiated_features();
@@ -1284,7 +1575,8 @@ impl M7SyntheticServer {
         if let Some(settings) = &self.settings {
             settings.begin_session();
         }
-        send_control(
+        // A peer that is already gone ends its session, not the server.
+        let stream_offered = send_control(
             &mut session.control,
             Envelope {
                 version,
@@ -1300,21 +1592,29 @@ impl M7SyntheticServer {
             },
             self.config.handshake_timeout,
             self.config.poll_interval,
-        )?;
+        )
+        .is_ok();
 
         let ready_started = Instant::now();
         let mut invalid_control_frames = 0_u64;
         let stream_ready = loop {
-            if ready_started.elapsed() >= self.config.handshake_timeout
+            if !stream_offered
+                || ready_started.elapsed() >= self.config.handshake_timeout
                 || server_started.elapsed() >= self.config.run_duration
                 || live_stopped(live)
             {
                 break false;
             }
-            self.send_settings_replies(&mut session, &mut next_control_sequence)?;
+            if self
+                .send_settings_replies(&mut session, &mut next_control_sequence)
+                .is_err()
+            {
+                break false;
+            }
             match session.control.try_receive() {
                 Ok(ControlReceiveOutcome::Frame(frame)) => {
                     let mut settings_request = None;
+                    let mut handled_optics = false;
                     let matched_ready = decode_message(frame).ok().and_then(|envelope| {
                         (envelope.version == version && envelope.session_id == session.session_id)
                             .then_some(envelope.message)
@@ -1324,6 +1624,25 @@ impl M7SyntheticServer {
                                         && ready.config_revision == active_config_revision =>
                                 {
                                     Some(ready)
+                                }
+                                Message::HeadsetOptics(update) => {
+                                    if let Some(ctrl) = &dynamic_ctrl {
+                                        ctrl.set_headset_optics(update.optics);
+                                        eprintln!(
+                                            "snail-server: headset optics ipd={:.2}mm left_fov=[{:.4},{:.4},{:.4},{:.4}] right_fov=[{:.4},{:.4},{:.4},{:.4}]",
+                                            update.optics.ipd_meters * 1000.0,
+                                            update.optics.left_fov_rad[0],
+                                            update.optics.left_fov_rad[1],
+                                            update.optics.left_fov_rad[2],
+                                            update.optics.left_fov_rad[3],
+                                            update.optics.right_fov_rad[0],
+                                            update.optics.right_fov_rad[1],
+                                            update.optics.right_fov_rad[2],
+                                            update.optics.right_fov_rad[3],
+                                        );
+                                        handled_optics = true;
+                                    }
+                                    None
                                 }
                                 // A headset may ask for settings before the
                                 // stream is ready.
@@ -1342,16 +1661,24 @@ impl M7SyntheticServer {
                     }
                     match settings_request {
                         Some(request) => {
-                            self.submit_settings(&mut session, request, &mut next_control_sequence)?
+                            if self
+                                .submit_settings(&mut session, request, &mut next_control_sequence)
+                                .is_err()
+                            {
+                                break false;
+                            }
                         }
-                        None => invalid_control_frames = invalid_control_frames.saturating_add(1),
+                        None if !handled_optics => {
+                            invalid_control_frames = invalid_control_frames.saturating_add(1)
+                        }
+                        None => {}
                     }
                 }
                 Ok(ControlReceiveOutcome::WouldBlock) => {
                     std::thread::sleep(self.config.poll_interval);
                 }
-                Err(TransportError::ConnectionClosed) => break false,
-                Err(error) => return Err(error.into()),
+                // A broken or malformed stream ends this session only.
+                Err(_) => break false,
             }
         };
 
@@ -1399,6 +1726,9 @@ impl M7SyntheticServer {
         let mut last_live_frame_id = None;
         let mut pending_live_frame: Option<crate::LiveEncodedFrame> = None;
         let mut fec_policy = crate::fec_policy::FecPolicy::new();
+        let mut last_telemetry_at = Instant::now();
+        let mut last_telemetry_frames = 0_u64;
+        let lazy_osc = std::cell::OnceCell::new();
 
         // The frame host may switch to the desktop once the first stream
         // is ready (then the next StreamStart carries it).
@@ -1467,7 +1797,7 @@ impl M7SyntheticServer {
                         let proto = pending_cfg.protocol_configuration().map_err(|_| {
                             ServerError::InvalidConfiguration("dynamic stream config")
                         })?;
-                        send_control(
+                        if send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -1483,7 +1813,11 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )?;
+                        )
+                        .is_err()
+                        {
+                            break SessionEndReason::ControlClosed;
+                        }
                     }
                 }
 
@@ -1491,7 +1825,7 @@ impl M7SyntheticServer {
                     if let Some(stream) = desktop.take_unsent_layer() {
                         next_control_sequence = next_control_sequence.saturating_add(1);
                         next_layer_sequence = Sequence::new(0);
-                        send_control(
+                        if send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -1505,17 +1839,30 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )?;
+                        )
+                        .is_err()
+                        {
+                            break SessionEndReason::ControlClosed;
+                        }
                     }
                 }
 
-                self.send_settings_replies(&mut session, &mut next_control_sequence)?;
-                if desktop_session {
-                    self.send_source_list(
-                        &mut session,
-                        &mut sent_sources,
-                        &mut next_control_sequence,
-                    )?;
+                if self
+                    .send_settings_replies(&mut session, &mut next_control_sequence)
+                    .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
+                }
+                if desktop_session
+                    && self
+                        .send_source_list(
+                            &mut session,
+                            &mut sent_sources,
+                            &mut next_control_sequence,
+                        )
+                        .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
                 }
                 let mut settings_request = None;
                 match session.control.try_receive() {
@@ -1608,6 +1955,126 @@ impl M7SyntheticServer {
                                             invalid_control_frames.saturating_add(1);
                                     }
                                 },
+                                Message::DesktopLayerStatus(status) => {
+                                    if overlay_ex_session {
+                                        if status.state
+                                            == snail_protocol::DesktopLayerState::UnavailableFallback
+                                        {
+                                            if let Some(desktop) = &self.desktop {
+                                                eprintln!(
+                                                    "snail-server: desktop layer fallback to PC compositing (stream_id={})",
+                                                    status.stream_id
+                                                );
+                                                desktop.disable_layer_for_session();
+                                            }
+                                        }
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::MediaCommand(cmd) => {
+                                    if overlay_ex_session {
+                                        if cmd.action
+                                            == snail_protocol::MediaAction::ShareNowPlaying
+                                        {
+                                            if let Some(telemetry) = &self.host_telemetry {
+                                                let snap = telemetry.snapshot();
+                                                if snap.media_title.is_empty() {
+                                                    eprintln!(
+                                                        "snail-server: ShareNowPlaying ignored (no active MPRIS track title)"
+                                                    );
+                                                } else {
+                                                    let msg_text = if snap.media_artist.is_empty() {
+                                                        format!("Now playing: {}", snap.media_title)
+                                                    } else {
+                                                        format!(
+                                                            "Now playing: {} - {}",
+                                                            snap.media_title, snap.media_artist
+                                                        )
+                                                    };
+                                                    let text = crate::host_telemetry::truncate_utf8(
+                                                        &msg_text,
+                                                        snail_protocol::MAX_CHATBOX_BYTES,
+                                                    );
+                                                    let sender =
+                                                        self.osc_chatbox.as_deref().or_else(|| {
+                                                            lazy_osc
+                                                                .get_or_init(|| {
+                                                                    crate::osc_chatbox::OscChatboxSender::default_vrchat().ok()
+                                                                })
+                                                                .as_ref()
+                                                        });
+                                                    match sender {
+                                                        Some(osc) => {
+                                                            let pkt = snail_protocol::ChatboxText {
+                                                                sequence: cmd.sequence,
+                                                                flags: snail_protocol::CHATBOX_FLAG_SEND_IMMEDIATELY
+                                                                    | snail_protocol::CHATBOX_FLAG_PLAY_SFX
+                                                                    | snail_protocol::CHATBOX_FLAG_TYPING_OFF,
+                                                                text: &text,
+                                                            };
+                                                            match osc.send_chatbox(&pkt) {
+                                                                Ok(bytes) => eprintln!(
+                                                                    "snail-server: OSC share now playing -> {} ({bytes} bytes): {text}",
+                                                                    osc.target()
+                                                                ),
+                                                                Err(err) => eprintln!(
+                                                                    "snail-server: OSC share now playing to {} failed: {err}",
+                                                                    osc.target()
+                                                                ),
+                                                            }
+                                                        }
+                                                        None => eprintln!(
+                                                            "snail-server: OSC share now playing skipped (no UDP sender)"
+                                                        ),
+                                                    }
+                                                }
+                                            } else {
+                                                eprintln!(
+                                                    "snail-server: ShareNowPlaying ignored (host telemetry disabled)"
+                                                );
+                                            }
+                                        } else if let Some(telemetry) = &self.host_telemetry {
+                                            telemetry.dispatch_media_command(cmd);
+                                        }
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::ChatboxText(chatbox) => {
+                                    if overlay_ex_session {
+                                        let sender = self.osc_chatbox.as_deref().or_else(|| {
+                                            lazy_osc
+                                                .get_or_init(|| {
+                                                    crate::osc_chatbox::OscChatboxSender::default_vrchat()
+                                                        .ok()
+                                                })
+                                                .as_ref()
+                                        });
+                                        match sender {
+                                            Some(osc) => match osc.send_chatbox(&chatbox) {
+                                                Ok(bytes) => eprintln!(
+                                                    "snail-server: OSC chatbox -> {} ({bytes} bytes, flags={:#x}): {:?}",
+                                                    osc.target(),
+                                                    chatbox.flags,
+                                                    chatbox.text
+                                                ),
+                                                Err(err) => eprintln!(
+                                                    "snail-server: OSC chatbox to {} failed: {err}",
+                                                    osc.target()
+                                                ),
+                                            },
+                                            None => eprintln!(
+                                                "snail-server: OSC chatbox skipped (no UDP sender)"
+                                            ),
+                                        }
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
                                 Message::KeyEvent(event) => {
                                     let input_active = self
                                         .desktop
@@ -1620,6 +2087,23 @@ impl M7SyntheticServer {
                                     } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::HeadsetOptics(update) => {
+                                    if let Some(ctrl) = &dynamic_ctrl {
+                                        ctrl.set_headset_optics(update.optics);
+                                        eprintln!(
+                                            "snail-server: headset optics ipd={:.2}mm left_fov=[{:.4},{:.4},{:.4},{:.4}] right_fov=[{:.4},{:.4},{:.4},{:.4}]",
+                                            update.optics.ipd_meters * 1000.0,
+                                            update.optics.left_fov_rad[0],
+                                            update.optics.left_fov_rad[1],
+                                            update.optics.left_fov_rad[2],
+                                            update.optics.left_fov_rad[3],
+                                            update.optics.right_fov_rad[0],
+                                            update.optics.right_fov_rad[1],
+                                            update.optics.right_fov_rad[2],
+                                            update.optics.right_fov_rad[3],
+                                        );
                                     }
                                 }
                                 Message::StreamReady(ready)
@@ -1696,13 +2180,18 @@ impl M7SyntheticServer {
                         }
                     },
                     Ok(ControlReceiveOutcome::WouldBlock) => {}
-                    Err(TransportError::ConnectionClosed) => {
+                    // A broken or malformed stream ends this session only.
+                    Err(_) => {
                         break SessionEndReason::ControlClosed;
                     }
-                    Err(error) => return Err(error.into()),
                 }
                 if let Some(request) = settings_request {
-                    self.submit_settings(&mut session, request, &mut next_control_sequence)?;
+                    if self
+                        .submit_settings(&mut session, request, &mut next_control_sequence)
+                        .is_err()
+                    {
+                        break SessionEndReason::ControlClosed;
+                    }
                 }
                 if let Some(link) = &streamers_link {
                     let revision = link.revision();
@@ -1718,8 +2207,9 @@ impl M7SyntheticServer {
                     if !streamers_replies.is_empty() {
                         streamers_sent = Some((revision, Instant::now()));
                     }
+                    let mut control_failed = false;
                     for status in streamers_replies.drain(..) {
-                        send_control(
+                        if send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -1728,7 +2218,96 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )?;
+                        )
+                        .is_err()
+                        {
+                            control_failed = true;
+                            break;
+                        }
+                    }
+                    if control_failed {
+                        break SessionEndReason::ControlClosed;
+                    }
+                }
+                if overlay_ex_session && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
+                    let elapsed_secs = last_telemetry_at.elapsed().as_secs_f64().max(0.05);
+                    let delta_frames = frames_sent_complete.saturating_sub(last_telemetry_frames);
+                    let host_fps_tenths = ((delta_frames as f64 / elapsed_secs) * 10.0)
+                        .round()
+                        .clamp(0.0, f64::from(u16::MAX))
+                        as u16;
+                    last_telemetry_at = Instant::now();
+                    last_telemetry_frames = frames_sent_complete;
+                    let snap = self
+                        .host_telemetry
+                        .as_ref()
+                        .map_or_else(Default::default, |h| h.snapshot());
+                    next_control_sequence = next_control_sequence.saturating_add(1);
+                    if send_control(
+                        &mut session.control,
+                        Envelope {
+                            version,
+                            session_id: session.session_id,
+                            message: Message::HostTelemetry(snail_protocol::HostTelemetry {
+                                sequence: Sequence::new(next_control_sequence),
+                                cpu_percent: snap.cpu_percent,
+                                gpu_percent: snap.gpu_percent,
+                                vram_used_mb: snap.vram_used_mb,
+                                vram_total_mb: snap.vram_total_mb,
+                                host_fps_tenths,
+                                media_flags: snap.media_flags,
+                                media_volume_pct: snap.media_volume_pct,
+                                tracker_count: snap.tracker_count,
+                                media_title: &snap.media_title,
+                                media_artist: &snap.media_artist,
+                                media_app: &snap.media_app,
+                            }),
+                        },
+                        self.config.handshake_timeout,
+                        self.config.poll_interval,
+                    )
+                    .is_err()
+                    {
+                        break SessionEndReason::ControlClosed;
+                    }
+                }
+                if overlay_ex_session {
+                    if let Some(notif_svc) = &self.notifications {
+                        let mut control_failed = false;
+                        for _ in 0..4 {
+                            let Some(notif) = notif_svc.pop_pending() else {
+                                break;
+                            };
+                            next_control_sequence = next_control_sequence.saturating_add(1);
+                            if send_control(
+                                &mut session.control,
+                                Envelope {
+                                    version,
+                                    session_id: session.session_id,
+                                    message: Message::VrNotification(
+                                        snail_protocol::VrNotification {
+                                            sequence: Sequence::new(next_control_sequence),
+                                            id: notif.id,
+                                            timeout_ms: notif.timeout_ms,
+                                            urgency: notif.urgency,
+                                            app_name: &notif.app_name,
+                                            title: &notif.title,
+                                            body: &notif.body,
+                                        },
+                                    ),
+                                },
+                                self.config.handshake_timeout,
+                                self.config.poll_interval,
+                            )
+                            .is_err()
+                            {
+                                control_failed = true;
+                                break;
+                            }
+                        }
+                        if control_failed {
+                            break SessionEndReason::ControlClosed;
+                        }
                     }
                 }
 
@@ -1978,6 +2557,7 @@ impl M7SyntheticServer {
                             session.receiver.take_pointer_motion(),
                             tick_pointer_button.take(),
                             tick_pointer_scroll.take(),
+                            self.desktop.as_deref(),
                         );
                     }
                     if !pointer_active && keyboard_session {
@@ -2324,8 +2904,7 @@ impl M7SyntheticServer {
                 if frames_attempted == u64::from(self.config.frame_count)
                     && !stop_sent
                     && terminal_grace_elapsed
-                {
-                    send_stream_stop_once(
+                    && send_stream_stop_once(
                         &mut session.control,
                         version,
                         session.session_id,
@@ -2334,7 +2913,10 @@ impl M7SyntheticServer {
                         &mut stop_sent,
                         self.config.handshake_timeout,
                         self.config.poll_interval,
-                    )?;
+                    )
+                    .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
                 }
 
                 if last_valid_peer_activity.elapsed() >= self.config.peer_timeout {
@@ -3242,6 +3824,78 @@ struct OwnedClientHello {
     capabilities: EndpointCapabilities,
 }
 
+/// A connection that is not a session yet. It can only send `ClientHello`
+/// and, with pairing, `PairingResponse`.
+struct PendingHandshake {
+    control: TcpControlStream,
+    peer: SocketAddr,
+    /// When the message now expected started to be waited for.
+    since: Instant,
+    pairing: Option<Box<PairingExchange>>,
+}
+
+/// A hello that was answered with a challenge.
+struct PairingExchange {
+    accepted: AcceptedHello,
+    issued: IssuedChallenge,
+}
+
+struct AcceptedHello {
+    hello: OwnedClientHello,
+    session_id: SessionId,
+    codec: CodecId,
+    /// What this server advertised in `ServerHello`.
+    capabilities: EndpointCapabilities,
+}
+
+enum HandshakeStep {
+    /// Boxed: the control stream keeps its buffers inline.
+    Waiting(Box<PendingHandshake>),
+    Done(Box<SyntheticHandshake>),
+}
+
+/// Applies the headset's codec and refresh ceiling to the live stream, once it
+/// is allowed to have a session.
+fn apply_headset(
+    controller: Option<&crate::frame_host::DynamicStreamController>,
+    accepted: &AcceptedHello,
+) {
+    let Some(ctrl) = controller else {
+        return;
+    };
+    // `preview_for_headset` already accepted this codec.
+    let _ = ctrl.set_active_codec(accepted.codec);
+    let max_refresh = accepted
+        .hello
+        .capabilities
+        .limits
+        .max_refresh_rate_millihz();
+    if let Ok(Some(hz)) = ctrl.negotiate_refresh_millihz(max_refresh) {
+        eprintln!(
+            "snail-server: negotiated stream refresh rate to {:.3} Hz (headset limit {:.3} Hz)",
+            f64::from(hz) / 1_000.0,
+            f64::from(max_refresh) / 1_000.0,
+        );
+    }
+    ctrl.set_session_id(accepted.session_id);
+}
+
+/// Which pending handshake to drop so that one from `ip` fits.
+fn eviction(pending: &[PendingHandshake], ip: std::net::IpAddr, capacity: usize) -> Option<usize> {
+    let from = |ip| pending.iter().filter(|other| other.peer.ip() == ip).count();
+    if from(ip) >= MAX_PENDING_HANDSHAKES_PER_IP {
+        return pending.iter().position(|other| other.peer.ip() == ip);
+    }
+    if pending.len() < capacity {
+        return None;
+    }
+    let busiest = pending.iter().map(|other| from(other.peer.ip())).max()?;
+    // Oldest first, so this is the oldest of a busiest address.
+    pending
+        .iter()
+        .position(|other| from(other.peer.ip()) == busiest)
+}
+
 enum HandshakeError {
     Rejected,
     Server(ServerError),
@@ -3257,6 +3911,9 @@ struct FrameSendReport {
     recovery_keyframe_sent: bool,
 }
 
+/// Session IDs are random: a host that does not see the traffic cannot guess
+/// the one a UDP datagram must carry. The seed and counter are the fallback
+/// when the kernel generator fails.
 struct SessionIdGenerator {
     seed: u128,
     counter: u64,
@@ -3275,6 +3932,10 @@ impl SessionIdGenerator {
     }
 
     fn next(&mut self) -> Result<SessionId, ServerError> {
+        let mut random = [0_u8; 16];
+        if SystemRandom.fill(&mut random).is_ok() && random != [0; 16] {
+            return Ok(SessionId::new(u128::from_le_bytes(random)));
+        }
         loop {
             self.counter = self
                 .counter
@@ -5859,7 +6520,10 @@ mod tests {
         assert!(published);
         let shard_deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            assert!(Instant::now() < shard_deadline, "timed out waiting for layer VideoShard");
+            assert!(
+                Instant::now() < shard_deadline,
+                "timed out waiting for layer VideoShard"
+            );
             let (len, _) = udp.recv_from(&mut rx_buf).unwrap();
             let env = decode_message(&rx_buf[..len]).unwrap();
             if let Message::VideoShard(pkt) = env.message {
@@ -5886,7 +6550,10 @@ mod tests {
         );
         let idr_deadline = Instant::now() + Duration::from_secs(1);
         while !desktop.layer_frames().take_idr_request() {
-            assert!(Instant::now() < idr_deadline, "layer KeyframeRequest was not routed");
+            assert!(
+                Instant::now() < idr_deadline,
+                "layer KeyframeRequest was not routed"
+            );
             thread::sleep(Duration::from_millis(2));
         }
 
@@ -5894,7 +6561,10 @@ mod tests {
         desktop.set_layer(None);
         let stopped = receive_control(&mut control);
         let Message::DesktopLayerStream(stop_msg) = stopped.message else {
-            panic!("expected DesktopLayerStream stop, got {:?}", stopped.message);
+            panic!(
+                "expected DesktopLayerStream stop, got {:?}",
+                stopped.message
+            );
         };
         assert_eq!(stop_msg.stream, None);
 
@@ -5946,11 +6616,67 @@ mod tests {
                 dx: 0.0,
                 dy: 1.0,
             }),
+            None,
         );
         assert_eq!(
             sink.ops,
             vec!["move:0.25,0.75", "btn:Left:true", "scroll:0.0,1.0"]
         );
+    }
+
+    #[test]
+    fn pointer_tick_maps_multi_monitor_coordinates() {
+        let link = crate::desktop::DesktopLink::default();
+        link.publish(
+            vec![
+                crate::DesktopSource {
+                    id: 201,
+                    width: 1920,
+                    height: 1080,
+                    refresh_millihz: 60_000,
+                    name: "HDMI-A-1".into(),
+                },
+                crate::DesktopSource {
+                    id: 378,
+                    width: 1920,
+                    height: 1080,
+                    refresh_millihz: 240_000,
+                    name: "DP-1".into(),
+                },
+            ],
+            Some(378),
+        );
+        link.set_monitor_layout(crate::monitor_layout::MonitorLayout::from_rects(vec![
+            crate::monitor_layout::MonitorRect {
+                name: "HDMI-A-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            crate::monitor_layout::MonitorRect {
+                name: "DP-1".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ]));
+        let mut sink = MockPointerSink::default();
+        apply_pointer_tick(
+            &mut sink,
+            true,
+            Some(snail_protocol::PointerMotion {
+                sequence: Sequence::new(1),
+                source_id: 201, // Even if client fell back to first monitor, active=378 maps to DP-1
+                u: 0.5,
+                v: 0.5,
+            }),
+            None,
+            None,
+            Some(&link),
+        );
+        assert_eq!(sink.ops, vec!["move:0.75,0.50"]);
     }
 
     #[test]
@@ -5975,6 +6701,7 @@ mod tests {
                 dx: 1.0,
                 dy: 0.0,
             }),
+            None,
         );
         assert_eq!(sink.ops, vec!["release_all"]);
     }

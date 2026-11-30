@@ -18,8 +18,8 @@ use snail_ui::{Appearance, GooField, GooScene, GooShape, GooSprite, Point, Rect}
 
 use super::geometry::{self, Vec3};
 use super::pointer::{LEFT, RIGHT};
-use super::watch_face::{FaceLayout, CONTENT_DIAMETER};
-use crate::settings::{WatchHand, WatchMode, WatchSettings};
+use super::watch_face::{self, FaceLayout, WatchDashboardAction, CONTENT_DIAMETER, DASHBOARD_RECT};
+use crate::settings::{WatchHand, WatchLayout, WatchMode, WatchSettings};
 
 impl WatchHand {
     /// `[left, right]` index of the controller wearing the watch.
@@ -52,11 +52,13 @@ impl WatchHand {
 /// The «Gota» layer of the watch: pixels per metre (about the display
 /// density at 35 cm), size, and centre on the watch plane.
 pub(crate) const WATCH_PX_PER_M: f32 = 3000.0;
-pub(crate) const WATCH_SIZE_PX: (u32, u32) = (390, 368);
+pub(crate) const WATCH_SIZE_PX: (u32, u32) = (560, 520);
 pub(crate) const WATCH_SIZE_M: [f32; 2] = [
     WATCH_SIZE_PX.0 as f32 / WATCH_PX_PER_M,
     WATCH_SIZE_PX.1 as f32 / WATCH_PX_PER_M,
 ];
+/// Expanded interactive «Rocío» smartwatch dashboard quad size (metres).
+pub(crate) const EXPANDED_SIZE_M: [f32; 2] = [0.28, 0.26];
 /// Layer centre for the right hand; mirrored in X for the left.
 const LAYER_CENTER: Point = Point::new(0.015, 0.010);
 
@@ -217,6 +219,9 @@ pub(crate) struct Watch {
     from: [f32; 4],
     hover: [Spring; 4],
     hovered: Option<WatchDrop>,
+    expanded: bool,
+    inbox_open: bool,
+    hovered_action: Option<WatchDashboardAction>,
 }
 
 impl Watch {
@@ -229,11 +234,54 @@ impl Watch {
             from: [0.0; 4],
             hover: [Spring::at_rest(SpringParams::HOVER, 1.0); 4],
             hovered: None,
+            expanded: false,
+            inbox_open: false,
+            hovered_action: None,
         }
     }
 
     pub(crate) fn config(&self) -> WatchSettings {
         self.config
+    }
+
+    pub(crate) fn quad_size(&self) -> [f32; 2] {
+        if self.expanded {
+            EXPANDED_SIZE_M
+        } else {
+            WATCH_SIZE_M
+        }
+    }
+
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub(crate) fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        if !expanded {
+            self.inbox_open = false;
+            self.hovered_action = None;
+        }
+    }
+
+    pub(crate) fn toggle_expanded(&mut self) {
+        self.set_expanded(!self.expanded);
+    }
+
+    pub(crate) fn is_inbox_open(&self) -> bool {
+        self.inbox_open
+    }
+
+    pub(crate) fn set_inbox_open(&mut self, open: bool) {
+        self.inbox_open = open;
+    }
+
+    pub(crate) fn hovered_action(&self) -> Option<WatchDashboardAction> {
+        self.hovered_action
+    }
+
+    pub(crate) fn set_hovered_action(&mut self, action: Option<WatchDashboardAction>) {
+        self.hovered_action = action;
     }
 
     /// New settings from the menu (BUB-8). Moving it to the other hand
@@ -244,6 +292,7 @@ impl Watch {
             self.shown = false;
             self.changed_at = f64::NEG_INFINITY;
             self.hovered = None;
+            self.set_expanded(false);
         }
         self.config = config;
     }
@@ -267,10 +316,12 @@ impl Watch {
         );
         let plane = geometry::billboard(center, head.position)?;
         let layer = self.layer_center();
+        let shift_y = if self.expanded { -0.055 } else { layer.y };
+        let shift_x = if self.expanded { 0.0 } else { layer.x };
         let layer_pose = RigidPose {
             position: geometry::add(
                 center,
-                geometry::rotate(plane.orientation, [layer.x, -layer.y, 0.0]),
+                geometry::rotate(plane.orientation, [shift_x, -shift_y, 0.0]),
             ),
             orientation: plane.orientation,
         };
@@ -278,7 +329,7 @@ impl Watch {
     }
 
     /// Updates visibility at `now`. `grip`/`head` are `None` when not
-    /// tracked; with the menu open the watch always shows (plan §5.2).
+    /// tracked; with the menu open or expanded dashboard open, keeps showing.
     pub(crate) fn update(
         &mut self,
         grip: Option<RigidPose>,
@@ -296,7 +347,7 @@ impl Watch {
                     GazeSample::measure(grip, frame.plane.position, head)
                 });
                 let gaze = self.gaze.update(sample, now);
-                tracked.is_some() && (gaze || menu_open)
+                tracked.is_some() && (gaze || menu_open || self.expanded)
             }
         };
         if wanted != self.shown {
@@ -305,6 +356,7 @@ impl Watch {
             self.changed_at = now;
             if !wanted {
                 self.set_hovered(None, now);
+                self.set_expanded(false);
             }
         }
     }
@@ -418,7 +470,10 @@ impl Watch {
             return None;
         }
         for drop in [WatchDrop::Clip, WatchDrop::Monitor, WatchDrop::Battery] {
-            if (drop == WatchDrop::Battery && !battery) || (drop == WatchDrop::Clip && !clip) {
+            if (drop == WatchDrop::Battery && !battery)
+                || (drop == WatchDrop::Clip && !clip)
+                || (drop == WatchDrop::Monitor && self.config.layout == WatchLayout::Compact)
+            {
                 continue;
             }
             let (center, radius) = self.circle(drop, now);
@@ -439,6 +494,17 @@ impl Watch {
         Point::new(local[0] + center.x, -local[1] + center.y)
     }
 
+    /// Hit-tests `local` (`[-w/2..w/2, -h/2..h/2]` metres on `EXPANDED_SIZE_M`)
+    /// when `self.expanded` is true.
+    pub(crate) fn dashboard_target(&self, local: [f32; 2]) -> Option<WatchDashboardAction> {
+        if !self.shown || !self.expanded {
+            return None;
+        }
+        let px_x = (local[0] / EXPANDED_SIZE_M[0] + 0.5) * WATCH_SIZE_PX.0 as f32;
+        let px_y = (0.5 - local[1] / EXPANDED_SIZE_M[1]) * WATCH_SIZE_PX.1 as f32;
+        watch_face::dashboard_hit_test(px_x - 16.0, px_y - 16.0, self.inbox_open)
+    }
+
     fn to_layer(&self, point: Point) -> Point {
         let center = self.layer_center();
         Point::new(
@@ -454,6 +520,20 @@ impl Watch {
         face: &FaceLayout,
         now: f64,
     ) -> Option<GooScene> {
+        if self.expanded {
+            if let Some(dashboard) = face.dashboard {
+                if !self.shown && !self.drawn(now) {
+                    return None;
+                }
+                let mut field = GooField::new(SMOOTHNESS * WATCH_PX_PER_M);
+                let panel = Rect::new(16.0, 16.0, DASHBOARD_RECT.w, DASHBOARD_RECT.h);
+                field.push(GooShape::rounded_rect(panel, 42.0));
+                let mut scene = GooScene::new(field, appearance.liquid());
+                scene
+                    .push_sprite(GooSprite::new(dashboard, panel.center()).sized(panel.w, panel.h));
+                return Some(scene);
+            }
+        }
         let mut field = GooField::new(SMOOTHNESS * WATCH_PX_PER_M);
         let mut sprites: [Option<GooSprite>; 4] = [None; 4];
         let mut sprite_count = 0usize;
@@ -479,7 +559,10 @@ impl Watch {
         }
         for (drop, source) in [
             (WatchDrop::Battery, face.battery),
-            (WatchDrop::Monitor, Some(face.monitor)),
+            (
+                WatchDrop::Monitor,
+                (self.config.layout != WatchLayout::Compact).then_some(face.monitor),
+            ),
             (WatchDrop::Clip, face.clip),
         ] {
             let Some(source) = source else {
@@ -668,6 +751,7 @@ mod tests {
             battery: Some(Rect::new(0.0, 124.0, 96.0, 96.0)),
             monitor: Rect::new(104.0, 124.0, 96.0, 96.0),
             clip: None,
+            dashboard: None,
         };
         let scene = |now| {
             watch
@@ -835,6 +919,24 @@ mod tests {
         watch.update(Some(grip(false)), Some(HEAD), false, 0.0);
         let scene = watch.scene(Appearance::Nacar, &layout, 3.0).unwrap();
         assert_eq!(scene.field.shapes().len(), 2);
+
+        watch.set_expanded(true);
+        assert_eq!(watch.quad_size(), EXPANDED_SIZE_M);
+        let play_rect = watch_face::dashboard_buttons(false)
+            .into_iter()
+            .find(|(_, a)| *a == WatchDashboardAction::MediaPlayPause)
+            .unwrap()
+            .0;
+        let px = play_rect.center().x + 16.0;
+        let py = play_rect.center().y + 16.0;
+        let local = [
+            (px / WATCH_SIZE_PX.0 as f32 - 0.5) * EXPANDED_SIZE_M[0],
+            (0.5 - py / WATCH_SIZE_PX.1 as f32) * EXPANDED_SIZE_M[1],
+        ];
+        assert_eq!(
+            watch.dashboard_target(local),
+            Some(WatchDashboardAction::MediaPlayPause)
+        );
     }
 
     /// With `SNAIL_ROCIO_PREVIEW=dir`, writes the watch as a PPM.

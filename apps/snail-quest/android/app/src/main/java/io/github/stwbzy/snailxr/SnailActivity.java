@@ -1,4 +1,4 @@
-package com.snailxr.quest.bootstrap;
+package io.github.stwbzy.snailxr;
 
 import android.Manifest;
 import android.app.NativeActivity;
