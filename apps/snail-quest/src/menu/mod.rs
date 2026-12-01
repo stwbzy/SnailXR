@@ -32,10 +32,13 @@ mod pointer;
 mod render;
 mod rocio;
 mod screen;
-mod streamers;
+mod side;
+mod side_face;
 mod streamers_face;
 mod theme_wave;
 mod toast;
+mod tracking;
+mod tracking_face;
 mod watch;
 mod watch_face;
 
@@ -62,11 +65,24 @@ use menu_button::{MenuButton, MenuButtonEvent, SpaceDragSignal};
 use pointer::{LaserPointer, TriggerLatch, LEFT, RIGHT};
 use render::{MenuEvent, MenuRenderer, RocioAtlas, RING_SIZE, RING_STEPS};
 use rocio::{Bubble, Rocio, Target};
-use streamers::{StreamersBubble, StreamersTarget};
+use side::{Side, SideBubbles, SideTarget};
+use side_face::{SideAtlas, SideContent, SideFaceThread};
 use streamers_face::{
-    Control, SaveView, StatusView, StreamersAtlas, StreamersContent, StreamersFaceThread,
-    StreamersValues,
+    Control, ControlHit, SaveView, StatusView, StreamersContent, StreamersValues,
 };
+
+/// What a laser on the side layer points at, for the «Streamers» logic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StreamersTarget {
+    /// A folded drop.
+    Drop(Side),
+    /// A control of the open «Streamers» panel.
+    Control(ControlHit),
+    /// An open panel, between controls.
+    Panel,
+    /// The open «Tracking» panel, on a control or between them.
+    Tracking(Option<tracking_face::TrackingControl>),
+}
 use theme_wave::ThemeWave;
 use watch::{Watch, WatchDrop};
 use watch_face::{WatchAtlas, WatchFaceThread};
@@ -89,13 +105,16 @@ const TOOLBAR: usize = 8;
 const TOAST: usize = 9;
 
 /// «Gota» layers: the Rocío menu, the watch, the «Streamers» bubble, then
-/// the `debug=goo` demo.
+/// the retractable desktop toolbar (or the `debug=goo` demo when enabled).
 /// Left Menu (≡) button bit: owned by the overlay while it is supported.
 const MENU: u16 = touch_plus_buttons::MENU as u16;
 const GOO_MENU: usize = 0;
 const GOO_WATCH: usize = 1;
-const GOO_STREAMERS: usize = 2;
+const GOO_SIDE: usize = 2;
+const GOO_TOOLBAR: usize = 3;
 const GOO_DEMO: usize = 3;
+/// Automatically collapse Menú B back to Watch B after this many seconds without laser aim.
+const WATCH_MENU_IDLE_CLOSE_S: f64 = 3.0;
 /// Right-stick flick that steps through the drops, and its re-arm.
 const STICK_STEP: f32 = 0.7;
 const STICK_REARM: f32 = 0.3;
@@ -253,6 +272,15 @@ pub(crate) struct MenuOverlay {
     /// The watch laser may press: its trigger was released on the watch.
     watch_armed: bool,
     watch_primary: bool,
+    watch_menu_idle_since: Option<f64>,
+    watch_bright_dragging: bool,
+    watch_vol_dragging: bool,
+    watch_vol_press_y: Option<f32>,
+    watch_vol_optimistic: Option<(u8, bool, f64)>,
+    watch_vol_last_sent: Option<(u8, f64)>,
+    watch_inbox_scroll: f32,
+    watch_inbox_gesture: Option<InboxGesture>,
+    watch_inbox_swipe_haptic_fired: bool,
     /// Virtual keyboard anchored below the virtual desktop screen (`KEYBOARD_V1`).
     keyboard_presence: KeyboardPresence,
     keyboard: keyboard::KeyboardState,
@@ -277,19 +305,45 @@ pub(crate) struct MenuOverlay {
     vr_desktop_opacity: u8,
     vr_desktop_locked: bool,
     toolbar_presence: desktop_toolbar::ToolbarPresence,
+    toolbar_frame: desktop_toolbar::ToolbarPresenceFrame,
+    toolbar_atlas: Option<render::ToolbarAtlas>,
+    last_toolbar_atlas_state: Option<desktop_toolbar::ToolbarAtlasState>,
+    toolbar_uniforms: Option<((u64, u8, u8, u8), GooUniforms)>,
     last_toolbar_state: Option<desktop_toolbar::ToolbarState>,
-    toolbar_hovered: [Option<desktop_toolbar::ToolbarAction>; 2],
+    toolbar_hovered: [Option<desktop_toolbar::ToolbarHover>; 2],
     toolbar_dragging_opacity: [bool; 2],
     toast_ctrl: toast::ToastController,
     share_vrc_sent_until: f64,
     ui_language: snail_ui::Language,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum InboxGesture {
+    Pending {
+        start_x: f32,
+        start_y: f32,
+        start_scroll: f32,
+        row_id: Option<u32>,
+    },
+    Scrolling {
+        start_y: f32,
+        start_scroll: f32,
+    },
+    Swiping {
+        row_id: u32,
+        start_x: f32,
+        offset_x: f32,
+    },
+}
+
 /// XR-thread state of the «Streamers» bubble and its link to the PC.
 struct StreamersUi {
-    bubble: StreamersBubble,
-    face: Option<StreamersFaceThread>,
-    atlas: Option<StreamersAtlas>,
+    /// The side drops (Streamers, Tracking) and their shared layer.
+    bubble: SideBubbles,
+    /// The «Tracking» drop's state.
+    tracking: tracking::TrackingUi,
+    face: Option<SideFaceThread>,
+    atlas: Option<SideAtlas>,
     theme: ThemeWave,
     uniforms: Option<(u64, GooUniforms)>,
     goo_frames: u64,
@@ -302,6 +356,7 @@ struct StreamersUi {
     codecs: u8,
     status: StatusView,
     available: bool,
+    settings_available: bool,
     /// Values changed here and not yet confirmed by a snapshot.
     local: Option<StreamersValues>,
     last_update_request: Option<u32>,
@@ -333,17 +388,16 @@ impl StreamersUi {
         reduce_motion: bool,
         language: snail_ui::Language,
     ) -> Self {
-        let face = remote
-            .as_ref()
-            .and_then(|_| match StreamersFaceThread::spawn() {
-                Ok(thread) => Some(thread),
-                Err(error) => {
-                    log::error!("SnailXR streamers bubble disabled: {error}");
-                    None
-                }
-            });
+        let face = remote.as_ref().and_then(|_| match SideFaceThread::spawn() {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                log::error!("SnailXR streamers bubble disabled: {error}");
+                None
+            }
+        });
         Self {
-            bubble: StreamersBubble::new(false, reduce_motion),
+            bubble: SideBubbles::new(reduce_motion),
+            tracking: tracking::TrackingUi::default(),
             face,
             atlas: None,
             theme: ThemeWave::new(appearance),
@@ -357,6 +411,7 @@ impl StreamersUi {
             codecs: snail_protocol::ClipCodec::H264.bit(),
             status: StatusView::default(),
             available: false,
+            settings_available: false,
             local: None,
             last_update_request: None,
             queued: Vec::new(),
@@ -440,18 +495,32 @@ impl KeyboardAnchor {
         )
     }
 
-    fn rendered_bubble(&self, b: keyboard_presence::BubbleVisualTransform) -> (RigidPose, f32) {
+    fn rendered_bubble(
+        &self,
+        b: keyboard_presence::BubbleVisualTransform,
+    ) -> (RigidPose, [f32; 2], [f32; 2]) {
         let offset_world = geometry::rotate(
             self.bubble_pose.orientation,
             [b.float_offset[0], b.float_offset[1], 0.0],
         );
-        (
-            RigidPose {
-                position: geometry::add(self.bubble_pose.position, offset_world),
-                orientation: self.bubble_pose.orientation,
-            },
-            (self.bubble_diameter * b.scale).max(1e-3),
-        )
+        let pose = RigidPose {
+            position: geometry::add(self.bubble_pose.position, offset_world),
+            orientation: self.bubble_pose.orientation,
+        };
+        let orb_m = (self.bubble_diameter * b.scale).max(1e-3);
+        let px_to_m = orb_m / keyboard::KEYBOARD_BUBBLE_ORB_PX;
+        let quad_size = [
+            keyboard::KEYBOARD_BUBBLE_WIDTH as f32 * px_to_m,
+            keyboard::KEYBOARD_BUBBLE_HEIGHT as f32 * px_to_m,
+        ];
+        let t = b.hover_morph.clamp(0.0, 1.0);
+        let w_px = keyboard::KEYBOARD_BUBBLE_ORB_PX
+            + (keyboard::KEYBOARD_BUBBLE_PILL_W_PX - keyboard::KEYBOARD_BUBBLE_ORB_PX) * t;
+        let h_px = keyboard::KEYBOARD_BUBBLE_ORB_PX
+            + (keyboard::KEYBOARD_BUBBLE_PILL_H_PX - keyboard::KEYBOARD_BUBBLE_ORB_PX) * t;
+        let pad = if b.hovered { 0.012 } else { 0.0 };
+        let hit_size = [w_px * px_to_m + pad, h_px * px_to_m + pad];
+        (pose, quad_size, hit_size)
     }
 }
 
@@ -504,9 +573,9 @@ struct WatchOutcome {
     clip: bool,
     /// Dashboard Quick Actions.
     keyboard: bool,
-    recenter: bool,
     menu: bool,
-    brightness_delta: i8,
+    brightness_set: Option<u8>,
+    brightness_commit: bool,
     /// The watch layer, composed after the menu (it is closer).
     quad: Option<GooQuad>,
 }
@@ -569,6 +638,8 @@ impl MenuOverlay {
         let vr_desktop_locked = setup.settings.vr_desktop_locked;
         let mut toolbar_presence = desktop_toolbar::ToolbarPresence::new();
         toolbar_presence.set_reduce_motion(setup.settings.reduce_motion);
+        let mut watch = Watch::new(watch_settings);
+        watch.set_reduce_motion(setup.settings.reduce_motion);
         Ok(Self {
             timing,
             hold: HoldGesture::default(),
@@ -627,7 +698,7 @@ impl MenuOverlay {
             desktop_middle: false,
             click: ClickStabilizer::default(),
             click_hand: None,
-            watch: Watch::new(watch_settings),
+            watch,
             watch_face,
             watch_battery,
             watch_atlas: None,
@@ -638,6 +709,15 @@ impl MenuOverlay {
             watch_uniforms: None,
             watch_armed: false,
             watch_primary: false,
+            watch_menu_idle_since: None,
+            watch_bright_dragging: false,
+            watch_vol_dragging: false,
+            watch_vol_press_y: None,
+            watch_vol_optimistic: None,
+            watch_vol_last_sent: None,
+            watch_inbox_scroll: 0.0,
+            watch_inbox_gesture: None,
+            watch_inbox_swipe_haptic_fired: false,
             keyboard_presence,
             keyboard,
             last_keyboard_visual: None,
@@ -654,6 +734,19 @@ impl MenuOverlay {
             vr_desktop_opacity,
             vr_desktop_locked,
             toolbar_presence,
+            toolbar_frame: desktop_toolbar::ToolbarPresenceFrame {
+                reveal: 1.0,
+                anchor: 0.0,
+                screen: 0.0,
+                reveal_step: 16,
+                anchor_step: 0,
+                screen_step: 0,
+                visible: true,
+                accepts_input: true,
+            },
+            toolbar_atlas: None,
+            last_toolbar_atlas_state: None,
+            toolbar_uniforms: None,
             last_toolbar_state: None,
             toolbar_hovered: [None; 2],
             toolbar_dragging_opacity: [false; 2],
@@ -668,6 +761,7 @@ impl MenuOverlay {
     fn frame_watch(
         &mut self,
         input: &OverlayFrameInput,
+        dt: f32,
         output: &mut OverlayFrameOutput,
     ) -> WatchOutcome {
         let now = seconds(input);
@@ -690,6 +784,22 @@ impl MenuOverlay {
         }
         // The «Clip» drop follows the PC's clips (RFC-0010 R8).
         self.refresh_streamers(now);
+        let expanded_inbox = if self.watch.is_expanded() {
+            self.overlay_ex
+                .as_ref()
+                .map(|ex| ex.inbox())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let max_inbox_scroll = watch_face::inbox_max_scroll(expanded_inbox.len());
+        self.watch_inbox_scroll = self.watch_inbox_scroll.clamp(0.0, max_inbox_scroll);
+        let active_inbox_swipe = match self.watch_inbox_gesture {
+            Some(InboxGesture::Swiping {
+                row_id, offset_x, ..
+            }) => Some((row_id, offset_x.round() as i16)),
+            _ => None,
+        };
         if let Some(face) = &self.watch_face {
             let ui = &self.streamers;
             let clips_on = ui.available && ui.values().is_some_and(|values| values.clips);
@@ -703,14 +813,10 @@ impl MenuOverlay {
                 .map(|ex| ex.telemetry())
                 .unwrap_or_default();
             let unread = self.overlay_ex.as_ref().map_or(0, |ex| ex.unread_count());
-            let inbox = if self.watch.is_inbox_open() {
-                self.overlay_ex
-                    .as_ref()
-                    .map(|ex| ex.inbox())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let volume_override = self
+                .watch_vol_optimistic
+                .filter(|(_, _, until)| now < *until)
+                .map(|(pct, muted, _)| (pct, muted));
             face.set_overlay_ex(
                 self.watch.config().layout,
                 self.ui_language,
@@ -718,40 +824,63 @@ impl MenuOverlay {
                 self.watch.is_inbox_open(),
                 self.vr_desktop_open,
                 self.keyboard_presence.is_showing_or_shown(),
+                self.open,
                 now < self.share_vrc_sent_until,
+                self.brightness.percent().round() as u8,
+                volume_override,
+                self.watch.hovered() == Some(WatchDrop::Monitor),
                 telemetry,
-                inbox,
+                expanded_inbox.clone(),
                 unread,
+                self.watch_inbox_scroll.round() as i16,
+                active_inbox_swipe,
                 self.watch.hovered_action(),
             );
         }
         let config = self.watch.config();
-        let grip = input.grip[config.hand.index()].filter(|_| input.focused);
+        let wrist_anchor = input.aim[config.hand.index()]
+            .or(input.grip[config.hand.index()])
+            .filter(|_| input.focused);
         let head = input.head.filter(|_| input.focused);
-        self.watch.update(grip, head, self.open, now);
+        self.watch.update(wrist_anchor, head, self.open, now);
         let mut outcome = WatchOutcome::default();
-        let placed = grip
+        let placed = wrist_anchor
             .zip(head)
-            .and_then(|(grip, head)| self.watch.place(grip, head));
+            .and_then(|(wrist, head)| self.watch.place(wrist, head));
         let (Some(atlas), Some(frame), true) = (&self.watch_atlas, placed, input.goo_available)
         else {
             self.watch.set_hovered(None, now);
             self.watch.set_hovered_action(None);
+            self.watch.update_volume_hover(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
+            self.watch_menu_idle_since = None;
+            self.watch_bright_dragging = false;
+            self.watch_vol_dragging = false;
+            self.watch_vol_press_y = None;
+            self.watch_inbox_gesture = None;
+            self.watch_inbox_swipe_haptic_fired = false;
             self.watch_uniforms = None;
             return outcome;
         };
         if !self.watch.drawn(now) {
             self.watch.set_hovered_action(None);
+            self.watch.update_volume_hover(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
+            self.watch_menu_idle_since = None;
+            self.watch_bright_dragging = false;
+            self.watch_vol_dragging = false;
+            self.watch_vol_press_y = None;
+            self.watch_inbox_gesture = None;
+            self.watch_inbox_swipe_haptic_fired = false;
             self.watch_uniforms = None;
             return outcome;
         }
 
         let laser = config.hand.laser();
         let trigger = input.inputs[laser].map_or(0.0, |input| input.trigger);
+        let thumb_y = input.inputs[laser].map_or(0.0, |input| input.thumbstick[1]);
         let aim = input.aim[laser].filter(|_| input.focused);
         let quad_size = self.watch.quad_size();
         let hit = aim.and_then(|aim| {
@@ -759,19 +888,46 @@ impl MenuOverlay {
             let hit = geometry::ray_hit_quad(aim.position, direction, frame.layer_pose, quad_size)
                 .filter(|hit| hit.inside)?;
             if self.watch.is_expanded() {
-                let action = self.watch.dashboard_target(hit.local);
+                let action = self.watch.dashboard_target(hit.local, now);
+                let active_gesture = self.watch_bright_dragging
+                    || self.watch_vol_dragging
+                    || self.watch_inbox_gesture.is_some();
+                if action.is_none()
+                    && !active_gesture
+                    && !self.watch.contains_expanded_point(hit.local, now)
+                {
+                    return None;
+                }
                 Some((aim, hit, None, action))
             } else {
                 let point = self.watch.plane_point(hit.local);
-                let drop = self.watch.target(
-                    point,
-                    atlas.layout.battery.is_some(),
-                    atlas.layout.clip.is_some(),
-                    now,
-                )?;
+                let drop = self
+                    .watch
+                    .target(point, false, atlas.layout.clip.is_some(), now)?;
                 Some((aim, hit, Some(drop), None))
             }
         });
+        if self.watch.is_expanded() {
+            let keeping_open = hit.is_some()
+                || self.watch_bright_dragging
+                || self.watch_vol_dragging
+                || self.watch_inbox_gesture.is_some();
+            if keeping_open {
+                self.watch_menu_idle_since = None;
+            } else {
+                let since = *self.watch_menu_idle_since.get_or_insert(now);
+                if now - since >= WATCH_MENU_IDLE_CLOSE_S {
+                    self.watch.set_expanded(false, now);
+                    self.watch_uniforms = None;
+                    self.watch_menu_idle_since = None;
+                    self.watch_inbox_gesture = None;
+                    self.watch_inbox_swipe_haptic_fired = false;
+                }
+            }
+        } else {
+            self.watch_menu_idle_since = None;
+        }
+        let hit = hit.filter(|_| self.watch.is_expanded() || self.watch.morph_progress(now) < 0.5);
         // A trigger already held when the laser arrives (a game's) is left
         // alone until it is released over the watch.
         match hit {
@@ -785,6 +941,15 @@ impl MenuOverlay {
             ControllerId::RIGHT
         };
         let claimed = hit.filter(|_| self.watch_armed);
+        let primary = if self.watch_primary {
+            trigger > WATCH_RELEASE
+        } else {
+            trigger >= WATCH_PRESS
+        };
+        let pressed = primary && !self.watch_primary;
+        let released = !primary && self.watch_primary;
+        self.watch_primary = primary;
+
         if self.watch.is_expanded() {
             self.watch.set_hovered(None, now);
             let hovered_action = claimed.and_then(|(_, _, _, action)| action);
@@ -792,21 +957,26 @@ impl MenuOverlay {
                 output.haptics.push(pulse_hand(controller, 0.2, 8));
             }
             self.watch.set_hovered_action(hovered_action);
+            let vol_hovered =
+                claimed.is_some_and(|(_, h, _, _)| self.watch.volume_hit(h.local, now).is_some());
+            if self
+                .watch
+                .update_volume_hover(vol_hovered, self.watch_vol_dragging, now)
+            {
+                self.watch_uniforms = None;
+            }
         } else {
             self.watch.set_hovered_action(None);
+            if self.watch.update_volume_hover(false, false, now) {
+                self.watch_uniforms = None;
+            }
             let hovered = claimed.and_then(|(_, _, drop, _)| drop);
             if hovered.is_some() && hovered != self.watch.hovered() {
                 output.haptics.push(pulse_hand(controller, 0.2, 8));
             }
             self.watch.set_hovered(hovered, now);
         }
-        let primary = if self.watch_primary {
-            trigger > WATCH_RELEASE
-        } else {
-            trigger >= WATCH_PRESS
-        };
-        let pressed = primary && !self.watch_primary;
-        self.watch_primary = primary;
+
         if let Some((aim, hit, drop_opt, action_opt)) = claimed {
             outcome.claimed = Some(laser);
             let eye = input.head.map_or([0.0; 3], |head| head.position);
@@ -824,11 +994,113 @@ impl MenuOverlay {
                 },
                 [WATCH_CURSOR_SIZE; 2],
             ));
+
+            // Active drags continue across the expanded watch quad while trigger stays held.
+            if primary && self.watch_bright_dragging {
+                let pct = watch_face::brightness_from_dashboard_x(
+                    self.watch.dashboard_local_x(hit.local),
+                );
+                outcome.brightness_set = Some(pct);
+            }
+            if primary && self.watch_vol_dragging {
+                let layer_y = self.watch.local_to_layer(hit.local).y;
+                if let Some(down_y) = self.watch_vol_press_y {
+                    if (layer_y - down_y).abs() > 8.0 {
+                        self.watch_vol_press_y = None;
+                    }
+                }
+                if self.watch_vol_press_y.is_none() {
+                    let pct = watch_face::volume_from_bar_y(layer_y);
+                    self.watch_vol_optimistic = Some((pct, pct == 0, now + 1.0));
+                    let due = self
+                        .watch_vol_last_sent
+                        .is_none_or(|(prev, sent_at)| prev != pct && (now - sent_at) >= 0.08);
+                    if due {
+                        if let Some(ex) = &self.overlay_ex {
+                            ex.send_media(snail_protocol::MediaAction::SetVolume, pct);
+                        }
+                        self.watch_vol_last_sent = Some((pct, now));
+                    }
+                }
+            }
+
+            if primary
+                && self.watch.is_expanded()
+                && self.watch.is_inbox_open()
+                && self.watch.inbox_progress(now) > 0.6
+            {
+                if let Some(gesture) = self.watch_inbox_gesture {
+                    let pt = self.watch.dashboard_local_point(hit.local);
+                    match gesture {
+                        InboxGesture::Pending {
+                            start_x,
+                            start_y,
+                            start_scroll,
+                            row_id,
+                        } => {
+                            let dx = pt.x - start_x;
+                            let dy = pt.y - start_y;
+                            if dx.abs() >= 12.0 && dx.abs() > dy.abs() * 1.25 {
+                                if let Some(row_id) = row_id {
+                                    self.watch_inbox_swipe_haptic_fired = false;
+                                    self.watch_inbox_gesture = Some(InboxGesture::Swiping {
+                                        row_id,
+                                        start_x,
+                                        offset_x: dx.clamp(-260.0, 260.0),
+                                    });
+                                }
+                            } else if dy.abs() >= 10.0 {
+                                self.watch_inbox_scroll =
+                                    (start_scroll + (start_y - pt.y)).clamp(0.0, max_inbox_scroll);
+                                self.watch_inbox_gesture = Some(InboxGesture::Scrolling {
+                                    start_y,
+                                    start_scroll,
+                                });
+                            }
+                        }
+                        InboxGesture::Scrolling {
+                            start_y,
+                            start_scroll,
+                        } => {
+                            self.watch_inbox_scroll =
+                                (start_scroll + (start_y - pt.y)).clamp(0.0, max_inbox_scroll);
+                        }
+                        InboxGesture::Swiping {
+                            row_id, start_x, ..
+                        } => {
+                            let offset_x = (pt.x - start_x).clamp(-260.0, 260.0);
+                            if offset_x.abs() >= watch_face::INBOX_SWIPE_DISMISS_PX
+                                && !self.watch_inbox_swipe_haptic_fired
+                            {
+                                self.watch_inbox_swipe_haptic_fired = true;
+                                output.haptics.push(pulse_hand(controller, 0.35, 14));
+                            } else if offset_x.abs() < watch_face::INBOX_SWIPE_DISMISS_PX {
+                                self.watch_inbox_swipe_haptic_fired = false;
+                            }
+                            self.watch_inbox_gesture = Some(InboxGesture::Swiping {
+                                row_id,
+                                start_x,
+                                offset_x,
+                            });
+                        }
+                    }
+                }
+            }
+            if self.watch.is_expanded()
+                && self.watch.is_inbox_open()
+                && self.watch.inbox_progress(now) > 0.6
+                && thumb_y.abs() > 0.2
+            {
+                self.watch_inbox_scroll =
+                    (self.watch_inbox_scroll - thumb_y * 260.0 * dt).clamp(0.0, max_inbox_scroll);
+            }
+
             if pressed {
                 if let Some(drop) = drop_opt {
                     match drop {
                         WatchDrop::Face => {
-                            self.watch.toggle_expanded();
+                            self.watch.toggle_expanded(now);
+                            self.watch_menu_idle_since = None;
                             self.watch_uniforms = None;
                             output.haptics.push(pulse_hand(controller, 0.4, 22));
                         }
@@ -840,11 +1112,12 @@ impl MenuOverlay {
                             outcome.clip = true;
                             output.haptics.push(pulse_hand(controller, 0.5, 30));
                         }
-                        WatchDrop::Battery => {}
                     }
                 } else if let Some(action) = action_opt {
                     use watch_face::WatchDashboardAction as Act;
-                    output.haptics.push(pulse_hand(controller, 0.4, 22));
+                    if !matches!(action, Act::SetBrightness(_) | Act::VolumeBubble) {
+                        output.haptics.push(pulse_hand(controller, 0.4, 22));
+                    }
                     match action {
                         Act::MediaPrev => {
                             if let Some(ex) = &self.overlay_ex {
@@ -861,19 +1134,20 @@ impl MenuOverlay {
                                 ex.send_media(snail_protocol::MediaAction::Next, 0);
                             }
                         }
-                        Act::VolDown => {
-                            if let Some(ex) = &self.overlay_ex {
-                                ex.send_media(snail_protocol::MediaAction::VolumeDown, 0);
-                            }
-                        }
-                        Act::VolUp => {
-                            if let Some(ex) = &self.overlay_ex {
-                                ex.send_media(snail_protocol::MediaAction::VolumeUp, 0);
-                            }
-                        }
-                        Act::ToggleMute => {
-                            if let Some(ex) = &self.overlay_ex {
-                                ex.send_media(snail_protocol::MediaAction::ToggleMute, 0);
+                        Act::VolumeBubble => {
+                            self.watch_vol_dragging = true;
+                            let layer_y = self.watch.local_to_layer(hit.local).y;
+                            if self.watch.is_volume_mute_zone(layer_y, now) {
+                                self.watch_vol_press_y = Some(layer_y);
+                            } else {
+                                self.watch_vol_press_y = None;
+                                let pct = watch_face::volume_from_bar_y(layer_y);
+                                self.watch_vol_optimistic = Some((pct, pct == 0, now + 1.0));
+                                if let Some(ex) = &self.overlay_ex {
+                                    ex.send_media(snail_protocol::MediaAction::SetVolume, pct);
+                                }
+                                self.watch_vol_last_sent = Some((pct, now));
+                                output.haptics.push(pulse_hand(controller, 0.25, 12));
                             }
                         }
                         Act::ShareToVrc => {
@@ -885,37 +1159,121 @@ impl MenuOverlay {
                         }
                         Act::ToggleDesktop => outcome.monitor = true,
                         Act::ToggleKeyboard => outcome.keyboard = true,
-                        Act::Recenter => outcome.recenter = true,
                         Act::ToggleMenu => outcome.menu = true,
-                        Act::BrightnessDown => outcome.brightness_delta = -5,
-                        Act::BrightnessUp => outcome.brightness_delta = 5,
+                        Act::SetBrightness(pct) => {
+                            self.watch_bright_dragging = true;
+                            outcome.brightness_set = Some(pct);
+                            output.haptics.push(pulse_hand(controller, 0.25, 12));
+                        }
                         Act::OpenInbox => {
-                            self.watch.set_inbox_open(true);
-                            if let Some(ex) = &self.overlay_ex {
-                                ex.mark_inbox_read();
+                            let next = !self.watch.is_inbox_open();
+                            self.watch.set_inbox_open(next, now);
+                            self.watch_uniforms = None;
+                            self.watch_inbox_gesture = None;
+                            self.watch_inbox_swipe_haptic_fired = false;
+                            if next {
+                                self.watch_inbox_scroll = 0.0;
+                                if let Some(ex) = &self.overlay_ex {
+                                    ex.mark_inbox_read();
+                                }
                             }
                         }
-                        Act::InboxBack => self.watch.set_inbox_open(false),
+                        Act::InboxBack => {
+                            self.watch.set_inbox_open(false, now);
+                            self.watch_uniforms = None;
+                            self.watch_inbox_gesture = None;
+                            self.watch_inbox_swipe_haptic_fired = false;
+                        }
                         Act::InboxClear => {
+                            self.watch_inbox_scroll = 0.0;
+                            self.watch_inbox_gesture = None;
+                            self.watch_inbox_swipe_haptic_fired = false;
                             if let Some(ex) = &self.overlay_ex {
                                 ex.clear_inbox();
                             }
                         }
                         Act::CloseDashboard => {
-                            self.watch.set_expanded(false);
+                            self.watch.set_expanded(false, now);
                             self.watch_uniforms = None;
+                            self.watch_menu_idle_since = None;
+                            self.watch_inbox_gesture = None;
+                            self.watch_inbox_swipe_haptic_fired = false;
                         }
+                    }
+                } else if self.watch.is_expanded()
+                    && self.watch.is_inbox_open()
+                    && self.watch.inbox_progress(now) > 0.6
+                {
+                    let pt = self.watch.dashboard_local_point(hit.local);
+                    if watch_face::INBOX_LIST_RECT.contains(pt) {
+                        let row_id =
+                            watch_face::inbox_row_at(pt, self.watch_inbox_scroll, &expanded_inbox);
+                        self.watch_inbox_gesture = Some(InboxGesture::Pending {
+                            start_x: pt.x,
+                            start_y: pt.y,
+                            start_scroll: self.watch_inbox_scroll,
+                            row_id,
+                        });
                     }
                 }
             }
         }
-        let atlas_rev = atlas.image.revision;
-        // Not cached during the wave, so the first settled frame repacks.
-        let theme_moving = self.watch_theme.animating(now);
-        let uniforms = match self.watch_uniforms {
-            Some((rev, cached))
-                if rev == atlas_rev && !self.watch.animating(now) && !theme_moving =>
+
+        if released || claimed.is_none() {
+            if let Some(InboxGesture::Swiping {
+                row_id, offset_x, ..
+            }) = self.watch_inbox_gesture.take()
             {
+                self.watch_inbox_swipe_haptic_fired = false;
+                if offset_x.abs() >= watch_face::INBOX_SWIPE_DISMISS_PX {
+                    if let Some(ex) = &self.overlay_ex {
+                        if ex.dismiss_notification(row_id) {
+                            output.haptics.push(pulse_hand(controller, 0.5, 24));
+                        }
+                    }
+                }
+            } else {
+                self.watch_inbox_swipe_haptic_fired = false;
+            }
+            if self.watch_bright_dragging {
+                self.watch_bright_dragging = false;
+                outcome.brightness_commit = true;
+            }
+            if self.watch_vol_dragging {
+                self.watch_vol_dragging = false;
+                if self.watch_vol_press_y.take().is_some() {
+                    if let Some(ex) = &self.overlay_ex {
+                        ex.send_media(snail_protocol::MediaAction::ToggleMute, 0);
+                        let cur = ex.telemetry();
+                        let (cur_pct, cur_muted) = self
+                            .watch_vol_optimistic
+                            .filter(|(_, _, until)| now < *until)
+                            .map(|(p, m, _)| (p, m))
+                            .unwrap_or((cur.media_volume_pct.min(100), cur.is_muted()));
+                        self.watch_vol_optimistic = Some((cur_pct, !cur_muted, now + 0.8));
+                    }
+                    output.haptics.push(pulse_hand(controller, 0.35, 18));
+                } else if let Some((pct, _, _)) = self.watch_vol_optimistic {
+                    if self
+                        .watch_vol_last_sent
+                        .is_none_or(|(last_pct, _)| last_pct != pct)
+                    {
+                        if let Some(ex) = &self.overlay_ex {
+                            ex.send_media(snail_protocol::MediaAction::SetVolume, pct);
+                        }
+                        self.watch_vol_last_sent = Some((pct, now));
+                    }
+                }
+            }
+        }
+
+        let atlas_rev = atlas.image.revision;
+        // Not cached while the watch or theme wave is moving, so the first
+        // settled frame repacks and caches the final resting state.
+        let theme_moving = self.watch_theme.animating(now);
+        let watch_moving = self.watch.animating(now);
+        let uniforms = match self.watch_uniforms {
+            Some((rev, cached)) if rev == atlas_rev && !watch_moving && !theme_moving => {
                 Some(cached)
             }
             _ => {
@@ -924,7 +1282,9 @@ impl MenuOverlay {
                     .watch
                     .scene(self.watch_theme.current(), &atlas.layout, now)
                     .map(|scene| self.watch_theme.apply(scene, center, now).uniforms());
-                self.watch_uniforms = packed.filter(|_| !theme_moving).map(|u| (atlas_rev, u));
+                self.watch_uniforms = packed
+                    .filter(|_| !theme_moving && !watch_moving)
+                    .map(|u| (atlas_rev, u));
                 packed
             }
         };
@@ -937,8 +1297,9 @@ impl MenuOverlay {
         outcome
     }
 
-    /// The «Streamers» bubble (RFC-0010 §5): shown with the menu when the PC
-    /// has clips and the OBS mirror; its laser, actions and scene.
+    /// The side drops (plan `TRACKING_BUBBLE_PLAN.md` §6): «Streamers» (and
+    /// «Tracking») beside the lens while the menu is open; a tapped drop
+    /// unfolds over the lens, which hides meanwhile.
     fn frame_streamers(
         &mut self,
         input: &OverlayFrameInput,
@@ -949,15 +1310,18 @@ impl MenuOverlay {
         let mut outcome = StreamersOutcome::default();
         self.refresh_streamers(now);
         let ui = &mut self.streamers;
-        let wanted = self.open
-            && ui.available
-            && input.goo_available
-            && ui.face.is_some()
-            && ui.values().is_some();
+        let streamers_ready = ui.available && ui.values().is_some();
+        ui.bubble.set_available(Side::Streamers, streamers_ready);
+        ui.bubble
+            .set_available(Side::Tracking, ui.tracking.available());
+        let wanted =
+            self.open && input.goo_available && ui.face.is_some() && ui.bubble.any_available();
         if wanted != ui.shown {
             ui.shown = wanted;
             ui.bubble.set_shown(wanted, now);
             if !wanted {
+                // The menu closed: every panel folds, a held slider commits.
+                ui.bubble.close_now();
                 if let Some((_, stop)) = ui.dragging.take() {
                     let change = snail_protocol::SettingEntry {
                         id: snail_protocol::SettingId::CLIP_SECONDS,
@@ -991,7 +1355,9 @@ impl MenuOverlay {
             ui.atlas = Some(atlas);
             ui.uniforms = None;
         }
-        let layer_pose = StreamersBubble::layer_pose(self.panel_pose, rocio::LAYER_CENTER);
+        let layer_pose = ui
+            .bubble
+            .layer_pose(self.panel_pose, rocio::LAYER_CENTER, now);
         let controller = |hand| {
             if hand == LEFT {
                 ControllerId::LEFT
@@ -1002,9 +1368,7 @@ impl MenuOverlay {
         let eye = input.head.map_or([0.0; 3], |head| head.position);
         let normal = geometry::rotate(layer_pose.orientation, [0.0, 0.0, 1.0]);
         let mut changes: Vec<snail_protocol::SettingEntry> = Vec::new();
-        let Some(values) = ui.values() else {
-            return outcome;
-        };
+        let values = ui.values().unwrap_or_default();
 
         if let Some((drag_hand, prev_stop)) = ui.dragging {
             let drag_trigger = input.inputs[drag_hand].map_or(0.0, |c| c.trigger);
@@ -1017,11 +1381,11 @@ impl MenuOverlay {
                         aim.position,
                         direction,
                         layer_pose,
-                        streamers::LAYER_SIZE_M,
+                        side::LAYER_SIZE_M,
                     ) {
-                        let point = StreamersBubble::plane_point(hit.local);
-                        if let Some(next_stop) = ui.bubble.slider_stop(point, now) {
-                            stop = next_stop;
+                        let point = ui.bubble.plane_point(hit.local, now);
+                        if let Some(px) = ui.bubble.panel_point_px(Side::Streamers, point, now) {
+                            stop = streamers_face::PanelLayout::slider_stop_at_x(px.x);
                         }
                         if let Some((pose, length)) =
                             geometry::beam_pose(aim.position, hit.point, eye)
@@ -1061,7 +1425,9 @@ impl MenuOverlay {
                 });
             }
         } else {
-            // The nearest laser on the bubble claims it.
+            // The nearest laser on a drop or the open panel claims it.
+            let help = ui.help;
+            let tracking_now = ui.tracking.content(snail_ui::Language::English, now);
             let hit = if laser_allowed && input.focused {
                 [LEFT, RIGHT]
                     .into_iter()
@@ -1072,11 +1438,22 @@ impl MenuOverlay {
                             aim.position,
                             direction,
                             layer_pose,
-                            streamers::LAYER_SIZE_M,
+                            side::LAYER_SIZE_M,
                         )
                         .filter(|hit| hit.inside)?;
-                        let point = StreamersBubble::plane_point(hit.local);
-                        let target = ui.bubble.target(point, ui.help, now)?;
+                        let point = ui.bubble.plane_point(hit.local, now);
+                        let target = match ui.bubble.target(point, now)? {
+                            SideTarget::Drop(side) => StreamersTarget::Drop(side),
+                            SideTarget::Panel(Side::Streamers, px) => {
+                                streamers_face::PanelLayout::hit(px, help)
+                                    .map_or(StreamersTarget::Panel, StreamersTarget::Control)
+                            }
+                            SideTarget::Panel(Side::Tracking, px) => StreamersTarget::Tracking(
+                                tracking_now
+                                    .as_ref()
+                                    .and_then(|content| tracking_face::hit(content, px)),
+                            ),
+                        };
                         Some((hand, aim, hit, target))
                     })
                     .min_by(|a, b| a.2.distance.total_cmp(&b.2.distance))
@@ -1105,12 +1482,19 @@ impl MenuOverlay {
                 }
                 _ => None,
             });
+            let tracking_hover = claimed.and_then(|(_, _, _, target)| match target {
+                StreamersTarget::Tracking(control) => control,
+                _ => None,
+            });
             if let Some((hand, ..)) = claimed {
-                if hovered.is_some() && hovered != ui.hover {
+                if (hovered.is_some() && hovered != ui.hover)
+                    || (tracking_hover.is_some() && tracking_hover != ui.tracking.hover)
+                {
                     output.haptics.push(pulse_hand(controller(hand), 0.15, 6));
                 }
             }
             ui.hover = hovered;
+            ui.tracking.hover = tracking_hover;
             let primary = if ui.primary {
                 trigger > WATCH_RELEASE
             } else {
@@ -1118,6 +1502,13 @@ impl MenuOverlay {
             };
             let pressed = primary && !ui.primary;
             ui.primary = primary;
+            if !primary {
+                ui.tracking.release();
+            }
+            let held = tracking_hover.filter(|_| primary && !pressed);
+            for action in ui.tracking.tick(now, held) {
+                apply_tracking_action(ui, action, now, &mut changes);
+            }
             if let Some((hand, aim, hit, target)) = claimed {
                 outcome.claimed = Some(hand);
                 if let Some((pose, length)) = geometry::beam_pose(aim.position, hit.point, eye) {
@@ -1133,9 +1524,9 @@ impl MenuOverlay {
                 ));
                 if pressed {
                     match target {
-                        StreamersTarget::Bubble => {
+                        StreamersTarget::Drop(side) => {
                             output.haptics.push(pulse_hand(controller(hand), 0.4, 20));
-                            ui.bubble.set_open(true, now);
+                            ui.bubble.open(side, now);
                         }
                         StreamersTarget::Panel => {}
                         StreamersTarget::Control(control)
@@ -1150,6 +1541,13 @@ impl MenuOverlay {
                             streamers_press(ui, hand, control, values, now, &mut changes);
                         }
                         StreamersTarget::Control(_) => {}
+                        StreamersTarget::Tracking(Some(control)) => {
+                            output.haptics.push(pulse_hand(controller(hand), 0.4, 20));
+                            for action in ui.tracking.press(control, now) {
+                                apply_tracking_action(ui, action, now, &mut changes);
+                            }
+                        }
+                        StreamersTarget::Tracking(None) => {}
                     }
                 }
             }
@@ -1173,21 +1571,24 @@ impl MenuOverlay {
             .as_ref()
             .map_or(ui.language, |atlas| atlas.language);
         let estimate_ram = ui.local.is_some() || ui.dragging.is_some();
-        let shown_values = ui.values();
-        if let (Some(face), Some(shown_values)) = (ui.face.as_mut(), shown_values) {
+        let streamers_content = ui.values().map(|shown_values| StreamersContent {
+            language,
+            values: shown_values,
+            codecs: ui.codecs,
+            status: ui.status,
+            save: ui.save,
+            hover: ui.hover,
+            help: ui.help,
+            estimate_ram,
+            space_drag: ui.space_drag,
+            space_drag_available: ui.space_drag_session,
+        });
+        if let Some(face) = ui.face.as_mut() {
             face.show(
                 self.appearance,
-                StreamersContent {
-                    language,
-                    values: shown_values,
-                    codecs: ui.codecs,
-                    status: ui.status,
-                    save: ui.save,
-                    hover: ui.hover,
-                    help: ui.help,
-                    estimate_ram,
-                    space_drag: ui.space_drag,
-                    space_drag_available: ui.space_drag_session,
+                SideContent {
+                    streamers: streamers_content,
+                    tracking: ui.tracking.content(language, now),
                 },
             );
         }
@@ -1217,12 +1618,17 @@ impl MenuOverlay {
             }
         };
         outcome.quad = uniforms.map(|uniforms| GooQuad {
-            layer: GOO_STREAMERS,
+            layer: GOO_SIDE,
             pose: layer_pose,
-            size: streamers::LAYER_SIZE_M,
+            size: side::LAYER_SIZE_M,
             uniforms,
         });
         outcome
+    }
+
+    /// A side panel is open over the lens (the Rocío lens and drops hide).
+    fn side_panel_open(&self) -> bool {
+        self.streamers.shown && self.streamers.bubble.active().is_some()
     }
 
     /// The watch's «Clip» drop: same request as the bubble's button.
@@ -1272,6 +1678,7 @@ impl MenuOverlay {
             ui.local = None;
             ui.last_update_request = None;
             ui.queued.clear();
+            ui.settings_available = false;
             ui.dragging = None;
             ui.save = SaveView::Idle;
             ui.save_request = None;
@@ -1282,11 +1689,32 @@ impl MenuOverlay {
             ui.hover = None;
             ui.armed = false;
             ui.primary = false;
+            ui.tracking = tracking::TrackingUi::default();
         }
+        remote_handle.expire_stale_tracking();
         let revision = remote_handle.revision();
         if revision != ui.seen_revision {
             ui.seen_revision = revision;
             let remote = remote_handle.snapshot();
+            ui.tracking.refresh(&remote, now);
+            if ui.tracking.take_auto_slimevr_toast() {
+                if let Some(ex) = &self.overlay_ex {
+                    let lang = self
+                        .atlas
+                        .as_ref()
+                        .map_or(ui.language, |atlas| atlas.language);
+                    ex.push_toast(crate::overlay_ex::VrNotificationItem {
+                        id: 0,
+                        timeout_ms: 4000,
+                        urgency: 1,
+                        app_name: "SnailXR".to_owned(),
+                        title: snail_ui::TextId::Tracking.text(lang).to_owned(),
+                        body: snail_ui::TextId::TrackingAutoSlimeVr.text(lang).to_owned(),
+                        received_at: std::time::Instant::now(),
+                    });
+                }
+            }
+            ui.settings_available = remote.available;
             ui.available = remote.available && remote.streamers.available;
             ui.space_drag_session = remote.streamers.space_drag;
             ui.server = remote.snapshot.as_ref().and_then(streamers_values);
@@ -1358,10 +1786,12 @@ impl MenuOverlay {
                 ui.save = SaveView::Idle;
                 ui.save_done_at = None;
             }
+            if !ui.settings_available {
+                ui.queued.clear();
+            }
             if !ui.available {
                 ui.local = None;
                 ui.last_update_request = None;
-                ui.queued.clear();
                 ui.dragging = None;
                 ui.save = SaveView::Idle;
                 ui.save_request = None;
@@ -1370,7 +1800,7 @@ impl MenuOverlay {
                 ui.codecs = snail_protocol::ClipCodec::H264.bit();
             }
         }
-        if ui.available && !ui.queued.is_empty() {
+        if ui.settings_available && !ui.queued.is_empty() {
             if let Ok(req) = remote_handle.request_update(&ui.queued) {
                 ui.last_update_request = Some(req);
                 ui.queued.clear();
@@ -1389,6 +1819,9 @@ impl MenuOverlay {
         if reset_laser {
             self.watch_armed = false;
             self.watch_primary = false;
+            self.watch_bright_dragging = false;
+            self.watch_vol_dragging = false;
+            self.watch_vol_press_y = None;
         }
         match &self.watch_face {
             Some(face) => face.set_style(self.appearance, settings.clock),
@@ -1546,6 +1979,10 @@ impl MenuOverlay {
         let now = seconds(input);
         let seen_atlas = self.atlas.as_ref().map_or(0, |atlas| atlas.image.revision);
         if let Some(atlas) = self.renderer.atlas_since(seen_atlas) {
+            if self.ui_language != atlas.language {
+                self.ui_language = atlas.language;
+                self.keyboard.set_ui_language(atlas.language);
+            }
             if self.atlas.is_some() {
                 self.menu_theme.follow(atlas.appearance, now);
             } else {
@@ -1763,8 +2200,15 @@ impl MenuOverlay {
         }
     }
 
-    fn sync_keyboard_bubble_visual(&mut self, hovered: bool) {
-        let visual = keyboard::KeyboardBubbleVisualState { hovered };
+    fn sync_keyboard_bubble_visual(&mut self, hovered: bool, hover_morph: f32) {
+        let morph_step = (hover_morph.clamp(0.0, 1.0)
+            * f32::from(keyboard::KEYBOARD_BUBBLE_MORPH_STEPS))
+        .round() as u8;
+        let visual = keyboard::KeyboardBubbleVisualState {
+            hovered,
+            morph_step,
+            language: self.ui_language,
+        };
         if self.last_keyboard_bubble_visual != Some(visual) {
             self.last_keyboard_bubble_visual = Some(visual);
             self.renderer.request_keyboard_bubble(visual);
@@ -1904,6 +2348,12 @@ impl MenuOverlay {
         self.vr_desktop_generation = Some(input.reference_space_generation);
     }
 
+    fn recenter_vr_desktop(&mut self, input: &OverlayFrameInput) {
+        self.vr_desktop_free_orient = false;
+        self.place_vr_desktop(input);
+        self.publish_vr_desktop(true);
+    }
+
     fn open_vr_desktop(&mut self, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
         self.vr_desktop_open = true;
         self.vr_desktop_grab = None;
@@ -1911,6 +2361,17 @@ impl MenuOverlay {
         self.vr_was_aiming = [false; 2];
         self.vr_entry_blocked_mask = [0; 2];
         self.toolbar_presence.on_desktop_opened();
+        self.toolbar_frame = desktop_toolbar::ToolbarPresenceFrame {
+            reveal: 1.0,
+            anchor: 0.0,
+            screen: 0.0,
+            reveal_step: 16,
+            anchor_step: 0,
+            screen_step: 0,
+            visible: true,
+            accepts_input: true,
+        };
+        self.toolbar_uniforms = None;
         self.place_vr_desktop(input);
         self.publish_vr_desktop(true);
         output.haptics.push(pulse_hand(ControllerId::LEFT, 0.5, 40));
@@ -1928,8 +2389,21 @@ impl MenuOverlay {
         self.vr_entry_blocked_mask = [0; 2];
         self.hand_triggers = [TriggerLatch::default(); 2];
         self.toolbar_presence.reset();
+        self.toolbar_frame = desktop_toolbar::ToolbarPresenceFrame {
+            reveal: 0.0,
+            anchor: 0.0,
+            screen: 0.0,
+            reveal_step: 0,
+            anchor_step: 0,
+            screen_step: 0,
+            visible: false,
+            accepts_input: false,
+        };
+        self.toolbar_uniforms = None;
+        self.toolbar_dragging_opacity = [false; 2];
+        self.toolbar_hovered = [None; 2];
         self.keyboard_presence.snap_settled();
-        self.sync_keyboard_bubble_visual(false);
+        self.sync_keyboard_bubble_visual(false, 0.0);
         self.release_desktop_pointer();
         self.release_keyboard();
         self.aim_filter.reset();
@@ -1991,29 +2465,52 @@ impl MenuOverlay {
         }
     }
 
+    fn vr_desktop_toolbar_z_offset(&self, width: f32) -> f32 {
+        if !self.vr_desktop_curved {
+            return 0.008;
+        }
+        if let DesktopShape::Cylinder {
+            radius,
+            central_angle,
+            ..
+        } = snail_openxr_client::surface_layer_cylinder_shape(
+            self.vr_desktop_pose,
+            self.vr_desktop_size,
+        ) {
+            let half_w = (width * 0.5).min(radius * (central_angle * 0.5).sin());
+            let sagitta = radius - (radius * radius - half_w * half_w).max(0.0).sqrt();
+            sagitta + 0.015
+        } else {
+            0.008
+        }
+    }
+
     fn vr_desktop_toolbar_quad(&self) -> (RigidPose, [f32; 2]) {
-        let width = (self.vr_desktop_size[0] * 0.80).clamp(0.55, 1.15);
+        let width = (self.vr_desktop_size[0] * 0.84).clamp(0.60, 1.20);
         let height = width / desktop_toolbar::TOOLBAR_ASPECT;
-        let y_offset = self.vr_desktop_size[1] * 0.5 + height * 0.5 + 0.02;
+        let z_offset = self.vr_desktop_toolbar_z_offset(width);
+        let y_gap = if self.vr_desktop_curved { 0.010 } else { 0.004 };
+        let y_offset = self.vr_desktop_size[1] * 0.5 + height * 0.5 + y_gap;
         let pose = RigidPose {
             position: geometry::add(
                 self.vr_desktop_pose.position,
-                geometry::rotate(self.vr_desktop_pose.orientation, [0.0, y_offset, 0.0]),
+                geometry::rotate(self.vr_desktop_pose.orientation, [0.0, y_offset, z_offset]),
             ),
             orientation: self.vr_desktop_pose.orientation,
         };
         (pose, [width, height])
     }
 
-    /// Expanded top-edge hover zone above the screen that wakes the auto-hiding toolbar.
+    /// Top-bezel hover zone strictly above the upper bezel (`y >= +h/2`) that wakes the toolbar.
     fn vr_desktop_toolbar_reveal_quad(&self) -> (RigidPose, [f32; 2]) {
         let width = self.vr_desktop_size[0].clamp(0.65, 1.40);
-        let height = 0.16_f32;
+        let height = 0.095_f32;
+        let z_offset = self.vr_desktop_toolbar_z_offset(width);
         let y_offset = self.vr_desktop_size[1] * 0.5 + height * 0.5;
         let pose = RigidPose {
             position: geometry::add(
                 self.vr_desktop_pose.position,
-                geometry::rotate(self.vr_desktop_pose.orientation, [0.0, y_offset, 0.0]),
+                geometry::rotate(self.vr_desktop_pose.orientation, [0.0, y_offset, z_offset]),
             ),
             orientation: self.vr_desktop_pose.orientation,
         };
@@ -2043,17 +2540,25 @@ impl MenuOverlay {
             curved: self.vr_desktop_curved,
             opacity_pct: self.vr_desktop_opacity,
             anchor: self.vr_desktop_anchor,
-            keyboard_open: self.keyboard_presence.is_showing_or_shown(),
             loading,
+            reveal_step: self.toolbar_frame.reveal_step,
+            anchor_step: self.toolbar_frame.anchor_step,
+            screen_step: self.toolbar_frame.screen_step,
             hovered,
             appearance: self.appearance,
             language: self.ui_language,
         }
     }
 
-    fn sync_toolbar_visual(&mut self) {
+    fn sync_toolbar_visual(&mut self, use_goo: bool) {
         let next = self.toolbar_state();
-        if self.last_toolbar_state.as_ref() != Some(&next) {
+        if use_goo {
+            let atlas_state = next.atlas_state();
+            if self.last_toolbar_atlas_state.as_ref() != Some(&atlas_state) {
+                self.last_toolbar_atlas_state = Some(atlas_state.clone());
+                self.renderer.request_toolbar_atlas(atlas_state);
+            }
+        } else if self.last_toolbar_state.as_ref() != Some(&next) {
             self.last_toolbar_state = Some(next.clone());
             self.renderer.request_toolbar(next);
         }
@@ -2156,45 +2661,13 @@ impl MenuOverlay {
                 persist = true;
                 output.haptics.push(pulse_hand(controller, 0.35, 18));
             }
-            Act::SizeDown => {
-                if self.vr_desktop_size[0] > 1e-3 && self.vr_desktop_size[1] > 1e-3 {
-                    let aspect = self.vr_desktop_size[0] / self.vr_desktop_size[1];
-                    let next_w = (self.vr_desktop_size[0] - 0.15)
-                        .clamp(VR_DESKTOP_MIN_WIDTH, VR_DESKTOP_MAX_WIDTH);
-                    self.vr_desktop_size = [next_w, next_w / aspect];
-                    self.publish_vr_desktop(true);
-                }
-                output.haptics.push(pulse_hand(controller, 0.25, 12));
-            }
-            Act::SizeUp => {
-                if self.vr_desktop_size[0] > 1e-3 && self.vr_desktop_size[1] > 1e-3 {
-                    let aspect = self.vr_desktop_size[0] / self.vr_desktop_size[1];
-                    let next_w = (self.vr_desktop_size[0] + 0.15)
-                        .clamp(VR_DESKTOP_MIN_WIDTH, VR_DESKTOP_MAX_WIDTH);
-                    self.vr_desktop_size = [next_w, next_w / aspect];
-                    self.publish_vr_desktop(true);
-                }
-                output.haptics.push(pulse_hand(controller, 0.25, 12));
-            }
             Act::SetOpacity(pct) => {
                 self.vr_desktop_opacity = pct.clamp(25, 100);
             }
-            Act::CycleAnchor => {
-                self.vr_desktop_anchor = self.vr_desktop_anchor.next();
-                self.capture_vr_desktop_anchor_offset(input);
-                output.haptics.push(pulse_hand(controller, 0.35, 18));
-            }
-            Act::Recenter => {
-                self.vr_desktop_free_orient = false;
-                self.vr_desktop_anchor = desktop_toolbar::DesktopAnchorMode::World;
-                self.place_vr_desktop(input);
-                self.publish_vr_desktop(true);
-                output.haptics.push(pulse_hand(controller, 0.4, 22));
-            }
-            Act::ToggleKeyboard => {
-                let now_s = seconds(input);
-                if !self.keyboard_presence.toggle(now_s) {
-                    self.release_keyboard();
+            Act::SetAnchor(mode) => {
+                if self.vr_desktop_anchor != mode {
+                    self.vr_desktop_anchor = mode;
+                    self.capture_vr_desktop_anchor_offset(input);
                 }
                 output.haptics.push(pulse_hand(controller, 0.35, 18));
             }
@@ -2250,10 +2723,9 @@ impl MenuOverlay {
         }
         if let Some(b) = presence.bubble {
             if b.opacity > 0.0 {
-                let (pose, diameter) = anchor.rendered_bubble(b);
+                let (pose, quad_size, _) = anchor.rendered_bubble(b);
                 output.quads.push(
-                    OverlayQuad::new(KEYBOARD_BUBBLE, pose, [diameter, diameter])
-                        .with_opacity(b.opacity),
+                    OverlayQuad::new(KEYBOARD_BUBBLE, pose, quad_size).with_opacity(b.opacity),
                 );
             }
         }
@@ -2297,12 +2769,13 @@ impl MenuOverlay {
         self.keyboard_presence
             .set_bubble_hovered(bubble_hovered, now_s);
         if presence.accepts_bubble_input {
-            self.sync_keyboard_bubble_visual(bubble_hovered);
+            let hover_morph = presence.bubble.map_or(0.0, |b| b.hover_morph);
+            self.sync_keyboard_bubble_visual(bubble_hovered, hover_morph);
         }
         let mut bubble_tapped = false;
         if let (Some(anchor), Some(bubble_tf)) = (anchor, presence.bubble) {
             if presence.accepts_bubble_input {
-                let (bubble_pose, _) = anchor.rendered_bubble(bubble_tf);
+                let (bubble_pose, _, _) = anchor.rendered_bubble(bubble_tf);
                 let bubble_normal = geometry::rotate(bubble_pose.orientation, [0.0, 0.0, 1.0]);
                 for hand in [LEFT, RIGHT] {
                     if let DesktopTarget::Bubble(hit) = targets[hand] {
@@ -2397,7 +2870,7 @@ impl MenuOverlay {
 
         // 3b. Floating Desktop Toolbar interaction (when in-VR overlay is open).
         if in_vr_overlay {
-            let (tb_pose, _) = self.vr_desktop_toolbar_quad();
+            let (tb_pose, tb_size) = self.vr_desktop_toolbar_quad();
             let tb_normal = geometry::rotate(tb_pose.orientation, [0.0, 0.0, 1.0]);
             let tb_snapshot = self.toolbar_state();
             for hand in [LEFT, RIGHT] {
@@ -2405,10 +2878,60 @@ impl MenuOverlay {
                 let (pressed, rising) = trigger_state[hand];
                 let allowed_pressed = pressed && (entry_blocked & ENTRY_MASK_TRIGGER == 0);
                 let allowed_rising = rising && (entry_blocked & ENTRY_MASK_TRIGGER == 0);
+
+                if allowed_pressed && self.toolbar_dragging_opacity[hand] {
+                    if let Some(aim) = input.aim[hand] {
+                        let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+                        if let Some(hit) =
+                            geometry::ray_hit_quad(aim.position, dir, tb_pose, tb_size)
+                        {
+                            let px = geometry::local_to_pixel(
+                                hit.local,
+                                tb_size,
+                                [
+                                    desktop_toolbar::TOOLBAR_WIDTH,
+                                    desktop_toolbar::TOOLBAR_HEIGHT,
+                                ],
+                            );
+                            let pct = desktop_toolbar::opacity_from_x_frame(
+                                &tb_snapshot,
+                                self.toolbar_frame,
+                                px[0],
+                            );
+                            let act = desktop_toolbar::ToolbarAction::SetOpacity(pct);
+                            self.toolbar_hovered[hand] =
+                                Some(desktop_toolbar::ToolbarHover::Action(act));
+                            self.apply_toolbar_action(act, hand, input, output);
+                            if let Some((pose, length)) =
+                                geometry::beam_pose(aim.position, hit.point, eye)
+                            {
+                                beams[hand] =
+                                    Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+                            }
+                            cursors[hand] = Some(OverlayQuad::new(
+                                CURSOR,
+                                RigidPose {
+                                    position: geometry::add(
+                                        hit.point,
+                                        geometry::scale(tb_normal, CURSOR_LIFT),
+                                    ),
+                                    orientation: tb_pose.orientation,
+                                },
+                                [CURSOR_SIZE; 2],
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
                 if let DesktopTarget::Toolbar { hit, pixel } = targets[hand] {
-                    let hovered_action =
-                        desktop_toolbar::hit_test(&tb_snapshot, pixel[0], pixel[1]);
-                    self.toolbar_hovered[hand] = hovered_action;
+                    let hovered = desktop_toolbar::hit_test_frame(
+                        &tb_snapshot,
+                        self.toolbar_frame,
+                        pixel[0],
+                        pixel[1],
+                    );
+                    self.toolbar_hovered[hand] = hovered;
                     if let Some(aim) = input.aim[hand] {
                         if let Some((pose, length)) =
                             geometry::beam_pose(aim.position, hit.point, eye)
@@ -2427,11 +2950,9 @@ impl MenuOverlay {
                             [CURSOR_SIZE; 2],
                         ));
                     }
-                    if let Some(action) = hovered_action {
+                    if let Some(desktop_toolbar::ToolbarHover::Action(action)) = hovered {
                         if matches!(action, desktop_toolbar::ToolbarAction::SetOpacity(_)) {
-                            if allowed_rising
-                                || (allowed_pressed && self.toolbar_dragging_opacity[hand])
-                            {
+                            if allowed_rising {
                                 self.toolbar_dragging_opacity[hand] = true;
                                 self.apply_toolbar_action(action, hand, input, output);
                             }
@@ -2451,7 +2972,6 @@ impl MenuOverlay {
                     }
                 }
             }
-            self.sync_toolbar_visual();
         } else {
             self.toolbar_hovered = [None; 2];
             self.toolbar_dragging_opacity = [false; 2];
@@ -2469,13 +2989,22 @@ impl MenuOverlay {
             || self.desktop_right
             || self.desktop_middle
             || self.click.is_engaged();
-        if click_engaged && on_kbd_or_bubble[self.pointer.hand()] {
+        let toolbar_dragging = self.toolbar_dragging_opacity;
+        if click_engaged
+            && (on_kbd_or_bubble[self.pointer.hand()] || toolbar_dragging[self.pointer.hand()])
+        {
             self.release_desktop_buttons();
             click_engaged = false;
         }
-        let lock_mouse_hand = click_engaged && !on_kbd_or_bubble[self.pointer.hand()];
+        let lock_mouse_hand = click_engaged
+            && !on_kbd_or_bubble[self.pointer.hand()]
+            && !toolbar_dragging[self.pointer.hand()];
         let mouse_available = [LEFT, RIGHT].map(|hand| {
-            if !input.focused || input.aim[hand].is_none() || on_kbd_or_bubble[hand] {
+            if !input.focused
+                || input.aim[hand].is_none()
+                || on_kbd_or_bubble[hand]
+                || toolbar_dragging[hand]
+            {
                 return false;
             }
             if in_vr_overlay || any_on_kbd_or_bubble {
@@ -2738,6 +3267,34 @@ fn pulse(amplitude: f32, milliseconds: u64) -> HapticPulse {
 }
 
 /// The Streamers settings (29–36) of a snapshot, when the PC lists them.
+/// Sends what the «Tracking» panel asked for.
+fn apply_tracking_action(
+    ui: &mut StreamersUi,
+    action: tracking::TrackingAction,
+    now: f64,
+    changes: &mut Vec<snail_protocol::SettingEntry>,
+) {
+    use tracking::TrackingAction;
+    match action {
+        TrackingAction::Setting(entry) => changes.push(entry),
+        TrackingAction::Body(request) => {
+            if let Some(remote) = &ui.remote {
+                if let Err(refused) = remote.request_body(request) {
+                    log::warn!("SnailXR tracking: body {request:?} not sent: {refused:?}");
+                }
+            }
+        }
+        TrackingAction::Tracking(request) => {
+            if let Some(remote) = &ui.remote {
+                if let Err(refused) = remote.request_tracking(request) {
+                    log::warn!("SnailXR tracking: {request:?} not sent: {refused:?}");
+                }
+            }
+        }
+        TrackingAction::Fold => ui.bubble.close(now),
+    }
+}
+
 fn streamers_values(snapshot: &crate::remote_settings::RemoteSnapshot) -> Option<StreamersValues> {
     use snail_protocol::{SettingId, SettingValue};
     let bool_of = |id| match snapshot.get(id)?.value {
@@ -2788,7 +3345,7 @@ fn streamers_press(
     let mut set = |id, value| changes.push(SettingEntry { id, value });
     match control.control {
         Control::Fold => {
-            ui.bubble.set_open(false, now);
+            ui.bubble.close(now);
             ui.help = false;
             return;
         }
@@ -2895,8 +3452,13 @@ fn classify_desktop_targets(
     input: &OverlayFrameInput,
     shape: DesktopShape,
     kbd_hit_quad: Option<(RigidPose, [f32; 2])>,
-    bubble_hit_disc: Option<(RigidPose, f32)>,
-    toolbar_hit_quad: Option<(RigidPose, [f32; 2])>,
+    bubble_hit_capsule: Option<(RigidPose, [f32; 2])>,
+    toolbar_hit_quad: Option<(
+        RigidPose,
+        [f32; 2],
+        &desktop_toolbar::ToolbarState,
+        desktop_toolbar::ToolbarPresenceFrame,
+    )>,
 ) -> [DesktopTarget; 2] {
     if !input.focused {
         return [DesktopTarget::Nothing; 2];
@@ -2906,24 +3468,35 @@ fn classify_desktop_targets(
             return DesktopTarget::Nothing;
         };
         let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
-        if let Some((b_pose, b_diameter)) = bubble_hit_disc {
-            if let Some(hit) = geometry::ray_hit_disc(aim.position, dir, b_pose, b_diameter) {
+        if let Some((b_pose, b_size)) = bubble_hit_capsule {
+            if let Some(hit) =
+                geometry::ray_hit_capsule(aim.position, dir, b_pose, b_size[0], b_size[1])
+            {
                 return DesktopTarget::Bubble(hit);
             }
         }
-        if let Some((t_pose, t_size)) = toolbar_hit_quad {
+        let screen_hit = geometry::ray_hit_desktop(aim.position, dir, shape);
+        if let Some((t_pose, t_size, tb_state, tb_frame)) = toolbar_hit_quad {
             if let Some(hit) =
                 geometry::ray_hit_quad(aim.position, dir, t_pose, t_size).filter(|h| h.inside)
             {
-                let pixel = geometry::local_to_pixel(
-                    hit.local,
-                    t_size,
-                    [
-                        desktop_toolbar::TOOLBAR_WIDTH,
-                        desktop_toolbar::TOOLBAR_HEIGHT,
-                    ],
-                );
-                return DesktopTarget::Toolbar { hit, pixel };
+                let in_front_of_screen =
+                    screen_hit.is_none_or(|s| hit.distance <= s.distance + 0.005);
+                if in_front_of_screen {
+                    let pixel = geometry::local_to_pixel(
+                        hit.local,
+                        t_size,
+                        [
+                            desktop_toolbar::TOOLBAR_WIDTH,
+                            desktop_toolbar::TOOLBAR_HEIGHT,
+                        ],
+                    );
+                    if desktop_toolbar::pointer_hits_surface_frame(
+                        tb_state, tb_frame, pixel[0], pixel[1],
+                    ) {
+                        return DesktopTarget::Toolbar { hit, pixel };
+                    }
+                }
             }
         }
         if let Some((k_pose, k_size)) = kbd_hit_quad {
@@ -2938,7 +3511,7 @@ fn classify_desktop_targets(
                 return DesktopTarget::Keyboard { hit, pixel };
             }
         }
-        if let Some(hit) = geometry::ray_hit_desktop(aim.position, dir, shape) {
+        if let Some(hit) = screen_hit {
             return DesktopTarget::Screen(hit);
         }
         DesktopTarget::Nothing
@@ -2978,8 +3551,8 @@ impl OverlayClient for MenuOverlay {
             spec(RING_SIZE, RING_SIZE),
             spec(keyboard::KEYBOARD_WIDTH, keyboard::KEYBOARD_HEIGHT),
             spec(
-                keyboard::KEYBOARD_BUBBLE_SIZE,
-                keyboard::KEYBOARD_BUBBLE_SIZE,
+                keyboard::KEYBOARD_BUBBLE_WIDTH,
+                keyboard::KEYBOARD_BUBBLE_HEIGHT,
             ),
             spec(BEAM_PIXELS[0], BEAM_PIXELS[1]),
             spec(CURSOR_PIXELS, CURSOR_PIXELS),
@@ -3010,15 +3583,22 @@ impl OverlayClient for MenuOverlay {
                 atlas_height: watch_atlas_height,
             },
         ];
-        let (streamers_width, streamers_height) = streamers::LAYER_SIZE_PX;
+        let (streamers_width, streamers_height) = side::LAYER_SIZE_PX;
         specs.push(GooLayerSpec {
             width: streamers_width,
             height: streamers_height,
-            atlas_width: streamers_face::ATLAS_SIZE.0,
-            atlas_height: streamers_face::ATLAS_SIZE.1,
+            atlas_width: side_face::ATLAS_SIZE.0,
+            atlas_height: side_face::ATLAS_SIZE.1,
         });
         if self.goo_demo.is_some() {
             specs.push(goo_demo::GooDemo::spec());
+        } else {
+            specs.push(GooLayerSpec {
+                width: desktop_toolbar::TOOLBAR_WIDTH,
+                height: desktop_toolbar::TOOLBAR_HEIGHT,
+                atlas_width: desktop_toolbar::TOOLBAR_ATLAS_SIZE.0,
+                atlas_height: desktop_toolbar::TOOLBAR_ATLAS_SIZE.1,
+            });
         }
         specs
     }
@@ -3039,16 +3619,22 @@ impl OverlayClient for MenuOverlay {
                 .as_ref()
                 .map(|atlas| atlas.image.clone())
                 .filter(|image| image.revision > uploaded_revision),
-            GOO_STREAMERS => self
+            GOO_SIDE => self
                 .streamers
                 .atlas
                 .as_ref()
                 .map(|atlas| atlas.image.clone())
                 .filter(|image| image.revision > uploaded_revision),
-            GOO_DEMO => self
-                .goo_demo
-                .as_mut()
-                .and_then(|demo| demo.latest_atlas(uploaded_revision)),
+            GOO_TOOLBAR => {
+                if let Some(demo) = self.goo_demo.as_mut() {
+                    demo.latest_atlas(uploaded_revision)
+                } else {
+                    self.toolbar_atlas
+                        .as_ref()
+                        .map(|atlas| atlas.image.clone())
+                        .filter(|image| image.revision > uploaded_revision)
+                }
+            }
             _ => None,
         }
     }
@@ -3059,8 +3645,18 @@ impl OverlayClient for MenuOverlay {
             .last_time_ns
             .map_or(0.0, |last| now.saturating_sub(last) as f32 * 1e-9);
         self.last_time_ns = Some(now);
+        let use_goo_toolbar = input.goo_available && self.goo_demo.is_none();
         if let Some(demo) = &mut self.goo_demo {
             demo.frame(input, GOO_DEMO, output);
+        } else if use_goo_toolbar {
+            let seen_tb = self
+                .toolbar_atlas
+                .as_ref()
+                .map_or(0, |atlas| atlas.image.revision);
+            if let Some(atlas) = self.renderer.toolbar_atlas_since(seen_tb) {
+                self.toolbar_atlas = Some(atlas);
+                self.toolbar_uniforms = None;
+            }
         }
         if self.rocio_layout != Some(input.goo_available) {
             self.rocio_layout = Some(input.goo_available);
@@ -3094,9 +3690,7 @@ impl OverlayClient for MenuOverlay {
                         self.place_panel(input);
                     }
                     if self.vr_desktop_open {
-                        self.vr_desktop_free_orient = false;
-                        self.place_vr_desktop(input);
-                        self.publish_vr_desktop(true);
+                        self.recenter_vr_desktop(input);
                     }
                 }
                 MenuEvent::ToggleVrDesktop => toggle_vr_desktop_requested = true,
@@ -3104,6 +3698,9 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::Appearance(appearance) => {
                     self.appearance = appearance;
                     self.requested_ring = None;
+                    self.last_toolbar_state = None;
+                    self.last_toolbar_atlas_state = None;
+                    self.toolbar_uniforms = None;
                     if let Some(face) = &self.watch_face {
                         face.set_style(appearance, self.watch.config().clock);
                     }
@@ -3111,16 +3708,22 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::Watch(settings) => self.set_watch(settings),
                 MenuEvent::ReduceMotion(on) => {
                     self.rocio.set_reduce_motion(on);
+                    self.watch.set_reduce_motion(on);
+                    self.watch_uniforms = None;
                     self.streamers.bubble.set_reduce_motion(on);
                     self.streamers.uniforms = None;
                     self.keyboard_presence.set_reduce_motion(on);
                     self.toolbar_presence.set_reduce_motion(on);
+                    self.toolbar_uniforms = None;
                     self.goo_uniforms = None;
                 }
                 MenuEvent::Brightness(brightness) => self.brightness = brightness,
                 MenuEvent::Language(language) => {
                     self.ui_language = language;
                     self.keyboard.set_ui_language(language);
+                    self.last_toolbar_state = None;
+                    self.last_toolbar_atlas_state = None;
+                    self.toolbar_uniforms = None;
                 }
             }
         }
@@ -3160,22 +3763,18 @@ impl OverlayClient for MenuOverlay {
         // watch-wearing hand does not shoot a second laser into the menu or
         // newly opened desktop.
         let now_s = seconds(input);
+        let dt_clamped = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         let raw = input;
-        let watch = self.frame_watch(raw, output);
+        let watch = self.frame_watch(raw, dt_clamped, output);
         if watch.clip {
             self.save_clip_from_watch(now_s);
         }
         if watch.keyboard {
             toggle_keyboard_requested = true;
-        }
-        if watch.recenter {
-            output.desktop_recenter = true;
-            if self.vr_desktop_open {
-                self.vr_desktop_free_orient = false;
-                self.vr_desktop_anchor = desktop_toolbar::DesktopAnchorMode::World;
-                self.place_vr_desktop(raw);
-                self.publish_vr_desktop(true);
-            }
         }
         if watch.menu {
             if self.open {
@@ -3184,15 +3783,17 @@ impl OverlayClient for MenuOverlay {
                 self.open(raw, output);
             }
         }
-        if watch.brightness_delta != 0 {
-            let next_pct =
-                (self.brightness.percent() + f32::from(watch.brightness_delta)).clamp(20.0, 100.0);
-            let next =
-                crate::settings::Brightness::from_percent(next_pct).unwrap_or(self.brightness);
+        if let Some(pct) = watch.brightness_set {
+            let next = crate::settings::Brightness::from_percent(f32::from(pct))
+                .unwrap_or(self.brightness);
             if next != self.brightness {
                 self.brightness = next;
-                self.renderer.set_brightness(next);
+                self.renderer.set_brightness(next, watch.brightness_commit);
+            } else if watch.brightness_commit {
+                self.renderer.set_brightness(self.brightness, true);
             }
+        } else if watch.brightness_commit {
+            self.renderer.set_brightness(self.brightness, true);
         }
         if let Some(ex) = &self.overlay_ex {
             if self.toast_ctrl.update(ex, now_s).is_some() {
@@ -3238,6 +3839,8 @@ impl OverlayClient for MenuOverlay {
             self.vr_desktop_session_gen = None;
             self.vr_was_aiming = [false; 2];
             self.vr_entry_blocked_mask = [0; 2];
+            self.toolbar_dragging_opacity = [false; 2];
+            self.toolbar_hovered = [None; 2];
             self.release_desktop_pointer();
             self.release_keyboard();
             self.aim_filter.reset();
@@ -3349,8 +3952,10 @@ impl OverlayClient for MenuOverlay {
             self.vr_was_aiming = [false; 2];
             self.vr_entry_blocked_mask = [0; 2];
             self.hand_triggers = [TriggerLatch::default(); 2];
+            self.toolbar_dragging_opacity = [false; 2];
+            self.toolbar_hovered = [None; 2];
             self.keyboard_presence.set_bubble_hovered(false, now_s);
-            self.sync_keyboard_bubble_visual(false);
+            self.sync_keyboard_bubble_visual(false, 0.0);
             self.release_desktop_buttons();
             self.release_keyboard();
             self.aim_filter.reset();
@@ -3358,7 +3963,14 @@ impl OverlayClient for MenuOverlay {
             if self.panel_generation != Some(input.reference_space_generation) {
                 self.place_panel(input);
             }
-            if input.goo_available {
+            if input.goo_available && self.side_panel_open() {
+                // A side panel covers the lens: the Rocío lens and drops hide.
+                self.send_pointer(PointerInput {
+                    position: None,
+                    primary: false,
+                    scroll: 0.0,
+                });
+            } else if input.goo_available {
                 self.frame_rocio(input, dt, output);
             } else {
                 output
@@ -3395,7 +4007,12 @@ impl OverlayClient for MenuOverlay {
                 .map(|a| (a.kbd_pose, a.kbd_size));
             let bubble_hit = anchor
                 .filter(|_| presence.accepts_bubble_input)
-                .and_then(|a| presence.bubble.map(|b| a.rendered_bubble(b)));
+                .and_then(|a| {
+                    presence.bubble.map(|b| {
+                        let (pose, _, hit_size) = a.rendered_bubble(b);
+                        (pose, hit_size)
+                    })
+                });
             let targets = classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None);
             self.point_desktop(input, anchor, presence, targets, dt, now_s, output, false);
         } else if self.vr_desktop_open {
@@ -3425,31 +4042,109 @@ impl OverlayClient for MenuOverlay {
                 .map(|a| (a.kbd_pose, a.kbd_size));
             let initial_bubble_hit = initial_anchor
                 .filter(|_| presence.accepts_bubble_input)
-                .and_then(|a| presence.bubble.map(|b| a.rendered_bubble(b)));
-            let base_tb_quad = self.vr_desktop_toolbar_quad();
-            let (reveal_pose, reveal_size) = self.vr_desktop_toolbar_reveal_quad();
-            let hovering_screen_or_toolbar = input.focused
-                && [LEFT, RIGHT].into_iter().any(|hand| {
-                    input.aim[hand].is_some_and(|aim| {
-                        let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
-                        geometry::ray_hit_desktop(aim.position, dir, initial_shape).is_some()
-                            || geometry::ray_hit_quad(
-                                aim.position,
-                                dir,
-                                base_tb_quad.0,
-                                base_tb_quad.1,
-                            )
-                            .is_some_and(|h| h.inside)
-                            || geometry::ray_hit_quad(aim.position, dir, reveal_pose, reveal_size)
-                                .is_some_and(|h| h.inside)
+                .and_then(|a| {
+                    presence.bubble.map(|b| {
+                        let (pose, _, hit_size) = a.rendered_bubble(b);
+                        (pose, hit_size)
                     })
                 });
-            let tb_active = hovering_screen_or_toolbar
+            let base_tb_quad = self.vr_desktop_toolbar_quad();
+            let (reveal_pose, reveal_size) = self.vr_desktop_toolbar_reveal_quad();
+            let prev_tb_snapshot = self.toolbar_state();
+            let mut top_zone_hover = false;
+            let mut anchor_hover = false;
+            let mut screen_hover = false;
+            if input.focused {
+                for hand in [LEFT, RIGHT] {
+                    let Some(aim) = input.aim[hand] else {
+                        continue;
+                    };
+                    let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+                    let screen_hit = geometry::ray_hit_desktop(aim.position, dir, initial_shape);
+                    if geometry::ray_hit_quad(aim.position, dir, reveal_pose, reveal_size)
+                        .filter(|h| h.inside)
+                        .is_some_and(|h| {
+                            screen_hit.is_none_or(|s| h.distance <= s.distance + 0.005)
+                        })
+                    {
+                        top_zone_hover = true;
+                    }
+                    if self.toolbar_frame.accepts_input {
+                        if let Some(hit) = geometry::ray_hit_quad(
+                            aim.position,
+                            dir,
+                            base_tb_quad.0,
+                            base_tb_quad.1,
+                        )
+                        .filter(|h| h.inside)
+                        .filter(|h| screen_hit.is_none_or(|s| h.distance <= s.distance + 0.005))
+                        {
+                            let px = geometry::local_to_pixel(
+                                hit.local,
+                                base_tb_quad.1,
+                                [
+                                    desktop_toolbar::TOOLBAR_WIDTH,
+                                    desktop_toolbar::TOOLBAR_HEIGHT,
+                                ],
+                            );
+                            if desktop_toolbar::pointer_hits_surface_frame(
+                                &prev_tb_snapshot,
+                                self.toolbar_frame,
+                                px[0],
+                                px[1],
+                            ) {
+                                top_zone_hover = true;
+                            }
+                            match desktop_toolbar::hit_test_frame(
+                                &prev_tb_snapshot,
+                                self.toolbar_frame,
+                                px[0],
+                                px[1],
+                            ) {
+                                Some(
+                                    desktop_toolbar::ToolbarHover::AnchorValve
+                                    | desktop_toolbar::ToolbarHover::AnchorBridge
+                                    | desktop_toolbar::ToolbarHover::Action(
+                                        desktop_toolbar::ToolbarAction::SetAnchor(_),
+                                    ),
+                                ) => {
+                                    anchor_hover = true;
+                                }
+                                Some(
+                                    desktop_toolbar::ToolbarHover::ScreenValve
+                                    | desktop_toolbar::ToolbarHover::ScreenBridge
+                                    | desktop_toolbar::ToolbarHover::Action(
+                                        desktop_toolbar::ToolbarAction::ToggleRotate
+                                        | desktop_toolbar::ToolbarAction::ToggleLock
+                                        | desktop_toolbar::ToolbarAction::ToggleCurve,
+                                    ),
+                                ) => {
+                                    screen_hover = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let tb_active = top_zone_hover
                 || self.vr_desktop_grab.is_some()
-                || self.toolbar_dragging_opacity.iter().any(|&d| d)
-                || self.vr_desktop_free_orient;
-            let tb_frame = self.toolbar_presence.step(tb_active, dt_clamped);
-            let initial_toolbar_hit = tb_frame.accepts_input.then_some(base_tb_quad);
+                || self.toolbar_dragging_opacity.iter().any(|&d| d);
+            let tb_frame = self.toolbar_presence.step(
+                tb_active,
+                anchor_hover,
+                screen_hover,
+                dt_clamped,
+                now_s,
+            );
+            self.toolbar_frame = tb_frame;
+            let current_tb_snapshot = self.toolbar_state();
+            let initial_toolbar_hit = tb_frame.accepts_input.then_some((
+                base_tb_quad.0,
+                base_tb_quad.1,
+                &current_tb_snapshot,
+                tb_frame,
+            ));
             let targets = classify_desktop_targets(
                 input,
                 initial_shape,
@@ -3608,6 +4303,7 @@ impl OverlayClient for MenuOverlay {
                 if targets[hand].is_any_hit()
                     || grabbing_hand == Some(hand)
                     || click_active_hand == Some(hand)
+                    || self.toolbar_dragging_opacity[hand]
                 {
                     HandGate::Blocked
                 } else {
@@ -3626,14 +4322,48 @@ impl OverlayClient for MenuOverlay {
             }
             if tb_frame.visible {
                 let (base_tb_pose, base_tb_size) = self.vr_desktop_toolbar_quad();
-                let tb_pose = offset_pose(base_tb_pose, 0.0, tb_frame.y_drop_m);
-                let tb_size = [
-                    base_tb_size[0] * tb_frame.scale,
-                    base_tb_size[1] * tb_frame.scale,
-                ];
-                output.quads.push(
-                    OverlayQuad::new(TOOLBAR, tb_pose, tb_size).with_opacity(tb_frame.opacity),
-                );
+                if use_goo_toolbar {
+                    if let Some(atlas) = &self.toolbar_atlas {
+                        let key = (
+                            atlas.image.revision,
+                            tb_frame.reveal_step,
+                            tb_frame.anchor_step,
+                            tb_frame.screen_step,
+                        );
+                        let tb_animating = self.toolbar_presence.animating(now_s);
+                        let uniforms = match self.toolbar_uniforms {
+                            Some((cached_key, u)) if cached_key == key && !tb_animating => u,
+                            _ => {
+                                let u = desktop_toolbar::scene(
+                                    &current_tb_snapshot,
+                                    &atlas.layout,
+                                    tb_frame,
+                                )
+                                .uniforms();
+                                if !tb_animating {
+                                    self.toolbar_uniforms = Some((key, u));
+                                } else {
+                                    self.toolbar_uniforms = None;
+                                }
+                                u
+                            }
+                        };
+                        output.goo.push(GooQuad {
+                            layer: GOO_TOOLBAR,
+                            pose: base_tb_pose,
+                            size: base_tb_size,
+                            uniforms,
+                        });
+                    } else {
+                        output
+                            .quads
+                            .push(OverlayQuad::new(TOOLBAR, base_tb_pose, base_tb_size));
+                    }
+                } else {
+                    output
+                        .quads
+                        .push(OverlayQuad::new(TOOLBAR, base_tb_pose, base_tb_size));
+                }
             }
             if !presence.accepts_keyboard_input {
                 self.release_keyboard();
@@ -3644,7 +4374,7 @@ impl OverlayClient for MenuOverlay {
 
             if self.vr_desktop_grab.is_none() {
                 for hand in [LEFT, RIGHT] {
-                    let aiming = targets[hand].is_any_hit();
+                    let aiming = targets[hand].is_any_hit() || self.toolbar_dragging_opacity[hand];
                     let raw_mask = entry_button_mask(input.inputs[hand]);
                     if aiming && !self.vr_was_aiming[hand] {
                         self.vr_entry_blocked_mask[hand] = raw_mask;
@@ -3669,17 +4399,22 @@ impl OverlayClient for MenuOverlay {
                 self.vr_was_aiming = [false; 2];
                 self.vr_entry_blocked_mask = [0; 2];
                 self.hand_triggers = [TriggerLatch::default(); 2];
+                self.toolbar_dragging_opacity = [false; 2];
+                self.toolbar_hovered = [None; 2];
                 self.keyboard_presence.set_bubble_hovered(false, now_s);
-                self.sync_keyboard_bubble_visual(false);
+                self.sync_keyboard_bubble_visual(false, 0.0);
                 self.release_desktop_pointer();
                 self.release_keyboard();
             }
+            self.sync_toolbar_visual(use_goo_toolbar);
         } else {
             self.vr_was_aiming = [false; 2];
             self.vr_entry_blocked_mask = [0; 2];
             self.hand_triggers = [TriggerLatch::default(); 2];
+            self.toolbar_dragging_opacity = [false; 2];
+            self.toolbar_hovered = [None; 2];
             self.keyboard_presence.set_bubble_hovered(false, now_s);
-            self.sync_keyboard_bubble_visual(false);
+            self.sync_keyboard_bubble_visual(false, 0.0);
             output.forwarded_inputs = self.gate.forward_gated(raw.inputs, watch.gates());
             self.release_desktop_pointer();
             self.release_keyboard();
@@ -4220,23 +4955,21 @@ mod tests {
     #[test]
     fn watch_shows_on_a_look_and_its_trigger_stays_out_of_the_game() {
         let mut menu = overlay(3.0);
-        // Right controller in front of the chest, top face turned to the eyes.
+        // Right controller forearm held across chest, back of wrist angled toward eyes.
         let position = [0.05, 1.32, -0.25];
         let eye = [0.0, 1.6, 0.0];
         let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
-        let x = [1.0, 0.0, 0.0];
-        let grip = RigidPose {
+        let x = to_eye;
+        let z = [1.0, 0.0, 0.0];
+        let y = geometry::normalize(geometry::cross(z, x)).unwrap();
+        let wrist_aim = RigidPose {
             position,
-            orientation: geometry::from_axes(
-                x,
-                to_eye,
-                geometry::normalize(geometry::cross(x, to_eye)).unwrap(),
-            ),
+            orientation: geometry::from_axes(x, y, z),
         };
         let placed = menu
             .watch
             .place(
-                grip,
+                wrist_aim,
                 RigidPose {
                     position: eye,
                     orientation: [0.0, 0.0, 0.0, 1.0],
@@ -4261,7 +4994,7 @@ mod tests {
             let mut frame = input(ms, 0, 0.0);
             frame.goo_available = true;
             frame.head = Some(head);
-            frame.grip[RIGHT] = Some(grip);
+            frame.aim[RIGHT] = Some(wrist_aim);
             frame.aim[LEFT] = aimed.then_some(RigidPose {
                 position: geometry::add(monitor, geometry::scale(normal, 0.3)),
                 orientation: placed.plane.orientation,
@@ -4273,7 +5006,7 @@ mod tests {
             frame
         };
 
-        // Not yet: the look must last a quarter of a second.
+        // Not yet: the watch thread paints the face at startup; wait for first atlas + glance.
         assert!(step(&mut menu, &frame(0, false, 0.0))
             .foreground_goo
             .is_empty());
@@ -4408,7 +5141,7 @@ mod tests {
         let started = std::time::Instant::now();
         loop {
             let output = step(&mut menu, &rocio_input(ms, 0, 0.0, away));
-            if output.goo.iter().any(|goo| goo.layer == GOO_STREAMERS) {
+            if output.goo.iter().any(|goo| goo.layer == GOO_SIDE) {
                 break;
             }
             assert!(started.elapsed().as_secs() < 5, "the bubble never showed");
@@ -4420,7 +5153,7 @@ mod tests {
             ms += 10;
             step(&mut menu, &rocio_input(ms, 0, 0.0, away));
         }
-        let drop = on_menu(&menu, streamers::BUBBLE_CENTER);
+        let drop = on_menu(&menu, Side::Streamers.bubble_center());
         ms += 10;
         let hovering = step(&mut menu, &rocio_input(ms, 0, 0.0, drop));
         assert!(
@@ -4436,10 +5169,16 @@ mod tests {
             ms += 10;
             step(&mut menu, &rocio_input(ms, 0, 0.0, away));
         }
+        // The panel covers the lens: no Rocío lens screen or drops meanwhile.
+        ms += 10;
+        let open = step(&mut menu, &rocio_input(ms, 0, 0.0, away));
+        assert!(open.goo.iter().any(|goo| goo.layer == GOO_SIDE));
+        assert!(!open.goo.iter().any(|goo| goo.layer == GOO_MENU));
+        assert!(!layers(&open).contains(&PANEL));
         // «Save clip» (panel picture 192, 240).
         let save = on_menu(
             &menu,
-            StreamersBubble::panel_point(Point::new(192.0, 240.0)),
+            SideBubbles::panel_point(Side::Streamers, Point::new(192.0, 240.0)),
         );
         ms += 10;
         step(&mut menu, &rocio_input(ms, 0, 0.0, save));
@@ -4478,7 +5217,10 @@ mod tests {
         assert_eq!(menu.streamers.save, SaveView::Idle);
 
         // Dragging the slider off-panel still commits CLIP_SECONDS on trigger release.
-        let slider_start = on_menu(&menu, StreamersBubble::panel_point(Point::new(50.0, 190.0)));
+        let slider_start = on_menu(
+            &menu,
+            SideBubbles::panel_point(Side::Streamers, Point::new(50.0, 190.0)),
+        );
         ms += 10;
         step(&mut menu, &rocio_input(ms, 0, 0.0, slider_start));
         ms += 10;
@@ -4500,6 +5242,119 @@ mod tests {
         assert!(!menu.streamers.available);
         assert!(menu.streamers.local.is_none());
         assert_eq!(menu.streamers.save, SaveView::Idle);
+    }
+
+    #[test]
+    fn tracking_drop_opens_over_the_lens_and_picks_a_source() {
+        use snail_protocol::{
+            Message, Sequence, SettingApply, SettingDescriptor, SettingId, SettingRange,
+            SettingValue, SettingsSnapshot, WireList,
+        };
+        let remote = crate::remote_settings::RemoteSettingsHandle::default();
+        remote.begin_session(true);
+        remote.begin_body_session(true);
+        remote.begin_tracking(true);
+        let settings = [
+            SettingDescriptor {
+                id: SettingId::BODY_SOURCE,
+                value: SettingValue::Enum(0),
+                range: SettingRange::Enum { options: 3 },
+                apply: SettingApply::Live,
+            },
+            SettingDescriptor {
+                id: SettingId::BODY_AUTO_REAL,
+                value: SettingValue::Bool(true),
+                range: SettingRange::Bool,
+                apply: SettingApply::Live,
+            },
+        ];
+        assert!(remote.receive(&Message::SettingsSnapshot(SettingsSnapshot {
+            sequence: Sequence::new(1),
+            revision: 1,
+            settings: WireList::new(&settings),
+        })));
+        let mut menu = MenuOverlay::new(MenuSetup {
+            settings: QuestSettings {
+                menu_hold: MenuHold::from_seconds(2.0).unwrap(),
+                ..QuestSettings::default()
+            },
+            settings_dir: None,
+            links: Some(MenuLinks {
+                connection: crate::connection::ConnectionStatusHandle::new(None),
+                remote: remote.clone(),
+                target: crate::connection::ServerTargetHandle::new(None),
+                discovery: None,
+                video: None,
+                desktop: None,
+                overlay_ex: None,
+                pairing: None,
+            }),
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+        let away = [5.0, 5.0, 5.0];
+        for t in (0..=2_000).step_by(10) {
+            step(&mut menu, &rocio_input(t, B, 0.0, away));
+        }
+        assert!(menu.open);
+        let mut ms = 2_100;
+        let started = std::time::Instant::now();
+        loop {
+            let output = step(&mut menu, &rocio_input(ms, 0, 0.0, away));
+            if output.goo.iter().any(|goo| goo.layer == GOO_SIDE) {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 5, "the drop never showed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 10;
+        }
+        assert!(!menu.streamers.bubble.available(Side::Streamers));
+        assert!(menu.streamers.bubble.available(Side::Tracking));
+        for _ in 0..200 {
+            ms += 10;
+            step(&mut menu, &rocio_input(ms, 0, 0.0, away));
+        }
+        let drop = on_menu(&menu, Side::Tracking.bubble_center());
+        for (trigger, point) in [(0.0, drop), (1.0, drop), (0.0, drop)] {
+            ms += 10;
+            step(&mut menu, &rocio_input(ms, 0, trigger, point));
+        }
+        for _ in 0..200 {
+            ms += 10;
+            step(&mut menu, &rocio_input(ms, 0, 0.0, away));
+        }
+        assert_eq!(menu.streamers.bubble.active(), Some(Side::Tracking));
+        ms += 10;
+        let open = step(&mut menu, &rocio_input(ms, 0, 0.0, away));
+        assert!(
+            !open.goo.iter().any(|goo| goo.layer == GOO_MENU),
+            "lens hidden"
+        );
+
+        // «Estimated» chip.
+        let content = menu
+            .streamers
+            .tracking
+            .content(snail_ui::Language::English, 0.0)
+            .unwrap();
+        let chip = tracking_face::control_rect(&content, tracking_face::TrackingControl::Source(1))
+            .unwrap();
+        let px = Point::new(chip.x + chip.w * 0.5, chip.y + chip.h * 0.5);
+        let point = on_menu(&menu, SideBubbles::panel_point(Side::Tracking, px));
+        ms += 10;
+        step(&mut menu, &rocio_input(ms, 0, 0.0, point));
+        assert_eq!(
+            menu.streamers.tracking.hover,
+            Some(tracking_face::TrackingControl::Source(1))
+        );
+        ms += 10;
+        step(&mut menu, &rocio_input(ms, 0, 1.0, point));
+        let pending = remote.snapshot().pending.expect("an update was queued");
+        assert!(pending
+            .changes
+            .iter()
+            .any(|c| c.id == SettingId::BODY_SOURCE && c.value == SettingValue::Enum(1)));
     }
 
     #[test]
@@ -6407,17 +7262,765 @@ mod tests {
         assert_eq!(menu.vr_desktop_pose.orientation, oriented_pose.orientation);
 
         // Recenter resets free-rotation and restores upright screen orientation.
-        menu.apply_toolbar_action(
-            desktop_toolbar::ToolbarAction::Recenter,
-            RIGHT,
-            &make_frame(280, 0, pitched_aim, 0.0, 0.0),
-            &mut output,
-        );
+        menu.recenter_vr_desktop(&make_frame(280, 0, pitched_aim, 0.0, 0.0));
         assert!(!menu.vr_desktop_free_orient);
         let reset_right = geometry::rotate(menu.vr_desktop_pose.orientation, [1.0, 0.0, 0.0]);
         assert!(
             reset_right[1].abs() < 1e-3,
             "Recenter must level the screen: {reset_right:?}"
+        );
+    }
+
+    #[test]
+    fn centered_keyboard_bubble_morphs_on_hover_and_restores_keyboard_on_tap() {
+        let desktop = DesktopHandle::default();
+        desktop.begin_session(true);
+        desktop.set_pointer_available(true);
+        desktop.set_overlay_available(true);
+        desktop.set_keyboard_available(true);
+
+        let mut menu = MenuOverlay::new(MenuSetup {
+            settings: QuestSettings::default(),
+            settings_dir: None,
+            links: Some(MenuLinks {
+                connection: crate::connection::ConnectionStatusHandle::new(None),
+                remote: crate::remote_settings::RemoteSettingsHandle::default(),
+                target: crate::connection::ServerTargetHandle::new(None),
+                discovery: None,
+                video: None,
+                desktop: Some(desktop),
+                overlay_ex: None,
+                pairing: None,
+            }),
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+
+        let make_frame = |ms: u64, right_aim: RigidPose, right_trigger: f32| OverlayFrameInput {
+            display_time: TimestampNs::new(ClockDomain::Headset, ms * 1_000_000),
+            reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+            focused: true,
+            head: Some(RigidPose {
+                position: [0.0, 1.6, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }),
+            aim: [None, Some(right_aim)],
+            inputs: [
+                None,
+                Some(ControllerInputSnapshot {
+                    trigger: right_trigger,
+                    ..ControllerInputSnapshot::ZERO
+                }),
+            ],
+            display_refresh: snail_openxr_client::DisplayRefresh::new(72.0, &[72.0]),
+            desktop_shape: None,
+            grip: [None; 2],
+            goo_available: false,
+            opacity_available: true,
+        };
+
+        let away = RigidPose {
+            position: [0.1, 1.5, -0.3],
+            orientation: geometry::yaw_rotation(core::f32::consts::FRAC_PI_2),
+        };
+        menu.open_vr_desktop(
+            &make_frame(0, away, 0.0),
+            &mut OverlayFrameOutput::default(),
+        );
+        menu.begin_hide_keyboard();
+
+        let mut ms = 20_u64;
+        for _ in 0..10 {
+            step(&mut menu, &make_frame(ms, away, 0.0));
+            ms += 40;
+        }
+        assert!(menu.keyboard_presence.is_hidden());
+        assert_eq!(
+            menu.last_keyboard_bubble_visual
+                .map(|v| (v.hovered, v.morph_step)),
+            Some((false, 0))
+        );
+
+        let anchor = KeyboardAnchor::below_quad(menu.vr_desktop_pose, menu.vr_desktop_size);
+        let centered_bubble_world = anchor.bubble_pose.position;
+        assert!(
+            (centered_bubble_world[0] - menu.vr_desktop_pose.position[0]).abs() < 1e-4,
+            "keyboard bubble must be horizontally centered beneath the desktop"
+        );
+        let aim_bubble = aim_at_point(anchor.bubble_pose, centered_bubble_world, 0.5);
+
+        // Hover smoothly morphs the Rocío orb -> pill (`morph_step` reaches `KEYBOARD_BUBBLE_MORPH_STEPS`).
+        let mut morphed = false;
+        let mut last_out = OverlayFrameOutput::default();
+        for _ in 0..20 {
+            last_out = step(&mut menu, &make_frame(ms, aim_bubble, 0.0));
+            if let Some(vis) = menu.last_keyboard_bubble_visual {
+                if vis.hovered && vis.morph_step == keyboard::KEYBOARD_BUBBLE_MORPH_STEPS {
+                    morphed = true;
+                    break;
+                }
+            }
+            ms += 35;
+        }
+        assert!(
+            morphed,
+            "bubble hover must settle at full pill morph: {:?}",
+            menu.last_keyboard_bubble_visual
+        );
+        let bq = last_out
+            .quads
+            .iter()
+            .find(|q| q.layer == KEYBOARD_BUBBLE)
+            .expect("bubble quad emitted");
+        assert!(
+            bq.size[0] > bq.size[1] * 2.0,
+            "pill quad covers 448x160 sprite"
+        );
+
+        // Trigger tap toggles the virtual keyboard back open.
+        step(&mut menu, &make_frame(ms + 20, aim_bubble, 0.9));
+        step(&mut menu, &make_frame(ms + 40, aim_bubble, 0.0));
+        assert!(menu.keyboard_presence.is_showing_or_shown());
+    }
+
+    #[test]
+    fn retractable_toolbar_glides_on_top_zone_and_drawers_remain_hover_only() {
+        let desktop = DesktopHandle::default();
+        desktop.begin_session(true);
+        desktop.set_pointer_available(true);
+        desktop.set_overlay_available(true);
+
+        let mut menu = MenuOverlay::new(MenuSetup {
+            settings: QuestSettings::default(),
+            settings_dir: None,
+            links: Some(MenuLinks {
+                connection: crate::connection::ConnectionStatusHandle::new(None),
+                remote: crate::remote_settings::RemoteSettingsHandle::default(),
+                target: crate::connection::ServerTargetHandle::new(None),
+                discovery: None,
+                video: None,
+                desktop: Some(desktop),
+                overlay_ex: None,
+                pairing: None,
+            }),
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+
+        let make_frame = |ms: u64, right_aim: RigidPose, right_trigger: f32| OverlayFrameInput {
+            display_time: TimestampNs::new(ClockDomain::Headset, ms * 1_000_000),
+            reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+            focused: true,
+            head: Some(RigidPose {
+                position: [0.0, 1.6, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }),
+            aim: [None, Some(right_aim)],
+            inputs: [
+                None,
+                Some(ControllerInputSnapshot {
+                    trigger: right_trigger,
+                    ..ControllerInputSnapshot::ZERO
+                }),
+            ],
+            display_refresh: snail_openxr_client::DisplayRefresh::new(72.0, &[72.0]),
+            desktop_shape: None,
+            grip: [None; 2],
+            goo_available: false,
+            opacity_available: true,
+        };
+        let away = RigidPose {
+            position: [0.1, 1.5, -0.3],
+            orientation: geometry::yaw_rotation(core::f32::consts::FRAC_PI_2),
+        };
+        menu.open_vr_desktop(
+            &make_frame(0, away, 0.0),
+            &mut OverlayFrameOutput::default(),
+        );
+        assert_eq!(menu.toolbar_frame.reveal_step, 16);
+
+        // After idle grace + close ramp (~3.0 s), toolbar retracts to resting 5 px hairline.
+        let mut ms = 100_u64;
+        for _ in 0..30 {
+            step(&mut menu, &make_frame(ms, away, 0.0));
+            ms += 100;
+        }
+        assert_eq!(menu.toolbar_frame.reveal_step, 0);
+        assert!(!menu.toolbar_frame.accepts_input);
+
+        // Aiming at the top-bezel reveal zone glides the toolbar open again.
+        let (reveal_pose, _) = menu.vr_desktop_toolbar_reveal_quad();
+        let aim_reveal = aim_at_point(reveal_pose, reveal_pose.position, 0.6);
+        for _ in 0..8 {
+            step(&mut menu, &make_frame(ms, aim_reveal, 0.0));
+            ms += 40;
+        }
+        assert_eq!(menu.toolbar_frame.reveal_step, 16);
+        assert!(menu.toolbar_frame.accepts_input);
+
+        // Hover Anclaje valve pixel inside the toolbar rail: Anchor drawer opens strictly on hover.
+        let (tb_pose, tb_size) = menu.vr_desktop_toolbar_quad();
+        let state = menu.toolbar_state();
+        let mut anchor_px = None;
+        for x in (150..850).step_by(16) {
+            if matches!(
+                desktop_toolbar::hit_test(&state, x as f32, 164.0),
+                Some(desktop_toolbar::ToolbarHover::AnchorValve)
+            ) {
+                anchor_px = Some(x as f32);
+                break;
+            }
+        }
+        let anchor_px = anchor_px.expect("Anclaje valve present in rail");
+        let local_x = (anchor_px / desktop_toolbar::TOOLBAR_WIDTH as f32 - 0.5) * tb_size[0];
+        let local_y = (0.5 - 164.0 / desktop_toolbar::TOOLBAR_HEIGHT as f32) * tb_size[1];
+        let valve_world = geometry::add(
+            tb_pose.position,
+            geometry::rotate(tb_pose.orientation, [local_x, local_y, 0.0]),
+        );
+        let aim_valve = aim_at_point(tb_pose, valve_world, 0.6);
+
+        for _ in 0..8 {
+            step(&mut menu, &make_frame(ms, aim_valve, 0.0));
+            ms += 40;
+        }
+        assert_eq!(menu.toolbar_frame.anchor_step, 12);
+        // Even if clicked, moving the laser away closes the drawer after leave grace (never pinned!).
+        step(&mut menu, &make_frame(ms, aim_valve, 0.9));
+        ms += 20;
+        step(&mut menu, &make_frame(ms, aim_valve, 0.0));
+        for _ in 0..16 {
+            step(&mut menu, &make_frame(ms, away, 0.0));
+            ms += 40;
+        }
+        assert_eq!(
+            menu.toolbar_frame.anchor_step, 0,
+            "Anclaje drawer must never stay pinned after hover leaves"
+        );
+
+        // Even with Rotate active, looking away allows the toolbar to auto-retract.
+        menu.vr_desktop_free_orient = true;
+        for _ in 0..30 {
+            step(&mut menu, &make_frame(ms, away, 0.0));
+            ms += 100;
+        }
+        assert_eq!(
+            menu.toolbar_frame.reveal_step, 0,
+            "toolbar must still auto-hide when Rotate is toggled on"
+        );
+    }
+
+    #[test]
+    fn watch_b_expands_to_menu_b_and_drags_brightness_slider() {
+        let mut menu = overlay(3.0);
+        let position = [0.05, 1.32, -0.25];
+        let eye = [0.0, 1.6, 0.0];
+        let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
+        let x = to_eye;
+        let z = [1.0, 0.0, 0.0];
+        let y = geometry::normalize(geometry::cross(z, x)).unwrap();
+        let wrist_aim = RigidPose {
+            position,
+            orientation: geometry::from_axes(x, y, z),
+        };
+        let placed = menu
+            .watch
+            .place(
+                wrist_aim,
+                RigidPose {
+                    position: eye,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .unwrap();
+        let back = geometry::normalize(geometry::sub(eye, placed.plane.position)).unwrap();
+        let side = geometry::normalize(geometry::cross([0.0, 1.0, 0.0], back)).unwrap();
+        let head = RigidPose {
+            position: eye,
+            orientation: geometry::from_axes(side, geometry::cross(back, side), back),
+        };
+        let normal = geometry::rotate(placed.layer_pose.orientation, [0.0, 0.0, 1.0]);
+        let aim_layer_px = |px: f32, py: f32| {
+            let right = (px / watch::WATCH_SIZE_PX.0 as f32 - 0.5) * watch::WATCH_SIZE_M[0];
+            let down = (py / watch::WATCH_SIZE_PX.1 as f32 - 0.5) * watch::WATCH_SIZE_M[1];
+            let pt = offset_pose(placed.layer_pose, right, down).position;
+            RigidPose {
+                position: geometry::add(pt, geometry::scale(normal, 0.3)),
+                orientation: placed.layer_pose.orientation,
+            }
+        };
+        let make_frame = |ms: u64, aim: Option<RigidPose>, trigger: f32| {
+            let mut f = input(ms, 0, 0.0);
+            f.goo_available = true;
+            f.head = Some(head);
+            f.aim[RIGHT] = Some(wrist_aim);
+            f.aim[LEFT] = aim;
+            f.inputs[LEFT] = Some(ControllerInputSnapshot {
+                trigger,
+                ..ControllerInputSnapshot::ZERO
+            });
+            f
+        };
+
+        // Wait for Watch B atlas + gaze show.
+        let mut ms = 300_u64;
+        let started = std::time::Instant::now();
+        loop {
+            let out = step(&mut menu, &make_frame(ms, None, 0.0));
+            if !out.foreground_goo.is_empty() || started.elapsed().as_secs() > 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 10;
+        }
+        ms += 1_000;
+
+        // Tap Watch B capsule center (`250, 486`) to morph smoothly into Menú B.
+        let aim_capsule = aim_layer_px(250.0, 486.0);
+        step(&mut menu, &make_frame(ms, Some(aim_capsule), 0.0));
+        step(&mut menu, &make_frame(ms + 20, Some(aim_capsule), 0.9));
+        step(&mut menu, &make_frame(ms + 40, Some(aim_capsule), 0.0));
+        assert!(menu.watch.is_expanded());
+        ms += 60;
+        for _ in 0..20 {
+            step(&mut menu, &make_frame(ms, Some(aim_capsule), 0.0));
+            ms += 40;
+        }
+        assert!(menu.watch.morph_progress(ms as f64 / 1000.0) > 0.95);
+
+        // Drag continuous Brightness slider inside Menú B (`20..=100%` -> `t = 25/80` gives 45%).
+        let target_x = 62.0
+            + watch_face::BRIGHTNESS_SLIDER_RECT.x
+            + watch_face::BRIGHTNESS_SLIDER_RECT.w * (25.0 / 80.0);
+        let slider_y = 50.0 + watch_face::BRIGHTNESS_SLIDER_RECT.center().y;
+        let aim_slider = aim_layer_px(target_x, slider_y);
+        step(&mut menu, &make_frame(ms, Some(aim_slider), 0.0));
+        step(&mut menu, &make_frame(ms + 20, Some(aim_slider), 0.9));
+        step(&mut menu, &make_frame(ms + 40, Some(aim_slider), 0.0));
+        assert!(
+            (menu.brightness.percent() - 45.0).abs() <= 2.0,
+            "brightness slider should update menu.brightness: {}",
+            menu.brightness.percent()
+        );
+    }
+
+    #[test]
+    fn gpu_toolbar_emits_goo_quad_when_goo_available_and_animates_drawers() {
+        let desktop = DesktopHandle::default();
+        desktop.begin_session(true);
+        desktop.set_pointer_available(true);
+        desktop.set_overlay_available(true);
+        let mut menu = MenuOverlay::new(MenuSetup {
+            settings: QuestSettings::default(),
+            settings_dir: None,
+            links: Some(MenuLinks {
+                connection: crate::connection::ConnectionStatusHandle::new(None),
+                remote: crate::remote_settings::RemoteSettingsHandle::default(),
+                target: crate::connection::ServerTargetHandle::new(None),
+                discovery: None,
+                video: None,
+                desktop: Some(desktop),
+                overlay_ex: None,
+                pairing: None,
+            }),
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+        let aim_at = |target: geometry::Vec3| RigidPose {
+            position: [target[0], target[1], target[2] + 0.6],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let make_frame = |ms: u64, right_aim: RigidPose| OverlayFrameInput {
+            display_time: TimestampNs::new(ClockDomain::Headset, ms * 1_000_000),
+            reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+            focused: true,
+            head: Some(RigidPose {
+                position: [0.0, 1.6, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }),
+            aim: [None, Some(right_aim)],
+            inputs: [None, Some(ControllerInputSnapshot::ZERO)],
+            display_refresh: snail_openxr_client::DisplayRefresh::new(72.0, &[72.0]),
+            desktop_shape: None,
+            grip: [None; 2],
+            goo_available: true,
+            opacity_available: true,
+        };
+        let away = RigidPose {
+            position: [0.1, 1.5, -0.3],
+            orientation: geometry::yaw_rotation(core::f32::consts::FRAC_PI_2),
+        };
+        assert_eq!(menu.goo_layer_specs().len(), 4);
+        menu.open_vr_desktop(&make_frame(0, away), &mut OverlayFrameOutput::default());
+
+        let mut ms = 20_u64;
+        let started = std::time::Instant::now();
+        let out = loop {
+            let out = step(&mut menu, &make_frame(ms, away));
+            if out.goo.iter().any(|q| q.layer == GOO_TOOLBAR) || started.elapsed().as_secs() > 5 {
+                break out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 16;
+        };
+        assert!(
+            out.goo.iter().any(|q| q.layer == GOO_TOOLBAR),
+            "GOO_TOOLBAR should render on GPU Goo layer when goo_available is true"
+        );
+        assert!(
+            !out.quads.iter().any(|q| q.layer == TOOLBAR),
+            "CPU TOOLBAR quad must not double-draw alongside GOO_TOOLBAR"
+        );
+
+        // Hover Anclaje valve -> Anchor drawer smoothly animates open at native frame rate.
+        let (tb_pose, tb_size) = menu.vr_desktop_toolbar_quad();
+        let state = menu.toolbar_state();
+        let mut anchor_px = None;
+        for x in (150..850).step_by(16) {
+            if matches!(
+                desktop_toolbar::hit_test(&state, x as f32, 164.0),
+                Some(desktop_toolbar::ToolbarHover::AnchorValve)
+            ) {
+                anchor_px = Some(x as f32);
+                break;
+            }
+        }
+        let anchor_px = anchor_px.expect("Anclaje valve present in rail");
+        let local_x = (anchor_px / desktop_toolbar::TOOLBAR_WIDTH as f32 - 0.5) * tb_size[0];
+        let local_y = (0.5 - 164.0 / desktop_toolbar::TOOLBAR_HEIGHT as f32) * tb_size[1];
+        let valve_world = geometry::add(
+            tb_pose.position,
+            geometry::rotate(tb_pose.orientation, [local_x, local_y, 0.0]),
+        );
+        step(&mut menu, &make_frame(ms, aim_at(valve_world)));
+        ms += 120;
+        let mid = step(&mut menu, &make_frame(ms, aim_at(valve_world)));
+        assert!(
+            menu.toolbar_frame.anchor > 0.0 && menu.toolbar_frame.anchor < 1.0,
+            "spring should animate smoothly mid-flight: {}",
+            menu.toolbar_frame.anchor
+        );
+        assert!(mid.goo.iter().any(|q| q.layer == GOO_TOOLBAR));
+    }
+
+    #[test]
+    fn curved_desktop_toolbar_offsets_in_front_of_sagitta_and_never_steals_screen_hits() {
+        let mut menu = overlay(3.0);
+        menu.vr_desktop_curved = true;
+        menu.vr_desktop_pose = RigidPose {
+            position: [0.0, 1.5, -1.2],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        menu.vr_desktop_size = [1.8, 1.0];
+
+        let (tb_pose, tb_size) = menu.vr_desktop_toolbar_quad();
+        let (rev_pose, rev_size) = menu.vr_desktop_toolbar_reveal_quad();
+        assert!(
+            tb_pose.position[2] > menu.vr_desktop_pose.position[2] + 0.015,
+            "curved toolbar must shift toward user (+Z) ahead of cylinder edge sagitta"
+        );
+        assert!(
+            rev_pose.position[1] - rev_size[1] * 0.5
+                >= menu.vr_desktop_pose.position[1] + menu.vr_desktop_size[1] * 0.5 - 1e-4,
+            "reveal zone must stay strictly above top bezel of desktop"
+        );
+        assert!(
+            tb_pose.position[1] - tb_size[1] * 0.5
+                > menu.vr_desktop_pose.position[1] + menu.vr_desktop_size[1] * 0.5,
+            "toolbar body must stay above desktop top edge"
+        );
+
+        let shape = snail_openxr_client::surface_layer_cylinder_shape(
+            menu.vr_desktop_pose,
+            menu.vr_desktop_size,
+        );
+        // Ray aiming directly into the upper-right area of the curved cylinder must hit Screen, never Toolbar.
+        let origin = [0.0_f32, 1.5, 0.0];
+        let screen_pt = [0.65_f32, 1.95, -1.0];
+        let dir = geometry::normalize(geometry::sub(screen_pt, origin)).unwrap();
+        let screen_hit = geometry::ray_hit_desktop(origin, dir, shape);
+        assert!(screen_hit.is_some());
+
+        // Construct an orientation whose -Z axis points along `dir`.
+        let forward = dir;
+        let back = geometry::scale(forward, -1.0);
+        let right = geometry::normalize(geometry::cross([0.0, 1.0, 0.0], back)).unwrap();
+        let up = geometry::cross(back, right);
+        let mut frame = input(100, 0, 0.0);
+        frame.aim[RIGHT] = Some(RigidPose {
+            position: origin,
+            orientation: geometry::from_axes(right, up, back),
+        });
+        let tb_state = menu.toolbar_state();
+        let tb_frame = desktop_toolbar::ToolbarPresenceFrame {
+            reveal: 1.0,
+            anchor: 0.0,
+            screen: 0.0,
+            reveal_step: 16,
+            anchor_step: 0,
+            screen_step: 0,
+            visible: true,
+            accepts_input: true,
+        };
+        let targets = classify_desktop_targets(
+            &frame,
+            shape,
+            None,
+            None,
+            Some((tb_pose, tb_size, &tb_state, tb_frame)),
+        );
+        assert!(
+            matches!(targets[RIGHT], DesktopTarget::Screen(_)),
+            "curved screen hit must win over toolbar behind curved wings: {:?}",
+            targets[RIGHT]
+        );
+    }
+
+    #[test]
+    fn watch_notifications_toggle_scroll_and_swipe_to_dismiss() {
+        let mut menu = overlay(3.0);
+        let ex = crate::overlay_ex::OverlayExHandle::default();
+        for id in 1..=6_u32 {
+            ex.push_notification(crate::overlay_ex::VrNotificationItem {
+                id,
+                timeout_ms: 4000,
+                urgency: 1,
+                app_name: format!("App{id}"),
+                title: format!("Title {id}"),
+                body: format!("Notification body #{id}"),
+                received_at: std::time::Instant::now(),
+            });
+        }
+        menu.overlay_ex = Some(ex.clone());
+
+        let position = [0.05, 1.32, -0.25];
+        let eye = [0.0, 1.6, 0.0];
+        let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
+        let x = to_eye;
+        let z = [1.0, 0.0, 0.0];
+        let y = geometry::normalize(geometry::cross(z, x)).unwrap();
+        let wrist_aim = RigidPose {
+            position,
+            orientation: geometry::from_axes(x, y, z),
+        };
+        let placed = menu
+            .watch
+            .place(
+                wrist_aim,
+                RigidPose {
+                    position: eye,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .unwrap();
+        let back = geometry::normalize(geometry::sub(eye, placed.plane.position)).unwrap();
+        let side = geometry::normalize(geometry::cross([0.0, 1.0, 0.0], back)).unwrap();
+        let head = RigidPose {
+            position: eye,
+            orientation: geometry::from_axes(side, geometry::cross(back, side), back),
+        };
+        let normal = geometry::rotate(placed.layer_pose.orientation, [0.0, 0.0, 1.0]);
+        let aim_layer_px = |px: f32, py: f32| {
+            let right = (px / watch::WATCH_SIZE_PX.0 as f32 - 0.5) * watch::WATCH_SIZE_M[0];
+            let down = (py / watch::WATCH_SIZE_PX.1 as f32 - 0.5) * watch::WATCH_SIZE_M[1];
+            let pt = offset_pose(placed.layer_pose, right, down).position;
+            RigidPose {
+                position: geometry::add(pt, geometry::scale(normal, 0.3)),
+                orientation: placed.layer_pose.orientation,
+            }
+        };
+        let make_frame = |ms: u64, aim: Option<RigidPose>, trigger: f32| {
+            let mut f = input(ms, 0, 0.0);
+            f.goo_available = true;
+            f.head = Some(head);
+            f.aim[RIGHT] = Some(wrist_aim);
+            f.aim[LEFT] = aim;
+            f.inputs[LEFT] = Some(ControllerInputSnapshot {
+                trigger,
+                ..ControllerInputSnapshot::ZERO
+            });
+            f
+        };
+
+        // Wait for Watch B atlas + show, then expand to Menú B.
+        let mut ms = 300_u64;
+        let started = std::time::Instant::now();
+        loop {
+            let out = step(&mut menu, &make_frame(ms, None, 0.0));
+            if !out.foreground_goo.is_empty() || started.elapsed().as_secs() > 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 10;
+        }
+        ms += 1_000;
+        let aim_capsule = aim_layer_px(250.0, 486.0);
+        step(&mut menu, &make_frame(ms, Some(aim_capsule), 0.0));
+        step(&mut menu, &make_frame(ms + 20, Some(aim_capsule), 0.9));
+        step(&mut menu, &make_frame(ms + 40, Some(aim_capsule), 0.0));
+        ms += 60;
+        for _ in 0..20 {
+            step(&mut menu, &make_frame(ms, Some(aim_capsule), 0.0));
+            ms += 40;
+        }
+
+        // Click Notifications button twice: opens on first tap, closes back on second tap!
+        let notif_btn = aim_layer_px(62.0 + 398.0, 50.0 + 312.0);
+        step(&mut menu, &make_frame(ms, Some(notif_btn), 0.0));
+        step(&mut menu, &make_frame(ms + 20, Some(notif_btn), 0.9));
+        step(&mut menu, &make_frame(ms + 40, Some(notif_btn), 0.0));
+        assert!(menu.watch.is_inbox_open());
+        ms += 60;
+        step(&mut menu, &make_frame(ms, Some(notif_btn), 0.9));
+        step(&mut menu, &make_frame(ms + 20, Some(notif_btn), 0.0));
+        assert!(
+            !menu.watch.is_inbox_open(),
+            "clicking Notifications again must toggle back to media card"
+        );
+        ms += 40;
+        step(&mut menu, &make_frame(ms, Some(notif_btn), 0.9));
+        step(&mut menu, &make_frame(ms + 20, Some(notif_btn), 0.0));
+        assert!(menu.watch.is_inbox_open());
+        ms += 40;
+        for _ in 0..16 {
+            step(&mut menu, &make_frame(ms, Some(notif_btn), 0.0));
+            ms += 40;
+        }
+        assert!(menu.watch.inbox_progress(ms as f64 / 1000.0) > 0.9);
+
+        // Phone-style vertical drag scroll: drag UP (`y: 220 -> 160` local) scrolls list DOWN (`scroll > 0`).
+        let row_start_y = 50.0 + watch_face::INBOX_LIST_RECT.y + 110.0;
+        let row_x = 62.0 + watch_face::INBOX_LIST_RECT.x + 140.0;
+        step(
+            &mut menu,
+            &make_frame(ms, Some(aim_layer_px(row_x, row_start_y)), 0.0),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 20, Some(aim_layer_px(row_x, row_start_y)), 0.9),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 40, Some(aim_layer_px(row_x, row_start_y - 50.0)), 0.9),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 60, Some(aim_layer_px(row_x, row_start_y - 50.0)), 0.0),
+        );
+        assert!(
+            menu.watch_inbox_scroll > 30.0,
+            "dragging laser up should scroll notifications down: {}",
+            menu.watch_inbox_scroll
+        );
+        ms += 80;
+
+        // Horizontal swipe right (`>= 105 px`) dismisses that individual notification.
+        let before_count = ex.inbox().len();
+        let top_row_y = 50.0 + watch_face::INBOX_LIST_RECT.y + 18.0;
+        let start_x = 62.0 + watch_face::INBOX_LIST_RECT.x + 60.0;
+        step(
+            &mut menu,
+            &make_frame(ms, Some(aim_layer_px(start_x, top_row_y)), 0.0),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 20, Some(aim_layer_px(start_x, top_row_y)), 0.9),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 40, Some(aim_layer_px(start_x + 135.0, top_row_y)), 0.9),
+        );
+        step(
+            &mut menu,
+            &make_frame(ms + 60, Some(aim_layer_px(start_x + 135.0, top_row_y)), 0.0),
+        );
+        assert_eq!(
+            ex.inbox().len(),
+            before_count - 1,
+            "horizontal swipe >= 105px must dismiss a single notification"
+        );
+    }
+
+    #[test]
+    fn watch_expanded_menu_b_auto_closes_after_three_seconds_without_laser() {
+        let mut menu = overlay(3.0);
+        let position = [0.05, 1.32, -0.25];
+        let eye = [0.0, 1.6, 0.0];
+        let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
+        let x = to_eye;
+        let z = [1.0, 0.0, 0.0];
+        let y = geometry::normalize(geometry::cross(z, x)).unwrap();
+        let wrist_aim = RigidPose {
+            position,
+            orientation: geometry::from_axes(x, y, z),
+        };
+        let placed = menu
+            .watch
+            .place(
+                wrist_aim,
+                RigidPose {
+                    position: eye,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .unwrap();
+        let back = geometry::normalize(geometry::sub(eye, placed.plane.position)).unwrap();
+        let side = geometry::normalize(geometry::cross([0.0, 1.0, 0.0], back)).unwrap();
+        let head = RigidPose {
+            position: eye,
+            orientation: geometry::from_axes(side, geometry::cross(back, side), back),
+        };
+        let normal = geometry::rotate(placed.layer_pose.orientation, [0.0, 0.0, 1.0]);
+        let right = (250.0 / watch::WATCH_SIZE_PX.0 as f32 - 0.5) * watch::WATCH_SIZE_M[0];
+        let down = (486.0 / watch::WATCH_SIZE_PX.1 as f32 - 0.5) * watch::WATCH_SIZE_M[1];
+        let pt = offset_pose(placed.layer_pose, right, down).position;
+        let aim_capsule = RigidPose {
+            position: geometry::add(pt, geometry::scale(normal, 0.3)),
+            orientation: placed.layer_pose.orientation,
+        };
+        let make_frame = |ms: u64, aim: Option<RigidPose>, trigger: f32| {
+            let mut f = input(ms, 0, 0.0);
+            f.goo_available = true;
+            f.head = Some(head);
+            f.aim[RIGHT] = Some(wrist_aim);
+            f.aim[LEFT] = aim;
+            f.inputs[LEFT] = Some(ControllerInputSnapshot {
+                trigger,
+                ..ControllerInputSnapshot::ZERO
+            });
+            f
+        };
+
+        let mut ms = 300_u64;
+        let started = std::time::Instant::now();
+        loop {
+            let out = step(&mut menu, &make_frame(ms, None, 0.0));
+            if !out.foreground_goo.is_empty() || started.elapsed().as_secs() > 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 10;
+        }
+        ms += 1_000;
+        step(&mut menu, &make_frame(ms, Some(aim_capsule), 0.0));
+        step(&mut menu, &make_frame(ms + 20, Some(aim_capsule), 0.9));
+        step(&mut menu, &make_frame(ms + 40, Some(aim_capsule), 0.0));
+        assert!(menu.watch.is_expanded());
+
+        // Still expanded at 2.5s without laser, then closes automatically at 3.05s.
+        ms += 100;
+        step(&mut menu, &make_frame(ms, None, 0.0));
+        ms += 2_500;
+        step(&mut menu, &make_frame(ms, None, 0.0));
+        assert!(menu.watch.is_expanded());
+        ms += 550;
+        step(&mut menu, &make_frame(ms, None, 0.0));
+        assert!(
+            !menu.watch.is_expanded(),
+            "expanded Menú B must close back to Watch B after 3.0s without laser aim"
         );
     }
 }

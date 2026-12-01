@@ -532,6 +532,106 @@ and injects keys only while desktop input is active (standalone desktop mode or
 a visible in-VR desktop overlay). Releases are always honoured, and every held
 key is released when desktop input stops or the session ends.
 
+## v0.17 tracking control
+
+With `TRACKING_V1 = 1<<20` negotiated, the headset's «Tracking» bubble picks
+who feeds the game's body trackers (setting 38 `BODY_SOURCE`: `0` off, `1`
+estimated, `2` SlimeVR; setting 39 `BODY_AUTO_REAL`: switch to SlimeVR when
+physical trackers appear, never back to the estimator), drives SlimeVR and
+edits body proportions. Servers list settings 38–39 only to `TRACKING_V1`
+peers; older headsets keep using setting 24 (`0` stops the estimator, `3/6/8`
+selects it). All three messages are reliable (TCP).
+
+`TrackingCommand` (`MessageType = 46`, headset → PC), fixed 12-byte payload
+(`TRACKING_COMMAND_LEN`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | nonzero; echoed by the answer |
+| 4 | 1 | `kind u8` | `1` SlimeVR reset, `2` SlimeVR pause, `3` proportions get, `4` proportion set, `5` proportions reset, `6` status |
+| 5 | 1 | `a u8` | reset: `0` yaw, `1` full, `2` mounting; pause: `0`/`1`; proportions: source `1` estimated / `2` SlimeVR; status: `0` |
+| 6 | 1 | `b u8` | reset: delay `0..=10` s; set: part id; else `0` |
+| 7 | 1 | reserved | `0` |
+| 8 | 2 | `mm i16` | set: millimetres (lengths ≥ 0, offsets may be negative, \|mm\| ≤ 3000); else `0` |
+| 10 | 2 | reserved | `0` |
+
+`TrackingStatus` (`MessageType = 47`, PC → headset): a 12-byte header
+(`TRACKING_STATUS_HEADER_LEN`) and `count` 6-byte trackers. Answers every
+command except proportion requests (same `sequence`), and is sent
+unsolicited (`sequence = 0`, at most twice a second) when the state changes:
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | answered command, or `0` |
+| 4 | 1 | `result u8` | `0` report, `1` done, `2` failed, `3` unavailable, `4` busy, `5` unsupported |
+| 5 | 1 | `source u8` | active source (setting 38) |
+| 6 | 1 | `link u8` | `0` bridge disabled, `1` no SlimeVR, `2` poses only, `3` poses and control |
+| 7 | 1 | `flags u8` | bit 0 paused, bit 1 resetting |
+| 8 | 1 | `reset_kind u8` | with bit 1; else `0` |
+| 9 | 1 | `reset_percent u8` | `0..=100` with bit 1; else `0` |
+| 10 | 1 | `count u8` | `0..=16` |
+| 11 | 1 | reserved | `0` |
+
+Each tracker: `place u8` (`0` none, `1` head, `2` neck, `3` upper chest, `4`
+chest, `5` waist, `6` hip, `7`/`8` left/right upper leg, `9`/`10` lower leg,
+`11`/`12` foot, `13`/`14` upper arm, `15`/`16` lower arm, `17`/`18` hand,
+`19`/`20` shoulder),
+`health u8` (`0` disconnected, `1` ok, `2` busy, `3` error, `4` occluded,
+`5` timed out), `battery u8` (`0..=100`, `255` unknown), reserved `u8`,
+`tps u16`.
+
+`BodyProportions` (`MessageType = 48`, PC → headset): a 12-byte header
+(`BODY_PROPORTIONS_HEADER_LEN`: `sequence u32`, `result u8`, `source u8`,
+`height_mm u16`, `count u8`, 3 reserved) and `count` 4-byte parts (`part u8`,
+`flags u8` with bit 0 = derived from the height, `mm i16`), each part at most
+once. It answers proportion requests and follows changes made elsewhere
+(`sequence = 0`). Part ids: `1` head, `2` neck, `3` upper chest, `4` chest,
+`5` waist, `6` hip, `7` hips width, `8` upper leg, `9` lower leg, `10` foot
+length, `11` foot shift, `12` skeleton offset, `13` shoulders distance, `14`
+shoulders width, `15` upper arm, `16` lower arm, `17` hand Y, `18` hand Z,
+`19` elbow offset, `20` chest offset, `21` hip offset; estimator only: `22`
+spine, `23` chest along spine, `24` ankle height, `25` shoulder drop.
+
+## v0.16 estimated body tracking
+
+The PC estimates virtual full-body trackers (waist, feet, knees, chest,
+elbows) from the headset and controller poses and gives them to the game.
+With `BODY_V1 = 1<<15` negotiated, the headset controls them with
+`BodyCommand` and the PC reports their state with `BodyStatus`, both on TCP.
+Servers list settings 24–28 only to `BODY_V1` peers.
+
+`BodyCommand` (`MessageType = 35`, headset → PC), fixed 8-byte payload
+(`BODY_COMMAND_LEN`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | nonzero; echoed by the answering `BodyStatus` |
+| 4 | 1 | `request u8` | `1` calibrate, `2` recenter floor, `3` reset feet, `4` status |
+| 5 | 3 | reserved | `0` |
+
+`BodyStatus` (`MessageType = 36`, PC → headset), fixed 12-byte payload
+(`BODY_STATUS_LEN`). The PC sends one to answer every `BodyCommand` and one
+whenever the state changes (unsolicited, `sequence = 0`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | answered command, or `0` |
+| 4 | 1 | `result u8` | `0` report, `1` done, `2` failed, `3` body tracking off, `4` busy |
+| 5 | 1 | `flags u8` | bit 0 calibrated, bit 1 calibrating; other bits `0` |
+| 6 | 1 | `posture u8` | `0` unknown, `1` standing, `2` crouching, `3` sitting, `4` lying |
+| 7 | 1 | `trackers u8` | configured set: `0` (off), `3`, `6` or `8` |
+| 8 | 1 | `publishing u8` | trackers the game receives, `0..=8` |
+| 9 | 1 | `calibrating_percent u8` | `0..=100`; `0` unless bit 1 is set |
+| 10 | 2 | `height_mm u16` | body height (calibrated or configured), `0` if unknown |
+
+A calibration takes a moment: the PC first answers with `result = 0` and
+the calibrating flag, then sends `1` (done) or `2` (failed) with the same
+`sequence`. Settings: 24 `BODY_TRACKING` (enum: off, 3, 6, 8), 25
+`BODY_HEIGHT_CM` (0–220 step 1, 0 = from calibration, 1–119 rejected), 26
+`BODY_SMOOTHING_PERCENT` (0–100 step 5), 27 `BODY_STEP_LENGTH_PERCENT`
+(50–150 step 5), 28 `BODY_SIT_MODE` (enum: auto, always sitting, always
+standing).
+
 ## v0.13 Space drag
 
 `SPACE_DRAG_V1 = 1<<17`. No new messages. Both hellos advertise it; only then the

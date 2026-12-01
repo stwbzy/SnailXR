@@ -86,10 +86,16 @@ pub enum Icon {
     Minus,
     /// Circular rotation arrow around a pivot.
     Rotate,
+    /// Sun with eight rays (brightness slider).
+    Sun,
+    /// Three horizontal slider bars (display valve).
+    Sliders,
+    /// «Tracking» bubble: a standing figure with arms out.
+    Body,
 }
 
 impl Icon {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 39] = [
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -126,6 +132,9 @@ impl Icon {
         Self::Plus,
         Self::Minus,
         Self::Rotate,
+        Self::Sun,
+        Self::Sliders,
+        Self::Body,
     ];
 }
 
@@ -328,6 +337,13 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
                 );
             }
         }
+        Icon::Body => {
+            canvas.fill_circle(p(0.0, -0.72), 0.2 * s, color);
+            canvas.line(p(0.0, -0.44), p(0.0, 0.22), stroke, color);
+            canvas.line(p(-0.62, -0.30), p(0.62, -0.30), stroke, color);
+            canvas.line(p(0.0, 0.22), p(-0.36, 0.88), stroke, color);
+            canvas.line(p(0.0, 0.22), p(0.36, 0.88), stroke, color);
+        }
         Icon::Clip => {
             canvas.stroke_arc(p(0.0, 0.0), 0.82 * s, stroke, 0.0, 1.0, color);
             canvas.fill_circle(p(0.0, 0.0), 0.46 * s, color);
@@ -433,6 +449,24 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
             let tip = [p(0.22, -0.70), p(-0.10, -0.94), p(-0.10, -0.46)];
             canvas.fill_polygon(&tip, color);
             canvas.fill_circle(center, 0.14 * s, color);
+        }
+        Icon::Sun => {
+            canvas.stroke_arc(center, 0.36 * s, stroke, 0.0, 1.0, color);
+            for ray in 0..8 {
+                let (sin, cos) = math::sin_cos_turns(ray as f32 / 8.0);
+                canvas.line(
+                    p(0.60 * sin, -0.60 * cos),
+                    p(0.86 * sin, -0.86 * cos),
+                    stroke,
+                    color,
+                );
+            }
+        }
+        Icon::Sliders => {
+            for (y, knob_x) in [(-0.52_f32, -0.32_f32), (0.0, 0.36), (0.52, -0.10)] {
+                canvas.line(p(-0.82, y), p(0.82, y), stroke, color);
+                canvas.fill_circle(p(knob_x, y), stroke * 0.95, color);
+            }
         }
     }
 }

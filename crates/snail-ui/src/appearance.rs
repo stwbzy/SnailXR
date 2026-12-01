@@ -20,7 +20,7 @@ pub enum Appearance {
     FrutigerAereo,
     /// Milk cream with soap-bubble rims.
     CreamBubbles,
-    /// Candy pink with a mint accent.
+    /// Candy pink with a deep berry-pink accent.
     PinkBubblegum,
 }
 
@@ -80,71 +80,77 @@ impl Appearance {
             Self::Nacar => base,
             Self::FrutigerAereo => Theme {
                 background: Color::hex(0xEAF8FF).with_alpha(235),
-                surface: Color::hex(0xFFFFFF),
-                surface_hover: Color::hex(0xDDF3FD),
-                surface_active: Color::hex(0xBCE6F8),
-                border: Color::hex(0x8FC7E2),
-                accent: Color::hex(0x4CBF3A),
-                accent_hover: Color::hex(0x62D24F),
-                on_accent: Color::hex(0x0E3550),
-                accent_ink: Color::hex(0x317B25),
+                surface: Color::hex(0xDFF1FC),
+                surface_hover: Color::hex(0xC6E6F8),
+                surface_active: Color::hex(0xB2DCF4),
+                border: Color::hex(0x8AC4E0),
+                accent: Color::hex(0x1B7A14),
+                accent_hover: Color::hex(0x23911B),
+                on_accent: Color::WHITE,
+                accent_ink: Color::hex(0x176B11),
                 liquid: [
                     Color::hex(0xD4F3FF),
                     Color::hex(0xA6DEF7),
                     Color::hex(0x78C6EC),
                 ],
                 liquid_rim: Color::hex(0x2F8FC8),
-                liquid_ink: Color::hex(0x0E3550),
-                text: Color::hex(0x0E3550),
-                text_dim: Color::hex(0x4A6F88),
-                warning: Color::hex(0xB97F00),
-                danger: Color::hex(0xD03E3E),
+                liquid_ink: Color::hex(0x0B2F4A),
+                text: Color::hex(0x0B2F4A),
+                icon_on_lens: Color::hex(0x0B2F4A),
+                text_dim: Color::hex(0x285775),
+                warning: Color::hex(0x945604),
+                danger: Color::hex(0xB32424),
+                on_danger: Color::WHITE,
                 ..base
             },
             Self::CreamBubbles => Theme {
                 background: Color::hex(0xFFF9F1).with_alpha(235),
-                surface: Color::hex(0xF7EBDA),
-                surface_hover: Color::hex(0xF0DDC5),
-                surface_active: Color::hex(0xE6CBAD),
-                border: Color::hex(0xD4B693),
-                accent: Color::hex(0xCF8F4E),
-                accent_hover: Color::hex(0xDDA266),
-                on_accent: Color::hex(0x2E1F15),
-                accent_ink: Color::hex(0x8E5B26),
+                surface: Color::hex(0xF2E5D3),
+                surface_hover: Color::hex(0xE8D5BD),
+                surface_active: Color::hex(0xDFC6A8),
+                border: Color::hex(0xCFAF8C),
+                accent: Color::hex(0x96561B),
+                accent_hover: Color::hex(0xAB6624),
+                on_accent: Color::WHITE,
+                accent_ink: Color::hex(0x854B16),
                 liquid: [
                     Color::hex(0xFFF4E6),
                     Color::hex(0xF2DEC4),
                     Color::hex(0xE3C29E),
                 ],
-                liquid_rim: Color::hex(0xA87A4E),
-                liquid_ink: Color::hex(0x4A3426),
-                text: Color::hex(0x4A3426),
-                text_dim: Color::hex(0x86695A),
-                warning: Color::hex(0xB97F00),
-                danger: Color::hex(0xC24A3A),
+                liquid_rim: Color::hex(0x9C6E42),
+                liquid_ink: Color::hex(0x3B2619),
+                text: Color::hex(0x3B2619),
+                icon_on_lens: Color::hex(0x3B2619),
+                text_dim: Color::hex(0x674B38),
+                warning: Color::hex(0x8C4B06),
+                danger: Color::hex(0xAE2F2F),
+                on_danger: Color::WHITE,
                 ..base
             },
             Self::PinkBubblegum => Theme {
                 background: Color::hex(0xFFF0F7).with_alpha(235),
-                surface: Color::hex(0xFFE1EF),
-                surface_hover: Color::hex(0xFFCFE4),
-                surface_active: Color::hex(0xFFB6D7),
-                border: Color::hex(0xF39BC3),
-                accent: Color::hex(0x2FD4AE),
-                accent_hover: Color::hex(0x4FE2C0),
-                on_accent: Color::hex(0x0B3A30),
-                accent_ink: Color::hex(0x17715D),
+                surface: Color::hex(0xFCE0EE),
+                surface_hover: Color::hex(0xF5C6DD),
+                surface_active: Color::hex(0xEBB0CD),
+                border: Color::hex(0xE894BD),
+                accent: Color::hex(0xB81866),
+                accent_hover: Color::hex(0xCF2276),
+                on_accent: Color::WHITE,
+                accent_ink: Color::hex(0xA6135B),
                 liquid: [
                     Color::hex(0xFFDDEC),
                     Color::hex(0xFFBCDA),
                     Color::hex(0xFF97C5),
                 ],
-                liquid_rim: Color::hex(0xD8488C),
-                liquid_ink: Color::hex(0x4A1036),
-                text: Color::hex(0x4A1036),
-                text_dim: Color::hex(0x8C4E73),
-                warning: Color::hex(0xB97F00),
-                danger: Color::hex(0xD0304A),
+                liquid_rim: Color::hex(0xC4337A),
+                liquid_ink: Color::hex(0x450C32),
+                text: Color::hex(0x450C32),
+                icon_on_lens: Color::hex(0x450C32),
+                text_dim: Color::hex(0x732B59),
+                warning: Color::hex(0x8F4705),
+                danger: Color::hex(0xAD1B44),
+                on_danger: Color::WHITE,
                 ..base
             },
         }
@@ -238,6 +244,11 @@ impl Appearance {
         }
     }
 
+    /// High-contrast icon ink on light/dark lens plates and control pools.
+    pub fn icon_on_lens(self) -> Color {
+        self.theme().icon_on_lens
+    }
+
     /// Plate under the lens screen, so its text reads over any game. Light
     /// appearances use a light plate at 92 % opacity (§4 of the plan).
     pub fn lens_plate(self) -> Color {
@@ -293,8 +304,24 @@ mod tests {
                 ("text/plate", theme.text, plate, 7.0),
                 ("text/surface", theme.text, theme.surface, 4.5),
                 ("text/active", theme.text, theme.surface_active, 4.5),
+                ("icon_on_lens/plate", theme.icon_on_lens, plate, 7.0),
+                (
+                    "icon_on_lens/surface",
+                    theme.icon_on_lens,
+                    theme.surface,
+                    4.5,
+                ),
+                (
+                    "icon_on_lens/surface_hover",
+                    theme.icon_on_lens,
+                    theme.surface_hover,
+                    4.5,
+                ),
                 ("dim/plate", theme.text_dim, plate, 4.5),
                 ("on_accent/accent", theme.on_accent, theme.accent, 4.5),
+                ("on_danger/danger", theme.on_danger, theme.danger, 4.5),
+                ("warning/surface", theme.warning, theme.surface, 4.5),
+                ("danger/surface", theme.danger, theme.surface, 4.5),
                 // The lens screen paints `background` as its plate (HUD-2).
                 (
                     "dim/background",
@@ -329,5 +356,16 @@ mod tests {
                 );
             }
         }
+        let pink = Appearance::PinkBubblegum.theme();
+        assert!(
+            pink.accent.r > pink.accent.g.saturating_mul(2),
+            "PinkBubblegum accent should be deep pink, not green: {:?}",
+            pink.accent
+        );
+        assert!(
+            pink.accent_ink.r > pink.accent_ink.g.saturating_mul(2),
+            "PinkBubblegum accent_ink should be deep pink, not green: {:?}",
+            pink.accent_ink
+        );
     }
 }

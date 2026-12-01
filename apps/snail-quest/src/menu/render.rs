@@ -27,7 +27,8 @@ use snail_ui::{
 
 use super::battery::BatterySource;
 use super::model::{
-    rates, ConnectRequest, MenuModel, ScreenActions, StatsSample, StatsView, Tab, LANGUAGES,
+    rates, BodyCountdown, ConnectRequest, MenuModel, ScreenActions, StatsSample, StatsView, Tab,
+    LANGUAGES,
 };
 use super::rocio::{self, AtlasLayout, Bubble};
 use super::screen::{self, MenuStatus};
@@ -123,7 +124,9 @@ struct Inbox {
     keyboard_state: Option<super::keyboard::KeyboardVisualState>,
     keyboard_bubble_state: Option<super::keyboard::KeyboardBubbleVisualState>,
     toolbar_state: Option<super::desktop_toolbar::ToolbarState>,
+    toolbar_atlas_state: Option<super::desktop_toolbar::ToolbarAtlasState>,
     toast_item: Option<crate::overlay_ex::VrNotificationItem>,
+    brightness_override: Option<(crate::settings::Brightness, bool)>,
     vr_desktop_prefs: Option<(u8, bool, bool, crate::settings::KeyboardLayout)>,
     display_refresh: Option<DisplayRefresh>,
     /// «Rocío» layout on or off (plan B), from the XR thread.
@@ -132,8 +135,6 @@ struct Inbox {
     bubble: Option<Bubble>,
     /// The «Space drag» switch of the Streamers bubble (MB-2), to persist.
     space_drag: Option<bool>,
-    /// VR brightness adjusted outside Settings (e.g. Watch dashboard), to sync and persist.
-    brightness: Option<crate::settings::Brightness>,
     dirty: bool,
     shutdown: bool,
 }
@@ -145,8 +146,16 @@ struct Outbox {
     keyboard: Option<Arc<OverlayImage>>,
     keyboard_bubble: Option<Arc<OverlayImage>>,
     toolbar: Option<Arc<OverlayImage>>,
+    toolbar_atlas: Option<ToolbarAtlas>,
     toast: Option<Arc<OverlayImage>>,
     atlas: Option<RocioAtlas>,
+}
+
+/// Static atlas of the GPU `GOO_TOOLBAR` layer and its sprite layout.
+#[derive(Clone)]
+pub(crate) struct ToolbarAtlas {
+    pub image: Arc<OverlayImage>,
+    pub layout: super::desktop_toolbar::ToolbarAtlasLayout,
 }
 
 /// Atlas of the «Gota» layer (drop icons and hover labels) and where each
@@ -167,6 +176,7 @@ struct Shared {
     wake: Condvar,
     outbox: Mutex<Outbox>,
     atlas_revision: AtomicU64,
+    toolbar_atlas_revision: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -192,6 +202,7 @@ impl MenuRenderer {
             wake: Condvar::new(),
             outbox: Mutex::new(Outbox::default()),
             atlas_revision: AtomicU64::new(0),
+            toolbar_atlas_revision: AtomicU64::new(0),
         });
         let (sender, events) = mpsc::channel();
         let thread_shared = shared.clone();
@@ -246,11 +257,6 @@ impl MenuRenderer {
         self.send(|inbox| inbox.space_drag = Some(on));
     }
 
-    /// Syncs and persists VR brightness adjusted outside Settings (e.g. Watch dashboard).
-    pub(crate) fn set_brightness(&self, brightness: crate::settings::Brightness) {
-        self.send(|inbox| inbox.brightness = Some(brightness));
-    }
-
     /// Shows the screen of `bubble` in the lens.
     pub(crate) fn select_bubble(&self, bubble: Bubble) {
         self.send(|inbox| inbox.bubble = Some(bubble));
@@ -284,8 +290,23 @@ impl MenuRenderer {
         self.send(|inbox| inbox.toolbar_state = Some(state));
     }
 
+    pub(crate) fn request_toolbar_atlas(&self, state: super::desktop_toolbar::ToolbarAtlasState) {
+        self.send(|inbox| inbox.toolbar_atlas_state = Some(state));
+    }
+
+    pub(crate) fn toolbar_atlas_since(&self, seen: u64) -> Option<ToolbarAtlas> {
+        if self.shared.toolbar_atlas_revision.load(Ordering::Acquire) <= seen {
+            return None;
+        }
+        self.shared.outbox.try_lock().ok()?.toolbar_atlas.clone()
+    }
+
     pub(crate) fn request_toast(&self, item: crate::overlay_ex::VrNotificationItem) {
         self.send(|inbox| inbox.toast_item = Some(item));
+    }
+
+    pub(crate) fn set_brightness(&self, brightness: crate::settings::Brightness, commit: bool) {
+        self.send(|inbox| inbox.brightness_override = Some((brightness, commit)));
     }
 
     pub(crate) fn save_vr_desktop_prefs(
@@ -862,6 +883,14 @@ impl Effects<'_> {
             // Saved once the trigger dragging the slider is released.
             model.brightness_unsaved = true;
         }
+        if actions.body_cancel {
+            model.body_countdown = None;
+        } else if actions.body_calibrate && model.body_countdown.is_none() {
+            model.body_countdown = Some(BodyCountdown::start(Instant::now()));
+        }
+        if let Some(request) = actions.body_request {
+            self.request_body(model, request);
+        }
         if actions.hold_changed {
             self.settings.menu_hold = model.menu_hold();
             let _ = self
@@ -893,6 +922,54 @@ impl Effects<'_> {
             );
             self.save();
         }
+    }
+
+    /// Asks the PC for a body request (protocol v0.16).
+    fn request_body(&self, model: &mut MenuModel, request: snail_protocol::BodyRequest) {
+        let Some(links) = self.links else {
+            return;
+        };
+        match links.remote.request_body(request) {
+            Ok(()) => log::info!("SnailXR menu: body {request:?}"),
+            Err(refused) => log::warn!("SnailXR menu: body {request:?} not sent: {refused:?}"),
+        }
+        // Show the request as in flight right away.
+        model.remote.settings = links.remote.snapshot();
+    }
+
+    /// Advances the calibration countdown; at zero the calibration is
+    /// requested. Returns whether the page changed.
+    fn tick_body_countdown(&self, model: &mut MenuModel) -> bool {
+        let mut changed = false;
+        if let Some(links) = self.links {
+            if links.remote.expire_stale_body() {
+                model.remote.settings = links.remote.snapshot();
+                changed = true;
+            }
+        }
+        let Some(mut countdown) = model.body_countdown else {
+            return changed;
+        };
+        let body_off = model
+            .remote
+            .value(SettingId::BODY_TRACKING)
+            .is_some_and(|v| v == snail_protocol::SettingValue::Enum(0));
+        if !model.remote.settings.body.available || body_off {
+            model.body_countdown = None;
+            return true;
+        }
+        let left = countdown.seconds_left(Instant::now());
+        if left == 0 {
+            model.body_countdown = None;
+            self.request_body(model, snail_protocol::BodyRequest::Calibrate);
+            return true;
+        }
+        if left == countdown.shown {
+            return changed;
+        }
+        countdown.shown = left;
+        model.body_countdown = Some(countdown);
+        true
     }
 
     /// Sends the edits made so far, unless the trigger is still held (a
@@ -973,6 +1050,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut keyboard_revision = 1_u64;
     let mut keyboard_bubble_revision = 1_u64;
     let mut toolbar_revision = 1_u64;
+    let mut toolbar_atlas_revision = 1_u64;
     let mut toast_revision = 0_u64;
     let mut painted_ring = None;
     let mut painted_keyboard = super::keyboard::KeyboardVisualState {
@@ -980,7 +1058,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         language: model.ui_language(),
         ..super::keyboard::KeyboardVisualState::default()
     };
-    let mut painted_keyboard_bubble = super::keyboard::KeyboardBubbleVisualState::default();
+    let mut painted_keyboard_bubble = super::keyboard::KeyboardBubbleVisualState {
+        language: model.ui_language(),
+        ..super::keyboard::KeyboardBubbleVisualState::default()
+    };
     let mut painted_toolbar = super::desktop_toolbar::ToolbarState {
         locked: settings.vr_desktop_locked,
         curved: settings.vr_desktop_curved,
@@ -989,7 +1070,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         language: model.ui_language(),
         ..super::desktop_toolbar::ToolbarState::default()
     };
-    // Paint the initial keyboard, bubble, and toolbar images right away so they show without flicker.
+    let mut painted_toolbar_atlas = painted_toolbar.atlas_state();
+    // Paint the initial keyboard, bubble, and toolbar images/atlases right away so they show without flicker.
     {
         let image = next_image(
             None,
@@ -998,15 +1080,25 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         );
         let bubble_image = next_image(
             None,
-            keyboard_bubble.paint(painted_keyboard_bubble),
+            keyboard_bubble.paint(&mut atlas_fonts, painted_keyboard_bubble),
             keyboard_bubble_revision,
         );
         let toolbar_canvas = super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
         let toolbar_image = next_image(None, &toolbar_canvas, toolbar_revision);
+        let (tb_atlas_canvas, tb_atlas_layout) =
+            super::desktop_toolbar::paint_atlas(&mut atlas_fonts, &painted_toolbar_atlas);
+        let tb_atlas_image = Arc::new(next_image(None, &tb_atlas_canvas, toolbar_atlas_revision));
         let mut outbox = lock(&shared.outbox);
         outbox.keyboard = Some(Arc::new(image));
         outbox.keyboard_bubble = Some(Arc::new(bubble_image));
         outbox.toolbar = Some(Arc::new(toolbar_image));
+        outbox.toolbar_atlas = Some(ToolbarAtlas {
+            image: tb_atlas_image,
+            layout: tb_atlas_layout,
+        });
+        shared
+            .toolbar_atlas_revision
+            .store(toolbar_atlas_revision, Ordering::Release);
     }
     // The first image is painted right away so the menu opens instantly.
     let mut paint_hidden = true;
@@ -1021,13 +1113,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             keyboard_state,
             keyboard_bubble_state,
             toolbar_state,
+            toolbar_atlas_state,
             toast_item,
+            brightness_override,
             vr_desktop_prefs,
             display_refresh,
             layout_rocio,
             bubble,
             space_drag,
-            external_brightness,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -1045,7 +1138,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 let stats_due = live
                     .as_ref()
                     .is_some_and(|live| live.stats_due(Instant::now()));
-                if inbox.dirty || stats_due || live.as_ref().is_some_and(Live::moved) {
+                let countdown_due = model.body_countdown.is_some_and(|countdown| {
+                    countdown.seconds_left(Instant::now()) != countdown.shown
+                });
+                if inbox.dirty
+                    || stats_due
+                    || countdown_due
+                    || live.as_ref().is_some_and(Live::moved)
+                {
                     break;
                 }
                 if panel.animating() && inbox.visible {
@@ -1083,13 +1183,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.keyboard_state.take(),
                 inbox.keyboard_bubble_state.take(),
                 inbox.toolbar_state.take(),
+                inbox.toolbar_atlas_state.take(),
                 inbox.toast_item.take(),
+                inbox.brightness_override.take(),
                 inbox.vr_desktop_prefs.take(),
                 inbox.display_refresh.take(),
                 inbox.rocio.take(),
                 inbox.bubble.take(),
                 inbox.space_drag.take(),
-                inbox.brightness.take(),
             )
         };
 
@@ -1118,6 +1219,21 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             painted_toolbar = state;
         }
 
+        if let Some(state) = toolbar_atlas_state.filter(|state| *state != painted_toolbar_atlas) {
+            let previous = lock(&shared.outbox)
+                .toolbar_atlas
+                .take()
+                .map(|atlas| atlas.image);
+            toolbar_atlas_revision += 1;
+            let (canvas, layout) = super::desktop_toolbar::paint_atlas(&mut atlas_fonts, &state);
+            let image = Arc::new(next_image(previous, &canvas, toolbar_atlas_revision));
+            lock(&shared.outbox).toolbar_atlas = Some(ToolbarAtlas { image, layout });
+            shared
+                .toolbar_atlas_revision
+                .store(toolbar_atlas_revision, Ordering::Release);
+            painted_toolbar_atlas = state;
+        }
+
         if let Some(item) = toast_item {
             let previous = lock(&shared.outbox).toast.take();
             toast_revision += 1;
@@ -1132,7 +1248,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             keyboard_bubble_revision += 1;
             let image = next_image(
                 previous,
-                keyboard_bubble.paint(state),
+                keyboard_bubble.paint(&mut atlas_fonts, state),
                 keyboard_bubble_revision,
             );
             lock(&shared.outbox).keyboard_bubble = Some(Arc::new(image));
@@ -1146,6 +1262,18 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             settings_dir: setup.settings_dir.as_deref(),
         };
         let mut model_changed = false;
+        if let Some((brightness, commit)) = brightness_override {
+            let pct = brightness.percent();
+            if (model.brightness - pct).abs() > 0.1 {
+                model.brightness = pct;
+                model_changed = true;
+            }
+            effects.settings.brightness = brightness;
+            if commit {
+                model.brightness_unsaved = true;
+                effects.save_brightness(&mut model, false);
+            }
+        }
         if let Some((opacity, curved, locked, keyboard_layout)) = vr_desktop_prefs {
             let opacity = opacity.clamp(25, 100);
             if effects.settings.vr_desktop_opacity != opacity
@@ -1164,19 +1292,6 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             effects.settings.space_drag = on;
             log::info!("SnailXR menu: space drag {}", if on { "on" } else { "off" });
             effects.save();
-        }
-        if let Some(brightness) = external_brightness {
-            let pct = brightness.percent();
-            if (model.brightness - pct).abs() > 1e-4 {
-                model.brightness = pct;
-                model_changed = true;
-            }
-            if effects.settings.brightness != brightness {
-                effects.settings.brightness = brightness;
-                model.brightness_unsaved = false;
-                log::info!("SnailXR menu: brightness {} %", brightness.percent());
-                effects.save();
-            }
         }
         if let Some(refresh) = display_refresh.filter(|refresh| *refresh != model.display_refresh) {
             model.display_refresh = refresh;
@@ -1213,6 +1328,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 }
             }
         }
+        model_changed |= effects.tick_body_countdown(&mut model);
         model_changed |= effects.flush_edits(&mut model, last_pointer.primary);
         effects.save_brightness(&mut model, last_pointer.primary);
         if let Some(rocio) = layout_rocio.filter(|rocio| *rocio != model.rocio) {
@@ -1324,19 +1440,44 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                         keyboard_bubble_revision += 1;
                         let bubble_image = next_image(
                             previous_bubble,
-                            keyboard_bubble.paint(painted_keyboard_bubble),
+                            keyboard_bubble.paint(&mut atlas_fonts, painted_keyboard_bubble),
                             keyboard_bubble_revision,
                         );
                         painted_toolbar.appearance = next;
+                        painted_toolbar_atlas.appearance = next;
                         toolbar_revision += 1;
-                        let prev_tb = lock(&shared.outbox).toolbar.take();
+                        toolbar_atlas_revision += 1;
+                        let (prev_tb, prev_tb_atlas) = {
+                            let mut outbox = lock(&shared.outbox);
+                            (
+                                outbox.toolbar.take(),
+                                outbox.toolbar_atlas.take().map(|a| a.image),
+                            )
+                        };
                         let tb_canvas =
                             super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
                         let tb_image = next_image(prev_tb, &tb_canvas, toolbar_revision);
+                        let (tb_atlas_canvas, tb_atlas_layout) =
+                            super::desktop_toolbar::paint_atlas(
+                                &mut atlas_fonts,
+                                &painted_toolbar_atlas,
+                            );
+                        let tb_atlas_image = Arc::new(next_image(
+                            prev_tb_atlas,
+                            &tb_atlas_canvas,
+                            toolbar_atlas_revision,
+                        ));
                         let mut outbox = lock(&shared.outbox);
                         outbox.keyboard = Some(Arc::new(image));
                         outbox.keyboard_bubble = Some(Arc::new(bubble_image));
                         outbox.toolbar = Some(Arc::new(tb_image));
+                        outbox.toolbar_atlas = Some(ToolbarAtlas {
+                            image: tb_atlas_image,
+                            layout: tb_atlas_layout,
+                        });
+                        shared
+                            .toolbar_atlas_revision
+                            .store(toolbar_atlas_revision, Ordering::Release);
                         atlas_needed = true;
                     }
                     (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
@@ -1352,18 +1493,28 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 || actions.disconnect
                 || actions.pairing.is_some()
                 || actions.refresh_hz.is_some()
-                || (actions.tab_changed && model.current_tab() == Tab::Stats);
+                || (actions.tab_changed && model.current_tab() == Tab::Stats)
+                || actions.body_calibrate
+                || actions.body_cancel
+                || actions.body_request.is_some();
             let follow_up =
                 relabel || actions.appearance_changed || external_change || actions.tab_changed;
             if relabel {
                 let lang = model.ui_language();
                 panel.set_language(lang);
                 painted_toolbar.language = lang;
+                painted_toolbar_atlas.language = lang;
                 painted_keyboard.language = lang;
-                let mut outbox = lock(&shared.outbox);
-                let prev_kb = outbox.keyboard.take();
-                let prev_tb = outbox.toolbar.take();
-                drop(outbox);
+                painted_keyboard_bubble.language = lang;
+                let (prev_kb, prev_tb, prev_tb_atlas, prev_bubble) = {
+                    let mut outbox = lock(&shared.outbox);
+                    (
+                        outbox.keyboard.take(),
+                        outbox.toolbar.take(),
+                        outbox.toolbar_atlas.take().map(|a| a.image),
+                        outbox.keyboard_bubble.take(),
+                    )
+                };
                 keyboard_revision += 1;
                 let kb_image = next_image(
                     prev_kb,
@@ -1373,9 +1524,31 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 toolbar_revision += 1;
                 let tb_canvas = super::desktop_toolbar::paint(&mut atlas_fonts, &painted_toolbar);
                 let tb_image = next_image(prev_tb, &tb_canvas, toolbar_revision);
+                toolbar_atlas_revision += 1;
+                let (tb_atlas_canvas, tb_atlas_layout) =
+                    super::desktop_toolbar::paint_atlas(&mut atlas_fonts, &painted_toolbar_atlas);
+                let tb_atlas_image = Arc::new(next_image(
+                    prev_tb_atlas,
+                    &tb_atlas_canvas,
+                    toolbar_atlas_revision,
+                ));
+                keyboard_bubble_revision += 1;
+                let bubble_image = next_image(
+                    prev_bubble,
+                    keyboard_bubble.paint(&mut atlas_fonts, painted_keyboard_bubble),
+                    keyboard_bubble_revision,
+                );
                 let mut outbox = lock(&shared.outbox);
                 outbox.keyboard = Some(Arc::new(kb_image));
                 outbox.toolbar = Some(Arc::new(tb_image));
+                outbox.toolbar_atlas = Some(ToolbarAtlas {
+                    image: tb_atlas_image,
+                    layout: tb_atlas_layout,
+                });
+                outbox.keyboard_bubble = Some(Arc::new(bubble_image));
+                shared
+                    .toolbar_atlas_revision
+                    .store(toolbar_atlas_revision, Ordering::Release);
                 if model.rocio {
                     atlas_needed = true;
                 }
@@ -1575,6 +1748,78 @@ mod tests {
     }
 
     #[test]
+    fn effects_count_down_then_request_the_body_calibration() {
+        use snail_protocol::{BodyRequest, Sequence};
+        let remote = RemoteSettingsHandle::default();
+        remote.begin_session(true);
+        remote.begin_body_session(true);
+        let links = MenuLinks {
+            connection: ConnectionStatusHandle::new(None),
+            remote: remote.clone(),
+            target: ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: None,
+            overlay_ex: None,
+            pairing: None,
+        };
+        let mut live = Live::new(links.clone());
+        let mut model = MenuModel::default();
+        live.refresh(&mut model);
+        let (sender, _events) = mpsc::channel();
+        let mut settings = QuestSettings::default();
+        let mut effects = Effects {
+            events: &sender,
+            links: Some(&links),
+            settings: &mut settings,
+            settings_dir: None,
+        };
+        effects.apply(
+            &mut model,
+            ScreenActions {
+                body_calibrate: true,
+                ..ScreenActions::default()
+            },
+        );
+        let countdown = model.body_countdown.expect("countdown started");
+        assert_eq!(countdown.shown, 3);
+        assert!(!effects.tick_body_countdown(&mut model), "same second");
+        assert!(!remote.has_body_outgoing());
+
+        // Cancel, start again, and let it run out.
+        effects.apply(
+            &mut model,
+            ScreenActions {
+                body_cancel: true,
+                ..ScreenActions::default()
+            },
+        );
+        assert_eq!(model.body_countdown, None);
+        model.body_countdown = Some(BodyCountdown {
+            until: Instant::now(),
+            shown: 1,
+        });
+        assert!(effects.tick_body_countdown(&mut model));
+        assert_eq!(model.body_countdown, None);
+        let command = remote.take_body_outgoing(Sequence::new(1)).unwrap();
+        assert_eq!(command.request, BodyRequest::Calibrate);
+        assert!(model.remote.settings.body.pending.is_some());
+
+        // Floor and feet go out at once (one at a time).
+        effects.apply(
+            &mut model,
+            ScreenActions {
+                body_request: Some(BodyRequest::ResetFeet),
+                ..ScreenActions::default()
+            },
+        );
+        assert!(
+            !remote.has_body_outgoing(),
+            "the calibration is still pending"
+        );
+    }
+
+    #[test]
     fn brightness_is_sent_while_dragging_and_saved_once_released() {
         let directory =
             std::env::temp_dir().join(format!("snailxr-menu-bright-{}", std::process::id()));
@@ -1639,7 +1884,8 @@ mod tests {
         wait_for(|| renderer.panel_image().filter(|img| img.revision > 1));
 
         // Open the Brightness sub-tab in the Settings lens header.
-        let brightness_tab = Some(Point::new(972.0, 94.0));
+        // Middle of the three Settings sub-tabs (General, Brightness, Body).
+        let brightness_tab = Some(Point::new(892.0, 94.0));
         for primary in [true, false] {
             renderer.send_pointer(PointerInput {
                 position: brightness_tab,

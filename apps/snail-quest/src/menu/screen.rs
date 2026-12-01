@@ -168,6 +168,10 @@ const KEYPAD: f32 = 4.0 * 104.0;
 
 /// Builds the whole screen.
 pub(crate) fn build(ui: &mut Ui<'_>, model: &mut MenuModel, actions: &mut ScreenActions) {
+    if model.remote.settings.tracking.available && model.current_tab() == Tab::Body {
+        model.tab = tab_index(Tab::General);
+        actions.tab_changed = true;
+    }
     if model.rocio {
         build_lens(ui, model, actions);
         return;
@@ -201,17 +205,25 @@ pub(crate) fn build(ui: &mut Ui<'_>, model: &mut MenuModel, actions: &mut Screen
 
     let sidebar = area.take_left(SIDEBAR);
     // Brightness is a lens sub-tab only; the flat panel shows it on General.
-    let labels: Vec<&str> = Tab::ALL[..Tab::SIDEBAR]
+    // Body moves into the side Tracking bubble when `TRACKING_V1` is active.
+    let show_body = !model.remote.settings.tracking.available;
+    let sidebar_tabs: Vec<Tab> = Tab::ALL[..Tab::SIDEBAR]
         .iter()
-        .map(|tab| ui.tr(tab.label()))
+        .copied()
+        .filter(|tab| show_body || *tab != Tab::Body)
         .collect();
-    let mut row = if model.current_tab() == Tab::Brightness {
-        tab_index(Tab::General)
+    let labels: Vec<&str> = sidebar_tabs.iter().map(|tab| ui.tr(tab.label())).collect();
+    let active_tab = if model.current_tab() == Tab::Brightness {
+        Tab::General
     } else {
-        model.tab
+        model.current_tab()
     };
+    let mut row = sidebar_tabs
+        .iter()
+        .position(|tab| *tab == active_tab)
+        .unwrap_or(0);
     if ui.tabs("tabs", sidebar, &labels, &mut row).changed {
-        model.tab = row;
+        model.tab = tab_index(sidebar_tabs[row]);
         actions.tab_changed = true;
         model.connect.manual = None;
     }
@@ -287,7 +299,7 @@ fn lens_header(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut
     header.take_right(theme.gap * 2.0);
 
     let bubble = Bubble::of_tab(model.current_tab());
-    let tabs = bubble.tabs();
+    let tabs = bubble.visible_tabs(!model.remote.settings.tracking.available);
     if tabs.len() > 1 {
         let slot = header.take_right(LENS_TABS_W.min(header.w * 0.5));
         header.take_right(theme.gap * 2.0);
@@ -398,6 +410,7 @@ fn page(ui: &mut Ui<'_>, area: Rect, model: &mut MenuModel, actions: &mut Screen
         Tab::Audio => ui.scope("audio", |ui| audio_page(ui, area, model)),
         Tab::Display => ui.scope("display", |ui| display_page(ui, area, model, actions)),
         Tab::Desktop => ui.scope("desktop", |ui| desktop_page(ui, area, model, actions)),
+        Tab::Body => ui.scope("body", |ui| body_page(ui, area, model, actions)),
         Tab::Stats => stats_page(ui, area, model),
         Tab::Connection => connection_page(ui, area, &model.status),
         Tab::General | Tab::Brightness => {
@@ -2624,6 +2637,297 @@ fn pulso_screen(ui: &mut Ui<'_>, rect: Rect, model: &MenuModel) {
     ui.label(details_line, TextRole::Dim, Align::Start, &details);
 }
 
+// ------------------------------------------------------------------- Body
+
+/// Estimated full-body trackers on the PC (protocol v0.16, `BODY_V1`):
+/// the tracker set (setting 24), calibration and the body settings 25–28.
+fn body_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut ScreenActions) {
+    use snail_protocol::BodyRequest;
+
+    let theme = *ui.theme();
+    let unavailable = match model.remote.availability(&model.status) {
+        RemoteAvailability::Ready => None,
+        RemoteAvailability::NotConnected => Some(TextId::ConnectToChangeSettings),
+        RemoteAvailability::PcTooOld => Some(TextId::PcTooOldForSettings),
+        RemoteAvailability::Loading => Some(TextId::LoadingSettings),
+    };
+    if let Some(text) = unavailable {
+        unavailable_card(ui, rect, text);
+        return;
+    }
+    let body = model.remote.settings.body.clone();
+    let Some(tracking) = model
+        .remote
+        .choice(SettingId::BODY_TRACKING)
+        .filter(|_| body.available)
+    else {
+        unavailable_card(ui, rect, TextId::BodyUnavailable);
+        return;
+    };
+    let mut area = rect;
+
+    heading(ui, area.take_top(LABEL), TextId::BodyTrackers, None);
+    let names = [ui.tr(TextId::Off), "3", "6", "8"];
+    let mut selected = usize::from(tracking).min(names.len() - 1);
+    if ui
+        .segmented(
+            "body_trackers",
+            area.take_top(CONTROL),
+            &names,
+            &mut selected,
+        )
+        .changed
+    {
+        if let Ok(selected) = u8::try_from(selected) {
+            model
+                .remote
+                .edit(SettingId::BODY_TRACKING, SettingValue::Enum(selected));
+        }
+    }
+    area.take_top(theme.gap * 2.0);
+
+    let toast = area.take_bottom(area.h.min(56.0));
+    if let Some((kind, text)) = body_notice(&model.remote, &body) {
+        ui.toast(toast, kind, ui.tr(text));
+    }
+    if selected == 0 {
+        let hint = area.take_top(LABEL * 2.0);
+        ui.paragraph(hint, TextRole::Dim, ui.tr(TextId::BodyOffHint));
+        return;
+    }
+
+    // State: calibrated, height, posture, trackers the game receives.
+    if let Some(status) = body.status {
+        let calibrated = ui.tr(if status.calibrated {
+            TextId::BodyCalibrated
+        } else {
+            TextId::BodyNotCalibrated
+        });
+        let mut line = calibrated.to_owned();
+        if status.height_mm > 0 {
+            line.push_str(&format!(
+                " · {:.2} m",
+                f32::from(status.height_mm) / 1_000.0
+            ));
+        }
+        if let Some(posture) = posture_text(status.posture) {
+            line.push_str(" · ");
+            line.push_str(ui.tr(posture));
+        }
+        line.push_str(&format!(" · {}/{}", status.publishing, status.trackers));
+        ui.label(area.take_top(LABEL), TextRole::Body, Align::Start, &line);
+    } else {
+        area.take_top(LABEL);
+    }
+    area.take_top(theme.gap);
+
+    // Calibrate (3 s countdown on the headset first), floor, feet.
+    let busy = body.pending.is_some();
+    let calibrating = body
+        .status
+        .and_then(|status| status.calibrating_percent)
+        .filter(|_| model.body_countdown.is_none());
+    let calibrate_text = match (model.body_countdown, calibrating) {
+        (Some(countdown), _) => format!("{} {}", ui.tr(TextId::BodyCalibrateIn), countdown.shown),
+        (None, Some(percent)) => format!("{} {percent} %", ui.tr(TextId::BodyCalibrating)),
+        (None, None) => ui.tr(TextId::BodyCalibrate).to_owned(),
+    };
+    let [calibrate, floor, feet] = area.take_top(CONTROL).columns::<3>(theme.padding);
+    if ui
+        .primary_button("body_calibrate", calibrate, &calibrate_text)
+        .clicked
+    {
+        if model.body_countdown.is_some() {
+            actions.body_cancel = true;
+        } else if !busy {
+            actions.body_calibrate = true;
+        }
+    }
+    if ui
+        .button("body_floor", floor, ui.tr(TextId::BodySetFloor))
+        .clicked
+        && !busy
+    {
+        actions.body_request = Some(BodyRequest::RecenterFloor);
+    }
+    if ui
+        .button("body_feet", feet, ui.tr(TextId::BodyResetFeet))
+        .clicked
+        && !busy
+    {
+        actions.body_request = Some(BodyRequest::ResetFeet);
+    }
+    area.take_top(theme.gap);
+    let hint = if model.body_countdown.is_some() || calibrating.is_some() {
+        TextId::BodyCalibrateHint
+    } else {
+        TextId::BodyGestureHint
+    };
+    ui.label(
+        area.take_top(LABEL),
+        TextRole::Dim,
+        Align::Start,
+        ui.tr(hint),
+    );
+    area.take_top(theme.gap * 2.0);
+
+    // Height (the slider's lowest notch is "Auto": from the calibration) and smoothing.
+    let remote = &mut model.remote;
+    let [height_rect, smoothing_rect] = area.take_top(SLIDER).columns::<2>(theme.padding);
+    if let (Some(cm), Some((_, max, _))) = (
+        remote.u32(SettingId::BODY_HEIGHT_CM),
+        remote.u32_range(SettingId::BODY_HEIGHT_CM),
+    ) {
+        let auto_notch = snail_protocol::BODY_HEIGHT_MIN_CM - 1;
+        let mut value = if cm == 0 { auto_notch } else { cm } as f32;
+        let text = if cm == 0 {
+            ui.tr(TextId::Auto).to_owned()
+        } else {
+            format!("{cm} cm")
+        };
+        if ui
+            .slider(
+                "body_height",
+                height_rect,
+                ui.tr(TextId::BodyHeight),
+                &text,
+                &mut value,
+                auto_notch as f32,
+                max as f32,
+                1.0,
+            )
+            .changed
+        {
+            let cm = value.round() as u32;
+            let cm = if cm <= auto_notch { 0 } else { cm };
+            remote.edit(SettingId::BODY_HEIGHT_CM, SettingValue::U32(cm));
+        }
+    }
+    percent_slider(
+        ui,
+        remote,
+        "body_smoothing",
+        smoothing_rect,
+        SettingId::BODY_SMOOTHING_PERCENT,
+        TextId::BodySmoothing,
+    );
+    area.take_top(theme.gap);
+
+    let [step_rect, mut sit_rect] = area.take_top(LABEL + CONTROL).columns::<2>(theme.padding);
+    percent_slider(
+        ui,
+        remote,
+        "body_step",
+        step_rect,
+        SettingId::BODY_STEP_LENGTH_PERCENT,
+        TextId::BodyStepLength,
+    );
+    if let Some(mode) = remote.choice(SettingId::BODY_SIT_MODE) {
+        ui.label(
+            sit_rect.take_top(LABEL),
+            TextRole::Dim,
+            Align::Start,
+            ui.tr(TextId::BodyPosture),
+        );
+        let names = [
+            ui.tr(TextId::Auto),
+            ui.tr(TextId::PostureSitting),
+            ui.tr(TextId::PostureStanding),
+        ];
+        let mut selected = usize::from(mode).min(names.len() - 1);
+        if ui
+            .segmented(
+                "body_sit",
+                sit_rect.take_top(CONTROL),
+                &names,
+                &mut selected,
+            )
+            .changed
+        {
+            if let Ok(selected) = u8::try_from(selected) {
+                remote.edit(SettingId::BODY_SIT_MODE, SettingValue::Enum(selected));
+            }
+        }
+    }
+}
+
+/// A `U32` percent setting as a slider, when the PC lists it.
+fn percent_slider(
+    ui: &mut Ui<'_>,
+    remote: &mut super::model::RemoteControls,
+    key: &str,
+    rect: Rect,
+    id: SettingId,
+    label: TextId,
+) {
+    let (Some(percent), Some((min, max, step))) = (remote.u32(id), remote.u32_range(id)) else {
+        return;
+    };
+    let mut value = percent as f32;
+    let text = format!("{percent} %");
+    if ui
+        .slider(
+            key,
+            rect,
+            ui.tr(label),
+            &text,
+            &mut value,
+            min as f32,
+            max as f32,
+            step.max(1) as f32,
+        )
+        .changed
+    {
+        remote.edit(id, SettingValue::U32(value.round() as u32));
+    }
+}
+
+fn posture_text(posture: snail_protocol::BodyPosture) -> Option<TextId> {
+    use snail_protocol::BodyPosture;
+    match posture {
+        BodyPosture::Unknown => None,
+        BodyPosture::Standing => Some(TextId::PostureStanding),
+        BodyPosture::Crouching => Some(TextId::PostureCrouching),
+        BodyPosture::Sitting => Some(TextId::PostureSitting),
+        BodyPosture::Lying => Some(TextId::PostureLying),
+    }
+}
+
+/// Settings being applied first, then how the last body request ended,
+/// then the last settings answer.
+fn body_notice(
+    remote: &super::model::RemoteControls,
+    body: &crate::remote_settings::RemoteBody,
+) -> Option<(ToastKind, TextId)> {
+    use snail_protocol::{BodyRequest, BodyResult};
+    if remote.has_edits() || remote.settings.pending.is_some() {
+        return remote.notice();
+    }
+    let outcome = body.last_outcome.filter(|_| body.pending.is_none());
+    let from_body = outcome.and_then(|outcome| match (outcome.request, outcome.result) {
+        (_, BodyResult::Off) => Some((ToastKind::Warning, TextId::BodyIsOff)),
+        (_, BodyResult::Busy) => Some((ToastKind::Warning, TextId::BodyBusy)),
+        (BodyRequest::Calibrate, BodyResult::Done) => {
+            Some((ToastKind::Info, TextId::BodyCalibrationDone))
+        }
+        (BodyRequest::Calibrate, BodyResult::Failed) => {
+            Some((ToastKind::Error, TextId::BodyCalibrationFailed))
+        }
+        (BodyRequest::RecenterFloor, BodyResult::Done) => {
+            Some((ToastKind::Info, TextId::BodyFloorDone))
+        }
+        (BodyRequest::RecenterFloor, BodyResult::Failed) => {
+            Some((ToastKind::Warning, TextId::BodyFloorFailed))
+        }
+        (BodyRequest::ResetFeet, BodyResult::Done) => Some((ToastKind::Info, TextId::BodyFeetDone)),
+        (BodyRequest::ResetFeet, BodyResult::Failed) => {
+            Some((ToastKind::Warning, TextId::BodyIsOff))
+        }
+        (_, BodyResult::Report) | (BodyRequest::Status, _) => None,
+    });
+    from_body.or_else(|| remote.notice())
+}
+
 // ------------------------------------------------------------------ Stats
 
 /// Height of a row of the Stats page, and of its «no video» line.
@@ -2968,6 +3272,9 @@ mod tests {
             merged.desktop_layout_changed |= actions.desktop_layout_changed;
             merged.desktop_recenter |= actions.desktop_recenter;
             merged.toggle_vr_desktop |= actions.toggle_vr_desktop;
+            merged.body_calibrate |= actions.body_calibrate;
+            merged.body_cancel |= actions.body_cancel;
+            merged.body_request = merged.body_request.or(actions.body_request);
             merged.toggle_keyboard |= actions.toggle_keyboard;
             merged.pairing = merged.pairing.or(actions.pairing);
         }
@@ -3218,7 +3525,7 @@ mod tests {
             }),
             pending: None,
             last_result: None,
-            streamers: Default::default(),
+            ..RemoteSettings::default()
         };
         model
     }
@@ -3689,6 +3996,182 @@ mod tests {
         );
     }
 
+    fn with_body(mut model: MenuModel, tracking: u8) -> MenuModel {
+        use snail_protocol::{BodyPosture, BodyResult, BodyStatus, Sequence};
+        model.tab = tab_index(Tab::Body);
+        let enumerated = |id, value, options| SettingDescriptor {
+            id,
+            value: SettingValue::Enum(value),
+            range: SettingRange::Enum { options },
+            apply: SettingApply::Live,
+        };
+        let percent = |id, value, minimum, maximum| SettingDescriptor {
+            id,
+            value: SettingValue::U32(value),
+            range: SettingRange::U32 {
+                minimum,
+                maximum,
+                step: 5,
+            },
+            apply: SettingApply::Live,
+        };
+        if let Some(snapshot) = model.remote.settings.snapshot.as_mut() {
+            snapshot.settings.extend([
+                enumerated(SettingId::BODY_TRACKING, tracking, 4),
+                SettingDescriptor {
+                    id: SettingId::BODY_HEIGHT_CM,
+                    value: SettingValue::U32(0),
+                    range: SettingRange::U32 {
+                        minimum: 0,
+                        maximum: 220,
+                        step: 1,
+                    },
+                    apply: SettingApply::Live,
+                },
+                percent(SettingId::BODY_SMOOTHING_PERCENT, 50, 0, 100),
+                percent(SettingId::BODY_STEP_LENGTH_PERCENT, 100, 50, 150),
+                enumerated(SettingId::BODY_SIT_MODE, 0, 3),
+            ]);
+        }
+        model.remote.settings.body.available = true;
+        model.remote.settings.body.status = Some(BodyStatus {
+            sequence: Sequence::new(0),
+            result: BodyResult::Report,
+            calibrated: true,
+            calibrating_percent: None,
+            posture: BodyPosture::Standing,
+            trackers: [0, 3, 6, 8][usize::from(tracking)],
+            publishing: [0, 3, 6, 8][usize::from(tracking)],
+            height_mm: 1_750,
+        });
+        model
+    }
+
+    /// Centre of body page button `i` (calibrate, floor, feet).
+    fn body_button(i: f32) -> Point {
+        let theme = Theme::default();
+        let y = CONTENT.y + LABEL + CONTROL + theme.gap * 2.0 + LABEL + CONTROL * 0.5;
+        let column = (CONTENT.w - theme.padding * 2.0) / 3.0;
+        Point::new(CONTENT.x + (column + theme.padding) * i + column * 0.5, y)
+    }
+
+    #[test]
+    fn body_page_needs_a_pc_with_body_trackers() {
+        let mut panel = panel();
+        let mut model = with_body(streaming_with_settings(), 2);
+        model.remote.settings.body.available = false;
+        let segments = Point::new(
+            CONTENT.x + CONTENT.w * 0.875,
+            CONTENT.y + LABEL + CONTROL * 0.5,
+        );
+        for point in [
+            segments,
+            body_button(0.0),
+            body_button(1.0),
+            body_button(2.0),
+        ] {
+            let actions = click(&mut panel, &mut model, point);
+            assert!(!actions.body_calibrate && actions.body_request.is_none());
+        }
+        assert!(!model.remote.has_edits());
+    }
+
+    #[test]
+    fn body_page_switches_trackers_calibrates_and_edits_settings() {
+        use snail_protocol::BodyRequest;
+        let mut panel = panel();
+        let mut model = with_body(streaming_with_settings(), 2);
+        frame(&mut panel, &mut model, PointerInput::default());
+        if let Ok(path) = std::env::var("SNAILXR_MENU_PPM") {
+            let canvas = panel.canvas();
+            let bounds = canvas.bounds();
+            let (w, h) = (bounds.w as usize, bounds.h as usize);
+            let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+            for pixel in canvas.pixels() {
+                ppm.extend_from_slice(&pixel[..3]);
+            }
+            std::fs::write(path, ppm).unwrap();
+        }
+        let theme = Theme::default();
+        // Trackers: Off | 3 | 6 | 8 → pick 8.
+        let segments_y = CONTENT.y + LABEL + CONTROL * 0.5;
+        click(
+            &mut panel,
+            &mut model,
+            Point::new(CONTENT.x + CONTENT.w * 0.875, segments_y),
+        );
+        assert_eq!(model.remote.choice(SettingId::BODY_TRACKING), Some(3));
+
+        // Buttons below the state line.
+        let buttons_y = CONTENT.y + LABEL + CONTROL + theme.gap * 2.0 + LABEL + CONTROL * 0.5;
+        let column = (CONTENT.w - theme.padding * 2.0) / 3.0;
+        let at = |i: f32| {
+            Point::new(
+                CONTENT.x + (column + theme.padding) * i + column * 0.5,
+                buttons_y,
+            )
+        };
+        assert!(click(&mut panel, &mut model, at(0.0)).body_calibrate);
+        assert_eq!(
+            click(&mut panel, &mut model, at(1.0)).body_request,
+            Some(BodyRequest::RecenterFloor)
+        );
+        assert_eq!(
+            click(&mut panel, &mut model, at(2.0)).body_request,
+            Some(BodyRequest::ResetFeet)
+        );
+        // While counting down the button cancels.
+        model.body_countdown = Some(super::super::model::BodyCountdown::start(
+            std::time::Instant::now(),
+        ));
+        assert!(click(&mut panel, &mut model, at(0.0)).body_cancel);
+        model.body_countdown = None;
+        // A request in flight blocks new ones.
+        model.remote.settings.body.pending = Some(crate::remote_settings::PendingBody {
+            request: BodyRequest::Calibrate,
+            sent_as: None,
+            accepted: false,
+        });
+        let actions = click(&mut panel, &mut model, at(2.0));
+        assert!(actions.body_request.is_none());
+        model.remote.settings.body.pending = None;
+
+        // Height: the lowest notch is "Auto" (0); dragging right sets cm.
+        let sliders_y =
+            buttons_y + CONTROL * 0.5 + theme.gap + LABEL + theme.gap * 2.0 + SLIDER * 0.7;
+        assert!(sliders_y + SLIDER < CONTENT.bottom(), "the sliders fit");
+        let half = (CONTENT.w - theme.padding) / 2.0;
+        click(
+            &mut panel,
+            &mut model,
+            Point::new(CONTENT.x + half - 10.0, sliders_y),
+        );
+        assert!(model
+            .remote
+            .u32(SettingId::BODY_HEIGHT_CM)
+            .is_some_and(|cm| cm >= 120));
+        click(
+            &mut panel,
+            &mut model,
+            Point::new(CONTENT.x + half + theme.padding + 10.0, sliders_y),
+        );
+        assert!(model
+            .remote
+            .u32(SettingId::BODY_SMOOTHING_PERCENT)
+            .is_some_and(|p| p < 50));
+    }
+
+    #[test]
+    fn body_page_turned_off_only_offers_the_switch() {
+        let mut panel = panel();
+        let mut model = with_body(streaming_with_settings(), 0);
+        for i in [0.0, 1.0, 2.0] {
+            let actions = click(&mut panel, &mut model, body_button(i));
+            assert!(!actions.body_calibrate && actions.body_request.is_none());
+        }
+        assert!(!model.remote.has_edits());
+    }
+
     #[test]
     fn display_page_requests_a_refresh_rate() {
         let mut panel = panel();
@@ -3981,7 +4464,10 @@ mod tests {
     #[test]
     fn brightness_sub_tab_drags_in_steps_and_resets() {
         use super::super::rocio::Bubble;
-        assert_eq!(Bubble::Settings.tabs(), &[Tab::General, Tab::Brightness]);
+        assert_eq!(
+            Bubble::Settings.tabs(),
+            &[Tab::General, Tab::Brightness, Tab::Body]
+        );
         assert_eq!(Bubble::of_tab(Tab::Brightness), Bubble::Settings);
         let mut panel = panel();
         let mut model = MenuModel {
@@ -4982,5 +5468,22 @@ mod tests {
                 fits(small, tr(TextId::ChangeStale), page.w - 20.0);
             }
         }
+    }
+
+    #[test]
+    fn tracking_v1_hides_body_tab_and_redirects_from_body() {
+        use super::super::rocio::Bubble;
+        assert_eq!(Bubble::Settings.visible_tabs(true).len(), 3);
+        assert_eq!(
+            Bubble::Settings.visible_tabs(false),
+            &[Tab::General, Tab::Brightness]
+        );
+        let mut model = MenuModel {
+            tab: tab_index(Tab::Body),
+            ..model(MenuStatus::NotConfigured)
+        };
+        model.remote.settings.tracking.available = true;
+        frame(&mut panel(), &mut model, PointerInput::default());
+        assert_eq!(model.current_tab(), Tab::General);
     }
 }

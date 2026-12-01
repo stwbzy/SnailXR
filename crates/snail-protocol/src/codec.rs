@@ -15,6 +15,8 @@ use crate::codec_v11;
 use crate::codec_v12;
 use crate::codec_v14;
 use crate::codec_v15;
+use crate::codec_v16;
+use crate::codec_v17;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -512,6 +514,14 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         | Message::DesktopLayerStatus(_) => (
             MessageType::of(&envelope.message),
             codec_v15::payload_len(&envelope.message)?,
+        ),
+        Message::BodyCommand(_) | Message::BodyStatus(_) => (
+            MessageType::of(&envelope.message),
+            codec_v16::payload_len(&envelope.message)?,
+        ),
+        Message::TrackingCommand(_) | Message::TrackingStatus(_) | Message::BodyProportions(_) => (
+            MessageType::of(&envelope.message),
+            codec_v17::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1070,6 +1080,10 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         | Message::VrNotification(_)
         | Message::ChatboxText(_)
         | Message::DesktopLayerStatus(_) => codec_v15::write(writer, message),
+        Message::BodyCommand(_) | Message::BodyStatus(_) => codec_v16::write(writer, message),
+        Message::TrackingCommand(_) | Message::TrackingStatus(_) | Message::BodyProportions(_) => {
+            codec_v17::write(writer, message)
+        }
     }
 }
 
@@ -1444,6 +1458,10 @@ fn read_message<'a>(
         | MessageType::VrNotification
         | MessageType::ChatboxText
         | MessageType::DesktopLayerStatus => codec_v15::read(reader, message_type),
+        MessageType::BodyCommand | MessageType::BodyStatus => codec_v16::read(reader, message_type),
+        MessageType::TrackingCommand
+        | MessageType::TrackingStatus
+        | MessageType::BodyProportions => codec_v17::read(reader, message_type),
     }
 }
 

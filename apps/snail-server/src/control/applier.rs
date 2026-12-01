@@ -58,6 +58,17 @@ pub trait StreamControl {
         let _ = (resolution, bitrate_kbps);
         Ok(())
     }
+    /// Estimated body trackers (settings 24..=28); `None` switches them off.
+    fn set_body(&mut self, config: Option<snail_body::BodyConfig>) -> Result<(), String> {
+        let _ = config;
+        Ok(())
+    }
+    /// Who feeds the body trackers (setting 38): only that source may write
+    /// the body block.
+    fn set_body_source(&mut self, source: crate::body_source::BodySource) -> Result<(), String> {
+        let _ = source;
+        Ok(())
+    }
     /// Clips and OBS mirror (settings 29–36, RFC-0010). Fails for a clip
     /// codec the PC cannot encode.
     fn set_streamers(
@@ -139,6 +150,27 @@ impl ControlApplier {
 
     pub fn snapshot(&self) -> SettingsSnapshot {
         self.settings.snapshot(self.revision)
+    }
+
+    /// New hand-set estimator proportions (Tracking bubble): applied to the
+    /// running estimator first, kept only if it accepts them. They are not
+    /// a wire setting, so the revision does not change.
+    pub fn set_body_proportions(
+        &mut self,
+        proportions: crate::body_proportions::BodyProportionsMm,
+        stream: &mut impl StreamControl,
+    ) -> Result<(), String> {
+        let mut proposed = self.settings;
+        proposed.body_proportions = proportions;
+        if proposed == self.settings {
+            return Ok(());
+        }
+        if !proportions.to_overrides().in_range() {
+            return Err("body proportion out of range".to_owned());
+        }
+        stream.set_body(proposed.body_config())?;
+        self.settings = proposed;
+        Ok(())
     }
 
     /// The snapshot as an operator table (stdin `settings`).
@@ -413,6 +445,21 @@ impl ControlApplier {
                 .map(|()| SettingOutcome::Applied);
             finish(&desktop, result, &mut outcomes, &mut current);
         }
+        let body = [
+            SettingKey::BodySource,
+            SettingKey::BodyTracking,
+            SettingKey::BodyHeightCm,
+            SettingKey::BodySmoothingPercent,
+            SettingKey::BodyStepLengthPercent,
+            SettingKey::BodySitMode,
+        ];
+        if body.iter().any(|&key| accepted(key, &outcomes).is_some()) {
+            let result = stream
+                .set_body_source(proposed.body_source)
+                .and_then(|()| stream.set_body(proposed.body_config()))
+                .map(|()| SettingOutcome::Applied);
+            finish(&body, result, &mut outcomes, &mut current);
+        }
 
         let streamers = [
             SettingKey::ClipsEnabled,
@@ -445,6 +492,14 @@ impl ControlApplier {
                 &mut current,
             );
         }
+
+        // Read by the main loop's physical tracker detector: nothing to apply.
+        finish(
+            &[SettingKey::BodyAutoReal],
+            Ok(SettingOutcome::Applied),
+            &mut outcomes,
+            &mut current,
+        );
 
         let results: Vec<SettingResult> = batch
             .iter()
@@ -578,6 +633,18 @@ mod tests {
         fn set_controller_safeguards(&mut self, enabled: bool) -> Result<(), String> {
             self.call("safeguards", enabled.to_string())
         }
+        fn set_body_source(
+            &mut self,
+            source: crate::body_source::BodySource,
+        ) -> Result<(), String> {
+            self.call("source", source.name().to_owned())
+        }
+        fn set_body(&mut self, config: Option<snail_body::BodyConfig>) -> Result<(), String> {
+            self.call(
+                "body",
+                config.map_or("off".to_owned(), |c| c.trackers.count().to_string()),
+            )
+        }
     }
 
     fn change(key: SettingKey, value: SettingValue) -> SettingChange {
@@ -627,6 +694,113 @@ mod tests {
         );
         assert_eq!(applier.settings().ssw_estimator, SswEstimator::Pc);
         assert_eq!(stream.calls.len(), 1, "no stream call for the estimator");
+    }
+
+    #[test]
+    fn body_source_drives_the_estimator_and_setting_24_stays_compatible() {
+        use crate::body_source::BodySource;
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        assert_eq!(applier.settings().body_source, BodySource::Off);
+        assert!(applier.settings().body_auto_real);
+        assert_eq!(
+            applier.settings().value(SettingKey::BodyTracking),
+            SettingValue::Choice(0)
+        );
+        let mut stream = Recorder::default();
+
+        // The Tracking bubble picks the estimator: its last set (six) runs.
+        let report = applier.apply(
+            &[change(SettingKey::BodySource, SettingValue::Choice(1))],
+            &mut stream,
+        );
+        assert_eq!(
+            report.outcome(SettingKey::BodySource),
+            Some(SettingOutcome::Applied)
+        );
+        assert_eq!(stream.calls, ["source estimated", "body 6"]);
+        assert_eq!(
+            applier.settings().value(SettingKey::BodyTracking),
+            SettingValue::Choice(2)
+        );
+
+        // SlimeVR: the estimator stops, setting 24 reads off for old headsets.
+        stream.calls.clear();
+        applier.apply(
+            &[change(SettingKey::BodySource, SettingValue::Choice(2))],
+            &mut stream,
+        );
+        assert_eq!(stream.calls, ["source slimevr", "body off"]);
+        assert_eq!(
+            applier.settings().value(SettingKey::BodyTracking),
+            SettingValue::Choice(0)
+        );
+
+        // An old headset (or `fbt 8`) turns the estimator on with 8...
+        stream.calls.clear();
+        applier.apply(
+            &[change(SettingKey::BodyTracking, SettingValue::Choice(3))],
+            &mut stream,
+        );
+        assert_eq!(stream.calls, ["source estimated", "body 8"]);
+        assert_eq!(applier.settings().body_source, BodySource::Estimated);
+        // ...and `fbt off` stops it, keeping the set for next time.
+        applier.apply(
+            &[change(SettingKey::BodyTracking, SettingValue::Choice(0))],
+            &mut stream,
+        );
+        assert_eq!(applier.settings().body_source, BodySource::Off);
+        assert_eq!(applier.settings().body_tracking, 3);
+
+        // Setting 24 = off does not touch a SlimeVR source.
+        applier.apply(
+            &[change(SettingKey::BodySource, SettingValue::Choice(2))],
+            &mut stream,
+        );
+        applier.apply(
+            &[change(SettingKey::BodyTracking, SettingValue::Choice(0))],
+            &mut stream,
+        );
+        assert_eq!(applier.settings().body_source, BodySource::SlimeVr);
+
+        // The detector switch is plain state.
+        let report = applier.apply(
+            &[change(SettingKey::BodyAutoReal, SettingValue::Bool(false))],
+            &mut stream,
+        );
+        assert_eq!(
+            report.outcome(SettingKey::BodyAutoReal),
+            Some(SettingOutcome::Applied)
+        );
+        assert!(!applier.settings().body_auto_real);
+    }
+
+    #[test]
+    fn body_proportions_reach_the_estimator_only_when_accepted() {
+        use crate::body_proportions::BodyProportionsMm;
+        use snail_protocol::BodyPart;
+        let mut applier = ControlApplier::new(ServerSettings {
+            body_source: crate::body_source::BodySource::Estimated,
+            ..ServerSettings::default()
+        });
+        let revision = applier.revision();
+        let mut stream = Recorder::default();
+        let mut next = BodyProportionsMm::default();
+        next.set(BodyPart::UpperArm, Some(310));
+        applier.set_body_proportions(next, &mut stream).unwrap();
+        assert_eq!(stream.calls, ["body 6"]);
+        assert_eq!(applier.settings().body_proportions, next);
+        let config = applier.settings().body_config().unwrap();
+        assert_eq!(config.proportions.upper_arm, Some(0.31));
+        assert_eq!(applier.revision(), revision, "not a wire setting");
+
+        // Same value: nothing to do. Estimator refuses: kept as before.
+        applier.set_body_proportions(next, &mut stream).unwrap();
+        assert_eq!(stream.calls.len(), 1);
+        stream.fail.push("body");
+        let mut other = next;
+        other.set(BodyPart::LowerArm, Some(250));
+        assert!(applier.set_body_proportions(other, &mut stream).is_err());
+        assert_eq!(applier.settings().body_proportions, next);
     }
 
     #[test]

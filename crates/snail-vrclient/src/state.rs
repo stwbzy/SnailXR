@@ -1103,8 +1103,10 @@ impl VrClientState {
     }
 
     pub fn is_device_connected(&self, idx: TrackedDeviceIndex_t) -> bool {
-        if self.device(idx) == Some(DeviceSlot::Hmd) {
-            return self.feedback.hmd_connected.load(Ordering::Acquire);
+        match self.device(idx) {
+            None => return false,
+            Some(DeviceSlot::Hmd) => return self.feedback.hmd_connected.load(Ordering::Acquire),
+            Some(_) => {}
         }
         let (poses, ctrls, _) = self.snapshot_poses(TrackingUniverseStanding);
         self.connected_in(idx, &poses, &ctrls)

@@ -1,6 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 mod abr;
+mod body;
+pub mod body_proportions;
+mod body_record;
+pub mod body_source;
 mod calibration_ipc;
 mod calibration_observer;
 pub mod control;
@@ -25,14 +29,18 @@ mod runtime_bridge;
 mod serve;
 mod server;
 pub mod slimevr;
+pub mod slimevr_control;
 mod socket_guard;
+mod solarxr;
 mod ssw_pacing;
 mod ssw_record;
 mod ssw_send;
 pub mod streamers;
 mod synthetic;
+pub mod tracking;
 
 pub use abr::{AbrConfig, AbrController, AbrDecision};
+pub use body::{BodyControl, BodyService, BodyStatus, GESTURE_HOLD_S};
 pub use calibration_ipc::{
     CalibrationIpcService, CalibrationServiceReport, CalibrationTrackingReport,
     CalibrationTrackingSink,

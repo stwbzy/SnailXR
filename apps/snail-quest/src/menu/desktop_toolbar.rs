@@ -1,21 +1,36 @@
-//! Floating per-panel Desktop Toolbar (`OVERLAY_EX_V1`) in the «Rocío / Nácar»
-//! aesthetic: monitor switcher chips, lock, curve, resize, opacity slider,
-//! World/Head/Hand anchor mode, recenter, virtual keyboard toggle, and close.
+//! Retractable Valve Desktop Toolbar (`OVERLAY_EX_V1`) in the «Rocío» aesthetic:
+//! rests retracted as a 5 px iridescent hairline behind the top monitor bezel,
+//! glides upward on top-zone hover, and provides monitor chips, hover-only
+//! `Anclaje` (`World`/`Head`/`Hand`) and `Pantalla` (`Rotar`/`Bloquear`/`Curvar`)
+//! sub-drawers, continuous `Opacidad` pill slider, and a detached `Cerrar (×)` drop.
 
+use snail_ui::motion::{Spring, SpringParams};
 use snail_ui::{
-    draw_icon, Align, Appearance, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId,
-    TextStyle, Weight,
+    draw_icon, Align, Appearance, Canvas, Color, Fonts, GooField, GooScene, GooShape, GooSprite,
+    Gradient, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
 };
 
-use super::rocio::{paint_knob, paint_liquid, paint_pool};
-
-pub(crate) const TOOLBAR_WIDTH: u32 = 1280;
-pub(crate) const TOOLBAR_HEIGHT: u32 = 128;
+pub(crate) const TOOLBAR_WIDTH: u32 = 1120;
+pub(crate) const TOOLBAR_HEIGHT: u32 = 224;
+pub(crate) const TOOLBAR_ATLAS_SIZE: (u32, u32) = (1120, 240);
 pub(crate) const TOOLBAR_ASPECT: f32 = TOOLBAR_WIDTH as f32 / TOOLBAR_HEIGHT as f32;
 
 const MAX_VISIBLE_MONITORS: usize = 4;
-const PILL_Y: f32 = 30.0;
-const PILL_H: f32 = 68.0;
+const RAIL_H: f32 = 84.0;
+const RAIL_Y: f32 = 122.0;
+const DRAWER_Y: f32 = 18.0;
+const DRAWER_H: f32 = 72.0;
+const FULL_AW: f32 = 408.0;
+const FULL_SW: f32 = 446.0;
+const CLOSE_R: f32 = 38.0;
+const RETRACT_SHIFT_PX: f32 = 116.0;
+const REVEAL_STEPS: u8 = 16;
+const DRAWER_STEPS: u8 = 12;
+const SETTLED: f32 = 0.004;
+
+const REVEAL_OPEN_SPRING: SpringParams = SpringParams::new(2.20, 0.68);
+const REVEAL_CLOSE_SPRING: SpringParams = SpringParams::new(2.55, 0.82);
+const DRAWER_SPRING: SpringParams = SpringParams::new(2.35, 0.62);
 
 /// Anchoring mode for the in-VR desktop overlay.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -27,13 +42,7 @@ pub(crate) enum DesktopAnchorMode {
 }
 
 impl DesktopAnchorMode {
-    pub(crate) const fn next(self) -> Self {
-        match self {
-            Self::World => Self::Head,
-            Self::Head => Self::Hand,
-            Self::Hand => Self::World,
-        }
-    }
+    pub(crate) const ALL: [Self; 3] = [Self::World, Self::Head, Self::Hand];
 
     pub(crate) const fn icon(self) -> Icon {
         match self {
@@ -52,33 +61,39 @@ impl DesktopAnchorMode {
     }
 }
 
-/// Auto-hide durations and slide parameters for the floating desktop toolbar.
-pub(crate) const TOOLBAR_SHOW_DURATION_S: f32 = 0.18;
-pub(crate) const TOOLBAR_HIDE_DURATION_S: f32 = 0.24;
-pub(crate) const TOOLBAR_IDLE_HIDE_DELAY_S: f32 = 1.20;
+/// Auto-retract and hover-only drawer timing parameters.
+pub(crate) const TOOLBAR_IDLE_HIDE_DELAY_S: f32 = 1.00;
 pub(crate) const TOOLBAR_OPEN_GRACE_S: f32 = 2.20;
-const TOOLBAR_SLIDE_DROP_M: f32 = 0.028;
-const TOOLBAR_MIN_SCALE: f32 = 0.94;
+const DRAWER_LEAVE_GRACE_S: f32 = 0.22;
 const TOOLBAR_INPUT_THRESHOLD: f32 = 0.35;
 
-/// Per-frame animated transform for [`ToolbarPresence`].
+/// Per-frame continuous & quantized animation state for [`ToolbarPresence`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ToolbarPresenceFrame {
-    pub opacity: f32,
-    pub scale: f32,
-    pub y_drop_m: f32,
+    pub reveal: f32,
+    pub anchor: f32,
+    pub screen: f32,
+    pub reveal_step: u8,
+    pub anchor_step: u8,
+    pub screen_step: u8,
     pub visible: bool,
     pub accepts_input: bool,
 }
 
-/// Smooth auto-hide state machine for the floating desktop toolbar:
-/// appears smoothly when aiming at the screen or toolbar band, rests briefly
-/// after desktop open, and glides away cleanly when idle.
+/// Smooth retractable bezel + two mutually-exclusive hover-only drawer state machine,
+/// driven by closed-form springs so the GPU `GooLayer` animates at native 72–120 Hz.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ToolbarPresence {
-    reveal: f32,
+    reveal: Spring,
+    reveal_want: bool,
     idle_s: f32,
     grace_s: f32,
+    anchor: Spring,
+    anchor_want: bool,
+    anchor_leave_s: f32,
+    screen: Spring,
+    screen_want: bool,
+    screen_leave_s: f32,
     reduce_motion: bool,
 }
 
@@ -91,79 +106,207 @@ impl Default for ToolbarPresence {
 impl ToolbarPresence {
     pub(crate) fn new() -> Self {
         Self {
-            reveal: 1.0,
+            reveal: Spring::at_rest(REVEAL_OPEN_SPRING, 1.0),
+            reveal_want: true,
             idle_s: 0.0,
             grace_s: TOOLBAR_OPEN_GRACE_S,
+            anchor: Spring::at_rest(DRAWER_SPRING, 0.0),
+            anchor_want: false,
+            anchor_leave_s: 0.0,
+            screen: Spring::at_rest(DRAWER_SPRING, 0.0),
+            screen_want: false,
+            screen_leave_s: 0.0,
             reduce_motion: false,
         }
     }
 
     pub(crate) fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.reveal.snap(if self.reveal_want { 1.0 } else { 0.0 });
+            self.anchor.snap(if self.anchor_want { 1.0 } else { 0.0 });
+            self.screen.snap(if self.screen_want { 1.0 } else { 0.0 });
+        }
     }
 
-    /// Briefly reveals the toolbar when the in-VR desktop first opens.
+    /// Briefly reveals the retractable bar when the in-VR desktop first opens.
     pub(crate) fn on_desktop_opened(&mut self) {
-        self.reveal = 1.0;
+        self.reveal = Spring::at_rest(REVEAL_OPEN_SPRING, 1.0);
+        self.reveal_want = true;
         self.idle_s = 0.0;
         self.grace_s = TOOLBAR_OPEN_GRACE_S;
+        self.anchor = Spring::at_rest(DRAWER_SPRING, 0.0);
+        self.anchor_want = false;
+        self.anchor_leave_s = 0.0;
+        self.screen = Spring::at_rest(DRAWER_SPRING, 0.0);
+        self.screen_want = false;
+        self.screen_leave_s = 0.0;
     }
 
     /// Resets cleanly when the in-VR desktop closes.
     pub(crate) fn reset(&mut self) {
-        self.reveal = 0.0;
+        self.reveal = Spring::at_rest(REVEAL_CLOSE_SPRING, 0.0);
+        self.reveal_want = false;
         self.idle_s = 0.0;
         self.grace_s = TOOLBAR_IDLE_HIDE_DELAY_S;
+        self.anchor = Spring::at_rest(DRAWER_SPRING, 0.0);
+        self.anchor_want = false;
+        self.anchor_leave_s = 0.0;
+        self.screen = Spring::at_rest(DRAWER_SPRING, 0.0);
+        self.screen_want = false;
+        self.screen_leave_s = 0.0;
     }
 
-    /// Advances visibility by `dt` seconds given whether the user is actively
-    /// interacting with or hovering the screen/toolbar zone.
-    pub(crate) fn step(&mut self, active: bool, dt: f32) -> ToolbarPresenceFrame {
+    pub(crate) fn animating(&self, now: f64) -> bool {
+        !self.reduce_motion
+            && (!self.reveal.is_settled(now, SETTLED)
+                || !self.anchor.is_settled(now, SETTLED)
+                || !self.screen.is_settled(now, SETTLED))
+    }
+
+    fn set_target(spring: &mut Spring, target: f32, params: SpringParams, now: f64, reduce: bool) {
+        if reduce {
+            spring.params = params;
+            spring.snap(target);
+        } else {
+            spring.set_target(target, now);
+            spring.params = params;
+        }
+    }
+
+    /// Advances retractable rail + hover-only drawers at display time `now`.
+    pub(crate) fn step(
+        &mut self,
+        bar_active: bool,
+        anchor_hovered: bool,
+        screen_hovered: bool,
+        dt: f32,
+        now: f64,
+    ) -> ToolbarPresenceFrame {
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
-        if active {
+        let keep_open = bar_active || anchor_hovered || screen_hovered;
+        if keep_open {
             self.idle_s = 0.0;
             self.grace_s = TOOLBAR_IDLE_HIDE_DELAY_S;
-            if self.reduce_motion {
-                self.reveal = 1.0;
-            } else {
-                self.reveal = (self.reveal + dt / TOOLBAR_SHOW_DURATION_S).clamp(0.0, 1.0);
+            if !self.reveal_want {
+                self.reveal_want = true;
+                Self::set_target(
+                    &mut self.reveal,
+                    1.0,
+                    REVEAL_OPEN_SPRING,
+                    now,
+                    self.reduce_motion,
+                );
             }
         } else {
             self.idle_s += dt;
-            if self.idle_s >= self.grace_s {
-                if self.reduce_motion {
-                    self.reveal = 0.0;
-                } else {
-                    self.reveal = (self.reveal - dt / TOOLBAR_HIDE_DURATION_S).clamp(0.0, 1.0);
-                }
+            if self.idle_s >= self.grace_s && self.reveal_want {
+                self.reveal_want = false;
+                Self::set_target(
+                    &mut self.reveal,
+                    0.0,
+                    REVEAL_CLOSE_SPRING,
+                    now,
+                    self.reduce_motion,
+                );
             }
         }
-        let inv = 1.0 - self.reveal;
-        let eased = 1.0 - inv * inv;
+
+        let reveal = if self.reduce_motion || self.reveal.is_settled(now, SETTLED) {
+            self.reveal.target()
+        } else {
+            self.reveal.value(now).clamp(0.0, 1.04)
+        };
+        let accepts_input = reveal >= TOOLBAR_INPUT_THRESHOLD;
+
+        let step_drawer = |spring: &mut Spring,
+                           want: &mut bool,
+                           leave: &mut f32,
+                           active: bool,
+                           force_close: bool| {
+            let next_want = if !accepts_input || force_close {
+                *leave = 0.0;
+                false
+            } else if active {
+                *leave = DRAWER_LEAVE_GRACE_S;
+                true
+            } else if *leave > 0.0 {
+                *leave = (*leave - dt).max(0.0);
+                *leave > 0.0
+            } else {
+                false
+            };
+            if *want != next_want {
+                *want = next_want;
+                Self::set_target(
+                    spring,
+                    if next_want { 1.0 } else { 0.0 },
+                    DRAWER_SPRING,
+                    now,
+                    self.reduce_motion,
+                );
+            }
+        };
+
+        step_drawer(
+            &mut self.anchor,
+            &mut self.anchor_want,
+            &mut self.anchor_leave_s,
+            anchor_hovered,
+            screen_hovered,
+        );
+        step_drawer(
+            &mut self.screen,
+            &mut self.screen_want,
+            &mut self.screen_leave_s,
+            screen_hovered,
+            anchor_hovered,
+        );
+
+        let anchor = if self.reduce_motion || self.anchor.is_settled(now, SETTLED) {
+            self.anchor.target()
+        } else {
+            self.anchor.value(now).clamp(0.0, 1.04)
+        };
+        let screen = if self.reduce_motion || self.screen.is_settled(now, SETTLED) {
+            self.screen.target()
+        } else {
+            self.screen.value(now).clamp(0.0, 1.04)
+        };
+
         ToolbarPresenceFrame {
-            opacity: eased,
-            scale: TOOLBAR_MIN_SCALE + (1.0 - TOOLBAR_MIN_SCALE) * eased,
-            y_drop_m: TOOLBAR_SLIDE_DROP_M * (1.0 - eased),
-            visible: eased > 0.01,
-            accepts_input: self.reveal >= TOOLBAR_INPUT_THRESHOLD,
+            reveal,
+            anchor,
+            screen,
+            reveal_step: (reveal.clamp(0.0, 1.0) * f32::from(REVEAL_STEPS)).round() as u8,
+            anchor_step: (anchor.clamp(0.0, 1.0) * f32::from(DRAWER_STEPS)).round() as u8,
+            screen_step: (screen.clamp(0.0, 1.0) * f32::from(DRAWER_STEPS)).round() as u8,
+            visible: true,
+            accepts_input,
         }
     }
 }
 
-/// Interactive controls rendered on the floating toolbar.
+/// Interactive click/drag actions on the retractable Valve toolbar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ToolbarAction {
     SelectMonitor(u32),
+    SetAnchor(DesktopAnchorMode),
     ToggleRotate,
     ToggleLock,
     ToggleCurve,
-    SizeDown,
-    SizeUp,
     SetOpacity(u8),
-    CycleAnchor,
-    Recenter,
-    ToggleKeyboard,
     Close,
+}
+
+/// Full hover target classification (including hover-only valve triggers & bridges).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ToolbarHover {
+    Action(ToolbarAction),
+    AnchorValve,
+    AnchorBridge,
+    ScreenValve,
+    ScreenBridge,
 }
 
 /// Snapshot of state painted by the menu thread and hit-tested on XR thread.
@@ -176,9 +319,11 @@ pub(crate) struct ToolbarState {
     pub curved: bool,
     pub opacity_pct: u8,
     pub anchor: DesktopAnchorMode,
-    pub keyboard_open: bool,
     pub loading: bool,
-    pub hovered: Option<ToolbarAction>,
+    pub reveal_step: u8,
+    pub anchor_step: u8,
+    pub screen_step: u8,
+    pub hovered: Option<ToolbarHover>,
     pub appearance: Appearance,
     pub language: Language,
 }
@@ -193,8 +338,10 @@ impl Default for ToolbarState {
             curved: false,
             opacity_pct: 100,
             anchor: DesktopAnchorMode::World,
-            keyboard_open: false,
             loading: false,
+            reveal_step: REVEAL_STEPS,
+            anchor_step: 0,
+            screen_step: 0,
             hovered: None,
             appearance: Appearance::Nacar,
             language: Language::English,
@@ -202,390 +349,993 @@ impl Default for ToolbarState {
     }
 }
 
+impl ToolbarState {
+    /// Content-only subset painted into the static GPU toolbar atlas (never varies on animation frames).
+    pub(crate) fn atlas_state(&self) -> ToolbarAtlasState {
+        ToolbarAtlasState {
+            monitors: self.monitors.clone(),
+            active_source: self.active_source,
+            rotating: self.rotating,
+            locked: self.locked,
+            curved: self.curved,
+            opacity_pct: self.opacity_pct,
+            anchor: self.anchor,
+            loading: self.loading,
+            hovered: self.hovered,
+            appearance: self.appearance,
+            language: self.language,
+        }
+    }
+}
+
+/// Content-only state painted into [`TOOLBAR_ATLAS_SIZE`] (updated only on content/hover changes).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ToolbarAtlasState {
+    pub monitors: Vec<(u32, String)>,
+    pub active_source: Option<u32>,
+    pub rotating: bool,
+    pub locked: bool,
+    pub curved: bool,
+    pub opacity_pct: u8,
+    pub anchor: DesktopAnchorMode,
+    pub loading: bool,
+    pub hovered: Option<ToolbarHover>,
+    pub appearance: Appearance,
+    pub language: Language,
+}
+
+impl From<&ToolbarAtlasState> for ToolbarState {
+    fn from(s: &ToolbarAtlasState) -> Self {
+        Self {
+            monitors: s.monitors.clone(),
+            active_source: s.active_source,
+            rotating: s.rotating,
+            locked: s.locked,
+            curved: s.curved,
+            opacity_pct: s.opacity_pct,
+            anchor: s.anchor,
+            loading: s.loading,
+            reveal_step: REVEAL_STEPS,
+            anchor_step: DRAWER_STEPS,
+            screen_step: DRAWER_STEPS,
+            hovered: s.hovered,
+            appearance: s.appearance,
+            language: s.language,
+        }
+    }
+}
+
+/// Source sprite rectangles inside [`TOOLBAR_ATLAS_SIZE`] (`1120 × 240`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum EntryVisual {
-    MonitorChip {
-        num: usize,
-        active: bool,
-    },
-    IconButton {
-        icon: Icon,
-        active: bool,
-        danger: bool,
-    },
-    OpacitySlider {
-        track: Rect,
-    },
-    AnchorButton {
-        icon: Icon,
-        label: TextId,
-    },
+pub(crate) struct ToolbarAtlasLayout {
+    pub rail_lens: Rect,
+    pub close_disc: Rect,
+    pub anchor_drawer: Rect,
+    pub screen_drawer: Rect,
+    pub hairline: Rect,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LayoutEntry {
-    rect: Rect,
-    action: ToolbarAction,
-    visual: EntryVisual,
+struct ToolbarGeometry {
+    rail: Rect,
+    lens: Rect,
+    divider: Option<Rect>,
+    close_center: Point,
+    monitors: Vec<(Rect, u32, usize, bool)>,
+    anchor_valve: Rect,
+    opacity_slider: Rect,
+    screen_valve: Rect,
+    anchor_drawer: Rect,
+    anchor_neck: (Point, f32),
+    anchor_items: [(Rect, DesktopAnchorMode); 3],
+    anchor_bridge: Rect,
+    screen_drawer: Rect,
+    screen_neck: (Point, f32),
+    screen_items: [(Rect, ToolbarAction, Icon, TextId, bool); 3],
+    screen_bridge: Rect,
 }
 
-fn layout_entries(state: &ToolbarState) -> Vec<LayoutEntry> {
-    let mut entries = Vec::with_capacity(14);
-    let mut x = 28.0_f32;
-    let gap = 8.0_f32;
+fn geometry_for(state: &ToolbarState) -> ToolbarGeometry {
+    let reveal = f32::from(state.reveal_step.min(REVEAL_STEPS)) / f32::from(REVEAL_STEPS);
+    let ao = f32::from(state.anchor_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    let so = f32::from(state.screen_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    geometry_for_floats(state, reveal, ao, so)
+}
 
-    for (idx, (id, _name)) in state.monitors.iter().take(MAX_VISIBLE_MONITORS).enumerate() {
+fn geometry_for_floats(state: &ToolbarState, reveal: f32, ao: f32, so: f32) -> ToolbarGeometry {
+    let reveal = reveal.clamp(0.0, 1.04);
+    let ao = ao.clamp(0.0, 1.04);
+    let so = so.clamp(0.0, 1.04);
+    let y_shift = (1.0 - reveal) * RETRACT_SHIFT_PX;
+    let rail_y = RAIL_Y + y_shift;
+    let cy = rail_y + RAIL_H * 0.5;
+
+    let mon_count = state.monitors.len().min(MAX_VISIBLE_MONITORS);
+    let mon_chip_w = 48.0_f32;
+    let mon_gap = 8.0_f32;
+    let ctrl_gap = 12.0_f32;
+    let anchor_w = 164.0_f32;
+    let opacity_w = 204.0_f32;
+    let screen_w = 216.0_f32;
+    let mon_section_w = if mon_count > 0 {
+        mon_count as f32 * mon_chip_w + (mon_count - 1) as f32 * mon_gap + 16.0
+    } else if state.loading {
+        36.0
+    } else {
+        0.0
+    };
+    let inner_controls_w = mon_section_w + anchor_w + ctrl_gap + opacity_w + ctrl_gap + screen_w;
+    let lens_w = inner_controls_w + 30.0;
+    let rail_w = lens_w + 20.0;
+    let close_gap = 16.0_f32;
+    let total_w = rail_w + close_gap + CLOSE_R * 2.0;
+    let start_x = ((TOOLBAR_WIDTH as f32 - total_w) * 0.5).round();
+
+    let rail = Rect::new(start_x, rail_y, rail_w, RAIL_H);
+    let lens = rail.inset(10.0);
+    let close_center = Point::new(rail.right() + close_gap + CLOSE_R, cy);
+
+    let mut x = lens.x + 15.0;
+    let mut monitors = Vec::with_capacity(mon_count);
+    for (idx, (id, _)) in state.monitors.iter().take(MAX_VISIBLE_MONITORS).enumerate() {
         let active =
             state.active_source == Some(*id) || (state.active_source.is_none() && idx == 0);
-        let rect = Rect::new(x, PILL_Y, 58.0, PILL_H);
-        entries.push(LayoutEntry {
-            rect,
-            action: ToolbarAction::SelectMonitor(*id),
-            visual: EntryVisual::MonitorChip {
-                num: idx + 1,
-                active,
-            },
-        });
-        x = rect.right() + gap;
+        let rect = Rect::new(x, cy - 24.0, mon_chip_w, 48.0);
+        monitors.push((rect, *id, idx + 1, active));
+        x = rect.right() + mon_gap;
     }
 
-    // Center-right tools anchored cleanly from the right edge so positions are
-    // rock-steady when monitors change.
-    let mut rx = (TOOLBAR_WIDTH as f32) - 28.0;
-    let icon_w = 58.0_f32;
-    let anchor_w = 132.0_f32;
-    let opacity_w = 166.0_f32;
-
-    let push_right = |rx: &mut f32, w: f32| -> Rect {
-        let rect = Rect::new(*rx - w, PILL_Y, w, PILL_H);
-        *rx = rect.x - gap;
-        rect
+    let divider = if mon_count > 0 {
+        let d = Rect::new(x - mon_gap + 7.5, cy - 16.0, 1.5, 32.0);
+        x = d.right() + 7.0;
+        Some(d)
+    } else if state.loading {
+        x += 36.0;
+        None
+    } else {
+        None
     };
 
-    let close_rect = push_right(&mut rx, icon_w);
-    let kbd_rect = push_right(&mut rx, icon_w);
-    let recenter_rect = push_right(&mut rx, icon_w);
-    let anchor_rect = push_right(&mut rx, anchor_w);
-    rx -= 12.0; // Space for hairline divider between right group and display controls.
-    let opacity_rect = push_right(&mut rx, opacity_w);
-    let size_up_rect = push_right(&mut rx, icon_w);
-    let size_down_rect = push_right(&mut rx, icon_w);
-    let curve_rect = push_right(&mut rx, icon_w);
-    let lock_rect = push_right(&mut rx, icon_w);
-    let rotate_rect = push_right(&mut rx, icon_w);
+    let anchor_valve = Rect::new(x, cy - 24.0, anchor_w, 48.0);
+    let opacity_slider = Rect::new(anchor_valve.right() + ctrl_gap, cy - 24.0, opacity_w, 48.0);
+    let screen_valve = Rect::new(opacity_slider.right() + ctrl_gap, cy - 24.0, screen_w, 48.0);
 
-    entries.push(LayoutEntry {
-        rect: rotate_rect,
-        action: ToolbarAction::ToggleRotate,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Rotate,
-            active: state.rotating,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: lock_rect,
-        action: ToolbarAction::ToggleLock,
-        visual: EntryVisual::IconButton {
-            icon: if state.locked {
+    // Hover-only Drawer 1: Anclaje (World / Head / Hand)
+    let full_aw = FULL_AW;
+    let full_ax = (anchor_valve.center().x - full_aw * 0.5)
+        .clamp(24.0, TOOLBAR_WIDTH as f32 - 24.0 - full_aw);
+    let aw = 76.0 + (full_aw - 76.0) * ao;
+    let ah = 24.0 + (DRAWER_H - 24.0) * ao;
+    let target_acx = full_ax + full_aw * 0.5;
+    let acx = anchor_valve.center().x + (target_acx - anchor_valve.center().x) * ao;
+    let ay = (rail_y + 18.0) + (DRAWER_Y + y_shift - (rail_y + 18.0)) * ao;
+    let anchor_drawer = Rect::new(acx - aw * 0.5, ay, aw, ah);
+    let anchor_neck = (Point::new(anchor_valve.center().x, rail_y - 8.0), 16.0 * ao);
+
+    let mut ax = acx - full_aw * 0.5 + 14.0;
+    let a_item_y = anchor_drawer.y + (anchor_drawer.h - 44.0) * 0.5;
+    let mut a_rects = [Rect::default(); 3];
+    for (i, w) in [122.0_f32, 122.0, 124.0].into_iter().enumerate() {
+        a_rects[i] = Rect::new(ax, a_item_y, w, 44.0);
+        ax += w + 6.0;
+    }
+    let anchor_items = [
+        (a_rects[0], DesktopAnchorMode::World),
+        (a_rects[1], DesktopAnchorMode::Head),
+        (a_rects[2], DesktopAnchorMode::Hand),
+    ];
+    let bx1 = anchor_valve.x.max(anchor_drawer.x) - 10.0;
+    let bx2 = anchor_valve.right().min(anchor_drawer.right()) + 10.0;
+    let anchor_bridge = Rect::new(
+        bx1,
+        anchor_drawer.bottom() - 8.0,
+        (bx2 - bx1).max(anchor_valve.w),
+        (anchor_valve.y + 10.0) - (anchor_drawer.bottom() - 8.0),
+    );
+
+    // Hover-only Drawer 2: Pantalla (Rotar / Bloquear / Curvar)
+    let full_sw = FULL_SW;
+    let full_sx = (screen_valve.center().x - full_sw * 0.5)
+        .clamp(24.0, TOOLBAR_WIDTH as f32 - 24.0 - full_sw);
+    let sw = 76.0 + (full_sw - 76.0) * so;
+    let sh = 24.0 + (DRAWER_H - 24.0) * so;
+    let target_scx = full_sx + full_sw * 0.5;
+    let scx = screen_valve.center().x + (target_scx - screen_valve.center().x) * so;
+    let sy = (rail_y + 18.0) + (DRAWER_Y + y_shift - (rail_y + 18.0)) * so;
+    let screen_drawer = Rect::new(scx - sw * 0.5, sy, sw, sh);
+    let screen_neck = (Point::new(screen_valve.center().x, rail_y - 8.0), 16.0 * so);
+
+    let mut sx = scx - full_sw * 0.5 + 14.0;
+    let s_item_y = screen_drawer.y + (screen_drawer.h - 44.0) * 0.5;
+    let mut s_rects = [Rect::default(); 3];
+    for (i, w) in [124.0_f32, 150.0, 132.0].into_iter().enumerate() {
+        s_rects[i] = Rect::new(sx, s_item_y, w, 44.0);
+        sx += w + 6.0;
+    }
+    let screen_items = [
+        (
+            s_rects[0],
+            ToolbarAction::ToggleRotate,
+            Icon::Rotate,
+            TextId::ToolbarRotate,
+            state.rotating,
+        ),
+        (
+            s_rects[1],
+            ToolbarAction::ToggleLock,
+            if state.locked {
                 Icon::Lock
             } else {
                 Icon::Unlock
             },
-            active: state.locked,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: curve_rect,
-        action: ToolbarAction::ToggleCurve,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Curve,
-            active: state.curved,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: size_down_rect,
-        action: ToolbarAction::SizeDown,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Minus,
-            active: false,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: size_up_rect,
-        action: ToolbarAction::SizeUp,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Plus,
-            active: false,
-            danger: false,
-        },
-    });
-    let track = Rect::new(
-        opacity_rect.x + 42.0,
-        opacity_rect.center().y - 6.0,
-        opacity_rect.w - 60.0,
-        12.0,
+            TextId::ToolbarLock,
+            state.locked,
+        ),
+        (
+            s_rects[2],
+            ToolbarAction::ToggleCurve,
+            Icon::Curve,
+            TextId::ToolbarCurve,
+            state.curved,
+        ),
+    ];
+    let sx1 = screen_valve.x.max(screen_drawer.x) - 10.0;
+    let sx2 = screen_valve.right().min(screen_drawer.right()) + 10.0;
+    let screen_bridge = Rect::new(
+        sx1,
+        screen_drawer.bottom() - 8.0,
+        (sx2 - sx1).max(screen_valve.w),
+        (screen_valve.y + 10.0) - (screen_drawer.bottom() - 8.0),
     );
-    entries.push(LayoutEntry {
-        rect: opacity_rect,
-        action: ToolbarAction::SetOpacity(state.opacity_pct),
-        visual: EntryVisual::OpacitySlider { track },
-    });
-    entries.push(LayoutEntry {
-        rect: anchor_rect,
-        action: ToolbarAction::CycleAnchor,
-        visual: EntryVisual::AnchorButton {
-            icon: state.anchor.icon(),
-            label: state.anchor.label_id(),
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: recenter_rect,
-        action: ToolbarAction::Recenter,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Recenter,
-            active: false,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: kbd_rect,
-        action: ToolbarAction::ToggleKeyboard,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Keyboard,
-            active: state.keyboard_open,
-            danger: false,
-        },
-    });
-    entries.push(LayoutEntry {
-        rect: close_rect,
-        action: ToolbarAction::Close,
-        visual: EntryVisual::IconButton {
-            icon: Icon::Close,
-            active: false,
-            danger: true,
-        },
-    });
 
-    entries
+    ToolbarGeometry {
+        rail,
+        lens,
+        divider,
+        close_center,
+        monitors,
+        anchor_valve,
+        opacity_slider,
+        screen_valve,
+        anchor_drawer,
+        anchor_neck,
+        anchor_items,
+        anchor_bridge,
+        screen_drawer,
+        screen_neck,
+        screen_items,
+        screen_bridge,
+    }
+}
+
+pub(crate) fn opacity_from_x_frame(
+    state: &ToolbarState,
+    frame: ToolbarPresenceFrame,
+    x: f32,
+) -> u8 {
+    opacity_from_x_floats(state, frame.reveal, frame.anchor, frame.screen, x)
+}
+
+fn opacity_from_x_floats(state: &ToolbarState, reveal: f32, ao: f32, so: f32, x: f32) -> u8 {
+    let slider = geometry_for_floats(state, reveal, ao, so).opacity_slider;
+    let t = ((x - slider.x) / slider.w.max(1.0)).clamp(0.0, 1.0);
+    let raw = 25.0 + t * 75.0;
+    ((raw / 5.0).round() * 5.0).clamp(25.0, 100.0) as u8
+}
+
+/// Whether `(x, y)` lies over any visible part of the active toolbar (rail,
+/// close drop, or an open drawer + its hover bridge) so empty sky does not
+/// swallow clicks onto the desktop behind it.
+#[cfg(test)]
+pub(crate) fn pointer_hits_surface(state: &ToolbarState, x: f32, y: f32) -> bool {
+    if state.reveal_step == 0 {
+        return false;
+    }
+    let reveal = f32::from(state.reveal_step.min(REVEAL_STEPS)) / f32::from(REVEAL_STEPS);
+    let ao = f32::from(state.anchor_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    let so = f32::from(state.screen_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    pointer_hits_surface_floats(state, reveal, ao, so, x, y)
+}
+
+pub(crate) fn pointer_hits_surface_frame(
+    state: &ToolbarState,
+    frame: ToolbarPresenceFrame,
+    x: f32,
+    y: f32,
+) -> bool {
+    if !frame.accepts_input {
+        return false;
+    }
+    pointer_hits_surface_floats(state, frame.reveal, frame.anchor, frame.screen, x, y)
+}
+
+fn pointer_hits_surface_floats(
+    state: &ToolbarState,
+    reveal: f32,
+    ao: f32,
+    so: f32,
+    x: f32,
+    y: f32,
+) -> bool {
+    if reveal < TOOLBAR_INPUT_THRESHOLD {
+        return false;
+    }
+    let pt = Point::new(x, y);
+    let g = geometry_for_floats(state, reveal, ao, so);
+    if g.rail.contains(pt)
+        || (pt.x - g.close_center.x).hypot(pt.y - g.close_center.y) <= CLOSE_R + 4.0
+    {
+        return true;
+    }
+    if ao >= 0.30 && (g.anchor_drawer.contains(pt) || g.anchor_bridge.contains(pt)) {
+        return true;
+    }
+    if so >= 0.30 && (g.screen_drawer.contains(pt) || g.screen_bridge.contains(pt)) {
+        return true;
+    }
+    false
 }
 
 /// Hit-tests `(x, y)` in `[0..TOOLBAR_WIDTH, 0..TOOLBAR_HEIGHT]` pixels.
-pub(crate) fn hit_test(state: &ToolbarState, x: f32, y: f32) -> Option<ToolbarAction> {
+#[cfg(test)]
+pub(crate) fn hit_test(state: &ToolbarState, x: f32, y: f32) -> Option<ToolbarHover> {
+    if state.reveal_step == 0 {
+        return None;
+    }
+    let reveal = f32::from(state.reveal_step.min(REVEAL_STEPS)) / f32::from(REVEAL_STEPS);
+    let ao = f32::from(state.anchor_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    let so = f32::from(state.screen_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    hit_test_floats(state, reveal, ao, so, x, y)
+}
+
+pub(crate) fn hit_test_frame(
+    state: &ToolbarState,
+    frame: ToolbarPresenceFrame,
+    x: f32,
+    y: f32,
+) -> Option<ToolbarHover> {
+    if !frame.accepts_input {
+        return None;
+    }
+    hit_test_floats(state, frame.reveal, frame.anchor, frame.screen, x, y)
+}
+
+fn hit_test_floats(
+    state: &ToolbarState,
+    reveal: f32,
+    ao: f32,
+    so: f32,
+    x: f32,
+    y: f32,
+) -> Option<ToolbarHover> {
+    if reveal < TOOLBAR_INPUT_THRESHOLD {
+        return None;
+    }
     let pt = Point::new(x, y);
-    for entry in layout_entries(state) {
-        if entry.rect.contains(pt) {
-            if let EntryVisual::OpacitySlider { track } = entry.visual {
-                let t = ((x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
-                let pct = (25.0 + t * 75.0).round().clamp(25.0, 100.0) as u8;
-                return Some(ToolbarAction::SetOpacity(pct));
+    let g = geometry_for_floats(state, reveal, ao, so);
+
+    // Open Drawer 1 (`Anclaje`) options + bridge corridor.
+    if ao >= 0.30 {
+        if g.anchor_drawer.contains(pt) {
+            for (rect, mode) in g.anchor_items {
+                if rect.contains(pt) {
+                    return Some(ToolbarHover::Action(ToolbarAction::SetAnchor(mode)));
+                }
             }
-            return Some(entry.action);
+            return Some(ToolbarHover::AnchorBridge);
+        }
+        if g.anchor_bridge.contains(pt) {
+            return Some(ToolbarHover::AnchorBridge);
         }
     }
+
+    // Open Drawer 2 (`Pantalla`) options + bridge corridor.
+    if so >= 0.30 {
+        if g.screen_drawer.contains(pt) {
+            for (rect, action, _, _, _) in g.screen_items {
+                if rect.contains(pt) {
+                    return Some(ToolbarHover::Action(action));
+                }
+            }
+            return Some(ToolbarHover::ScreenBridge);
+        }
+        if g.screen_bridge.contains(pt) {
+            return Some(ToolbarHover::ScreenBridge);
+        }
+    }
+
+    // Detached Close drop.
+    if (pt.x - g.close_center.x).hypot(pt.y - g.close_center.y) <= CLOSE_R {
+        return Some(ToolbarHover::Action(ToolbarAction::Close));
+    }
+
+    // Main Valve Rail controls.
+    for (rect, id, _, _) in g.monitors {
+        if rect.contains(pt) {
+            return Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(id)));
+        }
+    }
+    if g.anchor_valve.contains(pt) {
+        return Some(ToolbarHover::AnchorValve);
+    }
+    if g.opacity_slider.contains(pt) {
+        return Some(ToolbarHover::Action(ToolbarAction::SetOpacity(
+            opacity_from_x_floats(state, reveal, ao, so, x),
+        )));
+    }
+    if g.screen_valve.contains(pt) {
+        return Some(ToolbarHover::ScreenValve);
+    }
+
     None
 }
 
-/// Paints the «Rocío / Nácar» frosted glass capsule toolbar canvas.
+/// Paints the static sprites (`1120 × 240`), builds the GPU [`GooScene`],
+/// and provides the fast CPU fallback [`paint`].
+fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f32, color: Color) {
+    if fill_w <= 0.5 || rect.is_empty() {
+        return;
+    }
+    let clip_rect = Rect::new(rect.x, rect.y, fill_w.clamp(0.0, rect.w), rect.h);
+    let prev = canvas.set_clip(clip_rect.intersect(canvas.clip()));
+    canvas.fill_rounded_rect(rect, radius, color);
+    canvas.set_clip(prev);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rail_contents(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    state: &ToolbarState,
+    lens: Rect,
+    divider: Option<Rect>,
+    monitors: &[(Rect, u32, usize, bool)],
+    anchor_valve: Rect,
+    opacity_slider: Rect,
+    screen_valve: Rect,
+    ao_open: bool,
+    so_open: bool,
+) {
+    let theme = state.appearance.theme();
+    let plate = state.appearance.lens_plate();
+    canvas.fill_rounded_rect(lens, lens.h * 0.5, plate);
+    canvas.stroke_rounded_rect(lens, lens.h * 0.5, 1.5, theme.liquid_rim.with_alpha(95));
+
+    if let Some(div) = divider {
+        canvas.fill_rounded_rect(div, 0.75, theme.border.with_alpha(115));
+    }
+
+    for (rect, id, num, active) in monitors {
+        let hovered =
+            state.hovered == Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(*id)));
+        let radius = rect.h * 0.5;
+        let bg = if *active {
+            theme.accent
+        } else if hovered {
+            theme.surface_active
+        } else {
+            theme.surface_hover
+        };
+        canvas.fill_rounded_rect(*rect, radius, bg);
+        if hovered && !*active {
+            canvas.stroke_rounded_rect(*rect, radius, 1.8, theme.accent);
+        }
+        let fg = if *active { theme.on_accent } else { theme.text };
+        let label = format!("{num}");
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(20.0, Weight::Bold, fg).tabular(),
+            *rect,
+            Align::Center,
+            &label,
+        );
+    }
+
+    if state.loading && monitors.is_empty() {
+        canvas.fill_circle(
+            Point::new(lens.x + 24.0, lens.center().y),
+            7.0,
+            theme.accent,
+        );
+    }
+
+    // Valve 1: Anclaje
+    {
+        let r = anchor_valve;
+        let rad = r.h * 0.5;
+        let active_hover = matches!(
+            state.hovered,
+            Some(ToolbarHover::AnchorValve | ToolbarHover::AnchorBridge)
+        ) || ao_open;
+        canvas.fill_rounded_rect(
+            r,
+            rad,
+            if active_hover {
+                theme.surface_active
+            } else {
+                theme.surface_hover
+            },
+        );
+        if active_hover {
+            canvas.stroke_rounded_rect(r, rad, 1.8, theme.accent);
+        }
+        draw_icon(
+            canvas,
+            state.anchor.icon(),
+            Point::new(r.x + 28.0, r.center().y),
+            24.0,
+            theme.accent_ink,
+        );
+        let style = TextStyle::new(18.0, Weight::Bold, theme.text);
+        let text = state.anchor.label_id().text(state.language);
+        let text_rect = Rect::new(r.x + 48.0, r.y, r.w - 60.0, r.h);
+        let fit = fonts.ellipsize(style, text, text_rect.w);
+        fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
+    }
+
+    // Center: Continuous Opacity pill slider
+    {
+        let r = opacity_slider;
+        let rad = r.h * 0.5;
+        let hovered = matches!(
+            state.hovered,
+            Some(ToolbarHover::Action(ToolbarAction::SetOpacity(_)))
+        );
+        let pct = state.opacity_pct.clamp(25, 100);
+        let frac = f32::from(pct - 25) / 75.0;
+        canvas.fill_rounded_rect(r, rad, theme.surface_hover);
+        fill_clipped_progress(canvas, r, rad, r.w * frac, theme.accent.with_alpha(95));
+        if hovered {
+            canvas.stroke_rounded_rect(r, rad, 1.8, theme.accent);
+        }
+        let label = format!("Op {pct}%");
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(17.5, Weight::Bold, theme.text).tabular(),
+            r,
+            Align::Center,
+            &label,
+        );
+    }
+
+    // Valve 2: Pantalla + 3 status dots
+    {
+        let r = screen_valve;
+        let rad = r.h * 0.5;
+        let any_on = state.rotating || state.locked || state.curved;
+        let active_hover = matches!(
+            state.hovered,
+            Some(ToolbarHover::ScreenValve | ToolbarHover::ScreenBridge)
+        ) || so_open;
+        canvas.fill_rounded_rect(
+            r,
+            rad,
+            if active_hover {
+                theme.surface_active
+            } else {
+                theme.surface_hover
+            },
+        );
+        if active_hover || any_on {
+            canvas.stroke_rounded_rect(r, rad, 1.8, theme.accent);
+        }
+        draw_icon(
+            canvas,
+            Icon::Sliders,
+            Point::new(r.x + 26.0, r.center().y),
+            22.0,
+            theme.accent_ink,
+        );
+        let style = TextStyle::new(17.5, Weight::Bold, theme.text);
+        let text = TextId::ToolbarScreen.text(state.language);
+        let text_rect = Rect::new(r.x + 42.0, r.y, 102.0, r.h);
+        let fit = fonts.ellipsize(style, text, text_rect.w);
+        fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
+
+        let dots_x0 = r.right() - 56.0;
+        for (i, on) in [state.rotating, state.locked, state.curved]
+            .into_iter()
+            .enumerate()
+        {
+            let col = if on {
+                theme.accent
+            } else {
+                theme.text_dim.with_alpha(150)
+            };
+            canvas.fill_circle(
+                Point::new(dots_x0 + i as f32 * 16.0, r.center().y),
+                5.0,
+                col,
+            );
+        }
+    }
+}
+
+fn paint_close_disc(canvas: &mut Canvas, state: &ToolbarState, center: Point) {
+    let theme = state.appearance.theme();
+    let plate = state.appearance.lens_plate();
+    let hovered = state.hovered == Some(ToolbarHover::Action(ToolbarAction::Close));
+    let r = CLOSE_R - 9.0;
+    if hovered {
+        canvas.fill_circle(center, r, theme.danger);
+        draw_icon(canvas, Icon::Close, center, 26.0, theme.on_danger);
+    } else {
+        canvas.fill_circle(center, r, plate);
+        draw_icon(canvas, Icon::Close, center, 26.0, theme.danger);
+    }
+}
+
+fn paint_anchor_drawer_contents(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    state: &ToolbarState,
+    a_plate: Rect,
+    items: &[(Rect, DesktopAnchorMode); 3],
+) {
+    let theme = state.appearance.theme();
+    let plate = state.appearance.lens_plate();
+    canvas.fill_rounded_rect(a_plate, a_plate.h * 0.5, plate);
+    canvas.stroke_rounded_rect(
+        a_plate,
+        a_plate.h * 0.5,
+        1.5,
+        theme.liquid_rim.with_alpha(95),
+    );
+    let prev_clip = canvas.set_clip(a_plate.intersect(canvas.clip()));
+    for (rect, mode) in items {
+        let on = state.anchor == *mode;
+        let hovered = state.hovered == Some(ToolbarHover::Action(ToolbarAction::SetAnchor(*mode)));
+        let rad = rect.h * 0.5;
+        let bg = if on {
+            theme.accent
+        } else if hovered {
+            theme.surface_active
+        } else {
+            theme.surface_hover
+        };
+        canvas.fill_rounded_rect(*rect, rad, bg);
+        if hovered && !on {
+            canvas.stroke_rounded_rect(*rect, rad, 1.8, theme.accent);
+        }
+        let ic_fg = if on {
+            theme.on_accent
+        } else {
+            theme.icon_on_lens
+        };
+        let txt_fg = if on { theme.on_accent } else { theme.text };
+        draw_icon(
+            canvas,
+            mode.icon(),
+            Point::new(rect.x + 24.0, rect.center().y),
+            21.0,
+            ic_fg,
+        );
+        let style = TextStyle::new(16.0, Weight::Bold, txt_fg);
+        let text = mode.label_id().text(state.language);
+        let text_rect = Rect::new(rect.x + 40.0, rect.y, rect.w - 48.0, rect.h);
+        let fit = fonts.ellipsize(style, text, text_rect.w);
+        fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
+    }
+    canvas.set_clip(prev_clip);
+}
+
+fn paint_screen_drawer_contents(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    state: &ToolbarState,
+    s_plate: Rect,
+    items: &[(Rect, ToolbarAction, Icon, TextId, bool); 3],
+) {
+    let theme = state.appearance.theme();
+    let plate = state.appearance.lens_plate();
+    canvas.fill_rounded_rect(s_plate, s_plate.h * 0.5, plate);
+    canvas.stroke_rounded_rect(
+        s_plate,
+        s_plate.h * 0.5,
+        1.5,
+        theme.liquid_rim.with_alpha(95),
+    );
+    let prev_clip = canvas.set_clip(s_plate.intersect(canvas.clip()));
+    for (rect, action, icon, label_id, on) in items {
+        let hovered = state.hovered == Some(ToolbarHover::Action(*action));
+        let rad = rect.h * 0.5;
+        let bg = if *on {
+            theme.accent
+        } else if hovered {
+            theme.surface_active
+        } else {
+            theme.surface_hover
+        };
+        canvas.fill_rounded_rect(*rect, rad, bg);
+        if hovered && !*on {
+            canvas.stroke_rounded_rect(*rect, rad, 1.8, theme.accent);
+        }
+        let ic_fg = if *on {
+            theme.on_accent
+        } else {
+            theme.icon_on_lens
+        };
+        let txt_fg = if *on { theme.on_accent } else { theme.text };
+        draw_icon(
+            canvas,
+            *icon,
+            Point::new(rect.x + 24.0, rect.center().y),
+            20.0,
+            ic_fg,
+        );
+        let style = TextStyle::new(16.0, Weight::Bold, txt_fg);
+        let text = label_id.text(state.language);
+        let text_rect = Rect::new(rect.x + 40.0, rect.y, rect.w - 48.0, rect.h);
+        let fit = fonts.ellipsize(style, text, text_rect.w);
+        fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
+    }
+    canvas.set_clip(prev_clip);
+}
+
+/// Paints the static sprite atlas (`1120 × 240`) for the GPU `GOO_TOOLBAR` layer.
+pub(crate) fn paint_atlas(
+    fonts: &mut Fonts,
+    atlas_state: &ToolbarAtlasState,
+) -> (Canvas, ToolbarAtlasLayout) {
+    let state = ToolbarState::from(atlas_state);
+    let g = geometry_for_floats(&state, 1.0, 1.0, 1.0);
+    let mut canvas = Canvas::new(TOOLBAR_ATLAS_SIZE.0, TOOLBAR_ATLAS_SIZE.1);
+
+    let shift_rect = |r: Rect, dx: f32, dy: f32| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+    let r_dx = 2.0 - g.lens.x;
+    let r_dy = 2.0 - g.lens.y;
+    let a_lens = shift_rect(g.lens, r_dx, r_dy);
+    let a_div = g.divider.map(|d| shift_rect(d, r_dx, r_dy));
+    let a_mons: Vec<(Rect, u32, usize, bool)> = g
+        .monitors
+        .iter()
+        .map(|(r, id, n, on)| (shift_rect(*r, r_dx, r_dy), *id, *n, *on))
+        .collect();
+    let ao_open = matches!(
+        state.hovered,
+        Some(
+            ToolbarHover::AnchorValve
+                | ToolbarHover::AnchorBridge
+                | ToolbarHover::Action(ToolbarAction::SetAnchor(_))
+        )
+    );
+    let so_open = matches!(
+        state.hovered,
+        Some(
+            ToolbarHover::ScreenValve
+                | ToolbarHover::ScreenBridge
+                | ToolbarHover::Action(
+                    ToolbarAction::ToggleRotate
+                        | ToolbarAction::ToggleLock
+                        | ToolbarAction::ToggleCurve
+                )
+        )
+    );
+    paint_rail_contents(
+        &mut canvas,
+        fonts,
+        &state,
+        a_lens,
+        a_div,
+        &a_mons,
+        shift_rect(g.anchor_valve, r_dx, r_dy),
+        shift_rect(g.opacity_slider, r_dx, r_dy),
+        shift_rect(g.screen_valve, r_dx, r_dy),
+        ao_open,
+        so_open,
+    );
+    let rail_lens_sprite = Rect::new(0.0, 0.0, a_lens.w + 4.0, a_lens.h + 4.0);
+
+    let close_c = Point::new(1074.0, 32.0);
+    paint_close_disc(&mut canvas, &state, close_c);
+    let close_disc_sprite = Rect::new(1042.0, 0.0, 64.0, 64.0);
+
+    let a_plate_orig = g.anchor_drawer.inset(8.0);
+    let adx = 2.0 - a_plate_orig.x;
+    let ady = 78.0 - a_plate_orig.y;
+    let a_plate = shift_rect(a_plate_orig, adx, ady);
+    let a_items = g.anchor_items.map(|(r, m)| (shift_rect(r, adx, ady), m));
+    paint_anchor_drawer_contents(&mut canvas, fonts, &state, a_plate, &a_items);
+    let anchor_sprite = Rect::new(0.0, 76.0, a_plate.w + 4.0, a_plate.h + 4.0);
+
+    let s_plate_orig = g.screen_drawer.inset(8.0);
+    let sdx = 2.0 - s_plate_orig.x;
+    let sdy = 146.0 - s_plate_orig.y;
+    let s_plate = shift_rect(s_plate_orig, sdx, sdy);
+    let s_items = g
+        .screen_items
+        .map(|(r, a, ic, t, on)| (shift_rect(r, sdx, sdy), a, ic, t, on));
+    paint_screen_drawer_contents(&mut canvas, fonts, &state, s_plate, &s_items);
+    let screen_sprite = Rect::new(0.0, 144.0, s_plate.w + 4.0, s_plate.h + 4.0);
+
+    let liquid = state.appearance.liquid();
+    let hairline_r = Rect::new(2.0, 216.0, 896.0, 5.0);
+    let hairline_paint = Gradient::linear(
+        Point::new(hairline_r.x, hairline_r.y),
+        Point::new(hairline_r.right(), hairline_r.y),
+        &liquid.rim,
+    );
+    canvas.fill_rounded_rect_paint(hairline_r, 2.5, hairline_paint);
+    let hairline_sprite = Rect::new(0.0, 214.0, 900.0, 9.0);
+
+    (
+        canvas,
+        ToolbarAtlasLayout {
+            rail_lens: rail_lens_sprite,
+            close_disc: close_disc_sprite,
+            anchor_drawer: anchor_sprite,
+            screen_drawer: screen_sprite,
+            hairline: hairline_sprite,
+        },
+    )
+}
+
+/// Builds the 72–120 FPS GPU `GooScene` for `GOO_TOOLBAR` from continuous spring progress.
+pub(crate) fn scene(
+    state: &ToolbarState,
+    layout: &ToolbarAtlasLayout,
+    frame: ToolbarPresenceFrame,
+) -> GooScene {
+    let r = frame.reveal.clamp(0.0, 1.04);
+    let ao = frame.anchor.clamp(0.0, 1.04);
+    let so = frame.screen.clamp(0.0, 1.04);
+    let liquid = state.appearance.liquid();
+    let mut field = GooField::new(14.0);
+
+    let g = geometry_for_floats(state, r, ao, so);
+    if r > 0.01 {
+        field.push(GooShape::rounded_rect(g.rail, RAIL_H * 0.5));
+        field.push(GooShape::circle(
+            g.close_center,
+            CLOSE_R * r.clamp(0.0, 1.04),
+        ));
+        if ao > 0.04 {
+            field.push(GooShape::circle(g.anchor_neck.0, g.anchor_neck.1));
+            field.push(GooShape::rounded_rect(
+                g.anchor_drawer,
+                (g.anchor_drawer.h * 0.5).max(8.0),
+            ));
+        }
+        if so > 0.04 {
+            field.push(GooShape::circle(g.screen_neck.0, g.screen_neck.1));
+            field.push(GooShape::rounded_rect(
+                g.screen_drawer,
+                (g.screen_drawer.h * 0.5).max(8.0),
+            ));
+        }
+    }
+
+    let mut scene = GooScene::new(field, liquid);
+    let hairline_op = (1.0 - r * 0.72).clamp(0.22, 1.0);
+    scene.push_sprite(
+        GooSprite::new(
+            layout.hairline,
+            Point::new(560.0, TOOLBAR_HEIGHT as f32 - 4.5),
+        )
+        .with_opacity(hairline_op),
+    );
+    if r > 0.01 {
+        let rail_op = (r / 0.22).clamp(0.0, 1.0);
+        scene.push_sprite(GooSprite::new(layout.rail_lens, g.lens.center()).with_opacity(rail_op));
+        let close_sc = r.clamp(0.05, 1.04);
+        scene.push_sprite(
+            GooSprite::new(layout.close_disc, g.close_center)
+                .sized(
+                    layout.close_disc.w * close_sc,
+                    layout.close_disc.h * close_sc,
+                )
+                .with_opacity(rail_op),
+        );
+        if ao > 0.06 {
+            let a_op = ((ao - 0.12) / 0.45).clamp(0.0, 1.0) * rail_op;
+            if a_op > 0.01 {
+                let a_plate = g.anchor_drawer.inset(8.0);
+                let sx = (a_plate.w / (FULL_AW - 16.0)).clamp(0.15, 1.04);
+                let sy = (a_plate.h / (DRAWER_H - 16.0)).clamp(0.15, 1.04);
+                scene.push_sprite(
+                    GooSprite::new(layout.anchor_drawer, g.anchor_drawer.center())
+                        .sized(layout.anchor_drawer.w * sx, layout.anchor_drawer.h * sy)
+                        .with_opacity(a_op),
+                );
+            }
+        }
+        if so > 0.06 {
+            let s_op = ((so - 0.12) / 0.45).clamp(0.0, 1.0) * rail_op;
+            if s_op > 0.01 {
+                let s_plate = g.screen_drawer.inset(8.0);
+                let sx = (s_plate.w / (FULL_SW - 16.0)).clamp(0.15, 1.04);
+                let sy = (s_plate.h / (DRAWER_H - 16.0)).clamp(0.15, 1.04);
+                scene.push_sprite(
+                    GooSprite::new(layout.screen_drawer, g.screen_drawer.center())
+                        .sized(layout.screen_drawer.w * sx, layout.screen_drawer.h * sy)
+                        .with_opacity(s_op),
+                );
+            }
+        }
+    }
+    scene
+}
+
+/// CPU fallback painter (used only when OpenXR compute `GooLayer` is unavailable).
 pub(crate) fn paint(fonts: &mut Fonts, state: &ToolbarState) -> Canvas {
     let mut canvas = Canvas::new(TOOLBAR_WIDTH, TOOLBAR_HEIGHT);
     let theme = state.appearance.theme();
+    let liquid = state.appearance.liquid();
+    let reveal = f32::from(state.reveal_step.min(REVEAL_STEPS)) / f32::from(REVEAL_STEPS);
 
-    // True capsule frosted plate with pearlescent liquid rim and subtle top sheen.
-    let shell = Rect::new(
-        8.0,
-        12.0,
-        TOOLBAR_WIDTH as f32 - 16.0,
-        TOOLBAR_HEIGHT as f32 - 24.0,
+    // Resting 5 px iridescent hairline along the top monitor bezel.
+    let hairline = Rect::new(112.0, TOOLBAR_HEIGHT as f32 - 7.0, 896.0, 5.0);
+    let hairline_alpha = ((1.0 - reveal * 0.72).clamp(0.18, 1.0) * 255.0).round() as u8;
+    let hairline_paint = Gradient::linear(
+        Point::new(hairline.x, hairline.y),
+        Point::new(hairline.right(), hairline.y),
+        &liquid.rim.map(|c| c.with_alpha(hairline_alpha)),
     );
-    let shell_radius = shell.h * 0.5;
-    canvas.fill_rounded_rect(shell, shell_radius, state.appearance.lens_plate());
-    canvas.stroke_rounded_rect(shell, shell_radius, 1.5, theme.liquid_rim.with_alpha(110));
-    let sheen = Rect::new(shell.x + 36.0, shell.y + 4.0, shell.w - 72.0, 2.5);
-    canvas.fill_rounded_rect(sheen, 1.25, Color::WHITE.with_alpha(55));
+    canvas.fill_rounded_rect_paint(hairline, 2.5, hairline_paint);
 
-    let entries = layout_entries(state);
-
-    // Unified sunken «Gota» pool behind the monitor chips on the left.
-    let monitor_count = state.monitors.len().min(MAX_VISIBLE_MONITORS);
-    if monitor_count > 0 {
-        let first = entries[0].rect;
-        let last = entries[monitor_count - 1].rect;
-        let pool = Rect::new(
-            first.x - 4.0,
-            first.y - 4.0,
-            last.right() - first.x + 8.0,
-            first.h + 8.0,
-        );
-        paint_pool(&mut canvas, &theme, pool, pool.h * 0.5);
-
-        let div_x = if state.loading {
-            pool.right() + 36.0
-        } else {
-            pool.right() + 14.0
-        };
-        if let Some(rotate_entry) = entries
-            .iter()
-            .find(|e| e.action == ToolbarAction::ToggleRotate)
-        {
-            if div_x + 12.0 < rotate_entry.rect.x {
-                canvas.fill_rounded_rect(
-                    Rect::new(div_x, shell.y + 20.0, 1.5, shell.h - 40.0),
-                    0.75,
-                    theme.border.with_alpha(105),
-                );
-            }
-        }
+    if state.reveal_step == 0 {
+        return canvas;
     }
 
-    // Subtle hairline divider before the right anchor / recenter / keyboard / close cluster.
-    if let Some(anchor_entry) = entries
-        .iter()
-        .find(|e| e.action == ToolbarAction::CycleAnchor)
-    {
-        canvas.fill_rounded_rect(
-            Rect::new(
-                anchor_entry.rect.x - 10.5,
-                shell.y + 20.0,
-                1.5,
-                shell.h - 40.0,
-            ),
-            0.75,
-            theme.border.with_alpha(105),
+    let g = geometry_for(state);
+    let ao = f32::from(state.anchor_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+    let so = f32::from(state.screen_step.min(DRAWER_STEPS)) / f32::from(DRAWER_STEPS);
+
+    super::rocio::paint_liquid(&mut canvas, &theme, g.rail, RAIL_H * 0.5);
+    let close_shell = Rect::new(
+        g.close_center.x - CLOSE_R,
+        g.close_center.y - CLOSE_R,
+        CLOSE_R * 2.0,
+        CLOSE_R * 2.0,
+    );
+    super::rocio::paint_liquid(&mut canvas, &theme, close_shell, CLOSE_R);
+    if ao > 0.04 {
+        super::rocio::paint_liquid(
+            &mut canvas,
+            &theme,
+            g.anchor_drawer,
+            (g.anchor_drawer.h * 0.5).max(8.0),
+        );
+    }
+    if so > 0.04 {
+        super::rocio::paint_liquid(
+            &mut canvas,
+            &theme,
+            g.screen_drawer,
+            (g.screen_drawer.h * 0.5).max(8.0),
         );
     }
 
-    for entry in entries {
-        let is_hovered = match (state.hovered, entry.action) {
-            (Some(ToolbarAction::SetOpacity(_)), ToolbarAction::SetOpacity(_)) => true,
-            (a, b) => a == Some(b),
-        };
-        let pill_radius = entry.rect.h * 0.5;
-
-        match entry.visual {
-            EntryVisual::MonitorChip { num, active } => {
-                let fg = if active {
-                    paint_liquid(&mut canvas, &theme, entry.rect, pill_radius);
-                    if is_hovered {
-                        canvas.fill_rounded_rect(
-                            entry.rect,
-                            pill_radius,
-                            Color::WHITE.with_alpha(28),
-                        );
-                    }
-                    theme.liquid_ink
-                } else if is_hovered {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.surface_hover);
-                    theme.text
-                } else {
-                    theme.text_dim
-                };
-                let label = format!("{num}");
-                let style = TextStyle::new(25.0, Weight::Bold, fg);
-                fonts.draw_in(&mut canvas, style, entry.rect, Align::Center, &label);
-            }
-            EntryVisual::IconButton {
-                icon,
-                active,
-                danger,
-            } => {
-                let fg = if active {
-                    paint_liquid(&mut canvas, &theme, entry.rect, pill_radius);
-                    if is_hovered {
-                        canvas.fill_rounded_rect(
-                            entry.rect,
-                            pill_radius,
-                            Color::WHITE.with_alpha(28),
-                        );
-                    }
-                    theme.liquid_ink
-                } else if danger && is_hovered {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.danger.with_alpha(215));
-                    theme.on_accent
-                } else if is_hovered {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.surface_hover);
-                    canvas.stroke_rounded_rect(
-                        entry.rect,
-                        pill_radius,
-                        1.5,
-                        theme.liquid_rim.with_alpha(160),
-                    );
-                    theme.text
-                } else {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.text.with_alpha(14));
-                    if danger {
-                        theme.danger
-                    } else {
-                        theme.text
-                    }
-                };
-                draw_icon(&mut canvas, icon, entry.rect.center(), 28.0, fg);
-            }
-            EntryVisual::OpacitySlider { track } => {
-                paint_pool(&mut canvas, &theme, entry.rect, pill_radius);
-                if is_hovered {
-                    canvas.stroke_rounded_rect(
-                        entry.rect,
-                        pill_radius,
-                        1.5,
-                        theme.liquid_rim.with_alpha(150),
-                    );
-                }
-                let icon_pos = Point::new(entry.rect.x + 22.0, entry.rect.center().y);
-                draw_icon(&mut canvas, Icon::Opacity, icon_pos, 22.0, theme.text);
-
-                paint_pool(&mut canvas, &theme, track, track.h * 0.5);
-                let frac = (f32::from(state.opacity_pct.clamp(25, 100)) - 25.0) / 75.0;
-                let fill_w = (track.w * frac).max(track.h).min(track.w);
-                let fill = Rect::new(track.x, track.y, fill_w, track.h);
-                paint_liquid(&mut canvas, &theme, fill, track.h * 0.5);
-
-                let thumb = Point::new(track.x + track.w * frac, track.center().y);
-                paint_knob(&mut canvas, &theme, thumb, 12.0);
-            }
-            EntryVisual::AnchorButton { icon, label } => {
-                let fg = if is_hovered {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.surface_hover);
-                    canvas.stroke_rounded_rect(
-                        entry.rect,
-                        pill_radius,
-                        1.5,
-                        theme.liquid_rim.with_alpha(160),
-                    );
-                    theme.text
-                } else {
-                    canvas.fill_rounded_rect(entry.rect, pill_radius, theme.text.with_alpha(14));
-                    theme.text
-                };
-                let icon_pos = Point::new(entry.rect.x + 28.0, entry.rect.center().y);
-                draw_icon(&mut canvas, icon, icon_pos, 23.0, fg);
-                let text_rect = Rect::new(
-                    entry.rect.x + 48.0,
-                    entry.rect.y,
-                    entry.rect.w - 58.0,
-                    entry.rect.h,
-                );
-                let style = TextStyle::new(19.0, Weight::Bold, fg);
-                fonts.draw_in(
-                    &mut canvas,
-                    style,
-                    text_rect,
-                    Align::Start,
-                    label.text(state.language),
-                );
-            }
-        }
+    paint_rail_contents(
+        &mut canvas,
+        fonts,
+        state,
+        g.lens,
+        g.divider,
+        &g.monitors,
+        g.anchor_valve,
+        g.opacity_slider,
+        g.screen_valve,
+        state.anchor_step >= 4,
+        state.screen_step >= 4,
+    );
+    paint_close_disc(&mut canvas, state, g.close_center);
+    if state.anchor_step >= 4 && ((ao - 0.25) / 0.65).clamp(0.0, 1.0) > 0.05 {
+        paint_anchor_drawer_contents(
+            &mut canvas,
+            fonts,
+            state,
+            g.anchor_drawer.inset(8.0),
+            &g.anchor_items,
+        );
     }
-
-    if state.loading {
-        let dot_x = 38.0 + (monitor_count as f32) * 66.0;
-        if dot_x < 400.0 {
-            let badge = Rect::new(dot_x, PILL_Y + 23.0, 22.0, 22.0);
-            canvas.fill_circle(badge.center(), 7.0, theme.accent);
-        }
+    if state.screen_step >= 4 && ((so - 0.25) / 0.65).clamp(0.0, 1.0) > 0.05 {
+        paint_screen_drawer_contents(
+            &mut canvas,
+            fonts,
+            state,
+            g.screen_drawer.inset(8.0),
+            &g.screen_items,
+        );
     }
 
     canvas
@@ -604,104 +1354,250 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_covers_monitors_buttons_and_opacity_range() {
-        let state = sample_state();
-        let entries = layout_entries(&state);
+    fn hit_test_covers_monitors_valves_opacity_and_hover_only_drawers() {
+        let mut state = sample_state();
+        let g = geometry_for(&state);
 
-        // Monitor 1 & Monitor 2 chips
+        // Monitor chips
         assert_eq!(
             hit_test(
                 &state,
-                entries[0].rect.center().x,
-                entries[0].rect.center().y
+                g.monitors[0].0.center().x,
+                g.monitors[0].0.center().y
             ),
-            Some(ToolbarAction::SelectMonitor(1))
+            Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(1)))
         );
         assert_eq!(
             hit_test(
                 &state,
-                entries[1].rect.center().x,
-                entries[1].rect.center().y
+                g.monitors[1].0.center().x,
+                g.monitors[1].0.center().y
             ),
-            Some(ToolbarAction::SelectMonitor(2))
+            Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(2)))
         );
 
-        // Lock, Curve, Close
-        for entry in &entries {
-            if !matches!(entry.action, ToolbarAction::SetOpacity(_)) {
-                assert_eq!(
-                    hit_test(&state, entry.rect.center().x, entry.rect.center().y),
-                    Some(entry.action)
-                );
-            }
-        }
+        // Hover-only valves
+        assert_eq!(
+            hit_test(&state, g.anchor_valve.center().x, g.anchor_valve.center().y),
+            Some(ToolbarHover::AnchorValve)
+        );
+        assert_eq!(
+            hit_test(&state, g.screen_valve.center().x, g.screen_valve.center().y),
+            Some(ToolbarHover::ScreenValve)
+        );
+
+        // Close button
+        assert_eq!(
+            hit_test(&state, g.close_center.x, g.close_center.y),
+            Some(ToolbarHover::Action(ToolbarAction::Close))
+        );
 
         // Opacity slider left -> 25%, right -> 100%
-        let slider = entries
-            .iter()
-            .find(|e| matches!(e.action, ToolbarAction::SetOpacity(_)))
-            .unwrap();
-        let EntryVisual::OpacitySlider { track } = slider.visual else {
-            panic!("expected slider");
-        };
         assert_eq!(
-            hit_test(&state, track.x, track.center().y),
-            Some(ToolbarAction::SetOpacity(25))
+            hit_test(
+                &state,
+                g.opacity_slider.x + 1.0,
+                g.opacity_slider.center().y
+            ),
+            Some(ToolbarHover::Action(ToolbarAction::SetOpacity(25)))
         );
         assert_eq!(
-            hit_test(&state, track.right(), track.center().y),
-            Some(ToolbarAction::SetOpacity(100))
+            hit_test(
+                &state,
+                g.opacity_slider.right() - 1.0,
+                g.opacity_slider.center().y
+            ),
+            Some(ToolbarHover::Action(ToolbarAction::SetOpacity(100)))
         );
+
+        // Open Anclaje drawer exposes World / Head / Hand + hover bridge
+        state.anchor_step = DRAWER_STEPS;
+        let g_open = geometry_for(&state);
+        for (i, mode) in DesktopAnchorMode::ALL.into_iter().enumerate() {
+            assert_eq!(
+                hit_test(
+                    &state,
+                    g_open.anchor_items[i].0.center().x,
+                    g_open.anchor_items[i].0.center().y
+                ),
+                Some(ToolbarHover::Action(ToolbarAction::SetAnchor(mode)))
+            );
+        }
+        assert!(pointer_hits_surface(
+            &state,
+            g_open.anchor_bridge.center().x,
+            g_open.anchor_bridge.center().y
+        ));
+
+        // Open Pantalla drawer exposes Rotar / Bloquear / Curvar
+        state.anchor_step = 0;
+        state.screen_step = DRAWER_STEPS;
+        let g_scr = geometry_for(&state);
+        assert_eq!(
+            hit_test(
+                &state,
+                g_scr.screen_items[0].0.center().x,
+                g_scr.screen_items[0].0.center().y
+            ),
+            Some(ToolbarHover::Action(ToolbarAction::ToggleRotate))
+        );
+        assert_eq!(
+            hit_test(
+                &state,
+                g_scr.screen_items[1].0.center().x,
+                g_scr.screen_items[1].0.center().y
+            ),
+            Some(ToolbarHover::Action(ToolbarAction::ToggleLock))
+        );
+        assert_eq!(
+            hit_test(
+                &state,
+                g_scr.screen_items[2].0.center().x,
+                g_scr.screen_items[2].0.center().y
+            ),
+            Some(ToolbarHover::Action(ToolbarAction::ToggleCurve))
+        );
+
+        // Retracted hairline only: no hit targets and sky does not swallow clicks
+        state.reveal_step = 0;
+        state.screen_step = 0;
+        assert_eq!(hit_test(&state, 560.0, 219.0), None);
+        assert!(!pointer_hits_surface(&state, 560.0, 219.0));
     }
 
     #[test]
-    fn anchor_mode_cycles_cleanly() {
-        assert_eq!(DesktopAnchorMode::World.next(), DesktopAnchorMode::Head);
-        assert_eq!(DesktopAnchorMode::Head.next(), DesktopAnchorMode::Hand);
-        assert_eq!(DesktopAnchorMode::Hand.next(), DesktopAnchorMode::World);
-    }
-
-    #[test]
-    fn toolbar_presence_auto_hides_after_idle_and_reveals_on_hover() {
+    fn retractable_toolbar_and_hover_only_drawers_respect_grace_and_mutual_exclusion() {
         let mut presence = ToolbarPresence::new();
         presence.on_desktop_opened();
+        let mut now = 1.0;
 
-        // Remains visible during initial grace window even when idle.
-        let opened = presence.step(false, 1.0);
+        // Remains open during initial grace window even when idle.
+        now += 1.0;
+        let opened = presence.step(false, false, false, 1.0, now);
         assert!(opened.visible);
         assert!(opened.accepts_input);
+        assert_eq!(opened.reveal_step, REVEAL_STEPS);
 
-        // Once grace window expires, slides and fades out smoothly.
-        let hidden = presence.step(false, 2.0);
-        assert!(!hidden.visible);
-        assert!(!hidden.accepts_input);
+        // Once grace window expires, retracts to resting hairline (`reveal == 0`).
+        now += 2.0;
+        let _ = presence.step(false, false, false, 2.0, now);
+        now += 1.0;
+        let retracted = presence.step(false, false, false, 1.0, now);
+        assert!(retracted.visible, "hairline stays visible");
+        assert!(!retracted.accepts_input);
+        assert_eq!(retracted.reveal_step, 0);
 
-        // Hovering brings it back quickly.
-        let revealed = presence.step(true, TOOLBAR_SHOW_DURATION_S);
-        assert!(revealed.visible);
+        // Top-zone hover glides bar open again smoothly.
+        now += 0.01;
+        let _ = presence.step(true, false, false, 0.01, now);
+        now += 0.6;
+        let revealed = presence.step(true, false, false, 0.6, now);
         assert!(revealed.accepts_input);
-        assert!((revealed.opacity - 1.0).abs() < 1e-4);
-        assert!((revealed.y_drop_m - 0.0).abs() < 1e-4);
+        assert_eq!(revealed.reveal_step, REVEAL_STEPS);
+
+        // Hovering Anclaje opens Anchor drawer smoothly while Screen stays closed.
+        now += 0.01;
+        let _ = presence.step(true, true, false, 0.01, now);
+        now += 0.6;
+        let anc = presence.step(true, true, false, 0.6, now);
+        assert_eq!(anc.anchor_step, DRAWER_STEPS);
+        assert_eq!(anc.screen_step, 0);
+
+        // Leaving keeps Anchor drawer open during 220 ms grace window, then closes it.
+        now += 0.10;
+        let grace = presence.step(true, false, false, 0.10, now);
+        assert_eq!(grace.anchor_step, DRAWER_STEPS);
+        now += 0.25;
+        let _ = presence.step(true, false, false, 0.25, now);
+        now += 0.6;
+        let closed = presence.step(true, false, false, 0.6, now);
+        assert_eq!(closed.anchor_step, 0);
+
+        // Hovering Pantalla while Anchor was open closes Anchor immediately.
+        now += 0.01;
+        let _ = presence.step(true, true, false, 0.01, now);
+        now += 0.5;
+        let _ = presence.step(true, true, false, 0.5, now);
+        now += 0.01;
+        let _ = presence.step(true, false, true, 0.01, now);
+        now += 0.6;
+        let switched = presence.step(true, false, true, 0.6, now);
+        assert_eq!(switched.screen_step, DRAWER_STEPS);
+        assert_eq!(switched.anchor_step, 0);
     }
 
     #[test]
-    fn toolbar_paints_cleanly_in_every_appearance() {
+    fn gpu_scene_renders_cleanly_at_rest_and_across_drawers() {
+        let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
+        let atlas_state = sample_state().atlas_state();
+        let (atlas, layout) = paint_atlas(&mut fonts, &atlas_state);
+        assert!(layout.rail_lens.right() < layout.close_disc.x);
+
+        let full = ToolbarState {
+            reveal_step: REVEAL_STEPS,
+            anchor_step: DRAWER_STEPS,
+            ..sample_state()
+        };
+        let s = scene(
+            &full,
+            &layout,
+            ToolbarPresenceFrame {
+                reveal: 1.0,
+                anchor: 1.0,
+                screen: 0.0,
+                reveal_step: REVEAL_STEPS,
+                anchor_step: DRAWER_STEPS,
+                screen_step: 0,
+                visible: true,
+                accepts_input: true,
+            },
+        );
+        let mut canvas = Canvas::new(TOOLBAR_WIDTH, TOOLBAR_HEIGHT);
+        canvas.goo_scene(&s, &atlas);
+        assert!(canvas.pixel(500, 164)[3] > 0, "GPU scene rail empty");
+        assert!(canvas.pixel(360, 54)[3] > 0, "GPU scene drawer empty");
+    }
+
+    #[test]
+    fn toolbar_paints_cleanly_in_every_appearance_open_and_retracted() {
         for appearance in Appearance::ALL {
             let mut fonts = Fonts::with_set(appearance.font_category().set()).unwrap();
+            let retracted = ToolbarState {
+                monitors: vec![(1, "HDMI-A-1".into())],
+                reveal_step: 0,
+                appearance,
+                ..ToolbarState::default()
+            };
+            let hairline_canvas = paint(&mut fonts, &retracted);
+            assert!(
+                hairline_canvas.pixel(560, 219)[3] > 0,
+                "{appearance:?} resting hairline missing"
+            );
+            assert_eq!(
+                hairline_canvas.pixel(560, 150)[3],
+                0,
+                "{appearance:?} retracted rail should be clipped cleanly"
+            );
+
             let state = ToolbarState {
                 monitors: vec![(1, "HDMI-A-1".into()), (2, "DP-1".into())],
                 active_source: Some(1),
                 rotating: true,
                 curved: true,
-                keyboard_open: true,
                 opacity_pct: 75,
-                hovered: Some(ToolbarAction::Close),
+                reveal_step: REVEAL_STEPS,
+                anchor_step: DRAWER_STEPS,
+                hovered: Some(ToolbarHover::Action(ToolbarAction::Close)),
                 appearance,
                 language: Language::Spanish,
                 ..ToolbarState::default()
             };
             let canvas = paint(&mut fonts, &state);
-            assert!(canvas.pixel(640, 64)[3] > 0, "{appearance:?} toolbar empty");
+            assert!(
+                canvas.pixel(500, 164)[3] > 0,
+                "{appearance:?} toolbar rail empty"
+            );
+            assert!(canvas.pixel(360, 54)[3] > 0, "{appearance:?} drawer empty");
             assert_eq!(
                 canvas.pixel(0, 0),
                 [0; 4],

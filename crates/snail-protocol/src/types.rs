@@ -226,9 +226,15 @@ impl CapabilityFlags {
     pub const DESKTOP_LAYER_V1: Self = Self(1 << 13);
     /// Endpoint sends or accepts virtual keyboard `KeyEvent` messages (`v0.11`, RFC-0009).
     pub const KEYBOARD_V1: Self = Self(1 << 14);
+    /// Endpoint controls the PC's estimated full-body trackers
+    /// (`BodyCommand`/`BodyStatus` and settings 24–28, `v0.16`).
+    pub const BODY_V1: Self = Self(1 << 15);
+    /// Endpoint controls the body source, SlimeVR and body proportions
+    /// (`TrackingCommand`/`TrackingStatus`/`BodyProportions`, settings 38–39,
+    /// `v0.17`).
+    pub const TRACKING_V1: Self = Self(1 << 20);
     /// Server keeps a clip replay buffer and an OBS mirror controlled with
     /// `ClipCommand`/`StreamersStatus` and settings 29–36 (`v0.12`, RFC-0010).
-    /// Bit 15 is left for the estimated body trackers (`BODY_V1`).
     pub const STREAMERS_V1: Self = Self(1 << 16);
     /// Headset sends the synthetic left-hand space drag bits
     /// (`touch_plus_buttons::SPACE_DRAG_HOLD` / `SPACE_DRAG_RESET`) in

@@ -16,6 +16,7 @@ use snail_local_ipc::{
 use snail_protocol::ControllerState;
 use snail_runtime::{RuntimeTracking, TrackingSink, TrackingSubmit};
 
+use crate::body::{BodyControl, BodyService};
 use crate::controller_guard::ControllerGuard;
 use crate::slimevr::SlimeVrInputHandle;
 use crate::socket_guard::{validate_private_socket_parent, OwnedSocketPath};
@@ -200,6 +201,7 @@ pub struct PoseInputTrackingSink {
     dynamic_generation: bool,
     last_session_id: Option<SessionId>,
     report: IpcTrackingReport,
+    body: Option<BodyService>,
     /// Setting 37 (`controller_safeguards`), shared with the settings applier.
     safeguards: Option<Arc<AtomicBool>>,
     guard: ControllerGuard,
@@ -217,11 +219,29 @@ impl PoseInputTrackingSink {
             dynamic_generation: false,
             last_session_id: None,
             report: IpcTrackingReport::default(),
+            body: None,
             safeguards: None,
             guard: ControllerGuard::new(),
             guard_epoch: Instant::now(),
             slimevr: None,
         }
+    }
+
+    /// Estimates body trackers from every published sample (Canal A v3).
+    pub fn with_body(mut self, control: Arc<BodyControl>) -> Self {
+        self.body = Some(BodyService::new(control));
+        self
+    }
+
+    /// Like [`Self::with_body`], publishing only while the estimator is the
+    /// active source of `gate` (tracking plan §1).
+    pub fn with_gated_body(
+        mut self,
+        control: Arc<BodyControl>,
+        gate: Arc<crate::body_source::BodySourceGate>,
+    ) -> Self {
+        self.body = Some(BodyService::new(control).with_gate(gate));
+        self
     }
 
     /// Streams live head + controller poses nonblockingly to a [`crate::slimevr::SlimeVrBridge`].
@@ -375,6 +395,9 @@ impl TrackingSink for PoseInputTrackingSink {
         {
             self.slot
                 .invalidate(InvalidationReason::SpatialMappingUnavailable);
+            if let Some(body) = &mut self.body {
+                body.on_clear();
+            }
             self.report.rejected = self.report.rejected.saturating_add(1);
             return TrackingSubmit::Unavailable;
         }
@@ -412,6 +435,9 @@ impl TrackingSink for PoseInputTrackingSink {
         match self.slot.try_publish_head(update) {
             Ok(_) => {
                 self.report.published = self.report.published.saturating_add(1);
+                if let Some(body) = &mut self.body {
+                    body.on_tracking(&tracking, &self.latest_controllers, &self.slot);
+                }
                 TrackingSubmit::Accepted
             }
             Err(SlotError::Busy) => {
@@ -421,6 +447,9 @@ impl TrackingSink for PoseInputTrackingSink {
             Err(_) => {
                 self.slot
                     .invalidate(InvalidationReason::SpatialMappingUnavailable);
+                if let Some(body) = &mut self.body {
+                    body.on_clear();
+                }
                 self.report.rejected = self.report.rejected.saturating_add(1);
                 TrackingSubmit::Unavailable
             }
@@ -434,6 +463,9 @@ impl TrackingSink for PoseInputTrackingSink {
             slimevr.clear();
         }
         self.slot.invalidate(InvalidationReason::TrackingExpired);
+        if let Some(body) = &mut self.body {
+            body.on_clear();
+        }
         self.report.clears = self.report.clears.saturating_add(1);
     }
 }
@@ -834,6 +866,99 @@ mod tests {
     }
 
     #[test]
+    fn v3_service_serves_estimated_body_trackers() {
+        let dir = TempDir::new("snailxr_v3_body", 0o700);
+        let sock = dir.0.join("pose_v3.sock");
+        let service = PoseInputIpcService::bind(&sock).expect("bind pose input service");
+        let control = Arc::new(BodyControl::new(Some(snail_body::BodyConfig::default())));
+        let mut sink = PoseInputTrackingSink::new(
+            service.slot(),
+            PoseSourceBinding {
+                source_space_id: 1,
+                generation: ReferenceSpaceGeneration::INITIAL,
+                spatial_transform_revision: 1,
+            },
+        )
+        .with_body(Arc::clone(&control));
+        let hs = |ns| TimestampNs::new(ClockDomain::Headset, ns);
+        let pc = |ns| TimestampNs::new(ClockDomain::Pc, ns);
+        let head = PoseSample {
+            pose: Pose {
+                position: [0.0, 1.6, 0.0],
+                ..Pose::IDENTITY
+            },
+            validity: PoseValidity {
+                position: PoseComponentState::Tracked,
+                orientation: PoseComponentState::Tracked,
+                linear_velocity_valid: false,
+                angular_velocity_valid: false,
+            },
+            predicted: false,
+        };
+        let make_rt = |seq: u32| {
+            let t = u64::from(seq) * 11_111_111;
+            RuntimeTracking {
+                session_id: SessionId::new(3),
+                sequence: seq,
+                source: TrackingSnapshot {
+                    observed_time: hs(t),
+                    pose_time: hs(t),
+                    target_display_time: hs(t),
+                    reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+                    head,
+                    controllers: [None, None],
+                },
+                received_at_pc: pc(t),
+                observed_at_pc: pc(t),
+                pose_time_pc: pc(t),
+                target_display_time_pc: pc(t),
+                mapping_revision: 1,
+                mapping_uncertainty: DurationNs::new(500_000),
+            }
+        };
+        for seq in 1..=30 {
+            assert_eq!(
+                sink.try_submit_tracking(make_rt(seq)),
+                TrackingSubmit::Accepted
+            );
+        }
+
+        let mut client =
+            PoseV2Client::connect_timeout(&sock, Duration::from_secs(1)).expect("connect v3");
+        let reply = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .expect("request v3");
+        let PoseReplyState::Updated(update) = reply.v2.head.state else {
+            panic!("unexpected head state: {:?}", reply.v2.head.state);
+        };
+        assert_eq!(reply.body.count, 6);
+        assert_eq!(reply.body.source_sequence, update.sequence);
+        assert_eq!(reply.body.pose_time_pc_ns, update.pose_time_pc.as_nanos());
+        let waist = reply
+            .body
+            .tracker(snail_local_ipc::body_roles::WAIST)
+            .unwrap();
+        assert!((0.8..1.2).contains(&waist.pose.position[1]), "{waist:?}");
+        // The same connection still answers v2 (old snail-vrclient).
+        let v2 = client
+            .request_latest_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .expect("request v2");
+        assert!(matches!(v2.head.state, PoseReplyState::Updated(_)));
+
+        control.set_config(None);
+        assert_eq!(
+            sink.try_submit_tracking(make_rt(31)),
+            TrackingSubmit::Accepted
+        );
+        let reply = client
+            .request_latest_v3_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .expect("request v3 after off");
+        assert_eq!(reply.body.count, 0);
+        drop(client);
+        let _ = service.shutdown();
+    }
+
+    #[test]
     fn dynamic_generation_accepts_recenter_advances_and_rejects_regressive_gen() {
         let dir = TempDir::new("snailxr_v2_dyn_gen", 0o700);
         let sock = dir.0.join("pose_v2.sock");
@@ -843,7 +968,8 @@ mod tests {
             generation: ReferenceSpaceGeneration::INITIAL,
             spatial_transform_revision: 1,
         };
-        let mut sink = PoseInputTrackingSink::new(service.slot(), binding).with_dynamic_generation();
+        let mut sink =
+            PoseInputTrackingSink::new(service.slot(), binding).with_dynamic_generation();
         let hs = |ns| TimestampNs::new(ClockDomain::Headset, ns);
         let pc = |ns| TimestampNs::new(ClockDomain::Pc, ns);
 
@@ -882,22 +1008,40 @@ mod tests {
             }
         };
 
-        assert_eq!(sink.try_submit_tracking(make_rt(1, 1)), TrackingSubmit::Accepted);
+        assert_eq!(
+            sink.try_submit_tracking(make_rt(1, 1)),
+            TrackingSubmit::Accepted
+        );
         // Meta recenter advances generation 1 -> 2 -> 3: must stay accepted!
-        assert_eq!(sink.try_submit_tracking(make_rt(2, 2)), TrackingSubmit::Accepted);
-        assert_eq!(sink.try_submit_tracking(make_rt(3, 3)), TrackingSubmit::Accepted);
+        assert_eq!(
+            sink.try_submit_tracking(make_rt(2, 2)),
+            TrackingSubmit::Accepted
+        );
+        assert_eq!(
+            sink.try_submit_tracking(make_rt(3, 3)),
+            TrackingSubmit::Accepted
+        );
         // Stale packet from older generation 2 must still be rejected.
-        assert_eq!(sink.try_submit_tracking(make_rt(4, 2)), TrackingSubmit::Unavailable);
+        assert_eq!(
+            sink.try_submit_tracking(make_rt(4, 2)),
+            TrackingSubmit::Unavailable
+        );
 
         // Reconnect with a new headset SessionId and a lower generation (e.g. 3 -> 2
         // after restarting or reinstalling the Quest app) must rebind and accept!
         let mut reconnected = make_rt(1, 2);
         reconnected.session_id = SessionId::new(2);
-        assert_eq!(sink.try_submit_tracking(reconnected), TrackingSubmit::Accepted);
+        assert_eq!(
+            sink.try_submit_tracking(reconnected),
+            TrackingSubmit::Accepted
+        );
         // Stale generation within the new session is still rejected.
         let mut stale_in_new = make_rt(2, 1);
         stale_in_new.session_id = SessionId::new(2);
-        assert_eq!(sink.try_submit_tracking(stale_in_new), TrackingSubmit::Unavailable);
+        assert_eq!(
+            sink.try_submit_tracking(stale_in_new),
+            TrackingSubmit::Unavailable
+        );
         let _ = service.shutdown();
     }
 }

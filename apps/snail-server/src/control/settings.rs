@@ -58,7 +58,17 @@ pub enum SettingKey {
     DesktopResolution = 22,
     /// Bitrate of the desktop video in kbit/s.
     DesktopBitrateKbps = 23,
-    // 24–28 are left for the estimated body trackers (`BODY_V1`).
+    /// Estimated full-body trackers: off, 3, 6 or 8. Listed only to
+    /// `BODY_V1` sessions (FBT plan, stage 5).
+    BodyTracking = 24,
+    /// Body height in cm; 0 derives it from the calibration.
+    BodyHeightCm = 25,
+    /// Body tracker smoothing in percent.
+    BodySmoothingPercent = 26,
+    /// Step length in percent of the natural one.
+    BodyStepLengthPercent = 27,
+    /// Sitting detection: auto, always sitting, never sitting.
+    BodySitMode = 28,
     /// Clip replay buffer on/off (RFC-0010). Listed only to STREAMERS_V1 sessions.
     ClipsEnabled = 29,
     /// Clip window (index into `snail_protocol::CLIP_SECONDS_OPTIONS`).
@@ -78,11 +88,15 @@ pub enum SettingKey {
     /// Hold controllers the headset loses sight of instead of letting the game
     /// extrapolate them (MB-4). No capability bit.
     ControllerSafeguards = 37,
+    /// Source of the body trackers: off, estimated or SlimeVR (tracking plan).
+    BodySource = 38,
+    /// Switch to SlimeVR when physical trackers appear.
+    BodyAutoReal = 39,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 36] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -103,6 +117,11 @@ impl SettingKey {
         Self::MicGainPercent,
         Self::DesktopResolution,
         Self::DesktopBitrateKbps,
+        Self::BodyTracking,
+        Self::BodyHeightCm,
+        Self::BodySmoothingPercent,
+        Self::BodyStepLengthPercent,
+        Self::BodySitMode,
         Self::ClipsEnabled,
         Self::ClipSeconds,
         Self::ClipQuality,
@@ -112,6 +131,8 @@ impl SettingKey {
         Self::SpectatorView,
         Self::ClipCodec,
         Self::ControllerSafeguards,
+        Self::BodySource,
+        Self::BodyAutoReal,
     ];
 
     /// Stable wire id.
@@ -148,6 +169,11 @@ impl SettingKey {
             Self::MicGainPercent => "mic_gain",
             Self::DesktopResolution => "desktop_resolution",
             Self::DesktopBitrateKbps => "desktop_bitrate_mbps",
+            Self::BodyTracking => "body_tracking",
+            Self::BodyHeightCm => "body_height_cm",
+            Self::BodySmoothingPercent => "body_smoothing",
+            Self::BodyStepLengthPercent => "body_step_length",
+            Self::BodySitMode => "body_sit_mode",
             Self::ClipsEnabled => "clips",
             Self::ClipSeconds => "clip_seconds",
             Self::ClipQuality => "clip_quality",
@@ -157,6 +183,8 @@ impl SettingKey {
             Self::SpectatorView => "spectator_view",
             Self::ClipCodec => "clip_codec",
             Self::ControllerSafeguards => "controller_safeguards",
+            Self::BodySource => "body_source",
+            Self::BodyAutoReal => "body_auto_real",
         }
     }
 
@@ -184,6 +212,11 @@ impl SettingKey {
             | Self::MicGainPercent
             | Self::DesktopResolution
             | Self::DesktopBitrateKbps
+            | Self::BodyTracking
+            | Self::BodyHeightCm
+            | Self::BodySmoothingPercent
+            | Self::BodyStepLengthPercent
+            | Self::BodySitMode => ApplyClass::Live,
             | Self::ClipsEnabled
             | Self::ClipSeconds
             | Self::ClipQuality
@@ -192,7 +225,9 @@ impl SettingKey {
             | Self::SpectatorResolution
             | Self::SpectatorView
             | Self::ClipCodec
-            | Self::ControllerSafeguards => ApplyClass::Live,
+            | Self::ControllerSafeguards
+            | Self::BodySource
+            | Self::BodyAutoReal => ApplyClass::Live,
             Self::EyeWidth | Self::EyeHeight | Self::RefreshHz => ApplyClass::RestartsStream,
             Self::Codec => ApplyClass::NextLaunch,
         }
@@ -409,6 +444,18 @@ pub fn desktop_resolution_height(index: u8) -> Option<u32> {
         .flatten()
 }
 
+/// Setting 24 choices, in wire order: tracker count or off.
+pub const BODY_TRACKING_OPTIONS: &[&str] = &["off", "3", "6", "8"];
+/// Setting 25 range: 0 (from calibration) or these bounds, in cm.
+pub const BODY_HEIGHT_CM_MIN: u32 = 120;
+pub const BODY_HEIGHT_CM_MAX: u32 = 220;
+/// Setting 27 bounds, percent.
+pub const BODY_STEP_LENGTH_PERCENT_MIN: u32 = 50;
+pub const BODY_STEP_LENGTH_PERCENT_MAX: u32 = 150;
+/// Setting 28 choices, in wire order.
+pub const BODY_SIT_MODE_OPTIONS: &[&str] = &["auto", "sitting", "standing"];
+/// Setting 38 choices, in wire order ([`crate::body_source::BodySource`]).
+pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr"];
 /// Setting 30 choices: the clip window in seconds.
 pub const CLIP_SECONDS_NAMES: &[&str] = &[
     "10", "15", "20", "30", "45", "60", "90", "120", "180", "240", "300",
@@ -520,10 +567,26 @@ pub struct ServerSettings {
     /// Index into [`DESKTOP_RESOLUTION_OPTIONS`].
     pub desktop_resolution: u8,
     pub desktop_bitrate_kbps: u32,
+    /// Tracker set of the estimator: index into [`BODY_TRACKING_OPTIONS`],
+    /// 1..=3 (an old `server.conf` may hold 0, read as six). Whether the
+    /// estimator runs at all is [`Self::body_source`].
+    pub body_tracking: u8,
+    /// 0 = from calibration.
+    pub body_height_cm: u16,
+    pub body_smoothing_percent: u16,
+    pub body_step_length_percent: u16,
+    /// Index into [`BODY_SIT_MODE_OPTIONS`].
+    pub body_sit_mode: u8,
     /// Clips and OBS mirror (settings 29–36), off by default.
     pub streamers: crate::streamers::StreamersSettings,
     /// Controller tracking-loss safeguards (setting 37), off by default.
     pub controller_safeguards: bool,
+    /// Who feeds the body trackers (setting 38), off by default.
+    pub body_source: crate::body_source::BodySource,
+    /// Switch to SlimeVR when physical trackers appear (setting 39), on by default.
+    pub body_auto_real: bool,
+    /// Estimator segments set by hand in the Tracking bubble (`tracking.conf`).
+    pub body_proportions: crate::body_proportions::BodyProportionsMm,
 }
 
 impl Default for ServerSettings {
@@ -551,8 +614,16 @@ impl Default for ServerSettings {
             mic_gain_percent: 100,
             desktop_resolution: 0,
             desktop_bitrate_kbps: DESKTOP_BITRATE_KBPS_DEFAULT,
+            body_tracking: 2,
+            body_height_cm: 0,
+            body_smoothing_percent: 50,
+            body_step_length_percent: 100,
+            body_sit_mode: 0,
             streamers: crate::streamers::StreamersSettings::default(),
             controller_safeguards: false,
+            body_source: crate::body_source::BodySource::Off,
+            body_auto_real: true,
+            body_proportions: crate::body_proportions::BodyProportionsMm([0; 11]),
         }
     }
 }
@@ -576,6 +647,44 @@ impl ServerSettings {
 
     pub const fn drs_max_mille(&self) -> u16 {
         self.drs_max_percent.saturating_mul(10)
+    }
+
+    /// Estimator settings, or `None` while body tracking is off.
+    /// Setting 24 as the wire shows it: the tracker set while the estimator
+    /// is the source, else 0 (off).
+    pub fn estimated_set(&self) -> u8 {
+        if self.body_source == crate::body_source::BodySource::Estimated {
+            match self.body_tracking {
+                1..=3 => self.body_tracking,
+                _ => 2,
+            }
+        } else {
+            0
+        }
+    }
+
+    pub fn body_config(&self) -> Option<snail_body::BodyConfig> {
+        if self.body_source != crate::body_source::BodySource::Estimated {
+            return None;
+        }
+        let trackers = match self.body_tracking {
+            1 => snail_body::TrackerSet::Three,
+            3 => snail_body::TrackerSet::Eight,
+            _ => snail_body::TrackerSet::Six,
+        };
+        Some(snail_body::BodyConfig {
+            trackers,
+            user_height_m: (self.body_height_cm != 0)
+                .then(|| f32::from(self.body_height_cm) / 100.0),
+            smoothing: f32::from(self.body_smoothing_percent.min(100)) / 100.0,
+            step_length_scale: f32::from(self.body_step_length_percent) / 100.0,
+            sit_mode: match self.body_sit_mode {
+                1 => snail_body::SitMode::ForceSitting,
+                2 => snail_body::SitMode::ForceStanding,
+                _ => snail_body::SitMode::Auto,
+            },
+            proportions: self.body_proportions.to_overrides(),
+        })
     }
 
     pub fn value(&self, key: SettingKey) -> SettingValue {
@@ -604,6 +713,15 @@ impl ServerSettings {
             SettingKey::MicGainPercent => SettingValue::U32(u32::from(self.mic_gain_percent)),
             SettingKey::DesktopResolution => SettingValue::Choice(self.desktop_resolution),
             SettingKey::DesktopBitrateKbps => SettingValue::U32(self.desktop_bitrate_kbps),
+            SettingKey::BodyTracking => SettingValue::Choice(self.estimated_set()),
+            SettingKey::BodyHeightCm => SettingValue::U32(u32::from(self.body_height_cm)),
+            SettingKey::BodySmoothingPercent => {
+                SettingValue::U32(u32::from(self.body_smoothing_percent))
+            }
+            SettingKey::BodyStepLengthPercent => {
+                SettingValue::U32(u32::from(self.body_step_length_percent))
+            }
+            SettingKey::BodySitMode => SettingValue::Choice(self.body_sit_mode),
             SettingKey::ClipsEnabled => SettingValue::Bool(self.streamers.clips_enabled),
             SettingKey::ClipSeconds => SettingValue::Choice(self.streamers.clip_seconds),
             SettingKey::ClipQuality => SettingValue::Choice(self.streamers.clip_quality as u8),
@@ -613,6 +731,8 @@ impl ServerSettings {
             SettingKey::SpectatorView => SettingValue::Choice(self.streamers.view as u8),
             SettingKey::ClipCodec => SettingValue::Choice(self.streamers.codec as u8),
             SettingKey::ControllerSafeguards => SettingValue::Bool(self.controller_safeguards),
+            SettingKey::BodySource => SettingValue::Choice(self.body_source.index()),
+            SettingKey::BodyAutoReal => SettingValue::Bool(self.body_auto_real),
         }
     }
 
@@ -648,7 +768,11 @@ impl ServerSettings {
             | SettingKey::ClipsEnabled
             | SettingKey::ClipMic
             | SettingKey::MirrorEnabled
-            | SettingKey::ControllerSafeguards => SettingRange::Bool,
+            | SettingKey::ControllerSafeguards
+            | SettingKey::BodyAutoReal => SettingRange::Bool,
+            SettingKey::BodySource => SettingRange::Choice {
+                options: BODY_SOURCE_OPTIONS,
+            },
             SettingKey::ClipSeconds => SettingRange::Choice {
                 options: CLIP_SECONDS_NAMES,
             },
@@ -695,12 +819,34 @@ impl ServerSettings {
             SettingKey::DesktopBitrateKbps => {
                 u32_range(DESKTOP_BITRATE_KBPS_MIN, DESKTOP_BITRATE_KBPS_MAX, 1_000)
             }
+            SettingKey::BodyTracking => SettingRange::Choice {
+                options: BODY_TRACKING_OPTIONS,
+            },
+            // 0 means "from calibration"; 1..120 is rejected by `check`.
+            SettingKey::BodyHeightCm => u32_range(0, BODY_HEIGHT_CM_MAX, 1),
+            SettingKey::BodySmoothingPercent => u32_range(0, 100, 5),
+            SettingKey::BodyStepLengthPercent => u32_range(
+                BODY_STEP_LENGTH_PERCENT_MIN,
+                BODY_STEP_LENGTH_PERCENT_MAX,
+                5,
+            ),
+            SettingKey::BodySitMode => SettingRange::Choice {
+                options: BODY_SIT_MODE_OPTIONS,
+            },
         }
     }
 
     /// Checks `value` against the range of `key` in the current settings.
     pub fn check(&self, change: SettingChange) -> Result<(), RejectReason> {
-        self.range(change.key).check(change.value)
+        self.range(change.key).check(change.value)?;
+        match (change.key, change.value) {
+            (SettingKey::BodyHeightCm, SettingValue::U32(cm))
+                if cm != 0 && cm < BODY_HEIGHT_CM_MIN =>
+            {
+                Err(RejectReason::OutOfRange)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Stores a value already accepted by [`Self::check`] (or by the caller's
@@ -761,6 +907,39 @@ impl ServerSettings {
             }
             (SettingKey::DesktopBitrateKbps, SettingValue::U32(value)) => {
                 self.desktop_bitrate_kbps = value;
+            }
+            // Setting 24 as older headsets and `--fbt` use it: off stops
+            // the estimator, a set turns it on (tracking plan §2).
+            (SettingKey::BodyTracking, SettingValue::Choice(0)) => {
+                if self.body_source == crate::body_source::BodySource::Estimated {
+                    self.body_source = crate::body_source::BodySource::Off;
+                }
+            }
+            (SettingKey::BodyTracking, SettingValue::Choice(index))
+                if usize::from(index) < BODY_TRACKING_OPTIONS.len() =>
+            {
+                self.body_tracking = index;
+                self.body_source = crate::body_source::BodySource::Estimated;
+            }
+            (SettingKey::BodySource, SettingValue::Choice(index)) => {
+                if let Some(source) = crate::body_source::BodySource::from_index(index) {
+                    self.body_source = source;
+                }
+            }
+            (SettingKey::BodyAutoReal, SettingValue::Bool(value)) => self.body_auto_real = value,
+            (SettingKey::BodyHeightCm, SettingValue::U32(value)) => {
+                self.body_height_cm = narrow(value);
+            }
+            (SettingKey::BodySmoothingPercent, SettingValue::U32(value)) => {
+                self.body_smoothing_percent = narrow(value);
+            }
+            (SettingKey::BodyStepLengthPercent, SettingValue::U32(value)) => {
+                self.body_step_length_percent = narrow(value);
+            }
+            (SettingKey::BodySitMode, SettingValue::Choice(index))
+                if usize::from(index) < BODY_SIT_MODE_OPTIONS.len() =>
+            {
+                self.body_sit_mode = index;
             }
             (SettingKey::ClipsEnabled, SettingValue::Bool(value)) => {
                 self.streamers.clips_enabled = value;
@@ -846,6 +1025,27 @@ impl ServerSettings {
             SettingKey::DesktopBitrateKbps => {
                 format!("{} Mbps", format_mbps(self.desktop_bitrate_kbps))
             }
+            SettingKey::BodyTracking => match self.estimated_set() {
+                0 => "off".to_owned(),
+                index => format!(
+                    "{} trackers",
+                    BODY_TRACKING_OPTIONS
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or("?")
+                ),
+            },
+            SettingKey::BodyHeightCm => match self.body_height_cm {
+                0 => "from calibration".to_owned(),
+                cm => format!("{cm} cm"),
+            },
+            SettingKey::BodySmoothingPercent => format!("{} %", self.body_smoothing_percent),
+            SettingKey::BodyStepLengthPercent => format!("{} %", self.body_step_length_percent),
+            SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS
+                .get(usize::from(self.body_sit_mode))
+                .copied()
+                .unwrap_or("auto")
+                .to_owned(),
             SettingKey::ClipsEnabled => on_off(self.streamers.clips_enabled).to_owned(),
             SettingKey::ClipSeconds => format!("{} s", self.streamers.clip_window_s()),
             SettingKey::ClipQuality => {
@@ -861,6 +1061,8 @@ impl ServerSettings {
             }
             SettingKey::ClipCodec => choice_name(CLIP_CODEC_OPTIONS, self.streamers.codec as u8),
             SettingKey::ControllerSafeguards => on_off(self.controller_safeguards).to_owned(),
+            SettingKey::BodySource => self.body_source.name().to_owned(),
+            SettingKey::BodyAutoReal => on_off(self.body_auto_real).to_owned(),
         }
     }
 }
@@ -918,19 +1120,21 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=23).chain(29..=37).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=39).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
         assert_eq!(SettingKey::from_id(14), None, "desktop source is reserved");
-        assert_eq!(SettingKey::from_id(24), None, "left for the body trackers");
+        assert_eq!(SettingKey::from_id(24), Some(SettingKey::BodyTracking));
         assert_eq!(SettingKey::from_id(29), Some(SettingKey::ClipsEnabled));
         assert_eq!(SettingKey::from_id(36), Some(SettingKey::ClipCodec));
         assert_eq!(
             SettingKey::from_id(37),
             Some(SettingKey::ControllerSafeguards)
         );
-        assert_eq!(SettingKey::from_id(38), None);
+        assert_eq!(SettingKey::from_id(38), Some(SettingKey::BodySource));
+        assert_eq!(SettingKey::from_id(39), Some(SettingKey::BodyAutoReal));
+        assert_eq!(SettingKey::from_id(40), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -939,7 +1143,52 @@ mod tests {
             SettingKey::from_id(23),
             Some(SettingKey::DesktopBitrateKbps)
         );
+        assert_eq!(SettingKey::from_id(24), Some(SettingKey::BodyTracking));
+        assert_eq!(SettingKey::from_id(28), Some(SettingKey::BodySitMode));
         assert_eq!(SettingKey::from_id(0), None);
+    }
+
+    #[test]
+    fn body_settings_map_to_the_estimator_config() {
+        let mut settings = ServerSettings::default();
+        assert_eq!(settings.body_config(), None, "off by default");
+        settings.store(SettingChange::new(
+            SettingKey::BodyTracking,
+            SettingValue::Choice(2),
+        ));
+        let config = settings.body_config().unwrap();
+        assert_eq!(config.trackers, snail_body::TrackerSet::Six);
+        assert_eq!(config.user_height_m, None);
+        assert_eq!(config, snail_body::BodyConfig::default());
+        settings.store(SettingChange::new(
+            SettingKey::BodyHeightCm,
+            SettingValue::U32(172),
+        ));
+        settings.store(SettingChange::new(
+            SettingKey::BodySitMode,
+            SettingValue::Choice(1),
+        ));
+        let config = settings.body_config().unwrap();
+        assert_eq!(config.user_height_m, Some(1.72));
+        assert_eq!(config.sit_mode, snail_body::SitMode::ForceSitting);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn body_height_accepts_zero_or_the_human_range() {
+        let settings = ServerSettings::default();
+        let check = |cm| {
+            settings.check(SettingChange::new(
+                SettingKey::BodyHeightCm,
+                SettingValue::U32(cm),
+            ))
+        };
+        assert_eq!(check(0), Ok(()));
+        assert_eq!(check(120), Ok(()));
+        assert_eq!(check(220), Ok(()));
+        assert_eq!(check(1), Err(RejectReason::OutOfRange));
+        assert_eq!(check(119), Err(RejectReason::OutOfRange));
+        assert_eq!(check(221), Err(RejectReason::OutOfRange));
     }
 
     #[test]

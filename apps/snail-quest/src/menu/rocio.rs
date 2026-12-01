@@ -116,7 +116,16 @@ impl Bubble {
             Self::Desktop => &[Tab::Desktop],
             Self::Audio => &[Tab::Audio],
             Self::Pulse => &[Tab::Stats],
-            Self::Settings => &[Tab::General, Tab::Brightness],
+            Self::Settings => &[Tab::General, Tab::Brightness, Tab::Body],
+        }
+    }
+
+    /// Lens tabs for the active protocol (`body_tab` hides `Body` when
+    /// `TRACKING_V1` exposes the Tracking side bubble instead).
+    pub(crate) const fn visible_tabs(self, body_tab: bool) -> &'static [Tab] {
+        match self {
+            Self::Settings if !body_tab => &[Tab::General, Tab::Brightness],
+            _ => self.tabs(),
         }
     }
 
@@ -762,21 +771,6 @@ pub(crate) fn paint_liquid(canvas: &mut Canvas, theme: &Theme, rect: Rect, radiu
     );
     canvas.fill_rounded_rect_paint(rect, radius, glare);
     canvas.stroke_rounded_rect(rect, radius, LIQUID_RIM_PX, theme.liquid_rim);
-}
-
-/// Glossy pale droplet knob for «Gota» sliders and toggles.
-pub(crate) fn paint_knob(canvas: &mut Canvas, theme: &Theme, center: Point, radius: f32) {
-    if radius <= 0.0 {
-        return;
-    }
-    let shadow = theme.text.with_alpha(45);
-    canvas.fill_circle(Point::new(center.x, center.y + 2.5), radius, shadow);
-    let paint = Gradient::radial(
-        Point::new(center.x - radius * 0.32, center.y - radius * 0.44),
-        radius * 1.5,
-        &[Color::WHITE, Color::hex(0xF4F6FA), Color::hex(0xD7D9DC)],
-    );
-    canvas.fill_circle_paint(center, radius, paint);
 }
 
 #[cfg(test)]

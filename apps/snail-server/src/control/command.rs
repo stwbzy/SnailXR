@@ -11,7 +11,8 @@ use crate::ssw_record::{SswRecordRequest, DEFAULT_SSW_RECORD_SECONDS};
 
 use super::settings::{
     parse_mbps, parse_resample, resample_name, CodecPreference, ServerSettings, SettingChange,
-    SettingKey, SettingValue, SswEstimator, RESAMPLE_OPTIONS,
+    SettingKey, SettingValue, SswEstimator, BODY_SIT_MODE_OPTIONS, BODY_TRACKING_OPTIONS,
+    RESAMPLE_OPTIONS,
 };
 use crate::ssw_send::SswMode;
 
@@ -35,6 +36,31 @@ pub enum ControlCommand {
     SswRecord(SswRecordAction),
     /// Write the clip replay buffer to a file (RFC-0010).
     ClipSave,
+    /// Estimated body trackers: calibrate, reset or report.
+    Body(BodyAction),
+    /// Start or stop recording the body estimator input for `body-lab`.
+    BodyRecord(BodyRecordAction),
+}
+
+/// `body record`: what to do with the body input recorder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BodyRecordAction {
+    /// Record into this file (it must not exist yet).
+    Start(PathBuf),
+    Stop,
+}
+
+/// One-shot body tracking actions (the same as the Quest menu buttons).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyAction {
+    /// Stand straight and look ahead for a second: measures height and facing.
+    Calibrate,
+    /// Set the floor from the lower controller resting on the ground.
+    RecenterFloor,
+    /// Put the feet back under the body.
+    ResetFeet,
+    /// Print the body tracking state.
+    Status,
 }
 
 /// Stdin command reference, printed by `help`.
@@ -58,6 +84,12 @@ commands:
   ssw-record <dir> [s] [delay]  record s seconds (default 10) of the stream for ssw-lab,
                             starting delay seconds after the next game frame
   ssw-record [stop]         recording progress, or end it early
+  fbt off|3|6|8             estimated full-body trackers (6 = waist, feet, knees, chest)
+  tracking off|estimated|slimevr   who feeds the body trackers (saved in tracking.conf)
+  body calibrate|floor|reset|status   stand straight to calibrate; floor = lower controller
+                            on the ground; reset = feet back under the body
+  body record [file]|stop   record headset+controllers and body events for body-lab replay
+                            (default file: body-<unix time>.rec in the current directory)
   clips on|off              clip replay buffer (off by default; RAM only)
   clip save                 write the last clip to ~/Videos/SnailXR
   clip <seconds>            clip length: 10 15 20 30 45 60 90 120 180 240 300 (30 recommended)
@@ -117,6 +149,33 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("resample", [_]) => one(SettingKey::Resample, args.first()),
         ("codec", [_]) => one(SettingKey::Codec, args.first()),
         ("ssw", [_]) => one(SettingKey::SswMode, args.first()),
+        ("fbt", [_]) => one(SettingKey::BodyTracking, args.first()),
+        ("tracking", [_]) => one(SettingKey::BodySource, args.first()),
+        ("body", ["record"]) => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            Ok(Some(ControlCommand::BodyRecord(BodyRecordAction::Start(
+                PathBuf::from(format!("body-{secs}.rec")),
+            ))))
+        }
+        ("body", ["record", "stop"]) => {
+            Ok(Some(ControlCommand::BodyRecord(BodyRecordAction::Stop)))
+        }
+        ("body", ["record", file]) => Ok(Some(ControlCommand::BodyRecord(
+            BodyRecordAction::Start(expand_home(file, std::env::var_os("HOME"))),
+        ))),
+        ("body", [action]) => Ok(Some(ControlCommand::Body(match *action {
+            "calibrate" | "cal" => BodyAction::Calibrate,
+            "floor" => BodyAction::RecenterFloor,
+            "reset" => BodyAction::ResetFeet,
+            "status" => BodyAction::Status,
+            other => {
+                return Err(format!(
+                    "body: unknown action '{other}' (calibrate, floor, reset, status, record)"
+                ))
+            }
+        }))),
         ("audio", [arg]) => match arg.to_ascii_lowercase().as_str() {
             "on" | "true" | "yes" => set(vec![SettingChange::new(
                 SettingKey::AudioEnabled,
@@ -175,7 +234,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "codec" | "ssw" | "audio" | "mic"
             | "set" | "settings" | "status" | "save" | "help" | "quit" | "exit" | "ssw-record"
-            | "clips" | "clip" | "mirror",
+            | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -198,7 +257,9 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::ClipsEnabled
         | SettingKey::ClipMic
         | SettingKey::MirrorEnabled
-        | SettingKey::ControllerSafeguards => "on or off".to_owned(),
+        | SettingKey::ControllerSafeguards
+        | SettingKey::BodyAutoReal => "on or off".to_owned(),
+        SettingKey::BodySource => super::settings::BODY_SOURCE_OPTIONS.join(", "),
         SettingKey::ClipSeconds => super::settings::CLIP_SECONDS_NAMES.join(", "),
         SettingKey::ClipQuality => super::settings::CLIP_QUALITY_OPTIONS.join(", "),
         SettingKey::SpectatorResolution => super::settings::SPECTATOR_RESOLUTION_OPTIONS.join(", "),
@@ -206,6 +267,9 @@ fn invalid(key: SettingKey, text: &str) -> String {
         SettingKey::ClipCodec => super::settings::CLIP_CODEC_OPTIONS.join(", "),
         SettingKey::Codec => CodecPreference::OPTIONS.join(", "),
         SettingKey::Resample => RESAMPLE_OPTIONS.join(", "),
+        SettingKey::BodyTracking => BODY_TRACKING_OPTIONS.join(", "),
+        SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS.join(", "),
+        SettingKey::BodyHeightCm => "0 (from calibration) or 120..220 cm".to_owned(),
         _ => "a whole number".to_owned(),
     };
     format!(
@@ -230,10 +294,39 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::DrsMinPercent
         | SettingKey::DrsMaxPercent
         | SettingKey::AudioVolumePercent
-        | SettingKey::MicGainPercent => {
+        | SettingKey::MicGainPercent
+        | SettingKey::BodySmoothingPercent
+        | SettingKey::BodyStepLengthPercent => {
             let digits = text.strip_suffix('%').unwrap_or(text);
             digits.parse().ok().map(SettingValue::U32)
         }
+        SettingKey::BodyHeightCm => match text {
+            "auto" => Some(SettingValue::U32(0)),
+            _ => text
+                .strip_suffix("cm")
+                .unwrap_or(text)
+                .trim()
+                .parse()
+                .ok()
+                .map(SettingValue::U32),
+        },
+        SettingKey::BodyTracking => {
+            let text = match text {
+                "on" => "6",
+                "0" => "off",
+                other => other,
+            };
+            BODY_TRACKING_OPTIONS
+                .iter()
+                .position(|name| *name == text)
+                .and_then(|index| u8::try_from(index).ok())
+                .map(SettingValue::Choice)
+        }
+        SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS
+            .iter()
+            .position(|name| *name == text)
+            .and_then(|index| u8::try_from(index).ok())
+            .map(SettingValue::Choice),
         SettingKey::EyeWidth | SettingKey::EyeHeight | SettingKey::RefreshHz => {
             text.parse().ok().map(SettingValue::U32)
         }
@@ -258,11 +351,20 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::ClipsEnabled
         | SettingKey::ClipMic
         | SettingKey::MirrorEnabled
-        | SettingKey::ControllerSafeguards => match text {
+        | SettingKey::ControllerSafeguards
+        | SettingKey::BodyAutoReal => match text {
             "on" | "true" | "yes" | "1" => Some(SettingValue::Bool(true)),
             "off" | "false" | "no" | "0" => Some(SettingValue::Bool(false)),
             _ => None,
         },
+        SettingKey::BodySource => {
+            let text = match text {
+                "estimado" | "estimate" => "estimated",
+                "slime" | "real" => "slimevr",
+                other => other,
+            };
+            choice(super::settings::BODY_SOURCE_OPTIONS, text)
+        }
         SettingKey::Codec => {
             let codec = CodecPreference::parse(text)?;
             let index = CodecPreference::OPTIONS
@@ -324,6 +426,15 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::DesktopBitrateKbps => {
             super::settings::format_mbps(settings.desktop_bitrate_kbps)
         }
+        SettingKey::BodyTracking => BODY_TRACKING_OPTIONS
+            .get(usize::from(settings.body_tracking))
+            .copied()
+            .unwrap_or("off")
+            .to_owned(),
+        SettingKey::BodyHeightCm => settings.body_height_cm.to_string(),
+        SettingKey::BodySmoothingPercent => settings.body_smoothing_percent.to_string(),
+        SettingKey::BodyStepLengthPercent => settings.body_step_length_percent.to_string(),
+        SettingKey::BodySitMode => settings.display(SettingKey::BodySitMode),
         SettingKey::ClipSeconds => settings.streamers.clip_window_s().to_string(),
         SettingKey::ClipsEnabled
         | SettingKey::ClipQuality
@@ -332,13 +443,94 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::SpectatorResolution
         | SettingKey::SpectatorView
         | SettingKey::ClipCodec
-        | SettingKey::ControllerSafeguards => settings.display(key),
+        | SettingKey::ControllerSafeguards
+        | SettingKey::BodySource
+        | SettingKey::BodyAutoReal => settings.display(key),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_commands_and_values() {
+        assert_eq!(
+            parse_command("fbt 6"),
+            Ok(set(&[(SettingKey::BodyTracking, SettingValue::Choice(2))]))
+        );
+        assert_eq!(
+            parse_command("fbt off"),
+            Ok(set(&[(SettingKey::BodyTracking, SettingValue::Choice(0))]))
+        );
+        assert_eq!(
+            parse_command("tracking slimevr"),
+            Ok(set(&[(SettingKey::BodySource, SettingValue::Choice(2))]))
+        );
+        assert_eq!(
+            parse_command("set body_source estimated"),
+            Ok(set(&[(SettingKey::BodySource, SettingValue::Choice(1))]))
+        );
+        assert_eq!(
+            parse_command("set body_height_cm 172cm"),
+            Ok(set(&[(SettingKey::BodyHeightCm, SettingValue::U32(172))]))
+        );
+        assert_eq!(
+            parse_command("set body_sit_mode standing"),
+            Ok(set(&[(SettingKey::BodySitMode, SettingValue::Choice(2))]))
+        );
+        assert_eq!(
+            parse_command("body calibrate"),
+            Ok(Some(ControlCommand::Body(BodyAction::Calibrate)))
+        );
+        assert_eq!(
+            parse_command("body floor"),
+            Ok(Some(ControlCommand::Body(BodyAction::RecenterFloor)))
+        );
+        assert!(parse_command("fbt 5").is_err());
+        assert!(parse_command("body dance").is_err());
+        assert_eq!(
+            parse_command("body record /tmp/a.rec"),
+            Ok(Some(ControlCommand::BodyRecord(BodyRecordAction::Start(
+                PathBuf::from("/tmp/a.rec")
+            ))))
+        );
+        assert_eq!(
+            parse_command("body record stop"),
+            Ok(Some(ControlCommand::BodyRecord(BodyRecordAction::Stop)))
+        );
+        assert!(matches!(
+            parse_command("body record"),
+            Ok(Some(ControlCommand::BodyRecord(BodyRecordAction::Start(p))))
+                if p.to_string_lossy().starts_with("body-") && p.extension().is_some_and(|e| e == "rec")
+        ));
+        assert!(parse_command("body record a b").is_err());
+        assert!(parse_command("body").is_err());
+        // Every body key round-trips through server.conf text.
+        let settings = ServerSettings {
+            body_source: crate::body_source::BodySource::Estimated,
+            body_tracking: 3,
+            body_height_cm: 181,
+            body_smoothing_percent: 35,
+            body_step_length_percent: 120,
+            body_sit_mode: 1,
+            ..ServerSettings::default()
+        };
+        for key in [
+            SettingKey::BodyTracking,
+            SettingKey::BodyHeightCm,
+            SettingKey::BodySmoothingPercent,
+            SettingKey::BodyStepLengthPercent,
+            SettingKey::BodySitMode,
+        ] {
+            let text = format_value(&settings, key);
+            assert_eq!(
+                parse_value(key, &text),
+                Some(settings.value(key)),
+                "{key:?}"
+            );
+        }
+    }
 
     #[test]
     fn ssw_mode_command_and_values() {
@@ -501,11 +693,13 @@ mod tests {
             };
             for key in SettingKey::ALL {
                 let text = format_value(&settings, key);
-                assert_eq!(
-                    parse_value(key, &text),
-                    Some(settings.value(key)),
-                    "{key:?}"
-                );
+                // server.conf keeps the estimator's tracker set even while
+                // another source is active (the wire then reads 0).
+                let want = match key {
+                    SettingKey::BodyTracking => SettingValue::Choice(settings.body_tracking),
+                    _ => settings.value(key),
+                };
+                assert_eq!(parse_value(key, &text), Some(want), "{key:?}");
             }
         }
     }

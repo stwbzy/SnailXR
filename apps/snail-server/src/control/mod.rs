@@ -18,17 +18,22 @@ pub mod remote;
 pub mod settings;
 
 pub use applier::{ApplyReport, ControlApplier, SettingOutcome, SettingResult, StreamControl};
-pub use command::{format_value, parse_command, parse_value, ControlCommand, COMMAND_HELP};
+pub use command::{
+    format_value, parse_command, parse_value, BodyAction, BodyRecordAction, ControlCommand,
+    COMMAND_HELP,
+};
 pub use config_file::{
     default_server_conf_path, load_server_conf, parse_server_conf, render_server_conf,
-    resolve_startup_settings, save_server_conf, ServerConf, SERVER_CONF_VERSION,
+    render_tracking_conf, resolve_startup_settings, save_server_conf, save_tracking_conf,
+    tracking_conf_path, tracking_proportions, tracking_values, ServerConf, TrackingValues,
+    SERVER_CONF_VERSION, TRACKING_KEYS, TRACKING_PROPORTIONS_KEY,
 };
 pub use local_socket::{
     send_control_line, spawn_control_socket, ControlRequest, ControlSocketGuard,
     CONTROL_SOCKET_NAME,
 };
 pub use remote::{
-    is_audio_setting, is_desktop_layer_setting, is_mic_setting, is_ssw_setting,
+    is_audio_setting, is_body_setting, is_tracking_setting, is_desktop_layer_setting, is_mic_setting, is_ssw_setting,
     is_streamers_setting, settings_link, SessionSettings, SettingsHost, SettingsReply,
     SettingsRequest, MAX_PENDING_SETTINGS_REQUESTS,
 };

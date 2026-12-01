@@ -1406,6 +1406,16 @@ where
                     session.negotiated_features,
                     CapabilityFlags::SETTINGS_V1,
                 ));
+                remote_settings.begin_body_session(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::BODY_V1,
+                ));
+                remote_settings.begin_tracking(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::TRACKING_V1,
+                ));
                 remote_settings.begin_streamers(capability_negotiated(
                     session.version,
                     session.negotiated_features,
@@ -2000,6 +2010,8 @@ where
     let mut desktop_overlay_sequence = Sequence::new(0);
     let mut sent_optics_revision = 0_u64;
     let mut uplink_mic_sequence = Sequence::new(0);
+    let mut body_sequence = Sequence::new(0);
+    let mut tracking_command_sequence = Sequence::new(0);
     let audio_negotiated = capability_negotiated(
         session.version,
         session.negotiated_features,
@@ -2066,6 +2078,39 @@ where
                         sync_audio_settings_from_message(&audio_runtime, &envelope.message);
                         sync_ssw_settings_from_message(video_handoff.ssw(), &envelope.message);
                     } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
+                } else if let Message::BodyStatus(status) = envelope.message {
+                    last_peer_response = Instant::now();
+                    let accepted = message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) && remote_settings.receive_body(&status);
+                    if !accepted {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
+                } else if let Message::TrackingStatus(status) = envelope.message {
+                    last_peer_response = Instant::now();
+                    let accepted = message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) && remote_settings.receive_tracking_status(&status);
+                    if !accepted {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
+                } else if let Message::BodyProportions(proportions) = envelope.message {
+                    last_peer_response = Instant::now();
+                    let accepted = message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) && remote_settings.receive_proportions(&proportions);
+                    if !accepted {
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
                     }
@@ -2281,6 +2326,24 @@ where
                 session,
                 remote_settings,
                 &mut settings_sequence,
+                config,
+                handoff,
+            )?;
+        }
+        if remote_settings.has_body_outgoing() {
+            send_body_command(
+                session,
+                remote_settings,
+                &mut body_sequence,
+                config,
+                handoff,
+            )?;
+        }
+        if remote_settings.has_tracking_outgoing() {
+            send_tracking_command(
+                session,
+                remote_settings,
+                &mut tracking_command_sequence,
                 config,
                 handoff,
             )?;
@@ -2836,6 +2899,83 @@ fn send_settings(
     // The handle only queues messages in sessions that negotiated settings.
     if !message_permitted(session.version, session.negotiated_features, &message) {
         remote_settings.cancel_rejected_outgoing(next);
+        return Ok(());
+    }
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
+/// Sends the body request the menu queued (v0.16 with `BODY_V1` only).
+fn send_body_command(
+    session: &mut NetworkSession,
+    remote_settings: &RemoteSettingsHandle,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    // Guard before mutating `body.pending.sent_as`.
+    if !snail_protocol::capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::BODY_V1,
+    ) {
+        return Ok(());
+    }
+    // Zero means "unsolicited" in `BodyStatus`: never use it.
+    let next = Sequence::new(sequence.get().wrapping_add(1).max(1));
+    let Some(command) = remote_settings.take_body_outgoing(next) else {
+        return Ok(());
+    };
+    *sequence = next;
+    let message = Message::BodyCommand(command);
+    if !message_permitted(session.version, session.negotiated_features, &message) {
+        return Ok(());
+    }
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
+/// Sends the «Tracking» request the menu queued (v0.17 with `TRACKING_V1`).
+fn send_tracking_command(
+    session: &mut NetworkSession,
+    remote_settings: &RemoteSettingsHandle,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    if !snail_protocol::capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::TRACKING_V1,
+    ) {
+        return Ok(());
+    }
+    // Zero means "unsolicited" in the answers: never use it.
+    let next = Sequence::new(sequence.get().wrapping_add(1).max(1));
+    let Some(command) = remote_settings.take_tracking_outgoing(next) else {
+        return Ok(());
+    };
+    *sequence = next;
+    let message = Message::TrackingCommand(command);
+    if !message_permitted(session.version, session.negotiated_features, &message) {
         return Ok(());
     }
     send_control(
@@ -3915,7 +4055,9 @@ fn capabilities_for_refresh(
             .union(CapabilityFlags::STREAMERS_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
-            .union(CapabilityFlags::OVERLAY_EX_V1);
+            .union(CapabilityFlags::OVERLAY_EX_V1)
+            .union(CapabilityFlags::BODY_V1)
+            .union(CapabilityFlags::TRACKING_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }
@@ -6154,6 +6296,85 @@ mod tests {
     }
 
     #[test]
+    fn worker_sends_body_requests_and_reads_body_status() {
+        use crate::remote_settings::{BodyOutcome, BodyRefused};
+        use snail_protocol::{BodyPosture, BodyRequest, BodyResult, BodyStatus};
+
+        let version = current_version();
+        let (worker, mut control, sid) = settings_session(version);
+        let settings = worker.remote_settings();
+        let state = wait_for_settings(&settings, |state| state.body.available);
+        assert_eq!(state.body.status, None);
+        let status = |sequence: u32, result| BodyStatus {
+            sequence: Sequence::new(sequence),
+            result,
+            calibrated: result == BodyResult::Done,
+            calibrating_percent: None,
+            posture: BodyPosture::Standing,
+            trackers: 6,
+            publishing: 6,
+            height_mm: 1_750,
+        };
+        let send = |control: &mut TcpControlStream, value: BodyStatus| {
+            send_test_control(
+                control,
+                Envelope {
+                    version,
+                    session_id: sid,
+                    message: Message::BodyStatus(value),
+                },
+            );
+        };
+        send(&mut control, status(0, BodyResult::Report));
+        wait_for_settings(&settings, |state| state.body.status.is_some());
+
+        settings.request_body(BodyRequest::Calibrate).unwrap();
+        assert_eq!(
+            settings.request_body(BodyRequest::ResetFeet),
+            Err(BodyRefused::Busy)
+        );
+        let started = Instant::now();
+        let command = loop {
+            assert!(started.elapsed() < Duration::from_secs(2), "no BodyCommand");
+            match control.try_receive().unwrap() {
+                ControlReceiveOutcome::Frame(frame) => match decode_message(frame).unwrap().message
+                {
+                    Message::BodyCommand(command) => break command,
+                    Message::SettingsQuery(_) => {}
+                    other => panic!("unexpected {other:?}"),
+                },
+                ControlReceiveOutcome::WouldBlock => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert_eq!(command.request, BodyRequest::Calibrate);
+        assert_ne!(command.sequence.get(), 0);
+        send(
+            &mut control,
+            status(command.sequence.get(), BodyResult::Report),
+        );
+        wait_for_settings(&settings, |state| {
+            state.body.pending.is_some_and(|pending| pending.accepted)
+        });
+        send(
+            &mut control,
+            status(command.sequence.get(), BodyResult::Done),
+        );
+        let state = wait_for_settings(&settings, |state| state.body.last_outcome.is_some());
+        assert_eq!(
+            state.body.last_outcome,
+            Some(BodyOutcome {
+                request: BodyRequest::Calibrate,
+                result: BodyResult::Done
+            })
+        );
+        assert!(state.body.status.unwrap().calibrated);
+
+        let report = worker.shutdown(Duration::from_secs(2)).unwrap();
+        assert_eq!(report.invalid_control_frames, 0);
+        assert!(!settings.snapshot().body.available);
+    }
+
+    #[test]
     fn worker_lists_pc_monitors_and_sends_the_users_pick() {
         use snail_protocol::{Source, SourceKind, SourceList};
 
@@ -7078,5 +7299,7 @@ mod tests {
         let features = capabilities_for_refresh(config, 72_000).features;
         assert!(!features.contains(CapabilityFlags::DESKTOP_LAYER_V1));
         assert!(features.contains(CapabilityFlags::DESKTOP_OVERLAY_V1));
+        assert!(features.contains(CapabilityFlags::BODY_V1));
+        assert!(features.contains(CapabilityFlags::TRACKING_V1));
     }
 }

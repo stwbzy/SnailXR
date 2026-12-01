@@ -27,6 +27,7 @@ use crate::abi::{
     VREvent_TrackedDeviceActivated, VREvent_TrackedDeviceDeactivated,
     VREvent_TrackedDeviceUserInteractionStarted, VREvent_t, K_TRACKED_DEVICE_INDEX_HMD,
 };
+use crate::frame_replay::FrameReplay;
 
 const MAX_HAPTIC_QUEUE: usize = 16;
 const MAX_FRAME_QUEUE: usize = 24;
@@ -139,6 +140,12 @@ impl CompositorVisualSync {
             grid_alpha: self.grid_fade.eval()[0].clamp(0.0, 1.0),
             skybox_image_ids: self.skybox_image_ids,
         }
+    }
+
+    /// Makes the next poll send the current visuals even if unchanged.
+    pub fn forget_sent(&mut self) {
+        self.last_sent = None;
+        self.last_sent_at = None;
     }
 
     pub fn poll_update(&mut self, force: bool) -> Option<CompositorVisualsMsg> {
@@ -421,6 +428,7 @@ struct FrameQueue {
     items: VecDeque<FrameWorkItem>,
     droppable_len: usize,
     closed: bool,
+    replay: FrameReplay,
 }
 
 fn is_control(item: &FrameWorkItem) -> bool {
@@ -435,6 +443,7 @@ impl FrameQueue {
         if self.closed {
             return false;
         }
+        self.replay.observe(&item);
         match item {
             FrameWorkItem::RegisterImage { .. } => {
                 self.items.push_back(item);
@@ -485,9 +494,27 @@ impl FrameQueue {
         self.droppable_len = 0;
     }
 
+    /// Forgets everything, including what a reconnect would resend. Used when
+    /// Canal B is switched off: the images behind it are released with it.
     fn clear(&mut self) {
         self.items.clear();
         self.droppable_len = 0;
+        self.replay.clear();
+    }
+
+    /// Restarts the queue for a new connection: first everything the server
+    /// has to know, then the queued eyes that can still be composed. Other
+    /// queued items are already part of the replay or describe the old server.
+    fn rewind_for_new_connection(&mut self) {
+        let queued = std::mem::take(&mut self.items);
+        self.items.extend(self.replay.items());
+        self.items.extend(queued.into_iter().filter(|item| {
+            matches!(
+                item,
+                FrameWorkItem::SubmitEye { msg, .. } if self.replay.contains(msg.image_id)
+            )
+        }));
+        self.droppable_len = self.items.iter().filter(|i| !is_control(i)).count();
     }
 }
 
@@ -789,12 +816,24 @@ fn run_pose_worker(
                     }
                 }
                 prev_ctrl_connected = curr_ctrl_connected;
+                // Store the reply BEFORE emitting activation/deactivation events
+                // so a game calling IsTrackedDeviceConnected or WaitGetPoses
+                // inside its event handler sees the new tracker immediately.
+                let body_snapshot = reply.body;
+                if live {
+                    let mask = crate::devices::tracker_mask(&body_snapshot);
+                    if mask != 0 {
+                        feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
+                    }
+                }
+                if let Ok(mut guard) = latest.lock() {
+                    *guard = Some(reply);
+                }
                 // Trackers follow live replies only: during a Wi-Fi blip the
                 // runtime holds the last body, so they must not flap.
                 if live {
-                    let mask = crate::devices::tracker_mask(&reply.body);
+                    let mask = crate::devices::tracker_mask(&body_snapshot);
                     if mask != prev_tracker_mask {
-                        feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
                         if log_enabled {
                             eprintln!(
                                 "[snail-vrclient] body trackers {} (mask 0x{mask:02x})",
@@ -806,9 +845,6 @@ fn run_pose_worker(
                         }
                         prev_tracker_mask = mask;
                     }
-                }
-                if let Ok(mut guard) = latest.lock() {
-                    *guard = Some(reply);
                 }
             }
             Err(err) => {
@@ -838,9 +874,31 @@ fn run_pose_worker(
         while let (Some(ref mut c), Some(cmd)) = (&mut client, pending_haptics.pop_front()) {
             if let Ok(reply) = exchange(c, conn_v3, cursor, Some(cmd)) {
                 if !matches!(reply.v2.head.state, PoseReplyState::Busy) {
+                    let live_haptic = matches!(
+                        reply.v2.head.state,
+                        PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
+                    );
+                    let body_snapshot = reply.body;
+                    if live_haptic {
+                        let mask = crate::devices::tracker_mask(&body_snapshot);
+                        if mask != 0 {
+                            feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
+                        }
+                    }
                     cursor = cursor.after(reply.v2.head);
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(reply);
+                    }
+                    if live_haptic {
+                        let mask = crate::devices::tracker_mask(&body_snapshot);
+                        if mask != prev_tracker_mask {
+                            for (idx, on) in
+                                crate::devices::tracker_changes(prev_tracker_mask, mask)
+                            {
+                                push_device_event(&events, idx, on);
+                            }
+                            prev_tracker_mask = mask;
+                        }
                     }
                 }
             } else {
@@ -945,7 +1003,11 @@ fn run_frame_worker(
                 }
             }
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.clear();
+            // Checked under the lock: a concurrent enable may already have
+            // queued registrations that must survive.
+            if !frame_enabled.load(Ordering::Acquire) {
+                q.clear();
+            }
             if !q.closed && !stop.load(Ordering::Acquire) && !frame_enabled.load(Ordering::Acquire)
             {
                 let _ = cvar
@@ -963,6 +1025,13 @@ fn run_frame_worker(
                         eprintln!("[snail-vrclient] connected frame IPC: {}", path.display());
                     }
                     client = Some(c);
+                    // The server may be a new process that knows nothing yet.
+                    lock.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .rewind_for_new_connection();
+                    if let Ok(mut visuals) = feedback.visuals.lock() {
+                        visuals.forget_sent();
+                    }
                 }
                 Err(_) => {
                     next_connect = Instant::now() + Duration::from_millis(50);
@@ -1210,6 +1279,34 @@ mod tests {
         assert_eq!(q.droppable_len, 0);
     }
 
+    #[test]
+    fn a_new_connection_gets_each_registration_once_and_only_composable_eyes() {
+        let mut q = FrameQueue::default();
+        assert!(q.enqueue(reg(1)));
+        assert!(q.enqueue(submit(1)));
+        assert!(q.enqueue(submit(2))); // never registered
+        q.rewind_for_new_connection();
+        assert!(matches!(
+            q.pop_front(),
+            Some(FrameWorkItem::RegisterImage { msg, .. }) if msg.image_id == 1
+        ));
+        assert!(matches!(
+            q.pop_front(),
+            Some(FrameWorkItem::SubmitEye { msg, .. }) if msg.image_id == 1
+        ));
+        assert!(q.pop_front().is_none());
+        assert_eq!(q.droppable_len, 0);
+    }
+
+    #[test]
+    fn switching_canal_b_off_forgets_what_would_be_resent() {
+        let mut q = FrameQueue::default();
+        assert!(q.enqueue(reg(1)));
+        q.clear();
+        q.rewind_for_new_connection();
+        assert!(q.pop_front().is_none());
+    }
+
     struct PrivateTempDir(PathBuf);
 
     impl PrivateTempDir {
@@ -1335,6 +1432,130 @@ mod tests {
                 Err(err) => panic!("unexpected recv error waiting for EOF: {err}"),
             }
         }
+
+        workers.shutdown();
+    }
+
+    fn accept_within(
+        listener: &snail_local_ipc::FrameIpcListener,
+        timeout: Duration,
+    ) -> snail_local_ipc::FrameIpcServerConn {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok(conn) => return conn,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "timed out waiting for connect");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected accept error: {err}"),
+            }
+        }
+    }
+
+    /// Short description of every message up to and including the first one
+    /// equal to `last`.
+    fn receive_until(conn: &snail_local_ipc::FrameIpcServerConn, last: &str) -> Vec<String> {
+        use snail_local_ipc::FrameClientMessage as M;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = Vec::new();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {last}; received {seen:?}"
+            );
+            let name = match conn.recv_message(true) {
+                Ok(Some(M::RegisterImage { msg, .. })) => format!("register {}", msg.image_id),
+                Ok(Some(M::UnregisterImage(msg))) => format!("unregister {}", msg.image_id),
+                Ok(Some(M::SubmitEye { msg, .. })) => format!("submit {}", msg.image_id),
+                Ok(Some(M::UploadRawImage { msg, .. })) => format!("raw {}", msg.image_id),
+                Ok(Some(M::OverlayLayer(msg))) => format!("overlay {}", msg.image_id),
+                Ok(Some(M::CompositorVisuals(_))) => "visuals".to_string(),
+                Ok(None) => panic!("unexpected EOF; received {seen:?}"),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(err) => panic!("unexpected recv error: {err}"),
+            };
+            let done = name == last;
+            seen.push(name);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn raw_upload(image_id: u64) -> FrameWorkItem {
+        FrameWorkItem::UploadRawImage {
+            msg: UploadRawImageMsg {
+                image_id,
+                width: 1,
+                height: 1,
+                mem_size: 4,
+            },
+            rgba_fd: snail_local_ipc::create_raw_rgba_memfd(&[255; 4]).unwrap(),
+        }
+    }
+
+    fn overlay_layer(image_id: u64) -> FrameWorkItem {
+        FrameWorkItem::OverlayLayer(OverlayLayerMsg {
+            slot: 0,
+            visible: true,
+            transform_mode: 0,
+            image_id,
+            sort_order: 0,
+            width_meters: 1.0,
+            color_rgba: [1.0; 4],
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
+            position: [0.0, 0.0, -1.5],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            texel_aspect: 1.0,
+            flags: 0,
+        })
+    }
+
+    #[test]
+    fn server_restart_resends_registrations_before_new_frames() {
+        let dir = PrivateTempDir::new("sxr_rs");
+        let sock = dir.0.join("frame.sock");
+        let listener = snail_local_ipc::FrameIpcListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let feedback = Arc::new(SharedRuntimeFeedback::default());
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let mut workers = IpcWorkers::start(None, Some(sock.clone()), true, feedback, events);
+        let first = accept_within(&listener, Duration::from_secs(2));
+
+        assert!(workers.enqueue_frame(reg(7)));
+        assert!(workers.enqueue_frame(reg(8)));
+        assert!(workers.enqueue_frame(raw_upload(9)));
+        assert!(workers.enqueue_frame(overlay_layer(9)));
+        assert!(workers.enqueue_frame(unreg(8)));
+        assert!(workers.enqueue_frame(submit(7)));
+        receive_until(&first, "submit 7");
+
+        // The server goes away and a new one binds the same path.
+        drop(first);
+        drop(listener);
+        let listener = snail_local_ipc::FrameIpcListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let second = accept_within(&listener, Duration::from_secs(2));
+
+        // A game reusing its export slot only submits; it never registers again.
+        thread::sleep(Duration::from_millis(50));
+        assert!(workers.enqueue_frame(submit(7)));
+        let seen = receive_until(&second, "submit 7");
+        let at = |name: &str| seen.iter().position(|m| m == name);
+
+        assert!(at("register 7").is_some(), "image 7 not resent: {seen:?}");
+        assert!(at("raw 9") < at("overlay 9"), "overlay order: {seen:?}");
+        assert!(at("raw 9").is_some(), "raw upload not resent: {seen:?}");
+        assert!(at("visuals").is_some(), "visuals not resent: {seen:?}");
+        assert!(
+            at("register 8").is_none(),
+            "unregistered image resent: {seen:?}"
+        );
 
         workers.shutdown();
     }

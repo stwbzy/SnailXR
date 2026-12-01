@@ -8,6 +8,7 @@ readme = "README.md"
 
 [dependencies]
 snail-audio = { path = "../../crates/snail-audio" }
+snail-body = { path = "../../crates/snail-body" }
 snail-clip = { path = "../../crates/snail-clip" }
 snail-codec = { path = "../../crates/snail-codec" }
 snail-core = { path = "../../crates/snail-core" }

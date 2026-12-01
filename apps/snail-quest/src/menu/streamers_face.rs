@@ -1,17 +1,10 @@
-//! Pictures of the «Streamers» bubble (RFC-0010 §5) and the thread that
-//! paints them.
+//! Pictures of the «Streamers» bubble (RFC-0010 §5), painted into the side
+//! layer's atlas by [`super::side_face`].
 //!
-//! The atlas holds the folded bubble (icon and status dots) and the
+//! The picture holds the folded bubble (icon and status dots) and the
 //! unfolded panel (clips and OBS mirror controls). [`PanelLayout`] places
-//! every control once, for the painter and for the laser hit test alike. The
-//! thread repaints only when the [`StreamersContent`] changes; the XR thread
-//! never paints and never waits (`try_lock`).
+//! every control once, for the painter and for the laser hit test alike.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
-
-use snail_openxr_client::OverlayImage;
 use snail_protocol::{ClipCodec, CLIP_SECONDS_OPTIONS};
 use snail_ui::{
     draw_icon, Appearance, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle,
@@ -855,147 +848,6 @@ fn save_status(content: &StreamersContent, p: &Painter<'_>) -> (String, Color) {
             format!("{} · {} s", p.text(TextId::ClipRecording), s.buffered_s),
             theme.text_dim,
         ),
-    }
-}
-
-// ------------------------------------------------------------------ Thread
-
-/// The newest painted atlas.
-#[derive(Clone)]
-pub(crate) struct StreamersAtlas {
-    pub image: Arc<OverlayImage>,
-    pub appearance: Appearance,
-}
-
-struct State {
-    atlas: Option<StreamersAtlas>,
-    wanted: Option<(Appearance, StreamersContent)>,
-    shutdown: bool,
-}
-
-struct Shared {
-    state: Mutex<State>,
-    wake: Condvar,
-    revision: AtomicU64,
-}
-
-fn lock(shared: &Shared) -> MutexGuard<'_, State> {
-    shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Paints the bubble off the XR thread.
-pub(crate) struct StreamersFaceThread {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-    last_sent: Option<(Appearance, StreamersContent)>,
-}
-
-impl StreamersFaceThread {
-    pub(crate) fn spawn() -> std::io::Result<Self> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                atlas: None,
-                wanted: None,
-                shutdown: false,
-            }),
-            wake: Condvar::new(),
-            revision: AtomicU64::new(0),
-        });
-        let thread_shared = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("snailxr-streamers".to_owned())
-            .spawn(move || run(&thread_shared))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-            last_sent: None,
-        })
-    }
-
-    /// Asks for a picture of `content`; cheap when nothing changed.
-    pub(crate) fn show(&mut self, appearance: Appearance, content: StreamersContent) {
-        let wanted = Some((appearance, content));
-        if self.last_sent == wanted {
-            return;
-        }
-        // Never wait on the XR thread: retry next frame if the painter holds it.
-        if let Ok(mut state) = self.shared.state.try_lock() {
-            state.wanted = wanted;
-            self.last_sent = wanted;
-            self.shared.wake.notify_one();
-        }
-    }
-
-    /// Newest atlas only if its revision is greater than `seen`.
-    pub(crate) fn latest_since(&self, seen: u64) -> Option<StreamersAtlas> {
-        if self.shared.revision.load(Ordering::Acquire) <= seen {
-            return None;
-        }
-        self.shared.state.try_lock().ok()?.atlas.clone()
-    }
-}
-
-impl Drop for StreamersFaceThread {
-    fn drop(&mut self) {
-        lock(&self.shared).shutdown = true;
-        self.shared.wake.notify_one();
-        if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
-                log::error!("SnailXR streamers thread panicked");
-            }
-        }
-    }
-}
-
-fn run(shared: &Shared) {
-    let mut fonts: Option<(Appearance, Fonts)> = None;
-    let mut painted: Option<(Appearance, StreamersContent)> = None;
-    let mut revision = 0_u64;
-    loop {
-        let wanted = {
-            let mut state = lock(shared);
-            loop {
-                if state.shutdown {
-                    return;
-                }
-                if state.wanted.is_some() && state.wanted != painted {
-                    break state.wanted;
-                }
-                state = shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        };
-        let Some((appearance, content)) = wanted else {
-            continue;
-        };
-        if fonts.as_ref().is_none_or(|(a, _)| *a != appearance) {
-            match Fonts::with_set(appearance.font_category().set()) {
-                Ok(next) => fonts = Some((appearance, next)),
-                Err(error) => {
-                    log::error!("SnailXR streamers bubble disabled: fonts failed: {error}");
-                    return;
-                }
-            }
-        }
-        let Some((_, fonts)) = fonts.as_mut() else {
-            return;
-        };
-        let canvas = paint(fonts, appearance, &content);
-        revision += 1;
-        let image = Arc::new(OverlayImage {
-            width: ATLAS_SIZE.0,
-            height: ATLAS_SIZE.1,
-            revision,
-            rgba: canvas.as_bytes().to_vec(),
-        });
-        lock(shared).atlas = Some(StreamersAtlas { image, appearance });
-        shared.revision.store(revision, Ordering::Release);
-        painted = wanted;
     }
 }
 

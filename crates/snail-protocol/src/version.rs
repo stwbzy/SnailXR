@@ -10,9 +10,10 @@ use crate::desktop::StreamContent;
 use crate::messages::Message;
 use crate::types::{CapabilityFlags, ProtocolVersion};
 use crate::wire::{
-    MessageType, AUDIO_MINOR, DESKTOP_LAYER_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
-    OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR,
+    MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, INTERLEAVED_FEC_MINOR,
+    KEYBOARD_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR,
+    TRACKING_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -132,7 +133,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 19] = [
+    const KNOWN: [(CapabilityFlags, u16); 21] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -155,6 +156,8 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::SPACE_DRAG_V1, SPACE_DRAG_MINOR),
         (CapabilityFlags::OPTICS_V1, OPTICS_MINOR),
         (CapabilityFlags::OVERLAY_EX_V1, OVERLAY_EX_MINOR),
+        (CapabilityFlags::BODY_V1, BODY_MINOR),
+        (CapabilityFlags::TRACKING_V1, TRACKING_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -245,12 +248,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.15} × server {0.5 exact, 0.6 … 0.15}:
+    /// Client {0.5 … 0.17} × server {0.5 exact, 0.6 … 0.17}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v15() {
+    fn compatibility_matrix_v05_to_v17() {
         assert_eq!(
-            PROTOCOL_MINOR, OVERLAY_EX_MINOR,
+            PROTOCOL_MINOR, TRACKING_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -265,6 +268,8 @@ mod tests {
             Server::Negotiating(13),
             Server::Negotiating(14),
             Server::Negotiating(15),
+            Server::Negotiating(16),
+            Server::Negotiating(17),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -289,7 +294,49 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 121);
+        assert_eq!(pairs, 169);
+    }
+
+    #[test]
+    fn tracking_needs_a_v017_session_and_both_peers() {
+        let tracking = CapabilityFlags::TRACKING_V1;
+        assert_eq!(tracking.bits(), 1 << 20);
+        assert_eq!(capability_minor(tracking), Some(TRACKING_MINOR));
+        assert!(capability_negotiated(v(17), tracking, tracking));
+        assert!(!capability_negotiated(v(16), tracking, tracking));
+        assert!(!capability_negotiated(
+            v(17),
+            CapabilityFlags::BODY_V1,
+            tracking
+        ));
+        let status = Message::TrackingCommand(crate::TrackingCommand {
+            sequence: crate::Sequence::new(1),
+            request: crate::TrackingRequest::Status,
+        });
+        assert!(message_permitted(v(17), tracking, &status));
+        assert!(!message_permitted(v(16), tracking, &status));
+        assert!(!message_permitted(v(17), CapabilityFlags::BODY_V1, &status));
+    }
+
+    #[test]
+    fn body_needs_a_v016_session_and_both_peers() {
+        let body = CapabilityFlags::BODY_V1;
+        assert_eq!(body.bits(), 1 << 15);
+        assert_eq!(capability_minor(body), Some(BODY_MINOR));
+        assert!(capability_negotiated(v(16), body, body));
+        assert!(!capability_negotiated(v(15), body, body));
+        assert!(!capability_negotiated(
+            v(16),
+            CapabilityFlags::OVERLAY_EX_V1,
+            body
+        ));
+        let status = Message::BodyCommand(crate::BodyCommand {
+            sequence: crate::Sequence::new(1),
+            request: crate::BodyRequest::Status,
+        });
+        assert!(message_permitted(v(16), body, &status));
+        assert!(!message_permitted(v(15), body, &status));
+        assert!(!message_permitted(v(16), CapabilityFlags::NONE, &status));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Stable envelope constants and message tags through v0.12.
+//! Stable envelope constants and message tags through v0.17.
 
 use crate::messages::Message;
 use crate::types::CapabilityFlags;
@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 15;
+pub const PROTOCOL_MINOR: u16 = 17;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -59,6 +59,15 @@ pub const OPTICS_MINOR: u16 = 14;
 /// VR toast notifications, VRChat chatbox OSC text, and desktop layer fallback
 /// reporting (`OVERLAY_EX_V1`).
 pub const OVERLAY_EX_MINOR: u16 = 15;
+
+/// First minor with the estimated body tracking messages `BodyCommand` and
+/// `BodyStatus` (`BODY_V1`).
+pub const BODY_MINOR: u16 = 16;
+
+/// First minor with the tracking control messages `TrackingCommand`,
+/// `TrackingStatus` and `BodyProportions` and settings 38–39
+/// (`TRACKING_V1`).
+pub const TRACKING_MINOR: u16 = 17;
 
 /// Exact encoded size of the common envelope.
 pub const HEADER_LEN: usize = 32;
@@ -219,6 +228,29 @@ pub const MEDIA_COMMAND_LEN: usize = 4 + 1 + 1;
 /// Exact payload length of [`crate::DesktopLayerStatus`] (`sequence u32`, `stream_id u32`, `state u8`).
 pub const DESKTOP_LAYER_STATUS_LEN: usize = 4 + 4 + 1;
 
+/// Exact payload length of [`crate::BodyCommand`].
+pub const BODY_COMMAND_LEN: usize = 4 + 1 + 3;
+
+/// Exact payload length of [`crate::BodyStatus`].
+pub const BODY_STATUS_LEN: usize = 4 + 1 + 1 + 1 + 1 + 1 + 1 + 2;
+
+/// Exact payload length of [`crate::TrackingCommand`].
+pub const TRACKING_COMMAND_LEN: usize = 4 + 1 + 1 + 1 + 1 + 2 + 2;
+
+/// Fixed part of [`crate::TrackingStatus`]; each tracker adds
+/// [`TRACKER_ENTRY_LEN`].
+pub const TRACKING_STATUS_HEADER_LEN: usize = 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+
+/// One tracker of a [`crate::TrackingStatus`].
+pub const TRACKER_ENTRY_LEN: usize = 1 + 1 + 1 + 1 + 2;
+
+/// Fixed part of [`crate::BodyProportions`]; each part adds
+/// [`PROPORTION_ENTRY_LEN`].
+pub const BODY_PROPORTIONS_HEADER_LEN: usize = 4 + 1 + 1 + 2 + 1 + 3;
+
+/// One part of a [`crate::BodyProportions`].
+pub const PROPORTION_ENTRY_LEN: usize = 1 + 1 + 2;
+
 pub(crate) const FLAG_REQUIRES_NEWER_MINOR: u8 = 1 << 0;
 pub(crate) const KNOWN_HEADER_FLAGS: u8 = FLAG_REQUIRES_NEWER_MINOR;
 
@@ -294,8 +326,10 @@ pub enum MessageType {
     DesktopLayerStream = 33,
     /// [`crate::KeyEvent`]
     KeyEvent = 34,
-    // 35 and 36 are left for the estimated body trackers (`BodyCommand`,
-    // `BodyStatus`).
+    /// [`crate::BodyCommand`]
+    BodyCommand = 35,
+    /// [`crate::BodyStatus`]
+    BodyStatus = 36,
     /// [`crate::ClipCommand`]
     ClipCommand = 37,
     /// [`crate::StreamersStatus`]
@@ -314,6 +348,12 @@ pub enum MessageType {
     ChatboxText = 44,
     /// [`crate::DesktopLayerStatus`]
     DesktopLayerStatus = 45,
+    /// [`crate::TrackingCommand`]
+    TrackingCommand = 46,
+    /// [`crate::TrackingStatus`]
+    TrackingStatus = 47,
+    /// [`crate::BodyProportions`]
+    BodyProportions = 48,
 }
 
 impl MessageType {
@@ -355,6 +395,8 @@ impl MessageType {
             Message::DesktopOverlay(_) => Self::DesktopOverlay,
             Message::DesktopLayerStream(_) => Self::DesktopLayerStream,
             Message::KeyEvent(_) => Self::KeyEvent,
+            Message::BodyCommand(_) => Self::BodyCommand,
+            Message::BodyStatus(_) => Self::BodyStatus,
             Message::ClipCommand(_) => Self::ClipCommand,
             Message::StreamersStatus(_) => Self::StreamersStatus,
             Message::HeadsetOptics(_) => Self::HeadsetOptics,
@@ -363,6 +405,9 @@ impl MessageType {
             Message::VrNotification(_) => Self::VrNotification,
             Message::ChatboxText(_) => Self::ChatboxText,
             Message::DesktopLayerStatus(_) => Self::DesktopLayerStatus,
+            Message::TrackingCommand(_) => Self::TrackingCommand,
+            Message::TrackingStatus(_) => Self::TrackingStatus,
+            Message::BodyProportions(_) => Self::BodyProportions,
         }
     }
 
@@ -402,6 +447,8 @@ impl MessageType {
             32 => Some(Self::DesktopOverlay),
             33 => Some(Self::DesktopLayerStream),
             34 => Some(Self::KeyEvent),
+            35 => Some(Self::BodyCommand),
+            36 => Some(Self::BodyStatus),
             37 => Some(Self::ClipCommand),
             38 => Some(Self::StreamersStatus),
             39 => Some(Self::PairingResult),
@@ -411,6 +458,9 @@ impl MessageType {
             43 => Some(Self::VrNotification),
             44 => Some(Self::ChatboxText),
             45 => Some(Self::DesktopLayerStatus),
+            46 => Some(Self::TrackingCommand),
+            47 => Some(Self::TrackingStatus),
+            48 => Some(Self::BodyProportions),
             _ => None,
         }
     }
@@ -450,6 +500,8 @@ impl MessageType {
             Self::AudioPacket | Self::DesktopOverlay => AUDIO_MINOR,
             Self::DesktopLayerStream => DESKTOP_LAYER_MINOR,
             Self::KeyEvent => KEYBOARD_MINOR,
+            Self::BodyCommand | Self::BodyStatus => BODY_MINOR,
+            Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => TRACKING_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -481,6 +533,10 @@ impl MessageType {
             Self::DesktopOverlay => CapabilityFlags::DESKTOP_OVERLAY_V1,
             Self::DesktopLayerStream => CapabilityFlags::DESKTOP_LAYER_V1,
             Self::KeyEvent => CapabilityFlags::KEYBOARD_V1,
+            Self::BodyCommand | Self::BodyStatus => CapabilityFlags::BODY_V1,
+            Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => {
+                CapabilityFlags::TRACKING_V1
+            }
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

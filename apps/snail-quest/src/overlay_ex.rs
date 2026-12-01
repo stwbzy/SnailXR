@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use snail_protocol::MediaAction;
 
-const MAX_INBOX_ITEMS: usize = 16;
+const MAX_INBOX_ITEMS: usize = 32;
 const MAX_TOAST_QUEUE: usize = 8;
 const MAX_OUTGOING_COMMANDS: usize = 16;
 
@@ -82,6 +82,7 @@ pub(crate) struct PendingChatbox {
 struct State {
     available: bool,
     revision: u64,
+    next_local_id: u32,
     telemetry: HostTelemetryState,
     inbox: VecDeque<VrNotificationItem>,
     unread: usize,
@@ -116,13 +117,38 @@ impl OverlayExHandle {
         }
     }
 
-    pub(crate) fn push_notification(&self, item: VrNotificationItem) {
+    pub(crate) fn push_notification(&self, mut item: VrNotificationItem) {
         let mut s = self.lock();
+        if s.inbox.iter().any(|existing| existing.id == item.id) {
+            loop {
+                s.next_local_id = s.next_local_id.wrapping_add(1);
+                if !s
+                    .inbox
+                    .iter()
+                    .any(|existing| existing.id == s.next_local_id)
+                {
+                    item.id = s.next_local_id;
+                    break;
+                }
+            }
+        } else if item.id > s.next_local_id {
+            s.next_local_id = item.id;
+        }
         while s.inbox.len() >= MAX_INBOX_ITEMS {
             s.inbox.pop_back();
         }
         s.inbox.push_front(item.clone());
         s.unread = s.unread.saturating_add(1).min(MAX_INBOX_ITEMS);
+        while s.toast_queue.len() >= MAX_TOAST_QUEUE {
+            s.toast_queue.pop_front();
+        }
+        s.toast_queue.push_back(item);
+        s.revision = s.revision.wrapping_add(1);
+    }
+
+    /// Shows a local top-center toast banner without adding an entry to the inbox.
+    pub(crate) fn push_toast(&self, item: VrNotificationItem) {
+        let mut s = self.lock();
         while s.toast_queue.len() >= MAX_TOAST_QUEUE {
             s.toast_queue.pop_front();
         }
@@ -165,6 +191,18 @@ impl OverlayExHandle {
         s.revision = s.revision.wrapping_add(1);
     }
 
+    /// Dismisses a single notification by `id` (used when swiping a row away).
+    pub(crate) fn dismiss_notification(&self, id: u32) -> bool {
+        let mut s = self.lock();
+        let Some(pos) = s.inbox.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        s.inbox.remove(pos);
+        s.unread = s.unread.min(s.inbox.len());
+        s.revision = s.revision.wrapping_add(1);
+        true
+    }
+
     pub(crate) fn take_next_toast(&self) -> Option<VrNotificationItem> {
         self.lock().toast_queue.pop_front()
     }
@@ -202,15 +240,22 @@ mod tests {
     }
 
     #[test]
-    fn inbox_caps_at_sixteen_and_tracks_unread() {
+    fn inbox_caps_at_thirty_two_and_dismisses_single_item() {
         let handle = OverlayExHandle::default();
-        for i in 1..=20 {
+        for i in 1..=36 {
             handle.push_notification(notif(i));
         }
         let inbox = handle.inbox();
         assert_eq!(inbox.len(), MAX_INBOX_ITEMS);
-        assert_eq!(inbox[0].id, 20);
+        assert_eq!(inbox[0].id, 36);
         assert_eq!(handle.unread_count(), MAX_INBOX_ITEMS);
+        assert!(handle.dismiss_notification(35));
+        assert!(!handle.dismiss_notification(999));
+        let after = handle.inbox();
+        assert_eq!(after.len(), MAX_INBOX_ITEMS - 1);
+        assert_eq!(after[0].id, 36);
+        assert_eq!(after[1].id, 34);
+        assert_eq!(handle.unread_count(), MAX_INBOX_ITEMS - 1);
         handle.mark_inbox_read();
         assert_eq!(handle.unread_count(), 0);
         handle.clear_inbox();
@@ -236,5 +281,37 @@ mod tests {
         let item = handle.take_chatbox().unwrap();
         assert_eq!(item.text, "hola");
         assert_eq!(handle.take_chatbox(), None);
+    }
+
+    #[test]
+    fn push_toast_queues_banner_without_filling_inbox() {
+        let handle = OverlayExHandle::default();
+        handle.push_toast(notif(0));
+        assert!(handle.inbox().is_empty());
+        assert_eq!(handle.unread_count(), 0);
+        assert!(handle.take_next_toast().is_some());
+        assert!(handle.take_next_toast().is_none());
+    }
+
+    #[test]
+    fn notification_ids_stay_unique_across_reconnects() {
+        let handle = OverlayExHandle::default();
+        handle.begin_session(true);
+        handle.push_notification(notif(1));
+        let first_id = handle.inbox()[0].id;
+
+        // Server restarts and starts emitting wire ID 1 again.
+        handle.begin_session(true);
+        handle.push_notification(notif(1));
+        let inbox = handle.inbox();
+        assert_eq!(inbox.len(), 2);
+        assert_ne!(inbox[0].id, inbox[1].id);
+        assert_eq!(inbox[1].id, first_id);
+
+        // Dismissing the older notification removes only the older one.
+        assert!(handle.dismiss_notification(first_id));
+        let after = handle.inbox();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, inbox[0].id);
     }
 }

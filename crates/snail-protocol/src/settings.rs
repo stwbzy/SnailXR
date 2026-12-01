@@ -68,7 +68,22 @@ impl SettingId {
     /// 1,000, default 20,000; `Live`). Only listed after negotiating
     /// `DESKTOP_LAYER_V1`.
     pub const DESKTOP_BITRATE_KBPS: Self = Self(23);
-    // 24–28 are left for the estimated body trackers (`BODY_V1`).
+    /// Estimated full-body trackers (`Enum`: 0 off, 1 three, 2 six, 3 eight;
+    /// see [`crate::BODY_TRACKER_SETS`]; `Live`). Only listed after
+    /// negotiating `BODY_V1`, like the other body settings 24–28.
+    pub const BODY_TRACKING: Self = Self(24);
+    /// Body height in cm (`U32`, 0–220 in steps of 1; 0 takes it from the
+    /// calibration, 1–119 is rejected; `Live`).
+    pub const BODY_HEIGHT_CM: Self = Self(25);
+    /// Tracker smoothing in percent (`U32`, 0–100 in steps of 5, default 50;
+    /// `Live`).
+    pub const BODY_SMOOTHING_PERCENT: Self = Self(26);
+    /// Step length in percent of the estimate (`U32`, 50–150 in steps of 5,
+    /// default 100; `Live`).
+    pub const BODY_STEP_LENGTH_PERCENT: Self = Self(27);
+    /// Sitting detection (`Enum`: 0 auto, 1 always sitting, 2 always
+    /// standing; `Live`).
+    pub const BODY_SIT_MODE: Self = Self(28);
     /// Clip replay buffer recording (`Bool`, default off; `Live`). Only
     /// listed after negotiating `STREAMERS_V1` (RFC-0010).
     pub const CLIPS_ENABLED: Self = Self(29);
@@ -96,6 +111,12 @@ impl SettingId {
     /// instead of letting the game extrapolate (`Bool`, default off; `Live`).
     /// No capability bit: a PC that does not list it simply has no such row.
     pub const CONTROLLER_SAFEGUARDS: Self = Self(37);
+    /// Source of the body trackers (`Enum`: 0 off, 1 estimated, 2 SlimeVR;
+    /// default off; `Live`). Only listed after negotiating `TRACKING_V1`.
+    pub const BODY_SOURCE: Self = Self(38);
+    /// Switch to SlimeVR when physical trackers appear (`Bool`, default on;
+    /// never turns the estimator on; `Live`). `TRACKING_V1` only.
+    pub const BODY_AUTO_REAL: Self = Self(39);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -130,6 +151,39 @@ pub const DESKTOP_BITRATE_RANGE: SettingRange = SettingRange::U32 {
     maximum: 50_000,
     step: 1_000,
 };
+
+/// Advertised range of [`SettingId::BODY_TRACKING`].
+pub const BODY_TRACKING_RANGE: SettingRange = SettingRange::Enum { options: 4 };
+
+/// Smallest nonzero [`SettingId::BODY_HEIGHT_CM`].
+pub const BODY_HEIGHT_MIN_CM: u32 = 120;
+
+/// Advertised range of [`SettingId::BODY_HEIGHT_CM`] (1–119 is rejected).
+pub const BODY_HEIGHT_RANGE: SettingRange = SettingRange::U32 {
+    minimum: 0,
+    maximum: 220,
+    step: 1,
+};
+
+/// Advertised range of [`SettingId::BODY_SMOOTHING_PERCENT`].
+pub const BODY_SMOOTHING_RANGE: SettingRange = SettingRange::U32 {
+    minimum: 0,
+    maximum: 100,
+    step: 5,
+};
+
+/// Advertised range of [`SettingId::BODY_STEP_LENGTH_PERCENT`].
+pub const BODY_STEP_LENGTH_RANGE: SettingRange = SettingRange::U32 {
+    minimum: 50,
+    maximum: 150,
+    step: 5,
+};
+
+/// Advertised range of [`SettingId::BODY_SIT_MODE`].
+pub const BODY_SIT_MODE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
+
+/// Advertised range of [`SettingId::BODY_SOURCE`].
+pub const BODY_SOURCE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
 
 /// Wire type of a setting value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

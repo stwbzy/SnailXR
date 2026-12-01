@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/snail-audio",
+    "crates/snail-body",
     "crates/snail-clip",
     "crates/snail-core",
     "crates/snail-codec",
@@ -24,6 +25,7 @@ members = [
     "apps/snail-quest",
     "labs/network-lab",
     "labs/pose-ipc-lab",
+    "labs/body-lab",
     "labs/pcvr-lab",
     "labs/openvr-abi-lab",
     "labs/timing-lab",

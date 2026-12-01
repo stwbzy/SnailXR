@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod audio;
+mod body;
 mod codec;
 mod codec_v07;
 mod codec_v08;
@@ -10,6 +11,8 @@ mod codec_v11;
 mod codec_v12;
 mod codec_v14;
 mod codec_v15;
+mod codec_v16;
+mod codec_v17;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -19,6 +22,7 @@ mod pairing;
 mod settings;
 mod ssw;
 mod streamers;
+mod tracking;
 mod types;
 mod version;
 mod wire;
@@ -28,6 +32,7 @@ pub use audio::{
     AUDIO_VOLUME_RANGE, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ,
     MAX_AUDIO_FRAME_SAMPLES, MIC_GAIN_DEFAULT_PERCENT, MIC_GAIN_RANGE, MIN_AUDIO_FRAME_SAMPLES,
 };
+pub use body::{BodyCommand, BodyPosture, BodyRequest, BodyResult, BodyStatus, BODY_TRACKER_SETS};
 pub use codec::{
     decode_frame_metadata, decode_message, decode_message_prefix, encode_frame_metadata,
     encode_message, DecodeError, EncodeError,
@@ -57,7 +62,9 @@ pub use messages::{
 pub use pairing::{PairingKind, PairingStatus};
 pub use settings::{
     RejectReason, SettingApply, SettingDescriptor, SettingEntry, SettingId, SettingKind,
-    SettingOutcome, SettingRange, SettingResult, SettingValue, DESKTOP_BITRATE_DEFAULT_KBPS,
+    SettingOutcome, SettingRange, SettingResult, SettingValue, BODY_HEIGHT_MIN_CM,
+    BODY_HEIGHT_RANGE, BODY_SIT_MODE_RANGE, BODY_SMOOTHING_RANGE, BODY_SOURCE_RANGE,
+    BODY_STEP_LENGTH_RANGE, BODY_TRACKING_RANGE, DESKTOP_BITRATE_DEFAULT_KBPS,
     DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS, DESKTOP_RESOLUTION_RANGE,
 };
 pub use ssw::{
@@ -70,6 +77,12 @@ pub use streamers::{
     CLIP_CODEC_RANGE, CLIP_QUALITY_RANGE, CLIP_SECONDS_DEFAULT_INDEX, CLIP_SECONDS_OPTIONS,
     CLIP_SECONDS_RANGE, KNOWN_CLIP_CODEC_BITS, MAX_CLIP_SECONDS, SPECTATOR_HEIGHTS,
     SPECTATOR_RESOLUTION_DEFAULT_INDEX, SPECTATOR_RESOLUTION_RANGE, SPECTATOR_VIEW_RANGE,
+};
+pub use tracking::tracker_place;
+pub use tracking::{
+    BodyPart, BodyProportions, ProportionEntry, ProportionSource, SlimeLink, SlimeReset,
+    TrackerEntry, TrackerHealth, TrackingCommand, TrackingRequest, TrackingResult, TrackingStatus,
+    MAX_PROPORTION_MM, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES,
 };
 pub use types::{
     CapabilityFlags, CodecId, CodecSet, ControllerState, DisconnectReason, EndpointCapabilities,
@@ -91,6 +104,11 @@ pub use wire::{
     MAX_VIDEO_SHARD_BYTES, MAX_VIDEO_SHARD_PAYLOAD_BYTES, MIN_PROTOCOL_MINOR,
     OLDEST_NEGOTIATED_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     SETTINGS_DESKTOP_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
+};
+pub use wire::{BODY_COMMAND_LEN, BODY_MINOR, BODY_STATUS_LEN};
+pub use wire::{
+    BODY_PROPORTIONS_HEADER_LEN, PROPORTION_ENTRY_LEN, TRACKER_ENTRY_LEN, TRACKING_COMMAND_LEN,
+    TRACKING_MINOR, TRACKING_STATUS_HEADER_LEN,
 };
 pub use wire::{
     CLIP_COMMAND_LEN, DESKTOP_LAYER_STATUS_LEN, HEADSET_OPTICS_LEN, MAX_CHATBOX_BYTES,

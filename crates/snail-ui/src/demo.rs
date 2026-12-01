@@ -520,11 +520,16 @@ pub fn icon_sheet(appearance: Appearance) -> Canvas {
     // Small icons on the lens plate, in the theme text color.
     let plate = Rect::new(20.0, 290.0, width as f32 - 40.0, 160.0);
     canvas.fill_rounded_rect(plate, 28.0, appearance.lens_plate());
-    // 18 icons per row on rows 0..1, then three batteries on row 2.
+    // 18 icons per row on rows 0..1; row 2 holds three batteries, then the
+    // newer icons.
     for (i, icon) in Icon::ALL.iter().enumerate() {
-        let (column, row) = (i % 18, i / 18);
+        let (column, row) = if i < 36 {
+            (i % 18, i / 18)
+        } else {
+            (i - 36 + 7, 2)
+        };
         let center = Point::new(
-            plate.x + 42.0 + column as f32 * 52.0,
+            plate.x + 36.0 + column as f32 * 49.0,
             plate.y + 36.0 + row as f32 * 44.0,
         );
         draw_icon(&mut canvas, *icon, center, 28.0, theme.text);

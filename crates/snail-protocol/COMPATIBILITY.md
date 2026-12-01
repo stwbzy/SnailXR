@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 13 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 17 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -99,25 +99,32 @@ top of negotiation (RFC-0006):
 | `1<<12` | `DESKTOP_OVERLAY_V1` | v0.9 |
 | `1<<13` | `DESKTOP_LAYER_V1` | v0.10 |
 | `1<<14` | `KEYBOARD_V1` | v0.11 |
-| `1<<15` | reserved (`BODY_V1`, estimated body trackers) | — |
+| `1<<15` | `BODY_V1` (estimated body trackers) | v0.16 |
 | `1<<16` | `STREAMERS_V1` | v0.12 |
 | `1<<17` | `SPACE_DRAG_V1` | v0.13 |
+| `1<<18` | `OPTICS_V1` | v0.14 |
+| `1<<19` | `OVERLAY_EX_V1` | v0.15 |
+| `1<<20` | `TRACKING_V1` (body source, SlimeVR, proportions) | v0.17 |
 
 ## Matrix
 
-| Client \ Server | 0.5 (exact, before RFC-0006) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
-| 0.6 | 0.5 after 1 retry | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
-| 0.7 | 0.5 after 2 retries | 0.6 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 |
-| 0.8 | 0.5 after 3 retries | 0.6 | 0.7 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 |
-| 0.9 | 0.5 after 4 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 |
-| 0.10 | 0.5 after 5 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.10 | 0.10 | 0.10 |
-| 0.11 | 0.5 after 6 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.11 | 0.11 |
-| 0.12 | 0.5 after 7 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.12 |
-| 0.13 | 0.5 after 8 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 |
+| Client \ Server | 0.5 (exact, before RFC-0006) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
+| 0.6 | 0.5 after 1 retry | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
+| 0.7 | 0.5 after 2 retries | 0.6 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 |
+| 0.8 | 0.5 after 3 retries | 0.6 | 0.7 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 |
+| 0.9 | 0.5 after 4 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 |
+| 0.10 | 0.5 after 5 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 |
+| 0.11 | 0.5 after 6 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 |
+| 0.12 | 0.5 after 7 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 |
+| 0.13 | 0.5 after 8 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 |
+| 0.14 | 0.5 after 9 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.14 | 0.14 | 0.14 |
+| 0.15 | 0.5 after 10 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.15 | 0.15 |
+| 0.16 | 0.5 after 11 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.16 |
+| 0.17 | 0.5 after 12 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 |
 
-`version::tests::compatibility_matrix_v05_to_v13` checks this table. The
+`version::tests::compatibility_matrix_v05_to_v17` checks this table. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
 `apps/snail-quest/src/network.rs` (exact 0.5 server, negotiating 0.6 server,
@@ -134,3 +141,14 @@ The native desktop layer (v0.10) needs a 0.10 session where both hellos carried
 `DESKTOP_LAYER_V1`. Otherwise the server keeps compositing the
 `DesktopOverlay` quad into the eyes exactly like a 0.9 server, never sends
 `DesktopLayerStream`, and hides settings 22–23.
+
+Estimated body tracking (v0.16) is controlled from the headset only in a 0.16
+session where both hellos carried `BODY_V1`. Otherwise the server hides
+settings 24–28 and never sends `BodyStatus`; the trackers themselves still
+work (they reach the game through the local Canal A, not this protocol) and
+are driven from the server console, `server.conf` or the calibration gesture.
+
+Tracking control (v0.17) needs a 0.17 session where both hellos carried
+`TRACKING_V1` (`1<<20`). Otherwise the server hides settings 38–39 and never
+sends `TrackingStatus`/`BodyProportions`; a 0.16 headset still turns the
+estimator on and off with setting 24, and physical trackers keep working.

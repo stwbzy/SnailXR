@@ -605,6 +605,28 @@ pub struct M7SyntheticServer {
     osc_chatbox: Option<Arc<crate::osc_chatbox::OscChatboxSender>>,
     /// Headsets must pair before a session starts (`serve`, `PAIRING_V1`).
     pairing: Option<PairingGate>,
+    /// Estimated body trackers; `BODY_V1` is advertised only with them.
+    body: Option<Arc<crate::BodyControl>>,
+    /// The «Tracking» bubble (`TRACKING_V1`, settings 38–39).
+    tracking: Option<Arc<crate::tracking::TrackingControl>>,
+}
+
+/// Unsolicited `BodyStatus` updates are at most this frequent.
+const BODY_STATUS_MIN_INTERVAL: Duration = Duration::from_millis(200);
+
+/// What the session last told the headset about the body.
+struct BodyStatusLink {
+    last_report: Option<snail_protocol::BodyStatus>,
+    last_sent_at: Option<Instant>,
+}
+
+/// Unsolicited `TrackingStatus` updates are at most this frequent.
+const TRACKING_STATUS_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the session last told the headset about tracking.
+struct TrackingStatusLink {
+    sent_revision: Option<u64>,
+    last_sent_at: Option<Instant>,
 }
 
 /// With pairing, connections that have not authenticated yet are served side
@@ -777,6 +799,8 @@ impl M7SyntheticServer {
             audio: None,
             advertise_audio_v1: false,
             advertise_mic_v1: false,
+            body: None,
+            tracking: None,
             streamers: None,
             host_telemetry: None,
             notifications: None,
@@ -852,6 +876,23 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_desktop(mut self, desktop: Arc<crate::DesktopLink>) -> Self {
         self.desktop = Some(desktop);
+        self
+    }
+
+    /// Lets v0.16 headsets that negotiate `BODY_V1` control the estimated
+    /// body trackers (`BodyCommand`/`BodyStatus`, settings 24–28).
+    #[must_use]
+    pub fn with_body(mut self, body: Arc<crate::BodyControl>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Lets v0.17 headsets that negotiate `TRACKING_V1` pick the body source,
+    /// drive SlimeVR and edit proportions (settings 38–39 and
+    /// `TrackingCommand`/`TrackingStatus`/`BodyProportions`).
+    #[must_use]
+    pub fn with_tracking(mut self, tracking: Arc<crate::tracking::TrackingControl>) -> Self {
+        self.tracking = Some(tracking);
         self
     }
 
@@ -1450,6 +1491,12 @@ impl M7SyntheticServer {
         if self.streamers.is_some() {
             features = features.union(CapabilityFlags::STREAMERS_V1);
         }
+        if self.body.is_some() {
+            features = features.union(CapabilityFlags::BODY_V1);
+        }
+        if self.tracking.is_some() && self.settings.is_some() {
+            features = features.union(CapabilityFlags::TRACKING_V1);
+        }
         EndpointCapabilities {
             limits: Capabilities::new(4_096, 2_160, 120_000, 100_000_000)
                 .expect("dynamic limits are valid"),
@@ -1495,6 +1542,32 @@ impl M7SyntheticServer {
                 .receiver
                 .negotiated_features()
                 .contains(CapabilityFlags::COMPACT_VIDEO_FEC);
+        let body_session = self.body.is_some()
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::BODY_V1,
+            );
+        if let Some(b) = &self.body {
+            b.discard_pending_answers();
+        }
+        let mut body_link = BodyStatusLink {
+            last_report: None,
+            last_sent_at: None,
+        };
+        let tracking_session = self.tracking.is_some()
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::TRACKING_V1,
+            );
+        if let Some(tracking) = &self.tracking {
+            tracking.discard_pending_answers();
+        }
+        let mut tracking_link = TrackingStatusLink {
+            sent_revision: None,
+            last_sent_at: None,
+        };
         let keyboard_session = desktop_session
             && snail_protocol::capability_negotiated(
                 version,
@@ -1853,6 +1926,20 @@ impl M7SyntheticServer {
                 {
                     break SessionEndReason::ControlClosed;
                 }
+                if body_session
+                    && self
+                        .send_body_updates(&mut session, &mut body_link)
+                        .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
+                }
+                if tracking_session
+                    && self
+                        .send_tracking_updates(&mut session, &mut tracking_link)
+                        .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
+                }
                 if desktop_session
                     && self
                         .send_source_list(
@@ -1865,6 +1952,8 @@ impl M7SyntheticServer {
                     break SessionEndReason::ControlClosed;
                 }
                 let mut settings_request = None;
+                let mut body_command = None;
+                let mut tracking_command = None;
                 match session.control.try_receive() {
                     Ok(ControlReceiveOutcome::Frame(frame)) => match decode_message(frame) {
                         Ok(envelope)
@@ -1880,6 +1969,22 @@ impl M7SyntheticServer {
                                     settings_request =
                                         self.settings_request(version, features, message);
                                     if settings_request.is_none() {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::BodyCommand(command) => {
+                                    if body_session {
+                                        body_command = Some(command);
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::TrackingCommand(command) => {
+                                    if tracking_session {
+                                        tracking_command = Some(command);
+                                    } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
                                     }
@@ -2309,6 +2414,12 @@ impl M7SyntheticServer {
                             break SessionEndReason::ControlClosed;
                         }
                     }
+                }
+                if let Some(command) = body_command {
+                    self.answer_body_command(&mut session, command)?;
+                }
+                if let Some(command) = tracking_command {
+                    self.answer_tracking_command(&mut session, command)?;
                 }
 
                 let now = self.clock.now()?;
@@ -3139,6 +3250,181 @@ impl M7SyntheticServer {
         )
     }
 
+    /// Answers a `BodyCommand` right away: `Report` when it was queued (a
+    /// later `BodyStatus` with the same sequence carries the outcome), `Off`
+    /// or `Busy` when nothing will happen.
+    fn answer_body_command(
+        &self,
+        session: &mut SyntheticHandshake,
+        command: snail_protocol::BodyCommand,
+    ) -> Result<(), ServerError> {
+        use snail_protocol::{BodyRequest, BodyResult};
+        let Some(body) = &self.body else {
+            return Ok(());
+        };
+        let action = match command.request {
+            BodyRequest::Calibrate => Some(crate::control::BodyAction::Calibrate),
+            BodyRequest::RecenterFloor => Some(crate::control::BodyAction::RecenterFloor),
+            BodyRequest::ResetFeet => Some(crate::control::BodyAction::ResetFeet),
+            BodyRequest::Status => None,
+        };
+        let result = match action {
+            None => BodyResult::Report,
+            Some(_) if body.config().is_none() => BodyResult::Off,
+            Some(action) if body.push_request(action, command.sequence.get()) => BodyResult::Report,
+            Some(_) => BodyResult::Busy,
+        };
+        let status = body.status().to_wire(command.sequence.get(), result);
+        self.send_body_status(session, status)
+    }
+
+    /// Sends finished requests, and the body state whenever it changed.
+    fn send_body_updates(
+        &self,
+        session: &mut SyntheticHandshake,
+        link: &mut BodyStatusLink,
+    ) -> Result<(), ServerError> {
+        use snail_protocol::BodyResult;
+        let Some(body) = &self.body else {
+            return Ok(());
+        };
+        let Some((status, answers)) = body.try_status_and_drain_answers() else {
+            return Ok(());
+        };
+        let report = status.to_wire(0, BodyResult::Report);
+        let mut force_report = false;
+        for answer in answers {
+            if answer.request == 0 {
+                force_report = true;
+                continue;
+            }
+            let result = if answer.ok {
+                BodyResult::Done
+            } else {
+                BodyResult::Failed
+            };
+            self.send_body_status(session, status.to_wire(answer.request, result))?;
+            link.last_report = Some(report);
+            link.last_sent_at = Some(Instant::now());
+        }
+        let due = link
+            .last_sent_at
+            .is_none_or(|at| at.elapsed() >= BODY_STATUS_MIN_INTERVAL);
+        if force_report || (link.last_report != Some(report) && due) {
+            self.send_body_status(session, report)?;
+            link.last_report = Some(report);
+            link.last_sent_at = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Queues a `TrackingCommand` for the main loop, or answers it at once
+    /// (a status request, or `Busy`).
+    fn answer_tracking_command(
+        &self,
+        session: &mut SyntheticHandshake,
+        command: snail_protocol::TrackingCommand,
+    ) -> Result<(), ServerError> {
+        let Some(tracking) = &self.tracking else {
+            return Ok(());
+        };
+        match tracking.push_request(command.sequence.get(), command.request) {
+            Ok(()) => Ok(()),
+            Err(result) => {
+                let status = tracking.state().to_wire(command.sequence.get(), result);
+                self.send_tracking_message(session, Message::TrackingStatus(status))
+            }
+        }
+    }
+
+    /// Sends the main loop's answers, and the tracking state when it changed.
+    fn send_tracking_updates(
+        &self,
+        session: &mut SyntheticHandshake,
+        link: &mut TrackingStatusLink,
+    ) -> Result<(), ServerError> {
+        use crate::tracking::TrackingAnswer;
+        use snail_protocol::TrackingResult;
+        let Some(tracking) = &self.tracking else {
+            return Ok(());
+        };
+        let Some((state, revision, answers)) = tracking.try_drain() else {
+            return Ok(());
+        };
+        for answer in answers {
+            let message = match answer {
+                TrackingAnswer::Status { sequence, result } => {
+                    Message::TrackingStatus(state.to_wire(sequence, result))
+                }
+                TrackingAnswer::Proportions(proportions) => Message::BodyProportions(proportions),
+            };
+            self.send_tracking_message(session, message)?;
+        }
+        let due = link
+            .last_sent_at
+            .is_none_or(|at| at.elapsed() >= TRACKING_STATUS_MIN_INTERVAL);
+        if link.sent_revision != Some(revision) && due {
+            self.send_tracking_message(
+                session,
+                Message::TrackingStatus(state.to_wire(0, TrackingResult::Report)),
+            )?;
+            link.sent_revision = Some(revision);
+            link.last_sent_at = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn send_tracking_message(
+        &self,
+        session: &mut SyntheticHandshake,
+        message: Message<'_>,
+    ) -> Result<(), ServerError> {
+        let version = session.receiver.version();
+        if !snail_protocol::message_permitted(
+            version,
+            session.receiver.negotiated_features(),
+            &message,
+        ) {
+            return Ok(());
+        }
+        send_control(
+            &mut session.control,
+            Envelope {
+                version,
+                session_id: session.session_id,
+                message,
+            },
+            self.config.handshake_timeout,
+            self.config.poll_interval,
+        )
+    }
+
+    fn send_body_status(
+        &self,
+        session: &mut SyntheticHandshake,
+        status: snail_protocol::BodyStatus,
+    ) -> Result<(), ServerError> {
+        let version = session.receiver.version();
+        let message = Message::BodyStatus(status);
+        if !snail_protocol::message_permitted(
+            version,
+            session.receiver.negotiated_features(),
+            &message,
+        ) {
+            return Ok(());
+        }
+        send_control(
+            &mut session.control,
+            Envelope {
+                version,
+                session_id: session.session_id,
+                message,
+            },
+            self.config.handshake_timeout,
+            self.config.poll_interval,
+        )
+    }
+
     /// Sends the replies the applier thread produced for this session.
     fn send_settings_replies(
         &self,
@@ -3182,10 +3468,25 @@ impl M7SyntheticServer {
                 features,
                 CapabilityFlags::STREAMERS_V1,
             );
+        let body_ok =
+            snail_protocol::capability_negotiated(version, features, CapabilityFlags::BODY_V1);
+        // Settings 38–39 only for headsets with the «Tracking» bubble.
+        let tracking_ok = self.tracking.is_some()
+            && snail_protocol::capability_negotiated(
+                version,
+                features,
+                CapabilityFlags::TRACKING_V1,
+            );
         let filtered;
         let reply = match reply {
             SettingsReply::Snapshot { revision, settings }
-                if !ssw_ok || !audio_ok || !mic_ok || !layer_ok || !streamers_ok =>
+                if !ssw_ok
+                    || !audio_ok
+                    || !mic_ok
+                    || !layer_ok
+                    || !body_ok
+                    || !tracking_ok
+                    || !streamers_ok =>
             {
                 filtered = SettingsReply::Snapshot {
                     revision: *revision,
@@ -3196,6 +3497,8 @@ impl M7SyntheticServer {
                                 && (audio_ok || !crate::control::is_audio_setting(d.id))
                                 && (mic_ok || !crate::control::is_mic_setting(d.id))
                                 && (layer_ok || !crate::control::is_desktop_layer_setting(d.id))
+                                && (body_ok || !crate::control::is_body_setting(d.id))
+                                && (tracking_ok || !crate::control::is_tracking_setting(d.id))
                                 && (streamers_ok || !crate::control::is_streamers_setting(d.id))
                         })
                         .copied()
@@ -5400,6 +5703,21 @@ mod tests {
         }
 
         fn start_with(desktop: Option<std::sync::Arc<crate::DesktopLink>>) -> Self {
+            Self::start_full(desktop, None)
+        }
+
+        fn start_full(
+            desktop: Option<std::sync::Arc<crate::DesktopLink>>,
+            body: Option<std::sync::Arc<crate::BodyControl>>,
+        ) -> Self {
+            Self::start_tracking(desktop, body, None)
+        }
+
+        fn start_tracking(
+            desktop: Option<std::sync::Arc<crate::DesktopLink>>,
+            body: Option<std::sync::Arc<crate::BodyControl>>,
+            tracking: Option<std::sync::Arc<crate::tracking::TrackingControl>>,
+        ) -> Self {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::Arc;
 
@@ -5416,6 +5734,12 @@ mod tests {
                 .with_session_indicator(Arc::clone(&session_active));
             if let Some(desktop) = desktop {
                 server = server.with_desktop(desktop);
+            }
+            if let Some(body) = body {
+                server = server.with_body(body);
+            }
+            if let Some(tracking) = tracking {
+                server = server.with_tracking(tracking);
             }
             let endpoints = server.endpoints();
             let mailbox = crate::LiveVideoMailbox::default();
@@ -6569,6 +6893,269 @@ mod tests {
         assert_eq!(stop_msg.stream, None);
 
         let _ = server.finish(control, version, session_id);
+    }
+
+    /// Next message the test cares about, skipping the others.
+    fn receive_matching<T>(
+        control: &mut TcpControlStream,
+        mut pick: impl FnMut(&Message<'_>) -> Option<T>,
+    ) -> T {
+        let started = Instant::now();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "no matching message"
+            );
+            match control.try_receive().expect("control receive succeeds") {
+                ControlReceiveOutcome::Frame(frame) => {
+                    let decoded = decode_message(frame).expect("control frame decodes");
+                    if let Some(value) = pick(&decoded.message) {
+                        return value;
+                    }
+                }
+                ControlReceiveOutcome::WouldBlock => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    fn body_status(control: &mut TcpControlStream) -> snail_protocol::BodyStatus {
+        receive_matching(control, |m| match m {
+            Message::BodyStatus(status) => Some(*status),
+            _ => None,
+        })
+    }
+
+    fn snapshot_ids(
+        control: &mut TcpControlStream,
+        version: snail_protocol::ProtocolVersion,
+        sid: SessionId,
+    ) -> Vec<u16> {
+        send_versioned(
+            control,
+            version,
+            sid,
+            Message::SettingsQuery(snail_protocol::SettingsQuery {
+                sequence: Sequence::new(1),
+            }),
+        );
+        receive_matching(control, |m| match m {
+            Message::SettingsSnapshot(snapshot) => {
+                Some(snapshot.settings.iter().map(|d| d.id.get()).collect())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn tracking_session_answers_requests_and_lists_settings_38_39() {
+        use crate::tracking::{TrackingAnswer, TrackingControl};
+        use snail_protocol::{
+            ProportionSource, SlimeLink, TrackingCommand, TrackingRequest, TrackingResult,
+        };
+        use std::sync::Arc;
+        let tracking = Arc::new(TrackingControl::new());
+        tracking.update_state(|s| s.link = SlimeLink::NoServer);
+        let loopback = SettingsLoopback::start_tracking(None, None, Some(Arc::clone(&tracking)));
+        let version = current_version();
+        let features = CapabilityFlags::HEAD_POSE
+            .union(CapabilityFlags::SETTINGS_V1)
+            .union(CapabilityFlags::TRACKING_V1);
+        let (mut control, sid, negotiated) = loopback.connect(version, features);
+        assert!(negotiated.contains(CapabilityFlags::TRACKING_V1));
+
+        // The session opens with the state.
+        let first = receive_matching(&mut control, |m| match m {
+            Message::TrackingStatus(s) => Some(*s),
+            _ => None,
+        });
+        assert_eq!(
+            (first.sequence.get(), first.result, first.link),
+            (0, TrackingResult::Report, SlimeLink::NoServer)
+        );
+        let send = |control: &mut TcpControlStream, sequence: u32, request| {
+            send_versioned(
+                control,
+                version,
+                sid,
+                Message::TrackingCommand(TrackingCommand {
+                    sequence: Sequence::new(sequence),
+                    request,
+                }),
+            );
+        };
+        // A status request is answered by the network thread itself.
+        send(&mut control, 4, TrackingRequest::Status);
+        let report = receive_matching(&mut control, |m| match m {
+            Message::TrackingStatus(s) if s.sequence.get() == 4 => Some(*s),
+            _ => None,
+        });
+        assert_eq!(report.result, TrackingResult::Report);
+        // Others wait for the main loop, which answers through the control.
+        send(
+            &mut control,
+            5,
+            TrackingRequest::ProportionsGet(ProportionSource::SlimeVr),
+        );
+        let started = Instant::now();
+        let queued = loop {
+            let requests = tracking.take_requests();
+            if !requests.is_empty() {
+                break requests;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "not queued");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(
+            queued,
+            vec![(
+                5,
+                TrackingRequest::ProportionsGet(ProportionSource::SlimeVr)
+            )]
+        );
+        tracking.answer(TrackingAnswer::Proportions(
+            snail_protocol::BodyProportions::empty(
+                Sequence::new(5),
+                TrackingResult::Unavailable,
+                ProportionSource::SlimeVr,
+            ),
+        ));
+        let answer = receive_matching(&mut control, |m| match m {
+            Message::BodyProportions(p) => Some(*p),
+            _ => None,
+        });
+        assert_eq!(
+            (answer.sequence.get(), answer.result),
+            (5, TrackingResult::Unavailable)
+        );
+
+        let ids = snapshot_ids(&mut control, version, sid);
+        assert!(ids.contains(&38) && ids.contains(&39), "{ids:?}");
+        let (session, _, _) = loopback.finish(control, version, sid);
+        assert_eq!(session.invalid_control_frames, 0);
+
+        // Without TRACKING_V1: no settings 38–39, commands are invalid.
+        let loopback = SettingsLoopback::start_tracking(None, None, Some(Arc::clone(&tracking)));
+        let (mut control, sid, negotiated) = loopback.connect(
+            version,
+            CapabilityFlags::HEAD_POSE.union(CapabilityFlags::SETTINGS_V1),
+        );
+        assert!(!negotiated.contains(CapabilityFlags::TRACKING_V1));
+        let ids = snapshot_ids(&mut control, version, sid);
+        assert!(!ids.contains(&38) && !ids.contains(&39), "{ids:?}");
+        send_versioned(
+            &mut control,
+            version,
+            sid,
+            Message::TrackingCommand(TrackingCommand {
+                sequence: Sequence::new(1),
+                request: TrackingRequest::Status,
+            }),
+        );
+        thread::sleep(Duration::from_millis(50));
+        let (session, _, _) = loopback.finish(control, version, sid);
+        assert_eq!(session.invalid_control_frames, 1);
+    }
+
+    #[test]
+    fn body_session_answers_commands_reports_state_and_lists_body_settings() {
+        use snail_protocol::{BodyCommand, BodyRequest, BodyResult};
+        use std::sync::Arc;
+        let body = Arc::new(crate::BodyControl::new(None));
+        let loopback = SettingsLoopback::start_full(None, Some(Arc::clone(&body)));
+        let version = current_version();
+        let features = CapabilityFlags::HEAD_POSE
+            .union(CapabilityFlags::SETTINGS_V1)
+            .union(CapabilityFlags::BODY_V1);
+        let (mut control, sid, negotiated) = loopback.connect(version, features);
+        assert!(negotiated.contains(CapabilityFlags::BODY_V1));
+
+        // The session opens with the current state.
+        let first = body_status(&mut control);
+        assert_eq!(first.sequence.get(), 0);
+        assert_eq!(first.result, BodyResult::Report);
+        assert_eq!(first.trackers, 0);
+
+        let command = |control: &mut TcpControlStream, sequence: u32, request| {
+            send_versioned(
+                control,
+                version,
+                sid,
+                Message::BodyCommand(BodyCommand {
+                    sequence: Sequence::new(sequence),
+                    request,
+                }),
+            );
+            body_status(control)
+        };
+        let off = command(&mut control, 5, BodyRequest::Calibrate);
+        assert_eq!((off.sequence.get(), off.result), (5, BodyResult::Off));
+        let report = command(&mut control, 6, BodyRequest::Status);
+        assert_eq!(
+            (report.sequence.get(), report.result),
+            (6, BodyResult::Report)
+        );
+
+        // On: the request is queued, its outcome follows with the same sequence.
+        body.set_config(Some(snail_body::BodyConfig::default()));
+        let queued = receive_matching(&mut control, |m| match m {
+            Message::BodyStatus(s) if s.trackers == 6 => Some(*s),
+            _ => None,
+        });
+        assert_eq!(
+            queued.sequence.get(),
+            0,
+            "unsolicited: the trackers turned on"
+        );
+        let accepted = command(&mut control, 7, BodyRequest::Calibrate);
+        assert_eq!(
+            (accepted.sequence.get(), accepted.result),
+            (7, BodyResult::Report)
+        );
+        assert_eq!(
+            body.take_requests_for_test(),
+            vec![(crate::control::BodyAction::Calibrate, 7)]
+        );
+        body.finish_request_for_test(7, true);
+        let done = receive_matching(&mut control, |m| match m {
+            Message::BodyStatus(s) if s.sequence.get() == 7 && s.result != BodyResult::Report => {
+                Some(*s)
+            }
+            _ => None,
+        });
+        assert_eq!(done.result, BodyResult::Done);
+
+        let ids = snapshot_ids(&mut control, version, sid);
+        for id in 24..=28 {
+            assert!(
+                ids.contains(&id),
+                "setting {id} listed to a BODY_V1 headset"
+            );
+        }
+        let (session, _, _) = loopback.finish(control, version, sid);
+        assert_eq!(session.invalid_control_frames, 0);
+
+        // A headset without BODY_V1 sees no body settings and may not send
+        // BodyCommand.
+        let loopback = SettingsLoopback::start_full(None, Some(Arc::clone(&body)));
+        let (mut control, sid, negotiated) = loopback.connect(
+            version,
+            CapabilityFlags::HEAD_POSE.union(CapabilityFlags::SETTINGS_V1),
+        );
+        assert!(!negotiated.contains(CapabilityFlags::BODY_V1));
+        let ids = snapshot_ids(&mut control, version, sid);
+        assert!(ids.iter().all(|id| !(24..=28).contains(id)));
+        send_versioned(
+            &mut control,
+            version,
+            sid,
+            Message::BodyCommand(BodyCommand {
+                sequence: Sequence::new(1),
+                request: BodyRequest::Status,
+            }),
+        );
+        thread::sleep(Duration::from_millis(50));
+        let (session, _, _) = loopback.finish(control, version, sid);
+        assert_eq!(session.invalid_control_frames, 1);
     }
 
     #[derive(Default)]

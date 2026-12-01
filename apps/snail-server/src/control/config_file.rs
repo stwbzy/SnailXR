@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use super::command::{format_value, parse_value};
 use super::settings::{
     default_bitrate_kbps_for_eye, ServerSettings, SettingChange, SettingKey, SettingRange,
-    SCALE_PERCENT_MAX, SCALE_PERCENT_MIN,
+    SettingValue, SCALE_PERCENT_MAX, SCALE_PERCENT_MIN,
 };
 
 /// Format version written by this server.
@@ -245,10 +245,111 @@ pub fn resolve_startup_settings(
     Ok((settings, warnings))
 }
 
+/// Settings the headset's «Tracking» bubble changes, saved on their own as
+/// soon as they settle (tracking plan §2) so no `--fbt` flag is needed.
+pub const TRACKING_KEYS: [SettingKey; 7] = [
+    SettingKey::BodyTracking,
+    SettingKey::BodyHeightCm,
+    SettingKey::BodySmoothingPercent,
+    SettingKey::BodyStepLengthPercent,
+    SettingKey::BodySitMode,
+    SettingKey::BodySource,
+    SettingKey::BodyAutoReal,
+];
+
+/// `tracking.conf` next to `server_conf`: read after it at startup.
+pub fn tracking_conf_path(server_conf: &Path) -> PathBuf {
+    server_conf.with_file_name("tracking.conf")
+}
+
+/// `tracking.conf` text: only [`TRACKING_KEYS`], in `server.conf` syntax.
+pub fn render_tracking_conf(settings: &ServerSettings) -> String {
+    let mut text = String::from(
+        "# SnailXR tracking settings, saved by snail-server when the headset changes them.\n\
+         # Read after server.conf; command-line flags still win.\n",
+    );
+    text.push_str(&format!("version={SERVER_CONF_VERSION}\n"));
+    for key in TRACKING_KEYS {
+        text.push_str(&format!("{}={}\n", key.name(), format_value(settings, key)));
+    }
+    text.push_str(&format!(
+        "{TRACKING_PROPORTIONS_KEY}={}\n",
+        settings.body_proportions.format()
+    ));
+    text
+}
+
+/// `tracking.conf` key of the hand-set estimator proportions (not a wire
+/// setting).
+pub const TRACKING_PROPORTIONS_KEY: &str = "body_proportions";
+
+/// The proportions line of a `tracking.conf` text, if any (the last one
+/// wins; a bad line is ignored with a warning).
+pub fn tracking_proportions(
+    text: &str,
+) -> (
+    Option<crate::body_proportions::BodyProportionsMm>,
+    Vec<String>,
+) {
+    let mut found = None;
+    let mut warnings = Vec::new();
+    for line in text.lines() {
+        let line = strip_comment(line).trim();
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() != TRACKING_PROPORTIONS_KEY {
+            continue;
+        }
+        match crate::body_proportions::BodyProportionsMm::parse(value.trim()) {
+            Some(parsed) => found = Some(parsed),
+            None => warnings.push(format!(
+                "tracking.conf: ignored {TRACKING_PROPORTIONS_KEY}='{}'",
+                value.trim()
+            )),
+        }
+    }
+    (found, warnings)
+}
+
+/// Writes `tracking.conf` atomically.
+pub fn save_tracking_conf(path: &Path, settings: &ServerSettings) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    fs::write(&temporary, render_tracking_conf(settings))?;
+    fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
+}
+
+/// What `tracking.conf` holds, to notice a change.
+pub type TrackingValues = (
+    [SettingValue; 7],
+    crate::body_proportions::BodyProportionsMm,
+);
+
+/// The [`TRACKING_KEYS`] values and proportions of `settings`.
+pub fn tracking_values(settings: &ServerSettings) -> TrackingValues {
+    let values = TRACKING_KEYS.map(|key| match key {
+        // The stored set, not the wire value that reads 0 while another
+        // source is active.
+        SettingKey::BodyTracking => SettingValue::Choice(settings.body_tracking),
+        _ => settings.value(key),
+    });
+    (values, settings.body_proportions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::settings::{CodecPreference, SettingValue};
+    use crate::control::settings::CodecPreference;
 
     fn u32_setting(key: SettingKey, value: u32) -> SettingChange {
         SettingChange::new(key, SettingValue::U32(value))
@@ -422,5 +523,60 @@ mod tests {
             Some("# bitrate_mbps=50\nfec_mode=auto\nfec_mode=off\n"),
         );
         assert!(rendered.ends_with("# Kept from a newer server:\nfec_mode=off\n"));
+    }
+
+    #[test]
+    fn tracking_conf_round_trips_and_wins_over_server_conf() {
+        use crate::body_source::BodySource;
+        let settings = ServerSettings {
+            body_source: BodySource::SlimeVr,
+            body_tracking: 3,
+            body_height_cm: 178,
+            body_auto_real: false,
+            ..ServerSettings::default()
+        };
+        let mut settings = settings;
+        settings
+            .body_proportions
+            .set(snail_protocol::BodyPart::UpperLeg, Some(470));
+        let text = render_tracking_conf(&settings);
+        assert!(text.contains("body_proportions=upper_leg:470\n"));
+        let (proportions, warnings) = tracking_proportions(&text);
+        assert!(warnings.is_empty());
+        assert_eq!(proportions, Some(settings.body_proportions));
+        let (none, warnings) = tracking_proportions("body_proportions=upper_leg:oops\n");
+        assert_eq!((none, warnings.len()), (None, 1));
+        let conf = parse_server_conf(&text);
+        assert!(conf.warnings.is_empty(), "{:?}", conf.warnings);
+        assert_eq!(conf.changes.len(), TRACKING_KEYS.len());
+        assert!(text.contains("body_source=slimevr"));
+        assert!(text.contains("body_tracking=8"));
+
+        // server.conf from an older server turned the estimator on with
+        // `body_tracking=6`; tracking.conf, read after it, has the last word.
+        let file = parse_server_conf("body_tracking=6\n").changes;
+        let startup: Vec<SettingChange> = file.into_iter().chain(conf.changes).collect();
+        let (loaded, _) = resolve_startup_settings(&startup, &[]).unwrap();
+        assert_eq!(loaded.body_source, BodySource::SlimeVr);
+        assert_eq!(loaded.body_tracking, 3);
+        assert_eq!(loaded.body_height_cm, 178);
+        assert!(!loaded.body_auto_real);
+        // Proportions travel apart from the setting changes.
+        assert_eq!(tracking_values(&loaded).0, tracking_values(&settings).0);
+
+        // Without tracking.conf an old `body_tracking=6` still means "on".
+        let old = parse_server_conf("body_tracking=6\n").changes;
+        let (loaded, _) = resolve_startup_settings(&old, &[]).unwrap();
+        assert_eq!(loaded.body_source, BodySource::Estimated);
+
+        assert_eq!(
+            tracking_conf_path(Path::new("/x/snailxr/server.conf")),
+            Path::new("/x/snailxr/tracking.conf")
+        );
+        let dir = std::env::temp_dir().join(format!("snailxr-tracking-{}", std::process::id()));
+        let path = dir.join("tracking.conf");
+        save_tracking_conf(&path, &settings).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

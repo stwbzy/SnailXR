@@ -348,6 +348,23 @@ pub fn is_desktop_layer_setting(id: wire::SettingId) -> bool {
     .contains(&id)
 }
 
+/// Settings 24–28 (estimated body trackers): listed only to sessions that
+/// negotiated `BODY_V1` (protocol v0.16, FBT plan stage 5). Until then no
+/// session lists them; they are set from `server.conf`, flags and stdin.
+pub fn is_body_setting(id: wire::SettingId) -> bool {
+    (24..=28).contains(&id.get())
+}
+
+/// Settings 38–39 (body source, tracking plan): listed only to sessions that
+/// negotiated `TRACKING_V1`. Older headsets keep driving setting 24.
+pub fn is_tracking_setting(id: wire::SettingId) -> bool {
+    [
+        wire::SettingId::BODY_SOURCE,
+        wire::SettingId::BODY_AUTO_REAL,
+    ]
+    .contains(&id)
+}
+
 /// Settings 29–36 (RFC-0010): listed only to sessions that negotiated
 /// `STREAMERS_V1`.
 pub fn is_streamers_setting(id: wire::SettingId) -> bool {
@@ -536,6 +553,17 @@ mod tests {
                 SettingKey::DesktopBitrateKbps,
                 wire::SettingId::DESKTOP_BITRATE_KBPS,
             ),
+            (SettingKey::BodyTracking, wire::SettingId::new(24).unwrap()),
+            (SettingKey::BodyHeightCm, wire::SettingId::new(25).unwrap()),
+            (
+                SettingKey::BodySmoothingPercent,
+                wire::SettingId::new(26).unwrap(),
+            ),
+            (
+                SettingKey::BodyStepLengthPercent,
+                wire::SettingId::new(27).unwrap(),
+            ),
+            (SettingKey::BodySitMode, wire::SettingId::new(28).unwrap()),
             (SettingKey::ClipsEnabled, wire::SettingId::CLIPS_ENABLED),
             (SettingKey::ClipSeconds, wire::SettingId::CLIP_SECONDS),
             (SettingKey::ClipQuality, wire::SettingId::CLIP_QUALITY),
@@ -551,6 +579,8 @@ mod tests {
                 SettingKey::ControllerSafeguards,
                 wire::SettingId::CONTROLLER_SAFEGUARDS,
             ),
+            (SettingKey::BodySource, wire::SettingId::BODY_SOURCE),
+            (SettingKey::BodyAutoReal, wire::SettingId::BODY_AUTO_REAL),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());
         for (key, wire_id) in registry {

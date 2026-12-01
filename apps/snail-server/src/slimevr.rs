@@ -15,6 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use snail_core::{Pose, PoseSample};
+
+use crate::body_source::{BodySource, BodySourceGate};
 use snail_local_ipc::{
     body_flags, body_roles, BodySnapshot, BodyTrackerState, LatestPoseInputSlot,
     TouchPlusControllerState, MAX_BODY_TRACKERS,
@@ -136,6 +138,38 @@ pub struct SlimeVrInputHandle {
     slot: Arc<LatestPoseInputSlot>,
     input: Arc<Mutex<SlimeVrInputState>>,
     tracker_count: Arc<AtomicU8>,
+    gate: Option<Arc<BodySourceGate>>,
+}
+
+/// Writes the body block for SlimeVR: always without a gate, else only while
+/// SlimeVR is the active source.
+/// Where the worker writes the trackers: the slot, through the source gate
+/// when there is one.
+#[derive(Clone, Copy)]
+struct BodyOut<'a> {
+    slot: &'a LatestPoseInputSlot,
+    gate: Option<&'a BodySourceGate>,
+}
+
+impl BodyOut<'_> {
+    fn publish(self, body: BodySnapshot) {
+        publish_body(self.slot, self.gate, body);
+    }
+
+    fn gate_generation(self) -> Option<u32> {
+        self.gate.map(BodySourceGate::generation)
+    }
+}
+
+fn publish_body(slot: &LatestPoseInputSlot, gate: Option<&BodySourceGate>, body: BodySnapshot) {
+    match gate {
+        Some(gate) => {
+            let _ = gate.publish(BodySource::SlimeVr, slot, body);
+        }
+        None => {
+            let _ = slot.try_publish_body(body);
+        }
+    }
 }
 
 impl SlimeVrInputHandle {
@@ -166,7 +200,7 @@ impl SlimeVrInputHandle {
                 guard.controllers = [TouchPlusControllerState::DISCONNECTED; 2];
             }
         }
-        let _ = self.slot.try_publish_body(BodySnapshot::EMPTY);
+        publish_body(&self.slot, self.gate.as_deref(), BodySnapshot::EMPTY);
         self.tracker_count.store(0, Ordering::Relaxed);
     }
 }
@@ -174,6 +208,8 @@ impl SlimeVrInputHandle {
 /// Background service bridging SnailXR Canal A v3 and SlimeVR's `SlimeVRDriver` socket.
 pub struct SlimeVrBridge {
     stop: Arc<AtomicBool>,
+    /// The `SlimeVRDriver` socket is connected (poses flow both ways).
+    connected: Arc<AtomicBool>,
     handle: SlimeVrInputHandle,
     thread: Option<JoinHandle<()>>,
 }
@@ -184,8 +220,32 @@ impl SlimeVrBridge {
         Self::start_with_candidates(slot, socket_candidates())
     }
 
+    /// Like [`Self::start_default`], writing trackers only while SlimeVR is
+    /// the active source of `gate` (tracking plan §1). The bridge keeps
+    /// feeding SlimeVR the headset and controllers either way.
+    pub fn start_gated(slot: Arc<LatestPoseInputSlot>, gate: Arc<BodySourceGate>) -> Self {
+        Self::start_inner(slot, socket_candidates(), Some(gate))
+    }
+
+    /// [`Self::start_gated`] with explicit candidate socket paths.
+    pub fn start_gated_with_candidates(
+        slot: Arc<LatestPoseInputSlot>,
+        gate: Arc<BodySourceGate>,
+        candidates: Vec<PathBuf>,
+    ) -> Self {
+        Self::start_inner(slot, candidates, Some(gate))
+    }
+
     /// Starts the bridge connecting to the first existing candidate socket path.
     pub fn start_with_candidates(slot: Arc<LatestPoseInputSlot>, candidates: Vec<PathBuf>) -> Self {
+        Self::start_inner(slot, candidates, None)
+    }
+
+    fn start_inner(
+        slot: Arc<LatestPoseInputSlot>,
+        candidates: Vec<PathBuf>,
+        gate: Option<Arc<BodySourceGate>>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let input = Arc::new(Mutex::new(SlimeVrInputState::default()));
         let tracker_count = Arc::new(AtomicU8::new(0));
@@ -193,15 +253,29 @@ impl SlimeVrBridge {
             slot: Arc::clone(&slot),
             input: Arc::clone(&input),
             tracker_count: Arc::clone(&tracker_count),
+            gate: gate.clone(),
         };
         let worker_stop = Arc::clone(&stop);
         let worker_count = Arc::clone(&tracker_count);
+        let connected = Arc::new(AtomicBool::new(false));
+        let worker_connected = Arc::clone(&connected);
         let thread = thread::Builder::new()
             .name("snailxr-slimevr-bridge".into())
-            .spawn(move || run_slimevr_worker(slot, input, candidates, worker_stop, worker_count))
+            .spawn(move || {
+                run_slimevr_worker(
+                    slot,
+                    input,
+                    candidates,
+                    worker_stop,
+                    worker_count,
+                    gate.as_deref(),
+                    &worker_connected,
+                )
+            })
             .ok();
         Self {
             stop,
+            connected,
             handle,
             thread,
         }
@@ -209,6 +283,11 @@ impl SlimeVrBridge {
 
     pub fn input_handle(&self) -> SlimeVrInputHandle {
         self.handle.clone()
+    }
+
+    /// Whether SlimeVR's driver socket is connected right now.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 
     pub fn tracker_count(&self) -> Arc<AtomicU8> {
@@ -224,7 +303,11 @@ impl SlimeVrBridge {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        let _ = self.handle.slot.try_publish_body(BodySnapshot::EMPTY);
+        publish_body(
+            &self.handle.slot,
+            self.handle.gate.as_deref(),
+            BodySnapshot::EMPTY,
+        );
     }
 }
 
@@ -248,6 +331,8 @@ fn run_slimevr_worker(
     candidates: Vec<PathBuf>,
     stop: Arc<AtomicBool>,
     tracker_count: Arc<AtomicU8>,
+    gate: Option<&BodySourceGate>,
+    connected: &AtomicBool,
 ) {
     let mut next_connect = Instant::now();
     let mut connected_logged = false;
@@ -286,19 +371,21 @@ fn run_slimevr_worker(
             socket_path.display()
         );
         connected_logged = true;
+        connected.store(true, Ordering::Release);
 
         run_connected_session(
             stream,
             socket_path,
-            &slot,
+            BodyOut { slot: &slot, gate },
             &input,
             &stop,
             &tracker_count,
             &mut body_revision,
         );
 
+        connected.store(false, Ordering::Release);
         tracker_count.store(0, Ordering::Relaxed);
-        let _ = slot.try_publish_body(BodySnapshot::EMPTY);
+        publish_body(&slot, gate, BodySnapshot::EMPTY);
         if !stop.load(Ordering::Acquire) {
             println!(
                 "SLIMEVR disconnected from {} (waiting for SlimeVR Server...)",
@@ -312,13 +399,15 @@ fn run_slimevr_worker(
 fn run_connected_session(
     mut stream: UnixStream,
     socket_path: &std::path::Path,
-    slot: &LatestPoseInputSlot,
+    out: BodyOut<'_>,
     input: &Mutex<SlimeVrInputState>,
     stop: &AtomicBool,
     tracker_count: &AtomicU8,
     body_revision: &mut u32,
 ) {
     let mut write_buf = VecDeque::with_capacity(1024);
+    // A source switch to SlimeVR must republish the trackers we already have.
+    let mut seen_gate_generation = out.gate_generation();
     let mut read_buf = Vec::with_capacity(4096);
     let mut remote_trackers: BTreeMap<i32, RemoteTracker> = BTreeMap::new();
     let mut last_role_mask = 0_u32;
@@ -369,6 +458,11 @@ fn run_connected_session(
     while !stop.load(Ordering::Acquire) {
         let mut progressed = false;
         let mut trackers_dirty = false;
+        let gate_generation = out.gate_generation();
+        if gate_generation != seen_gate_generation {
+            seen_gate_generation = gate_generation;
+            trackers_dirty = true;
+        }
 
         if let Some(snapshot) = input.try_lock().ok().map(|g| *g) {
             let was_active = session_active;
@@ -457,7 +551,7 @@ fn run_connected_session(
                         }
                     }
                     tracker_count.store(0, Ordering::Relaxed);
-                    let _ = slot.try_publish_body(BodySnapshot::EMPTY);
+                    out.publish(BodySnapshot::EMPTY);
                 }
             }
         }
@@ -519,7 +613,7 @@ fn run_connected_session(
                 );
                 if role_mask != 0 || snapshot.count == 0 {
                     tracker_count.store(snapshot.count, Ordering::Relaxed);
-                    let _ = slot.try_publish_body(snapshot);
+                    out.publish(snapshot);
                 }
             }
         }
@@ -1292,6 +1386,7 @@ mod tests {
             slot: Arc::clone(&slot),
             input: Arc::clone(&input),
             tracker_count: Arc::clone(&tracker_count),
+            gate: None,
         };
 
         let w_slot = Arc::clone(&slot);
@@ -1303,7 +1398,10 @@ mod tests {
             run_connected_session(
                 worker_stream,
                 std::path::Path::new("test-pair"),
-                &w_slot,
+                BodyOut {
+                    slot: &w_slot,
+                    gate: None,
+                },
                 &w_input,
                 &w_stop,
                 &w_count,

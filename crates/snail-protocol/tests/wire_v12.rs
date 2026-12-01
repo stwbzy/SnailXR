@@ -252,13 +252,11 @@ fn clip_command_status_vector_and_validation_edge_cases() {
         Err(DecodeError::InvalidField("session_id"))
     );
 
-    // Reserved FBT tags 35 and 36 and bit 1<<15 remain unallocated in Streamers.
+    // FBT tags 35 and 36 and bit 1<<15 belong to v0.16 (`BODY_V1`): a v0.12
+    // session can neither decode them nor negotiate the bit.
     for tag in [35_u8, 36] {
-        let reserved = header(tag, 4);
-        assert_eq!(
-            decode_message(&[reserved, vec![0; 4]].concat()),
-            Err(DecodeError::UnknownMessageType(tag))
-        );
+        let early = header(tag, 4);
+        assert!(decode_message(&[early, vec![0; 4]].concat()).is_err());
     }
     let fbt_bit = CapabilityFlags::from_bits(1 << 15);
     assert!(!capability_negotiated(V12, fbt_bit, fbt_bit));

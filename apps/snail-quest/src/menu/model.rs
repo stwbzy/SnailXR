@@ -32,6 +32,7 @@ pub(crate) enum Tab {
     Audio,
     Display,
     Desktop,
+    Body,
     Stats,
     Connection,
     General,
@@ -41,19 +42,20 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Connect,
         Self::Stream,
         Self::Audio,
         Self::Display,
         Self::Desktop,
+        Self::Body,
         Self::Stats,
         Self::Connection,
         Self::General,
         Self::Brightness,
     ];
     /// Tabs of the flat panel's sidebar: every tab but [`Self::Brightness`].
-    pub(crate) const SIDEBAR: usize = 8;
+    pub(crate) const SIDEBAR: usize = 9;
 
     pub(crate) const fn label(self) -> TextId {
         match self {
@@ -62,6 +64,7 @@ impl Tab {
             Self::Audio => TextId::TabAudio,
             Self::Display => TextId::TabDisplay,
             Self::Desktop => TextId::TabDesktop,
+            Self::Body => TextId::TabBody,
             Self::Stats => TextId::TabStats,
             Self::Connection => TextId::TabConnection,
             Self::General => TextId::TabGeneral,
@@ -467,6 +470,8 @@ pub(crate) struct MenuModel {
     /// closed so Pulso opens with its wave.
     pub latency_history: LatencyHistory,
     pub desktop: DesktopModel,
+    /// Running "calibrating in 3, 2, 1" before a body calibration.
+    pub body_countdown: Option<BodyCountdown>,
     /// «Rocío» layout (BUB-6): the screen is the lens of the active drop.
     /// `false` is the UX-9 sidebar panel, also the plan B without the GPU
     /// «Gota» layer.
@@ -533,6 +538,33 @@ impl PairingModel {
     }
 }
 
+/// Seconds before a body calibration starts: time to lower the arms and
+/// look ahead after pressing the button.
+pub(crate) const BODY_COUNTDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The countdown before a body calibration is requested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BodyCountdown {
+    pub until: std::time::Instant,
+    /// Whole seconds shown (3, 2, 1).
+    pub shown: u64,
+}
+
+impl BodyCountdown {
+    pub(crate) fn start(now: std::time::Instant) -> Self {
+        Self {
+            until: now + BODY_COUNTDOWN,
+            shown: BODY_COUNTDOWN.as_secs(),
+        }
+    }
+
+    /// Whole seconds left at `now`, rounded up (0 = time to calibrate).
+    pub(crate) fn seconds_left(&self, now: std::time::Instant) -> u64 {
+        let left = self.until.saturating_duration_since(now);
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+    }
+}
+
 /// The Desktop page (UX-11): the PC's monitors and the screen's shape.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DesktopModel {
@@ -558,6 +590,7 @@ impl Default for MenuModel {
             stats: StatsView::default(),
             latency_history: LatencyHistory::default(),
             desktop: DesktopModel::default(),
+            body_countdown: None,
             rocio: false,
             appearance: 0,
             watch_mode: 0,
@@ -670,6 +703,11 @@ pub(crate) struct ScreenActions {
     pub desktop_recenter: bool,
     /// Toggle the in-VR virtual desktop overlay (`DESKTOP_OVERLAY_V1`).
     pub toggle_vr_desktop: bool,
+    /// Start (or cancel) the countdown before a body calibration.
+    pub body_calibrate: bool,
+    pub body_cancel: bool,
+    /// Body request to send now (floor, feet).
+    pub body_request: Option<snail_protocol::BodyRequest>,
     /// Toggle the virtual keyboard anchored below the desktop screen (`KEYBOARD_V1`).
     pub toggle_keyboard: bool,
     /// What the user asked of the pairing flow.
@@ -733,7 +771,7 @@ mod tests {
             }),
             pending: None,
             last_result: None,
-            streamers: Default::default(),
+            ..RemoteSettings::default()
         }
     }
 
@@ -819,6 +857,20 @@ mod tests {
             remote.notice(),
             Some((ToastKind::Warning, TextId::ChangeRejected))
         );
+    }
+
+    #[test]
+    fn body_countdown_counts_whole_seconds_down_to_zero() {
+        let start = Instant::now();
+        let countdown = BodyCountdown::start(start);
+        assert_eq!(countdown.shown, 3);
+        assert_eq!(countdown.seconds_left(start), 3);
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(countdown.seconds_left(start + ms(1)), 3);
+        assert_eq!(countdown.seconds_left(start + ms(1_000)), 2);
+        assert_eq!(countdown.seconds_left(start + ms(2_999)), 1);
+        assert_eq!(countdown.seconds_left(start + ms(3_000)), 0);
+        assert_eq!(countdown.seconds_left(start + ms(9_000)), 0);
     }
 
     #[test]

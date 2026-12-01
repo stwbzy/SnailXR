@@ -15,15 +15,15 @@ use snail_protocol::{valid_server_name, CodecId, CodecSet, DISCOVERY_PORT, MAX_S
 use snail_runtime::{CalibrationPolicy, MockRuntime};
 use snail_server::control::{
     default_server_conf_path, load_server_conf, parse_command, parse_resample, parse_value,
-    resolve_startup_settings, save_server_conf, settings_link, CodecPreference, ControlApplier,
-    ControlCommand, SettingChange, SettingKey, SettingValue, SswEstimator, StreamControl,
-    COMMAND_HELP,
+    resolve_startup_settings, save_server_conf, settings_link, BodyAction, BodyRecordAction,
+    CodecPreference, ControlApplier, ControlCommand, SettingChange, SettingKey, SettingValue,
+    SswEstimator, StreamControl, COMMAND_HELP,
 };
 use snail_server::{
     clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
     default_server_name, format_bind_io_error, format_operator_error, format_server_id, lan_ipv4,
     load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
-    supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService,
+    supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl,
     CalibrationIpcService, CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig,
     DynamicStreamController, FrameHostConfig, FrameIpcHostService, I420Frame, I420Geometry,
     I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer, PairingGate,
@@ -364,6 +364,10 @@ struct ZeroCopyStream<'a> {
     abr: &'a mut AbrController,
     mailbox: &'a LiveVideoMailbox,
     desktop: Option<&'a snail_server::DesktopLink>,
+    body: &'a BodyControl,
+    /// Setting 38: which source may write the body block.
+    body_gate: &'a snail_server::body_source::BodySourceGate,
+    pose_slot: &'a snail_local_ipc::LatestPoseInputSlot,
     #[cfg(target_os = "linux")]
     audio: Option<&'a snail_audio::LinuxAudioRuntime>,
     streamers: Option<&'a snail_server::streamers::StreamersLink>,
@@ -383,6 +387,25 @@ impl ZeroCopyStream<'_> {
 }
 
 impl StreamControl for ZeroCopyStream<'_> {
+    fn set_body_source(
+        &mut self,
+        source: snail_server::body_source::BodySource,
+    ) -> Result<(), String> {
+        if self.body_gate.set(source, self.pose_slot) {
+            println!("TRACKING body source: {}", source.name());
+        }
+        Ok(())
+    }
+
+    fn set_body(&mut self, config: Option<snail_body::BodyConfig>) -> Result<(), String> {
+        config
+            .map(|c| c.validate())
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        self.body.set_config(config);
+        Ok(())
+    }
+
     fn set_desktop_video(&mut self, resolution: u8, bitrate_kbps: u32) -> Result<(), String> {
         if let Some(desktop) = self.desktop {
             desktop.set_video_settings(snail_server::DesktopVideoSettings {
@@ -585,8 +608,11 @@ impl ZeroCopyOptions {
             "--mic" => self.cli.push(toggle(SettingKey::MicEnabled, true)),
             "--no-mic" => self.cli.push(toggle(SettingKey::MicEnabled, false)),
             "--codec" | "--resample" | "--bitrate-mbps" | "--min-scale" | "--max-scale"
-            | "--ssw" | "--ssw-budget-kbps" | "--audio-volume" | "--mic-gain" => {
+            | "--ssw" | "--ssw-budget-kbps" | "--audio-volume" | "--mic-gain" | "--fbt"
+            | "--body-height-cm" => {
                 let key = match arg {
+                    "--fbt" => SettingKey::BodyTracking,
+                    "--body-height-cm" => SettingKey::BodyHeightCm,
                     "--codec" => SettingKey::Codec,
                     "--resample" => SettingKey::Resample,
                     "--bitrate-mbps" => SettingKey::BitrateKbps,
@@ -979,10 +1005,46 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         }
         None => Vec::new(),
     };
-    let startup: Vec<SettingChange> = base.into_iter().chain(file_changes).collect();
+    // Tracking settings the headset changed last time (tracking plan §2).
+    let tracking_path = config_path
+        .clone()
+        .or_else(default_server_conf_path)
+        .map(|path| snail_server::control::tracking_conf_path(&path));
+    let mut tracking_proportions = None;
+    let tracking_changes = match &tracking_path {
+        Some(path) => match load_server_conf(path) {
+            Ok(Some(conf)) => {
+                for warning in &conf.warnings {
+                    eprintln!("warning: {}: {warning}", path.display());
+                }
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let (found, warnings) = snail_server::control::tracking_proportions(&text);
+                    for warning in warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    tracking_proportions = found;
+                }
+                conf.changes
+            }
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                eprintln!("warning: {}: {error}", path.display());
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let startup: Vec<SettingChange> = base
+        .into_iter()
+        .chain(file_changes)
+        .chain(tracking_changes)
+        .collect();
     let (settings, warnings) = resolve_startup_settings(&startup, &cli)
         .map_err(|e| format!("{e}\n{}", usage(executable)))?;
     let mut settings = settings;
+    if let Some(proportions) = tracking_proportions {
+        settings.body_proportions = proportions;
+    }
     for warning in warnings {
         eprintln!("warning: {warning}");
     }
@@ -1037,9 +1099,29 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         preferred_codec,
         supported_codecs,
     )?;
+    let body_control = Arc::new(BodyControl::new(settings.body_config()));
+    // Only the chosen source writes the body trackers (tracking plan §1).
+    let body_gate = Arc::new(snail_server::body_source::BodySourceGate::new(
+        settings.body_source,
+    ));
     let controller_safeguards = Arc::new(AtomicBool::new(settings.controller_safeguards));
-    let slimevr_bridge = snail_server::slimevr::slimevr_enabled()
-        .then(|| snail_server::slimevr::SlimeVrBridge::start_default(Arc::clone(&pose_slot)));
+    let slimevr_bridge = snail_server::slimevr::slimevr_enabled().then(|| {
+        snail_server::slimevr::SlimeVrBridge::start_gated(
+            Arc::clone(&pose_slot),
+            Arc::clone(&body_gate),
+        )
+    });
+    let slimevr_trackers = slimevr_bridge
+        .as_ref()
+        .map(snail_server::slimevr::SlimeVrBridge::tracker_count);
+    // The headset's «Tracking» bubble (protocol v0.17, tracking plan), and
+    // SlimeVR's GUI port for resets, pause and proportions.
+    let tracking_control = Arc::new(snail_server::tracking::TrackingControl::new());
+    let slime_control = snail_server::slimevr_control::solarxr_enabled().then(|| {
+        snail_server::slimevr_control::SlimeControl::start(
+            snail_server::slimevr_control::solarxr_port(),
+        )
+    });
     let mut sink = PoseInputTrackingSink::new(
         Arc::clone(&pose_slot),
         PoseSourceBinding {
@@ -1050,6 +1132,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     )
     .with_udp_haptics()
     .with_dynamic_generation()
+    .with_gated_body(Arc::clone(&body_control), Arc::clone(&body_gate))
     .with_controller_safeguards(Arc::clone(&controller_safeguards));
     if let Some(bridge) = &slimevr_bridge {
         sink = sink.with_slimevr(bridge.input_handle());
@@ -1186,7 +1269,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     };
     let mut server = M7SyntheticServer::bind(srv_cfg)
         .map_err(|e| format_operator_error(&e))?
-        .with_settings(session_settings);
+        .with_settings(session_settings)
+        .with_body(Arc::clone(&body_control))
+        .with_tracking(Arc::clone(&tracking_control));
     if let Some(link) = &desktop_link {
         server = server.with_desktop(Arc::clone(link));
     }
@@ -1305,6 +1390,13 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     if let Some(status) = pairing_status {
         println!("{status}");
     }
+    if let Some(config) = settings.body_config() {
+        println!(
+            "BODY {} estimated trackers on (calibrate: stand straight and hold both triggers + grips {:.0} s, or 'body calibrate')",
+            config.trackers.count(),
+            snail_server::GESTURE_HOLD_S
+        );
+    }
     if let Some(socket) = &capture_socket {
         println!(
             "DESKTOP shown while no VR app runs (v0.7 headsets), captured by snail-capture on {}",
@@ -1377,6 +1469,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         });
     }
     let mut applier = ControlApplier::new(settings);
+    let mut real_fbt = snail_server::body_source::RealFbtDetector::default();
+    let mut saved_tracking = snail_server::control::tracking_values(applier.settings());
+    let mut tracking_dirty_since: Option<Instant> = None;
     let abr_link_fb = frame_host.shared_link_feedback();
     let mut next_telemetry_log = Instant::now() + Duration::from_secs(2);
     #[cfg(target_os = "linux")]
@@ -1398,6 +1493,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         abr: &mut abr,
                         mailbox: &mailbox,
                         desktop: desktop_link.as_deref(),
+                        body: &body_control,
+                        body_gate: &body_gate,
+                        pose_slot: &pose_slot,
                         #[cfg(target_os = "linux")]
                         audio: audio_runtime.as_deref(),
                         streamers: streamers_link.as_ref(),
@@ -1426,7 +1524,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     Ok(String::new())
                 }
                 ControlCommand::Save => match &save_path {
-                    Some(path) => match save_server_conf(path, applier.settings()) {
+                    Some(path) => match save_server_conf(path, applier.settings()).and_then(|()| {
+                        let tracking = snail_server::control::tracking_conf_path(path);
+                        snail_server::control::save_tracking_conf(&tracking, applier.settings())
+                    }) {
                         Ok(()) if config_path.is_some() => {
                             println!("SAVED {}", path.display());
                             Ok(path.display().to_string())
@@ -1491,6 +1592,49 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         Err(msg)
                     }
                 },
+                ControlCommand::Body(BodyAction::Status) => {
+                    let line = body_control.status().line();
+                    println!("{line}");
+                    Ok(line)
+                }
+                ControlCommand::Body(action) => {
+                    if body_control.config().is_none() {
+                        let msg = "BODY is off (fbt 3|6|8 turns it on)".to_owned();
+                        eprintln!("{msg}");
+                        Err(msg)
+                    } else if !body_control.push_action(action) {
+                        let msg = "BODY busy: too many pending actions".to_owned();
+                        eprintln!("{msg}");
+                        Err(msg)
+                    } else {
+                        Ok(String::new())
+                    }
+                }
+                ControlCommand::BodyRecord(BodyRecordAction::Start(path)) => {
+                    match body_control.start_recording(&path) {
+                        Ok(()) => {
+                            println!(
+                                "BODY recording to {} ('body record stop' to finish)",
+                                path.display()
+                            );
+                            Ok(path.display().to_string())
+                        }
+                        Err(error) => {
+                            let msg = format!("body record: {}: {error}", path.display());
+                            eprintln!("{msg}");
+                            Err(msg)
+                        }
+                    }
+                }
+                ControlCommand::BodyRecord(BodyRecordAction::Stop) => {
+                    if body_control.stop_recording() {
+                        Ok(String::new())
+                    } else {
+                        let msg = "body record: not recording".to_owned();
+                        eprintln!("{msg}");
+                        Err(msg)
+                    }
+                }
                 ControlCommand::SswRecord(action) => match frame_host.ssw_record(action) {
                     Ok(line) => {
                         println!("{line}");
@@ -1527,12 +1671,126 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             };
             request.respond(outcome);
         }
+        // Physical trackers appeared: switch to SlimeVR (setting 39). Never
+        // turns the estimator on (tracking plan §1).
+        let physical = slimevr_trackers
+            .as_ref()
+            .map_or(0, |count| count.load(Ordering::Relaxed));
+        let now = Instant::now();
+        let current = *applier.settings();
+        if let Some(next) =
+            real_fbt.tick(now, current.body_auto_real, physical, current.body_source)
+        {
+            println!("TRACKING {physical} physical trackers detected: switching to SlimeVR");
+            let mut stream = ZeroCopyStream {
+                frame_host: &frame_host,
+                abr: &mut abr,
+                mailbox: &mailbox,
+                desktop: desktop_link.as_deref(),
+                body: &body_control,
+                body_gate: &body_gate,
+                pose_slot: &pose_slot,
+                #[cfg(target_os = "linux")]
+                audio: audio_runtime.as_deref(),
+                streamers: streamers_link.as_ref(),
+                controller_safeguards: &controller_safeguards,
+            };
+            let change = SettingChange {
+                key: SettingKey::BodySource,
+                value: SettingValue::Choice(next.index()),
+            };
+            for message in applier.apply(&[change], &mut stream).messages {
+                println!("{message}");
+            }
+        }
+        // The «Tracking» bubble: shared state and the headset's requests.
+        body_gate.flush_pending(&pose_slot);
+        let slime = slime_control.as_ref().map(|c| c.snapshot()).unwrap_or_default();
+        tracking_control.update_state(|state| {
+            use snail_protocol::SlimeLink;
+            state.source = applier.settings().body_source;
+            let driver = slimevr_bridge.as_ref().map(|bridge| bridge.is_connected());
+            state.link = match (driver, slime.connected) {
+                (_, true) => SlimeLink::Connected,
+                (Some(true), false) => SlimeLink::DriverOnly,
+                (Some(false), false) => SlimeLink::NoServer,
+                (None, false) if slime_control.is_some() => SlimeLink::NoServer,
+                (None, false) => SlimeLink::Disabled,
+            };
+            state.paused = slime.paused;
+            state.resetting = slime.resetting;
+            state.set_trackers(&slime.trackers);
+        });
+        for (sequence, request) in tracking_control.take_requests() {
+            use snail_protocol::{ProportionSource, TrackingRequest};
+            let estimated = match request {
+                TrackingRequest::ProportionsGet(source)
+                | TrackingRequest::ProportionsReset(source)
+                | TrackingRequest::ProportionSet { source, .. } => {
+                    source == ProportionSource::Estimated
+                }
+                _ => false,
+            };
+            if estimated {
+                let mut stream = ZeroCopyStream {
+                    frame_host: &frame_host,
+                    abr: &mut abr,
+                    mailbox: &mailbox,
+                    desktop: desktop_link.as_deref(),
+                    body: &body_control,
+                    body_gate: &body_gate,
+                    pose_slot: &pose_slot,
+                    #[cfg(target_os = "linux")]
+                    audio: audio_runtime.as_deref(),
+                    streamers: streamers_link.as_ref(),
+                    controller_safeguards: &controller_safeguards,
+                };
+                let answer =
+                    serve_estimated_proportions(&mut applier, &mut stream, &body_control, sequence, request);
+                tracking_control.answer(answer);
+            } else {
+                serve_tracking_request(&tracking_control, slime_control.as_ref(), sequence, request);
+            }
+        }
+        if let Some(slime) = &slime_control {
+            for answer in slime.take_answers() {
+                use snail_server::slimevr_control::SlimeAnswer;
+                use snail_server::tracking::TrackingAnswer;
+                tracking_control.answer(match answer {
+                    SlimeAnswer::Status { request, result } => TrackingAnswer::Status {
+                        sequence: request,
+                        result,
+                    },
+                    SlimeAnswer::Proportions(p) => TrackingAnswer::Proportions(p),
+                });
+            }
+        }
+        // Tracking settings save themselves once they settle (no --fbt needed).
+        let values = snail_server::control::tracking_values(applier.settings());
+        if values != saved_tracking {
+            let since = *tracking_dirty_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= TRACKING_AUTOSAVE_DELAY {
+                tracking_dirty_since = None;
+                saved_tracking = values;
+                if let Some(path) = &tracking_path {
+                    match snail_server::control::save_tracking_conf(path, applier.settings()) {
+                        Ok(()) => println!("TRACKING saved {}", path.display()),
+                        Err(error) => eprintln!("tracking save failed ({}): {error}", path.display()),
+                    }
+                }
+            }
+        } else {
+            tracking_dirty_since = None;
+        }
         // Headset requests, and a fresh snapshot after any change above.
         let mut stream = ZeroCopyStream {
             frame_host: &frame_host,
             abr: &mut abr,
             mailbox: &mailbox,
             desktop: desktop_link.as_deref(),
+            body: &body_control,
+            body_gate: &body_gate,
+            pose_slot: &pose_slot,
             #[cfg(target_os = "linux")]
             audio: audio_runtime.as_deref(),
             streamers: streamers_link.as_ref(),
@@ -1623,6 +1881,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     #[cfg(target_os = "linux")]
     if let Some(audio) = &audio_runtime {
         audio.set_tap(None);
+        if frame_host.has_active_client() {
+            audio.set_preserve_devices_on_drop(true);
+        }
     }
     if let Some(link) = &streamers_link {
         // Let clips being written finish.
@@ -1631,6 +1892,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let host_report = frame_host.shutdown().map_err(|e| e.to_string())?;
     if let Some(bridge) = slimevr_bridge {
         bridge.shutdown();
+    }
+    if let Some(slime) = slime_control {
+        slime.shutdown();
     }
     let pose_report = pose_service.shutdown().map_err(|e| e.to_string())?;
     if let Some(beacon) = beacon {
@@ -1789,6 +2053,128 @@ fn run_sampling_tool(
     Ok(())
 }
 
+/// Height the estimator works with: calibrated, else configured, else 1.70 m.
+fn estimated_height_m(body: &BodyControl, settings: &snail_server::control::ServerSettings) -> f32 {
+    let status = body.status().height_m;
+    if status.is_finite() && status > 0.5 {
+        status
+    } else if settings.body_height_cm != 0 {
+        f32::from(settings.body_height_cm) / 100.0
+    } else {
+        1.70
+    }
+}
+
+/// A proportions request about the estimator: read, set one part (0 mm
+/// clears it back to the height) or reset all.
+fn serve_estimated_proportions(
+    applier: &mut ControlApplier,
+    stream: &mut ZeroCopyStream<'_>,
+    body: &BodyControl,
+    sequence: u32,
+    request: snail_protocol::TrackingRequest,
+) -> snail_server::tracking::TrackingAnswer {
+    use snail_protocol::{TrackingRequest, TrackingResult};
+    use snail_server::body_proportions::{estimated_wire, BodyProportionsMm};
+    let height = estimated_height_m(body, applier.settings());
+    let current = applier.settings().body_proportions;
+    let wanted = match request {
+        TrackingRequest::ProportionSet { part, mm, .. } => {
+            let mut next = current;
+            let value = u16::try_from(mm).ok().filter(|v| *v != 0);
+            if next.set(part, value) && next.fits(height) {
+                Some(next)
+            } else {
+                None
+            }
+        }
+        TrackingRequest::ProportionsReset(_) => Some(BodyProportionsMm::default()),
+        _ => Some(current),
+    };
+    let result = match wanted {
+        Some(next) if next == current => TrackingResult::Done,
+        Some(next) => match applier.set_body_proportions(next, stream) {
+            Ok(()) => {
+                println!("TRACKING body proportions: {}", next.format());
+                TrackingResult::Done
+            }
+            Err(error) => {
+                eprintln!("TRACKING body proportions refused: {error}");
+                TrackingResult::Failed
+            }
+        },
+        None => TrackingResult::Failed,
+    };
+    snail_server::tracking::TrackingAnswer::Proportions(estimated_wire(
+        sequence,
+        result,
+        height,
+        &applier.settings().body_proportions,
+    ))
+}
+
+/// Runs one request of the headset's «Tracking» bubble.
+fn serve_tracking_request(
+    control: &snail_server::tracking::TrackingControl,
+    slime: Option<&snail_server::slimevr_control::SlimeControl>,
+    sequence: u32,
+    request: snail_protocol::TrackingRequest,
+) {
+    use snail_protocol::{BodyProportions, ProportionSource, TrackingRequest, TrackingResult};
+    use snail_server::slimevr_control::SlimeCommand;
+    use snail_server::tracking::{request_source, TrackingAnswer};
+    if let Some(slime) = slime {
+        let command = match request {
+            TrackingRequest::SlimeReset { kind, delay_s } => Some(SlimeCommand::Reset {
+                request: sequence,
+                kind,
+                delay_s,
+            }),
+            TrackingRequest::SlimePause(on) => Some(SlimeCommand::Pause {
+                request: sequence,
+                on,
+            }),
+            TrackingRequest::ProportionsGet(ProportionSource::SlimeVr) => {
+                Some(SlimeCommand::ProportionsGet { request: sequence })
+            }
+            TrackingRequest::ProportionSet {
+                source: ProportionSource::SlimeVr,
+                part,
+                mm,
+            } => Some(SlimeCommand::ProportionSet {
+                request: sequence,
+                part,
+                mm,
+            }),
+            TrackingRequest::ProportionsReset(ProportionSource::SlimeVr) => {
+                Some(SlimeCommand::ProportionsReset { request: sequence })
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
+            slime.send(command);
+            return;
+        }
+    }
+    let result = match request_source(&request) {
+        // SlimeVR control switched off on this PC.
+        Some(ProportionSource::SlimeVr) => TrackingResult::Unavailable,
+        _ => TrackingResult::Unsupported,
+    };
+    let answer = match request {
+        TrackingRequest::ProportionsGet(source)
+        | TrackingRequest::ProportionsReset(source)
+        | TrackingRequest::ProportionSet { source, .. } => TrackingAnswer::Proportions(
+            BodyProportions::empty(snail_protocol::Sequence::new(sequence), result, source),
+        ),
+        _ => TrackingAnswer::Status { sequence, result },
+    };
+    control.answer(answer);
+}
+
+/// Quiet time before tracking settings changed from the headset are saved.
+const TRACKING_AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+
 fn u32_setting(key: SettingKey, value: u32) -> SettingChange {
     SettingChange::new(key, SettingValue::U32(value))
 }
@@ -1875,7 +2261,7 @@ fn run_pairings(
 
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
     )
 }
 

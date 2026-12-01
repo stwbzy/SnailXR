@@ -56,6 +56,41 @@ const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 const OPTICS_FLUSH_TIMEOUT: Duration = Duration::from_millis(5);
 const OPTICS_SEND_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
 const MAX_DRAIN_MESSAGES_PER_TICK: usize = 64;
+const FRAME_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Rate-limited log for failures that can repeat on every frame. A silent one
+/// leaves the headset grey with nothing in the terminal to explain it.
+#[derive(Default)]
+struct FrameErrorLog {
+    last_line_at: Option<Instant>,
+    unlogged: u64,
+}
+
+impl FrameErrorLog {
+    /// The line to print for this failure, or `None` to only count it.
+    fn line(&mut self, now: Instant, what: &str, error: &dyn std::fmt::Display) -> Option<String> {
+        if self
+            .last_line_at
+            .is_some_and(|at| now.duration_since(at) < FRAME_ERROR_LOG_INTERVAL)
+        {
+            self.unlogged = self.unlogged.saturating_add(1);
+            return None;
+        }
+        self.last_line_at = Some(now);
+        let unlogged = std::mem::take(&mut self.unlogged);
+        Some(if unlogged == 0 {
+            format!("snail-server: {what} failed: {error}")
+        } else {
+            format!("snail-server: {what} failed: {error} ({unlogged} more since the last line)")
+        })
+    }
+
+    fn report(&mut self, what: &str, error: &dyn std::fmt::Display) {
+        if let Some(line) = self.line(Instant::now(), what, error) {
+            eprintln!("{line}");
+        }
+    }
+}
 
 type PendingEye = (SubmitEyeMsg, Option<OwnedFd>);
 type ReadyEyePair = (PendingEye, PendingEye);
@@ -865,6 +900,7 @@ pub enum SswRecordAction {
 /// publishing VA-API IDR/P access units into [`LiveVideoMailbox`].
 pub struct FrameIpcHostService {
     stop: Arc<AtomicBool>,
+    client_connected: Arc<AtomicBool>,
     reconfig_tx: mpsc::Sender<HostCommand>,
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
@@ -885,6 +921,7 @@ impl FrameIpcHostService {
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let client_connected = Arc::new(AtomicBool::new(false));
         let report = Arc::new(Mutex::new(FrameHostReport::default()));
         let latency = Arc::new(Mutex::new(E2eLatencyHooks::default()));
         let link_feedback = Arc::new(Mutex::new(None));
@@ -892,6 +929,7 @@ impl FrameIpcHostService {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), io::Error>>(1);
 
         let worker_stop = stop.clone();
+        let worker_connected = client_connected.clone();
         let worker_report = report.clone();
         let worker_latency = latency.clone();
         let thread = thread::Builder::new()
@@ -905,6 +943,7 @@ impl FrameIpcHostService {
                     controller,
                     reconfig_rx,
                     worker_stop,
+                    worker_connected,
                     worker_report,
                     worker_latency,
                     ready_tx,
@@ -914,6 +953,7 @@ impl FrameIpcHostService {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop,
+                client_connected,
                 reconfig_tx,
                 report,
                 latency,
@@ -1062,6 +1102,11 @@ impl FrameIpcHostService {
             snap.link_feedback = *fb;
         }
         snap
+    }
+
+    /// Returns true while a Canal B scene application (`vrclient`) is connected.
+    pub fn has_active_client(&self) -> bool {
+        self.client_connected.load(Ordering::Acquire)
     }
 
     pub fn shutdown(mut self) -> io::Result<FrameHostReport> {
@@ -1702,6 +1747,7 @@ fn run_frame_host_worker(
     controller: Arc<DynamicStreamController>,
     reconfig_rx: mpsc::Receiver<HostCommand>,
     stop: Arc<AtomicBool>,
+    client_connected: Arc<AtomicBool>,
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
     ready_tx: mpsc::SyncSender<Result<(), io::Error>>,
@@ -1787,6 +1833,8 @@ fn run_frame_host_worker(
     let mut last_published_frame: Option<FrameId> = None;
     let mut last_submit_at: Option<Instant> = None;
     let mut comp_state = HostCompositorState::default();
+    let mut compose_errors = FrameErrorLog::default();
+    let mut image_errors = FrameErrorLog::default();
     let mut desktop = config.desktop.as_ref().map(|desktop| {
         DesktopCapture::new(desktop.capture_socket.clone(), Arc::clone(&desktop.link))
     });
@@ -2541,6 +2589,7 @@ fn run_frame_host_worker(
                         }
                     }
                     conn = Some(c);
+                    client_connected.store(true, Ordering::Release);
                     last_published_frame = None;
                     mailbox.request_idr();
                     last_submit_at = None;
@@ -2605,10 +2654,13 @@ fn run_frame_host_worker(
                             spectator.on_unregister(msg.image_id);
                         }
                     }
-                    if session.register_image(&msg, dmabuf_fd).is_ok() {
-                        if let Ok(mut guard) = report.lock() {
-                            guard.registered_images = guard.registered_images.saturating_add(1);
+                    match session.register_image(&msg, dmabuf_fd) {
+                        Ok(_) => {
+                            if let Ok(mut guard) = report.lock() {
+                                guard.registered_images = guard.registered_images.saturating_add(1);
+                            }
                         }
+                        Err(error) => image_errors.report("image registration", &error),
                     }
                 }
                 FrameClientMessage::UnregisterImage(msg) => {
@@ -2623,14 +2675,15 @@ fn run_frame_host_worker(
                 }
                 FrameClientMessage::UploadRawImage { msg, rgba_fd } => {
                     if let Ok(bytes) = read_raw_rgba_fd(rgba_fd, msg.mem_size) {
-                        if session
-                            .upload_raw_rgba(msg.image_id, msg.width, msg.height, &bytes)
-                            .is_ok()
-                        {
-                            comp_state.dirty = true;
-                            if let Ok(mut guard) = report.lock() {
-                                guard.registered_images = guard.registered_images.saturating_add(1);
+                        match session.upload_raw_rgba(msg.image_id, msg.width, msg.height, &bytes) {
+                            Ok(_) => {
+                                comp_state.dirty = true;
+                                if let Ok(mut guard) = report.lock() {
+                                    guard.registered_images =
+                                        guard.registered_images.saturating_add(1);
+                                }
                             }
+                            Err(error) => image_errors.report("raw image upload", &error),
                         }
                     }
                 }
@@ -2665,6 +2718,7 @@ fn run_frame_host_worker(
         }
         if batch.disconnected {
             conn = None;
+            client_connected.store(false, Ordering::Release);
             comp_state = HostCompositorState::default();
             if let Some(spectator) = spectator.as_mut() {
                 spectator.on_disconnect();
@@ -2834,7 +2888,8 @@ fn run_frame_host_worker(
                             record_ssw_frame(recorder, &mut session, &prepared, fid);
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        compose_errors.report("frame compose/encode", &error);
                         if ssw_submitted.is_some() {
                             ssw.discard_and_clear();
                         }
@@ -2979,7 +3034,8 @@ fn run_frame_host_worker(
                                     ssw.chain.clear();
                                 }
                             }
-                            Err(_) => {
+                            Err(error) => {
+                                compose_errors.report("idle frame compose/encode", &error);
                                 mailbox.request_idr();
                                 if let Ok(mut guard) = report.lock() {
                                     guard.encode_errors = guard.encode_errors.saturating_add(1);
@@ -3604,6 +3660,21 @@ fn finish_publish_prepared(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_frame_errors_are_logged_once_per_interval() {
+        let mut log = super::FrameErrorLog::default();
+        let start = std::time::Instant::now();
+        let first = log.line(start, "compose", &"boom");
+        assert_eq!(first.as_deref(), Some("snail-server: compose failed: boom"));
+        assert_eq!(log.line(start, "compose", &"boom"), None);
+        assert_eq!(log.line(start, "compose", &"boom"), None);
+        let later = start + super::FRAME_ERROR_LOG_INTERVAL;
+        assert_eq!(
+            log.line(later, "compose", &"boom").as_deref(),
+            Some("snail-server: compose failed: boom (2 more since the last line)")
+        );
+    }
+
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -47,7 +47,7 @@ pub enum TouchPlusSource {
     ButtonClick(HandSide, u64),
     ButtonTouch(HandSide, u64),
     PoseRaw(HandSide),
-    /// Pose of a body tracker (`/user/waist/pose/raw`, ...): its role id.
+    /// Pose of a body tracker (`/user/waist/pose/raw`, …): its role id.
     TrackerPose(u8),
     Haptic(HandSide),
     Skeleton(HandSide),

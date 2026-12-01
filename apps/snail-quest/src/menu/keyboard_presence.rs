@@ -27,6 +27,8 @@ pub(crate) const BUBBLE_HOVER_SCALE: f32 = 1.12;
 
 /// Pop-in spring for the bubble: snappy arrival with a gentle overshoot.
 const BUBBLE_POP_SPRING: SpringParams = SpringParams::new(3.2, 0.50);
+/// Spring driving the centered orb → pill hover expansion.
+const BUBBLE_MORPH_SPRING: SpringParams = SpringParams::new(2.4, 0.66);
 /// Initial non-zero scale when the bubble spawns so the quad is valid on its
 /// first frame and grows smoothly from tiny to full size.
 const BUBBLE_POP_START_SCALE: f32 = 0.10;
@@ -55,6 +57,8 @@ pub(crate) struct BubbleVisualTransform {
     pub float_offset: [f32; 2],
     /// Whether the bubble texture should paint its accent hover ring.
     pub hovered: bool,
+    /// Orb (`0.0`) → expanded pill (`1.0`) hover morph factor.
+    pub hover_morph: f32,
 }
 
 /// Result of advancing [`KeyboardPresence`] by one frame.
@@ -77,12 +81,14 @@ enum State {
     Hidden {
         pop: Spring,
         hover: Spring,
+        hover_morph: Spring,
         hovered: bool,
     },
     Showing {
         elapsed: f32,
         bubble_start_scale: f32,
         bubble_hovered: bool,
+        bubble_morph: f32,
     },
 }
 
@@ -140,6 +146,7 @@ impl KeyboardPresence {
                 self.state = State::Hidden {
                     pop: Spring::at_rest(BUBBLE_POP_SPRING, 1.0),
                     hover: Spring::at_rest(SpringParams::HOVER, 1.0),
+                    hover_morph: Spring::at_rest(BUBBLE_MORPH_SPRING, 0.0),
                     hovered: false,
                 };
             }
@@ -173,6 +180,7 @@ impl KeyboardPresence {
             State::Hidden {
                 pop,
                 hover,
+                hover_morph,
                 hovered,
             } => {
                 let pop_s = if self.reduce_motion {
@@ -189,10 +197,20 @@ impl KeyboardPresence {
                 } else {
                     hover.value(now)
                 };
+                let bubble_morph = if self.reduce_motion {
+                    if hovered {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    hover_morph.value(now).clamp(0.0, 1.0)
+                };
                 self.state = State::Showing {
                     elapsed: 0.0,
                     bubble_start_scale: (pop_s * hover_s).max(0.0),
                     bubble_hovered: hovered,
+                    bubble_morph,
                 };
             }
             State::Hiding { elapsed } => {
@@ -204,6 +222,7 @@ impl KeyboardPresence {
                     elapsed: show_p * SHOW_DURATION_S,
                     bubble_start_scale: 0.0,
                     bubble_hovered: false,
+                    bubble_morph: 0.0,
                 };
             }
             State::Shown | State::Showing { .. } => {}
@@ -225,6 +244,7 @@ impl KeyboardPresence {
     pub(crate) fn set_bubble_hovered(&mut self, hovered: bool, now: f64) {
         if let State::Hidden {
             hover,
+            hover_morph,
             hovered: current,
             ..
         } = &mut self.state
@@ -232,10 +252,13 @@ impl KeyboardPresence {
             if *current != hovered {
                 *current = hovered;
                 let target = if hovered { BUBBLE_HOVER_SCALE } else { 1.0 };
+                let morph_target = if hovered { 1.0 } else { 0.0 };
                 if self.reduce_motion {
                     hover.snap(target);
+                    hover_morph.snap(morph_target);
                 } else {
                     hover.set_target(target, now);
+                    hover_morph.set_target(morph_target, now);
                 }
             }
         }
@@ -264,6 +287,7 @@ impl KeyboardPresence {
                     self.state = State::Hidden {
                         pop,
                         hover: Spring::at_rest(SpringParams::HOVER, 1.0),
+                        hover_morph: Spring::at_rest(BUBBLE_MORPH_SPRING, 0.0),
                         hovered: false,
                     };
                     self.sample_hidden(now)
@@ -287,6 +311,7 @@ impl KeyboardPresence {
                 ref mut elapsed,
                 bubble_start_scale,
                 bubble_hovered,
+                bubble_morph,
             } => {
                 *elapsed += dt;
                 if *elapsed >= SHOW_DURATION_S {
@@ -307,6 +332,7 @@ impl KeyboardPresence {
                                 opacity,
                                 float_offset: [0.0, 0.0],
                                 hovered: bubble_hovered,
+                                hover_morph: bubble_morph,
                             }
                         })
                         .filter(|b| b.scale > 0.01 && b.opacity > 0.01);
@@ -342,27 +368,30 @@ impl KeyboardPresence {
         let State::Hidden {
             pop,
             hover,
+            hover_morph,
             hovered,
         } = self.state
         else {
             unreachable!();
         };
-        let (pop_scale, hover_scale, float_offset, breath) = if self.reduce_motion {
+        let (pop_scale, hover_scale, hover_morph, float_offset, breath) = if self.reduce_motion {
             (
                 1.0,
                 if hovered { BUBBLE_HOVER_SCALE } else { 1.0 },
+                if hovered { 1.0 } else { 0.0 },
                 [0.0, 0.0],
                 1.0,
             )
         } else {
             let pop_scale = pop.value(now).max(BUBBLE_POP_START_SCALE);
             let hover_scale = hover.value(now);
-            let hover_progress =
-                ((hover_scale - 1.0) / (BUBBLE_HOVER_SCALE - 1.0)).clamp(0.0, 1.0);
+            let hover_morph = hover_morph.value(now).clamp(0.0, 1.0);
+            let hover_progress = ((hover_scale - 1.0) / (BUBBLE_HOVER_SCALE - 1.0)).clamp(0.0, 1.0);
             let float = idle_float(BUBBLE_FLOAT_ID, now, 1.0 - hover_progress);
             (
                 pop_scale,
                 hover_scale,
+                hover_morph,
                 [float.offset.x, -float.offset.y],
                 float.breath,
             )
@@ -374,6 +403,7 @@ impl KeyboardPresence {
                 opacity: 1.0,
                 float_offset,
                 hovered,
+                hover_morph,
             }),
             accepts_keyboard_input: false,
             accepts_bubble_input: true,
@@ -429,7 +459,7 @@ mod tests {
             "bubble pop spring should bounce slightly: peak={peak_scale}"
         );
 
-        // Hover grows bubble toward 1.12.
+        // Hover grows bubble toward 1.12 and morphs orb toward pill (1.0).
         p.set_bubble_hovered(true, now);
         now += 0.5;
         let hovered = p.step(0.01, now, true).bubble.unwrap();
@@ -437,6 +467,10 @@ mod tests {
         assert!(
             (hovered.scale - BUBBLE_HOVER_SCALE).abs() < 0.03,
             "{hovered:?}"
+        );
+        assert!(
+            (hovered.hover_morph - 1.0).abs() < 0.05,
+            "hover_morph should settle near 1.0: {hovered:?}"
         );
 
         // Tap bubble -> show: bubble reabsorbs in 120 ms, keyboard fades in over 260 ms.
@@ -446,7 +480,10 @@ mod tests {
         assert!(!early_show.accepts_keyboard_input);
         assert!(!early_show.accepts_bubble_input);
         assert!(early_show.keyboard.unwrap().opacity > 0.0);
-        assert!(early_show.bubble.is_some(), "bubble still reabsorbing at 60 ms");
+        assert!(
+            early_show.bubble.is_some(),
+            "bubble still reabsorbing at 60 ms"
+        );
 
         now += 0.08;
         let mid_show = p.step(0.08, now, true);
@@ -508,11 +545,13 @@ mod tests {
         now += 0.12;
         let hidden = p.step(0.12, now, true).bubble.unwrap();
         assert_eq!(hidden.scale, 1.0, "no pop-in bounce under reduce_motion");
+        assert_eq!(hidden.hover_morph, 0.0);
         assert_eq!(hidden.float_offset, [0.0, 0.0], "no idle float");
 
         p.set_bubble_hovered(true, now);
         let hovered = p.step(0.01, now + 0.01, true).bubble.unwrap();
         assert_eq!(hovered.scale, BUBBLE_HOVER_SCALE);
+        assert_eq!(hovered.hover_morph, 1.0);
         assert_eq!(hovered.float_offset, [0.0, 0.0]);
     }
 

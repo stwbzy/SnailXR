@@ -20,39 +20,63 @@ use snail_ui::{
 
 use super::battery::{BatteryReader, BatterySource, HeadsetBattery};
 use super::clock::LocalTime;
-use super::rocio::{paint_liquid, paint_pool};
 use super::toast::sanitize_latin1;
-use super::watch::{FACE_SIZE, WATCH_PX_PER_M};
 use crate::overlay_ex::{HostTelemetryState, VrNotificationItem};
 use crate::settings::{ClockFormat, WatchLayout};
 
-/// Atlas of the watch layer (top 224 px Glance cells + bottom 488 px expanded dashboard).
-pub(crate) const ATLAS_SIZE: (u32, u32) = (560, 740);
-/// Expanded smartwatch dashboard sprite source rectangle inside `ATLAS_SIZE`.
-pub(crate) const DASHBOARD_RECT: Rect = Rect::new(16.0, 228.0, 528.0, 488.0);
-/// Round drop cells, and the drop diameter their content is drawn for.
-const CELL: f32 = 96.0;
+/// Atlas of the watch layer (top row: Watch B face, Clip cell, Volume B idle;
+/// middle: expanded Menú B dashboard + Volume B vertical bar; bottom: attached Notifications bubble).
+pub(crate) const ATLAS_SIZE: (u32, u32) = (608, 864);
+/// Collapsed Watch B frosted pill inner plate (`320 × 92 px`).
+pub(crate) const FACE_RECT: Rect = Rect::new(2.0, 2.0, 320.0, 92.0);
+/// Collapsed Watch B sprite source rectangle with a 2 px transparent margin.
+pub(crate) const FACE_SPRITE_RECT: Rect = Rect::new(0.0, 0.0, 324.0, 96.0);
+/// Clip drop icon cell (`96 × 96 px`) and content diameter.
 pub(crate) const CONTENT_DIAMETER: f32 = 84.0;
-const CELLS_TOP: f32 = 124.0;
+const CLIP_CELL_RECT: Rect = Rect::new(336.0, 2.0, 96.0, 96.0);
+/// Collapsed Volume B bubble inner sprite (`64 × 64 px`) and padded source rect.
+pub(crate) const VOL_IDLE_RECT: Rect = Rect::new(444.0, 2.0, 64.0, 64.0);
+pub(crate) const VOL_IDLE_SPRITE_RECT: Rect = Rect::new(442.0, 0.0, 68.0, 68.0);
+/// Expanded Menú B dashboard inner plate (`492 × 484 px`) and padded source rect.
+pub(crate) const DASHBOARD_RECT: Rect = Rect::new(8.0, 120.0, 492.0, 484.0);
+pub(crate) const DASHBOARD_SPRITE_RECT: Rect = Rect::new(6.0, 118.0, 496.0, 488.0);
+/// Expanded Volume B vertical slider inner plate (`60 × 204 px`) and padded source rect.
+pub(crate) const VOL_BAR_RECT: Rect = Rect::new(520.0, 120.0, 60.0, 204.0);
+pub(crate) const VOL_BAR_SPRITE_RECT: Rect = Rect::new(518.0, 118.0, 64.0, 208.0);
+/// Attached Notifications bubble (`448 × 224 px`) opening above the Notifications button.
+pub(crate) const INBOX_BUBBLE_RECT: Rect = Rect::new(8.0, 624.0, 448.0, 224.0);
+pub(crate) const INBOX_BUBBLE_SPRITE_RECT: Rect = Rect::new(6.0, 622.0, 452.0, 228.0);
+/// Origin `(x, y)` where [`INBOX_BUBBLE_RECT`] overlays local Menú B coordinates (`[0..492, 0..484]`).
+pub(crate) const INBOX_BUBBLE_ORIGIN_LOCAL: Point = Point::new(22.0, 54.0);
+/// Scrollable notification list viewport in local Menú B coordinates (fits 4 rows × 38 px + 3 × 4 px gaps = 164 px).
+pub(crate) const INBOX_LIST_RECT: Rect = Rect::new(32.0, 94.0, 428.0, 164.0);
+pub(crate) const INBOX_ROW_H: f32 = 38.0;
+pub(crate) const INBOX_ROW_GAP: f32 = 4.0;
+pub(crate) const INBOX_ROW_PITCH: f32 = INBOX_ROW_H + INBOX_ROW_GAP;
+pub(crate) const INBOX_SWIPE_DISMISS_PX: f32 = 105.0;
+
+/// Local dashboard coordinates of the continuous Brightness slider (`[0..492, 0..484]`).
+pub(crate) const BRIGHTNESS_SLIDER_RECT: Rect = Rect::new(24.0, 372.0, 276.0, 76.0);
+/// Layer-space vertical active track matching `VOL_BAR_RECT` top..bottom (`58..=262` px) 1:1.
+pub(crate) const VOL_BAR_TRACK_TOP_Y: f32 = 58.0;
+pub(crate) const VOL_BAR_TRACK_BOTTOM_Y: f32 = 262.0;
+/// Bottom speaker mute-tap zone inside the expanded Volume B bar (`layer_y > this` on tap toggles mute).
+pub(crate) const VOL_MUTE_TAP_Y: f32 = 224.0;
 /// How often the headset battery is read (plan §5.3).
 const BATTERY_POLL: Duration = Duration::from_secs(30);
 
-/// Interactive actions on the expanded «Rocío» smartwatch dashboard.
+/// Interactive actions on the Watch B and expanded Menú B dashboard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WatchDashboardAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    VolDown,
-    VolUp,
-    ToggleMute,
+    VolumeBubble,
     ShareToVrc,
     ToggleDesktop,
     ToggleKeyboard,
-    Recenter,
     ToggleMenu,
-    BrightnessDown,
-    BrightnessUp,
+    SetBrightness(u8),
     OpenInbox,
     CloseDashboard,
     InboxBack,
@@ -83,8 +107,14 @@ pub(crate) struct FaceContent {
     pub inbox_open: bool,
     pub desktop_open: bool,
     pub keyboard_open: bool,
+    pub settings_open: bool,
     pub share_vrc_confirmed: bool,
+    pub brightness_pct: u8,
+    pub volume_override: Option<(u8, bool)>,
+    pub hovered_watch_monitor: bool,
     pub inbox: Vec<VrNotificationItem>,
+    pub inbox_scroll_px: i16,
+    pub inbox_swipe: Option<(u32, i16)>,
     pub hovered_action: Option<WatchDashboardAction>,
 }
 
@@ -97,19 +127,27 @@ impl FaceContent {
                 .battery
                 .map(|battery| (battery.percent(), battery.charging))
         };
-        let layout_unchanged = if !self.expanded
+        let glance_unchanged = if !self.expanded
             && !other.expanded
             && matches!(self.layout, WatchLayout::Standard | WatchLayout::Compact)
             && matches!(other.layout, WatchLayout::Standard | WatchLayout::Compact)
         {
             self.unread_notifications == other.unread_notifications
+                && self.desktop_open == other.desktop_open
+                && self.hovered_watch_monitor == other.hovered_watch_monitor
         } else {
             self.telemetry == other.telemetry
                 && self.inbox_open == other.inbox_open
                 && self.desktop_open == other.desktop_open
                 && self.keyboard_open == other.keyboard_open
+                && self.settings_open == other.settings_open
                 && self.share_vrc_confirmed == other.share_vrc_confirmed
+                && self.brightness_pct == other.brightness_pct
+                && self.volume_override == other.volume_override
+                && self.hovered_watch_monitor == other.hovered_watch_monitor
                 && self.inbox == other.inbox
+                && self.inbox_scroll_px == other.inbox_scroll_px
+                && self.inbox_swipe == other.inbox_swipe
                 && self.unread_notifications == other.unread_notifications
                 && self.hovered_action == other.hovered_action
         };
@@ -120,7 +158,7 @@ impl FaceContent {
             && self.layout == other.layout
             && self.language == other.language
             && self.expanded == other.expanded
-            && layout_unchanged
+            && glance_unchanged
     }
 
     #[cfg(test)]
@@ -141,24 +179,115 @@ impl FaceContent {
             inbox_open: false,
             desktop_open: false,
             keyboard_open: false,
+            settings_open: false,
             share_vrc_confirmed: false,
+            brightness_pct: 100,
+            volume_override: None,
+            hovered_watch_monitor: false,
             inbox: Vec::new(),
+            inbox_scroll_px: 0,
+            inbox_swipe: None,
             hovered_action: None,
         }
     }
 }
 
-/// Where each picture is in the atlas; `battery` is `None` without a
-/// reading (the drop is then not drawn, plan §5.4 spirit: never invent).
+/// Where each picture is in the atlas; `clip` and expanded sprites are `None`
+/// when not needed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FaceLayout {
     pub face: Rect,
-    pub battery: Option<Rect>,
-    pub monitor: Rect,
     /// The «Clip» drop, only while clips are on.
     pub clip: Option<Rect>,
-    /// Expanded dashboard rect (`Some(DASHBOARD_RECT)` when `expanded`).
+    /// Expanded Menú B dashboard sprite source rect (`Some(DASHBOARD_SPRITE_RECT)` when `expanded`).
     pub dashboard: Option<Rect>,
+    /// Collapsed Volume B bubble sprite source rect (`Some(VOL_IDLE_SPRITE_RECT)` when `expanded`).
+    pub vol_idle: Option<Rect>,
+    /// Expanded Volume B vertical slider sprite source rect (`Some(VOL_BAR_SPRITE_RECT)` when `expanded`).
+    pub vol_bar: Option<Rect>,
+    /// Attached Notifications bubble sprite source rect (`Some(INBOX_BUBBLE_SPRITE_RECT)` when `expanded`).
+    pub inbox_bubble: Option<Rect>,
+}
+
+fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f32, color: Color) {
+    if fill_w <= 0.5 || rect.is_empty() {
+        return;
+    }
+    let clip_rect = Rect::new(rect.x, rect.y, fill_w.clamp(0.0, rect.w), rect.h);
+    let prev = canvas.set_clip(clip_rect.intersect(canvas.clip()));
+    canvas.fill_rounded_rect(rect, radius, color);
+    canvas.set_clip(prev);
+}
+
+/// Maps dashboard-local X (`[0..DASHBOARD_RECT.w]`) to clamped brightness `20..=100` in 5 % steps.
+pub(crate) fn brightness_from_dashboard_x(local_px_x: f32) -> u8 {
+    let t = ((local_px_x - BRIGHTNESS_SLIDER_RECT.x) / BRIGHTNESS_SLIDER_RECT.w.max(1.0))
+        .clamp(0.0, 1.0);
+    let raw = 20.0 + t * 80.0;
+    ((raw / 5.0).round() * 5.0).clamp(20.0, 100.0) as u8
+}
+
+/// Maps watch-layer Y (`px`) on the expanded Volume B vertical slider 1:1 to `0..=100`.
+pub(crate) fn volume_from_bar_y(layer_y: f32) -> u8 {
+    let span = (VOL_BAR_TRACK_BOTTOM_Y - VOL_BAR_TRACK_TOP_Y).max(1.0);
+    let t = (1.0 - (layer_y - VOL_BAR_TRACK_TOP_Y) / span).clamp(0.0, 1.0);
+    (t * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Maximum vertical scroll offset (px) for `count` notifications inside [`INBOX_LIST_RECT`].
+pub(crate) fn inbox_max_scroll(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let total_h = count as f32 * INBOX_ROW_PITCH - INBOX_ROW_GAP;
+    (total_h - INBOX_LIST_RECT.h).max(0.0)
+}
+
+/// Returns the notification `id` under `local_pt` in Menú B local coords, if any.
+pub(crate) fn inbox_row_at(
+    local_pt: Point,
+    scroll_px: f32,
+    inbox: &[VrNotificationItem],
+) -> Option<u32> {
+    if !INBOX_LIST_RECT.contains(local_pt) || inbox.is_empty() {
+        return None;
+    }
+    let y_in_list = (local_pt.y - INBOX_LIST_RECT.y) + scroll_px.max(0.0);
+    if y_in_list < 0.0 {
+        return None;
+    }
+    let idx = (y_in_list / INBOX_ROW_PITCH).floor() as usize;
+    let within_row = y_in_list - idx as f32 * INBOX_ROW_PITCH;
+    (within_row <= INBOX_ROW_H)
+        .then(|| inbox.get(idx).map(|item| item.id))
+        .flatten()
+}
+
+fn draw_badge_pip(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    theme: &Theme,
+    plate: Color,
+    center: Point,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    canvas.fill_circle(center, 12.5, plate);
+    canvas.fill_circle(center, 10.5, theme.danger);
+    let txt = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    fonts.draw_in(
+        canvas,
+        TextStyle::new(11.5, Weight::Bold, theme.on_danger).tabular(),
+        Rect::new(center.x - 13.0, center.y - 8.5, 26.0, 17.0),
+        Align::Center,
+        &txt,
+    );
 }
 
 /// Paints the watch pictures of `appearance`.
@@ -170,53 +299,78 @@ pub(crate) fn paint(
     let (width, height) = ATLAS_SIZE;
     let mut canvas = Canvas::new(width, height);
     let theme = appearance.theme();
-    let ink = appearance.on_liquid();
+    let plate = appearance.lens_plate();
+    let on_liquid = appearance.on_liquid();
 
-    // Face: the digits and the tiny date, sized like the liquid pill.
-    let face = Rect::new(
-        0.0,
-        0.0,
-        (FACE_SIZE.x * WATCH_PX_PER_M).round(),
-        (FACE_SIZE.y * WATCH_PX_PER_M).round(),
-    );
+    // Watch B: unified frosted capsule (320×92 px inside 324×96 sprite rect).
+    let face_plate = FACE_RECT;
+    let face_r = face_plate.h * 0.5;
+    canvas.fill_rounded_rect(face_plate, face_r, plate);
+    canvas.stroke_rounded_rect(face_plate, face_r, 1.5, theme.liquid_rim.with_alpha(95));
+
+    let show_monitor = content.layout != WatchLayout::Compact;
     let time = content.time.time_text(content.clock);
     let suffix = content.time.meridiem(content.clock);
-    let gap = 6.0;
-    let base_digits = if suffix.is_some() { 50.0 } else { 62.0 };
-    let base_meridiem = 20.0;
-    let max_width = face.w - 24.0;
-    let mut digits = TextStyle::new(base_digits, Weight::Bold, ink).display();
-    let mut meridiem = TextStyle::new(base_meridiem, Weight::Bold, ink).display();
+    let gap = 4.0;
+    let clock_left = face_plate.x + if show_monitor { 26.0 } else { 24.0 };
+    let clock_zone_right = if show_monitor {
+        if content.battery.is_some() {
+            face_plate.x + 148.0
+        } else {
+            face_plate.x + 216.0
+        }
+    } else if content.battery.is_some() {
+        face_plate.x + 214.0
+    } else {
+        face_plate.right() - 24.0
+    };
+    let max_width = (clock_zone_right - clock_left).max(60.0);
+
+    let base_digits = if suffix.is_some() { 34.0 } else { 40.0 };
+    let base_meridiem = 14.0;
+    let mut digits = TextStyle::new(base_digits, Weight::Bold, theme.text)
+        .display()
+        .tabular();
+    let mut meridiem = TextStyle::new(base_meridiem, Weight::Bold, theme.text).display();
     let mut time_width = fonts.measure(digits, &time);
     let mut suffix_width = suffix.map_or(0.0, |text| gap + fonts.measure(meridiem, text));
     let total_width = time_width + suffix_width;
     if total_width > max_width && total_width > 0.0 {
-        let scale = (max_width / total_width).clamp(0.5, 1.0);
-        digits.size = (base_digits * scale).floor().max(28.0);
-        meridiem.size = (base_meridiem * scale).floor().max(14.0);
+        let scale = (max_width / total_width).clamp(0.55, 1.0);
+        digits.size = (base_digits * scale).floor().max(22.0);
+        meridiem.size = (base_meridiem * scale).floor().max(11.0);
         time_width = fonts.measure(digits, &time);
         suffix_width = suffix.map_or(0.0, |text| gap + fonts.measure(meridiem, text));
     }
-    let digits_box = Rect::new(face.x, face.y + 14.0, face.w, 66.0);
+    let digits_x = if show_monitor || content.battery.is_some() {
+        clock_left
+    } else {
+        (face_plate.center().x - (time_width + suffix_width) * 0.5).round()
+    };
+    let digits_box = Rect::new(digits_x, face_plate.y + 12.0, max_width, 44.0);
     let baseline =
         (digits_box.y + (digits_box.h + fonts.line_metrics(digits).cap_height) * 0.5).round();
-    let x = (face.x + (face.w - time_width - suffix_width) * 0.5).round();
-    let pen = fonts.draw(&mut canvas, digits, x, baseline, &time);
+    let pen = fonts.draw(&mut canvas, digits, digits_x, baseline, &time);
     if let Some(text) = suffix {
         fonts.draw(&mut canvas, meridiem, (pen + gap).round(), baseline, text);
     }
-    let sub_rect = Rect::new(face.x + 12.0, face.y + 80.0, face.w - 24.0, 24.0);
-    let sub_color = ink.with_alpha(205);
+
+    let sub_rect = Rect::new(
+        digits_x,
+        face_plate.y + 58.0,
+        (clock_zone_right - digits_x).max(40.0),
+        20.0,
+    );
+    let sub_align = if show_monitor || content.battery.is_some() {
+        Align::Start
+    } else {
+        Align::Center
+    };
     match content.layout {
         WatchLayout::Standard | WatchLayout::Compact => {
-            let date = TextStyle::new(19.0, Weight::Medium, sub_color);
-            fonts.draw_in(
-                &mut canvas,
-                date,
-                sub_rect,
-                Align::Center,
-                &content.time.date_text(),
-            );
+            let date = TextStyle::new(13.5, Weight::Medium, theme.text_dim);
+            let fit = fonts.ellipsize(date, &content.time.date_text(), sub_rect.w);
+            fonts.draw_in(&mut canvas, date, sub_rect, sub_align, &fit);
         }
         WatchLayout::Music => {
             let text = if content.telemetry.has_media() && !content.telemetry.media_title.is_empty()
@@ -225,9 +379,9 @@ pub(crate) fn paint(
             } else {
                 TextId::NoMediaPlaying.text(content.language).to_owned()
             };
-            let style = TextStyle::new(17.0, Weight::Medium, sub_color);
+            let style = TextStyle::new(13.0, Weight::Medium, theme.text_dim);
             let fit = fonts.ellipsize(style, &text, sub_rect.w);
-            fonts.draw_in(&mut canvas, style, sub_rect, Align::Center, &fit);
+            fonts.draw_in(&mut canvas, style, sub_rect, sub_align, &fit);
         }
         WatchLayout::Performance => {
             let fps = if content.telemetry.host_fps_tenths > 0 {
@@ -246,164 +400,217 @@ pub(crate) fn paint(
                 "--".to_owned()
             };
             let line = format!("{fps}f · C {cpu} · G {gpu}");
-            let style = TextStyle::new(16.0, Weight::Bold, sub_color);
+            let style = TextStyle::new(13.0, Weight::Bold, theme.text_dim);
             let fit = fonts.ellipsize(style, &line, sub_rect.w);
-            fonts.draw_in(&mut canvas, style, sub_rect, Align::Center, &fit);
+            fonts.draw_in(&mut canvas, style, sub_rect, sub_align, &fit);
         }
-    }
-    if content.unread_notifications > 0 {
-        let pill = Rect::new(face.center().x - 14.0, face.y + 8.0, 28.0, 5.0);
-        canvas.fill_rounded_rect(pill, 2.5, theme.accent);
     }
 
-    // Battery drop: level ring, percent, and a bolt while charging.
-    let battery = content.battery.map(|battery| {
-        let cell = Rect::new(0.0, CELLS_TOP, CELL, CELL);
-        let center = cell.center();
-        let radius = CONTENT_DIAMETER * 0.5 - 10.0;
-        canvas.stroke_arc(center, radius, 5.0, 0.0, 1.0, ink.with_alpha(60));
-        if battery.level > 0.0 {
-            canvas.stroke_arc(
-                center,
-                radius,
-                5.0,
-                0.0,
-                battery.level.clamp(0.0, 1.0),
-                battery_color(&theme, battery.level),
-            );
-        }
-        let percent = TextStyle::new(22.0, Weight::Bold, ink).display();
-        let lift = if battery.charging { 5.0 } else { 0.0 };
+    // Integrated battery status pill inside Watch B.
+    if let Some(battery) = content.battery {
+        let bat_x = if show_monitor {
+            face_plate.x + 152.0
+        } else {
+            face_plate.right() - 94.0
+        };
+        let pill = Rect::new(bat_x, face_plate.y + 18.0, 68.0, 26.0);
+        let bat_col = battery_color(&theme, battery.level);
+        canvas.fill_rounded_rect(pill, 13.0, theme.surface_hover);
+        let charge_w = (pill.w - 4.0) * battery.level.clamp(0.0, 1.0);
+        fill_clipped_progress(
+            &mut canvas,
+            Rect::new(pill.x + 2.0, pill.y + 2.0, pill.w - 4.0, pill.h - 4.0),
+            11.0,
+            charge_w.max(10.0),
+            bat_col.with_alpha(72),
+        );
+        canvas.fill_circle(Point::new(pill.x + 12.0, pill.center().y), 4.2, bat_col);
+        let pct_str = format!("{}%", battery.percent());
         fonts.draw_in(
             &mut canvas,
-            percent,
-            Rect::new(cell.x, center.y - 14.0 - lift, cell.w, 28.0),
+            TextStyle::new(13.5, Weight::Bold, theme.text).tabular(),
+            Rect::new(pill.x + 18.0, pill.y, pill.w - 22.0, pill.h),
             Align::Center,
-            &battery.percent().to_string(),
+            &pct_str,
         );
-        if battery.charging {
-            draw_icon(
-                &mut canvas,
-                Icon::Bolt,
-                Point::new(center.x, center.y + 15.0),
-                14.0,
-                battery_color(&theme, battery.level),
+        let sub_text = if battery.charging {
+            TextId::WatchCharging.text(content.language)
+        } else {
+            TextId::WatchHeadset.text(content.language)
+        };
+        let status_style = TextStyle::new(11.5, Weight::Medium, theme.text_dim);
+        let status_rect = Rect::new(bat_x, face_plate.y + 52.0, 68.0, 20.0);
+        let status_fit = fonts.ellipsize(status_style, sub_text, status_rect.w);
+        fonts.draw_in(
+            &mut canvas,
+            status_style,
+            status_rect,
+            Align::Center,
+            &status_fit,
+        );
+    }
+
+    if show_monitor {
+        // Subtle hairline divider + integrated circular Monitor button on the right.
+        canvas.fill_rounded_rect(
+            Rect::new(face_plate.x + 228.0, face_plate.y + 16.0, 1.5, 60.0),
+            0.75,
+            theme.border.with_alpha(120),
+        );
+        let mon_rect = Rect::new(face_plate.x + 236.0, face_plate.y + 8.0, 76.0, 76.0);
+        canvas.fill_rounded_rect(mon_rect, 38.0, theme.surface_hover);
+        if content.desktop_open || content.hovered_watch_monitor {
+            canvas.stroke_rounded_rect(mon_rect, 38.0, 2.4, theme.accent);
+        }
+        let mon_fg = if content.desktop_open {
+            theme.accent_ink
+        } else {
+            theme.icon_on_lens
+        };
+        draw_icon(
+            &mut canvas,
+            Icon::Monitor,
+            Point::new(mon_rect.center().x, mon_rect.y + 28.0),
+            30.0,
+            mon_fg,
+        );
+        let mon_label = TextId::WatchMonitor.text(content.language);
+        let mon_style = TextStyle::new(11.5, Weight::Bold, theme.text);
+        let mon_fit = fonts.ellipsize(mon_style, mon_label, mon_rect.w - 10.0);
+        fonts.draw_in(
+            &mut canvas,
+            mon_style,
+            Rect::new(mon_rect.x + 4.0, mon_rect.y + 49.0, mon_rect.w - 8.0, 18.0),
+            Align::Center,
+            &mon_fit,
+        );
+    }
+
+    if content.unread_notifications > 0 {
+        draw_badge_pip(
+            &mut canvas,
+            fonts,
+            &theme,
+            plate,
+            Point::new(face_plate.x + 24.0, face_plate.y + 16.0),
+            content.unread_notifications,
+        );
+    }
+
+    // Clip drop: the record icon, danger while recording, a ring while saving.
+    let clip = content.clip.map(|badge| {
+        let cell = CLIP_CELL_RECT;
+        let center = cell.center();
+        let color = if badge.recording {
+            theme.danger
+        } else {
+            on_liquid
+        };
+        draw_icon(&mut canvas, Icon::Clip, center, 44.0, color);
+        if badge.saving {
+            canvas.stroke_arc(
+                center,
+                CONTENT_DIAMETER * 0.5 - 6.0,
+                4.0,
+                0.0,
+                0.7,
+                on_liquid,
             );
         }
         cell
     });
 
-    // Monitor drop.
-    let monitor = Rect::new(CELL + 8.0, CELLS_TOP, CELL, CELL);
-    draw_icon(&mut canvas, Icon::Monitor, monitor.center(), 46.0, ink);
-
-    // Clip drop: the record icon, red while recording, a ring while saving.
-    let clip = content.clip.map(|badge| {
-        let cell = Rect::new(2.0 * (CELL + 8.0), CELLS_TOP, CELL, CELL);
-        let center = cell.center();
-        let color = if badge.recording { theme.danger } else { ink };
-        draw_icon(&mut canvas, Icon::Clip, center, 44.0, color);
-        if badge.saving {
-            canvas.stroke_arc(center, CONTENT_DIAMETER * 0.5 - 6.0, 4.0, 0.0, 0.7, ink);
-        }
-        cell
-    });
-
-    let dashboard = if content.expanded {
+    let (dashboard, vol_idle, vol_bar, inbox_bubble) = if content.expanded {
         paint_dashboard(&mut canvas, fonts, appearance, content);
-        Some(DASHBOARD_RECT)
+        paint_volume_sprites(&mut canvas, fonts, appearance, content);
+        paint_inbox_bubble(&mut canvas, fonts, appearance, content);
+        (
+            Some(DASHBOARD_SPRITE_RECT),
+            Some(VOL_IDLE_SPRITE_RECT),
+            Some(VOL_BAR_SPRITE_RECT),
+            Some(INBOX_BUBBLE_SPRITE_RECT),
+        )
     } else {
-        None
+        (None, None, None, None)
     };
 
     (
         canvas,
         FaceLayout {
-            face,
-            battery,
-            monitor,
+            face: FACE_SPRITE_RECT,
             clip,
             dashboard,
+            vol_idle,
+            vol_bar,
+            inbox_bubble,
         },
     )
 }
 
-/// Interactive button hitboxes in `[0..528, 0..488]` local dashboard pixels.
+/// Interactive button hitboxes in `[0..DASHBOARD_RECT.w, 0..DASHBOARD_RECT.h]` local dashboard pixels.
 pub(crate) fn dashboard_buttons(inbox_open: bool) -> Vec<(Rect, WatchDashboardAction)> {
-    let mut out = Vec::with_capacity(16);
+    let mut out = Vec::with_capacity(14);
     if inbox_open {
         out.push((
-            Rect::new(24.0, 88.0, 120.0, 42.0),
+            Rect::new(34.0, 62.0, 72.0, 28.0),
             WatchDashboardAction::InboxBack,
         ));
         out.push((
-            Rect::new(384.0, 88.0, 120.0, 42.0),
+            Rect::new(364.0, 62.0, 94.0, 28.0),
             WatchDashboardAction::InboxClear,
         ));
-        return out;
+    } else {
+        // Media transport + Share-to-VRC row (zero volume buttons here; Volume B floats to the right).
+        out.push((
+            Rect::new(38.0, 194.0, 42.0, 42.0),
+            WatchDashboardAction::MediaPrev,
+        ));
+        out.push((
+            Rect::new(90.0, 190.0, 50.0, 50.0),
+            WatchDashboardAction::MediaPlayPause,
+        ));
+        out.push((
+            Rect::new(150.0, 194.0, 42.0, 42.0),
+            WatchDashboardAction::MediaNext,
+        ));
+        out.push((
+            Rect::new(336.0, 194.0, 118.0, 42.0),
+            WatchDashboardAction::ShareToVrc,
+        ));
     }
 
-    // Media transport + player volume + Share-to-VRC row inside the Now Playing pool (y = 192..236).
-    let btn_y = 192.0_f32;
-    let btn_h = 44.0_f32;
-    out.push((
-        Rect::new(28.0, btn_y, 48.0, btn_h),
-        WatchDashboardAction::MediaPrev,
-    ));
-    out.push((
-        Rect::new(82.0, btn_y, 62.0, btn_h),
-        WatchDashboardAction::MediaPlayPause,
-    ));
-    out.push((
-        Rect::new(150.0, btn_y, 48.0, btn_h),
-        WatchDashboardAction::MediaNext,
-    ));
-    out.push((
-        Rect::new(212.0, btn_y, 42.0, btn_h),
-        WatchDashboardAction::VolDown,
-    ));
-    out.push((
-        Rect::new(260.0, btn_y, 44.0, btn_h),
-        WatchDashboardAction::ToggleMute,
-    ));
-    out.push((
-        Rect::new(310.0, btn_y, 42.0, btn_h),
-        WatchDashboardAction::VolUp,
-    ));
-    out.push((
-        Rect::new(364.0, btn_y, 132.0, btn_h),
-        WatchDashboardAction::ShareToVrc,
-    ));
-
-    // 2x4 organic «Rocío» quick-action drops (y = 264..456).
-    let grid_x = 24.0_f32;
-    let grid_y = 264.0_f32;
-    let cell_w = 114.0_f32;
-    let cell_h = 92.0_f32;
-    let gap = 8.0_f32;
-    let actions = [
+    // Row 1: 3 wide liquid cards (Screen, Keys, Notifications) — NO Center button!
+    let tile_y = 270.0_f32;
+    let tile_w = 140.0_f32;
+    let tile_h = 84.0_f32;
+    let gap = 12.0_f32;
+    for (idx, action) in [
         WatchDashboardAction::ToggleDesktop,
         WatchDashboardAction::ToggleKeyboard,
-        WatchDashboardAction::Recenter,
-        WatchDashboardAction::ToggleMenu,
-        WatchDashboardAction::BrightnessDown,
-        WatchDashboardAction::BrightnessUp,
         WatchDashboardAction::OpenInbox,
-        WatchDashboardAction::CloseDashboard,
-    ];
-    for (idx, action) in actions.into_iter().enumerate() {
-        let col = (idx % 4) as f32;
-        let row = (idx / 4) as f32;
+    ]
+    .into_iter()
+    .enumerate()
+    {
         out.push((
-            Rect::new(
-                grid_x + col * (cell_w + gap),
-                grid_y + row * (cell_h + gap),
-                cell_w,
-                cell_h,
-            ),
+            Rect::new(24.0 + idx as f32 * (tile_w + gap), tile_y, tile_w, tile_h),
             action,
         ));
     }
+
+    // Row 2: Continuous Brightness slider + Settings + Close
+    out.push((
+        BRIGHTNESS_SLIDER_RECT,
+        WatchDashboardAction::SetBrightness(100),
+    ));
+    out.push((
+        Rect::new(312.0, 372.0, 76.0, 76.0),
+        WatchDashboardAction::ToggleMenu,
+    ));
+    out.push((
+        Rect::new(396.0, 372.0, 72.0, 76.0),
+        WatchDashboardAction::CloseDashboard,
+    ));
     out
 }
 
@@ -413,10 +620,17 @@ pub(crate) fn dashboard_hit_test(
     inbox_open: bool,
 ) -> Option<WatchDashboardAction> {
     let pt = Point::new(local_px_x, local_px_y);
-    dashboard_buttons(inbox_open)
+    let action = dashboard_buttons(inbox_open)
         .into_iter()
         .find(|(rect, _)| rect.contains(pt))
-        .map(|(_, action)| action)
+        .map(|(_, action)| action)?;
+    if matches!(action, WatchDashboardAction::SetBrightness(_)) {
+        Some(WatchDashboardAction::SetBrightness(
+            brightness_from_dashboard_x(local_px_x),
+        ))
+    } else {
+        Some(action)
+    }
 }
 
 fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static str {
@@ -425,16 +639,10 @@ fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static 
         (WatchDashboardAction::ToggleDesktop, Language::Spanish) => "Pantalla",
         (WatchDashboardAction::ToggleKeyboard, Language::English) => "Keys",
         (WatchDashboardAction::ToggleKeyboard, Language::Spanish) => "Teclas",
-        (WatchDashboardAction::Recenter, Language::English) => "Center",
-        (WatchDashboardAction::Recenter, Language::Spanish) => "Centrar",
         (WatchDashboardAction::ToggleMenu, Language::English) => "Menu",
         (WatchDashboardAction::ToggleMenu, Language::Spanish) => "Menú",
-        (WatchDashboardAction::BrightnessDown, Language::English) => "Dim",
-        (WatchDashboardAction::BrightnessDown, Language::Spanish) => "Brillo -",
-        (WatchDashboardAction::BrightnessUp, Language::English) => "Bright",
-        (WatchDashboardAction::BrightnessUp, Language::Spanish) => "Brillo +",
-        (WatchDashboardAction::OpenInbox, Language::English) => "Alerts",
-        (WatchDashboardAction::OpenInbox, Language::Spanish) => "Avisos",
+        (WatchDashboardAction::OpenInbox, Language::English) => "Notifications",
+        (WatchDashboardAction::OpenInbox, Language::Spanish) => "Notificaciones",
         (WatchDashboardAction::CloseDashboard, Language::English) => "Close",
         (WatchDashboardAction::CloseDashboard, Language::Spanish) => "Cerrar",
         _ => "",
@@ -442,7 +650,7 @@ fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static 
 }
 
 fn paint_telemetry_bar(canvas: &mut Canvas, theme: &Theme, bar: Rect, pct: Option<u8>) {
-    paint_pool(canvas, theme, bar, bar.h * 0.5);
+    canvas.fill_rounded_rect(bar, bar.h * 0.5, theme.surface_hover);
     let Some(pct) = pct.filter(|&v| v <= 100) else {
         return;
     };
@@ -462,6 +670,89 @@ fn paint_telemetry_bar(canvas: &mut Canvas, theme: &Theme, bar: Rect, pct: Optio
     );
 }
 
+fn effective_volume(content: &FaceContent) -> (u8, bool) {
+    content.volume_override.unwrap_or((
+        content.telemetry.media_volume_pct.min(100),
+        content.telemetry.is_muted(),
+    ))
+}
+
+fn paint_volume_sprites(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    appearance: Appearance,
+    content: &FaceContent,
+) {
+    let theme = appearance.theme();
+    let plate = appearance.lens_plate();
+    let (vol_pct, muted) = effective_volume(content);
+    let vol_text = if muted {
+        TextId::WatchMute.text(content.language).to_owned()
+    } else {
+        format!("{vol_pct}%")
+    };
+
+    // 1. Collapsed Volume B bubble sprite (`VOL_IDLE_RECT`: 64×64).
+    let idle = VOL_IDLE_RECT;
+    let idle_r = idle.w * 0.5;
+    canvas.fill_circle(idle.center(), idle_r, plate);
+    canvas.stroke_rounded_rect(idle, idle_r, 1.5, theme.liquid_rim.with_alpha(95));
+    draw_icon(
+        canvas,
+        if muted { Icon::VolumeMute } else { Icon::Audio },
+        Point::new(idle.center().x, idle.y + 24.0),
+        24.0,
+        if muted {
+            theme.danger
+        } else {
+            theme.icon_on_lens
+        },
+    );
+    fonts.draw_in(
+        canvas,
+        TextStyle::new(11.5, Weight::Bold, theme.text).tabular(),
+        Rect::new(idle.x + 4.0, idle.y + 39.0, idle.w - 8.0, 18.0),
+        Align::Center,
+        &vol_text,
+    );
+
+    // 2. Expanded Control Center vertical Volume B bar sprite (`VOL_BAR_RECT`: 60×204).
+    let bar = VOL_BAR_RECT;
+    let bar_r = bar.w * 0.5;
+    canvas.fill_rounded_rect(bar, bar_r, plate);
+    let fill_frac = if muted {
+        0.0
+    } else {
+        f32::from(vol_pct.min(100)) / 100.0
+    };
+    if fill_frac > 0.0 {
+        let fill_h = (bar.h * fill_frac).clamp(0.0, bar.h);
+        let clip_rect = Rect::new(bar.x, bar.bottom() - fill_h, bar.w, fill_h);
+        let prev = canvas.set_clip(clip_rect.intersect(canvas.clip()));
+        canvas.fill_rounded_rect(bar, bar_r, theme.accent.with_alpha(105));
+        canvas.set_clip(prev);
+    }
+    canvas.stroke_rounded_rect(bar, bar_r, 1.5, theme.liquid_rim.with_alpha(95));
+    fonts.draw_in(
+        canvas,
+        TextStyle::new(13.0, Weight::Bold, theme.text).tabular(),
+        Rect::new(bar.x + 4.0, bar.y + 12.0, bar.w - 8.0, 22.0),
+        Align::Center,
+        &vol_text,
+    );
+    draw_icon(
+        canvas,
+        if muted { Icon::VolumeMute } else { Icon::Audio },
+        Point::new(bar.center().x, bar.bottom() - 28.0),
+        24.0,
+        if muted {
+            theme.danger
+        } else {
+            theme.icon_on_lens
+        },
+    );
+}
+
 fn paint_dashboard(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
@@ -469,19 +760,18 @@ fn paint_dashboard(
     content: &FaceContent,
 ) {
     let theme = appearance.theme();
+    let plate = appearance.lens_plate();
     let ox = DASHBOARD_RECT.x;
     let oy = DASHBOARD_RECT.y;
     let dw = DASHBOARD_RECT.w;
     let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
 
-    // Inner frosted «Rocío» lens plate framed inside the outer liquid drop.
-    let plate = DASHBOARD_RECT.inset(10.0);
-    canvas.fill_rounded_rect(plate, 34.0, appearance.lens_plate());
-    canvas.stroke_rounded_rect(plate, 34.0, 1.5, theme.liquid_rim.with_alpha(95));
-    let sheen = Rect::new(plate.x + 28.0, plate.y + 4.0, plate.w - 56.0, 2.5);
-    canvas.fill_rounded_rect(sheen, 1.25, Color::WHITE.with_alpha(55));
+    // Inner frosted «Rocío» lens plate framed cleanly inside the outer liquid capsule.
+    let inner_plate = DASHBOARD_RECT;
+    canvas.fill_rounded_rect(inner_plate, 32.0, plate);
+    canvas.stroke_rounded_rect(inner_plate, 32.0, 1.5, theme.liquid_rim.with_alpha(95));
 
-    // Header: crisp clock + date on the left, headset battery + FPS + FBT pill on the right.
+    // Header: crisp clock + date on left, headset battery + FPS + FBT pill on right.
     let time_str = content.time.time_text(content.clock);
     let suffix = content.time.meridiem(content.clock).unwrap_or("");
     let clock_full = if suffix.is_empty() {
@@ -489,19 +779,21 @@ fn paint_dashboard(
     } else {
         format!("{time_str} {suffix}")
     };
-    let clock_style = TextStyle::new(32.0, Weight::Bold, theme.text).display();
-    let clock_fit = fonts.ellipsize(clock_style, &clock_full, 184.0);
+    let clock_style = TextStyle::new(32.0, Weight::Bold, theme.text)
+        .display()
+        .tabular();
+    let clock_fit = fonts.ellipsize(clock_style, &clock_full, 176.0);
     fonts.draw_in(
         canvas,
         clock_style,
-        Rect::new(ox + 26.0, oy + 19.0, 184.0, 34.0),
+        Rect::new(ox + 26.0, oy + 16.0, 176.0, 34.0),
         Align::Start,
         &clock_fit,
     );
     fonts.draw_in(
         canvas,
-        TextStyle::new(14.0, Weight::Medium, theme.text_dim),
-        Rect::new(ox + 26.0, oy + 53.0, 184.0, 18.0),
+        TextStyle::new(13.5, Weight::Medium, theme.text_dim),
+        Rect::new(ox + 26.0, oy + 50.0, 176.0, 18.0),
         Align::Start,
         &content.time.date_text(),
     );
@@ -518,11 +810,11 @@ fn paint_dashboard(
             content.telemetry.tracker_count,
             TextId::TrackersLabel.text(content.language)
         );
-        let fbt_style = TextStyle::new(14.0, Weight::Bold, theme.accent_ink);
+        let fbt_style = TextStyle::new(13.0, Weight::Bold, theme.accent_ink);
         let text_w = fonts.measure(fbt_style, &fbt_text);
-        let pill_w = (text_w + 18.0).clamp(54.0, 118.0);
-        let pill = Rect::new(right_edge - pill_w, oy + 24.0, pill_w, 28.0);
-        paint_pool(canvas, &theme, pill, 14.0);
+        let pill_w = (text_w + 18.0).clamp(52.0, 110.0);
+        let pill = Rect::new(right_edge - pill_w, oy + 20.0, pill_w, 26.0);
+        canvas.fill_rounded_rect(pill, 13.0, theme.surface);
         let fbt_fit = fonts.ellipsize(fbt_style, &fbt_text, pill.w - 12.0);
         fonts.draw_in(canvas, fbt_style, pill, Align::Center, &fbt_fit);
         right_edge = pill.x - 10.0;
@@ -531,11 +823,11 @@ fn paint_dashboard(
         .battery
         .map_or_else(|| "--%".to_owned(), |b| format!("{}%", b.percent()));
     let right_meta = format!("{bat_text} · {fps_str}");
-    let meta_style = TextStyle::new(17.0, Weight::Bold, theme.text);
+    let meta_style = TextStyle::new(16.0, Weight::Bold, theme.text).tabular();
     let meta_w = fonts
         .measure(meta_style, &right_meta)
-        .min(right_edge - (ox + 214.0));
-    let meta_rect = Rect::new(right_edge - meta_w, oy + 22.0, meta_w, 30.0);
+        .min(right_edge - (ox + 206.0));
+    let meta_rect = Rect::new(right_edge - meta_w, oy + 19.0, meta_w, 28.0);
     fonts.draw_in(canvas, meta_style, meta_rect, Align::End, &right_meta);
     if let Some(bat) = content.battery {
         canvas.fill_circle(
@@ -545,92 +837,8 @@ fn paint_dashboard(
         );
     }
 
-    if content.inbox_open {
-        let divider = Rect::new(ox + 24.0, oy + 76.0, dw - 48.0, 1.0);
-        canvas.fill_rounded_rect(divider, 0.5, theme.border.with_alpha(120));
-
-        fonts.draw_in(
-            canvas,
-            TextStyle::new(21.0, Weight::Bold, theme.text),
-            Rect::new(ox + 150.0, oy + 92.0, 228.0, 34.0),
-            Align::Center,
-            TextId::NotificationsTitle.text(content.language),
-        );
-
-        for (local_r, action) in dashboard_buttons(true) {
-            let r = shift(local_r);
-            let hovered = content.hovered_action == Some(action);
-            let is_clear = action == WatchDashboardAction::InboxClear;
-            let radius = r.h * 0.5;
-            let fg = if hovered && is_clear {
-                canvas.fill_rounded_rect(r, radius, theme.danger.with_alpha(220));
-                theme.on_accent
-            } else if hovered {
-                paint_liquid(canvas, &theme, r, radius);
-                theme.liquid_ink
-            } else {
-                paint_pool(canvas, &theme, r, radius);
-                if is_clear {
-                    theme.danger
-                } else {
-                    theme.text
-                }
-            };
-            let label = match action {
-                WatchDashboardAction::InboxBack => TextId::Back.text(content.language),
-                WatchDashboardAction::InboxClear => TextId::ClearAll.text(content.language),
-                _ => "",
-            };
-            fonts.draw_in(
-                canvas,
-                TextStyle::new(18.0, Weight::Bold, fg),
-                r,
-                Align::Center,
-                label,
-            );
-        }
-
-        if content.inbox.is_empty() {
-            let empty_pool = Rect::new(ox + 24.0, oy + 148.0, dw - 48.0, 304.0);
-            paint_pool(canvas, &theme, empty_pool, 22.0);
-            fonts.draw_in(
-                canvas,
-                TextStyle::new(19.0, Weight::Medium, theme.text_dim),
-                empty_pool.inset(20.0),
-                Align::Center,
-                TextId::NotificationsEmpty.text(content.language),
-            );
-        } else {
-            for (idx, item) in content.inbox.iter().take(5).enumerate() {
-                let row = Rect::new(ox + 24.0, oy + 144.0 + idx as f32 * 64.0, dw - 48.0, 56.0);
-                paint_pool(canvas, &theme, row, 16.0);
-                let title = sanitize_latin1(&format!("{} - {}", item.app_name, item.title));
-                let t_style = TextStyle::new(16.0, Weight::Bold, theme.text);
-                let t_fit = fonts.ellipsize(t_style, &title, row.w - 24.0);
-                fonts.draw_in(
-                    canvas,
-                    t_style,
-                    Rect::new(row.x + 12.0, row.y + 7.0, row.w - 24.0, 22.0),
-                    Align::Start,
-                    &t_fit,
-                );
-                let body = sanitize_latin1(&item.body);
-                let b_style = TextStyle::new(14.0, Weight::Medium, theme.text_dim);
-                let b_fit = fonts.ellipsize(b_style, &body, row.w - 24.0);
-                fonts.draw_in(
-                    canvas,
-                    b_style,
-                    Rect::new(row.x + 12.0, row.y + 30.0, row.w - 24.0, 20.0),
-                    Align::Start,
-                    &b_fit,
-                );
-            }
-        }
-        return;
-    }
-
-    // Telemetry strip: subtle divider + CPU / GPU / VRAM metrics with slim load hairlines.
-    let divider = Rect::new(ox + 24.0, oy + 74.0, dw - 48.0, 1.0);
+    // Telemetry strip: CPU / GPU / VRAM metrics with slim 4 px load bars.
+    let divider = Rect::new(ox + 24.0, oy + 72.0, dw - 48.0, 1.0);
     canvas.fill_rounded_rect(divider, 0.5, theme.border.with_alpha(120));
 
     let cpu_pct = (content.telemetry.cpu_percent <= 100).then_some(content.telemetry.cpu_percent);
@@ -647,180 +855,132 @@ fn paint_dashboard(
     let cpu_s = cpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
     let gpu_s = gpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
     let vram_s = if content.telemetry.vram_total_mb > 0 {
-        format!(
-            "{:.1}/{:.1}G",
-            f32::from(content.telemetry.vram_used_mb) / 1024.0,
-            f32::from(content.telemetry.vram_total_mb) / 1024.0
-        )
+        format!("{:.1}G", f32::from(content.telemetry.vram_used_mb) / 1024.0)
     } else {
         "--".to_owned()
     };
 
     let stats = [
-        (ox + 26.0, 146.0_f32, format!("CPU {cpu_s}"), cpu_pct),
-        (ox + 188.0, 146.0_f32, format!("GPU {gpu_s}"), gpu_pct),
+        (ox + 24.0, 140.0_f32, format!("CPU {cpu_s}"), cpu_pct),
+        (ox + 176.0, 140.0_f32, format!("GPU {gpu_s}"), gpu_pct),
         (
-            ox + 350.0,
-            152.0_f32,
+            ox + 328.0,
+            140.0_f32,
             format!("{} {vram_s}", TextId::VramLabel.text(content.language)),
             vram_pct,
         ),
     ];
-    let stat_style = TextStyle::new(15.0, Weight::Bold, theme.text);
+    let stat_style = TextStyle::new(14.0, Weight::Bold, theme.text_dim);
     for (sx, sw, label, pct) in stats {
         let fit = fonts.ellipsize(stat_style, &label, sw);
         fonts.draw_in(
             canvas,
             stat_style,
-            Rect::new(sx, oy + 78.0, sw, 20.0),
+            Rect::new(sx, oy + 76.0, sw, 18.0),
             Align::Start,
             &fit,
         );
-        paint_telemetry_bar(canvas, &theme, Rect::new(sx, oy + 100.0, sw, 3.0), pct);
+        paint_telemetry_bar(canvas, &theme, Rect::new(sx, oy + 98.0, sw, 4.0), pct);
     }
 
-    // Unified sunken Now Playing pool (y = 110..248 local).
-    let media_pool = Rect::new(ox + 22.0, oy + 110.0, dw - 44.0, 138.0);
-    paint_pool(canvas, &theme, media_pool, 22.0);
-    let has_media = content.telemetry.has_media() && !content.telemetry.media_title.is_empty();
-    let title_text = if has_media {
-        sanitize_latin1(&content.telemetry.media_title)
-    } else {
-        TextId::NoMediaPlaying.text(content.language).to_owned()
-    };
-    let artist_text = if content.telemetry.has_media() {
-        let artist = sanitize_latin1(&content.telemetry.media_artist);
-        if artist.is_empty() {
-            sanitize_latin1(&content.telemetry.media_app)
-        } else if !content.telemetry.media_app.is_empty() {
-            format!(
-                "{artist} · {}",
+    // Media Card (always kept painted cleanly behind any opening Notifications bubble).
+    let media_pool = Rect::new(ox + 24.0, oy + 116.0, dw - 48.0, 136.0);
+    canvas.fill_rounded_rect(media_pool, 20.0, theme.surface);
+    {
+        let has_media = content.telemetry.has_media() && !content.telemetry.media_title.is_empty();
+        let title_text = if has_media {
+            sanitize_latin1(&content.telemetry.media_title)
+        } else {
+            TextId::NoMediaPlaying.text(content.language).to_owned()
+        };
+        let artist_text = if content.telemetry.has_media() {
+            let artist = sanitize_latin1(&content.telemetry.media_artist);
+            if artist.is_empty() {
                 sanitize_latin1(&content.telemetry.media_app)
-            )
+            } else if !content.telemetry.media_app.is_empty() {
+                format!(
+                    "{artist} · {}",
+                    sanitize_latin1(&content.telemetry.media_app)
+                )
+            } else {
+                artist
+            }
         } else {
-            artist
-        }
-    } else {
-        String::new()
-    };
+            String::new()
+        };
 
-    let show_vol = content.telemetry.media_volume_pct <= 100 || content.telemetry.is_muted();
-    let vol_reserve = if show_vol { 76.0 } else { 0.0 };
-    let t_style = TextStyle::new(
-        20.0,
-        Weight::Bold,
-        if has_media {
-            theme.text
-        } else {
-            theme.text_dim
-        },
-    );
-    let t_max = media_pool.w - 32.0 - vol_reserve;
-    let t_fit = fonts.ellipsize(t_style, &title_text, t_max);
-    fonts.draw_in(
-        canvas,
-        t_style,
-        Rect::new(media_pool.x + 16.0, media_pool.y + 11.0, t_max, 26.0),
-        Align::Start,
-        &t_fit,
-    );
-    if show_vol {
-        let vol_label = if content.telemetry.is_muted() {
-            "Mute".to_owned()
-        } else {
-            format!("{}%", content.telemetry.media_volume_pct)
-        };
-        let vol_color = if content.telemetry.is_muted() {
-            theme.warning
-        } else {
-            theme.text_dim
-        };
-        fonts.draw_in(
-            canvas,
-            TextStyle::new(15.0, Weight::Bold, vol_color),
-            Rect::new(media_pool.right() - 86.0, media_pool.y + 13.0, 70.0, 22.0),
-            Align::End,
-            &vol_label,
+        let t_style = TextStyle::new(
+            18.5,
+            Weight::Bold,
+            if has_media {
+                theme.text
+            } else {
+                theme.text_dim
+            },
         );
-    }
-    if !artist_text.is_empty() {
-        let a_style = TextStyle::new(15.0, Weight::Medium, theme.text_dim);
-        let a_fit = fonts.ellipsize(a_style, &artist_text, media_pool.w - 32.0);
+        let t_max = media_pool.w - 32.0;
+        let t_fit = fonts.ellipsize(t_style, &title_text, t_max);
         fonts.draw_in(
             canvas,
-            a_style,
-            Rect::new(
-                media_pool.x + 16.0,
-                media_pool.y + 39.0,
-                media_pool.w - 32.0,
-                22.0,
-            ),
+            t_style,
+            Rect::new(media_pool.x + 16.0, media_pool.y + 12.0, t_max, 26.0),
             Align::Start,
-            &a_fit,
+            &t_fit,
         );
+        if !artist_text.is_empty() {
+            let a_style = TextStyle::new(14.0, Weight::Medium, theme.text_dim);
+            let a_fit = fonts.ellipsize(a_style, &artist_text, media_pool.w - 32.0);
+            fonts.draw_in(
+                canvas,
+                a_style,
+                Rect::new(media_pool.x + 16.0, media_pool.y + 40.0, t_max, 22.0),
+                Align::Start,
+                &a_fit,
+            );
+        }
     }
-
-    // Subtle hairline separator between transport and player volume inside media pool.
-    let media_sep = Rect::new(ox + 204.5, oy + 199.0, 1.5, 30.0);
-    canvas.fill_rounded_rect(media_sep, 0.75, theme.border.with_alpha(105));
 
     for (local_r, action) in dashboard_buttons(false) {
         let r = shift(local_r);
-        let hovered = content.hovered_action == Some(action);
+        let hovered = match (content.hovered_action, action) {
+            (
+                Some(WatchDashboardAction::SetBrightness(_)),
+                WatchDashboardAction::SetBrightness(_),
+            ) => true,
+            (a, b) => a == Some(b),
+        };
         match action {
-            WatchDashboardAction::MediaPrev
-            | WatchDashboardAction::MediaNext
-            | WatchDashboardAction::VolDown
-            | WatchDashboardAction::ToggleMute
-            | WatchDashboardAction::VolUp => {
-                let is_muted_btn =
-                    action == WatchDashboardAction::ToggleMute && content.telemetry.is_muted();
-                let fg = if hovered {
-                    canvas.fill_rounded_rect(r, r.h * 0.5, theme.surface_hover);
-                    canvas.stroke_rounded_rect(r, r.h * 0.5, 1.5, theme.liquid_rim.with_alpha(170));
-                    theme.text
-                } else {
-                    canvas.fill_rounded_rect(r, r.h * 0.5, theme.surface.with_alpha(150));
-                    if is_muted_btn {
-                        theme.warning
+            WatchDashboardAction::MediaPrev | WatchDashboardAction::MediaNext => {
+                canvas.fill_rounded_rect(
+                    r,
+                    r.h * 0.5,
+                    if hovered {
+                        theme.surface_active
                     } else {
-                        theme.text
-                    }
-                };
-                match action {
-                    WatchDashboardAction::MediaPrev => {
-                        draw_icon(canvas, Icon::SkipPrev, r.center(), 22.0, fg);
-                    }
-                    WatchDashboardAction::MediaNext => {
-                        draw_icon(canvas, Icon::SkipNext, r.center(), 22.0, fg);
-                    }
-                    WatchDashboardAction::VolDown => {
-                        draw_icon(canvas, Icon::Minus, r.center(), 20.0, fg);
-                    }
-                    WatchDashboardAction::VolUp => {
-                        draw_icon(canvas, Icon::Plus, r.center(), 20.0, fg);
-                    }
-                    WatchDashboardAction::ToggleMute => {
-                        draw_icon(
-                            canvas,
-                            if content.telemetry.is_muted() {
-                                Icon::VolumeMute
-                            } else {
-                                Icon::Audio
-                            },
-                            r.center(),
-                            22.0,
-                            fg,
-                        );
-                    }
-                    _ => {}
+                        theme.surface_hover
+                    },
+                );
+                if hovered {
+                    canvas.stroke_rounded_rect(r, r.h * 0.5, 1.5, theme.accent);
                 }
+                let ic = if action == WatchDashboardAction::MediaPrev {
+                    Icon::SkipPrev
+                } else {
+                    Icon::SkipNext
+                };
+                draw_icon(canvas, ic, r.center(), 20.0, theme.icon_on_lens);
             }
             WatchDashboardAction::MediaPlayPause => {
-                paint_liquid(canvas, &theme, r, r.h * 0.5);
-                if hovered {
-                    canvas.fill_rounded_rect(r, r.h * 0.5, Color::WHITE.with_alpha(32));
-                }
+                canvas.fill_rounded_rect(
+                    r,
+                    r.h * 0.5,
+                    if hovered {
+                        theme.surface_active
+                    } else {
+                        theme.surface_hover
+                    },
+                );
+                canvas.stroke_rounded_rect(r, r.h * 0.5, 2.2, theme.accent);
                 draw_icon(
                     canvas,
                     if content.telemetry.is_playing() {
@@ -829,8 +989,8 @@ fn paint_dashboard(
                         Icon::Play
                     },
                     r.center(),
-                    24.0,
-                    theme.liquid_ink,
+                    22.0,
+                    theme.icon_on_lens,
                 );
             }
             WatchDashboardAction::ShareToVrc => {
@@ -841,37 +1001,40 @@ fn paint_dashboard(
                         canvas,
                         Icon::Check,
                         Point::new(r.x + 30.0, r.center().y),
-                        20.0,
+                        19.0,
                         theme.on_accent,
                     );
                     fonts.draw_in(
                         canvas,
-                        TextStyle::new(17.0, Weight::Bold, theme.on_accent),
+                        TextStyle::new(15.5, Weight::Bold, theme.on_accent),
                         Rect::new(r.x + 48.0, r.y, r.w - 56.0, r.h),
                         Align::Start,
-                        "OK",
+                        "VRC",
                     );
                 } else {
-                    let fg = if hovered {
-                        canvas.fill_rounded_rect(r, radius, theme.surface_hover);
-                        canvas.stroke_rounded_rect(r, radius, 1.5, theme.liquid_rim);
-                        theme.text
-                    } else {
-                        canvas.fill_rounded_rect(r, radius, theme.surface.with_alpha(200));
-                        canvas.stroke_rounded_rect(r, radius, 1.0, theme.border.with_alpha(120));
-                        theme.text
-                    };
+                    canvas.fill_rounded_rect(
+                        r,
+                        radius,
+                        if hovered {
+                            theme.surface_active
+                        } else {
+                            theme.surface_hover
+                        },
+                    );
+                    if hovered {
+                        canvas.stroke_rounded_rect(r, radius, 1.5, theme.accent);
+                    }
                     draw_icon(
                         canvas,
                         Icon::Chat,
-                        Point::new(r.x + 28.0, r.center().y),
-                        20.0,
-                        fg,
+                        Point::new(r.x + 30.0, r.center().y),
+                        19.0,
+                        theme.icon_on_lens,
                     );
                     fonts.draw_in(
                         canvas,
-                        TextStyle::new(17.0, Weight::Bold, fg),
-                        Rect::new(r.x + 46.0, r.y, r.w - 54.0, r.h),
+                        TextStyle::new(15.5, Weight::Bold, theme.text),
+                        Rect::new(r.x + 48.0, r.y, r.w - 56.0, r.h),
                         Align::Start,
                         "VRC",
                     );
@@ -879,131 +1042,321 @@ fn paint_dashboard(
             }
             WatchDashboardAction::ToggleDesktop
             | WatchDashboardAction::ToggleKeyboard
-            | WatchDashboardAction::Recenter
-            | WatchDashboardAction::ToggleMenu
-            | WatchDashboardAction::BrightnessDown
-            | WatchDashboardAction::BrightnessUp
-            | WatchDashboardAction::OpenInbox
-            | WatchDashboardAction::CloseDashboard => {
-                let is_close = action == WatchDashboardAction::CloseDashboard;
+            | WatchDashboardAction::OpenInbox => {
                 let active = matches!(
-                    (action, content.desktop_open, content.keyboard_open),
-                    (WatchDashboardAction::ToggleDesktop, true, _)
-                        | (WatchDashboardAction::ToggleKeyboard, _, true)
-                );
-                let drop_d = 56.0_f32;
-                let drop_r = drop_d * 0.5;
-                let drop_center = Point::new(r.center().x, r.y + 4.0 + drop_r);
-                let drop_rect = Rect::new(
-                    drop_center.x - drop_r,
-                    drop_center.y - drop_r,
-                    drop_d,
-                    drop_d,
-                );
-
-                let (icon_fg, label_fg, label_weight) = if active {
-                    paint_liquid(canvas, &theme, drop_rect, drop_r);
-                    if hovered {
-                        canvas.fill_circle(drop_center, drop_r, Color::WHITE.with_alpha(28));
-                    }
-                    (theme.liquid_ink, theme.text, Weight::Bold)
-                } else if is_close && hovered {
-                    canvas.fill_circle(drop_center, drop_r, theme.danger.with_alpha(220));
-                    (theme.on_accent, theme.danger, Weight::Bold)
-                } else if hovered {
-                    canvas.fill_circle(drop_center, drop_r, theme.surface_hover);
-                    canvas.stroke_rounded_rect(drop_rect, drop_r, 1.5, theme.liquid_rim);
-                    (theme.text, theme.text, Weight::Bold)
-                } else {
-                    canvas.fill_circle(drop_center, drop_r, theme.surface);
-                    canvas.stroke_rounded_rect(drop_rect, drop_r, 1.0, theme.border.with_alpha(90));
                     (
-                        if is_close { theme.danger } else { theme.text },
-                        theme.text_dim,
-                        Weight::Medium,
-                    )
-                };
-
-                match action {
-                    WatchDashboardAction::ToggleDesktop => {
-                        draw_icon(canvas, Icon::Monitor, drop_center, 28.0, icon_fg);
-                    }
-                    WatchDashboardAction::ToggleKeyboard => {
-                        draw_icon(canvas, Icon::Keyboard, drop_center, 28.0, icon_fg);
-                    }
-                    WatchDashboardAction::Recenter => {
-                        draw_icon(canvas, Icon::Recenter, drop_center, 28.0, icon_fg);
-                    }
-                    WatchDashboardAction::ToggleMenu => {
-                        draw_icon(canvas, Icon::Settings, drop_center, 28.0, icon_fg);
-                    }
-                    WatchDashboardAction::BrightnessDown => {
-                        draw_icon(
-                            canvas,
-                            Icon::Drop,
-                            Point::new(drop_center.x - 10.0, drop_center.y),
-                            20.0,
-                            icon_fg,
-                        );
-                        draw_icon(
-                            canvas,
-                            Icon::Minus,
-                            Point::new(drop_center.x + 11.0, drop_center.y),
-                            14.0,
-                            icon_fg,
-                        );
-                    }
-                    WatchDashboardAction::BrightnessUp => {
-                        draw_icon(
-                            canvas,
-                            Icon::Drop,
-                            Point::new(drop_center.x - 10.0, drop_center.y),
-                            20.0,
-                            icon_fg,
-                        );
-                        draw_icon(
-                            canvas,
-                            Icon::Plus,
-                            Point::new(drop_center.x + 11.0, drop_center.y),
-                            14.0,
-                            icon_fg,
-                        );
-                    }
-                    WatchDashboardAction::OpenInbox => {
-                        draw_icon(canvas, Icon::Bell, drop_center, 28.0, icon_fg);
-                        if content.unread_notifications > 0 {
-                            let badge = Point::new(drop_center.x + 20.0, drop_center.y - 19.0);
-                            canvas.fill_circle(badge, 12.0, appearance.lens_plate());
-                            canvas.fill_circle(badge, 10.5, theme.danger);
-                            let badge_txt = if content.unread_notifications > 99 {
-                                "99+".to_owned()
-                            } else {
-                                content.unread_notifications.to_string()
-                            };
-                            fonts.draw_in(
-                                canvas,
-                                TextStyle::new(13.0, Weight::Bold, Color::WHITE),
-                                Rect::new(badge.x - 12.0, badge.y - 9.0, 24.0, 18.0),
-                                Align::Center,
-                                &badge_txt,
-                            );
-                        }
-                    }
-                    WatchDashboardAction::CloseDashboard => {
-                        draw_icon(canvas, Icon::Close, drop_center, 24.0, icon_fg);
-                    }
-                    _ => {}
+                        action,
+                        content.desktop_open,
+                        content.keyboard_open,
+                        content.inbox_open
+                    ),
+                    (WatchDashboardAction::ToggleDesktop, true, _, _)
+                        | (WatchDashboardAction::ToggleKeyboard, _, true, _)
+                        | (WatchDashboardAction::OpenInbox, _, _, true)
+                );
+                canvas.fill_rounded_rect(
+                    r,
+                    22.0,
+                    if hovered {
+                        theme.surface_hover
+                    } else {
+                        theme.surface
+                    },
+                );
+                if active || hovered {
+                    canvas.stroke_rounded_rect(r, 22.0, 2.2, theme.accent);
                 }
-
+                let icon_fg = if active {
+                    theme.accent_ink
+                } else {
+                    theme.icon_on_lens
+                };
+                let ic = match action {
+                    WatchDashboardAction::ToggleDesktop => Icon::Monitor,
+                    WatchDashboardAction::ToggleKeyboard => Icon::Keyboard,
+                    _ => Icon::Bell,
+                };
+                let ic_center = Point::new(r.center().x, r.y + 30.0);
+                draw_icon(canvas, ic, ic_center, 28.0, icon_fg);
+                if action == WatchDashboardAction::OpenInbox && content.unread_notifications > 0 {
+                    draw_badge_pip(
+                        canvas,
+                        fonts,
+                        &theme,
+                        plate,
+                        Point::new(r.right() - 18.0, r.y + 18.0),
+                        content.unread_notifications,
+                    );
+                }
                 let label = quick_action_label(action, content.language);
-                let label_rect = Rect::new(r.x, r.y + 66.0, r.w, 22.0);
-                let label_style = TextStyle::new(14.0, label_weight, label_fg);
-                let fit = fonts.ellipsize(label_style, label, r.w - 4.0);
-                fonts.draw_in(canvas, label_style, label_rect, Align::Center, &fit);
+                let style = TextStyle::new(13.0, Weight::Bold, theme.text);
+                let fit = fonts.ellipsize(style, label, r.w - 8.0);
+                fonts.draw_in(
+                    canvas,
+                    style,
+                    Rect::new(r.x + 4.0, r.y + 52.0, r.w - 8.0, 24.0),
+                    Align::Center,
+                    &fit,
+                );
             }
-            WatchDashboardAction::InboxBack | WatchDashboardAction::InboxClear => {}
+            WatchDashboardAction::SetBrightness(_) => {
+                let pct = content.brightness_pct.clamp(20, 100);
+                let frac = f32::from(pct - 20) / 80.0;
+                let radius = r.h * 0.5;
+                canvas.fill_rounded_rect(r, radius, theme.surface);
+                fill_clipped_progress(canvas, r, radius, r.w * frac, theme.accent.with_alpha(95));
+                if hovered {
+                    canvas.stroke_rounded_rect(r, radius, 2.0, theme.accent);
+                }
+                draw_icon(
+                    canvas,
+                    Icon::Sun,
+                    Point::new(r.x + 38.0, r.center().y),
+                    26.0,
+                    theme.warning,
+                );
+                let pct_str = format!("{pct}%");
+                fonts.draw_in(
+                    canvas,
+                    TextStyle::new(18.0, Weight::Bold, theme.text).tabular(),
+                    Rect::new(r.x + 64.0, r.y, r.w - 88.0, r.h),
+                    Align::End,
+                    &pct_str,
+                );
+            }
+            WatchDashboardAction::ToggleMenu => {
+                let radius = r.h * 0.5;
+                canvas.fill_rounded_rect(
+                    r,
+                    radius,
+                    if hovered {
+                        theme.surface_hover
+                    } else {
+                        theme.surface
+                    },
+                );
+                if content.settings_open || hovered {
+                    canvas.stroke_rounded_rect(r, radius, 2.2, theme.accent);
+                }
+                draw_icon(
+                    canvas,
+                    Icon::Settings,
+                    r.center(),
+                    28.0,
+                    if content.settings_open {
+                        theme.accent_ink
+                    } else {
+                        theme.icon_on_lens
+                    },
+                );
+            }
+            WatchDashboardAction::CloseDashboard => {
+                let radius = r.h * 0.5;
+                if hovered {
+                    canvas.fill_rounded_rect(r, radius, theme.danger);
+                    draw_icon(canvas, Icon::Close, r.center(), 26.0, theme.on_danger);
+                } else {
+                    canvas.fill_rounded_rect(r, radius, theme.surface);
+                    draw_icon(canvas, Icon::Close, r.center(), 26.0, theme.danger);
+                }
+            }
+            WatchDashboardAction::InboxBack
+            | WatchDashboardAction::InboxClear
+            | WatchDashboardAction::VolumeBubble => {}
         }
     }
+}
+
+/// Paints the floating Notifications speech-bubble overlay attached above the `Notifications` button,
+/// hiding the PC telemetry + media card to show 4 scrollable notifications at once with swipe-to-dismiss.
+fn paint_inbox_bubble(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    appearance: Appearance,
+    content: &FaceContent,
+) {
+    let theme = appearance.theme();
+    let plate = appearance.lens_plate();
+    let bx = INBOX_BUBBLE_RECT.x;
+    let by = INBOX_BUBBLE_RECT.y;
+    let body = Rect::new(bx, by, INBOX_BUBBLE_RECT.w, 210.0);
+
+    // Bubble tail attached cleanly right above the Notifications button center (`x_local = 398 -> bx + 376`).
+    let tip_x = bx + 376.0;
+    let neck = Rect::new(tip_x - 15.0, body.bottom() - 4.0, 30.0, 12.0);
+    canvas.fill_rounded_rect(neck, 6.0, plate);
+    canvas.stroke_rounded_rect(neck, 6.0, 1.8, theme.accent.with_alpha(190));
+    canvas.fill_circle(Point::new(tip_x, body.bottom() + 8.0), 6.0, theme.accent);
+
+    // Main frosted bubble container (near-opaque plate + backdrop so telemetry never bleeds through).
+    canvas.fill_rounded_rect(body, 22.0, plate.with_alpha(248));
+    canvas.fill_rounded_rect(body, 22.0, theme.background.with_alpha(165));
+    canvas.stroke_rounded_rect(body, 22.0, 2.0, theme.accent.with_alpha(200));
+
+    // Header row inside bubble: Back + "Notifications (N)" + Clear All.
+    let to_atlas = |r: Rect| {
+        Rect::new(
+            bx + (r.x - INBOX_BUBBLE_ORIGIN_LOCAL.x),
+            by + (r.y - INBOX_BUBBLE_ORIGIN_LOCAL.y),
+            r.w,
+            r.h,
+        )
+    };
+    let count = content.inbox.len();
+    let title_str = if count > 0 {
+        format!(
+            "{} ({count})",
+            TextId::NotificationsTitle.text(content.language)
+        )
+    } else {
+        TextId::NotificationsTitle.text(content.language).to_owned()
+    };
+    let title_style = TextStyle::new(15.0, Weight::Bold, theme.text);
+    let title_rect = Rect::new(bx + 90.0, by + 8.0, 246.0, 28.0);
+    let title_fit = fonts.ellipsize(title_style, &title_str, title_rect.w);
+    fonts.draw_in(canvas, title_style, title_rect, Align::Center, &title_fit);
+
+    for (local_r, action) in dashboard_buttons(true) {
+        if !matches!(
+            action,
+            WatchDashboardAction::InboxBack | WatchDashboardAction::InboxClear
+        ) {
+            continue;
+        }
+        let r = to_atlas(local_r);
+        let hovered = content.hovered_action == Some(action);
+        let is_clear = action == WatchDashboardAction::InboxClear;
+        let bg = if hovered && is_clear {
+            theme.danger
+        } else if hovered {
+            theme.surface_active
+        } else {
+            theme.surface_hover
+        };
+        canvas.fill_rounded_rect(r, r.h * 0.5, bg);
+        if hovered && !is_clear {
+            canvas.stroke_rounded_rect(r, r.h * 0.5, 1.5, theme.accent);
+        }
+        let fg = if hovered && is_clear {
+            theme.on_danger
+        } else if is_clear {
+            theme.danger
+        } else {
+            theme.text
+        };
+        let label = match action {
+            WatchDashboardAction::InboxBack => TextId::Back.text(content.language),
+            WatchDashboardAction::InboxClear => TextId::ClearAll.text(content.language),
+            _ => "",
+        };
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(13.5, Weight::Bold, fg),
+            r,
+            Align::Center,
+            label,
+        );
+    }
+
+    // Scrollable list clipped strictly inside the 4-row viewport (`164 px` tall).
+    let list_clip = to_atlas(INBOX_LIST_RECT);
+    let prev_clip = canvas.set_clip(list_clip.intersect(canvas.clip()));
+    if content.inbox.is_empty() {
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(14.5, Weight::Medium, theme.text_dim),
+            list_clip,
+            Align::Center,
+            TextId::NotificationsEmpty.text(content.language),
+        );
+    } else {
+        let scroll = f32::from(content.inbox_scroll_px.max(0));
+        let scrollbar_pad = if content.inbox.len() > 4 { 8.0 } else { 0.0 };
+        let row_w = list_clip.w - scrollbar_pad;
+        for (idx, item) in content.inbox.iter().enumerate() {
+            let row_y = list_clip.y + idx as f32 * INBOX_ROW_PITCH - scroll;
+            if row_y + INBOX_ROW_H < list_clip.y || row_y > list_clip.bottom() {
+                continue;
+            }
+            let base_row = Rect::new(list_clip.x, row_y, row_w, INBOX_ROW_H);
+            let swipe_dx = content
+                .inbox_swipe
+                .filter(|(id, _)| *id == item.id)
+                .map_or(0.0, |(_, dx)| f32::from(dx));
+            if swipe_dx.abs() > 1.0 {
+                let frac = (swipe_dx.abs() / INBOX_SWIPE_DISMISS_PX).clamp(0.25, 1.0);
+                let alpha = (frac * 235.0).round() as u8;
+                canvas.fill_rounded_rect(base_row, 11.0, theme.danger.with_alpha(alpha));
+                let ic_x = if swipe_dx > 0.0 {
+                    base_row.x + 18.0
+                } else {
+                    base_row.right() - 18.0
+                };
+                draw_icon(
+                    canvas,
+                    Icon::Close,
+                    Point::new(ic_x, base_row.center().y),
+                    17.0,
+                    theme.on_danger,
+                );
+            }
+            let card = Rect::new(base_row.x + swipe_dx, base_row.y, base_row.w, base_row.h);
+            canvas.fill_rounded_rect(card, 11.0, theme.surface);
+            canvas.stroke_rounded_rect(card, 11.0, 1.0, theme.border.with_alpha(95));
+            let app = sanitize_latin1(&item.app_name);
+            let title = sanitize_latin1(&item.title);
+            let body_txt = sanitize_latin1(&item.body);
+            let app_style = TextStyle::new(12.5, Weight::Bold, theme.accent_ink);
+            let app_fit = fonts.ellipsize(app_style, &app, 86.0);
+            let app_w = fonts.measure(app_style, &app_fit).min(88.0);
+            fonts.draw_in(
+                canvas,
+                app_style,
+                Rect::new(card.x + 10.0, card.y + 3.0, app_w + 4.0, 16.0),
+                Align::Start,
+                &app_fit,
+            );
+            let title_x = card.x + 18.0 + app_w;
+            let title_w = (card.right() - 10.0 - title_x).max(20.0);
+            let title_style = TextStyle::new(12.5, Weight::Bold, theme.text);
+            let title_fit = fonts.ellipsize(title_style, &title, title_w);
+            fonts.draw_in(
+                canvas,
+                title_style,
+                Rect::new(title_x, card.y + 3.0, title_w, 16.0),
+                Align::Start,
+                &title_fit,
+            );
+            let body_style = TextStyle::new(11.5, Weight::Medium, theme.text_dim);
+            let body_fit = fonts.ellipsize(body_style, &body_txt, card.w - 20.0);
+            fonts.draw_in(
+                canvas,
+                body_style,
+                Rect::new(card.x + 10.0, card.y + 20.0, card.w - 20.0, 15.0),
+                Align::Start,
+                &body_fit,
+            );
+        }
+        let max_scroll = inbox_max_scroll(content.inbox.len());
+        if max_scroll > 0.5 {
+            let track = Rect::new(
+                list_clip.right() - 4.0,
+                list_clip.y + 2.0,
+                4.0,
+                list_clip.h - 4.0,
+            );
+            canvas.fill_rounded_rect(track, 2.0, theme.surface_hover);
+            let thumb_h =
+                ((list_clip.h / (list_clip.h + max_scroll)) * track.h).clamp(24.0, track.h);
+            let thumb_y = track.y + (scroll / max_scroll).clamp(0.0, 1.0) * (track.h - thumb_h);
+            canvas.fill_rounded_rect(
+                Rect::new(track.x, thumb_y, track.w, thumb_h),
+                2.0,
+                theme.accent.with_alpha(190),
+            );
+        }
+    }
+    canvas.set_clip(prev_clip);
 }
 
 /// The newest watch atlas.
@@ -1027,10 +1380,16 @@ struct Style {
     inbox_open: bool,
     desktop_open: bool,
     keyboard_open: bool,
+    settings_open: bool,
     share_vrc_confirmed: bool,
+    brightness_pct: u8,
+    volume_override: Option<(u8, bool)>,
+    hovered_watch_monitor: bool,
     telemetry: HostTelemetryState,
     unread_notifications: usize,
     inbox: Vec<VrNotificationItem>,
+    inbox_scroll_px: i16,
+    inbox_swipe: Option<(u32, i16)>,
     hovered_action: Option<WatchDashboardAction>,
 }
 
@@ -1078,10 +1437,16 @@ impl WatchFaceThread {
                     inbox_open: false,
                     desktop_open: false,
                     keyboard_open: false,
+                    settings_open: false,
                     share_vrc_confirmed: false,
+                    brightness_pct: 100,
+                    volume_override: None,
+                    hovered_watch_monitor: false,
                     telemetry: HostTelemetryState::default(),
                     unread_notifications: 0,
                     inbox: Vec::new(),
+                    inbox_scroll_px: 0,
+                    inbox_swipe: None,
                     hovered_action: None,
                 },
                 shutdown: false,
@@ -1119,10 +1484,16 @@ impl WatchFaceThread {
         inbox_open: bool,
         desktop_open: bool,
         keyboard_open: bool,
+        settings_open: bool,
         share_vrc_confirmed: bool,
+        brightness_pct: u8,
+        volume_override: Option<(u8, bool)>,
+        hovered_watch_monitor: bool,
         telemetry: HostTelemetryState,
         inbox: Vec<VrNotificationItem>,
         unread_notifications: usize,
+        inbox_scroll_px: i16,
+        inbox_swipe: Option<(u32, i16)>,
         hovered_action: Option<WatchDashboardAction>,
     ) {
         let Ok(mut state) = self.shared.state.try_lock() else {
@@ -1134,9 +1505,15 @@ impl WatchFaceThread {
             || state.style.inbox_open != inbox_open
             || state.style.desktop_open != desktop_open
             || state.style.keyboard_open != keyboard_open
+            || state.style.settings_open != settings_open
             || state.style.share_vrc_confirmed != share_vrc_confirmed
+            || state.style.brightness_pct != brightness_pct
+            || state.style.volume_override != volume_override
+            || state.style.hovered_watch_monitor != hovered_watch_monitor
             || state.style.telemetry != telemetry
             || state.style.inbox != inbox
+            || state.style.inbox_scroll_px != inbox_scroll_px
+            || state.style.inbox_swipe != inbox_swipe
             || state.style.unread_notifications != unread_notifications
             || state.style.hovered_action != hovered_action;
         if changed {
@@ -1146,9 +1523,15 @@ impl WatchFaceThread {
             state.style.inbox_open = inbox_open;
             state.style.desktop_open = desktop_open;
             state.style.keyboard_open = keyboard_open;
+            state.style.settings_open = settings_open;
             state.style.share_vrc_confirmed = share_vrc_confirmed;
+            state.style.brightness_pct = brightness_pct;
+            state.style.volume_override = volume_override;
+            state.style.hovered_watch_monitor = hovered_watch_monitor;
             state.style.telemetry = telemetry;
             state.style.inbox = inbox;
+            state.style.inbox_scroll_px = inbox_scroll_px;
+            state.style.inbox_swipe = inbox_swipe;
             state.style.unread_notifications = unread_notifications;
             state.style.hovered_action = hovered_action;
             self.shared.wake.notify_one();
@@ -1246,8 +1629,14 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             inbox_open: style.inbox_open,
             desktop_open: style.desktop_open,
             keyboard_open: style.keyboard_open,
+            settings_open: style.settings_open,
             share_vrc_confirmed: style.share_vrc_confirmed,
+            brightness_pct: style.brightness_pct,
+            volume_override: style.volume_override,
+            hovered_watch_monitor: style.hovered_watch_monitor,
             inbox: style.inbox.clone(),
+            inbox_scroll_px: style.inbox_scroll_px,
+            inbox_swipe: style.inbox_swipe,
             hovered_action: style.hovered_action,
         };
         let appearance = style.appearance;
@@ -1315,23 +1704,24 @@ mod tests {
     }
 
     #[test]
-    fn atlas_holds_face_battery_and_monitor_inside_their_cells() {
+    fn atlas_holds_watch_b_face_and_clip_inside_their_cells() {
         let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
         let (canvas, layout) = paint(&mut fonts, Appearance::Nacar, &FaceContent::sample());
         let (width, height) = ATLAS_SIZE;
-        for rect in [layout.face, layout.battery.unwrap(), layout.monitor] {
-            assert!(rect.right() <= width as f32 && rect.bottom() <= height as f32);
-            assert!(ink(&canvas, rect) > 200, "{rect:?} has content");
-        }
-        assert_eq!(layout.face.w, 216.0);
-        assert_eq!(layout.face.h, 120.0);
-        // Nothing painted outside the cells.
+        assert!(layout.face.right() <= width as f32 && layout.face.bottom() <= height as f32);
+        assert!(
+            ink(&canvas, layout.face) > 2_000,
+            "Watch B face has content"
+        );
+        assert_eq!(layout.face, FACE_SPRITE_RECT);
+        assert!(layout.clip.is_none());
+        assert!(layout.dashboard.is_none());
+        assert!(layout.vol_idle.is_none());
+        assert!(layout.vol_bar.is_none());
+
+        // Nothing painted outside the Watch B sprite cell (including 1 px border margin).
         let total = ink(&canvas, Rect::new(0.0, 0.0, width as f32, height as f32));
-        let cells: usize = [layout.face, layout.battery.unwrap(), layout.monitor]
-            .iter()
-            .map(|rect| ink(&canvas, *rect))
-            .sum();
-        assert_eq!(total, cells);
+        assert_eq!(total, ink(&canvas, layout.face));
     }
 
     #[test]
@@ -1385,40 +1775,31 @@ mod tests {
                             recording: true,
                             saving: true,
                         }),
+                        unread_notifications: 16,
                         ..FaceContent::sample()
                     };
                     let (canvas, layout) = paint(&mut fonts, appearance, &content);
-                    // No ink in the 6 px left/right safety margin of the face pill.
-                    let left_margin = Rect::new(0.0, 0.0, 6.0, layout.face.h);
-                    let right_margin = Rect::new(layout.face.w - 6.0, 0.0, 6.0, layout.face.h);
+                    // No ink inside the 2 px transparent margin around the sprite source rect.
+                    let top_border = Rect::new(0.0, 0.0, layout.face.w, 1.5);
+                    let bottom_border = Rect::new(0.0, layout.face.h - 1.5, layout.face.w, 1.5);
                     assert_eq!(
-                        ink(&canvas, left_margin),
+                        ink(&canvas, top_border),
                         0,
-                        "{appearance:?} {clock:?} {:?} clipped left",
-                        time.time_text(clock)
+                        "{appearance:?} {clock:?} leaked top"
                     );
                     assert_eq!(
-                        ink(&canvas, right_margin),
+                        ink(&canvas, bottom_border),
                         0,
-                        "{appearance:?} {clock:?} {:?} clipped right",
-                        time.time_text(clock)
+                        "{appearance:?} {clock:?} leaked bottom"
                     );
                     let total = ink(
                         &canvas,
                         Rect::new(0.0, 0.0, ATLAS_SIZE.0 as f32, ATLAS_SIZE.1 as f32),
                     );
-                    let cells: usize = [
-                        layout.face,
-                        layout.battery.unwrap(),
-                        layout.monitor,
-                        layout.clip.unwrap(),
-                    ]
-                    .iter()
-                    .map(|rect| ink(&canvas, *rect))
-                    .sum();
+                    let cells = ink(&canvas, layout.face) + ink(&canvas, layout.clip.unwrap());
                     assert_eq!(
                         total, cells,
-                        "{appearance:?} {clock:?} leaked outside cells"
+                        "{appearance:?} {clock:?} leaked outside Watch B + Clip cells"
                     );
                 }
             }
@@ -1466,10 +1847,12 @@ mod tests {
             assert!(!sample.looks_like(other));
             assert_ne!(base, hash(&mut fonts, other), "{other:?}");
         }
-        assert!(paint(&mut fonts, Appearance::Nacar, &unknown)
-            .1
-            .battery
-            .is_none());
+        assert!(
+            paint(&mut fonts, Appearance::Nacar, &unknown)
+                .0
+                .pixel(180, 30)[3]
+                > 0
+        );
     }
 
     #[test]
@@ -1488,7 +1871,6 @@ mod tests {
             atlas.image.rgba.len(),
             (ATLAS_SIZE.0 * ATLAS_SIZE.1 * 4) as usize
         );
-        assert!(atlas.layout.battery.is_none(), "no battery on the PC");
         assert_eq!(atlas.appearance, Appearance::Nacar);
 
         // Settings change the look right away, not at the next minute.
@@ -1507,41 +1889,64 @@ mod tests {
     }
 
     #[test]
-    fn glance_unread_pill_stays_inside_safe_face_bounds() {
+    fn glance_unread_badge_stays_inside_safe_face_bounds() {
         let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
         let content = FaceContent {
             unread_notifications: 3,
             ..FaceContent::sample()
         };
         let (canvas, layout) = paint(&mut fonts, Appearance::Nacar, &content);
-        assert!(ink(&canvas, layout.face) > 200);
-        // Unread pill sits centered near the top flat edge of the pill, away from curved corners.
-        let top_center = Rect::new(
-            layout.face.center().x - 14.0,
-            layout.face.y + 8.0,
-            28.0,
-            5.0,
-        );
-        assert!(ink(&canvas, top_center) >= 100);
-        let corner = Rect::new(layout.face.right() - 22.0, layout.face.y + 6.0, 14.0, 14.0);
+        assert!(ink(&canvas, layout.face) > 2_000);
+        let corner = Rect::new(0.0, 0.0, layout.face.w, 1.5);
         assert_eq!(ink(&canvas, corner), 0);
     }
 
     #[test]
-    fn expanded_dashboard_hitboxes_and_all_appearances_render_cleanly() {
-        for (rect, action) in dashboard_buttons(false) {
-            assert_eq!(
-                dashboard_hit_test(rect.center().x, rect.center().y, false),
-                Some(action),
-                "{action:?}"
-            );
+    fn expanded_dashboard_and_volume_b_hitboxes_and_all_appearances_render_cleanly() {
+        let buttons = dashboard_buttons(false);
+        assert_eq!(buttons.len(), 10, "4 media + 3 row1 + 3 row2");
+        for (rect, action) in buttons {
+            let expected = match action {
+                WatchDashboardAction::SetBrightness(_) => WatchDashboardAction::SetBrightness(60),
+                other => other,
+            };
+            let hit = dashboard_hit_test(rect.center().x, rect.center().y, false);
+            assert_eq!(hit, Some(expected), "{action:?}");
         }
+        assert_eq!(
+            dashboard_hit_test(
+                BRIGHTNESS_SLIDER_RECT.x + 1.0,
+                BRIGHTNESS_SLIDER_RECT.center().y,
+                false
+            ),
+            Some(WatchDashboardAction::SetBrightness(20))
+        );
+        assert_eq!(
+            dashboard_hit_test(
+                BRIGHTNESS_SLIDER_RECT.right() - 1.0,
+                BRIGHTNESS_SLIDER_RECT.center().y,
+                false
+            ),
+            Some(WatchDashboardAction::SetBrightness(100))
+        );
+        assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_TOP_Y), 100);
+        assert_eq!(
+            volume_from_bar_y((VOL_BAR_TRACK_TOP_Y + VOL_BAR_TRACK_BOTTOM_Y) * 0.5),
+            50
+        );
+        assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_BOTTOM_Y), 0);
+
         for (rect, action) in dashboard_buttons(true) {
-            assert_eq!(
-                dashboard_hit_test(rect.center().x, rect.center().y, true),
-                Some(action),
-                "{action:?}"
-            );
+            if matches!(
+                action,
+                WatchDashboardAction::InboxBack | WatchDashboardAction::InboxClear
+            ) {
+                assert_eq!(
+                    dashboard_hit_test(rect.center().x, rect.center().y, true),
+                    Some(action),
+                    "{action:?}"
+                );
+            }
         }
 
         let telemetry = HostTelemetryState {
@@ -1557,24 +1962,52 @@ mod tests {
             media_artist: "HOME".to_owned(),
             media_volume_pct: 75,
         };
-        let inbox_items = vec![VrNotificationItem {
-            id: 1,
-            timeout_ms: 4000,
-            urgency: 1,
-            app_name: "Discord".to_owned(),
-            title: "Ping".to_owned(),
-            body: "Join VR?".to_owned(),
-            received_at: Instant::now(),
-        }];
+        let inbox_items: Vec<VrNotificationItem> = (1..=6)
+            .map(|id| VrNotificationItem {
+                id,
+                timeout_ms: 4000,
+                urgency: 1,
+                app_name: "Discord".to_owned(),
+                title: format!("Ping {id}"),
+                body: format!("Join VR? #{id}"),
+                received_at: Instant::now(),
+            })
+            .collect();
+        assert!(inbox_max_scroll(6) > 70.0);
+        assert_eq!(
+            inbox_row_at(
+                Point::new(100.0, INBOX_LIST_RECT.y + 10.0),
+                0.0,
+                &inbox_items
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            inbox_row_at(
+                Point::new(100.0, INBOX_LIST_RECT.y + 10.0),
+                INBOX_ROW_PITCH * 2.0,
+                &inbox_items
+            ),
+            Some(3)
+        );
 
         for appearance in Appearance::ALL {
             let mut fonts = Fonts::with_set(appearance.font_category().set()).unwrap();
+            for lang in [Language::English, Language::Spanish] {
+                let label = quick_action_label(WatchDashboardAction::OpenInbox, lang);
+                assert!(
+                    fonts.measure(TextStyle::new(13.0, Weight::Bold, Color::WHITE), label) <= 132.0,
+                    "{appearance:?} {lang:?} Notifications label too wide"
+                );
+            }
             let expanded = FaceContent {
                 expanded: true,
                 desktop_open: true,
                 keyboard_open: true,
+                settings_open: true,
                 share_vrc_confirmed: true,
-                unread_notifications: 2,
+                brightness_pct: 65,
+                unread_notifications: 16,
                 telemetry: telemetry.clone(),
                 hovered_action: Some(WatchDashboardAction::MediaPlayPause),
                 ..FaceContent::sample()
@@ -1585,17 +2018,22 @@ mod tests {
                 ink(&canvas, rect) > 50_000,
                 "{appearance:?} dashboard empty"
             );
+            assert!(ink(&canvas, layout.vol_idle.unwrap()) > 800);
+            assert!(ink(&canvas, layout.vol_bar.unwrap()) > 3_000);
+            assert!(ink(&canvas, layout.inbox_bubble.unwrap()) > 15_000);
 
             let inbox_view = FaceContent {
                 expanded: true,
                 inbox_open: true,
                 inbox: inbox_items.clone(),
+                inbox_scroll_px: 20,
+                inbox_swipe: Some((2, 60)),
                 ..FaceContent::sample()
             };
             let (inbox_canvas, inbox_layout) = paint(&mut fonts, appearance, &inbox_view);
             assert!(
-                ink(&inbox_canvas, inbox_layout.dashboard.unwrap()) > 50_000,
-                "{appearance:?} inbox empty"
+                ink(&inbox_canvas, inbox_layout.inbox_bubble.unwrap()) > 25_000,
+                "{appearance:?} inbox bubble empty"
             );
         }
     }

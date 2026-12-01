@@ -1,0 +1,14 @@
+[package]
+name = "snail-body"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Deterministic, dependency-free full-body estimation (virtual trackers) from headset and controller poses."
+readme = "README.md"
+
+# Deliberately no third-party dependencies: own math, pure functions, no I/O.
+[dependencies]
+snail-core = { path = "../snail-core" }
+
+[lints]
+workspace = true

@@ -136,8 +136,8 @@ pub(crate) fn keyboard_below_quad(
     )
 }
 
-/// Anchors the collapsed keyboard bubble below the bottom-left corner of a
-/// flat screen quad, returning `(pose, diameter_m)`.
+/// Anchors the single bottom keyboard orb/pill centered directly below a flat
+/// screen quad, returning `(pose, orb_diameter_m)`.
 pub(crate) fn keyboard_bubble_below_quad(
     screen_pose: RigidPose,
     screen_size: [f32; 2],
@@ -149,7 +149,7 @@ pub(crate) fn keyboard_bubble_below_quad(
     let half_d = diameter * 0.5;
     let y_top = -screen_size[1] * 0.5 - KEYBOARD_GAP_M;
     let local_center = [
-        -screen_size[0] * 0.5 + half_d,
+        0.0,
         y_top - half_d * KEYBOARD_TILT_RAD.cos(),
         KEYBOARD_FORWARD_OFFSET_M + half_d * KEYBOARD_TILT_RAD.sin(),
     ];
@@ -167,9 +167,8 @@ pub(crate) fn keyboard_bubble_below_quad(
     )
 }
 
-/// Anchors the collapsed keyboard bubble below the bottom-left corner of any
-/// desktop composition shape (flat quad or curved cylinder). On a curved
-/// cylinder it follows the left end of the arc and faces inward toward the user.
+/// Anchors the single bottom keyboard orb/pill centered below any desktop
+/// composition shape (flat quad or curved cylinder).
 pub(crate) fn keyboard_bubble_below_desktop(shape: DesktopShape) -> (RigidPose, f32) {
     match shape {
         DesktopShape::Quad { pose, size } => keyboard_bubble_below_quad(pose, size),
@@ -179,35 +178,16 @@ pub(crate) fn keyboard_bubble_below_desktop(shape: DesktopShape) -> (RigidPose, 
             central_angle,
             aspect_ratio,
         } => {
-            const MIN_DIAMETER_M: f32 = 0.05;
-            const MAX_DIAMETER_M: f32 = 0.09;
-
             let arc_w = (radius * central_angle).max(0.5);
             let height = (arc_w / aspect_ratio.max(0.25)).max(0.25);
-            let diameter = (arc_w * 0.06).clamp(MIN_DIAMETER_M, MAX_DIAMETER_M);
-            let half_d = diameter * 0.5;
-            let safe_radius = radius.max(0.1);
-            // Left end of the cylinder arc, inset by half the bubble diameter so
-            // the bubble's left edge aligns with the screen's left edge.
-            let angle = (-central_angle * 0.5 + half_d / safe_radius).min(0.0);
-            let edge_local = [safe_radius * angle.sin(), 0.0, -safe_radius * angle.cos()];
-            let edge_pos = add(pose.position, rotate(pose.orientation, edge_local));
-            // Tangent orientation facing inward toward the cylinder axis/viewer.
-            let edge_orient = mul_quat(pose.orientation, yaw_rotation(-angle));
-            let y_top = -height * 0.5 - KEYBOARD_GAP_M;
-            let offset_in_edge = [
-                0.0,
-                y_top - half_d * KEYBOARD_TILT_RAD.cos(),
-                KEYBOARD_FORWARD_OFFSET_M + half_d * KEYBOARD_TILT_RAD.sin(),
-            ];
-            let position = add(edge_pos, rotate(edge_orient, offset_in_edge));
-            let orientation = mul_quat(edge_orient, pitch_rotation(-KEYBOARD_TILT_RAD));
-            (
+            // Center directly beneath the front arc center, facing inward toward the viewer.
+            let front_center = add(pose.position, rotate(pose.orientation, [0.0, 0.0, -radius]));
+            keyboard_bubble_below_quad(
                 RigidPose {
-                    position,
-                    orientation,
+                    position: front_center,
+                    orientation: pose.orientation,
                 },
-                diameter,
+                [arc_w, height],
             )
         }
     }
@@ -222,18 +202,24 @@ pub(crate) fn lerp_vec3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
     ]
 }
 
-/// Intersects the ray `origin + t·direction` with a circular disc of `diameter`
-/// lying on the front face of `pose`.
-pub(crate) fn ray_hit_disc(
+/// Intersects the ray `origin + t·direction` with a horizontal stadium /
+/// rounded-pill capsule (`width >= height`, or a circular disc when
+/// `width == height`) lying on the front face of `pose`.
+pub(crate) fn ray_hit_capsule(
     origin: Vec3,
     direction: Vec3,
     pose: RigidPose,
-    diameter: f32,
+    width: f32,
+    height: f32,
 ) -> Option<QuadHit> {
-    let hit = ray_hit_quad(origin, direction, pose, [diameter, diameter]).filter(|h| h.inside)?;
-    let radius = diameter * 0.5;
-    let dist_sq = hit.local[0] * hit.local[0] + hit.local[1] * hit.local[1];
-    (dist_sq <= radius * radius).then_some(hit)
+    let w = width.max(1e-4);
+    let h = height.max(1e-4);
+    let hit = ray_hit_quad(origin, direction, pose, [w, h]).filter(|h| h.inside)?;
+    let r = (h * 0.5).min(w * 0.5);
+    let half_flat = (w * 0.5 - r).max(0.0);
+    let dx = (hit.local[0].abs() - half_flat).max(0.0);
+    let dy = hit.local[1];
+    (dx * dx + dy * dy <= r * r).then_some(hit)
 }
 
 /// Anchors a virtual keyboard quad directly below any desktop composition
@@ -1014,30 +1000,22 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_bubble_sits_below_left_corner_without_overlapping_keyboard() {
+    fn keyboard_bubble_sits_centered_below_screen_and_capsule_hit_tests_orb_and_pill() {
         // Flat quad (typical VR desktop size 1.4 × 0.7875 m).
         let screen_pose = RigidPose {
-            position: [0.0, 1.5, -1.35],
+            position: [0.25, 1.5, -1.35],
             orientation: [0.0, 0.0, 0.0, 1.0],
         };
         let screen_size = [1.4, 1.4 * 9.0 / 16.0];
-        let (kbd_pose, kbd_size) = keyboard_below_quad(screen_pose, screen_size, 3.0);
         let (bubble_pose, diameter) = keyboard_bubble_below_quad(screen_pose, screen_size);
         assert!((0.05..=0.09).contains(&diameter));
-        // Below screen bottom edge and aligned with screen left edge.
+        // Below screen bottom edge and horizontally centered under the screen.
         assert!(bubble_pose.position[1] < screen_pose.position[1] - screen_size[1] * 0.5);
         assert!(
-            ((bubble_pose.position[0] - diameter * 0.5)
-                - (screen_pose.position[0] - screen_size[0] * 0.5))
-                .abs()
-                < 1e-4
-        );
-        // Right edge of bubble stays strictly left of keyboard left edge.
-        let bubble_right = bubble_pose.position[0] + diameter * 0.5;
-        let kbd_left = kbd_pose.position[0] - kbd_size[0] * 0.5;
-        assert!(
-            bubble_right < kbd_left,
-            "bubble right ({bubble_right}) overlaps keyboard left ({kbd_left})"
+            (bubble_pose.position[0] - screen_pose.position[0]).abs() < 1e-4,
+            "bubble must be horizontally centered: bubble_x={}, screen_x={}",
+            bubble_pose.position[0],
+            screen_pose.position[0]
         );
 
         // Curved cylinder desktop (default 1.8 m arc at 1.5 m radius).
@@ -1050,21 +1028,16 @@ mod tests {
             central_angle: 1.2,
             aspect_ratio: 16.0 / 9.0,
         };
-        let (cyl_kbd_pose, cyl_kbd_size) = keyboard_below_desktop(cylinder, 3.0);
         let (cyl_bubble_pose, cyl_d) = keyboard_bubble_below_desktop(cylinder);
         assert!((0.05..=0.09).contains(&cyl_d));
-        // Bubble follows the left end of the curved arc (closer in Z than center -1.5 m).
-        assert!(cyl_bubble_pose.position[0] < -0.7);
-        assert!(cyl_bubble_pose.position[2] > -1.45, "{cyl_bubble_pose:?}");
-        // Bubble faces inward toward the user (positive X component on its +Z normal).
+        // Centered under the cylinder front center, slightly forward toward the viewer.
+        assert!(cyl_bubble_pose.position[0].abs() < 1e-4);
+        assert!(cyl_bubble_pose.position[2] > -1.5, "{cyl_bubble_pose:?}");
         let normal = rotate(cyl_bubble_pose.orientation, [0.0, 0.0, 1.0]);
-        assert!(normal[0] > 0.3 && normal[2] > 0.5, "{normal:?}");
-        // Does not overlap the cylinder keyboard.
-        let cyl_kbd_left = cyl_kbd_pose.position[0] - cyl_kbd_size[0] * 0.5;
-        assert!(cyl_bubble_pose.position[0] + cyl_d * 0.5 < cyl_kbd_left);
+        assert!(normal[2] > 0.9, "{normal:?}");
 
-        // Disc hit test clips the corners of the bounding square.
-        let hit_center = ray_hit_disc(
+        // Capsule hit test at orb size clips the corners of the bounding square.
+        let hit_center = ray_hit_capsule(
             [
                 bubble_pose.position[0],
                 bubble_pose.position[1],
@@ -1072,6 +1045,7 @@ mod tests {
             ],
             [0.0, 0.0, -1.0],
             bubble_pose,
+            diameter,
             diameter,
         );
         assert!(hit_center.is_some());
@@ -1081,15 +1055,47 @@ mod tests {
             [diameter * 0.45, diameter * 0.45, 0.0],
         );
         let corner_world = add(bubble_pose.position, corner_offset);
-        let hit_corner = ray_hit_disc(
+        let hit_corner = ray_hit_capsule(
             [corner_world[0], corner_world[1], corner_world[2] + 0.5],
             [0.0, 0.0, -1.0],
             bubble_pose,
             diameter,
+            diameter,
         );
         assert!(
             hit_corner.is_none(),
-            "square corner outside circle must miss"
+            "square corner outside orb capsule must miss"
+        );
+
+        // Capsule hit test at expanded pill size hits horizontal wings and misses outer corners.
+        let pill_w = diameter * 3.0;
+        let pill_h = diameter * 0.9;
+        let wing_offset = rotate(bubble_pose.orientation, [diameter * 1.1, 0.0, 0.0]);
+        let wing_world = add(bubble_pose.position, wing_offset);
+        let hit_wing = ray_hit_capsule(
+            [wing_world[0], wing_world[1], wing_world[2] + 0.5],
+            [0.0, 0.0, -1.0],
+            bubble_pose,
+            pill_w,
+            pill_h,
+        );
+        assert!(hit_wing.is_some(), "expanded pill wing must hit");
+
+        let outer_corner = rotate(
+            bubble_pose.orientation,
+            [diameter * 1.45, diameter * 0.42, 0.0],
+        );
+        let outer_world = add(bubble_pose.position, outer_corner);
+        let miss_outer = ray_hit_capsule(
+            [outer_world[0], outer_world[1], outer_world[2] + 0.5],
+            [0.0, 0.0, -1.0],
+            bubble_pose,
+            pill_w,
+            pill_h,
+        );
+        assert!(
+            miss_outer.is_none(),
+            "rounded corner outside pill must miss"
         );
     }
 

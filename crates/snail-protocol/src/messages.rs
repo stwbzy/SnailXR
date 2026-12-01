@@ -1066,6 +1066,16 @@ pub enum Message<'a> {
     ChatboxText(ChatboxText<'a>),
     /// Headset native desktop layer status / fallback signal (`v0.15`, `OVERLAY_EX_V1`).
     DesktopLayerStatus(DesktopLayerStatus),
+    /// Body tracking request from the headset (`v0.16`, `BODY_V1`).
+    BodyCommand(crate::body::BodyCommand),
+    /// Body tracking state from the PC (`v0.16`, `BODY_V1`).
+    BodyStatus(crate::body::BodyStatus),
+    /// Tracking request from the headset (`v0.17`, `TRACKING_V1`).
+    TrackingCommand(crate::tracking::TrackingCommand),
+    /// Tracking state from the PC (`v0.17`, `TRACKING_V1`).
+    TrackingStatus(crate::tracking::TrackingStatus),
+    /// Body proportions of one source (`v0.17`, `TRACKING_V1`).
+    BodyProportions(crate::tracking::BodyProportions),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

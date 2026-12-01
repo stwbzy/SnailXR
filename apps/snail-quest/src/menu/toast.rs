@@ -89,7 +89,6 @@ pub(crate) fn paint(
 ) -> Canvas {
     let mut canvas = Canvas::new(TOAST_WIDTH, TOAST_HEIGHT);
     let theme = appearance.theme();
-    let on_liquid = appearance.on_liquid();
     let card = Rect::new(
         10.0,
         10.0,
@@ -104,14 +103,14 @@ pub(crate) fn paint(
         Color::WHITE.with_alpha(70),
     );
 
-    let stripe_color = if item.urgency >= 2 {
-        theme.danger
+    let (stripe_color, badge_fg) = if item.urgency >= 2 {
+        (theme.danger, theme.on_danger)
     } else {
-        theme.accent
+        (theme.accent, theme.on_accent)
     };
     let badge_center = Point::new(card.x + 48.0, card.center().y);
     canvas.fill_circle(badge_center, 28.0, stripe_color);
-    draw_icon(&mut canvas, Icon::Bell, badge_center, 28.0, on_liquid);
+    draw_icon(&mut canvas, Icon::Bell, badge_center, 28.0, badge_fg);
 
     let app = sanitize_latin1(&item.app_name);
     let title = sanitize_latin1(&item.title);

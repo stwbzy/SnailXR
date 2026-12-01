@@ -2,11 +2,11 @@
 //! simultaneous two-handed typing (PR #68) and a collapsed liquid bubble
 //! painter (PR #67).
 //!
-//! Renders to a 1440×480 `snail_ui::Canvas` (and 192×192 bubble canvas) on the
-//! menu background thread and hit-tests laser rays on the XR thread. Modifiers
-//! (`Shift`, `Ctrl`, `Alt`, `Win`) are sticky one-shot toggles shared between
-//! both hands so shortcuts (`Ctrl+C`, `Alt+Tab`, capitals) work smoothly with
-//! one or two controllers.
+//! Renders to a 1440×544 `snail_ui::Canvas` (and 448×160 centered orb→pill bubble
+//! canvas) on the menu background thread and hit-tests laser rays on the XR
+//! thread. Modifiers (`Shift`, `Ctrl`, `Alt`, `Win`) are sticky one-shot toggles
+//! shared between both hands so shortcuts (`Ctrl+C`, `Alt+Tab`, capitals) work
+//! smoothly with one or two controllers.
 
 use snail_ui::{
     draw_icon, Align, Appearance, Canvas, Color, Fonts, GooField, GooShape, Icon, Language, Point,
@@ -22,8 +22,16 @@ pub(crate) const KEYBOARD_WIDTH: u32 = 1440;
 pub(crate) const KEYBOARD_HEIGHT: u32 = 544;
 pub(crate) const KEYBOARD_ASPECT: f32 = KEYBOARD_WIDTH as f32 / KEYBOARD_HEIGHT as f32;
 pub(crate) const TOP_BAR_HEIGHT: f32 = 64.0;
-/// Collapsed keyboard bubble texture dimensions (square).
-pub(crate) const KEYBOARD_BUBBLE_SIZE: u32 = 192;
+/// Centered bottom keyboard orb → pill texture dimensions (`448 × 160` px).
+pub(crate) const KEYBOARD_BUBBLE_WIDTH: u32 = 448;
+pub(crate) const KEYBOARD_BUBBLE_HEIGHT: u32 = 160;
+/// Resting circular orb diameter in texture pixels (centered inside 448×160).
+pub(crate) const KEYBOARD_BUBBLE_ORB_PX: f32 = 132.0;
+/// Hovered pill width and height in texture pixels.
+pub(crate) const KEYBOARD_BUBBLE_PILL_W_PX: f32 = 396.0;
+pub(crate) const KEYBOARD_BUBBLE_PILL_H_PX: f32 = 118.0;
+/// Quantized morph steps between orb (`0`) and pill (`12`).
+pub(crate) const KEYBOARD_BUBBLE_MORPH_STEPS: u8 = 12;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum KeyboardMode {
@@ -162,10 +170,12 @@ pub(crate) struct KeyboardVisualState {
     pub hovered_top: [Option<KeyboardTopAction>; 2],
 }
 
-/// Visual state of the collapsed keyboard bubble passed to the background painter.
+/// Visual state of the centered bottom keyboard orb/pill passed to the background painter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeyboardBubbleVisualState {
     pub hovered: bool,
+    pub morph_step: u8,
+    pub language: Language,
 }
 
 /// Outcome of one XR frame of one hand's interaction with the virtual keyboard.
@@ -1194,8 +1204,8 @@ impl KeyboardPainter {
     }
 }
 
-/// Renders the collapsed keyboard bubble (liquid drop + [`Icon::Keyboard`] +
-/// optional hover accent ring) on the menu background thread.
+/// Renders the centered bottom keyboard trigger (Rocío orb at rest morphing
+/// into a labeled pill on laser hover) on the menu background thread.
 pub(crate) struct KeyboardBubblePainter {
     canvas: Canvas,
     appearance: Appearance,
@@ -1204,7 +1214,7 @@ pub(crate) struct KeyboardBubblePainter {
 impl KeyboardBubblePainter {
     pub(crate) fn new(appearance: Appearance) -> Self {
         Self {
-            canvas: Canvas::new(KEYBOARD_BUBBLE_SIZE, KEYBOARD_BUBBLE_SIZE),
+            canvas: Canvas::new(KEYBOARD_BUBBLE_WIDTH, KEYBOARD_BUBBLE_HEIGHT),
             appearance,
         }
     }
@@ -1213,24 +1223,64 @@ impl KeyboardBubblePainter {
         self.appearance = appearance;
     }
 
-    pub(crate) fn paint(&mut self, state: KeyboardBubbleVisualState) -> &Canvas {
+    pub(crate) fn paint(&mut self, fonts: &mut Fonts, state: KeyboardBubbleVisualState) -> &Canvas {
         self.canvas.clear(Color::TRANSPARENT);
-        let size = KEYBOARD_BUBBLE_SIZE as f32;
-        let center = Point::new(size * 0.5, size * 0.5);
+        let theme = self.appearance.theme();
+        let liquid = self.appearance.liquid();
+        let t = f32::from(state.morph_step.min(KEYBOARD_BUBBLE_MORPH_STEPS))
+            / f32::from(KEYBOARD_BUBBLE_MORPH_STEPS);
+        let cx = KEYBOARD_BUBBLE_WIDTH as f32 * 0.5;
+        let cy = KEYBOARD_BUBBLE_HEIGHT as f32 * 0.5;
+        let w = KEYBOARD_BUBBLE_ORB_PX + (KEYBOARD_BUBBLE_PILL_W_PX - KEYBOARD_BUBBLE_ORB_PX) * t;
+        let h = KEYBOARD_BUBBLE_ORB_PX + (KEYBOARD_BUBBLE_PILL_H_PX - KEYBOARD_BUBBLE_ORB_PX) * t;
+        let outer = Rect::new(cx - w * 0.5, cy - h * 0.5, w, h);
+
         let mut field = GooField::new(0.0);
-        field.push(GooShape::circle(center, 78.0));
-        self.canvas.goo(&field, &self.appearance.liquid());
-        if state.hovered {
-            self.canvas
-                .stroke_arc(center, 85.0, 5.0, 0.0, 1.0, self.appearance.theme().accent);
-        }
+        field.push(GooShape::rounded_rect(outer, h * 0.5));
+        self.canvas.goo(&field, &liquid);
+
+        let inner = outer.inset(13.0);
+        let inner_r = inner.h * 0.5;
+        self.canvas
+            .fill_rounded_rect(inner, inner_r, self.appearance.lens_plate());
+        let (stroke_w, stroke_col) = if state.hovered || t > 0.05 {
+            (2.5, theme.accent)
+        } else {
+            (1.5, theme.liquid_rim.with_alpha(110))
+        };
+        self.canvas
+            .stroke_rounded_rect(inner, inner_r, stroke_w, stroke_col);
+
+        let icon_x = cx + (118.0 - cx) * t;
         draw_icon(
             &mut self.canvas,
             Icon::Keyboard,
-            center,
-            86.0,
-            self.appearance.on_liquid(),
+            Point::new(icon_x, cy),
+            52.0,
+            theme.icon_on_lens,
         );
+
+        let label_alpha = ((t - 0.35) / 0.55).clamp(0.0, 1.0);
+        if label_alpha > 0.04 {
+            let prev_clip = self.canvas.set_clip(inner.intersect(self.canvas.clip()));
+            let alpha = (label_alpha * 255.0).round() as u8;
+            let label_x = icon_x + 42.0;
+            let label_rect = Rect::new(
+                label_x,
+                inner.y,
+                (inner.right() - (icon_x + 56.0)).max(0.0),
+                inner.h,
+            );
+            fonts.draw_in(
+                &mut self.canvas,
+                TextStyle::new(30.0, Weight::Bold, theme.text.with_alpha(alpha)),
+                label_rect,
+                Align::Start,
+                TextId::ToolbarKeyboard.text(state.language),
+            );
+            self.canvas.set_clip(prev_clip);
+        }
+
         &self.canvas
     }
 }
@@ -1457,21 +1507,44 @@ mod tests {
         }));
         assert_ne!(idle, shifted);
 
-        // Bubble renders distinctly across all 4 appearances and hover states.
+        // Bubble renders distinctly across all 4 appearances, orb->pill morph steps, and languages.
         let mut idle_hashes = Vec::new();
         for appearance in Appearance::ALL {
+            let mut fonts = Fonts::with_set(appearance.font_category().set()).unwrap();
             let mut bp = KeyboardBubblePainter::new(appearance);
-            let h_idle =
-                snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: false }));
-            let h_hover =
-                snail_ui::canvas_hash(bp.paint(KeyboardBubbleVisualState { hovered: true }));
-            assert_ne!(h_idle, h_hover, "{appearance:?} hover must repaint");
-            // Corners stay transparent so the liquid drop floats cleanly.
+            let h_orb = snail_ui::canvas_hash(bp.paint(
+                &mut fonts,
+                KeyboardBubbleVisualState {
+                    hovered: false,
+                    morph_step: 0,
+                    language: Language::English,
+                },
+            ));
+            let h_pill_en = snail_ui::canvas_hash(bp.paint(
+                &mut fonts,
+                KeyboardBubbleVisualState {
+                    hovered: true,
+                    morph_step: KEYBOARD_BUBBLE_MORPH_STEPS,
+                    language: Language::English,
+                },
+            ));
+            let h_pill_es = snail_ui::canvas_hash(bp.paint(
+                &mut fonts,
+                KeyboardBubbleVisualState {
+                    hovered: true,
+                    morph_step: KEYBOARD_BUBBLE_MORPH_STEPS,
+                    language: Language::Spanish,
+                },
+            ));
+            assert_ne!(h_orb, h_pill_en, "{appearance:?} hover morph must repaint");
+            assert_ne!(h_pill_en, h_pill_es, "{appearance:?} language must repaint");
+            // Corners stay transparent so the liquid capsule floats cleanly.
             assert_eq!(
-                bp.paint(KeyboardBubbleVisualState::default()).pixel(0, 0),
+                bp.paint(&mut fonts, KeyboardBubbleVisualState::default())
+                    .pixel(0, 0),
                 [0; 4]
             );
-            idle_hashes.push(h_idle);
+            idle_hashes.push(h_orb);
         }
         for i in 0..idle_hashes.len() {
             for j in (i + 1)..idle_hashes.len() {

@@ -91,6 +91,59 @@ pub struct LinuxAudioCheckReport {
     pub mic_loopback_rms_dbfs: f32,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExistingSnailModules {
+    audio_sink: Vec<u32>,
+    mic_bridge: Vec<u32>,
+    mic_source: Vec<u32>,
+}
+
+fn parse_snailxr_modules(output: &str) -> ExistingSnailModules {
+    let mut found = ExistingSnailModules::default();
+    let audio_tok = format!("sink_name={SNAILXR_AUDIO_SINK_NAME}");
+    let bridge_tok = format!("sink_name={SNAILXR_MIC_BRIDGE_SINK_NAME}");
+    let mic_tok = format!("source_name={SNAILXR_MIC_SOURCE_NAME}");
+    for line in output.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(id_str) = cols.next() else {
+            continue;
+        };
+        let Ok(id) = id_str.parse::<u32>() else {
+            continue;
+        };
+        let mut rest = line.split_whitespace().skip(1);
+        if rest.clone().any(|tok| tok == audio_tok) {
+            found.audio_sink.push(id);
+        } else if rest.clone().any(|tok| tok == bridge_tok) {
+            found.mic_bridge.push(id);
+        } else if rest.any(|tok| tok == mic_tok) {
+            found.mic_source.push(id);
+        }
+    }
+    found
+}
+
+fn parse_device_index<'a>(output: &'a str, exact_name: &str) -> Option<&'a str> {
+    for line in output.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(idx), Some(name)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        if name == exact_name {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_device_has_streams(output: &str, device_index: &str) -> bool {
+    output.lines().any(|line| {
+        let mut cols = line.split_whitespace();
+        let _stream_id = cols.next();
+        cols.next() == Some(device_index)
+    })
+}
+
 /// Owns the PipeWire / PulseAudio virtual modules for `snailXR (Audio)` and
 /// `snailXR (Microphone)` and restores the user's previous default sink/source
 /// on disconnect or [`Drop`].
@@ -106,68 +159,144 @@ pub struct LinuxVirtualAudioDevices {
 }
 
 impl LinuxVirtualAudioDevices {
-    /// Loads the `snailXR (Audio)` and `snailXR (Microphone)` virtual drivers
-    /// via `pactl`, cleaning up any stale SnailXR modules from a previous crash first.
+    /// Ensures the `snailXR (Audio)` and `snailXR (Microphone)` virtual drivers
+    /// exist via `pactl`, adopting live SnailXR modules across server restarts
+    /// so open game audio/microphone handles do not break or deadlock.
     ///
     /// When `switch_defaults_now` is `true`, immediately switches the OS default
     /// sink and source to `snailXR (Audio)` and `snailXR (Microphone)`.
     pub fn create(switch_defaults_now: bool) -> Result<Self, String> {
-        Self::cleanup_stale_modules();
-
         let previous_default_sink = Self::query_default_device("get-default-sink")
             .filter(|name| !name.starts_with("snailxr_"));
         let previous_default_source = Self::query_default_device("get-default-source")
             .filter(|name| !name.starts_with("snailxr_"));
 
-        let audio_sink_module_id = Self::load_module(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={SNAILXR_AUDIO_SINK_NAME}"),
-            "rate=48000",
-            "channels=2",
-            "format=s16le",
-            "channel_map=front-left,front-right",
-            &format!(
-                "sink_properties=\"device.description='{SNAILXR_AUDIO_DESCRIPTION}' node.description='{SNAILXR_AUDIO_DESCRIPTION}' media.class='Audio/Sink' device.icon_name='audio-headset'\""
-            ),
-        ])?;
+        let modules_out = Self::run_pactl(&["list", "short", "modules"]).unwrap_or_default();
+        let sinks_out = Self::run_pactl(&["list", "short", "sinks"]).unwrap_or_default();
+        let sources_out = Self::run_pactl(&["list", "short", "sources"]).unwrap_or_default();
+        let existing = parse_snailxr_modules(&modules_out);
 
-        let mic_bridge_module_id = match Self::load_module(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={SNAILXR_MIC_BRIDGE_SINK_NAME}"),
-            "rate=48000",
-            "channels=1",
-            "format=s16le",
-            "channel_map=mono",
-            "sink_properties=\"device.description='snailXR Mic Bridge (Internal)' node.description='snailXR Mic Bridge (Internal)'\"",
-        ]) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = Self::unload_module(audio_sink_module_id);
-                return Err(err);
+        let (audio_sink_module_id, created_audio) = if parse_device_index(
+            &sinks_out,
+            SNAILXR_AUDIO_SINK_NAME,
+        )
+        .is_some()
+            && !existing.audio_sink.is_empty()
+        {
+            for &dup_id in &existing.audio_sink[1..] {
+                let _ = Self::unload_module(dup_id);
             }
+            (existing.audio_sink[0], false)
+        } else {
+            for &stale_id in &existing.audio_sink {
+                let _ = Self::unload_module(stale_id);
+            }
+            let id = Self::load_module(&[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={SNAILXR_AUDIO_SINK_NAME}"),
+                "rate=48000",
+                "channels=2",
+                "format=s16le",
+                "channel_map=front-left,front-right",
+                &format!(
+                    "sink_properties=\"device.description='{SNAILXR_AUDIO_DESCRIPTION}' node.description='{SNAILXR_AUDIO_DESCRIPTION}' media.class='Audio/Sink' device.icon_name='audio-headset'\""
+                ),
+            ])?;
+            (id, true)
         };
 
-        let mic_source_module_id = match Self::load_module(&[
-            "load-module",
-            "module-remap-source",
-            &format!("master={SNAILXR_MIC_BRIDGE_SINK_NAME}.monitor"),
-            &format!("source_name={SNAILXR_MIC_SOURCE_NAME}"),
-            "rate=48000",
-            "channels=1",
-            "channel_map=mono",
-            "remix=no",
-            &format!(
-                "source_properties=\"device.description='{SNAILXR_MIC_DESCRIPTION}' node.description='{SNAILXR_MIC_DESCRIPTION}' device.class='sound' media.class='Audio/Source' device.icon_name='audio-input-microphone'\""
-            ),
-        ]) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = Self::unload_module(mic_bridge_module_id);
-                let _ = Self::unload_module(audio_sink_module_id);
-                return Err(err);
+        let bridge_live = parse_device_index(&sinks_out, SNAILXR_MIC_BRIDGE_SINK_NAME).is_some()
+            && !existing.mic_bridge.is_empty();
+        let mic_live = parse_device_index(&sources_out, SNAILXR_MIC_SOURCE_NAME).is_some()
+            && !existing.mic_source.is_empty();
+
+        let (mic_bridge_module_id, mic_source_module_id) = if bridge_live && mic_live {
+            for &dup_id in &existing.mic_source[1..] {
+                let _ = Self::unload_module(dup_id);
             }
+            for &dup_id in &existing.mic_bridge[1..] {
+                let _ = Self::unload_module(dup_id);
+            }
+            (existing.mic_bridge[0], existing.mic_source[0])
+        } else if bridge_live {
+            for &stale_id in &existing.mic_source {
+                let _ = Self::unload_module(stale_id);
+            }
+            for &dup_id in &existing.mic_bridge[1..] {
+                let _ = Self::unload_module(dup_id);
+            }
+            let bridge_id = existing.mic_bridge[0];
+            let mic_id = match Self::load_module(&[
+                "load-module",
+                "module-remap-source",
+                &format!("master={SNAILXR_MIC_BRIDGE_SINK_NAME}.monitor"),
+                &format!("source_name={SNAILXR_MIC_SOURCE_NAME}"),
+                "rate=48000",
+                "channels=1",
+                "channel_map=mono",
+                "remix=no",
+                &format!(
+                    "source_properties=\"device.description='{SNAILXR_MIC_DESCRIPTION}' node.description='{SNAILXR_MIC_DESCRIPTION}' device.class='sound' media.class='Audio/Source' device.icon_name='audio-input-microphone'\""
+                ),
+            ]) {
+                Ok(id) => id,
+                Err(err) => {
+                    if created_audio {
+                        let _ = Self::unload_module(audio_sink_module_id);
+                    }
+                    return Err(err);
+                }
+            };
+            (bridge_id, mic_id)
+        } else {
+            for &stale_id in &existing.mic_source {
+                let _ = Self::unload_module(stale_id);
+            }
+            for &stale_id in &existing.mic_bridge {
+                let _ = Self::unload_module(stale_id);
+            }
+            let bridge_id = match Self::load_module(&[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={SNAILXR_MIC_BRIDGE_SINK_NAME}"),
+                "rate=48000",
+                "channels=1",
+                "format=s16le",
+                "channel_map=mono",
+                "sink_properties=\"device.description='snailXR Mic Bridge (Internal)' node.description='snailXR Mic Bridge (Internal)'\"",
+            ]) {
+                Ok(id) => id,
+                Err(err) => {
+                    if created_audio {
+                        let _ = Self::unload_module(audio_sink_module_id);
+                    }
+                    return Err(err);
+                }
+            };
+            let mic_id = match Self::load_module(&[
+                "load-module",
+                "module-remap-source",
+                &format!("master={SNAILXR_MIC_BRIDGE_SINK_NAME}.monitor"),
+                &format!("source_name={SNAILXR_MIC_SOURCE_NAME}"),
+                "rate=48000",
+                "channels=1",
+                "channel_map=mono",
+                "remix=no",
+                &format!(
+                    "source_properties=\"device.description='{SNAILXR_MIC_DESCRIPTION}' node.description='{SNAILXR_MIC_DESCRIPTION}' device.class='sound' media.class='Audio/Source' device.icon_name='audio-input-microphone'\""
+                ),
+            ]) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = Self::unload_module(bridge_id);
+                    if created_audio {
+                        let _ = Self::unload_module(audio_sink_module_id);
+                    }
+                    return Err(err);
+                }
+            };
+            (bridge_id, mic_id)
         };
 
         // Ensure virtual devices start unmuted at 100% (unity) volume.
@@ -258,7 +387,29 @@ impl LinuxVirtualAudioDevices {
     /// Restores defaults and unloads all virtual modules early (used before
     /// joining blocking `pa_simple` threads so PipeWire unblocks `pa_simple_read`).
     pub fn teardown_modules(&mut self) {
+        let _ = self.teardown_modules_if_unused(false);
+    }
+
+    /// Restores default routing and unloads our modules unless `force_keep` is
+    /// `true` or an external client (such as Proton/VRChat) still has a stream
+    /// open on `snailxr_microphone` or `snailxr_audio`.
+    ///
+    /// Returns `true` when the modules were kept alive intentionally so a
+    /// waiting `pa_simple_read` monitor thread must be nudged to exit.
+    pub fn teardown_modules_if_unused(&mut self, force_keep: bool) -> bool {
         self.restore_default_routing();
+        if self.mic_source_module_id.is_none()
+            && self.mic_bridge_module_id.is_none()
+            && self.audio_sink_module_id.is_none()
+        {
+            return false;
+        }
+        if force_keep || self.has_external_clients() {
+            self.mic_source_module_id = None;
+            self.mic_bridge_module_id = None;
+            self.audio_sink_module_id = None;
+            return true;
+        }
         if let Some(id) = self.mic_source_module_id.take() {
             let _ = Self::unload_module(id);
         }
@@ -268,6 +419,25 @@ impl LinuxVirtualAudioDevices {
         if let Some(id) = self.audio_sink_module_id.take() {
             let _ = Self::unload_module(id);
         }
+        false
+    }
+
+    fn has_external_clients(&self) -> bool {
+        if let Some(mic_idx) = Self::find_source_index(SNAILXR_MIC_SOURCE_NAME) {
+            if let Ok(outputs) = Self::run_pactl(&["list", "short", "source-outputs"]) {
+                if parse_device_has_streams(&outputs, &mic_idx) {
+                    return true;
+                }
+            }
+        }
+        if let Some(sink_idx) = Self::find_sink_index(SNAILXR_AUDIO_SINK_NAME) {
+            if let Ok(inputs) = Self::run_pactl(&["list", "short", "sink-inputs"]) {
+                if parse_device_has_streams(&inputs, &sink_idx) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Verifies that `snailxr_audio` and `snailxr_microphone` are currently
@@ -296,40 +466,14 @@ impl LinuxVirtualAudioDevices {
         )
     }
 
-    fn cleanup_stale_modules() {
-        let Ok(output) = Self::run_pactl(&["list", "short", "modules"]) else {
-            return;
-        };
-        let mut stale_ids = Vec::new();
-        for line in output.lines() {
-            if line.contains(SNAILXR_AUDIO_SINK_NAME)
-                || line.contains(SNAILXR_MIC_BRIDGE_SINK_NAME)
-                || line.contains(SNAILXR_MIC_SOURCE_NAME)
-            {
-                if let Some(first_field) = line.split_whitespace().next() {
-                    if let Ok(id) = first_field.parse::<u32>() {
-                        stale_ids.push(id);
-                    }
-                }
-            }
-        }
-        // Unload in reverse order so remap-source unloads before its master null-sink.
-        for id in stale_ids.into_iter().rev() {
-            let _ = Self::unload_module(id);
-        }
-    }
-
     fn find_sink_index(sink_name: &str) -> Option<String> {
         let sinks = Self::run_pactl(&["list", "short", "sinks"]).ok()?;
-        for line in sinks.lines() {
-            let mut cols = line.split_whitespace();
-            let idx = cols.next()?;
-            let name = cols.next()?;
-            if name == sink_name {
-                return Some(idx.to_string());
-            }
-        }
-        None
+        parse_device_index(&sinks, sink_name).map(str::to_string)
+    }
+
+    fn find_source_index(source_name: &str) -> Option<String> {
+        let sources = Self::run_pactl(&["list", "short", "sources"]).ok()?;
+        parse_device_index(&sources, source_name).map(str::to_string)
     }
 
     fn move_active_sink_inputs_to(target_sink: &str) {
@@ -771,14 +915,25 @@ struct SharedState {
     mic_gain_percent: AtomicU32,
     session_connected: AtomicBool,
     stop: AtomicBool,
+    capture_exited: AtomicBool,
+    preserve_devices_on_drop: AtomicBool,
     captured_downlink_frames: AtomicU64,
     downlink_queue: Mutex<VecDeque<[u8; DOWNLINK_FRAME_BYTES]>>,
     uplink_jitter: Mutex<AudioJitterBuffer>,
 }
 
+struct ExitFlag<'a>(&'a AtomicBool);
+
+impl Drop for ExitFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Real-time Linux audio runtime managing `snailXR (Audio)` capture,
 /// `snailXR (Microphone)` injection, and automatic default device routing.
 pub struct LinuxAudioRuntime {
+    api: Arc<PulseSimpleApi>,
     devices: Mutex<LinuxVirtualAudioDevices>,
     auto_switch_on_session: bool,
     shared: Arc<SharedState>,
@@ -819,6 +974,8 @@ impl LinuxAudioRuntime {
             mic_gain_percent: AtomicU32::new(MIC_GAIN_DEFAULT_PERCENT),
             session_connected: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            capture_exited: AtomicBool::new(false),
+            preserve_devices_on_drop: AtomicBool::new(false),
             captured_downlink_frames: AtomicU64::new(0),
             downlink_queue: Mutex::new(VecDeque::with_capacity(MAX_DOWNLINK_QUEUE_FRAMES)),
             uplink_jitter: Mutex::new(AudioJitterBuffer::new(
@@ -834,7 +991,7 @@ impl LinuxAudioRuntime {
             .spawn(move || Self::capture_loop(capture_api, record_stream, capture_shared))
             .map_err(|err| format!("failed to spawn audio capture thread: {err}"))?;
 
-        let mic_api = api;
+        let mic_api = Arc::clone(&api);
         let mic_shared = Arc::clone(&shared);
         let mic_thread = match thread::Builder::new()
             .name("snail-mic-play".to_string())
@@ -851,6 +1008,7 @@ impl LinuxAudioRuntime {
         };
 
         Ok(Self {
+            api,
             devices: Mutex::new(devices),
             auto_switch_on_session,
             shared,
@@ -859,11 +1017,43 @@ impl LinuxAudioRuntime {
         })
     }
 
-    fn capture_loop(
-        api: Arc<PulseSimpleApi>,
-        stream: PulseSimpleStream,
-        shared: Arc<SharedState>,
-    ) {
+    /// Marks whether dropping this runtime must keep virtual PipeWire/PulseAudio
+    /// modules loaded (for example when a VR game is still running across a
+    /// server restart).
+    pub fn set_preserve_devices_on_drop(&self, preserve: bool) {
+        self.shared
+            .preserve_devices_on_drop
+            .store(preserve, Ordering::Release);
+    }
+
+    fn wake_audio_monitor(api: &Arc<PulseSimpleApi>, shared: &SharedState) {
+        if shared.capture_exited.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut wake) = PulseSimpleStream::open_playback(
+            Arc::clone(api),
+            "SnailXR Server",
+            "snailXR Shutdown Wake",
+            SNAILXR_AUDIO_SINK_NAME,
+            DOWNLINK_CHANNELS,
+            DOWNLINK_FRAME_BYTES as u32,
+        ) else {
+            return;
+        };
+        let silence = [0_u8; DOWNLINK_FRAME_BYTES];
+        for _ in 0..60 {
+            if shared.capture_exited.load(Ordering::Acquire) {
+                break;
+            }
+            if wake.write_all(&silence).is_err() {
+                break;
+            }
+        }
+        wake.flush();
+    }
+
+    fn capture_loop(api: Arc<PulseSimpleApi>, stream: PulseSimpleStream, shared: Arc<SharedState>) {
+        let _exited = ExitFlag(&shared.capture_exited);
         let mut stream = Some(stream);
         let mut frame = [0_u8; DOWNLINK_FRAME_BYTES];
         while !shared.stop.load(Ordering::Acquire) {
@@ -996,13 +1186,13 @@ impl LinuxAudioRuntime {
         if let Ok(mut jb) = self.shared.uplink_jitter.lock() {
             jb.reset();
         }
-        let switch_sink =
-            audio_negotiated && self.shared.audio_enabled.load(Ordering::Acquire);
-        let switch_source =
-            mic_negotiated && self.shared.mic_enabled.load(Ordering::Acquire);
+        let switch_sink = audio_negotiated && self.shared.audio_enabled.load(Ordering::Acquire);
+        let switch_source = mic_negotiated && self.shared.mic_enabled.load(Ordering::Acquire);
         if self.auto_switch_on_session && (switch_sink || switch_source) {
             if let Ok(mut devices) = self.devices.lock() {
-                if let Err(err) = devices.activate_default_routing_for(switch_sink, switch_source, true) {
+                if let Err(err) =
+                    devices.activate_default_routing_for(switch_sink, switch_source, true)
+                {
                     eprintln!("warning: could not switch default audio devices to snailXR: {err}");
                 }
             }
@@ -1184,6 +1374,8 @@ impl LinuxAudioRuntime {
         }
         let (mic_loopback_peak_dbfs, mic_loopback_rms_dbfs) = peak_and_rms_dbfs(&captured_mono);
 
+        drop((audio_play, audio_rec, mic_play, mic_rec));
+
         devices.restore_default_routing();
         let (restored_default_sink, restored_default_source) = devices.previous_defaults();
 
@@ -1217,10 +1409,18 @@ impl Drop for LinuxAudioRuntime {
         self.shared
             .session_connected
             .store(false, Ordering::Release);
-        // Tear down virtual modules BEFORE joining worker threads so PipeWire/PulseAudio
-        // immediately unblocks any pending `pa_simple_read` on `snailxr_audio.monitor`.
-        if let Ok(mut devices) = self.devices.lock() {
-            devices.teardown_modules();
+        let force_keep = self.shared.preserve_devices_on_drop.load(Ordering::Acquire);
+        // Tear down unused virtual modules BEFORE joining worker threads so PipeWire/PulseAudio
+        // unblocks any pending `pa_simple_read` on `snailxr_audio.monitor`; if kept alive for
+        // an active client (e.g. VRChat across a server restart), push silence to wake it.
+        let kept_alive = self
+            .devices
+            .lock()
+            .map(|mut devices| devices.teardown_modules_if_unused(force_keep))
+            .unwrap_or(false);
+        if kept_alive {
+            eprintln!("snail-audio: keeping virtual audio devices alive (active client attached)");
+            Self::wake_audio_monitor(&self.api, &self.shared);
         }
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
@@ -1228,5 +1428,76 @@ impl Drop for LinuxAudioRuntime {
         if let Some(handle) = self.mic_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_snailxr_modules_extracts_exact_module_ids_and_duplicates() {
+        let pactl_out = "\
+42\tmodule-alsa-card\tdevice_id=\"0\"\n\
+536870916\tmodule-null-sink\tsink_name=snailxr_audio rate=48000 channels=2\n\
+536870917\tmodule-null-sink\tsink_name=snailxr_mic_bridge rate=48000 channels=1\n\
+536870918\tmodule-remap-source\tmaster=snailxr_mic_bridge.monitor source_name=snailxr_microphone rate=48000\n\
+536870999\tmodule-remap-source\tmaster=snailxr_mic_bridge.monitor source_name=snailxr_microphone rate=48000\n\
+900\tmodule-null-sink\tsink_name=snailxr_audio_extra\n";
+
+        let parsed = parse_snailxr_modules(pactl_out);
+        assert_eq!(
+            parsed,
+            ExistingSnailModules {
+                audio_sink: vec![536870916],
+                mic_bridge: vec![536870917],
+                mic_source: vec![536870918, 536870999],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_device_index_matches_exact_name_not_monitor_prefix() {
+        let sources_out = "\n\
+62\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n\
+10298\tsnailxr_audio.monitor\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n\
+10305\tsnailxr_mic_bridge.monitor\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n\
+10308\tsnailxr_microphone\tPipeWire\tfloat32le 1ch 48000Hz\tRUNNING\n";
+
+        assert_eq!(
+            parse_device_index(sources_out, "snailxr_microphone"),
+            Some("10308")
+        );
+        assert_eq!(parse_device_index(sources_out, "snailxr_audio"), None);
+        assert_eq!(
+            parse_device_index(sources_out, "snailxr_audio.monitor"),
+            Some("10298")
+        );
+    }
+
+    #[test]
+    fn parse_device_has_streams_distinguishes_external_clients_from_internal() {
+        let source_outputs_internal_only = "\
+10309\t10305\t-\tPipeWire\tfloat32le 1ch 48000Hz\n\
+10323\t10298\t10322\tPipeWire\ts16le 2ch 48000Hz\n";
+        assert!(!parse_device_has_streams(
+            source_outputs_internal_only,
+            "10308"
+        ));
+
+        let source_outputs_with_vrchat = "\
+10309\t10305\t-\tPipeWire\tfloat32le 1ch 48000Hz\n\
+10323\t10298\t10322\tPipeWire\ts16le 2ch 48000Hz\n\
+10363\t10308\t9587\tPipeWire\ts16le 1ch 48000Hz\n";
+        assert!(parse_device_has_streams(
+            source_outputs_with_vrchat,
+            "10308"
+        ));
+
+        let sink_inputs = "\
+10331\t10305\t10330\tPipeWire\ts16le 1ch 48000Hz\n\
+10367\t10298\t9587\tPipeWire\ts16le 2ch 48000Hz\n";
+        assert!(parse_device_has_streams(sink_inputs, "10298"));
+        assert!(!parse_device_has_streams(sink_inputs, "62"));
     }
 }
