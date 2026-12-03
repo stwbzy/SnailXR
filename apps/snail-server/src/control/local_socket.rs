@@ -20,6 +20,9 @@ pub const CONTROL_SOCKET_NAME: &str = "control.sock";
 
 /// Longest accepted command line.
 const MAX_LINE: u64 = 512;
+/// Longest reply a client takes: `settings --json` is a few KiB, and `status --json` with
+/// several monitors already passes the length of a command.
+const MAX_REPLY: u64 = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A parsed command together with an optional reply channel (for `control.sock`).
@@ -108,7 +111,10 @@ fn serve_one(mut stream: UnixStream, commands: &SyncSender<ControlRequest>) -> b
     let read = BufReader::new((&stream).take(MAX_LINE + 1)).read_line(&mut line);
     let (reply, alive) = match read {
         Ok(0) => ("ERROR empty command".to_owned(), true),
-        Ok(_) if line.len() > MAX_LINE as usize || (line.len() == MAX_LINE as usize && !line.ends_with('\n')) => {
+        Ok(_)
+            if line.len() > MAX_LINE as usize
+                || (line.len() == MAX_LINE as usize && !line.ends_with('\n')) =>
+        {
             ("ERROR command too long".to_owned(), true)
         }
         Ok(_) => match parse_command(line.trim()) {
@@ -147,7 +153,7 @@ pub fn send_control_line(path: &Path, line: &str) -> io::Result<String> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     writeln!(stream, "{}", line.trim())?;
     let mut reply = String::new();
-    let n = BufReader::new(stream.take(MAX_LINE)).read_line(&mut reply)?;
+    let n = BufReader::new(stream.take(MAX_REPLY)).read_line(&mut reply)?;
     let trimmed = reply.trim();
     if n == 0 || trimmed.is_empty() {
         return Err(io::Error::new(
@@ -182,6 +188,20 @@ mod tests {
         let rx = responder.join().unwrap();
         let reply = send_control_line(&path, "nonsense").unwrap();
         assert!(reply.starts_with("ERROR unknown command"), "{reply}");
+        // A reply longer than a command (the settings list) arrives whole.
+        let long = format!("{{{}}}", "x".repeat(5_000));
+        let expected = format!("OK {long}");
+        let responder = thread::spawn(move || {
+            let req = rx.recv().unwrap();
+            assert_eq!(req.command, ControlCommand::SettingsJson);
+            req.respond(Ok(long));
+            rx
+        });
+        assert_eq!(
+            send_control_line(&path, "settings --json").unwrap(),
+            expected
+        );
+        let rx = responder.join().unwrap();
         let overlong = "a ".repeat(300);
         let too_long = send_control_line(&path, &overlong).unwrap();
         assert_eq!(too_long, "ERROR command too long");

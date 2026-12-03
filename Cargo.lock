@@ -585,6 +585,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "snail-hub-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "snail-local-ipc"
 version = "0.1.0"
 dependencies = [

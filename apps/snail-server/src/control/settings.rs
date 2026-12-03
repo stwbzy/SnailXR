@@ -92,11 +92,13 @@ pub enum SettingKey {
     BodySource = 38,
     /// Switch to SlimeVR when physical trackers appear.
     BodyAutoReal = 39,
+    /// Explicit Contrast Adaptive Sharpening (CAS) strength in percent (`0..=100`).
+    SharpnessPercent = 40,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -133,6 +135,7 @@ impl SettingKey {
         Self::ControllerSafeguards,
         Self::BodySource,
         Self::BodyAutoReal,
+        Self::SharpnessPercent,
     ];
 
     /// Stable wire id.
@@ -160,6 +163,7 @@ impl SettingKey {
             Self::DrsMinPercent => "drs_min_scale",
             Self::DrsMaxPercent => "drs_max_scale",
             Self::Resample => "resample",
+            Self::SharpnessPercent => "sharpness",
             Self::SswMode => "ssw_mode",
             Self::SswMotionBudgetKbps => "ssw_budget_kbps",
             Self::SswEstimator => "ssw_estimator",
@@ -203,6 +207,7 @@ impl SettingKey {
             | Self::DrsMinPercent
             | Self::DrsMaxPercent
             | Self::Resample
+            | Self::SharpnessPercent
             | Self::SswMode
             | Self::SswMotionBudgetKbps
             | Self::SswEstimator
@@ -217,7 +222,7 @@ impl SettingKey {
             | Self::BodySmoothingPercent
             | Self::BodyStepLengthPercent
             | Self::BodySitMode => ApplyClass::Live,
-            | Self::ClipsEnabled
+            Self::ClipsEnabled
             | Self::ClipSeconds
             | Self::ClipQuality
             | Self::ClipMic
@@ -228,8 +233,9 @@ impl SettingKey {
             | Self::ControllerSafeguards
             | Self::BodySource
             | Self::BodyAutoReal => ApplyClass::Live,
-            Self::EyeWidth | Self::EyeHeight | Self::RefreshHz => ApplyClass::RestartsStream,
-            Self::Codec => ApplyClass::NextLaunch,
+            Self::EyeWidth | Self::EyeHeight | Self::RefreshHz | Self::Codec => {
+                ApplyClass::RestartsStream
+            }
         }
     }
 }
@@ -556,6 +562,8 @@ pub struct ServerSettings {
     pub drs_min_percent: u16,
     pub drs_max_percent: u16,
     pub resample: ResampleQuality,
+    /// Explicit CAS sharpening strength in percent (`0..=100`, step 5, default 0).
+    pub sharpness_percent: u8,
     pub codec: CodecPreference,
     pub ssw_mode: SswMode,
     pub ssw_budget_kbps: u32,
@@ -602,6 +610,7 @@ impl Default for ServerSettings {
             drs_min_percent: 70,
             drs_max_percent: 100,
             resample: ResampleQuality::Lanczos2Cas,
+            sharpness_percent: 0,
             codec: CodecPreference::Auto,
             // RFC-0007 §3 / decision S1: `auto` now that the headset
             // synthesizes (PR-8). It only covers late and lost frames.
@@ -702,6 +711,7 @@ impl ServerSettings {
             SettingKey::DrsMinPercent => SettingValue::U32(u32::from(self.drs_min_percent)),
             SettingKey::DrsMaxPercent => SettingValue::U32(u32::from(self.drs_max_percent)),
             SettingKey::Resample => SettingValue::Choice(resample_index(self.resample)),
+            SettingKey::SharpnessPercent => SettingValue::U32(u32::from(self.sharpness_percent)),
             SettingKey::SswMode => SettingValue::Choice(self.ssw_mode.index()),
             SettingKey::SswMotionBudgetKbps => SettingValue::U32(self.ssw_budget_kbps),
             SettingKey::SswEstimator => SettingValue::Choice(self.ssw_estimator.index()),
@@ -824,7 +834,7 @@ impl ServerSettings {
             },
             // 0 means "from calibration"; 1..120 is rejected by `check`.
             SettingKey::BodyHeightCm => u32_range(0, BODY_HEIGHT_CM_MAX, 1),
-            SettingKey::BodySmoothingPercent => u32_range(0, 100, 5),
+            SettingKey::BodySmoothingPercent | SettingKey::SharpnessPercent => u32_range(0, 100, 5),
             SettingKey::BodyStepLengthPercent => u32_range(
                 BODY_STEP_LENGTH_PERCENT_MIN,
                 BODY_STEP_LENGTH_PERCENT_MAX,
@@ -851,7 +861,7 @@ impl ServerSettings {
 
     /// Stores a value already accepted by [`Self::check`] (or by the caller's
     /// own validation). Values of the wrong kind are ignored.
-    pub(crate) fn store(&mut self, change: SettingChange) {
+    pub fn store(&mut self, change: SettingChange) {
         let narrow = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
         match (change.key, change.value) {
             (SettingKey::BitrateKbps, SettingValue::U32(value)) => self.bitrate_kbps = value,
@@ -933,6 +943,9 @@ impl ServerSettings {
             (SettingKey::BodySmoothingPercent, SettingValue::U32(value)) => {
                 self.body_smoothing_percent = narrow(value);
             }
+            (SettingKey::SharpnessPercent, SettingValue::U32(value)) => {
+                self.sharpness_percent = u8::try_from(value).unwrap_or(100);
+            }
             (SettingKey::BodyStepLengthPercent, SettingValue::U32(value)) => {
                 self.body_step_length_percent = narrow(value);
             }
@@ -1010,6 +1023,7 @@ impl ServerSettings {
             SettingKey::DrsMinPercent => format!("{} %", self.drs_min_percent),
             SettingKey::DrsMaxPercent => format!("{} %", self.drs_max_percent),
             SettingKey::Resample => resample_name(self.resample).to_owned(),
+            SettingKey::SharpnessPercent => format!("{} %", self.sharpness_percent),
             SettingKey::SswMode => self.ssw_mode.name().to_owned(),
             SettingKey::SswMotionBudgetKbps => format!("{} kbps", self.ssw_budget_kbps),
             SettingKey::SswEstimator => self.ssw_estimator.name().to_owned(),
@@ -1120,7 +1134,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=39).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=40).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1134,7 +1148,8 @@ mod tests {
         );
         assert_eq!(SettingKey::from_id(38), Some(SettingKey::BodySource));
         assert_eq!(SettingKey::from_id(39), Some(SettingKey::BodyAutoReal));
-        assert_eq!(SettingKey::from_id(40), None);
+        assert_eq!(SettingKey::from_id(40), Some(SettingKey::SharpnessPercent));
+        assert_eq!(SettingKey::from_id(41), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -1221,7 +1236,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.get(SettingKey::Codec).unwrap().apply,
-            ApplyClass::NextLaunch
+            ApplyClass::RestartsStream
         );
         assert_eq!(
             snapshot.get(SettingKey::Resample).unwrap().value,
@@ -1251,14 +1266,8 @@ mod tests {
             Err(RejectReason::OutOfRange),
             "the manual scale must stay inside the DRS bounds"
         );
-        assert_eq!(
-            parse_resample("sgsr"),
-            Some(ResampleQuality::Sgsr)
-        );
-        assert_eq!(
-            check(SettingKey::Resample, SettingValue::Choice(3)),
-            Ok(())
-        );
+        assert_eq!(parse_resample("sgsr"), Some(ResampleQuality::Sgsr));
+        assert_eq!(check(SettingKey::Resample, SettingValue::Choice(3)), Ok(()));
         assert_eq!(
             check(SettingKey::Resample, SettingValue::Choice(4)),
             Err(RejectReason::OutOfRange)

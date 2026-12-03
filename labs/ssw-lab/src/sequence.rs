@@ -38,6 +38,12 @@ pub trait Sequence {
     fn frames(&self) -> &[FrameMeta];
     /// Luma of every eye of frame `index`.
     fn load(&self, index: usize) -> Result<Vec<Plane>, LabError>;
+    /// Per eye, the pixels of frame `index` that show static text which frame
+    /// `shown` also showed: a perfect synthesis leaves them exactly like ATW.
+    /// `None` when the sequence does not know (recordings) or has no text.
+    fn static_text(&self, _shown: usize, _index: usize) -> Option<Vec<Vec<bool>>> {
+        None
+    }
 }
 
 /// Lab failure.

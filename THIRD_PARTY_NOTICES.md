@@ -1,7 +1,7 @@
 # Third-party notices
 
 SnailXR is licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The
-released binaries (the Linux host tarball and the Quest APK) also contain material
+released binaries (the Linux host tarball, its AppImage and the Quest APK) also contain material
 from other projects. This file lists that material and its licences.
 
 ## Rust crates linked into the binaries
@@ -43,6 +43,107 @@ Sources are available from <https://crates.io> under the same names and versions
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | - | yes | The simdutf8 authors |
 | socket2 | 0.5.10 | MIT OR Apache-2.0 | yes | yes | 2014 Alex Crichton |
 | thiserror | 1.0.69, 2.0.20 | MIT OR Apache-2.0 | - | yes | The thiserror authors |
+
+## Rust crates in SnailXR Server (Linux host)
+
+Linked into `snailxr-hub`, the app with the window. The same choice of licences as above,
+and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
+[Apache License 2.0](#apache-license-20), `dpi` under that one and the MIT licence,
+`foldhash` under the [zlib licence](#zlib-licence).
+
+| Crate | Version | Licence | Copyright |
+| --- | --- | --- | --- |
+| ahash | 0.8.15 | MIT OR Apache-2.0 | 2018 Tom Kaitchuck |
+| arboard | 3.7.0 | MIT OR Apache-2.0 | 2022 The Arboard contributors |
+| as-raw-xcb-connection | 1.0.1 | MIT OR Apache-2.0 | 2019 as-raw-xcb-connection Contributers |
+| bitflags | 2.13.2 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | 2019 Daniel "Lokathor" Gee |
+| calloop | 0.13.0 | MIT | 2018 Victor Berger |
+| calloop-wayland-source | 0.3.0 | MIT | 2023 Kirill Chibisov |
+| cfg-if | 1.0.5 | MIT OR Apache-2.0 | 2014 Alex Crichton |
+| ctor | 0.10.1 | Apache-2.0 OR MIT | Matt Mastracci |
+| cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | 2023 Kirill Chibisov |
+| dlib | 0.5.3 | MIT | 2015 Victor Berger |
+| downcast-rs | 1.2.1 | MIT OR Apache-2.0 | 2020 Ashish Myles and contributors |
+| dpi | 0.1.2 | Apache-2.0 AND MIT | 2018 Jorge Aparicio; 2005-2020 Rich Felker, et al; 1993, 2004 Sun Microsystems |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT | 2016-2023 The equivalent authors |
+| fastrand | 2.5.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| fixedbitset | 0.5.9 | MIT OR Apache-2.0 | 2015-2017 bluss |
+| foldhash | 0.1.5 | Zlib | 2024 Orson Peters |
+| gethostname | 1.1.0 | Apache-2.0 | Sebastian Wiesner |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 | 2018-2026 The rust-random Project Developers; 2014 The Rust Project Developers |
+| glow | 0.18.0 | MIT OR Apache-2.0 OR Zlib | Joshua Groves, Dzmitry Malyshau |
+| glutin | 0.32.3 | Apache-2.0 | 2022 Kirill Chibisov |
+| glutin_egl_sys | 0.7.1 | Apache-2.0 | 2022 Kirill Chibisov |
+| hashbrown | 0.15.5, 0.17.2 | MIT OR Apache-2.0 | 2016 Amanieu d'Antras |
+| indexmap | 2.14.2 | Apache-2.0 OR MIT | 2016-2017 The indexmap authors |
+| libc | 0.2.191 | MIT OR Apache-2.0 | The Rust Project Developers |
+| libloading | 0.8.9 | ISC | 2015 Simonas Kazlauskas |
+| linux-raw-sys | 0.12.1, 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Dan Gohman |
+| lock_api | 0.4.14 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| log | 0.4.35 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
+| memchr | 2.8.3 | Unlicense OR MIT | 2015 Andrew Gallant |
+| memmap2 | 0.9.12 | MIT OR Apache-2.0 | 2015 Dan Burkert; 2020 Yevhenii Reizner |
+| nom | 8.0.0 | MIT | 2014-2019 Geoffroy Couprie |
+| once_cell | 1.21.4 | MIT OR Apache-2.0 | Aleksey Kladov |
+| os_pipe | 1.2.3 | MIT | Jack O'Connor |
+| parking_lot | 0.12.5 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| percent-encoding | 2.3.2 | MIT OR Apache-2.0 | 2013-2025 The rust-url developers |
+| petgraph | 0.8.3 | MIT OR Apache-2.0 | 2015 bluss, mitchmindtree |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | The pin-project-lite authors |
+| polling | 3.11.0 | Apache-2.0 OR MIT | Stjepan Glavina, John Nunley |
+| raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | 2019-2020 Osspial |
+| rustix | 0.38.44, 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Dan Gohman, Jakub Konka |
+| scoped-tls | 1.0.1 | MIT OR Apache-2.0 | 2014 Alex Crichton |
+| scopeguard | 1.2.0 | MIT OR Apache-2.0 | 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
+| slab | 0.4.12 | MIT | 2019 Carl Lerche |
+| smallvec | 1.16.6 | MIT OR Apache-2.0 | 2018 The Servo Project Developers |
+| smithay-client-toolkit | 0.19.2 | MIT | 2018 Victor Berger |
+| smol_str | 0.2.2 | MIT OR Apache-2.0 | Aleksey Kladov |
+| softbuffer | 0.4.8 | MIT OR Apache-2.0 | 2022 Kirill Chibisov |
+| thiserror | 1.0.69, 2.0.21 | MIT OR Apache-2.0 | David Tolnay |
+| tiny-xlib | 0.2.5 | MIT OR Apache-2.0 OR Zlib | 2023 John Nunley |
+| tracing | 0.1.44 | MIT | 2019 Tokio Contributors |
+| tracing-core | 0.1.36 | MIT | 2019 Tokio Contributors |
+| tree_magic_mini | 3.2.2 | MIT | 2017 Aaron Hancock |
+| wayland-backend | 0.3.17 | MIT | 2015 Elinor Berger |
+| wayland-client | 0.31.15 | MIT | 2015 Elinor Berger |
+| wayland-csd-frame | 0.3.0 | MIT | 2023 Kirill Chibisov |
+| wayland-cursor | 0.31.14 | MIT | 2015 Elinor Berger |
+| wayland-protocols | 0.32.13 | MIT | 2015 Elinor Berger |
+| wayland-protocols-plasma | 0.3.12 | MIT | 2015 Elinor Berger |
+| wayland-protocols-wlr | 0.3.12 | MIT | 2015 Elinor Berger |
+| wayland-sys | 0.31.11 | MIT | 2015 Elinor Berger |
+| winit | 0.30.13 | Apache-2.0 | The winit contributors, Pierre Krieger |
+| wl-clipboard-rs | 0.9.5 | MIT OR Apache-2.0 | 2019 Ivan Molodetskikh |
+| x11-dl | 2.21.0 | MIT | daggerbot, Erle Pereira, AltF02 |
+| x11rb | 0.13.2 | MIT OR Apache-2.0 | 2019 x11rb Contributers |
+| x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 | 2019 x11rb Contributers |
+| xcursor | 0.3.11 | MIT | 2020 Samuele Esposito |
+| xkbcommon-dl | 0.4.2 | MIT | 2023 Kirill Chibisov |
+| xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | 2022-2023 John Nunley |
+| zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2019-2023 The Fuchsia Authors |
+
+## AppImage runtime (AppImage only)
+
+The first part of the AppImage is `runtime-x86_64` from
+<https://github.com/AppImage/type2-runtime>, release 20251108, unmodified. It is a
+separate program that mounts the rest. MIT licence, copyright 2004-2023 probonopd. It is
+statically linked with:
+
+- libfuse 3.15.0, copyright 2001-2007 Miklos Szeredi and others, LGPL-2.1
+  (`LGPL-2.1.txt` inside the AppImage, in `usr/share/licenses/snailxr`). Its source, the
+  patch applied to it and the scripts that build and link the runtime are in the
+  repository above.
+- squashfuse 0.5.2, copyright 2012 Dave Vasilevsky,
+  [BSD 2-Clause licence](#bsd-2-clause-licence).
+- Zstandard, copyright Meta Platforms, Inc. and affiliates,
+  [BSD 3-Clause licence](#bsd-3-clause-licence).
+- zlib, copyright 1995-2024 Jean-loup Gailly and Mark Adler,
+  [zlib licence](#zlib-licence).
+- mimalloc, copyright 2018-2025 Microsoft Corporation and Daan Leijen, MIT licence.
+- musl, copyright 2005-2020 Rich Felker and others, MIT licence.
 
 ## Rust standard library
 
@@ -134,7 +235,7 @@ works or to promote derived products without prior written permission.
 Latin-1 subsets of these fonts are embedded in the user interface. All of them are
 under the [SIL Open Font License 1.1](#sil-open-font-license-11).
 
-- Noto Sans: Copyright 2022 The Noto Project Authors
+- Noto Sans and Noto Sans Mono: Copyright 2022 The Noto Project Authors
   (https://github.com/notofonts/latin-greek-cyrillic)
 - Baloo 2: Copyright 2019 The Baloo 2 Project Authors (https://github.com/EkType/Baloo2)
 - Fredoka: Copyright 2016 The Fredoka Project Authors
@@ -197,6 +298,58 @@ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR 
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
+```
+
+## zlib licence
+
+The copyright notices are the ones given above for each component.
+
+```text
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+   that you wrote the original software. If you use this software in a product,
+   an acknowledgment in the product documentation would be appreciated but is
+   not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+```
+
+## BSD 2-Clause licence
+
+The copyright notices are the ones given above for each component.
+
+```text
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## BSD 3-Clause licence

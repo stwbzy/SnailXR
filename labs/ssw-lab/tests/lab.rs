@@ -51,6 +51,8 @@ fn no_motion_and_head_rotation_only_cost_nothing() {
     assert_eq!(s.worse_frames, 0);
 }
 
+/// Smallest PSNR accepted over static text with a still head.
+const MIN_TEXT_DB: f64 = 33.0;
 /// Smallest mean gain over ATW accepted on moving content at the test size
 /// (the default 192×208 run gains 4.5–6 dB).
 const MIN_GAIN_DB: f64 = 1.5;
@@ -70,6 +72,37 @@ fn moving_content_beats_reprojection_in_both_cadences() {
             assert_eq!(s.worse_frames, 0, "{name} {cadence}");
             assert!(s.bytes_p95 < 1_352, "{name}: one chunk per field");
         }
+    }
+}
+
+/// SSW-14: an object and a laser passing over a menu must not deform the
+/// static text around them (before, ~29 dB over the text pixels).
+#[test]
+fn static_text_survives_what_passes_in_front_of_it() {
+    for cadence in [Cadence::Half, Cadence::Every(3)] {
+        let s = lab("text", cadence);
+        let [atw, ssw] = s.text_psnr.unwrap();
+        println!("text {cadence}: ATW {atw:.2} SSW {ssw:.2}");
+        assert_eq!(atw, 60.0, "static head, static text: a repeat is perfect");
+        assert!(ssw > MIN_TEXT_DB, "{cadence}: {ssw:.2}");
+        assert!(s.delta_psnr() > 0.0, "{cadence}: {:.2}", s.delta_psnr());
+        // While the head turns the text costs next to nothing over ATW.
+        let s = lab("text-yaw", cadence);
+        let [atw, ssw] = s.text_psnr.unwrap();
+        println!("text-yaw {cadence}: ATW {atw:.2} SSW {ssw:.2}");
+        assert!(ssw > atw - 0.6, "{cadence}: ATW {atw:.2} SSW {ssw:.2}");
+    }
+}
+
+/// SSW-10: refreshes after a whole source interval are still better than
+/// snapping back to the unwarped frame.
+#[test]
+fn a_late_frame_is_extrapolated_past_one_interval() {
+    for name in ["object", "yaw-object", "crossing"] {
+        let s = lab(name, Cadence::Stall(5));
+        assert_eq!((s.synthesized, s.ratio_skips), (s.frames, 0), "{name}");
+        assert!(s.delta_psnr() > 2.0, "{name}: {:.2}", s.delta_psnr());
+        assert_eq!(s.worse_frames, 0, "{name}");
     }
 }
 

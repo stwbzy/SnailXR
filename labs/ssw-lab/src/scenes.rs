@@ -4,7 +4,7 @@
 //! only sprite motion is left for SSW. Distances are given in "world pixels":
 //! radians times the pixels per tangent unit of the eye at the image center.
 
-use snail_ssw::testscene::Texture;
+use snail_ssw::testscene::{Rng, Texture};
 use snail_ssw::{EyeIntrinsics, Plane, Quat};
 
 use crate::sequence::{FrameMeta, LabError, Sequence};
@@ -12,9 +12,54 @@ use crate::sequence::{FrameMeta, LabError, Sequence};
 /// Nominal full-rate interval of synthetic sequences (72 Hz).
 pub const FRAME_NS: u64 = 13_888_889;
 
+/// What a [`Sprite`] is painted with.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Paint {
+    /// Smooth texture.
+    #[default]
+    Texture,
+    /// A dark menu panel with lines of small light glyphs (strokes of
+    /// ~1.5 stored px): the hardest static content for a warp.
+    Text,
+    /// Uniformly bright, such as a laser pointer.
+    Bright,
+}
+
+/// Glyph cell of [`Paint::Text`], stored px.
+const GLYPH: [f32; 2] = [6.0, 11.0];
+/// Stroke width of [`Paint::Text`], stored px.
+const STROKE: f32 = 1.5;
+
+/// Antialiased value of the text panel at `(u, v)` px from its corner.
+fn text_at(seed: u64, u: f32, v: f32) -> u8 {
+    const SUB: [f32; 4] = [-0.375, -0.125, 0.125, 0.375];
+    let ink = |u: f32, v: f32| -> bool {
+        let (cx, cy) = ((u / GLYPH[0]).floor(), (v / GLYPH[1]).floor());
+        let (gx, gy) = (
+            ((u - cx * GLYPH[0]) / STROKE) as u64,
+            ((v - cy * GLYPH[1]) / STROKE) as u64,
+        );
+        if gx >= 3 || gy >= 5 {
+            return false; // spacing between letters and lines
+        }
+        let cell = (cx as i64 as u64).wrapping_mul(31) ^ (cy as i64 as u64).wrapping_mul(977);
+        let key = seed ^ cell.wrapping_add(1).wrapping_mul(0x9E37_79B9);
+        let bits = Rng::new(key).next_u64() >> 20;
+        (bits >> (gy * 3 + gx)) & 1 == 1
+    };
+    let hits = SUB
+        .iter()
+        .flat_map(|&dy| SUB.map(|dx| (dx, dy)))
+        .filter(|&(dx, dy)| ink(u + dx, v + dy))
+        .count();
+    (28 + hits * 13) as u8
+}
+
 /// A textured rectangle moving in world angles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sprite {
+    /// What it is painted with.
+    pub paint: Paint,
     /// Texture seed.
     pub seed: u64,
     /// Center at frame 0, world px from straight ahead (+x right, +y down).
@@ -75,6 +120,7 @@ pub struct SceneSpec {
 
 fn sprite(seed: u64, center: [f32; 2], size: [f32; 2], velocity: [f32; 2]) -> Sprite {
     Sprite {
+        paint: Paint::Texture,
         seed,
         center,
         size,
@@ -150,11 +196,44 @@ pub fn catalog(width: usize, frames: usize) -> Vec<SceneSpec> {
             cut_at: None,
         },
         SceneSpec {
+            name: "text",
+            about: "static menu text; an object and a laser pass in front of it",
+            sprites: text_sprites(s),
+            head_rate_deg: [0.0, 0.0],
+            cut_at: None,
+        },
+        SceneSpec {
+            name: "text-yaw",
+            about: "the `text` scene while the head turns",
+            sprites: text_sprites(s),
+            head_rate_deg: [0.35, 0.12],
+            cut_at: None,
+        },
+        SceneSpec {
             name: "cut",
             about: "moving object, then a scene cut halfway: SSW must fall back",
             sprites: vec![sprite(99, v(-40.0, -10.0), v(64.0, 56.0), v(2.0, 0.5))],
             head_rate_deg: [0.2, 0.0],
             cut_at: Some(frames / 2),
+        },
+    ]
+}
+
+fn text_sprites(s: f32) -> Vec<Sprite> {
+    let v = |x: f32, y: f32| [x * s, y * s];
+    vec![
+        Sprite {
+            paint: Paint::Text,
+            ..sprite(7, [0.0, 0.0], v(130.0, 110.0), [0.0, 0.0])
+        },
+        Sprite {
+            bounce: Some(70.0 * s),
+            ..sprite(99, v(-60.0, 10.0), v(36.0, 44.0), v(2.5, 0.6))
+        },
+        Sprite {
+            paint: Paint::Bright,
+            bounce: Some(60.0 * s),
+            ..sprite(5, v(10.0, -30.0), [100.0 * s, 1.5], v(0.4, 2.2))
         },
     ]
 }
@@ -238,14 +317,9 @@ impl SyntheticSequence {
         &self.spec
     }
 
-    fn render_eye(&self, k: EyeIntrinsics, index: usize) -> Plane {
-        let q = self.frames[index].orientation;
-        let t = index as f32;
-        let world = usize::from(self.spec.cut_at.is_some_and(|c| index >= c));
-        // World px per radian: pixels per tangent unit at the image center.
-        let ppr = k.width as f32 / (k.tan_right - k.tan_left);
-        let rects: Vec<[f32; 4]> = self
-            .spec
+    /// `[u0, v0, u1, v1]` of every sprite at time `t`.
+    fn rects(&self, t: f32) -> Vec<[f32; 4]> {
+        self.spec
             .sprites
             .iter()
             .map(|s| {
@@ -257,16 +331,59 @@ impl SyntheticSequence {
                     c[1] + s.size[1] / 2.0,
                 ]
             })
-            .collect();
+            .collect()
+    }
+
+    /// Pixels of `index` showing text that was also visible in `shown`.
+    fn text_mask_eye(&self, k: EyeIntrinsics, shown: usize, index: usize) -> Vec<bool> {
+        let q = self.frames[index].orientation;
+        let ppr = k.width as f32 / (k.tan_right - k.tan_left);
+        let times = [self.rects(shown as f32), self.rects(index as f32)];
+        let top = |rects: &[[f32; 4]], u: f32, v: f32| {
+            rects
+                .iter()
+                .rposition(|r| u >= r[0] && u < r[2] && v >= r[1] && v < r[3])
+        };
+        (0..k.width * k.height)
+            .map(|i| {
+                let r = k.ray((i % k.width) as f32 + 0.5, (i / k.width) as f32 + 0.5);
+                let d = q.rotate(r);
+                let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let u = d[0].atan2(-d[2]) * ppr;
+                let v = -(d[1] / n).clamp(-1.0, 1.0).asin() * ppr;
+                times.iter().all(|rects| {
+                    top(rects, u, v).is_some_and(|s| self.spec.sprites[s].paint == Paint::Text)
+                })
+            })
+            .collect()
+    }
+
+    fn render_eye(&self, k: EyeIntrinsics, index: usize) -> Plane {
+        let q = self.frames[index].orientation;
+        let t = index as f32;
+        let world = usize::from(self.spec.cut_at.is_some_and(|c| index >= c));
+        // World px per radian: pixels per tangent unit at the image center.
+        let ppr = k.width as f32 / (k.tan_right - k.tan_left);
+        let rects = self.rects(t);
         Plane::from_fn(k.width, k.height, |x, y| {
             let r = k.ray(x as f32 + 0.5, y as f32 + 0.5);
             let d = q.rotate(r);
             let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             let u = d[0].atan2(-d[2]) * ppr;
             let v = -(d[1] / n).clamp(-1.0, 1.0).asin() * ppr;
-            for (rect, tex) in rects.iter().zip(&self.textures).rev() {
+            for ((rect, tex), sprite) in rects
+                .iter()
+                .zip(&self.textures)
+                .zip(&self.spec.sprites)
+                .rev()
+            {
                 if u >= rect[0] && u < rect[2] && v >= rect[1] && v < rect[3] {
-                    return tex[world].at(u - rect[0], v - rect[1]);
+                    let (u, v) = (u - rect[0], v - rect[1]);
+                    return match sprite.paint {
+                        Paint::Texture => tex[world].at(u, v),
+                        Paint::Text => text_at(sprite.seed, u, v),
+                        Paint::Bright => 235,
+                    };
                 }
             }
             self.panorama[world].at(u, v)
@@ -298,6 +415,16 @@ impl Sequence for SyntheticSequence {
             .iter()
             .map(|&k| self.render_eye(k, index))
             .collect())
+    }
+
+    fn static_text(&self, shown: usize, index: usize) -> Option<Vec<Vec<bool>>> {
+        let sprites = &self.spec.sprites;
+        sprites.iter().any(|s| s.paint == Paint::Text).then(|| {
+            self.eyes
+                .iter()
+                .map(|&k| self.text_mask_eye(k, shown, index))
+                .collect()
+        })
     }
 }
 

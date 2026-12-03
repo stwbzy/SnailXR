@@ -506,9 +506,8 @@ pub(crate) fn admit_with_expected_codec(
     }
     let deadline =
         check_tracking_deadline(tracking, metadata.source_time, now, reserve_ms, policy)?;
-    let units =
-        snail_codec::parse_annex_b_access_units_for_codec::<1>(frame.codec, &frame.bytes)
-            .map_err(|_| AdmissionError::Invalid)?;
+    let units = snail_codec::parse_annex_b_access_units_for_codec::<1>(frame.codec, &frame.bytes)
+        .map_err(|_| AdmissionError::Invalid)?;
     if units.len() != 1 || !valid_nal_set_for_codec(frame.codec, is_keyframe, &frame.bytes) {
         return Err(AdmissionError::Invalid);
     }

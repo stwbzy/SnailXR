@@ -167,8 +167,9 @@ pub const MAX_MOTION_FIELD_DECODED: usize = 65_536;
 /// Shortest `source_interval_ns` of a motion field (1 ms).
 pub const MIN_MOTION_SOURCE_INTERVAL_NS: u32 = 1_000_000;
 
-/// Longest `source_interval_ns` of a motion field (100 ms).
-pub const MAX_MOTION_SOURCE_INTERVAL_NS: u32 = 100_000_000;
+/// Longest `source_interval_ns` of a motion field (250 ms). A saturated GPU
+/// spends more than 100 ms on some frames, when synthesis matters most.
+pub const MAX_MOTION_SOURCE_INTERVAL_NS: u32 = 250_000_000;
 
 /// Maximum payload length for [`MessageType::MotionFieldChunk`] after [`HEADER_LEN`].
 pub const MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES: usize =

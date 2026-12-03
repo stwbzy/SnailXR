@@ -9,11 +9,12 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::command::{format_value, parse_value};
 use super::settings::{
     default_bitrate_kbps_for_eye, ServerSettings, SettingChange, SettingKey, SettingRange,
-    SettingValue, SCALE_PERCENT_MAX, SCALE_PERCENT_MIN,
+    SettingValue, BODY_TRACKING_OPTIONS, SCALE_PERCENT_MAX, SCALE_PERCENT_MIN,
 };
 
 /// Format version written by this server.
@@ -142,24 +143,78 @@ pub fn render_server_conf(settings: &ServerSettings, previous: Option<&str>) -> 
 /// Writes `settings` to `path` atomically (temporary file + rename),
 /// creating the parent directory if needed.
 pub fn save_server_conf(path: &Path, settings: &ServerSettings) -> io::Result<()> {
+    let previous = read_previous(path)?;
+    replace_file(path, &render_server_conf(settings, previous.as_deref()))
+}
+
+/// Changes one setting in `path` and leaves every other line as it is, so saving an option from
+/// the desktop app does not freeze the defaults of all the others. The value must already be
+/// valid ([`ServerSettings::check`]).
+pub fn save_setting(path: &Path, change: SettingChange) -> io::Result<()> {
+    let previous = read_previous(path)?;
+    replace_file(path, &with_setting(previous.as_deref(), change))
+}
+
+fn format_change_value(change: SettingChange) -> String {
+    match (change.key, change.value) {
+        (SettingKey::BodyTracking, SettingValue::Choice(index)) => BODY_TRACKING_OPTIONS
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or("off")
+            .to_owned(),
+        _ => {
+            let mut settings = ServerSettings::default();
+            settings.store(change);
+            format_value(&settings, change.key)
+        }
+    }
+}
+
+/// `previous` with the last line of `change.key` replaced (the one that counts), or added.
+fn with_setting(previous: Option<&str>, change: SettingChange) -> String {
+    let name = change.key.name();
+    let line = format!("{name}={}", format_change_value(change));
+    let Some(previous) = previous.filter(|text| !text.trim().is_empty()) else {
+        return format!("{HEADER}\nversion={SERVER_CONF_VERSION}\n{line}\n");
+    };
+    let mut lines: Vec<&str> = previous.lines().collect();
+    let found = lines.iter().rposition(|raw| {
+        strip_comment(raw)
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == name)
+    });
+    match found {
+        Some(index) => lines[index] = &line,
+        None => lines.push(&line),
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+fn read_previous(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Atomic write: a temporary file next to `path`, then a rename.
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         fs::create_dir_all(parent)?;
     }
-    let previous = match fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
+    temporary.push(format!(".{pid}.{seq}.tmp"));
     let temporary = PathBuf::from(temporary);
-    fs::write(
-        &temporary,
-        render_server_conf(settings, previous.as_deref()),
-    )?;
+    fs::write(&temporary, text)?;
     fs::rename(&temporary, path).inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
     })
@@ -314,19 +369,7 @@ pub fn tracking_proportions(
 
 /// Writes `tracking.conf` atomically.
 pub fn save_tracking_conf(path: &Path, settings: &ServerSettings) -> io::Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, render_tracking_conf(settings))?;
-    fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })
+    replace_file(path, &render_tracking_conf(settings))
 }
 
 /// What `tracking.conf` holds, to notice a change.
@@ -578,5 +621,12 @@ mod tests {
         save_tracking_conf(&path, &settings).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_setting_preserves_body_tracking_off() {
+        let off = SettingChange::new(SettingKey::BodyTracking, SettingValue::Choice(0));
+        let rendered = with_setting(Some("body_tracking=6\n"), off);
+        assert_eq!(rendered, "body_tracking=off\n");
     }
 }

@@ -280,6 +280,8 @@ pub(crate) struct SswReceiveSummary {
     pub(crate) fields_incomplete: u64,
     pub(crate) late_field: u32,
     pub(crate) chunks_rejected: u32,
+    /// Synthesized refreshes past one source interval.
+    pub(crate) synth_extended: u32,
     pub(crate) lead_us_p50: Option<i32>,
 }
 
@@ -485,6 +487,7 @@ impl SswLink {
             fields_incomplete,
             late_field: shared.counters.late_field,
             chunks_rejected: shared.counters.chunks_rejected,
+            synth_extended: shared.counters.synth_extended,
             lead_us_p50: median_i32(&shared.lead_us),
         }
     }
@@ -936,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stall_longer_than_an_interval_stops_warping() {
+    fn a_stall_slows_the_warp_down_instead_of_snapping_back() {
         let link = SswLink::default();
         link.begin_session(true);
         let mut presenter = SswPresenter::default();
@@ -944,11 +947,20 @@ mod tests {
         presenter.on_refresh(&link, 4, Some(shown(4)), 1, 0, t0);
         deliver(&link, 5, 4, None, t0);
         presenter.on_refresh(&link, 5, Some(shown(5)), 1, 10 * REFRESH_NS, t0);
-        // The field's interval is two refreshes: r = 0.5, 1, then 1.5.
-        for (refresh, warped) in [(11, true), (12, true), (13, false)] {
+        // The field's interval is two refreshes: r = 0.5, 1, 1.5, 2…
+        let mut last = 0.0;
+        for refresh in 11..=32 {
             let warp = presenter.on_refresh(&link, 5, Some(shown(5)), 1, refresh * REFRESH_NS, t0);
-            assert_eq!(warp.is_some(), warped, "refresh {refresh}");
+            let ratio = warp.expect("synthesized").ratio;
+            assert!(ratio >= last && ratio <= 1.5, "refresh {refresh}: {ratio}");
+            last = ratio;
         }
+        assert_eq!(link.telemetry().skip_ratio, 0);
+        assert_eq!(link.summary().synth_extended, 20);
+        // Half a second without a new frame: a plain repeat.
+        assert!(presenter
+            .on_refresh(&link, 5, Some(shown(5)), 1, 60 * REFRESH_NS, t0)
+            .is_none());
         assert_eq!(link.telemetry().skip_ratio, 1);
     }
 

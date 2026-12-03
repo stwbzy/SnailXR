@@ -17,6 +17,7 @@ to update: unpack the new release and run its install.sh.
 
   --enable             start the server now and at every login (systemd --user)
   --no-service         do not install the systemd user unit
+  --no-desktop         do not add SnailXR Server to the applications menu
   --no-openvr          do not register the OpenVR runtime
   --no-flatpak-steam   leave Steam from Flathub alone
   --register-only      only (re)register the OpenVR runtime, e.g. after SteamVR
@@ -37,6 +38,7 @@ EOF
 
 ENABLE=0
 SERVICE=1
+DESKTOP=1
 OPENVR=1
 FLATPAK=1
 REGISTER_ONLY=0
@@ -51,6 +53,7 @@ parse_arguments() {
         case "$argument" in
             --enable) ENABLE=1 ;;
             --no-service) SERVICE=0 ;;
+            --no-desktop) DESKTOP=0 ;;
             --no-openvr) OPENVR=0 ;;
             --no-flatpak-steam) FLATPAK=0 ;;
             --register-only) REGISTER_ONLY=1 ;;
@@ -99,7 +102,7 @@ check_system() {
         sx_warn "cannot detect glibc (musl distributions are not supported)"
         failed=1
     else
-        for key in glibc_server glibc_capture glibc_vrclient; do
+        for key in glibc_server glibc_capture glibc_hub glibc_vrclient; do
             needed=$(sx_release_value "$SOURCE_DIR/release-info" "$key")
             [ -n "$needed" ] || continue
             if ! sx_version_ge "$glibc" "$needed"; then
@@ -144,7 +147,8 @@ install_version() {
     rm -rf "$stage"
     mkdir -p "$stage"
     for item in bin openvr lib install.sh uninstall.sh snailxr-doctor snailxr.service \
-        snailxr-capture.service VERSION release-info LICENSE-MIT LICENSE-APACHE \
+        snailxr-capture.service snailxr-server.desktop snailxr-server.svg snailxr-server.png \
+        VERSION release-info LICENSE-MIT LICENSE-APACHE \
         THIRD_PARTY_NOTICES.md INSTALL.md INSTALL.es.md; do
         if [ -e "$SOURCE_DIR/$item" ]; then
             cp -RL "$SOURCE_DIR/$item" "$stage/"
@@ -153,6 +157,8 @@ install_version() {
     chmod 0755 "$stage/bin/snail-server" "$stage/bin/snail-capture" \
         "$stage/openvr/bin/linux64/vrclient.so" "$stage/install.sh" "$stage/uninstall.sh" \
         "$stage/snailxr-doctor"
+    # Releases before the app did not have it.
+    [ ! -e "$stage/bin/snailxr-hub" ] || chmod 0755 "$stage/bin/snailxr-hub"
 
     # A running server or game keeps the old files open; only names change.
     if [ -e "$versions/$VERSION" ]; then
@@ -195,6 +201,36 @@ install_commands() {
         *":$SX_BIN:"*) ;;
         *) sx_info "note: $SX_BIN is not in PATH; use full paths or add it to your shell profile" ;;
     esac
+}
+
+# The entry of SnailXR Server in the applications menu, and its icon.
+install_desktop() {
+    local hub=$SX_DATA/current/bin/snailxr-hub line temporary quoted
+    [ -x "$hub" ] && [ -f "$SOURCE_DIR/snailxr-server.desktop" ] || return 0
+    if [ -e "$SX_MENU_ENTRY" ] && ! grep -q "$SX_MARKER" "$SX_MENU_ENTRY"; then
+        sx_warn "$SX_MENU_ENTRY was not written by this installer; not replaced"
+        return 0
+    fi
+    quoted=${hub//%/%%}
+    quoted=${quoted//\`/\\\\\`}
+    quoted=${quoted//\$/\\\\\$}
+    temporary=$(mktemp)
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            Exec=*) printf 'Exec="%s"\n' "$quoted" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <"$SOURCE_DIR/snailxr-server.desktop" >"$temporary"
+    printf '# %s\n' "$SX_MARKER" >>"$temporary"
+    if mkdir -p "$(dirname "$SX_MENU_ENTRY")" "$(dirname "$SX_ICON_SVG")" "$(dirname "$SX_ICON_PNG")" &&
+        cp -f "$SOURCE_DIR/snailxr-server.svg" "$SX_ICON_SVG" &&
+        cp -f "$SOURCE_DIR/snailxr-server.png" "$SX_ICON_PNG" &&
+        sx_replace_file "$temporary" "$SX_MENU_ENTRY"; then
+        sx_info "SnailXR Server is in the applications menu ($hub)"
+    else
+        sx_warn "could not add SnailXR Server to the applications menu"
+    fi
+    rm -f "$temporary"
 }
 
 # Quoting for a path inside ExecStart= / EnvironmentFile=.
@@ -464,6 +500,9 @@ main() {
     esac
     install_version
     install_commands
+    if [ "$DESKTOP" -eq 1 ]; then
+        install_desktop
+    fi
     if [ "$SERVICE" -eq 1 ]; then
         install_service
     fi

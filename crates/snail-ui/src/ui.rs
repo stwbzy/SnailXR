@@ -1037,6 +1037,76 @@ impl<'a> Ui<'a> {
         visible as f32 * line_height
     }
 
+    /// Wrapped text that scrolls with `PointerInput::scroll` (a log, SnailXR Server).
+    /// With `follow_end` it stays on the last line as text grows until the user scrolls up;
+    /// scrolling back to the bottom follows again. Without it, it starts at the top.
+    /// Returns the response of the whole area.
+    pub fn scroll_text(
+        &mut self,
+        key: &str,
+        rect: Rect,
+        role: TextRole,
+        text: &str,
+        follow_end: bool,
+    ) -> Response {
+        let id = self.id(key);
+        let style = self.theme.text_style(role);
+        let metrics = self.fonts.line_metrics(style);
+        let line_height = (metrics.ascent - metrics.descent + metrics.line_gap).ceil();
+        let inner = rect.inset_xy(10.0, 6.0);
+        let lines = self.fonts.wrap(style, text, (inner.w - 10.0).max(1.0));
+        let content = line_height * lines.len() as f32;
+        let max_scroll = (content - inner.h).max(0.0);
+        let hovered = self.input.position.is_some_and(|p| rect.contains(p));
+        // No stored offset means "at the natural place": the end when following.
+        let mut offset = match self.state.scroll.get(&id) {
+            Some(stored) => stored.clamp(0.0, max_scroll),
+            None if follow_end => max_scroll,
+            None => 0.0,
+        };
+        if self.pass == Pass::Interact {
+            if hovered && self.input.scroll != 0.0 {
+                let next = (offset + self.input.scroll * line_height * 3.0).clamp(0.0, max_scroll);
+                if next != offset {
+                    offset = next;
+                    self.changed = true;
+                }
+            }
+            let natural = if follow_end { max_scroll } else { 0.0 };
+            if (offset - natural).abs() < 0.5 {
+                self.state.scroll.remove(&id);
+            } else {
+                self.state.scroll.insert(id, offset);
+            }
+        }
+        self.fill(rect, self.theme.small_radius, self.theme.surface.with_alpha(160));
+        if self.is_painting() {
+            let previous = self.canvas.set_clip(inner.intersect(self.canvas.clip()));
+            let first = (offset / line_height).floor() as usize;
+            for (index, line) in lines.iter().enumerate().skip(first) {
+                let top = inner.y + index as f32 * line_height - offset;
+                if top >= inner.bottom() {
+                    break;
+                }
+                let baseline = (top + metrics.ascent).round();
+                self.fonts.draw(self.canvas, style, inner.x, baseline, line);
+            }
+            self.canvas.set_clip(previous);
+            if max_scroll > 0.0 {
+                let track = Rect::new(rect.right() - 8.0, rect.y + 6.0, 4.0, (rect.h - 12.0).max(0.0));
+                let thumb_h = (track.h * inner.h / content).max(24.0).min(track.h);
+                let thumb_y = track.y + (track.h - thumb_h) * (offset / max_scroll);
+                let color = self.theme.text_dim.with_alpha(160);
+                self.canvas
+                    .fill_rounded_rect(Rect::new(track.x, thumb_y, track.w, thumb_h), 2.0, color);
+            }
+        }
+        Response {
+            hovered,
+            ..Response::default()
+        }
+    }
+
     fn draw_lines(&mut self, rect: Rect, style: TextStyle, lines: &[String], line_height: f32) {
         let ascent = self.fonts.line_metrics(style).ascent;
         let visible = ((rect.h / line_height).floor() as usize).min(lines.len());
@@ -1079,6 +1149,8 @@ pub struct Panel {
     canvas: Canvas,
     fonts: Fonts,
     theme: Theme,
+    /// Factor applied to every appearance's theme ([`Theme::scaled`]); 1 in the headset.
+    theme_scale: f32,
     state: UiState,
     scopes: Vec<WidgetId>,
     language: Language,
@@ -1119,8 +1191,21 @@ impl Panel {
         height: u32,
         appearance: Appearance,
     ) -> Result<Self, FontError> {
+        Self::with_appearance_scaled(width, height, appearance, 1.0)
+    }
+
+    /// [`Self::with_appearance`] with the theme's sizes multiplied by `scale`
+    /// ([`Theme::scaled`]); it is kept when the appearance changes. For desktop windows.
+    pub fn with_appearance_scaled(
+        width: u32,
+        height: u32,
+        appearance: Appearance,
+        scale: f32,
+    ) -> Result<Self, FontError> {
         let fonts = Fonts::with_set(appearance.font_category().set())?;
-        Self::with_fonts(width, height, appearance.theme(), fonts)
+        let mut panel = Self::with_fonts(width, height, appearance.theme().scaled(scale), fonts)?;
+        panel.theme_scale = scale;
+        Ok(panel)
     }
 
     pub fn with_fonts(
@@ -1133,6 +1218,7 @@ impl Panel {
             canvas: Canvas::new(width, height),
             fonts,
             theme,
+            theme_scale: 1.0,
             state: UiState::default(),
             scopes: Vec::new(),
             language: Language::default(),
@@ -1169,7 +1255,7 @@ impl Panel {
     /// Switches theme and fonts; repaints next frame if anything changed.
     /// On a font error the panel keeps its current look.
     pub fn set_appearance(&mut self, appearance: Appearance) -> Result<(), FontError> {
-        let theme = appearance.theme();
+        let theme = appearance.theme().scaled(self.theme_scale);
         let set = appearance.font_category().set();
         if set != self.fonts.set() {
             self.fonts = Fonts::with_set(set)?;
@@ -1805,6 +1891,72 @@ mod tests {
         frame(&mut panel, at(10.0, 250.0, true));
         frame(&mut panel, at(10.0, 250.0, false));
         assert_eq!(selected, Some(2), "two rows scrolled away");
+    }
+
+    fn log_text(lines: usize) -> String {
+        (0..lines)
+            .map(|i| format!("line {i} of the log, long enough to need a few words"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Paints `text` in a fresh panel after `scrolls` (rows, one frame each).
+    fn log_pixels(text: &str, follow: bool, scrolls: &[f32]) -> u64 {
+        let mut panel = panel();
+        let rect = Rect::new(10.0, 10.0, 380.0, 120.0);
+        let frame = |panel: &mut Panel, scroll: f32, text: &str| {
+            let input = PointerInput {
+                scroll,
+                ..at(50.0, 50.0, false)
+            };
+            panel.frame(input, |ui| {
+                ui.background();
+                ui.scroll_text("log", rect, TextRole::Small, text, follow);
+            })
+        };
+        frame(&mut panel, 0.0, text);
+        for &scroll in scrolls {
+            frame(&mut panel, scroll, text);
+        }
+        crate::canvas_hash(panel.canvas())
+    }
+
+    #[test]
+    fn scroll_text_follows_the_end_until_the_user_scrolls_up() {
+        let text = log_text(40);
+        let at_end = log_pixels(&text, true, &[]);
+        let at_top = log_pixels(&text, false, &[]);
+        assert_ne!(at_end, at_top, "following shows the last lines, not the first");
+        assert_eq!(log_pixels(&text, true, &[-1000.0]), at_top, "scroll up reaches the top");
+        assert_eq!(
+            log_pixels(&text, true, &[-1000.0, 1000.0]),
+            at_end,
+            "scrolling back down follows again"
+        );
+        // Text that fits does not scroll at all.
+        let short = "one\ntwo".to_owned();
+        assert_eq!(log_pixels(&short, true, &[]), log_pixels(&short, false, &[]));
+        assert_eq!(log_pixels(&short, true, &[-5.0, 5.0]), log_pixels(&short, true, &[]));
+    }
+
+    #[test]
+    fn scroll_text_keeps_following_as_the_text_grows() {
+        let mut live = panel();
+        let rect = Rect::new(10.0, 10.0, 380.0, 120.0);
+        for lines in [40, 41, 45] {
+            let text = log_text(lines);
+            // The app invalidates when the text changes; the widget does not know.
+            live.invalidate();
+            live.frame(PointerInput::default(), |ui| {
+                ui.background();
+                ui.scroll_text("log", rect, TextRole::Small, &text, true);
+            });
+            assert_eq!(
+                crate::canvas_hash(live.canvas()),
+                log_pixels(&text, true, &[]),
+                "{lines} lines"
+            );
+        }
     }
 
     #[test]

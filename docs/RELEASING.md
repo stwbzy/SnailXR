@@ -111,9 +111,10 @@ El workflow:
 
 - compila el host dentro del SDK de Steam Runtime *sniper* (glibc 2.31) y falla si el
   binario sale sin VA-API o sin NVENC, o si exige una glibc posterior a 2.31;
-- empaqueta con `tools/dist/package.sh`;
+- empaqueta con `tools/dist/package.sh` y envuelve ese tarball en un AppImage con
+  `tools/dist/appimage.sh` (solo hace falta `mksquashfs`);
 - compila el APK, lo firma con los secretos y comprueba paquete, versión y firma;
-- crea el borrador con el tarball, el APK, sus `.sha256` y `THIRD_PARTY_NOTICES.md`.
+- crea el borrador con el AppImage, el tarball, el APK, sus `.sha256` y `THIRD_PARTY_NOTICES.md`.
 
 ## 6. Revisar el borrador y publicar
 
@@ -123,6 +124,7 @@ vacío y comprueba:
 - `sha256sum -c *.sha256`
 - `apksigner verify --print-certs snailxr-*-quest.apk`: la huella es la de tu keystore.
 - El tarball contiene `release-info` con `nvenc=yes` y las glibc no pasan de 2.31.
+- El AppImage se abre, instala y empareja en un PC sin SnailXR.
 - Instalación limpia en un PC siguiendo `INSTALL.md`, y el APK en el visor
   (`adb install snailxr-<versión>-quest.apk`): empareja y transmite.
 - Las notas del borrador: añade cambios y límites conocidos.
@@ -156,5 +158,6 @@ Una versión ya publicada no se reutiliza: sube `defaultVersionName` y
 | Rust 1.98.1 | `RUSTUP_TOOLCHAIN` en los dos workflows |
 | Imagen sniper (por digest) | `SNIPER_IMAGE` en `release.yml` |
 | nv-codec-headers 12.1.14.0 (driver NVIDIA 530.41.03 o posterior) | `.github/scripts/install-ffnvcodec.sh` |
+| Runtime de AppImage 20251108 (por SHA-256) | `tools/dist/appimage.sh` |
 | Gradle 8.13 | `.github/scripts/install-gradle.sh` |
 | NDK 29.0.14206865 | workflows y `app/build.gradle` |

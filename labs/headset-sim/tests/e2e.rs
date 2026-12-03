@@ -72,8 +72,15 @@ fn build_padded_idr_annexb() -> Vec<u8> {
 struct NoopSettingsStream;
 
 impl StreamControl for NoopSettingsStream {
-    fn restart_stream(&mut self, _: u32, _: u32, _: u32, _: u32) -> Result<(), String> {
-        Ok(())
+    fn restart_stream(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: snail_server::control::CodecPreference,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
     fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
         Ok(bps)
@@ -82,6 +89,9 @@ impl StreamControl for NoopSettingsStream {
         Ok(())
     }
     fn set_resample(&mut self, _: ResampleQuality) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_sharpness(&mut self, _: u8) -> Result<(), String> {
         Ok(())
     }
     fn set_drs_bounds(&mut self, _: u16, _: u16) -> Result<(), String> {
@@ -826,7 +836,12 @@ fn v09_desktop_overlay_open_move_close_and_reject_stale_udp() {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        (saw_open, saw_moved, saw_closed_in_session, reopened_after_close)
+        (
+            saw_open,
+            saw_moved,
+            saw_closed_in_session,
+            reopened_after_close,
+        )
     });
 
     let cfg = SimConfig {
@@ -851,7 +866,10 @@ fn v09_desktop_overlay_open_move_close_and_reject_stale_udp() {
     let _ = server_thread.join().unwrap();
 
     assert_eq!(report.desktop_overlay_updates_sent, 4);
-    assert!(saw_open, "overlay should have opened and enabled pointer_active");
+    assert!(
+        saw_open,
+        "overlay should have opened and enabled pointer_active"
+    );
     assert!(saw_moved, "UDP move should have updated overlay pose");
     assert!(
         saw_closed_in_session,

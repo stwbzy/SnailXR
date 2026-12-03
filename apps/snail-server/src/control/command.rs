@@ -24,8 +24,13 @@ pub enum ControlCommand {
     Set(Vec<SettingChange>),
     /// Print the stream state and telemetry.
     Status,
+    /// The same state as one line of JSON (`ctl status --json`): readiness, headset, monitors
+    /// and stream, for the desktop app. The pairing code is never in it.
+    StatusJson,
     /// Print every setting with its range.
     Settings,
+    /// The same list as one line of JSON (`ctl settings --json`), for the desktop app.
+    SettingsJson,
     /// Write the current settings to `server.conf`.
     Save,
     /// Print the command list.
@@ -75,9 +80,9 @@ commands:
   resample lanczos|bilinear-cas|bilinear|sgsr
   codec auto|avc|hevc       used the next time the server starts
   set <name> <value>        any setting by its server.conf name
-  settings                  list settings, ranges and how they apply
+  settings [--json]         list settings, ranges and how they apply (--json: one JSON line)
   save                      write the settings to server.conf
-  status                    stream state and telemetry
+  status [--json]           stream state and telemetry (--json: one JSON line for apps)
   ssw off|auto|locked-half|adaptive   synchronous spacewarp mode (fields need an SSW_V1 headset)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
   mic on|off|<0..200>       headset -> PC microphone uplink or gain percent (snailXR (Microphone))
@@ -147,6 +152,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             u32_change(SettingKey::DrsMaxPercent, max)?,
         ]),
         ("resample", [_]) => one(SettingKey::Resample, args.first()),
+        ("sharpness", [_]) => one(SettingKey::SharpnessPercent, args.first()),
         ("codec", [_]) => one(SettingKey::Codec, args.first()),
         ("ssw", [_]) => one(SettingKey::SswMode, args.first()),
         ("fbt", [_]) => one(SettingKey::BodyTracking, args.first()),
@@ -208,7 +214,9 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("clip", [_]) => one(SettingKey::ClipSeconds, args.first()),
         ("mirror", [_]) => one(SettingKey::MirrorEnabled, args.first()),
         ("settings", []) => Ok(Some(ControlCommand::Settings)),
+        ("settings", ["--json" | "json"]) => Ok(Some(ControlCommand::SettingsJson)),
         ("status", []) => Ok(Some(ControlCommand::Status)),
+        ("status", ["--json" | "json"]) => Ok(Some(ControlCommand::StatusJson)),
         ("save", []) => Ok(Some(ControlCommand::Save)),
         ("help" | "?", []) => Ok(Some(ControlCommand::Help)),
         ("quit" | "exit", []) => Ok(Some(ControlCommand::Quit)),
@@ -296,7 +304,8 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::AudioVolumePercent
         | SettingKey::MicGainPercent
         | SettingKey::BodySmoothingPercent
-        | SettingKey::BodyStepLengthPercent => {
+        | SettingKey::BodyStepLengthPercent
+        | SettingKey::SharpnessPercent => {
             let digits = text.strip_suffix('%').unwrap_or(text);
             digits.parse().ok().map(SettingValue::U32)
         }
@@ -433,6 +442,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
             .to_owned(),
         SettingKey::BodyHeightCm => settings.body_height_cm.to_string(),
         SettingKey::BodySmoothingPercent => settings.body_smoothing_percent.to_string(),
+        SettingKey::SharpnessPercent => settings.sharpness_percent.to_string(),
         SettingKey::BodyStepLengthPercent => settings.body_step_length_percent.to_string(),
         SettingKey::BodySitMode => settings.display(SettingKey::BodySitMode),
         SettingKey::ClipSeconds => settings.streamers.clip_window_s().to_string(),
@@ -633,6 +643,15 @@ mod tests {
             Ok(set(&[(BitrateKbps, U32(45_000))]))
         );
         assert_eq!(parse_command("status"), Ok(Some(ControlCommand::Status)));
+        assert_eq!(
+            parse_command("status --json"),
+            Ok(Some(ControlCommand::StatusJson))
+        );
+        assert_eq!(
+            parse_command("status json"),
+            Ok(Some(ControlCommand::StatusJson))
+        );
+        assert!(parse_command("status --yaml").is_err());
     }
 
     #[test]

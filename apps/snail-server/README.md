@@ -420,20 +420,66 @@ Pairing keeps other devices on the LAN from connecting without permission. It
 **does not encrypt** anything and does not protect against someone who can
 intercept or forge traffic; see the known limits in RFC-0006.
 
+### Events for apps (`--events-fd`, `--events-socket`, `ctl status --json`)
+
+For a program that supervises `serve` (the SnailXR Server app, a script), the
+server can report what happens as **one JSON object per line**, instead of
+making it parse the text log. Nothing is sent unless asked, and with neither
+flag `serve` behaves exactly as before. The network protocol is unchanged.
+
+```sh
+snail-server serve --events-socket "$XDG_RUNTIME_DIR/snailxr/events.sock"
+snail-server serve --events-fd 3 3>>events.log     # a pipe or file the parent opened
+snail-server ctl status --json                      # the current state, one line
+```
+
+`--events-socket` needs a parent directory that only you can enter (`0700`);
+any number of local readers can connect and each is told the current state
+first. `--events-fd` takes a descriptor of 3 or higher that is already open for
+writing. A reader that stops reading is dropped (256 lines behind) and never
+slows the server down.
+
+The first line is always `hello`; then, for a reader that arrives late, the
+state it missed (`ready`, a headset that is connected, the monitors, a pairing
+code that is still valid):
+
+| `event` | Fields |
+| --- | --- |
+| `hello` | `protocol` (1), `server`, `version`, `pid` |
+| `ready` | `control`, `realtime`, `discovery` (port or `null`), `name`, `ip` |
+| `headset` | `state` (`connected`/`disconnected`), `name` |
+| `pairing_code` | `code`, `headset`, `expires_ms` — the only place besides stderr and the notification where the code appears |
+| `pairing_result` | `result` (`paired`, `authenticated`, `wrong_code`, `locked`, `disabled`), `headset`, `attempts_left`, `retry_after_s` |
+| `desktop` | `active`, `output`, `outputs` (monitors offered by `snail-capture`) |
+| `warning` | `code`, `text` (stable code for programs, text for people) |
+| `stopping` | `reason` (`quit` or `signal`) |
+
+`ctl settings --json` lists every setting with its value, range and how a change applies;
+`ctl set <name> <value>` changes one. Without a running server, `snail-server settings --json`
+and `snail-server settings set <name> <value>` do the same on `server.conf` (only that line).
+
+`ctl status --json` answers with `{"event":"status",...}`: `ready`, `headset`
+and `desktop` as in the events (or `null`), `uptime_s`, and the `stream`
+(`codec`, `eye_width`, `eye_height`, `fps`, `bitrate_mbps`, `abr`,
+`settings_revision`). It never includes the pairing code. Names that come from
+the network are cleaned of control characters before they are written.
+
 ## Live Zero-Copy PCVR + Auto-DRS (`pcvr-zero-copy`)
 
 `pcvr-zero-copy` connects Canal A (`PoseInputIpcService`) and Canal B
 (`FrameIpcHostService`, Vulkan DMA-BUF compute + VA-API H.264) directly to
 `snail-vrclient` and Quest 3S (`video=pcvr-avc-sbs`, `optics=headset`):
 
-- **Auto-DRS + GPU Lanczos-2 / CAS:** Windowed `p95` budget control
+- **Auto-DRS + GPU Resampling / CAS:** Windowed `p95` budget control
   (`--auto-drs` / `--no-auto-drs`, `--resample lanczos|bilinear-cas|bilinear|sgsr`,
-  `--min-scale`, `--max-scale`) dynamically scales OpenVR
-  `GetRecommendedRenderTargetSize()` and pushes GPU compute Lanczos-2 + CAS
-  sharpening inside the fixed-canvas VA-API shader without restarting the
-  stream. `sgsr` upscales with Snapdragon Game Super Resolution 1 (edge
-  direction) instead; like the others it does nothing at 100 % or above
-  (licence in `crates/snail-gpu/THIRD_PARTY_LICENSES.md`).
+  `--sharpness PCT`, `--min-scale`, `--max-scale`) dynamically scales OpenVR
+  `GetRecommendedRenderTargetSize()` and drives geometry-aware GPU compute
+  resampling + CAS sharpening inside the fixed-canvas VA-API/NVENC shader
+  without restarting the stream. At real 1:1 (`src == dst`), upscalers enter
+  clean bypass and `--sharpness` / `sharpness` (`0–100%`) applies CAS-only;
+  when `src < dst`, `lanczos` and `sgsr` stay active regardless of Auto-DRS;
+  when `src > dst`, `Lanczos-2` downscales cleanly (with optional CAS).
+  (`sgsr` licence in `crates/snail-gpu/THIRD_PARTY_LICENSES.md`).
 - **Live settings (stdin and headset):** every change goes through one
   applier (`snail_server::control`). Type `help` for the list; `settings`
   prints each setting with its value, range and how it applies. A v0.7
@@ -452,7 +498,8 @@ intercept or forge traffic; see the known limits in RFC-0006.
   | `drs on\|off` | Auto-DRS | live |
   | `drs <min%> <max%>` | Auto-DRS bounds, 50–150 | live |
   | `resample lanczos\|bilinear-cas\|bilinear\|sgsr` | resampling filter | live |
-  | `codec auto\|avc\|hevc` | preferred codec | next launch |
+  | `sharpness <0..100>` | CAS sharpening strength (`0–100%`, step 5) | live |
+  | `codec auto\|avc\|hevc` | preferred codec (`Auto` picks HEVC when both PC & headset support it) | new `StreamStart` + IDR (or live if active codec unchanged) |
   | `set <name> <value>` | any setting by its `server.conf` name | — |
   | `save` / `status` / `help` | write `server.conf` / telemetry / commands | — |
   | `quit` | end the session cleanly and stop the server | — |
@@ -480,6 +527,7 @@ intercept or forge traffic; see the known limits in RFC-0006.
   drs_min_scale=70
   drs_max_scale=100
   resample=lanczos
+  sharpness=0
   ```
 - **Offline sampling check:** `cargo run -p snail-server -- sampling-tool 1280 720 700 lanczos 10`.
 - **Real hardware helper scripts (`tools/`):**

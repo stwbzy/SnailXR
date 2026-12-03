@@ -22,6 +22,8 @@ use crate::settings::{Brightness, MenuHold};
 use snail_pairing::PairingCode;
 
 const RESAMPLE_NAMES: [&str; 4] = ["Lanczos", "Bil. + CAS", "Bilinear", "SGSR"];
+/// Index of SGSR in [`RESAMPLE_NAMES`].
+const SGSR: u8 = 3;
 
 /// What the connection card shows.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1124,6 +1126,33 @@ fn stream_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         area.take_top(theme.gap);
     }
 
+    if let (Some(sharpness), Some((min, max, step))) = (
+        remote.u32(SettingId::SHARPNESS_PERCENT),
+        remote.u32_range(SettingId::SHARPNESS_PERCENT),
+    ) {
+        let mut value = sharpness as f32;
+        let text = format!("{sharpness} %");
+        if ui
+            .slider(
+                "sharpness",
+                area.take_top(CONTROL),
+                ui.tr(TextId::Sharpness),
+                &text,
+                &mut value,
+                min as f32,
+                max as f32,
+                step as f32,
+            )
+            .changed
+        {
+            remote.edit(
+                SettingId::SHARPNESS_PERCENT,
+                SettingValue::U32(value.round() as u32),
+            );
+        }
+        area.take_top(theme.gap);
+    }
+
     // Resolution in use, then the outcome of the last change.
     if let (Some(width), Some(height)) = (
         remote.u32(SettingId::EYE_WIDTH),
@@ -1667,7 +1696,17 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
     area.take_top(MODULE_GAP);
 
     let row = area.take_top(RULE + MODULE_HEAD + RULER + RULER_SWITCH);
-    let [bitrate_rect, scale_rect] = row.columns::<2>(GUTTER);
+    // Sharpness is the third amount of the row, when the PC lists it.
+    let sharpness = remote
+        .u32(SettingId::SHARPNESS_PERCENT)
+        .zip(remote.u32_range(SettingId::SHARPNESS_PERCENT));
+    let (bitrate_rect, scale_rect, sharpness_rect) = if sharpness.is_some() {
+        let [bitrate, scale, sharpness] = row.columns::<3>(GUTTER);
+        (bitrate, scale, Some(sharpness))
+    } else {
+        let [bitrate, scale] = row.columns::<2>(GUTTER);
+        (bitrate, scale, None)
+    };
     // Bitrate: the diamond is what the preset of this resolution sends.
     let bitrate = remote.u32(SettingId::BITRATE_KBPS);
     let readout = bitrate.map(|kbps| format!("{:.0} Mbps", kbps as f32 / 1_000.0));
@@ -1689,20 +1728,11 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
     let abr_rect = body.take_top(CONTROL);
     // Render scale: the diamond marks 100 %.
     let scale = remote.u32(SettingId::RENDER_SCALE_PERCENT);
+    // With Auto-DRS the PC picks the scale (its bounds are in the flat
+    // panel): «Auto» is all that fits the title line of a column of three.
     let readout = scale.map(|percent| {
         if auto_drs {
-            let range = remote
-                .u32(SettingId::DRS_MIN_PERCENT)
-                .zip(remote.u32(SettingId::DRS_MAX_PERCENT))
-                .or_else(|| {
-                    remote
-                        .u32_range(SettingId::RENDER_SCALE_PERCENT)
-                        .map(|(min, max, _)| (min, max))
-                });
-            match range {
-                Some((lo, hi)) => format!("{} {lo}-{hi} %", ui.tr(TextId::Auto)),
-                None => ui.tr(TextId::Auto).to_owned(),
-            }
+            ui.tr(TextId::Auto).to_owned()
         } else {
             format!("{percent} %")
         }
@@ -1728,6 +1758,20 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
             {
                 remote.edit(id, SettingValue::Bool(value));
             }
+        }
+    }
+    if let (Some((value, range)), Some(rect)) = (sharpness, sharpness_rect) {
+        let readout = format!("{value} %");
+        let mut body = ui.module(rect, ui.tr(TextId::Sharpness), Some(&readout));
+        let ruler = body.take_top(RULER);
+        if let Some(next) = setting_ruler(ui, "sharpness", ruler, value, range, 1.0, Some(0.0)) {
+            remote.edit(SettingId::SHARPNESS_PERCENT, SettingValue::U32(next));
+        }
+        // Where the other amounts have their switch: SGSR ignores the ruler.
+        if remote.choice(SettingId::RESAMPLE) == Some(SGSR) {
+            body.take_top(RULER_SWITCH - CONTROL);
+            let note = body.take_top(CONTROL);
+            ui.paragraph(note, TextRole::Dim, ui.tr(TextId::SgsrFixedSharpnessNote));
         }
     }
     area.take_top(MODULE_GAP);
@@ -5179,6 +5223,11 @@ mod tests {
                 SettingValue::U32(20_000),
                 u32_range(2_000, 50_000, 1_000),
             ),
+            entry(
+                SettingId::SHARPNESS_PERCENT,
+                SettingValue::U32(40),
+                u32_range(0, 100, 5),
+            ),
         ]
     }
 
@@ -5211,7 +5260,7 @@ mod tests {
         let mut model = imagen_lens(Tab::Stream);
         frame(&mut panel, &mut model, PointerInput::default());
         let (page, stops, second_row, ruler) = imagen_rows();
-        let [left, right] = page.columns::<2>(GUTTER);
+        let [left, right, sharpness] = page.columns::<3>(GUTTER);
 
         // Bitrate: halfway along the ruler (1 to 100 Mbps).
         let track = left.inset_xy(28.0, 0.0);
@@ -5225,6 +5274,13 @@ mod tests {
         assert_eq!(model.remote.bool(SettingId::ABR), Some(false));
         click(&mut panel, &mut model, Point::new(right.x + 40.0, switch_y));
         assert_eq!(model.remote.bool(SettingId::AUTO_DRS), Some(true));
+
+        // Sharpness: the third ruler of the row (0 to 100 %, in steps of 5).
+        let track = sharpness.inset_xy(28.0, 0.0);
+        click(&mut panel, &mut model, Point::new(track.center().x, ruler));
+        assert_eq!(model.remote.u32(SettingId::SHARPNESS_PERCENT), Some(50));
+        click(&mut panel, &mut model, Point::new(track.right(), ruler));
+        assert_eq!(model.remote.u32(SettingId::SHARPNESS_PERCENT), Some(100));
 
         // Codec and resampling.
         let select_y = second_row
@@ -5269,6 +5325,61 @@ mod tests {
         assert_eq!(model.remote.preset(), Some(0));
         assert_eq!(model.remote.u32(SettingId::EYE_WIDTH), Some(1_280));
         assert_eq!(model.remote.bool(SettingId::AUTO_DRS), Some(true));
+    }
+
+    /// Nothing of the Stream screen is painted below its page: the status
+    /// line is the last row, and under it the lens plate is bare. The
+    /// sharpness ruler once overflowed the page, drawing its ticks over the
+    /// status line and under the plate.
+    #[test]
+    fn stream_screen_with_sharpness_stays_inside_the_lens() {
+        for language in [0, 1] {
+            for (auto_drs, resample) in [(false, 0), (true, 3)] {
+                let mut panel = panel();
+                let mut model = imagen_lens(Tab::Stream);
+                model.language = language;
+                panel.set_language(model.ui_language());
+                if let Some(snapshot) = model.remote.settings.snapshot.as_mut() {
+                    for entry in snapshot.settings.iter_mut() {
+                        if entry.id == SettingId::RESAMPLE {
+                            entry.range = SettingRange::Enum { options: 4 };
+                        }
+                    }
+                }
+                model
+                    .remote
+                    .edit(SettingId::AUTO_DRS, SettingValue::Bool(auto_drs));
+                model
+                    .remote
+                    .edit(SettingId::RESAMPLE, SettingValue::Enum(resample));
+                frame(&mut panel, &mut model, PointerInput::default());
+                assert!(model.remote.u32(SettingId::SHARPNESS_PERCENT).is_some());
+
+                let page = lens_page();
+                let canvas = panel.canvas();
+                let (x0, x1) = (page.x as u32 + 8, page.right() as u32 - 8);
+                // Bare plate between the page and the plate's edge, bare
+                // game view under the plate.
+                let strips = [
+                    (page.bottom() as u32 + 1, LENS_PX.bottom() as u32 - 2),
+                    (LENS_PX.bottom() as u32 + 2, canvas.bounds().bottom() as u32),
+                ];
+                for (top, bottom) in strips {
+                    let bare = canvas.pixel(x0, top);
+                    for y in top..bottom {
+                        for x in x0..x1 {
+                            assert_eq!(
+                                canvas.pixel(x, y),
+                                bare,
+                                "language {language}, auto-DRS {auto_drs}: ink at ({x}, {y}) \
+                                 below the page, which ends at {}",
+                                page.bottom()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

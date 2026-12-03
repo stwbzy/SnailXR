@@ -10,7 +10,7 @@
 //! 2. submits N to the estimator between composition and encoding;
 //! 3. after N's video is published, collects the estimate and turns it into a
 //!    [`LiveMotionField`] with [`SswChain::complete`], which applies the
-//!    RFC-0007 rules: source interval 1–100 ms, no field for keyframes, and
+//!    RFC-0007 rules: source interval 1–250 ms, no field for keyframes, and
 //!    the bitrate budget (encoding 1 → 32-px blocks → no field).
 
 use snail_core::FrameId;
@@ -164,7 +164,7 @@ impl LiveMotionField {
 pub enum SswSkip {
     /// The chain was reset: there is no previous frame.
     NoPrevious,
-    /// Render times not 1–100 ms apart.
+    /// Render times not 1–250 ms apart.
     Interval,
     /// N is a keyframe.
     Keyframe,
@@ -188,6 +188,10 @@ pub struct SswSendStats {
     pub scene_cuts: u64,
     /// Chain restarts (revision, reference space or time going backwards).
     pub resets: u64,
+    /// Chain breaks because a frame was estimated but never published (its
+    /// headset deadline had passed). The next frame has no field; if these
+    /// are frequent, SSW-15 is worth doing.
+    pub unpublished: u64,
     /// Estimator creation or GPU failures.
     pub errors: u64,
     pub last_payload_bytes: u32,
@@ -452,9 +456,16 @@ mod tests {
             Err(SswSkip::Interval)
         );
         assert_eq!(
-            build_field(&frame(1, 0), &frame(2, 101), &small, 2_000, 1),
+            build_field(&frame(1, 0), &frame(2, 251), &small, 2_000, 1),
             Err(SswSkip::Interval)
         );
+        // A slow frame of a saturated GPU still gets its field, and neither
+        // the budget nor the chunk limit grows out of bounds with it.
+        let slow = build_field(&frame(1, 0), &frame(2, 250), &small, 2_000, 1).unwrap();
+        assert_eq!(slow.source_interval_ns, 250_000_000);
+        let slow_big = estimate((100, 112), false);
+        let slow_big = build_field(&frame(1, 0), &frame(2, 250), &slow_big, 8_000, 1).unwrap();
+        assert!(slow_big.chunk_count() <= 48);
         let key = SswFrame {
             keyframe: true,
             ..frame(2, 11)

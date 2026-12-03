@@ -413,7 +413,7 @@ fn header_field_ranges_are_enforced() {
         },
         "motion_field.config_revision",
     );
-    for interval in [0, 999_999, 100_000_001, u32::MAX] {
+    for interval in [0, 999_999, 250_000_001, u32::MAX] {
         assert_rejected(
             MotionFieldChunk {
                 source_interval_ns: interval,
@@ -422,7 +422,7 @@ fn header_field_ranges_are_enforced() {
             "motion_field.source_interval_ns",
         );
     }
-    for interval in [1_000_000, 100_000_000] {
+    for interval in [1_000_000, 250_000_000] {
         let chunk = MotionFieldChunk {
             source_interval_ns: interval,
             ..base

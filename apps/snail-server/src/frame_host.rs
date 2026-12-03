@@ -40,6 +40,7 @@ use snail_timing::{
     SamplingRecommendation, WindowClassification,
 };
 
+use crate::control::CodecPreference;
 use crate::desktop::{
     CaptureTargets, DesktopCapture, DesktopFrame, DesktopLink, DesktopOverlayState,
 };
@@ -216,6 +217,50 @@ fn session_video_codec(session: &ZeroCopyVideoSession) -> VideoCodec {
     }
 }
 
+/// Resolves a [`CodecPreference`] against the PC's hardware capabilities and the
+/// connected headset's advertised codecs (when a session is active).
+pub fn resolve_codec_for_caps(
+    pref: CodecPreference,
+    hardware_codecs: CodecSet,
+    headset_codecs: Option<CodecSet>,
+) -> Result<CodecId, String> {
+    match pref {
+        CodecPreference::Auto => {
+            let available =
+                headset_codecs.map_or(hardware_codecs, |hs| hardware_codecs.intersection(hs));
+            if available.contains(CodecId::HEVC) {
+                Ok(CodecId::HEVC)
+            } else if available.contains(CodecId::AVC) {
+                Ok(CodecId::AVC)
+            } else {
+                Err("no common video codec between PC GPU and connected headset".to_string())
+            }
+        }
+        CodecPreference::Avc => {
+            if !hardware_codecs.contains(CodecId::AVC) {
+                return Err("PC GPU does not support H.264/AVC".to_string());
+            }
+            if let Some(hs) = headset_codecs {
+                if !hs.contains(CodecId::AVC) {
+                    return Err("connected headset does not support H.264/AVC".to_string());
+                }
+            }
+            Ok(CodecId::AVC)
+        }
+        CodecPreference::Hevc => {
+            if !hardware_codecs.contains(CodecId::HEVC) {
+                return Err("PC GPU does not support HEVC".to_string());
+            }
+            if let Some(hs) = headset_codecs {
+                if !hs.contains(CodecId::HEVC) {
+                    return Err("connected headset does not support HEVC".to_string());
+                }
+            }
+            Ok(CodecId::HEVC)
+        }
+    }
+}
+
 /// Immutable stream geometry & codec parameters for one revision within an active `SessionId`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DynamicStreamConfig {
@@ -301,6 +346,8 @@ struct ControllerState {
     /// Live headset optical parameters (`OPTICS_V1`), paired with a monotonic revision.
     headset_optics: Option<(u64, snail_core::HeadsetOptics)>,
     supported_codecs: CodecSet,
+    headset_codecs: Option<CodecSet>,
+    codec_preference: CodecPreference,
     render_override: RenderTargetOverride,
     confirmed: Option<(StreamId, u32)>,
     pending_start: Option<DynamicStreamConfig>,
@@ -416,6 +463,8 @@ impl DynamicStreamController {
                 headset_refresh_ceiling_millihz: None,
                 headset_optics: None,
                 supported_codecs,
+                headset_codecs: None,
+                codec_preference: CodecPreference::Auto,
                 render_override: RenderTargetOverride {
                     recommended_eye_width: eye_width,
                     recommended_eye_height: eye_height,
@@ -444,6 +493,33 @@ impl DynamicStreamController {
 
     pub fn supported_codecs(&self) -> CodecSet {
         self.inner.lock().expect("controller lock").supported_codecs
+    }
+
+    pub fn set_headset_codecs(&self, codecs: Option<CodecSet>) {
+        self.inner.lock().expect("controller lock").headset_codecs = codecs;
+    }
+
+    pub fn headset_codecs(&self) -> Option<CodecSet> {
+        self.inner.lock().expect("controller lock").headset_codecs
+    }
+
+    pub fn clear_headset_session(&self) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        guard.headset_codecs = None;
+        guard.headset_refresh_ceiling_millihz = None;
+    }
+
+    pub fn set_codec_preference(&self, pref: CodecPreference) {
+        self.inner.lock().expect("controller lock").codec_preference = pref;
+    }
+
+    pub fn codec_preference(&self) -> CodecPreference {
+        self.inner.lock().expect("controller lock").codec_preference
+    }
+
+    pub fn resolve_codec_preference(&self, pref: CodecPreference) -> Result<CodecId, String> {
+        let guard = self.inner.lock().expect("controller lock");
+        resolve_codec_for_caps(pref, guard.supported_codecs, guard.headset_codecs)
     }
 
     pub fn set_active_codec(&self, codec: CodecId) -> Result<(), String> {
@@ -638,6 +714,7 @@ impl DynamicStreamController {
         initial_frame_id: FrameId,
         confirm_immediately: bool,
     ) -> Result<(DynamicStreamConfig, StreamStart, ServerFrameFeedbackMsg), String> {
+        let codec = self.active_config().codec;
         self.request_reconfigure_with_content(
             eye_width,
             eye_height,
@@ -646,10 +723,11 @@ impl DynamicStreamController {
             initial_frame_id,
             confirm_immediately,
             StreamContent::Immersive,
+            codec,
         )
     }
 
-    /// [`Self::request_reconfigure`] for a stream showing `content`.
+    /// [`Self::request_reconfigure`] for a stream showing `content` and `codec`.
     #[allow(clippy::too_many_arguments)]
     pub fn request_reconfigure_with_content(
         &self,
@@ -660,8 +738,13 @@ impl DynamicStreamController {
         initial_frame_id: FrameId,
         confirm_immediately: bool,
         content: StreamContent,
+        codec: CodecId,
     ) -> Result<(DynamicStreamConfig, StreamStart, ServerFrameFeedbackMsg), String> {
+        let _ = video_codec_for(codec)?;
         let mut guard = self.inner.lock().expect("controller lock");
+        if !guard.supported_codecs.contains(codec) {
+            return Err(format!("codec {codec:?} not in supported_codecs"));
+        }
         let stream_id = StreamId::new(guard.next_stream_id_raw)
             .ok_or_else(|| "exhausted dynamic StreamId range".to_string())?;
         let next_rev = guard
@@ -679,7 +762,7 @@ impl DynamicStreamController {
             eye_height,
             refresh_millihz: effective_refresh,
             bitrate_bps,
-            codec: guard.active.codec,
+            codec,
             content,
         };
         let proto = cfg.protocol_configuration()?;
@@ -732,6 +815,13 @@ impl DynamicStreamController {
             .expect("controller lock")
             .unsent_start
             .take()
+    }
+
+    /// Whether a live `StreamStart` reconfiguration (after the initial stream was
+    /// confirmed) is still awaiting `StreamReady` from Quest.
+    pub fn has_pending_reconfigure(&self) -> bool {
+        let guard = self.inner.lock().expect("controller lock");
+        guard.confirmed.is_some() && guard.pending_start.is_some()
     }
 
     /// Confirms a `StreamReady` reply from Quest and promotes the matching `(stream_id, config_revision)`.
@@ -814,6 +904,7 @@ struct ImmersiveTarget {
     eye_height: u32,
     refresh_millihz: u32,
     bitrate_bps: u32,
+    codec: CodecPreference,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -859,7 +950,8 @@ enum HostCommand {
         eye_height: u32,
         refresh_millihz: u32,
         bitrate_bps: u32,
-        reply: mpsc::SyncSender<Result<StreamStart, String>>,
+        codec: CodecPreference,
+        reply: mpsc::SyncSender<Result<Option<StreamStart>, String>>,
     },
     SetBitrate {
         bitrate_bps: u32,
@@ -878,6 +970,10 @@ enum HostCommand {
     SetResample {
         quality: ResampleQuality,
         reply: mpsc::SyncSender<Result<ServerFrameFeedbackMsg, String>>,
+    },
+    SetSharpness {
+        percent: u8,
+        reply: mpsc::SyncSender<Result<(), String>>,
     },
     SswRecord {
         action: SswRecordAction,
@@ -973,6 +1069,33 @@ impl FrameIpcHostService {
         }
     }
 
+    /// Triggers a live GPU + VA-API resize/codec switch and pushes updated `ServerFrameFeedbackMsg`
+    /// to `snail-vrclient`, returning `Some(StreamStart)` when a stream restart is required or
+    /// `None` when only the codec preference changed without altering the active wire codec.
+    pub fn reconfigure_with_codec(
+        &self,
+        eye_width: u32,
+        eye_height: u32,
+        refresh_millihz: u32,
+        bitrate_bps: u32,
+        codec: CodecPreference,
+    ) -> Result<Option<StreamStart>, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::Reconfigure {
+                eye_width,
+                eye_height,
+                refresh_millihz,
+                bitrate_bps,
+                codec,
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for frame host reconfigure".to_string())?
+    }
+
     /// Triggers a live GPU + VA-API resize and pushes updated `ServerFrameFeedbackMsg` to `snail-vrclient`,
     /// returning the [`StreamStart`] that must be transmitted to Quest (when paired with TCP control).
     pub fn reconfigure(
@@ -982,19 +1105,14 @@ impl FrameIpcHostService {
         refresh_millihz: u32,
         bitrate_bps: u32,
     ) -> Result<StreamStart, String> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.reconfig_tx
-            .send(HostCommand::Reconfigure {
-                eye_width,
-                eye_height,
-                refresh_millihz,
-                bitrate_bps,
-                reply: reply_tx,
-            })
-            .map_err(|_| "frame host worker has stopped".to_string())?;
-        reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "timed out waiting for frame host reconfigure".to_string())?
+        self.reconfigure_with_codec(
+            eye_width,
+            eye_height,
+            refresh_millihz,
+            bitrate_bps,
+            CodecPreference::Auto,
+        )?
+        .ok_or_else(|| "reconfigure unexpectedly returned no StreamStart".to_string())
     }
 
     /// Updates VA-API encoder target bitrate dynamically without tearing down the stream or VA surfaces.
@@ -1068,6 +1186,19 @@ impl FrameIpcHostService {
             .map_err(|_| "timed out waiting for resample update".to_string())?
     }
 
+    pub fn set_sharpness_percent(&self, percent: u8) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::SetSharpness {
+                percent: percent.min(100),
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for sharpness update".to_string())?
+    }
+
     /// Starts, stops or reports the SSW frame recorder; the reply is the
     /// line to show the operator.
     pub fn ssw_record(&self, action: SswRecordAction) -> Result<String, String> {
@@ -1128,8 +1259,8 @@ impl Drop for FrameIpcHostService {
     }
 }
 
-/// Filters startup warmup frames and CPU/loading stalls (`> 3x` frame budget)
-/// so transient `WaitGetPoses`/`Submit` gaps do not collapse Auto-DRS resolution.
+/// Filters startup warmup frames and CPU/loading stalls
+/// ([`crate::ssw_pacing::is_stall`]) so transient `WaitGetPoses`/`Submit` gaps do not collapse Auto-DRS resolution.
 struct DrsSampleFilter {
     warmup_frames_remaining: u32,
     settle_frames_remaining: u32,
@@ -1156,6 +1287,7 @@ impl DrsSampleFilter {
         &mut self,
         controller: &mut AutoDrsController,
         sample: DrsBudgetSample,
+        raw_work_ns: u64,
         inter_frame_gap_ns: Option<u64>,
     ) -> bool {
         let budget_ns = controller.config().frame_budget_ns;
@@ -1166,17 +1298,14 @@ impl DrsSampleFilter {
             }
             return false;
         }
-        let stall_threshold_ns = budget_ns.saturating_mul(3);
-        let work_outlier = sample.work_ns > stall_threshold_ns;
-        let gap_outlier = inter_frame_gap_ns.is_some_and(|gap| gap > stall_threshold_ns);
-        if work_outlier || gap_outlier {
+        if crate::ssw_pacing::is_stall(raw_work_ns, inter_frame_gap_ns) {
             controller.discard_current_window();
             self.settle_frames_remaining = controller.config().window_frames as u32;
             if self.outlier_logs_remaining > 0 {
                 self.outlier_logs_remaining -= 1;
                 println!(
-                    "AUTO-DRS ignored loading outlier (work_ns={} gap_ns={:?} budget_ns={})",
-                    sample.work_ns, inter_frame_gap_ns, budget_ns
+                    "AUTO-DRS ignored loading outlier (raw_work_ns={} drs_work_ns={} gap_ns={:?} budget_ns={})",
+                    raw_work_ns, sample.work_ns, inter_frame_gap_ns, budget_ns
                 );
             }
             return false;
@@ -1194,6 +1323,7 @@ struct HostDrsState {
     telemetry: DrsTelemetry,
     sink: NoopRenderTargetSink,
     quality: ResampleQuality,
+    explicit_sharpness_percent: u8,
     /// Target scale to apply whenever Auto-DRS is disabled.
     manual_scale: RenderScaleMille,
     min_scale: RenderScaleMille,
@@ -1244,6 +1374,7 @@ impl HostDrsState {
             telemetry: DrsTelemetry::new(initial_scale.get()),
             sink: NoopRenderTargetSink::new(config.initial_eye_width, config.initial_eye_height),
             quality: config.resample_quality,
+            explicit_sharpness_percent: 0,
             manual_scale: initial_scale,
             min_scale,
             max_scale,
@@ -1392,6 +1523,7 @@ impl HostDrsState {
                 mip_lod_bias_mille: sampling.mip_lod_bias_mille,
             });
         session.set_sampling(sampling.filter, self.quality, sampling.sharpness_mille);
+        session.set_explicit_sharpness(self.explicit_sharpness_percent);
         let fb = stream_ctrl.set_recommended_render_target(
             target_w,
             target_h,
@@ -1429,16 +1561,16 @@ impl HostDrsState {
         if self.controller.is_paused() {
             return;
         }
-        // In `locked_half` a game frame has two refreshes of budget and
-        // expected inter-frame interval.
+        // In `locked_half` a game frame has two refreshes of budget.
         let work_ns = self.pacing.drs_work_ns(raw_work_ns);
-        let paced_gap_ns = inter_frame_gap_ns.map(|gap| self.pacing.drs_work_ns(gap));
         let budget_ns = self.controller.config().frame_budget_ns;
         let sample = DrsBudgetSample::new(work_ns, feedback.deadline_missed || work_ns > budget_ns);
-        if !self
-            .sample_filter
-            .accept(&mut self.controller, sample, paced_gap_ns)
-        {
+        if !self.sample_filter.accept(
+            &mut self.controller,
+            sample,
+            raw_work_ns,
+            inter_frame_gap_ns,
+        ) {
             return;
         }
         let Some(event) = self.controller.observe(sample) else {
@@ -1844,6 +1976,7 @@ fn run_frame_host_worker(
         eye_height: config.initial_eye_height,
         refresh_millihz: config.refresh_millihz,
         bitrate_bps: config.bitrate_bps,
+        codec: controller.codec_preference(),
     };
     let mut last_desktop: Option<DesktopFrame> = None;
     let mut desktop_dirty = false;
@@ -1916,16 +2049,40 @@ fn run_frame_host_worker(
                     eye_height,
                     refresh_millihz,
                     bitrate_bps,
+                    codec,
                     reply,
                 } => {
-                    immersive = ImmersiveTarget {
-                        eye_width,
-                        eye_height,
-                        refresh_millihz,
-                        bitrate_bps,
+                    let target_codec = match controller.resolve_codec_preference(codec) {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
                     };
+                    let target_vaapi = match vaapi_codec_for(target_codec) {
+                        Ok(va) => va,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
+                    };
+                    let same_immersive = immersive.eye_width == eye_width
+                        && immersive.eye_height == eye_height
+                        && immersive.refresh_millihz == refresh_millihz
+                        && immersive.bitrate_bps == bitrate_bps;
+                    if same_immersive
+                        && target_codec == controller.active_config().codec
+                        && session.codec() == target_vaapi
+                    {
+                        controller.set_codec_preference(codec);
+                        immersive.codec = codec;
+                        let _ = reply.send(Ok(None));
+                        continue;
+                    }
                     if let HostMode::Desktop {
-                        source_id, stream, ..
+                        source_id,
+                        stream,
+                        refresh_millihz: current_desktop_refresh,
                     } = mode
                     {
                         // Shown when the next VR application connects; the
@@ -1935,6 +2092,22 @@ fn run_frame_host_worker(
                             controller.effective_refresh_millihz(refresh_millihz),
                             desktop.as_ref(),
                         );
+                        let desktop_codec_changed = target_codec
+                            != controller.active_config().codec
+                            || session.codec() != target_vaapi;
+                        let desktop_refresh_changed = refresh != current_desktop_refresh;
+                        if !desktop_codec_changed && !desktop_refresh_changed {
+                            controller.set_codec_preference(codec);
+                            immersive = ImmersiveTarget {
+                                eye_width,
+                                eye_height,
+                                refresh_millihz,
+                                bitrate_bps,
+                                codec,
+                            };
+                            let _ = reply.send(Ok(None));
+                            continue;
+                        }
                         let res = apply_reconfigure(
                             &mut session,
                             &controller,
@@ -1945,8 +2118,17 @@ fn run_frame_host_worker(
                             FrameId::new(next_frame_num),
                             config.standalone_preconfirmed,
                             StreamContent::Desktop { source_id },
+                            target_codec,
                         );
                         if res.is_ok() {
+                            controller.set_codec_preference(codec);
+                            immersive = ImmersiveTarget {
+                                eye_width,
+                                eye_height,
+                                refresh_millihz,
+                                bitrate_bps,
+                                codec,
+                            };
                             mode = HostMode::Desktop {
                                 source_id,
                                 stream,
@@ -1957,8 +2139,9 @@ fn run_frame_host_worker(
                             desktop_dirty = true;
                             mailbox.request_idr();
                             session.set_sampling(SamplingFilter::Bypass, drs.quality, 0);
+                            session.set_explicit_sharpness(0);
                         }
-                        let _ = reply.send(res);
+                        let _ = reply.send(res.map(Some));
                         continue;
                     }
                     let next_fid = FrameId::new(next_frame_num);
@@ -1973,8 +2156,17 @@ fn run_frame_host_worker(
                         next_fid,
                         config.standalone_preconfirmed,
                         StreamContent::Immersive,
+                        target_codec,
                     );
                     if res.is_ok() {
+                        controller.set_codec_preference(codec);
+                        immersive = ImmersiveTarget {
+                            eye_width,
+                            eye_height,
+                            refresh_millihz,
+                            bitrate_bps,
+                            codec,
+                        };
                         synced_refresh_millihz = effective_refresh;
                         last_published_frame = None;
                         mailbox.request_idr();
@@ -1995,7 +2187,7 @@ fn run_frame_host_worker(
                             guard.drs = Some(drs.telemetry.snapshot());
                         }
                     }
-                    let _ = reply.send(res);
+                    let _ = reply.send(res.map(Some));
                 }
                 HostCommand::SetBitrate { bitrate_bps, reply } => {
                     immersive.bitrate_bps = bitrate_bps;
@@ -2077,6 +2269,13 @@ fn run_frame_host_worker(
                     );
                     let _ = reply.send(Ok(fb));
                 }
+                HostCommand::SetSharpness { percent, reply } => {
+                    drs.explicit_sharpness_percent = percent.min(100);
+                    if !matches!(mode, HostMode::Desktop { .. }) {
+                        session.set_explicit_sharpness(drs.explicit_sharpness_percent);
+                    }
+                    let _ = reply.send(Ok(()));
+                }
                 HostCommand::SswRecord { action, reply } => {
                     let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
                     let _ = reply.send(handle_ssw_record(&mut ssw_recorder, action, refresh_hz));
@@ -2087,60 +2286,65 @@ fn run_frame_host_worker(
         if matches!(mode, HostMode::Desktop { .. }) {
             // DRS commands above may have set CAS; the desktop stays 1:1.
             session.set_sampling(SamplingFilter::Bypass, drs.quality, 0);
+            session.set_explicit_sharpness(0);
         }
 
         // Synchronize encoder codec & negotiated headset refresh rate (`FX-4`)
         // before evaluating Desktop mode so desktop streams inherit the clamped rate.
-        let desired_cfg = controller.active_config();
-        if let Ok(target_codec) = vaapi_codec_for(desired_cfg.codec) {
-            let codec_changed = target_codec != session.codec();
-            let refresh_changed = desired_cfg.refresh_millihz != synced_refresh_millihz;
-            if codec_changed || refresh_changed {
-                let sbs_w = desired_cfg.eye_width.saturating_mul(2);
-                let fps = desired_cfg.fps_num();
-                if let Err(err) = session.reconfigure_with_codec(
-                    target_codec,
-                    sbs_w,
-                    desired_cfg.eye_height,
-                    fps,
-                    desired_cfg.bitrate_bps,
-                ) {
-                    eprintln!("snail-server: encoder codec/refresh sync failed: {err}");
-                } else {
-                    synced_refresh_millihz = desired_cfg.refresh_millihz;
-                    if let HostMode::Desktop {
-                        source_id, stream, ..
-                    } = mode
-                    {
-                        mode = HostMode::Desktop {
-                            source_id,
-                            stream,
-                            refresh_millihz: desired_cfg.refresh_millihz,
-                        };
-                    } else {
-                        let _ = drs.rebase(
-                            desired_cfg.eye_width,
-                            desired_cfg.eye_height,
-                            desired_cfg.refresh_millihz,
-                            false,
-                            &controller,
-                        );
-                    }
-                    if let Some(active_conn) = conn.as_ref() {
-                        let fb = controller.current_feedback(0, dropped_late_frames);
-                        let _ = send_feedback_with_retry(active_conn, fb);
-                    }
-                    last_published_frame = None;
-                    mailbox.request_idr();
-                    eprintln!(
-                        "snail-server: encoder synced to {:?} {}x{}@{}fps ({} mHz, profile={})",
-                        session.codec(),
+        // Skip while a `StreamStart` is awaiting `StreamReady` so we never revert or
+        // double-teardown an in-flight reconfiguration.
+        if !controller.has_pending_reconfigure() {
+            let desired_cfg = controller.active_config();
+            if let Ok(target_codec) = vaapi_codec_for(desired_cfg.codec) {
+                let codec_changed = target_codec != session.codec();
+                let refresh_changed = desired_cfg.refresh_millihz != synced_refresh_millihz;
+                if codec_changed || refresh_changed {
+                    let sbs_w = desired_cfg.eye_width.saturating_mul(2);
+                    let fps = desired_cfg.fps_num();
+                    if let Err(err) = session.reconfigure_with_codec(
+                        target_codec,
                         sbs_w,
                         desired_cfg.eye_height,
                         fps,
-                        desired_cfg.refresh_millihz,
-                        session.profile_name(),
-                    );
+                        desired_cfg.bitrate_bps,
+                    ) {
+                        eprintln!("snail-server: encoder codec/refresh sync failed: {err}");
+                    } else {
+                        synced_refresh_millihz = desired_cfg.refresh_millihz;
+                        if let HostMode::Desktop {
+                            source_id, stream, ..
+                        } = mode
+                        {
+                            mode = HostMode::Desktop {
+                                source_id,
+                                stream,
+                                refresh_millihz: desired_cfg.refresh_millihz,
+                            };
+                        } else {
+                            let _ = drs.rebase(
+                                desired_cfg.eye_width,
+                                desired_cfg.eye_height,
+                                desired_cfg.refresh_millihz,
+                                false,
+                                &controller,
+                            );
+                        }
+                        if let Some(active_conn) = conn.as_ref() {
+                            let fb = controller.current_feedback(0, dropped_late_frames);
+                            let _ = send_feedback_with_retry(active_conn, fb);
+                        }
+                        last_published_frame = None;
+                        mailbox.request_idr();
+                        eprintln!(
+                            "snail-server: encoder synced to {:?} {}x{}@{}fps ({} mHz, profile={})",
+                            session.codec(),
+                            sbs_w,
+                            desired_cfg.eye_height,
+                            fps,
+                            desired_cfg.refresh_millihz,
+                            session.profile_name(),
+                        );
+                    }
                 }
             }
         }
@@ -2272,11 +2476,21 @@ fn run_frame_host_worker(
                 (_, Some((source_id, (width, height), bitrate_kbps)))
                     if layer_retry_after.is_none_or(|at| Instant::now() >= at) =>
                 {
+                    let codec_switched = layer
+                        .as_ref()
+                        .is_some_and(|enc| enc.config().codec != active_codec);
                     if layer.take().is_some() {
                         layer_dirty = false;
                         layer_idr = false;
                         layer_encode_errors = 0;
                         desktop_config.link.set_layer(None);
+                        if codec_switched {
+                            // Give Quest time to process DesktopLayerStop and release
+                            // the previous AMediaCodec before opening a new one.
+                            layer_retry_after = Some(Instant::now() + Duration::from_millis(120));
+                            comp_state.dirty = true;
+                            continue;
+                        }
                     }
                     if let Some(spec) = wanted_spec {
                         if !layer_opener.is_opening(spec) {
@@ -2372,6 +2586,9 @@ fn run_frame_host_worker(
                     ),
                 };
                 let effective_refresh = controller.effective_refresh_millihz(refresh_millihz);
+                let switch_codec = controller
+                    .resolve_codec_preference(immersive.codec)
+                    .unwrap_or_else(|_| controller.active_config().codec);
                 match apply_reconfigure(
                     &mut session,
                     &controller,
@@ -2382,6 +2599,7 @@ fn run_frame_host_worker(
                     FrameId::new(next_frame_num),
                     config.standalone_preconfirmed,
                     content,
+                    switch_codec,
                 ) {
                     Ok(_) => {
                         eprintln!(
@@ -2409,6 +2627,7 @@ fn run_frame_host_worker(
                             matches!(mode, HostMode::Desktop { .. }) && last_desktop.is_some();
                         if matches!(mode, HostMode::Desktop { .. }) {
                             session.set_sampling(SamplingFilter::Bypass, drs.quality, 0);
+                            session.set_explicit_sharpness(0);
                         } else {
                             let _ = drs.rebase(
                                 eye_width,
@@ -2877,6 +3096,7 @@ fn run_frame_host_worker(
                                 // frame (including a priming frame):
                                 // never use it as `prev`.
                                 ssw.chain.clear();
+                                ssw.stats.unpublished += 1;
                             }
                             if let Ok(mut guard) = report.lock() {
                                 guard.ssw = ssw.stats;
@@ -3110,12 +3330,14 @@ impl HostSsw {
             let config = EstimatorConfig {
                 scan: Scan::Parallel,
                 ..EstimatorConfig::default()
-            };
+            }
+            .fitting(2, eye_w, eye_h);
             match GpuMotionEstimator::new(gpu, &[eye(left_fov_tan), eye(right_fov_tan)], config) {
                 Ok(estimator) => {
                     self.estimator = Some(estimator);
                     self.extent = extent;
                     self.optics_rev = optics_rev;
+                    self.failed_at = None;
                 }
                 Err(error) => {
                     self.fail(extent, &error.to_string());
@@ -3287,13 +3509,26 @@ fn apply_reconfigure(
     initial_frame_id: FrameId,
     confirm_immediately: bool,
     content: StreamContent,
+    codec: CodecId,
 ) -> Result<StreamStart, String> {
     let sbs_w = eye_width
         .checked_mul(2)
         .ok_or_else(|| "SBS width overflow".to_string())?;
     let effective_refresh = controller.effective_refresh_millihz(refresh_millihz);
     let fps = (effective_refresh / 1_000).max(30);
-    let target_codec = vaapi_codec_for(controller.active_config().codec)?;
+    let target_codec = vaapi_codec_for(codec)?;
+    // Validate wire configuration before touching the GPU encoder.
+    let _ = DynamicStreamConfig {
+        stream_id: StreamId::new(1).ok_or_else(|| "invalid StreamId".to_string())?,
+        config_revision: 1,
+        eye_width,
+        eye_height,
+        refresh_millihz: effective_refresh,
+        bitrate_bps,
+        codec,
+        content,
+    }
+    .protocol_configuration()?;
     session.reconfigure_with_codec(target_codec, sbs_w, eye_height, fps, bitrate_bps)?;
     eprintln!(
         "snail-server: encoder {:?} reconfigured {}x{}@{}fps bitrate={}Mbps (profile={})",
@@ -3312,6 +3547,7 @@ fn apply_reconfigure(
         initial_frame_id,
         confirm_immediately,
         content,
+        codec,
     )?;
     Ok(start)
 }
@@ -3914,37 +4150,55 @@ mod tests {
         // 3s startup warmup at 72 Hz = 216 overloaded/loading frames must not downscale.
         for _ in 0..216 {
             let sample = DrsBudgetSample::new(budget_ns * 2, true);
-            if filter.accept(&mut ctrl, sample, Some(budget_ns)) {
+            if filter.accept(&mut ctrl, sample, sample.work_ns, Some(budget_ns)) {
                 let _ = ctrl.observe(sample);
             }
         }
         assert_eq!(ctrl.current_scale().get(), 1_000);
 
-        // One overload window, followed by a >3x budget loading stall, discards streaks.
+        // One overload window, followed by a loading stall, discards streaks.
         for _ in 0..drs_cfg.window_frames {
             let sample = DrsBudgetSample::new((budget_ns * 95) / 100, false);
-            assert!(filter.accept(&mut ctrl, sample, Some(budget_ns)));
+            assert!(filter.accept(&mut ctrl, sample, sample.work_ns, Some(budget_ns)));
             let _ = ctrl.observe(sample);
         }
         let stall = DrsBudgetSample::new(budget_ns * 4, true);
-        assert!(!filter.accept(&mut ctrl, stall, Some(budget_ns * 4)));
+        assert!(!filter.accept(&mut ctrl, stall, stall.work_ns, Some(200_000_000)));
         for _ in 0..drs_cfg.window_frames {
-            assert!(!filter.accept(
-                &mut ctrl,
-                DrsBudgetSample::new((budget_ns * 95) / 100, false),
-                Some(budget_ns)
-            ));
+            let sample = DrsBudgetSample::new((budget_ns * 95) / 100, false);
+            assert!(!filter.accept(&mut ctrl, sample, sample.work_ns, Some(budget_ns)));
         }
         assert_eq!(ctrl.current_scale().get(), 1_000);
 
-        // Sustained genuine GPU saturation after settle steps down 1000 -> 850 -> 700 and holds at 700‰.
+        // Sustained genuine GPU saturation after settle steps down 1000 -> 850 -> 700 and holds
+        // at 700‰, also when every frame takes several refreshes (a GPU capped at 64 W).
         for _ in 0..(drs_cfg.window_frames * 20) {
-            let sample = DrsBudgetSample::new((budget_ns * 105) / 100, false);
-            if filter.accept(&mut ctrl, sample, Some(budget_ns)) {
+            let sample = DrsBudgetSample::new(budget_ns * 5, true);
+            if filter.accept(&mut ctrl, sample, sample.work_ns, Some(budget_ns * 5)) {
                 let _ = ctrl.observe(sample);
             }
         }
         assert_eq!(ctrl.current_scale().get(), 700);
+    }
+
+    #[test]
+    fn drs_sample_filter_classifies_locked_half_stalls_using_raw_work_ns() {
+        let drs_cfg = AutoDrsConfig::for_refresh_rate_millihz(72_000).unwrap();
+        let mut ctrl = AutoDrsController::new(drs_cfg).unwrap();
+        let mut filter = DrsSampleFilter::for_refresh_rate_millihz(72_000);
+        let budget_ns = drs_cfg.frame_budget_ns;
+
+        for _ in 0..216 {
+            let sample = DrsBudgetSample::new(budget_ns / 2, false);
+            let _ = filter.accept(&mut ctrl, sample, sample.work_ns, Some(budget_ns));
+        }
+
+        // In locked_half, raw_work_ns = 180 ms exceeds STALL_GAP_NS (150 ms) even though
+        // drs_work_ns = 90 ms is below STALL_GAP_NS. With inter_frame_gap_ns = None,
+        // DrsSampleFilter must still treat it as a stall like SswPacing.
+        let raw_work_ns = 180_000_000;
+        let halved_sample = DrsBudgetSample::new(raw_work_ns / 2, true);
+        assert!(!filter.accept(&mut ctrl, halved_sample, raw_work_ns, None));
     }
 
     #[test]
@@ -3973,10 +4227,12 @@ mod tests {
         // Drive Auto-DRS down to the 700‰ floor under sustained overload.
         for _ in 0..(cfg.window_frames * 20) {
             let sample = DrsBudgetSample::new((budget_ns * 105) / 100, false);
-            if drs
-                .sample_filter
-                .accept(&mut drs.controller, sample, Some(budget_ns))
-            {
+            if drs.sample_filter.accept(
+                &mut drs.controller,
+                sample,
+                sample.work_ns,
+                Some(budget_ns),
+            ) {
                 let _ = drs.controller.observe(sample);
             }
         }
@@ -4007,10 +4263,12 @@ mod tests {
         let _ = drs.set_auto_enabled(true).expect("re-enable Auto-DRS");
         for _ in 0..(cfg.window_frames * 20) {
             let sample = DrsBudgetSample::new((budget_ns * 105) / 100, false);
-            if drs
-                .sample_filter
-                .accept(&mut drs.controller, sample, Some(budget_ns))
-            {
+            if drs.sample_filter.accept(
+                &mut drs.controller,
+                sample,
+                sample.work_ns,
+                Some(budget_ns),
+            ) {
                 let _ = drs.controller.observe(sample);
             }
         }
@@ -4510,6 +4768,7 @@ mod tests {
                 FrameId::new(10),
                 false,
                 StreamContent::Desktop { source_id: 1 },
+                CodecId::AVC,
             )
             .unwrap();
         assert_eq!(desk_cfg.refresh_millihz, 72_000);
@@ -4522,6 +4781,7 @@ mod tests {
                 FrameId::new(20),
                 false,
                 StreamContent::Immersive,
+                CodecId::AVC,
             )
             .unwrap();
         assert_eq!(imm_cfg.refresh_millihz, 72_000);
@@ -4680,5 +4940,89 @@ mod tests {
         let (found, fb) = lookup_render_pose(&local, 0, |s| slot.head_pose_by_sequence(s));
         assert!(!fb);
         assert_eq!(found.unwrap().head.pose, snail_core::Pose::IDENTITY);
+    }
+
+    #[test]
+    fn controller_resolves_codecs_and_clears_headset_session() {
+        let both = CodecSet::EMPTY.with(CodecId::AVC).with(CodecId::HEVC);
+        let avc_only = CodecSet::EMPTY.with(CodecId::AVC);
+        let ctrl = DynamicStreamController::new_with_codec(
+            SessionId::new(1),
+            1280,
+            1280,
+            90_000,
+            40_000_000,
+            CodecId::AVC,
+            both,
+        )
+        .unwrap();
+        // Without a connected headset, Auto resolves to HEVC when PC supports it.
+        assert_eq!(
+            ctrl.resolve_codec_preference(CodecPreference::Auto)
+                .unwrap(),
+            CodecId::HEVC
+        );
+
+        // Headset only supports AVC: Auto falls back to AVC, explicit HEVC rejects cleanly.
+        ctrl.set_headset_codecs(Some(avc_only));
+        assert_eq!(
+            ctrl.resolve_codec_preference(CodecPreference::Auto)
+                .unwrap(),
+            CodecId::AVC
+        );
+        assert!(ctrl
+            .resolve_codec_preference(CodecPreference::Hevc)
+            .is_err());
+
+        // Session teardown clears headset constraints.
+        ctrl.clear_headset_session();
+        assert_eq!(ctrl.headset_codecs(), None);
+        assert_eq!(
+            ctrl.resolve_codec_preference(CodecPreference::Hevc)
+                .unwrap(),
+            CodecId::HEVC
+        );
+    }
+
+    #[test]
+    fn controller_tracks_has_pending_reconfigure_across_reconfigure_and_ready() {
+        let both = CodecSet::EMPTY.with(CodecId::AVC).with(CodecId::HEVC);
+        let ctrl = DynamicStreamController::new_with_codec(
+            SessionId::new(1),
+            1280,
+            1280,
+            90_000,
+            40_000_000,
+            CodecId::HEVC,
+            both,
+        )
+        .unwrap();
+        assert!(!ctrl.has_pending_reconfigure());
+        assert!(ctrl.confirm_stream_ready(StreamReady {
+            sequence: Sequence::new(1),
+            stream_id: StreamId::new(1).unwrap(),
+            config_revision: 1,
+        }));
+        assert!(!ctrl.has_pending_reconfigure());
+
+        let (cfg, _start, _fb) = ctrl
+            .request_reconfigure_with_content(
+                1280,
+                1280,
+                90_000,
+                40_000_000,
+                FrameId::new(10),
+                false,
+                StreamContent::Immersive,
+                CodecId::AVC,
+            )
+            .unwrap();
+        assert!(ctrl.has_pending_reconfigure());
+        assert!(ctrl.confirm_stream_ready(StreamReady {
+            sequence: Sequence::new(cfg.config_revision),
+            stream_id: cfg.stream_id,
+            config_revision: cfg.config_revision,
+        }));
+        assert!(!ctrl.has_pending_reconfigure());
     }
 }

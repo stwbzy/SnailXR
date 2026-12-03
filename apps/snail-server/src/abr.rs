@@ -231,13 +231,7 @@ mod tests {
     use snail_core::{ClockDomain, TimestampNs};
     use snail_protocol::{Sequence, StreamId};
 
-    fn fb(
-        stream: u32,
-        seq: u32,
-        expected: u64,
-        shortfall: u64,
-        dropped: u64,
-    ) -> VideoFeedback {
+    fn fb(stream: u32, seq: u32, expected: u64, shortfall: u64, dropped: u64) -> VideoFeedback {
         VideoFeedback {
             sequence: Sequence::new(seq),
             stream_id: StreamId::new(stream).unwrap(),

@@ -14,7 +14,8 @@ SnailXR provides an end-to-end Linux-to-Quest PCVR pipeline:
 
 ## Download and install
 
-Pre-built alpha builds (Linux host tarball and Quest APK) are published on the
+Pre-built alpha builds (Linux host as an AppImage or a
+tarball, and Quest APK) are published on the
 [Releases](https://github.com/stwbzy/SnailXR/releases) page. Follow the
 [installation guide](tools/dist/INSTALL.md)
 ([español](tools/dist/INSTALL.es.md)). Tested only on Quest 3S, Intel Arc A750

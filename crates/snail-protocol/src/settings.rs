@@ -117,6 +117,10 @@ impl SettingId {
     /// Switch to SlimeVR when physical trackers appear (`Bool`, default on;
     /// never turns the estimator on; `Live`). `TRACKING_V1` only.
     pub const BODY_AUTO_REAL: Self = Self(39);
+    /// Explicit Contrast Adaptive Sharpening (CAS) strength in percent
+    /// (`U32`, 0..=100 in steps of 5, default 0; `Live`).
+    /// No capability bit: a PC that does not list it simply has no such row.
+    pub const SHARPNESS_PERCENT: Self = Self(40);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -587,5 +591,27 @@ mod tests {
         assert_eq!(SettingOutcome::from_wire(1, 0), None);
         assert_eq!(SettingOutcome::from_wire(0, 2), None);
         assert_eq!(SettingOutcome::from_wire(6, 0), None);
+    }
+
+    #[test]
+    fn sharpness_id_and_codec_restarts_stream_roundtrip() {
+        assert_eq!(SettingId::SHARPNESS_PERCENT.get(), 40);
+        let desc = SettingDescriptor {
+            id: SettingId::SHARPNESS_PERCENT,
+            value: SettingValue::U32(35),
+            range: SettingRange::U32 {
+                minimum: 0,
+                maximum: 100,
+                step: 5,
+            },
+            apply: SettingApply::Live,
+        };
+        assert_eq!(desc.id, SettingId::new(40).unwrap());
+        assert!(desc.range.contains(desc.value));
+        assert_eq!(SettingApply::RestartsStream as u8, 1);
+        assert_eq!(
+            SettingApply::from_wire(SettingApply::RestartsStream as u8),
+            Some(SettingApply::RestartsStream)
+        );
     }
 }

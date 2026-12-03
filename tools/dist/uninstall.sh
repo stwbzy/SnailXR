@@ -44,6 +44,24 @@ parse_arguments() {
     done
 }
 
+# SnailXR Server keeps the server running with its window closed.
+stop_app() {
+    local hub=$SX_DATA/current/bin/snailxr-hub
+    [ -x "$hub" ] || return 0
+    "$hub" ctl quit >/dev/null 2>&1 || return 0
+    for _ in $(seq 1 60); do
+        "$hub" ctl status >/dev/null 2>&1 || return 0
+        sleep 0.25
+    done
+    sx_warn "SnailXR Server is still running; close it"
+}
+
+remove_desktop() {
+    [ -f "$SX_MENU_ENTRY" ] && grep -q "$SX_MARKER" "$SX_MENU_ENTRY" || return 0
+    rm -f "$SX_MENU_ENTRY" "$SX_ICON_SVG" "$SX_ICON_PNG"
+    sx_info "Removed SnailXR Server from the applications menu"
+}
+
 remove_units() {
     local name unit removed=0
     for name in snailxr-capture.service snailxr.service; do
@@ -164,7 +182,7 @@ remove_commands() {
 
 remove_files() {
     if [ "$INCOMPLETE" -eq 0 ] && [ "$ROOT_INCOMPLETE" -eq 0 ]; then
-        rm -rf "$SX_DATA/versions"
+        rm -rf "$SX_DATA/versions" "$SX_DATA/staging"
         rm -f "$SX_DATA/current"
         rm -rf "$SX_STATE"
     else
@@ -193,7 +211,9 @@ main() {
         fi
         exit 0
     fi
+    stop_app
     remove_units
+    remove_desktop
     restore_openvr
     restore_flatpak_override
     remove_root_parts

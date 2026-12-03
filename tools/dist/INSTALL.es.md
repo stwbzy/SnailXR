@@ -3,7 +3,7 @@
 *[English version](INSTALL.md)*
 
 SnailXR transmite PCVR desde un PC con Linux a una Meta Quest por la red local. Tiene dos partes: el
-**lado PC** (este tarball) y la **app del visor** (un APK). Ninguna necesita Rust ni el código fuente.
+**lado PC** (un AppImage, o este tarball) y la **app del visor** (un APK). Ninguna necesita Rust ni el código fuente.
 
 ## Qué se ha probado
 
@@ -32,6 +32,30 @@ Se agradecen informes de otras configuraciones; incluye la salida de `snailxr-do
 
 ## 1. Instalar el lado PC
 
+### Con ventana (AppImage)
+
+Descarga `SnailXR_Server-<versión>-x86_64.AppImage` de la
+[página de releases](https://github.com/stwbzy/SnailXR/releases), hazlo ejecutable y ábrelo:
+
+```sh
+chmod +x SnailXR_Server-*-x86_64.AppImage
+./SnailXR_Server-*-x86_64.AppImage
+```
+
+Va por tres pasos: instalar SnailXR para tu usuario, dar los permisos que falten con una sola orden
+que copias y pegas en una terminal, y emparejar el visor (haz antes la sección 2). La app nunca pide
+la contraseña ni ejecuta nada como administrador.
+
+Instala lo mismo que el tarball de abajo, sin el servicio, y añade **SnailXR Server** al menú de
+aplicaciones. Después se puede borrar el AppImage. Para actualizar, abre el nuevo. Cerrar la ventana
+deja el servidor en marcha; *Este PC > Salir y detener* lo termina.
+
+- `Cannot mount AppImage`: instala `fuse3`, o añade `--appimage-extract-and-run`.
+- La ventana va lenta o se ve mal: ábrela con `SNAILXR_HUB_RENDERER=cpu`.
+- No la uses junto con `snailxr.service`: `systemctl --user disable --now snailxr`.
+
+### Con la terminal (tarball)
+
 Descarga `snailxr-<versión>-linux-x86_64.tar.gz` y su `.sha256` de la
 [página de releases](https://github.com/stwbzy/SnailXR/releases) y ejecuta:
 
@@ -48,6 +72,7 @@ cd snailxr-<versión>
 | --- | --- |
 | Programas y runtime OpenVR | `~/.local/share/snailxr/` |
 | Órdenes `snail-server`, `snailxr-doctor`, `snailxr-uninstall` | `~/.local/bin/` |
+| SnailXR Server en el menú de aplicaciones | `~/.local/share/applications/`, `~/.local/share/icons/` |
 | Servicio | `~/.config/systemd/user/snailxr.service` |
 | Registro OpenVR | `~/.config/openvr/openvrpaths.vrpath` (se guarda el fichero anterior) |
 
@@ -107,11 +132,11 @@ Usa el APK y el tarball del PC de la **misma release**.
 La primera vez hay que emparejar el visor con el PC. Así otros dispositivos de tu red no pueden
 conectarse.
 
-1. Arranca el servidor en el PC.
+1. Arranca el servidor en el PC (SnailXR Server lo arranca al abrirse).
 2. En el visor, el menú de SnailXR se abre solo cuando no hay ningún PC conectado (después: mantén
    **B** del mando derecho 3 segundos). Elige tu PC en *PCs en tu red*, o usa *IP manual*.
-3. El visor muestra *Emparejar con este PC* y el **PC muestra un código de 4 dígitos**: como
-   notificación de escritorio, en la terminal donde corre `snail-server serve` o, con el servicio, en
+3. El visor muestra *Emparejar con este PC* y el **PC muestra un código de 4 dígitos**: en
+   la ventana de SnailXR Server, como notificación de escritorio, en la terminal donde corre `snail-server serve` o, con el servicio, en
    el registro:
 
 ```sh

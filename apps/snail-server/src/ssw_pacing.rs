@@ -22,13 +22,28 @@ use snail_ssw::{LadderConfig, PacingController, SswMode, WindowLoad};
 /// Load window length in display refreshes (about a third of a second at 90 Hz).
 pub const LOAD_WINDOW_FRAMES: usize = 30;
 
+/// A longer gap between two game frames is a stall (world loading, shader
+/// compilation, a hitch), not the frame time of a busy GPU.
+///
+/// It is an absolute time on purpose (SSW-11). A multiple of the refresh
+/// budget (33 ms at 90 Hz) also discards every frame of a GPU that cannot
+/// cope, exactly when half rate is needed. `render_work_ns` cannot tell them
+/// apart either: it is wall time from `WaitGetPoses` to `Submit` and includes
+/// the game's own stalls.
+pub const STALL_GAP_NS: u64 = 150_000_000;
+
+/// Whether a frame with this render work, this long after the previous one,
+/// says nothing about the GPU load. Shared with Auto-DRS.
+pub fn is_stall(work_ns: u64, inter_frame_gap_ns: Option<u64>) -> bool {
+    work_ns > STALL_GAP_NS || inter_frame_gap_ns.is_some_and(|gap| gap > STALL_GAP_NS)
+}
+
 /// Pacing state of one frame host.
 #[derive(Debug)]
 pub struct SswPacing {
     controller: PacingController,
     refresh_millihz: u32,
     window: Vec<u64>,
-    window_loading: bool,
     divisor: u8,
 }
 
@@ -45,7 +60,6 @@ impl SswPacing {
             controller: PacingController::new(SswMode::Off, ladder(refresh_millihz, None)),
             refresh_millihz,
             window: Vec::with_capacity(LOAD_WINDOW_FRAMES),
-            window_loading: false,
             divisor: 1,
         }
     }
@@ -69,7 +83,6 @@ impl SswPacing {
             let mode = self.controller.mode();
             self.controller = PacingController::new(mode, ladder(refresh_millihz, None));
             self.window.clear();
-            self.window_loading = false;
             return self.update_divisor();
         }
         None
@@ -81,7 +94,6 @@ impl SswPacing {
         let mode = self.controller.mode();
         self.controller = PacingController::new(mode, ladder(self.refresh_millihz, None));
         self.window.clear();
-        self.window_loading = false;
         self.update_divisor()
     }
 
@@ -96,7 +108,6 @@ impl SswPacing {
         if mode != self.controller.mode() {
             self.controller.set_mode(mode);
             self.window.clear();
-            self.window_loading = false;
         }
         self.update_divisor()
     }
@@ -120,11 +131,12 @@ impl SswPacing {
         if self.controller.mode() != SswMode::Adaptive {
             return None;
         }
-        let budget = full_rate_budget_ns(self.refresh_millihz);
-        // World loads: gaps well beyond the paced frame time do not count.
-        if inter_frame_gap_ns.is_some_and(|gap| gap > budget * 3 * u64::from(self.divisor)) {
-            self.window_loading = true;
+        // Only the stalled frame is left out: an occasional hitch must not
+        // void the evidence of the other frames in its window.
+        if is_stall(work_ns, inter_frame_gap_ns) {
+            return None;
         }
+        let budget = full_rate_budget_ns(self.refresh_millihz);
         self.window.push(work_ns);
         // The ladder counts time in windows of `LOAD_WINDOW_FRAMES` display
         // refreshes; at half rate that is half as many game frames.
@@ -147,7 +159,7 @@ impl SswPacing {
             under_budget: p95 * 10 < paced_budget * 7,
             p95_work_ns: p95,
             drs_scale_mille: scale,
-            loading: std::mem::take(&mut self.window_loading),
+            loading: false,
         });
         self.update_divisor()
     }
@@ -235,7 +247,7 @@ mod tests {
         assert!(run(&mut pacing, 6_000_000, LOAD_WINDOW_FRAMES).is_empty());
         assert!(run(&mut pacing, 20_000_000, LOAD_WINDOW_FRAMES).is_empty());
         assert!(run(&mut pacing, 6_000_000, LOAD_WINDOW_FRAMES).is_empty());
-        // A world load: long gaps, the windows are ignored.
+        // A world load: long gaps, the frames are ignored.
         for _ in 0..LOAD_WINDOW_FRAMES * 6 {
             assert_eq!(
                 pacing.observe_frame(30_000_000, Some(200_000_000), None, (700, 1000)),
@@ -243,6 +255,24 @@ mod tests {
             );
         }
         assert_eq!(pacing.divisor(), 1);
+    }
+
+    #[test]
+    fn a_saturated_gpu_locks_even_with_frames_of_many_refreshes() {
+        // VRChat at 64 W: 40–80 ms per frame, with a 200 ms hitch now and then.
+        let mut pacing = SswPacing::new(HZ90);
+        pacing.set_mode(3, true);
+        let mut changes = Vec::new();
+        for i in 0..(LOAD_WINDOW_FRAMES as u64 * 4) {
+            let work = 38_000_000 + (i * 7 % 38) * 1_000_000;
+            let gap = if i % 20 == 19 {
+                200_000_000
+            } else {
+                work + 3_000_000
+            };
+            changes.extend(pacing.observe_frame(work, Some(gap), None, (700, 1000)));
+        }
+        assert_eq!(changes, [PacingChange { divisor: 2 }]);
     }
 
     #[test]
@@ -274,10 +304,10 @@ mod tests {
     }
 
     #[test]
-    fn client_connect_resets_adaptive_and_mode_change_clears_loading() {
+    fn client_connect_resets_adaptive_and_mode_change_keeps_working_after_a_stall() {
         let mut pacing = SswPacing::new(HZ90);
         pacing.set_mode(3, true);
-        // Poison loading on a partial window, then reset via set_mode.
+        // A stall on a partial window, then reset via set_mode.
         assert_eq!(
             pacing.observe_frame(30_000_000, Some(200_000_000), None, (700, 1000)),
             None
@@ -286,7 +316,10 @@ mod tests {
         assert_eq!(pacing.on_client_connected(), None);
         assert_eq!(pacing.divisor(), 2);
         pacing.set_mode(3, true);
-        assert_eq!(run(&mut pacing, 14_000_000, LOAD_WINDOW_FRAMES * 3), [PacingChange { divisor: 2 }]);
+        assert_eq!(
+            run(&mut pacing, 14_000_000, LOAD_WINDOW_FRAMES * 3),
+            [PacingChange { divisor: 2 }]
+        );
         assert_eq!(
             pacing.on_client_connected(),
             Some(PacingChange { divisor: 1 })

@@ -169,7 +169,11 @@ struct Face {
 
 impl Face {
     fn parse(family: Family, weight: Weight) -> Result<Self, FontError> {
-        let font = Font::parse(family.ttf(weight))?;
+        Self::from_ttf(family.ttf(weight))
+    }
+
+    fn from_ttf(bytes: &'static [u8]) -> Result<Self, FontError> {
+        let font = Font::parse(bytes)?;
         let metrics = font.metrics();
         let ratio = f32::from(metrics.cap_height) / f32::from(metrics.units_per_em);
         let scale = if ratio > 0.0 {
@@ -324,6 +328,18 @@ impl Fonts {
                 Face::parse(set.display, Weight::Medium)?,
                 Face::parse(set.display, Weight::Bold)?,
             ],
+            cache: BTreeMap::new(),
+            digit_cells: BTreeMap::new(),
+        })
+    }
+
+    /// One font for every weight and typeface, for a program that brings its own (the desktop
+    /// app's monospace). [`Self::set`] keeps the default.
+    pub fn from_ttf(bytes: &'static [u8]) -> Result<Self, FontError> {
+        let face = Face::from_ttf(bytes)?;
+        Ok(Self {
+            set: FontSet::default(),
+            faces: [face.clone(), face.clone(), face.clone(), face],
             cache: BTreeMap::new(),
             digit_cells: BTreeMap::new(),
         })

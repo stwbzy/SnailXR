@@ -19,6 +19,8 @@ names="$(
     {
         external -p snail-server -p snail-capture -p snail-vrclient --target x86_64-unknown-linux-gnu
         external -p snail-quest --target aarch64-linux-android
+        # SnailXR Server vive en su propio workspace (ADR-0014).
+        external --manifest-path apps/snailxr-hub/Cargo.toml --target x86_64-unknown-linux-gnu
     } | sort -u
 )"
 [[ -n "$names" ]] || { echo "cargo tree no devolvió dependencias" >&2; exit 1; }

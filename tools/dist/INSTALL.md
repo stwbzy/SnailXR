@@ -3,7 +3,7 @@
 *[Versión en español](INSTALL.es.md)*
 
 SnailXR streams PCVR from a Linux PC to a Meta Quest over your local network. There are two parts:
-the **PC side** (this tarball) and the **headset app** (an APK). Neither needs Rust or the source code.
+the **PC side** (an AppImage, or this tarball) and the **headset app** (an APK). Neither needs Rust or the source code.
 
 ## What has been tested
 
@@ -33,6 +33,30 @@ Reports from other setups are welcome; include the output of `snailxr-doctor`.
 
 ## 1. Install the PC side
 
+### With a window (AppImage)
+
+Download `SnailXR_Server-<version>-x86_64.AppImage` from the
+[releases page](https://github.com/stwbzy/SnailXR/releases), make it executable and open it:
+
+```sh
+chmod +x SnailXR_Server-*-x86_64.AppImage
+./SnailXR_Server-*-x86_64.AppImage
+```
+
+It goes by three steps: install SnailXR for your user, give the missing permissions with one command
+that you copy and paste in a terminal, and pair the headset (do section 2 first). The app never asks
+for your password nor runs anything as administrator.
+
+It installs the same as the tarball below, without the service, and adds **SnailXR Server** to the
+applications menu. The AppImage can be deleted afterwards. To update, open the new one. Closing the
+window leaves the server running; *This PC > Quit and stop* ends it.
+
+- `Cannot mount AppImage`: install `fuse3`, or add `--appimage-extract-and-run`.
+- The window is slow or drawn wrong: start it with `SNAILXR_HUB_RENDERER=cpu`.
+- Do not use it together with `snailxr.service`: `systemctl --user disable --now snailxr`.
+
+### With the terminal (tarball)
+
 Download `snailxr-<version>-linux-x86_64.tar.gz` and its `.sha256` from the
 [releases page](https://github.com/stwbzy/SnailXR/releases), then:
 
@@ -49,6 +73,7 @@ Do **not** use `sudo`. The installer works only inside your home directory:
 | --- | --- |
 | Programs and OpenVR runtime | `~/.local/share/snailxr/` |
 | Commands `snail-server`, `snailxr-doctor`, `snailxr-uninstall` | `~/.local/bin/` |
+| SnailXR Server in the applications menu | `~/.local/share/applications/`, `~/.local/share/icons/` |
 | Service | `~/.config/systemd/user/snailxr.service` |
 | OpenVR registration | `~/.config/openvr/openvrpaths.vrpath` (the previous file is saved) |
 
@@ -106,10 +131,11 @@ Use the APK and the PC tarball of the **same release**.
 The first time, the headset has to be paired with the PC. This stops other devices on your network
 from connecting.
 
-1. Start the server on the PC.
+1. Start the server on the PC (SnailXR Server does when it opens).
 2. In the headset, the SnailXR menu opens by itself when no PC is connected (later: hold **B** on the
    right controller for 3 seconds). Choose your PC under *PCs on your network*, or use *Manual IP*.
-3. The headset shows *Pair with this PC* and the **PC shows a 4-digit code**: as a desktop
+3. The headset shows *Pair with this PC* and the **PC shows a 4-digit code**: in the
+   window of SnailXR Server, as a desktop
    notification, in the terminal where `snail-server serve` runs, or, with the service, in the log:
 
 ```sh

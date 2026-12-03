@@ -39,7 +39,8 @@ pub struct EstimatorConfig {
     pub quant: u8,
     /// Encoded pixels per input pixel (1, or 2 for the ½-res luma).
     pub plane_scale: u8,
-    /// Pyramid levels, 1..=4.
+    /// Pyramid levels, 1..=4. The fourth one (SSW-13) reaches the motion of
+    /// intervals over ~60 ms, at +0.4 ms on an A750.
     pub levels: u8,
     /// Alternating-direction 3DRS passes per level.
     pub passes: u8,
@@ -55,6 +56,13 @@ pub struct EstimatorConfig {
     pub confidence_residual: [f32; 3],
     /// Blocks whose standard deviation is below this are "flat" (confidence 1 at most).
     pub flat_stddev: f32,
+    /// A static block is "sharp" (text, menu lines) when its mean second
+    /// difference is above this fraction of its texture.
+    pub sharp_detail: f32,
+    /// Sharp static blocks have confidence 3 up to a residual of this fraction
+    /// of their texture: pre-warping blurs fine text, so its residual is high
+    /// even when nothing moved.
+    pub sharp_residual: f32,
     /// Blocks with more than this fraction of pixels outside the previous view get confidence 0.
     pub max_invalid_fraction: f32,
     /// Mean motion-compensated residual above which the frame is always a
@@ -82,7 +90,7 @@ impl Default for EstimatorConfig {
             block_px: 16,
             quant: 2,
             plane_scale: 2,
-            levels: 3,
+            levels: 4,
             passes: 2,
             coarse_search_radius: 4,
             min_window: 4,
@@ -90,6 +98,8 @@ impl Default for EstimatorConfig {
             penalty_update: 1.0,
             confidence_residual: [3.0, 8.0, 20.0],
             flat_stddev: 2.0,
+            sharp_detail: 0.4,
+            sharp_residual: 0.45,
             max_invalid_fraction: 0.25,
             scene_cut_residual: 30.0,
             scene_cut_relative: 0.4,
@@ -98,6 +108,32 @@ impl Default for EstimatorConfig {
             zero_border: true,
             scan: Scan::Sequential,
         }
+    }
+}
+
+impl EstimatorConfig {
+    /// The same configuration for `eyes` eyes of `width × height` input pixels: widening
+    /// `block_px` progressively (16, then 32) if the field would not fit on the wire with smaller
+    /// ones (RFC-0007 §2.1). That happens from about 1 824 × 2 048 encoded pixels per eye.
+    #[must_use]
+    pub fn fitting(mut self, eyes: u8, width: usize, height: usize) -> Self {
+        let scale = usize::from(self.plane_scale);
+        let (Some(encoded_w), Some(encoded_h)) =
+            (width.checked_mul(scale), height.checked_mul(scale))
+        else {
+            return self;
+        };
+        let fits =
+            |block| FieldShape::covering(eyes, encoded_w, encoded_h, block, self.quant).is_ok();
+        if !fits(self.block_px) {
+            for candidate in [16, 32] {
+                if candidate > self.block_px && fits(candidate) {
+                    self.block_px = candidate;
+                    break;
+                }
+            }
+        }
+        self
     }
 }
 
@@ -221,7 +257,9 @@ pub fn estimate(
 pub struct EyeRaw {
     /// Median-filtered vectors, qpel of the input plane, row-major blocks.
     pub vectors: Vec<[i32; 2]>,
-    /// Confidence 0..=3 per block.
+    /// Confidence 0..=3 per block. On static blocks 3 also means sharp
+    /// detail (text) and 2 is the most anything else gets; see
+    /// [`crate::warp::anchor_mask`].
     pub confidence: Vec<u8>,
     /// Mean motion-compensated residual over the blocks.
     pub mean_residual: f32,
@@ -409,6 +447,7 @@ fn estimate_eye(
             let Some((x0, y0, x1, y1)) = win else {
                 continue;
             };
+            let texture = stddev(cur, (x0, y0, x1, y1));
             let residual = cost(cur, prev, (x0, y0, x1, y1), qpel_at_level(vectors[i], 0));
             residual_sum += f64::from(residual);
             let invalid = (y0..y1)
@@ -426,10 +465,18 @@ fn estimate_eye(
             } else {
                 0
             };
-            let texture = stddev(cur, (x0, y0, x1, y1));
             texture_sum += f64::from(texture);
             if c > 1 && texture < config.flat_stddev {
                 c = 1;
+            }
+            if vectors[i] == [0, 0] {
+                let sharp = texture >= config.flat_stddev
+                    && second_difference(cur, (x0, y0, x1, y1)) > config.sharp_detail * texture;
+                if sharp && residual <= t3.max(config.sharp_residual * texture) {
+                    c = 3;
+                } else {
+                    c = c.min(2);
+                }
             }
             if invalid > config.max_invalid_fraction {
                 c = 0;
@@ -511,6 +558,24 @@ fn stddev(plane: &Plane, win: (usize, usize, usize, usize)) -> f32 {
     }
     let m = s / n;
     (s2 / n - m * m).max(0.0).sqrt()
+}
+
+/// Mean of the horizontal and vertical `|2c − a − b|` of a window (edge
+/// pixels repeat): large on thin strokes, small on smooth shading.
+fn second_difference(plane: &Plane, win: (usize, usize, usize, usize)) -> f32 {
+    let (x0, y0, x1, y1) = win;
+    let v = plane.view();
+    let (right, bottom) = (plane.width() - 1, plane.height() - 1);
+    let mut sum = 0i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = |x: usize, y: usize| i32::from(v.at(x, y));
+            let c = 2 * at(x, y);
+            sum += (c - at(x.saturating_sub(1), y) - at((x + 1).min(right), y)).abs();
+            sum += (c - at(x, y.saturating_sub(1)) - at(x, (y + 1).min(bottom))).abs();
+        }
+    }
+    sum as f32 / (2 * (x1 - x0) * (y1 - y0)) as f32
 }
 
 fn exhaustive(
@@ -814,6 +879,31 @@ mod tests {
     }
 
     #[test]
+    fn eyes_too_big_for_the_wire_get_32_px_blocks() {
+        let block = |encoded_w: usize, encoded_h: usize| {
+            let config = EstimatorConfig::default().fitting(2, encoded_w / 2, encoded_h / 2);
+            let shape = FieldShape::covering(2, encoded_w, encoded_h, config.block_px, 2);
+            assert!(shape.is_ok(), "{encoded_w}x{encoded_h}");
+            config.block_px
+        };
+        assert_eq!(block(1280, 1440), 16);
+        assert_eq!(block(1600, 1792), 16);
+        assert_eq!(block(1832, 1920), 16);
+        // 114 x 128 blocks of 16 px: 65 664 bytes, 128 more than the limit.
+        assert!(FieldShape::covering(2, 1824, 2048, 16, 2).is_err());
+        assert_eq!(block(1824, 2048), 32);
+        assert_eq!(block(2064, 2208), 32);
+        assert_eq!(block(3072, 3232), 32);
+        // An 8-px block request steps to 16 px before jumping to 32 px.
+        let from_eight = EstimatorConfig {
+            block_px: 8,
+            ..EstimatorConfig::default()
+        }
+        .fitting(2, 1280 / 2, 1440 / 2);
+        assert_eq!(from_eight.block_px, 16);
+    }
+
+    #[test]
     fn uniform_translation_is_recovered_with_sub_pixel_precision() {
         for (scan, shift) in [Scan::Sequential, Scan::Parallel]
             .into_iter()
@@ -993,11 +1083,15 @@ mod tests {
     #[test]
     fn unrelated_textures_are_a_cut_relative_to_their_contrast() {
         // Two unrelated textures of the same statistics: block matching still
-        // finds partial matches (residual ~20, below the absolute 30), but far
-        // above what a real match leaves relative to the block texture.
+        // finds partial matches (residual 20–30, around the absolute bound),
+        // but far above what a real match leaves relative to the block
+        // texture. Without the absolute bound only the relative rule decides.
         let prev = textured(96, 80, [0.0, 0.0], 3);
         let cut = textured(96, 80, [0.0, 0.0], 555);
-        let config = EstimatorConfig::default();
+        let config = EstimatorConfig {
+            scene_cut_residual: f32::INFINITY,
+            ..EstimatorConfig::default()
+        };
         let est = estimate(
             &[eye(&prev, &cut)],
             Quat::IDENTITY,
@@ -1006,7 +1100,6 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(est.mean_residual < config.scene_cut_residual);
         assert!(
             est.scene_cut,
             "residual {} texture {}",

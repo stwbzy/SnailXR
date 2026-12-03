@@ -5,8 +5,9 @@
 //! audio capabilities, without an encoder, a capture helper or a host audio
 //! runtime.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,9 +30,9 @@ use snail_protocol::{
 use snail_server::control::{settings_link, ControlApplier, ServerSettings, StreamControl};
 use snail_server::streamers::{ClipService, StreamersLink};
 use snail_server::{
-    DesktopLink, DesktopSource, DynamicStreamController, LiveTrackingSink, LiveVideoMailbox,
-    M7SyntheticServer, PairingGate, SyntheticBoundEndpoints, SyntheticServerConfig,
-    SyntheticServerReport, VideoSourceProfile,
+    DesktopLink, DesktopSource, DynamicStreamController, Events, LiveTrackingSink,
+    LiveVideoMailbox, M7SyntheticServer, PairingGate, SyntheticBoundEndpoints,
+    SyntheticServerConfig, SyntheticServerReport, VideoSourceProfile,
 };
 use snail_transport::{ControlReceiveOutcome, ControlSendOutcome, TcpControlStream};
 
@@ -80,9 +81,17 @@ fn loopback() -> SocketAddr {
 struct Stream(Vec<String>);
 
 impl StreamControl for Stream {
-    fn restart_stream(&mut self, w: u32, h: u32, mhz: u32, bps: u32) -> Result<(), String> {
-        self.0.push(format!("restart {w}x{h}@{mhz} {bps}"));
-        Ok(())
+    fn restart_stream(
+        &mut self,
+        w: u32,
+        h: u32,
+        mhz: u32,
+        bps: u32,
+        codec: snail_server::control::CodecPreference,
+    ) -> Result<bool, String> {
+        self.0
+            .push(format!("restart {w}x{h}@{mhz} {bps} {}", codec.name()));
+        Ok(true)
     }
     fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
         self.0.push(format!("bitrate {bps}"));
@@ -93,6 +102,9 @@ impl StreamControl for Stream {
         Ok(())
     }
     fn set_resample(&mut self, _: snail_server::ResampleQuality) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_sharpness(&mut self, _: u8) -> Result<(), String> {
         Ok(())
     }
     fn set_drs_bounds(&mut self, _: u16, _: u16) -> Result<(), String> {
@@ -127,6 +139,7 @@ struct Server {
     endpoints: SyntheticBoundEndpoints,
     directory: PathBuf,
     codes: Arc<Mutex<Vec<String>>>,
+    events: Events,
     desktop: Arc<DesktopLink>,
     controller: Arc<DynamicStreamController>,
     session_active: Arc<AtomicBool>,
@@ -153,12 +166,14 @@ impl Server {
         config.handshake_timeout = Duration::from_secs(3);
         config.peer_timeout = Duration::from_secs(10);
 
+        let events = Events::new();
         let codes = Arc::new(Mutex::new(Vec::new()));
         let shown = Arc::clone(&codes);
         let gate = PairingGate::new(SERVER_ID, directory.join("paired_headsets"))
             .allow_unpaired(allow_unpaired)
             // Instead of stderr and notify-send.
-            .with_announcer(move |notice| shown.lock().unwrap().push(notice.code.to_owned()));
+            .with_announcer(move |notice| shown.lock().unwrap().push(notice.code.to_owned()))
+            .with_events(events.clone());
 
         let desktop = Arc::new(DesktopLink::default());
         let monitor = |id, name: &str| DesktopSource {
@@ -179,6 +194,7 @@ impl Server {
             .with_streamers(streamers)
             .with_audio_capabilities(true, true)
             .with_session_indicator(Arc::clone(&session_active))
+            .with_events(events.clone())
             .with_pairing(gate);
         let endpoints = server.endpoints();
         let mailbox = LiveVideoMailbox::default();
@@ -207,6 +223,7 @@ impl Server {
             endpoints,
             directory,
             codes,
+            events,
             desktop,
             controller,
             session_active,
@@ -214,6 +231,31 @@ impl Server {
             server,
             stop_host,
             host,
+        }
+    }
+
+    /// A reader of the events socket, as the desktop app would be.
+    fn event_reader(&self) -> EventLog {
+        self.event_reader_at(snail_server::EVENTS_SOCKET_NAME)
+    }
+
+    fn event_reader_at(&self, socket: &str) -> EventLog {
+        let dir = self.directory.join("ipc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(socket);
+        let guard = self.events.listen(path.clone()).unwrap();
+        let stream = snail_server::events::connect(&path).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                sink.lock().unwrap().push(line);
+            }
+        });
+        EventLog {
+            lines,
+            _guard: guard,
         }
     }
 
@@ -306,6 +348,35 @@ impl Server {
         let (applier, stream) = self.host.join().unwrap();
         let _ = std::fs::remove_dir_all(&self.directory);
         (report, applier, stream)
+    }
+}
+
+/// What an events reader has received so far.
+struct EventLog {
+    lines: Arc<Mutex<Vec<String>>>,
+    _guard: snail_server::EventsSocketGuard,
+}
+
+impl EventLog {
+    fn all(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// Waits until a line contains every fragment; returns it.
+    fn wait_for(&self, fragments: &[&str]) -> String {
+        let mut found = None;
+        wait_until(&format!("an event with {fragments:?}"), || {
+            found = self
+                .all()
+                .into_iter()
+                .find(|line| fragments.iter().all(|f| line.contains(f)));
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    fn count(&self, fragment: &str) -> usize {
+        self.all().iter().filter(|l| l.contains(fragment)).count()
     }
 }
 
@@ -664,25 +735,52 @@ fn nothing_of_a_session_exists_before_authentication() {
         "the live stream is not touched before authentication"
     );
     // Anything but the response closes the connection, unanswered.
-    headset.try_privileged_messages();
+    headset.send(Message::SettingsQuery(SettingsQuery {
+        sequence: Sequence::new(10),
+    }));
     headset.expect_closed();
     assert!(server.desktop.take_request().is_none());
 
-    // A session message instead of the response, one at a time.
+    // Any other privileged or session message instead of the response, one at a time.
+    let changes = [SettingEntry {
+        id: SettingId::BITRATE_KBPS,
+        value: SettingValue::U32(30_000),
+    }];
     for message in [
+        Message::SettingsUpdate(SettingsUpdate {
+            sequence: Sequence::new(11),
+            base_revision: 1,
+            changes: WireList::new(&changes),
+        }),
+        Message::SourceSelect(SourceSelect {
+            sequence: Sequence::new(12),
+            source_id: 43,
+        }),
+        Message::DesktopOverlay(overlay(13)),
+        Message::PointerButton(PointerButton {
+            sequence: Sequence::new(14),
+            button: PointerButtonId::Left,
+            pressed: true,
+        }),
+        Message::KeyEvent(KeyEvent {
+            sequence: Sequence::new(15),
+            key: 30,
+            pressed: true,
+        }),
+        Message::ClipCommand(ClipCommand {
+            sequence: Sequence::new(16),
+            action: ClipAction::Status,
+        }),
         Message::StreamReady(StreamReady {
             sequence: Sequence::new(1),
             stream_id: snail_protocol::StreamId::new(1).unwrap(),
             config_revision: 1,
         }),
-        Message::SourceSelect(SourceSelect {
-            sequence: Sequence::new(1),
-            source_id: 43,
-        }),
     ] {
         let (mut headset, _, _) = server.greet(headset_features());
         headset.send(message);
         headset.expect_closed();
+        assert!(server.desktop.take_request().is_none());
     }
 
     // A response for another session.
@@ -894,4 +992,86 @@ fn peer_drop_during_server_control_sends_does_not_crash_serve() {
     headset.disconnect();
     let (report, _, _) = server.finish();
     assert_eq!(report.sessions_established, 2);
+}
+
+#[test]
+fn the_events_channel_tells_an_app_what_the_pc_shows_and_what_happens() {
+    let server = Server::start(false);
+    let log = server.event_reader();
+    assert!(log
+        .wait_for(&["\"event\":\"hello\""])
+        .contains("\"protocol\":1"));
+
+    // The code the person must type appears as an event, once, with the headset's name.
+    assert_eq!(
+        server.refused(HeadsetIntent::RequestCode),
+        HeadsetOutcome::CodeShown
+    );
+    let code = server.code();
+    let line = log.wait_for(&["\"event\":\"pairing_code\""]);
+    assert!(line.contains(&format!("\"code\":\"{code}\"")), "{line}");
+    assert!(line.contains("\"headset\":\"pairing-test\""), "{line}");
+    assert!(line.contains("\"expires_ms\":"), "{line}");
+    assert_eq!(
+        server.refused(HeadsetIntent::RequestCode),
+        HeadsetOutcome::CodeShown
+    );
+    assert_eq!(
+        log.count("pairing_code"),
+        1,
+        "asking again is not a new code"
+    );
+
+    // A wrong code says how many tries are left; the right one pairs.
+    let wrong = if code == "0000" { "1111" } else { "0000" };
+    assert_eq!(
+        server.refused(HeadsetIntent::SubmitCode(
+            PairingCode::parse(wrong).unwrap()
+        )),
+        HeadsetOutcome::WrongCode
+    );
+    let line = log.wait_for(&["\"result\":\"wrong_code\""]);
+    assert!(line.contains("\"attempts_left\":"), "{line}");
+
+    let (mut headset, outcome) = server.exchange(HeadsetIntent::SubmitCode(
+        PairingCode::parse(&code).unwrap(),
+    ));
+    let HeadsetOutcome::Paired { secret } = outcome else {
+        panic!("not paired: {outcome:?}");
+    };
+    log.wait_for(&["\"result\":\"paired\""]);
+    headset.start_stream();
+    log.wait_for(&[
+        "\"event\":\"headset\"",
+        "\"state\":\"connected\"",
+        "pairing-test",
+    ]);
+    headset.disconnect();
+    log.wait_for(&["\"event\":\"headset\"", "\"state\":\"disconnected\""]);
+    server.wait_idle();
+
+    let (mut headset, outcome) = server.exchange(HeadsetIntent::Authenticate(secret));
+    assert_eq!(outcome, HeadsetOutcome::Authenticated);
+    log.wait_for(&["\"result\":\"authenticated\""]);
+    headset.start_stream();
+    headset.disconnect();
+    server.wait_idle();
+
+    // The code is not repeated after the pairing it was for, and every line is one JSON object.
+    assert_eq!(log.count(&code), 1, "{:?}", log.all());
+    for line in log.all() {
+        assert!(
+            line.starts_with("{\"event\":\"") && line.ends_with('}'),
+            "{line}"
+        );
+    }
+
+    // An app that starts late is told the state it missed: no headset now, no old code.
+    let late = server.event_reader_at("late.sock");
+    late.wait_for(&["\"event\":\"hello\""]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(late.count("\"event\":\"headset\""), 0, "{:?}", late.all());
+    assert_eq!(late.count("pairing_code"), 0, "{:?}", late.all());
+
+    let _ = server.finish();
 }

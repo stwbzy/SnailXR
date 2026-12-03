@@ -28,7 +28,7 @@ pub(super) struct DesktopLayer {
     command: vk::CommandBuffer,
     fence: vk::Fence,
     format: vk::Format,
-    filter: vk::Filter,
+    _filter: vk::Filter,
     target: Option<Target>,
     /// Decoded revision the last copy read; 0 once its fence signalled.
     in_flight: u64,
@@ -86,7 +86,7 @@ impl DesktopLayer {
                 command,
                 fence,
                 format,
-                filter,
+                _filter: filter,
                 target: None,
                 in_flight: 0,
                 shown: 0,
@@ -253,7 +253,8 @@ impl DesktopLayer {
                             dst_subresource: layers,
                             dst_offsets: [vk::Offset3D::default(), corner],
                         }],
-                        self.filter,
+                        // 1:1 extent copy: NEAREST avoids an extra linear filter pass.
+                        vk::Filter::NEAREST,
                     );
                     let to_attachment = vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)

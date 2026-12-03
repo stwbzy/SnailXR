@@ -817,6 +817,25 @@ impl AndroidVulkanProbeContext<'_> {
             a: vk::ComponentSwizzle::from_raw(format.component_a),
         };
         if self.vulkan.conversion_program.is_none() {
+            // The PC NV12 compute shader averages each 2x2 RGB block (midpoint
+            // chroma siting). Match it with MIDPOINT when the external format
+            // supports it so colored text edges don't shift by 0.5 px.
+            let (x_chroma_offset, y_chroma_offset) =
+                if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
+                    (vk::ChromaLocation::MIDPOINT, vk::ChromaLocation::MIDPOINT)
+                } else {
+                    (
+                        vk::ChromaLocation::from_raw(format.suggested_x_chroma_offset),
+                        vk::ChromaLocation::from_raw(format.suggested_y_chroma_offset),
+                    )
+                };
+            log::info!(
+                "Vulkan YCbCr chroma siting: suggested=({}, {}) using=({}, {})",
+                format.suggested_x_chroma_offset,
+                format.suggested_y_chroma_offset,
+                x_chroma_offset.as_raw(),
+                y_chroma_offset.as_raw(),
+            );
             let mut conversion_external_format =
                 vk::ExternalFormatANDROID::default().external_format(format.external_format);
             let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
@@ -829,12 +848,8 @@ impl AndroidVulkanProbeContext<'_> {
                     format.suggested_ycbcr_range,
                 ))
                 .components(components)
-                .x_chroma_offset(vk::ChromaLocation::from_raw(
-                    format.suggested_x_chroma_offset,
-                ))
-                .y_chroma_offset(vk::ChromaLocation::from_raw(
-                    format.suggested_y_chroma_offset,
-                ))
+                .x_chroma_offset(x_chroma_offset)
+                .y_chroma_offset(y_chroma_offset)
                 .chroma_filter(vk::Filter::LINEAR)
                 .force_explicit_reconstruction(false);
             // SAFETY: properties came from this exact AHB.
@@ -2903,8 +2918,12 @@ where
                 // compose every quad whose layer has released an image.
                 goo_layers.draw(&mut overlay, &overlay_output.goo)?;
                 goo_layers.draw(&mut overlay, &overlay_output.foreground_goo)?;
-                let goo_quads = goo_layers.quads(&local_space, &overlay_output.goo);
-                let fg_goo_quads = goo_layers.quads(&local_space, &overlay_output.foreground_goo);
+                let goo_biases = goo_quad_color_scale_biases(&overlay_output.goo, fade_available);
+                let fg_goo_biases =
+                    goo_quad_color_scale_biases(&overlay_output.foreground_goo, fade_available);
+                let goo_quads = goo_layers.quads(&local_space, &overlay_output.goo, &goo_biases);
+                let fg_goo_quads =
+                    goo_layers.quads(&local_space, &overlay_output.foreground_goo, &fg_goo_biases);
                 for quad in overlay_output
                     .quads
                     .iter()
@@ -3198,8 +3217,12 @@ where
             // every quad whose layer has released an image.
             goo_layers.draw(&mut overlay, &overlay_output.goo)?;
             goo_layers.draw(&mut overlay, &overlay_output.foreground_goo)?;
-            let goo_quads = goo_layers.quads(&local_space, &overlay_output.goo);
-            let fg_goo_quads = goo_layers.quads(&local_space, &overlay_output.foreground_goo);
+            let goo_biases = goo_quad_color_scale_biases(&overlay_output.goo, fade_available);
+            let fg_goo_biases =
+                goo_quad_color_scale_biases(&overlay_output.foreground_goo, fade_available);
+            let goo_quads = goo_layers.quads(&local_space, &overlay_output.goo, &goo_biases);
+            let fg_goo_quads =
+                goo_layers.quads(&local_space, &overlay_output.foreground_goo, &fg_goo_biases);
             for quad in overlay_output
                 .quads
                 .iter()
@@ -4748,6 +4771,23 @@ fn quad_color_scale_bias(
         return None;
     }
     crate::quad_color_scale(quad.opacity, quad.brightness).map(scale_bias)
+}
+
+/// Colour scale chained to each «Gota» quad: only its brightness (they carry
+/// no opacity), so e.g. the desktop toolbar dims with the VR brightness.
+fn goo_quad_color_scale_biases(
+    quads: &[crate::GooQuad],
+    fade_available: bool,
+) -> Vec<Option<xr::sys::CompositionLayerColorScaleBiasKHR>> {
+    quads
+        .iter()
+        .map(|quad| {
+            if !fade_available {
+                return None;
+            }
+            crate::quad_color_scale(1.0, quad.brightness).map(scale_bias)
+        })
+        .collect()
 }
 
 fn layer_settings_chain(

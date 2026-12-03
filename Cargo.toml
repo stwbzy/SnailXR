@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# The desktop app has third-party dependencies (ADR-0014) and its own lockfile.
+exclude = ["apps/snailxr-hub"]
 members = [
     "crates/snail-audio",
     "crates/snail-body",
@@ -10,6 +12,7 @@ members = [
     "crates/snail-openxr-layer",
     "crates/snail-openxr-provider",
     "crates/snail-gpu",
+    "crates/snail-hub-core",
     "crates/snail-local-ipc",
     "crates/snail-pairing",
     "crates/snail-protocol",

@@ -233,6 +233,19 @@ pub struct GooQuad {
     /// The scene in layer pixels (`snail_ui::GooScene::uniforms`). The layer
     /// is redrawn only when these or the atlas change.
     pub uniforms: GooUniforms,
+    /// Linear colour scale in `0.0..=1.0` (`1.0` = unchanged) that darkens the
+    /// layer without making it transparent, like [`OverlayQuad::brightness`]
+    /// (e.g. the desktop toolbar following [`OverlayFrameOutput::brightness`]).
+    /// Ignored without `XR_KHR_composition_layer_color_scale_bias`.
+    pub brightness: f32,
+}
+
+impl GooQuad {
+    /// Returns this quad darkened to the linear colour scale `brightness`.
+    pub const fn with_brightness(mut self, brightness: f32) -> Self {
+        self.brightness = brightness;
+        self
+    }
 }
 
 /// A video layer whose pixels a platform video decoder writes straight into
@@ -782,6 +795,7 @@ mod tests {
             pose: RigidPose::IDENTITY,
             size: [0.8, 0.5],
             uniforms: scene.uniforms(),
+            brightness: 1.0,
         };
         assert!(goo_quad_is_submittable(&quad, 1));
         assert!(!goo_quad_is_submittable(&quad, 0));

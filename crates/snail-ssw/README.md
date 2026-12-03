@@ -28,7 +28,7 @@ referencias de este crate.
 - El estimador recibe la luma a `1/plane_scale` de resolución (½ en el servidor) y
   trabaja en cuartos de píxel de esa entrada.
 - `mesh_warp` recibe `pixels_per_encoded` (1.0 en el visor, 0.5 sobre la luma a ½) y
-  `ratio = r ∈ (0, 1]`.
+  `ratio = r ∈ (0, 1,5]`.
 
 ## Prueba de punta a punta
 

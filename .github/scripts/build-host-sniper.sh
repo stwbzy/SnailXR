@@ -35,10 +35,13 @@ chmod +x "$rustup_dir/rustup-init"
 
 "$CARGO_HOME/bin/cargo" build --release --locked \
     -p snail-server -p snail-capture -p snail-vrclient
+# SnailXR Server vive en su propio workspace (ADR-0014).
+"$CARGO_HOME/bin/cargo" build --release --locked --manifest-path apps/snailxr-hub/Cargo.toml
 
 bash .github/scripts/verify-host-binaries.sh "$CARGO_TARGET_DIR/release"
 
 install -d "$out"
 install -m 755 "$CARGO_TARGET_DIR/release/snail-server" \
     "$CARGO_TARGET_DIR/release/snail-capture" \
+    "$CARGO_TARGET_DIR/release/snailxr-hub" \
     "$CARGO_TARGET_DIR/release/libsnail_vrclient.so" "$out/"

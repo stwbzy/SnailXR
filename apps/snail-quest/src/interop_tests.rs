@@ -59,8 +59,15 @@ impl Drop for Directory {
 struct Stream;
 
 impl StreamControl for Stream {
-    fn restart_stream(&mut self, _: u32, _: u32, _: u32, _: u32) -> Result<(), String> {
-        Ok(())
+    fn restart_stream(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: snail_server::control::CodecPreference,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
     fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
         Ok(bps)
@@ -69,6 +76,9 @@ impl StreamControl for Stream {
         Ok(())
     }
     fn set_resample(&mut self, _: snail_server::ResampleQuality) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_sharpness(&mut self, _: u8) -> Result<(), String> {
         Ok(())
     }
     fn set_drs_bounds(&mut self, _: u16, _: u16) -> Result<(), String> {

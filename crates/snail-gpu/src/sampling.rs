@@ -33,6 +33,7 @@ impl ResampleQuality {
 }
 
 /// Maps Auto-DRS sampling recommendations and quality preference to GPU shader parameters.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_shader_sampling(
     filter: SamplingFilter,
     quality: ResampleQuality,
@@ -54,10 +55,77 @@ pub(crate) fn resolve_shader_sampling(
         | (ResampleQuality::Lanczos2Cas, SamplingFilter::BilinearCas) => 1,
         (ResampleQuality::Lanczos2Cas, SamplingFilter::Lanczos2Cas) => 2,
         (ResampleQuality::Lanczos2Cas, SamplingFilter::EdgeAdaptiveCas) => 3,
-        (_, SamplingFilter::Bypass)
-        | (ResampleQuality::Bilinear | ResampleQuality::Sgsr, _) => 0,
+        (_, SamplingFilter::Bypass) | (ResampleQuality::Bilinear | ResampleQuality::Sgsr, _) => 0,
     };
     (mode, sharpness)
+}
+
+/// Geometry-aware shader sampling resolution across upscaling (`src < dst`),
+/// native 1:1 (`src == dst` within ±1 px), and downscaling (`src > dst`).
+pub fn resolve_effective_shader_sampling(
+    src_extent: Option<[u32; 2]>,
+    dst_extent: [u32; 2],
+    drs_filter: SamplingFilter,
+    quality: ResampleQuality,
+    drs_sharpness_mille: u16,
+    explicit_sharpness_percent: u8,
+) -> (u32, f32) {
+    let explicit_sharp = (explicit_sharpness_percent > 0)
+        .then(|| f32::from(explicit_sharpness_percent.min(100)) / 100.0);
+
+    let Some([src_w, src_h]) = src_extent else {
+        return explicit_sharp.map_or((0, 0.0), |s| (1, s));
+    };
+    let [dst_w, dst_h] = dst_extent;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return explicit_sharp.map_or((0, 0.0), |s| (1, s));
+    }
+
+    if src_w.abs_diff(dst_w) <= 1 && src_h.abs_diff(dst_h) <= 1 {
+        // Native 1:1: upscalers enter clean bypass; explicit CAS stays available.
+        return explicit_sharp.map_or((0, 0.0), |s| (1, s));
+    }
+
+    let is_upscale = (src_w.saturating_add(1) < dst_w && src_h <= dst_h.saturating_add(1))
+        || (src_h.saturating_add(1) < dst_h && src_w <= dst_w.saturating_add(1));
+    if is_upscale {
+        let ratio_w = (src_w as f32) / (dst_w as f32);
+        let ratio_h = (src_h as f32) / (dst_h as f32);
+        let min_ratio = ratio_w.min(ratio_h).clamp(0.1, 1.0);
+        let auto_sharp = if drs_sharpness_mille > 0 {
+            f32::from(drs_sharpness_mille.min(1_000)) / 1_000.0
+        } else {
+            ((1.0 - min_ratio) * 1.5).clamp(0.05, 0.80)
+        };
+        match quality {
+            ResampleQuality::Bilinear => explicit_sharp.map_or((0, 0.0), |s| (1, s)),
+            ResampleQuality::BilinearCas => (1, explicit_sharp.unwrap_or(auto_sharp)),
+            ResampleQuality::Lanczos2Cas => {
+                let mode = if min_ratio < 0.65 || drs_filter == SamplingFilter::EdgeAdaptiveCas {
+                    3
+                } else {
+                    2
+                };
+                (mode, explicit_sharp.unwrap_or(auto_sharp))
+            }
+            ResampleQuality::Sgsr => (4, 0.0),
+        }
+    } else {
+        // Downscaling / supersampling: Lanczos-2 (clean at 0% or + CAS at >0%), never SGSR.
+        let s = explicit_sharp.unwrap_or(0.0);
+        match quality {
+            ResampleQuality::Bilinear => {
+                if s > 0.0 {
+                    (1, s)
+                } else {
+                    (0, 0.0)
+                }
+            }
+            ResampleQuality::BilinearCas | ResampleQuality::Lanczos2Cas | ResampleQuality::Sgsr => {
+                (2, s)
+            }
+        }
+    }
 }
 
 /// Bounded counters describing spatial sampling & CAS sharpening activity.
@@ -71,6 +139,21 @@ pub struct SamplingStats {
     pub last_dst_width: u32,
     pub last_dst_height: u32,
     pub last_sharpness_mille: u16,
+    pub last_filter_mode: u8,
+}
+
+impl SamplingStats {
+    /// Human-readable name for [`Self::last_filter_mode`].
+    pub const fn filter_mode_name(mode: u8) -> &'static str {
+        match mode {
+            0 => "bypass",
+            1 => "bilinear-cas",
+            2 => "lanczos2-cas",
+            3 => "edge-cas",
+            4 => "sgsr",
+            _ => "unknown",
+        }
+    }
 }
 
 /// Validated even-dimension YUV 4:2:0 (I420) frame geometry for offline filter checks.
@@ -204,6 +287,7 @@ impl I420Resampler {
                 last_dst_width: 0,
                 last_dst_height: 0,
                 last_sharpness_mille: 0,
+                last_filter_mode: 0,
             },
         }
     }
@@ -583,5 +667,99 @@ mod tests {
             Err(SamplingError::GpuOnly)
         );
         assert_eq!(resampler.stats().frames_processed, 0);
+    }
+
+    #[test]
+    fn effective_shader_sampling_respects_all_regimes() {
+        // 1:1 native: upscalers bypass at sharpness=0, CAS-only when sharpness>0.
+        for quality in [
+            ResampleQuality::Bilinear,
+            ResampleQuality::BilinearCas,
+            ResampleQuality::Lanczos2Cas,
+            ResampleQuality::Sgsr,
+        ] {
+            assert_eq!(
+                resolve_effective_shader_sampling(
+                    Some([1600, 1792]),
+                    [1600, 1792],
+                    SamplingFilter::Bypass,
+                    quality,
+                    0,
+                    0,
+                ),
+                (0, 0.0)
+            );
+            assert_eq!(
+                resolve_effective_shader_sampling(
+                    Some([1601, 1791]),
+                    [1600, 1792],
+                    SamplingFilter::Bypass,
+                    quality,
+                    0,
+                    35,
+                ),
+                (1, 0.35)
+            );
+        }
+
+        // Upscaling (src < dst): SGSR and Lanczos stay active even when DRS is Bypass/0.
+        assert_eq!(
+            resolve_effective_shader_sampling(
+                Some([1440, 1600]),
+                [1600, 1792],
+                SamplingFilter::Bypass,
+                ResampleQuality::Sgsr,
+                0,
+                50,
+            ),
+            (4, 0.0)
+        );
+        let (mode_lanczos, sharp_lanczos) = resolve_effective_shader_sampling(
+            Some([1440, 1600]),
+            [1600, 1792],
+            SamplingFilter::Bypass,
+            ResampleQuality::Lanczos2Cas,
+            0,
+            0,
+        );
+        assert_eq!(mode_lanczos, 2);
+        assert!(sharp_lanczos > 0.05);
+
+        // Downscaling (src > dst): Lanczos-2 clean at 0% and +CAS at >0%, never SGSR.
+        assert_eq!(
+            resolve_effective_shader_sampling(
+                Some([2048, 2240]),
+                [1600, 1792],
+                SamplingFilter::Bypass,
+                ResampleQuality::Sgsr,
+                0,
+                0,
+            ),
+            (2, 0.0)
+        );
+        assert_eq!(
+            resolve_effective_shader_sampling(
+                Some([2048, 2240]),
+                [1600, 1792],
+                SamplingFilter::Bypass,
+                ResampleQuality::Lanczos2Cas,
+                0,
+                40,
+            ),
+            (2, 0.40)
+        );
+
+        // Mixed/anamorphic scaling (one axis up, one axis down): must not invoke upscale-only SGSR.
+        assert_eq!(
+            resolve_effective_shader_sampling(
+                Some([1200, 2000]),
+                [1600, 1600],
+                SamplingFilter::Bypass,
+                ResampleQuality::Sgsr,
+                0,
+                30,
+            ),
+            (2, 0.30)
+        );
     }
 }

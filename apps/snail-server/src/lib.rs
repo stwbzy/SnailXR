@@ -12,8 +12,10 @@ mod controller_guard;
 mod desktop;
 mod desktop_layer;
 mod discovery;
+pub mod events;
 mod fec_policy;
 mod frame_host;
+pub mod frame_rates;
 pub mod host_telemetry;
 mod live_video;
 mod metrics;
@@ -30,7 +32,7 @@ mod serve;
 mod server;
 pub mod slimevr;
 pub mod slimevr_control;
-mod socket_guard;
+pub mod socket_guard;
 mod solarxr;
 mod ssw_pacing;
 mod ssw_record;
@@ -57,14 +59,18 @@ pub use discovery::{
     default_server_id_path, default_server_name, format_server_id, load_or_create_server_id,
     BeaconConfig, BeaconReport, BeaconService, FALLBACK_SERVER_NAME, MAX_PROBE_REPLIES_PER_SECOND,
 };
+pub use events::{Event, Events, EventsSocketGuard, StreamStatus, EVENTS_SOCKET_NAME};
 pub use fec_policy::FecPolicy;
 pub use frame_host::{
     DesktopHostConfig, DynamicStreamConfig, DynamicStreamController, FrameHostConfig,
     FrameHostReport, FrameIpcHostService, SswRecordAction,
 };
+pub use frame_rates::FrameRates;
 pub use live_video::{LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport};
 pub use metrics::NsSummary;
-pub use pairing_gate::{default_paired_headsets_path, PairingCodeNotice, PairingGate};
+pub use pairing_gate::{
+    default_paired_headsets_path, printable as printable_name, PairingCodeNotice, PairingGate,
+};
 pub use pose_fixture::{publish_pose_fixture, PoseFixtureReport, SYNTHETIC_HEAD_POSITION};
 pub use pose_input_ipc::{PoseInputIpcService, PoseInputTrackingSink};
 pub use pose_ipc::{

@@ -3,7 +3,8 @@
 Estimación de cuerpo completo (FBT estimado) **sin dependencias**: a partir del
 casco y los dos mandos calcula trackers virtuales (cadera, pies, rodillas,
 pecho, codos) que `snail-server` publica y `snail-vrclient` expone a los
-juegos como `GenericTracker`.
+juegos como `GenericTracker`. Plan:
+[`FBT_ESTIMATED_BODY_PLAN.md`](../../docs/plans/FBT_ESTIMATED_BODY_PLAN.md).
 
 Principio: **estabilidad antes que predicción**. Todo es determinista (misma
 entrada → misma salida), sin hilos ni E/S, y cada decisión discreta tiene

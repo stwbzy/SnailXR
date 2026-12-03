@@ -2668,7 +2668,7 @@ where
                     let summary = ssw.summary();
                     let telemetry = ssw.telemetry();
                     log::info!(
-                        "SSW fields: chunks={} completed={} incomplete={} late={} rejected={} lead_p50_us={:?} synth={} real={} skip_no_field={} skip_cut={} skip_prev={} skip_revision={} skip_ratio={} warp_us_p50={} p95={}",
+                        "SSW fields: chunks={} completed={} incomplete={} late={} rejected={} lead_p50_us={:?} synth={} synth_extended={} real={} skip_no_field={} skip_cut={} skip_prev={} skip_revision={} skip_ratio={} warp_us_p50={} p95={}",
                         report.ssw_chunks_received,
                         summary.fields_completed,
                         summary.fields_incomplete,
@@ -2676,6 +2676,7 @@ where
                         summary.chunks_rejected,
                         summary.lead_us_p50,
                         telemetry.synth_frames,
+                        summary.synth_extended,
                         telemetry.real_frames,
                         telemetry.skip_no_field,
                         telemetry.skip_scene_cut,

@@ -1,7 +1,7 @@
 # Tracking: FBT estimado y trackers físicos (SlimeVR) desde el visor
 
-Guía de uso de la burbuja **Tracking** (protocolo v0.17 `TRACKING_V1`).
-Por defecto no hay trackers de cuerpo: los activas tú.
+Guía de uso de la burbuja **Tracking** (plan `docs/plans/TRACKING_BUBBLE_PLAN.md`, protocolo v0.17
+`TRACKING_V1`). Por defecto no hay trackers de cuerpo: los activas tú.
 
 ## Abrir la burbuja
 
@@ -98,3 +98,8 @@ SlimeVR, **Avanzado** (desplazamientos). Cada fila sube o baja 0,5 cm; mantener 
   campos se verificaron contra el código generado de `SlimeVR/SolarXR-Protocol` (rev `00c38a6`):
   su verificador acepta nuestros mensajes y leemos bien los suyos. Si una versión de SlimeVR no
   responde a algo, el panel dice «Esta versión de SlimeVR no lo permite» en lugar de colgarse.
+  La versión de SlimeVR con la que se probó en hardware se anotará aquí.
+
+## Pruebas en hardware pendientes
+
+Lista en `docs/plans/TRACKING_BUBBLE_PLAN.md`, sección «Checklist en hardware (TRK-8)».

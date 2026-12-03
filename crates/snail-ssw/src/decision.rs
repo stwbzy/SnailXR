@@ -63,7 +63,8 @@ pub enum Decision {
     PresentReal,
     /// Mesh-warp the frame on screen by `ratio` source intervals.
     Synthesize {
-        /// `r` of RFC-0007 §1, in `(0, 1]`.
+        /// `r` of RFC-0007 §1 after [`extrapolation_ratio`], in
+        /// `(0, 1 + EXTRAPOLATION_HEADROOM]`.
         ratio: f32,
     },
     /// Re-submit the frame on screen (runtime ATW only), as before SSW.
@@ -91,7 +92,8 @@ pub enum SkipReason {
     Revision,
     /// Recentering changed the reference space.
     ReferenceSpace,
-    /// `r` would be outside `(0, 1]`.
+    /// The frame is not older than the display time, or it is so old
+    /// ([`DEAD_FRAME_NS`]) that nothing is extrapolated any more.
     Ratio,
 }
 
@@ -126,8 +128,15 @@ impl SkipReason {
     }
 }
 
-/// Tolerance on `r ≤ 1` for display-time jitter.
-const RATIO_EPSILON: f64 = 0.02;
+/// How far past one whole source interval the extrapolation goes when the
+/// next real frame is late: `r` saturates at `1 + EXTRAPOLATION_HEADROOM`.
+/// 0 would freeze everything at `r = 1`.
+pub const EXTRAPOLATION_HEADROOM: f64 = 0.5;
+/// Age at which a frame with no successor starts returning to its unwarped
+/// position: this is no longer a slow frame but a stall.
+pub const STALE_FRAME_NS: u64 = 250_000_000;
+/// Age at which it is back there and synthesis stops.
+pub const DEAD_FRAME_NS: u64 = 500_000_000;
 
 /// Applies RFC-0007 §4.1.
 pub fn decide(ctx: &RefreshContext) -> Decision {
@@ -173,14 +182,31 @@ pub fn decide(ctx: &RefreshContext) -> Decision {
     }
 }
 
-/// `r = (t_display − t_render) / interval`, or `None` outside `(0, 1]`
-/// (with a small tolerance above 1, clamped to 1).
+/// Extrapolation to apply at `display_ns`, in source intervals, or `None`
+/// when nothing should be synthesized (see [`SkipReason::Ratio`]).
+///
+/// With `r = (t_display − t_render) / interval` it is `r` up to 1 and then
+/// saturates smoothly: `1 + H·(1 − e^(−(r−1)/H))`. It is a continuous function
+/// of the display time with no exception (SSW-10): when the game misses
+/// frames, moving content slows down and stops instead of jumping back a whole
+/// interval. After [`STALE_FRAME_NS`] it returns to 0 just as smoothly.
 pub fn extrapolation_ratio(display_ns: u64, render_ns: u64, interval_ns: u32) -> Option<f32> {
     if interval_ns == 0 || display_ns <= render_ns {
         return None;
     }
-    let r = (display_ns - render_ns) as f64 / f64::from(interval_ns);
-    (r <= 1.0 + RATIO_EPSILON).then_some(r.min(1.0) as f32)
+    let age = display_ns - render_ns;
+    if age >= DEAD_FRAME_NS {
+        return None;
+    }
+    let r = age as f64 / f64::from(interval_ns);
+    let saturated = if r <= 1.0 {
+        r
+    } else {
+        1.0 + EXTRAPOLATION_HEADROOM * (1.0 - (-(r - 1.0) / EXTRAPOLATION_HEADROOM).exp())
+    };
+    let t = age.saturating_sub(STALE_FRAME_NS) as f64 / (DEAD_FRAME_NS - STALE_FRAME_NS) as f64;
+    let keep = 1.0 - t * t * (3.0 - 2.0 * t);
+    Some((saturated * keep) as f32)
 }
 
 /// Cumulative headset counters, in `SswTelemetry` order (saturating).
@@ -188,6 +214,9 @@ pub fn extrapolation_ratio(display_ns: u64, render_ns: u64, interval_ns: u32) ->
 pub struct SswCounters {
     /// Synthesized refreshes.
     pub synth_frames: u32,
+    /// Those of them more than one source interval past their frame. Only for
+    /// the log: `SswTelemetry` does not carry it.
+    pub synth_extended: u32,
     /// Refreshes with a new real frame.
     pub real_frames: u32,
     /// See [`SkipBucket::NoField`].
@@ -209,6 +238,9 @@ pub struct SswCounters {
 impl SswCounters {
     /// Counts one refresh decision.
     pub fn record(&mut self, decision: Decision) {
+        if matches!(decision, Decision::Synthesize { ratio } if ratio > 1.0) {
+            self.synth_extended = self.synth_extended.saturating_add(1);
+        }
         let slot = match decision {
             Decision::PresentReal => &mut self.real_frames,
             Decision::Synthesize { .. } => &mut self.synth_frames,
@@ -347,8 +379,13 @@ mod tests {
             with(|c| c.predicted_display_time_ns = 1_000_000_000),
             Decision::Repeat(SkipReason::Ratio)
         );
+        // A late successor is extrapolated further; a dead frame is not.
+        assert!(matches!(
+            with(|c| c.predicted_display_time_ns += 2 * u64::from(INTERVAL)),
+            Decision::Synthesize { ratio } if ratio > 1.0
+        ));
         assert_eq!(
-            with(|c| c.predicted_display_time_ns = 1_000_000_000 + 2 * u64::from(INTERVAL)),
+            with(|c| c.predicted_display_time_ns = 1_000_000_000 + DEAD_FRAME_NS),
             Decision::Repeat(SkipReason::Ratio)
         );
         // `locked_half` and `adaptive` follow the same rules as `auto`.
@@ -363,12 +400,40 @@ mod tests {
     }
 
     #[test]
-    fn ratio_tolerates_jitter_and_rejects_bad_intervals() {
-        assert_eq!(extrapolation_ratio(110, 100, 10), Some(1.0));
-        assert_eq!(extrapolation_ratio(1_010_000, 0, 1_000_000), Some(1.0));
-        assert_eq!(extrapolation_ratio(1_030_000, 0, 1_000_000), None);
-        assert_eq!(extrapolation_ratio(110, 100, 0), None);
-        assert_eq!(extrapolation_ratio(90, 100, 10), None);
+    fn ratio_is_linear_up_to_one_interval_and_rejects_bad_input() {
+        let ms = |ms: u64| ms * 1_000_000;
+        assert_eq!(extrapolation_ratio(ms(105), ms(100), 10_000_000), Some(0.5));
+        assert_eq!(extrapolation_ratio(ms(110), ms(100), 10_000_000), Some(1.0));
+        assert_eq!(extrapolation_ratio(ms(110), ms(100), 0), None);
+        assert_eq!(extrapolation_ratio(ms(90), ms(100), 10_000_000), None);
+        assert_eq!(extrapolation_ratio(ms(100), ms(100), 10_000_000), None);
+    }
+
+    #[test]
+    fn ratio_never_jumps_while_the_next_frame_is_late() {
+        for interval_ms in [11u64, 22, 33, 66, 100, 250] {
+            let interval = interval_ms * 1_000_000;
+            let step = interval / 50;
+            let mut last = 0.0f32;
+            let mut max = 0.0f32;
+            let mut age = step;
+            while age < DEAD_FRAME_NS {
+                let r = extrapolation_ratio(age, 0, interval as u32).expect("alive");
+                // Never faster than real time, forward or (easing back over
+                // 250 ms) backward beyond its own slope.
+                let limit = 0.0201f32.max(1.5 * 1.5 * step as f32 / 250e6 + 1e-4);
+                assert!((r - last).abs() <= limit, "{interval_ms} ms: {last} → {r}");
+                if age <= STALE_FRAME_NS {
+                    assert!(r >= last, "{interval_ms} ms: went back at {age}");
+                }
+                max = max.max(r);
+                last = r;
+                age += step;
+            }
+            assert!(max <= 1.5, "{interval_ms} ms: {max}");
+            assert!(last < 0.05, "{interval_ms} ms: ends at {last}");
+            assert_eq!(extrapolation_ratio(DEAD_FRAME_NS, 0, interval as u32), None);
+        }
     }
 
     #[test]
@@ -376,6 +441,7 @@ mod tests {
         let mut counters = SswCounters::default();
         counters.record(Decision::PresentReal);
         counters.record(Decision::Synthesize { ratio: 0.5 });
+        counters.record(Decision::Synthesize { ratio: 1.2 });
         counters.record(Decision::Repeat(SkipReason::Disabled));
         counters.record(Decision::Repeat(SkipReason::Keyframe));
         counters.record(Decision::Repeat(SkipReason::ReferenceSpace));
@@ -385,7 +451,8 @@ mod tests {
         assert_eq!(
             counters,
             SswCounters {
-                synth_frames: 1,
+                synth_frames: 2,
+                synth_extended: 1,
                 real_frames: 1,
                 skip_no_field: 1,
                 skip_revision: 2,

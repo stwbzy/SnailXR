@@ -283,24 +283,29 @@ impl GooLayers {
         Ok(())
     }
 
-    /// Quad layers for the drawn «Gota» layers of `goo`, in order.
+    /// Quad layers for the drawn «Gota» layers of `goo`, in order. `biases`
+    /// holds, per entry of `goo` (same index), the optional colour scale
+    /// chained to that quad (see [`super::goo_quad_color_scale_biases`]); it
+    /// must outlive the returned layers.
     pub(super) fn quads<'a>(
         &'a self,
         space: &'a xr::Space,
         goo: &[GooQuad],
+        biases: &'a [Option<xr::sys::CompositionLayerColorScaleBiasKHR>],
     ) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
         if !self.available {
             return Vec::new();
         }
         goo.iter()
-            .filter(|quad| {
+            .zip(biases)
+            .filter(|(quad, _)| {
                 crate::goo_quad_is_submittable(quad, self.layers.len())
                     && self.layers[quad.layer].rendered
             })
-            .map(|quad| {
+            .map(|(quad, bias)| {
                 let layer = &self.layers[quad.layer];
                 let spec = layer.canvas.spec();
-                xr::CompositionLayerQuad::new()
+                let mut raw = xr::CompositionLayerQuad::new()
                     .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                     .space(space)
                     .eye_visibility(xr::EyeVisibility::BOTH)
@@ -321,6 +326,14 @@ impl GooLayers {
                         width: quad.size[0],
                         height: quad.size[1],
                     })
+                    .into_raw();
+                if let Some(entry) = bias {
+                    raw.next = (entry as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast();
+                }
+                // SAFETY: `raw` came from the builder above with handles valid
+                // for `'a`, and `raw.next` points into `biases`, which lives
+                // for `'a`.
+                unsafe { xr::CompositionLayerQuad::from_raw(raw) }
             })
             .collect()
     }

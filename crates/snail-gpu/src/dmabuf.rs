@@ -11,7 +11,7 @@ use snail_local_ipc::{ImageTable, RegisterImageMsg, SubmitEyeMsg};
 
 use crate::device::{DeviceInner, GpuError};
 use crate::nvenc_encoder::NvencCudaEncoder;
-use crate::sampling::{resolve_shader_sampling, ResampleQuality, SamplingStats};
+use crate::sampling::{resolve_effective_shader_sampling, ResampleQuality, SamplingStats};
 use crate::vaapi_encoder::{VaapiDmaBufEncoder, VaapiSurfaceDescriptor};
 use crate::{EncodedAccessUnit, GpuDevice};
 use snail_timing::SamplingFilter;
@@ -1279,6 +1279,7 @@ pub struct DynamicSbsNv12Pipeline {
     sampling_filter: SamplingFilter,
     resample_quality: ResampleQuality,
     sharpness_mille: u16,
+    explicit_sharpness_percent: u8,
     sampling_stats: SamplingStats,
 }
 
@@ -1521,6 +1522,7 @@ impl DynamicSbsNv12Pipeline {
             sampling_filter: SamplingFilter::Bypass,
             resample_quality: ResampleQuality::Lanczos2Cas,
             sharpness_mille: 0,
+            explicit_sharpness_percent: 0,
             sampling_stats: SamplingStats::default(),
         })
     }
@@ -1563,6 +1565,11 @@ impl DynamicSbsNv12Pipeline {
         self.sampling_filter = filter;
         self.resample_quality = quality;
         self.sharpness_mille = sharpness_mille.min(1_000);
+    }
+
+    /// Sets explicit user CAS sharpening strength (`0..=100%`), active even at 1:1 scale.
+    pub fn set_explicit_sharpness(&mut self, percent: u8) {
+        self.explicit_sharpness_percent = percent.min(100);
     }
 
     /// Returns bounded shader sampling & CAS sharpening counters.
@@ -1919,17 +1926,37 @@ impl DynamicSbsNv12Pipeline {
             overlays: gpu_overlays,
         };
 
-        let (filter_mode, sharpness) = resolve_shader_sampling(
+        let eye_out_w = w / 2;
+        let cropped_extent = |tex: [u32; 2], bounds: [f32; 4]| -> Option<[u32; 2]> {
+            if tex[0] == 0 || tex[1] == 0 || !bounds.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let sw = ((tex[0] as f32) * (bounds[2] - bounds[0]).abs())
+                .round()
+                .max(1.0) as u32;
+            let sh = ((tex[1] as f32) * (bounds[3] - bounds[1]).abs())
+                .round()
+                .max(1.0) as u32;
+            Some([sw, sh])
+        };
+        let src_extent = if has_scene != 0 && !desktop_mode {
+            cropped_extent(left_tex_size, bounds_left)
+                .or_else(|| cropped_extent(right_tex_size, bounds_right))
+        } else {
+            None
+        };
+        let (filter_mode, sharpness) = resolve_effective_shader_sampling(
+            src_extent,
+            [eye_out_w, h],
             self.sampling_filter,
             self.resample_quality,
             self.sharpness_mille,
+            self.explicit_sharpness_percent,
         );
-        let eye_out_w = w / 2;
-        let upscaled = has_scene != 0
-            && (left_tex_size[0] < eye_out_w
-                || left_tex_size[1] < h
-                || right_tex_size[0] < eye_out_w
-                || right_tex_size[1] < h);
+        let upscaled = src_extent.is_some_and(|[sw, sh]| {
+            (sw.saturating_add(1) < eye_out_w && sh <= h.saturating_add(1))
+                || (sh.saturating_add(1) < h && sw <= eye_out_w.saturating_add(1))
+        });
         let cas_active = has_scene != 0 && filter_mode > 0 && sharpness > 0.0;
         self.sampling_stats.frames_processed =
             self.sampling_stats.frames_processed.saturating_add(1);
@@ -1941,12 +1968,17 @@ impl DynamicSbsNv12Pipeline {
             self.sampling_stats.cas_applied_frames =
                 self.sampling_stats.cas_applied_frames.saturating_add(1);
         }
-        self.sampling_stats.last_src_width = left_tex_size[0];
-        self.sampling_stats.last_src_height = left_tex_size[1];
+        let [stat_src_w, stat_src_h] = src_extent.unwrap_or(left_tex_size);
+        self.sampling_stats.last_src_width = stat_src_w;
+        self.sampling_stats.last_src_height = stat_src_h;
         self.sampling_stats.last_dst_width = eye_out_w;
         self.sampling_stats.last_dst_height = h;
-        self.sampling_stats.last_sharpness_mille =
-            if cas_active { self.sharpness_mille } else { 0 };
+        self.sampling_stats.last_sharpness_mille = if cas_active {
+            (sharpness * 1_000.0).round() as u16
+        } else {
+            0
+        };
+        self.sampling_stats.last_filter_mode = if has_scene != 0 { filter_mode as u8 } else { 0 };
 
         let push = DynamicSbsPushConstants {
             bounds_left,
@@ -2802,6 +2834,10 @@ impl ZeroCopyVideoSession {
         self.pipeline.set_sampling(filter, quality, sharpness_mille);
     }
 
+    pub fn set_explicit_sharpness(&mut self, percent: u8) {
+        self.pipeline.set_explicit_sharpness(percent);
+    }
+
     pub const fn sampling_stats(&self) -> SamplingStats {
         self.pipeline.sampling_stats()
     }
@@ -2982,6 +3018,7 @@ impl ZeroCopyVideoSession {
                                 return Err(err);
                             }
                             Err(restore_err) => {
+                                self.backend = None;
                                 return Err(format!(
                                     "{err} (and failed to restore previous VA-API session: {restore_err})"
                                 ));
@@ -3361,6 +3398,10 @@ impl ZeroCopyVaapiSession {
         self.inner.set_sampling(filter, quality, sharpness_mille);
     }
 
+    pub fn set_explicit_sharpness(&mut self, percent: u8) {
+        self.inner.set_explicit_sharpness(percent);
+    }
+
     pub const fn sampling_stats(&self) -> SamplingStats {
         self.inner.sampling_stats()
     }
@@ -3709,7 +3750,7 @@ mod tests {
         let stats = session.sampling_stats();
         assert_eq!(stats.frames_processed, 4);
         assert_eq!(stats.upscaled_frames, 3);
-        assert_eq!(stats.cas_applied_frames, 1);
+        assert_eq!(stats.cas_applied_frames, 3);
         assert_eq!(stats.last_src_width, 448);
         assert_eq!(stats.last_dst_width, 480);
         assert_eq!(stats.last_sharpness_mille, 450);

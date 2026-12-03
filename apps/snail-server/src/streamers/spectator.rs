@@ -387,8 +387,7 @@ impl SpectatorHost {
                 .map_err(|e| format!("{e:?}"))?;
         } else {
             self.renderer = Some(
-                SpectatorRenderer::new(&self.gpu, width, height)
-                    .map_err(|e| format!("{e:?}"))?,
+                SpectatorRenderer::new(&self.gpu, width, height).map_err(|e| format!("{e:?}"))?,
             );
         }
         self.canvas_generation = next_gen;
@@ -558,9 +557,7 @@ fn encoder_loop(
                 if let Some(session) = session.as_mut() {
                     let idr = frames_since_idr >= SPECTATOR_FPS - 1;
                     let params = CompositorRenderParams {
-                        desktop: Some(DesktopCompose::whole(
-                            CANVAS_IMAGE_BASE + guard.slot as u64,
-                        )),
+                        desktop: Some(DesktopCompose::whole(CANVAS_IMAGE_BASE + guard.slot as u64)),
                         ..CompositorRenderParams::default()
                     };
                     match session.compose_and_encode_composited_gop(

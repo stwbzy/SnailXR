@@ -866,7 +866,10 @@ mod tests {
             };
             let sock_deadline = Instant::now() + Duration::from_secs(3);
             while !path.exists() {
-                assert!(Instant::now() < sock_deadline, "mirror socket never appeared");
+                assert!(
+                    Instant::now() < sock_deadline,
+                    "mirror socket never appeared"
+                );
                 thread::sleep(Duration::from_millis(10));
             }
             let mut child = std::process::Command::new(&probe)

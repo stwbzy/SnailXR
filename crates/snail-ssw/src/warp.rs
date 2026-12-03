@@ -3,6 +3,13 @@
 //! unwarped frame with a depth test (−|mv| heuristic until PR-10 brings
 //! estimated depth). The Vulkan graphics pipeline of PR-8 draws the same
 //! mesh; this module defines the expected pixels.
+//!
+//! Static content (SSW-14): blocks that surely do not move ([`anchor_mask`]:
+//! menus, text, walls) are drawn exactly where they were, instead of being
+//! stretched by the corners they share with a moving neighbor. The moving
+//! side takes the whole deformation: where it advances over an anchor it
+//! slides on top of it, and where it leaves one it stretches, so no hole
+//! opens.
 
 use crate::field::MotionField;
 use crate::plane::{Plane, PlaneRef};
@@ -18,12 +25,93 @@ pub struct MeshVertex {
     pub depth: f32,
 }
 
+/// Lowest confidence of a static block that is certain. Flat blocks have
+/// confidence 1 at most.
+pub const ANCHOR_CONFIDENCE: u8 = 2;
+/// Confidence of a static block with sharp detail, such as text.
+pub const SHARP_CONFIDENCE: u8 = 3;
+
+/// Blocks drawn exactly in place (SSW-14), in field order (`FieldShape::index`):
+/// the certainly static ones, and the ones without a trusted motion that
+/// touch a *sharp* static block by a side. The latter are the mixed blocks
+/// around a moving object or a laser over a menu: they hold static text too,
+/// which must not be dragged along. Over smooth backgrounds a stretched
+/// border looks better than a still one, so those blocks keep following.
+pub fn anchor_mask(field: &MotionField) -> Vec<bool> {
+    let s = field.shape();
+    let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
+    let still = |i: usize| field.vectors()[i] == [0, 0];
+    let certain = |i: usize| still(i) && field.confidence()[i] >= ANCHOR_CONFIDENCE;
+    let sharp = |i: usize| still(i) && field.confidence()[i] >= SHARP_CONFIDENCE;
+    let mut mask = Vec::with_capacity(s.blocks());
+    for eye in 0..usize::from(s.eyes()) {
+        for by in 0..gh {
+            for bx in 0..gw {
+                let i = s.index(eye, bx, by);
+                mask.push(
+                    certain(i)
+                        || (still(i) || field.confidence()[i] == 0)
+                            && (bx > 0 && sharp(i - 1)
+                                || bx + 1 < gw && sharp(i + 1)
+                                || by > 0 && sharp(i - gw)
+                                || by + 1 < gh && sharp(i + gw)),
+                );
+            }
+        }
+    }
+    mask
+}
+
+/// Motion of corner `(cx, cy)` as seen by the blocks that are not anchors, in
+/// encoded pixels: the mean of the adjacent confident non-anchor blocks,
+/// scaled by how much it moves **toward** the adjacent anchors. Moving away
+/// from them it is zero (the corner stays attached), across them half.
+fn corner_motion(field: &MotionField, mask: &[bool], eye: usize, cx: usize, cy: usize) -> [f32; 2] {
+    let s = field.shape();
+    let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
+    let mut sum = [0f32; 2];
+    let mut n = 0f32;
+    // Sum of the directions from the corner to the anchors.
+    let mut toward = [0f32; 2];
+    let mut anchors = false;
+    for by in cy.saturating_sub(1)..(cy + 1).min(gh) {
+        for bx in cx.saturating_sub(1)..(cx + 1).min(gw) {
+            if mask[s.index(eye, bx, by)] {
+                anchors = true;
+                toward[0] += if bx == cx { 1.0 } else { -1.0 };
+                toward[1] += if by == cy { 1.0 } else { -1.0 };
+            } else if field.confidence()[s.index(eye, bx, by)] > 0 {
+                let v = field.effective_px(eye, bx, by);
+                sum[0] += v[0];
+                sum[1] += v[1];
+                n += 1.0;
+            }
+        }
+    }
+    if n == 0.0 {
+        return [0.0; 2];
+    }
+    let mv = [sum[0] / n, sum[1] / n];
+    if !anchors {
+        return mv;
+    }
+    let length = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt()
+        * (toward[0] * toward[0] + toward[1] * toward[1]).sqrt();
+    if length < 1e-6 {
+        return [0.0; 2];
+    }
+    let cos = (mv[0] * toward[0] + mv[1] * toward[1]) / length;
+    let k = (0.5 + cos).clamp(0.0, 1.0);
+    [mv[0] * k, mv[1] * k]
+}
+
 /// Builds the `(grid_w + 1) × (grid_h + 1)` vertex grid of one eye, row-major.
 ///
 /// `frame_width/height` is the frame being warped and `pixels_per_encoded`
 /// its scale relative to the encoded eye (1.0 on the headset, 0.5 for the
 /// ½-res luma in the lab). Corner vectors average the adjacent *confident*
-/// blocks; corners with none stay put.
+/// blocks; corners with none stay put. These are the corners of the blocks
+/// that may move: [`mesh_warp`] draws anchors at their source position.
 pub fn build_mesh(
     field: &MotionField,
     eye: usize,
@@ -35,27 +123,11 @@ pub fn build_mesh(
     let s = field.shape();
     let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
     let block = f32::from(s.block_px()) * pixels_per_encoded;
+    let mask = anchor_mask(field);
     let mut out = Vec::with_capacity((gw + 1) * (gh + 1));
     for cy in 0..=gh {
         for cx in 0..=gw {
-            let mut sum = [0f32; 2];
-            let mut n = 0;
-            for by in cy.saturating_sub(1)..(cy + 1).min(gh) {
-                for bx in cx.saturating_sub(1)..(cx + 1).min(gw) {
-                    if field.confidence()[s.index(eye, bx, by)] == 0 {
-                        continue;
-                    }
-                    let v = field.effective_px(eye, bx, by);
-                    sum[0] += v[0];
-                    sum[1] += v[1];
-                    n += 1;
-                }
-            }
-            let mv = if n == 0 {
-                [0.0; 2]
-            } else {
-                [sum[0] / n as f32, sum[1] / n as f32]
-            };
+            let mv = corner_motion(field, &mask, eye, cx, cy);
             let src = [
                 (cx as f32 * block).min(frame_width as f32),
                 (cy as f32 * block).min(frame_height as f32),
@@ -87,10 +159,19 @@ pub fn mesh_warp(
     let s = field.shape();
     let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
     let mesh = build_mesh(field, eye, width, height, pixels_per_encoded, ratio);
+    let mask = anchor_mask(field);
     let v = |x: usize, y: usize| mesh[y * (gw + 1) + x];
     for cy in 0..gh {
         for cx in 0..gw {
-            let (a, b, c, d) = (v(cx, cy), v(cx + 1, cy), v(cx + 1, cy + 1), v(cx, cy + 1));
+            let mut quad = [v(cx, cy), v(cx + 1, cy), v(cx + 1, cy + 1), v(cx, cy + 1)];
+            if mask[s.index(eye, cx, cy)] {
+                quad = quad.map(|p| MeshVertex {
+                    dst: p.src,
+                    depth: 0.0,
+                    ..p
+                });
+            }
+            let [a, b, c, d] = quad;
             for tri in [[a, b, c], [a, c, d]] {
                 raster_triangle(frame, &mut out, &mut zbuf, tri);
             }
@@ -208,5 +289,67 @@ mod tests {
         assert_eq!(mesh[1].dst, [18.0, 0.0]); // shared corner: only block 0 counts
         assert_eq!(mesh[2].dst, [32.0, 0.0]); // corner of the unconfident block stays
         assert_eq!(mesh[0].depth, 2.0);
+    }
+
+    #[test]
+    fn static_blocks_are_never_deformed_by_a_moving_neighbor() {
+        let frame = textured(112, 48, [0.0, 0.0], 5);
+        let shape = FieldShape::covering(1, 112, 48, 16, 2).unwrap();
+        let mut field = uniform(shape, [0, 0]);
+        // Columns 2 and 3 move 12 px right.
+        for by in 0..3 {
+            field.set(0, 2, by, [24, 0], 3);
+            field.set(0, 3, by, [24, 0], 3);
+        }
+        for ratio in [0.5, 1.0, 1.5] {
+            let out = mesh_warp(frame.view(), &field, 0, 1.0, ratio);
+            let shift = (12.0 * ratio) as usize;
+            for y in 0..48 {
+                // Behind the object, and ahead beyond its reach: untouched.
+                for x in (0..32).chain(64 + shift..112) {
+                    assert_eq!(out.view().at(x, y), frame.view().at(x, y), "({x},{y})");
+                }
+                // The leading block slides rigidly over the static one.
+                for x in 48 + shift + 1..64 + shift - 1 {
+                    assert_eq!(out.view().at(x, y), frame.view().at(x - shift, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corners_follow_motion_toward_anchors_and_stay_when_it_leaves_them() {
+        let shape = FieldShape::new(1, 3, 1, 16, 2).unwrap();
+        let mut field = uniform(shape, [0, 0]);
+        field.set(0, 1, 0, [8, 0], 3);
+        assert_eq!(anchor_mask(&field), [true, false, true]);
+        let mesh = build_mesh(&field, 0, 48, 16, 1.0, 1.0);
+        assert_eq!(mesh[1].dst[0], 16.0, "trailing corner attached");
+        assert_eq!(mesh[2].dst[0], 36.0, "leading corner moves 4 px");
+        // Flat static blocks (confidence 1) are not anchors: plain mean.
+        field.set(0, 0, 0, [0, 0], 1);
+        let mesh = build_mesh(&field, 0, 48, 16, 1.0, 1.0);
+        assert_eq!(anchor_mask(&field), [false, false, true]);
+        assert_eq!(mesh[1].dst[0], 18.0);
+    }
+
+    #[test]
+    fn untrusted_blocks_stay_next_to_static_ones_and_follow_inside_an_object() {
+        let shape = FieldShape::new(1, 7, 3, 16, 2).unwrap();
+        let mut field = uniform(shape, [0, 0]);
+        for by in 0..3 {
+            for bx in 2..7 {
+                field.set(0, bx, by, [16, 0], 3);
+            }
+        }
+        field.set(0, 2, 1, [0, 0], 0); // object edge over the static menu
+        field.set(0, 4, 1, [0, 0], 0); // failed match inside the object
+        let mask = anchor_mask(&field);
+        assert!(mask[shape.index(0, 2, 1)]);
+        assert!(!mask[shape.index(0, 4, 1)]);
+        // Over a smooth static background the edge follows the object.
+        field.set(0, 1, 1, [0, 0], 2);
+        let mask = anchor_mask(&field);
+        assert!(mask[shape.index(0, 1, 1)] && !mask[shape.index(0, 2, 1)]);
     }
 }

@@ -1,7 +1,12 @@
 #define _GNU_SOURCE
 #include "vaapi_dmabuf_enc.h"
 
+/* libdrm's copy, or the kernel's: the Steam Runtime SDK that builds the release only has the first. */
+#if __has_include(<drm_fourcc.h>)
+#include <drm_fourcc.h>
+#else
 #include <drm/drm_fourcc.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -822,10 +827,10 @@ static int init_stream_resources(
         set_err(err_buf, err_cap, "VA_RT_FORMAT_YUV420 unsupported");
         return -1;
     }
-    if (bitrate_bps > 0 && (query[1].value & VA_RC_CBR)) {
-        enc->rc_mode = VA_RC_CBR;
-    } else if (bitrate_bps > 0 && (query[1].value & VA_RC_VBR)) {
+    if (bitrate_bps > 0 && (query[1].value & VA_RC_VBR)) {
         enc->rc_mode = VA_RC_VBR;
+    } else if (bitrate_bps > 0 && (query[1].value & VA_RC_CBR)) {
+        enc->rc_mode = VA_RC_CBR;
     } else {
         enc->rc_mode = VA_RC_CQP;
     }
@@ -1202,11 +1207,18 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     } rc_msg;
     memset(&rc_msg, 0, sizeof(rc_msg));
     rc_msg.hdr.type = VAEncMiscParameterTypeRateControl;
-    rc_msg.rc.bits_per_second = enc->bitrate_bps;
-    rc_msg.rc.target_percentage = 100;
+    if (enc->rc_mode == VA_RC_VBR) {
+        uint64_t peak = ((uint64_t)enc->bitrate_bps * 5u) / 4u;
+        rc_msg.rc.bits_per_second = (peak > UINT32_MAX) ? UINT32_MAX : (uint32_t)peak;
+        rc_msg.rc.target_percentage = 80;
+    } else {
+        rc_msg.rc.bits_per_second = enc->bitrate_bps;
+        rc_msg.rc.target_percentage = 100;
+    }
     rc_msg.rc.window_size = 500;
-    rc_msg.rc.initial_qp = SNAIL_QP_DEFAULT;
-    rc_msg.rc.min_qp = 12;
+    rc_msg.rc.initial_qp = 18;
+    rc_msg.rc.min_qp = 8;
+    rc_msg.rc.max_qp = 36;
     if (enc->codec == SNAIL_VA_CODEC_AV1) {
         /* AV1 rate control works on the 0..255 qindex scale. */
         rc_msg.rc.initial_qp = 0;
@@ -1224,9 +1236,9 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     } hrd_msg;
     memset(&hrd_msg, 0, sizeof(hrd_msg));
     hrd_msg.hdr.type = VAEncMiscParameterTypeHRD;
-    uint32_t buf_bits = enc->bitrate_bps / 2u;
+    uint32_t buf_bits = enc->bitrate_bps;
     if (buf_bits < 100000u) buf_bits = 100000u;
-    hrd_msg.hrd.initial_buffer_fullness = buf_bits / 2u;
+    hrd_msg.hrd.initial_buffer_fullness = (buf_bits / 4u) * 3u;
     hrd_msg.hrd.buffer_size = buf_bits;
     if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncMiscParameterBufferType,
                        sizeof(hrd_msg), 1, &hrd_msg, hrd_buf) == VA_STATUS_SUCCESS) {

@@ -32,10 +32,14 @@ que calcula el PC. Este RFC fija:
   **por intervalo de fuente**: `source_interval_ns = render_pose_time(N) −
   render_pose_time(prev)`, en el reloj del visor.
 - Confianza por bloque, 2 bits: `0` = no fiable (el visor usa mv = 0), `1` baja,
-  `2` media, `3` alta. En v1 el visor solo distingue `0` del resto. Los demás niveles
-  quedan para PR-11.
+  `2` media, `3` alta. En un bloque **estático** (`mv = 0`), `3` significa además que
+  tiene detalle nítido (texto) y los demás llegan a `2` como mucho (SSW-14). El visor deja
+  en su sitio los bloques estáticos de confianza ≥ 2, y también los que no tienen movimiento
+  fiable y tocan por un lado a uno de confianza 3.
 - La síntesis extrapola: `sintético(p + r·mv) = N(p)`, con
-  `r = (t_display − render_pose_time(N)) / source_interval_ns` y `0 < r ≤ 1`.
+  `r = (t_display − render_pose_time(N)) / source_interval_ns`. Si `r > 1` (el frame
+  siguiente llega tarde) se usa `1 + H·(1 − e^(−(r−1)/H))` con `H = 0,5`, y entre 250 y
+  500 ms de antigüedad vuelve suavemente a 0 (SSW-10).
 
 ## 2. Protocolo v0.8
 
@@ -63,7 +67,7 @@ el resto del protocolo:
 | 0 | 8 | `frame_id u64` | el `FrameId` del vídeo al que acompaña |
 | 8 | 8 | `prev_frame_id u64` | `< frame_id` |
 | 16 | 4 | `config_revision u32` | igual que en `FrameMetadata` de N |
-| 20 | 4 | `source_interval_ns u32` | `1 000 000 ..= 100 000 000` (1–100 ms) |
+| 20 | 4 | `source_interval_ns u32` | `1 000 000 ..= 250 000 000` (1–250 ms; 100 ms hasta SSW-12) |
 | 24 | 1 | `eyes u8` | `2` (SBS); `1` reservado |
 | 25 | 1 | `grid_w u8` | `1..=160` |
 | 26 | 1 | `grid_h u8` | `1..=160` |
@@ -161,11 +165,11 @@ Sintetiza para el refresco con `predicted_display_time = t` solo si se cumple **
    frame real presentado antes de N.
 3. Ni `SCENE_CUT`, ni keyframe/IDR en N, ni `FrameFlags::CONFIG_CHANGED`.
 4. `config_revision` y `reference_space_generation` de N siguen vigentes.
-5. `0 < r ≤ 1`.
+5. `r > 0` y N lleva menos de 500 ms en pantalla.
 
 Si no se cumple alguna, repite N con ATW y suma el contador `skip_*` correspondiente.
-Varios refrescos seguidos se pueden sintetizar mientras `r ≤ 1`, por ejemplo con 1/3 de la
-frecuencia.
+Varios refrescos seguidos se pueden sintetizar, por ejemplo con 1/3 de la frecuencia. La
+extrapolación es una función continua del tiempo: nunca hay un salto por cruzar `r = 1`.
 
 ## 5. Arbitraje con Auto-DRS (decidido)
 
@@ -179,9 +183,9 @@ mide `state.rs`):
 
 Vuelta (histéresis): primero DRS sube hasta 1 000 ‰ dentro de `locked_half`. Se sale de
 `locked_half` cuando el trabajo de render medido en `locked_half` es < 70 % del
-presupuesto de frecuencia **completa** durante 5 s. Las ventanas de carga de mundo
-(grandes huecos en `WaitGetPoses`) no cuentan, igual que la protección de carga de la
-fase 2 de VRChat.
+presupuesto de frecuencia **completa** durante 5 s. Los frames de carga de mundo (huecos de
+más de 150 ms) no cuentan. Es un umbral absoluto y no un múltiplo del presupuesto (SSW-11):
+una GPU saturada da frames de 40–100 ms y esos tienen que contar.
 
 ## 6. Compatibilidad
 

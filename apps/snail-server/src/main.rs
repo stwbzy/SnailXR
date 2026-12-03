@@ -15,9 +15,9 @@ use snail_protocol::{valid_server_name, CodecId, CodecSet, DISCOVERY_PORT, MAX_S
 use snail_runtime::{CalibrationPolicy, MockRuntime};
 use snail_server::control::{
     default_server_conf_path, load_server_conf, parse_command, parse_resample, parse_value,
-    resolve_startup_settings, save_server_conf, settings_link, BodyAction, BodyRecordAction,
-    CodecPreference, ControlApplier, ControlCommand, SettingChange, SettingKey, SettingValue,
-    SswEstimator, StreamControl, COMMAND_HELP,
+    resolve_startup_settings, save_server_conf, save_setting, settings_json, settings_link,
+    BodyAction, BodyRecordAction, CodecPreference, ControlApplier, ControlCommand, SettingChange,
+    SettingKey, SettingValue, SswEstimator, StreamControl, COMMAND_HELP,
 };
 use snail_server::{
     clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
@@ -25,11 +25,11 @@ use snail_server::{
     load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
     supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl,
     CalibrationIpcService, CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig,
-    DynamicStreamController, FrameHostConfig, FrameIpcHostService, I420Frame, I420Geometry,
-    I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer, PairingGate,
-    PoseInputIpcService, PoseInputTrackingSink, PoseIpcService, PoseSourceBinding, ReceiverConfig,
-    ResampleQuality, ServerConfig, SswMode, SswRecordAction, SswRecordRequest, SswSendStats,
-    SyntheticImpairment, SyntheticServerConfig, VaapiCodec, VideoSourceProfile,
+    DynamicStreamController, FrameHostConfig, FrameIpcHostService, FrameRates, I420Frame,
+    I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer,
+    PairingGate, PoseInputIpcService, PoseInputTrackingSink, PoseIpcService, PoseSourceBinding,
+    ReceiverConfig, ResampleQuality, ServerConfig, SswMode, SswRecordAction, SswRecordRequest,
+    SswSendStats, SyntheticImpairment, SyntheticServerConfig, VaapiCodec, VideoSourceProfile,
     DEFAULT_SSW_RECORD_SECONDS, SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
 };
 use snail_timing::{
@@ -67,6 +67,11 @@ fn run() -> Result<(), String> {
     }
     if command == "ctl" {
         return run_ctl(&mut arguments, &executable);
+    }
+    if command == "settings" {
+        let arguments: Vec<String> = arguments.collect();
+        let default = default_server_conf_path();
+        return run_settings(&arguments, default, &mut std::io::stdout(), &executable);
     }
     if command == "pairings" {
         let path = default_paired_headsets_path()
@@ -469,10 +474,19 @@ impl StreamControl for ZeroCopyStream<'_> {
         eye_height: u32,
         refresh_millihz: u32,
         bitrate_bps: u32,
-    ) -> Result<(), String> {
-        let start =
-            self.frame_host
-                .reconfigure(eye_width, eye_height, refresh_millihz, bitrate_bps)?;
+        codec: CodecPreference,
+    ) -> Result<bool, String> {
+        let Some(start) = self.frame_host.reconfigure_with_codec(
+            eye_width,
+            eye_height,
+            refresh_millihz,
+            bitrate_bps,
+            codec,
+        )?
+        else {
+            println!("CODEC PREFERENCE updated to {}", codec.name());
+            return Ok(false);
+        };
         self.abr.rebase(bitrate_bps);
         println!(
             "RECONFIGURED stream={} rev={} codec={} eye={}x{}@{}mHz bitrate={}Mbps",
@@ -484,7 +498,7 @@ impl StreamControl for ZeroCopyStream<'_> {
             refresh_millihz,
             bitrate_bps / 1_000_000,
         );
-        Ok(())
+        Ok(true)
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<u32, String> {
@@ -507,6 +521,10 @@ impl StreamControl for ZeroCopyStream<'_> {
 
     fn set_resample(&mut self, quality: ResampleQuality) -> Result<(), String> {
         self.frame_host.set_resample_quality(quality).map(|_| ())
+    }
+
+    fn set_sharpness(&mut self, percent: u8) -> Result<(), String> {
+        self.frame_host.set_sharpness_percent(percent)
     }
 
     fn set_drs_bounds(&mut self, min_mille: u16, max_mille: u16) -> Result<(), String> {
@@ -558,6 +576,8 @@ struct ZeroCopyOptions {
     ssw_record_dir: Option<PathBuf>,
     ssw_record_seconds: u32,
     ssw_record_delay: u32,
+    /// Machine-readable events (F2); readers attach in `serve` only when asked.
+    events: snail_server::Events,
 }
 
 struct BeaconOptions {
@@ -587,6 +607,7 @@ impl ZeroCopyOptions {
             ssw_record_dir: None,
             ssw_record_seconds: DEFAULT_SSW_RECORD_SECONDS,
             ssw_record_delay: 0,
+            events: snail_server::Events::new(),
         }
     }
 
@@ -607,14 +628,15 @@ impl ZeroCopyOptions {
             "--no-audio" => self.cli.push(toggle(SettingKey::AudioEnabled, false)),
             "--mic" => self.cli.push(toggle(SettingKey::MicEnabled, true)),
             "--no-mic" => self.cli.push(toggle(SettingKey::MicEnabled, false)),
-            "--codec" | "--resample" | "--bitrate-mbps" | "--min-scale" | "--max-scale"
-            | "--ssw" | "--ssw-budget-kbps" | "--audio-volume" | "--mic-gain" | "--fbt"
-            | "--body-height-cm" => {
+            "--codec" | "--resample" | "--sharpness" | "--bitrate-mbps" | "--min-scale"
+            | "--max-scale" | "--ssw" | "--ssw-budget-kbps" | "--audio-volume" | "--mic-gain"
+            | "--fbt" | "--body-height-cm" => {
                 let key = match arg {
                     "--fbt" => SettingKey::BodyTracking,
                     "--body-height-cm" => SettingKey::BodyHeightCm,
                     "--codec" => SettingKey::Codec,
                     "--resample" => SettingKey::Resample,
+                    "--sharpness" => SettingKey::SharpnessPercent,
                     "--bitrate-mbps" => SettingKey::BitrateKbps,
                     "--min-scale" => SettingKey::DrsMinPercent,
                     "--ssw" => SettingKey::SswMode,
@@ -735,6 +757,8 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
     let mut desktop = true;
     let mut allow_unpaired = false;
     let mut capture_socket = None;
+    let mut events_fd: Option<i32> = None;
+    let mut events_socket: Option<PathBuf> = None;
     let mut options = ZeroCopyOptions::new(
         SocketAddr::new(bind_ip, control_port),
         SocketAddr::new(bind_ip, realtime_port),
@@ -781,6 +805,16 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
             "--capture-socket" => capture_socket = Some(PathBuf::from(value("path")?)),
             "--no-desktop" => desktop = false,
             "--allow-unpaired" => allow_unpaired = true,
+            "--events-fd" => {
+                let text = value("descriptor number")?;
+                events_fd = Some(
+                    text.parse::<i32>()
+                        .ok()
+                        .filter(|fd| *fd >= 3)
+                        .ok_or_else(|| format!("--events-fd: '{text}' is not a descriptor >= 3"))?,
+                );
+            }
+            "--events-socket" => events_socket = Some(PathBuf::from(value("path")?)),
             _ => return Err(usage(executable)),
         }
     }
@@ -826,8 +860,32 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
         .map_err(|e| format!("server identity {}: {e}", id_path.display()))?;
     let secrets_path = default_paired_headsets_path()
         .ok_or("cannot locate ~/.config for paired headsets: set HOME or XDG_CONFIG_HOME")?;
-    options.pairing =
-        Some(PairingGate::new(server_id, secrets_path).allow_unpaired(allow_unpaired));
+    // Readers attach before anything starts, so a bad flag fails fast and none misses `ready`.
+    if let Some(fd) = events_fd {
+        options
+            .events
+            .attach_fd(fd)
+            .map_err(|e| format!("--events-fd: {e}"))?;
+    }
+    let _events_socket = match &events_socket {
+        Some(path) => {
+            snail_server::socket_guard::validate_private_socket_parent(path, "events socket")
+                .map_err(|e| format!("--events-socket {}: {e}", path.display()))?;
+            clear_stale_socket(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(
+                options
+                    .events
+                    .listen(path.clone())
+                    .map_err(|e| format!("--events-socket {}: {e}", path.display()))?,
+            )
+        }
+        None => None,
+    };
+    options.pairing = Some(
+        PairingGate::new(server_id, secrets_path)
+            .allow_unpaired(allow_unpaired)
+            .with_events(options.events.clone()),
+    );
     if let Some(port) = discovery_port {
         options.beacon = Some(BeaconOptions {
             name: name.unwrap_or_else(default_server_name),
@@ -870,7 +928,7 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         },
     );
     format!(
-        "SSW mode={} budget={}kbps active={} est={} fields={} (published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}) me_wall={:.2}ms {headset}",
+        "SSW mode={} budget={}kbps active={} est={} fields={} (published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} unpublished={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}) me_wall={:.2}ms {headset}",
         mailbox.ssw_mode().name(),
         mailbox.ssw_budget_kbps(),
         mailbox.ssw_active(),
@@ -882,6 +940,7 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         stats.skipped_keyframe,
         stats.scene_cuts,
         stats.resets,
+        stats.unpublished,
         stats.errors,
         stats.last_payload_bytes,
         stats.max_payload_bytes,
@@ -939,6 +998,11 @@ fn run_ctl(arguments: &mut impl Iterator<Item = String>, executable: &str) -> Re
     if let Some(error) = reply.strip_prefix("ERROR ") {
         return Err(error.to_owned());
     }
+    // `OK {...}` (status --json) is printed as the bare JSON line.
+    let reply = match reply.strip_prefix("OK ") {
+        Some(json) if json.starts_with('{') => json,
+        _ => &reply,
+    };
     println!("{reply}");
     Ok(())
 }
@@ -963,6 +1027,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         ssw_record_dir,
         ssw_record_seconds,
         ssw_record_delay,
+        events,
         control_socket: _,
         mirror_socket: _,
     } = options;
@@ -1055,15 +1120,17 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let bitrate_bps = settings.bitrate_bps();
     let auto_drs = settings.auto_drs;
     let hevc_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Hevc);
-    let (preferred_codec, supported_codecs) = match settings.codec {
+    let hardware_codecs = if hevc_hw {
+        CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC)
+    } else {
+        CodecSet::EMPTY.with(CodecId::AVC)
+    };
+    let preferred_codec = match settings.codec {
         CodecPreference::Auto => {
             if hevc_hw {
-                (
-                    CodecId::HEVC,
-                    CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC),
-                )
+                CodecId::HEVC
             } else {
-                (CodecId::AVC, CodecSet::EMPTY.with(CodecId::AVC))
+                CodecId::AVC
             }
         }
         CodecPreference::Hevc => {
@@ -1072,9 +1139,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     "Hardware HEVC Main (VA-API on {render_node} or NVENC) is not supported (use --codec auto or --codec avc)"
                 ));
             }
-            (CodecId::HEVC, CodecSet::EMPTY.with(CodecId::HEVC))
+            CodecId::HEVC
         }
-        CodecPreference::Avc => (CodecId::AVC, CodecSet::EMPTY.with(CodecId::AVC)),
+        CodecPreference::Avc => CodecId::AVC,
     };
     let pose_service = PoseInputIpcService::bind(&pose_socket)
         .map_err(|e| format!("pose v2 bind ({pose_socket}): {}", format_bind_io_error(&e)))?;
@@ -1097,8 +1164,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         refresh_millihz,
         bitrate_bps,
         preferred_codec,
-        supported_codecs,
+        hardware_codecs,
     )?;
+    controller.set_codec_preference(settings.codec);
     let body_control = Arc::new(BodyControl::new(settings.body_config()));
     // Only the chosen source writes the body trackers (tracking plan §1).
     let body_gate = Arc::new(snail_server::body_source::BodySourceGate::new(
@@ -1223,6 +1291,11 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             .set_drs_control(None, Some(settings.render_scale_mille()))
             .map_err(|e| format!("initial render scale: {e}"))?;
     }
+    if settings.sharpness_percent > 0 {
+        frame_host
+            .set_sharpness_percent(settings.sharpness_percent)
+            .map_err(|e| format!("initial sharpness: {e}"))?;
+    }
 
     // `serve` has no deadline; ~136 years keeps every deadline sum finite.
     let run_duration = duration.unwrap_or(Duration::from_secs(u64::from(u32::MAX)));
@@ -1271,7 +1344,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         .map_err(|e| format_operator_error(&e))?
         .with_settings(session_settings)
         .with_body(Arc::clone(&body_control))
-        .with_tracking(Arc::clone(&tracking_control));
+        .with_tracking(Arc::clone(&tracking_control))
+        .with_events(events.clone());
     if let Some(link) = &desktop_link {
         server = server.with_desktop(Arc::clone(link));
     }
@@ -1371,6 +1445,11 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             eprintln!(
                 "warning: SO_SNDBUF clamped by the kernel; for loss-free keyframe bursts run: sudo sysctl -w net.core.wmem_max=8388608"
             );
+            events.emit(snail_server::Event::Warning {
+                code: "sndbuf_clamped",
+                text: "UDP send buffer clamped by the kernel; run: sudo sysctl -w net.core.wmem_max=8388608"
+                    .to_owned(),
+            });
         }
     }
     match (&beacon_options, &beacon) {
@@ -1404,25 +1483,34 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         );
     }
     std::io::stdout().flush().map_err(|e| e.to_string())?;
+    events.emit(snail_server::Event::Ready {
+        control: endpoints.control.to_string(),
+        realtime: endpoints.realtime.to_string(),
+        discovery: beacon.as_ref().map(|service| service.local_addr().port()),
+        name: beacon_options.as_ref().map(|options| options.name.clone()),
+        ip: lan_ipv4().map(|ip| ip.to_string()),
+    });
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<snail_server::control::ControlRequest>(8);
-    let _control_guard = options_control_socket
-        .as_ref()
-        .and_then(|path| {
-            match snail_server::control::spawn_control_socket(path.clone(), cmd_tx.clone()) {
-                Ok(guard) => {
-                    println!(
-                        "CONTROL socket {} ('snail-server ctl <command>')",
-                        path.display()
-                    );
-                    Some(guard)
-                }
-                Err(error) => {
-                    eprintln!("warning: control socket {}: {error}", path.display());
-                    None
-                }
+    let _control_guard = options_control_socket.as_ref().and_then(|path| {
+        match snail_server::control::spawn_control_socket(path.clone(), cmd_tx.clone()) {
+            Ok(guard) => {
+                println!(
+                    "CONTROL socket {} ('snail-server ctl <command>')",
+                    path.display()
+                );
+                Some(guard)
             }
-        });
+            Err(error) => {
+                eprintln!("warning: control socket {}: {error}", path.display());
+                events.emit(snail_server::Event::Warning {
+                    code: "control_socket",
+                    text: format!("control socket {}: {error}", path.display()),
+                });
+                None
+            }
+        }
+    });
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines().map_while(Result::ok) {
@@ -1474,15 +1562,51 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let mut tracking_dirty_since: Option<Instant> = None;
     let abr_link_fb = frame_host.shared_link_feedback();
     let mut next_telemetry_log = Instant::now() + Duration::from_secs(2);
+    let mut frame_rates = FrameRates::default();
+    let mut next_rate_sample = Instant::now();
     #[cfg(target_os = "linux")]
     snail_audio::install_shutdown_signal_handlers();
     let mut signal_stop_issued = false;
+    // Monitors the capture helper offers; the first poll reports even an empty list.
+    let mut desktop_revision = u64::MAX;
     while !server_handle.is_finished() {
+        if let Some(link) = &desktop_link {
+            if let Some(listing) = link.listing_since(desktop_revision) {
+                desktop_revision = listing.revision;
+                let name_of = |id: u32| {
+                    listing
+                        .sources
+                        .iter()
+                        .find(|source| source.id == id)
+                        .map(|source| snail_server::printable_name(&source.name))
+                };
+                events.emit(snail_server::Event::Desktop {
+                    active: listing.active.is_some(),
+                    output: listing.active.and_then(name_of),
+                    outputs: listing
+                        .sources
+                        .iter()
+                        .map(|source| snail_server::printable_name(&source.name))
+                        .collect(),
+                });
+            }
+        }
         #[cfg(target_os = "linux")]
         if !signal_stop_issued && snail_audio::shutdown_signaled() {
             signal_stop_issued = true;
             println!("SIGNAL received (SIGINT/SIGTERM); stopping server and restoring audio...");
+            events.emit(snail_server::Event::Stopping { reason: "signal" });
             mailbox.stop();
+        }
+        if Instant::now() >= next_rate_sample {
+            let now = Instant::now();
+            next_rate_sample = now + snail_server::frame_rates::SAMPLE_EVERY;
+            let rep = frame_host.report();
+            frame_rates.observe(
+                now,
+                rep.encoded_frames.saturating_sub(rep.desktop_frames),
+                mailbox.ssw_telemetry().map(|t| t.synth_frames),
+            );
         }
         while let Ok(request) = cmd_rx.try_recv() {
             let command = request.command.clone();
@@ -1522,6 +1646,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     let table = applier.settings_table();
                     print!("{table}");
                     Ok(String::new())
+                }
+                ControlCommand::SettingsJson => {
+                    Ok(settings_json(applier.settings(), applier.revision()))
                 }
                 ControlCommand::Save => match &save_path {
                     Some(path) => match save_server_conf(path, applier.settings()).and_then(|()| {
@@ -1647,8 +1774,26 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 },
                 ControlCommand::Quit => {
                     println!("QUIT ending the session and stopping the server");
+                    events.emit(snail_server::Event::Stopping { reason: "quit" });
                     mailbox.stop();
                     Ok(String::new())
+                }
+                ControlCommand::StatusJson => {
+                    let active = controller.active_config();
+                    Ok(events.status_line(&snail_server::StreamStatus {
+                        codec: codec_label(active.codec).to_owned(),
+                        eye_width: active.eye_width,
+                        eye_height: active.eye_height,
+                        fps: active.fps_num(),
+                        bitrate_mbps: f64::from(active.bitrate_bps) / 1_000_000.0,
+                        abr: abr.is_enabled(),
+                        settings_revision: u64::from(applier.revision()),
+                        game: frame_host.has_active_client(),
+                        game_fps: frame_rates.game_fps(),
+                        ssw_fps: frame_rates.synth_fps(Instant::now()),
+                        ssw_mode: mailbox.ssw_mode().name(),
+                        ssw_active: mailbox.ssw_active(),
+                    }))
                 }
                 ControlCommand::Status => {
                     let rep = frame_host.report();
@@ -1705,7 +1850,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         }
         // The «Tracking» bubble: shared state and the headset's requests.
         body_gate.flush_pending(&pose_slot);
-        let slime = slime_control.as_ref().map(|c| c.snapshot()).unwrap_or_default();
+        let slime = slime_control
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
         tracking_control.update_state(|state| {
             use snail_protocol::SlimeLink;
             state.source = applier.settings().body_source;
@@ -1745,11 +1893,21 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     streamers: streamers_link.as_ref(),
                     controller_safeguards: &controller_safeguards,
                 };
-                let answer =
-                    serve_estimated_proportions(&mut applier, &mut stream, &body_control, sequence, request);
+                let answer = serve_estimated_proportions(
+                    &mut applier,
+                    &mut stream,
+                    &body_control,
+                    sequence,
+                    request,
+                );
                 tracking_control.answer(answer);
             } else {
-                serve_tracking_request(&tracking_control, slime_control.as_ref(), sequence, request);
+                serve_tracking_request(
+                    &tracking_control,
+                    slime_control.as_ref(),
+                    sequence,
+                    request,
+                );
             }
         }
         if let Some(slime) = &slime_control {
@@ -1775,7 +1933,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 if let Some(path) = &tracking_path {
                     match snail_server::control::save_tracking_conf(path, applier.settings()) {
                         Ok(()) => println!("TRACKING saved {}", path.display()),
-                        Err(error) => eprintln!("tracking save failed ({}): {error}", path.display()),
+                        Err(error) => {
+                            eprintln!("tracking save failed ({}): {error}", path.display())
+                        }
                     }
                 }
             }
@@ -2259,9 +2419,79 @@ fn run_pairings(
     written.map_err(|e| e.to_string())
 }
 
+/// `snail-server settings [--json]` and `settings set <name> <value>`: the settings the next
+/// `serve` starts with, for the desktop app while no server runs (a running one is asked through
+/// `ctl`). Only the line of that setting changes in `server.conf`.
+fn run_settings(
+    arguments: &[String],
+    default_path: Option<PathBuf>,
+    out: &mut impl Write,
+    executable: &str,
+) -> Result<(), String> {
+    let usage =
+        || format!("usage: {executable} settings [--config FILE] [--json | set <name> <value>]");
+    let mut arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let mut path = default_path;
+    if let ["--config", file, ..] = arguments.as_slice() {
+        path = Some(PathBuf::from(file));
+        arguments.drain(..2);
+    }
+    let path = path.ok_or("cannot locate ~/.config: set HOME or XDG_CONFIG_HOME")?;
+    let file = load_server_conf(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .unwrap_or_default();
+    let tracking = load_server_conf(&snail_server::control::tracking_conf_path(&path))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let startup: Vec<SettingChange> = serve_defaults()
+        .into_iter()
+        .chain(file.changes)
+        .chain(tracking.changes)
+        .collect();
+    let (settings, _) = resolve_startup_settings(&startup, &[])?;
+    match arguments.as_slice() {
+        [] => write!(out, "{}", ControlApplier::new(settings).settings_table()),
+        ["--json"] => writeln!(out, "{}", settings_json(&settings, 0)),
+        ["set", name, value] => {
+            let key = SettingKey::from_name(name)
+                .ok_or_else(|| format!("unknown setting '{name}' (see '{executable} settings')"))?;
+            let change = parse_value(key, value)
+                .map(|value| SettingChange::new(key, value))
+                .ok_or_else(|| format!("{name}: invalid value '{value}'"))?;
+            settings
+                .check(change)
+                .map_err(|reason| format!("{name}: {}", reason.as_str()))?;
+            let mut proposed = settings;
+            proposed.store(change);
+            if proposed.drs_min_percent > proposed.drs_max_percent {
+                return Err(format!("{name}: conflicts with another setting"));
+            }
+            if snail_server::control::TRACKING_KEYS.contains(&key) {
+                let tracking_path = snail_server::control::tracking_conf_path(&path);
+                if let Ok(text) = std::fs::read_to_string(&tracking_path) {
+                    if let (Some(proportions), _) =
+                        snail_server::control::tracking_proportions(&text)
+                    {
+                        proposed.body_proportions = proportions;
+                    }
+                }
+                snail_server::control::save_tracking_conf(&tracking_path, &proposed)
+                    .map_err(|e| format!("{}: {e}", tracking_path.display()))?;
+                writeln!(out, "Saved {name}={value} in {}", tracking_path.display())
+            } else {
+                save_setting(&path, change).map_err(|e| format!("{}: {e}", path.display()))?;
+                writeln!(out, "Saved {name}={value} in {}", path.display())
+            }
+        }
+        _ => return Err(usage()),
+    }
+    .map_err(|e| e.to_string())
+}
+
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
     )
 }
 
@@ -2275,6 +2505,76 @@ mod tests {
         let mut out = Vec::new();
         run_pairings(&arguments, path, &mut out, "snail-server")?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn settings_command_changes_one_line_and_keeps_the_serve_defaults() {
+        let dir = std::env::temp_dir().join(format!("snail-settings-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("server.conf");
+        let run = |arguments: &[&str]| -> Result<String, String> {
+            let arguments: Vec<String> = arguments.iter().map(|&text| text.to_owned()).collect();
+            let mut out = Vec::new();
+            run_settings(&arguments, Some(path.clone()), &mut out, "snail-server")?;
+            Ok(String::from_utf8(out).unwrap())
+        };
+        // No file yet: what `serve` would use, not the lab defaults.
+        let json = run(&["--json"]).unwrap();
+        assert!(
+            json.contains(r#""name":"bitrate_mbps","value":"70""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""name":"ssw_mode","value":"auto""#),
+            "{json}"
+        );
+        assert!(!path.exists(), "reading writes nothing");
+
+        run(&["set", "ssw_mode", "locked-half"]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ssw_mode=locked-half\n"), "{text}");
+        assert!(!text.contains("bitrate"), "the rest is not frozen: {text}");
+        assert!(run(&["--json"])
+            .unwrap()
+            .contains(r#""value":"locked-half""#));
+
+        std::fs::write(&path, "# mine\nssw_mode=off # later\nfuture=1\nabr = off\n").unwrap();
+        run(&["set", "ssw_mode", "auto"]).unwrap();
+        run(&["set", "refresh_hz", "72"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# mine\nssw_mode=auto\nfuture=1\nabr = off\nrefresh_hz=72\n"
+        );
+        for bad in [
+            &["set", "ssw_mode", "fast"][..],
+            &["set", "bitrate_mbps", "900"],
+            &["set", "drs_min_scale", "130"],
+            &["set", "nothing", "1"],
+            &["set", "abr"],
+            &["frob"],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?}");
+        }
+        // Tracking keys persist to tracking.conf when it exists (and do not get
+        // silently overridden on the next read) while keeping proportions.
+        let tracking_path = snail_server::control::tracking_conf_path(&path);
+        std::fs::write(
+            &tracking_path,
+            "version=1\nbody_source=off\nbody_proportions=upper_leg:470\n",
+        )
+        .unwrap();
+        run(&["set", "body_source", "slimevr"]).unwrap();
+        let after = run(&["--json"]).unwrap();
+        assert!(
+            after.contains(r#""name":"body_source","value":"slimevr""#),
+            "{after}"
+        );
+        let tracking_text = std::fs::read_to_string(&tracking_path).unwrap();
+        assert!(
+            tracking_text.contains("body_proportions=upper_leg:470\n"),
+            "{tracking_text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

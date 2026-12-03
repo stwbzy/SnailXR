@@ -98,6 +98,7 @@ impl GooDemo {
             pose: self.pose.unwrap_or(RigidPose::IDENTITY),
             size: [WIDTH_M, WIDTH_M * height as f32 / width as f32],
             uniforms: demo::rocio_goo(Appearance::ALL[self.shown], seconds).uniforms(),
+            brightness: 1.0,
         });
     }
 

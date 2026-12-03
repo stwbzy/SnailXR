@@ -48,7 +48,7 @@ const SLOT_OUT: u32 = 5;
 const SLOTS: u32 = 6;
 
 /// Bytes of the `Params` storage buffer (std430, see the shader).
-const PARAMS_WORDS: usize = 24 + 2 * 28;
+const PARAMS_WORDS: usize = 28 + 2 * 28;
 
 /// Where everything lives in the GPU buffers, from the frame geometry alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +193,7 @@ fn pack_params(
     ]);
     let [t3, t2, t1] = config.confidence_residual;
     w.extend_from_slice(&[f(t3), f(t2), f(t1), 0]);
+    w.extend_from_slice(&[f(config.sharp_detail), f(config.sharp_residual), 0, 0]);
     for e in 0..2 {
         let k = intrinsics.get(e).copied().unwrap_or(intrinsics[0]);
         w.extend_from_slice(&[f(k.tan_left), f(k.tan_right), f(k.tan_up), f(k.tan_down)]);
@@ -1363,7 +1364,7 @@ mod tests {
             spans.push((l.raw[e][0], 6000));
             spans.push((l.raw[e][1], 6000));
             spans.push((l.valid[e], 6000));
-            for lev in 0..3 {
+            for lev in 0..4 {
                 spans.push((l.warp[e][lev], l.lw[lev] * l.lh[lev]));
                 if lev > 0 {
                     spans.push((l.cur[e][lev], l.lw[lev] * l.lh[lev]));
@@ -1396,12 +1397,12 @@ mod tests {
         let p = pack_params(&l, &config, &k, m, 1);
         assert_eq!(p.len(), PARAMS_WORDS);
         assert_eq!(&p[0..4], &l.lw);
-        assert_eq!(p[8..12], [l.gw, l.gh, 8, 3]);
-        // eye[1].tan_lrud starts after the 24 header words and eye[0] (28).
-        assert_eq!(f32::from_bits(p[24 + 28 + 1]), 0.8);
+        assert_eq!(p[8..12], [l.gw, l.gh, 8, 4]);
+        // eye[1].tan_lrud starts after the 28 header words and eye[0] (28).
+        assert_eq!(f32::from_bits(p[28 + 28 + 1]), 0.8);
         // eye[0].cur_off.x is the current raw slot; raw.x the previous one.
-        assert_eq!(p[24 + 16], l.raw[0][1]);
-        assert_eq!(p[24 + 24], l.raw[0][0]);
+        assert_eq!(p[28 + 16], l.raw[0][1]);
+        assert_eq!(p[28 + 24], l.raw[0][0]);
     }
 
     #[test]
@@ -1595,6 +1596,44 @@ mod gpu_tests {
         }
     }
 
+    /// 1 824 × 2 048 per eye: the field only fits on the wire with 32-px blocks.
+    #[test]
+    fn big_eyes_are_estimated_with_32_px_blocks() {
+        let Some(gpu) = gpu() else { return };
+        let (w, h) = (912, 1024);
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        assert!(GpuMotionEstimator::new(&gpu, &[k, k], config()).is_err());
+        let config = config().fitting(2, w, h);
+        let mut est = GpuMotionEstimator::new(&gpu, &[k, k], config).unwrap();
+        let previous = [textured(w, h, [0.0, 0.0], 3), textured(w, h, [0.0, 0.0], 4)];
+        let current = [
+            textured(w, h, [5.0, 0.0], 3),
+            textured(w, h, [0.0, -3.0], 4),
+        ];
+        est.push_planes(&views(&previous), Quat::IDENTITY).unwrap();
+        est.push_planes(&views(&current), Quat::IDENTITY).unwrap();
+        let (found, timing) = est.estimate(None).unwrap().unwrap();
+        eprintln!("gpu {:?} ns", timing.gpu_ns);
+        let shape = found.field.shape();
+        assert_eq!(
+            (shape.grid_w(), shape.grid_h(), shape.block_px()),
+            (57, 64, 32)
+        );
+        let eyes: Vec<EyeInput<'_>> = previous
+            .iter()
+            .zip(&current)
+            .map(|(p, c)| EyeInput {
+                previous: p.view(),
+                current: c.view(),
+                intrinsics: k,
+            })
+            .collect();
+        let still = Quat::IDENTITY;
+        let reference = estimate(&eyes, still, still, &config, None).unwrap();
+        assert_close("1824x2048", &found, &reference);
+        assert!(!found.scene_cut && found.field.confident_fraction() > 0.9);
+    }
+
     #[test]
     fn sbs_luma_input_equals_halved_planes() {
         let Some(gpu) = gpu() else { return };
@@ -1659,31 +1698,41 @@ mod gpu_tests {
             .is_err());
     }
 
-    /// `me_gpu_ms` at the Quest 3S stream size: two eyes of 800×896 (½ of
-    /// 1600×1792). `cargo test -p snail-gpu --release -- --ignored me_gpu_time`
+    /// `me_gpu_ms` at the Quest 3S stream size (two eyes of 1600×1792), at the largest one with
+    /// 16-px blocks and at two that need 32-px ones.
+    /// `cargo test -p snail-gpu --release -- --ignored me_gpu_time --nocapture`
     #[test]
     #[ignore = "timing; run on the target GPU"]
-    fn me_gpu_time_at_quest_size() {
+    fn me_gpu_time_by_eye_size() {
         let Some(gpu) = gpu() else { return };
-        let (w, h) = (800, 896);
-        let k = EyeIntrinsics::symmetric(1.0, w, h);
-        let mut est = GpuMotionEstimator::new(&gpu, &[k, k], EstimatorConfig::default()).unwrap();
-        let mut times = Vec::new();
-        for i in 0..12 {
-            let frame = [
-                textured(w, h, [i as f32 * 2.0, 0.0], 3),
-                textured(w, h, [0.0, 0.0], 4),
-            ];
-            let views: Vec<_> = frame.iter().map(Plane::view).collect();
-            est.push_planes(&views, Quat::IDENTITY).unwrap();
-            let mut previous = None;
-            if let Some((e, t)) = est.estimate(previous.as_ref()).unwrap() {
-                times.push((t.gpu_ns, t.wall_ns));
-                previous = Some(e.field);
+        eprintln!("device {}", gpu.name());
+        for (w, h) in [(800, 896), (912, 1008), (912, 1024), (1032, 1104)] {
+            let k = EyeIntrinsics::symmetric(1.0, w, h);
+            let config = config().fitting(2, w, h);
+            let mut est = GpuMotionEstimator::new(&gpu, &[k, k], config).unwrap();
+            let mut times = Vec::new();
+            let mut previous: Option<MotionField> = None;
+            for i in 0..24 {
+                let frame = [
+                    textured(w, h, [i as f32 * 2.0, 0.0], 3),
+                    textured(w, h, [0.0, 0.0], 4),
+                ];
+                est.push_planes(&views(&frame), Quat::IDENTITY).unwrap();
+                if let Some((e, t)) = est.estimate(previous.as_ref()).unwrap() {
+                    times.push(t.gpu_ns.unwrap_or(t.wall_ns) as f64 / 1e6);
+                    previous = Some(e.field);
+                }
             }
-            let _ = previous;
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "{}x{} per eye, {} px blocks: best {:.1} ms, median {:.1} ms",
+                w * 2,
+                h * 2,
+                config.block_px,
+                times[0],
+                times[times.len() / 2]
+            );
         }
-        eprintln!("device {}: (gpu ns, wall ns) {times:?}", gpu.name());
     }
 
     /// A plain R8 storage image in GENERAL layout, like the VA-API Y plane.

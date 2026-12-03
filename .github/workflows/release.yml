@@ -65,15 +65,27 @@ jobs:
           sha256sum -c "snailxr-$VERSION-linux-x86_64.tar.gz.sha256"
           tar -tzf "snailxr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/contents.txt"
           cat "$RUNNER_TEMP/contents.txt"
-          for entry in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so \
+          for entry in bin/snail-server bin/snail-capture bin/snailxr-hub openvr/bin/linux64/vrclient.so \
               openvr/bin/version.txt install.sh uninstall.sh THIRD_PARTY_NOTICES.md INSTALL.md; do
             grep -qE "^(\./)?snailxr-$VERSION/$entry\$" "$RUNNER_TEMP/contents.txt" \
               || { echo "falta $entry en el paquete" >&2; exit 1; }
           done
+      - name: AppImage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools
+          bash tools/dist/appimage.sh \
+            --tarball "$RUNNER_TEMP/dist/snailxr-$VERSION-linux-x86_64.tar.gz" --out "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c "SnailXR_Server-$VERSION-x86_64.AppImage.sha256"
+          # Los runners no tienen FUSE ni pantalla: se extrae y se comprueba que arranca.
+          "./SnailXR_Server-$VERSION-x86_64.AppImage" --appimage-extract-and-run --help
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: host
           path: |
+            ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage
+            ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage.sha256
             ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz
             ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz.sha256
           if-no-files-found: error
@@ -165,7 +177,10 @@ jobs:
           cat > notes.md <<NOTES
           Alpha pre-release of SnailXR (wireless PCVR from Linux to Meta Quest).
 
-          - \`snailxr-$VERSION-linux-x86_64.tar.gz\`: Linux host. See \`INSTALL.md\` inside.
+          - \`SnailXR_Server-$VERSION-x86_64.AppImage\`: Linux host, with a window. Make it
+            executable, open it and follow its three steps.
+          - \`snailxr-$VERSION-linux-x86_64.tar.gz\`: the same for the terminal or a package.
+            See \`INSTALL.md\` inside.
           - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.
 
           Check your downloads with \`sha256sum -c <file>.sha256\`.

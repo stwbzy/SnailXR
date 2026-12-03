@@ -284,11 +284,7 @@ impl DesktopLink {
     /// Sequence-checked overlay update shared by TCP and UDP handlers so stale
     /// in-flight UDP drag packets can never overwrite a newer TCP close or grab release.
     /// Returns `true` when applied.
-    pub fn set_overlay_sequenced(
-        &self,
-        sequence: Sequence,
-        overlay: DesktopOverlayState,
-    ) -> bool {
+    pub fn set_overlay_sequenced(&self, sequence: Sequence, overlay: DesktopOverlayState) -> bool {
         let mut state = self.lock();
         let newer = state
             .last_overlay_sequence
@@ -398,9 +394,7 @@ impl DesktopLink {
                 && state.listing.active.is_some()
             {
                 state.listing.active.unwrap_or(source_id)
-            } else if source_id != 0
-                && state.listing.sources.iter().any(|s| s.id == source_id)
-            {
+            } else if source_id != 0 && state.listing.sources.iter().any(|s| s.id == source_id) {
                 source_id
             } else {
                 state.listing.active.unwrap_or(source_id)
@@ -435,9 +429,7 @@ impl DesktopLink {
             .name("snailxr-mon-layout".into())
             .spawn(move || {
                 let detected = MonitorLayout::detect();
-                let mut state = shared
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
                 state.layout = detected;
                 state.layout_updated_at = Some(Instant::now());
                 state.layout_refreshing = false;

@@ -5,8 +5,8 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-/// Verifies `path`'s parent is an existing directory with mode `0700` (owner-only).
-pub(crate) fn validate_private_socket_parent(path: &Path, label: &str) -> io::Result<()> {
+/// Verifies `path`'s parent is an existing private directory (not a symlink) with mode `0700` (owner-only).
+pub fn validate_private_socket_parent(path: &Path, label: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -16,7 +16,7 @@ pub(crate) fn validate_private_socket_parent(path: &Path, label: &str) -> io::Re
                 format!("{label} needs an explicit private directory"),
             )
         })?;
-    let metadata = fs::metadata(parent)?;
+    let metadata = fs::symlink_metadata(parent)?;
     if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

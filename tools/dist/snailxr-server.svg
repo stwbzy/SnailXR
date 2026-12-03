@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f9ee8"/>
+      <stop offset="0.52" stop-color="#8fdff5"/>
+      <stop offset="0.56" stop-color="#5bb4ee"/>
+      <stop offset="1" stop-color="#2f86d8"/>
+    </linearGradient>
+    <radialGradient id="drop" cx="0.42" cy="0.3" r="0.78">
+      <stop offset="0" stop-color="#f4ffff"/>
+      <stop offset="0.45" stop-color="#b6f1fb"/>
+      <stop offset="0.8" stop-color="#62c4f2"/>
+      <stop offset="1" stop-color="#2c82dc"/>
+    </radialGradient>
+    <radialGradient id="shade" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#0d4a96" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#0d4a96" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#sky)"/>
+  <ellipse cx="128" cy="212" rx="84" ry="18" fill="url(#shade)"/>
+  <circle cx="128" cy="120" r="84" fill="url(#drop)"/>
+  <path d="M128 120c0-9 13-9 15 2 3 16-14 26-29 20-21-8-24-35-8-50 20-19 55-11 66 14 13 31-4 64-34 73" fill="none" stroke="#0c4f95" stroke-width="13" stroke-linecap="round"/>
+  <path d="M78 79q12-21 34-27l4 14q-17 5-26 21z" fill="#fff" opacity="0.92"/>
+</svg>

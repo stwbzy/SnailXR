@@ -114,6 +114,28 @@ pub enum TextRole {
 pub const EYEBROW_TRACKING: f32 = 0.08;
 
 impl Theme {
+    /// The same theme with every size multiplied by `k` (text, padding, radii, row height):
+    /// the lens theme is made for a headset, a desktop window wants it smaller.
+    #[must_use]
+    pub fn scaled(mut self, k: f32) -> Self {
+        for size in [
+            &mut self.radius,
+            &mut self.small_radius,
+            &mut self.padding,
+            &mut self.gap,
+            &mut self.row_height,
+            &mut self.title_size,
+            &mut self.body_size,
+            &mut self.small_size,
+            &mut self.hero_size,
+            &mut self.value_size,
+            &mut self.eyebrow_size,
+        ] {
+            *size = (*size * k).round();
+        }
+        self
+    }
+
     pub fn text_style(&self, role: TextRole) -> TextStyle {
         match role {
             TextRole::Title => TextStyle::new(self.title_size, Weight::Bold, self.text).display(),

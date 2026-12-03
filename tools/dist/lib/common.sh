@@ -32,6 +32,9 @@ sx_init_paths() {
     SX_CONFIG=$SX_XDG_CONFIG/snailxr
     SX_BIN=$HOME/.local/bin
     SX_UNIT_DIR=$SX_XDG_CONFIG/systemd/user
+    SX_MENU_ENTRY=$SX_XDG_DATA/applications/io.github.stwbzy.snailxr.server.desktop
+    SX_ICON_SVG=$SX_XDG_DATA/icons/hicolor/scalable/apps/io.github.stwbzy.snailxr.server.svg
+    SX_ICON_PNG=$SX_XDG_DATA/icons/hicolor/256x256/apps/io.github.stwbzy.snailxr.server.png
     # The path registered in OpenVR does not change between versions.
     SX_RUNTIME_ENTRY=$SX_DATA/current/openvr
     SX_OPENVR_FILE=$SX_XDG_CONFIG/openvr/openvrpaths.vrpath

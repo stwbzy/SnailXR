@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=SnailXR Server
+GenericName=Wireless VR server
+GenericName[es]=Servidor de VR inalámbrica
+Comment=Play this PC's VR games in a Meta Quest over Wi-Fi
+Comment[es]=Juega en un Meta Quest por Wi-Fi a los juegos de VR de este PC
+Exec=snailxr-hub
+Icon=io.github.stwbzy.snailxr.server
+Terminal=false
+Categories=Game;
+Keywords=VR;Quest;SteamVR;OpenVR;PCVR;
+StartupNotify=true
+StartupWMClass=io.github.stwbzy.snailxr.server

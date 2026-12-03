@@ -26,6 +26,10 @@ Cadencias:
   (`r ≈ 0,5`).
 - `--cadence drop:N`: `auto` tapando frames tardíos. Falta el último de cada grupo de `N` y
   se extrapola un intervalo entero (`r ≈ 1`).
+- `--cadence every:N`: frecuencia baja sostenida (GPU saturada). Un frame real de cada `N`,
+  así que el intervalo de fuente es de `N` refrescos.
+- `--cadence stall:N`: tirón. Dos frames reales seguidos y después faltan `N − 2`
+  (`r = 1, 2, …`).
 
 ## Uso
 
@@ -61,6 +65,8 @@ escalan con `--size`.
 | `yaw` | Giro de cabeza de 36°/s con el mundo quieto: SSW debe ser igual a ATW |
 | `object` | Cabeza quieta, un objeto a 2 px/frame |
 | `yaw-object` | Giro de cabeza y un objeto que se mueve en sentido contrario en pantalla |
+| `text` | Texto de menú estático con un objeto y un láser que pasan por delante. Puntúa aparte los píxeles que solo son texto |
+| `text-yaw` | `text` girando la cabeza |
 | `crossing` | Dos objetos que se cruzan: oclusión y desoclusión |
 | `orbit` | Movimiento circular: error de extrapolar en línea recta |
 | `fast` | Objeto que rebota a 6 px/frame (12 por intervalo a media frecuencia) |

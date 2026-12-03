@@ -6,6 +6,7 @@
 #
 #   tools/dist/test_install.sh
 #   SNAILXR_TEST_BIN_DIR=<release dir> tools/dist/test_install.sh   # also package.sh
+#   ... SNAILXR_TEST_RUNTIME=<AppImage runtime>                     # and appimage.sh
 #
 # SNAILXR_TEST_KEEP=1 keeps the temporary directory.
 set -uo pipefail
@@ -152,12 +153,23 @@ make_payload() { # DIR VERSION
     rm -rf "$dir"
     mkdir -p "$dir/bin" "$dir/openvr/bin/linux64" "$dir/lib"
     cp "$DIST/install.sh" "$DIST/uninstall.sh" "$DIST/snailxr-doctor" "$DIST/snailxr.service" \
-        "$DIST/snailxr-capture.service" "$DIST/INSTALL.md" "$DIST/INSTALL.es.md" "$dir/"
+        "$DIST/snailxr-capture.service" "$DIST/INSTALL.md" "$DIST/INSTALL.es.md" \
+        "$DIST"/snailxr-server.{desktop,svg,png} "$dir/"
     cp "$DIST/lib/common.sh" "$dir/lib/"
     for binary in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so; do
         printf '#!/bin/sh\necho "fake %s %s"\n' "${binary##*/}" "$2" >"$dir/$binary"
         chmod 755 "$dir/$binary"
     done
+    # Answers until it is told to quit, as the app's manager does.
+    cat >"$dir/bin/snailxr-hub" <<'EOF'
+#!/bin/sh
+echo "snailxr-hub $*" >>"$FAKE_LOG"
+case "$*" in
+    "ctl quit") [ -e "$FAKE_STATE/app" ] && rm "$FAKE_STATE/app" ;;
+    "ctl status") [ -e "$FAKE_STATE/app" ] ;;
+esac
+EOF
+    chmod 755 "$dir/bin/snailxr-hub"
     : >"$dir/openvr/bin/version.txt"
     echo "$2" >"$dir/VERSION"
     printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_vrclient=2.31\nnvenc=no\n' "$2" \
@@ -402,6 +414,35 @@ check "command still there" grep -qx mine "$H/.local/bin/snail-server"
 check "unit still there" grep -qxF '[Service]' "$UNIT"
 check "IPC directory content kept" test -f "$DATA/run/keep"
 
+scenario "SnailXR Server in the applications menu"
+new_sandbox menu "home of 50% \$ome"
+MENU=$H/.local/share/applications/io.github.stwbzy.snailxr.server.desktop
+ICON=$H/.local/share/icons/hicolor/scalable/apps/io.github.stwbzy.snailxr.server.svg
+check "install as the app does" install_p "$P1" --no-service
+check_not "no unit" test -e "$UNIT"
+check "app installed" test -x "$DATA/current/bin/snailxr-hub"
+check "menu entry runs the installed app" grep -qF 'home of 50%% \\$ome/.local/share/snailxr/current/bin/snailxr-hub"' "$MENU"
+check "icon" test -f "$ICON"
+if command -v desktop-file-validate >/dev/null; then
+    check "valid menu entry" desktop-file-validate "$MENU"
+fi
+check "upgrade succeeds" install_p "$P2" --no-service
+check "menu entry kept" test -f "$MENU"
+mkdir -p "$DATA/staging" && : >"$DATA/staging/snail-capture"
+: >"$BOX/state/app"
+check "uninstall succeeds" uninstall
+check "the app was told to quit" grep -qx 'snailxr-hub ctl quit' "$LOG"
+check_not "menu entry removed" test -e "$MENU"
+check_not "icon removed" test -e "$ICON"
+check_not "staging removed" test -e "$DATA"
+check "install without the menu" install_p "$P1" --no-service --no-desktop
+check_not "no menu entry" test -e "$MENU"
+echo mine >"$MENU"
+check "install over somebody's entry" install_p "$P1" --no-service
+check "theirs kept" grep -qx mine "$MENU"
+check "uninstall succeeds" uninstall
+check "still there" grep -qx mine "$MENU"
+
 scenario "root parts"
 new_sandbox root
 check_not "no terminal and no --yes fails" install_p "$P1" --with-capture --with-uinput-rule
@@ -531,7 +572,8 @@ if [ -n "${SNAILXR_TEST_BIN_DIR:-}" ]; then
     mkdir -p "$BOX/x"
     check "extracts" tar -xzf "$BOX/a/$tarball" -C "$BOX/x"
     root=$BOX/x/snailxr-0.1.0-alpha.1
-    for item in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so \
+    for item in bin/snail-server bin/snail-capture bin/snailxr-hub snailxr-server.desktop \
+        snailxr-server.svg snailxr-server.png openvr/bin/linux64/vrclient.so \
         openvr/bin/version.txt install.sh uninstall.sh snailxr-doctor lib/common.sh \
         snailxr.service snailxr-capture.service LICENSE-MIT LICENSE-APACHE INSTALL.md \
         INSTALL.es.md VERSION release-info; do
@@ -549,6 +591,21 @@ if [ -n "${SNAILXR_TEST_BIN_DIR:-}" ]; then
     check "doctor sees the registration" grep -q '\[ OK \] Steam/Proton' "$BOX/doctor.out"
     check "real uninstall" uninstall
     check_not "data removed" test -e "$DATA"
+
+    if [ -n "${SNAILXR_TEST_RUNTIME:-}" ]; then
+        scenario "appimage.sh with real binaries"
+        new_sandbox appimage
+        for out in a b; do
+            check "appimage $out" "$DIST/appimage.sh" --runtime "$SNAILXR_TEST_RUNTIME" \
+                --tarball "$T/box/package/a/$tarball" --out "$BOX/$out"
+        done
+        image=SnailXR_Server-0.1.0-alpha.1-x86_64.AppImage
+        check "reproducible" cmp "$BOX/a/$image" "$BOX/b/$image"
+        check "checksum verifies" sh -c "cd '$BOX/a' && sha256sum -c '$image.sha256'"
+        check "opens" run "$BOX/a/$image" --appimage-extract-and-run --help
+        check_not "another runtime rejected" "$DIST/appimage.sh" --runtime /bin/true \
+            --tarball "$T/box/package/a/$tarball" --out "$BOX/c"
+    fi
 fi
 
 echo

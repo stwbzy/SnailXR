@@ -16,7 +16,7 @@ pub use codec::{
 };
 pub use decision::{
     decide, extrapolation_ratio, Decision, FieldInfo, PresentedFrame, RefreshContext, SkipBucket,
-    SkipReason, SswCounters,
+    SkipReason, SswCounters, DEAD_FRAME_NS, EXTRAPOLATION_HEADROOM, STALE_FRAME_NS,
 };
 pub use estimate::{
     estimate, finish, parallel_update, temporal_qpel, Estimate, EstimateError, EstimatorConfig,
@@ -28,4 +28,6 @@ pub use field::{
 pub use geometry::{prewarp_rotation, EyeIntrinsics, Quat};
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};
-pub use warp::{build_mesh, mesh_warp, MeshVertex};
+pub use warp::{
+    anchor_mask, build_mesh, mesh_warp, MeshVertex, ANCHOR_CONFIDENCE, SHARP_CONFIDENCE,
+};

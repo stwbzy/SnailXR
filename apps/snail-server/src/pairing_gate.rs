@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::events::{Event, Events};
 use snail_core::SessionId;
 use snail_pairing::{
     format_id, HostEvent, HostReply, IssuedChallenge, PairedHeadsets, PairingHost, SystemRandom,
@@ -72,6 +73,7 @@ pub struct PairingGate {
     secrets_path: PathBuf,
     allow_unpaired: bool,
     announce: Announcer,
+    events: Events,
     legacy_log: Throttle,
     refusal_log: Throttle,
     error_log: Throttle,
@@ -87,6 +89,7 @@ impl PairingGate {
             secrets_path,
             allow_unpaired: false,
             announce: Box::new(announce_code),
+            events: Events::new(),
             legacy_log: Throttle::default(),
             refusal_log: Throttle::default(),
             error_log: Throttle::default(),
@@ -109,6 +112,14 @@ impl PairingGate {
         announce: impl FnMut(&PairingCodeNotice<'_>) + Send + 'static,
     ) -> Self {
         self.announce = Box::new(announce);
+        self
+    }
+
+    /// Also tells the readers of the events channel about codes and results (F2). The text
+    /// log, the notification and the announcer are unchanged.
+    #[must_use]
+    pub fn with_events(mut self, events: Events) -> Self {
+        self.events = events;
         self
     }
 
@@ -219,12 +230,14 @@ impl PairingGate {
         let id = &format_id(&response.client_id)[..8];
         match reply.event {
             HostEvent::Authenticated => {
+                self.pairing_result("authenticated", &headset, None, None);
                 eprintln!(
                     "snail-server: pairing: paired headset \"{headset}\" ({peer}, id {id}) \
                      authenticated"
                 );
             }
             HostEvent::Paired { .. } => {
+                self.pairing_result("paired", &headset, None, None);
                 eprintln!(
                     "snail-server: pairing: headset \"{headset}\" ({peer}, id {id}) is now paired"
                 );
@@ -241,6 +254,11 @@ impl PairingGate {
                 newly_generated,
             } => {
                 if newly_generated {
+                    self.events.emit(Event::PairingCode {
+                        code: code.as_str().to_owned(),
+                        headset: headset.clone(),
+                        expires: expires_in,
+                    });
                     (self.announce)(&PairingCodeNotice {
                         code: code.as_str(),
                         headset: &headset,
@@ -263,6 +281,7 @@ impl PairingGate {
                 }
             }
             HostEvent::WrongCode { attempts_left } => {
+                self.pairing_result("wrong_code", &headset, Some(attempts_left), None);
                 eprintln!(
                     "snail-server: pairing: wrong code from \"{headset}\" ({peer}); \
                      {attempts_left} attempt(s) left"
@@ -270,6 +289,12 @@ impl PairingGate {
             }
             HostEvent::Locked { .. } => {
                 let disabled = self.host.pairing_disabled();
+                self.pairing_result(
+                    if disabled { "disabled" } else { "locked" },
+                    &headset,
+                    None,
+                    (!disabled).then_some(reply.result.retry_after_secs),
+                );
                 // The moment it happens is always printed.
                 if disabled && (!was_disabled || self.refusal_log.ready()) {
                     eprintln!(
@@ -290,9 +315,26 @@ impl PairingGate {
     }
 }
 
+impl PairingGate {
+    fn pairing_result(
+        &self,
+        result: &'static str,
+        headset: &str,
+        attempts_left: Option<u8>,
+        retry_after_s: Option<u16>,
+    ) {
+        self.events.emit(Event::PairingResult {
+            result,
+            headset: headset.to_owned(),
+            attempts_left,
+            retry_after_s,
+        });
+    }
+}
+
 /// A name from the network, without anything that could alter the terminal or
 /// reorder the line around it.
-fn printable(name: &str) -> String {
+pub fn printable(name: &str) -> String {
     let clean: String = name
         .chars()
         .filter(|&c| {

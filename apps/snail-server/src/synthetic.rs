@@ -586,6 +586,8 @@ pub struct M7SyntheticServer {
     settings: Option<SessionSettings>,
     /// Set while a session runs (the LAN beacon reports it as busy).
     session_active: Option<Arc<AtomicBool>>,
+    /// Readers of the machine-readable events (F2); none attached unless asked for.
+    events: crate::events::Events,
     /// Desktop mode link; `DESKTOP_V1` is advertised only with it (UX-11).
     desktop: Option<Arc<crate::DesktopLink>>,
     /// Bidirectional Linux virtual audio runtime (`AUDIO_V1` + `MIC_V1`, RFC-0008).
@@ -794,6 +796,7 @@ impl M7SyntheticServer {
             session_version: snail_protocol::current_version(),
             settings: None,
             session_active: None,
+            events: crate::events::Events::new(),
             desktop: None,
             #[cfg(target_os = "linux")]
             audio: None,
@@ -909,6 +912,13 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_session_indicator(mut self, active: Arc<AtomicBool>) -> Self {
         self.session_active = Some(active);
+        self
+    }
+
+    /// Reports each headset session (`headset` events) to `events`.
+    #[must_use]
+    pub fn with_events(mut self, events: crate::events::Events) -> Self {
+        self.events = events;
         self
     }
 
@@ -1042,15 +1052,27 @@ impl M7SyntheticServer {
                 session_feats,
                 CapabilityFlags::MIC_V1,
             );
+            let headset = crate::pairing_gate::printable(&session.client_name);
+            self.events.emit(crate::events::Event::Headset {
+                connected: true,
+                name: headset.clone(),
+            });
             self.mark_session_active(true, audio_neg, mic_neg);
             let result = self.run_session(session, started, &mut live);
             self.mark_session_active(false, false, false);
+            self.events.emit(crate::events::Event::Headset {
+                connected: false,
+                name: headset,
+            });
             if let Some(desktop) = &self.desktop {
                 // Back to immersive until the next desktop session.
                 desktop.set_session_desktop(false);
                 desktop.set_session_layer(false);
             }
             if let Some(run) = live.as_mut() {
+                if let Some(ctrl) = run.controller.as_ref() {
+                    ctrl.clear_headset_session();
+                }
                 run.mailbox.set_ssw_peer(false);
                 run.bridge.end(run.sink.as_tracking_sink_mut());
             }
@@ -1253,12 +1275,12 @@ impl M7SyntheticServer {
     ) -> Result<HandshakeStep, HandshakeError> {
         let offered = hello.capabilities;
         let codec = if let Some(ctrl) = controller {
-            negotiate_controller_codec(
-                ctrl.active_config().codec,
+            crate::frame_host::resolve_codec_for_caps(
+                ctrl.codec_preference(),
                 ctrl.supported_codecs(),
-                offered.codecs,
+                Some(offered.codecs),
             )
-            .ok_or(HandshakeError::Rejected)?
+            .map_err(|_| HandshakeError::Rejected)?
         } else {
             let required_codec = self.config.source.configuration().codec;
             if !offered.codecs.contains(required_codec) {
@@ -1870,6 +1892,16 @@ impl M7SyntheticServer {
                         let proto = pending_cfg.protocol_configuration().map_err(|_| {
                             ServerError::InvalidConfiguration("dynamic stream config")
                         })?;
+                        if pending_live_frame.as_ref().is_some_and(|frame| {
+                            frame.metadata.config_revision != pending_cfg.config_revision
+                                || frame.codec != expected_video_codec(pending_cfg.codec)
+                        }) {
+                            pending_live_frame = None;
+                        }
+                        last_idr_sent = None;
+                        if let Some(ref run) = *live {
+                            run.mailbox.request_idr();
+                        }
                         if send_control(
                             &mut session.control,
                             Envelope {
@@ -2221,6 +2253,14 @@ impl M7SyntheticServer {
                                     if let Some(ctrl) = &dynamic_ctrl {
                                         active_codec = ctrl.active_config().codec;
                                     }
+                                    if pending_live_frame.as_ref().is_some_and(|frame| {
+                                        frame.metadata.config_revision != ready.config_revision
+                                            || frame.codec != expected_video_codec(active_codec)
+                                    }) {
+                                        pending_live_frame = None;
+                                    }
+                                    last_idr_sent = None;
+                                    last_live_frame_id = None;
                                     if let Some(ref run) = *live {
                                         run.mailbox.request_idr();
                                     }
@@ -4167,6 +4207,7 @@ fn apply_headset(
         return;
     };
     // `preview_for_headset` already accepted this codec.
+    ctrl.set_headset_codecs(Some(accepted.hello.capabilities.codecs));
     let _ = ctrl.set_active_codec(accepted.codec);
     let max_refresh = accepted
         .hello
@@ -4387,6 +4428,7 @@ fn send_realtime(
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn negotiate_controller_codec(
     preferred: CodecId,
     server_codecs: CodecSet,
@@ -5657,9 +5699,17 @@ mod tests {
     struct SettingsRecorder(Vec<String>);
 
     impl crate::control::StreamControl for SettingsRecorder {
-        fn restart_stream(&mut self, w: u32, h: u32, mhz: u32, bps: u32) -> Result<(), String> {
-            self.0.push(format!("restart {w}x{h}@{mhz} {bps}"));
-            Ok(())
+        fn restart_stream(
+            &mut self,
+            w: u32,
+            h: u32,
+            mhz: u32,
+            bps: u32,
+            codec: crate::control::CodecPreference,
+        ) -> Result<bool, String> {
+            self.0
+                .push(format!("restart {w}x{h}@{mhz} {bps} {}", codec.name()));
+            Ok(true)
         }
         fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
             self.0.push(format!("bitrate {bps}"));
@@ -5670,6 +5720,9 @@ mod tests {
             Ok(())
         }
         fn set_resample(&mut self, _: crate::ResampleQuality) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_sharpness(&mut self, _: u8) -> Result<(), String> {
             Ok(())
         }
         fn set_drs_bounds(&mut self, _: u16, _: u16) -> Result<(), String> {
@@ -6013,8 +6066,9 @@ mod tests {
             panic!("a query is answered with a snapshot");
         };
         assert_eq!(revision, 1);
-        // 11 ungated settings plus CONTROLLER_SAFEGUARDS (37), which has no capability bit.
-        assert_eq!(settings.len(), 12);
+        // 11 ungated settings plus CONTROLLER_SAFEGUARDS (37) and SHARPNESS_PERCENT (40),
+        // neither of which has a capability bit.
+        assert_eq!(settings.len(), 13);
         assert!(settings
             .iter()
             .any(|descriptor| descriptor.id == SettingId::BITRATE_KBPS
@@ -6171,6 +6225,101 @@ mod tests {
             super::negotiate_controller_codec(CodecId::HEVC, hevc_only, avc_only),
             None
         );
+    }
+
+    #[test]
+    fn answer_hello_uses_codec_preference_on_reconnect_and_explicit_hevc() {
+        let both = CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC);
+        let avc_only = CodecSet::EMPTY.with(CodecId::AVC);
+        let ctrl = crate::frame_host::DynamicStreamController::new_with_codec(
+            SessionId::new(1),
+            1280,
+            1280,
+            90_000,
+            40_000_000,
+            CodecId::HEVC,
+            both,
+        )
+        .unwrap();
+
+        let mut server = M7SyntheticServer::bind(SyntheticServerConfig::m7(
+            localhost(),
+            localhost(),
+            Duration::from_millis(500),
+            8,
+        ))
+        .unwrap();
+
+        // Helper to drive answer_hello via a real local TCP pair.
+        let run_hello = |srv: &mut M7SyntheticServer, codecs: CodecSet| {
+            let listener = std::net::TcpListener::bind(localhost()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpControlStream::from_stream(
+                TcpStream::connect(addr).unwrap(),
+                CONTROL_FRAME_LIMIT,
+            )
+            .unwrap();
+            let (server_stream, peer) = listener.accept().unwrap();
+            let mut caps = synthetic_client_capabilities();
+            caps.limits = Capabilities::new(4096, 4096, 120_000, 100_000_000).unwrap();
+            caps.codecs = codecs;
+            send_control(
+                &mut client,
+                Envelope {
+                    version: current_version(),
+                    session_id: SessionId::new(0),
+                    message: Message::ClientHello(ClientHello {
+                        sequence: Sequence::new(0),
+                        version: current_version(),
+                        client_name: "codec-pref-test",
+                        capabilities: caps,
+                    }),
+                },
+                Duration::from_millis(200),
+                Duration::from_millis(1),
+            )
+            .unwrap();
+            let Ok(mut pending) = srv.begin_handshake(server_stream, peer) else {
+                panic!("begin_handshake failed");
+            };
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match srv.advance_handshake(pending, Some(&ctrl)) {
+                    Ok(super::HandshakeStep::Waiting(next)) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for ClientHello"
+                        );
+                        pending = *next;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other => break other,
+                }
+            }
+        };
+
+        // 1. Auto preference: AVC-only headset falls back to AVC and sets active codec to AVC.
+        let step = run_hello(&mut server, avc_only);
+        assert!(matches!(step, Ok(super::HandshakeStep::Done(_))));
+        assert_eq!(ctrl.active_config().codec, CodecId::AVC);
+        assert_eq!(ctrl.headset_codecs(), Some(avc_only));
+
+        // Disconnect clears headset session, keeping preference = Auto.
+        ctrl.clear_headset_session();
+
+        // 2. Subsequent HEVC+AVC headset must re-select HEVC (not get stuck on AVC).
+        let step2 = run_hello(&mut server, both);
+        assert!(matches!(step2, Ok(super::HandshakeStep::Done(_))));
+        assert_eq!(ctrl.active_config().codec, CodecId::HEVC);
+        assert_eq!(ctrl.headset_codecs(), Some(both));
+
+        // 3. Explicit HEVC preference rejects an AVC-only headset.
+        ctrl.clear_headset_session();
+        ctrl.set_codec_preference(crate::control::CodecPreference::Hevc);
+        assert!(matches!(
+            run_hello(&mut server, avc_only),
+            Err(super::HandshakeError::Rejected)
+        ));
     }
 
     #[test]

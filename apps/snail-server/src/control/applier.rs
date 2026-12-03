@@ -3,8 +3,8 @@
 use snail_gpu::ResampleQuality;
 
 use super::settings::{
-    ApplyClass, RejectReason, ServerSettings, SettingChange, SettingKey, SettingRange,
-    SettingsSnapshot, SswEstimator,
+    ApplyClass, CodecPreference, RejectReason, ServerSettings, SettingChange, SettingKey,
+    SettingRange, SettingsSnapshot, SswEstimator,
 };
 use crate::ssw_send::SswMode;
 
@@ -14,20 +14,25 @@ use crate::ssw_send::SswMode;
 /// Each method either applies the change or returns why it could not; on
 /// error the applier keeps the previous value.
 pub trait StreamControl {
-    /// New eye size, refresh and bitrate: new `StreamStart` and one IDR. ABR
-    /// re-anchors on `bitrate_bps`.
+    /// New eye size, refresh, bitrate and/or codec: returns `Ok(true)` if a
+    /// new `StreamStart` and IDR were emitted, or `Ok(false)` if only the
+    /// preference changed while keeping the same active codec. ABR re-anchors
+    /// on `bitrate_bps` when restarted.
     fn restart_stream(
         &mut self,
         eye_width: u32,
         eye_height: u32,
         refresh_millihz: u32,
         bitrate_bps: u32,
-    ) -> Result<(), String>;
+        codec: CodecPreference,
+    ) -> Result<bool, String>;
     /// New target bitrate without restarting; ABR re-anchors on it. Returns
     /// the bitrate the encoder accepted.
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<u32, String>;
     fn set_abr(&mut self, enabled: bool) -> Result<(), String>;
     fn set_resample(&mut self, quality: ResampleQuality) -> Result<(), String>;
+    /// Explicit CAS sharpening strength (`0..=100%`), applied immediately on the next frame.
+    fn set_sharpness(&mut self, percent: u8) -> Result<(), String>;
     /// New Auto-DRS bounds; the current scale is clamped into them.
     fn set_drs_bounds(&mut self, min_mille: u16, max_mille: u16) -> Result<(), String>;
     /// Fixed render scale; pauses Auto-DRS.
@@ -300,30 +305,47 @@ impl ControlApplier {
         };
 
         let mut current = self.settings;
-        if geometry
+        let restart_keys = [
+            SettingKey::EyeWidth,
+            SettingKey::EyeHeight,
+            SettingKey::RefreshHz,
+            SettingKey::Codec,
+        ];
+        if restart_keys
             .iter()
             .any(|&key| accepted(key, &outcomes).is_some())
         {
+            let mut restarted = false;
             let result = stream
                 .restart_stream(
                     proposed.eye_width,
                     proposed.eye_height,
                     proposed.refresh_millihz(),
                     proposed.bitrate_bps(),
+                    proposed.codec,
                 )
-                .map(|()| SettingOutcome::RestartsStream);
-            let restarted = result.is_ok();
-            let keys = [
-                SettingKey::EyeWidth,
-                SettingKey::EyeHeight,
-                SettingKey::RefreshHz,
-                SettingKey::BitrateKbps,
-            ];
-            finish(&keys, result, &mut outcomes, &mut current);
+                .map(|did_restart| {
+                    restarted = did_restart;
+                    if did_restart {
+                        SettingOutcome::RestartsStream
+                    } else {
+                        SettingOutcome::Applied
+                    }
+                });
             if restarted {
+                let keys = [
+                    SettingKey::EyeWidth,
+                    SettingKey::EyeHeight,
+                    SettingKey::RefreshHz,
+                    SettingKey::Codec,
+                    SettingKey::BitrateKbps,
+                ];
+                finish(&keys, result, &mut outcomes, &mut current);
                 // A new stream starts Auto-DRS over at 100 % (clamped).
                 current.render_scale_percent =
                     100.clamp(current.drs_min_percent, current.drs_max_percent);
+            } else {
+                finish(&restart_keys, result, &mut outcomes, &mut current);
             }
         }
         if accepted(SettingKey::BitrateKbps, &outcomes).is_some() {
@@ -348,6 +370,17 @@ impl ControlApplier {
                 .set_resample(proposed.resample)
                 .map(|()| SettingOutcome::Applied);
             finish(&[SettingKey::Resample], result, &mut outcomes, &mut current);
+        }
+        if accepted(SettingKey::SharpnessPercent, &outcomes).is_some() {
+            let result = stream
+                .set_sharpness(proposed.sharpness_percent)
+                .map(|()| SettingOutcome::Applied);
+            finish(
+                &[SettingKey::SharpnessPercent],
+                result,
+                &mut outcomes,
+                &mut current,
+            );
         }
         let bounds = [SettingKey::DrsMinPercent, SettingKey::DrsMaxPercent];
         if bounds.iter().any(|&key| accepted(key, &outcomes).is_some()) {
@@ -403,14 +436,6 @@ impl ControlApplier {
             finish(
                 &[SettingKey::SswEstimator],
                 result,
-                &mut outcomes,
-                &mut current,
-            );
-        }
-        if accepted(SettingKey::Codec, &outcomes).is_some() {
-            finish(
-                &[SettingKey::Codec],
-                Ok(SettingOutcome::NextLaunch),
                 &mut outcomes,
                 &mut current,
             );
@@ -594,8 +619,16 @@ mod tests {
     }
 
     impl StreamControl for Recorder {
-        fn restart_stream(&mut self, w: u32, h: u32, mhz: u32, bps: u32) -> Result<(), String> {
-            self.call("restart", format!("{w}x{h}@{mhz} {bps}"))
+        fn restart_stream(
+            &mut self,
+            w: u32,
+            h: u32,
+            mhz: u32,
+            bps: u32,
+            codec: CodecPreference,
+        ) -> Result<bool, String> {
+            self.call("restart", format!("{w}x{h}@{mhz} {bps} {}", codec.name()))
+                .map(|()| true)
         }
         fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
             self.call("bitrate", bps.to_string()).map(|()| bps)
@@ -605,6 +638,9 @@ mod tests {
         }
         fn set_resample(&mut self, quality: ResampleQuality) -> Result<(), String> {
             self.call("resample", quality.as_str().to_owned())
+        }
+        fn set_sharpness(&mut self, percent: u8) -> Result<(), String> {
+            self.call("sharpness", percent.to_string())
         }
         fn set_drs_bounds(&mut self, min: u16, max: u16) -> Result<(), String> {
             self.call("bounds", format!("{min}..{max}"))
@@ -864,7 +900,7 @@ mod tests {
             ],
             &mut stream,
         );
-        assert_eq!(stream.calls, ["restart 1600x1792@90000 70000000"]);
+        assert_eq!(stream.calls, ["restart 1600x1792@90000 70000000 auto"]);
         for key in [
             SettingKey::EyeWidth,
             SettingKey::EyeHeight,
@@ -1010,20 +1046,63 @@ mod tests {
     }
 
     #[test]
-    fn codec_is_stored_for_the_next_launch() {
+    fn codec_restarts_stream_live() {
         let mut applier = ControlApplier::new(ServerSettings::default());
         let mut stream = Recorder::default();
         let report = applier.apply(
             &[change(SettingKey::Codec, SettingValue::Choice(1))],
             &mut stream,
         );
-        assert!(stream.calls.is_empty());
+        assert_eq!(stream.calls.len(), 1);
         assert_eq!(
             report.outcome(SettingKey::Codec),
-            Some(SettingOutcome::NextLaunch)
+            Some(SettingOutcome::RestartsStream)
         );
         assert_eq!(applier.settings().codec, CodecPreference::Avc);
         assert_eq!(report.revision, 2);
+    }
+
+    #[test]
+    fn combined_batch_coalesces_restart_and_rolls_back_failed_codec() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        let report = applier.apply(
+            &[
+                change(SettingKey::EyeWidth, SettingValue::U32(1600)),
+                change(SettingKey::EyeHeight, SettingValue::U32(1792)),
+                change(SettingKey::Codec, SettingValue::Choice(1)),
+                change(SettingKey::BitrateKbps, SettingValue::U32(70_000)),
+                change(SettingKey::Resample, SettingValue::Choice(3)),
+                change(SettingKey::SharpnessPercent, SettingValue::U32(45)),
+            ],
+            &mut stream,
+        );
+        assert_eq!(stream.calls.len(), 3);
+        assert!(stream.calls[0].starts_with("restart 1600x1792@90000 70000000 avc"));
+        assert_eq!(stream.calls[1], "resample sgsr");
+        assert_eq!(stream.calls[2], "sharpness 45");
+        assert_eq!(
+            report.outcome(SettingKey::Codec),
+            Some(SettingOutcome::RestartsStream)
+        );
+        assert_eq!(
+            report.outcome(SettingKey::SharpnessPercent),
+            Some(SettingOutcome::Applied)
+        );
+
+        let mut failing = Recorder {
+            fail: vec!["restart"],
+            ..Default::default()
+        };
+        let rejected = applier.apply(
+            &[change(SettingKey::Codec, SettingValue::Choice(2))],
+            &mut failing,
+        );
+        assert_eq!(
+            rejected.outcome(SettingKey::Codec),
+            Some(SettingOutcome::Rejected(RejectReason::Failed))
+        );
+        assert_eq!(applier.settings().codec, CodecPreference::Avc);
     }
 
     #[test]

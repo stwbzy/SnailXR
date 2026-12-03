@@ -189,6 +189,8 @@ texts! {
     AutoDrsMayLowerQuality => "Auto-DRS on: may lower quality", "Auto-DRS activo: puede bajar calidad";
     Codec => "Codec", "Códec";
     Resampling => "Resampling", "Reescalado";
+    Sharpness => "Sharpness", "Nitidez";
+    SgsrFixedSharpnessNote => "SGSR uses fixed sharpness on upscale", "SGSR usa nitidez fija al reescalar";
     Audio => "Audio", "Audio";
     AudioVolume => "Audio volume", "Volumen de audio";
     Microphone => "Microphone", "Micrófono";

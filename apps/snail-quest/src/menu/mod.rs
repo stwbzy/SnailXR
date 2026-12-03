@@ -1293,6 +1293,7 @@ impl MenuOverlay {
             pose: frame.layer_pose,
             size: self.watch.quad_size(),
             uniforms,
+            brightness: 1.0,
         });
         outcome
     }
@@ -1622,6 +1623,7 @@ impl MenuOverlay {
             pose: layer_pose,
             size: side::LAYER_SIZE_M,
             uniforms,
+            brightness: 1.0,
         });
         outcome
     }
@@ -2165,6 +2167,7 @@ impl MenuOverlay {
             pose: self.panel_pose,
             size: rocio::GOO_SIZE_M,
             uniforms,
+            brightness: 1.0,
         });
     }
 
@@ -2694,13 +2697,19 @@ impl MenuOverlay {
     }
 
     /// The VR brightness (brightness plan): the loop dims the projection
-    /// and the desktop screens; the keyboard and its bubble are dimmed here.
+    /// and the desktop screens; the keyboard, its bubble and the desktop
+    /// toolbar (GPU or CPU fallback) are dimmed here.
     /// The menu, the watch, the lasers and their cursors keep full light.
     fn apply_brightness(&self, output: &mut OverlayFrameOutput) {
         let scale = self.brightness.color_scale();
         output.brightness = snail_openxr_client::ContentBrightness::new(scale);
         for quad in &mut output.quads {
-            if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE) {
+            if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR) {
+                quad.brightness = scale;
+            }
+        }
+        for quad in &mut output.goo {
+            if quad.layer == GOO_TOOLBAR {
                 quad.brightness = scale;
             }
         }
@@ -4353,6 +4362,7 @@ impl OverlayClient for MenuOverlay {
                             pose: base_tb_pose,
                             size: base_tb_size,
                             uniforms,
+                            brightness: 1.0,
                         });
                     } else {
                         output
@@ -4824,7 +4834,7 @@ mod tests {
     }
 
     #[test]
-    fn brightness_dims_content_and_keyboard_but_never_the_menu() {
+    fn brightness_dims_content_keyboard_and_toolbar_but_never_the_menu() {
         let mut menu = overlay(3.0);
         let output = step(&mut menu, &input(0, 0, 0.0));
         assert_eq!(output.brightness.dimmed(), None, "100 % by default");
@@ -4832,6 +4842,11 @@ mod tests {
         let half = crate::settings::Brightness::from_percent(50.0).unwrap();
         menu.brightness = half;
         let pose = RigidPose::IDENTITY;
+        let uniforms = snail_ui::GooScene::new(
+            snail_ui::GooField::new(10.0),
+            snail_ui::Appearance::Nacar.liquid(),
+        )
+        .uniforms();
         let mut output = OverlayFrameOutput {
             quads: [
                 PANEL,
@@ -4839,22 +4854,40 @@ mod tests {
                 CURSOR,
                 KEYBOARD,
                 KEYBOARD_BUBBLE,
+                TOOLBAR,
                 BEAM_2,
                 CURSOR_2,
             ]
             .map(|layer| OverlayQuad::new(layer, pose, [1.0, 1.0]))
             .to_vec(),
+            goo: [GOO_MENU, GOO_TOOLBAR, GOO_WATCH]
+                .map(|layer| GooQuad {
+                    layer,
+                    pose,
+                    size: [1.0, 1.0],
+                    uniforms,
+                    brightness: 1.0,
+                })
+                .to_vec(),
             ..OverlayFrameOutput::default()
         };
         menu.apply_brightness(&mut output);
         assert_eq!(output.brightness.scale(), half.color_scale());
         for quad in &output.quads {
-            let expected = if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE) {
+            let expected = if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR) {
                 half.color_scale()
             } else {
                 1.0
             };
             assert_eq!(quad.brightness, expected, "layer {}", quad.layer);
+        }
+        for quad in &output.goo {
+            let expected = if quad.layer == GOO_TOOLBAR {
+                half.color_scale()
+            } else {
+                1.0
+            };
+            assert_eq!(quad.brightness, expected, "goo layer {}", quad.layer);
         }
     }
 

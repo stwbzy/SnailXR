@@ -16,6 +16,7 @@ pub mod config_file;
 pub mod local_socket;
 pub mod remote;
 pub mod settings;
+pub mod settings_json;
 
 pub use applier::{ApplyReport, ControlApplier, SettingOutcome, SettingResult, StreamControl};
 pub use command::{
@@ -24,21 +25,23 @@ pub use command::{
 };
 pub use config_file::{
     default_server_conf_path, load_server_conf, parse_server_conf, render_server_conf,
-    render_tracking_conf, resolve_startup_settings, save_server_conf, save_tracking_conf,
-    tracking_conf_path, tracking_proportions, tracking_values, ServerConf, TrackingValues,
-    SERVER_CONF_VERSION, TRACKING_KEYS, TRACKING_PROPORTIONS_KEY,
+    render_tracking_conf, resolve_startup_settings, save_server_conf, save_setting,
+    save_tracking_conf, tracking_conf_path, tracking_proportions, tracking_values, ServerConf,
+    TrackingValues, SERVER_CONF_VERSION, TRACKING_KEYS, TRACKING_PROPORTIONS_KEY,
 };
 pub use local_socket::{
     send_control_line, spawn_control_socket, ControlRequest, ControlSocketGuard,
     CONTROL_SOCKET_NAME,
 };
 pub use remote::{
-    is_audio_setting, is_body_setting, is_tracking_setting, is_desktop_layer_setting, is_mic_setting, is_ssw_setting,
-    is_streamers_setting, settings_link, SessionSettings, SettingsHost, SettingsReply,
-    SettingsRequest, MAX_PENDING_SETTINGS_REQUESTS,
+    is_audio_setting, is_body_setting, is_desktop_layer_setting, is_mic_setting, is_ssw_setting,
+    is_streamers_setting, is_tracking_setting, settings_link, SessionSettings, SettingsHost,
+    SettingsReply, SettingsRequest, MAX_PENDING_SETTINGS_REQUESTS,
 };
 pub use settings::{
-    default_bitrate_kbps_for_eye, desktop_resolution_height, parse_resample, resample_name, ApplyClass, CodecPreference,
-    RejectReason, ServerSettings, SettingChange, SettingEntry, SettingKey, SettingRange,
-    SettingValue, SettingsSnapshot, SswEstimator, DESKTOP_RESOLUTION_OPTIONS,
+    default_bitrate_kbps_for_eye, desktop_resolution_height, parse_resample, resample_name,
+    ApplyClass, CodecPreference, RejectReason, ServerSettings, SettingChange, SettingEntry,
+    SettingKey, SettingRange, SettingValue, SettingsSnapshot, SswEstimator,
+    DESKTOP_RESOLUTION_OPTIONS,
 };
+pub use settings_json::settings_json;

@@ -452,9 +452,17 @@ mod tests {
     struct Recorder(Vec<String>);
 
     impl StreamControl for Recorder {
-        fn restart_stream(&mut self, w: u32, h: u32, mhz: u32, bps: u32) -> Result<(), String> {
-            self.0.push(format!("restart {w}x{h}@{mhz} {bps}"));
-            Ok(())
+        fn restart_stream(
+            &mut self,
+            w: u32,
+            h: u32,
+            mhz: u32,
+            bps: u32,
+            codec: crate::control::CodecPreference,
+        ) -> Result<bool, String> {
+            self.0
+                .push(format!("restart {w}x{h}@{mhz} {bps} {}", codec.name()));
+            Ok(true)
         }
         fn set_bitrate(&mut self, bps: u32) -> Result<u32, String> {
             self.0.push(format!("bitrate {bps}"));
@@ -466,6 +474,10 @@ mod tests {
         }
         fn set_resample(&mut self, quality: ResampleQuality) -> Result<(), String> {
             self.0.push(format!("resample {}", quality.as_str()));
+            Ok(())
+        }
+        fn set_sharpness(&mut self, percent: u8) -> Result<(), String> {
+            self.0.push(format!("sharpness {percent}"));
             Ok(())
         }
         fn set_drs_bounds(&mut self, min: u16, max: u16) -> Result<(), String> {
@@ -529,6 +541,10 @@ mod tests {
             (SettingKey::DrsMinPercent, wire::SettingId::DRS_MIN_PERCENT),
             (SettingKey::DrsMaxPercent, wire::SettingId::DRS_MAX_PERCENT),
             (SettingKey::Resample, wire::SettingId::RESAMPLE),
+            (
+                SettingKey::SharpnessPercent,
+                wire::SettingId::SHARPNESS_PERCENT,
+            ),
             (SettingKey::SswMode, wire::SettingId::SSW_MODE),
             (
                 SettingKey::SswMotionBudgetKbps,
@@ -604,7 +620,7 @@ mod tests {
             .find(|descriptor| descriptor.id == wire::SettingId::CODEC)
             .unwrap();
         assert_eq!(codec.range, wire::SettingRange::Enum { options: 3 });
-        assert_eq!(codec.apply, wire::SettingApply::NextLaunch);
+        assert_eq!(codec.apply, wire::SettingApply::RestartsStream);
 
         let reply = snapshot_reply(&snapshot);
         let mut bytes = [0_u8; wire::MAX_RELIABLE_MESSAGE_BYTES];

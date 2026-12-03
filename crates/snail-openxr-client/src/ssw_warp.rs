@@ -4,7 +4,7 @@
 //! [`SswWarpProgram`] replaces the decoded→swapchain blit on refreshes
 //! without a new real frame: it draws, per eye, one quad per motion block
 //! whose corners move by `ratio` times the mean vector of the adjacent
-//! confident blocks, sampling the frame on screen where each corner came
+//! confident blocks (certainly static blocks, such as text, stay in place), sampling the frame on screen where each corner came
 //! from. The mesh is generated in the vertex shader from `gl_VertexIndex` and
 //! the field (one `u32` per block) is the only per-frame upload. A last
 //! full-eye quad behind the mesh keeps the original pixels wherever the mesh
@@ -19,7 +19,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use ash::vk;
-use snail_ssw::{MotionField, MAX_GRID_DIM};
+use snail_ssw::{anchor_mask, MotionField, MAX_GRID_DIM};
 
 const VERTEX_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.vert.spv");
 const FRAGMENT_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.frag.spv");
@@ -618,16 +618,20 @@ impl SswWarpProgram {
             };
             slot.timing_pending = false;
 
-            // Field: one word per block, dx | dy << 8 | confidence << 16.
+            // Field: one word per block, dx | dy << 8 | confidence << 16 |
+            // anchor << 18.
+            let anchors = anchor_mask(field);
             let words = std::slice::from_raw_parts_mut(slot.mapped, shape.blocks());
-            for ((word, vector), confidence) in words
+            for (((word, vector), confidence), anchor) in words
                 .iter_mut()
                 .zip(field.vectors())
                 .zip(field.confidence())
+                .zip(anchors)
             {
                 *word = u32::from(vector[0] as u8)
                     | u32::from(vector[1] as u8) << 8
-                    | u32::from(*confidence) << 16;
+                    | u32::from(*confidence) << 16
+                    | u32::from(anchor) << 18;
             }
 
             if slot.source_id != Some(source.source_id) {
@@ -1301,6 +1305,9 @@ mod gpu_tests {
                         ([-14, 10], 2)
                     } else if (bx + by + eye) % 7 == 0 {
                         ([60, 60], 0)
+                    } else if by < gh / 2 {
+                        // Static and certain (text), then static but flat.
+                        ([0, 0], if bx % 5 == 0 { 1 } else { 3 })
                     } else {
                         ([2, 1], 3)
                     };
@@ -1325,7 +1332,9 @@ mod gpu_tests {
         ];
         let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
         let field = scene_field(shape);
-        for ratio in [0.5_f32, 1.0] {
+        // Not round: an edge landing exactly on pixel centers would be decided
+        // by the rasterization rule, which the CPU reference does not copy.
+        for ratio in [0.47_f32, 0.93, 1.41] {
             let (gpu, timing) = host.warp([&eyes[0], &eyes[1]], &field, ratio);
             for eye in 0..2 {
                 let cpu = mesh_warp(eyes[eye].view(), &field, eye, 1.0, ratio);

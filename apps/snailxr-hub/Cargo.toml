@@ -1,0 +1,27 @@
+# SnailXR Server (hub): desktop app with the setup wizard. ADR-0014.
+#
+# Its own workspace on purpose: the third-party crates needed for a window
+# (winit, softbuffer, arboard) stay out of the dependency-free core and the
+# Quest APK. Everything that is not UI belongs in a std-only crate.
+[workspace]
+
+[package]
+name = "snailxr-hub"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "SnailXR Server: desktop app that supervises snail-capture and snail-server."
+
+[[bin]]
+name = "snailxr-hub"
+path = "src/main.rs"
+
+[dependencies]
+snail-hub-core = { path = "../../crates/snail-hub-core" }
+snail-ui = { path = "../../crates/snail-ui" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+glow = "0.18.0"
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wayland", "x11"] }

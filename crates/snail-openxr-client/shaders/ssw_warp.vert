@@ -1,13 +1,15 @@
 #version 450
 // SSW mesh warp (plan PR-8, RFC-0007 §1): one quad per motion block, no
 // vertex buffer. Each corner moves by `ratio` times the mean vector of its
-// adjacent confident blocks, exactly like snail_ssw::warp::build_mesh. The
-// depth key puts what moves more in front (−|mv| heuristic until PR-10).
+// adjacent confident blocks, exactly like snail_ssw::warp (build_mesh and
+// mesh_warp). Blocks that surely do not move ("anchors": text, menus) are
+// drawn in place and only the moving side deforms. The depth key puts what
+// moves more in front (−|mv| heuristic until PR-10).
 
 layout(push_constant) uniform Push {
     vec4 src_rect;   // u0, v0, u_size, v_size of this eye inside the image
     vec2 eye_px;     // encoded eye size in pixels
-    float ratio;     // r in (0, 1]
+    float ratio;     // r in (0, 1.5]
     float inv_quant; // 1 / quant
     uint grid_w;
     uint grid_h;
@@ -15,7 +17,8 @@ layout(push_constant) uniform Push {
     uint eye_offset; // first block of this eye
 } pc;
 
-// One word per block: dx i8 | dy i8 << 8 | confidence << 16.
+// One word per block: dx i8 | dy i8 << 8 | confidence << 16 | anchor << 18
+// (snail_ssw::anchor_mask).
 layout(std430, set = 0, binding = 1) readonly buffer Field {
     uint blocks[];
 };
@@ -32,6 +35,47 @@ const uvec2 CORNERS[6] = uvec2[](
 const float MESH_FAR = 0.99;
 const float BACKGROUND = 0.995;
 
+bool is_anchor(uint word) {
+    return (word & 0x40000u) != 0u;
+}
+
+// snail_ssw::warp::corner_motion, in wire units (quant cancels in `k`).
+vec2 corner_motion(uvec2 corner) {
+    vec2 sum = vec2(0.0);
+    float n = 0.0;
+    vec2 toward = vec2(0.0);
+    bool anchors = false;
+    for (int dy = -1; dy <= 0; ++dy) {
+        for (int dx = -1; dx <= 0; ++dx) {
+            int bx = int(corner.x) + dx;
+            int by = int(corner.y) + dy;
+            if (bx < 0 || by < 0 || bx >= int(pc.grid_w) || by >= int(pc.grid_h)) {
+                continue;
+            }
+            uint word = blocks[pc.eye_offset + uint(by) * pc.grid_w + uint(bx)];
+            if (is_anchor(word)) {
+                anchors = true;
+                toward += vec2(dx == 0 ? 1.0 : -1.0, dy == 0 ? 1.0 : -1.0);
+            } else if (((word >> 16) & 3u) != 0u) {
+                sum += vec2(float(int(word << 24) >> 24), float(int(word << 16) >> 24));
+                n += 1.0;
+            }
+        }
+    }
+    if (n == 0.0) {
+        return vec2(0.0);
+    }
+    vec2 mv = sum / n;
+    if (!anchors) {
+        return mv;
+    }
+    float len = length(mv) * length(toward);
+    if (len < 1e-6) {
+        return vec2(0.0);
+    }
+    return mv * clamp(0.5 + dot(mv, toward) / len, 0.0, 1.0);
+}
+
 void main() {
     v_src_rect = pc.src_rect;
     uint quad = uint(gl_VertexIndex) / 6u;
@@ -46,24 +90,10 @@ void main() {
     }
     uvec2 corner = uvec2(quad % pc.grid_w, quad / pc.grid_w) + local;
 
-    vec2 sum = vec2(0.0);
-    float n = 0.0;
-    for (int dy = -1; dy <= 0; ++dy) {
-        for (int dx = -1; dx <= 0; ++dx) {
-            int bx = int(corner.x) + dx;
-            int by = int(corner.y) + dy;
-            if (bx < 0 || by < 0 || bx >= int(pc.grid_w) || by >= int(pc.grid_h)) {
-                continue;
-            }
-            uint word = blocks[pc.eye_offset + uint(by) * pc.grid_w + uint(bx)];
-            if (((word >> 16) & 3u) == 0u) {
-                continue;
-            }
-            sum += vec2(float(int(word << 24) >> 24), float(int(word << 16) >> 24));
-            n += 1.0;
-        }
+    vec2 mv = vec2(0.0);
+    if (!is_anchor(blocks[pc.eye_offset + quad])) {
+        mv = corner_motion(corner) * pc.inv_quant;
     }
-    vec2 mv = n > 0.0 ? sum / n * pc.inv_quant : vec2(0.0);
 
     vec2 src = min(vec2(corner) * float(pc.block_px), pc.eye_px);
     vec2 dst = src + pc.ratio * mv;

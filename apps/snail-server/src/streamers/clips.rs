@@ -170,11 +170,8 @@ impl ClipService {
                 .mic_enabled
                 .store(config.enabled && config.mic, Ordering::Release);
             let window = if config.enabled { config.window_s } else { 0 };
-            let limits = RingLimits::for_window(
-                window,
-                config.bitrate_kbps,
-                &config.audio_formats(),
-            );
+            let limits =
+                RingLimits::for_window(window, config.bitrate_kbps, &config.audio_formats());
             if restart {
                 let mut fresh = ClipRing::new(limits);
                 fresh.set_audio_format(GAME_TRACK, Some(AudioFormat::STEREO_48K));

@@ -53,9 +53,7 @@ mod video;
 fn log_video_frame_sample(frame_id: u64, exceptional: bool) -> bool {
     // Exceptional (e.g. late) frames are still sampled: when the decoder runs
     // behind, every frame is late and per-frame logcat writes would add to it.
-    frame_id <= 2
-        || frame_id.is_multiple_of(128)
-        || (exceptional && frame_id.is_multiple_of(32))
+    frame_id <= 2 || frame_id.is_multiple_of(128) || (exceptional && frame_id.is_multiple_of(32))
 }
 
 /// Extra pipeline deadline headroom added beyond Quest `predicted_display_time`
@@ -253,9 +251,12 @@ pub fn android_main(app: AndroidApp) {
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
             let spawn_layer_decoder = config.desktop_layer_supported;
-            match network::spawn_network_worker_with_pairing(config, target, pairing.clone(), || {
-                snail_openxr_client::headset_monotonic_now().map_err(|error| error.to_string())
-            }) {
+            match network::spawn_network_worker_with_pairing(
+                config,
+                target,
+                pairing.clone(),
+                || snail_openxr_client::headset_monotonic_now().map_err(|error| error.to_string()),
+            ) {
                 Ok(worker) => {
                     let handoff = worker.handoff();
                     let video_handoff = worker.video_handoff();
@@ -314,6 +315,7 @@ pub fn android_main(app: AndroidApp) {
                     let pcvr_avc_sbs = config.pcvr_avc_sbs;
                     let mut ssw_presenter = ssw::SswPresenter::default();
                     let mut ssw_generation = 0_u64;
+                    let mut last_observed_present: Option<(u64, u64)> = None;
                     let mut generation_hold = generation_hold::GenerationHold::default();
                     let ssw_gpu_us =
                         std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
@@ -383,11 +385,16 @@ pub fn android_main(app: AndroidApp) {
                                 if let Ok(slot) = select_metadata.try_lock() {
                                     if let Some((meta_gen, meta_fid, meta)) = *slot {
                                         if meta_gen == generation && meta_fid == frame_id {
-                                            select_video.observe_present_timing(
-                                                now,
-                                                meta.render_pose_time,
-                                                meta.source_time,
-                                            );
+                                            if last_observed_present != Some((generation, frame_id))
+                                            {
+                                                last_observed_present =
+                                                    Some((generation, frame_id));
+                                                select_video.observe_present_timing(
+                                                    now,
+                                                    meta.render_pose_time,
+                                                    meta.source_time,
+                                                );
+                                            }
                                             shown = Some(ssw::ShownFrame::from_metadata(&meta));
                                         }
                                     }

@@ -275,7 +275,7 @@ Tabs (UX-9):
 | Tab | What it does |
 |---|---|
 | Connect | PCs found on the LAN (click one to connect), Manual IP with a keypad, Disconnect / Connect to the last PC, "Connect at startup" (`autoconnect=`) |
-| Stream | The PC's settings (protocol v0.7): quality preset Low/Medium/High/Ultra (resolution per eye, bitrate, resampling; Custom when changed by hand), bitrate, render scale, adaptive bitrate, dynamic resolution, codec, resampling. Each control shows whether it restarts the stream or waits for a server restart. Edits are sent as one batch when the trigger is released; older PCs show why they cannot be changed |
+| Stream | The PC's settings (protocol v0.7): quality preset Low/Medium/High/Ultra (resolution per eye, bitrate, resampling; Custom when changed by hand), bitrate, render scale, adaptive bitrate, dynamic resolution, codec, resampling, CAS sharpness (`0–100%`). Each control shows whether it restarts the stream or waits for a server restart. Edits are sent as one batch when the trigger is released; older PCs show why they cannot be changed |
 | Display | Headset refresh rate (`XR_FB_display_refresh_rate`, saved as `refresh=` and also sent to the PC as its stream rate) and optics (applies at the next start) |
 | Desktop | The PC's monitors (protocol v0.7 with `DESKTOP_V1`, pick one to show it), screen distance and width, curved or flat, and Recenter. Saved as `desktop_distance=`, `desktop_width=`, `desktop_shape=` |
 | Stats | Video size and codec, frames shown per second, pose-to-photon latency p50/p95, late frames, network round trip, protocol |

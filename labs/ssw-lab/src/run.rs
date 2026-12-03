@@ -44,6 +44,12 @@ pub enum Cadence {
     /// `auto` covering late frames: the last frame of every group of `n` is
     /// missing and extrapolated a whole interval (`r ≈ 1`).
     Drop(usize),
+    /// Sustained low rate: one real frame out of every `n`, so the source
+    /// interval is `n` refreshes (`r = 1/n … (n−1)/n`).
+    Every(usize),
+    /// A stall after a normal interval: two real frames in a row out of every
+    /// `n`, then `n − 2` missing ones (`r = 1, 2, …`).
+    Stall(usize),
 }
 
 impl Cadence {
@@ -52,6 +58,8 @@ impl Cadence {
         match self {
             Self::Half => index.is_multiple_of(2),
             Self::Drop(n) => index % n != n - 1,
+            Self::Every(n) => index.is_multiple_of(n),
+            Self::Stall(n) => index % n < 2,
         }
     }
 }
@@ -61,6 +69,8 @@ impl fmt::Display for Cadence {
         match self {
             Self::Half => f.write_str("half"),
             Self::Drop(n) => write!(f, "drop:{n}"),
+            Self::Every(n) => write!(f, "every:{n}"),
+            Self::Stall(n) => write!(f, "stall:{n}"),
         }
     }
 }
@@ -112,7 +122,7 @@ pub enum Outcome {
     OverBudget,
     /// Configuration or reference space changed between the two frames.
     NoField,
-    /// `r` outside `(0, 1]`.
+    /// The real frame is too old to extrapolate.
     Ratio,
 }
 
@@ -155,6 +165,9 @@ pub struct FrameResult {
     pub atw: Score,
     /// Synthesized frame (equals `atw` when not synthesized).
     pub ssw: Score,
+    /// PSNR of `[ATW, SSW]` over static text only (mean over eyes), if the
+    /// sequence has any.
+    pub text_psnr: Option<[f64; 2]>,
     /// Encoded field bytes on the wire (0 without field).
     pub field_bytes: usize,
     /// Fraction of blocks with nonzero confidence.
@@ -192,6 +205,8 @@ pub struct Summary {
     pub atw: Score,
     /// See [`Summary::repeat`].
     pub ssw: Score,
+    /// Mean of [`FrameResult::text_psnr`].
+    pub text_psnr: Option<[f64; 2]>,
     /// 5th percentile of per-frame PSNR(SSW) − PSNR(ATW).
     pub delta_p5: f64,
     /// Frames where SSW lost more than [`WORSE_DB`] against ATW.
@@ -339,6 +354,8 @@ pub fn run_sequence(
         let truth_planes = load(index)?;
         let mut scores = [[Score::default(); 3]; 2];
         let mut warp_ms = 0.0;
+        let text_masks = sequence.static_text(current, index);
+        let mut text: Vec<[f64; 2]> = Vec::new();
         let dump_this = config.dump.is_some()
             && sent.is_some()
             && synthesized.is_multiple_of(config.dump_every.max(1));
@@ -369,6 +386,17 @@ pub fn run_sequence(
                 }
             };
             let s = [score(cur), score(atw.view()), score(ssw.view())];
+            if let Some(masks) = &text_masks {
+                let mask: Vec<bool> = masks[eye]
+                    .iter()
+                    .zip(&valid)
+                    .map(|(&t, &v)| t && v)
+                    .collect();
+                let psnr = |img: PlaneRef<'_>| masked_psnr(img, truth, &mask, config.margin);
+                if let (Some(a), Some(s)) = (psnr(atw.view()), psnr(ssw.view())) {
+                    text.push([a, s]);
+                }
+            }
             scores[eye] = s;
             if dump_this && eye == 0 {
                 if let Some(dir) = &config.dump {
@@ -394,6 +422,7 @@ pub fn run_sequence(
             repeat: mean(0),
             atw: mean(1),
             ssw: mean(2),
+            text_psnr: mean_pair(&text),
             field_bytes: sent.as_ref().map_or(0, |(_, b)| *b),
             confident: sent.as_ref().map_or(0.0, |(f, _)| f.confident_fraction()),
             residual,
@@ -402,6 +431,11 @@ pub fn run_sequence(
         });
     }
     Ok(results)
+}
+
+fn mean_pair(values: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let n = values.len() as f64;
+    (!values.is_empty()).then(|| [0, 1].map(|i| values.iter().map(|v| v[i]).sum::<f64>() / n))
 }
 
 fn same_space(a: &FrameMeta, b: &FrameMeta) -> bool {
@@ -540,6 +574,12 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
         repeat: mean_score(|r| r.repeat),
         atw: mean_score(|r| r.atw),
         ssw: mean_score(|r| r.ssw),
+        text_psnr: mean_pair(
+            &results
+                .iter()
+                .filter_map(|r| r.text_psnr)
+                .collect::<Vec<_>>(),
+        ),
         delta_p5: quantile(&deltas, 0.05).unwrap_or(0.0),
         worse_frames: deltas.iter().filter(|&&d| d < WORSE_DB).count(),
         bytes_p50: quantile(&bytes, 0.5).unwrap_or(0.0) as usize,
@@ -560,6 +600,8 @@ mod tests {
         let real = |c: Cadence| (0..8).filter(|&i| c.is_real(i)).collect::<Vec<_>>();
         assert_eq!(real(Cadence::Half), [0, 2, 4, 6]);
         assert_eq!(real(Cadence::Drop(4)), [0, 1, 2, 4, 5, 6]);
+        assert_eq!(real(Cadence::Every(3)), [0, 3, 6]);
+        assert_eq!(real(Cadence::Stall(4)), [0, 1, 4, 5]);
     }
 
     #[test]

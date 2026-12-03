@@ -33,6 +33,7 @@ layout(std430, set = 0, binding = 4) buffer Params {
     uvec4 misc;       // min_window, coarse radius, zero_border, blocks per eye
     vec4 pen;         // penalty_predicted, penalty_update, flat_stddev, max_invalid_fraction
     vec4 conf;        // residual bounds for confidence 3, 2, 1
+    vec4 still;       // sharp_detail, sharp_residual, 0, 0
     EyeParams eye[2];
 } params;
 
@@ -358,6 +359,7 @@ void confidence(uint bx, uint by, uint e) {
     ivec2 v = vecs[slot_index(pc.src, e, i)];
     float residual = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(v, 0u));
     uint invalid_count = 0u;
+    int second = 0; // estimate::second_difference, before the mean
     float s = 0.0;
     float s2 = 0.0;
     for (uint y = win.y; y < win.w; y++) {
@@ -365,13 +367,21 @@ void confidence(uint bx, uint by, uint e) {
             if (pix[ep.raw.y + y * w + x] == 0u) {
                 invalid_count += 1u;
             }
-            float p = float(pix[ep.cur_off.x + y * w + x]);
+            uint row = ep.cur_off.x + y * w;
+            int twice = 2 * int(pix[row + x]);
+            second += abs(twice - int(pix[row + (x > 0u ? x - 1u : 0u)])
+                - int(pix[row + min(x + 1u, w - 1u)]));
+            second += abs(twice - int(pix[ep.cur_off.x + (y > 0u ? y - 1u : 0u) * w + x])
+                - int(pix[ep.cur_off.x + min(y + 1u, h - 1u) * w + x]));
+            float p = float(pix[row + x]);
             s += p;
             s2 += p * p;
         }
     }
     float n = float((win.z - win.x) * (win.w - win.y));
     float invalid = float(invalid_count) / n;
+    float m = s / n;
+    float texture_sd = sqrt(max(s2 / n - m * m, 0.0));
     uint c = 0u;
     if (residual <= params.conf.x) {
         c = 3u;
@@ -380,10 +390,17 @@ void confidence(uint bx, uint by, uint e) {
     } else if (residual <= params.conf.z) {
         c = 1u;
     }
-    float m = s / n;
-    float texture_sd = sqrt(max(s2 / n - m * m, 0.0));
     if (c > 1u && texture_sd < params.pen.z) {
         c = 1u;
+    }
+    if (v == ivec2(0)) {
+        bool sharp = texture_sd >= params.pen.z
+            && float(second) / (2.0 * n) > params.still.x * texture_sd;
+        if (sharp && residual <= max(params.conf.x, params.still.y * texture_sd)) {
+            c = 3u;
+        } else {
+            c = min(c, 2u);
+        }
     }
     if (invalid > params.pen.w) {
         c = 0u;

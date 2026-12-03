@@ -20,8 +20,13 @@ usage:
   ssw-lab list
 
 options:
-  --cadence half|drop:N   half = locked_half (r≈0.5); drop:N = last of every N missing (r≈1)
+  --cadence half|drop:N|every:N|stall:N
+                          half = locked_half (r≈0.5); drop:N = last of every N missing (r≈1);
+                          every:N = one real frame out of N (long intervals);
+                          stall:N = two real frames, then N−2 missing (r = 1, 2, …)
   --block 8|16|32  --quant 1|2|4  --levels 1-4  --passes N  --radius N
+  --sharp-detail F  --sharp-residual F   static text tunables
+  --parallel              the GPU form of the recursive passes (what the server runs)
   --budget-kbps N         setting 16 (default 2000)
   --no-temporal           no temporal 3DRS candidate
   --margin N              border excluded from scores (stored px, default 4)
@@ -79,12 +84,17 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--eyes" => args.eyes = parse(&arg, it.next())?,
             "--cadence" => {
                 let v: String = parse(&arg, it.next())?;
-                args.lab.cadence = match v.as_str() {
-                    "half" => Cadence::Half,
-                    other => match other.strip_prefix("drop:").and_then(|n| n.parse().ok()) {
-                        Some(n) if n >= 3 => Cadence::Drop(n),
-                        _ => return Err(LabError::Usage("--cadence half|drop:N (N ≥ 3)".into())),
-                    },
+                let (kind, n) = v.split_once(':').unwrap_or((&v, "0"));
+                args.lab.cadence = match (kind, n.parse().unwrap_or(0)) {
+                    ("half", 0) => Cadence::Half,
+                    ("drop", n @ 3..) => Cadence::Drop(n),
+                    ("every", n @ 2..) => Cadence::Every(n),
+                    ("stall", n @ 3..) => Cadence::Stall(n),
+                    _ => {
+                        return Err(LabError::Usage(
+                            "--cadence half|drop:N|every:N|stall:N (N ≥ 3; every: N ≥ 2)".into(),
+                        ))
+                    }
                 };
             }
             "--block" => est.block_px = parse(&arg, it.next())?,
@@ -92,6 +102,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--levels" => est.levels = parse(&arg, it.next())?,
             "--passes" => est.passes = parse(&arg, it.next())?,
             "--radius" => est.coarse_search_radius = parse(&arg, it.next())?,
+            "--sharp-detail" => est.sharp_detail = parse(&arg, it.next())?,
+            "--sharp-residual" => est.sharp_residual = parse(&arg, it.next())?,
+            "--parallel" => est.scan = snail_ssw::Scan::Parallel,
             "--budget-kbps" => args.lab.budget_kbps = parse(&arg, it.next())?,
             "--no-temporal" => args.lab.temporal = false,
             "--margin" => args.lab.margin = parse(&arg, it.next())?,
@@ -276,6 +289,13 @@ fn print_summary(s: &Summary) {
         s.estimate_ms,
         s.warp_ms,
     );
+    if let Some([atw, ssw]) = s.text_psnr {
+        println!(
+            "{:<12} static text only: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
+            "",
+            ssw - atw
+        );
+    }
 }
 
 fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io::Result<()> {

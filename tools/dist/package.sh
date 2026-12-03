@@ -14,8 +14,8 @@ usage() {
 Usage: tools/dist/package.sh --version <v> --bin-dir <dir> --out <dir> [options]
 
   --version <v>             release version without "v", e.g. 0.1.0-alpha.1
-  --bin-dir <dir>           release builds of snail-server, snail-capture and
-                            libsnail_vrclient.so
+  --bin-dir <dir>           release builds of snail-server, snail-capture,
+                            snailxr-hub and libsnail_vrclient.so
   --out <dir>               where the tarball and its .sha256 are written
   --allow-missing-notices   do not fail without THIRD_PARTY_NOTICES.md (testing)
   --allow-missing-vaapi     do not fail if snail-server was built without VA-API
@@ -80,7 +80,7 @@ done
 for tool in tar gzip sha256sum readelf nm install; do
     command -v "$tool" >/dev/null || die "'$tool' not found (readelf and nm come with binutils)"
 done
-for file in snail-server snail-capture libsnail_vrclient.so; do
+for file in snail-server snail-capture snailxr-hub libsnail_vrclient.so; do
     [ -f "$BIN_DIR/$file" ] || die "$BIN_DIR/$file not found"
     ELF_HEADER=$(readelf -h "$BIN_DIR/$file" 2>/dev/null || true)
     grep -q 'X86-64' <<<"$ELF_HEADER" || die "$BIN_DIR/$file is not an x86_64 ELF file"
@@ -117,7 +117,7 @@ fi
 case "${HOME:-}" in
     /home/?*)
         if [ "$HOME" != /home/runner ] &&
-            grep -aqF "$HOME/" "$BIN_DIR/snail-server" "$BIN_DIR/snail-capture" "$BIN_DIR/libsnail_vrclient.so"; then
+            grep -aqF "$HOME/" "$BIN_DIR"/{snail-server,snail-capture,snailxr-hub,libsnail_vrclient.so}; then
             warn "the binaries embed paths under your home directory; publish CI builds, or build with RUSTFLAGS=--remap-path-prefix=\$HOME=/build"
         fi
         ;;
@@ -141,6 +141,7 @@ ROOT=$STAGE/$NAME
 put() { install -D -m "$1" "$2" "$ROOT/$3"; }
 put 0755 "$BIN_DIR/snail-server" bin/snail-server
 put 0755 "$BIN_DIR/snail-capture" bin/snail-capture
+put 0755 "$BIN_DIR/snailxr-hub" bin/snailxr-hub
 put 0755 "$BIN_DIR/libsnail_vrclient.so" openvr/bin/linux64/vrclient.so
 : >"$ROOT/openvr/bin/version.txt"
 put 0755 "$SCRIPT_DIR/install.sh" install.sh
@@ -149,6 +150,9 @@ put 0755 "$SCRIPT_DIR/snailxr-doctor" snailxr-doctor
 put 0644 "$SCRIPT_DIR/lib/common.sh" lib/common.sh
 put 0644 "$SCRIPT_DIR/snailxr.service" snailxr.service
 put 0644 "$SCRIPT_DIR/snailxr-capture.service" snailxr-capture.service
+put 0644 "$SCRIPT_DIR/snailxr-server.desktop" snailxr-server.desktop
+put 0644 "$SCRIPT_DIR/snailxr-server.svg" snailxr-server.svg
+put 0644 "$SCRIPT_DIR/snailxr-server.png" snailxr-server.png
 put 0644 "$SCRIPT_DIR/INSTALL.md" INSTALL.md
 put 0644 "$SCRIPT_DIR/INSTALL.es.md" INSTALL.es.md
 put 0644 "$REPO_ROOT/LICENSE-MIT" LICENSE-MIT
@@ -157,10 +161,14 @@ if [ -f "$NOTICES" ]; then
     put 0644 "$NOTICES" THIRD_PARTY_NOTICES.md
 fi
 printf '%s\n' "$VERSION" >"$ROOT/VERSION"
+# Tells two builds of the same version apart: the app compares it to know if it is installed.
+PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 {
     printf 'version=%s\n' "$VERSION"
+    printf 'payload=%s\n' "$PAYLOAD"
     printf 'glibc_server=%s\n' "$(max_glibc "$BIN_DIR/snail-server")"
     printf 'glibc_capture=%s\n' "$(max_glibc "$BIN_DIR/snail-capture")"
+    printf 'glibc_hub=%s\n' "$(max_glibc "$BIN_DIR/snailxr-hub")"
     printf 'glibc_vrclient=%s\n' "$(max_glibc "$BIN_DIR/libsnail_vrclient.so")"
     printf 'nvenc=%s\n' "$NVENC"
 } >"$ROOT/release-info"

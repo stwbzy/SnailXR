@@ -51,6 +51,15 @@ jobs:
       # openvr-abi-lab necesita libopenvr_api y una GPU.
       - run: cargo clippy --workspace --all-targets --exclude openvr-abi-lab --locked -- -D warnings
       - run: bash .github/scripts/host-tests.sh
+      # SnailXR Server vive en su propio workspace (ADR-0014). Sin pantalla: las pruebas
+      # pulsan los controles y --selftest dibuja cada página con la CPU.
+      - name: SnailXR Server
+        working-directory: apps/snailxr-hub
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo run --release --locked -- --selftest
+      - run: bash tools/dist/test_install.sh
       # cargo tree necesita también las dependencias del target Android.
       - run: bash .github/scripts/check-notices.sh
 
