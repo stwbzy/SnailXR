@@ -20,7 +20,7 @@ fail() {
 certs="$("$build_tools/apksigner" verify --print-certs "$apk")" || fail "la firma no verifica"
 echo "$certs"
 ! grep -qF 'CN=Android Debug' <<<"$certs" || fail "firmado con la clave de depuración"
-digest="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs")"
+digest="$(sed -nE 's/^(Signer #1|V[0-9.]+ Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\2/p' <<<"$certs" | tr 'A-F' 'a-f' | sort -u)"
 [ -n "$digest" ] || fail "no pude leer la huella del certificado"
 if [ -n "${SNAILXR_CERT_SHA256:-}" ]; then
     # Admite el formato de keytool (AA:BB:...) o el de apksigner (aabb...).
