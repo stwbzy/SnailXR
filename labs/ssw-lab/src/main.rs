@@ -5,19 +5,22 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ssw_lab::room::{rooms, ROOM_SIZE};
 use ssw_lab::run::{summarize, LabConfig, Summary};
 use ssw_lab::scenes::catalog;
 use ssw_lab::{
-    run_sequence, Cadence, FrameResult, LabError, Recording, RecordingWriter, Sequence,
-    SyntheticSequence,
+    run_sequence, Cadence, FrameResult, Geometry, LabError, Recording, RecordingWriter,
+    RoomSequence, Sequence, SyntheticSequence,
 };
 
 const USAGE: &str = "\
 usage:
-  ssw-lab [synth] [--scene all|NAME[,NAME..]] [--size WxH] [--frames N] [--eyes 1|2] [OPTIONS]
+  ssw-lab [synth] [--scene all|rooms|NAME[,NAME..]] [--size WxH] [--frames N] [--eyes 1|2] [OPTIONS]
   ssw-lab recording DIR [OPTIONS]
   ssw-lab export NAME DIR [--size WxH] [--frames N] [--eyes 1|2]
   ssw-lab list
+
+flat scenes default to --size 192x208 --frames 48 --eyes 1, rooms to 640x720, 24 and 2
 
 options:
   --cadence half|drop:N|every:N|stall:N
@@ -39,9 +42,9 @@ struct Args {
     command: String,
     positional: Vec<String>,
     scenes: Option<String>,
-    size: (usize, usize),
-    frames: usize,
-    eyes: usize,
+    size: Option<(usize, usize)>,
+    frames: Option<usize>,
+    eyes: Option<usize>,
     lab: LabConfig,
     csv: Option<PathBuf>,
     check: bool,
@@ -59,9 +62,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
         command: "synth".to_owned(),
         positional: Vec::new(),
         scenes: None,
-        size: (192, 208),
-        frames: 48,
-        eyes: 1,
+        size: None,
+        frames: None,
+        eyes: None,
         lab: LabConfig::default(),
         csv: None,
         check: false,
@@ -78,10 +81,10 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                     .split_once('x')
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                     .ok_or_else(|| LabError::Usage("--size expects WxH".into()))?;
-                args.size = (w, h);
+                args.size = Some((w, h));
             }
-            "--frames" => args.frames = parse(&arg, it.next())?,
-            "--eyes" => args.eyes = parse(&arg, it.next())?,
+            "--frames" => args.frames = Some(parse(&arg, it.next())?),
+            "--eyes" => args.eyes = Some(parse(&arg, it.next())?),
             "--cadence" => {
                 let v: String = parse(&arg, it.next())?;
                 let (kind, n) = v.split_once(':').unwrap_or((&v, "0"));
@@ -140,15 +143,17 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<ExitCode, LabError> {
     let args = parse_args(std::env::args().skip(1).collect())?;
-    let width = args.size.0;
     match args.command.as_str() {
         "help" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
         "list" => {
-            for spec in catalog(width, args.frames) {
-                println!("{:<12} {}", spec.name, spec.about);
+            for spec in catalog(FLAT_SIZE.0, FLAT_FRAMES) {
+                println!("{:<16} {}", spec.name, spec.about);
+            }
+            for spec in rooms() {
+                println!("{:<16} {}", spec.name, spec.about);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -157,7 +162,12 @@ fn real_main() -> Result<ExitCode, LabError> {
                 return Err(LabError::Usage(USAGE.into()));
             };
             let sequence = synthetic(name, &args)?;
-            let mut writer = RecordingWriter::create(dir, sequence.plane_scale(), sequence.eyes())?;
+            let mut writer = RecordingWriter::create(
+                dir,
+                sequence.plane_scale(),
+                sequence.ipd_m(),
+                sequence.eyes(),
+            )?;
             for (i, meta) in sequence.frames().iter().enumerate() {
                 let planes = sequence.load(i)?;
                 let views: Vec<_> = planes.iter().map(|p| p.view()).collect();
@@ -186,10 +196,12 @@ fn real_main() -> Result<ExitCode, LabError> {
             }
             let wanted = args.scenes.clone().unwrap_or_else(|| "all".to_owned());
             let names: Vec<String> = if wanted == "all" {
-                catalog(width, args.frames)
+                catalog(FLAT_SIZE.0, FLAT_FRAMES)
                     .iter()
                     .map(|s| s.name.to_owned())
                     .collect()
+            } else if wanted == "rooms" {
+                rooms().iter().map(|s| s.name.to_owned()).collect()
             } else {
                 wanted.split(',').map(str::to_owned).collect()
             };
@@ -197,20 +209,36 @@ fn real_main() -> Result<ExitCode, LabError> {
                 .iter()
                 .map(|n| synthetic(n, &args))
                 .collect::<Result<Vec<_>, _>>()?;
-            let refs: Vec<&dyn Sequence> = sequences.iter().map(|s| s as &dyn Sequence).collect();
+            let refs: Vec<&dyn Sequence> = sequences.iter().map(|s| s.as_ref()).collect();
             evaluate(&refs, &args)
         }
         _ => unreachable!(),
     }
 }
 
-fn synthetic(name: &str, args: &Args) -> Result<SyntheticSequence, LabError> {
-    let (width, height) = args.size;
-    let spec = catalog(width, args.frames)
+/// Defaults of the flat scenes.
+const FLAT_SIZE: (usize, usize) = (192, 208);
+const FLAT_FRAMES: usize = 48;
+/// Default length of the rooms: big stereo frames take a while.
+const ROOM_FRAMES: usize = 24;
+
+fn synthetic(name: &str, args: &Args) -> Result<Box<dyn Sequence>, LabError> {
+    if let Some(spec) = rooms().into_iter().find(|r| r.name == name) {
+        let (width, height) = args.size.unwrap_or(ROOM_SIZE);
+        let (eyes, frames) = (args.eyes.unwrap_or(2), args.frames.unwrap_or(ROOM_FRAMES));
+        return Ok(Box::new(RoomSequence::new(
+            spec, eyes, width, height, frames,
+        )?));
+    }
+    let (width, height) = args.size.unwrap_or(FLAT_SIZE);
+    let (eyes, frames) = (args.eyes.unwrap_or(1), args.frames.unwrap_or(FLAT_FRAMES));
+    let spec = catalog(width, frames)
         .into_iter()
         .find(|s| s.name == name)
         .ok_or_else(|| LabError::Usage(format!("unknown scene `{name}` (see `ssw-lab list`)")))?;
-    SyntheticSequence::new(spec, args.eyes, width, height, args.frames)
+    Ok(Box::new(SyntheticSequence::new(
+        spec, eyes, width, height, frames,
+    )?))
 }
 
 fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabError> {
@@ -228,7 +256,7 @@ fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabErr
         if lab.temporal { "on" } else { "off" }
     );
     println!(
-        "{:<12} {:>5} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>6} {:>6} | {:>4} | {:>6} {:>6}",
+        "{:<16} {:>5} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>6} {:>6} | {:>4} | {:>6} {:>6}",
         "sequence", "miss", "repeat", "ATW", "SSW", "Δmean", "Δp5", "SSIMa", "SSIMs",
         "synth", "cut", "skip", "worse", "B p50", "B p95", "conf", "ME ms", "warp"
     );
@@ -238,7 +266,11 @@ fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabErr
             let mut w = BufWriter::new(file);
             writeln!(
                 w,
-                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms"
+                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms,text_sharpness{}",
+                ["atw", "ssw"]
+                    .iter()
+                    .flat_map(|m| Geometry::NAMES.map(|n| format!(",{n}_{m}")))
+                    .collect::<String>()
             )
             .map_err(|e| LabError::Io(path.clone(), e))?;
             Some((path.clone(), w))
@@ -269,7 +301,7 @@ fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabErr
 
 fn print_summary(s: &Summary) {
     println!(
-        "{:<12} {:>5} | {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>+6.2} | {:>5.3} {:>5.3} | {:>5} {:>5} {:>5} {:>5} | {:>6} {:>6} | {:>3.0}% | {:>6.1} {:>6.1}",
+        "{:<16} {:>5} | {:>6.2} {:>6.2} {:>6.2} | {:>+6.2} {:>+6.2} | {:>5.3} {:>5.3} | {:>5} {:>5} {:>5} {:>5} | {:>6} {:>6} | {:>3.0}% | {:>6.1} {:>6.1}",
         s.name,
         s.frames,
         s.repeat.psnr,
@@ -291,10 +323,37 @@ fn print_summary(s: &Summary) {
     );
     if let Some([atw, ssw]) = s.text_psnr {
         println!(
-            "{:<12} static text only: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
+            "{:<16} static text only: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
             "",
             ssw - atw
         );
+    }
+    if let Some(sharpness) = s.text_sharpness {
+        println!(
+            "{:<16} static text detail in synthesized frames: {:.0}% of the real ones",
+            "",
+            sharpness * 100.0
+        );
+    }
+    if let Some(geometry) = &s.geometry {
+        println!(
+            "{:<16} geometry (encoded px): {}",
+            "",
+            Geometry::NAMES.map(|n| format!("{n:>7}")).join(" ")
+        );
+        for (method, g) in ["ATW", "SSW"].iter().zip(geometry) {
+            println!(
+                "{:<16} {method:>22}: {}",
+                "",
+                g.values()
+                    .map(|v| if v.is_nan() {
+                        format!("{:>7}", "-")
+                    } else {
+                        format!("{v:>7.3}")
+                    })
+                    .join(" ")
+            );
+        }
     }
 }
 
@@ -302,7 +361,7 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
     for r in results {
         writeln!(
             w,
-            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3}",
+            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3},{}{}",
             r.index,
             r.current,
             r.ratio,
@@ -317,7 +376,17 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
             r.confident,
             r.residual,
             r.estimate_ms,
-            r.warp_ms
+            r.warp_ms,
+            r.text_sharpness
+                .map_or_else(String::new, |v| format!("{v:.4}")),
+            match &r.geometry {
+                Some(g) => g
+                    .iter()
+                    .flat_map(Geometry::values)
+                    .map(|v| format!(",{v:.4}"))
+                    .collect(),
+                None => ",".repeat(2 * Geometry::NAMES.len()),
+            }
         )?;
     }
     Ok(())

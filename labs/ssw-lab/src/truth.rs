@@ -1,0 +1,352 @@
+//! Geometric score (SSW-16): how far each method puts things from where they
+//! belong, in encoded pixels, against [`Sequence::true_point`]. PSNR barely
+//! notices a straight line bent by half a pixel; the eye does.
+//!
+//! One sample at the center of every 8×8 stored pixels. Samples whose cell
+//! lies on a single static surface give:
+//!
+//! - **error**: distance to the right displacement;
+//! - **bend**: change of that error between neighboring samples of a surface
+//!   (what makes straight lines wavy);
+//! - **flicker**: change from one synthesized frame to the next;
+//! - **stereo**: horizontal difference between both eyes at the same point
+//!   (trembling depth).
+//!
+//! Cells across two surfaces count in **edge** and the ones on moving objects
+//! in **moving**, both errors.
+
+use snail_ssw::{FieldShape, MeshVertex};
+
+use crate::metrics::quantile;
+use crate::sequence::{Sequence, TruePoint};
+
+/// Side of a sample cell, stored px.
+const CELL: usize = 8;
+/// Cells ignored around the image: the outermost blocks never move.
+const BORDER: usize = 2;
+
+/// Root mean square that can be pooled over frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rms {
+    sum: f64,
+    count: u64,
+}
+
+impl Rms {
+    fn push(&mut self, value: f64) {
+        self.sum += value * value;
+        self.count += 1;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.sum += other.sum;
+        self.count += other.count;
+    }
+
+    /// The value, `NaN` without samples.
+    pub fn value(self) -> f64 {
+        (self.sum / self.count as f64).sqrt()
+    }
+}
+
+/// Geometric score of one method, in encoded pixels (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Geometry {
+    /// Error over static surfaces.
+    pub error: Rms,
+    /// 95th percentile of that error in each frame.
+    pub error_p95: Rms,
+    /// Difference between neighbors of the same surface.
+    pub bend: Rms,
+    /// Difference with the previous synthesized frame.
+    pub flicker: Rms,
+    /// Horizontal difference between the eyes.
+    pub stereo: Rms,
+    /// Error where two surfaces meet.
+    pub edge: Rms,
+    /// Error on moving objects.
+    pub moving: Rms,
+}
+
+impl Geometry {
+    /// Adds another frame.
+    pub fn merge(&mut self, o: &Self) {
+        self.error.merge(o.error);
+        self.error_p95.merge(o.error_p95);
+        self.bend.merge(o.bend);
+        self.flicker.merge(o.flicker);
+        self.stereo.merge(o.stereo);
+        self.edge.merge(o.edge);
+        self.moving.merge(o.moving);
+    }
+
+    /// Names of [`Self::values`].
+    pub const NAMES: [&'static str; 7] = [
+        "error", "p95", "bend", "flicker", "stereo", "edge", "moving",
+    ];
+
+    /// Every value, in [`Self::NAMES`] order.
+    pub fn values(&self) -> [f64; 7] {
+        [
+            self.error,
+            self.error_p95,
+            self.bend,
+            self.flicker,
+            self.stereo,
+            self.edge,
+            self.moving,
+        ]
+        .map(Rms::value)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Static,
+    Edge,
+    Moving,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    at: [f32; 2],
+    truth: TruePoint,
+    kind: Kind,
+}
+
+/// The samples of one synthesized frame, both eyes.
+#[derive(Clone, Debug)]
+pub struct Samples {
+    columns: usize,
+    rows: usize,
+    scale: f64,
+    list: Vec<Option<Sample>>,
+}
+
+/// Surface and error vector of one method at each static sample of a frame.
+pub type Errors = Vec<Option<(u16, [f64; 2])>>;
+
+impl Samples {
+    /// Samples for frame `index` synthesized from `shown`; `None` if the
+    /// sequence has no geometry.
+    pub fn new(sequence: &dyn Sequence, shown: usize, index: usize) -> Option<Self> {
+        let eyes = sequence.eyes();
+        let (columns, rows) = (eyes[0].width / CELL, eyes[0].height / CELL);
+        let half = CELL as f32 / 2.0;
+        let sample = |eye: usize, cx: usize, cy: usize| {
+            if !(BORDER..columns.saturating_sub(BORDER)).contains(&cx)
+                || !(BORDER..rows.saturating_sub(BORDER)).contains(&cy)
+            {
+                return None;
+            }
+            let at = [(cx * CELL) as f32 + half, (cy * CELL) as f32 + half];
+            let truth = sequence.true_point(shown, index, eye, at)?;
+            let whole = [(-half, -half), (half, -half), (-half, half), (half, half)]
+                .iter()
+                .all(|&(dx, dy)| {
+                    sequence
+                        .true_point(shown, index, eye, [at[0] + dx, at[1] + dy])
+                        .is_some_and(|p| p.surface == truth.surface)
+                });
+            let kind = match (whole, truth.moving) {
+                (false, _) => Kind::Edge,
+                (true, true) => Kind::Moving,
+                (true, false) => Kind::Static,
+            };
+            Some(Sample { at, truth, kind })
+        };
+        let list: Vec<_> = (0..eyes.len() * columns * rows)
+            .map(|i| {
+                let cell = i % (columns * rows);
+                sample(i / (columns * rows), cell % columns, cell / columns)
+            })
+            .collect();
+        list.iter().any(Option::is_some).then_some(Self {
+            columns,
+            rows,
+            scale: f64::from(sequence.plane_scale()),
+            list,
+        })
+    }
+
+    /// Scores `motion(eye, at)`, the displacement in stored pixels a method
+    /// gives to a point. `last` are the errors this returned for the
+    /// previous synthesized frame.
+    pub fn score(
+        &self,
+        motion: impl Fn(usize, [f32; 2]) -> [f32; 2],
+        last: Option<&Errors>,
+    ) -> (Geometry, Errors) {
+        let per_eye = self.columns * self.rows;
+        let mut g = Geometry::default();
+        let mut sizes = Vec::new();
+        let mut errors: Errors = vec![None; self.list.len()];
+        for (i, sample) in self.list.iter().enumerate() {
+            let Some(s) = sample else { continue };
+            let got = motion(i / per_eye, s.at);
+            let e: [f64; 2] =
+                std::array::from_fn(|a| f64::from(got[a] - s.truth.displacement[a]) * self.scale);
+            let size = e[0].hypot(e[1]);
+            match s.kind {
+                Kind::Edge => g.edge.push(size),
+                Kind::Moving => g.moving.push(size),
+                Kind::Static => {
+                    g.error.push(size);
+                    sizes.push(size);
+                    errors[i] = Some((s.truth.surface, e));
+                }
+            }
+        }
+        if let Some(p95) = quantile(&sizes, 0.95) {
+            g.error_p95.push(p95);
+        }
+        let on = |list: &Errors, i: usize, surface: u16| {
+            list.get(i)
+                .copied()
+                .flatten()
+                .filter(|(s, _)| *s == surface)
+                .map(|(_, e)| e)
+        };
+        let distance = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        for (i, error) in errors.iter().enumerate() {
+            let Some((surface, e)) = *error else { continue };
+            // The empty border keeps neighbors in the same row and eye.
+            for neighbor in [i + 1, i + self.columns] {
+                if let Some(n) = on(&errors, neighbor, surface) {
+                    g.bend.push(distance(e, n));
+                }
+            }
+            if let Some(before) = last.and_then(|l| on(l, i, surface)) {
+                g.flicker.push(distance(e, before));
+            }
+            if let Some(o) = self.in_right_eye(i).and_then(|j| on(&errors, j, surface)) {
+                g.stereo.push(e[0] - o[0]);
+            }
+        }
+        (g, errors)
+    }
+
+    /// Sample of the right eye nearest to what left-eye sample `i` shows.
+    fn in_right_eye(&self, i: usize) -> Option<usize> {
+        let per_eye = self.columns * self.rows;
+        if i >= per_eye {
+            return None;
+        }
+        let [x, y] = self.list[i].as_ref()?.truth.other_eye?;
+        let (cx, cy) = (x / CELL as f32, y / CELL as f32);
+        let inside =
+            (0.0..self.columns as f32).contains(&cx) && (0.0..self.rows as f32).contains(&cy);
+        inside.then(|| per_eye + cy as usize * self.columns + cx as usize)
+    }
+}
+
+/// Displacement the SSW mesh of one eye gives to the stored pixel `at`:
+/// `mesh` from [`snail_ssw::build_mesh`] and `anchors` the blocks of this eye
+/// in [`snail_ssw::anchor_mask`], with the triangles of `mesh_warp`.
+pub fn mesh_motion(
+    mesh: &[MeshVertex],
+    anchors: &[bool],
+    shape: FieldShape,
+    pixels_per_encoded: f32,
+    at: [f32; 2],
+) -> [f32; 2] {
+    let (gw, gh) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+    let block = f32::from(shape.block_px()) * pixels_per_encoded;
+    let bx = ((at[0] / block) as usize).min(gw - 1);
+    let by = ((at[1] / block) as usize).min(gh - 1);
+    if anchors[by * gw + bx] {
+        return [0.0; 2];
+    }
+    let corner = |x: usize, y: usize| &mesh[y * (gw + 1) + x];
+    let shift = |v: &MeshVertex| [v.dst[0] - v.src[0], v.dst[1] - v.src[1]];
+    let (a, c) = (corner(bx, by), corner(bx + 1, by + 1));
+    let u = (at[0] - a.src[0]) / (c.src[0] - a.src[0]).max(1e-6);
+    let v = (at[1] - a.src[1]) / (c.src[1] - a.src[1]).max(1e-6);
+    // Triangles a-b-c (u ≥ v) and a-c-d share the diagonal.
+    let (side, first, second) = if u >= v {
+        (corner(bx + 1, by), u, v)
+    } else {
+        (corner(bx, by + 1), v, u)
+    };
+    let (a, b, c) = (shift(a), shift(side), shift(c));
+    std::array::from_fn(|i| a[i] + first * (b[i] - a[i]) + second * (c[i] - b[i]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room::{rooms, RoomSequence};
+    use snail_ssw::{anchor_mask, build_mesh, MotionField};
+
+    fn samples(name: &str) -> (RoomSequence, Samples) {
+        let spec = rooms().into_iter().find(|r| r.name == name).unwrap();
+        let seq = RoomSequence::new(spec, 2, 160, 180, 6).unwrap();
+        let s = Samples::new(&seq, 2, 3).unwrap();
+        (seq, s)
+    }
+
+    #[test]
+    fn the_truth_scores_zero_and_a_shift_is_only_an_error() {
+        let (seq, s) = samples("room-sway");
+        let truth = |eye, at| seq.true_point(2, 3, eye, at).unwrap().displacement;
+        let (g, errors) = s.score(truth, None);
+        for value in [g.error, g.bend, g.stereo, g.edge] {
+            assert_eq!(value.value(), 0.0);
+        }
+        assert!(g.flicker.value().is_nan() && g.moving.value().is_nan());
+        // Half a stored pixel to the right: one encoded pixel, bending nothing.
+        let shifted = |eye, at| {
+            let [x, y] = truth(eye, at);
+            [x + 0.5, y]
+        };
+        let (g, _) = s.score(shifted, Some(&errors));
+        for value in [g.error, g.error_p95, g.flicker, g.edge] {
+            assert!((value.value() - 1.0).abs() < 1e-3, "{g:?}");
+        }
+        assert!(g.bend.value() < 1e-3 && g.stereo.value() < 1e-3);
+        // In one eye only, it is a depth error.
+        let one_eye = |eye, at| {
+            if eye == 0 {
+                shifted(eye, at)
+            } else {
+                truth(eye, at)
+            }
+        };
+        assert!((s.score(one_eye, None).0.stereo.value() - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn objects_count_apart() {
+        let (_, s) = samples("room-hand");
+        let (g, _) = s.score(|_, _| [0.0; 2], None);
+        assert!(g.moving.value() > g.error.value());
+    }
+
+    #[test]
+    fn mesh_motion_matches_the_vertices() {
+        let shape = FieldShape::new(1, 4, 3, 16, 2).unwrap();
+        let mut field = MotionField::zeroed(shape);
+        for by in 0..3 {
+            for bx in 0..4 {
+                field.set(0, bx, by, [4 * bx as i8 + 1, by as i8 * 2 + 1], 1);
+            }
+        }
+        let mesh = build_mesh(&field, 0, 32, 24, 0.5, 0.5);
+        let anchors = anchor_mask(&field);
+        for (i, v) in mesh.iter().enumerate() {
+            // Just inside the block that has this corner at its top left.
+            if i % 5 == 4 || i / 5 == 3 {
+                continue;
+            }
+            let at = [v.src[0] + 1e-3, v.src[1] + 1e-3];
+            let got = mesh_motion(&mesh, &anchors, shape, 0.5, at);
+            assert!((got[0] - (v.dst[0] - v.src[0])).abs() < 1e-2, "{i}");
+            assert!((got[1] - (v.dst[1] - v.src[1])).abs() < 1e-2, "{i}");
+        }
+        let anchored = vec![true; anchors.len()];
+        assert_eq!(
+            mesh_motion(&mesh, &anchored, shape, 0.5, [9.0, 9.0]),
+            [0.0; 2]
+        );
+    }
+}

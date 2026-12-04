@@ -31,12 +31,32 @@ Cadencias:
 - `--cadence stall:N`: tirón. Dos frames reales seguidos y después faltan `N − 2`
   (`r = 1, 2, …`).
 
+### Geometría (habitaciones, SSW-16)
+
+El PSNR apenas nota una línea recta doblada medio píxel; el ojo sí. Las escenas `room-*`
+conocen su geometría exacta, así que además puntúan **dónde acaba cada punto** frente a dónde
+debería (`src/truth.rs`), en píxeles codificados (RMS), con una muestra cada 8 píxeles
+guardados:
+
+| Columna | Qué mide |
+|---|---|
+| `error`, `p95` | Distancia al desplazamiento correcto en superficies estáticas (RMS y percentil 95) |
+| `bend` | Diferencia de error entre vecinos de una misma superficie: ondula las rectas |
+| `flicker` | Cambio del error de un frame sintético al siguiente: el mundo vibra |
+| `stereo` | Diferencia horizontal entre los dos ojos: la profundidad tiembla |
+| `edge` | Error en las celdas donde se juntan dos superficies |
+| `moving` | Error sobre objetos que se mueven |
+
+«Static text detail» es la nitidez del texto sintético frente al real del que sale, antes de
+ATW. Por debajo del 100 %, el texto se ve borroso y nítido en refrescos alternos.
+
 ## Uso
 
 ```sh
 cargo run --release -p ssw-lab                          # todas las escenas sintéticas
 cargo run --release -p ssw-lab -- list                  # escenas disponibles
 cargo run --release -p ssw-lab -- --scene crossing --eyes 2 --cadence drop:4
+cargo run --release -p ssw-lab -- --scene rooms --parallel   # paralaje, como el servidor (~90 s)
 cargo run --release -p ssw-lab -- recording DIR --csv frames.csv --dump imgs/
 cargo run --release -p ssw-lab -- export crossing DIR   # escena → grabación v1
 ```
@@ -109,6 +129,37 @@ Lo que dicen:
 basura: 13,5 dB frente a 26,3 de ATW. `snail-ssw` ahora también detecta el corte cuando
 el residuo supera 0,4 × la textura media de los bloques (con un mínimo de 8).
 
+## Habitaciones con paralaje (SSW-16)
+
+Las escenas de arriba no tienen distancias, así que no muestran qué hace SSW con un mundo
+quieto cuando la cabeza **se traslada**. Las `room-*` son una habitación 3D con dos ojos,
+juntas en las paredes, suelo de tablones, una columna y un menú a 1,2 m. Por defecto usan
+640×720 por ojo y 24 frames. `--scene rooms` las ejecuta todas (`all` no las incluye).
+
+| Escena | Qué prueba |
+|---|---|
+| `room-still` | Todo quieto, solo con grano de ±2 niveles: nadie debería mover nada |
+| `room-sway`, `room-bob` | Cabeza de lado a lado; arriba/abajo y adelante/atrás |
+| `room-neck-yaw` | Giro de 60°/s alrededor del cuello, que también traslada los ojos |
+| `room-stick`, `room-smooth-turn` | El juego mueve (2 m/s) o gira (90°/s) la cámara; la cabeza no |
+| `room-hand` | Vaivén con una mano y un avatar que se mueven |
+| `room-flat` | Vaivén con paredes lisas |
+
+Punto de partida (SSW-14, `--scene rooms --parallel`, media frecuencia; ATW entre paréntesis):
+
+| Escena | error | bend | flicker | stereo | edge | detalle del texto |
+|---|---:|---:|---:|---:|---:|---:|
+| `room-still` | 0,42 (0,00) | 0,22 (0,00) | 0,53 (0,00) | 0,28 (0,00) | 0,32 (0,00) | 100 % |
+| `room-sway` | 1,78 (0,47) | 0,54 (0,01) | 1,21 (0,03) | 1,38 (0,00) | 1,46 (0,40) | 64 % |
+| `room-bob` | 0,77 (0,39) | 0,32 (0,01) | 0,67 (0,05) | 0,41 (0,01) | 0,46 (0,41) | 77 % |
+| `room-neck-yaw` | 1,35 (0,49) | 0,48 (0,01) | 1,25 (0,01) | 0,53 (0,14) | 0,91 (0,41) | 65 % |
+| `room-hand` | 1,84 (0,46) | 0,58 (0,01) | 1,27 (0,03) | 1,46 (0,00) | 2,22 (2,35) | 64 % |
+| `room-flat` | 1,76 (0,47) | 0,57 (0,01) | 1,38 (0,03) | 1,43 (0,00) | 1,34 (0,40) | 64 % |
+| `room-stick` | no sintetiza: el campo no cabe en el presupuesto | | | | | |
+| `room-smooth-turn` | ídem | | | | | |
+
+Con `--budget-kbps 8000` las dos últimas sí sintetizan: +6,2 y +7,3 dB sobre ATW (12 frames).
+
 ## Formato de grabación v1
 
 Lo escribe `ssw-lab export` y lo escribirá `snail-server --ssw-record` (PR-4). Es un
@@ -126,6 +177,9 @@ directorio con:
   ```
 
   - `plane_scale`: píxeles codificados por píxel guardado (1, o 2 para la luma a ½).
+  - `ipd m` (opcional): distancia entre los ojos en metros. La escribe `--ssw-record` desde
+    SSW-16 junto al FOV que informa el visor. Sin ella no se puede pasar de disparidad a
+    distancia.
   - `eye i ancho alto tan_left tan_right tan_up tan_down`: tamaño **guardado** y FOV en
     tangentes (`XrFovf`). Uno o dos ojos, todos del mismo tamaño.
   - `frame fichero frame_id render_ns config_revision reference_space_generation px py pz qx qy qz qw`:

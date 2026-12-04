@@ -2,9 +2,10 @@
 //! are small so the debug build stays fast; `ssw-lab` itself defaults to
 //! larger frames.
 
+use snail_ssw::{EstimatorConfig, Scan};
 use ssw_lab::run::{run_sequence, summarize, Cadence, LabConfig, Outcome, Summary};
 use ssw_lab::scenes::catalog;
-use ssw_lab::{Recording, RecordingWriter, Sequence, SyntheticSequence};
+use ssw_lab::{rooms, Recording, RecordingWriter, RoomSequence, Sequence, SyntheticSequence};
 
 const SIZE: (usize, usize) = (128, 136);
 const FRAMES: usize = 18;
@@ -143,7 +144,8 @@ fn recording_round_trip_reproduces_the_synthetic_run() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ssw-lab-roundtrip");
     let _ = std::fs::remove_dir_all(&dir);
     let mut writer =
-        RecordingWriter::create(&dir, synthetic.plane_scale(), synthetic.eyes()).unwrap();
+        RecordingWriter::create(&dir, synthetic.plane_scale(), Some(0.063), synthetic.eyes())
+            .unwrap();
     for (i, meta) in synthetic.frames().iter().enumerate() {
         let planes = synthetic.load(i).unwrap();
         let views: Vec<_> = planes.iter().map(|p| p.view()).collect();
@@ -154,6 +156,7 @@ fn recording_round_trip_reproduces_the_synthetic_run() {
     let recording = Recording::open(&dir).unwrap();
     assert_eq!(recording.eyes(), synthetic.eyes());
     assert_eq!(recording.plane_scale(), 2);
+    assert_eq!(recording.ipd_m(), Some(0.063));
     for (a, b) in recording.frames().iter().zip(synthetic.frames()) {
         assert_eq!(
             (a.frame_id, a.render_ns, a.config_revision),
@@ -215,4 +218,37 @@ fn recentering_resets_estimation() {
     assert_eq!(outcome(11), Outcome::NoField);
     assert_eq!(outcome(9), Outcome::Synthesized { coarsened: 0 });
     assert_eq!(outcome(13), Outcome::Synthesized { coarsened: 0 });
+}
+
+/// SSW-16: the geometric score of a room at a size that keeps debug fast.
+fn room_geometry(name: &str) -> [ssw_lab::Geometry; 2] {
+    let spec = rooms().into_iter().find(|r| r.name == name).unwrap();
+    let sequence = RoomSequence::new(spec, 2, 320, 360, 10).unwrap();
+    let config = LabConfig {
+        estimator: EstimatorConfig {
+            scan: Scan::Parallel,
+            ..EstimatorConfig::default()
+        },
+        ..LabConfig::default()
+    };
+    let summary = summarize(name, &run_sequence(&sequence, &config).unwrap());
+    assert_eq!(summary.synthesized, summary.frames, "{name}");
+    let geometry = summary.geometry.unwrap();
+    for (method, g) in ["ATW", "SSW"].iter().zip(&geometry) {
+        println!("{name} {method}: {:.3?}", g.values());
+    }
+    geometry
+}
+
+/// Today's 2D field bends and shakes a static world as soon as the head
+/// translates (`SSW_STATIC_WORLD_PLAN.md` §1). This pins the **defect** so the
+/// lab keeps seeing it; SSW-17…20 must turn the comparison around.
+#[test]
+fn known_defect_a_static_world_wobbles_when_the_head_translates() {
+    for name in ["room-sway", "room-neck-yaw"] {
+        let [atw, ssw] = room_geometry(name);
+        assert!(atw.bend.value() < 0.05 && atw.flicker.value() < 0.1);
+        assert!(ssw.bend.value() > 5.0 * atw.bend.value(), "{name}");
+        assert!(ssw.flicker.value() > 5.0 * atw.flicker.value(), "{name}");
+    }
 }

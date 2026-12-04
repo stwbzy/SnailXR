@@ -61,7 +61,7 @@ use crate::live_video::{
     admit_with_expected_codec, live_pcvr_policy, pre_encode_admit, AdmissionError,
 };
 use crate::socket_guard::validate_private_socket_parent;
-use crate::ssw_record::{SswRecordFrame, SswRecordRequest, SswRecorder};
+use crate::ssw_record::{SswRecordFrame, SswRecordOptics, SswRecordRequest, SswRecorder};
 use crate::ssw_send::{LiveMotionField, SswChain, SswFrame, SswSendStats};
 use crate::{LiveEncodedFrame, LiveVideoMailbox};
 
@@ -2884,7 +2884,13 @@ fn run_frame_host_worker(
                 }
                 HostCommand::SswRecord { action, reply } => {
                     let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
-                    let _ = reply.send(handle_ssw_record(&mut ssw_recorder, action, refresh_hz));
+                    let optics = controller.headset_optics().map(|(_, optics)| optics);
+                    let _ = reply.send(handle_ssw_record(
+                        &mut ssw_recorder,
+                        action,
+                        refresh_hz,
+                        optics,
+                    ));
                 }
                 HostCommand::HsaaRecord { action, reply } => {
                     let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
@@ -4272,6 +4278,7 @@ fn handle_ssw_record(
     recorder: &mut Option<SswRecorder>,
     action: SswRecordAction,
     refresh_hz: u32,
+    live_optics: Option<snail_core::HeadsetOptics>,
 ) -> Result<String, String> {
     match action {
         SswRecordAction::Start(request) => {
@@ -4282,17 +4289,34 @@ fn handle_ssw_record(
             }
             // Joins the previous writer, which has nothing left to write.
             *recorder = None;
-            let fov = CompositorRenderParams::default();
-            let new =
-                SswRecorder::start(&request, refresh_hz, [fov.left_fov_tan, fov.right_fov_tan])?;
+            // The same projection the SSW estimator uses.
+            let optics = live_optics.map_or_else(
+                || {
+                    let fov = CompositorRenderParams::default();
+                    SswRecordOptics {
+                        fov_tan: [fov.left_fov_tan, fov.right_fov_tan],
+                        ipd_m: None,
+                    }
+                },
+                |live| SswRecordOptics {
+                    fov_tan: [live.left_fov_tan(), live.right_fov_tan()],
+                    ipd_m: Some(live.ipd_meters),
+                },
+            );
+            let new = SswRecorder::start(&request, refresh_hz, optics)?;
             let status = new.status();
             *recorder = Some(new);
             Ok(format!(
-                "SSW-RECORD armed: {} frames ({} s at {refresh_hz} Hz) to {}, starting {} s after the first game frame",
+                "SSW-RECORD armed: {} frames ({} s at {refresh_hz} Hz) to {}, starting {} s after the first game frame{}",
                 status.target_frames,
                 request.seconds,
                 request.dir.display(),
-                request.delay_seconds
+                request.delay_seconds,
+                if optics.ipd_m.is_some() {
+                    ""
+                } else {
+                    " (WARNING: no headset optics yet, FOV and IPD will be wrong; connect the headset and start again)"
+                }
             ))
         }
         SswRecordAction::Stop => match recorder {

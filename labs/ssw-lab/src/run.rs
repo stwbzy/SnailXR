@@ -13,21 +13,23 @@
 //!   cut, no field, `r` out of range) SSW equals ATW, as on the headset.
 //!
 //! All three are scored over the same mask: pixels ATW can fill, minus a
-//! border margin.
+//! border margin. Sequences with known geometry also get a geometric score
+//! ([`crate::truth`]) for ATW and SSW.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    budget_bytes_per_field, decode_payload, encode_payload, estimate, extrapolation_ratio,
-    mesh_warp, prewarp_rotation, Encoding, Estimate, EstimatorConfig, EyeInput, MotionField, Plane,
-    PlaneRef,
+    anchor_mask, budget_bytes_per_field, build_mesh, decode_payload, encode_payload, estimate,
+    extrapolation_ratio, mesh_warp, prewarp_rotation, Encoding, Estimate, EstimatorConfig,
+    EyeInput, EyeIntrinsics, MotionField, Plane, PlaneRef,
 };
 
-use crate::metrics::{masked_psnr, masked_ssim, quantile};
+use crate::metrics::{masked_psnr, masked_ssim, quantile, relative_sharpness};
 use crate::recording::write_pgm;
 use crate::sequence::{FrameMeta, LabError, Sequence};
+use crate::truth::{mesh_motion, Errors, Geometry, Samples};
 
 /// Largest payload the RFC lets a field use (48 chunks of 1 352 bytes).
 pub const MAX_FIELD_PAYLOAD: usize = 48 * 1_352;
@@ -168,6 +170,12 @@ pub struct FrameResult {
     /// PSNR of `[ATW, SSW]` over static text only (mean over eyes), if the
     /// sequence has any.
     pub text_psnr: Option<[f64; 2]>,
+    /// Detail of static text in the synthesized frame relative to the real
+    /// frame it was made from, both before ATW (mean over eyes): below 1 the
+    /// text turns blurry and sharp again on every other refresh.
+    pub text_sharpness: Option<f64>,
+    /// Geometric score of `[ATW, SSW]`, if the sequence knows its geometry.
+    pub geometry: Option<[Geometry; 2]>,
     /// Encoded field bytes on the wire (0 without field).
     pub field_bytes: usize,
     /// Fraction of blocks with nonzero confidence.
@@ -207,6 +215,10 @@ pub struct Summary {
     pub ssw: Score,
     /// Mean of [`FrameResult::text_psnr`].
     pub text_psnr: Option<[f64; 2]>,
+    /// Mean of [`FrameResult::text_sharpness`].
+    pub text_sharpness: Option<f64>,
+    /// [`FrameResult::geometry`] pooled over the frames.
+    pub geometry: Option<[Geometry; 2]>,
     /// 5th percentile of per-frame PSNR(SSW) − PSNR(ATW).
     pub delta_p5: f64,
     /// Frames where SSW lost more than [`WORSE_DB`] against ATW.
@@ -300,6 +312,7 @@ pub fn run_sequence(
     let mut field: Option<Field> = None;
     let mut results = Vec::new();
     let mut synthesized = 0usize;
+    let mut last_errors: Option<[Errors; 2]> = None;
 
     for index in 0..frames.len() {
         if config.cadence.is_real(index) {
@@ -356,6 +369,8 @@ pub fn run_sequence(
         let mut warp_ms = 0.0;
         let text_masks = sequence.static_text(current, index);
         let mut text: Vec<[f64; 2]> = Vec::new();
+        let text_before_atw = sequence.static_text(current, current);
+        let mut sharpness: Vec<f64> = Vec::new();
         let dump_this = config.dump.is_some()
             && sent.is_some()
             && synthesized.is_multiple_of(config.dump_every.max(1));
@@ -369,6 +384,11 @@ pub fn run_sequence(
                     let start = Instant::now();
                     let warped = mesh_warp(cur, field, eye, ppe, r);
                     warp_ms += start.elapsed().as_secs_f64() * 1e3;
+                    sharpness.extend(
+                        text_before_atw
+                            .as_ref()
+                            .and_then(|m| relative_sharpness(warped.view(), cur, &m[eye])),
+                    );
                     prewarp_rotation(
                         warped.view(),
                         *k,
@@ -404,6 +424,12 @@ pub fn run_sequence(
                 }
             }
         }
+        let geometry = Samples::new(sequence, current, index).map(|samples| {
+            let received = sent.as_ref().map(|(field, _)| field).zip(ratio);
+            let (scores, errors) = score_geometry(&samples, eyes, received, ppe, &last_errors);
+            last_errors = Some(errors);
+            scores
+        });
         if sent.is_some() {
             synthesized += 1;
         }
@@ -423,6 +449,8 @@ pub fn run_sequence(
             atw: mean(1),
             ssw: mean(2),
             text_psnr: mean_pair(&text),
+            text_sharpness: mean_of(&sharpness),
+            geometry,
             field_bytes: sent.as_ref().map_or(0, |(_, b)| *b),
             confident: sent.as_ref().map_or(0.0, |(f, _)| f.confident_fraction()),
             residual,
@@ -431,6 +459,41 @@ pub fn run_sequence(
         });
     }
     Ok(results)
+}
+
+fn mean_of(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Scores `[ATW, SSW]` of one missing frame; without a field SSW is ATW.
+fn score_geometry(
+    samples: &Samples,
+    eyes: &[EyeIntrinsics],
+    received: Option<(&MotionField, f32)>,
+    ppe: f32,
+    last: &Option<[Errors; 2]>,
+) -> ([Geometry; 2], [Errors; 2]) {
+    // ATW only turns the image, and the truth is what remains after that.
+    let (atw, atw_errors) = samples.score(|_, _| [0.0; 2], last.as_ref().map(|l| &l[0]));
+    let before = last.as_ref().map(|l| &l[1]);
+    let (ssw, ssw_errors) = match received {
+        None => samples.score(|_, _| [0.0; 2], before),
+        Some((field, ratio)) => {
+            let shape = field.shape();
+            let anchors = anchor_mask(field);
+            let meshes: Vec<_> = eyes
+                .iter()
+                .enumerate()
+                .map(|(eye, k)| build_mesh(field, eye, k.width, k.height, ppe, ratio))
+                .collect();
+            let motion = |eye: usize, at| {
+                let anchors = &anchors[shape.index(eye, 0, 0)..];
+                mesh_motion(&meshes[eye], anchors, shape, ppe, at)
+            };
+            samples.score(motion, before)
+        }
+    };
+    ([atw, ssw], [atw_errors, ssw_errors])
 }
 
 fn mean_pair(values: &[[f64; 2]]) -> Option<[f64; 2]> {
@@ -580,6 +643,21 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
                 .filter_map(|r| r.text_psnr)
                 .collect::<Vec<_>>(),
         ),
+        text_sharpness: mean_of(
+            &results
+                .iter()
+                .filter_map(|r| r.text_sharpness)
+                .collect::<Vec<_>>(),
+        ),
+        geometry: results
+            .iter()
+            .filter_map(|r| r.geometry)
+            .reduce(|mut total, frame| {
+                for (t, f) in total.iter_mut().zip(&frame) {
+                    t.merge(f);
+                }
+                total
+            }),
         delta_p5: quantile(&deltas, 0.05).unwrap_or(0.0),
         worse_frames: deltas.iter().filter(|&&d| d < WORSE_DB).count(),
         bytes_p50: quantile(&bytes, 0.5).unwrap_or(0.0) as usize,

@@ -58,6 +58,17 @@ impl SswRecordRequest {
     }
 }
 
+/// Projection of the recorded stream. The lab needs the live values of the
+/// headset: depth from stereo is only as good as the FOV and the IPD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SswRecordOptics {
+    /// `[left, right, up, down]` tangent FOV of each eye.
+    pub fov_tan: [[f32; 4]; 2],
+    /// Distance between the eyes in meters, if the headset reported it. When
+    /// it did not, `fov_tan` holds the defaults too.
+    pub ipd_m: Option<f32>,
+}
+
 /// One game frame: the full-resolution side-by-side luma of the stream and
 /// the metadata the headset receives with it.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,12 +156,12 @@ pub struct SswRecorder {
 
 impl SswRecorder {
     /// Creates `request.dir` (it must be missing or empty) and starts the
-    /// writer. `refresh_hz` turns seconds into frames; `fov_tan` is the
-    /// `[left, right, up, down]` tangent FOV of each eye of the stream.
+    /// writer. `refresh_hz` turns seconds into frames; `optics` is the
+    /// projection the game renders with.
     pub fn start(
         request: &SswRecordRequest,
         refresh_hz: u32,
-        fov_tan: [[f32; 4]; 2],
+        optics: SswRecordOptics,
     ) -> Result<Self, String> {
         request.validate()?;
         prepare_dir(&request.dir).map_err(|e| format!("{}: {e}", request.dir.display()))?;
@@ -171,7 +182,7 @@ impl SswRecorder {
         let writer = thread::Builder::new()
             .name("snailxr-ssw-record".into())
             .spawn(move || {
-                let result = write_recording(&dir, fov_tan, &rx, &writer_status);
+                let result = write_recording(&dir, optics, &rx, &writer_status);
                 drop(rx);
                 if let Ok(mut status) = writer_status.lock() {
                     if let Err(error) = result {
@@ -358,7 +369,7 @@ fn normalized(q: [f32; 4]) -> [f32; 4] {
 
 fn write_recording(
     dir: &Path,
-    fov_tan: [[f32; 4]; 2],
+    optics: SswRecordOptics,
     rx: &mpsc::Receiver<SswRecordFrame>,
     status: &Mutex<SswRecordStatus>,
 ) -> io::Result<()> {
@@ -374,12 +385,17 @@ fn write_recording(
                 out,
                 "# snail-server --ssw-record: composited stream luma, 2x2 box to ½ res"
             )?;
-            writeln!(
-                out,
-                "# eye FOV: snail-vrclient defaults (edit if SNAILXR_FOV_* was set)"
-            )?;
+            if optics.ipd_m.is_none() {
+                writeln!(
+                    out,
+                    "# eye FOV: defaults, the headset had not reported its optics"
+                )?;
+            }
             writeln!(out, "plane_scale 2")?;
-            for (eye, t) in fov_tan.iter().enumerate() {
+            if let Some(ipd) = optics.ipd_m {
+                writeln!(out, "ipd {ipd}")?;
+            }
+            for (eye, t) in optics.fov_tan.iter().enumerate() {
                 writeln!(
                     out,
                     "eye {eye} {} {h} {} {} {} {}",
@@ -429,7 +445,10 @@ fn write_recording(
 mod tests {
     use super::*;
 
-    const FOV: [[f32; 4]; 2] = [[-1.15, 1.0, 1.11, -1.19], [-1.0, 1.15, 1.11, -1.19]];
+    const OPTICS: SswRecordOptics = SswRecordOptics {
+        fov_tan: [[-1.15, 1.0, 1.11, -1.19], [-1.0, 1.15, 1.11, -1.19]],
+        ipd_m: Some(0.063),
+    };
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -481,7 +500,7 @@ mod tests {
     #[test]
     fn records_format_v1_and_stops_at_the_target() {
         let dir = temp_dir("v1");
-        let mut rec = SswRecorder::start(&request(&dir, 1), 3, FOV).unwrap();
+        let mut rec = SswRecorder::start(&request(&dir, 1), 3, OPTICS).unwrap();
         let now = Instant::now();
         for i in 0..5 {
             if rec.wants_frame(now) {
@@ -494,10 +513,11 @@ mod tests {
         let lines: Vec<&str> = manifest.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines[0], SSW_RECORDING_MAGIC);
         assert_eq!(lines[1], "plane_scale 2");
-        assert_eq!(lines[2], "eye 0 4 4 -1.15 1 1.11 -1.19");
-        assert_eq!(lines[3], "eye 1 4 4 -1 1.15 1.11 -1.19");
-        assert_eq!(lines.len(), 4 + 3, "1 s × 3 Hz");
-        let fields: Vec<&str> = lines[5].split_whitespace().collect();
+        assert_eq!(lines[2], "ipd 0.063");
+        assert_eq!(lines[3], "eye 0 4 4 -1.15 1 1.11 -1.19");
+        assert_eq!(lines[4], "eye 1 4 4 -1 1.15 1.11 -1.19");
+        assert_eq!(lines.len(), 5 + 3, "1 s × 3 Hz");
+        let fields: Vec<&str> = lines[6].split_whitespace().collect();
         assert_eq!(&fields[..5], ["frame", "000001.pgm", "11", "1100", "2"]);
         let q: Vec<f32> = fields[9..].iter().map(|v| v.parse().unwrap()).collect();
         assert!((q.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
@@ -513,7 +533,7 @@ mod tests {
         let dir = temp_dir("delay");
         let mut req = request(&dir, 1);
         req.delay_seconds = 2;
-        let mut rec = SswRecorder::start(&req, 2, FOV).unwrap();
+        let mut rec = SswRecorder::start(&req, 2, OPTICS).unwrap();
         let t0 = Instant::now();
         assert!(!rec.wants_frame(t0));
         assert_eq!(rec.status().phase, SswRecordPhase::Waiting);
@@ -527,7 +547,7 @@ mod tests {
     #[test]
     fn repeated_poses_are_skipped_and_resizes_stop() {
         let dir = temp_dir("stop");
-        let mut rec = SswRecorder::start(&request(&dir, 10), 10, FOV).unwrap();
+        let mut rec = SswRecorder::start(&request(&dir, 10), 10, OPTICS).unwrap();
         let now = Instant::now();
         assert!(rec.wants_frame(now));
         rec.push(frame(0, 500, 16, 8));
@@ -553,12 +573,12 @@ mod tests {
         let dir = temp_dir("busy");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("old.pgm"), b"x").unwrap();
-        let error = SswRecorder::start(&request(&dir, 1), 72, FOV)
+        let error = SswRecorder::start(&request(&dir, 1), 72, OPTICS)
             .err()
             .unwrap();
         assert!(error.contains("not empty"), "{error}");
-        assert!(SswRecorder::start(&request(&dir, 0), 72, FOV).is_err());
-        assert!(SswRecorder::start(&request(&dir, 61), 72, FOV).is_err());
+        assert!(SswRecorder::start(&request(&dir, 0), 72, OPTICS).is_err());
+        assert!(SswRecorder::start(&request(&dir, 61), 72, OPTICS).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
