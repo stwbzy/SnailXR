@@ -256,6 +256,8 @@ fn stage_a_direct_zero_copy(render_node: &Path) -> Result<(usize, u8), String> {
                 has_acquire_sync_fd: false,
                 render_work_ns: 0,
                 deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
             };
             let right_submit = SubmitEyeMsg {
                 frame_id: fid.get(),
@@ -267,6 +269,8 @@ fn stage_a_direct_zero_copy(render_node: &Path) -> Result<(usize, u8), String> {
                 has_acquire_sync_fd: false,
                 render_work_ns: 0,
                 deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
             };
             let unit =
                 session.compose_and_encode(&left_submit, &right_submit, None, None, fid, now)?;
@@ -675,6 +679,8 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
                         has_acquire_sync_fd: false,
                         render_work_ns: 0,
                         deadline_missed: false,
+                        jitter_mode: snail_local_ipc::JitterMode::Off,
+                        jitter_data: [0.0; 4],
                     },
                     None,
                     false,
@@ -692,6 +698,8 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
                         has_acquire_sync_fd: false,
                         render_work_ns: 0,
                         deadline_missed: false,
+                        jitter_mode: snail_local_ipc::JitterMode::Off,
+                        jitter_data: [0.0; 4],
                     },
                     None,
                     false,

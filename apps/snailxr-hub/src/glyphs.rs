@@ -214,7 +214,7 @@ impl Glyphs {
         }
         let slot = self.looks.get_mut(look)?;
         if slot.is_none() {
-            *slot = Fonts::with_set(Appearance::ALL[look].font_category().set()).ok();
+            *slot = Fonts::with_set(Appearance::CLASSIC[look].font_category().set()).ok();
         }
         slot.as_mut().map(|fonts| (fonts, style, fine))
     }

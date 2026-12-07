@@ -142,6 +142,14 @@ fn invalid_layer_streams_are_rejected_both_ways() {
             },
             "desktop_layer_stream.codec",
         ),
+        // Desktop layers stay AVC/HEVC even when the main stream is AV1 (AV1_STREAMING_PLAN D3).
+        (
+            DesktopLayerConfig {
+                codec: CodecId::AV1,
+                ..config
+            },
+            "desktop_layer_stream.codec",
+        ),
         (
             DesktopLayerConfig {
                 width: 1921,

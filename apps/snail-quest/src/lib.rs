@@ -44,6 +44,8 @@ mod remote_settings;
 #[cfg(any(target_os = "android", test))]
 mod settings;
 #[cfg(any(target_os = "android", test))]
+mod sleep;
+#[cfg(any(target_os = "android", test))]
 mod ssw;
 #[cfg(any(target_os = "android", test))]
 mod video;
@@ -250,6 +252,8 @@ pub fn android_main(app: AndroidApp) {
                 .map_or(72_000, |hz| u32::from(hz).saturating_mul(1_000));
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
+            config.av1_decode_supported = (config.pcvr_avc_sbs || config.avc_native_sink)
+                && android_decoder::probe_hardware_av1_decoder();
             let spawn_layer_decoder = config.desktop_layer_supported;
             match network::spawn_network_worker_with_pairing(
                 config,

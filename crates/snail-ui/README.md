@@ -11,10 +11,13 @@ capa quad de OpenXR (UX-8). No usa XR, Vulkan ni Android: se prueba en el PC.
 | `paint` | Degradados lineal, radial y angular (hasta 6 paradas) y `Paint` (color o degradado) para rellenar rectángulos redondeados, bordes y círculos |
 | `canvas::goo` | Líquido del menú Rocío: primitivas SDF (círculo, elipse con squash, rectángulo redondeado) unidas con *smooth-min*, y `Canvas::goo` con cuerpo en degradado, borde iridiscente según la normal y brillo especular. Es la referencia en CPU del shader de la capa Gota (BUB-5) |
 | `canvas::goo_scene` | Capa Gota entera: `GooScene` (líquido + hasta 16 `GooSprite` del atlas que siguen el squash de su gota, como iconos y la pantalla de la lente), `GooUniforms` (el layout std140 que lee el shader) y `Canvas::goo_scene`, la referencia en CPU. El shader está en `shaders/goo.comp` y su SPIR-V (`GOO_SHADER_SPV`) se regenera con `tools/compile_goo_shader.sh` |
-| `appearance` | Las 4 apariencias (Nácar, Frutiger aéreo, Cream & bubbles, Pink bubblegum): `Theme` de los widgets, `LiquidStyle`, color sobre el líquido, placa de la lente y categoría de fuentes. Nácar es exactamente el `Theme::default()`. `Panel::with_appearance` y `Panel::set_appearance` aplican tema y fuentes |
+| `brush` | Pinceladas del menú «Arpa» (cuerpo, columna y fila): `Pigment` guarda cuánto hay de cada color en cada píxel, así que cambiar de apariencia solo vuelve a mezclar |
+| `arpa` | Piezas del menú «Arpa»: burbuja de cristal, hilos y un selector por tipo de ajuste. Solo pintan; la colocación y las acciones son de `snail-quest` |
+| `skin` | Colores de las pinceladas, el líquido y la tinta de cada apariencia de «Arpa» |
+| `appearance` | Las 8 apariencias: `CLASSIC` (Nácar, Frutiger aéreo, Cream & bubbles, Pink bubblegum) y `ARPA` (Nácar, Rocío, Azul, Rojo, Plata): `Theme` de los widgets, `LiquidStyle`, color sobre el líquido, placa de la lente y categoría de fuentes. Nácar es exactamente el `Theme::default()`. `Panel::with_appearance` y `Panel::set_appearance` aplican tema y fuentes |
 | `ttf` | Parser TrueType propio: `head`, `hhea`, `maxp`, `hmtx`, `cmap` formato 4, `loca`, `glyf` simples y compuestos, `OS/2` (altura de mayúsculas). Toda lectura comprobada: una fuente corrupta da error, no pánico |
 | `raster` | Rasterizador de cobertura por acumulación de área con signo; las cuadráticas se aplanan de forma adaptativa |
-| `fonts` | Noto Sans Medium/Bold y las 6 familias de las apariencias (Sora, Nunito, Open Sans, Fredoka, Lexend, Baloo 2), todas subconjunto Latin-1 y OFL. `FontCategory` elige la familia de títulos y la de texto; cada familia se escala a la altura de mayúscula de Noto. Caché de glifos acotada, medida, dibujo, recorte con `…` y centrado por altura de mayúsculas |
+| `fonts` | Noto Sans Medium/Bold y las 7 familias de las apariencias (Sora, Nunito, Open Sans, Fredoka, Lexend, Baloo 2, M PLUS 1), todas subconjunto Latin-1 y OFL. `FontCategory` elige la familia de títulos y la de texto; cada familia se escala a la altura de mayúscula de Noto. Caché de glifos acotada, medida, dibujo, recorte con `…` y centrado por altura de mayúsculas |
 | `i18n` | `Language` (inglés por defecto, español) y `TextId` con las dos traducciones declaradas juntas: si falta una, no compila |
 | `ui` | Widgets en modo inmediato: botón, botón principal, ✕, toggle, slider, segmented, pestañas laterales, lista con scroll, teclado numérico, anillo de progreso y toast |
 | `icons` | Iconos vectoriales propios con un mismo grosor de trazo y extremos redondos: los del teclado (✕, borrar, flecha, check), las 6 gotas del menú (PC, imagen, escritorio, audio, pulso, ajustes), los del reloj (monitor, rayo) y recentrar, apagar, mando y gota. `draw_battery` y `draw_battery_ring` dibujan la batería con nivel y rayo, y `battery_color` da menta, ámbar o coral según el nivel |
@@ -30,6 +33,10 @@ un valor, el scroll, el idioma o `Panel::invalidate()`) la llama otra vez en una
 **pasada de pintado**. Con el menú quieto no se toca ni un píxel y `repainted` es `false`,
 así que la capa no se vuelve a subir. Los `clicked`/`changed` solo se reportan en la
 pasada de interacción: `build` debe describir la pantalla y actuar sobre las respuestas.
+
+Con `Panel::set_region_repaint(true)` la pantalla dice qué zonas han cambiado (`Ui::damage`,
+`Ui::glide`) y solo se pintan esas: apuntar a un botón ya no repinta el panel entero. Es lo que usa
+«Arpa», y un test comprueba que los píxeles son los mismos que los de un repintado completo.
 
 ## Determinismo e imágenes de referencia
 

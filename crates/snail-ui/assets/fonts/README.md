@@ -30,6 +30,7 @@ para el resto (`FontCategory` en `src/fonts.rs`).
 | Humanista brillante | Frutiger aéreo | Nunito | Open Sans |
 | Redonda suave | Cream & bubbles | Fredoka | Lexend |
 | Chicle | Pink bubblegum | Baloo 2 | Nunito |
+| Consola | Rocío, Azul, Rojo, Plata y el menú «Arpa» | M PLUS 1 | M PLUS 1 |
 
 | Archivos | Origen (google/fonts) | Licencia |
 |---|---|---|
@@ -39,6 +40,7 @@ para el resto (`FontCategory` en `src/fonts.rs`).
 | `Fredoka-{Medium,Bold}-Latin1.ttf` | `ofl/fredoka/Fredoka[wdth,wght].ttf` 2.001 (wdth 100) | OFL-1.1, `OFL-Fredoka.txt` |
 | `Lexend-{Medium,Bold}-Latin1.ttf` | `ofl/lexend/Lexend[wght].ttf` 1.007 | OFL-1.1, `OFL-Lexend.txt` |
 | `Baloo2-{Medium,Bold}-Latin1.ttf` | `ofl/baloo2/Baloo2[wght].ttf` 1.700 | OFL-1.1, `OFL-Baloo2.txt` |
+| `MPlus1-{Medium,Bold}-Latin1.ttf` | `ofl/mplus1/MPLUS1[wght].ttf` 1.100 | OFL-1.1, `OFL-MPlus1.txt` |
 
 Todas tienen contornos TrueType (`glyf`). Como el parser no aplica `gvar`, de cada fuente
 variable se sacan **instancias estáticas** Medium (500) y Bold (700) con
@@ -49,7 +51,7 @@ variable se sacan **instancias estáticas** Medium (500) y Bold (700) con
 python3 tools/subset_appearance_fonts.py <copia-de-google-fonts> <salida>
 ```
 
-Las 12 ocupan unos 260 KB en total. Fredoka no trae el guion blando (U+00AD), que no se
+Las 14 ocupan unos 290 KB en total. Fredoka no trae el guion blando (U+00AD), que no se
 dibuja. El único nombre reservado de estas licencias es «RevReading Lexend», que no se usa.
 
 Las familias tienen alturas de mayúscula distintas (Baloo 2: 0,60 em; Noto: 0,714 em).

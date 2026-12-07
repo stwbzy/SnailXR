@@ -94,11 +94,20 @@ pub enum SettingKey {
     BodyAutoReal = 39,
     /// Explicit Contrast Adaptive Sharpening (CAS) strength in percent (`0..=100`).
     SharpnessPercent = 40,
+    /// Render scale while the headset sleeps, in percent; 0 is off. Lasts as
+    /// long as the headset's session and is never saved.
+    SleepScalePercent = 41,
+    /// Frame cap of VR games while the headset sleeps; 0 is off. Same life as
+    /// [`Self::SleepScalePercent`].
+    SleepFpsCap = 42,
+    /// Forward optical hand tracking (XR_EXT_hand_tracking) into SteamVR, on
+    /// by default.
+    HandTracking = 43,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 40] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -136,7 +145,16 @@ impl SettingKey {
         Self::BodySource,
         Self::BodyAutoReal,
         Self::SharpnessPercent,
+        Self::SleepScalePercent,
+        Self::SleepFpsCap,
+        Self::HandTracking,
     ];
+
+    /// Belongs to the headset's session: never read from a file or saved, and
+    /// back to its default when the session ends.
+    pub const fn session_only(self) -> bool {
+        matches!(self, Self::SleepScalePercent | Self::SleepFpsCap)
+    }
 
     /// Stable wire id.
     pub const fn id(self) -> u16 {
@@ -189,6 +207,9 @@ impl SettingKey {
             Self::ControllerSafeguards => "controller_safeguards",
             Self::BodySource => "body_source",
             Self::BodyAutoReal => "body_auto_real",
+            Self::SleepScalePercent => "sleep_scale",
+            Self::SleepFpsCap => "sleep_fps_cap",
+            Self::HandTracking => "hand_tracking",
         }
     }
 
@@ -232,7 +253,10 @@ impl SettingKey {
             | Self::ClipCodec
             | Self::ControllerSafeguards
             | Self::BodySource
-            | Self::BodyAutoReal => ApplyClass::Live,
+            | Self::BodyAutoReal
+            | Self::SleepScalePercent
+            | Self::SleepFpsCap
+            | Self::HandTracking => ApplyClass::Live,
             Self::EyeWidth | Self::EyeHeight | Self::RefreshHz | Self::Codec => {
                 ApplyClass::RestartsStream
             }
@@ -368,16 +392,18 @@ pub enum CodecPreference {
     Auto,
     Avc,
     Hevc,
+    Av1,
 }
 
 impl CodecPreference {
-    pub const OPTIONS: &'static [&'static str] = &["auto", "avc", "hevc"];
+    pub const OPTIONS: &'static [&'static str] = &["auto", "avc", "hevc", "av1"];
 
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "auto" => Some(Self::Auto),
             "avc" | "h264" => Some(Self::Avc),
             "hevc" | "h265" => Some(Self::Hevc),
+            "av1" => Some(Self::Av1),
             _ => None,
         }
     }
@@ -391,6 +417,7 @@ impl CodecPreference {
             Self::Auto => 0,
             Self::Avc => 1,
             Self::Hevc => 2,
+            Self::Av1 => 3,
         }
     }
 
@@ -399,6 +426,7 @@ impl CodecPreference {
             0 => Some(Self::Auto),
             1 => Some(Self::Avc),
             2 => Some(Self::Hevc),
+            3 => Some(Self::Av1),
             _ => None,
         }
     }
@@ -476,7 +504,7 @@ pub const SPECTATOR_VIEW_OPTIONS: &[&str] = &["16:9", "eye"];
 pub const CLIP_CODEC_OPTIONS: &[&str] = &["h264", "hevc", "av1"];
 
 /// Resampling choices, in wire order.
-pub const RESAMPLE_OPTIONS: &[&str] = &["lanczos", "bilinear-cas", "bilinear", "sgsr"];
+pub const RESAMPLE_OPTIONS: &[&str] = &["lanczos", "bilinear-cas", "bilinear", "sgsr", "hsaa"];
 
 /// Parses a `--resample` / `resample` / `server.conf` filter name.
 pub fn parse_resample(text: &str) -> Option<ResampleQuality> {
@@ -485,6 +513,7 @@ pub fn parse_resample(text: &str) -> Option<ResampleQuality> {
         "bilinear-cas" => Some(ResampleQuality::BilinearCas),
         "bilinear" => Some(ResampleQuality::Bilinear),
         "sgsr" => Some(ResampleQuality::Sgsr),
+        "hsaa" => Some(ResampleQuality::Hsaa),
         _ => None,
     }
 }
@@ -495,6 +524,7 @@ const fn resample_index(quality: ResampleQuality) -> u8 {
         ResampleQuality::BilinearCas => 1,
         ResampleQuality::Bilinear => 2,
         ResampleQuality::Sgsr => 3,
+        ResampleQuality::Hsaa => 4,
     }
 }
 
@@ -504,6 +534,7 @@ const fn resample_from_index(index: u8) -> Option<ResampleQuality> {
         1 => Some(ResampleQuality::BilinearCas),
         2 => Some(ResampleQuality::Bilinear),
         3 => Some(ResampleQuality::Sgsr),
+        4 => Some(ResampleQuality::Hsaa),
         _ => None,
     }
 }
@@ -519,9 +550,15 @@ pub const EYE_EXTENT_MIN: u32 = 256;
 pub const EYE_EXTENT_MAX: u32 = 2_560;
 pub const REFRESH_HZ_MIN: u32 = 60;
 pub const REFRESH_HZ_MAX: u32 = 120;
-/// Render scale bounds in percent (`RenderScaleMille` 500..=1500).
-pub const SCALE_PERCENT_MIN: u16 = 50;
+/// Render scale bounds in percent (`RenderScaleMille` 200..=1500). The manual
+/// scale and the Auto-DRS bounds both range over all of it.
+pub const SCALE_PERCENT_MIN: u16 = 20;
 pub const SCALE_PERCENT_MAX: u16 = 150;
+/// Highest scale sleep mode may ask for: it only lowers the render.
+pub const SLEEP_SCALE_PERCENT_MAX: u16 = 100;
+/// Frame caps sleep mode may ask for, besides 0 (off).
+pub const SLEEP_FPS_CAP_MIN: u16 = 10;
+pub const SLEEP_FPS_CAP_MAX: u16 = 144;
 pub const AUDIO_VOLUME_PERCENT_MIN: u16 = 0;
 pub const AUDIO_VOLUME_PERCENT_MAX: u16 = 150;
 pub const MIC_GAIN_PERCENT_MIN: u16 = 0;
@@ -595,6 +632,12 @@ pub struct ServerSettings {
     pub body_auto_real: bool,
     /// Estimator segments set by hand in the Tracking bubble (`tracking.conf`).
     pub body_proportions: crate::body_proportions::BodyProportionsMm,
+    /// Scale asked for by a sleeping headset (setting 41); 0 is off.
+    pub sleep_scale_percent: u16,
+    /// Frame cap asked for by a sleeping headset (setting 42); 0 is off.
+    pub sleep_fps_cap: u16,
+    /// Forward optical hand tracking into SteamVR (setting 43), on by default.
+    pub hand_tracking: bool,
 }
 
 impl Default for ServerSettings {
@@ -633,6 +676,9 @@ impl Default for ServerSettings {
             body_source: crate::body_source::BodySource::Off,
             body_auto_real: true,
             body_proportions: crate::body_proportions::BodyProportionsMm([0; 11]),
+            sleep_scale_percent: 0,
+            sleep_fps_cap: 0,
+            hand_tracking: true,
         }
     }
 }
@@ -648,6 +694,17 @@ impl ServerSettings {
 
     pub const fn render_scale_mille(&self) -> u16 {
         self.render_scale_percent.saturating_mul(10)
+    }
+
+    /// Scale to render at while the headset sleeps; `None` when it does not.
+    /// Never above what the user has.
+    pub fn sleep_scale_mille(&self) -> Option<u16> {
+        let own = if self.auto_drs {
+            self.drs_max_percent
+        } else {
+            self.render_scale_percent
+        };
+        (self.sleep_scale_percent != 0).then(|| self.sleep_scale_percent.min(own) * 10)
     }
 
     pub const fn drs_min_mille(&self) -> u16 {
@@ -743,11 +800,15 @@ impl ServerSettings {
             SettingKey::ControllerSafeguards => SettingValue::Bool(self.controller_safeguards),
             SettingKey::BodySource => SettingValue::Choice(self.body_source.index()),
             SettingKey::BodyAutoReal => SettingValue::Bool(self.body_auto_real),
+            SettingKey::SleepScalePercent => SettingValue::U32(u32::from(self.sleep_scale_percent)),
+            SettingKey::SleepFpsCap => SettingValue::U32(u32::from(self.sleep_fps_cap)),
+            SettingKey::HandTracking => SettingValue::Bool(self.hand_tracking),
         }
     }
 
-    /// Valid values of `key` given the other current settings (the manual
-    /// render scale must stay inside the Auto-DRS bounds).
+    /// Valid values of `key` given the other current settings. The manual
+    /// render scale ranges over the whole `20..=150 %`; it is independent of
+    /// the Auto-DRS bounds, which only limit the automatic scale.
     pub fn range(&self, key: SettingKey) -> SettingRange {
         let u32_range = |min: u32, max: u32, step: u32| SettingRange::U32 { min, max, step };
         let scale_range = || {
@@ -759,11 +820,7 @@ impl ServerSettings {
         };
         match key {
             SettingKey::BitrateKbps => u32_range(BITRATE_KBPS_MIN, BITRATE_KBPS_MAX, 1_000),
-            SettingKey::RenderScalePercent => u32_range(
-                u32::from(self.drs_min_percent),
-                u32::from(self.drs_max_percent),
-                5,
-            ),
+            SettingKey::RenderScalePercent => scale_range(),
             SettingKey::EyeWidth | SettingKey::EyeHeight => {
                 u32_range(EYE_EXTENT_MIN, EYE_EXTENT_MAX, 16)
             }
@@ -779,7 +836,8 @@ impl ServerSettings {
             | SettingKey::ClipMic
             | SettingKey::MirrorEnabled
             | SettingKey::ControllerSafeguards
-            | SettingKey::BodyAutoReal => SettingRange::Bool,
+            | SettingKey::BodyAutoReal
+            | SettingKey::HandTracking => SettingRange::Bool,
             SettingKey::BodySource => SettingRange::Choice {
                 options: BODY_SOURCE_OPTIONS,
             },
@@ -843,6 +901,10 @@ impl ServerSettings {
             SettingKey::BodySitMode => SettingRange::Choice {
                 options: BODY_SIT_MODE_OPTIONS,
             },
+            // 0 means off; what is between it and the minimum is rejected by
+            // `check`.
+            SettingKey::SleepScalePercent => u32_range(0, u32::from(SLEEP_SCALE_PERCENT_MAX), 1),
+            SettingKey::SleepFpsCap => u32_range(0, u32::from(SLEEP_FPS_CAP_MAX), 1),
         }
     }
 
@@ -852,6 +914,16 @@ impl ServerSettings {
         match (change.key, change.value) {
             (SettingKey::BodyHeightCm, SettingValue::U32(cm))
                 if cm != 0 && cm < BODY_HEIGHT_CM_MIN =>
+            {
+                Err(RejectReason::OutOfRange)
+            }
+            (SettingKey::SleepScalePercent, SettingValue::U32(percent))
+                if percent != 0 && percent < u32::from(SCALE_PERCENT_MIN) =>
+            {
+                Err(RejectReason::OutOfRange)
+            }
+            (SettingKey::SleepFpsCap, SettingValue::U32(fps))
+                if fps != 0 && fps < u32::from(SLEEP_FPS_CAP_MIN) =>
             {
                 Err(RejectReason::OutOfRange)
             }
@@ -989,6 +1061,15 @@ impl ServerSettings {
             (SettingKey::ControllerSafeguards, SettingValue::Bool(value)) => {
                 self.controller_safeguards = value;
             }
+            (SettingKey::SleepScalePercent, SettingValue::U32(value)) => {
+                self.sleep_scale_percent = narrow(value);
+            }
+            (SettingKey::SleepFpsCap, SettingValue::U32(value)) => {
+                self.sleep_fps_cap = narrow(value);
+            }
+            (SettingKey::HandTracking, SettingValue::Bool(value)) => {
+                self.hand_tracking = value;
+            }
             _ => {}
         }
     }
@@ -1077,6 +1158,15 @@ impl ServerSettings {
             SettingKey::ControllerSafeguards => on_off(self.controller_safeguards).to_owned(),
             SettingKey::BodySource => self.body_source.name().to_owned(),
             SettingKey::BodyAutoReal => on_off(self.body_auto_real).to_owned(),
+            SettingKey::SleepScalePercent => match self.sleep_scale_percent {
+                0 => "off".to_owned(),
+                percent => format!("{percent} %"),
+            },
+            SettingKey::SleepFpsCap => match self.sleep_fps_cap {
+                0 => "off".to_owned(),
+                fps => format!("{fps} fps"),
+            },
+            SettingKey::HandTracking => on_off(self.hand_tracking).to_owned(),
         }
     }
 }
@@ -1134,7 +1224,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=40).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1149,7 +1239,10 @@ mod tests {
         assert_eq!(SettingKey::from_id(38), Some(SettingKey::BodySource));
         assert_eq!(SettingKey::from_id(39), Some(SettingKey::BodyAutoReal));
         assert_eq!(SettingKey::from_id(40), Some(SettingKey::SharpnessPercent));
-        assert_eq!(SettingKey::from_id(41), None);
+        assert_eq!(SettingKey::from_id(41), Some(SettingKey::SleepScalePercent));
+        assert_eq!(SettingKey::from_id(42), Some(SettingKey::SleepFpsCap));
+        assert_eq!(SettingKey::from_id(43), Some(SettingKey::HandTracking));
+        assert_eq!(SettingKey::from_id(44), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -1224,8 +1317,8 @@ mod tests {
         assert_eq!(
             scale.range,
             SettingRange::U32 {
-                min: 70,
-                max: 100,
+                min: 20,
+                max: 150,
                 step: 5
             }
         );
@@ -1263,13 +1356,34 @@ mod tests {
         );
         assert_eq!(
             check(SettingKey::RenderScalePercent, SettingValue::U32(120)),
-            Err(RejectReason::OutOfRange),
-            "the manual scale must stay inside the DRS bounds"
+            Ok(()),
+            "the manual scale is independent of the DRS bounds"
+        );
+        for percent in [20, 150] {
+            assert_eq!(
+                check(SettingKey::RenderScalePercent, SettingValue::U32(percent)),
+                Ok(())
+            );
+        }
+        for percent in [19, 151] {
+            assert_eq!(
+                check(SettingKey::RenderScalePercent, SettingValue::U32(percent)),
+                Err(RejectReason::OutOfRange)
+            );
+        }
+        assert_eq!(CodecPreference::parse("av1"), Some(CodecPreference::Av1));
+        assert_eq!(CodecPreference::Av1.name(), "av1");
+        assert_eq!(check(SettingKey::Codec, SettingValue::Choice(3)), Ok(()));
+        assert_eq!(
+            check(SettingKey::Codec, SettingValue::Choice(4)),
+            Err(RejectReason::OutOfRange)
         );
         assert_eq!(parse_resample("sgsr"), Some(ResampleQuality::Sgsr));
-        assert_eq!(check(SettingKey::Resample, SettingValue::Choice(3)), Ok(()));
+        assert_eq!(parse_resample("hsaa"), Some(ResampleQuality::Hsaa));
+        assert_eq!(resample_name(ResampleQuality::Hsaa), "hsaa");
+        assert_eq!(check(SettingKey::Resample, SettingValue::Choice(4)), Ok(()));
         assert_eq!(
-            check(SettingKey::Resample, SettingValue::Choice(4)),
+            check(SettingKey::Resample, SettingValue::Choice(5)),
             Err(RejectReason::OutOfRange)
         );
     }

@@ -160,7 +160,7 @@ fn lay(scene: &Scene, canvas: &mut Canvas, plate: &Plate) {
         Finish::Liquid => liquid(inks, &inks.liquid),
         Finish::Go => liquid(inks, &inks.go),
         Finish::Sample(look) => {
-            let inks = Look::of(snail_ui::Appearance::ALL[look.min(3)]).inks;
+            let inks = Look::of(snail_ui::Appearance::CLASSIC[look.min(3)]).inks;
             liquid(&inks, &inks.liquid);
         }
         Finish::Channel => canvas.fill_rounded_rect(rect, radius, faded(inks.accent, alpha)),

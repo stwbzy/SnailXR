@@ -8,9 +8,7 @@ use crate::abi::*;
 use crate::actions_json::HandSide;
 use crate::devices::DeviceSlot;
 use crate::interfaces::{c_str_opt, write_c_str_out, CxxObject};
-use crate::math::{
-    apply_transform_pose, compose_projection, fov_to_raw_tangents, identity_matrix34,
-};
+use crate::math::{apply_transform_pose, compose_projection, identity_matrix34};
 use crate::state::VrClientState;
 use crate::vk_export::select_vulkan_physical_device;
 use crate::{def_dual_vtables, vr_methods};
@@ -32,13 +30,13 @@ vr_methods! {
 
     fn GetProjectionMatrix(state: &VrClientState, eEye: EVREye, fNearZ: f32, fFarZ: f32) -> HmdMatrix44_t {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
+        let (l, r, t, b) = state.eye_projection_raw(idx);
         compose_projection(l, r, t, b, fNearZ, fFarZ)
     }
 
     fn GetProjectionRaw(state: &VrClientState, eEye: EVREye, pfLeft: *mut f32, pfRight: *mut f32, pfTop: *mut f32, pfBottom: *mut f32) -> () {
         let idx = usize::from(eEye == Eye_Right);
-        let (l, r, t, b) = fov_to_raw_tangents(state.eye_fov_rad(idx));
+        let (l, r, t, b) = state.eye_projection_raw(idx);
         // SAFETY: caller provides non-null writable f32 out-pointers.
         unsafe {
             if !pfLeft.is_null() { *pfLeft = l; }

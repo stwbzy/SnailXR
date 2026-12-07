@@ -6,11 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use snail_core::{PoseComponentState, PoseSample, PoseValidity};
+use snail_core::{
+    HandTrackingHand, Pose, PoseComponentState, PoseSample, PoseValidity, HAND_FLAG_PINCH_VALID,
+    HAND_FLAG_TRACKED,
+};
+use snail_hsaa::{EyeIntrinsics, Jitter, JitterSequence, Quat, LIVE_PHASES};
 use snail_local_ipc::{
-    create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, HapticPulseCmd, OverlayLayerMsg,
-    PoseReplyState, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg, UploadRawImageMsg,
-    MAX_COMPOSITOR_OVERLAY_SLOTS,
+    create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, HandPoseSnapshot, HapticPulseCmd,
+    JitterMode, OverlayLayerMsg, PoseReplyState, SubmitEyeMsg, TouchPlusControllerState,
+    UnregisterImageMsg, UploadRawImageMsg, MAX_COMPOSITOR_OVERLAY_SLOTS,
 };
 
 use crate::abi::*;
@@ -18,7 +22,8 @@ use crate::actions_json::{ActionKind, HandSide, InputActionRegistry};
 use crate::devices::{self, DevicePoses, DeviceSlot, TrackerInfo, FIRST_TRACKER_INDEX};
 use crate::math::{
     apply_local_pose_transform, controller_trim_transform, eye_to_head_transform,
-    identity_matrix34, mul_mat34, sample_to_tracked_pose, sample_to_tracked_pose_with_fallback,
+    fov_to_raw_tangents, identity_matrix34, mul_mat34, pose_to_matrix34, sample_to_tracked_pose,
+    sample_to_tracked_pose_with_fallback,
 };
 use crate::overlays::{
     load_overlay_image_rgba, OverlayStore, SavedVulkanTex, AUX_OWNER_OVERLAY_BASE,
@@ -51,7 +56,41 @@ struct CachedGoodPose {
     left: TouchPlusControllerState,
     right: TouchPlusControllerState,
     body: BodySnapshot,
+    hands: HandPoseSnapshot,
     seq: u32,
+}
+
+fn virtual_controller_from_hand(
+    side: HandSide,
+    hand: Option<HandTrackingHand>,
+) -> Option<TouchPlusControllerState> {
+    let hand = hand?;
+    let sample = crate::hand_skeleton::controller_pose_from_openxr_wrist(side, &hand)?;
+    let mut trigger = 0.0_f32;
+    let mut grip = 0.0_f32;
+    let mut buttons_pressed = 0_u64;
+    let mut buttons_touched = 0_u64;
+    if (hand.flags & HAND_FLAG_PINCH_VALID) != 0 {
+        trigger = f32::from(hand.pinch_strength[0]) / 255.0;
+        grip = f32::from(hand.pinch_strength[1].max(hand.pinch_strength[2])) / 255.0;
+        if trigger >= 0.8 {
+            buttons_pressed |= touch_plus_buttons::TRIGGER_CLICK;
+            buttons_touched |= touch_plus_buttons::TRIGGER_CLICK;
+        }
+        if grip >= 0.8 {
+            buttons_pressed |= touch_plus_buttons::GRIP_CLICK;
+            buttons_touched |= touch_plus_buttons::GRIP_CLICK;
+        }
+    }
+    Some(TouchPlusControllerState {
+        connected: true,
+        sample,
+        buttons_pressed,
+        buttons_touched,
+        trigger,
+        grip,
+        thumbstick: [0.0, 0.0],
+    })
 }
 
 /// Environment variables of the old hand-tuned calibration. They are ignored now; a warning
@@ -350,6 +389,36 @@ struct SettingsStore {
     strings: HashMap<(String, String), String>,
 }
 
+/// Leaf-locked per-frame Halton(2,3) jitter state. Never acquire `compositor` or `workers`
+/// while holding this mutex.
+struct JitterRuntimeState {
+    seq: JitterSequence,
+    current_offset: Jitter,
+    current_frame: u64,
+    rotation_quat: Option<[f32; 4]>,
+    proj_applied: [Option<(u64, [f32; 2])>; 2],
+    last_eye_size: [Option<(u32, u32)>; 2],
+    proj_queries: [u64; 2],
+    last_mode: JitterMode,
+    diag_frames_since_log: u32,
+}
+
+impl Default for JitterRuntimeState {
+    fn default() -> Self {
+        Self {
+            seq: JitterSequence::new(LIVE_PHASES),
+            current_offset: Jitter::ZERO,
+            current_frame: 0,
+            rotation_quat: None,
+            proj_applied: [None, None],
+            last_eye_size: [None, None],
+            proj_queries: [0, 0],
+            last_mode: JitterMode::Off,
+            diag_frames_since_log: 0,
+        }
+    }
+}
+
 pub(crate) fn app_type_uses_frame_ipc(app_type: EVRApplicationType) -> bool {
     app_type == VRApplication_Scene
 }
@@ -364,6 +433,7 @@ pub struct VrClientState {
     pub feedback: Arc<SharedRuntimeFeedback>,
     workers: Mutex<Option<IpcWorkers>>,
     compositor: Mutex<CompositorFrameState>,
+    jitter: Mutex<JitterRuntimeState>,
     events: Arc<Mutex<VecDeque<VREvent_t>>>,
     settings: Mutex<SettingsStore>,
     pub input: Mutex<InputActionRegistry>,
@@ -436,6 +506,7 @@ impl VrClientState {
             feedback,
             workers: Mutex::new(Some(workers)),
             compositor: Mutex::new(CompositorFrameState::default()),
+            jitter: Mutex::new(JitterRuntimeState::default()),
             events,
             settings: Mutex::new(SettingsStore::default()),
             input: Mutex::new(InputActionRegistry::new()),
@@ -546,25 +617,27 @@ impl VrClientState {
         match reply {
             Some(r) => {
                 let mut space_key: Option<SpaceKey> = None;
-                let (head_sample, left_ctrl, right_ctrl, body, seq, held_from_grace) =
-                    match r.v2.head.state {
+                let (head_sample, raw_left, raw_right, body, hands, seq, held_from_grace) =
+                    match r.v3.v2.head.state {
                         PoseReplyState::Updated(u) | PoseReplyState::Unchanged(u) => {
                             space_key = Some((u.session_id, u.reference_space_generation.get()));
                             if let Ok(mut good) = self.last_good_pose.lock() {
                                 *good = Some(CachedGoodPose {
                                     at: Instant::now(),
                                     head: u.head,
-                                    left: r.v2.left,
-                                    right: r.v2.right,
-                                    body: r.body,
+                                    left: r.v3.v2.left,
+                                    right: r.v3.v2.right,
+                                    body: r.v3.body,
+                                    hands: r.hands,
                                     seq: u.sequence,
                                 });
                             }
                             (
                                 Some(u.head),
-                                r.v2.left,
-                                r.v2.right,
-                                r.body,
+                                r.v3.v2.left,
+                                r.v3.v2.right,
+                                r.v3.body,
+                                r.hands,
                                 u.sequence,
                                 false,
                             )
@@ -586,14 +659,46 @@ impl VrClientState {
                                     neutralize_controller_inputs(cached.left),
                                     neutralize_controller_inputs(cached.right),
                                     cached.body,
+                                    cached.hands,
                                     cached.seq,
                                     true,
                                 )
                             } else {
-                                (None, r.v2.left, r.v2.right, BodySnapshot::EMPTY, 0, false)
+                                (
+                                    None,
+                                    r.v3.v2.left,
+                                    r.v3.v2.right,
+                                    BodySnapshot::EMPTY,
+                                    r.hands,
+                                    0,
+                                    false,
+                                )
                             }
                         }
                     };
+                let left_is_physical = raw_left.connected;
+                let right_is_physical = raw_right.connected;
+                let sanitize_optical = |ctrl| {
+                    if held_from_grace {
+                        neutralize_controller_inputs(ctrl)
+                    } else {
+                        ctrl
+                    }
+                };
+                let left_ctrl = if left_is_physical {
+                    raw_left
+                } else {
+                    virtual_controller_from_hand(HandSide::Left, hands.hands[0])
+                        .map(sanitize_optical)
+                        .unwrap_or(raw_left)
+                };
+                let right_ctrl = if right_is_physical {
+                    raw_right
+                } else {
+                    virtual_controller_from_hand(HandSide::Right, hands.hands[1])
+                        .map(sanitize_optical)
+                        .unwrap_or(raw_right)
+                };
                 let fallback_pos = {
                     let mut cached = self
                         .last_valid_hmd_position
@@ -622,22 +727,22 @@ impl VrClientState {
                     cal.poll_reload(false);
                     cal.local_xf
                 };
-                let mut left = apply_local_pose_transform(
-                    sample_to_tracked_pose(
-                        left_ctrl.connected.then_some(left_ctrl.sample),
-                        left_ctrl.connected,
-                        seated_offset,
-                    ),
-                    &ctrl_xf[0],
+                let mut left = sample_to_tracked_pose(
+                    left_ctrl.connected.then_some(left_ctrl.sample),
+                    left_ctrl.connected,
+                    seated_offset,
                 );
-                let mut right = apply_local_pose_transform(
-                    sample_to_tracked_pose(
-                        right_ctrl.connected.then_some(right_ctrl.sample),
-                        right_ctrl.connected,
-                        seated_offset,
-                    ),
-                    &ctrl_xf[1],
+                if left_is_physical {
+                    left = apply_local_pose_transform(left, &ctrl_xf[0]);
+                }
+                let mut right = sample_to_tracked_pose(
+                    right_ctrl.connected.then_some(right_ctrl.sample),
+                    right_ctrl.connected,
+                    seated_offset,
                 );
+                if right_is_physical {
+                    right = apply_local_pose_transform(right, &ctrl_xf[1]);
+                }
                 if held_from_grace {
                     head = zero_velocities(head);
                     left = zero_velocities(left);
@@ -807,22 +912,76 @@ impl VrClientState {
         let (poses, _, seq) = self.snapshot_poses(origin);
         self.log_pose_sample_periodic("WaitGetPoses", seq, origin, &poses);
         let frame_idx = self.frame_index.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = frame_idx;
+        let mode = self.feedback.jitter_mode();
+        let (rec_w, rec_h) = self.feedback.recommended_eye_size();
+        let left_fov = self.eye_fov_rad(0);
+        let applied_rot_quat = {
+            let mut st = self.jitter.lock().unwrap_or_else(|e| e.into_inner());
+            if mode != st.last_mode {
+                st.seq = JitterSequence::new(LIVE_PHASES);
+                st.proj_applied = [None, None];
+                st.rotation_quat = None;
+                st.last_mode = mode;
+                st.diag_frames_since_log = 0;
+            }
+            st.current_frame = frame_idx;
+            match mode {
+                JitterMode::Off => {
+                    st.current_offset = Jitter::ZERO;
+                    st.rotation_quat = None;
+                }
+                JitterMode::Projection => {
+                    st.current_offset = st.seq.advance();
+                    st.rotation_quat = None;
+                }
+                JitterMode::Rotation => {
+                    let j = st.seq.advance();
+                    st.current_offset = j;
+                    if poses[0].bPoseIsValid {
+                        let (rw, rh) = st.last_eye_size[0].unwrap_or((rec_w, rec_h));
+                        let half_x = 0.5 * (left_fov[1].tan() - left_fov[0].tan());
+                        let half_y = 0.5 * (left_fov[2].tan() - left_fov[3].tan());
+                        let k_ref = EyeIntrinsics {
+                            tan_left: -half_x,
+                            tan_right: half_x,
+                            tan_up: half_y,
+                            tan_down: -half_y,
+                            width: (rw as usize).max(1),
+                            height: (rh as usize).max(1),
+                        };
+                        let q_j: Quat = snail_hsaa::jitter_rotation(k_ref, j);
+                        st.rotation_quat = Some(q_j.0);
+                    } else {
+                        st.rotation_quat = None;
+                    }
+                }
+            }
+            st.rotation_quat
+        };
+        let mut render_poses = poses;
+        if let Some(q_j) = applied_rot_quat {
+            let local_xf = pose_to_matrix34(&Pose {
+                orientation: q_j,
+                position: [0.0; 3],
+                ..Pose::IDENTITY
+            });
+            render_poses[0] = apply_local_pose_transform(render_poses[0], &local_xf);
+        }
         let wait_end_ns = monotonic_now_ns();
         if let Ok(mut comp) = self.compositor.lock() {
             comp.last_wait_instant = Some(Instant::now());
             comp.last_wait_end_ns = wait_end_ns;
             comp.last_wait_pace_divisor = pace_divisor;
             comp.last_wait_overrun = wait_overrun;
-            comp.last_render_poses = poses;
+            comp.last_render_poses = render_poses;
             comp.last_game_poses = poses;
             comp.last_wait_pose_seq = seq;
         }
 
-        for (dst, src) in render_out.iter_mut().zip(poses.iter()) {
+        for (dst, src) in render_out.iter_mut().zip(render_poses.iter()) {
             *dst = *src;
         }
-        for dst in render_out.iter_mut().skip(poses.len()) {
+        for dst in render_out.iter_mut().skip(render_poses.len()) {
             *dst = TrackedDevicePose_t {
                 mDeviceToAbsoluteTracking: identity_matrix34(),
                 ..TrackedDevicePose_t::default()
@@ -1003,6 +1162,44 @@ impl VrClientState {
                 .record_render_timing(render_work_ns, deadline_missed);
         }
 
+        let eye_w = ((uv_bounds[2] - uv_bounds[0]).abs() * tex.m_nWidth as f32).round() as u32;
+        let eye_h = ((uv_bounds[3] - uv_bounds[1]).abs() * tex.m_nHeight as f32).round() as u32;
+        let jitter_mode_req = self.feedback.jitter_mode();
+        let (applied_mode, applied_data, diag_log) = {
+            let mut st = self.jitter.lock().unwrap_or_else(|e| e.into_inner());
+            if eye_w > 0 && eye_h > 0 {
+                st.last_eye_size[eye_u8 as usize] = Some((eye_w, eye_h));
+            }
+            let (app_mode, app_data) = match jitter_mode_req {
+                JitterMode::Off => (JitterMode::Off, [0.0; 4]),
+                JitterMode::Projection => match st.proj_applied[eye_u8 as usize].take() {
+                    Some((q_frame, [dx, dy])) if q_frame + 1 >= st.current_frame => {
+                        (JitterMode::Projection, [dx, dy, 0.0, 0.0])
+                    }
+                    _ => (JitterMode::Off, [0.0; 4]),
+                },
+                JitterMode::Rotation => match st.rotation_quat {
+                    Some(q) => (JitterMode::Rotation, q),
+                    None => (JitterMode::Off, [0.0; 4]),
+                },
+            };
+            let diag = if jitter_mode_req != JitterMode::Off && eye_u8 == 1 {
+                st.diag_frames_since_log = st.diag_frames_since_log.saturating_add(1);
+                (st.diag_frames_since_log == 1 || st.diag_frames_since_log == 60)
+                    .then_some((st.diag_frames_since_log, st.proj_queries))
+            } else {
+                None
+            };
+            (app_mode, app_data, diag)
+        };
+        if let Some((n, queries)) = diag_log {
+            eprintln!(
+                "[snail-vrclient] jitter frame={n} requested={} applied={} proj_queries={queries:?}",
+                jitter_mode_req.as_str(),
+                applied_mode.as_str()
+            );
+        }
+
         let submit_msg = SubmitEyeMsg {
             frame_id,
             eye: eye_u8,
@@ -1013,6 +1210,8 @@ impl VrClientState {
             has_acquire_sync_fd: outcome.sync_fd.is_some(),
             render_work_ns,
             deadline_missed,
+            jitter_mode: applied_mode,
+            jitter_data: applied_data,
         };
         // MB-3: the first frames at a new texture size may be unpainted (the game just
         // recreated its render targets). Accept them but do not send them to the server.
@@ -1077,6 +1276,38 @@ impl VrClientState {
 
     pub fn eye_fov_rad(&self, eye_idx: usize) -> [f32; 4] {
         self.feedback.eye_fov_rad(eye_idx)
+    }
+
+    /// Raw frustum tangents `(pfLeft, pfRight, pfTop, pfBottom)` for `GetProjectionRaw` and
+    /// `GetProjectionMatrix`, applying the active Halton(2,3) projection jitter when enabled
+    /// and recording per-eye traceability for the upcoming `Submit`.
+    pub fn eye_projection_raw(&self, eye_idx: usize) -> (f32, f32, f32, f32) {
+        let eye_idx = eye_idx.min(1);
+        let fov = self.eye_fov_rad(eye_idx);
+        let (tan_left, tan_right, tan_down, tan_up) = fov_to_raw_tangents(fov);
+        let mode = self.feedback.jitter_mode();
+        let (rec_w, rec_h) = self.feedback.recommended_eye_size();
+        let mut st = self.jitter.lock().unwrap_or_else(|e| e.into_inner());
+        st.proj_queries[eye_idx] = st.proj_queries[eye_idx].saturating_add(1);
+        if mode == JitterMode::Projection {
+            let (rw, rh) = st.last_eye_size[eye_idx].unwrap_or((rec_w, rec_h));
+            let k = EyeIntrinsics {
+                tan_left,
+                tan_right,
+                tan_up,
+                tan_down,
+                width: (rw as usize).max(1),
+                height: (rh as usize).max(1),
+            };
+            let kj = snail_hsaa::jitter_tangents(k, st.current_offset);
+            let d_tan_x = kj.tan_left - tan_left;
+            let d_tan_y = tan_up - kj.tan_up;
+            st.proj_applied[eye_idx] = Some((st.current_frame, [d_tan_x, d_tan_y]));
+            (kj.tan_left, kj.tan_right, kj.tan_down, kj.tan_up)
+        } else {
+            st.proj_applied[eye_idx] = None;
+            (tan_left, tan_right, tan_down, tan_up)
+        }
     }
 
     /// The device in slot `idx`. A tracker exists once the server has
@@ -1804,18 +2035,73 @@ impl VrClientState {
         })
     }
 
+    pub fn active_optical_hand(&self, side: HandSide) -> Option<HandTrackingHand> {
+        let idx = match side {
+            HandSide::Left => 0,
+            HandSide::Right => 1,
+        };
+        let reply = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(IpcWorkers::latest_pose_snapshot))
+            .flatten()?;
+        let (raw_ctrl, hand) = match reply.v3.v2.head.state {
+            PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => (
+                [reply.v3.v2.left, reply.v3.v2.right][idx],
+                reply.hands.hands[idx],
+            ),
+            PoseReplyState::NoSample | PoseReplyState::Invalidated(_) | PoseReplyState::Busy => {
+                let grace = self
+                    .last_good_pose
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .filter(|c| c.at.elapsed() < POSE_GRACE_WINDOW);
+                if let Some(cached) = grace {
+                    ([cached.left, cached.right][idx], cached.hands.hands[idx])
+                } else {
+                    (
+                        [reply.v3.v2.left, reply.v3.v2.right][idx],
+                        reply.hands.hands[idx],
+                    )
+                }
+            }
+        };
+        if raw_ctrl.connected {
+            return None;
+        }
+        hand.filter(|h| (h.flags & HAND_FLAG_TRACKED) != 0 && h.is_well_formed())
+    }
+
+    pub fn read_skeletal_tracking_level(
+        &self,
+        action: VRActionHandle_t,
+    ) -> Result<EVRSkeletalTrackingLevel, EVRInputError> {
+        let (side, _, _) = self.skeletal_hand_for_action(action)?;
+        Ok(if self.active_optical_hand(side).is_some() {
+            VRSkeletalTracking_Full
+        } else {
+            VRSkeletalTracking_Estimated
+        })
+    }
+
     pub fn read_skeletal_summary(
         &self,
         action: VRActionHandle_t,
     ) -> Result<VRSkeletalSummaryData_t, EVRInputError> {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         let (side, _, _) = self.skeletal_hand_for_action(action)?;
-        let (_, ctrls, _) = self.snapshot_poses(TrackingUniverseStanding);
-        let ctrl = match side {
-            crate::actions_json::HandSide::Left => &ctrls[0],
-            crate::actions_json::HandSide::Right => &ctrls[1],
+        let summary = if let Some(hand) = self.active_optical_hand(side) {
+            crate::hand_skeleton::summarize_openxr_hand(&hand)
+        } else {
+            let (_, ctrls, _) = self.snapshot_poses(TrackingUniverseStanding);
+            let ctrl = match side {
+                crate::actions_json::HandSide::Left => &ctrls[0],
+                crate::actions_json::HandSide::Right => &ctrls[1],
+            };
+            crate::actions_json::compute_skeletal_summary(ctrl)
         };
-        let summary = crate::actions_json::compute_skeletal_summary(ctrl);
         if !LOGGED.load(Ordering::Relaxed) && log_enabled() && !LOGGED.swap(true, Ordering::Relaxed)
         {
             eprintln!(
@@ -1836,14 +2122,17 @@ impl VrClientState {
         if out.len() < crate::actions_json::SKELETON_BONE_COUNT {
             return Err(VRInputError_BufferTooSmall);
         }
-        let summary = self.read_skeletal_summary(action)?;
         let (side, _, _) = self.skeletal_hand_for_action(action)?;
         if !LOGGED.load(Ordering::Relaxed) && log_enabled() && !LOGGED.swap(true, Ordering::Relaxed)
         {
             eprintln!("[snail-vrclient] first GetSkeletalBoneData side={side:?} space={space}");
         }
-        let bones =
-            crate::hand_skeleton::build_hand_skeleton_bones(side, summary.flFingerCurl, space);
+        let bones = if let Some(hand) = self.active_optical_hand(side) {
+            crate::hand_skeleton::build_hand_skeleton_from_openxr(side, &hand, space)
+        } else {
+            let summary = self.read_skeletal_summary(action)?;
+            crate::hand_skeleton::build_hand_skeleton_bones(side, summary.flFingerCurl, space)
+        };
         out[..crate::actions_json::SKELETON_BONE_COUNT].copy_from_slice(&bones);
         Ok(())
     }
@@ -2787,7 +3076,11 @@ mod tests {
             wait_until("v2 head", || {
                 state.snapshot_poses(TrackingUniverseStanding).2 == 1
             });
-            assert_eq!(rejected.load(Ordering::Acquire), 1, "one v3 probe, then v2");
+            assert_eq!(
+                rejected.load(Ordering::Acquire),
+                2,
+                "one v4 probe, one v3 probe, then v2"
+            );
             let (poses, _, _) = state.snapshot_poses(TrackingUniverseStanding);
             assert!(poses[0].bPoseIsValid);
             for idx in 3..devices::DEVICE_SLOTS as u32 {
@@ -2797,11 +3090,293 @@ mod tests {
             assert!(drain_device_events(&state).is_empty());
             // Still v2 a while later: no reconnect loop.
             std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(rejected.load(Ordering::Acquire), 1);
+            assert_eq!(rejected.load(Ordering::Acquire), 2);
 
             state.shutdown();
             stop.store(true, Ordering::Release);
             server.join().unwrap();
         }
+
+        #[test]
+        fn optical_hand_activates_full_skeletal_tracking_while_controller_stays_estimated() {
+            use snail_core::{
+                CompactHandJoint, HandTrackingHand, HAND_ALL_JOINTS_MASK, HAND_FLAG_PINCH_VALID,
+                HAND_FLAG_TRACKED, HAND_JOINT_COUNT,
+            };
+
+            let dir = TempDir::new("v4_hands");
+            let sock = dir.0.join("pose.sock");
+            let slot = Arc::new(LatestPoseInputSlot::default());
+            slot.try_publish_head(head_update(1)).unwrap();
+
+            // Left hand optical only (left controller disconnected), right has physical controller.
+            let right_ctrl = TouchPlusControllerState {
+                connected: true,
+                sample: head_update(1).head,
+                trigger: 0.4,
+                ..TouchPlusControllerState::DISCONNECTED
+            };
+            slot.try_publish_controllers(TouchPlusControllerState::DISCONNECTED, right_ctrl)
+                .unwrap();
+
+            let mut joints = [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT];
+            let s = std::f32::consts::FRAC_1_SQRT_2;
+            joints[6] = CompactHandJoint::encode([0.0, 0.0, -0.04], [0.0, 0.0, 0.0, 1.0]).unwrap();
+            joints[7] = CompactHandJoint::encode([0.0, -0.02, -0.09], [-s, 0.0, 0.0, s]).unwrap();
+            joints[8] = CompactHandJoint::encode([0.0, -0.06, -0.09], [-s, 0.0, 0.0, s]).unwrap();
+            joints[9] =
+                CompactHandJoint::encode([0.0, -0.08, -0.07], [-1.0, 0.0, 0.0, 0.0]).unwrap();
+            let hand = HandTrackingHand {
+                flags: HAND_FLAG_TRACKED | HAND_FLAG_PINCH_VALID,
+                pinch_strength: [240, 20, 0, 0],
+                wrist_position: [-0.2, 1.3, -0.35],
+                wrist_orientation: [0.0, 0.0, 0.0, 1.0],
+                valid_joint_mask: HAND_ALL_JOINTS_MASK,
+                joints,
+            };
+            slot.try_publish_hands(HandPoseSnapshot {
+                hands: [Some(hand), Some(hand)],
+            })
+            .unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ignored = Arc::new(AtomicUsize::new(0));
+            let server = spawn_server(&sock, slot.clone(), stop.clone(), false, ignored);
+
+            let state = VrClientState::new_with_sockets(VRApplication_Scene, Some(sock), None);
+            let manifest = r#"{
+                "action_sets": [{"name": "/actions/Global", "usage": "single"}],
+                "actions": [
+                    {"name": "/actions/Global/in/SkeletonLeftHand", "type": "skeleton"},
+                    {"name": "/actions/Global/in/SkeletonRightHand", "type": "skeleton"}
+                ]
+            }"#;
+            wait_until("v4 hand pose", || {
+                state.snapshot_poses(TrackingUniverseStanding).2 == 1
+            });
+
+            assert!(state.is_device_connected(1));
+            assert!(state.is_device_connected(2));
+            let (poses, ctrls, _) = state.snapshot_poses(TrackingUniverseStanding);
+            assert!(ctrls[0].connected);
+            assert!(ctrls[0].trigger > 0.9);
+            assert!((ctrls[1].trigger - 0.4).abs() < 1e-6);
+
+            // Optical virtual controller pose is already in OpenVR /pose/raw space and
+            // must NOT be shifted/pitched by physical controller grip_to_raw (~10.2 cm).
+            let optical_raw = poses[1].mDeviceToAbsoluteTracking;
+            let expected_raw =
+                crate::hand_skeleton::controller_pose_from_openxr_wrist(HandSide::Left, &hand)
+                    .unwrap();
+            for (row_idx, row) in optical_raw.m.iter().enumerate() {
+                let got_pos = row[3];
+                let exp_pos = expected_raw.pose.position[row_idx];
+                assert!(
+                    (got_pos - exp_pos).abs() < 1e-4,
+                    "optical left controller axis {row_idx} shifted by grip_to_raw: got={got_pos} exp={exp_pos}"
+                );
+            }
+
+            // While holding optical pinch inputs, dropping into the grace window must
+            // neutralize optical pinch buttons/axes instead of sticking for 4s.
+            slot.invalidate(snail_local_ipc::InvalidationReason::TrackingExpired);
+            wait_until("v4 grace invalidated", || {
+                state.snapshot_poses(TrackingUniverseStanding).1[0].trigger == 0.0
+            });
+            let (_, grace_ctrls, _) = state.snapshot_poses(TrackingUniverseStanding);
+            assert!(grace_ctrls[0].connected);
+            assert_eq!(grace_ctrls[0].buttons_pressed, 0);
+            assert_eq!(grace_ctrls[0].trigger, 0.0);
+            assert_eq!(grace_ctrls[0].grip, 0.0);
+            slot.try_publish_controllers(TouchPlusControllerState::DISCONNECTED, right_ctrl)
+                .unwrap();
+            slot.try_publish_head(head_update(2)).unwrap();
+            slot.try_publish_hands(HandPoseSnapshot {
+                hands: [Some(hand), Some(hand)],
+            })
+            .unwrap();
+            wait_until("v4 hand pose restored", || {
+                state.snapshot_poses(TrackingUniverseStanding).2 == 2
+            });
+
+            let (left_skel, right_skel) = {
+                let mut reg = state.input.lock().unwrap();
+                reg.load_manifest_str(manifest, None).unwrap();
+                let l = reg
+                    .get_action_handle("/actions/Global/in/SkeletonLeftHand")
+                    .unwrap();
+                let r = reg
+                    .get_action_handle("/actions/Global/in/SkeletonRightHand")
+                    .unwrap();
+                (l, r)
+            };
+            assert_eq!(state.update_input_actions(&[]), VRInputError_None);
+            assert_eq!(
+                state.read_skeletal_tracking_level(left_skel).unwrap(),
+                VRSkeletalTracking_Full
+            );
+            assert_eq!(
+                state.read_skeletal_tracking_level(right_skel).unwrap(),
+                VRSkeletalTracking_Estimated
+            );
+            assert!(state.read_skeletal_action(left_skel).unwrap().bActive);
+            let summary = state.read_skeletal_summary(left_skel).unwrap();
+            assert!(summary.flFingerCurl[1] > 0.5);
+            let mut bones =
+                [VRBoneTransform_t::default(); crate::actions_json::SKELETON_BONE_COUNT];
+            state
+                .read_skeletal_bone_data(left_skel, VRSkeletalTransformSpace_Model, &mut bones)
+                .unwrap();
+            assert_eq!(bones[26], bones[4]);
+
+            // Clearing left optical hand disconnects the virtual left controller.
+            slot.try_publish_hands(HandPoseSnapshot {
+                hands: [None, None],
+            })
+            .unwrap();
+            wait_until("left hand disconnected", || !state.is_device_connected(1));
+
+            state.shutdown();
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn projection_jitter_advances_8_phases_and_matches_tangents() {
+        use snail_local_ipc::ServerFrameFeedbackMsg;
+
+        let state = VrClientState::new_with_sockets(VRApplication_Scene, None, None);
+        assert!(
+            state.feedback.apply_feedback(ServerFrameFeedbackMsg {
+                config_revision: 1,
+                recommended_eye_width: 320,
+                recommended_eye_height: 360,
+                active_refresh_millihz: 72_000,
+                released_image_id: 0,
+                dropped_late_frames: 0,
+                sharpness_mille: 0,
+                mip_lod_bias_mille: 0,
+                pace_divisor: 1,
+                jitter_mode: JitterMode::Projection,
+            }) || true
+        );
+        let base = fov_to_raw_tangents(state.eye_fov_rad(0));
+
+        let mut render = [TrackedDevicePose_t::default(); 3];
+        let mut game = [TrackedDevicePose_t::default(); 3];
+        let mut shifts = Vec::new();
+        for frame in 0..8 {
+            assert_eq!(
+                state.wait_get_poses(&mut render, &mut game),
+                VRCompositorError_None
+            );
+            let (l, r, t, b) = state.eye_projection_raw(0);
+            let dx = l - base.0;
+            let dy = base.2 - t; // d_tan_y = tan_down - tan_down' = tan_up - tan_up'
+            let expected_dy = base.3 - b;
+            assert!((r - base.1 - dx).abs() < 1e-6);
+            assert!((dy - expected_dy).abs() < 1e-6);
+            shifts.push([dx, expected_dy]);
+            assert!(
+                dx != 0.0 || expected_dy != 0.0,
+                "phase {frame} should jitter on at least one axis"
+            );
+        }
+        // Phase 8 repeats phase 0 cleanly.
+        assert_eq!(
+            state.wait_get_poses(&mut render, &mut game),
+            VRCompositorError_None
+        );
+        let (l8, _, _, b8) = state.eye_projection_raw(0);
+        assert!((l8 - base.0 - shifts[0][0]).abs() < 1e-6);
+        assert!((base.3 - b8 - shifts[0][1]).abs() < 1e-6);
+
+        // If a frame skips GetProjectionRaw/GetProjectionMatrix, the tracker must NOT lie:
+        // advancing two frames without querying must clear/expire `proj_applied`.
+        assert_eq!(
+            state.wait_get_poses(&mut render, &mut game),
+            VRCompositorError_None
+        );
+        assert_eq!(
+            state.wait_get_poses(&mut render, &mut game),
+            VRCompositorError_None
+        );
+        {
+            let st = state.jitter.lock().unwrap();
+            let valid_for_current =
+                st.proj_applied[0].is_some_and(|(q_frame, _)| q_frame + 1 >= st.current_frame);
+            assert!(
+                !valid_for_current,
+                "unqueried frame must not pretend projection jitter applied"
+            );
+        }
+        state.shutdown();
+    }
+
+    #[test]
+    fn rotation_jitter_perturbs_only_hmd_render_pose() {
+        use snail_local_ipc::ServerFrameFeedbackMsg;
+
+        let state = VrClientState::new_with_sockets(VRApplication_Scene, None, None);
+        state.feedback.apply_feedback(ServerFrameFeedbackMsg {
+            config_revision: 1,
+            recommended_eye_width: 320,
+            recommended_eye_height: 360,
+            active_refresh_millihz: 72_000,
+            released_image_id: 0,
+            dropped_late_frames: 0,
+            sharpness_mille: 0,
+            mip_lod_bias_mille: 0,
+            pace_divisor: 1,
+            jitter_mode: JitterMode::Rotation,
+        });
+
+        let mut render = [TrackedDevicePose_t::default(); 3];
+        let mut game = [TrackedDevicePose_t::default(); 3];
+        assert_eq!(
+            state.wait_get_poses(&mut render, &mut game),
+            VRCompositorError_None
+        );
+
+        let q_j = {
+            let st = state.jitter.lock().unwrap();
+            st.rotation_quat.expect("rotation quat recorded")
+        };
+        assert_ne!(q_j, [0.0, 0.0, 0.0, 1.0]);
+
+        // Position is identical between render and game poses, while orientation has R(q_j).
+        for row in 0..3 {
+            assert!(
+                (render[0].mDeviceToAbsoluteTracking.m[row][3]
+                    - game[0].mDeviceToAbsoluteTracking.m[row][3])
+                    .abs()
+                    < 1e-6
+            );
+        }
+        let expected_xf = pose_to_matrix34(&Pose {
+            orientation: q_j,
+            position: [0.0; 3],
+            ..Pose::IDENTITY
+        });
+        let expected_hmd = mul_mat34(&game[0].mDeviceToAbsoluteTracking, &expected_xf);
+        for r in 0..3 {
+            for c in 0..4 {
+                assert!(
+                    (render[0].mDeviceToAbsoluteTracking.m[r][c] - expected_hmd.m[r][c]).abs()
+                        < 1e-6
+                );
+            }
+        }
+        // Controllers and game poses remain completely untouched.
+        assert_eq!(
+            render[1].mDeviceToAbsoluteTracking,
+            game[1].mDeviceToAbsoluteTracking
+        );
+        assert_eq!(
+            render[2].mDeviceToAbsoluteTracking,
+            game[2].mDeviceToAbsoluteTracking
+        );
+        state.shutdown();
     }
 }

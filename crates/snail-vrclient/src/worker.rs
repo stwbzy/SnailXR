@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use snail_core::HeadsetOptics;
 use snail_local_ipc::{
-    BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HapticPulseCmd,
-    OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply, PoseV3Reply,
-    RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg,
-    UploadRawImageMsg,
+    BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
+    HapticPulseCmd, JitterMode, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client,
+    PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
+    ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
@@ -175,8 +175,12 @@ pub struct SharedRuntimeFeedback {
     pub mip_lod_bias_mille: AtomicI32,
     pub refresh_millihz: AtomicU32,
     /// SSW pacing from the server: `WaitGetPoses` runs at refresh / this
-    /// (1 = full rate, 2 = `locked_half`, RFC-0007 §4).
+    /// (1 = full rate, 2 = `locked_half`, RFC-0007 §4, more while the
+    /// headset sleeps).
     pub pace_divisor: AtomicU8,
+    /// Sub-pixel jitter mode requested by the server (or `SNAILXR_JITTER` env override).
+    pub jitter_mode: AtomicU8,
+    jitter_env_override: bool,
     pub config_revision: AtomicU32,
     pub hmd_connected: AtomicBool,
     pub session_active: AtomicBool,
@@ -206,6 +210,13 @@ impl Default for SharedRuntimeFeedback {
         let (left_fov, left_fov_env_override) = env_fov4("SNAILXR_FOV_LEFT", defaults.left_fov_rad);
         let (right_fov, right_fov_env_override) =
             env_fov4("SNAILXR_FOV_RIGHT", defaults.right_fov_rad);
+        let (jitter_mode, jitter_env_override) = match std::env::var("SNAILXR_JITTER")
+            .ok()
+            .and_then(|raw| JitterMode::parse(&raw))
+        {
+            Some(mode) => (mode, true),
+            None => (JitterMode::Off, false),
+        };
         Self {
             base_eye_width: AtomicU32::new(w),
             base_eye_height: AtomicU32::new(h),
@@ -215,6 +226,8 @@ impl Default for SharedRuntimeFeedback {
             mip_lod_bias_mille: AtomicI32::new(0),
             refresh_millihz: AtomicU32::new(hz),
             pace_divisor: AtomicU8::new(1),
+            jitter_mode: AtomicU8::new(jitter_mode as u8),
+            jitter_env_override,
             config_revision: AtomicU32::new(1),
             hmd_connected: AtomicBool::new(true),
             session_active: AtomicBool::new(false),
@@ -261,13 +274,33 @@ impl SharedRuntimeFeedback {
         let divisor = fb.effective_pace_divisor();
         if self.pace_divisor.swap(divisor, Ordering::AcqRel) != divisor {
             eprintln!(
-                "[snail-vrclient] SSW pacing: game at 1/{divisor} of the display rate{}",
-                if divisor == 2 { " (locked_half)" } else { "" }
+                "[snail-vrclient] pacing: game at 1/{divisor} of the display rate{}",
+                match divisor {
+                    1 => "",
+                    2 => " (locked_half)",
+                    _ => " (sleep mode)",
+                }
             );
         }
         self.dropped_late_frames
             .store(fb.dropped_late_frames, Ordering::Release);
+        if !self.jitter_env_override {
+            let next = fb.jitter_mode as u8;
+            let prev = self.jitter_mode.swap(next, Ordering::AcqRel);
+            if prev != next {
+                let prev_mode = JitterMode::from_u8(prev).unwrap_or(JitterMode::Off);
+                eprintln!(
+                    "[snail-vrclient] jitter mode: {} -> {}",
+                    prev_mode.as_str(),
+                    fb.jitter_mode.as_str()
+                );
+            }
+        }
         prev_w != fb.recommended_eye_width || prev_h != fb.recommended_eye_height
+    }
+
+    pub fn jitter_mode(&self) -> JitterMode {
+        JitterMode::from_u8(self.jitter_mode.load(Ordering::Acquire)).unwrap_or(JitterMode::Off)
     }
 
     pub fn record_render_timing(&self, work_ns: u64, deadline_missed: bool) {
@@ -287,7 +320,8 @@ impl SharedRuntimeFeedback {
         self.refresh_millihz.load(Ordering::Acquire) as f32 / 1000.0
     }
 
-    /// Display refreshes per game frame (1, or 2 in `locked_half`).
+    /// Display refreshes per game frame (1, 2 in `locked_half`, more while the headset
+    /// sleeps).
     pub fn pace_divisor(&self) -> u32 {
         u32::from(self.pace_divisor.load(Ordering::Acquire).max(1))
     }
@@ -521,7 +555,7 @@ impl FrameQueue {
 pub struct IpcWorkers {
     stop: Arc<AtomicBool>,
     frame_enabled: Arc<AtomicBool>,
-    latest_pose: Arc<Mutex<Option<PoseV3Reply>>>,
+    latest_pose: Arc<Mutex<Option<PoseV4Reply>>>,
     haptic_tx: mpsc::SyncSender<HapticPulseCmd>,
     /// Single FIFO queue shared with the frame worker so `RegisterImage` / `UnregisterImage`
     /// preserve exact order relative to `SubmitEye` and wake the worker immediately.
@@ -612,8 +646,8 @@ impl IpcWorkers {
         }
     }
 
-    /// Latest reply; `body` is empty when the server only speaks v2.
-    pub fn latest_pose_snapshot(&self) -> Option<PoseV3Reply> {
+    /// Latest reply; `body` and `hands` are empty when the server speaks older Canal A versions.
+    pub fn latest_pose_snapshot(&self) -> Option<PoseV4Reply> {
         self.latest_pose.lock().ok().and_then(|g| *g)
     }
 
@@ -669,7 +703,7 @@ impl Drop for IpcWorkers {
 fn run_pose_worker(
     socket: Option<PathBuf>,
     stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<PoseV3Reply>>>,
+    latest: Arc<Mutex<Option<PoseV4Reply>>>,
     haptic_rx: mpsc::Receiver<HapticPulseCmd>,
     feedback: Arc<SharedRuntimeFeedback>,
     events: Arc<Mutex<VecDeque<VREvent_t>>>,
@@ -690,11 +724,19 @@ fn run_pose_worker(
     let mut logged_first_updated = false;
     let mut logged_invalidated = false;
     let mut prev_ctrl_connected = [false; 2];
-    // v3 unless disabled; probed again on every reconnect so an upgraded
+    // v4 unless disabled; probed again on every reconnect so an upgraded
     // server is picked up without restarting the game.
     let v3_wanted = v3_enabled();
-    let mut probe_v3 = v3_wanted;
-    let mut conn_v3 = false;
+    let v4_wanted = v4_enabled();
+    let initial_proto = if v3_wanted && v4_wanted {
+        PoseProto::V4
+    } else if v3_wanted {
+        PoseProto::V3
+    } else {
+        PoseProto::V2
+    };
+    let mut probe_proto = initial_proto;
+    let mut conn_proto = initial_proto;
     let mut conn_answered = false;
     let mut prev_tracker_mask = 0_u32;
 
@@ -706,13 +748,13 @@ fn run_pose_worker(
                         if log_enabled {
                             eprintln!(
                                 "[snail-vrclient] connected pose IPC ({}): {}",
-                                if probe_v3 { "v3" } else { "v2" },
+                                probe_proto.label(),
                                 path.display()
                             );
                         }
                         client = Some(c);
                         cursor = PoseCursor::EMPTY;
-                        conn_v3 = probe_v3;
+                        conn_proto = probe_proto;
                         conn_answered = false;
                         logged_connect_err = false;
                         logged_first_updated = false;
@@ -744,31 +786,33 @@ fn run_pose_worker(
             pending_haptics.push_back(cmd);
         }
 
-        let io_res = exchange(c, conn_v3, cursor, pending_haptics.pop_front());
+        let io_res = exchange(c, conn_proto, cursor, pending_haptics.pop_front());
 
         match io_res {
             Ok(reply) => {
                 conn_answered = true;
-                if matches!(reply.v2.head.state, PoseReplyState::Busy) {
+                if matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
                     // Transient server slot contention: retain last valid pose and session state
                     // instead of clobbering `latest` with an invalid identity frame.
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                cursor = cursor.after(reply.v2.head);
+                cursor = cursor.after(reply.v3.v2.head);
                 if log_enabled {
-                    match reply.v2.head.state {
+                    match reply.v3.v2.head.state {
                         PoseReplyState::Updated(u) => {
                             logged_invalidated = false;
                             if !logged_first_updated {
                                 eprintln!(
-                                    "[snail-vrclient] pose IPC first Updated seq={} pos={:?} ori={:?} left={} right={} trackers={}",
+                                    "[snail-vrclient] pose IPC first Updated seq={} pos={:?} ori={:?} left={} right={} trackers={} hands=[{},{}]",
                                     u.sequence,
                                     u.head.pose.position,
                                     u.head.pose.orientation,
-                                    reply.v2.left.connected,
-                                    reply.v2.right.connected,
-                                    reply.body.count
+                                    reply.v3.v2.left.connected,
+                                    reply.v3.v2.right.connected,
+                                    reply.v3.body.count,
+                                    is_hand_tracked(reply.hands.hands[0]),
+                                    is_hand_tracked(reply.hands.hands[1]),
                                 );
                                 logged_first_updated = true;
                             }
@@ -789,7 +833,7 @@ fn run_pose_worker(
                     }
                 }
                 let live = matches!(
-                    reply.v2.head.state,
+                    reply.v3.v2.head.state,
                     PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                 );
                 let was_live = feedback.session_active.swap(live, Ordering::AcqRel);
@@ -805,7 +849,10 @@ fn run_pose_worker(
                         },
                     );
                 }
-                let curr_ctrl_connected = [reply.v2.left.connected, reply.v2.right.connected];
+                let curr_ctrl_connected = [
+                    reply.v3.v2.left.connected || is_hand_tracked(reply.hands.hands[0]),
+                    reply.v3.v2.right.connected || is_hand_tracked(reply.hands.hands[1]),
+                ];
                 for (i, (&was, &now)) in prev_ctrl_connected
                     .iter()
                     .zip(curr_ctrl_connected.iter())
@@ -819,7 +866,7 @@ fn run_pose_worker(
                 // Store the reply BEFORE emitting activation/deactivation events
                 // so a game calling IsTrackedDeviceConnected or WaitGetPoses
                 // inside its event handler sees the new tracker immediately.
-                let body_snapshot = reply.body;
+                let body_snapshot = reply.v3.body;
                 if live {
                     let mask = crate::devices::tracker_mask(&body_snapshot);
                     if mask != 0 {
@@ -848,20 +895,30 @@ fn run_pose_worker(
                 }
             }
             Err(err) => {
-                if conn_v3 && !conn_answered && closed_by_peer(&err) {
-                    // Old server: it drops the connection on a v3 request.
+                let fallback = if !conn_answered && closed_by_peer(&err) {
+                    match conn_proto {
+                        PoseProto::V4 if v3_wanted => Some(PoseProto::V3),
+                        PoseProto::V4 | PoseProto::V3 => Some(PoseProto::V2),
+                        PoseProto::V2 => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(next_proto) = fallback {
                     if log_enabled {
                         eprintln!(
-                            "[snail-vrclient] server has no Canal A v3 ({err}); using v2, no body trackers"
+                            "[snail-vrclient] server has no Canal A {} ({err}); falling back to {}",
+                            conn_proto.label(),
+                            next_proto.label(),
                         );
                     }
-                    probe_v3 = false;
+                    probe_proto = next_proto;
                     next_connect = Instant::now();
                 } else {
                     if log_enabled {
                         eprintln!("[snail-vrclient] pose IPC disconnected: {err}");
                     }
-                    probe_v3 = v3_wanted;
+                    probe_proto = initial_proto;
                     next_connect = Instant::now() + Duration::from_millis(25);
                 }
                 client = None;
@@ -872,20 +929,20 @@ fn run_pose_worker(
 
         // Flush remaining burst haptics while socket is healthy.
         while let (Some(ref mut c), Some(cmd)) = (&mut client, pending_haptics.pop_front()) {
-            if let Ok(reply) = exchange(c, conn_v3, cursor, Some(cmd)) {
-                if !matches!(reply.v2.head.state, PoseReplyState::Busy) {
+            if let Ok(reply) = exchange(c, conn_proto, cursor, Some(cmd)) {
+                if !matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
                     let live_haptic = matches!(
-                        reply.v2.head.state,
+                        reply.v3.v2.head.state,
                         PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                     );
-                    let body_snapshot = reply.body;
+                    let body_snapshot = reply.v3.body;
                     if live_haptic {
                         let mask = crate::devices::tracker_mask(&body_snapshot);
                         if mask != 0 {
                             feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
                         }
                     }
-                    cursor = cursor.after(reply.v2.head);
+                    cursor = cursor.after(reply.v3.v2.head);
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(reply);
                     }
@@ -911,9 +968,35 @@ fn run_pose_worker(
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PoseProto {
+    V4,
+    V3,
+    V2,
+}
+
+impl PoseProto {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::V4 => "v4",
+            Self::V3 => "v3",
+            Self::V2 => "v2",
+        }
+    }
+}
+
 /// `SNAILXR_POSE_V3=0` forces Canal A v2 (no body trackers).
 fn v3_enabled() -> bool {
     std::env::var("SNAILXR_POSE_V3").map_or(true, |v| v != "0")
+}
+
+/// `SNAILXR_POSE_V4=0` disables Canal A v4 (optical hand tracking).
+fn v4_enabled() -> bool {
+    std::env::var("SNAILXR_POSE_V4").map_or(true, |v| v != "0")
+}
+
+fn is_hand_tracked(hand: Option<snail_core::HandTrackingHand>) -> bool {
+    hand.is_some_and(|h| (h.flags & snail_core::HAND_FLAG_TRACKED) != 0 && h.is_well_formed())
 }
 
 fn closed_by_peer(err: &std::io::Error) -> bool {
@@ -925,24 +1008,33 @@ fn closed_by_peer(err: &std::io::Error) -> bool {
     )
 }
 
-/// One Canal A exchange in the connection's version. A v2 reply carries an
-/// empty body.
+/// One Canal A exchange in the connection's version. Older replies carry
+/// empty body/hands snapshots.
 fn exchange(
     c: &mut PoseV2Client,
-    v3: bool,
+    proto: PoseProto,
     cursor: PoseCursor,
     haptic: Option<HapticPulseCmd>,
-) -> std::io::Result<PoseV3Reply> {
+) -> std::io::Result<PoseV4Reply> {
     const TIMEOUT: Duration = Duration::from_millis(20);
-    let v2_only = |v2: PoseV2Reply| PoseV3Reply {
-        v2,
-        body: BodySnapshot::EMPTY,
+    let lift_v2 = |v2: PoseV2Reply| PoseV4Reply {
+        v3: PoseV3Reply {
+            v2,
+            body: BodySnapshot::EMPTY,
+        },
+        hands: HandPoseSnapshot::EMPTY,
     };
-    match (haptic, v3) {
-        (Some(cmd), true) => c.send_haptic_v3_timeout(cursor, cmd, TIMEOUT),
-        (Some(cmd), false) => c.send_haptic_timeout(cursor, cmd, TIMEOUT).map(v2_only),
-        (None, true) => c.request_latest_v3_timeout(cursor, TIMEOUT),
-        (None, false) => c.request_latest_timeout(cursor, TIMEOUT).map(v2_only),
+    let lift_v3 = |v3: PoseV3Reply| PoseV4Reply {
+        v3,
+        hands: HandPoseSnapshot::EMPTY,
+    };
+    match (haptic, proto) {
+        (Some(cmd), PoseProto::V4) => c.send_haptic_v4_timeout(cursor, cmd, TIMEOUT),
+        (Some(cmd), PoseProto::V3) => c.send_haptic_v3_timeout(cursor, cmd, TIMEOUT).map(lift_v3),
+        (Some(cmd), PoseProto::V2) => c.send_haptic_timeout(cursor, cmd, TIMEOUT).map(lift_v2),
+        (None, PoseProto::V4) => c.request_latest_v4_timeout(cursor, TIMEOUT),
+        (None, PoseProto::V3) => c.request_latest_v3_timeout(cursor, TIMEOUT).map(lift_v3),
+        (None, PoseProto::V2) => c.request_latest_timeout(cursor, TIMEOUT).map(lift_v2),
     }
 }
 
@@ -1228,6 +1320,8 @@ mod tests {
                 has_acquire_sync_fd: false,
                 render_work_ns: 0,
                 deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
             },
             acquire_sync_fd: None,
         }
@@ -1400,6 +1494,7 @@ mod tests {
                     sharpness_mille: 0,
                     mip_lod_bias_mille: 0,
                     pace_divisor: 0,
+                    jitter_mode: JitterMode::Off,
                 },
                 false,
             )

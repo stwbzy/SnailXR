@@ -116,6 +116,12 @@ impl TrackingUi {
         std::mem::take(&mut self.pending_auto_slimevr_toast)
     }
 
+    /// The source was picked by hand somewhere else («Arpa»): its change is
+    /// not news.
+    pub(crate) fn picked_source(&mut self, source: u8) {
+        self.manual_slimevr_pending = source == 2;
+    }
+
     fn values(&self) -> Option<Values> {
         self.local.or(self.server)
     }

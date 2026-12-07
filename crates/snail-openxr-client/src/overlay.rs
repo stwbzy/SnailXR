@@ -25,8 +25,9 @@ pub use snail_ui::GooUniforms;
 
 /// Most quad layers an application may declare. Quest composes 16 layers per
 /// frame including the projection; with the [`MAX_GOO_LAYERS`] and the desktop
-/// layer this still keeps a margin.
-pub const MAX_OVERLAY_LAYERS: usize = 10;
+/// layer this still keeps a margin: they are never all shown at once (the
+/// menu hides the keyboard, the toolbar and the second laser).
+pub const MAX_OVERLAY_LAYERS: usize = 13;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.
@@ -421,6 +422,9 @@ pub struct OverlayFrameInput {
     /// `XR_KHR_composition_layer_color_scale_bias` is available, so
     /// [`OverlayQuad::opacity`] smoothly fades quad layers.
     pub opacity_available: bool,
+    /// `[left, right]` tracked bare hands that replaced their controller, in
+    /// the same space as `head`. Their pinches are already in `inputs`.
+    pub optical_hands: [Option<snail_core::HandTrackingHand>; 2],
 }
 
 /// What the client wants this frame. The loop clears it before each call and
@@ -441,6 +445,9 @@ pub struct OverlayFrameOutput {
     pub foreground_quads: Vec<OverlayQuad>,
     /// `[left, right]` input published to the PC instead of the raw input.
     pub forwarded_inputs: [Option<ControllerInputSnapshot>; 2],
+    /// `[left, right]` bare hands whose pinch a headset gesture owns, so it
+    /// is withheld from the PC (cleared each frame).
+    pub pinch_claimed: [bool; 2],
     /// Local vibrations (at most a few per frame are applied).
     pub haptics: Vec<HapticPulse>,
     /// Display refresh rate to switch to; ignored unless it is one of
@@ -515,6 +522,21 @@ pub trait OverlayClient {
     /// Called whenever OpenXR reports initial or changed physical headset
     /// optics (IPD and per-eye FOV).
     fn on_headset_optics(&mut self, _optics: snail_core::HeadsetOptics) {}
+
+    /// Whether optical OpenXR hand tracking (`XR_EXT_hand_tracking`) should be
+    /// polled on this frame (controlled by the PC server; defaults to `true`).
+    fn hand_tracking_enabled(&self) -> bool {
+        true
+    }
+
+    /// The PC receives tracked hands this session, so a bare hand may replace
+    /// its controller.
+    fn hand_tracking_streaming(&self) -> bool {
+        false
+    }
+
+    /// Publishes the latest optical OpenXR hand tracking sample (`[left, right]`).
+    fn on_hand_tracking(&mut self, _snapshot: snail_core::HandTrackingSnapshot) {}
 }
 
 /// Overlay that draws nothing and forwards input unchanged.
@@ -595,6 +617,20 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
             overlay.on_headset_optics(optics);
         }
     }
+
+    fn hand_tracking_enabled(&self) -> bool {
+        self.as_ref().is_none_or(T::hand_tracking_enabled)
+    }
+
+    fn hand_tracking_streaming(&self) -> bool {
+        self.as_ref().is_some_and(T::hand_tracking_streaming)
+    }
+
+    fn on_hand_tracking(&mut self, snapshot: snail_core::HandTrackingSnapshot) {
+        if let Some(overlay) = self {
+            overlay.on_hand_tracking(snapshot);
+        }
+    }
 }
 
 /// Copies premultiplied RGBA8 `source` into `destination`, swapping red and
@@ -653,6 +689,55 @@ mod tests {
 
     fn quad(layer: usize) -> OverlayQuad {
         OverlayQuad::new(layer, RigidPose::IDENTITY, [1.0, 0.5])
+    }
+
+    /// Records what reaches it through the `Option` wrapper the app uses.
+    #[derive(Default)]
+    struct HandProbe {
+        received: usize,
+    }
+
+    impl OverlayClient for HandProbe {
+        fn layer_specs(&self) -> Vec<OverlayLayerSpec> {
+            Vec::new()
+        }
+
+        fn frame(&mut self, _input: &OverlayFrameInput, _output: &mut OverlayFrameOutput) {}
+
+        fn latest_image(&mut self, _layer: usize, _revision: u64) -> Option<Arc<OverlayImage>> {
+            None
+        }
+
+        fn hand_tracking_enabled(&self) -> bool {
+            false
+        }
+
+        fn hand_tracking_streaming(&self) -> bool {
+            true
+        }
+
+        fn on_hand_tracking(&mut self, _snapshot: snail_core::HandTrackingSnapshot) {
+            self.received += 1;
+        }
+    }
+
+    #[test]
+    fn an_optional_overlay_forwards_hand_tracking() {
+        use snail_core::{ClockDomain, ReferenceSpaceGeneration, TimestampNs};
+
+        let mut overlay = Some(HandProbe::default());
+        assert!(!overlay.hand_tracking_enabled());
+        assert!(overlay.hand_tracking_streaming());
+        let time = TimestampNs::new(ClockDomain::Headset, 1);
+        overlay.on_hand_tracking(snail_core::HandTrackingSnapshot {
+            observed_time: time,
+            pose_time: time,
+            reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+            hands: [None; 2],
+        });
+        assert_eq!(overlay.map(|probe| probe.received), Some(1));
+        assert!(None::<HandProbe>.hand_tracking_enabled());
+        assert!(!None::<HandProbe>.hand_tracking_streaming());
     }
 
     #[test]

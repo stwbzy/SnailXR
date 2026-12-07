@@ -12,7 +12,9 @@
 //!
 //! Both sides poll; nothing blocks the stream loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::Arc;
 
 use snail_core::SessionId;
 use snail_protocol as wire;
@@ -128,15 +130,18 @@ struct Addressed<T> {
 pub fn settings_link() -> (SettingsHost, SessionSettings) {
     let (request_tx, request_rx) = mpsc::sync_channel(MAX_PENDING_SETTINGS_REQUESTS);
     let (reply_tx, reply_rx) = mpsc::channel();
+    let session_changed = Arc::new(AtomicBool::new(false));
     (
         SettingsHost {
             requests: request_rx,
             replies: reply_tx,
             published_revision: None,
+            session_changed: session_changed.clone(),
         },
         SessionSettings {
             requests: request_tx,
             replies: reply_rx,
+            session_changed,
         },
     )
 }
@@ -145,12 +150,17 @@ pub fn settings_link() -> (SettingsHost, SessionSettings) {
 pub struct SessionSettings {
     requests: SyncSender<Addressed<SettingsRequest>>,
     replies: Receiver<Addressed<SettingsReply>>,
+    session_changed: Arc<AtomicBool>,
 }
 
 impl SessionSettings {
-    /// Drops replies left from an earlier session.
-    pub fn begin_session(&self) {
+    /// A session begins: drops the replies left from an earlier one, and
+    /// what its sleep mode had asked for. It ends when the guard is dropped,
+    /// and the game goes back to its own scale and rate.
+    pub fn open(&self) -> OpenSettingsSession {
         while self.replies.try_recv().is_ok() {}
+        self.session_changed.store(true, Ordering::Release);
+        OpenSettingsSession(self.session_changed.clone())
     }
 
     /// Queues `request` for the applier thread. Gives it back when the queue
@@ -184,11 +194,21 @@ impl SessionSettings {
     }
 }
 
+/// A headset session in progress ([`SessionSettings::open`]).
+pub struct OpenSettingsSession(Arc<AtomicBool>);
+
+impl Drop for OpenSettingsSession {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Applier-thread end of [`settings_link`].
 pub struct SettingsHost {
     requests: Receiver<Addressed<SettingsRequest>>,
     replies: Sender<Addressed<SettingsReply>>,
     published_revision: Option<u32>,
+    session_changed: Arc<AtomicBool>,
 }
 
 impl SettingsHost {
@@ -202,6 +222,10 @@ impl SettingsHost {
     ) -> Vec<String> {
         let revision_before = applier.revision();
         let mut log = Vec::new();
+        // Before the requests of the new session, which may ask for it again.
+        if self.session_changed.swap(false, Ordering::AcqRel) {
+            log.extend(applier.end_sleep(stream));
+        }
         while let Ok(request) = self.requests.try_recv() {
             let reply = match request.body {
                 SettingsRequest::Query => snapshot_reply(&applier.snapshot()),
@@ -369,6 +393,12 @@ pub fn is_tracking_setting(id: wire::SettingId) -> bool {
 /// `STREAMERS_V1`.
 pub fn is_streamers_setting(id: wire::SettingId) -> bool {
     (wire::SettingId::CLIPS_ENABLED.get()..=wire::SettingId::CLIP_CODEC.get()).contains(&id.get())
+}
+
+/// Setting 43 (optical hand tracking): listed only to sessions that negotiated
+/// `HAND_TRACKING_V1`.
+pub fn is_hand_tracking_setting(id: wire::SettingId) -> bool {
+    id == wire::SettingId::HAND_TRACKING
 }
 
 /// Every snapshot entry as a wire descriptor.
@@ -597,6 +627,12 @@ mod tests {
             ),
             (SettingKey::BodySource, wire::SettingId::BODY_SOURCE),
             (SettingKey::BodyAutoReal, wire::SettingId::BODY_AUTO_REAL),
+            (
+                SettingKey::SleepScalePercent,
+                wire::SettingId::SLEEP_SCALE_PERCENT,
+            ),
+            (SettingKey::SleepFpsCap, wire::SettingId::SLEEP_FPS_CAP),
+            (SettingKey::HandTracking, wire::SettingId::HAND_TRACKING),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());
         for (key, wire_id) in registry {
@@ -619,7 +655,7 @@ mod tests {
             .iter()
             .find(|descriptor| descriptor.id == wire::SettingId::CODEC)
             .unwrap();
-        assert_eq!(codec.range, wire::SettingRange::Enum { options: 3 });
+        assert_eq!(codec.range, wire::SettingRange::Enum { options: 4 });
         assert_eq!(codec.apply, wire::SettingApply::RestartsStream);
 
         let reply = snapshot_reply(&snapshot);
@@ -753,8 +789,39 @@ mod tests {
         // A new session starts without leftovers.
         link.submit(session(2), SettingsRequest::Query).unwrap();
         host.serve(&mut applier, &mut stream);
-        link.begin_session();
+        let _open = link.open();
         assert_eq!(link.next_reply(session(3)), None);
+    }
+
+    #[test]
+    fn what_a_sleeping_headset_asked_for_ends_with_its_session() {
+        let (mut host, link) = settings_link();
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        let sleep = |base_revision| SettingsRequest::Update {
+            update_sequence: wire::Sequence::new(1),
+            base_revision,
+            changes: vec![
+                entry(41, wire::SettingValue::U32(30)),
+                entry(42, wire::SettingValue::U32(30)),
+            ],
+        };
+        let open = link.open();
+        host.serve(&mut applier, &mut stream);
+        link.submit(session(1), sleep(1)).unwrap();
+        host.serve(&mut applier, &mut stream);
+        assert_eq!(applier.settings().sleep_scale_percent, 30);
+        assert_eq!(applier.settings().sleep_fps_cap, 30);
+        // The headset went away in the middle of the night.
+        drop(open);
+        host.serve(&mut applier, &mut stream);
+        assert_eq!(applier.settings(), &ServerSettings::default());
+        assert_eq!(stream.0, ["scale 300", "scale 1000"]);
+        // It comes back still asleep and asks again, in the same turn.
+        let _open = link.open();
+        link.submit(session(2), sleep(applier.revision())).unwrap();
+        host.serve(&mut applier, &mut stream);
+        assert_eq!(applier.settings().sleep_scale_percent, 30);
     }
 
     #[test]

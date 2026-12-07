@@ -19,6 +19,7 @@ snail-audio = { path = "../../crates/snail-audio" }
 snail-core = { path = "../../crates/snail-core" }
 snail-codec = { path = "../../crates/snail-codec" }
 snail-protocol = { path = "../../crates/snail-protocol" }
+snail-sleep = { path = "../../crates/snail-sleep" }
 snail-ssw = { path = "../../crates/snail-ssw" }
 snail-openxr-client = { path = "../../crates/snail-openxr-client" }
 snail-pairing = { path = "../../crates/snail-pairing" }

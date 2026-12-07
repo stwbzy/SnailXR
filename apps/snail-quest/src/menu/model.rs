@@ -23,6 +23,7 @@ use crate::remote_settings::RemoteSettings;
 use crate::settings::{
     Brightness, ClockFormat, MenuHold, ServerEndpoints, WatchHand, WatchMode, WatchSettings,
 };
+use crate::sleep::{SleepSettings, SleepView};
 
 /// Menu pages, in sidebar order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,7 +83,8 @@ pub(crate) struct Preset {
     pub eye_width: u32,
     pub eye_height: u32,
     pub bitrate_kbps: u32,
-    /// Server `RESAMPLE` option: 0 Lanczos, 1 bilinear + CAS, 2 bilinear, 3 SGSR.
+    /// Server `RESAMPLE` option: 0 Lanczos, 1 bilinear + CAS, 2 bilinear, 3 SGSR,
+    /// 4 HSAA.
     pub resample: u8,
 }
 
@@ -486,12 +488,26 @@ pub(crate) struct MenuModel {
     pub watch_layout: usize,
     /// The drops stop floating and bouncing (HUD-8).
     pub reduce_motion: bool,
+    /// The controller taps while the menu is used.
+    pub haptics: bool,
+    /// «Drag space» switch (Quest-local).
+    pub space_drag: bool,
+    /// The «Arpa» menu and what it remembers; `None` with the other menus.
+    pub arpa: Option<Box<super::arpa::ArpaState>>,
     /// VR brightness in percent, 20–100 (brightness plan).
     pub brightness: f32,
     /// The brightness changed and is not saved yet: it is saved once the
     /// trigger dragging the slider is released.
     pub brightness_unsaved: bool,
+    /// What sleep mode does and its alarms.
+    pub sleep: SleepSettings,
+    /// They changed and are not saved yet, like the brightness.
+    pub sleep_unsaved: bool,
+    /// How the night goes.
+    pub night: SleepView,
     pub pairing: PairingModel,
+    /// Whether the headset has a hardware AV1 decoder available in this session.
+    pub av1_decode_supported: bool,
 }
 
 /// The pairing flow of the current PC as the menu shows it.
@@ -598,9 +614,16 @@ impl Default for MenuModel {
             clock: 0,
             watch_layout: 0,
             reduce_motion: false,
+            haptics: true,
+            space_drag: false,
+            arpa: None,
             brightness: Brightness::default().percent(),
             brightness_unsaved: false,
+            sleep: SleepSettings::default(),
+            sleep_unsaved: false,
+            night: SleepView::default(),
             pairing: PairingModel::default(),
+            av1_decode_supported: true,
         }
         .with_watch(WatchSettings::default())
     }
@@ -712,6 +735,22 @@ pub(crate) struct ScreenActions {
     pub toggle_keyboard: bool,
     /// What the user asked of the pairing flow.
     pub pairing: Option<PairingCommand>,
+    /// What the controller answers to this frame's gesture.
+    pub touch: Option<super::arpa::Touch>,
+    pub haptics_changed: bool,
+    pub space_drag_changed: bool,
+    /// Save the last moments of play.
+    pub save_clip: bool,
+    /// Something to ask of the PC's trackers.
+    pub tracking: Option<snail_protocol::TrackingRequest>,
+    /// The body source was picked by hand.
+    pub source_picked: Option<u8>,
+    /// Sleep mode: what it does changed, start or end it, and the alarm.
+    pub sleep_changed: bool,
+    pub sleep_toggle: bool,
+    pub alarm_snooze: bool,
+    pub alarm_dismiss: bool,
+    pub alarm_test: bool,
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ snail-protocol = { path = "../../crates/snail-protocol" }
 snail-runtime = { path = "../../crates/snail-runtime" }
 snail-ssw = { path = "../../crates/snail-ssw" }
 snail-telemetry = { path = "../../crates/snail-telemetry" }
+snail-sleep = { path = "../../crates/snail-sleep" }
 snail-timing = { path = "../../crates/snail-timing" }
 snail-transport = { path = "../../crates/snail-transport" }
 

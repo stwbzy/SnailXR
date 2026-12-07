@@ -443,6 +443,25 @@ check "theirs kept" grep -qx mine "$MENU"
 check "uninstall succeeds" uninstall
 check "still there" grep -qx mine "$MENU"
 
+scenario "the app's autostart files are removed, and only ours"
+new_sandbox autostart
+AUTO_UNIT=$H/.config/systemd/user/snailxr-hub.service
+AUTO_ENTRY=$H/.config/autostart/snailxr-hub.desktop
+check "install" install_p "$P1" --no-service
+mkdir -p "$(dirname "$AUTO_UNIT")" "$(dirname "$AUTO_ENTRY")"
+printf '# Installed by SnailXR. Rewritten by the app.\n[Service]\n' >"$AUTO_UNIT"
+printf '[Desktop Entry]\n# Installed by SnailXR\nType=Application\n' >"$AUTO_ENTRY"
+check "uninstall succeeds" uninstall
+check_not "unit removed" test -e "$AUTO_UNIT"
+check_not "entry removed" test -e "$AUTO_ENTRY"
+check "install again" install_p "$P1" --no-service
+mkdir -p "$(dirname "$AUTO_UNIT")" "$(dirname "$AUTO_ENTRY")"
+echo mine >"$AUTO_UNIT"
+echo mine >"$AUTO_ENTRY"
+check "uninstall succeeds" uninstall
+check "foreign unit kept" grep -qx mine "$AUTO_UNIT"
+check "foreign entry kept" grep -qx mine "$AUTO_ENTRY"
+
 scenario "root parts"
 new_sandbox root
 check_not "no terminal and no --yes fails" install_p "$P1" --with-capture --with-uinput-rule

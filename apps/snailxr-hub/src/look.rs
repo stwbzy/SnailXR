@@ -6,7 +6,7 @@
 
 use snail_ui::{Appearance, Color};
 
-/// The four looks in the order of `Appearance::ALL`.
+/// The four looks in the order of `Appearance::CLASSIC`.
 pub const COUNT: usize = 4;
 
 /// Colors of the widgets and the text, as written on screen.
@@ -118,6 +118,10 @@ impl Look {
             Appearance::FrutigerAereo => Self::frutiger(),
             Appearance::CreamBubbles => Self::cream(),
             Appearance::PinkBubblegum => Self::pink(),
+            // Colors of the headset's menu only: the window does not offer them.
+            Appearance::Rocio | Appearance::Azul | Appearance::Rojo | Appearance::Plata => {
+                Self::nacar()
+            }
         }
     }
 
@@ -385,7 +389,7 @@ mod tests {
 
     #[test]
     fn every_ink_reads_on_what_is_under_it() {
-        for appearance in Appearance::ALL {
+        for appearance in Appearance::CLASSIC {
             let Inks {
                 ink,
                 dim,
@@ -423,7 +427,7 @@ mod tests {
     #[test]
     fn every_ink_reads_over_the_room_too() {
         // Perla has no plate: the darkest and the lightest the room gets behind a text.
-        for appearance in Appearance::ALL {
+        for appearance in Appearance::CLASSIC {
             let Look { inks, matter } = Look::of(appearance);
             let inks = inks.over_water();
             for sky in matter.sky.map(srgb) {

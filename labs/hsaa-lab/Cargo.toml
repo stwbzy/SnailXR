@@ -1,0 +1,17 @@
+[package]
+name = "hsaa-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "HSAA bench (plan HSAA-0/HSAA-2): synthetic VR bench, real-recording AV1 8 Mbps replay & export."
+readme = "README.md"
+
+[dependencies]
+snail-core = { path = "../../crates/snail-core" }
+snail-gpu = { path = "../../crates/snail-gpu" }
+snail-hsaa = { path = "../../crates/snail-hsaa" }
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-timing = { path = "../../crates/snail-timing" }
+
+[lints]
+workspace = true

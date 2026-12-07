@@ -677,6 +677,29 @@ pub fn reason(language: Language, text: &str) -> String {
     if text.contains("local network") && text.contains("unknown") {
         return "El cortafuegos necesita conocer tu red local: conecta el PC a la red del visor e inténtalo otra vez".to_owned();
     }
+    if text.contains("not installed for this user yet") {
+        return "SnailXR Server aún no está instalado para este usuario: termina primero la instalación"
+            .to_owned();
+    }
+    if text.contains("a file of another program is in the way") {
+        return "Un archivo de otro programa estorba; bórralo a mano primero".to_owned();
+    }
+    if text.contains("no autostart the app can set up") {
+        return "Esta sesión no tiene autoarranque automático: añade la línea mostrada a su configuración"
+            .to_owned();
+    }
+    if text.contains("cannot be quoted safely") || text.contains("not valid UTF-8") {
+        return "La ruta donde está instalado SnailXR contiene caracteres no compatibles con el autoarranque"
+            .to_owned();
+    }
+    if text.contains("systemctl --user") && text.contains("could not run") {
+        return "No se pudo ejecutar «systemctl --user»".to_owned();
+    }
+    if let Some(rest) = text.strip_prefix("systemctl --user ") {
+        if let Some(cmd) = rest.strip_suffix(" failed") {
+            return format!("Falló «systemctl --user {cmd}»");
+        }
+    }
     text.to_owned()
 }
 

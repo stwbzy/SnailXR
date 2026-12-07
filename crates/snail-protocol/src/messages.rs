@@ -977,8 +977,23 @@ pub struct DesktopLayerStatus {
     pub state: DesktopLayerState,
 }
 
+/// Latest-state OpenXR optical hand tracking snapshot (`v0.18`, `HAND_TRACKING_V1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandTrackingPacket {
+    /// Unreliable hand-tracking stream sequence.
+    pub sequence: Sequence,
+    /// Headset monotonic evaluation time when these hand poses were located.
+    pub pose_time: TimestampNs,
+    /// Reference space generation of the wrist poses.
+    pub reference_space_generation: u32,
+    /// Left (`[0]`) and right (`[1]`) tracked hands.
+    pub hands: [Option<snail_core::HandTrackingHand>; 2],
+}
+
 /// Any message implemented by the current SnailXR protocol schema.
 #[derive(Clone, Copy, Debug, PartialEq)]
+// `Message` stays `Copy` for zero-allocation UDP datagram handling; HandTracking is bounded at 840B.
+#[allow(clippy::large_enum_variant)]
 pub enum Message<'a> {
     /// Client handshake proposal.
     ClientHello(ClientHello<'a>),
@@ -1076,6 +1091,8 @@ pub enum Message<'a> {
     TrackingStatus(crate::tracking::TrackingStatus),
     /// Body proportions of one source (`v0.17`, `TRACKING_V1`).
     BodyProportions(crate::tracking::BodyProportions),
+    /// Optical OpenXR hand tracking snapshot (`v0.18`, `HAND_TRACKING_V1`).
+    HandTracking(HandTrackingPacket),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

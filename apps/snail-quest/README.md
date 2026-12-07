@@ -187,7 +187,9 @@ desktop_shape=curved         # curved | flat
 watch=gaze                   # gaze (default) | always | off: when the controller watch shows
 watch_hand=right             # right (default) | left: controller wearing the watch
 clock=24h                    # 24h (default) | 12h: hour format of the watch
-appearance=nacar             # nacar (default) | frutiger_aereo | cream_bubbles | pink_bubblegum
+menu=arpa                    # arpa (default) | rocio: the menu before it
+menu_haptics=on              # on (default) | off: the controller taps while the menu is used
+appearance=nacar             # nacar (default) | rocio | azul | rojo | plata; only with menu=rocio: frutiger_aereo | cream_bubbles | pink_bubblegum
 debug=probes                 # optional: run the M8 MediaCodec startup probes
 ```
 
@@ -304,7 +306,54 @@ swapchain is uploaded only when its image revision changes, so a still menu
 uploads nothing per frame. `UX-8 overlay summary` at shutdown reports the
 uploads.
 
-### «Rocío» menu (BUB-6)
+### «Arpa» menu (default)
+
+Plan `docs/plans/ARPA_MENU_PLAN.md`. A column of eight bubbles that never move
+(PC, Image, Desktop, Audio, Pulse, Tracking, Streamers, Settings) and, beside
+it, up to five rows that are always at the same height. A theme with more
+settings has pages; nothing scrolls.
+
+- **Laser and trigger** do everything. The stick axes are ignored, because a
+  worn stick drifts. `A` (or `X`) undoes the last change and clicking the left
+  stick goes to the next of five colors.
+- **One selector per kind of setting**: how much (drop, `−`, `+`), which one
+  (pills), yes or no (switch), do it (button that fills while it works) and how
+  it goes (the last 45 s drawn on the thread).
+- A setting the PC cannot change now stays in its place, unusable, and the foot
+  says why.
+- **Layers**: three strokes painted once per color (1.22, 1.16 and 1.13 m) and
+  the 1376×880 panel at 1.10 m. The stroke of the row in use is a quad that
+  moves; no pixels are painted for it. It does not use the «Gota» layer.
+- **Repaints by region**: `menu/arpa` compares the scene with the one painted
+  and reports what changed (`Panel::set_region_repaint`). The log line
+  `SnailXR menu paint` has the cost.
+- The controller taps on pointing, pressing and each step of a drag
+  (`menu_haptics=off` turns it off). The menu has no sounds.
+
+`SNAIL_ARPA_PREVIEW=dir cargo test --release -p snail-quest --lib arpa_preview`
+writes every page over a day or a night world, blended like the headset does.
+
+### Sleep mode and alarms
+
+Plan `docs/plans/SLEEP_MODE_PLAN.md`; logic in `crates/snail-sleep`, the rest in
+`src/sleep.rs`. «Settings · Sleep» starts it: the brightness of the world, the
+desktop and the keyboard goes down in a minute (to 10 % by default), and when it
+is almost dark the PC caps the VR game (30 fps) and lowers its render scale
+(30 %). Waking up, there or with an alarm, gives everything back.
+
+- It runs on the menu thread with the headset's clock and needs no PC. The PC is
+  asked through settings 41 and 42, which it forgets with the session; the
+  headset asks again when it comes back. An older PC only misses that part.
+- Up to four alarms, at a time on some weekdays or that long after falling
+  asleep (`alarms=on 07:30 12345, off +08:00`). They are edited on a card over
+  the menu. **They only ring with sleep mode on and while the app runs**: a
+  headset that Android suspended does not ring.
+- A ringing alarm opens the menu where the user looks, plays a sound that rises
+  for a minute (`snail_audio::AlarmPlayer`, at the volume of the headset) and
+  taps both controllers. `A` snoozes it for 9 minutes, `B` turns it off; without
+  an answer in five minutes it snoozes itself, three times.
+
+### «Rocío» menu (BUB-6, `menu=rocio`)
 
 When the GPU «Gota» layer is available (`OverlayFrameInput::goo_available`,
 BUB-5), the menu is «Rocío» (plan `docs/plans/BUBBLE_MENU_ROCIO_PLAN.md`, §3):

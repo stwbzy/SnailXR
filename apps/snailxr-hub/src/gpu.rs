@@ -297,7 +297,7 @@ impl Painter {
             .as_chunks_mut::<32>()
             .0
             .iter_mut()
-            .zip(Appearance::ALL)
+            .zip(Appearance::CLASSIC)
         {
             slot.copy_from_slice(&palette(&Look::of(appearance).inks));
         }

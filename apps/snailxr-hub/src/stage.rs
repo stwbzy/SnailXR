@@ -69,7 +69,7 @@ fn ease(t: f32) -> f32 {
 impl Stage {
     /// A window that has shown nothing yet, in `appearance`.
     pub fn new(appearance: usize) -> Result<Self, String> {
-        let look = Look::of(Appearance::ALL[appearance]);
+        let look = Look::of(Appearance::CLASSIC[appearance]);
         Ok(Self {
             glyphs: Glyphs::new()?,
             memory: Memory::default(),
@@ -89,7 +89,7 @@ impl Stage {
 
     /// The liquid and the colors right now, and whose fonts to use.
     fn colors(&mut self, wanted: usize, dt: f32) -> (Look, usize) {
-        let to = Look::of(Appearance::ALL[wanted]);
+        let to = Look::of(Appearance::CLASSIC[wanted]);
         if wanted != self.look {
             let (now, _) = self.colors(self.look, 0.0);
             self.from = (now.matter, now.inks);

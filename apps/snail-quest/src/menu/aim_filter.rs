@@ -361,6 +361,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
         desktop.smooth(&frame);
         frame.display_time =

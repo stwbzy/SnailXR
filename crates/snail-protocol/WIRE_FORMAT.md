@@ -112,7 +112,7 @@ remain present for stable layout but must be ignored unless bit 2 was
 negotiated. This snapshot capability does not guarantee delivery of short
 press/release edges.
 
-Codec IDs 1 and 2 identify AVC and HEVC. ID 64 is reserved for opaque,
+Codec IDs 1, 2 and 3 identify AVC, HEVC and AV1. ID 64 is reserved for opaque,
 deterministic `network-lab` payloads. It is not a production codec or a
 decodable media bitstream.
 
@@ -500,7 +500,7 @@ Fixed 30-byte payload (`DESKTOP_LAYER_STREAM_LEN`):
 | 4 | 4 | `stream_id u32` | `0` = no layer stream; never the main stream |
 | 8 | 4 | `config_revision u32` | nonzero with a stream, else `0` |
 | 12 | 8 | `initial_frame_id u64` | first frame of this configuration |
-| 20 | 1 | `codec u8` | `1` AVC or `2` HEVC; `0` without a stream |
+| 20 | 1 | `codec u8` | `1` AVC or `2` HEVC; `0` without a stream (desktop layers never use `3` AV1: the server opens them as AVC or HEVC) |
 | 21 | 1 | `reserved u8` | `0` |
 | 22 | 2 | `width u16` | even, `64..=4096`; `0` without a stream |
 | 24 | 2 | `height u16` | even, `64..=4096`; `0` without a stream |
@@ -694,6 +694,20 @@ the row. When on, the server holds a controller whose tracking is lost (body-loc
 at most 1 m from the head, velocities zero) instead of forwarding Meta's
 extrapolation. A hold longer than 2 s is flagged to `snail-vrclient` with
 `PoseSample::is_long_hold`, which needs no wire change.
+
+Settings 41 and 42 carry the headset's sleep mode to the PC, without a
+capability bit either:
+
+| ID | Name | Kind | Values |
+| ---: | --- | --- | --- |
+| 41 | `SLEEP_SCALE_PERCENT` | U32, step 1 | **0** off, 20–100 render scale in percent (1–19 rejected) |
+| 42 | `SLEEP_FPS_CAP` | U32, step 1 | **0** off, 10–144 frames per second of a VR game (1–9 rejected) |
+
+Both are `Live` and belong to the session: the server never saves them and sets
+them back to 0 when the session ends or another begins, so the headset asks
+again after a reconnection. 41 only lowers the user's own scale (settings 2 and
+8 keep their values and come back with 0). 42 paces the game in whole display
+refreshes, so 30 fps at 72 Hz is 24; the desktop is never capped.
 
 ## LAN discovery (UX-6)
 

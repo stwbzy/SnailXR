@@ -305,6 +305,7 @@ fn real_cpp_openvr_vulkan_dmabuf_vaapi_and_live_resolution_change() {
                     sharpness_mille: 0,
                     mip_lod_bias_mille: 0,
                     pace_divisor: 0,
+                    jitter_mode: snail_local_ipc::JitterMode::Off,
                 },
                 false,
             )
@@ -371,6 +372,7 @@ fn real_cpp_openvr_vulkan_dmabuf_vaapi_and_live_resolution_change() {
                                             sharpness_mille: 0,
                                             mip_lod_bias_mille: 0,
                                             pace_divisor: 0,
+                                            jitter_mode: snail_local_ipc::JitterMode::Off,
                                         },
                                         false,
                                     )

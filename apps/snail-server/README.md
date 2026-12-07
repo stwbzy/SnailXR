@@ -471,7 +471,7 @@ the network are cleaned of control characters before they are written.
 `snail-vrclient` and Quest 3S (`video=pcvr-avc-sbs`, `optics=headset`):
 
 - **Auto-DRS + GPU Resampling / CAS:** Windowed `p95` budget control
-  (`--auto-drs` / `--no-auto-drs`, `--resample lanczos|bilinear-cas|bilinear|sgsr`,
+  (`--auto-drs` / `--no-auto-drs`, `--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa`,
   `--sharpness PCT`, `--min-scale`, `--max-scale`) dynamically scales OpenVR
   `GetRecommendedRenderTargetSize()` and drives geometry-aware GPU compute
   resampling + CAS sharpening inside the fixed-canvas VA-API/NVENC shader
@@ -494,10 +494,10 @@ the network are cleaned of control characters before they are written.
   | `r <w> <h> [hz] [bps]` | eye size, refresh, bitrate | new `StreamStart` + IDR |
   | `bitrate <mbps>` | target bitrate, 1–100 (decimals allowed); ABR steps down from it | live |
   | `abr on\|off` | adaptive bitrate | live |
-  | `scale <pct>` | manual render scale inside the DRS bounds (pauses Auto-DRS) | live |
+  | `scale <pct>` | manual render scale, 20..150 % (pauses Auto-DRS; independent of the DRS bounds) | live |
   | `drs on\|off` | Auto-DRS | live |
-  | `drs <min%> <max%>` | Auto-DRS bounds, 50–150 | live |
-  | `resample lanczos\|bilinear-cas\|bilinear\|sgsr` | resampling filter | live |
+  | `drs <min%> <max%>` | Auto-DRS bounds, 20–150 | live |
+  | `resample lanczos\|bilinear-cas\|bilinear\|sgsr\|hsaa` | resampling filter (`hsaa`: own temporal reconstruction, see `docs/plans/HSAA_PLAN.md`) | live |
   | `sharpness <0..100>` | CAS sharpening strength (`0–100%`, step 5) | live |
   | `codec auto\|avc\|hevc` | preferred codec (`Auto` picks HEVC when both PC & headset support it) | new `StreamStart` + IDR (or live if active codec unchanged) |
   | `set <name> <value>` | any setting by its `server.conf` name | — |

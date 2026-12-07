@@ -1,0 +1,1601 @@
+use std::time::Instant;
+
+use snail_openxr_client::DisplayRefresh;
+use snail_protocol::{
+    BodyPosture, BodyProportions, BodyRequest, BodyStatus, ProportionEntry, ProtocolVersion,
+    ProtocolWindow, Sequence, SettingApply, SettingDescriptor, SettingId, SettingRange,
+    SettingValue, SlimeLink, StreamersFlags, StreamersStatus, TrackerEntry, TrackerHealth,
+    TrackingResult, TrackingStatus, MAX_TRACKING_ENTRIES,
+};
+use snail_ui::{encode_ppm, FontCategory, Panel, Pigment, PointerInput, Stroke};
+
+use super::*;
+use crate::connection::{ConnectionPhase, ConnectionStatus};
+use crate::desktop::DesktopMonitor;
+use crate::discovery::DiscoveredServer;
+use crate::menu::model::StatsView;
+use crate::menu::screen::MenuStatus;
+use crate::pairing::PairingPhase;
+use crate::remote_settings::{RemoteSettings, RemoteSnapshot};
+use crate::settings::ServerEndpoints;
+
+fn server(name: &str, ip: &str, protocol: Option<ProtocolVersion>) -> DiscoveredServer {
+    DiscoveredServer {
+        name: name.to_owned(),
+        server_id: [name.len() as u8; 16],
+        endpoints: ServerEndpoints::with_default_ports(ip.parse().unwrap()),
+        window: ProtocolWindow::current(),
+        protocol,
+        busy: false,
+        last_seen: Instant::now(),
+    }
+}
+
+fn settings(source: u8) -> Vec<SettingDescriptor> {
+    use SettingId as I;
+    let d = |id, value, range| SettingDescriptor {
+        id,
+        value,
+        range,
+        apply: if matches!(id, I::EYE_WIDTH | I::EYE_HEIGHT) {
+            SettingApply::RestartsStream
+        } else {
+            SettingApply::Live
+        },
+    };
+    let number = |id, value, minimum, maximum, step| {
+        let range = SettingRange::U32 {
+            minimum,
+            maximum,
+            step,
+        };
+        d(id, SettingValue::U32(value), range)
+    };
+    let list = |id, value, options| {
+        d(
+            id,
+            SettingValue::Enum(value),
+            SettingRange::Enum { options },
+        )
+    };
+    let flag = |id, value| d(id, SettingValue::Bool(value), SettingRange::Bool);
+    vec![
+        number(I::BITRATE_KBPS, 70_000, 1_000, 100_000, 1_000),
+        number(I::RENDER_SCALE_PERCENT, 100, 20, 150, 5),
+        number(I::EYE_WIDTH, 1_600, 256, 2_560, 16),
+        number(I::EYE_HEIGHT, 1_792, 256, 2_560, 16),
+        number(I::REFRESH_HZ, 90, 60, 120, 1),
+        list(I::CODEC, 0, 4),
+        flag(I::ABR, true),
+        flag(I::AUTO_DRS, false),
+        list(I::RESAMPLE, 0, 4),
+        flag(I::AUDIO_ENABLED, true),
+        number(I::AUDIO_VOLUME_PERCENT, 80, 0, 150, 5),
+        flag(I::MIC_ENABLED, false),
+        number(I::MIC_GAIN_PERCENT, 120, 0, 200, 5),
+        list(I::DESKTOP_RESOLUTION, 1, 4),
+        number(I::DESKTOP_BITRATE_KBPS, 12_000, 2_000, 50_000, 1_000),
+        number(I::SHARPNESS_PERCENT, 40, 0, 100, 5),
+        list(I::BODY_SOURCE, source, 3),
+        flag(I::BODY_AUTO_REAL, true),
+        list(I::BODY_TRACKING, 2, 4),
+        number(I::BODY_HEIGHT_CM, 0, 0, 220, 1),
+        number(I::BODY_SMOOTHING_PERCENT, 50, 0, 100, 5),
+        number(I::BODY_STEP_LENGTH_PERCENT, 100, 50, 150, 5),
+        list(I::BODY_SIT_MODE, 0, 3),
+        flag(I::CLIPS_ENABLED, true),
+        list(I::CLIP_SECONDS, 3, 11),
+        list(I::CLIP_QUALITY, 1, 3),
+        list(I::CLIP_CODEC, 0, 3),
+        flag(I::CLIP_MIC, false),
+        flag(I::MIRROR_ENABLED, true),
+        list(I::SPECTATOR_RESOLUTION, 1, 3),
+        list(I::SPECTATOR_VIEW, 0, 2),
+        flag(I::CONTROLLER_SAFEGUARDS, true),
+        number(I::SLEEP_SCALE_PERCENT, 0, 0, 100, 1),
+        number(I::SLEEP_FPS_CAP, 0, 0, 144, 1),
+    ]
+}
+
+/// A running session with everything a PC can offer.
+fn session(source: u8) -> MenuModel {
+    let mut model = MenuModel {
+        arpa: Some(Box::default()),
+        language: 1,
+        status: MenuStatus::Connection(ConnectionStatus {
+            phase: ConnectionPhase::Streaming,
+            negotiated: Some(ProtocolVersion::new(0, 17)),
+            ..ConnectionStatus::default()
+        }),
+        display_refresh: DisplayRefresh::new(90.0, &[72.0, 80.0, 90.0, 120.0]),
+        ..MenuModel::default()
+    };
+    model.connect.servers = vec![
+        server("TORRE", "192.168.1.42", Some(ProtocolVersion::new(0, 17))),
+        server(
+            "SALA-HTPC",
+            "192.168.1.77",
+            Some(ProtocolVersion::new(0, 17)),
+        ),
+        server("PORTATIL", "192.168.1.80", None),
+    ];
+    model.connect.target = Some(model.connect.servers[0].endpoints);
+    model.connect.remembered = model.connect.target;
+    model.pairing.view.stored = true;
+    model.pairing.view.phase = PairingPhase::Paired;
+    let mut remote = RemoteSettings {
+        available: true,
+        snapshot: Some(RemoteSnapshot {
+            revision: 1,
+            settings: settings(source),
+        }),
+        ..RemoteSettings::default()
+    };
+    remote.streamers.available = true;
+    remote.streamers.space_drag = true;
+    remote.streamers.status = Some(StreamersStatus {
+        sequence: Sequence::new(0),
+        result: snail_protocol::ClipResult::Saved,
+        flags: StreamersFlags::RECORDING,
+        codecs: 0b011,
+        buffered_ms: 30_000,
+        ram_kib: 81 * 1_024,
+        last_clip_ms: 0,
+        mirror_fps_x10: 600,
+        saved_clips: 0,
+    });
+    remote.body.available = true;
+    remote.body.status = Some(BodyStatus {
+        sequence: Sequence::new(0),
+        result: snail_protocol::BodyResult::Report,
+        calibrated: true,
+        calibrating_percent: None,
+        posture: BodyPosture::Standing,
+        trackers: 6,
+        publishing: 6,
+        height_mm: 1_720,
+    });
+    remote.tracking.available = true;
+    remote.tracking.status = Some(TrackingStatus {
+        sequence: Sequence::new(0),
+        result: TrackingResult::Report,
+        source,
+        link: SlimeLink::Connected,
+        paused: false,
+        resetting: None,
+        count: 6,
+        trackers: {
+            use snail_protocol::tracker_place as place;
+            let mut trackers = [TrackerEntry::default(); MAX_TRACKING_ENTRIES];
+            for (slot, role, percent) in [
+                (0, place::CHEST, 91),
+                (1, place::WAIST, 80),
+                (2, place::LEFT_UPPER_LEG, 78),
+                (3, place::RIGHT_UPPER_LEG, 74),
+                (4, place::LEFT_FOOT, 15),
+                (5, place::RIGHT_FOOT, 66),
+            ] {
+                trackers[slot].role = role;
+                trackers[slot].battery_percent = Some(percent);
+                trackers[slot].health = TrackerHealth::Ok;
+            }
+            trackers
+        },
+    });
+    for (slot, source, parts) in [
+        (
+            &mut remote.tracking.estimated,
+            ProportionSource::Estimated,
+            [BodyPart::Neck, BodyPart::Spine, BodyPart::UpperLeg],
+        ),
+        (
+            &mut remote.tracking.slimevr,
+            ProportionSource::SlimeVr,
+            [BodyPart::Head, BodyPart::Neck, BodyPart::UpperLeg],
+        ),
+    ] {
+        let mut known = BodyProportions::empty(Sequence::new(0), TrackingResult::Report, source);
+        for (part, mm) in parts.into_iter().zip([105, 530, 420]) {
+            known.push(ProportionEntry {
+                part,
+                mm,
+                derived: true,
+            });
+        }
+        *slot = Some(known);
+    }
+    model.remote.settings = remote;
+    model.desktop.view.available = true;
+    model.desktop.view.overlay_available = true;
+    model.desktop.view.keyboard_available = true;
+    model.desktop.view.active_source = Some(81);
+    model.desktop.view.monitors = vec![
+        DesktopMonitor {
+            id: 81,
+            name: "DP-1".to_owned(),
+            width: 2_560,
+            height: 1_440,
+            refresh_millihz: 144_000,
+        },
+        DesktopMonitor {
+            id: 82,
+            name: "HDMI-A-1".to_owned(),
+            width: 1_920,
+            height: 1_080,
+            refresh_millihz: 60_000,
+        },
+    ];
+    for index in 0..snail_ui::LATENCY_WINDOW {
+        sample(&mut model, index as f32);
+    }
+    model
+}
+
+/// Half a second of a stream with a network hiccup.
+fn sample(model: &mut MenuModel, t: f32) {
+    let bump = if (50.0..58.0).contains(&t) { 1.0 } else { 0.0 };
+    let wave = (t * 0.7).sin();
+    model.stats = StatsView {
+        resolution: Some((3_200, 1_792)),
+        codec: Some("HEVC"),
+        frames_per_second: Some(89.0 + wave - bump * 22.0),
+        latency_ms: Some((38.0 + wave * 2.0 + bump * 30.0, 52.0)),
+        late_frames: if bump > 0.0 { 2 } else { 0 },
+        round_trip_ms: Some(4.4 + wave * 0.6 + bump * 11.0),
+    };
+    let p50 = model.stats.latency_ms.map(|(p50, _)| p50);
+    model.latency_history.push(p50);
+    let stats = model.stats.clone();
+    model.arpa.as_mut().unwrap().sample(&stats);
+}
+
+/// A menu being used: its panel, its clock and its laser.
+struct Menu {
+    panel: Panel,
+    model: MenuModel,
+    now: f64,
+    pointer: Option<Point>,
+    held: bool,
+}
+
+impl Menu {
+    fn new(model: MenuModel) -> Self {
+        let (width, height) = PANEL_PX;
+        let mut panel = Panel::with_appearance(width, height, model.appearance()).unwrap();
+        panel.set_font_category(FontCategory::Console).unwrap();
+        panel.set_language(model.ui_language());
+        panel.set_region_repaint(true);
+        let mut menu = Self {
+            panel,
+            model,
+            now: 10.0,
+            pointer: None,
+            held: false,
+        };
+        menu.frame();
+        menu.settle();
+        menu
+    }
+
+    fn state(&self) -> &ArpaState {
+        self.model.arpa.as_ref().unwrap()
+    }
+
+    fn frame(&mut self) -> ScreenActions {
+        let mut actions = ScreenActions::default();
+        self.panel.set_time(self.now);
+        self.panel.set_reduce_motion(self.model.reduce_motion);
+        let input = PointerInput {
+            position: self.pointer,
+            primary: self.held,
+            scroll: 0.0,
+        };
+        let model = &mut self.model;
+        self.panel.frame(input, |ui| build(ui, model, &mut actions));
+        self.panel.set_appearance(self.model.appearance()).unwrap();
+        self.panel.set_language(self.model.ui_language());
+        actions
+    }
+
+    /// Runs the springs to their end.
+    fn settle(&mut self) {
+        for _ in 0..400 {
+            self.now += 1.0 / 90.0;
+            self.frame();
+            if !self.panel.animating() {
+                return;
+            }
+        }
+        panic!("it never rests");
+    }
+
+    /// Points somewhere, presses and lets go; what each frame did.
+    fn click(&mut self, point: Point) -> Vec<ScreenActions> {
+        self.pointer = Some(point);
+        let mut out = vec![self.frame()];
+        for held in [true, false] {
+            self.held = held;
+            self.now += 0.02;
+            out.push(self.frame());
+        }
+        out
+    }
+
+    fn open(&mut self, section: Section, page: usize) {
+        self.click(bubble_cell(section.index()).center());
+        let pages = rows::pages(&self.model, self.state(), section);
+        if pages.len() > 1 {
+            self.click(tab_rect(page, pages.len()).center());
+        }
+        self.pointer = None;
+        self.settle();
+        assert_eq!(self.state().section, section);
+        assert_eq!(self.state().page[section.index()], page);
+    }
+
+    fn page_open(&self) -> bool {
+        self.state().painted.as_ref().unwrap().takeover.is_some()
+    }
+
+    /// Row of the open page.
+    fn row_of(&self, id: RowId) -> usize {
+        let scene = self.state().painted.as_ref().unwrap();
+        scene.rows.iter().position(|row| row.id == id).unwrap()
+    }
+
+    fn view(&self, id: RowId) -> RowView {
+        id.view(&self.model, self.state(), Language::Spanish)
+    }
+
+    fn control(&self, id: RowId, x: f32) -> Point {
+        at(CONTROL_X + x, row_y(self.row_of(id)))
+    }
+
+    fn rest_pointer(&mut self) {
+        self.pointer = None;
+        self.held = false;
+    }
+
+    fn rest(&mut self) {
+        self.pointer = None;
+        self.held = false;
+        self.settle();
+    }
+}
+
+fn touches(actions: &[ScreenActions]) -> Vec<Touch> {
+    actions.iter().filter_map(|actions| actions.touch).collect()
+}
+
+/// Every theme and page, for each body source.
+fn every_page(mut each: impl FnMut(&mut Menu, Section, usize)) {
+    for source in 0..3 {
+        let mut menu = Menu::new(session(source));
+        for section in Section::ALL {
+            if source > 0 && section != Section::Tracking {
+                continue;
+            }
+            let pages = rows::pages(&menu.model, menu.state(), section).len();
+            for page in 0..pages {
+                menu.open(section, page);
+                each(&mut menu, section, page);
+            }
+        }
+    }
+}
+
+#[test]
+fn nothing_leaves_the_panel_and_targets_are_large() {
+    let panel = Rect::new(0.0, 0.0, PANEL_PX.0 as f32, PANEL_PX.1 as f32);
+    let inside = |rect: Rect| rect.intersect(panel) == rect;
+    for index in 0..Section::ALL.len() {
+        let cell = bubble_cell(index);
+        assert!(inside(cell), "{cell:?}");
+        // As wide as 10 cm and without holes between them.
+        if index > 0 {
+            assert!((cell.y - bubble_cell(index - 1).bottom()).abs() < 0.5);
+        }
+    }
+    for index in 0..ROWS {
+        assert!(inside(row_rect(index)));
+    }
+    for count in 2..=7 {
+        let last = tab_rect(count - 1, count);
+        assert!(last.right() < close_center().x - CLOSE_R - 10.0, "{count}");
+        assert!(last.w >= 100.0);
+    }
+    for count in 1..=5 {
+        let last = option_rect(0, count - 1, count);
+        assert!(last.right() <= ORIGIN.x + END_X + 0.5);
+        assert!(last.w >= 120.0);
+    }
+    assert!(FOOT.bottom() <= area(0.0, 388.0, 1.0, 400.0).y);
+}
+
+#[test]
+fn every_page_fits_its_five_rows_in_both_languages() {
+    every_page(|menu, section, page| {
+        let name = format!("{section:?} {page}");
+        let pages = rows::pages(&menu.model, menu.state(), section);
+        assert!(pages.len() <= 7 && pages[page].rows.len() <= ROWS, "{name}");
+        let mut fonts = Fonts::with_set(FontCategory::Console.set()).unwrap();
+        // Text may shrink a little to fit, never so much that it is hard to
+        // read in the headset.
+        let mut fits = |size: f32, weight, text: &str, room: f32, what: &str| {
+            let style = TextStyle::new(size, weight, Color::WHITE);
+            let width = fonts.measure(style, text);
+            let at_least = if size > 24.0 { 0.80 } else { 0.86 };
+            assert!(
+                width * at_least <= room,
+                "{name} {what} «{text}»: {width:.0} in {room:.0}"
+            );
+        };
+        let text_room = CONTROL_X - 28.0 - TEXT_X;
+        for language in Language::ALL {
+            for tab in &pages {
+                let room = tab_rect(0, pages.len()).w - 20.0;
+                fits(
+                    PILL_TEXT,
+                    Weight::Bold,
+                    tab.name.text(language),
+                    room,
+                    "tab",
+                );
+            }
+            let title = section.name().text(language);
+            fits(38.0, Weight::Bold, title, TABS_X - 14.0 - TEXT_X, "title");
+            for row in &pages[page].rows {
+                let view = row.view(&menu.model, menu.state(), language);
+                fits(NAME, Weight::Bold, &view.name, text_room, "name");
+                fits(SUB, Weight::Medium, &view.sub, text_room, "sub");
+                // Two lines of help with the undo button at its widest.
+                let room = 2.0 * (END_X - TEXT_X - 34.0) - 470.0;
+                fits(25.0, Weight::Medium, &view.help, room * 1.06, "help");
+                assert!(!view.name.is_empty() && !view.help.is_empty(), "{name}");
+                match &view.control {
+                    Control::Options { names, .. } => {
+                        for text in names {
+                            let room = option_width(names.len()) - 18.0;
+                            fits(PILL_TEXT, Weight::Bold, text, room, "option");
+                        }
+                    }
+                    Control::Action { label, .. } => {
+                        fits(BUTTON_TEXT, Weight::Bold, label, ACTION_W - 24.0, "button");
+                    }
+                    Control::Fact { value, .. } => {
+                        fits(27.0, Weight::Bold, value, END_X - CONTROL_X - 60.0, "fact");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn bubbles_open_their_theme_where_it_was_left_and_answer() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Image, 1);
+    let actions = menu.click(bubble_cell(Section::Audio.index()).center());
+    assert_eq!(touches(&actions), [Touch::Point, Touch::Press]);
+    assert_eq!(menu.model.current_tab(), Tab::Audio);
+    menu.click(bubble_cell(Section::Image.index()).center());
+    assert_eq!(menu.state().page[Section::Image.index()], 1);
+    assert_eq!(menu.model.current_tab(), Tab::Display);
+    // Pressing the open one again changes nothing.
+    let before = menu.state().section;
+    menu.click(bubble_cell(Section::Image.index()).center());
+    assert_eq!(menu.state().section, before);
+}
+
+#[test]
+fn drops_drag_step_by_step_and_undo_goes_back_to_where_they_were() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Image, 0);
+    let y = row_y(menu.row_of(RowId::Bitrate));
+    let bitrate = |menu: &Menu| menu.model.remote.u32(SettingId::BITRATE_KBPS).unwrap();
+    menu.pointer = Some(at(CONTROL_X + 300.0, y));
+    menu.frame();
+    menu.held = true;
+    menu.frame();
+    let pressed = bitrate(&menu);
+    let mut steps = 0;
+    for x in 300..440 {
+        menu.pointer = Some(at(CONTROL_X + x as f32, y));
+        menu.now += 0.011;
+        steps += usize::from(menu.frame().touch == Some(Touch::Step));
+    }
+    assert!(steps > 30, "{steps}");
+    assert!(bitrate(&menu) > pressed + 30_000);
+    // Past the end it stays at the maximum, even off the row.
+    menu.pointer = Some(at(END_X, y + 200.0));
+    menu.frame();
+    assert_eq!(bitrate(&menu), 100_000);
+    menu.rest();
+    let undo = menu.state().painted.as_ref().unwrap().undo.clone().unwrap();
+    assert_eq!(undo, "Volver a 70 Mbps");
+    let rect = undo_rect_of(&undo);
+    let actions = menu.click(rect.center());
+    assert!(touches(&actions).contains(&Touch::Back));
+    assert_eq!(bitrate(&menu), 70_000);
+    assert!(menu.state().undo.is_none());
+}
+
+fn undo_rect_of(label: &str) -> Rect {
+    let mut panel = Panel::with_appearance(400, 100, Appearance::Nacar).unwrap();
+    panel.set_font_category(FontCategory::Console).unwrap();
+    let mut rect = Rect::default();
+    panel.frame(PointerInput::default(), |ui| rect = undo_rect(ui, label));
+    rect
+}
+
+#[test]
+fn plus_and_minus_walk_the_grid_and_repeat_while_held() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Image, 0);
+    let bitrate = |menu: &Menu| menu.model.remote.u32(SettingId::BITRATE_KBPS).unwrap() / 1_000;
+    let plus = menu.control(RowId::Bitrate, PLUS_X);
+    let minus = menu.control(RowId::Bitrate, art::STEP);
+    menu.click(plus);
+    assert_eq!(bitrate(&menu), 75);
+    let seventy_three = SettingValue::U32(73_000);
+    menu.model
+        .remote
+        .edit(SettingId::BITRATE_KBPS, seventy_three);
+    menu.frame();
+    menu.click(plus);
+    assert_eq!(bitrate(&menu), 75, "onto round values");
+    menu.click(minus);
+    menu.click(minus);
+    assert_eq!(bitrate(&menu), 65);
+    menu.held = true;
+    menu.frame();
+    let first = bitrate(&menu);
+    menu.now += 0.3;
+    menu.frame();
+    assert_eq!(bitrate(&menu), first, "not yet");
+    for _ in 0..60 {
+        menu.now += 0.02;
+        menu.frame();
+        assert!(menu.panel.animating(), "keeps asking for frames");
+    }
+    assert!(bitrate(&menu) + 20 < first);
+    menu.rest();
+    let undo = menu.state().painted.as_ref().unwrap().undo.clone().unwrap();
+    assert_eq!(undo, "Volver a 70 Mbps", "all of it is one change");
+}
+
+#[test]
+fn options_switches_and_presets_edit_the_pc() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Image, 0);
+    let row = menu.row_of(RowId::Quality);
+    let ultra = option_rect(row, 3, 5).center();
+    let touched = menu.click(ultra);
+    assert!(touches(&touched).contains(&Touch::Press));
+    assert_eq!(menu.model.remote.preset(), Some(3));
+    // «Own» is a result, not a choice.
+    let own = option_rect(row, 4, 5).center();
+    assert!(touches(&menu.click(own)).contains(&Touch::Refuse));
+    assert_eq!(menu.model.remote.preset(), Some(3));
+    // Undo brings back the three values at once.
+    menu.model.arpa.as_mut().unwrap().commands.undo = true;
+    menu.frame();
+    assert_eq!(menu.model.remote.preset(), Some(2));
+
+    menu.click(menu.control(RowId::AdaptiveBitrate, 66.0));
+    assert_eq!(menu.model.remote.bool(SettingId::ABR), Some(false));
+    menu.rest();
+    let undo = menu.state().painted.as_ref().unwrap().undo.clone();
+    assert_eq!(undo.as_deref(), Some("Volver a activado"));
+
+    // A codec the PC cannot encode refuses the press.
+    menu.open(Section::Streamers, 1);
+    let row = menu.row_of(RowId::ClipCodec);
+    assert!(touches(&menu.click(option_rect(row, 2, 3).center())).contains(&Touch::Refuse));
+    menu.click(option_rect(row, 1, 3).center());
+    assert_eq!(menu.model.remote.choice(SettingId::CLIP_CODEC), Some(1));
+}
+
+#[test]
+fn undo_from_another_theme_goes_to_the_row_it_changes() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Audio, 0);
+    menu.click(menu.control(RowId::Microphone, 66.0));
+    menu.open(Section::Settings, 2);
+    let undo = menu.state().painted.as_ref().unwrap().undo.clone();
+    assert_eq!(undo.as_deref(), Some("Deshacer Micrófono"));
+    menu.model.arpa.as_mut().unwrap().commands.undo = true;
+    menu.frame();
+    assert_eq!(menu.state().section, Section::Audio);
+    assert_eq!(menu.state().row_in_use(), Some(2));
+    assert_eq!(menu.model.remote.bool(SettingId::MIC_ENABLED), Some(false));
+}
+
+#[test]
+fn actions_wait_for_the_release_and_ask_once() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 1);
+    let calibrate = menu.control(RowId::Calibrate, 130.0);
+    menu.pointer = Some(calibrate);
+    menu.frame();
+    menu.held = true;
+    assert!(!menu.frame().body_calibrate);
+    // Sliding off before letting go does nothing.
+    menu.pointer = Some(at(400.0, 0.0));
+    menu.frame();
+    menu.held = false;
+    assert!(!menu.frame().body_calibrate);
+    let done = menu.click(calibrate);
+    assert_eq!(done.iter().filter(|a| a.body_calibrate).count(), 1);
+    let floor = menu.control(RowId::Floor, 130.0);
+    let floor = menu.click(floor);
+    assert!(floor
+        .iter()
+        .any(|a| a.body_request == Some(BodyRequest::RecenterFloor)));
+
+    menu.open(Section::Streamers, 0);
+    let save = menu.click(menu.control(RowId::SaveClip, 130.0));
+    assert!(save.iter().any(|a| a.save_clip));
+    menu.open(Section::Desktop, 0);
+    let show = menu.click(menu.control(RowId::InVr, 130.0));
+    assert!(show.iter().any(|a| a.toggle_vr_desktop && a.close));
+}
+
+#[test]
+fn pcs_connect_switch_and_refuse() {
+    let mut menu = Menu::new(session(1));
+    let button = |index: u8, menu: &Menu| menu.control(RowId::Server(index), 130.0);
+    let here = menu.click(button(0, &menu));
+    assert!(here.iter().all(|a| a.connect.is_none()));
+    assert!(touches(&here).contains(&Touch::Refuse));
+    let other = menu.click(button(1, &menu));
+    let wanted = other.iter().find_map(|a| a.connect).unwrap();
+    assert_eq!(wanted.endpoints, menu.model.connect.servers[1].endpoints);
+    let old = menu.click(button(2, &menu));
+    assert!(old.iter().all(|a| a.connect.is_none()));
+    assert_eq!(menu.view(RowId::Server(2)).sub, "Versión incompatible");
+
+    // More than five: the last row turns the page, the others stay.
+    for index in 0..4 {
+        let name = format!("PC-{index}");
+        let ip = format!("192.168.1.{}", 100 + index);
+        let version = Some(ProtocolVersion::new(0, 17));
+        menu.model.connect.servers.push(server(&name, &ip, version));
+    }
+    menu.frame();
+    menu.click(menu.control(RowId::MorePcs, 130.0));
+    menu.rest();
+    assert_eq!(menu.row_of(RowId::Server(4)), 0);
+    menu.click(menu.control(RowId::MorePcs, 130.0));
+    menu.rest();
+    assert_eq!(menu.row_of(RowId::Server(0)), 0);
+}
+
+#[test]
+fn forgetting_takes_two_presses_and_the_pad_opens_over_the_rows() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Pc, 1);
+    let pairing = menu.control(RowId::Pairing, 130.0);
+    assert!(menu.click(pairing).iter().all(|a| a.pairing.is_none()));
+    assert!(menu.click(pairing).iter().any(|a| a.pairing.is_some()));
+    menu.click(menu.control(RowId::ManualIp, 130.0));
+    menu.rest();
+    assert!(menu.page_open());
+    assert_eq!(menu.state().row_in_use(), None);
+    // The column still works, and another theme closes the pad.
+    menu.click(bubble_cell(Section::Audio.index()).center());
+    assert!(menu.model.connect.manual.is_none());
+    assert_eq!(menu.state().row_in_use(), Some(0));
+}
+
+#[test]
+fn addresses_and_codes_are_typed_on_the_pad() {
+    let key = |index: usize| pages::key_center(index);
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Pc, 1);
+    menu.click(menu.control(RowId::ManualIp, 130.0));
+    for index in [0, 9, 1] {
+        menu.click(key(index));
+    }
+    assert_eq!(menu.model.connect.manual.as_deref(), Some("1.2"));
+    let refused = menu.click(pages::button_center(1, 2));
+    assert!(refused.iter().all(|a| a.connect.is_none()));
+    assert!(menu.model.connect.manual_invalid);
+    menu.click(key(11));
+    menu.click(key(11));
+    assert!(!menu.model.connect.manual_invalid);
+    // 1 + 0.0.0.7
+    for index in [10, 9, 10, 9, 10, 9, 6] {
+        menu.click(key(index));
+    }
+    let done = menu.click(pages::button_center(1, 2));
+    let wanted = done.iter().find_map(|a| a.connect).unwrap();
+    assert_eq!(wanted.endpoints.control.ip().to_string(), "10.0.0.7");
+    assert!(menu.model.connect.manual.is_none());
+
+    let mut model = session(1);
+    model.pairing.view.phase = PairingPhase::EnterCode(None);
+    let mut menu = Menu::new(model);
+    for index in [0, 1, 2] {
+        menu.click(key(index));
+    }
+    // Three digits are not a code, and there is no dot in one.
+    let early = menu.click(pages::button_center(1, 2));
+    assert!(touches(&early).contains(&Touch::Refuse));
+    menu.click(key(9));
+    menu.click(key(3));
+    assert_eq!(menu.model.pairing.code, "1234");
+    assert!(touches(&menu.click(key(4))).contains(&Touch::Refuse));
+    let done = menu.click(pages::button_center(1, 2));
+    assert!(done.iter().any(|a| matches!(
+        a.pairing,
+        Some(crate::pairing::PairingCommand::SubmitCode(_))
+    )));
+}
+
+#[test]
+fn pairing_takes_the_place_of_the_rows_and_asks_for_attention() {
+    let mut model = session(1);
+    model.pairing.view.phase = PairingPhase::EnterCode(None);
+    model.pairing.view.stored = false;
+    let mut menu = Menu::new(model);
+    assert!(menu.page_open());
+    menu.open(Section::Audio, 0);
+    let badges = menu.state().painted.as_ref().unwrap().badges;
+    assert_eq!(badges[Section::Pc.index()], Some(true));
+    menu.model.arpa.as_mut().unwrap().commands.section = Some(Section::Pc);
+    menu.frame();
+    assert!(menu.page_open());
+}
+
+#[test]
+fn without_a_pc_every_row_stays_where_it_was() {
+    let mut connected = Menu::new(session(1));
+    let mut model = session(1);
+    model.status = MenuStatus::NotConfigured;
+    model.remote = Default::default();
+    model.connect.target = None;
+    let mut alone = Menu::new(model);
+    for section in [Section::Image, Section::Audio, Section::Streamers] {
+        for page in 0..rows::pages(&alone.model, alone.state(), section).len() {
+            connected.open(section, page);
+            alone.open(section, page);
+            let rows = |menu: &Menu| {
+                let scene = menu.state().painted.as_ref().unwrap();
+                scene
+                    .rows
+                    .iter()
+                    .map(|r| r.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(&connected), rows(&alone));
+        }
+    }
+    alone.open(Section::Audio, 0);
+    assert!(!alone.view(RowId::Volume).enabled);
+    let pressed = alone.click(alone.control(RowId::Microphone, 66.0));
+    assert!(touches(&pressed).contains(&Touch::Refuse));
+    assert!(alone.state().undo.is_none());
+    // What belongs to the headset still works.
+    alone.open(Section::Settings, 0);
+    assert!(alone.view(RowId::Brightness).enabled);
+}
+
+#[test]
+fn an_older_pc_says_which_settings_it_does_not_have() {
+    let mut model = session(1);
+    let snapshot = model.remote.settings.snapshot.as_mut().unwrap();
+    snapshot
+        .settings
+        .retain(|d| d.id != SettingId::SHARPNESS_PERCENT);
+    let menu = Menu::new(model);
+    let sharpness = menu.view(RowId::Sharpness);
+    assert!(!sharpness.enabled && sharpness.sub_warn);
+    assert_eq!(sharpness.sub, "Este PC no lo admite");
+    assert!(menu.view(RowId::Bitrate).enabled);
+}
+
+#[test]
+fn the_left_stick_goes_around_the_colors() {
+    let mut menu = Menu::new(session(1));
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        menu.model.arpa.as_mut().unwrap().commands.next_color = true;
+        let actions = menu.frame();
+        assert!(actions.appearance_changed);
+        assert_eq!(actions.touch, Some(Touch::Back));
+        seen.push(menu.model.appearance());
+    }
+    assert_eq!(seen[4], Appearance::Nacar);
+    seen.rotate_right(1);
+    assert_eq!(seen, Appearance::ARPA);
+}
+
+#[test]
+fn proportions_are_sent_once_when_let_go() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 2);
+    let row = RowId::Part(BodyPart::Neck);
+    assert_eq!(menu.view(row).sub, "Sale de tu altura");
+    let plus = menu.control(row, PLUS_X);
+    menu.pointer = Some(plus);
+    menu.frame();
+    menu.held = true;
+    let mut asked: Vec<_> = (0..80)
+        .filter_map(|_| {
+            menu.now += 0.02;
+            menu.frame().tracking
+        })
+        .collect();
+    assert!(asked.is_empty(), "{asked:?}");
+    menu.held = false;
+    asked.extend(menu.frame().tracking);
+    let [TrackingRequest::ProportionSet { part, mm, .. }] = asked[..] else {
+        panic!("{asked:?}");
+    };
+    assert!(part == BodyPart::Neck && mm > 130 && mm % 5 == 0, "{mm}");
+    // Shown at once, before the PC answers.
+    let Control::Range { value, .. } = menu.view(row).control else {
+        panic!();
+    };
+    assert_eq!(value, format!("{:.1}", f32::from(mm) / 10.0));
+    let spine = menu.view(RowId::Part(BodyPart::Spine));
+    assert!(matches!(spine.control, Control::Fact { .. }));
+}
+
+#[test]
+fn picking_slimevr_by_hand_is_said_so_it_is_not_news() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 4);
+    menu.open(Section::Tracking, 0);
+    let row = menu.row_of(RowId::Source);
+    let actions = menu.click(option_rect(row, 2, 3).center());
+    assert!(actions.iter().any(|a| a.source_picked == Some(2)));
+    menu.rest();
+    let pages = rows::pages(&menu.model, menu.state(), Section::Tracking);
+    assert_eq!(pages.len(), 7);
+    let trackers = menu.view(RowId::Trackers);
+    assert!(trackers.help.contains("Pie izq. 15 %"), "{}", trackers.help);
+}
+
+/// The regions the menu reports have to cover everything that changed: what
+/// is on the panel after using it is what a full repaint paints.
+#[test]
+fn repainting_by_region_gives_the_same_pixels_as_a_full_repaint() {
+    let mut menu = Menu::new(session(1));
+    let check = |menu: &mut Menu, what: &str| {
+        menu.settle();
+        let shown = menu.panel.canvas().pixels().to_vec();
+        menu.panel.invalidate();
+        menu.frame();
+        let full = menu.panel.canvas().pixels();
+        let wrong: Vec<_> = (0..full.len())
+            .filter(|index| full[*index] != shown[*index])
+            .map(|index| (index % PANEL_PX.0 as usize, index / PANEL_PX.0 as usize))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{what}: {:?}…",
+            &wrong[..wrong.len().min(6)]
+        );
+    };
+    let repaint_cost = |menu: &Menu| menu.panel.repaints();
+    menu.open(Section::Image, 0);
+    check(&mut menu, "a theme");
+    menu.pointer = Some(menu.control(RowId::Bitrate, PLUS_X));
+    check(&mut menu, "hover of a control in another row");
+    menu.click(menu.control(RowId::Bitrate, PLUS_X));
+    check(&mut menu, "a step, with its undo");
+    let row = menu.row_of(RowId::Quality);
+    menu.click(option_rect(row, 0, 5).center());
+    check(&mut menu, "a preset changes other rows");
+    menu.held = true;
+    menu.pointer = Some(menu.control(RowId::Bitrate, 200.0));
+    check(&mut menu, "a held drop");
+    menu.held = false;
+    menu.pointer = Some(bubble_cell(6).center());
+    check(&mut menu, "hover of a bubble");
+    menu.click(bubble_cell(4).center());
+    check(&mut menu, "Pulse");
+    for t in 90..96 {
+        sample(&mut menu.model, t as f32);
+        check(&mut menu, "a new sample");
+    }
+    menu.open(Section::Settings, 3);
+    menu.click(menu.control(RowId::Haptics, 66.0));
+    check(&mut menu, "a switch");
+    menu.model.status = MenuStatus::NotConfigured;
+    check(&mut menu, "the PC went away");
+    menu.model.arpa.as_mut().unwrap().commands.next_color = true;
+    menu.frame();
+    check(&mut menu, "another color");
+    menu.model.connect.manual = Some("10.0".to_owned());
+    menu.open(Section::Audio, 0);
+    menu.model.arpa.as_mut().unwrap().commands.section = Some(Section::Pc);
+    menu.frame();
+    menu.model.connect.manual = Some("10.0".to_owned());
+    check(&mut menu, "the number pad");
+    menu.click(pages::key_center(4));
+    check(&mut menu, "a digit");
+    menu.model.connect.manual = None;
+    alarms(&mut menu);
+    check(&mut menu, "the card of the alarms");
+    for part in [
+        Part::Hour(true),
+        Part::Hour(false),
+        Part::Minute(true),
+        Part::Minute(false),
+        Part::Day(2),
+        Part::Switch(0),
+        Part::Slot(1),
+        Part::Kind(false),
+        Part::Kind(true),
+        Part::Try,
+        Part::Try,
+        Part::Slot(0),
+        Part::Add,
+        Part::Delete,
+    ] {
+        menu.pointer = Some(part_center(&menu, part));
+        check(&mut menu, "pointing at the card");
+        menu.click(part_center(&menu, part));
+        check(&mut menu, "a press on the card");
+    }
+    menu.click(part_center(&menu, Part::Done));
+    check(&mut menu, "the card closes");
+    menu.model.night.ring = ring(2);
+    check(&mut menu, "the alarm rings");
+    menu.model.night.wall.minute_of_day += 1;
+    check(&mut menu, "a minute later");
+    menu.model.night.ring = None;
+    check(&mut menu, "the alarm stops");
+    // Direct Alarms -> Ring transition without closing Alarms first.
+    alarms(&mut menu);
+    check(&mut menu, "alarms before ring");
+    menu.model.night.ring = ring(2);
+    check(&mut menu, "alarms to ring");
+    menu.model.night.ring = None;
+    check(&mut menu, "ring ends from alarms");
+    // At rest it paints nothing.
+    menu.settle();
+    let before = repaint_cost(&menu);
+    menu.frame();
+    assert_eq!(repaint_cost(&menu), before);
+}
+
+/// Pointing at (and, on a range, pressing) any part of any row, with the
+/// focus moving: the smaller region of each selector leaves nothing unpainted.
+#[test]
+fn every_selector_repaints_all_that_its_laser_changes() {
+    every_page(|menu, section, page| {
+        let rows = menu.state().painted.as_ref().unwrap().rows.len();
+        for row in 0..rows {
+            let range = matches!(
+                menu.state().painted.as_ref().unwrap().rows[row].control,
+                Control::Range { .. }
+            );
+            for x in [-8.0, 60.0, 300.0, 508.0, 640.0] {
+                for held in [false, range] {
+                    menu.pointer = Some(at(CONTROL_X + x, row_y(row)));
+                    menu.held = held;
+                    menu.now += 0.02;
+                    menu.frame();
+                    if held {
+                        let shown_held = menu.panel.canvas().pixels().to_vec();
+                        menu.panel.invalidate();
+                        menu.frame();
+                        let full_held = menu.panel.canvas().pixels();
+                        let wrong_held = (0..full_held.len())
+                            .filter(|index| full_held[*index] != shown_held[*index])
+                            .take(4)
+                            .collect::<Vec<_>>();
+                        assert!(
+                            wrong_held.is_empty(),
+                            "{section:?} {page} row {row} x {x} held true: {wrong_held:?}"
+                        );
+                    }
+                    // Held, a step repeats for as long: let go to rest.
+                    menu.held = false;
+                    menu.settle();
+                    let shown = menu.panel.canvas().pixels().to_vec();
+                    menu.panel.invalidate();
+                    menu.frame();
+                    let full = menu.panel.canvas().pixels();
+                    let wrong = (0..full.len()).filter(|index| full[*index] != shown[*index]);
+                    let wrong = wrong.take(4).collect::<Vec<_>>();
+                    assert!(
+                        wrong.is_empty(),
+                        "{section:?} {page} row {row} x {x} held {held}: {wrong:?}"
+                    );
+                }
+            }
+        }
+        menu.rest();
+    });
+}
+
+#[test]
+fn pointing_around_repaints_a_small_part() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Audio, 0);
+    let old = menu.state().painted.clone().unwrap();
+    menu.pointer = Some(menu.control(RowId::Audio, 66.0));
+    menu.frame();
+    let new = menu.state().painted.clone().unwrap();
+    let pixels: f32 = new.changes(&old).iter().map(|r| r.w * r.h).sum();
+    let panel = (PANEL_PX.0 * PANEL_PX.1) as f32;
+    assert!(pixels > 0.0 && pixels < panel * 0.10, "{}", pixels / panel);
+}
+
+// -------------------------------------------------------------------- Sleep
+
+/// Opens the card with two alarms: every day at 07:00 and after 8 h.
+fn alarms(menu: &mut Menu) {
+    menu.model.sleep.alarms =
+        crate::sleep::SleepSettings::parse_alarms("on 07:00 1234567, off +08:00").unwrap();
+    menu.model.night.wall.minute_of_day = 23 * 60 + 30;
+    menu.open(Section::Settings, 1);
+    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.rest();
+}
+
+fn card(menu: &Menu) -> Card {
+    let scene = menu.state().painted.as_ref().unwrap();
+    scene.card.clone().expect("the card is open")
+}
+
+fn part_center(menu: &Menu, part: Part) -> Point {
+    card(menu).rect(part).center()
+}
+
+fn ring(snoozes_left: u8) -> Option<snail_sleep::RingState> {
+    Some(snail_sleep::RingState {
+        alarm_id: 1,
+        volume_percent: 40,
+        snoozes_left,
+    })
+}
+
+#[test]
+fn the_parts_of_the_card_are_large_and_do_not_overlap() {
+    let mut menu = Menu::new(session(1));
+    alarms(&mut menu);
+    let mut cards = vec![card(&menu)];
+    menu.click(part_center(&menu, Part::Slot(1)));
+    cards.push(card(&menu));
+    menu.model.night.ring = ring(1);
+    menu.frame();
+    cards.push(card(&menu));
+    for card in &cards {
+        let parts: Vec<Part> = card
+            .parts()
+            .into_iter()
+            .filter(|part| !matches!(part, Part::Sheet | Part::Outside))
+            .collect();
+        for (index, part) in parts.iter().enumerate() {
+            let rect = card.rect(*part);
+            assert_eq!(
+                rect.intersect(card.sheet()),
+                rect,
+                "{part:?} is on the card"
+            );
+            let target = card.target(*part);
+            // 3.5 cm at 1.1 m is what a hand at rest holds.
+            assert!(target.w >= 60.0 && target.h >= 60.0, "{part:?} {target:?}");
+            for other in &parts[index + 1..] {
+                // The switch is on top of its alarm.
+                if matches!((part, other), (Part::Switch(a), Part::Slot(b)) if a == b) {
+                    continue;
+                }
+                let both = target.intersect(card.target(*other));
+                assert!(both.is_empty(), "{part:?} {other:?} {both:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_texts_of_the_card_fit_in_both_languages() {
+    let mut fonts = Fonts::with_set(FontCategory::Console.set()).unwrap();
+    let mut menu = Menu::new(session(1));
+    alarms(&mut menu);
+    let open = card(&menu);
+    let mut fits = |style: TextStyle, text: &str, room: f32| {
+        let width = fonts.measure(style, text);
+        assert!(width * 0.86 <= room, "«{text}»: {width:.0} in {room:.0}");
+    };
+    use TextId as T;
+    for language in Language::ALL {
+        for (part, texts) in [
+            (
+                Part::Kind(false),
+                &[T::ArpaAlarmAtTime, T::ArpaAlarmAfter][..],
+            ),
+            (Part::Try, &[T::ArpaAlarmTry, T::ArpaAlarmStop]),
+            (Part::Delete, &[T::ArpaAlarmDelete]),
+            (Part::Done, &[T::ArpaAlarmDone]),
+        ] {
+            for text in texts {
+                let room = open.rect(part).w - 32.0;
+                fits(bold(25.0, Color::WHITE), text.text(language), room);
+            }
+        }
+        let room = open.rect(Part::Switch(0)).x - open.rect(Part::Slot(0)).x - 48.0;
+        for text in [
+            T::ArpaAlarmEveryDay,
+            T::ArpaAlarmWorkdays,
+            T::ArpaAlarmAfterSub,
+        ] {
+            fits(medium(19.0, Color::WHITE), text.text(language), room);
+        }
+        let snooze = format!("{} 9 min", T::ArpaAlarmSnooze.text(language));
+        let ring = |part| open.rect(part).w - 106.0;
+        fits(bold(32.0, Color::WHITE), &snooze, ring(Part::Snooze));
+        let off = T::ArpaAlarmOff.text(language);
+        fits(bold(32.0, Color::WHITE), off, ring(Part::Off));
+        assert_eq!(T::ArpaAlarmDays.text(language).chars().count(), 7);
+    }
+}
+
+#[test]
+fn alarms_are_added_changed_and_deleted() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 1);
+    assert_eq!(menu.view(RowId::Alarm).sub, "Ninguna puesta");
+    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.rest();
+    let text = |menu: &Menu| menu.model.sleep.alarms_text();
+    assert_eq!(text(&menu), "");
+    let actions = menu.click(part_center(&menu, Part::Add));
+    assert!(actions.iter().any(|actions| actions.sleep_changed));
+    assert_eq!(text(&menu), "on 07:00 1234567");
+    // Around midnight and around the hour, without touching the other figure.
+    for (part, expected) in [
+        (Part::Minute(false), "on 07:59 1234567"),
+        (Part::Minute(true), "on 07:00 1234567"),
+        (Part::Hour(true), "on 08:00 1234567"),
+        (Part::Day(5), "on 08:00 123457"),
+        (Part::Day(6), "on 08:00 12345"),
+        (Part::Switch(0), "off 08:00 12345"),
+        // Setting the time is wanting it to ring.
+        (Part::Hour(false), "on 07:00 12345"),
+        (Part::Kind(true), "on +08:00"),
+        (Part::Hour(true), "on +09:00"),
+        (Part::Kind(false), "on 07:00 1234567"),
+    ] {
+        menu.click(part_center(&menu, part));
+        assert_eq!(text(&menu), expected, "{part:?}");
+    }
+    // The last day stays.
+    for day in 0..7 {
+        menu.click(part_center(&menu, Part::Day(day)));
+    }
+    assert_eq!(text(&menu), "on 07:00 7");
+    menu.click(part_center(&menu, Part::Add));
+    menu.click(part_center(&menu, Part::Hour(true)));
+    assert_eq!(text(&menu), "on 07:00 7, on 08:00 1234567");
+    menu.click(part_center(&menu, Part::Slot(0)));
+    menu.click(part_center(&menu, Part::Delete));
+    assert_eq!(text(&menu), "on 08:00 1234567");
+    // Held, it keeps going.
+    menu.pointer = Some(part_center(&menu, Part::Minute(true)));
+    menu.held = true;
+    for _ in 0..120 {
+        menu.frame();
+        menu.now += 1.0 / 90.0;
+    }
+    menu.rest();
+    let minutes = crate::sleep::timer_minutes(&menu.model.sleep.alarms[0].unwrap());
+    assert!((8 * 60 + 6..8 * 60 + 20).contains(&minutes), "{minutes}");
+    menu.click(part_center(&menu, Part::Delete));
+    assert_eq!(text(&menu), "");
+    menu.click(part_center(&menu, Part::Done));
+    assert_eq!(menu.state().painted.as_ref().unwrap().card, None);
+}
+
+#[test]
+fn the_menu_behind_the_card_does_not_answer() {
+    let mut menu = Menu::new(session(1));
+    alarms(&mut menu);
+    // A bubble is outside the card: pressing there only closes it.
+    menu.click(bubble_cell(Section::Audio.index()).center());
+    assert_eq!(menu.state().section, Section::Settings);
+    assert_eq!(menu.state().painted.as_ref().unwrap().card, None);
+    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.rest();
+    // Opening the menu again does not find it open.
+    menu.model.arpa.as_mut().unwrap().opened();
+    menu.frame();
+    assert_eq!(menu.state().painted.as_ref().unwrap().card, None);
+}
+
+#[test]
+fn the_ringing_alarm_is_answered_with_the_laser_or_with_the_buttons() {
+    let mut menu = Menu::new(session(1));
+    menu.model.sleep.add_alarm();
+    menu.model.night.wall.minute_of_day = 7 * 60;
+    menu.model.night.ring = ring(2);
+    menu.rest();
+    let Card::Ring { now, snooze, left } = card(&menu) else {
+        panic!("the alarm is in front");
+    };
+    assert_eq!(
+        (now.as_str(), snooze.as_deref()),
+        ("07:00", Some("Posponer 9 min"))
+    );
+    assert_eq!(left, "Puedes posponerla 2 veces más.");
+    let asked = |actions: &[ScreenActions]| {
+        (
+            actions.iter().any(|actions| actions.alarm_snooze),
+            actions.iter().any(|actions| actions.alarm_dismiss),
+        )
+    };
+    let point = part_center(&menu, Part::Snooze);
+    assert_eq!(asked(&menu.click(point)), (true, false));
+    let point = part_center(&menu, Part::Off);
+    assert_eq!(asked(&menu.click(point)), (false, true));
+    // Beside the card nothing happens: the alarm has to be answered.
+    let beside = menu.click(at(-600.0, 400.0));
+    assert_eq!(asked(&beside), (false, false));
+    let press = |menu: &mut Menu, commands| {
+        menu.model.arpa.as_mut().unwrap().commands = commands;
+        menu.rest_pointer();
+        asked(&[menu.frame()])
+    };
+    let a = Commands {
+        undo: true,
+        ..Commands::default()
+    };
+    let b = Commands {
+        dismiss: true,
+        ..Commands::default()
+    };
+    assert_eq!(press(&mut menu, a), (true, false));
+    assert_eq!(press(&mut menu, b), (false, true));
+    // Without snoozes left only turning it off remains.
+    menu.model.night.ring = ring(0);
+    assert_eq!(press(&mut menu, a), (false, false));
+    assert_eq!(press(&mut menu, b), (false, true));
+}
+
+#[test]
+fn sleep_mode_starts_and_ends_on_its_page_and_says_what_it_will_do() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 1);
+    let actions = menu.click(menu.control(RowId::SleepMode, 100.0));
+    let asked = |actions: &[ScreenActions]| {
+        (
+            actions.iter().any(|actions| actions.sleep_toggle),
+            actions.iter().any(|actions| actions.close),
+        )
+    };
+    assert_eq!(asked(&actions), (true, true), "and gets out of the way");
+    menu.model.night.phase = snail_sleep::SleepPhase::Asleep;
+    menu.rest();
+    assert_eq!(menu.view(RowId::SleepMode).sub, "Durmiendo");
+    assert_eq!(
+        rows::badge(&menu.model, menu.state(), Section::Settings),
+        Some(false)
+    );
+    let actions = menu.click(menu.control(RowId::SleepMode, 100.0));
+    assert_eq!(asked(&actions), (true, false));
+
+    // 30 fps cap at 90 Hz is a third; at 72 Hz it is not whole.
+    assert_eq!(menu.view(RowId::SleepFps).sub, "Imágenes por segundo");
+    menu.model.display_refresh.current_hz = 72.0;
+    assert_eq!(menu.view(RowId::SleepFps).sub, "24 fps · 72 Hz");
+    let drag_to = |menu: &mut Menu, row, x: f32| {
+        menu.click(menu.control(row, x));
+        menu.rest();
+    };
+    drag_to(&mut menu, RowId::SleepFps, TRACK.1);
+    assert_eq!(menu.model.sleep.fps_cap, None);
+    drag_to(&mut menu, RowId::SleepFps, TRACK.0);
+    assert_eq!(menu.model.sleep.fps_cap.unwrap().hz(), 10);
+    drag_to(&mut menu, RowId::SleepScale, TRACK.0);
+    assert_eq!(menu.model.sleep.scale_percent, 20);
+    drag_to(&mut menu, RowId::SleepBrightness, TRACK.0);
+    assert_eq!(menu.model.sleep.brightness_percent, 1);
+    drag_to(&mut menu, RowId::SleepBrightness, PLUS_X);
+    assert_eq!(menu.model.sleep.brightness_percent, 5, "onto round values");
+
+    // The next alarm, with what is left.
+    menu.model.sleep.add_alarm();
+    menu.model.night.wall.minute_of_day = 23 * 60 + 28;
+    assert_eq!(menu.view(RowId::Alarm).sub, "07:00 · en 7 h 32 min");
+    menu.model.clock = 1;
+    assert_eq!(menu.view(RowId::Alarm).sub, "7:00 AM · en 7 h 32 min");
+
+    // A PC that does not know about sleep says so; the headset still dims.
+    let old = |settings: &mut Vec<SettingDescriptor>| {
+        settings.retain(|d| d.id != SettingId::SLEEP_FPS_CAP);
+    };
+    old(&mut menu
+        .model
+        .remote
+        .settings
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .settings);
+    let view = menu.view(RowId::SleepFps);
+    assert!(
+        view.enabled && view.help.contains("más antiguo"),
+        "{view:?}"
+    );
+}
+
+#[test]
+fn the_render_scale_goes_from_20_to_150_and_says_what_the_game_draws() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Image, 1);
+    for (x, percent, size) in [
+        (TRACK.0, 20, "320 × 358 por ojo"),
+        (TRACK.1, 150, "2400 × 2688 por ojo"),
+    ] {
+        menu.click(menu.control(RowId::RenderScale, x));
+        menu.rest();
+        let scale = menu.model.remote.u32(SettingId::RENDER_SCALE_PERCENT);
+        assert_eq!(scale, Some(percent));
+        assert_eq!(menu.view(RowId::RenderScale).sub, size);
+    }
+    // Who chooses it is the row right below.
+    menu.click(menu.control(RowId::AutoDrs, 66.0));
+    menu.rest();
+    assert!(!menu.view(RowId::RenderScale).enabled);
+}
+
+// ------------------------------------------------------------------ Preview
+
+fn linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encoded(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let v = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (v * 255.0 + 0.5) as u8
+}
+
+/// The menu over a world, blended in linear light like the headset does.
+fn composed(menu: &Menu, pigments: &[Pigment; 3], world: [f32; 3]) -> Canvas {
+    const W: usize = 1_900;
+    const H: usize = 1_120;
+    let table: Vec<f32> = (0..=255).map(|v| linear(v as f32 / 255.0)).collect();
+    let mut out = vec![world.map(linear); W * H];
+    let skin = menu.model.appearance().skin();
+    let mut lay = |canvas: &Canvas, area: Rect| {
+        let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+        for (index, slot) in out.iter_mut().enumerate() {
+            let x = (index % W) as f32 + 0.5 - 930.0 - area.x;
+            let y = (index / W) as f32 + 0.5 - 590.0 - area.y;
+            let (u, v) = (x / area.w * w - 0.5, y / area.h * h - 0.5);
+            if u < 0.0 || v < 0.0 || u >= w - 1.0 || v >= h - 1.0 {
+                continue;
+            }
+            let (fx, fy) = (u.fract(), v.fract());
+            let mut light = [0.0; 4];
+            for (dx, dy, k) in [
+                (0, 0, (1.0 - fx) * (1.0 - fy)),
+                (1, 0, fx * (1.0 - fy)),
+                (0, 1, (1.0 - fx) * fy),
+                (1, 1, fx * fy),
+            ] {
+                let pixel = canvas.pixel(u as u32 + dx, v as u32 + dy);
+                for c in 0..3 {
+                    light[c] += k * table[usize::from(pixel[c])];
+                }
+                light[3] += k * f32::from(pixel[3]) / 255.0;
+            }
+            for c in 0..3 {
+                slot[c] = light[c] + slot[c] * (1.0 - light[3]);
+            }
+        }
+    };
+    for (stroke, pigment) in Stroke::ALL.into_iter().zip(pigments) {
+        let mut area = stroke.area();
+        if stroke == Stroke::Row {
+            let Some(row) = menu.state().row_in_use() else {
+                continue;
+            };
+            area = area.translate(0.0, row_y(row));
+        }
+        lay(&pigment.paint(&skin), area);
+    }
+    let panel = menu.panel.canvas();
+    let bounds = panel.bounds();
+    lay(panel, Rect::new(-ORIGIN.x, -ORIGIN.y, bounds.w, bounds.h));
+    let mut canvas = Canvas::new(W as u32, H as u32);
+    let pixels: Vec<[u8; 4]> = out
+        .iter()
+        .map(|p| [encoded(p[0]), encoded(p[1]), encoded(p[2]), 255])
+        .collect();
+    canvas.write_region(Rect::new(0.0, 0.0, W as f32, H as f32), &pixels);
+    canvas
+}
+
+/// `SNAIL_ARPA_PREVIEW=dir cargo test -p snail-quest --lib arpa_preview`
+/// writes every page as it looks over a game, as PPM.
+#[test]
+fn arpa_preview() {
+    let Some(dir) = std::env::var_os("SNAIL_ARPA_PREVIEW") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pigments = Stroke::ALL.map(Pigment::new);
+    let write = |menu: &Menu, name: &str, day: bool| {
+        let world = if day {
+            [0.72, 0.84, 0.95]
+        } else {
+            [0.10, 0.09, 0.16]
+        };
+        let canvas = composed(menu, &pigments, world);
+        std::fs::write(
+            dir.join(format!("{name}.ppm")),
+            encode_ppm(&canvas, Color::BLACK),
+        )
+        .unwrap();
+    };
+    for source in 0..3 {
+        let mut menu = Menu::new(session(source));
+        for section in Section::ALL {
+            if source > 0 && section != Section::Tracking {
+                continue;
+            }
+            for page in 0..rows::pages(&menu.model, menu.state(), section).len() {
+                menu.open(section, page);
+                write(&menu, &format!("{section:?}{source}_{page}"), page % 2 == 1);
+            }
+        }
+    }
+    for appearance in Appearance::ARPA {
+        let mut model = session(1);
+        model.set_appearance(appearance);
+        let mut menu = Menu::new(model);
+        menu.open(Section::Image, 0);
+        menu.click(menu.control(RowId::Bitrate, PLUS_X));
+        menu.settle();
+        write(&menu, &format!("color_{}", appearance.key()), false);
+        write(&menu, &format!("color_{}_day", appearance.key()), true);
+    }
+    for appearance in Appearance::ARPA {
+        let mut model = session(1);
+        model.set_appearance(appearance);
+        let key = appearance.key();
+        let mut menu = Menu::new(model);
+        alarms(&mut menu);
+        write(&menu, &format!("alarms_{key}"), false);
+        menu.click(part_center(&menu, Part::Slot(1)));
+        menu.rest();
+        write(&menu, &format!("alarms_after_{key}"), true);
+        menu.click(part_center(&menu, Part::Done));
+        menu.model.night.wall.minute_of_day = 7 * 60;
+        menu.model.night.ring = ring(3);
+        menu.rest();
+        write(&menu, &format!("ring_{key}"), false);
+    }
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 1);
+    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.rest();
+    write(&menu, "alarms_none", false);
+    let mut model = session(1);
+    model.pairing.view.phase = PairingPhase::EnterCode(None);
+    write(&Menu::new(model), "pairing", false);
+    let mut model = session(1);
+    model.pairing.view.phase = PairingPhase::Downgrade;
+    write(&Menu::new(model), "pairing_broken", true);
+    let mut model = session(1);
+    model.connect.manual = Some("192.168".to_owned());
+    write(&Menu::new(model), "manual_ip", false);
+    let mut model = session(1);
+    model.status = MenuStatus::NotConfigured;
+    model.remote = Default::default();
+    model.connect.target = None;
+    model.connect.servers.clear();
+    let mut menu = Menu::new(model);
+    write(&menu, "alone_pc", false);
+    menu.open(Section::Image, 0);
+    write(&menu, "alone_image", false);
+}
+
+/// `cargo test --release -p snail-quest --lib arpa_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "timing; run in release with --nocapture"]
+fn arpa_cost() {
+    let mut menu = Menu::new(session(1));
+    let time = |what: &str, menu: &mut Menu, prepare: &dyn Fn(&mut Menu, usize)| {
+        let mut total = std::time::Duration::ZERO;
+        for index in 0..60 {
+            prepare(menu, index);
+            let started = Instant::now();
+            menu.frame();
+            total += started.elapsed();
+            menu.settle();
+        }
+        println!("{what}: {:.3} ms", total.as_secs_f64() * 1e3 / 60.0);
+    };
+    menu.open(Section::Image, 0);
+    time("nothing new", &mut menu, &(|_, _| {}));
+    time("all of it", &mut menu, &(|menu, _| menu.panel.invalidate()));
+    time("pointing at another row", &mut menu, &|menu, i| {
+        menu.pointer = Some(at(-300.0, row_y(i % 5)))
+    });
+    time(
+        "one step of a drop",
+        &mut menu,
+        &(|menu, i| {
+            let value = SettingValue::U32(40_000 + 1_000 * i as u32);
+            menu.model.remote.edit(SettingId::BITRATE_KBPS, value);
+        }),
+    );
+    time(
+        "another theme",
+        &mut menu,
+        &(|menu, i| {
+            let section = Section::ALL[i % 8];
+            menu.model.arpa.as_mut().unwrap().commands.section = Some(section);
+        }),
+    );
+    menu.open(Section::Pulse, 0);
+    time("a sample in Pulse", &mut menu, &|menu, i| {
+        sample(&mut menu.model, i as f32)
+    });
+    // Over the card of the alarms: opening it, editing and pointing.
+    menu.open(Section::Image, 0);
+    time("hover between rows (p95 case)", &mut menu, &|menu, i| {
+        menu.pointer = Some(menu.control(RowId::Bitrate, if i % 2 == 0 { PLUS_X } else { 200.0 }))
+    });
+    let mut menu = Menu::new(session(1));
+    alarms(&mut menu);
+    time(
+        "card: all of it",
+        &mut menu,
+        &(|menu, _| menu.panel.invalidate()),
+    );
+    time("card: pointing at a part", &mut menu, &|menu, i| {
+        let parts = [Part::Hour(true), Part::Day(2), Part::Slot(1), Part::Try];
+        menu.pointer = Some(part_center(menu, parts[i % 4]));
+    });
+    menu.rest();
+    // The frame that is timed is the one where the press lands.
+    let mut press = |what: &str, part: Part| {
+        let mut total = std::time::Duration::ZERO;
+        for _ in 0..30 {
+            menu.held = false;
+            menu.pointer = Some(part_center(&menu, part));
+            menu.settle();
+            menu.held = true;
+            menu.now += 0.02;
+            let started = Instant::now();
+            menu.frame();
+            total += started.elapsed();
+        }
+        menu.held = false;
+        menu.rest();
+        println!("{what}: {:.3} ms", total.as_secs_f64() * 1e3 / 30.0);
+    };
+    press("card: one hour step (press)", Part::Hour(true));
+    press("card: one day toggled (press)", Part::Day(2));
+    menu.model.night.ring = ring(2);
+    menu.frame();
+    menu.settle();
+    time(
+        "ring: all of it",
+        &mut menu,
+        &(|menu, _| menu.panel.invalidate()),
+    );
+    time("ring: a minute later", &mut menu, &|menu, _| {
+        menu.model.night.wall.minute_of_day += 1
+    });
+}

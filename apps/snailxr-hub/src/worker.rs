@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use snail_hub_core::autostart::{self, Env};
 use snail_hub_core::daemon::{self, Client, DaemonStatus, LogEntry, PairedHeadset};
 use snail_hub_core::paths::Paths;
 use snail_hub_core::payload::{self, Installed, Payload};
@@ -55,6 +56,10 @@ pub enum Command {
     Register,
     /// Run the PC checks now.
     Recheck,
+    /// Start the daemon with the session (`true`) or no longer (`false`).
+    Autostart(bool),
+    /// Disable the tarball install's units that would start a second server.
+    AutostartFix,
     /// Prepare the administrator steps that would fix what the checks found.
     PrepareScript,
     /// Stop everything, end the daemon and report [`Update::Gone`].
@@ -84,6 +89,8 @@ pub enum Update {
     Script(Option<Result<Prepared, String>>),
     /// Result of the PC checks.
     Report(Box<Report>),
+    /// How starting with the session stands.
+    Autostart(Box<autostart::Status>),
     /// The daemon cannot be reached.
     Lost(String),
     /// Something the user did worked (`true`) or failed, in words.
@@ -197,6 +204,7 @@ impl<W: Wake> Worker<W> {
     fn refresh_all(&mut self) {
         self.poll();
         self.recheck();
+        self.autostart(None);
         self.refresh_paired();
         if self.settings_of.0.is_none() {
             self.refresh_settings(None);
@@ -321,6 +329,43 @@ impl<W: Wake> Worker<W> {
         self.send(Update::Script(script));
     }
 
+    /// Reads how starting with the session stands. `change`: switch it on or off first.
+    fn autostart(&mut self, change: Option<bool>) {
+        let env = Env::from_process();
+        let mut result = Ok(());
+        if let Some(on) = change {
+            let done = if on {
+                autostart::enable(&RealSystem, &self.paths, &env)
+            } else {
+                autostart::disable(&RealSystem, &self.paths, &env)
+            };
+            result = done.map(drop);
+        }
+        let mut status = autostart::status(&RealSystem, &self.paths, &env);
+        // An entry written by an older version (another path, another contents) is fixed
+        // quietly: the user already asked for it.
+        if change.is_none() && status.enabled && status.stale {
+            if let Ok(fixed) = autostart::enable(&RealSystem, &self.paths, &env) {
+                status = fixed;
+            }
+        }
+        self.send(Update::Autostart(Box::new(status)));
+        if change.is_some() {
+            self.notice(result, "");
+        }
+    }
+
+    fn autostart_fix(&mut self) {
+        let env = Env::from_process();
+        let result = autostart::resolve_conflicts(&RealSystem, &self.paths, &env);
+        let status = match &result {
+            Ok(status) => status.clone(),
+            Err(_) => autostart::status(&RealSystem, &self.paths, &env),
+        };
+        self.send(Update::Autostart(Box::new(status)));
+        self.notice(result.map(drop), "");
+    }
+
     /// Returns false when the thread must end.
     fn handle(&mut self, command: Command) -> bool {
         match command {
@@ -359,7 +404,12 @@ impl<W: Wake> Worker<W> {
                 self.notice(payload::register(&self.paths), REGISTERED);
                 self.recheck();
             }
-            Command::Recheck => self.recheck(),
+            Command::Recheck => {
+                self.recheck();
+                self.autostart(None);
+            }
+            Command::Autostart(on) => self.autostart(Some(on)),
+            Command::AutostartFix => self.autostart_fix(),
             Command::PrepareScript => self.prepare_script(),
             Command::QuitDaemon => {
                 let asked = self.client.quit();
@@ -430,6 +480,7 @@ pub fn spawn<W: Wake>(
         }
         if worker.waiting {
             worker.recheck();
+            worker.autostart(None);
         } else {
             worker.refresh_all();
         }

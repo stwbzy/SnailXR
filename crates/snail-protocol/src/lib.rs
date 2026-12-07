@@ -13,6 +13,7 @@ mod codec_v14;
 mod codec_v15;
 mod codec_v16;
 mod codec_v17;
+mod codec_v18;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -49,15 +50,15 @@ pub use list::{ListItem, WireList, WireListIter};
 pub use messages::{
     AudioPacket, ChatboxText, ClientHello, ClientTelemetry, ClipCommand, ClockSyncComplete,
     ClockSyncRequest, ClockSyncResponse, DesktopLayerConfig, DesktopLayerState, DesktopLayerStatus,
-    DesktopLayerStream, DesktopOverlay, Disconnect, Envelope, HapticFeedback, HeadsetOpticsUpdate,
-    Heartbeat, HostTelemetry, KeyEvent, KeyframeRequest, MediaAction, MediaCommand, Message,
-    MotionFieldChunk, PairingChallenge, PairingResponse, PairingResult, PointerButton,
-    PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult, SettingsSnapshot,
-    SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady, StreamStart, StreamStop,
-    StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback, VideoPacket,
-    VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX, CHATBOX_FLAG_SEND_IMMEDIATELY,
-    CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA,
-    MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
+    DesktopLayerStream, DesktopOverlay, Disconnect, Envelope, HandTrackingPacket, HapticFeedback,
+    HeadsetOpticsUpdate, Heartbeat, HostTelemetry, KeyEvent, KeyframeRequest, MediaAction,
+    MediaCommand, Message, MotionFieldChunk, PairingChallenge, PairingResponse, PairingResult,
+    PointerButton, PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult,
+    SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady,
+    StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback,
+    VideoPacket, VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX,
+    CHATBOX_FLAG_SEND_IMMEDIATELY, CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON,
+    MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA, MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
 };
 pub use pairing::{PairingKind, PairingStatus};
 pub use settings::{
@@ -107,8 +108,9 @@ pub use wire::{
 };
 pub use wire::{BODY_COMMAND_LEN, BODY_MINOR, BODY_STATUS_LEN};
 pub use wire::{
-    BODY_PROPORTIONS_HEADER_LEN, PROPORTION_ENTRY_LEN, TRACKER_ENTRY_LEN, TRACKING_COMMAND_LEN,
-    TRACKING_MINOR, TRACKING_STATUS_HEADER_LEN,
+    BODY_PROPORTIONS_HEADER_LEN, HAND_JOINT_COUNT, HAND_STATE_WIRE_LEN, HAND_TRACKING_HEADER_LEN,
+    HAND_TRACKING_MINOR, MAX_HAND_TRACKING_PAYLOAD_BYTES, PROPORTION_ENTRY_LEN, TRACKER_ENTRY_LEN,
+    TRACKING_COMMAND_LEN, TRACKING_MINOR, TRACKING_STATUS_HEADER_LEN,
 };
 pub use wire::{
     CLIP_COMMAND_LEN, DESKTOP_LAYER_STATUS_LEN, HEADSET_OPTICS_LEN, MAX_CHATBOX_BYTES,

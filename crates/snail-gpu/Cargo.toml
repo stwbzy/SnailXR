@@ -11,6 +11,7 @@ libc = "0.2"
 snail-core = { path = "../snail-core" }
 snail-codec = { path = "../snail-codec" }
 snail-local-ipc = { path = "../snail-local-ipc" }
+snail-hsaa = { path = "../snail-hsaa" }
 snail-ssw = { path = "../snail-ssw" }
 snail-timing = { path = "../snail-timing" }
 

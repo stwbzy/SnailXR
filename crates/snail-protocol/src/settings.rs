@@ -121,6 +121,20 @@ impl SettingId {
     /// (`U32`, 0..=100 in steps of 5, default 0; `Live`).
     /// No capability bit: a PC that does not list it simply has no such row.
     pub const SHARPNESS_PERCENT: Self = Self(40);
+    /// Render scale while the headset's sleep mode runs, in percent (`U32`:
+    /// 0 off, else 20..=100; 1..=19 is rejected; `Live`). It only lowers the
+    /// user's own scale, is never saved and ends with the session.
+    /// No capability bit: a PC that does not list it simply has no such row.
+    pub const SLEEP_SCALE_PERCENT: Self = Self(41);
+    /// Most frames per second a VR game may render while the headset's sleep
+    /// mode runs (`U32`: 0 off, else 10..=144; 1..=9 is rejected; `Live`).
+    /// The desktop is never capped. Same rules as
+    /// [`Self::SLEEP_SCALE_PERCENT`].
+    pub const SLEEP_FPS_CAP: Self = Self(42);
+    /// Optical OpenXR hand tracking enabled (`Bool`, default on; `Live`).
+    /// Only listed after negotiating `HAND_TRACKING_V1` (`v0.18`). Controlled on
+    /// the PC (`snail-server` / `snailxr-hub`), synced to the headset.
+    pub const HAND_TRACKING: Self = Self(43);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {

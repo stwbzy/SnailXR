@@ -144,7 +144,7 @@ const PROPORTIONS_PAYLOAD: [u8; BODY_PROPORTIONS_HEADER_LEN + 2 * PROPORTION_ENT
 
 #[test]
 fn v017_constants_are_stable() {
-    assert_eq!(PROTOCOL_MINOR, TRACKING_MINOR);
+    const { assert!(PROTOCOL_MINOR >= TRACKING_MINOR) };
     assert_eq!(TRACKING_MINOR, 17);
     assert_eq!(MessageType::TrackingCommand as u8, 46);
     assert_eq!(MessageType::TrackingStatus as u8, 47);

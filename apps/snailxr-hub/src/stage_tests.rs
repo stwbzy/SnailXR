@@ -218,12 +218,15 @@ fn every_option_asks_the_server_for_its_value() {
     for design in Design::ALL {
         let mut desk = Desk::new(design, Page::Options, samples::playing(70.0, 2.0));
         assert_eq!(desk.click_at("hz", 0.6), set("refresh_hz", "90"));
-        assert_eq!(desk.click_at("codec", 0.5), set("codec", "hevc"));
-        assert_eq!(desk.click_at("codec", 0.9), set("codec", "avc"));
+        assert_eq!(desk.click_at("codec", 0.375), set("codec", "hevc"));
+        assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
+        assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
         assert_eq!(desk.click("abr"), set("abr", "off"));
         assert_eq!(desk.click("abr"), set("abr", "on"));
         assert_eq!(desk.click("audio"), set("audio", "off"));
         assert_eq!(desk.click("mic"), set("mic", "on"));
+        assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "off"));
+        assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "on"));
         assert_eq!(desk.click("background"), [Action::SaveSettings]);
         assert!(!desk.model.background_on_close);
         let asked = desk.click_at("bitrate", 0.99);
@@ -252,6 +255,113 @@ fn without_settings_the_page_says_why_and_offers_nothing_else() {
         assert!(words.contains("versión anterior"), "{words}");
         assert!(desk.stage.place("ssw").is_none());
         assert_eq!(desk.click("background"), [Action::SaveSettings]);
+    }
+}
+
+#[test]
+fn the_switch_for_starting_with_the_pc_asks_and_shows_the_answer() {
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        assert_eq!(desk.click("autostart"), [Action::Autostart(true)]);
+        // It shows the new position at once; the worker confirms in a moment.
+        assert!(desk.model.autostart.as_ref().unwrap().enabled);
+        assert_eq!(desk.click("autostart"), [Action::Autostart(false)]);
+    }
+}
+
+#[test]
+fn starting_with_the_pc_is_not_offered_before_the_setup_or_over_a_foreign_file() {
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        let mut status = samples::autostart(false);
+        status.installed = false;
+        desk.model.autostart = Some(status.clone());
+        desk.look();
+        assert!(desk.stage.place("autostart").is_none());
+        status.installed = true;
+        status.foreign = true;
+        desk.model.autostart = Some(status);
+        desk.look();
+        assert!(desk.stage.place("autostart").is_none());
+    }
+}
+
+#[test]
+fn an_older_install_that_would_start_a_second_server_can_be_turned_off() {
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        let mut status = samples::autostart(true);
+        status.conflicts = vec!["snailxr.service".into()];
+        desk.model.autostart = Some(status);
+        desk.look();
+        assert_eq!(desk.click("autostart-fix"), [Action::AutostartFix]);
+    }
+}
+
+#[test]
+fn a_desktop_with_no_autostart_gets_the_line_to_copy() {
+    use snail_hub_core::autostart::{ManualLine, Method};
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        let mut status = samples::autostart(false);
+        status.method = Method::Manual;
+        status.manual = vec![ManualLine {
+            file: Some("~/.config/sway/config".into()),
+            line: "exec snailxr-hub --daemon --idle-exit 0".into(),
+        }];
+        desk.model.autostart = Some(status);
+        let words = desk.look().words().join(" ");
+        assert!(words.contains("~/.config/sway/config"), "{words}");
+        assert_eq!(
+            desk.click("copy-autostart"),
+            [Action::CopyAutostart(
+                "exec snailxr-hub --daemon --idle-exit 0".into()
+            )]
+        );
+        assert!(desk.stage.place("autostart").is_none());
+    }
+}
+
+#[test]
+fn pc_page_with_stacked_cards_never_overflows_or_overlaps() {
+    use snail_hub_core::autostart::{manual_lines, Compositor, Method};
+    use snail_hub_core::preflight::Status;
+    for design in Design::ALL {
+        for language in Language::ALL {
+            for manual_hyprland in [true, false] {
+                let mut model = full(language, 0, Page::Pc, samples::playing(70.0, 2.0));
+                model.design = design;
+                let mut report = model.report.take().unwrap();
+                if let Some(openvr) = report.checks.iter_mut().find(|c| c.id == "openvr") {
+                    openvr.status = Status::Warn;
+                    openvr.message = "another runtime is active".into();
+                }
+                model.report = Some(report);
+                let mut status = samples::autostart(true);
+                if manual_hyprland {
+                    status.method = Method::Manual;
+                    status.enabled = false;
+                    status.manual = manual_lines(
+                        Some(Compositor::Hyprland),
+                        std::path::Path::new(
+                            "/home/test/.local/share/snailxr/current/bin/snailxr-hub",
+                        ),
+                    );
+                } else {
+                    status.conflicts = vec!["snailxr.service".into()];
+                }
+                model.autostart = Some(status);
+                let mut stage = Stage::new(0).unwrap();
+                let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
+                let what = format!("pc-stacked {design:?} {language:?} manual={manual_hyprland}");
+                if design == Design::Perla {
+                    check_texts(&mut stage, &scene, &what);
+                } else {
+                    let lens = crate::liquid::Layout::new(Design::Rocio, scene.size).lens();
+                    check_lens(&scene, lens, &what);
+                }
+            }
+        }
     }
 }
 

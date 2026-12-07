@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use snail_core::{Pose, PoseSample, PoseValidity, SessionId};
+use snail_core::{
+    CompactHandJoint, HandTrackingHand, Pose, PoseSample, PoseValidity, SessionId, HAND_JOINT_COUNT,
+};
 
 use crate::body::{decode_body, encode_body, BodySnapshot, BODY_BLOCK_LEN};
 use crate::model::{InvalidationReason, PoseUpdate};
@@ -38,6 +40,16 @@ pub const PROTOCOL_VERSION_V3: u16 = 3;
 pub const REQUEST_V3_LEN: usize = REQUEST_V2_LEN;
 /// Fixed response length for Canal A v3: the v2 response plus the body block.
 pub const RESPONSE_V3_LEN: usize = RESPONSE_V2_LEN + BODY_BLOCK_LEN;
+/// Canal A v4: v3 plus optical OpenXR hand tracking joints (`[left, right]`).
+pub const PROTOCOL_VERSION_V4: u16 = 4;
+/// Fixed request length for Canal A v4 (same layout as v2/v3).
+pub const REQUEST_V4_LEN: usize = REQUEST_V2_LEN;
+/// Serialized byte length of one [`HandTrackingHand`] in Canal A v4.
+pub const HAND_STATE_WIRE_LEN: usize = 1 + 4 + 12 + 16 + 4 + HAND_JOINT_COUNT * (3 * 2 + 4 * 2);
+/// Fixed byte length of the hand-tracking block in Canal A v4.
+pub const HAND_BLOCK_LEN: usize = 1 + 2 * HAND_STATE_WIRE_LEN;
+/// Fixed response length for Canal A v4: the v3 response plus the hand block.
+pub const RESPONSE_V4_LEN: usize = RESPONSE_V3_LEN + HAND_BLOCK_LEN;
 /// Bounded nonblocking haptic command ring capacity.
 pub const MAX_HAPTIC_COMMANDS: usize = 16;
 
@@ -187,6 +199,8 @@ pub struct LatestPoseInputSlot {
     /// `(head_history_generation, snapshot)` so `invalidate()` is lock-free and
     /// stale body snapshots are never served after an invalidation.
     body: Mutex<(u64, BodySnapshot)>,
+    /// `(head_history_generation, snapshot)` for optical OpenXR hands (Canal A v4).
+    hands: Mutex<(u64, HandPoseSnapshot)>,
 }
 
 impl LatestPoseInputSlot {
@@ -286,6 +300,49 @@ impl LatestPoseInputSlot {
         self.try_snapshot_body_unchecked()
     }
 
+    /// Replaces the optical hand-tracking block (v4). [`HandPoseSnapshot::EMPTY`] clears it.
+    pub fn try_publish_hands(&self, hands: HandPoseSnapshot) -> Result<(), SlotError> {
+        if !hands.is_well_formed() {
+            return Err(SlotError::InvalidSample);
+        }
+        let generation = self.head_history_generation.load(Ordering::Acquire);
+        let mut guard = match self.hands.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(SlotError::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(SlotError::Poisoned),
+        };
+        *guard = (generation, hands);
+        Ok(())
+    }
+
+    fn try_snapshot_hands_unchecked(&self) -> Result<HandPoseSnapshot, SlotError> {
+        let generation = self.head_history_generation.load(Ordering::Acquire);
+        match self.hands.try_lock() {
+            Ok(guard) => {
+                if guard.0 == generation
+                    && self.head_history_generation.load(Ordering::Acquire) == generation
+                {
+                    Ok(guard.1)
+                } else {
+                    Ok(HandPoseSnapshot::EMPTY)
+                }
+            }
+            Err(TryLockError::WouldBlock) => Err(SlotError::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(SlotError::Poisoned),
+        }
+    }
+
+    /// Current optical hand-tracking block; empty while the head slot holds no sample.
+    pub fn try_snapshot_hands(&self) -> Result<HandPoseSnapshot, SlotError> {
+        if matches!(
+            self.head.try_snapshot()?,
+            SlotSnapshot::Empty | SlotSnapshot::Invalidated(_)
+        ) {
+            return Ok(HandPoseSnapshot::EMPTY);
+        }
+        self.try_snapshot_hands_unchecked()
+    }
+
     pub fn invalidate(&self, reason: InvalidationReason) {
         self.head.invalidate(reason);
         let next_gen = self.head_history_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -294,6 +351,9 @@ impl LatestPoseInputSlot {
         }
         if let Ok(mut guard) = self.body.try_lock() {
             *guard = (next_gen, BodySnapshot::EMPTY);
+        }
+        if let Ok(mut guard) = self.hands.try_lock() {
+            *guard = (next_gen, HandPoseSnapshot::EMPTY);
         }
     }
 
@@ -348,6 +408,38 @@ pub struct PoseV3Reply {
     pub body: BodySnapshot,
 }
 
+/// Optical OpenXR hand tracking snapshot carried by Canal A v4 (`[left, right]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandPoseSnapshot {
+    pub hands: [Option<HandTrackingHand>; 2],
+}
+
+impl HandPoseSnapshot {
+    pub const EMPTY: Self = Self {
+        hands: [None, None],
+    };
+
+    pub fn is_well_formed(&self) -> bool {
+        self.hands
+            .iter()
+            .flatten()
+            .all(HandTrackingHand::is_well_formed)
+    }
+}
+
+impl Default for HandPoseSnapshot {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Complete Canal A v4 reply: the v3 reply plus optical OpenXR hands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseV4Reply {
+    pub v3: PoseV3Reply,
+    pub hands: HandPoseSnapshot,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PoseV2RequestKind {
     GetLatest(PoseCursor),
@@ -388,7 +480,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V2,
             timeout,
         )
-        .map(|reply| reply.v2)
+        .map(|reply| reply.v3.v2)
     }
 
     /// v3 request: like [`Self::request_latest_timeout`] plus the body block.
@@ -400,6 +492,20 @@ impl PoseV2Client {
         self.exchange(
             PoseV2RequestKind::GetLatest(cursor),
             PROTOCOL_VERSION_V3,
+            timeout,
+        )
+        .map(|reply| reply.v3)
+    }
+
+    /// v4 request: like [`Self::request_latest_v3_timeout`] plus optical hands.
+    pub fn request_latest_v4_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        timeout: Duration,
+    ) -> io::Result<PoseV4Reply> {
+        self.exchange(
+            PoseV2RequestKind::GetLatest(cursor),
+            PROTOCOL_VERSION_V4,
             timeout,
         )
     }
@@ -421,7 +527,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V2,
             timeout,
         )
-        .map(|reply| reply.v2)
+        .map(|reply| reply.v3.v2)
     }
 
     /// v3 haptic request: queues `cmd` and returns the latest state with the body.
@@ -442,6 +548,27 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V3,
             timeout,
         )
+        .map(|reply| reply.v3)
+    }
+
+    /// v4 haptic request: queues `cmd` and returns the latest state with body and hands.
+    pub fn send_haptic_v4_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        cmd: HapticPulseCmd,
+        timeout: Duration,
+    ) -> io::Result<PoseV4Reply> {
+        if !cmd.is_well_formed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed haptic command",
+            ));
+        }
+        self.exchange(
+            PoseV2RequestKind::SendHaptic { cursor, cmd },
+            PROTOCOL_VERSION_V4,
+            timeout,
+        )
     }
 
     fn exchange(
@@ -449,7 +576,7 @@ impl PoseV2Client {
         request: PoseV2RequestKind,
         version: u16,
         timeout: Duration,
-    ) -> io::Result<PoseV3Reply> {
+    ) -> io::Result<PoseV4Reply> {
         if timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -462,11 +589,11 @@ impl PoseV2Client {
         let encoded = encode_request(request, version);
         let result = (|| {
             write_fixed(&mut self.stream, &encoded, started, Some(timeout))?;
-            let mut response = [0; RESPONSE_V3_LEN];
-            let len = if version == PROTOCOL_VERSION_V3 {
-                RESPONSE_V3_LEN
-            } else {
-                RESPONSE_V2_LEN
+            let mut response = [0; RESPONSE_V4_LEN];
+            let len = match version {
+                PROTOCOL_VERSION_V4 => RESPONSE_V4_LEN,
+                PROTOCOL_VERSION_V3 => RESPONSE_V3_LEN,
+                _ => RESPONSE_V2_LEN,
             };
             read_fixed(
                 &mut self.stream,
@@ -558,8 +685,53 @@ pub fn serve_v2_connection_until(
             Err(SlotError::InvalidSample) => unreachable!(),
         };
 
-        let mut encoded = [0; RESPONSE_V3_LEN];
-        let len = if version == PROTOCOL_VERSION_V3 {
+        let mut encoded = [0; RESPONSE_V4_LEN];
+        let len = if version == PROTOCOL_VERSION_V4 {
+            let (head_state_out, controllers_out, body, hands) = match head_state {
+                PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => {
+                    match (
+                        slot.try_snapshot_body_unchecked(),
+                        slot.try_snapshot_hands_unchecked(),
+                    ) {
+                        (Ok(body), Ok(hands)) => (head_state, controllers, body, hands),
+                        (Err(SlotError::Busy | SlotError::Poisoned), _)
+                        | (_, Err(SlotError::Busy | SlotError::Poisoned)) => {
+                            report.busy = report.busy.saturating_add(1);
+                            (
+                                PoseReplyState::Busy,
+                                [TouchPlusControllerState::DISCONNECTED; 2],
+                                BodySnapshot::EMPTY,
+                                HandPoseSnapshot::EMPTY,
+                            )
+                        }
+                        (Err(SlotError::InvalidSample), _) | (_, Err(SlotError::InvalidSample)) => {
+                            unreachable!()
+                        }
+                    }
+                }
+                PoseReplyState::NoSample
+                | PoseReplyState::Invalidated(_)
+                | PoseReplyState::Busy => (
+                    head_state,
+                    controllers,
+                    BodySnapshot::EMPTY,
+                    HandPoseSnapshot::EMPTY,
+                ),
+            };
+            let v3 = PoseV3Reply {
+                v2: PoseV2Reply {
+                    head: PoseReply {
+                        server_epoch,
+                        state: head_state_out,
+                    },
+                    left: controllers_out[0],
+                    right: controllers_out[1],
+                },
+                body,
+            };
+            encode_v4_response(&mut encoded, PoseV4Reply { v3, hands });
+            RESPONSE_V4_LEN
+        } else if version == PROTOCOL_VERSION_V3 {
             let (head_state_out, controllers_out, body) = match head_state {
                 PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => {
                     match slot.try_snapshot_body_unchecked() {
@@ -587,7 +759,12 @@ pub fn serve_v2_connection_until(
                 left: controllers_out[0],
                 right: controllers_out[1],
             };
-            encode_v3_response(&mut encoded, PoseV3Reply { v2, body });
+            encode_v3_response(
+                (&mut encoded[..RESPONSE_V3_LEN])
+                    .try_into()
+                    .expect("RESPONSE_V3_LEN slice"),
+                PoseV3Reply { v2, body },
+            );
             RESPONSE_V3_LEN
         } else {
             let v2 = PoseV2Reply {
@@ -642,7 +819,10 @@ fn encode_request(request: PoseV2RequestKind, version: u16) -> [u8; REQUEST_V2_L
 fn decode_request(bytes: &[u8; REQUEST_V2_LEN]) -> io::Result<(PoseV2RequestKind, u16)> {
     let version = get_u16(bytes, 4);
     if &bytes[..4] != MAGIC
-        || !matches!(version, PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3)
+        || !matches!(
+            version,
+            PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3 | PROTOCOL_VERSION_V4
+        )
         || usize::from(get_u16(bytes, 6)) != REQUEST_V2_LEN
         || !is_zero(&bytes[9..12])
     {
@@ -701,12 +881,123 @@ fn encode_v3_response(dst: &mut [u8; RESPONSE_V3_LEN], reply: PoseV3Reply) {
     encode_body(&mut dst[RESPONSE_V2_LEN..], &reply.body);
 }
 
-/// Decodes a v2 (`RESPONSE_V2_LEN` bytes) or v3 (`RESPONSE_V3_LEN`) response.
-fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV3Reply> {
-    let total = if version == PROTOCOL_VERSION_V3 {
-        RESPONSE_V3_LEN
-    } else {
-        RESPONSE_V2_LEN
+/// The v3 layout with the v4 version/length in the prefix, then the optical hand block.
+fn encode_v4_response(dst: &mut [u8; RESPONSE_V4_LEN], reply: PoseV4Reply) {
+    let prefix = encode_response_with_version(
+        reply.v3.v2.head,
+        PROTOCOL_VERSION_V4,
+        RESPONSE_V4_LEN as u16,
+    );
+    dst[..RESPONSE_LEN].copy_from_slice(&prefix);
+    encode_controller(
+        &mut dst[RESPONSE_LEN..RESPONSE_LEN + CONTROLLER_WIRE_LEN],
+        reply.v3.v2.left,
+    );
+    encode_controller(
+        &mut dst[RESPONSE_LEN + CONTROLLER_WIRE_LEN..RESPONSE_V2_LEN],
+        reply.v3.v2.right,
+    );
+    encode_body(&mut dst[RESPONSE_V2_LEN..RESPONSE_V3_LEN], &reply.v3.body);
+    encode_hands(&mut dst[RESPONSE_V3_LEN..], &reply.hands);
+}
+
+fn encode_hands(dst: &mut [u8], snapshot: &HandPoseSnapshot) {
+    dst.fill(0);
+    let mask = u8::from(snapshot.hands[0].is_some()) | (u8::from(snapshot.hands[1].is_some()) << 1);
+    dst[0] = mask;
+    for (slot_idx, hand) in snapshot.hands.iter().enumerate() {
+        let Some(hand) = hand else {
+            continue;
+        };
+        let off = 1 + slot_idx * HAND_STATE_WIRE_LEN;
+        let out = &mut dst[off..off + HAND_STATE_WIRE_LEN];
+        out[0] = hand.flags;
+        out[1..5].copy_from_slice(&hand.pinch_strength);
+        for (i, v) in hand.wrist_position.iter().enumerate() {
+            put_u32(out, 5 + i * 4, v.to_bits());
+        }
+        for (i, v) in hand.wrist_orientation.iter().enumerate() {
+            put_u32(out, 17 + i * 4, v.to_bits());
+        }
+        put_u32(out, 33, hand.valid_joint_mask);
+        for (j, joint) in hand.joints.iter().enumerate() {
+            let joff = 37 + j * 14;
+            for (k, c) in joint.rel_pos_tenth_mm.iter().enumerate() {
+                put_u16(out, joff + k * 2, *c as u16);
+            }
+            for (k, q) in joint.local_orient_q15.iter().enumerate() {
+                put_u16(out, joff + 6 + k * 2, *q as u16);
+            }
+        }
+    }
+}
+
+fn decode_hands(src: &[u8]) -> io::Result<HandPoseSnapshot> {
+    if src.len() != HAND_BLOCK_LEN {
+        return Err(invalid_data("invalid hand tracking IPC block length"));
+    }
+    let mask = src[0];
+    if mask > 0x03 {
+        return Err(invalid_data("invalid hand tracking IPC mask"));
+    }
+    let mut hands = [None, None];
+    for (slot_idx, slot) in hands.iter_mut().enumerate() {
+        if (mask & (1 << slot_idx)) == 0 {
+            continue;
+        }
+        let off = 1 + slot_idx * HAND_STATE_WIRE_LEN;
+        let inp = &src[off..off + HAND_STATE_WIRE_LEN];
+        let flags = inp[0];
+        let pinch_strength = [inp[1], inp[2], inp[3], inp[4]];
+        let wrist_position = [
+            f32::from_bits(get_u32(inp, 5)),
+            f32::from_bits(get_u32(inp, 9)),
+            f32::from_bits(get_u32(inp, 13)),
+        ];
+        let wrist_orientation = [
+            f32::from_bits(get_u32(inp, 17)),
+            f32::from_bits(get_u32(inp, 21)),
+            f32::from_bits(get_u32(inp, 25)),
+            f32::from_bits(get_u32(inp, 29)),
+        ];
+        let valid_joint_mask = get_u32(inp, 33);
+        let mut joints = [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT];
+        for (j, joint) in joints.iter_mut().enumerate() {
+            let joff = 37 + j * 14;
+            joint.rel_pos_tenth_mm = [
+                get_u16(inp, joff) as i16,
+                get_u16(inp, joff + 2) as i16,
+                get_u16(inp, joff + 4) as i16,
+            ];
+            joint.local_orient_q15 = [
+                get_u16(inp, joff + 6) as i16,
+                get_u16(inp, joff + 8) as i16,
+                get_u16(inp, joff + 10) as i16,
+                get_u16(inp, joff + 12) as i16,
+            ];
+        }
+        let hand = HandTrackingHand {
+            flags,
+            pinch_strength,
+            wrist_position,
+            wrist_orientation,
+            valid_joint_mask,
+            joints,
+        };
+        if !hand.is_well_formed() {
+            return Err(invalid_data("invalid hand tracking IPC sample"));
+        }
+        *slot = Some(hand);
+    }
+    Ok(HandPoseSnapshot { hands })
+}
+
+/// Decodes a v2 (`RESPONSE_V2_LEN`), v3 (`RESPONSE_V3_LEN`), or v4 (`RESPONSE_V4_LEN`) response.
+fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV4Reply> {
+    let total = match version {
+        PROTOCOL_VERSION_V4 => RESPONSE_V4_LEN,
+        PROTOCOL_VERSION_V3 => RESPONSE_V3_LEN,
+        _ => RESPONSE_V2_LEN,
     };
     if bytes.len() != total {
         return Err(invalid_data("pose IPC response has the wrong length"));
@@ -714,14 +1005,22 @@ fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV3Reply> {
     let head = decode_response_prefix(bytes, version, total)?;
     let left = decode_controller(&bytes[RESPONSE_LEN..RESPONSE_LEN + CONTROLLER_WIRE_LEN])?;
     let right = decode_controller(&bytes[RESPONSE_LEN + CONTROLLER_WIRE_LEN..RESPONSE_V2_LEN])?;
-    let body = if version == PROTOCOL_VERSION_V3 {
-        decode_body(&bytes[RESPONSE_V2_LEN..])?
+    let body = if version >= PROTOCOL_VERSION_V3 {
+        decode_body(&bytes[RESPONSE_V2_LEN..RESPONSE_V3_LEN])?
     } else {
         BodySnapshot::EMPTY
     };
-    Ok(PoseV3Reply {
-        v2: PoseV2Reply { head, left, right },
-        body,
+    let hands = if version == PROTOCOL_VERSION_V4 {
+        decode_hands(&bytes[RESPONSE_V3_LEN..RESPONSE_V4_LEN])?
+    } else {
+        HandPoseSnapshot::EMPTY
+    };
+    Ok(PoseV4Reply {
+        v3: PoseV3Reply {
+            v2: PoseV2Reply { head, left, right },
+            body,
+        },
+        hands,
     })
 }
 
@@ -1111,7 +1410,7 @@ mod tests {
 
     #[test]
     fn unknown_request_versions_are_rejected() {
-        for version in [1, 4, 0xffff] {
+        for version in [1, 5, 0xffff] {
             let mut req = encode_request(
                 PoseV2RequestKind::GetLatest(PoseCursor::EMPTY),
                 PROTOCOL_VERSION_V2,
@@ -1184,5 +1483,42 @@ mod tests {
         drop(client);
         let report = srv.join().unwrap().unwrap();
         assert_eq!(report.busy, 1);
+    }
+
+    #[test]
+    fn v4_round_trips_hands_and_clears_on_invalidate() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(19);
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+        let mut left = HandTrackingHand {
+            flags: snail_core::HAND_FLAG_TRACKED | snail_core::HAND_FLAG_PINCH_VALID,
+            pinch_strength: [240, 20, 0, 0],
+            wrist_position: [-0.2, 1.1, -0.3],
+            valid_joint_mask: snail_core::HAND_ALL_JOINTS_MASK,
+            ..Default::default()
+        };
+        left.joints[5] =
+            CompactHandJoint::encode([0.04, 0.01, -0.09], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        slot.try_publish_hands(HandPoseSnapshot {
+            hands: [Some(left), None],
+        })
+        .unwrap();
+
+        let (mut client, srv) = spawn_server(slot.clone(), epoch);
+        let reply = client
+            .request_latest_v4_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(reply.hands.hands[0], Some(left));
+        assert_eq!(reply.hands.hands[1], None);
+
+        slot.invalidate(InvalidationReason::SessionEnded);
+        slot.try_publish_head(sample_head_update(2)).unwrap();
+        let cleared = client
+            .request_latest_v4_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(cleared.hands, HandPoseSnapshot::EMPTY);
+
+        drop(client);
+        srv.join().unwrap().unwrap();
     }
 }

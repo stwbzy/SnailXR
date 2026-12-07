@@ -225,6 +225,9 @@ pub struct TrackingReceiver {
     /// Newest `DesktopOverlay` (`DESKTOP_OVERLAY_V1`), until the network thread takes it.
     pending_desktop_overlay: Option<snail_protocol::DesktopOverlay>,
     last_desktop_overlay_sequence: Option<Sequence>,
+    /// Newest `HandTracking` (`HAND_TRACKING_V1`), until the network thread consumes it.
+    pending_hand_tracking: Option<snail_protocol::HandTrackingPacket>,
+    last_hand_tracking_sequence: Option<Sequence>,
     report: SessionReport,
 }
 
@@ -311,6 +314,8 @@ impl TrackingReceiver {
             pending_uplink_mic_frames: VecDeque::with_capacity(16),
             pending_desktop_overlay: None,
             last_desktop_overlay_sequence: None,
+            pending_hand_tracking: None,
+            last_hand_tracking_sequence: None,
             report,
         })
     }
@@ -473,6 +478,22 @@ impl TrackingReceiver {
                 }
                 DatagramOutcome::Accepted(Channel::Telemetry)
             }
+            Message::HandTracking(hands)
+                if capability_negotiated(
+                    self.version,
+                    self.negotiated_features,
+                    CapabilityFlags::HAND_TRACKING_V1,
+                ) =>
+            {
+                let newer = self
+                    .last_hand_tracking_sequence
+                    .is_none_or(|last| hands.sequence.is_newer_than(last));
+                if newer {
+                    self.last_hand_tracking_sequence = Some(hands.sequence);
+                    self.pending_hand_tracking = Some(hands);
+                }
+                DatagramOutcome::Accepted(Channel::Telemetry)
+            }
             _ => return Ok(self.reject()),
         };
 
@@ -561,6 +582,11 @@ impl TrackingReceiver {
     /// Consumes the newest validated `DesktopOverlay` (`DESKTOP_OVERLAY_V1`), if any.
     pub fn take_desktop_overlay(&mut self) -> Option<snail_protocol::DesktopOverlay> {
         self.pending_desktop_overlay.take()
+    }
+
+    /// Consumes the newest validated `HandTrackingPacket` (`HAND_TRACKING_V1`), if any.
+    pub fn take_hand_tracking(&mut self) -> Option<snail_protocol::HandTrackingPacket> {
+        self.pending_hand_tracking.take()
     }
 
     pub const fn realtime_peer(&self) -> Option<SocketAddr> {

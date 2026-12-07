@@ -414,13 +414,16 @@ vr_methods! {
     }
 
     fn GetSkeletalTrackingLevel(
-        _state: &VrClientState,
-        _action: VRActionHandle_t,
+        state: &VrClientState,
+        action: VRActionHandle_t,
         pSkeletalTrackingLevel: *mut EVRSkeletalTrackingLevel
     ) -> EVRInputError {
         if !pSkeletalTrackingLevel.is_null() {
+            let level = state
+                .read_skeletal_tracking_level(action)
+                .unwrap_or(VRSkeletalTracking_Estimated);
             // SAFETY: writable tracking level output.
-            unsafe { *pSkeletalTrackingLevel = VRSkeletalTracking_Estimated };
+            unsafe { *pSkeletalTrackingLevel = level };
         }
         VRInputError_None
     }
@@ -1226,7 +1229,11 @@ mod tests {
         // Grip origin maps to `button_grip` to match the Touch Plus render model component.
         let mut grip_origin = 0_u64;
         assert_eq!(
-            GetInputSourceHandle(&state, c"/user/hand/left/input/grip".as_ptr(), &mut grip_origin),
+            GetInputSourceHandle(
+                &state,
+                c"/user/hand/left/input/grip".as_ptr(),
+                &mut grip_origin
+            ),
             VRInputError_None
         );
         let mut grip_info = InputOriginInfo_t {

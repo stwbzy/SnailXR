@@ -41,7 +41,7 @@ layout(push_constant) uniform Params {
     uint right_linear;    // 1 if sampler returns linear values that need sRGB OETF
     uvec2 left_tex_size;  // [width, height] of registered left VkImage
     uvec2 right_tex_size; // [width, height] of registered right VkImage
-    uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1
+    uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1, 5=hsaa_confidence_CAS
     float sharpness;      // 0.0 .. 1.0 CAS sharpening strength (unused by SGSR)
     vec4 cursor_rect;     // desktop mode / overlay: cursor [uMin, vMin, uMax, vMax] in source UV
     uint cursor_enabled;  // 0 = disabled, 1..=10 = extra_textures[cursor_enabled - 1]
@@ -150,6 +150,42 @@ vec3 sample_eye_filtered(
     vec2 uv_hi,
     uint need_oetf
 ) {
+    if (pc.filter_mode == 5u) {
+        if (pc.sharpness <= 0.001) {
+            return sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
+        }
+        vec2 clamped = clamp(src_uv, uv_lo, uv_hi);
+        vec4 raw_c = is_right ? texture(tex_right, clamped) : texture(tex_left, clamped);
+        vec3 c = to_srgb(raw_c.rgb, need_oetf);
+        // HSAA stores accumulated weight in .a; ramp sharpening only once settled.
+        float sharp = clamp(pc.sharpness * smoothstep(1.5, 4.5, raw_c.a), 0.0, 1.0);
+        if (sharp <= 0.001) {
+            return c;
+        }
+        vec2 texel = vec2(1.0) / tex_dim;
+        vec3 n = sample_eye_bilinear(is_right, src_uv + vec2(0.0, -texel.y), uv_lo, uv_hi, need_oetf);
+        vec3 s = sample_eye_bilinear(is_right, src_uv + vec2(0.0,  texel.y), uv_lo, uv_hi, need_oetf);
+        vec3 w = sample_eye_bilinear(is_right, src_uv + vec2(-texel.x, 0.0), uv_lo, uv_hi, need_oetf);
+        vec3 e = sample_eye_bilinear(is_right, src_uv + vec2( texel.x, 0.0), uv_lo, uv_hi, need_oetf);
+
+        float lc = luma_approx(c);
+        float ln = luma_approx(n);
+        float ls = luma_approx(s);
+        float lw = luma_approx(w);
+        float le = luma_approx(e);
+
+        float min_l = min(lc, min(min(ln, ls), min(lw, le)));
+        float max_l = max(lc, max(max(ln, ls), max(lw, le)));
+        float dist = min(min_l, 1.0 - max_l);
+        float amp = sqrt(clamp(dist / max(max_l, 1.0e-5), 0.0, 1.0));
+        float peak = -1.0 / (8.0 - 3.0 * sharp);
+        float weight = amp * peak;
+
+        vec3 min_c = min(c, min(min(n, s), min(w, e)));
+        vec3 max_c = max(c, max(max(n, s), max(w, e)));
+        vec3 sharpened = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
+        return clamp(sharpened, min_c, max_c);
+    }
     if (pc.filter_mode == 4u && tex_dim.x >= 4.0 && tex_dim.y >= 4.0) {
         return sample_eye_sgsr(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
     }

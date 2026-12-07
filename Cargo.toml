@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 # The desktop app has third-party dependencies (ADR-0014) and its own lockfile.
-exclude = ["apps/snailxr-hub"]
+# tools/hsaa-shader builds the HSAA GPU kernel with rust-gpu on a pinned nightly.
+exclude = ["apps/snailxr-hub", "tools/hsaa-shader"]
 members = [
     "crates/snail-audio",
     "crates/snail-body",
@@ -19,9 +20,12 @@ members = [
     "crates/snail-timing",
     "crates/snail-telemetry",
     "crates/snail-runtime",
+    "crates/snail-sleep",
     "crates/snail-transport",
     "crates/snail-ui",
     "crates/snail-ssw",
+    "crates/snail-hsaa",
+    "crates/snail-hsaa-kernel",
     "crates/snail-vrclient",
     "apps/snail-capture",
     "apps/snail-server",
@@ -33,6 +37,7 @@ members = [
     "labs/openvr-abi-lab",
     "labs/timing-lab",
     "labs/ssw-lab",
+    "labs/hsaa-lab",
     "labs/headset-sim",
 ]
 
@@ -44,3 +49,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Painting in software without optimizing takes seconds per picture: the tests
+# of the menu wait for them, and a debug APK too.
+[profile.dev.package.snail-ui]
+opt-level = 2

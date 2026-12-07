@@ -274,7 +274,7 @@ pub(crate) fn part_text(part: BodyPart) -> TextId {
     }
 }
 
-fn place_text(place: u8) -> TextId {
+pub(crate) fn place_text(place: u8) -> TextId {
     use tracker_place as t;
     match place {
         t::HEAD => TextId::PlaceHead,

@@ -4,7 +4,7 @@ use snail_gpu::ResampleQuality;
 
 use super::settings::{
     ApplyClass, CodecPreference, RejectReason, ServerSettings, SettingChange, SettingKey,
-    SettingRange, SettingsSnapshot, SswEstimator,
+    SettingRange, SettingValue, SettingsSnapshot, SswEstimator,
 };
 use crate::ssw_send::SswMode;
 
@@ -41,6 +41,11 @@ pub trait StreamControl {
     /// SSW mode and motion-field budget (settings 15 and 16), read by the
     /// frame thread on its next frame.
     fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String>;
+    /// Frame cap of VR games (setting 42); `None` lifts it.
+    fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
+        let _ = fps;
+        Ok(())
+    }
     /// Bidirectional audio and microphone configuration (settings 18..=21).
     fn set_audio(
         &mut self,
@@ -86,6 +91,12 @@ pub trait StreamControl {
     /// Controller tracking-loss safeguards (setting 37, MB-4), read by the
     /// pose sink on its next publish.
     fn set_controller_safeguards(&mut self, enabled: bool) -> Result<(), String> {
+        let _ = enabled;
+        Ok(())
+    }
+    /// Optical hand tracking (setting 43), read by the pose sink on its next
+    /// publish and pushed to the headset over control settings sync.
+    fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
         let _ = enabled;
         Ok(())
     }
@@ -202,6 +213,20 @@ impl ControlApplier {
         table
     }
 
+    /// The headset's session ended or another begins: what its sleep mode
+    /// asked for goes with it. Returns lines for the operator log.
+    pub fn end_sleep(&mut self, stream: &mut impl StreamControl) -> Vec<String> {
+        let changes: Vec<SettingChange> = SettingKey::ALL
+            .into_iter()
+            .filter(|key| key.session_only() && self.settings.value(*key) != SettingValue::U32(0))
+            .map(|key| SettingChange::new(key, SettingValue::U32(0)))
+            .collect();
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        self.apply(&changes, stream).messages
+    }
+
     /// Validates the whole batch, then applies what is valid in a fixed
     /// order: stream restart (eye size, refresh, plus bitrate if present),
     /// bitrate, resampling, DRS bounds, manual scale, Auto-DRS, ABR, codec.
@@ -304,6 +329,20 @@ impl ControlApplier {
             }
         };
 
+        // A sleeping headset keeps its scale whatever else changes it.
+        let scale_moves = [
+            SettingKey::EyeWidth,
+            SettingKey::EyeHeight,
+            SettingKey::RefreshHz,
+            SettingKey::Codec,
+            SettingKey::DrsMinPercent,
+            SettingKey::DrsMaxPercent,
+            SettingKey::RenderScalePercent,
+            SettingKey::AutoDrs,
+        ]
+        .iter()
+        .any(|&key| accepted(key, &outcomes).is_some());
+
         let mut current = self.settings;
         let restart_keys = [
             SettingKey::EyeWidth,
@@ -388,9 +427,6 @@ impl ControlApplier {
                 .set_drs_bounds(proposed.drs_min_mille(), proposed.drs_max_mille())
                 .map(|()| SettingOutcome::Applied);
             finish(&bounds, result, &mut outcomes, &mut current);
-            current.render_scale_percent = current
-                .render_scale_percent
-                .clamp(current.drs_min_percent, current.drs_max_percent);
         }
         if accepted(SettingKey::RenderScalePercent, &outcomes).is_some() {
             let result = stream
@@ -412,6 +448,38 @@ impl ControlApplier {
                 .set_auto_drs(proposed.auto_drs)
                 .map(|()| SettingOutcome::Applied);
             finish(&[SettingKey::AutoDrs], result, &mut outcomes, &mut current);
+        }
+        let sleep_changes = accepted(SettingKey::SleepScalePercent, &outcomes).is_some();
+        if sleep_changes || (scale_moves && current.sleep_scale_percent != 0) {
+            let mut wanted = current;
+            wanted.sleep_scale_percent = proposed.sleep_scale_percent;
+            let result = match wanted.sleep_scale_mille() {
+                Some(mille) => stream.set_manual_scale(mille),
+                // Back to what the user had, Auto-DRS included.
+                None => stream
+                    .set_manual_scale(wanted.render_scale_mille())
+                    .and_then(|()| match wanted.auto_drs {
+                        true => stream.set_auto_drs(true),
+                        false => Ok(()),
+                    }),
+            };
+            finish(
+                &[SettingKey::SleepScalePercent],
+                result.map(|()| SettingOutcome::Applied),
+                &mut outcomes,
+                &mut current,
+            );
+        }
+        if accepted(SettingKey::SleepFpsCap, &outcomes).is_some() {
+            let result = stream
+                .set_vr_fps_cap((proposed.sleep_fps_cap != 0).then_some(proposed.sleep_fps_cap))
+                .map(|()| SettingOutcome::Applied);
+            finish(
+                &[SettingKey::SleepFpsCap],
+                result,
+                &mut outcomes,
+                &mut current,
+            );
         }
         if accepted(SettingKey::Abr, &outcomes).is_some() {
             let result = stream
@@ -518,6 +586,18 @@ impl ControlApplier {
             );
         }
 
+        if accepted(SettingKey::HandTracking, &outcomes).is_some() {
+            let result = stream
+                .set_hand_tracking(proposed.hand_tracking)
+                .map(|()| SettingOutcome::Applied);
+            finish(
+                &[SettingKey::HandTracking],
+                result,
+                &mut outcomes,
+                &mut current,
+            );
+        }
+
         // Read by the main loop's physical tracker detector: nothing to apply.
         finish(
             &[SettingKey::BodyAutoReal],
@@ -597,7 +677,7 @@ fn position(batch: &[SettingChange], key: SettingKey) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::settings::{CodecPreference, SettingValue};
+    use super::super::settings::CodecPreference;
     use super::*;
 
     /// Records calls; fails the ones listed in `fail`.
@@ -654,6 +734,9 @@ mod tests {
         fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String> {
             self.call("ssw", format!("{} {budget_kbps}", mode.name()))
         }
+        fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
+            self.call("cap", fps.map_or("off".to_owned(), |fps| fps.to_string()))
+        }
         fn set_audio(
             &mut self,
             audio_enabled: bool,
@@ -668,6 +751,9 @@ mod tests {
         }
         fn set_controller_safeguards(&mut self, enabled: bool) -> Result<(), String> {
             self.call("safeguards", enabled.to_string())
+        }
+        fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
+            self.call("hand_tracking", enabled.to_string())
         }
         fn set_body_source(
             &mut self,
@@ -874,6 +960,34 @@ mod tests {
     }
 
     #[test]
+    fn hand_tracking_is_on_by_default_and_applies_live() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        assert!(applier.settings().hand_tracking);
+        let mut stream = Recorder::default();
+        let report = applier.apply(
+            &[change(SettingKey::HandTracking, SettingValue::Bool(false))],
+            &mut stream,
+        );
+        assert_eq!(
+            report.outcome(SettingKey::HandTracking),
+            Some(SettingOutcome::Applied)
+        );
+        assert_eq!(stream.calls, ["hand_tracking false"]);
+        assert!(!applier.settings().hand_tracking);
+
+        let report = applier.apply(
+            &[change(SettingKey::HandTracking, SettingValue::Bool(true))],
+            &mut stream,
+        );
+        assert_eq!(
+            report.outcome(SettingKey::HandTracking),
+            Some(SettingOutcome::Applied)
+        );
+        assert_eq!(stream.calls, ["hand_tracking false", "hand_tracking true"]);
+        assert!(applier.settings().hand_tracking);
+    }
+
+    #[test]
     fn live_bitrate_change_bumps_the_revision() {
         let mut applier = ControlApplier::new(ServerSettings::default());
         let mut stream = Recorder::default();
@@ -917,7 +1031,7 @@ mod tests {
         let mut stream = Recorder::default();
         let report = applier.apply(
             &[
-                u32_change(SettingKey::RenderScalePercent, 120),
+                u32_change(SettingKey::RenderScalePercent, 160),
                 u32_change(SettingKey::RefreshHz, 240),
             ],
             &mut stream,
@@ -930,33 +1044,146 @@ mod tests {
         assert_eq!(report.revision, 1, "nothing changed");
         assert_eq!(
             report.messages[0],
-            "REJECTED render_scale: out of range, valid 70..100 %; keeps 100 %"
+            "REJECTED render_scale: out of range, valid 20..150 %; keeps 100 %"
         );
     }
 
     #[test]
-    fn widening_the_bounds_in_the_same_batch_admits_the_scale() {
+    fn manual_scale_ranges_over_20_to_150_regardless_of_the_drs_bounds() {
+        for percent in [20, 45, 70, 100, 125, 150] {
+            let mut applier = ControlApplier::new(ServerSettings {
+                auto_drs: true,
+                ..ServerSettings::default()
+            });
+            let mut stream = Recorder::default();
+            let report = applier.apply(
+                &[u32_change(SettingKey::RenderScalePercent, percent)],
+                &mut stream,
+            );
+            assert_eq!(stream.calls, [format!("scale {}", percent * 10)]);
+            assert_eq!(
+                report.outcome(SettingKey::RenderScalePercent),
+                Some(SettingOutcome::Applied)
+            );
+            assert_eq!(applier.settings().render_scale_percent, percent as u16);
+            assert_eq!(
+                (
+                    applier.settings().drs_min_percent,
+                    applier.settings().drs_max_percent
+                ),
+                (70, 100),
+                "the Auto-DRS bounds are untouched"
+            );
+            assert!(
+                !applier.settings().auto_drs,
+                "a manual scale pauses Auto-DRS"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sleeping_headset_lowers_the_scale_and_gives_back_what_the_user_had() {
+        // By hand at 120 %: asleep at 30 %, awake at 120 % again.
+        let mut applier = ControlApplier::new(ServerSettings {
+            render_scale_percent: 120,
+            ..ServerSettings::default()
+        });
+        let mut stream = Recorder::default();
+        applier.apply(
+            &[
+                u32_change(SettingKey::SleepScalePercent, 30),
+                u32_change(SettingKey::SleepFpsCap, 30),
+            ],
+            &mut stream,
+        );
+        assert_eq!(stream.calls, ["scale 300", "cap 30"]);
+        assert_eq!(applier.settings().render_scale_percent, 120);
+        // Another scale meanwhile is kept for later, not shown.
+        stream.calls.clear();
+        applier.apply(
+            &[u32_change(SettingKey::RenderScalePercent, 90)],
+            &mut stream,
+        );
+        assert_eq!(stream.calls, ["scale 900", "scale 300"]);
+        stream.calls.clear();
+        assert_eq!(applier.end_sleep(&mut stream).len(), 2);
+        assert_eq!(stream.calls, ["scale 900", "cap off"]);
+        assert!(applier.end_sleep(&mut stream).is_empty());
+
+        // With Auto-DRS the automatic scale comes back.
         let mut applier = ControlApplier::new(ServerSettings {
             auto_drs: true,
             ..ServerSettings::default()
         });
+        stream.calls.clear();
+        applier.apply(
+            &[u32_change(SettingKey::SleepScalePercent, 20)],
+            &mut stream,
+        );
+        assert!(applier.settings().auto_drs);
+        applier.apply(&[u32_change(SettingKey::SleepScalePercent, 0)], &mut stream);
+        assert_eq!(stream.calls, ["scale 200", "scale 1000", "drs true"]);
+    }
+
+    #[test]
+    fn sleep_never_raises_the_scale_and_refuses_what_is_out_of_range() {
+        let mut applier = ControlApplier::new(ServerSettings {
+            render_scale_percent: 25,
+            ..ServerSettings::default()
+        });
         let mut stream = Recorder::default();
-        let report = applier.apply(
+        applier.apply(
+            &[u32_change(SettingKey::SleepScalePercent, 50)],
+            &mut stream,
+        );
+        assert_eq!(stream.calls, ["scale 250"]);
+        for (key, value) in [
+            (SettingKey::SleepScalePercent, 19),
+            (SettingKey::SleepScalePercent, 101),
+            (SettingKey::SleepFpsCap, 9),
+            (SettingKey::SleepFpsCap, 145),
+        ] {
+            let report = applier.apply(&[u32_change(key, value)], &mut stream);
+            assert_eq!(
+                report.outcome(key),
+                Some(SettingOutcome::Rejected(RejectReason::OutOfRange)),
+                "{key:?} {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_scale_below_20_or_above_150_is_rejected() {
+        for percent in [0, 15, 19, 155, 200] {
+            let mut applier = ControlApplier::new(ServerSettings::default());
+            let mut stream = Recorder::default();
+            let report = applier.apply(
+                &[u32_change(SettingKey::RenderScalePercent, percent)],
+                &mut stream,
+            );
+            assert!(stream.calls.is_empty());
+            assert_eq!(
+                report.outcome(SettingKey::RenderScalePercent),
+                Some(SettingOutcome::Rejected(RejectReason::OutOfRange)),
+                "{percent} %"
+            );
+        }
+    }
+
+    #[test]
+    fn drs_bounds_accept_the_whole_20_to_150_range() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        applier.apply(
             &[
-                u32_change(SettingKey::RenderScalePercent, 120),
-                u32_change(SettingKey::DrsMaxPercent, 130),
+                u32_change(SettingKey::DrsMinPercent, 20),
+                u32_change(SettingKey::DrsMaxPercent, 150),
             ],
             &mut stream,
         );
-        assert_eq!(stream.calls, ["bounds 700..1300", "scale 1200"]);
-        assert_eq!(
-            report.outcome(SettingKey::RenderScalePercent),
-            Some(SettingOutcome::Applied)
-        );
-        assert!(
-            !applier.settings().auto_drs,
-            "a manual scale pauses Auto-DRS"
-        );
+        assert_eq!(stream.calls, ["bounds 200..1500"]);
+        assert_eq!(applier.settings().drs_min_percent, 20);
+        assert_eq!(applier.settings().drs_max_percent, 150);
     }
 
     #[test]
@@ -979,11 +1206,11 @@ mod tests {
     }
 
     #[test]
-    fn narrowing_the_bounds_clamps_the_stored_scale() {
+    fn narrowing_the_bounds_keeps_the_manual_scale() {
         let mut applier = ControlApplier::new(ServerSettings::default());
         let mut stream = Recorder::default();
         applier.apply(&[u32_change(SettingKey::DrsMaxPercent, 90)], &mut stream);
-        assert_eq!(applier.settings().render_scale_percent, 90);
+        assert_eq!(applier.settings().render_scale_percent, 100);
     }
 
     #[test]

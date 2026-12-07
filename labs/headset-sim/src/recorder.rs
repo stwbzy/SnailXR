@@ -32,11 +32,40 @@ impl BitstreamValidator {
         Self::default()
     }
 
+    /// AV1 temporal units have no Annex B framing: they are checked as OBUs. The counters keep
+    /// their `annexb` names so the report format does not change.
+    fn validate_av1(&mut self, frame: &CompletedFrame) -> (bool, bool) {
+        let key = frame.flags.contains(FrameFlags::KEYFRAME);
+        self.report.total_bytes_validated = self
+            .report
+            .total_bytes_validated
+            .saturating_add(frame.payload.len() as u64);
+        match snail_codec::validate_access_unit(VideoCodec::Av1, key, &frame.payload) {
+            Ok(()) => {
+                self.report.valid_annexb_frames = self.report.valid_annexb_frames.saturating_add(1);
+                if key {
+                    self.report.idr_frames = self.report.idr_frames.saturating_add(1);
+                }
+                (true, key)
+            }
+            Err(err) => {
+                self.report.invalid_annexb_frames =
+                    self.report.invalid_annexb_frames.saturating_add(1);
+                self.report.last_error = Some(format!(
+                    "frame {} AV1 unit rejected: {err}",
+                    frame.frame_id.get()
+                ));
+                (false, false)
+            }
+        }
+    }
+
     /// Inspect `frame` and return `(validated_ok, is_idr)`.
     pub fn validate(&mut self, frame: &CompletedFrame) -> (bool, bool) {
         let vc = match frame.codec {
             CodecId::AVC => VideoCodec::Avc,
             CodecId::HEVC => VideoCodec::Hevc,
+            CodecId::AV1 => return self.validate_av1(frame),
             _ => {
                 self.report.synthetic_frames = self.report.synthetic_frames.saturating_add(1);
                 let key = frame.flags.contains(FrameFlags::KEYFRAME);

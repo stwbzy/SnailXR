@@ -254,13 +254,13 @@ pub struct GpuMotionTiming {
     pub wall_ns: u64,
 }
 
-struct Buffer {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    size: u64,
+pub(crate) struct Buffer {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: u64,
 }
 
-fn create_buffer(
+pub(crate) fn create_buffer(
     gpu: &GpuDevice,
     size: u64,
     usage: vk::BufferUsageFlags,
@@ -283,7 +283,7 @@ fn create_buffer(
             .find_map(|flags| gpu.memory_type(requirements.memory_type_bits, *flags).ok())
         else {
             dev.destroy_buffer(buffer, None);
-            return Err(GpuError::Invalid("SSW estimator: no suitable memory type"));
+            return Err(GpuError::Invalid("GPU buffer: no suitable memory type"));
         };
         let memory = match dev.allocate_memory(
             &vk::MemoryAllocateInfo::default()
@@ -310,15 +310,15 @@ fn create_buffer(
     }
 }
 
-const DEVICE: &[vk::MemoryPropertyFlags] = &[
+pub(crate) const DEVICE: &[vk::MemoryPropertyFlags] = &[
     vk::MemoryPropertyFlags::DEVICE_LOCAL,
     vk::MemoryPropertyFlags::empty(),
 ];
-const HOST: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(
+pub(crate) const HOST: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
         | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
 )];
-const HOST_READ: &[vk::MemoryPropertyFlags] = &[
+pub(crate) const HOST_READ: &[vk::MemoryPropertyFlags] = &[
     vk::MemoryPropertyFlags::from_raw(
         vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
             | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw()
@@ -1267,7 +1267,7 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
 ///
 /// # Safety
 /// `cmd` must be in the recording state.
-unsafe fn memory_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
+pub(crate) unsafe fn memory_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
     let barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
         .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);

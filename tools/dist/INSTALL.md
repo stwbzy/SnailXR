@@ -7,7 +7,7 @@ the **PC side** (an AppImage, or this tarball) and the **headset app** (an APK).
 
 ## What has been tested
 
-This is an **alpha**. It has been tested on exactly one setup:
+SnailXR has been tested end-to-end on one reference setup:
 
 | Part | Tested | Experimental (may not work at all) |
 | --- | --- | --- |
@@ -50,6 +50,16 @@ for your password nor runs anything as administrator.
 It installs the same as the tarball below, without the service, and adds **SnailXR Server** to the
 applications menu. The AppImage can be deleted afterwards. To update, open the new one. Closing the
 window leaves the server running; *This PC > Quit and stop* ends it.
+
+**Start with the PC.** *This PC > Start with the PC* makes SnailXR Server start (without a window)
+every time you log in, and the setting says how it did it: with the autostart of KDE, GNOME, Xfce and
+the like (`~/.config/autostart/snailxr-hub.desktop`), or with a systemd user service
+(`~/.config/systemd/user/snailxr-hub.service`) on Hyprland, Sway, niri, i3 and other window managers
+that start nothing by themselves. If the session has neither, the app shows the line to add to your
+window manager's configuration (it never edits those files). It starts at login, not before: the
+screen capture and the sound need your session. The same from a terminal:
+`snailxr-hub autostart status|enable|disable|fix-conflicts`. If you enabled `snailxr.service`, the
+app offers to turn it off, as two servers cannot share the port.
 
 - `Cannot mount AppImage`: install `fuse3`, or add `--appimage-extract-and-run`.
 - The window is slow or drawn wrong: start it with `SNAILXR_HUB_RENDERER=cpu`.

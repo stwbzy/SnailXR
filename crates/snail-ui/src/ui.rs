@@ -18,7 +18,7 @@ use crate::appearance::Appearance;
 use crate::canvas::goo::{GooField, GooShape};
 use crate::canvas::Canvas;
 use crate::color::Color;
-use crate::fonts::{Align, Fonts, TextStyle};
+use crate::fonts::{Align, FontCategory, Fonts, TextStyle};
 use crate::geom::{Point, Rect};
 use crate::i18n::{Language, TextId};
 use crate::icons::{draw_icon, Icon};
@@ -47,7 +47,7 @@ pub const MODULE_HEAD: f32 = 48.0;
 /// Diameter of the dot of [`Ui::status_line`].
 const STATUS_DOT: f32 = 10.0;
 /// More separate regions than this are painted as one.
-const MAX_REGIONS: usize = 8;
+const MAX_REGIONS: usize = 12;
 /// A flow closer than this to its target, in pixels, has arrived.
 const FLOW_TOLERANCE: f32 = 0.5;
 /// Length of [`Ui::cross_fade`].
@@ -92,6 +92,8 @@ pub struct UiState {
     moving: Vec<Rect>,
     /// A [`Ui::cross_fade`] asked for in the interact pass.
     fade_request: Option<(Rect, Color)>,
+    /// [`Ui::stay_awake`] was called in this frame.
+    awake: bool,
 }
 
 /// A coordinate that flows to its target on a [`SpringParams::FLOW`].
@@ -182,9 +184,20 @@ impl<'a> Ui<'a> {
     /// jumps there. While it moves, `region` is repainted every frame and
     /// [`Panel::animating`] holds.
     pub(crate) fn flow(&mut self, id: WidgetId, target: f32, region: Rect) -> (f32, f32) {
+        self.flow_with(id, SpringParams::FLOW, target, region)
+    }
+
+    /// [`Self::flow`] on another spring, for the widgets that bounce.
+    fn flow_with(
+        &mut self,
+        id: WidgetId,
+        params: SpringParams,
+        target: f32,
+        region: Rect,
+    ) -> (f32, f32) {
         let now = self.now;
         let flow = self.state.flows.entry(id).or_insert(Flow {
-            spring: Spring::at_rest(SpringParams::FLOW, target),
+            spring: Spring::at_rest(params, target),
             seen: false,
             moving: false,
         });
@@ -212,6 +225,76 @@ impl<'a> Ui<'a> {
             flow.moving |= !settled;
         }
         sample
+    }
+
+    /// A value on its way to `target` on a spring of its own, and its speed
+    /// per second, for screens that draw their own widgets. `region` is
+    /// repainted while it moves. See [`Self::id`] for `key`.
+    pub fn glide(
+        &mut self,
+        key: &str,
+        params: SpringParams,
+        target: f32,
+        region: Rect,
+    ) -> (f32, f32) {
+        let id = self.id(key);
+        self.flow_with(id, params, target, region)
+    }
+
+    /// Hit-tests `rect` as the widget `key`, for screens that draw their own
+    /// widgets.
+    pub fn hit(&mut self, key: &str, rect: Rect) -> Response {
+        let id = self.id(key);
+        self.interact(id, rect)
+    }
+
+    /// Where the pointer drags the widget `key` of [`Self::hit`], during the
+    /// interact pass.
+    pub fn drag(&self, key: &str) -> Option<Point> {
+        self.drag_point(self.id(key))
+    }
+
+    /// Repaints `rect` after this interact pass
+    /// ([`Panel::set_region_repaint`]).
+    pub fn damage(&mut self, rect: Rect) {
+        if self.pass == Pass::Interact {
+            self.state.moving.push(rect);
+        }
+    }
+
+    /// Asks for the next frame even if nothing moves: something is timed,
+    /// like a button that repeats while it is held.
+    pub fn stay_awake(&mut self) {
+        self.state.awake = true;
+    }
+
+    /// Seconds on the panel's clock ([`Panel::set_time`]).
+    pub fn now(&self) -> f64 {
+        self.now
+    }
+
+    /// The pointer presses something, or did until this frame.
+    pub fn pressing(&self) -> bool {
+        self.state.active.is_some()
+    }
+
+    /// Whether any pixel of `rect` is painted in this pass; false in the
+    /// interact pass.
+    pub fn shows(&self, rect: Rect) -> bool {
+        self.is_painting() && !rect.intersect(self.canvas.clip()).is_empty()
+    }
+
+    /// Runs `paint` on the canvas during the paint pass, for screens that
+    /// draw their own widgets.
+    pub fn paint(&mut self, paint: impl FnOnce(&mut Canvas, &mut Fonts)) {
+        if self.is_painting() {
+            paint(self.canvas, self.fonts);
+        }
+    }
+
+    /// Width of `text` in `style`.
+    pub fn measure(&mut self, style: TextStyle, text: &str) -> f32 {
+        self.fonts.measure(style, text)
     }
 
     /// Fades `rect` from what it shows now to what this frame paints in it
@@ -679,15 +762,15 @@ impl<'a> Ui<'a> {
         total
     }
 
-    /// The appearances of [`Appearance::ALL`] side by side, each a liquid
+    /// The appearances of [`Appearance::CLASSIC`] side by side, each a liquid
     /// drop in its own style over its name; `selected` indexes that list.
     pub fn appearance_picker(&mut self, key: &str, rect: Rect, selected: &mut usize) -> Response {
         let mut total = Response::default();
-        let count = Appearance::ALL.len();
+        let count = Appearance::CLASSIC.len();
         let gap = self.theme.gap;
         let width = (rect.w - gap * (count - 1) as f32) / count as f32;
         self.scope(key, |ui| {
-            for (index, appearance) in Appearance::ALL.into_iter().enumerate() {
+            for (index, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
                 let cell = Rect::new(rect.x + (width + gap) * index as f32, rect.y, width, rect.h);
                 let id = ui.id_index(index);
                 let response = ui.interact(id, cell);
@@ -1162,6 +1245,11 @@ pub struct Panel {
     /// Seconds on the clock flows and fades run on.
     now: f64,
     reduce_motion: bool,
+    /// Widgets report what they change: hover, presses and values do not
+    /// repaint everything ([`Panel::set_region_repaint`]).
+    region_repaint: bool,
+    /// Fonts kept whatever the appearance's are ([`Panel::set_font_category`]).
+    category: Option<FontCategory>,
     fade: Option<Fade>,
     /// A flow or a fade still moves: call [`Self::frame`] again soon.
     animating: bool,
@@ -1227,6 +1315,8 @@ impl Panel {
             repaints: 0,
             now: 0.0,
             reduce_motion: false,
+            region_repaint: false,
+            category: None,
             fade: None,
             animating: false,
         })
@@ -1256,7 +1346,8 @@ impl Panel {
     /// On a font error the panel keeps its current look.
     pub fn set_appearance(&mut self, appearance: Appearance) -> Result<(), FontError> {
         let theme = appearance.theme().scaled(self.theme_scale);
-        let set = appearance.font_category().set();
+        let category = self.category.unwrap_or(appearance.font_category());
+        let set = category.set();
         if set != self.fonts.set() {
             self.fonts = Fonts::with_set(set)?;
             self.cancel_fade();
@@ -1268,6 +1359,25 @@ impl Panel {
             self.dirty = true;
         }
         Ok(())
+    }
+
+    /// Keeps the fonts of `category` from now on, whatever the appearance.
+    pub fn set_font_category(&mut self, category: FontCategory) -> Result<(), FontError> {
+        if category.set() != self.fonts.set() {
+            self.fonts = Fonts::with_set(category.set())?;
+            self.cancel_fade();
+            self.dirty = true;
+        }
+        self.category = Some(category);
+        Ok(())
+    }
+
+    /// With `on`, a frame repaints only the regions its widgets report
+    /// ([`Ui::damage`], [`Ui::glide`]): pointing at something or changing a
+    /// value no longer repaints the whole panel. The screen has to report
+    /// everything that changed.
+    pub fn set_region_repaint(&mut self, on: bool) {
+        self.region_repaint = on;
     }
 
     /// Drops any cross-fade in flight (used on page/drop switches or hide
@@ -1411,7 +1521,7 @@ impl Panel {
         }
         self.state.previous_primary = input.primary;
         let after = (self.state.hot, self.state.active);
-        let full = self.dirty || changed || before != after;
+        let full = self.dirty || (!self.region_repaint && (changed || before != after));
         let regions = std::mem::take(&mut self.damage);
         let partial = !full && !regions.is_empty();
         let repaint = full || partial;
@@ -1465,7 +1575,9 @@ impl Panel {
             self.repaints += 1;
         }
         let fading = self.fade_step(fade_touched);
-        self.animating = self.state.flows.values().any(|flow| flow.moving) || self.fade.is_some();
+        self.animating = self.state.flows.values().any(|flow| flow.moving)
+            || self.fade.is_some()
+            || std::mem::take(&mut self.state.awake);
         FrameOutcome {
             repainted: repaint || fading,
             pointer_over_widget: next_hot.is_some(),
@@ -1605,6 +1717,47 @@ mod tests {
         panel.set_time(t + 1.0);
         let outcome = panel.frame(away, |ui| select_screen(ui, &mut selected));
         assert!(!outcome.repainted && !panel.animating());
+    }
+
+    #[test]
+    fn by_region_only_what_the_screen_reports_is_painted() {
+        let mut panel = panel();
+        panel.set_region_repaint(true);
+        let left = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let right = Rect::new(200.0, 0.0, 100.0, 100.0);
+        let mut on = false;
+        let mut screen = |panel: &mut Panel, input| {
+            panel.frame(input, |ui| {
+                let pressed = ui.hit("switch", left).pressed;
+                if pressed && !on {
+                    on = true;
+                    ui.damage(left);
+                }
+                let color = if on { Color::WHITE } else { Color::BLACK };
+                ui.paint(|canvas, _| {
+                    canvas.clear(Color::TRANSPARENT);
+                    canvas.fill_rect(left, color);
+                    canvas.fill_rect(right, color);
+                });
+            })
+        };
+        assert!(!screen(&mut panel, PointerInput::default()).partial);
+        // Hovering and leaving paint nothing.
+        assert!(!screen(&mut panel, at(50.0, 50.0, false)).repainted);
+        let outcome = screen(&mut panel, at(50.0, 50.0, true));
+        assert!(outcome.repainted && outcome.partial);
+        assert_eq!(panel.canvas().pixel(50, 50)[0], 255);
+        assert_eq!(panel.canvas().pixel(250, 50)[0], 0, "not reported");
+        assert!(!screen(&mut panel, at(50.0, 50.0, false)).repainted);
+    }
+
+    #[test]
+    fn a_font_category_outlives_the_appearance() {
+        let mut panel = Panel::with_appearance(50, 50, Appearance::Nacar).unwrap();
+        panel.set_font_category(FontCategory::Console).unwrap();
+        panel.set_appearance(Appearance::CreamBubbles).unwrap();
+        assert_eq!(panel.fonts().set(), FontCategory::Console.set());
+        assert_eq!(*panel.theme(), Appearance::CreamBubbles.theme());
     }
 
     #[test]

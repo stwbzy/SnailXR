@@ -284,6 +284,7 @@ fn run_sim_cli(args: &[String]) -> Result<(), String> {
                 cfg.codec_override = Some(match raw.as_str() {
                     "avc" | "h264" => CodecId::AVC,
                     "hevc" | "h265" => CodecId::HEVC,
+                    "av1" => CodecId::AV1,
                     "synthetic" => CodecId::SYNTHETIC_LAB,
                     _ => return Err(format!("unknown --codec '{raw}'")),
                 });

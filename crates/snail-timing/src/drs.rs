@@ -8,8 +8,8 @@ use crate::DeadlineStatus;
 
 /// Maximum frames retained in one Auto-DRS evaluation window.
 pub const MAX_DRS_WINDOW_FRAMES: usize = 120;
-/// Lower scale limit in per-mille (50% = 500‰).
-pub const MIN_RENDER_SCALE_MILLE: u16 = 500;
+/// Lower scale limit in per-mille (20% = 200‰).
+pub const MIN_RENDER_SCALE_MILLE: u16 = 200;
 /// Upper scale limit in per-mille (150% = 1500‰).
 pub const MAX_RENDER_SCALE_MILLE: u16 = 1_500;
 
@@ -413,7 +413,7 @@ pub enum AutoDrsError {
 impl core::fmt::Display for AutoDrsError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let message = match self {
-            Self::ScaleOutOfRange => "render scale must stay within [500, 1500] per-mille",
+            Self::ScaleOutOfRange => "render scale must stay within [200, 1500] per-mille",
             Self::ZeroFrameBudget => "frame budget must be nonzero",
             Self::InvalidWindowFrames => "DRS window frames must be within [4, 120]",
             Self::InvertedScaleBounds => "minimum render scale cannot exceed maximum",
@@ -850,6 +850,32 @@ mod tests {
         assert_eq!(ev.action, DrsAction::Hold);
         assert_eq!(ev.reason, DrsReason::Paused);
         assert_eq!(ctrl.current_scale().get(), 850);
+    }
+
+    #[test]
+    fn render_scale_spans_20_to_150_percent() {
+        assert_eq!(RenderScaleMille::from_percent(20).unwrap().get(), 200);
+        assert_eq!(RenderScaleMille::from_percent(150).unwrap().get(), 1_500);
+        assert!(RenderScaleMille::from_percent(19).is_err());
+        assert!(RenderScaleMille::from_percent(151).is_err());
+        assert!(RenderScaleMille::new(199).is_err());
+
+        let low = RenderScaleMille::from_percent(20).unwrap();
+        assert_eq!(low.apply_to_dimensions(1600, 1792, 8), (320, 352));
+        let rec = SamplingRecommendation::from_scale(low);
+        assert_eq!(rec.filter, SamplingFilter::EdgeAdaptiveCas);
+        assert_eq!(rec.sharpness_mille, 800);
+        assert_eq!(rec.mip_lod_bias_mille, -650);
+
+        let cfg = AutoDrsConfig::for_refresh_rate_millihz(90_000).unwrap();
+        let mut ctrl = AutoDrsController::new(AutoDrsConfig {
+            min_scale: low,
+            max_scale: RenderScaleMille::new(1_500).unwrap(),
+            ..cfg
+        })
+        .unwrap();
+        ctrl.set_manual_scale(low).unwrap();
+        assert_eq!(ctrl.current_scale(), low);
     }
 
     #[test]

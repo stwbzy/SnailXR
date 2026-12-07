@@ -277,6 +277,33 @@ fn every_current_message_has_a_serialization_round_trip() {
 }
 
 #[test]
+fn av1_stream_start_and_hello_round_trip() {
+    let mut buffer = [0_u8; 2_048];
+    let start = Message::StreamStart(StreamStart {
+        sequence: Sequence::new(7),
+        stream_id: stream_id(),
+        config_revision: 3,
+        initial_frame_id: FrameId::new(40),
+        configuration: StreamProtocolConfiguration {
+            codec: CodecId::AV1,
+            ..stream_configuration()
+        },
+        content: snail_protocol::StreamContent::Immersive,
+    });
+    let original = envelope(start);
+    let written = encode_message(&original, &mut buffer).expect("AV1 stream start must encode");
+    assert_eq!(decode_message(&buffer[..written]), Ok(original));
+
+    let mut hello = capabilities();
+    hello.codecs = hello.codecs.with(CodecId::AV1);
+    assert!(hello.codecs.contains(CodecId::AV1));
+    assert!(hello.supports(StreamProtocolConfiguration {
+        codec: CodecId::AV1,
+        ..stream_configuration()
+    }));
+}
+
+#[test]
 fn every_current_message_rejects_truncated_input() {
     let mut buffer = [0_u8; 2_048];
 

@@ -3,8 +3,18 @@
 use core::fmt::Debug;
 
 use snail_core::{FrameId, TimestampNs};
+use snail_protocol::CodecId;
 
 mod avc;
+mod obu;
+mod validate;
+
+pub use obu::{
+    av1_obus, Av1FrameHeader, Av1Obu, AV1_FRAME_INTER, AV1_FRAME_KEY, AV1_OBU_FRAME,
+    AV1_OBU_FRAME_HEADER, AV1_OBU_METADATA, AV1_OBU_PADDING, AV1_OBU_SEQUENCE_HEADER,
+    AV1_OBU_TEMPORAL_DELIMITER, AV1_OBU_TILE_GROUP,
+};
+pub use validate::{validate_access_unit, AccessUnitError};
 
 pub use avc::{
     parse_annex_b_access_units, parse_annex_b_access_units_for_codec, AccessUnitRange, AnnexBError,
@@ -18,6 +28,52 @@ pub enum VideoCodec {
     Avc,
     /// ISO/IEC 23008-2 High Efficiency Video Coding.
     Hevc,
+    /// AOMedia Video 1, as low-overhead OBU temporal units (no Annex B, no access-unit delimiter).
+    Av1,
+}
+
+/// A wire codec ID that this crate cannot decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnsupportedCodec(pub CodecId);
+
+impl core::fmt::Display for UnsupportedCodec {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "unsupported video codec ID {}", self.0.get())
+    }
+}
+
+impl std::error::Error for UnsupportedCodec {}
+
+impl VideoCodec {
+    /// Maps a negotiated wire codec to a decodable family.
+    ///
+    /// This is the single `CodecId` to `VideoCodec` conversion. Anything it does not list is an
+    /// error: there is no "not HEVC, so AVC" fallback.
+    pub fn from_codec_id(id: CodecId) -> Result<Self, UnsupportedCodec> {
+        if id == CodecId::AVC {
+            Ok(Self::Avc)
+        } else if id == CodecId::HEVC {
+            Ok(Self::Hevc)
+        } else if id == CodecId::AV1 {
+            Ok(Self::Av1)
+        } else {
+            Err(UnsupportedCodec(id))
+        }
+    }
+
+    /// Wire identifier of this family.
+    pub const fn codec_id(self) -> CodecId {
+        match self {
+            Self::Avc => CodecId::AVC,
+            Self::Hevc => CodecId::HEVC,
+            Self::Av1 => CodecId::AV1,
+        }
+    }
+
+    /// Whether access units are Annex B byte streams (AVC and HEVC) rather than OBUs.
+    pub const fn is_annex_b(self) -> bool {
+        matches!(self, Self::Avc | Self::Hevc)
+    }
 }
 
 /// Validated configuration for one decoder generation.
@@ -647,5 +703,26 @@ mod tests {
         assert_eq!(decoder.poll_output().unwrap(), DecoderEvent::DrainComplete);
         assert_eq!(decoder.snapshot().drains_requested, 1);
         assert_eq!(decoder.snapshot().drains_completed, 1);
+    }
+    #[test]
+    fn codec_id_conversion_is_total_for_known_codecs_and_errors_for_the_rest() {
+        for codec in [VideoCodec::Avc, VideoCodec::Hevc, VideoCodec::Av1] {
+            assert_eq!(VideoCodec::from_codec_id(codec.codec_id()), Ok(codec));
+        }
+        assert_eq!(
+            VideoCodec::from_codec_id(CodecId::SYNTHETIC_LAB),
+            Err(UnsupportedCodec(CodecId::SYNTHETIC_LAB))
+        );
+        let unknown = CodecId::new(9).unwrap();
+        assert_eq!(
+            VideoCodec::from_codec_id(unknown),
+            Err(UnsupportedCodec(unknown))
+        );
+        assert!(VideoCodec::Avc.is_annex_b() && VideoCodec::Hevc.is_annex_b());
+        assert!(!VideoCodec::Av1.is_annex_b());
+        assert_eq!(
+            parse_annex_b_access_units_for_codec::<1>(VideoCodec::Av1, &[0, 0, 1, 9]),
+            Err(AnnexBError::NotAnnexB)
+        );
     }
 }

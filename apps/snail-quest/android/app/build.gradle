@@ -5,8 +5,8 @@ plugins {
 // Versión publicada. versionCode debe subir en cada release; el workflow de
 // release exige que la etiqueta (sin la "v") coincida con defaultVersionName.
 // SNAILXR_VERSION_NAME y SNAILXR_VERSION_CODE permiten sobrescribirlas.
-def defaultVersionName = "0.1.0-alpha.1"
-def defaultVersionCode = 42
+def defaultVersionName = "0.1.0"
+def defaultVersionCode = 43
 
 def envValue = { String name -> System.getenv(name) ?: "" }
 

@@ -10,18 +10,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use snail_core::{
-    Capabilities, ClockDomain, ControllerInputSnapshot, DurationNs, FrameId, HapticPulse,
-    SessionId, TimestampNs, TrackingSnapshot,
+    Capabilities, ClockDomain, ControllerInputSnapshot, DurationNs, FrameId, HandTrackingSnapshot,
+    HapticPulse, SessionId, TimestampNs, TrackingSnapshot,
 };
 use snail_protocol::{
     accepts_negotiated_version, capability_negotiated, current_version, decode_message,
     encode_message, interleaved_fec_negotiated, message_permitted, next_older_proposal,
     AudioCodecId, AudioDirection, AudioPacket, CapabilityFlags, ClientHello, ClientTelemetry,
     ClockSyncComplete, ClockSyncRequest, CodecId, CodecSet, ControllerState, Disconnect,
-    DisconnectReason, EndpointCapabilities, Envelope, FrameFlags, Heartbeat, KeyframeReason,
-    KeyframeRequest, Message, PairingChallenge, PairingResult, ProtocolVersion, Sequence,
-    ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate, StreamReady, StreamStart,
-    TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
+    DisconnectReason, EndpointCapabilities, Envelope, FrameFlags, HandTrackingPacket, Heartbeat,
+    KeyframeReason, KeyframeRequest, Message, PairingChallenge, PairingResult, ProtocolVersion,
+    Sequence, ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate, StreamReady,
+    StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
     DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ, MAX_RELIABLE_MESSAGE_BYTES,
 };
 use snail_telemetry::{E2eLatencyHooks, E2eLatencySnapshot, LatencySummary};
@@ -71,6 +71,8 @@ pub(crate) struct NetworkWorkerConfig {
     /// Whether the OpenXR runtime supports `XR_KHR_android_surface_swapchain`
     /// for `DESKTOP_LAYER_V1`.
     pub desktop_layer_supported: bool,
+    /// Whether this device has a hardware `video/av01` MediaCodec decoder.
+    pub av1_decode_supported: bool,
     pub control_address: SocketAddr,
     pub realtime_address: SocketAddr,
     pub connect_timeout: Duration,
@@ -93,6 +95,7 @@ impl NetworkWorkerConfig {
             headset_optics: false,
             headset_refresh_millihz: 0,
             desktop_layer_supported: true,
+            av1_decode_supported: false,
             control_address,
             realtime_address,
             connect_timeout: Duration::from_millis(500),
@@ -180,7 +183,9 @@ impl NetworkWorkerConfig {
         content: snail_protocol::StreamContent,
     ) -> bool {
         let codec_ok = if self.pcvr_avc_sbs || self.avc_native_sink {
-            configuration.codec == CodecId::AVC || configuration.codec == CodecId::HEVC
+            configuration.codec == CodecId::AVC
+                || configuration.codec == CodecId::HEVC
+                || (self.av1_decode_supported && configuration.codec == CodecId::AV1)
         } else if self.avc_fixture_sink {
             configuration.codec == CodecId::AVC
         } else {
@@ -377,6 +382,18 @@ struct VideoHandoffShared {
     headset_optics: Mutex<Option<(u64, snail_core::HeadsetOptics)>>,
     /// Motion fields that accompany the frames (SSW, RFC-0007).
     ssw: crate::ssw::SswLink,
+    /// Whether the device reported a hardware AV1 decoder at startup.
+    av1_decode_supported: AtomicBool,
+    /// Decision D5: disabled for the rest of this session after a runtime AV1 decoder open failure.
+    av1_runtime_disabled: AtomicBool,
+    /// Requests the network loop to drop and reconnect so the next `Hello` omits AV1.
+    av1_fallback_reconnect: AtomicBool,
+    /// Controlled by PC `SettingId::HAND_TRACKING` (`true` by default).
+    hand_tracking_enabled: AtomicBool,
+    /// The current session negotiated `HAND_TRACKING_V1`.
+    hand_tracking_negotiated: AtomicBool,
+    /// Latest-state OpenXR optical hand tracking slot (`HAND_TRACKING_V1`).
+    hand_slot: Mutex<Option<HandTrackingSnapshot>>,
 }
 
 #[derive(Debug)]
@@ -428,8 +445,74 @@ impl VideoHandoff {
                 headset_refresh_millihz: AtomicU32::new(0),
                 headset_optics: Mutex::new(None),
                 ssw: crate::ssw::SswLink::default(),
+                av1_decode_supported: AtomicBool::new(false),
+                av1_runtime_disabled: AtomicBool::new(false),
+                av1_fallback_reconnect: AtomicBool::new(false),
+                hand_tracking_enabled: AtomicBool::new(true),
+                hand_tracking_negotiated: AtomicBool::new(false),
+                hand_slot: Mutex::new(None),
             }),
         }
+    }
+
+    pub(crate) fn set_hand_tracking_enabled(&self, enabled: bool) {
+        self.shared
+            .hand_tracking_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn hand_tracking_enabled(&self) -> bool {
+        self.shared.hand_tracking_enabled.load(Ordering::Acquire)
+    }
+
+    /// Tracked hands reach the PC: negotiated and switched on.
+    pub(crate) fn hand_tracking_streaming(&self) -> bool {
+        self.hand_tracking_enabled() && self.shared.hand_tracking_negotiated.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_publish_hands(&self, snapshot: HandTrackingSnapshot) {
+        if let Ok(mut slot) = self.shared.hand_slot.try_lock() {
+            *slot = Some(snapshot);
+        }
+    }
+
+    fn try_take_hands(&self) -> Option<HandTrackingSnapshot> {
+        self.shared
+            .hand_slot
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    pub(crate) fn set_av1_decode_supported(&self, supported: bool) {
+        self.shared
+            .av1_decode_supported
+            .store(supported, Ordering::Release);
+    }
+
+    pub(crate) fn av1_available(&self) -> bool {
+        self.shared.av1_decode_supported.load(Ordering::Acquire) && !self.is_av1_runtime_disabled()
+    }
+
+    pub(crate) fn is_av1_runtime_disabled(&self) -> bool {
+        self.shared.av1_runtime_disabled.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn disable_av1_and_request_reconnect(&self) {
+        self.shared
+            .av1_runtime_disabled
+            .store(true, Ordering::Release);
+        self.shared
+            .av1_fallback_reconnect
+            .store(true, Ordering::Release);
+        self.end_generation();
+    }
+
+    fn take_av1_fallback_reconnect(&self) -> bool {
+        self.shared
+            .av1_fallback_reconnect
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Records the observed headset display refresh rate in millihertz (`FX-4`).
@@ -484,10 +567,9 @@ impl VideoHandoff {
 
     pub(crate) fn set_negotiated_stream(&self, width: u32, height: u32, codec: CodecId) {
         self.set_negotiated_geometry(width, height);
-        let encoded = u8::from(codec == CodecId::HEVC);
         self.shared
             .negotiated_codec
-            .store(encoded, Ordering::Release);
+            .store(codec.get(), Ordering::Release);
     }
 
     fn clear_negotiated_geometry(&self) {
@@ -496,12 +578,11 @@ impl VideoHandoff {
     }
 
     #[cfg(any(test, target_os = "android"))]
-    pub(crate) fn negotiated_codec(&self) -> snail_codec::VideoCodec {
-        if self.shared.negotiated_codec.load(Ordering::Acquire) == 1 {
-            snail_codec::VideoCodec::Hevc
-        } else {
-            snail_codec::VideoCodec::Avc
-        }
+    pub(crate) fn negotiated_codec(&self) -> Option<snail_codec::VideoCodec> {
+        // `None` while no stream is negotiated, or for a wire codec this build cannot decode:
+        // never a default family.
+        let id = CodecId::new(self.shared.negotiated_codec.load(Ordering::Acquire))?;
+        snail_codec::VideoCodec::from_codec_id(id).ok()
     }
 
     #[cfg(any(test, target_os = "android"))]
@@ -1244,6 +1325,7 @@ where
     let config = config.validate_profile()?;
     let handoff = TrackingHandoff::new();
     let video_handoff = VideoHandoff::new();
+    video_handoff.set_av1_decode_supported(config.av1_decode_supported);
     if config.headset_refresh_millihz != 0 {
         video_handoff.set_headset_refresh_millihz(config.headset_refresh_millihz);
     }
@@ -1722,7 +1804,12 @@ fn connect_session(
     target_revision: u64,
     report: &mut NetworkWorkerReport,
 ) -> Result<NetworkSession, NetworkWorkerError> {
-    let mut client_caps = capabilities_for_refresh(config, video_handoff.headset_refresh_millihz());
+    let av1_enabled = config.av1_decode_supported && !video_handoff.is_av1_runtime_disabled();
+    let mut client_caps = capabilities_for_refresh_with_av1(
+        config,
+        video_handoff.headset_refresh_millihz(),
+        av1_enabled,
+    );
     // Always announced: this app has no unpaired mode.
     client_caps.features = client_caps.features.union(CapabilityFlags::PAIRING_V1);
     let mut control = TcpControlStream::connect_timeout(
@@ -2012,6 +2099,18 @@ where
     let mut uplink_mic_sequence = Sequence::new(0);
     let mut body_sequence = Sequence::new(0);
     let mut tracking_command_sequence = Sequence::new(0);
+    let mut hand_tracking_sequence = Sequence::new(0);
+    let mut sent_hands_active = false;
+    video_handoff.set_hand_tracking_enabled(true);
+    let hand_tracking_negotiated = capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::HAND_TRACKING_V1,
+    );
+    video_handoff
+        .shared
+        .hand_tracking_negotiated
+        .store(hand_tracking_negotiated, Ordering::Release);
     let audio_negotiated = capability_negotiated(
         session.version,
         session.negotiated_features,
@@ -2038,6 +2137,13 @@ where
         // way: the PC is told, so it frees the headset slot at once.
         // So does forgetting this PC.
         if handoff.should_stop() || target.revision() != target_revision || pairing.ends_session() {
+            finish_stream(&mut active_stream, video_handoff, report);
+            video_handoff.clear_clock_mapper();
+            let _ = try_send_disconnect(session, config.poll_interval);
+            return Ok(());
+        }
+        if video_handoff.take_av1_fallback_reconnect() {
+            log::warn!("AV1 decoder fallback triggered; reconnecting without AV1 capability");
             finish_stream(&mut active_stream, video_handoff, report);
             video_handoff.clear_clock_mapper();
             let _ = try_send_disconnect(session, config.poll_interval);
@@ -2077,6 +2183,7 @@ where
                     if accepted {
                         sync_audio_settings_from_message(&audio_runtime, &envelope.message);
                         sync_ssw_settings_from_message(video_handoff.ssw(), &envelope.message);
+                        sync_hand_tracking_settings_from_message(video_handoff, &envelope.message);
                     } else {
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
@@ -2690,6 +2797,53 @@ where
             }
         }
 
+        if hand_tracking_negotiated {
+            let latest_hands = video_handoff.try_take_hands();
+            if video_handoff.hand_tracking_enabled() {
+                if let Some(hand_snap) = latest_hands {
+                    let any_tracked = hand_snap.hands.iter().any(Option::is_some);
+                    if any_tracked || sent_hands_active {
+                        let pkt = HandTrackingPacket {
+                            sequence: hand_tracking_sequence,
+                            pose_time: hand_snap.pose_time,
+                            reference_space_generation: hand_snap.reference_space_generation.get(),
+                            hands: hand_snap.hands,
+                        };
+                        let _ = send_realtime(
+                            session,
+                            config.realtime_address,
+                            hand_snap.observed_time,
+                            Channel::Tracking,
+                            hand_tracking_sequence,
+                            Message::HandTracking(pkt),
+                            None,
+                        );
+                        hand_tracking_sequence = hand_tracking_sequence.next();
+                        sent_hands_active = any_tracked;
+                    }
+                }
+            } else if sent_hands_active {
+                let now = read_clock(clock)?;
+                let pkt = HandTrackingPacket {
+                    sequence: hand_tracking_sequence,
+                    pose_time: now,
+                    reference_space_generation: last_generation.unwrap_or(1),
+                    hands: [None, None],
+                };
+                let _ = send_realtime(
+                    session,
+                    config.realtime_address,
+                    now,
+                    Channel::Tracking,
+                    hand_tracking_sequence,
+                    Message::HandTracking(pkt),
+                    None,
+                );
+                hand_tracking_sequence = hand_tracking_sequence.next();
+                sent_hands_active = false;
+            }
+        }
+
         if let Some((snapshot, inputs)) = handoff.take_with_controls() {
             report.tracking_taken = report.tracking_taken.saturating_add(1);
             let now = read_clock(clock)?;
@@ -2770,6 +2924,8 @@ fn handle_session_control(
     match message {
         SessionControl::StreamStart(start) => {
             let supported = start.config_revision != 0
+                && !(start.configuration.codec == CodecId::AV1
+                    && video_handoff.is_av1_runtime_disabled())
                 && config.accepts_video(start.configuration, start.content)
                 && session
                     .negotiated_codecs
@@ -3212,6 +3368,19 @@ fn finish_stream(
     }
 }
 
+fn sync_hand_tracking_settings_from_message(video_handoff: &VideoHandoff, message: &Message<'_>) {
+    let Message::SettingsSnapshot(snapshot) = message else {
+        return;
+    };
+    for descriptor in snapshot.settings.iter() {
+        if let (SettingId::HAND_TRACKING, SettingValue::Bool(enabled)) =
+            (descriptor.id, descriptor.value)
+        {
+            video_handoff.set_hand_tracking_enabled(enabled);
+        }
+    }
+}
+
 fn sync_ssw_settings_from_message(ssw: &crate::ssw::SswLink, message: &Message<'_>) {
     let Message::SettingsSnapshot(snapshot) = message else {
         return;
@@ -3582,13 +3751,13 @@ fn handle_desktop_layer_stream(
         desktop.layer().set_stream(None);
         return Ok(());
     };
-    let codec = if config.codec == CodecId::HEVC {
-        snail_codec::VideoCodec::Hevc
-    } else if config.codec == CodecId::AVC {
-        snail_codec::VideoCodec::Avc
-    } else {
-        report.invalid_control_frames = report.invalid_control_frames.saturating_add(1);
-        return Ok(());
+    // Desktop layers are AVC or HEVC only (AV1_STREAMING_PLAN D3).
+    let codec = match snail_codec::VideoCodec::from_codec_id(config.codec) {
+        Ok(codec @ (snail_codec::VideoCodec::Avc | snail_codec::VideoCodec::Hevc)) => codec,
+        _ => {
+            report.invalid_control_frames = report.invalid_control_frames.saturating_add(1);
+            return Ok(());
+        }
     };
     let stream = crate::desktop_layer::LayerStream {
         stream_id: config.stream_id.get(),
@@ -4018,6 +4187,14 @@ fn capabilities_for_refresh(
     config: NetworkWorkerConfig,
     headset_refresh_millihz: u32,
 ) -> EndpointCapabilities {
+    capabilities_for_refresh_with_av1(config, headset_refresh_millihz, config.av1_decode_supported)
+}
+
+fn capabilities_for_refresh_with_av1(
+    config: NetworkWorkerConfig,
+    headset_refresh_millihz: u32,
+    av1_enabled: bool,
+) -> EndpointCapabilities {
     if !config.avc_fixture_sink {
         return quest_capabilities();
     }
@@ -4058,7 +4235,8 @@ fn capabilities_for_refresh(
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
             .union(CapabilityFlags::BODY_V1)
-            .union(CapabilityFlags::TRACKING_V1);
+            .union(CapabilityFlags::TRACKING_V1)
+            .union(CapabilityFlags::HAND_TRACKING_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }
@@ -4072,7 +4250,11 @@ fn capabilities_for_refresh(
         quest_capabilities().features
     };
     let codecs = if config.pcvr_avc_sbs || config.avc_native_sink {
-        CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC)
+        let mut set = CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC);
+        if av1_enabled {
+            set = set.with(CodecId::AV1);
+        }
+        set
     } else {
         CodecSet::EMPTY.with(CodecId::AVC)
     };
@@ -5913,15 +6095,25 @@ mod tests {
         assert_eq!(handoff.negotiated_geometry(), Some((2_560, 720)));
         handoff.end_generation();
         assert_eq!(handoff.negotiated_geometry(), None);
-        assert_eq!(handoff.negotiated_codec(), snail_codec::VideoCodec::Avc);
+        assert_eq!(handoff.negotiated_codec(), None);
 
         handoff.set_negotiated_stream(3_664, 1_920, CodecId::HEVC);
         handoff.begin_generation();
         assert_eq!(handoff.negotiated_geometry(), Some((3_664, 1_920)));
-        assert_eq!(handoff.negotiated_codec(), snail_codec::VideoCodec::Hevc);
+        assert_eq!(
+            handoff.negotiated_codec(),
+            Some(snail_codec::VideoCodec::Hevc)
+        );
+        handoff.set_negotiated_stream(3_664, 1_920, CodecId::AV1);
+        assert_eq!(
+            handoff.negotiated_codec(),
+            Some(snail_codec::VideoCodec::Av1)
+        );
+        handoff.set_negotiated_stream(3_664, 1_920, CodecId::SYNTHETIC_LAB);
+        assert_eq!(handoff.negotiated_codec(), None);
         handoff.end_generation();
         assert_eq!(handoff.negotiated_geometry(), None);
-        assert_eq!(handoff.negotiated_codec(), snail_codec::VideoCodec::Avc);
+        assert_eq!(handoff.negotiated_codec(), None);
 
         let pcvr = parse_debug_endpoints(
             "control=127.0.0.1:3000\nrealtime=127.0.0.1:3001\nvideo=pcvr-avc-sbs",
@@ -7302,5 +7494,45 @@ mod tests {
         assert!(features.contains(CapabilityFlags::DESKTOP_OVERLAY_V1));
         assert!(features.contains(CapabilityFlags::BODY_V1));
         assert!(features.contains(CapabilityFlags::TRACKING_V1));
+        assert!(features.contains(CapabilityFlags::HAND_TRACKING_V1));
+    }
+
+    #[test]
+    fn av1_capabilities_and_d5_fallback_gate() {
+        let mut config = NetworkWorkerConfig::m6_debug(
+            "127.0.0.1:39451".parse().unwrap(),
+            "127.0.0.1:39452".parse().unwrap(),
+        );
+        config.avc_fixture_sink = true;
+        config.avc_native_sink = true;
+        config.pcvr_avc_sbs = true;
+
+        config.av1_decode_supported = false;
+        assert!(!capabilities_for(config).codecs.contains(CodecId::AV1));
+
+        config.av1_decode_supported = true;
+        assert!(capabilities_for(config).codecs.contains(CodecId::AV1));
+        let av1_stream = snail_protocol::StreamProtocolConfiguration {
+            stream: snail_core::StreamConfiguration::new(1920, 1080, 90_000, 50_000_000).unwrap(),
+            codec: CodecId::AV1,
+            view_layout: ViewLayout::StereoSideBySide,
+        };
+        assert!(config.accepts_video(av1_stream, snail_protocol::StreamContent::Immersive));
+
+        let handoff = VideoHandoff::new();
+        handoff.set_av1_decode_supported(true);
+        assert!(handoff.av1_available());
+        handoff.disable_av1_and_request_reconnect();
+        assert!(!handoff.av1_available());
+        assert!(handoff.is_av1_runtime_disabled());
+        assert!(handoff.take_av1_fallback_reconnect());
+        assert!(!handoff.take_av1_fallback_reconnect());
+        assert!(!capabilities_for_refresh_with_av1(
+            config,
+            90_000,
+            !handoff.is_av1_runtime_disabled()
+        )
+        .codecs
+        .contains(CodecId::AV1));
     }
 }

@@ -44,6 +44,9 @@ pub(crate) struct DeviceInner {
     pub device_uuid: [u8; 16],
     pub buffer_copy_row_pitch_alignment: u64,
     pub has_queue_family_foreign: bool,
+    /// `VK_KHR_vulkan_memory_model` is enabled: shaders compiled with
+    /// rust-gpu (HSAA) declare the Vulkan memory model and need it.
+    pub has_vulkan_memory_model: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     owns_device: bool,
@@ -166,23 +169,41 @@ impl GpuDevice {
                     }
                 }
             }
-            let create_info = vk::DeviceCreateInfo::default()
+            // Enabled whenever supported (an extra feature changes nothing
+            // for the GLSL shaders): rust-gpu kernels need it.
+            let has_vulkan_memory_model = supports_vulkan_memory_model(&instance, physical);
+            if has_vulkan_memory_model {
+                enabled_exts.push(ash::khr::vulkan_memory_model::NAME.as_ptr());
+            }
+            let mut memory_model =
+                vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+            let mut create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&enabled_exts);
+            if has_vulkan_memory_model {
+                create_info = create_info.push_next(&mut memory_model);
+            }
             // SAFETY: selected family exposes queue zero; priorities & extensions live during creation.
             let device = unsafe { instance.create_device(physical, &create_info, None) }?;
-            Ok((physical, family, device, has_queue_family_foreign))
+            Ok((
+                physical,
+                family,
+                device,
+                has_queue_family_foreign,
+                has_vulkan_memory_model,
+            ))
         })();
-        let (physical, family, device, has_queue_family_foreign) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                // SAFETY: no device was created successfully; this call owns the instance.
-                unsafe {
-                    instance.destroy_instance(None);
+        let (physical, family, device, has_queue_family_foreign, has_vulkan_memory_model) =
+            match result {
+                Ok(value) => value,
+                Err(error) => {
+                    // SAFETY: no device was created successfully; this call owns the instance.
+                    unsafe {
+                        instance.destroy_instance(None);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         Self::assemble(
             entry,
             instance,
@@ -193,6 +214,7 @@ impl GpuDevice {
             true,
             allow_software,
             has_queue_family_foreign,
+            has_vulkan_memory_model,
         )
     }
 
@@ -233,6 +255,7 @@ impl GpuDevice {
             false,
             false,
             false,
+            false,
         )
     }
 
@@ -247,6 +270,7 @@ impl GpuDevice {
         owns_device: bool,
         allow_software: bool,
         has_queue_family_foreign: bool,
+        has_vulkan_memory_model: bool,
     ) -> Result<Self, GpuError> {
         // SAFETY: callers above created or borrowed compatible live graphics handles.
         let (properties, device_uuid, memory, families) = unsafe {
@@ -326,10 +350,17 @@ impl GpuDevice {
             device_uuid,
             buffer_copy_row_pitch_alignment,
             has_queue_family_foreign,
+            has_vulkan_memory_model,
             memory,
             name,
             owns_device,
         })))
+    }
+
+    /// Whether shaders using the Vulkan memory model (rust-gpu, HSAA) can
+    /// run on this device.
+    pub fn has_vulkan_memory_model(&self) -> bool {
+        self.0.has_vulkan_memory_model
     }
 
     pub fn name(&self) -> &str {
@@ -853,6 +884,28 @@ fn select_software(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuEr
         .ok_or(GpuError::Invalid(
             "no Vulkan device, not even a software one",
         ))
+}
+
+/// `VK_KHR_vulkan_memory_model` with its `vulkanMemoryModel` feature.
+fn supports_vulkan_memory_model(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: physical belongs to this live instance.
+    let Ok(available) = (unsafe { instance.enumerate_device_extension_properties(physical) })
+    else {
+        return false;
+    };
+    let wanted = ash::khr::vulkan_memory_model::NAME;
+    let listed = available.iter().any(|prop| {
+        // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
+        unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) == wanted }
+    });
+    if !listed {
+        return false;
+    }
+    let mut features = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
+    // SAFETY: the instance is Vulkan 1.1, which has vkGetPhysicalDeviceFeatures2.
+    unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+    features.vulkan_memory_model == vk::TRUE
 }
 
 pub fn select_hardware(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuError> {

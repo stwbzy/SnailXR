@@ -24,6 +24,8 @@ pub trait LiveTrackingSink: TrackingSink {
     fn drain_pending_haptics(&self) -> Vec<HapticPulseCmd> {
         Vec::new()
     }
+
+    fn publish_hand_tracking(&mut self, _packet: snail_protocol::HandTrackingPacket) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

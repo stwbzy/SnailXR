@@ -241,13 +241,19 @@ fn check_encoder(report: &mut Report, system: &dyn System, node: Option<&str>) {
             format!("vainfo cannot open {node}: no working VA-API driver"),
         );
     } else if encodes("HEVC") {
-        report.add("encoder", Status::Ok, "VA-API can encode HEVC");
+        let label = if encodes("AV1") {
+            "VA-API can encode HEVC and AV1"
+        } else {
+            "VA-API can encode HEVC"
+        };
+        report.add("encoder", Status::Ok, label);
     } else if encodes("H264") {
-        report.add(
-            "encoder",
-            Status::Warn,
-            "VA-API encodes H.264 but not HEVC (the default codec)",
-        );
+        let label = if encodes("AV1") {
+            "VA-API encodes H.264 and AV1 but not HEVC (the default codec)"
+        } else {
+            "VA-API encodes H.264 but not HEVC (the default codec)"
+        };
+        report.add("encoder", Status::Warn, label);
     } else {
         report.add(
             "encoder",

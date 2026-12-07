@@ -3,6 +3,12 @@
 
 use std::fmt;
 
+pub use snail_codec::{av1_obus, Av1Obu};
+use snail_codec::{
+    AV1_OBU_FRAME, AV1_OBU_FRAME_HEADER, AV1_OBU_PADDING, AV1_OBU_SEQUENCE_HEADER,
+    AV1_OBU_TEMPORAL_DELIMITER,
+};
+
 /// Video codec of a clip.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum VideoCodec {
@@ -265,74 +271,6 @@ impl ParameterSets {
         out.extend_from_slice(obu);
         Ok(out)
     }
-}
-
-const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
-const AV1_OBU_TEMPORAL_DELIMITER: u8 = 2;
-const AV1_OBU_FRAME_HEADER: u8 = 3;
-const AV1_OBU_FRAME: u8 = 6;
-const AV1_OBU_PADDING: u8 = 15;
-
-/// One OBU of a low-overhead AV1 stream.
-#[derive(Clone, Copy, Debug)]
-pub struct Av1Obu<'a> {
-    /// `obu_type`.
-    pub kind: u8,
-    /// The whole OBU, header included.
-    pub bytes: &'a [u8],
-    /// `obu_payload`.
-    pub payload: &'a [u8],
-}
-
-/// Iterates over the OBUs of a low-overhead stream (supports `obu_has_size_field = 1`,
-/// and a final OBU with `obu_has_size_field = 0` per AV1 §5.3.1).
-pub fn av1_obus(data: &[u8]) -> impl Iterator<Item = Av1Obu<'_>> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let header = *data.get(at)?;
-        // obu_forbidden_bit must be 0.
-        if header & 0x80 != 0 {
-            return None;
-        }
-        let extension = header & 0x04 != 0;
-        let pos = at + 1 + usize::from(extension);
-        if pos > data.len() {
-            return None;
-        }
-        if header & 0x02 == 0 {
-            let obu = Av1Obu {
-                kind: (header >> 3) & 0x0f,
-                bytes: &data[at..],
-                payload: &data[pos..],
-            };
-            at = data.len();
-            return Some(obu);
-        }
-        let mut cur = pos;
-        let mut size = 0_u64;
-        let mut terminated = false;
-        for i in 0..8 {
-            let byte = *data.get(cur)?;
-            cur += 1;
-            size |= u64::from(byte & 0x7f) << (7 * i);
-            if byte & 0x80 == 0 {
-                terminated = true;
-                break;
-            }
-        }
-        if !terminated || size > u64::from(u32::MAX) {
-            return None;
-        }
-        let size = usize::try_from(size).ok()?;
-        let end = cur.checked_add(size).filter(|&end| end <= data.len())?;
-        let obu = Av1Obu {
-            kind: (header >> 3) & 0x0f,
-            bytes: &data[at..end],
-            payload: &data[cur..end],
-        };
-        at = end;
-        Some(obu)
-    })
 }
 
 struct BitReader<'a> {

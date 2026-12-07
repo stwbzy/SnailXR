@@ -134,6 +134,7 @@ pub fn settings(ssw: &str) -> Settings {
             item("ssw_mode", ssw, Apply::Live),
             item("audio", "on", Apply::Live),
             item("mic", "off", Apply::Live),
+            item("hand_tracking", "on", Apply::Live),
         ],
     }
 }
@@ -226,5 +227,20 @@ pub fn script() -> Prepared {
         one_liner: format!(
             "printf '%s  %s\\n' {sha256} {path} | sha256sum -c - >/dev/null && bash {path}"
         ),
+    }
+}
+
+/// How starting with the session stands, for the tests: installed, off, done by systemd.
+pub fn autostart(enabled: bool) -> snail_hub_core::autostart::Status {
+    use snail_hub_core::autostart::{Method, Status};
+    Status {
+        method: Method::Systemd,
+        installed: true,
+        enabled,
+        stale: false,
+        conflicts: Vec::new(),
+        foreign: false,
+        hub: "/home/user/.local/share/snailxr/current/bin/snailxr-hub".into(),
+        manual: Vec::new(),
     }
 }

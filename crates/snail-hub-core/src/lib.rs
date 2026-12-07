@@ -14,12 +14,14 @@
 //! * [`supervisor`]: starts `snail-capture` then `snail-server`, restarts, stops cleanly.
 //! * [`json`]: the small JSON reader/writer for the server's events and the daemon's replies.
 //! * [`daemon`]: the supervisor in its own process, with a local socket for the window and the CLI.
-//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl` commands.
+//! * [`autostart`]: start the daemon at login (desktop autostart, systemd user unit, or the line to add).
+//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl | autostart` commands.
 //!
 //! The app never runs `sudo` itself: it only generates text for the user to run.
 
 #![warn(missing_docs)]
 
+pub mod autostart;
 pub mod cli;
 pub mod clock;
 pub mod daemon;

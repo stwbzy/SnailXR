@@ -268,6 +268,7 @@ impl Codec {
         let mime: &CStr = match target.stream.codec {
             VideoCodec::Avc => c"video/avc",
             VideoCodec::Hevc => c"video/hevc",
+            VideoCodec::Av1 => return Err("desktop layer does not support AV1".into()),
         };
         let width = i32::try_from(target.stream.width).map_err(|e| e.to_string())?;
         let height = i32::try_from(target.stream.height).map_err(|e| e.to_string())?;

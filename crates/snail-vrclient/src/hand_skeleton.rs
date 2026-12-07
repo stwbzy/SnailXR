@@ -31,9 +31,15 @@
 //! aux bones (26..30), which the sample leaves untouched, are the model-space transforms of
 //! each finger's distal bone parented to the root, as SteamVR reports them.
 
+use std::f32::consts::FRAC_1_SQRT_2;
+
+use snail_core::{
+    HandTrackingHand, Pose, PoseComponentState, PoseSample, PoseValidity, HAND_FLAG_TRACKED,
+};
+
 use crate::abi::{
     EVRSkeletalTransformSpace, HmdQuaternionf_t, HmdVector4_t, VRBoneTransform_t,
-    VRSkeletalTransformSpace_Model,
+    VRSkeletalSummaryData_t, VRSkeletalTransformSpace_Model,
 };
 use crate::actions_json::{HandSide, SKELETON_BONE_COUNT, SKELETON_BONE_PARENTS};
 
@@ -53,6 +59,21 @@ impl Quat {
         y: 0.0,
         z: 0.0,
     };
+
+    fn from_xyzw(q: [f32; 4]) -> Self {
+        Self {
+            w: q[3],
+            x: q[0],
+            y: q[1],
+            z: q[2],
+        }
+        .normalized()
+    }
+
+    fn to_xyzw(self) -> [f32; 4] {
+        let q = self.normalized();
+        [q.x, q.y, q.z, q.w]
+    }
 
     fn mul(self, r: Self) -> Self {
         let l = self;
@@ -346,6 +367,208 @@ pub fn build_hand_skeleton_bones(
     }
 }
 
+/// OpenXR left wrist joint frame -> SteamVR left wrist bone frame.
+const Q_XR_TO_VR_WRIST_LEFT: Quat = Quat {
+    w: 0.0,
+    x: FRAC_1_SQRT_2,
+    y: FRAC_1_SQRT_2,
+    z: 0.0,
+};
+/// OpenXR right wrist joint frame -> SteamVR right wrist bone frame.
+const Q_XR_TO_VR_WRIST_RIGHT: Quat = Quat {
+    w: 0.0,
+    x: -FRAC_1_SQRT_2,
+    y: FRAC_1_SQRT_2,
+    z: 0.0,
+};
+/// OpenXR left finger/metacarpal joint frame -> SteamVR left finger bone frame.
+const Q_XR_TO_VR_BONE_LEFT: Quat = Quat {
+    w: 0.0,
+    x: -FRAC_1_SQRT_2,
+    y: 0.0,
+    z: FRAC_1_SQRT_2,
+};
+/// OpenXR right finger/metacarpal joint frame -> SteamVR right finger bone frame.
+const Q_XR_TO_VR_BONE_RIGHT: Quat = Quat {
+    w: FRAC_1_SQRT_2,
+    x: 0.0,
+    y: -FRAC_1_SQRT_2,
+    z: 0.0,
+};
+
+fn wrist_in_ctrl(side: HandSide) -> ([f32; 3], Quat) {
+    let mut pos = WRIST_LEFT_POSITION;
+    let mut ori = WRIST_LEFT_ORIENTATION;
+    if side == HandSide::Right {
+        pos[0] = -pos[0];
+        ori.y = -ori.y;
+        ori.z = -ori.z;
+    }
+    (pos, ori.normalized())
+}
+
+const fn q_xr_to_vr_wrist(side: HandSide) -> Quat {
+    match side {
+        HandSide::Left => Q_XR_TO_VR_WRIST_LEFT,
+        HandSide::Right => Q_XR_TO_VR_WRIST_RIGHT,
+    }
+}
+
+const fn q_xr_to_vr_bone(side: HandSide) -> Quat {
+    match side {
+        HandSide::Left => Q_XR_TO_VR_BONE_LEFT,
+        HandSide::Right => Q_XR_TO_VR_BONE_RIGHT,
+    }
+}
+
+/// Computes the virtual `/pose/raw` controller pose in STAGE space that places
+/// the OpenVR wrist bone at OpenXR's tracked wrist pose.
+pub fn controller_pose_from_openxr_wrist(
+    side: HandSide,
+    hand: &HandTrackingHand,
+) -> Option<PoseSample> {
+    if (hand.flags & HAND_FLAG_TRACKED) == 0 || !hand.is_well_formed() {
+        return None;
+    }
+    let (wrist_p, wrist_q) = wrist_in_ctrl(side);
+    let q_wrist_xr = Quat::from_xyzw(hand.wrist_orientation);
+    let ctrl_ori = q_wrist_xr
+        .mul(q_xr_to_vr_wrist(side))
+        .mul(wrist_q.conjugate())
+        .normalized();
+    let rotated = ctrl_ori.rotate(wrist_p);
+    let ctrl_pos = [
+        hand.wrist_position[0] - rotated[0],
+        hand.wrist_position[1] - rotated[1],
+        hand.wrist_position[2] - rotated[2],
+    ];
+    if !ctrl_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(PoseSample {
+        pose: Pose {
+            orientation: ctrl_ori.to_xyzw(),
+            position: ctrl_pos,
+            ..Pose::IDENTITY
+        },
+        validity: PoseValidity {
+            position: PoseComponentState::Tracked,
+            orientation: PoseComponentState::Tracked,
+            linear_velocity_valid: false,
+            angular_velocity_valid: false,
+        },
+        predicted: false,
+    })
+}
+
+fn joint_distal_dir(hand: &HandTrackingHand, idx: usize) -> Option<[f32; 3]> {
+    if idx == 1 {
+        return Some([0.0, 0.0, -1.0]);
+    }
+    if (hand.valid_joint_mask & (1_u32 << idx)) == 0 {
+        return None;
+    }
+    let (_, q_xyzw) = hand.joints[idx].decode();
+    Some(Quat::from_xyzw(q_xyzw).rotate([0.0, 0.0, -1.0]))
+}
+
+fn joint_pair_angle(hand: &HandTrackingHand, a: usize, b: usize) -> f32 {
+    let (Some(da), Some(db)) = (joint_distal_dir(hand, a), joint_distal_dir(hand, b)) else {
+        return 0.0;
+    };
+    let dot = (da[0] * db[0] + da[1] * db[1] + da[2] * db[2]).clamp(-1.0, 1.0);
+    dot.acos()
+}
+
+/// Computes OpenVR `flFingerCurl` `[0..1]` and `flFingerSplay` `[0..1]` from
+/// an OpenXR 26-joint hand snapshot.
+pub fn summarize_openxr_hand(hand: &HandTrackingHand) -> VRSkeletalSummaryData_t {
+    if (hand.flags & HAND_FLAG_TRACKED) == 0 || !hand.is_well_formed() {
+        return VRSkeletalSummaryData_t::default();
+    }
+    let thumb_bend = joint_pair_angle(hand, 2, 3) + joint_pair_angle(hand, 3, 4);
+    let mut flFingerCurl = [0.0_f32; 5];
+    flFingerCurl[0] = ((thumb_bend - 0.15) / 1.8).clamp(0.0, 1.0);
+    for (slot, base) in [6_usize, 11, 16, 21].into_iter().enumerate() {
+        let bend = joint_pair_angle(hand, base, base + 1)
+            + joint_pair_angle(hand, base + 1, base + 2)
+            + joint_pair_angle(hand, base + 2, base + 3);
+        flFingerCurl[slot + 1] = ((bend - 0.15) / 3.8).clamp(0.0, 1.0);
+    }
+    let flFingerSplay = [
+        (joint_pair_angle(hand, 3, 7) / 0.55).clamp(0.0, 1.0),
+        (joint_pair_angle(hand, 7, 12) / 0.55).clamp(0.0, 1.0),
+        (joint_pair_angle(hand, 12, 17) / 0.55).clamp(0.0, 1.0),
+        (joint_pair_angle(hand, 17, 22) / 0.55).clamp(0.0, 1.0),
+    ];
+    VRSkeletalSummaryData_t {
+        flFingerCurl,
+        flFingerSplay,
+    }
+}
+
+/// Converts OpenXR 26-joint wrist-local poses into the 31 SteamVR hand skeleton
+/// bones in Model or Parent space.
+pub fn build_hand_skeleton_from_openxr(
+    side: HandSide,
+    hand: &HandTrackingHand,
+    space: EVRSkeletalTransformSpace,
+) -> [VRBoneTransform_t; SKELETON_BONE_COUNT] {
+    let summary = summarize_openxr_hand(hand);
+    let fallback_model =
+        build_hand_skeleton_bones(side, summary.flFingerCurl, VRSkeletalTransformSpace_Model);
+    if (hand.flags & HAND_FLAG_TRACKED) == 0 || !hand.is_well_formed() {
+        return build_hand_skeleton_bones(side, summary.flFingerCurl, space);
+    }
+
+    let (wrist_p, wrist_q) = wrist_in_ctrl(side);
+    let q_xr_wrist_in_ctrl = wrist_q.mul(q_xr_to_vr_wrist(side).conjugate()).normalized();
+    let bone_rot = q_xr_to_vr_bone(side);
+
+    let mut model = [to_bone([0.0; 3], Quat::IDENTITY); SKELETON_BONE_COUNT];
+    model[0] = to_bone([0.0; 3], Quat::IDENTITY);
+    model[1] = to_bone(wrist_p, wrist_q);
+
+    for j in 2..26 {
+        if (hand.valid_joint_mask & (1_u32 << j)) != 0 {
+            let (rel_pos, q_local_xr_xyzw) = hand.joints[j].decode();
+            let rotated = q_xr_wrist_in_ctrl.rotate(rel_pos);
+            let pos = [
+                wrist_p[0] + rotated[0],
+                wrist_p[1] + rotated[1],
+                wrist_p[2] + rotated[2],
+            ];
+            let ori = q_xr_wrist_in_ctrl
+                .mul(Quat::from_xyzw(q_local_xr_xyzw))
+                .mul(bone_rot)
+                .normalized();
+            model[j] = to_bone(pos, ori);
+        } else {
+            model[j] = fallback_model[j];
+        }
+    }
+
+    for (k, &distal) in DISTAL_BONES.iter().enumerate() {
+        model[26 + k] = model[distal];
+    }
+
+    if space == VRSkeletalTransformSpace_Model {
+        return model;
+    }
+
+    let mut parent = model;
+    for idx in 2..26 {
+        let p = SKELETON_BONE_PARENTS[idx] as usize;
+        let (pp, pq) = from_bone(&model[p]);
+        let (mp, mq) = from_bone(&model[idx]);
+        let inv_p = pq.conjugate().normalized();
+        let lp = inv_p.rotate([mp[0] - pp[0], mp[1] - pp[1], mp[2] - pp[2]]);
+        let lq = inv_p.mul(mq).normalized();
+        parent[idx] = to_bone(lp, lq);
+    }
+    parent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +673,134 @@ mod tests {
         for (k, &distal) in DISTAL_BONES.iter().enumerate() {
             assert_eq!(model[26 + k], model[distal]);
             assert_eq!(parent[26 + k], model[distal]);
+        }
+    }
+
+    fn make_openxr_test_hand(curled: bool) -> HandTrackingHand {
+        use snail_core::{CompactHandJoint, HAND_ALL_JOINTS_MASK, HAND_JOINT_COUNT};
+        let mut joints = [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT];
+        let bend = |rad: f32| -> [f32; 4] {
+            let (s, c) = (rad * 0.5).sin_cos();
+            // Positive pitch about -X bends distal -Z toward palm -Y in OpenXR.
+            [-s, 0.0, 0.0, c]
+        };
+        let thumb_bend = if curled { 1.1 } else { 0.0 };
+        let prox_bend = if curled { 1.3 } else { 0.0 };
+        let inter_bend = if curled { 1.4 } else { 0.0 };
+        let dist_bend = if curled { 1.2 } else { 0.0 };
+
+        joints[2] = CompactHandJoint::encode([0.02, -0.01, -0.03], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        joints[3] = CompactHandJoint::encode([0.03, -0.01, -0.06], bend(thumb_bend * 0.8)).unwrap();
+        joints[4] = CompactHandJoint::encode([0.03, -0.02, -0.09], bend(thumb_bend * 1.8)).unwrap();
+        joints[5] = CompactHandJoint::encode([0.03, -0.02, -0.11], bend(thumb_bend * 1.8)).unwrap();
+
+        for (slot, base) in [6_usize, 11, 16, 21].into_iter().enumerate() {
+            let x = (slot as f32 - 1.5) * 0.018;
+            joints[base] = CompactHandJoint::encode([x, 0.0, -0.03], [0.0, 0.0, 0.0, 1.0]).unwrap();
+            joints[base + 1] = CompactHandJoint::encode([x, 0.0, -0.09], bend(prox_bend)).unwrap();
+            joints[base + 2] =
+                CompactHandJoint::encode([x, -0.01, -0.13], bend(prox_bend + inter_bend * 0.5))
+                    .unwrap();
+            joints[base + 3] = CompactHandJoint::encode(
+                [x, -0.02, -0.16],
+                bend(prox_bend + inter_bend + dist_bend),
+            )
+            .unwrap();
+            joints[base + 4] = CompactHandJoint::encode(
+                [x, -0.02, -0.18],
+                bend(prox_bend + inter_bend + dist_bend),
+            )
+            .unwrap();
+        }
+        HandTrackingHand {
+            flags: HAND_FLAG_TRACKED,
+            pinch_strength: [0; 4],
+            wrist_position: [0.25, 1.15, -0.35],
+            wrist_orientation: [0.0, 0.0, 0.0, 1.0],
+            valid_joint_mask: HAND_ALL_JOINTS_MASK,
+            joints,
+        }
+    }
+
+    #[test]
+    fn openxr_summary_distinguishes_open_hand_and_fist() {
+        let open = summarize_openxr_hand(&make_openxr_test_hand(false));
+        let fist = summarize_openxr_hand(&make_openxr_test_hand(true));
+        for f in 0..5 {
+            assert!(
+                open.flFingerCurl[f] < 0.05,
+                "open[{f}]={}",
+                open.flFingerCurl[f]
+            );
+            assert!(
+                fist.flFingerCurl[f] > 0.75,
+                "fist[{f}]={}",
+                fist.flFingerCurl[f]
+            );
+        }
+    }
+
+    #[test]
+    fn openxr_wrist_pose_and_skeleton_chain_consistently_for_both_hands() {
+        let mut hand = make_openxr_test_hand(false);
+        // Arbitrary unit wrist rotation in STAGE space.
+        let q = Quat {
+            w: 0.6,
+            x: 0.4,
+            y: -0.3,
+            z: 0.62,
+        }
+        .normalized();
+        hand.wrist_orientation = q.to_xyzw();
+
+        for side in [HandSide::Left, HandSide::Right] {
+            let ctrl = controller_pose_from_openxr_wrist(side, &hand).unwrap();
+            let ctrl_q = Quat::from_xyzw(ctrl.pose.orientation);
+            let parent =
+                build_hand_skeleton_from_openxr(side, &hand, VRSkeletalTransformSpace_Parent);
+            let model =
+                build_hand_skeleton_from_openxr(side, &hand, VRSkeletalTransformSpace_Model);
+
+            // Virtual controller pose * model[1] reproduces the OpenXR wrist position and orientation.
+            let (wp, wq) = from_bone(&model[1]);
+            let rot_wp = ctrl_q.rotate(wp);
+            for (axis, &rot_c) in rot_wp.iter().enumerate() {
+                let got = ctrl.pose.position[axis] + rot_c;
+                assert!((got - hand.wrist_position[axis]).abs() < 1e-4);
+            }
+            let got_world_wq = ctrl_q.mul(wq).normalized();
+            let want_world_wq = q.mul(q_xr_to_vr_wrist(side)).normalized();
+            let dot = (got_world_wq.w * want_world_wq.w
+                + got_world_wq.x * want_world_wq.x
+                + got_world_wq.y * want_world_wq.y
+                + got_world_wq.z * want_world_wq.z)
+                .abs();
+            assert!(dot > 0.9999, "wrist quat dot={dot}");
+
+            // Parent -> Model chaining holds for every bone 1..26.
+            for idx in 1..26 {
+                let p = SKELETON_BONE_PARENTS[idx] as usize;
+                let (pp, pq) = from_bone(&model[p]);
+                let (lp, lq) = from_bone(&parent[idx]);
+                let (mp, mq) = from_bone(&model[idx]);
+                let rp = pq.rotate(lp);
+                for (axis, &rp_c) in rp.iter().enumerate() {
+                    assert!((mp[axis] - (pp[axis] + rp_c)).abs() < 1e-4);
+                }
+                let expected_q = pq.mul(lq).normalized();
+                let bdot = (mq.w * expected_q.w
+                    + mq.x * expected_q.x
+                    + mq.y * expected_q.y
+                    + mq.z * expected_q.z)
+                    .abs();
+                assert!(bdot > 0.9999, "bone {idx} dot={bdot}");
+            }
+
+            // Aux bones match distal and appear identically in Parent & Model.
+            for (k, &distal) in DISTAL_BONES.iter().enumerate() {
+                assert_eq!(model[26 + k], model[distal]);
+                assert_eq!(parent[26 + k], model[distal]);
+            }
         }
     }
 

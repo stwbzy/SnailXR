@@ -2,8 +2,9 @@
 
 El desarrollo ocurre en `stwbzy/SnailXR-dev` (privado). Las releases se compilan en el
 repo público `stwbzy/SnailXR` a partir de una etiqueta `v*`. El workflow
-`.github/workflows/release.yml` deja la release en **borrador** y marcada como
-**pre-release**: publicarla es siempre un paso manual.
+`.github/workflows/release.yml` deja la release en **borrador** (marcada como
+**pre-release** solo si la versión lleva guion, p. ej. `-alpha.1`; las etiquetas
+`vX.Y.Z` salen como release normal): publicarla es siempre un paso manual.
 
 Los jobs de release solo se ejecutan en `stwbzy/SnailXR`; una etiqueta en otro repo
 (incluido el privado) los salta.
@@ -129,7 +130,7 @@ vacío y comprueba:
   (`adb install snailxr-<versión>-quest.apk`): empareja y transmite.
 - Las notas del borrador: añade cambios y límites conocidos.
 
-Después publica desde la interfaz, dejando marcado *Set as a pre-release*.
+Después publica desde la interfaz (marca *Set as a pre-release* si es una pre-release como `alpha`/`beta`/`rc`, o déjalo sin marcar si es estable).
 
 El APK usa el identificador `io.github.stwbzy.snailxr`. Las builds de desarrollo
 antiguas (`com.snailxr.quest.bootstrap`) son otra app: conviven con la nueva y no le

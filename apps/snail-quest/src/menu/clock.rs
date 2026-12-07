@@ -86,6 +86,22 @@ impl LocalTime {
         format!("{:02}/{:02}/{:04}", self.day, self.month, self.year)
     }
 
+    /// The clock the alarms of sleep mode go by.
+    pub(crate) fn wall_clock(self) -> snail_sleep::WallClock {
+        // Howard Hinnant's civil-to-days algorithm, the way back of `utc`.
+        let year = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = year.div_euclid(400);
+        let yoe = year.rem_euclid(400);
+        let mp = (i64::from(self.month) + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        snail_sleep::WallClock {
+            day_index: u32::try_from(days).unwrap_or(0),
+            minute_of_day: (self.hour.min(23) * 60 + self.minute.min(59)) as u16,
+        }
+    }
+
     /// The same minute (what the watch face shows).
     pub(crate) fn same_minute(self, other: Self) -> bool {
         (self.year, self.month, self.day, self.hour, self.minute)
@@ -122,6 +138,17 @@ fn local(_unix_seconds: i64) -> Option<LocalTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wall_clock_of_the_alarms_goes_back_to_the_same_day() {
+        for seconds in [0, 951_782_399, 1_709_164_800, 1_795_530_727, 4_102_444_800] {
+            assert_eq!(
+                Some(LocalTime::utc(seconds).wall_clock()),
+                snail_sleep::WallClock::from_local_unix_secs(seconds),
+                "{seconds}"
+            );
+        }
+    }
 
     #[test]
     fn utc_civil_dates_match_known_instants() {

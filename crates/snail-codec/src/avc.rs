@@ -58,6 +58,8 @@ pub enum AnnexBError {
     MissingVclNal,
     /// More access units were present than the caller-provided table capacity.
     CapacityExceeded,
+    /// The codec is not an Annex B codec (AV1 has no start codes or delimiters).
+    NotAnnexB,
 }
 
 impl core::fmt::Display for AnnexBError {
@@ -70,6 +72,7 @@ impl core::fmt::Display for AnnexBError {
             }
             Self::MissingVclNal => "AVC access unit contains no VCL NAL",
             Self::CapacityExceeded => "AVC access-unit table capacity exceeded",
+            Self::NotAnnexB => "codec does not use Annex B framing",
         })
     }
 }
@@ -92,6 +95,9 @@ pub fn parse_annex_b_access_units_for_codec<const CAPACITY: usize>(
     codec: VideoCodec,
     bytes: &[u8],
 ) -> Result<AnnexBTable<CAPACITY>, AnnexBError> {
+    if !codec.is_annex_b() {
+        return Err(AnnexBError::NotAnnexB);
+    }
     if start_code_length(bytes, 0).is_none() {
         return Err(AnnexBError::MissingInitialStartCode);
     }
@@ -115,7 +121,11 @@ pub fn parse_annex_b_access_units_for_codec<const CAPACITY: usize>(
         let (is_aud, is_vcl, skip_after) = match codec {
             VideoCodec::Avc => {
                 let nal_type = header & 0x1f;
-                (nal_type == 9, (1..=5).contains(&nal_type), header_position + 1)
+                (
+                    nal_type == 9,
+                    (1..=5).contains(&nal_type),
+                    header_position + 1,
+                )
             }
             VideoCodec::Hevc => {
                 let _header2 = *bytes
@@ -128,6 +138,7 @@ pub fn parse_annex_b_access_units_for_codec<const CAPACITY: usize>(
                     header_position + 2,
                 )
             }
+            VideoCodec::Av1 => return Err(AnnexBError::NotAnnexB),
         };
 
         if is_aud {

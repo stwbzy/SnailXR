@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use snail_core::{touch_plus_buttons, ControllerId, PoseSample, SessionId};
 use snail_local_ipc::{
-    bind_v2_listener, serve_v2_connection_until, HapticPulseCmd, InvalidationReason,
-    LatestPoseInputSlot, PoseSource, PoseUpdate, ServerEpoch, SlotError, TouchPlusControllerState,
-    MAX_HAPTIC_COMMANDS,
+    bind_v2_listener, serve_v2_connection_until, HandPoseSnapshot, HapticPulseCmd,
+    InvalidationReason, LatestPoseInputSlot, PoseSource, PoseUpdate, ServerEpoch, SlotError,
+    TouchPlusControllerState, MAX_HAPTIC_COMMANDS,
 };
-use snail_protocol::ControllerState;
+use snail_protocol::{ControllerState, HandTrackingPacket};
 use snail_runtime::{RuntimeTracking, TrackingSink, TrackingSubmit};
 
 use crate::body::{BodyControl, BodyService};
@@ -207,6 +207,11 @@ pub struct PoseInputTrackingSink {
     guard: ControllerGuard,
     guard_epoch: Instant,
     slimevr: Option<SlimeVrInputHandle>,
+    /// Setting 43 (`hand_tracking`), shared with the settings applier.
+    hand_tracking_enabled: Option<Arc<AtomicBool>>,
+    latest_hands: HandPoseSnapshot,
+    latest_hands_at: Option<Instant>,
+    hands_clear_pending: bool,
 }
 
 impl PoseInputTrackingSink {
@@ -224,6 +229,10 @@ impl PoseInputTrackingSink {
             guard: ControllerGuard::new(),
             guard_epoch: Instant::now(),
             slimevr: None,
+            hand_tracking_enabled: None,
+            latest_hands: HandPoseSnapshot::EMPTY,
+            latest_hands_at: None,
+            hands_clear_pending: false,
         }
     }
 
@@ -255,6 +264,41 @@ impl PoseInputTrackingSink {
     pub fn with_controller_safeguards(mut self, flag: Arc<AtomicBool>) -> Self {
         self.safeguards = Some(flag);
         self
+    }
+
+    /// Reads the optical hand tracking switch (setting 43) from `flag`.
+    /// Without it hand tracking defaults to enabled.
+    pub fn with_hand_tracking(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.hand_tracking_enabled = Some(flag);
+        self
+    }
+
+    /// Publishes an optical `HandTrackingPacket` into Canal A v4 when enabled.
+    pub fn publish_hand_tracking(&mut self, packet: HandTrackingPacket) {
+        let enabled = self
+            .hand_tracking_enabled
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Relaxed));
+        if !enabled {
+            self.latest_hands = HandPoseSnapshot::EMPTY;
+            self.latest_hands_at = None;
+            self.hands_clear_pending = self
+                .slot
+                .try_publish_hands(HandPoseSnapshot::EMPTY)
+                .is_err();
+            return;
+        }
+        let snapshot = HandPoseSnapshot {
+            hands: packet.hands,
+        };
+        let has_hands = snapshot.hands.iter().any(Option::is_some);
+        self.latest_hands = snapshot;
+        self.latest_hands_at = has_hands.then(Instant::now);
+        match self.slot.try_publish_hands(snapshot) {
+            Ok(()) => self.hands_clear_pending = false,
+            Err(_) if !has_hands => self.hands_clear_pending = true,
+            Err(_) => {}
+        }
     }
 
     /// Enables nonblocking draining of queued Canal A v2 haptics into the UDP loop.
@@ -420,7 +464,7 @@ impl TrackingSink for PoseInputTrackingSink {
             head: tracking.source.head,
         };
         self.sync_controller_poses_from_runtime(&tracking);
-        let controllers = self.guarded_controllers(&tracking.source.head);
+        let mut controllers = self.guarded_controllers(&tracking.source.head);
         if let Some(slimevr) = &self.slimevr {
             slimevr.update(
                 tracking.sequence,
@@ -428,6 +472,29 @@ impl TrackingSink for PoseInputTrackingSink {
                 tracking.source.head,
                 controllers,
             );
+        }
+        if let Some(body) = &mut self.body {
+            body.filter_controllers(&mut controllers);
+        }
+        const HAND_TRACKING_STALE_AFTER: Duration = Duration::from_millis(250);
+        let hands_enabled = self
+            .hand_tracking_enabled
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Relaxed));
+        if (!hands_enabled
+            || self
+                .latest_hands_at
+                .is_some_and(|at| at.elapsed() > HAND_TRACKING_STALE_AFTER))
+            && (self.latest_hands.hands.iter().any(Option::is_some)
+                || self.latest_hands_at.is_some())
+        {
+            self.latest_hands = HandPoseSnapshot::EMPTY;
+            self.latest_hands_at = None;
+            self.hands_clear_pending = true;
+        }
+        if self.hands_clear_pending && self.slot.try_publish_hands(HandPoseSnapshot::EMPTY).is_ok()
+        {
+            self.hands_clear_pending = false;
         }
         let _ = self
             .slot
@@ -458,6 +525,12 @@ impl TrackingSink for PoseInputTrackingSink {
 
     fn clear_tracking(&mut self) {
         self.latest_controllers = [TouchPlusControllerState::DISCONNECTED; 2];
+        self.latest_hands = HandPoseSnapshot::EMPTY;
+        self.latest_hands_at = None;
+        self.hands_clear_pending = self
+            .slot
+            .try_publish_hands(HandPoseSnapshot::EMPTY)
+            .is_err();
         self.guard.reset();
         if let Some(slimevr) = &self.slimevr {
             slimevr.clear();
@@ -486,6 +559,10 @@ impl LiveTrackingSink for PoseInputTrackingSink {
         } else {
             Vec::new()
         }
+    }
+
+    fn publish_hand_tracking(&mut self, packet: HandTrackingPacket) {
+        PoseInputTrackingSink::publish_hand_tracking(self, packet);
     }
 }
 
@@ -774,6 +851,105 @@ mod tests {
         sink.try_submit_tracking(safeguard_tracking(1, flying));
         sink.try_submit_tracking(safeguard_tracking(2, flying));
         assert_eq!(published_left(&slot).sample, flying);
+    }
+
+    #[test]
+    fn hand_tracking_publishes_when_enabled_and_clears_when_disabled() {
+        use snail_core::{
+            ClockDomain, CompactHandJoint, HandTrackingHand, TimestampNs, HAND_FLAG_PINCH_VALID,
+            HAND_FLAG_TRACKED, HAND_JOINT_COUNT,
+        };
+        use snail_protocol::Sequence;
+
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let flag = Arc::new(AtomicBool::new(true));
+        let mut sink = PoseInputTrackingSink::new(
+            Arc::clone(&slot),
+            PoseSourceBinding {
+                source_space_id: 1,
+                generation: ReferenceSpaceGeneration::INITIAL,
+                spatial_transform_revision: 1,
+            },
+        )
+        .with_hand_tracking(Arc::clone(&flag));
+
+        let hand = HandTrackingHand {
+            flags: HAND_FLAG_TRACKED | HAND_FLAG_PINCH_VALID,
+            wrist_position: [0.0, 1.2, -0.3],
+            wrist_orientation: [0.0, 0.0, 0.0, 1.0],
+            valid_joint_mask: snail_core::HAND_ALL_JOINTS_MASK,
+            joints: [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT],
+            ..Default::default()
+        };
+
+        let pose_time = TimestampNs::new(ClockDomain::Headset, 1_000);
+        assert_eq!(
+            sink.try_submit_tracking(safeguard_tracking(
+                1,
+                left_sample([0.0, 1.0, -0.3], PoseComponentState::Tracked),
+            )),
+            TrackingSubmit::Accepted
+        );
+        sink.publish_hand_tracking(HandTrackingPacket {
+            sequence: Sequence::new(1),
+            pose_time,
+            reference_space_generation: 1,
+            hands: [Some(hand), None],
+        });
+        assert_eq!(
+            slot.try_snapshot_hands().expect("hands snapshot").hands,
+            [Some(hand), None]
+        );
+
+        flag.store(false, Ordering::Relaxed);
+        sink.publish_hand_tracking(HandTrackingPacket {
+            sequence: Sequence::new(2),
+            pose_time,
+            reference_space_generation: 1,
+            hands: [Some(hand), Some(hand)],
+        });
+        assert_eq!(
+            slot.try_snapshot_hands().expect("cleared snapshot").hands,
+            [None, None]
+        );
+
+        // If `try_publish_hands(EMPTY)` hits `SlotError::Busy` when clearing, the next
+        // tracking submit must retry the clear instead of leaving phantom hands frozen.
+        flag.store(true, Ordering::Relaxed);
+        sink.publish_hand_tracking(HandTrackingPacket {
+            sequence: Sequence::new(3),
+            pose_time,
+            reference_space_generation: 1,
+            hands: [Some(hand), None],
+        });
+        assert_eq!(
+            slot.try_snapshot_hands().expect("restored hands").hands,
+            [Some(hand), None]
+        );
+        flag.store(false, Ordering::Relaxed);
+        sink.publish_hand_tracking(HandTrackingPacket {
+            sequence: Sequence::new(4),
+            pose_time,
+            reference_space_generation: 1,
+            hands: [None, None],
+        });
+        sink.hands_clear_pending = true;
+        // Re-populate slot as if the earlier clear hit SlotError::Busy.
+        slot.try_publish_hands(HandPoseSnapshot {
+            hands: [Some(hand), None],
+        })
+        .unwrap();
+        assert_eq!(
+            sink.try_submit_tracking(safeguard_tracking(
+                2,
+                left_sample([0.0, 1.0, -0.3], PoseComponentState::Tracked),
+            )),
+            TrackingSubmit::Accepted
+        );
+        assert_eq!(
+            slot.try_snapshot_hands().expect("retried clear").hands,
+            [None, None]
+        );
     }
 
     #[test]

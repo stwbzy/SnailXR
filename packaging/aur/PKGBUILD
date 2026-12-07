@@ -8,7 +8,7 @@
 # fichero .sha256 que genera tools/dist/package.sh).
 
 pkgname=snailxr-bin
-_pkgver=0.1.0-alpha.1
+_pkgver=0.1.0
 pkgver=${_pkgver//-/}
 pkgrel=1
 pkgdesc="PCVR streaming from Linux to Meta Quest (prebuilt binaries)"

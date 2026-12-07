@@ -35,7 +35,7 @@ pub(super) struct GooDemo {
 impl GooDemo {
     pub(super) fn new() -> Self {
         let (width, height) = demo::ROCIO_ATLAS_SIZE;
-        let atlases = Appearance::ALL.map(|appearance| {
+        let atlases = Appearance::CLASSIC.map(|appearance| {
             Arc::new(OverlayImage {
                 width,
                 height,
@@ -65,7 +65,7 @@ impl GooDemo {
 
     /// Index of the appearance shown `seconds` after the start.
     fn appearance_at(seconds: f32) -> usize {
-        (seconds / APPEARANCE_SECONDS) as usize % Appearance::ALL.len()
+        (seconds / APPEARANCE_SECONDS) as usize % Appearance::CLASSIC.len()
     }
 
     pub(super) fn frame(
@@ -97,7 +97,7 @@ impl GooDemo {
             layer,
             pose: self.pose.unwrap_or(RigidPose::IDENTITY),
             size: [WIDTH_M, WIDTH_M * height as f32 / width as f32],
-            uniforms: demo::rocio_goo(Appearance::ALL[self.shown], seconds).uniforms(),
+            uniforms: demo::rocio_goo(Appearance::CLASSIC[self.shown], seconds).uniforms(),
             brightness: 1.0,
         });
     }
@@ -108,14 +108,15 @@ impl GooDemo {
         // Revisions 1, 2, 3, 4, 5…: the appearance is `(revision - 1) % 4`.
         let current = uploaded_revision
             .checked_sub(1)
-            .map(|revision| (revision % Appearance::ALL.len() as u64) as usize);
+            .map(|revision| (revision % Appearance::CLASSIC.len() as u64) as usize);
         if current == Some(self.shown) {
             return None;
         }
         let steps = match current {
             None => self.shown as u64 + 1,
             Some(current) => {
-                ((self.shown + Appearance::ALL.len() - current) % Appearance::ALL.len()) as u64
+                ((self.shown + Appearance::CLASSIC.len() - current) % Appearance::CLASSIC.len())
+                    as u64
             }
         };
         let atlas = &self.atlases[self.shown];
@@ -145,6 +146,7 @@ mod tests {
             desktop_shape: None,
             goo_available,
             opacity_available: true,
+            optical_hands: [None; 2],
         }
     }
 

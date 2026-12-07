@@ -718,6 +718,8 @@ mod tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: snail_local_ipc::JitterMode::Off,
+            jitter_data: [0.0; 4],
         };
         let mut pts = 1_000_000_000_u64;
         let mut drive = || {
@@ -863,6 +865,8 @@ mod tests {
                 has_acquire_sync_fd: false,
                 render_work_ns: 0,
                 deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
             };
             let sock_deadline = Instant::now() + Duration::from_secs(3);
             while !path.exists() {

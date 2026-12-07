@@ -26,6 +26,7 @@ FAMILIES = [
     ("fredoka/Fredoka[wdth,wght].ttf", "Fredoka", {"wdth": 100}),
     ("lexend/Lexend[wght].ttf", "Lexend", {}),
     ("baloo2/Baloo2[wght].ttf", "Baloo2", {}),
+    ("mplus1/MPLUS1[wght].ttf", "MPlus1", {}),
 ]
 WEIGHTS = [("Medium", 500), ("Bold", 700)]
 

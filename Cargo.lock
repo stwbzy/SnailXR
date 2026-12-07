@@ -164,6 +164,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hsaa-lab"
+version = "0.1.0"
+dependencies = [
+ "snail-core",
+ "snail-gpu",
+ "snail-hsaa",
+ "snail-local-ipc",
+ "snail-timing",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -558,12 +569,16 @@ dependencies = [
 [[package]]
 name = "snail-clip"
 version = "0.1.0"
+dependencies = [
+ "snail-codec",
+]
 
 [[package]]
 name = "snail-codec"
 version = "0.1.0"
 dependencies = [
  "snail-core",
+ "snail-protocol",
 ]
 
 [[package]]
@@ -579,10 +594,23 @@ dependencies = [
  "libc",
  "snail-codec",
  "snail-core",
+ "snail-hsaa",
  "snail-local-ipc",
  "snail-ssw",
  "snail-timing",
 ]
+
+[[package]]
+name = "snail-hsaa"
+version = "0.1.0"
+dependencies = [
+ "snail-hsaa-kernel",
+ "snail-ssw",
+]
+
+[[package]]
+name = "snail-hsaa-kernel"
+version = "0.1.0"
 
 [[package]]
 name = "snail-hub-core"
@@ -670,6 +698,7 @@ dependencies = [
  "snail-protocol",
  "snail-runtime",
  "snail-server",
+ "snail-sleep",
  "snail-ssw",
  "snail-telemetry",
  "snail-timing",
@@ -698,10 +727,18 @@ dependencies = [
  "snail-pairing",
  "snail-protocol",
  "snail-runtime",
+ "snail-sleep",
  "snail-ssw",
  "snail-telemetry",
  "snail-timing",
  "snail-transport",
+]
+
+[[package]]
+name = "snail-sleep"
+version = "0.1.0"
+dependencies = [
+ "snail-timing",
 ]
 
 [[package]]
@@ -742,6 +779,7 @@ dependencies = [
  "ash",
  "libc",
  "snail-core",
+ "snail-hsaa",
  "snail-local-ipc",
  "snail-runtime",
 ]

@@ -10,7 +10,7 @@
 //! same. It additionally accepts the `debug=` line described below. Menu
 //! preferences (`language=`, `menu_hold=`, `refresh=`, `desktop_*=`,
 //! `appearance=`, `watch=`, `watch_hand=`, `clock=`, `reduce_motion=`, `brightness=`,
-//! `space_drag=`) always come from
+//! `space_drag=`, `sleep_*=`, `alarms=`) always come from
 //! `snailxr_settings.conf`, which is the file the menu writes.
 //!
 //! ```text
@@ -32,10 +32,18 @@
 //! watch_hand=right             # right | left: controller wearing the watch
 //! clock=24h                    # 24h | 12h: hour format of the watch
 //! reduce_motion=on             # on | off: drops stop floating and bouncing (HUD-8)
+//! menu_haptics=on              # on | off: the controller taps while the menu is used
+//! menu=arpa                    # arpa | rocio: rocio goes back to the previous menu
 //! space_drag=off               # on | off: hold Menu and move the controller to drag the
 //!                              # VR world (MB-2); local, the PC never sees the switch
 //! brightness=60                # 20-100 in steps of 5: % of the VR world, desktop screen
 //!                              # and keyboard (the menu and the watch never dim)
+//! sleep_brightness=10          # 1-100: brightness of sleep mode (%)
+//! sleep_fps=30                 # off | 10-144: frame cap of VR games while asleep
+//! sleep_scale=30               # 20-50: render scale while asleep (%)
+//! alarms=on 07:30 12345, off +08:00
+//!                              # up to 4: at a time on some weekdays (1 is Monday), or
+//!                              # that long after sleep mode starts
 //! debug=probes,goo             # comma list; startup codec/native-image probes,
 //!                              # «Gota» layer demo + GPU timing (BUB-5)
 //! ```
@@ -48,6 +56,7 @@ use std::path::{Path, PathBuf};
 use snail_ui::Appearance;
 
 use crate::network::{self, NetworkWorkerConfig, NetworkWorkerError};
+use crate::sleep::SleepSettings;
 
 /// Current user settings file.
 pub(crate) const SETTINGS_FILE_NAME: &str = "snailxr_settings.conf";
@@ -197,10 +206,15 @@ impl Brightness {
     /// Linear colour scale for the compositor, so each 5 % step looks
     /// about the same: `(percent / 100)^2.2`, exactly `1.0` at 100 %.
     pub(crate) fn color_scale(self) -> f32 {
-        if self.percent >= 100 {
+        Self::scale_of(self.percent())
+    }
+
+    /// [`Self::color_scale`] of any percent: sleep mode goes below 20 %.
+    pub(crate) fn scale_of(percent: f32) -> f32 {
+        if percent >= 100.0 {
             1.0
         } else {
-            (f32::from(self.percent) / 100.0).powf(Self::GAMMA)
+            (percent.max(0.0) / 100.0).powf(Self::GAMMA)
         }
     }
 
@@ -567,6 +581,16 @@ impl ServerEndpoints {
     }
 }
 
+/// The menu that opens with B (plan `ARPA_MENU_PLAN.md`, §6).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MenuKind {
+    /// The fixed column with its rows.
+    #[default]
+    Arpa,
+    /// The previous one, until «Arpa» has been measured on the headset.
+    Rocio,
+}
+
 /// User-visible settings shared by every startup path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QuestSettings {
@@ -593,8 +617,14 @@ pub(crate) struct QuestSettings {
     pub appearance: Appearance,
     /// The menu's drops stop floating and bouncing (HUD-8).
     pub reduce_motion: bool,
+    /// The controller taps while the menu is used (the «Arpa» menu).
+    pub menu_haptics: bool,
+    /// Which menu opens with B.
+    pub menu: MenuKind,
     /// Brightness of the VR world, desktop screen and keyboard.
     pub brightness: Brightness,
+    /// Sleep mode and its alarms.
+    pub sleep: SleepSettings,
     /// Hold Menu and move the left controller to drag the VR world (MB-2).
     /// Local to the headset: off means it never sends the drag bits.
     pub space_drag: bool,
@@ -606,6 +636,17 @@ pub(crate) struct QuestSettings {
     pub vr_desktop_locked: bool,
     /// Virtual keyboard layout (`en` | `es`).
     pub keyboard_layout: KeyboardLayout,
+}
+
+#[cfg(test)]
+impl QuestSettings {
+    /// Defaults with the menu before «Arpa», for its tests.
+    pub(crate) fn with_rocio() -> Self {
+        Self {
+            menu: MenuKind::Rocio,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for QuestSettings {
@@ -625,7 +666,10 @@ impl Default for QuestSettings {
             watch: WatchSettings::default(),
             appearance: Appearance::default(),
             reduce_motion: false,
+            menu_haptics: true,
+            menu: MenuKind::default(),
             brightness: Brightness::default(),
+            sleep: SleepSettings::default(),
             space_drag: false,
             vr_desktop_opacity: 100,
             vr_desktop_curved: false,
@@ -780,7 +824,13 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut watch_layout = None;
     let mut appearance = None;
     let mut reduce_motion = None;
+    let mut menu_haptics = None;
+    let mut menu = None;
     let mut brightness = None;
+    let mut sleep_brightness = None;
+    let mut sleep_fps = None;
+    let mut sleep_scale = None;
+    let mut alarms = None;
     let mut space_drag = None;
     let mut vr_desktop_opacity = None;
     let mut vr_desktop_curved = None;
@@ -936,6 +986,40 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value = Brightness::parse(value).ok_or_else(|| invalid("brightness"))?;
                 set_once(&mut brightness, "brightness", value)?;
             }
+            "sleep_brightness" => {
+                let value = SleepSettings::parse_brightness(value)
+                    .ok_or_else(|| invalid("sleep_brightness"))?;
+                set_once(&mut sleep_brightness, "sleep_brightness", value)?;
+            }
+            "sleep_fps" => {
+                let value = SleepSettings::parse_fps(value).ok_or_else(|| invalid("sleep_fps"))?;
+                set_once(&mut sleep_fps, "sleep_fps", value)?;
+            }
+            "sleep_scale" => {
+                let value =
+                    SleepSettings::parse_scale(value).ok_or_else(|| invalid("sleep_scale"))?;
+                set_once(&mut sleep_scale, "sleep_scale", value)?;
+            }
+            "alarms" => {
+                let value = SleepSettings::parse_alarms(value).ok_or_else(|| invalid("alarms"))?;
+                set_once(&mut alarms, "alarms", value)?;
+            }
+            "menu_haptics" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("menu_haptics")),
+                };
+                set_once(&mut menu_haptics, "menu_haptics", value)?;
+            }
+            "menu" => {
+                let value = match value {
+                    "arpa" => MenuKind::Arpa,
+                    "rocio" => MenuKind::Rocio,
+                    _ => return Err(invalid("menu")),
+                };
+                set_once(&mut menu, "menu", value)?;
+            }
             "space_drag" => {
                 let value = match value {
                     "on" => true,
@@ -994,7 +1078,18 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         },
         appearance: appearance.unwrap_or_default(),
         reduce_motion: reduce_motion.unwrap_or(false),
+        menu_haptics: menu_haptics.unwrap_or(true),
+        menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
+        sleep: {
+            let defaults = SleepSettings::default();
+            SleepSettings {
+                brightness_percent: sleep_brightness.unwrap_or(defaults.brightness_percent),
+                fps_cap: sleep_fps.unwrap_or(defaults.fps_cap),
+                scale_percent: sleep_scale.unwrap_or(defaults.scale_percent),
+                alarms: alarms.unwrap_or(defaults.alarms),
+            }
+        },
         space_drag: space_drag.unwrap_or(false),
         vr_desktop_opacity: vr_desktop_opacity.unwrap_or(100),
         vr_desktop_curved: vr_desktop_curved.unwrap_or(false),
@@ -1058,6 +1153,8 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             watch: WatchSettings::default(),
             appearance: Appearance::default(),
             reduce_motion: false,
+            menu_haptics: true,
+            menu: MenuKind::default(),
             brightness: Brightness::default(),
             space_drag: false,
             ..QuestSettings::default()
@@ -1150,8 +1247,30 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if settings.reduce_motion {
         output.push_str("reduce_motion=on\n");
     }
+    if !settings.menu_haptics {
+        output.push_str("menu_haptics=off\n");
+    }
+    if settings.menu == MenuKind::Rocio {
+        output.push_str("menu=rocio\n");
+    }
     if settings.brightness != Brightness::default() {
         output.push_str(&format!("brightness={}\n", settings.brightness.percent));
+    }
+    let (sleep, usual) = (&settings.sleep, SleepSettings::default());
+    if sleep.brightness_percent != usual.brightness_percent {
+        output.push_str(&format!("sleep_brightness={}\n", sleep.brightness_percent));
+    }
+    if sleep.fps_cap != usual.fps_cap {
+        match sleep.fps_cap {
+            Some(cap) => output.push_str(&format!("sleep_fps={}\n", cap.hz())),
+            None => output.push_str("sleep_fps=off\n"),
+        }
+    }
+    if sleep.scale_percent != usual.scale_percent {
+        output.push_str(&format!("sleep_scale={}\n", sleep.scale_percent));
+    }
+    if sleep.alarms().next().is_some() {
+        output.push_str(&format!("alarms={}\n", sleep.alarms_text()));
     }
     if settings.space_drag {
         output.push_str("space_drag=on\n");
@@ -1192,7 +1311,10 @@ pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, Settings
             parsed.settings.watch = preferences.settings.watch;
             parsed.settings.appearance = preferences.settings.appearance;
             parsed.settings.reduce_motion = preferences.settings.reduce_motion;
+            parsed.settings.menu_haptics = preferences.settings.menu_haptics;
+            parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
+            parsed.settings.sleep = preferences.settings.sleep;
             parsed.settings.space_drag = preferences.settings.space_drag;
         }
         return Ok(LoadedSettings {
@@ -1476,7 +1598,15 @@ mod tests {
                 },
                 appearance: Appearance::CreamBubbles,
                 reduce_motion: true,
+                menu_haptics: false,
+                menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(35.0).unwrap(),
+                sleep: SleepSettings {
+                    brightness_percent: 4,
+                    fps_cap: None,
+                    scale_percent: 45,
+                    alarms: SleepSettings::parse_alarms("on 07:30 12345, off +08:00").unwrap(),
+                },
                 space_drag: true,
                 vr_desktop_opacity: 80,
                 vr_desktop_curved: true,
@@ -1608,6 +1738,8 @@ mod tests {
             "clock=24",
             "appearance=neon",
             "reduce_motion=yes",
+            "menu_haptics=strong",
+            "menu=flat",
             "brightness=0",
             "brightness=15",
             "brightness=105",
@@ -1713,6 +1845,8 @@ mod tests {
                 menu_hold: MenuHold::from_seconds(2.0).unwrap(),
                 appearance: Appearance::PinkBubblegum,
                 reduce_motion: true,
+                menu_haptics: false,
+                menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(40.0).unwrap(),
                 space_drag: true,
                 ..QuestSettings::default()
@@ -1722,6 +1856,8 @@ mod tests {
         let loaded = load_settings(&directory).unwrap();
         assert!(matches!(loaded.source, SettingsSource::LegacyEndpoints(_)));
         assert!(loaded.parsed.settings.reduce_motion);
+        assert!(!loaded.parsed.settings.menu_haptics);
+        assert_eq!(loaded.parsed.settings.menu, MenuKind::Rocio);
         assert_eq!(loaded.parsed.settings.brightness.percent(), 40.0);
         assert!(loaded.parsed.settings.space_drag);
         assert_eq!(

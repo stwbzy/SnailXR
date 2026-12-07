@@ -154,6 +154,7 @@ mod tests {
                 sharpness_mille: 0,
                 mip_lod_bias_mille: 0,
                 pace_divisor: 0,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
             }));
         assert_eq!(state.feedback.recommended_eye_size(), (640, 360));
 
@@ -169,6 +170,7 @@ mod tests {
                 sharpness_mille: 225,
                 mip_lod_bias_mille: -195,
                 pace_divisor: 0,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
             }));
         assert_eq!(state.feedback.recommended_eye_size(), (1280, 720));
 

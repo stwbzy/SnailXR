@@ -1,0 +1,17 @@
+[package]
+name = "snail-hsaa"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "HSAA (Helix Snail Anti-Aliasing): SnailXR's own depth-less temporal upscaler — jitter, reprojection, history rectification and the CPU reference the GPU kernel is checked against."
+readme = "README.md"
+
+# Only our own crates: the SSW core (view geometry, motion field) and the
+# per-pixel kernel shared with the GPU. Clean-room: no code ported from FSR,
+# SGSR, ALVR or others.
+[dependencies]
+snail-hsaa-kernel = { path = "../snail-hsaa-kernel" }
+snail-ssw = { path = "../snail-ssw" }
+
+[lints]
+workspace = true

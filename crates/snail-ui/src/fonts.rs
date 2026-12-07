@@ -34,10 +34,12 @@ pub enum Family {
     Fredoka,
     Lexend,
     Baloo2,
+    /// The «Arpa» menu and its appearances (plan `ARPA_MENU_PLAN.md`).
+    MPlus1,
 }
 
 impl Family {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::NotoSans,
         Self::Sora,
         Self::Nunito,
@@ -45,6 +47,7 @@ impl Family {
         Self::Fredoka,
         Self::Lexend,
         Self::Baloo2,
+        Self::MPlus1,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Family {
             Self::Fredoka => "Fredoka",
             Self::Lexend => "Lexend",
             Self::Baloo2 => "Baloo 2",
+            Self::MPlus1 => "M PLUS 1",
         }
     }
 
@@ -81,6 +85,8 @@ impl Family {
             (Self::Lexend, Weight::Bold) => font!("Lexend-Bold-Latin1.ttf"),
             (Self::Baloo2, Weight::Medium) => font!("Baloo2-Medium-Latin1.ttf"),
             (Self::Baloo2, Weight::Bold) => font!("Baloo2-Bold-Latin1.ttf"),
+            (Self::MPlus1, Weight::Medium) => font!("MPlus1-Medium-Latin1.ttf"),
+            (Self::MPlus1, Weight::Bold) => font!("MPlus1-Bold-Latin1.ttf"),
         }
     }
 }
@@ -100,15 +106,18 @@ pub enum FontCategory {
     SoftRounded,
     /// Chicle: Baloo 2 / Nunito (Pink bubblegum).
     Bubblegum,
+    /// Consola: M PLUS 1 for everything (the «Arpa» menu).
+    Console,
 }
 
 impl FontCategory {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Plain,
         Self::GeometricTech,
         Self::BrightHumanist,
         Self::SoftRounded,
         Self::Bubblegum,
+        Self::Console,
     ];
 
     pub const fn set(self) -> FontSet {
@@ -118,6 +127,7 @@ impl FontCategory {
             Self::BrightHumanist => (Family::Nunito, Family::OpenSans),
             Self::SoftRounded => (Family::Fredoka, Family::Lexend),
             Self::Bubblegum => (Family::Baloo2, Family::Nunito),
+            Self::Console => (Family::MPlus1, Family::MPlus1),
         };
         FontSet { display, text }
     }
@@ -135,6 +145,8 @@ impl FontCategory {
             (Self::SoftRounded, Language::Spanish) => "Redonda suave",
             (Self::Bubblegum, Language::English) => "Bubblegum",
             (Self::Bubblegum, Language::Spanish) => "Chicle",
+            (Self::Console, Language::English) => "Console",
+            (Self::Console, Language::Spanish) => "Consola",
         }
     }
 }

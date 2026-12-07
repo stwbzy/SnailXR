@@ -1,19 +1,18 @@
 # Tracking: FBT estimado y trackers físicos (SlimeVR) desde el visor
 
-Guía de uso de la burbuja **Tracking** (plan `docs/plans/TRACKING_BUBBLE_PLAN.md`, protocolo v0.17
+Guía de uso de **Tracking** en el menú del visor (plan `docs/plans/TRACKING_BUBBLE_PLAN.md`, protocolo v0.17
 `TRACKING_V1`). Por defecto no hay trackers de cuerpo: los activas tú.
 
-## Abrir la burbuja
+## Abrirlo
 
-Abre el menú (mantén B). A la derecha de la lente hay dos gotas: **Streamers** arriba y
-**Tracking** debajo. Al tocar una, su panel se abre **encima de la lente**; la lente y las gotas
-del menú se ocultan mientras tanto. La **X** del panel lo pliega y vuelve al menú.
+Abre el menú (mantén B) y pulsa **Tracking** en la columna. Las páginas de arriba cambian con la
+fuente: Fuente, Ajustar (o Resets con SlimeVR) y las medidas del cuerpo.
 
-La gota Tracking solo aparece si el PC tiene un `snail-server` con v0.17 o posterior.
+Si el PC tiene un `snail-server` anterior a v0.17, las filas salen apagadas y lo dicen.
 
 ## Fuente de los trackers
 
-Arriba del panel eliges **quién da los trackers al juego**:
+En la primera fila eliges **quién da los trackers al juego**:
 
 - **Apagado:** el juego no recibe trackers de cuerpo.
 - **Estimado:** SnailXR calcula cadera, pies, rodillas, pecho y codos con el casco y los mandos
@@ -24,12 +23,12 @@ Solo la fuente elegida escribe los trackers, así que el estimado y SlimeVR no s
 cambiar de fuente, el juego pierde los trackers anteriores un instante y recibe los nuevos sin
 reiniciarse.
 
-**Usar SlimeVR al detectar trackers** (activado por defecto): si aparecen trackers físicos y la
+**Pasar a SlimeVR** (activado por defecto): si aparecen trackers físicos y la
 fuente es Apagado o Estimado, cambia sola a **SlimeVR** y lo avisa. Nunca activa el estimado por
 su cuenta: si los trackers físicos se apagan, se queda en SlimeVR sin trackers. Si eliges otra
 fuente a mano con los trackers puestos, se respeta hasta que se desconecten y vuelvan.
 
-**Ya no hace falta `--fbt`.** Lo que cambias en la burbuja se guarda solo, 2 s después, en
+**Ya no hace falta `--fbt`.** Lo que cambias aquí se guarda solo, 2 s después, en
 `~/.config/snailxr/tracking.conf` (junto a `server.conf`) y se carga al arrancar. `--fbt 3|6|8`
 sigue funcionando y tiene prioridad sobre el archivo.
 
@@ -43,6 +42,36 @@ sigue funcionando y tiene prioridad sobre el archivo.
 - **Altura** (auto = la de la calibración), **Suavizado**, **Longitud de paso** y **Sentado**
   (auto, siempre, nunca).
 
+### Calibrar el avatar en VRChat (T-pose automática)
+
+Con la fuente en **Estimado**, pulsa **Calibrate FBT** en VRChat y mira al frente. No hace falta
+ponerse en T ni apretar los gatillos (pensado para que valga también sentado; falta probarlo en
+el visor):
+
+1. El servidor ve en el log de VRChat que el avatar está esperando la calibración (vibración corta).
+2. Durante 1–2 s los trackers hacen una T-pose genérica, con tus proporciones, colgada del casco,
+   igual que el avatar. El casco y la posición de los mandos no se tocan.
+3. El servidor aprieta los dos gatillos por ti. Cuando VRChat confirma, los trackers vuelven al
+   estimado (dos vibraciones).
+
+Si VRChat no responde a tres intentos hay una vibración larga: los gatillos vuelven a ser tuyos y
+puedes calibrar a mano como siempre. Con **SlimeVR** o **Apagado** no hace nada, ni lee el log.
+
+- VRChat debe escribir su log (lo hace salvo que se desactive en sus ajustes). No hacen falta ni
+  OSC, ni «IK Debug Logging», ni «One Handed Calibration».
+- Si cambiaste en SteamVR el botón que confirma la calibración, confírmala a mano.
+- `SNAILXR_VRC_AUTO_TPOSE=0` lo desactiva. `SNAILXR_VRC_LOG_DIR` indica la carpeta de
+  `output_log_*.txt` si VRChat no está en una biblioteca de Steam normal.
+- Esto calibra el **avatar**. Tu altura y el suelo siguen siendo los de «Calibrar» de la burbuja.
+
+**Por qué el log y no OSC.** Standable activa dos ajustes de VRChat, «IK Debug Logging» y «One
+Handed Calibration» (según el port a WiVRn, por OSC), y lee el log. El OSC público de VRChat no
+avisa de la calibración, y `TrackingType` no cambia durante ella (lo midió VR Motion Recorder). Aquí sobran los dos ajustes: las
+líneas que usamos salen siempre, y SnailXR controla los dos gatillos. La detección (mismo avatar
+recargado, IK de cuerpo completo y sin medida inmediata) está explicada en
+`apps/snail-server/src/vrchat_log.rs`; con cinco logs reales encontró las 9 calibraciones de 27
+cargas de avatar con cuerpo completo, sin falsos positivos.
+
 ## SlimeVR
 
 SnailXR habla con SlimeVR por dos vías:
@@ -53,12 +82,12 @@ SnailXR habla con SlimeVR por dos vías:
    lista de trackers, resets, pausa y proporciones. Necesita la ventana/servidor de SlimeVR
    abierto.
 
-El panel muestra el estado: «SlimeVR conectado», «Los trackers funcionan. Los resets necesitan la
+La fila **Trackers** dice el estado: «Los trackers funcionan. Los resets necesitan la
 ventana de SlimeVR abierta» (solo poses), «No se encuentra SlimeVR Server» o «desactivado en este
 PC».
 
-- **Lista de trackers físicos:** dónde está cada uno (muslo, tobillo, pie, cadera…), su estado
-  (verde OK, amarillo ocluido u ocupado, rojo error) y la batería.
+- **Trackers:** cuántos ve SlimeVR. Al apuntar a la fila, el pie del menú enseña dónde está cada uno
+  y su batería, con un `!` en los que han perdido la señal.
 - **Resets:** **Yaw** (rápido, solo orientación), **Completo** (recto, mirando al frente) y
   **Montaje** (postura de esquí, aprende cómo están atados). **Retardo** de 0, 3 o 5 s para tener
   tiempo de ponerte en postura.
@@ -69,9 +98,9 @@ Variables de entorno en el PC: `SNAILXR_SLIMEVR=0` apaga el puente de poses,
 
 ## Proporciones
 
-Botón **Proporciones** en Estimado y en SlimeVR. Grupos **Torso**, **Piernas**, **Brazos** y, en
-SlimeVR, **Avanzado** (desplazamientos). Cada fila sube o baja 0,5 cm; mantener pulsado repite.
-**Restablecer todo** vuelve a los valores por defecto.
+Páginas **Torso**, **Piernas** y **Brazos** y, en SlimeVR, **Offsets** y **Manos**. Cada medida se
+arrastra o sube y baja 0,5 cm con `−` y `+`; mantener pulsado repite. Se envía al soltar.
+**Todas las medidas · Restablecer** vuelve a los valores por defecto.
 
 - **Estimado:** las medidas salen de la altura; las que cambias a mano dejan de marcar «auto». La
   cabeza (altura de los ojos) y el suelo fijan la cadena vertical: las piernas dan la altura de la

@@ -16,6 +16,7 @@
 //! other hand's laser.
 
 mod aim_filter;
+mod arpa;
 mod battery;
 mod click_hold;
 mod clock;
@@ -23,6 +24,7 @@ mod desktop_toolbar;
 mod gate;
 mod geometry;
 mod goo_demo;
+mod hand_gestures;
 mod hold;
 mod keyboard;
 mod keyboard_presence;
@@ -103,6 +105,8 @@ const BEAM_2: usize = 6;
 const CURSOR_2: usize = 7;
 const TOOLBAR: usize = 8;
 const TOAST: usize = 9;
+/// The strokes behind the «Arpa» menu, in the order of `snail_ui::Stroke::ALL`.
+const STROKES: usize = 10;
 
 /// «Gota» layers: the Rocío menu, the watch, the «Streamers» bubble, then
 /// the retractable desktop toolbar (or the `debug=goo` demo when enabled).
@@ -179,6 +183,7 @@ pub(crate) struct MenuOverlay {
     timing: HoldTiming,
     hold: HoldGesture,
     menu_button: MenuButton,
+    monitor_pinch: hand_gestures::MonitorPinch,
     /// Synthetic left-hand bits of the space drag (MB-2).
     space_drag: SpaceDragSignal,
     /// Drag was effective last frame (setting on and negotiated).
@@ -230,6 +235,8 @@ pub(crate) struct MenuOverlay {
     desktop_left: bool,
     /// `debug=goo`: demo scene on a «Gota» layer (BUB-5).
     goo_demo: Option<goo_demo::GooDemo>,
+    /// The «Arpa» menu's layers; `None` with the previous menu.
+    arpa: Option<ArpaLayers>,
     /// The «Rocío» drops (BUB-6).
     rocio: Rocio,
     /// Layout last sent to the menu thread (`true` = Rocío).
@@ -262,6 +269,9 @@ pub(crate) struct MenuOverlay {
     /// VR brightness of Settings (brightness plan): the world, the monitor
     /// and the keyboard; never this menu, the watch or the laser.
     brightness: crate::settings::Brightness,
+    /// What sleep mode does to it.
+    sleep_dim: SleepDim,
+    alarm: AlarmShown,
     /// Appearance picked in Settings (BUB-8), and the wave of each «Gota»
     /// layer towards it, started when its new atlas arrives.
     appearance: Appearance,
@@ -315,6 +325,61 @@ pub(crate) struct MenuOverlay {
     toast_ctrl: toast::ToastController,
     share_vrc_sent_until: f64,
     ui_language: snail_ui::Language,
+}
+
+/// How often the controllers call while the alarm rings.
+const ALARM_PULSE_EVERY_S: f64 = 1.2;
+
+/// The ringing alarm on the XR thread.
+#[derive(Clone, Copy, Debug, Default)]
+struct AlarmShown {
+    ringing: bool,
+    /// Not in front of the user yet.
+    pending: bool,
+    /// The menu was closed: it closes again with the alarm.
+    opened_menu: bool,
+    next_pulse: f64,
+}
+
+/// Brightness while sleep mode runs. The menu thread sends whole percents a
+/// few times per second; here they become a smooth ramp.
+#[derive(Clone, Copy, Debug, Default)]
+struct SleepDim {
+    target: Option<f32>,
+    shown: Option<f32>,
+}
+
+impl SleepDim {
+    /// Seconds to cover two thirds of a step.
+    const TAU: f32 = 0.35;
+
+    /// Percent to show now; `own` is the one the user set.
+    fn advance(&mut self, own: f32, dt: f32) -> f32 {
+        if self.target.is_none() && self.shown.is_none() {
+            return own;
+        }
+        let target = self.target.unwrap_or(own);
+        let from = self.shown.unwrap_or(own);
+        let shown = from + (target - from) * (1.0 - (-dt.max(0.0) / Self::TAU).exp());
+        let arrived = self.target.is_none() && (shown - own).abs() < 0.2;
+        self.shown = (!arrived).then_some(shown);
+        if arrived {
+            own
+        } else {
+            shown
+        }
+    }
+}
+
+/// XR-thread side of the «Arpa» menu (plan `ARPA_MENU_PLAN.md`, §4).
+struct ArpaLayers {
+    stage: arpa::stage::Stage,
+    strokes: arpa::strokes::Strokes,
+    /// Where the head was when the panel was placed.
+    eye: geometry::Vec3,
+    /// Buttons held in the last frame: `A` or `X`, and the left stick.
+    undo_held: bool,
+    stick_held: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -595,7 +660,17 @@ impl WatchOutcome {
 impl MenuOverlay {
     pub(crate) fn new(mut setup: MenuSetup) -> std::io::Result<Self> {
         let watch_settings = setup.settings.watch;
-        let appearance = setup.settings.appearance;
+        let appearance = render::shown_appearance(&setup.settings);
+        let arpa = match setup.settings.menu {
+            crate::settings::MenuKind::Arpa => Some(ArpaLayers {
+                stage: arpa::stage::Stage::new(setup.settings.reduce_motion),
+                strokes: arpa::strokes::Strokes::spawn(appearance)?,
+                eye: [0.0; 3],
+                undo_held: false,
+                stick_held: false,
+            }),
+            crate::settings::MenuKind::Rocio => None,
+        };
         let mut watch_battery = setup.battery.take();
         let watch_face = if watch_settings.mode == crate::settings::WatchMode::Off {
             None
@@ -644,6 +719,7 @@ impl MenuOverlay {
             timing,
             hold: HoldGesture::default(),
             menu_button: MenuButton::new(false),
+            monitor_pinch: hand_gestures::MonitorPinch::default(),
             space_drag: SpaceDragSignal::default(),
             space_drag_was_on: false,
             gate: InputGate::default(),
@@ -683,6 +759,7 @@ impl MenuOverlay {
             desktop,
             desktop_left: false,
             goo_demo,
+            arpa,
             rocio,
             rocio_layout: None,
             shown_bubble: None,
@@ -703,6 +780,8 @@ impl MenuOverlay {
             watch_battery,
             watch_atlas: None,
             brightness,
+            sleep_dim: SleepDim::default(),
+            alarm: AlarmShown::default(),
             appearance,
             menu_theme: ThemeWave::new(appearance),
             watch_theme: ThemeWave::new(appearance),
@@ -1315,8 +1394,12 @@ impl MenuOverlay {
         ui.bubble.set_available(Side::Streamers, streamers_ready);
         ui.bubble
             .set_available(Side::Tracking, ui.tracking.available());
-        let wanted =
-            self.open && input.goo_available && ui.face.is_some() && ui.bubble.any_available();
+        // «Arpa» has them in its column.
+        let wanted = self.open
+            && self.arpa.is_none()
+            && input.goo_available
+            && ui.face.is_some()
+            && ui.bubble.any_available();
         if wanted != ui.shown {
             ui.shown = wanted;
             ui.bubble.set_shown(wanted, now);
@@ -1864,6 +1947,12 @@ impl MenuOverlay {
         self.release_desktop_buttons();
         self.pointer.arm_after_release();
         self.last_pointer = None;
+        if let Some(arpa) = &mut self.arpa {
+            arpa.stage.open(seconds(input));
+            // Buttons already held do nothing until pressed again.
+            arpa.undo_held = true;
+            arpa.stick_held = true;
+        }
         self.rocio.open(seconds(input));
         self.rocio_primary = true; // a held trigger does not choose a drop
         self.stick_focus = None;
@@ -1902,10 +1991,51 @@ impl MenuOverlay {
         if !self.open {
             self.open(input, output);
         }
-        if self.rocio_layout == Some(true) {
+        if self.arpa.is_some() {
+            self.renderer.command(arpa::Commands {
+                section: Some(arpa::Section::Pc),
+                ..arpa::Commands::default()
+            });
+        } else if self.rocio_layout == Some(true) {
             self.rocio.choose(Bubble::Pc, seconds(input));
         } else {
             self.renderer.select_bubble(Bubble::Pc);
+        }
+    }
+
+    /// The alarm started to ring, or somebody answered it.
+    fn alarm_rings(&mut self, ringing: bool, output: &mut OverlayFrameOutput) {
+        if self.alarm.opened_menu && !ringing {
+            self.close(output);
+        }
+        self.alarm = AlarmShown {
+            ringing,
+            pending: ringing,
+            ..AlarmShown::default()
+        };
+    }
+
+    /// Puts the ringing alarm in front of the user, wherever they look, and
+    /// calls through both controllers until someone answers.
+    fn follow_alarm(&mut self, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
+        if !self.alarm.ringing {
+            return;
+        }
+        let now = seconds(input);
+        if self.alarm.pending && input.focused && input.head.is_some() {
+            self.alarm.pending = false;
+            if self.open {
+                self.place_panel(input);
+            } else {
+                self.alarm.opened_menu = true;
+                self.open(input, output);
+            }
+        }
+        if now >= self.alarm.next_pulse {
+            self.alarm.next_pulse = now + ALARM_PULSE_EVERY_S;
+            for hand in [ControllerId::LEFT, ControllerId::RIGHT] {
+                output.haptics.push(pulse_hand(hand, 0.7, 180));
+            }
         }
     }
 
@@ -1929,6 +2059,53 @@ impl MenuOverlay {
         // Where the user looks, also lying down (gaze recenter plan §2).
         self.panel_pose = geometry::place_in_gaze(head, PANEL_DISTANCE, PANEL_DROP);
         self.panel_generation = Some(input.reference_space_generation);
+        if let Some(arpa) = &mut self.arpa {
+            arpa.eye = head.position;
+        }
+    }
+
+    /// The «Arpa» menu while open: the strokes, the panel over them and the
+    /// laser. Sticks only count as buttons: a worn one drifts.
+    fn frame_arpa(&mut self, input: &OverlayFrameInput, dt: f32, output: &mut OverlayFrameOutput) {
+        let now = seconds(input);
+        let Some(arpa) = &mut self.arpa else {
+            return;
+        };
+        let pressed = |hand: usize, mask: u64| {
+            input.inputs[hand]
+                .filter(|_| input.focused)
+                .is_some_and(|c| u64::from(c.buttons_pressed) & mask != 0)
+        };
+        let undo = pressed(RIGHT, touch_plus_buttons::A) || pressed(LEFT, touch_plus_buttons::X);
+        let stick = pressed(LEFT, touch_plus_buttons::THUMBSTICK_CLICK);
+        let commands = arpa::Commands {
+            undo: undo && !arpa.undo_held,
+            next_color: stick && !arpa.stick_held,
+            ..arpa::Commands::default()
+        };
+        arpa.undo_held = undo;
+        arpa.stick_held = stick;
+        if commands.any() {
+            self.renderer.command(commands);
+        }
+        let layers = arpa.stage.layers(self.panel_pose, arpa.eye, now);
+        if let Some(images) = arpa.strokes.images() {
+            debug_assert_eq!(images.len(), layers.len());
+            for (index, placed) in layers.into_iter().enumerate() {
+                if placed.opacity > 0.01 {
+                    output.quads.push(
+                        OverlayQuad::new(STROKES + index, placed.pose, placed.size)
+                            .with_opacity(placed.opacity),
+                    );
+                }
+            }
+        }
+        output.quads.push(OverlayQuad::new(
+            PANEL,
+            self.panel_pose,
+            arpa::stage::PANEL_M,
+        ));
+        self.point(input, dt, output);
     }
 
     /// Laser, cursor and pointer events while the menu is open.
@@ -1940,7 +2117,13 @@ impl MenuOverlay {
             return;
         };
         let direction = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
-        let hit = geometry::ray_hit_quad(aim.position, direction, self.panel_pose, PANEL_SIZE)
+        let (size, pixels) = if self.arpa.is_some() {
+            let (width, height) = arpa::PANEL_PX;
+            (arpa::stage::PANEL_M, [width, height])
+        } else {
+            (PANEL_SIZE, [render::PANEL_WIDTH, render::PANEL_HEIGHT])
+        };
+        let hit = geometry::ray_hit_quad(aim.position, direction, self.panel_pose, size)
             .filter(|hit| hit.inside);
         let tip = hit.map_or_else(
             || geometry::add(aim.position, geometry::scale(direction, BEAM_IDLE_LENGTH)),
@@ -1962,17 +2145,17 @@ impl MenuOverlay {
                 },
                 [CURSOR_SIZE; 2],
             ));
-            let [x, y] = geometry::local_to_pixel(
-                hit.local,
-                PANEL_SIZE,
-                [render::PANEL_WIDTH, render::PANEL_HEIGHT],
-            );
+            let [x, y] = geometry::local_to_pixel(hit.local, size, pixels);
             Point::new(x, y)
         });
         self.send_pointer(PointerInput {
             position,
             primary: buttons.primary,
-            scroll: buttons.scroll,
+            scroll: if self.arpa.is_some() {
+                0.0
+            } else {
+                buttons.scroll
+            },
         });
     }
 
@@ -2700,8 +2883,9 @@ impl MenuOverlay {
     /// and the desktop screens; the keyboard, its bubble and the desktop
     /// toolbar (GPU or CPU fallback) are dimmed here.
     /// The menu, the watch, the lasers and their cursors keep full light.
-    fn apply_brightness(&self, output: &mut OverlayFrameOutput) {
-        let scale = self.brightness.color_scale();
+    fn apply_brightness(&mut self, dt: f32, output: &mut OverlayFrameOutput) {
+        let percent = self.sleep_dim.advance(self.brightness.percent(), dt);
+        let scale = crate::settings::Brightness::scale_of(percent);
         output.brightness = snail_openxr_client::ContentBrightness::new(scale);
         for quad in &mut output.quads {
             if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR) {
@@ -3551,10 +3735,34 @@ impl OverlayClient for MenuOverlay {
         }
     }
 
+    fn hand_tracking_enabled(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_none_or(crate::network::VideoHandoff::hand_tracking_enabled)
+    }
+
+    fn hand_tracking_streaming(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(crate::network::VideoHandoff::hand_tracking_streaming)
+    }
+
+    fn on_hand_tracking(&mut self, snapshot: snail_core::HandTrackingSnapshot) {
+        if let Some(video) = &self.video {
+            video.try_publish_hands(snapshot);
+        }
+    }
+
     fn layer_specs(&self) -> Vec<OverlayLayerSpec> {
         let spec = |width, height| OverlayLayerSpec { width, height };
-        vec![
-            spec(render::PANEL_WIDTH, render::PANEL_HEIGHT),
+        let kind = if self.arpa.is_some() {
+            crate::settings::MenuKind::Arpa
+        } else {
+            crate::settings::MenuKind::Rocio
+        };
+        let (panel_width, panel_height) = render::panel_size(kind);
+        let mut specs = vec![
+            spec(panel_width, panel_height),
             spec(BEAM_PIXELS[0], BEAM_PIXELS[1]),
             spec(CURSOR_PIXELS, CURSOR_PIXELS),
             spec(RING_SIZE, RING_SIZE),
@@ -3570,7 +3778,15 @@ impl OverlayClient for MenuOverlay {
                 desktop_toolbar::TOOLBAR_HEIGHT,
             ),
             spec(toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
-        ]
+        ];
+        if self.arpa.is_some() {
+            debug_assert_eq!(specs.len(), STROKES);
+            specs.extend(snail_ui::Stroke::ALL.map(|stroke| {
+                let (width, height) = stroke.size();
+                spec(width, height)
+            }));
+        }
+        specs
     }
 
     fn goo_layer_specs(&self) -> Vec<GooLayerSpec> {
@@ -3654,6 +3870,18 @@ impl OverlayClient for MenuOverlay {
             .last_time_ns
             .map_or(0.0, |last| now.saturating_sub(last) as f32 * 1e-9);
         self.last_time_ns = Some(now);
+        // Bare left hand, palm to the face, thumb and index: the monitor.
+        let pinch = self.monitor_pinch.update(
+            now,
+            input.optical_hands[LEFT].as_ref().filter(|_| input.focused),
+            input.head,
+        );
+        output.pinch_claimed[LEFT] = pinch.claimed;
+        let mut unclaimed = *input;
+        if pinch.claimed {
+            unclaimed.inputs[LEFT] = Some(snail_core::ControllerInputSnapshot::ZERO);
+        }
+        let input = &unclaimed;
         let use_goo_toolbar = input.goo_available && self.goo_demo.is_none();
         if let Some(demo) = &mut self.goo_demo {
             demo.frame(input, GOO_DEMO, output);
@@ -3667,7 +3895,7 @@ impl OverlayClient for MenuOverlay {
                 self.toolbar_uniforms = None;
             }
         }
-        if self.rocio_layout != Some(input.goo_available) {
+        if self.arpa.is_none() && self.rocio_layout != Some(input.goo_available) {
             self.rocio_layout = Some(input.goo_available);
             self.renderer.set_rocio(input.goo_available);
             log::info!(
@@ -3683,7 +3911,7 @@ impl OverlayClient for MenuOverlay {
         let grip_pressed = [LEFT, RIGHT]
             .map(|hand| input.focused && input.inputs[hand].is_some_and(|c| c.grip >= GRAB_PRESS));
 
-        let mut toggle_vr_desktop_requested = false;
+        let mut toggle_vr_desktop_requested = pinch.fired;
         let mut toggle_keyboard_requested = false;
         while let Some(event) = self.renderer.try_event() {
             match event {
@@ -3706,6 +3934,9 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::ToggleKeyboard => toggle_keyboard_requested = true,
                 MenuEvent::Appearance(appearance) => {
                     self.appearance = appearance;
+                    if let Some(arpa) = &self.arpa {
+                        arpa.strokes.show(appearance);
+                    }
                     self.requested_ring = None;
                     self.last_toolbar_state = None;
                     self.last_toolbar_atlas_state = None;
@@ -3716,6 +3947,9 @@ impl OverlayClient for MenuOverlay {
                 }
                 MenuEvent::Watch(settings) => self.set_watch(settings),
                 MenuEvent::ReduceMotion(on) => {
+                    if let Some(arpa) = &mut self.arpa {
+                        arpa.stage.set_reduce_motion(on);
+                    }
                     self.rocio.set_reduce_motion(on);
                     self.watch.set_reduce_motion(on);
                     self.watch_uniforms = None;
@@ -3727,8 +3961,34 @@ impl OverlayClient for MenuOverlay {
                     self.goo_uniforms = None;
                 }
                 MenuEvent::Brightness(brightness) => self.brightness = brightness,
+                MenuEvent::SleepBrightness(percent) => {
+                    self.sleep_dim.target = percent.map(f32::from);
+                }
+                MenuEvent::AlarmRinging(ringing) => self.alarm_rings(ringing, output),
+                MenuEvent::Touch(touch) => {
+                    if self.open {
+                        let (amplitude, milliseconds) = touch.pulse();
+                        // The stick that changes the color is the left one.
+                        let hand = if self.pointer.hand() == LEFT {
+                            ControllerId::LEFT
+                        } else {
+                            ControllerId::RIGHT
+                        };
+                        output
+                            .haptics
+                            .push(pulse_hand(hand, amplitude, milliseconds));
+                    }
+                }
+                MenuEvent::ArpaRow(row) => {
+                    if let Some(arpa) = &mut self.arpa {
+                        arpa.stage.set_row(row, seconds(input));
+                    }
+                }
+                MenuEvent::SpaceDrag(on) => self.streamers.space_drag = on,
+                MenuEvent::BodySource(source) => self.streamers.tracking.picked_source(source),
                 MenuEvent::Language(language) => {
                     self.ui_language = language;
+                    self.streamers.language = language;
                     self.keyboard.set_ui_language(language);
                     self.last_toolbar_state = None;
                     self.last_toolbar_atlas_state = None;
@@ -3757,7 +4017,14 @@ impl OverlayClient for MenuOverlay {
             }
         }
         self.follow_pairing(input, output);
-        if gesture.fired {
+        self.follow_alarm(input, output);
+        if self.alarm.ringing && (gesture.fired || gesture.short_press) {
+            // B turns the alarm off, which closes what the alarm opened.
+            self.renderer.command(arpa::Commands {
+                dismiss: true,
+                ..arpa::Commands::default()
+            });
+        } else if gesture.fired {
             if self.open {
                 self.close(output);
             } else {
@@ -3972,7 +4239,9 @@ impl OverlayClient for MenuOverlay {
             if self.panel_generation != Some(input.reference_space_generation) {
                 self.place_panel(input);
             }
-            if input.goo_available && self.side_panel_open() {
+            if self.arpa.is_some() {
+                self.frame_arpa(input, dt, output);
+            } else if input.goo_available && self.side_panel_open() {
                 // A side panel covers the lens: the Rocío lens and drops hide.
                 self.send_pointer(PointerInput {
                     position: None,
@@ -4453,7 +4722,7 @@ impl OverlayClient for MenuOverlay {
         }
         self.request_desktop_layer(input, output);
         self.append_space_drag_bits(now, output);
-        self.apply_brightness(output);
+        self.apply_brightness(dt, output);
     }
 
     fn surface_layer_created(
@@ -4510,7 +4779,11 @@ impl OverlayClient for MenuOverlay {
             KEYBOARD_BUBBLE => self.renderer.keyboard_bubble_image().and_then(newer),
             TOOLBAR => self.renderer.toolbar_image().and_then(newer),
             TOAST => self.renderer.toast_image().and_then(newer),
-            _ => None,
+            _ => {
+                let images = self.arpa.as_ref()?.strokes.images()?;
+                let image = images.get(layer.checked_sub(STROKES)?)?;
+                newer(image.clone())
+            }
         }
     }
 }
@@ -4562,10 +4835,14 @@ mod tests {
     const B: u16 = touch_plus_buttons::B as u16;
 
     fn overlay(hold_seconds: f32) -> MenuOverlay {
+        overlay_with(hold_seconds, QuestSettings::default())
+    }
+
+    fn overlay_with(hold_seconds: f32, settings: QuestSettings) -> MenuOverlay {
         MenuOverlay::new(MenuSetup {
             settings: QuestSettings {
                 menu_hold: MenuHold::from_seconds(hold_seconds).unwrap(),
-                ..QuestSettings::default()
+                ..settings
             },
             settings_dir: None,
             links: None,
@@ -4606,6 +4883,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         }
     }
 
@@ -4676,6 +4954,40 @@ mod tests {
             menu.panel_pose,
             geometry::place_in_front(head, PANEL_DISTANCE, PANEL_DROP)
         );
+    }
+
+    #[test]
+    fn a_left_hand_pinch_facing_the_face_toggles_the_monitor() {
+        let mut menu = overlay(3.0);
+        // Left palm (wrist -Y) turned to +Z, 40 cm in front of the head.
+        let frame = |ms: u64, pinch: u8| {
+            let mut frame = input(ms, 0, 0.0);
+            let eighth = std::f32::consts::FRAC_PI_4;
+            let hand = snail_core::HandTrackingHand {
+                flags: snail_core::HAND_FLAG_TRACKED | snail_core::HAND_FLAG_PINCH_VALID,
+                pinch_strength: [pinch, 0, 0, 0],
+                wrist_position: [0.0, 1.6, -0.4],
+                wrist_orientation: [(-eighth).sin(), 0.0, 0.0, eighth.cos()],
+                ..snail_core::HandTrackingHand::default()
+            };
+            frame.optical_hands[LEFT] = Some(hand);
+            frame.inputs[LEFT] = Some(ControllerInputSnapshot {
+                trigger: f32::from(pinch) / 255.0,
+                ..ControllerInputSnapshot::ZERO
+            });
+            frame
+        };
+        step(&mut menu, &frame(0, 0));
+        let closing = step(&mut menu, &frame(10, 255));
+        assert!(closing.pinch_claimed[LEFT] && !menu.vr_desktop_open);
+        step(&mut menu, &frame(400, 255));
+        assert!(menu.vr_desktop_open);
+        step(&mut menu, &frame(800, 255));
+        assert!(menu.vr_desktop_open, "one toggle per pinch");
+        step(&mut menu, &frame(900, 0));
+        step(&mut menu, &frame(1_000, 255));
+        step(&mut menu, &frame(1_400, 255));
+        assert!(!menu.vr_desktop_open);
     }
 
     #[test]
@@ -4871,7 +5183,7 @@ mod tests {
                 .to_vec(),
             ..OverlayFrameOutput::default()
         };
-        menu.apply_brightness(&mut output);
+        menu.apply_brightness(0.0, &mut output);
         assert_eq!(output.brightness.scale(), half.color_scale());
         for quad in &output.quads {
             let expected = if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR) {
@@ -5148,7 +5460,7 @@ mod tests {
         let mut menu = MenuOverlay::new(MenuSetup {
             settings: QuestSettings {
                 menu_hold: MenuHold::from_seconds(2.0).unwrap(),
-                ..QuestSettings::default()
+                ..QuestSettings::with_rocio()
             },
             settings_dir: None,
             links: Some(MenuLinks {
@@ -5309,7 +5621,7 @@ mod tests {
         let mut menu = MenuOverlay::new(MenuSetup {
             settings: QuestSettings {
                 menu_hold: MenuHold::from_seconds(2.0).unwrap(),
-                ..QuestSettings::default()
+                ..QuestSettings::with_rocio()
             },
             settings_dir: None,
             links: Some(MenuLinks {
@@ -5392,7 +5704,7 @@ mod tests {
 
     #[test]
     fn rocio_menu_swaps_the_chosen_drop_into_the_lens() {
-        let mut menu = overlay(2.0);
+        let mut menu = overlay_with(2.0, QuestSettings::with_rocio());
         let away = [5.0, 5.0, 5.0];
         for t in (0..=2_000).step_by(10) {
             step(&mut menu, &rocio_input(t, B, 0.0, away));
@@ -5461,9 +5773,230 @@ mod tests {
         assert!(menu.open, "choosing a drop does not close the menu");
     }
 
+    /// Steps with the same input until the menu thread has answered.
+    fn step_until(
+        menu: &mut MenuOverlay,
+        ms: &mut u64,
+        frame: impl Fn(u64) -> OverlayFrameInput,
+        done: impl Fn(&MenuOverlay, &OverlayFrameOutput) -> bool,
+    ) -> OverlayFrameOutput {
+        for _ in 0..3_000 {
+            *ms += 10;
+            let output = step(menu, &frame(*ms));
+            if done(menu, &output) {
+                return output;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the menu thread never answered");
+    }
+
+    #[test]
+    fn arpa_lays_its_strokes_behind_the_panel_with_the_laser_on_top() {
+        let mut menu = overlay(3.0);
+        menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
+        let mut ms = 1_000;
+        let output = step_until(
+            &mut menu,
+            &mut ms,
+            |ms| input(ms, 0, 0.0),
+            |menu, output| {
+                menu.renderer.panel_image().is_some() && layers(output).contains(&(STROKES + 2))
+            },
+        );
+        assert_eq!(
+            layers(&output),
+            [STROKES, STROKES + 1, STROKES + 2, PANEL, BEAM, CURSOR]
+        );
+        assert!(output.goo.is_empty(), "no liquid layer of its own");
+        let distance = |quad: &OverlayQuad| -quad.pose.position[2];
+        for pair in output.quads[..4].windows(2) {
+            assert!(distance(&pair[0]) > distance(&pair[1]) + 0.02);
+        }
+        // Every picture has the size its layer was made with.
+        let specs = menu.layer_specs();
+        for layer in [PANEL, STROKES, STROKES + 1, STROKES + 2] {
+            let image = menu.latest_image(layer, 0).unwrap();
+            assert!(image.matches(specs[layer]), "{layer}");
+            assert!(menu.latest_image(layer, image.revision).is_none());
+        }
+    }
+
+    #[test]
+    fn arpa_ignores_drifting_sticks_and_uses_their_click() {
+        let mut menu = overlay(3.0);
+        menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
+        let frame = |ms: u64, left: u64, axis: f32| {
+            let mut frame = input(ms, 0, 0.0);
+            for hand in [LEFT, RIGHT] {
+                frame.inputs[hand] = Some(ControllerInputSnapshot {
+                    thumbstick: [axis, axis],
+                    buttons_pressed: if hand == LEFT { left as u16 } else { 0 },
+                    ..ControllerInputSnapshot::ZERO
+                });
+            }
+            frame
+        };
+        let mut ms = 1_000;
+        step_until(
+            &mut menu,
+            &mut ms,
+            |ms| frame(ms, 0, 0.0),
+            |menu, _| menu.renderer.panel_image().is_some(),
+        );
+        for axis in [0.3, 1.0, -1.0, 0.9] {
+            ms += 10;
+            let output = step(&mut menu, &frame(ms, 0, axis));
+            assert_eq!(menu.last_pointer.unwrap().scroll, 0.0);
+            assert!(output.haptics.is_empty(), "{axis}");
+            // The game sees no stick either.
+            let forwarded = output.forwarded_inputs[LEFT].unwrap();
+            assert_eq!(forwarded.thumbstick, [0.0, 0.0]);
+        }
+        assert_eq!(menu.appearance, Appearance::Nacar);
+        // Held for a while it is still one click.
+        let click = touch_plus_buttons::THUMBSTICK_CLICK;
+        step_until(
+            &mut menu,
+            &mut ms,
+            |ms| frame(ms, click, 0.0),
+            |menu, _| menu.appearance == Appearance::Rocio,
+        );
+        for _ in 0..20 {
+            ms += 10;
+            step(&mut menu, &frame(ms, click, 0.0));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(menu.appearance, Appearance::Rocio);
+        step(&mut menu, &frame(ms + 10, 0, 0.0));
+        ms += 20;
+        step_until(
+            &mut menu,
+            &mut ms,
+            |ms| frame(ms, click, 0.0),
+            |menu, _| menu.appearance == Appearance::Azul,
+        );
+    }
+
+    #[test]
+    fn the_alarm_opens_the_menu_calls_and_closes_it_again() {
+        let mut menu = overlay(3.0);
+        let b = touch_plus_buttons::B as u16;
+        step(&mut menu, &input(1_000, 0, 0.0));
+        let mut out = OverlayFrameOutput::default();
+        menu.alarm_rings(true, &mut out);
+        // Without the focus of the headset it waits, calling all the same.
+        let mut away = input(1_010, 0, 0.0);
+        away.focused = false;
+        assert_eq!(step(&mut menu, &away).haptics.len(), 2);
+        assert!(!menu.open);
+        // Lying down it comes where the user looks.
+        let output = step(&mut menu, &lying_on_the_back(input(1_020, 0, 0.0)));
+        assert!(menu.open && layers(&output).contains(&PANEL));
+        assert!(menu.panel_pose.position[1] > 1.0, "{:?}", menu.panel_pose);
+        let calls = |menu: &mut MenuOverlay, from: u64| {
+            (0..30)
+                .map(|i| step(menu, &input(from + i * 100, 0, 0.0)).haptics)
+                .filter(|haptics| haptics.iter().any(|h| h.amplitude > 0.6))
+                .count()
+        };
+        assert_eq!(calls(&mut menu, 1_100), 2, "every 1.2 s");
+        // B does not close a menu that still rings: it turns the alarm off.
+        step(&mut menu, &input(4_100, b, 0.0));
+        step(&mut menu, &input(4_200, 0, 0.0));
+        assert!(menu.open);
+        menu.alarm_rings(false, &mut out);
+        assert!(!menu.open);
+        assert_eq!(calls(&mut menu, 5_000), 0);
+
+        // A menu the user had open stays open.
+        menu.open(&input(9_000, 0, 0.0), &mut out);
+        menu.alarm_rings(true, &mut out);
+        step(&mut menu, &input(9_010, 0, 0.0));
+        menu.alarm_rings(false, &mut out);
+        assert!(menu.open);
+    }
+
+    #[test]
+    fn sleep_mode_dims_without_steps_and_gives_the_brightness_back() {
+        let mut menu = overlay(3.0);
+        menu.brightness = crate::settings::Brightness::from_percent(80.0).unwrap();
+        let scale = |menu: &mut MenuOverlay, dt: f32| {
+            let mut output = OverlayFrameOutput::default();
+            menu.apply_brightness(dt, &mut output);
+            output.brightness.scale()
+        };
+        let own = scale(&mut menu, 0.011);
+        assert_eq!(own, menu.brightness.color_scale());
+        // One percent per message, as the menu thread sends them.
+        let mut last = own;
+        for percent in (5..80).rev() {
+            menu.sleep_dim.target = Some(percent as f32);
+            for _ in 0..20 {
+                let next = scale(&mut menu, 0.011);
+                assert!(next <= last && last - next < 0.004, "{last} {next}");
+                last = next;
+            }
+        }
+        for _ in 0..400 {
+            last = scale(&mut menu, 0.011);
+        }
+        // Below the 20 % of the user's slider.
+        let asleep = crate::settings::Brightness::scale_of(5.0);
+        assert!((last - asleep).abs() < 1e-5 && last > 0.0);
+        menu.sleep_dim.target = None;
+        for _ in 0..400 {
+            last = scale(&mut menu, 0.011);
+        }
+        assert_eq!(last, own);
+        assert!(menu.sleep_dim.shown.is_none());
+    }
+
+    #[test]
+    fn arpa_taps_the_hand_that_points() {
+        let mut menu = overlay(3.0);
+        menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
+        let mut ms = 1_000;
+        // Pointing at a bubble is felt once, in the hand of the laser.
+        let on_audio = |ms: u64| {
+            let mut frame = input(ms, 0, 0.0);
+            frame.aim[RIGHT] = Some(RigidPose {
+                position: [-0.47, 1.537, -0.3],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            });
+            frame
+        };
+        let output = step_until(&mut menu, &mut ms, on_audio, |_, output| {
+            !output.haptics.is_empty()
+        });
+        assert_eq!(output.haptics.len(), 1);
+        assert_eq!(output.haptics[0].controller_id, ControllerId::RIGHT);
+        assert!(output.haptics[0].amplitude < 0.2);
+    }
+
+    #[test]
+    fn a_light_appearance_of_before_shows_as_the_closest_one() {
+        let menu = overlay_with(
+            3.0,
+            QuestSettings {
+                appearance: Appearance::FrutigerAereo,
+                ..QuestSettings::default()
+            },
+        );
+        assert_eq!(menu.appearance, Appearance::Azul);
+        let previous = overlay_with(
+            3.0,
+            QuestSettings {
+                appearance: Appearance::FrutigerAereo,
+                ..QuestSettings::with_rocio()
+            },
+        );
+        assert_eq!(previous.appearance, Appearance::FrutigerAereo);
+    }
+
     #[test]
     fn without_the_gota_layer_the_menu_is_the_classic_panel() {
-        let mut menu = overlay(2.0);
+        let mut menu = overlay_with(2.0, QuestSettings::with_rocio());
         for t in (0..=2_000).step_by(10) {
             step(&mut menu, &input(t, B, 0.0));
         }
@@ -5592,14 +6125,16 @@ mod tests {
     fn static_layers_upload_once() {
         let mut menu = overlay(3.0);
         let specs = menu.layer_specs();
-        assert_eq!(specs.len(), 10);
+        assert_eq!(specs.len(), STROKES + 3);
+        let previous = overlay_with(3.0, QuestSettings::with_rocio());
+        assert_eq!(previous.layer_specs().len(), STROKES);
         assert!(specs.len() <= snail_openxr_client::MAX_OVERLAY_LAYERS);
         for layer in [BEAM, CURSOR, BEAM_2, CURSOR_2] {
             let image = menu.latest_image(layer, 0).unwrap();
             assert!(image.matches(specs[layer]));
             assert!(menu.latest_image(layer, image.revision).is_none());
         }
-        assert!(menu.latest_image(10, 0).is_none());
+        assert!(menu.latest_image(specs.len(), 0).is_none());
     }
 
     #[test]
@@ -5646,6 +6181,7 @@ mod tests {
                 grip: [None; 2],
                 goo_available: false,
                 opacity_available: true,
+                optical_hands: [None; 2],
             }
         };
 
@@ -6005,6 +6541,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         let hover = step(&mut menu, &make_frame(10, 0.0));
@@ -6082,6 +6619,7 @@ mod tests {
                 grip: [None; 2],
                 goo_available: false,
                 opacity_available: true,
+                optical_hands: [None; 2],
             }
         };
 
@@ -6255,6 +6793,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
         let haptics = step(menu, &frame).haptics.len();
         let mut events = Vec::new();
@@ -6440,6 +6979,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         menu.open_vr_desktop(&make_frame(0, 0.0, 0.0), &mut OverlayFrameOutput::default());
@@ -6528,6 +7068,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         // Start pointing with right hand, then pull left trigger (0.8) to switch hands.
@@ -6635,6 +7176,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         // Latch Ctrl, then click Hide -> Ctrl must be released immediately.
@@ -6754,6 +7296,7 @@ mod tests {
                 grip: [None; 2],
                 goo_available: false,
                 opacity_available: true,
+                optical_hands: [None; 2],
             };
 
         // Open VR desktop with a Menu tap, then collapse keyboard to bubble.
@@ -6907,6 +7450,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         // 1. Both hands on keyboard -> [KEYBOARD, BEAM, BEAM_2, CURSOR, CURSOR_2].
@@ -7018,6 +7562,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         // Open VR desktop.
@@ -7117,6 +7662,7 @@ mod tests {
                 grip: [None; 2],
                 goo_available: false,
                 opacity_available: true,
+                optical_hands: [None; 2],
             };
             step(&mut menu, &frame);
             if let Some((_, u, _)) = desktop.take_pointer_motion() {
@@ -7237,6 +7783,7 @@ mod tests {
                     grip: [None; 2],
                     goo_available: false,
                     opacity_available: true,
+                    optical_hands: [None; 2],
                 }
             };
 
@@ -7351,6 +7898,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
 
         let away = RigidPose {
@@ -7463,6 +8011,7 @@ mod tests {
             grip: [None; 2],
             goo_available: false,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
         let away = RigidPose {
             position: [0.1, 1.5, -0.3],
@@ -7681,6 +8230,7 @@ mod tests {
             grip: [None; 2],
             goo_available: true,
             opacity_available: true,
+            optical_hands: [None; 2],
         };
         let away = RigidPose {
             position: [0.1, 1.5, -0.3],

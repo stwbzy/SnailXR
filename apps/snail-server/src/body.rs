@@ -20,6 +20,9 @@
 //! [`GESTURE_HOLD_S`] starts a calibration (stand straight, look ahead). The
 //! controllers buzz once when it starts, twice when it succeeds and long when
 //! it fails.
+//!
+//! «Calibrate FBT» in VRChat ([`crate::vrchat_log`]) is answered with a T-pose
+//! of the estimated trackers ([`crate::auto_tpose`]).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -38,8 +41,10 @@ use snail_local_ipc::{
 };
 use snail_runtime::RuntimeTracking;
 
+use crate::auto_tpose::{AutoTPose, TPoseOutcome};
 use crate::body_record::{BodyRecorder, BodyRecorderSender};
 use crate::control::BodyAction;
+use crate::vrchat_log::VrchatEvent;
 
 /// How long both triggers and both grips must be held to start a calibration.
 pub const GESTURE_HOLD_S: f64 = 3.0;
@@ -54,6 +59,8 @@ const CONTROLLER_REST_HEIGHT_M: f32 = 0.05;
 const MAX_FLOOR_OFFSET_M: f32 = 0.5;
 /// Queued actions beyond this are dropped.
 const MAX_PENDING_ACTIONS: usize = 8;
+/// VRChat log events beyond this are dropped (nobody is streaming).
+const MAX_VRCHAT_EVENTS: usize = 16;
 /// Bounded queue of finished request answers waiting to be sent to the headset.
 const MAX_PENDING_ANSWERS: usize = 16;
 
@@ -159,6 +166,8 @@ struct ControlInner {
     serial: u64,
     /// Queued actions with the request that asked for them.
     actions: Vec<(BodyAction, u32)>,
+    /// What VRChat's log said since the last sample.
+    vrchat_events: Vec<VrchatEvent>,
     status: BodyStatus,
     /// Answers not yet sent over TCP to the headset.
     pending_answers: VecDeque<BodyAnswer>,
@@ -183,6 +192,7 @@ impl BodyControl {
                 config,
                 serial: 1,
                 actions: Vec::new(),
+                vrchat_events: Vec::new(),
                 pending_answers: VecDeque::new(),
                 active_recorder: None,
                 recorder_update: None,
@@ -231,6 +241,19 @@ impl BodyControl {
         }
         inner.actions.push((action, request));
         true
+    }
+
+    /// Queues what [`crate::vrchat_log`] saw for the next sample.
+    pub fn push_vrchat_event(&self, event: VrchatEvent) {
+        let mut inner = self.lock();
+        if inner.vrchat_events.len() < MAX_VRCHAT_EVENTS {
+            inner.vrchat_events.push(event);
+        }
+    }
+
+    /// Forgets queued events when the headset session ends.
+    fn clear_vrchat_events(&self) {
+        self.lock().vrchat_events.clear();
     }
 
     pub fn status(&self) -> BodyStatus {
@@ -385,6 +408,9 @@ pub struct BodyService {
     pending_buzz: Option<(f64, f32, f32)>,
     last_session_id: Option<SessionId>,
     last_generation: Option<ReferenceSpaceGeneration>,
+    /// T-pose for VRChat's full-body calibration.
+    auto_tpose: AutoTPose,
+    vrchat_events: Vec<VrchatEvent>,
     /// Only writes the body block while the estimator is the active source.
     gate: Option<std::sync::Arc<crate::body_source::BodySourceGate>>,
 }
@@ -407,6 +433,8 @@ impl BodyService {
             pending_buzz: None,
             last_session_id: None,
             last_generation: None,
+            auto_tpose: AutoTPose::default(),
+            vrchat_events: Vec::new(),
             gate: None,
         }
     }
@@ -421,6 +449,7 @@ impl BodyService {
     /// Called when tracking is cleared/invalidated (disconnect, expiry, recenter).
     pub fn on_clear(&mut self) {
         self.gesture.reset();
+        self.auto_tpose.cancel();
         self.pending_buzz = None;
         self.last_published = 0;
         if let Some(est) = &mut self.estimator {
@@ -462,7 +491,12 @@ impl BodyService {
         let new_generation = self
             .last_generation
             .is_some_and(|prev| prev != tracking.reference_space_generation());
+        if new_session || new_generation {
+            self.auto_tpose.cancel();
+        }
         if new_session {
+            // Whatever VRChat asked for while nobody was streaming is stale.
+            self.control.clear_vrchat_events();
             self.gesture.reset();
             self.pending_buzz = None;
             self.calibration_request = None;
@@ -512,6 +546,7 @@ impl BodyService {
         for (action, request) in actions {
             self.run_action(action, request, &input, slot);
         }
+        self.run_auto_tpose(&input, slot);
         // Calibration gesture (both triggers + grips for 3 s) is only armed while
         // uncalibrated so two closed fists in VRChat cannot overwrite calibration.
         let gesture_ready = self
@@ -570,7 +605,11 @@ impl BodyService {
             }
             None => {}
         }
-        let snapshot = update.frame.as_ref().map_or(BodySnapshot::EMPTY, |frame| {
+        let mut frame = update.frame;
+        if let (Some(frame), Some(head)) = (&mut frame, &input.head) {
+            self.auto_tpose.apply(frame, head, time_s);
+        }
+        let snapshot = frame.as_ref().map_or(BodySnapshot::EMPTY, |frame| {
             to_snapshot(frame, tracking.sequence, tracking.pose_time_pc.as_nanos())
         });
         let status = BodyStatus {
@@ -587,7 +626,7 @@ impl BodyService {
                 |c| c.proportions.height,
             ),
             floor_y: est.floor_y(),
-            posture: update.frame.as_ref().map(|f| f.posture.current),
+            posture: frame.as_ref().map(|f| f.posture.current),
             steps: est.steps_taken(),
             ..BodyStatus::default()
         };
@@ -597,6 +636,51 @@ impl BodyService {
             self.answer(request, ok);
         }
         self.write_status(status);
+    }
+
+    /// Hands VRChat the T-pose it asks for; only with the estimator driving
+    /// the trackers and the headset tracked.
+    fn run_auto_tpose(&mut self, input: &BodyInput, slot: &LatestPoseInputSlot) {
+        let events = std::mem::take(&mut self.vrchat_events);
+        let driving = self
+            .gate
+            .as_ref()
+            .is_none_or(|gate| gate.active() == crate::body_source::BodySource::Estimated);
+        let est = match &self.estimator {
+            Some(est) if driving && input.head.is_some() && !est.is_calibrating() => est,
+            _ => return self.auto_tpose.cancel(),
+        };
+        for event in events {
+            match event {
+                VrchatEvent::CalibrationStarted => {
+                    println!("BODY VRChat calibration: T-pose sent, look straight ahead");
+                    self.auto_tpose.start(est.t_pose(), input.time_s);
+                    buzz_now(slot, 0.08, 0.5);
+                }
+                VrchatEvent::Measured => self.auto_tpose.measured(),
+                VrchatEvent::AvatarReloaded => self.auto_tpose.cancel(),
+            }
+        }
+        match self.auto_tpose.update(input.time_s) {
+            Some(TPoseOutcome::Calibrated) => {
+                println!("BODY VRChat calibration: done");
+                buzz_now(slot, 0.06, 0.6);
+                self.pending_buzz = Some((input.time_s + 0.15, 0.06, 0.6));
+            }
+            Some(TPoseOutcome::NoAnswer) => {
+                eprintln!(
+                    "BODY VRChat calibration: no answer from VRChat; stand in T-pose and pull both triggers"
+                );
+                buzz_now(slot, 0.4, 0.8);
+            }
+            None => {}
+        }
+    }
+
+    /// The controllers as the game must see them: during VRChat's calibration
+    /// the triggers are pulled for the user.
+    pub fn filter_controllers(&mut self, controllers: &mut [TouchPlusControllerState; 2]) {
+        self.auto_tpose.filter_controllers(controllers);
     }
 
     fn answer(&mut self, request: u32, ok: bool) {
@@ -643,6 +727,7 @@ impl BodyService {
             self.recorder = recorder;
             self.record_state();
         }
+        self.vrchat_events.append(&mut inner.vrchat_events);
         std::mem::take(&mut inner.actions)
     }
 
@@ -671,6 +756,8 @@ impl BodyService {
     }
 
     fn apply_config(&mut self, config: Option<BodyConfig>) {
+        // The running T-pose belongs to the old body.
+        self.auto_tpose.cancel();
         match (config, &mut self.estimator) {
             (None, Some(est)) => {
                 self.saved_calibration = est.calibration().copied();
@@ -1034,6 +1121,57 @@ pub(crate) mod tests {
         run(&mut service, &slot, 100..101, hands(0.0, 0.0));
         assert_eq!(slot.try_snapshot_body().unwrap().count, 0);
         assert_eq!(control.status().trackers, 0);
+    }
+
+    #[test]
+    fn vrchat_calibration_gets_a_t_pose_only_from_the_estimator() {
+        use crate::body_source::{BodySource, BodySourceGate};
+
+        let control = Arc::new(BodyControl::new(Some(BodyConfig::default())));
+        let gate = Arc::new(BodySourceGate::new(BodySource::Estimated));
+        let mut service = BodyService::new(Arc::clone(&control)).with_gate(Arc::clone(&gate));
+        let slot = slot();
+        let sent = |service: &mut BodyService| {
+            let mut c = hands(0.3, 0.0);
+            service.filter_controllers(&mut c);
+            c.map(|c| c.trigger)
+        };
+        // Sitting: the live feet are on the floor, the T-pose ones below it.
+        let sit = |service: &mut BodyService, seqs: std::ops::Range<u32>| {
+            let mut pulled = false;
+            for seq in seqs {
+                let head = tracked([0.0, 1.1, 0.0]);
+                service.on_tracking(&tracking(seq, head), &hands(0.3, 0.0), &slot);
+                pulled |= sent(service) == [1.0; 2];
+            }
+            pulled
+        };
+        let foot = || {
+            let body = slot.try_snapshot_body().unwrap();
+            body.tracker(body_roles::LEFT_FOOT).unwrap().pose.position[1]
+        };
+        assert!(!sit(&mut service, 1..100));
+        assert_eq!(sent(&mut service), [0.3; 2]);
+        let live = foot();
+        assert!(live > -0.05, "{live}");
+
+        control.push_vrchat_event(VrchatEvent::CalibrationStarted);
+        assert!(!sit(&mut service, 100..160), "settling");
+        assert!(foot() < live - 0.4, "{}", foot());
+        assert!(sit(&mut service, 160..200), "both triggers pulled");
+        control.push_vrchat_event(VrchatEvent::Measured);
+        sit(&mut service, 200..300);
+        assert!((foot() - live).abs() < 0.02, "{}", foot());
+        assert!(drain(&slot) >= 4, "start and success buzz");
+
+        // With another source (or off) the game's calibration is left alone.
+        gate.set(BodySource::SlimeVr, &slot);
+        control.push_vrchat_event(VrchatEvent::CalibrationStarted);
+        assert!(!sit(&mut service, 300..500));
+        gate.set(BodySource::Estimated, &slot);
+        control.set_config(None);
+        control.push_vrchat_event(VrchatEvent::CalibrationStarted);
+        assert!(!sit(&mut service, 500..700));
     }
 
     #[test]

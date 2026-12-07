@@ -1,0 +1,2380 @@
+//! The themes of the «Arpa» column, their pages and their rows: what each
+//! setting shows and what a press or a drag on it does. Pure: no drawing and
+//! no geometry, so every setting is tested without a canvas.
+//!
+//! A row never disappears because its PC is away or too old: it stays where
+//! the hand knows it, unusable, and the foot says why.
+
+use snail_protocol::{
+    BodyPart, BodyPosture, BodyRequest, ClipCodec, ProportionSource, SettingApply, SettingEntry,
+    SettingId, SettingRange, SettingValue, SlimeLink, SlimeReset, TrackerEntry, TrackerHealth,
+    TrackingRequest, CLIP_SECONDS_DEFAULT_INDEX, CLIP_SECONDS_OPTIONS,
+    DESKTOP_BITRATE_DEFAULT_KBPS,
+};
+use snail_sleep::{AlarmTrigger, FpsCap, SleepPhase};
+use snail_ui::{Appearance, Icon, Language, TextId};
+
+use super::super::model::{
+    ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, LANGUAGES, PRESETS,
+};
+use super::super::screen::{describe, established, MenuStatus, Message, Tone};
+use super::super::streamers_face::estimated_ram_mb;
+use super::super::tracking_face::{part_text, place_text, RESET_DELAYS};
+use super::{ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
+use crate::pairing::PairingCommand;
+use crate::settings::{Brightness, MenuHold};
+use crate::sleep::SleepSettings;
+
+/// Rows of a page.
+pub(crate) const ROWS: usize = 5;
+/// Smallest change a proportion takes, in millimetres.
+const PART_STEP_MM: i32 = 5;
+/// How far from its starting value a proportion can be dragged.
+const PART_SPAN_MM: i32 = 200;
+
+/// A bubble of the column. They never change places.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Section {
+    Pc,
+    Image,
+    Desktop,
+    Audio,
+    Pulse,
+    Tracking,
+    Streamers,
+    Settings,
+}
+
+impl Section {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Pc,
+        Self::Image,
+        Self::Desktop,
+        Self::Audio,
+        Self::Pulse,
+        Self::Tracking,
+        Self::Streamers,
+        Self::Settings,
+    ];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) const fn icon(self) -> Icon {
+        match self {
+            Self::Pc => Icon::Pc,
+            Self::Image => Icon::Image,
+            Self::Desktop => Icon::Desktop,
+            Self::Audio => Icon::Audio,
+            Self::Pulse => Icon::Pulse,
+            Self::Tracking => Icon::Body,
+            Self::Streamers => Icon::Broadcast,
+            Self::Settings => Icon::Settings,
+        }
+    }
+
+    pub(crate) const fn name(self) -> TextId {
+        match self {
+            Self::Pc => TextId::DropPc,
+            Self::Image => TextId::DropImage,
+            Self::Desktop => TextId::TabDesktop,
+            Self::Audio => TextId::TabAudio,
+            Self::Pulse => TextId::DropPulse,
+            Self::Tracking => TextId::Tracking,
+            Self::Streamers => TextId::Streamers,
+            Self::Settings => TextId::DropSettings,
+        }
+    }
+}
+
+/// One setting, figure or action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RowId {
+    // PC
+    /// Index into the PCs found on the network.
+    Server(u8),
+    Searching,
+    MorePcs,
+    Session,
+    AutoConnect,
+    ManualIp,
+    Pairing,
+    // Image
+    Quality,
+    Bitrate,
+    AdaptiveBitrate,
+    Codec,
+    RenderScale,
+    AutoDrs,
+    Resample,
+    Sharpness,
+    Brightness,
+    Refresh,
+    Optics,
+    // Desktop
+    InVr,
+    ScreenSize,
+    ScreenDistance,
+    ScreenCurved,
+    Recenter,
+    Monitor,
+    DesktopResolution,
+    DesktopBitrate,
+    Keyboard,
+    // Audio
+    Audio,
+    Volume,
+    Microphone,
+    MicGain,
+    // Pulse
+    Latency,
+    Frames,
+    RoundTrip,
+    Late,
+    Received,
+    // Tracking
+    Source,
+    AutoReal,
+    TrackerSet,
+    Sitting,
+    Posture,
+    Trackers,
+    PauseTracking,
+    Calibrate,
+    Floor,
+    Feet,
+    Smoothing,
+    StepLength,
+    SlimeReset(u8),
+    ResetDelay,
+    Height,
+    Part(BodyPart),
+    ResetMeasures,
+    // Streamers
+    Clips,
+    ClipLength,
+    SaveClip,
+    ClipVoice,
+    ClipBuffer,
+    ClipQuality,
+    ClipCodec,
+    Mirror,
+    MirrorSize,
+    MirrorView,
+    MirrorStatus,
+    // Settings
+    MenuHold,
+    Language,
+    Safeguards,
+    SpaceDrag,
+    SleepMode,
+    Alarm,
+    SleepBrightness,
+    SleepFps,
+    SleepScale,
+    WatchMode,
+    WatchHand,
+    Clock,
+    WatchLayout,
+    Color,
+    Haptics,
+    ReduceMotion,
+    Version,
+}
+
+/// A page of a theme.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Page {
+    pub name: TextId,
+    pub rows: Vec<RowId>,
+}
+
+/// What the right half of a row is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Control {
+    /// How much: `stop` of `0..=last`.
+    Range {
+        stop: u32,
+        last: u32,
+        /// The factory value.
+        usual: Option<u32>,
+        /// Stops that `−` and `+` move.
+        nudge: u32,
+        /// Stops from zero to the first one: `−` and `+` land on multiples of
+        /// `nudge` counted from zero, not from the minimum.
+        phase: u32,
+        value: String,
+        unit: &'static str,
+    },
+    /// Which one. `allowed` has a bit per option that can be chosen.
+    Options {
+        names: Vec<String>,
+        selected: Option<usize>,
+        allowed: u16,
+    },
+    Toggle {
+        on: bool,
+    },
+    /// Do it. `progress` fills the button while it works; `done` keeps it
+    /// full (the PC in use).
+    Action {
+        label: String,
+        progress: Option<f32>,
+        done: bool,
+    },
+    /// How it goes, over the last 45 s.
+    Read {
+        value: String,
+        unit: &'static str,
+        bad: bool,
+        samples: Vec<Option<f32>>,
+        limit: Option<f32>,
+        /// A good value stays under the limit.
+        below: bool,
+    },
+    /// A fact, without a control.
+    Fact {
+        value: String,
+        warn: bool,
+    },
+}
+
+/// A row as shown.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RowView {
+    pub id: RowId,
+    pub name: String,
+    pub sub: String,
+    /// The line under the name says something is wrong.
+    pub sub_warn: bool,
+    pub help: String,
+    pub enabled: bool,
+    pub control: Control,
+}
+
+/// What the user did on a row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Edit {
+    Stop(u32),
+    Choice(usize),
+    Flip,
+    Press,
+}
+
+/// How to put back the last change.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Back {
+    Edit(Edit),
+    /// Several settings of the PC at once (the quality preset).
+    Entries(Vec<SettingEntry>),
+}
+
+// -------------------------------------------------------------------- Pages
+
+/// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR.
+fn body_source(model: &MenuModel) -> u8 {
+    model.remote.choice(SettingId::BODY_SOURCE).unwrap_or(0)
+}
+
+/// Pages and rows of `section`.
+pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> Vec<Page> {
+    use RowId as R;
+    let page = |name, rows: &[RowId]| Page {
+        name,
+        rows: rows.to_vec(),
+    };
+    match section {
+        Section::Pc => {
+            let found = model.connect.servers.len();
+            let mut rows = Vec::new();
+            if found == 0 {
+                rows.push(R::Searching);
+            } else if found <= ROWS {
+                rows.extend((0..found).map(|index| R::Server(index as u8)));
+            } else {
+                let each = ROWS - 1;
+                let from = (state.first_server / each * each).min(found - 1);
+                rows.extend((from..found.min(from + each)).map(|i| R::Server(i as u8)));
+                rows.push(R::MorePcs);
+            }
+            vec![
+                Page {
+                    name: TextId::ArpaPagePcs,
+                    rows,
+                },
+                page(
+                    TextId::ArpaPageLink,
+                    &[R::Session, R::AutoConnect, R::ManualIp, R::Pairing],
+                ),
+            ]
+        }
+        Section::Image => vec![
+            page(
+                TextId::ArpaPageStream,
+                &[R::Quality, R::Bitrate, R::AdaptiveBitrate, R::Codec],
+            ),
+            page(
+                TextId::ArpaPageScale,
+                &[R::RenderScale, R::AutoDrs, R::Resample, R::Sharpness],
+            ),
+            page(
+                TextId::ArpaPageHeadset,
+                &[R::Brightness, R::Refresh, R::Optics],
+            ),
+        ],
+        Section::Desktop => vec![
+            page(
+                TextId::ArpaPageScreen,
+                &[
+                    R::InVr,
+                    R::ScreenSize,
+                    R::ScreenDistance,
+                    R::ScreenCurved,
+                    R::Recenter,
+                ],
+            ),
+            page(
+                TextId::ArpaPageVideo,
+                &[
+                    R::Monitor,
+                    R::DesktopResolution,
+                    R::DesktopBitrate,
+                    R::Keyboard,
+                ],
+            ),
+        ],
+        Section::Audio => vec![page(
+            TextId::TabAudio,
+            &[R::Audio, R::Volume, R::Microphone, R::MicGain],
+        )],
+        Section::Pulse => vec![page(
+            TextId::DropPulse,
+            &[R::Latency, R::Frames, R::RoundTrip, R::Late, R::Received],
+        )],
+        Section::Tracking => tracking_pages(body_source(model)),
+        Section::Streamers => vec![
+            page(
+                TextId::ArpaPageClips,
+                &[
+                    R::Clips,
+                    R::ClipLength,
+                    R::SaveClip,
+                    R::ClipVoice,
+                    R::ClipBuffer,
+                ],
+            ),
+            page(TextId::ArpaPageQuality, &[R::ClipQuality, R::ClipCodec]),
+            page(
+                TextId::ArpaPageObs,
+                &[R::Mirror, R::MirrorSize, R::MirrorView, R::MirrorStatus],
+            ),
+        ],
+        Section::Settings => vec![
+            page(
+                TextId::ArpaPageHeadset,
+                &[R::MenuHold, R::Language, R::Safeguards, R::SpaceDrag],
+            ),
+            page(
+                TextId::ArpaPageSleep,
+                &[
+                    R::SleepMode,
+                    R::Alarm,
+                    R::SleepBrightness,
+                    R::SleepFps,
+                    R::SleepScale,
+                ],
+            ),
+            page(
+                TextId::ArpaPageWatch,
+                &[R::WatchMode, R::WatchHand, R::Clock, R::WatchLayout],
+            ),
+            page(
+                TextId::ArpaPageMenu,
+                &[R::Color, R::Haptics, R::ReduceMotion, R::Version],
+            ),
+        ],
+    }
+}
+
+fn tracking_pages(source: u8) -> Vec<Page> {
+    use BodyPart as P;
+    use RowId as R;
+    let parts = |name, parts: &[BodyPart], rest: &[RowId]| Page {
+        name,
+        rows: parts
+            .iter()
+            .map(|part| R::Part(*part))
+            .chain(rest.iter().copied())
+            .collect(),
+    };
+    let page = |name, rows: &[RowId]| Page {
+        name,
+        rows: rows.to_vec(),
+    };
+    match source {
+        1 => vec![
+            page(
+                TextId::ArpaPageSource,
+                &[
+                    R::Source,
+                    R::AutoReal,
+                    R::TrackerSet,
+                    R::Sitting,
+                    R::Posture,
+                ],
+            ),
+            page(
+                TextId::ArpaPageCalibrate,
+                &[R::Calibrate, R::Floor, R::Feet, R::Smoothing, R::StepLength],
+            ),
+            Page {
+                name: TextId::TrackingGroupTorso,
+                rows: vec![
+                    R::Height,
+                    R::Part(P::Neck),
+                    R::Part(P::Spine),
+                    R::Part(P::ChestAlongSpine),
+                    R::ResetMeasures,
+                ],
+            },
+            parts(
+                TextId::TrackingGroupLegs,
+                &[
+                    P::HipsWidth,
+                    P::UpperLeg,
+                    P::LowerLeg,
+                    P::AnkleHeight,
+                    P::FootLength,
+                ],
+                &[],
+            ),
+            parts(
+                TextId::TrackingGroupArms,
+                &[P::ShouldersWidth, P::ShoulderDrop, P::UpperArm, P::LowerArm],
+                &[],
+            ),
+        ],
+        2 => vec![
+            page(
+                TextId::ArpaPageSource,
+                &[R::Source, R::AutoReal, R::Trackers, R::PauseTracking],
+            ),
+            page(
+                TextId::ArpaPageResets,
+                &[
+                    R::SlimeReset(0),
+                    R::SlimeReset(1),
+                    R::SlimeReset(2),
+                    R::ResetDelay,
+                ],
+            ),
+            parts(
+                TextId::TrackingGroupTorso,
+                &[P::Head, P::Neck, P::UpperChest, P::Chest, P::Waist],
+                &[],
+            ),
+            parts(
+                TextId::TrackingGroupLegs,
+                &[
+                    P::Hip,
+                    P::HipsWidth,
+                    P::UpperLeg,
+                    P::LowerLeg,
+                    P::FootLength,
+                ],
+                &[],
+            ),
+            parts(
+                TextId::TrackingGroupArms,
+                &[
+                    P::ShouldersWidth,
+                    P::ShouldersDistance,
+                    P::UpperArm,
+                    P::LowerArm,
+                    P::ElbowOffset,
+                ],
+                &[],
+            ),
+            parts(
+                TextId::ArpaPageOffsets,
+                &[
+                    P::ChestOffset,
+                    P::HipOffset,
+                    P::SkeletonOffset,
+                    P::FootShift,
+                ],
+                &[],
+            ),
+            parts(
+                TextId::ArpaPageHands,
+                &[P::HandY, P::HandZ],
+                &[R::ResetMeasures],
+            ),
+        ],
+        _ => vec![page(TextId::ArpaPageSource, &[R::Source, R::AutoReal])],
+    }
+}
+
+// -------------------------------------------------------------------- Views
+
+/// An integer setting of the PC as stops.
+#[derive(Clone, Copy)]
+struct Amount {
+    id: SettingId,
+    /// Range shown while the PC has not said its own.
+    fallback: (u32, u32, u32),
+    /// Shown value = setting / `divisor`.
+    divisor: u32,
+    unit: &'static str,
+    usual: Option<u32>,
+    /// What `−` and `+` change, in the setting's units.
+    nudge: u32,
+}
+
+const BITRATE: Amount = Amount {
+    id: SettingId::BITRATE_KBPS,
+    fallback: (10_000, 100_000, 1_000),
+    divisor: 1_000,
+    unit: "Mbps",
+    usual: None,
+    nudge: 5_000,
+};
+
+const fn percent(id: SettingId, max: u32, usual: u32) -> Amount {
+    Amount {
+        id,
+        fallback: (0, max, 5),
+        divisor: 1,
+        unit: "%",
+        usual: Some(usual),
+        nudge: 5,
+    }
+}
+
+fn amount_of(row: RowId) -> Option<Amount> {
+    Some(match row {
+        RowId::Bitrate => BITRATE,
+        RowId::RenderScale => Amount {
+            fallback: (20, 150, 5),
+            ..percent(SettingId::RENDER_SCALE_PERCENT, 150, 100)
+        },
+        RowId::Sharpness => percent(SettingId::SHARPNESS_PERCENT, 100, 0),
+        RowId::DesktopBitrate => Amount {
+            id: SettingId::DESKTOP_BITRATE_KBPS,
+            usual: Some(DESKTOP_BITRATE_DEFAULT_KBPS),
+            fallback: (2_000, 40_000, 1_000),
+            nudge: 1_000,
+            ..BITRATE
+        },
+        RowId::Volume => percent(SettingId::AUDIO_VOLUME_PERCENT, 100, 100),
+        RowId::MicGain => percent(SettingId::MIC_GAIN_PERCENT, 200, 100),
+        RowId::Smoothing => percent(SettingId::BODY_SMOOTHING_PERCENT, 100, 50),
+        RowId::StepLength => percent(SettingId::BODY_STEP_LENGTH_PERCENT, 150, 100),
+        _ => return None,
+    })
+}
+
+/// A switch of the PC.
+fn flag_of(row: RowId) -> Option<SettingId> {
+    Some(match row {
+        RowId::AdaptiveBitrate => SettingId::ABR,
+        RowId::AutoDrs => SettingId::AUTO_DRS,
+        RowId::Audio => SettingId::AUDIO_ENABLED,
+        RowId::Microphone => SettingId::MIC_ENABLED,
+        RowId::AutoReal => SettingId::BODY_AUTO_REAL,
+        RowId::Clips => SettingId::CLIPS_ENABLED,
+        RowId::ClipVoice => SettingId::CLIP_MIC,
+        RowId::Mirror => SettingId::MIRROR_ENABLED,
+        RowId::Safeguards => SettingId::CONTROLLER_SAFEGUARDS,
+        _ => return None,
+    })
+}
+
+/// A list of the PC: the setting, its names and how much to add to the index
+/// to get the value.
+fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8)> {
+    let fixed = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let texts = |ids: &[TextId]| {
+        ids.iter()
+            .map(|id| id.text(language).to_owned())
+            .collect::<Vec<_>>()
+    };
+    use TextId as T;
+    Some(match row {
+        RowId::Resample => (
+            SettingId::RESAMPLE,
+            fixed(&["Lanczos", "Bil. + CAS", "Bilinear", "SGSR", "HSAA"]),
+            0,
+        ),
+        RowId::Codec => (
+            SettingId::CODEC,
+            fixed(&["Auto", "H.264", "HEVC", "AV1"]),
+            0,
+        ),
+        RowId::DesktopResolution => (
+            SettingId::DESKTOP_RESOLUTION,
+            [
+                texts(&[T::DesktopResolutionNative]),
+                fixed(&["900p", "720p", "540p"]),
+            ]
+            .concat(),
+            0,
+        ),
+        RowId::Source => (
+            SettingId::BODY_SOURCE,
+            texts(&[T::TrackingOff, T::TrackingEstimated, T::TrackingSlimeVr]),
+            0,
+        ),
+        RowId::TrackerSet => (SettingId::BODY_TRACKING, fixed(&["3", "6", "8"]), 1),
+        RowId::Sitting => (
+            SettingId::BODY_SIT_MODE,
+            texts(&[
+                T::TrackingSitAuto,
+                T::TrackingSitAlways,
+                T::TrackingSitNever,
+            ]),
+            0,
+        ),
+        RowId::ClipQuality => (
+            SettingId::CLIP_QUALITY,
+            texts(&[T::QualityNormal, T::QualityHigh, T::QualityMax]),
+            0,
+        ),
+        RowId::ClipCodec => (SettingId::CLIP_CODEC, fixed(&["H.264", "HEVC", "AV1"]), 0),
+        RowId::MirrorSize => (
+            SettingId::SPECTATOR_RESOLUTION,
+            fixed(&["720p", "1080p", "1440p"]),
+            0,
+        ),
+        RowId::MirrorView => (
+            SettingId::SPECTATOR_VIEW,
+            [fixed(&["16:9"]), texts(&[T::ViewEye])].concat(),
+            0,
+        ),
+        _ => return None,
+    })
+}
+
+/// Why the PC's settings cannot be changed now, if they cannot.
+fn remote_away(model: &MenuModel) -> Option<TextId> {
+    match model.remote.availability(&model.status) {
+        RemoteAvailability::Ready => None,
+        RemoteAvailability::NotConnected => Some(TextId::ConnectToChangeSettings),
+        RemoteAvailability::PcTooOld => Some(TextId::PcTooOldForSettings),
+        RemoteAvailability::Loading => Some(TextId::LoadingSettings),
+    }
+}
+
+fn watch_layouts() -> [TextId; 4] {
+    [
+        TextId::WatchLayoutStandard,
+        TextId::WatchLayoutMusic,
+        TextId::WatchLayoutPerformance,
+        TextId::WatchLayoutCompact,
+    ]
+}
+
+fn color_name(appearance: Appearance) -> TextId {
+    match appearance.in_arpa() {
+        Appearance::Rocio => TextId::ArpaColorDew,
+        Appearance::Azul => TextId::ArpaColorBlue,
+        Appearance::Rojo => TextId::ArpaColorRed,
+        Appearance::Plata => TextId::ArpaColorSilver,
+        _ => TextId::ArpaColorNacre,
+    }
+}
+
+/// `30 s`, `2 min`, `1.5 min`.
+fn clip_length(seconds: u32) -> (String, &'static str) {
+    match seconds {
+        0..60 => (seconds.to_string(), "s"),
+        _ if seconds.is_multiple_of(60) => ((seconds / 60).to_string(), "min"),
+        _ => (format!("{:.1}", seconds as f32 / 60.0), "min"),
+    }
+}
+
+/// Integer stops of a local amount in steps of `step`.
+fn stops(value: f32, min: f32, max: f32, step: f32) -> (u32, u32) {
+    let last = ((max - min) / step).round().max(0.0) as u32;
+    let stop = ((value - min) / step).round().max(0.0) as u32;
+    (stop.min(last), last)
+}
+
+fn stop_value(stop: u32, min: f32, max: f32, step: f32) -> f32 {
+    // Written so that 2.3 does not become 2.3000002.
+    let value = ((min + stop as f32 * step) / step).round() * step;
+    ((value * 100.0).round() / 100.0).clamp(min, max)
+}
+
+/// What the PC does not know how to do while the headset sleeps.
+fn pc_without_sleep(model: &MenuModel) -> bool {
+    remote_away(model).is_none() && model.remote.value(SettingId::SLEEP_FPS_CAP).is_none()
+}
+
+/// `7 h 32 min`, `45 min`, `3 d 2 h`.
+pub(super) fn duration_text(minutes: u32) -> String {
+    let (days, hours, rest) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
+    match (days, hours, rest) {
+        (0, 0, rest) => format!("{rest} min"),
+        (0, hours, 0) => format!("{hours} h"),
+        (0, hours, rest) => format!("{hours} h {rest} min"),
+        (days, 0, _) => format!("{days} d"),
+        (days, hours, _) => format!("{days} d {hours} h"),
+    }
+}
+
+/// A minute of the day as the watch writes it.
+pub(super) fn clock_text(model: &MenuModel, minute: u16) -> String {
+    let (hour, minute) = (minute / 60, minute % 60);
+    if model.clock == 0 {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
+    format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
+}
+
+/// Percent asleep, from and to.
+const SLEEP_BRIGHTNESS: (u32, u32) = (
+    *snail_sleep::BRIGHTNESS_RANGE_PERCENT.start() as u32,
+    *snail_sleep::BRIGHTNESS_RANGE_PERCENT.end() as u32,
+);
+const SLEEP_SCALE: (u32, u32) = (
+    *snail_sleep::RESOLUTION_RANGE_PERCENT.start() as u32,
+    *snail_sleep::RESOLUTION_RANGE_PERCENT.end() as u32,
+);
+/// Lowest cap, step, and the stop after the highest one: without a cap.
+const SLEEP_FPS: (u32, u32, u32) = (10, 5, 17);
+
+fn fps_stop(cap: Option<FpsCap>) -> u32 {
+    let (from, step, free) = SLEEP_FPS;
+    cap.map_or(free, |cap| {
+        ((u32::from(cap.hz()).saturating_sub(from)) / step).min(free - 1)
+    })
+}
+
+const HEIGHT_FROM_CM: u32 = 120;
+const HEIGHT_TO_CM: u32 = 220;
+
+/// Proportions of the active source, with the step already sent.
+fn proportion(model: &MenuModel, state: &ArpaState, part: BodyPart) -> Option<(i32, bool)> {
+    let tracking = &model.remote.settings.tracking;
+    let (source, known) = if body_source(model) == 2 {
+        (ProportionSource::SlimeVr, &tracking.slimevr)
+    } else {
+        (ProportionSource::Estimated, &tracking.estimated)
+    };
+    if let Some((from, sent, mm)) = state.sent_part {
+        if from == source && sent == part {
+            return Some((i32::from(mm), false));
+        }
+    }
+    let entry = known.as_ref()?.get(part)?;
+    Some((i32::from(entry.mm), entry.derived))
+}
+
+/// Stops of a proportion: its value sits in the middle the first time it is
+/// seen, and stays where the hand takes it.
+fn part_range(state: &ArpaState, part: BodyPart, mm: i32) -> (i32, u32) {
+    let middle = state
+        .part_middle
+        .iter()
+        .find(|(other, _)| *other == part)
+        .map_or(mm, |(_, middle)| *middle);
+    let mut low = middle - PART_SPAN_MM;
+    if !part.signed() {
+        low = low.max(0);
+    }
+    (low, ((middle + PART_SPAN_MM - low) / PART_STEP_MM) as u32)
+}
+
+impl RowId {
+    /// The row as `model` is now.
+    pub(crate) fn view(self, model: &MenuModel, state: &ArpaState, language: Language) -> RowView {
+        use TextId as T;
+        let tr = |id: TextId| id.text(language).to_owned();
+        let remote = &model.remote;
+        let mut view = RowView {
+            id: self,
+            name: String::new(),
+            sub: String::new(),
+            sub_warn: false,
+            help: String::new(),
+            enabled: true,
+            control: Control::Toggle { on: false },
+        };
+        let name = |name, sub, help| (tr(name), tr(sub), tr(help));
+
+        // The selector, when the PC's settings say it all.
+        let mut missing = false;
+        if let Some(amount) = amount_of(self) {
+            let value = remote.u32(amount.id);
+            let (min, max, step) = remote.u32_range(amount.id).unwrap_or(amount.fallback);
+            let step = step.max(1);
+            let last = max.saturating_sub(min) / step;
+            let to_stop = |value: u32| (value.saturating_sub(min) / step).min(last);
+            missing = value.is_none();
+            view.control = Control::Range {
+                stop: value.map_or(0, to_stop),
+                last: last.max(1),
+                usual: amount
+                    .usual
+                    .filter(|usual| (min..=max).contains(usual))
+                    .map(to_stop),
+                nudge: (amount.nudge / step).max(1),
+                phase: min / step,
+                value: value.map_or_else(
+                    || "-".to_owned(),
+                    |value| (value as f32 / amount.divisor as f32).round().to_string(),
+                ),
+                unit: if missing { "" } else { amount.unit },
+            };
+        } else if let Some(id) = flag_of(self) {
+            let value = remote.bool(id);
+            missing = value.is_none();
+            view.control = Control::Toggle {
+                on: value.unwrap_or(false),
+            };
+        } else if let Some((id, mut names, first)) = list_of(self, language) {
+            let value = remote.choice(id);
+            missing = value.is_none();
+            let options = match remote.descriptor(id).map(|d| d.range) {
+                Some(SettingRange::Enum { options }) => options.saturating_sub(first),
+                _ => names.len() as u8,
+            };
+            let mut allowed = (1_u16 << u16::from(options).min(15)) - 1;
+            if self == Self::Codec {
+                names.truncate(usize::from(options).min(names.len()));
+                if !model.av1_decode_supported {
+                    allowed &= !(1 << 3);
+                }
+            }
+            if self == Self::ClipCodec {
+                let codecs = remote
+                    .settings
+                    .streamers
+                    .status
+                    .map_or(ClipCodec::H264.bit(), |status| status.codecs);
+                allowed &= u16::from(codecs);
+            }
+            view.control = Control::Options {
+                selected: value
+                    .and_then(|value| value.checked_sub(first))
+                    .map(usize::from),
+                names,
+                allowed,
+            };
+        }
+        let from_pc = amount_of(self).is_some()
+            || flag_of(self).is_some()
+            || list_of(self, language).is_some();
+
+        (view.name, view.sub, view.help) = match self {
+            Self::Server(index) => {
+                server_row(&mut view, model, usize::from(index), language);
+                return view;
+            }
+            Self::Searching => {
+                view.control = Control::Fact {
+                    value: String::new(),
+                    warn: false,
+                };
+                name(T::StateSearching, T::ArpaSearchingSub, T::NoPcsFound)
+            }
+            Self::MorePcs => {
+                view.control = action(tr(T::ArpaMorePcs));
+                let mut texts = name(T::OtherPcs, T::ArpaSearchingSub, T::ArpaMorePcsHelp);
+                texts.1 = model.connect.servers.len().to_string() + " PC";
+                texts
+            }
+            Self::Session => {
+                session_row(&mut view, model, language);
+                return view;
+            }
+            Self::AutoConnect => {
+                view.control = Control::Toggle {
+                    on: model.connect.autoconnect,
+                };
+                name(
+                    T::AutoConnect,
+                    T::ArpaAutoConnectSub,
+                    T::ArpaAutoConnectHelp,
+                )
+            }
+            Self::ManualIp => {
+                view.control = action(tr(T::ArpaOpenPad));
+                name(T::ManualIp, T::ArpaManualIpSub, T::ArpaManualIpHelp)
+            }
+            Self::Pairing => {
+                let wanted = model.pairing.view.phase.needs_attention();
+                let stored = model.pairing.view.stored;
+                view.enabled = wanted || stored;
+                view.sub_warn = wanted;
+                view.control = action(tr(if wanted {
+                    T::Pair
+                } else if model.pairing.confirm_forget {
+                    T::ForgetConfirm
+                } else {
+                    T::ArpaForgetLabel
+                }));
+                let (sub, help) = match (wanted, stored) {
+                    (true, _) => (T::StateNotPaired, T::ArpaPairHelp),
+                    (false, true) => (T::PairedWithPc, T::ArpaForgetHelp),
+                    (false, false) => (T::StateNotPaired, T::ArpaNoPcHelp),
+                };
+                name(T::ArpaPairing, sub, help)
+            }
+            Self::Quality => {
+                let custom = PRESETS.len();
+                missing = remote.u32(SettingId::EYE_WIDTH).is_none();
+                let selected = (!missing).then(|| remote.preset().unwrap_or(custom));
+                view.control = Control::Options {
+                    names: PRESETS
+                        .iter()
+                        .map(|preset| tr(preset.name))
+                        .chain([tr(T::ArpaCustom)])
+                        .collect(),
+                    selected,
+                    // «Own» is what results of touching the others.
+                    allowed: 0b1111,
+                };
+                let mut texts = name(T::QualityPreset, T::ResolutionPerEye, T::ArpaQualityHelp);
+                if let (Some(w), Some(h)) = (
+                    remote.u32(SettingId::EYE_WIDTH),
+                    remote.u32(SettingId::EYE_HEIGHT),
+                ) {
+                    texts.1 = format!("{w} × {h} {}", tr(T::PerEye));
+                }
+                texts
+            }
+            Self::Bitrate => {
+                // The ring is what the preset of this resolution sends.
+                let preset = PRESETS
+                    .iter()
+                    .find(|p| remote.u32(SettingId::EYE_WIDTH) == Some(p.eye_width));
+                if let (Control::Range { usual, .. }, Some(preset), Some((min, max, step))) = (
+                    &mut view.control,
+                    preset,
+                    remote.u32_range(SettingId::BITRATE_KBPS),
+                ) {
+                    *usual = (min..=max)
+                        .contains(&preset.bitrate_kbps)
+                        .then(|| (preset.bitrate_kbps - min) / step.max(1));
+                }
+                name(T::Bitrate, T::ArpaBitrateSub, T::ArpaBitrateHelp)
+            }
+            Self::RenderScale => {
+                let auto = remote.bool(SettingId::AUTO_DRS) == Some(true);
+                if let (true, Control::Range { value, unit, .. }) = (auto, &mut view.control) {
+                    view.enabled = false;
+                    *value = tr(T::Auto);
+                    *unit = "";
+                }
+                let help = if auto {
+                    T::ArpaScaleAutoHelp
+                } else {
+                    T::ArpaScaleHelp
+                };
+                let mut texts = name(T::RenderScale, T::ArpaScaleSub, help);
+                // What the game renders, which is what costs.
+                if let (false, Some(scale), Some(w), Some(h)) = (
+                    auto,
+                    remote.u32(SettingId::RENDER_SCALE_PERCENT),
+                    remote.u32(SettingId::EYE_WIDTH),
+                    remote.u32(SettingId::EYE_HEIGHT),
+                ) {
+                    let (w, h) = (w * scale / 100, h * scale / 100);
+                    texts.1 = format!("{w} × {h} {}", tr(T::PerEye));
+                }
+                texts
+            }
+            Self::Sharpness => {
+                let sgsr = remote.choice(SettingId::RESAMPLE) == Some(3);
+                let help = if sgsr {
+                    T::SgsrFixedSharpnessNote
+                } else {
+                    T::ArpaSharpnessHelp
+                };
+                name(T::Sharpness, T::ArpaSharpnessSub, help)
+            }
+            Self::AdaptiveBitrate => {
+                name(T::AdaptiveBitrate, T::ArpaAdaptiveSub, T::ArpaAdaptiveHelp)
+            }
+            Self::Refresh => {
+                let supported = model.display_refresh.supported();
+                let current = model.display_refresh.current_hz;
+                view.enabled = !supported.is_empty();
+                view.control = Control::Options {
+                    names: supported
+                        .iter()
+                        .map(|hz| format!("{:.0} Hz", hz.round()))
+                        .collect(),
+                    selected: supported.iter().position(|hz| (hz - current).abs() < 0.5),
+                    allowed: u16::MAX,
+                };
+                let help = if view.enabled {
+                    T::ArpaRefreshHelp
+                } else {
+                    T::RefreshUnavailable
+                };
+                name(T::RefreshRate, T::ArpaRefreshSub, help)
+            }
+            Self::Optics => {
+                view.control = Control::Options {
+                    names: vec![tr(T::OpticsNominal), tr(T::OpticsHeadset)],
+                    selected: Some(model.optics),
+                    allowed: 0b11,
+                };
+                view.sub_warn = model.optics != model.startup_optics;
+                name(T::Optics, T::OnReopen, T::ArpaOpticsHelp)
+            }
+            Self::Resample => name(T::Resampling, T::ArpaResampleSub, T::ArpaResampleHelp),
+            Self::Codec => name(T::Codec, T::OnServerRestart, T::ArpaCodecHelp),
+            Self::AutoDrs => name(T::AutoDrs, T::ArpaDrsSub, T::ArpaDrsHelp),
+            Self::InVr => {
+                let desktop = &model.desktop.view;
+                view.enabled = desktop.overlay_available && desktop.showing.is_none();
+                view.control = action(tr(T::ArpaShowHide));
+                let help = if !desktop.available {
+                    T::DesktopUnavailable
+                } else if desktop.showing.is_some() {
+                    T::ArpaDesktopShapeHelp
+                } else {
+                    T::ArpaInVrHelp
+                };
+                name(T::ArpaInVr, T::ArpaInVrSub, help)
+            }
+            Self::ScreenSize => {
+                let (min, max) = snail_openxr_client::DESKTOP_WIDTH_RANGE;
+                let usual = snail_openxr_client::DesktopLayout::default().width_m;
+                view.control = metres(model.desktop.layout.width_m, usual, min, max);
+                name(T::ScreenSize, T::ArpaSizeSub, T::ArpaDesktopShapeHelp)
+            }
+            Self::ScreenDistance => {
+                let (min, max) = snail_openxr_client::DESKTOP_DISTANCE_RANGE;
+                let usual = snail_openxr_client::DesktopLayout::default().distance_m;
+                view.control = metres(model.desktop.layout.distance_m, usual, min, max);
+                name(T::Distance, T::ArpaDistanceSub, T::ArpaDistanceHelp)
+            }
+            Self::ScreenCurved => {
+                view.control = Control::Toggle {
+                    on: model.desktop.layout.curved,
+                };
+                name(T::CurvedScreen, T::ArpaCurvedSub, T::ArpaCurvedHelp)
+            }
+            Self::Recenter => {
+                view.control = action(tr(T::ArpaRecenter));
+                name(T::Recenter, T::ArpaRecenterSub, T::ArpaRecenterHelp)
+            }
+            Self::Monitor => {
+                let desktop = &model.desktop.view;
+                let shown = desktop.showing.or(desktop.active_source);
+                view.enabled = !desktop.monitors.is_empty();
+                view.control = Control::Options {
+                    names: desktop
+                        .monitors
+                        .iter()
+                        .take(5)
+                        .map(|monitor| monitor.name.clone())
+                        .collect(),
+                    selected: shown.and_then(|id| desktop.monitors.iter().position(|m| m.id == id)),
+                    allowed: u16::MAX,
+                };
+                let help = match (desktop.available, view.enabled) {
+                    (false, _) => T::DesktopUnavailable,
+                    (true, false) => T::DesktopNoMonitors,
+                    (true, true) => T::ArpaMonitorHelp,
+                };
+                name(T::Monitor, T::ArpaMonitorSub, help)
+            }
+            Self::DesktopResolution => name(
+                T::SpectatorResolution,
+                T::ArpaDeskResolutionSub,
+                T::DesktopVideoHint,
+            ),
+            Self::DesktopBitrate => name(T::Bitrate, T::ArpaDeskBitrateSub, T::ArpaDeskBitrateHelp),
+            Self::Keyboard => {
+                view.enabled = model.desktop.view.keyboard_available;
+                view.control = action(tr(T::ArpaShowHide));
+                let help = if view.enabled {
+                    T::ArpaKeyboardHelp
+                } else {
+                    T::DesktopUnavailable
+                };
+                name(T::ToolbarKeyboard, T::ArpaKeyboardSub, help)
+            }
+            Self::Audio => name(T::Audio, T::ArpaAudioSub, T::ArpaAudioHelp),
+            Self::Volume => {
+                view.enabled = remote.bool(SettingId::AUDIO_ENABLED) != Some(false);
+                name(T::WhatYouHear, T::ArpaVolumeSub, T::ArpaVolumeHelp)
+            }
+            Self::Microphone => name(T::Microphone, T::ArpaMicSub, T::ArpaMicHelp),
+            Self::MicGain => {
+                view.enabled = remote.bool(SettingId::MIC_ENABLED) != Some(false);
+                name(T::WhatYouSay, T::ArpaGainSub, T::ArpaGainHelp)
+            }
+            Self::Latency | Self::Frames | Self::RoundTrip | Self::Late | Self::Received => {
+                pulse_row(&mut view, model, state, language);
+                return view;
+            }
+            Self::Source => name(T::TrackingSource, T::ArpaSourceSub, T::ArpaSourceHelp),
+            Self::AutoReal => name(T::ArpaAutoReal, T::ArpaAutoRealSub, T::ArpaAutoRealHelp),
+            Self::TrackerSet => name(T::TrackingTrackers, T::ArpaSetSub, T::ArpaSetHelp),
+            Self::Sitting => name(T::TrackingSitMode, T::ArpaSitSub, T::ArpaSitHelp),
+            Self::Posture => {
+                let body = remote.settings.body.status;
+                let posture = body.and_then(|body| match body.posture {
+                    BodyPosture::Standing => Some(T::PostureStanding),
+                    BodyPosture::Crouching => Some(T::PostureCrouching),
+                    BodyPosture::Sitting => Some(T::PostureSitting),
+                    BodyPosture::Lying => Some(T::PostureLying),
+                    _ => None,
+                });
+                let calibrated = body.is_some_and(|body| body.calibrated);
+                view.control = Control::Fact {
+                    value: tr(match (calibrated, posture) {
+                        (true, Some(posture)) => posture,
+                        (true, None) => T::BodyCalibrated,
+                        (false, _) => T::BodyNotCalibrated,
+                    }),
+                    warn: !calibrated,
+                };
+                name(T::BodyPosture, T::ArpaPostureSub, T::ArpaPostureHelp)
+            }
+            Self::Trackers => {
+                let status = remote.settings.tracking.status;
+                let link = status.map(|status| status.link).unwrap_or_default();
+                let entries = status.as_ref().map_or(&[][..], |status| status.entries());
+                let help = match link {
+                    SlimeLink::Disabled => tr(T::TrackingLinkDisabled),
+                    SlimeLink::NoServer => tr(T::TrackingLinkNoServer),
+                    _ if entries.is_empty() => tr(T::TrackingNoTrackers),
+                    _ => trackers_text(entries, language),
+                };
+                let healthy = entries
+                    .iter()
+                    .all(|tracker| tracker.health == TrackerHealth::Ok);
+                view.control = Control::Fact {
+                    value: entries.len().to_string(),
+                    warn: entries.is_empty() || !healthy || link != SlimeLink::Connected,
+                };
+                let sub = if link == SlimeLink::DriverOnly {
+                    T::ArpaTrackersDriver
+                } else {
+                    T::ArpaTrackersSub
+                };
+                (tr(T::TrackingTrackers), tr(sub), help)
+            }
+            Self::PauseTracking => {
+                let status = remote.settings.tracking.status;
+                view.enabled = status.is_some_and(|s| s.link == SlimeLink::Connected);
+                view.control = Control::Toggle {
+                    on: status.is_some_and(|status| status.paused),
+                };
+                let help = if view.enabled {
+                    T::ArpaPauseHelp
+                } else {
+                    T::TrackingUnavailable
+                };
+                name(T::TrackingPause, T::ArpaPauseSub, help)
+            }
+            Self::Calibrate => {
+                let running = remote
+                    .settings
+                    .body
+                    .status
+                    .and_then(|body| body.calibrating_percent);
+                let (label, progress) = match (model.body_countdown, running) {
+                    (Some(countdown), _) => (
+                        format!("{}: {}", tr(T::ArpaStill), countdown.shown),
+                        Some(1.0 - countdown.shown as f32 / 4.0),
+                    ),
+                    (None, Some(_)) => (tr(T::BodyCalibrating), Some(1.0)),
+                    (None, None) => (tr(T::BodyCalibrate), None),
+                };
+                view.control = Control::Action {
+                    label,
+                    progress,
+                    done: false,
+                };
+                let mut texts = name(
+                    T::ArpaCalibrateName,
+                    T::ArpaCalibrateSub,
+                    T::BodyCalibrateHint,
+                );
+                texts.2 = format!("{} {}", texts.2, tr(T::BodyGestureHint));
+                texts
+            }
+            Self::Floor => {
+                view.control = action(tr(T::ArpaFloorLabel));
+                name(T::BodySetFloor, T::ArpaFloorSub, T::BodyFloorFailed)
+            }
+            Self::Feet => {
+                view.control = action(tr(T::ArpaFeetLabel));
+                name(T::BodyResetFeet, T::ArpaFeetSub, T::ArpaFeetHelp)
+            }
+            Self::Smoothing => name(T::BodySmoothing, T::ArpaSmoothingSub, T::ArpaSmoothingHelp),
+            Self::StepLength => name(T::BodyStepLength, T::ArpaStepSub, T::ArpaStepHelp),
+            Self::SlimeReset(kind) => {
+                let status = remote.settings.tracking.status;
+                view.enabled = status.is_some_and(|s| s.link == SlimeLink::Connected);
+                let running = status
+                    .and_then(|status| status.resetting)
+                    .filter(|(running, _)| *running == slime_reset(kind));
+                view.control = Control::Action {
+                    label: tr(if running.is_some() {
+                        T::ArpaStill
+                    } else {
+                        T::ArpaResetLabel
+                    }),
+                    progress: running.map(|(_, percent)| f32::from(percent) / 100.0),
+                    done: false,
+                };
+                let mut texts = match kind {
+                    0 => name(T::ArpaYaw, T::ArpaYawSub, T::ArpaYawHelp),
+                    1 => name(T::ArpaFull, T::ArpaFullSub, T::ArpaFullHelp),
+                    _ => name(T::ArpaMounting, T::ArpaMountingSub, T::ArpaMountingHelp),
+                };
+                if !view.enabled {
+                    texts.2 = tr(T::TrackingLinkDriverOnly);
+                }
+                texts
+            }
+            Self::ResetDelay => {
+                view.control = Control::Options {
+                    names: RESET_DELAYS.map(|s| format!("{s} s")).to_vec(),
+                    selected: Some(usize::from(state.reset_delay)),
+                    allowed: 0b111,
+                };
+                name(T::TrackingDelay, T::ArpaDelaySub, T::ArpaDelayHelp)
+            }
+            Self::Height => {
+                let height = remote.u32(SettingId::BODY_HEIGHT_CM);
+                missing = height.is_none();
+                let height = height.unwrap_or(0);
+                view.control = Control::Range {
+                    stop: height.saturating_sub(HEIGHT_FROM_CM - 1),
+                    last: HEIGHT_TO_CM - HEIGHT_FROM_CM + 1,
+                    usual: Some(0),
+                    nudge: 1,
+                    phase: 0,
+                    value: if height == 0 {
+                        tr(T::Auto)
+                    } else {
+                        height.to_string()
+                    },
+                    unit: if height == 0 { "" } else { "cm" },
+                };
+                name(T::BodyHeight, T::ArpaHeightSub, T::ArpaHeightHelp)
+            }
+            Self::Part(part) => {
+                let known = proportion(model, state, part);
+                let slime = body_source(model) == 2;
+                let (mm, derived) = known.unwrap_or((0, true));
+                let fixed = part == BodyPart::Spine && !slime;
+                view.enabled = known.is_some();
+                let centimetres = format!("{:.1}", mm as f32 / 10.0);
+                view.control = if fixed {
+                    Control::Fact {
+                        value: format!("{centimetres} cm"),
+                        warn: false,
+                    }
+                } else {
+                    let (low, last) = part_range(state, part, mm);
+                    Control::Range {
+                        stop: ((mm - low) / PART_STEP_MM).max(0) as u32,
+                        last,
+                        usual: None,
+                        nudge: 1,
+                        phase: 0,
+                        value: if known.is_some() {
+                            centimetres
+                        } else {
+                            "-".to_owned()
+                        },
+                        unit: if known.is_some() { "cm" } else { "" },
+                    }
+                };
+                let sub = if slime {
+                    T::TrackingSlimeVr
+                } else if derived {
+                    T::ArpaFromHeight
+                } else {
+                    T::ArpaByHand
+                };
+                let help = if known.is_none() {
+                    T::LoadingSettings
+                } else if fixed {
+                    T::ArpaPartReadHelp
+                } else if slime {
+                    T::TrackingSlimeKeeps
+                } else {
+                    T::ArpaPartHelp
+                };
+                name(part_text(part), sub, help)
+            }
+            Self::ResetMeasures => {
+                view.control = action(tr(T::ResetBrightness));
+                name(
+                    T::ArpaResetMeasures,
+                    T::ArpaResetMeasuresSub,
+                    T::ArpaResetMeasuresHelp,
+                )
+            }
+            Self::Clips => name(T::ClipsTitle, T::ArpaClipsSub, T::ArpaClipsHelp),
+            Self::ClipLength => {
+                let index = remote.choice(SettingId::CLIP_SECONDS);
+                missing = index.is_none();
+                let seconds = index
+                    .and_then(|index| CLIP_SECONDS_OPTIONS.get(usize::from(index)))
+                    .copied();
+                let (value, unit) = seconds.map_or_else(|| ("-".to_owned(), "s"), clip_length);
+                view.control = Control::Range {
+                    stop: u32::from(index.unwrap_or(0)),
+                    last: CLIP_SECONDS_OPTIONS.len() as u32 - 1,
+                    usual: Some(u32::from(CLIP_SECONDS_DEFAULT_INDEX)),
+                    nudge: 1,
+                    phase: 0,
+                    value,
+                    unit,
+                };
+                let mut texts = name(T::ClipLength, T::ArpaLengthSub, T::ArpaLengthHelp);
+                if let Some(seconds) = seconds {
+                    let quality = remote.choice(SettingId::CLIP_QUALITY).unwrap_or(1);
+                    let ram = estimated_ram_mb(seconds, quality);
+                    texts.1 = format!("{}: {ram} MB", tr(T::ClipRam));
+                }
+                texts
+            }
+            Self::SaveClip => {
+                let saving = remote
+                    .settings
+                    .streamers
+                    .save
+                    .is_some_and(|save| Some(save.request) == state.clip_request);
+                view.enabled = remote.bool(SettingId::CLIPS_ENABLED) == Some(true);
+                view.control = Control::Action {
+                    label: tr(if saving { T::ClipSaving } else { T::SaveClip }),
+                    progress: saving.then_some(1.0),
+                    done: false,
+                };
+                let help = if view.enabled {
+                    T::ArpaSaveHelp
+                } else {
+                    T::ClipsOffStatus
+                };
+                name(T::ArpaSaveName, T::ClipFolder, help)
+            }
+            Self::ClipVoice => name(T::ClipMic, T::ArpaVoiceSub, T::ArpaVoiceHelp),
+            Self::ClipBuffer => {
+                let status = remote.settings.streamers.status;
+                let on = remote.bool(SettingId::CLIPS_ENABLED) == Some(true);
+                let seconds = status.map_or(0, |status| status.buffered_ms / 1_000);
+                let megabytes = status.map_or(0, |status| status.ram_kib / 1_024);
+                let paused = status
+                    .is_some_and(|s| s.flags.contains(snail_protocol::StreamersFlags::PAUSED));
+                view.control = Control::Fact {
+                    value: if on {
+                        format!("{seconds} s · {megabytes} MB")
+                    } else {
+                        tr(T::ArpaOff)
+                    },
+                    warn: on && paused,
+                };
+                let sub = match (on, paused) {
+                    (false, _) => T::ClipsOffStatus,
+                    (true, true) => T::ClipPaused,
+                    (true, false) => T::ClipRecording,
+                };
+                name(T::ArpaBuffer, sub, T::ArpaBufferHelp)
+            }
+            Self::ClipQuality => name(
+                T::ClipQuality,
+                T::ArpaClipQualitySub,
+                T::ArpaClipQualityHelp,
+            ),
+            Self::ClipCodec => name(T::ClipCodec, T::ArpaClipQualitySub, T::ArpaClipCodecHelp),
+            Self::Mirror => name(T::MirrorTitle, T::ArpaMirrorSub, T::ArpaMirrorHelp),
+            Self::MirrorSize => name(
+                T::SpectatorResolution,
+                T::ArpaMirrorSizeSub,
+                T::ArpaMirrorSizeHelp,
+            ),
+            Self::MirrorView => name(
+                T::SpectatorView,
+                T::ArpaMirrorViewSub,
+                T::ArpaMirrorViewHelp,
+            ),
+            Self::MirrorStatus => {
+                let status = remote.settings.streamers.status;
+                let on = remote.bool(SettingId::MIRROR_ENABLED) == Some(true);
+                let connected = status.is_some_and(|s| {
+                    s.flags
+                        .contains(snail_protocol::StreamersFlags::OBS_CONNECTED)
+                });
+                let fps = status.map_or(0, |status| status.mirror_fps_x10 / 10);
+                let (value, sub) = match (on, connected) {
+                    (false, _) => (tr(T::ArpaOff), T::MirrorOffStatus),
+                    (true, false) => ("-".to_owned(), T::MirrorWaiting),
+                    (true, true) => (format!("{fps} fps"), T::MirrorConnected),
+                };
+                view.control = Control::Fact { value, warn: false };
+                name(T::MirrorHelp, sub, T::ArpaObsHelp)
+            }
+            Self::Brightness => {
+                let (min, max) = (Brightness::MIN_PERCENT, Brightness::MAX_PERCENT);
+                let (stop, last) = stops(model.brightness, min, max, Brightness::STEP_PERCENT);
+                view.control = Control::Range {
+                    stop,
+                    last,
+                    usual: Some(last),
+                    nudge: 1,
+                    phase: 0,
+                    value: format!("{:.0}", model.brightness),
+                    unit: "%",
+                };
+                name(T::VrBrightness, T::VrBrightnessHelp, T::BrightnessKeepsMenu)
+            }
+            Self::MenuHold => {
+                let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
+                let (stop, last) = stops(model.hold_seconds, min, max, 0.5);
+                let (usual, _) = stops(MenuHold::default().seconds(), min, max, 0.5);
+                view.control = Control::Range {
+                    stop,
+                    last,
+                    usual: Some(usual),
+                    nudge: 1,
+                    phase: 0,
+                    value: format!("{:.1}", model.hold_seconds),
+                    unit: "s",
+                };
+                name(T::ArpaHoldName, T::ArpaHoldSub, T::ArpaHoldHelp)
+            }
+            Self::Language => {
+                view.control = Control::Options {
+                    names: LANGUAGES.map(|l| l.native_name().to_owned()).to_vec(),
+                    selected: Some(model.language),
+                    allowed: 0b11,
+                };
+                name(T::Language, T::ArpaLanguageSub, T::ArpaLanguageHelp)
+            }
+            Self::Safeguards => name(
+                T::ArpaSafeguards,
+                T::ArpaSafeguardsSub,
+                T::ArpaSafeguardsHelp,
+            ),
+            Self::SpaceDrag => {
+                view.enabled = remote.settings.streamers.space_drag;
+                view.control = Control::Toggle {
+                    on: model.space_drag,
+                };
+                let help = if view.enabled || remote_away(model).is_some() {
+                    T::ArpaSpaceHelp
+                } else {
+                    T::SpaceDragUnavailable
+                };
+                name(T::SpaceDragTitle, T::ArpaSpaceSub, help)
+            }
+            Self::SleepMode => {
+                let running = model.night.running();
+                view.control = action(tr(if running {
+                    T::ArpaWakeUp
+                } else {
+                    T::ArpaSleepNow
+                }));
+                let sub = match model.night.phase {
+                    SleepPhase::Awake => T::ArpaSleepSub,
+                    SleepPhase::FadingIn => T::ArpaSleepDimming,
+                    SleepPhase::Asleep => T::ArpaSleepAsleep,
+                    SleepPhase::Ringing | SleepPhase::Waking => T::ArpaSleepWaking,
+                };
+                name(T::ArpaSleepMode, sub, T::ArpaSleepHelp)
+            }
+            Self::Alarm => {
+                let any = model.sleep.alarms().next().is_some();
+                view.control = action(tr(if any {
+                    T::ArpaAlarmChange
+                } else {
+                    T::ArpaAlarmSet
+                }));
+                let mut texts = name(T::ArpaAlarm, T::ArpaAlarmNone, T::ArpaAlarmHelp);
+                if let Some((alarm, minutes)) = model.sleep.next_alarm(model.night.wall) {
+                    let left = duration_text(minutes);
+                    texts.1 = match alarm.trigger {
+                        AlarmTrigger::TimeOfDay { time, .. } => {
+                            let time = clock_text(model, time.minute_of_day());
+                            format!("{time} · {} {left}", tr(T::ArpaAlarmIn))
+                        }
+                        AlarmTrigger::After { .. } => {
+                            format!("{} {left}", tr(T::ArpaAlarmAfter))
+                        }
+                    };
+                }
+                texts
+            }
+            Self::SleepBrightness => {
+                let (from, to) = SLEEP_BRIGHTNESS;
+                let usual = SleepSettings::default().brightness_percent;
+                view.control = Control::Range {
+                    stop: u32::from(model.sleep.brightness_percent).saturating_sub(from),
+                    last: to - from,
+                    usual: Some(u32::from(usual) - from),
+                    nudge: 5,
+                    phase: from,
+                    value: model.sleep.brightness_percent.to_string(),
+                    unit: "%",
+                };
+                name(
+                    T::ArpaSleepBrightness,
+                    T::ArpaSleepBrightnessSub,
+                    T::BrightnessKeepsMenu,
+                )
+            }
+            Self::SleepFps => {
+                let cap = model.sleep.fps_cap;
+                let usual = SleepSettings::default().fps_cap;
+                view.control = Control::Range {
+                    stop: fps_stop(cap),
+                    last: SLEEP_FPS.2,
+                    usual: Some(fps_stop(usual)),
+                    nudge: 1,
+                    phase: 0,
+                    value: cap.map_or_else(|| tr(T::ArpaSleepFpsFree), |cap| cap.hz().to_string()),
+                    unit: if cap.is_some() { "fps" } else { "" },
+                };
+                let mut texts = name(T::ArpaSleepFps, T::ArpaSleepFpsSub, T::ArpaSleepFpsHelp);
+                // A game runs at a whole part of the refresh rate.
+                let hz = model.display_refresh.current_hz.round() as u16;
+                if let Some(cap) = cap.filter(|_| hz > 0) {
+                    let real = cap.effective_hz(hz);
+                    if real != cap.hz() {
+                        texts.1 = format!("{real} fps · {hz} Hz");
+                    }
+                }
+                if pc_without_sleep(model) {
+                    texts.2 = tr(T::ArpaSleepOldPc);
+                }
+                texts
+            }
+            Self::SleepScale => {
+                let (from, to) = SLEEP_SCALE;
+                let usual = SleepSettings::default().scale_percent;
+                view.control = Control::Range {
+                    stop: u32::from(model.sleep.scale_percent).saturating_sub(from) / 5,
+                    last: (to - from) / 5,
+                    usual: Some((u32::from(usual) - from) / 5),
+                    nudge: 1,
+                    phase: 0,
+                    value: model.sleep.scale_percent.to_string(),
+                    unit: "%",
+                };
+                let help = if pc_without_sleep(model) {
+                    T::ArpaSleepOldPc
+                } else {
+                    T::ArpaSleepScaleHelp
+                };
+                name(T::ArpaSleepScale, T::ArpaSleepScaleSub, help)
+            }
+            Self::WatchMode => {
+                view.control = choices(
+                    &[T::WatchOnLook, T::WatchAlways, T::WatchNever],
+                    model.watch_mode,
+                    language,
+                );
+                name(T::WatchShow, T::ArpaWatchSub, T::ArpaWatchHelp)
+            }
+            Self::WatchHand => {
+                view.control = choices(&[T::HandLeft, T::HandRight], model.watch_hand, language);
+                name(T::WatchHand, T::ArpaWatchHandSub, T::ArpaWatchHandHelp)
+            }
+            Self::Clock => {
+                view.control = Control::Options {
+                    names: vec!["24 h".to_owned(), "12 h".to_owned()],
+                    selected: Some(model.clock),
+                    allowed: 0b11,
+                };
+                name(T::ClockFormat, T::ArpaClockSub, T::ArpaClockHelp)
+            }
+            Self::WatchLayout => {
+                view.control = choices(&watch_layouts(), model.watch_layout, language);
+                name(
+                    T::WatchLayout,
+                    T::ArpaWatchLayoutSub,
+                    T::ArpaWatchLayoutHelp,
+                )
+            }
+            Self::Color => {
+                let shown = model.appearance().in_arpa();
+                view.control = Control::Options {
+                    names: Appearance::ARPA.map(|a| tr(color_name(a))).to_vec(),
+                    selected: Appearance::ARPA.into_iter().position(|a| a == shown),
+                    allowed: u16::MAX,
+                };
+                name(T::ArpaLegendColor, T::ArpaColorSub, T::ArpaColorHelp)
+            }
+            Self::Haptics => {
+                view.control = Control::Toggle { on: model.haptics };
+                name(T::ArpaHaptics, T::ArpaHapticsSub, T::ArpaHapticsHelp)
+            }
+            Self::ReduceMotion => {
+                view.control = Control::Toggle {
+                    on: model.reduce_motion,
+                };
+                name(T::ReduceMotion, T::ArpaMotionSub, T::ArpaMotionHelp)
+            }
+            Self::Version => {
+                view.control = Control::Fact {
+                    value: env!("CARGO_PKG_VERSION").to_owned(),
+                    warn: false,
+                };
+                name(T::Version, T::ArpaVersionSub, T::ArpaVersionHelp)
+            }
+        };
+        if self == Self::Color {
+            // «color» is a word of the legend: here it starts a line.
+            let mut letters = view.name.chars();
+            if let Some(first) = letters.next() {
+                view.name = first.to_uppercase().chain(letters).collect();
+            }
+        }
+
+        // A setting of the PC that is not here to be set.
+        if from_pc || missing || self.needs_pc() {
+            if let Some(reason) = remote_away(model) {
+                view.enabled = false;
+                view.help = tr(reason);
+            } else if missing {
+                view.enabled = false;
+                view.sub = tr(T::NotSupportedByPc);
+                view.sub_warn = true;
+            }
+        }
+        let applies = self
+            .setting()
+            .and_then(|id| remote.descriptor(id))
+            .map(|descriptor| descriptor.apply);
+        if view.enabled && applies == Some(SettingApply::RestartsStream) {
+            view.help = format!("{} {}.", view.help, tr(T::RestartsStream));
+        }
+        view
+    }
+
+    /// Rows without a setting of their own that only work with a PC.
+    fn needs_pc(self) -> bool {
+        matches!(
+            self,
+            Self::Posture
+                | Self::Trackers
+                | Self::PauseTracking
+                | Self::Calibrate
+                | Self::Floor
+                | Self::Feet
+                | Self::SlimeReset(_)
+                | Self::Height
+                | Self::Part(_)
+                | Self::ResetMeasures
+                | Self::ClipLength
+                | Self::SaveClip
+                | Self::ClipBuffer
+                | Self::MirrorStatus
+                | Self::SpaceDrag
+                | Self::Quality
+        )
+    }
+
+    /// The setting of the PC behind the row, when it is only one.
+    fn setting(self) -> Option<SettingId> {
+        amount_of(self)
+            .map(|amount| amount.id)
+            .or(flag_of(self))
+            .or_else(|| list_of(self, Language::English).map(|(id, ..)| id))
+            .or(match self {
+                Self::Quality => Some(SettingId::EYE_WIDTH),
+                Self::Height => Some(SettingId::BODY_HEIGHT_CM),
+                Self::ClipLength => Some(SettingId::CLIP_SECONDS),
+                _ => None,
+            })
+    }
+}
+
+fn action(label: String) -> Control {
+    Control::Action {
+        label,
+        progress: None,
+        done: false,
+    }
+}
+
+fn choices(names: &[TextId], selected: usize, language: Language) -> Control {
+    Control::Options {
+        names: names
+            .iter()
+            .map(|id| id.text(language).to_owned())
+            .collect(),
+        selected: Some(selected),
+        allowed: u16::MAX,
+    }
+}
+
+fn metres(value: f32, usual: f32, min: f32, max: f32) -> Control {
+    let (stop, last) = stops(value, min, max, 0.1);
+    Control::Range {
+        stop,
+        last,
+        usual: Some(stops(usual, min, max, 0.1).0),
+        nudge: 1,
+        phase: 0,
+        value: format!("{value:.1}"),
+        unit: "m",
+    }
+}
+
+/// Each tracker with its battery, and a `!` on the ones that lost signal.
+fn trackers_text(entries: &[TrackerEntry], language: Language) -> String {
+    let one = |tracker: &TrackerEntry| {
+        let mut text = place_text(tracker.role).text(language).to_owned();
+        if let Some(percent) = tracker.battery_percent {
+            text.push_str(&format!(" {percent} %"));
+        }
+        if tracker.health != TrackerHealth::Ok {
+            text.push_str(" !");
+        }
+        text
+    };
+    entries.iter().map(one).collect::<Vec<_>>().join(" · ")
+}
+
+const fn slime_reset(kind: u8) -> SlimeReset {
+    match kind {
+        0 => SlimeReset::Yaw,
+        1 => SlimeReset::Full,
+        _ => SlimeReset::Mounting,
+    }
+}
+
+/// A PC found on the network.
+fn server_row(view: &mut RowView, model: &MenuModel, index: usize, language: Language) {
+    use TextId as T;
+    let tr = |id: TextId| id.text(language).to_owned();
+    let Some(server) = model.connect.servers.get(index) else {
+        view.enabled = false;
+        return;
+    };
+    let target = model.connect.target == Some(server.endpoints);
+    let here = target && established(&model.status);
+    let address = server.endpoints.control.ip();
+    view.name.clone_from(&server.name);
+    let (label, sub, help) = if here {
+        (T::PcConnectedShort, None, T::ArpaPcHereHelp)
+    } else if target {
+        (T::StateConnecting, None, T::ArpaPcPickHelp)
+    } else if server.protocol.is_none() {
+        (
+            T::ArpaPcOldLabel,
+            Some(T::ServerIncompatible),
+            T::ArpaPcOldHelp,
+        )
+    } else {
+        let busy = server.busy.then_some(T::ServerBusy);
+        let help = if established(&model.status) {
+            T::ArpaPcSwitchHelp
+        } else {
+            T::ArpaPcPickHelp
+        };
+        (T::Connect, busy, help)
+    };
+    view.sub = sub.map_or_else(|| address.to_string(), tr);
+    view.sub_warn = sub.is_some();
+    view.help = tr(help);
+    view.enabled = server.protocol.is_some();
+    if target && !here {
+        // Why it does not get there, when it is known.
+        if let Some((_, message)) = describe(&model.status).notice {
+            view.help = message_text(&message, language);
+            view.sub_warn = true;
+        }
+    }
+    view.control = Control::Action {
+        label: tr(label),
+        progress: None,
+        done: here,
+    };
+}
+
+fn message_text(message: &Message, language: Language) -> String {
+    match message {
+        Message::Text(id) => id.text(language).to_owned(),
+        Message::Raw(text) => text.clone(),
+    }
+}
+
+/// The current PC: cut the connection or bring it back.
+fn session_row(view: &mut RowView, model: &MenuModel, language: Language) {
+    use TextId as T;
+    let tr = |id: TextId| id.text(language).to_owned();
+    let pc = model.connect.target.or(model.connect.remembered);
+    view.name = tr(T::CurrentPc);
+    let Some(endpoints) = pc else {
+        view.sub = tr(T::NoPc);
+        view.help = tr(T::ArpaNoPcHelp);
+        view.enabled = false;
+        view.control = action(tr(T::Connect));
+        return;
+    };
+    view.sub = model.connect.name_of(endpoints).map_or_else(
+        || endpoints.control.ip().to_string(),
+        std::borrow::ToOwned::to_owned,
+    );
+    let connected = model.connect.target.is_some();
+    view.control = action(tr(if connected { T::Disconnect } else { T::Connect }));
+    let status = describe(&model.status);
+    view.help = match (connected, status.notice) {
+        (false, _) => tr(T::ArpaReconnectHelp),
+        (true, Some((_, message))) if status.tone == Tone::Warning => {
+            message_text(&message, language)
+        }
+        (true, _) => tr(T::ArpaDisconnectHelp),
+    };
+}
+
+/// A figure of the stream, over its last 45 s.
+fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language: Language) {
+    use TextId as T;
+    let tr = |id: TextId| id.text(language).to_owned();
+    let stats = &model.stats;
+    let streaming = stats.resolution.is_some();
+    let set = |view: &mut RowView, name, sub, help| {
+        view.name = tr(name);
+        view.sub = tr(sub);
+        view.help = tr(if streaming {
+            help
+        } else {
+            T::PulseWaitsForVideo
+        });
+    };
+    let figure = |value: Option<f32>, decimals: usize| {
+        value
+            .filter(|_| streaming)
+            .map_or_else(|| "-".to_owned(), |value| format!("{value:.decimals$}"))
+    };
+    let scaled = |samples: Vec<Option<f32>>, full: f32| {
+        samples
+            .into_iter()
+            .map(|sample| sample.map(|value| (value / full).clamp(0.02, 1.0)))
+            .collect::<Vec<_>>()
+    };
+    let hz = model.display_refresh.current_hz.max(60.0);
+    view.control = match view.id {
+        RowId::Latency => {
+            set(view, T::Latency, T::ArpaLatencySub, T::ArpaLatencyHelp);
+            let value = stats.latency_ms.map(|(p50, _)| p50);
+            Control::Read {
+                value: figure(value, 0),
+                unit: "ms",
+                bad: streaming && value.is_some_and(|ms| ms > BAD_LATENCY_MS),
+                samples: scaled(model.latency_history.samples(), BAD_LATENCY_MS * 1.5),
+                limit: Some(1.0 / 1.5),
+                below: true,
+            }
+        }
+        RowId::Frames => {
+            set(view, T::ArpaFrames, T::ArpaFramesSub, T::ArpaFramesHelp);
+            let floor = hz - REFRESH_SLACK;
+            Control::Read {
+                value: figure(stats.frames_per_second, 0),
+                unit: "fps",
+                bad: streaming && stats.frames_per_second.is_some_and(|fps| fps < floor),
+                samples: scaled(state.history.frames.samples(), hz * 1.1),
+                limit: Some(floor / (hz * 1.1)),
+                below: false,
+            }
+        }
+        RowId::RoundTrip => {
+            set(
+                view,
+                T::ArpaRoundTrip,
+                T::ArpaRoundTripSub,
+                T::ArpaRoundTripHelp,
+            );
+            Control::Read {
+                value: figure(stats.round_trip_ms, 1),
+                unit: "ms",
+                bad: streaming && stats.round_trip_ms.is_some_and(|ms| ms > BAD_ROUND_TRIP_MS),
+                samples: scaled(state.history.round_trip.samples(), BAD_ROUND_TRIP_MS * 3.0),
+                limit: Some(1.0 / 3.0),
+                below: true,
+            }
+        }
+        RowId::Late => {
+            set(view, T::ArpaLate, T::ArpaLateSub, T::ArpaLateHelp);
+            let samples = state.history.late.samples();
+            let total: f32 = samples.iter().flatten().sum();
+            Control::Read {
+                value: figure(Some(total), 0),
+                unit: "",
+                bad: streaming && total > 20.0,
+                samples: scaled(samples, 8.0),
+                limit: None,
+                below: true,
+            }
+        }
+        _ => {
+            set(
+                view,
+                T::ArpaReceived,
+                T::ArpaReceivedSub,
+                T::ArpaReceivedHelp,
+            );
+            let size = stats
+                .resolution
+                .map_or_else(|| "-".to_owned(), |(w, h)| format!("{w} × {h}"));
+            Control::Fact {
+                value: match stats.codec.filter(|_| streaming) {
+                    Some(codec) => format!("{size} · {codec}"),
+                    None => size,
+                },
+                warn: false,
+            }
+        }
+    };
+}
+
+/// Something in `section` deserves a look: `Some(true)` is a problem,
+/// `Some(false)` something that is running.
+pub(crate) fn badge(model: &MenuModel, state: &ArpaState, section: Section) -> Option<bool> {
+    match section {
+        Section::Pc => {
+            let broken = model.pairing.view.phase.needs_attention()
+                || (model.connect.target.is_some()
+                    && describe(&model.status).tone == Tone::Warning);
+            broken.then_some(true)
+        }
+        Section::Pulse => {
+            let bad = [RowId::Latency, RowId::Frames, RowId::RoundTrip]
+                .into_iter()
+                .any(|row| {
+                    matches!(
+                        row.view(model, state, Language::English).control,
+                        Control::Read { bad: true, .. }
+                    )
+                });
+            bad.then_some(true)
+        }
+        Section::Streamers => {
+            let recording = model
+                .remote
+                .settings
+                .streamers
+                .status
+                .is_some_and(|s| s.flags.contains(snail_protocol::StreamersFlags::RECORDING));
+            (recording && remote_away(model).is_none()).then_some(false)
+        }
+        Section::Settings => model.night.running().then_some(false),
+        _ => None,
+    }
+}
+
+// -------------------------------------------------------------------- Edits
+
+/// Applies `edit` to `row`. Returns how to put the old value back; `None`
+/// when nothing changed or there is no way back (an action).
+pub(crate) fn apply(
+    model: &mut MenuModel,
+    state: &mut ArpaState,
+    actions: &mut ScreenActions,
+    row: RowId,
+    edit: Edit,
+) -> Option<Back> {
+    let before = row.view(model, state, Language::English);
+    if !before.enabled {
+        return None;
+    }
+    match (&before.control, edit) {
+        (Control::Range { stop, last, .. }, Edit::Stop(next)) => {
+            let next = next.min(*last);
+            if next == *stop {
+                return None;
+            }
+            set_stop(model, state, actions, row, next);
+            Some(Back::Edit(Edit::Stop(*stop)))
+        }
+        (
+            Control::Options {
+                names,
+                selected,
+                allowed,
+            },
+            Edit::Choice(next),
+        ) => {
+            if *selected == Some(next)
+                || next >= names.len()
+                || allowed & (1_u16 << next.min(15)) == 0
+            {
+                return None;
+            }
+            let back = if row == RowId::Quality {
+                let entries = [
+                    SettingId::EYE_WIDTH,
+                    SettingId::EYE_HEIGHT,
+                    SettingId::BITRATE_KBPS,
+                    SettingId::RESAMPLE,
+                ]
+                .into_iter()
+                .filter_map(|id| {
+                    let value = model.remote.value(id)?;
+                    Some(SettingEntry { id, value })
+                })
+                .collect();
+                Some(Back::Entries(entries))
+            } else {
+                selected.map(|selected| Back::Edit(Edit::Choice(selected)))
+            };
+            set_choice(model, state, actions, row, next);
+            back
+        }
+        (Control::Toggle { on }, Edit::Flip) => {
+            set_flag(model, actions, row, !on);
+            Some(Back::Edit(Edit::Flip))
+        }
+        (Control::Action { progress, done, .. }, Edit::Press) => {
+            // A second press on the countdown stops it.
+            if row == RowId::Calibrate && model.body_countdown.is_some() {
+                actions.body_cancel = true;
+            } else if progress.is_none() && !done {
+                press(model, state, actions, row);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Puts back what [`apply`] returned.
+pub(crate) fn restore(
+    model: &mut MenuModel,
+    state: &mut ArpaState,
+    actions: &mut ScreenActions,
+    row: RowId,
+    back: Back,
+) {
+    match back {
+        Back::Edit(edit) => {
+            apply(model, state, actions, row, edit);
+        }
+        Back::Entries(entries) => {
+            for entry in entries {
+                model.remote.edit(entry.id, entry.value);
+            }
+        }
+    }
+}
+
+fn set_stop(
+    model: &mut MenuModel,
+    state: &mut ArpaState,
+    actions: &mut ScreenActions,
+    row: RowId,
+    stop: u32,
+) {
+    if let Some(amount) = amount_of(row) {
+        if let Some((min, _, step)) = model.remote.u32_range(amount.id) {
+            let value = min.saturating_add(stop.saturating_mul(step.max(1)));
+            model.remote.edit(amount.id, SettingValue::U32(value));
+        }
+        return;
+    }
+    match row {
+        RowId::ScreenSize => {
+            let (min, max) = snail_openxr_client::DESKTOP_WIDTH_RANGE;
+            model.desktop.layout.width_m = stop_value(stop, min, max, 0.1);
+            actions.desktop_layout_changed = true;
+        }
+        RowId::ScreenDistance => {
+            let (min, max) = snail_openxr_client::DESKTOP_DISTANCE_RANGE;
+            model.desktop.layout.distance_m = stop_value(stop, min, max, 0.1);
+            actions.desktop_layout_changed = true;
+        }
+        RowId::Height => {
+            let height = if stop == 0 {
+                0
+            } else {
+                HEIGHT_FROM_CM + stop - 1
+            };
+            model
+                .remote
+                .edit(SettingId::BODY_HEIGHT_CM, SettingValue::U32(height));
+        }
+        RowId::Part(part) => {
+            let Some((mm, _)) = proportion(model, state, part) else {
+                return;
+            };
+            if !state.part_middle.iter().any(|(other, _)| *other == part) {
+                state.part_middle.push((part, mm));
+            }
+            let (low, _) = part_range(state, part, mm);
+            let next = (low + stop as i32 * PART_STEP_MM) as i16;
+            let source = if body_source(model) == 2 {
+                ProportionSource::SlimeVr
+            } else {
+                ProportionSource::Estimated
+            };
+            state.sent_part = Some((source, part, next));
+            state.part_unsent = true;
+        }
+        RowId::ClipLength => {
+            model
+                .remote
+                .edit(SettingId::CLIP_SECONDS, SettingValue::Enum(stop as u8));
+        }
+        RowId::Brightness => {
+            model.brightness = stop_value(
+                stop,
+                Brightness::MIN_PERCENT,
+                Brightness::MAX_PERCENT,
+                Brightness::STEP_PERCENT,
+            );
+            actions.brightness_changed = true;
+        }
+        RowId::MenuHold => {
+            let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
+            model.hold_seconds = stop_value(stop, min, max, 0.5);
+            actions.hold_changed = true;
+        }
+        RowId::SleepBrightness => {
+            model.sleep.brightness_percent = (SLEEP_BRIGHTNESS.0 + stop) as u8;
+            actions.sleep_changed = true;
+        }
+        RowId::SleepFps => {
+            let (from, step, free) = SLEEP_FPS;
+            model.sleep.fps_cap = (stop < free)
+                .then(|| FpsCap::new((from + stop * step) as u16))
+                .flatten();
+            actions.sleep_changed = true;
+        }
+        RowId::SleepScale => {
+            model.sleep.scale_percent = (SLEEP_SCALE.0 + stop * 5) as u16;
+            actions.sleep_changed = true;
+        }
+        _ => {}
+    }
+}
+
+fn set_choice(
+    model: &mut MenuModel,
+    state: &mut ArpaState,
+    actions: &mut ScreenActions,
+    row: RowId,
+    choice: usize,
+) {
+    if let Some((id, _, first)) = list_of(row, Language::English) {
+        let value = choice as u8 + first;
+        if model.remote.edit(id, SettingValue::Enum(value)) && row == RowId::Source {
+            actions.source_picked = Some(value);
+        }
+        return;
+    }
+    match row {
+        RowId::Quality => {
+            model.remote.apply_preset(choice);
+        }
+        RowId::Refresh => {
+            if let Some(&hz) = model.display_refresh.supported().get(choice) {
+                actions.refresh_hz = Some(hz);
+                model.display_refresh.current_hz = hz;
+            }
+        }
+        RowId::Optics => {
+            model.optics = choice;
+            actions.optics_changed = true;
+        }
+        RowId::Monitor => {
+            actions.desktop_source = model.desktop.view.monitors.get(choice).map(|m| m.id);
+        }
+        RowId::ResetDelay => state.reset_delay = choice as u8,
+        RowId::Language => {
+            model.language = choice;
+            actions.language_changed = true;
+        }
+        RowId::WatchMode => {
+            model.watch_mode = choice;
+            actions.watch_changed = true;
+        }
+        RowId::WatchHand => {
+            model.watch_hand = choice;
+            actions.watch_changed = true;
+        }
+        RowId::Clock => {
+            model.clock = choice;
+            actions.watch_changed = true;
+        }
+        RowId::WatchLayout => {
+            model.watch_layout = choice;
+            actions.watch_changed = true;
+        }
+        RowId::Color => {
+            if let Some(appearance) = Appearance::ARPA.get(choice) {
+                model.set_appearance(*appearance);
+                actions.appearance_changed = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: bool) {
+    if let Some(id) = flag_of(row) {
+        model.remote.edit(id, SettingValue::Bool(on));
+        return;
+    }
+    match row {
+        RowId::AutoConnect => {
+            model.connect.autoconnect = on;
+            actions.autoconnect_changed = true;
+        }
+        RowId::ScreenCurved => {
+            model.desktop.layout.curved = on;
+            actions.desktop_layout_changed = true;
+        }
+        RowId::PauseTracking => actions.tracking = Some(TrackingRequest::SlimePause(on)),
+        RowId::SpaceDrag => {
+            model.space_drag = on;
+            actions.space_drag_changed = true;
+        }
+        RowId::Haptics => {
+            model.haptics = on;
+            actions.haptics_changed = true;
+        }
+        RowId::ReduceMotion => {
+            model.reduce_motion = on;
+            actions.motion_changed = true;
+        }
+        _ => {}
+    }
+}
+
+fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActions, row: RowId) {
+    match row {
+        RowId::Server(index) => {
+            let server = model.connect.servers.get(usize::from(index));
+            actions.connect = server
+                .filter(|server| model.connect.target != Some(server.endpoints))
+                .map(|server| ConnectRequest {
+                    endpoints: server.endpoints,
+                    server_id: Some(server.server_id),
+                });
+        }
+        RowId::MorePcs => {
+            let each = ROWS - 1;
+            let next = state.first_server + each;
+            state.first_server = if next < model.connect.servers.len() {
+                next
+            } else {
+                0
+            };
+        }
+        RowId::Session => {
+            if model.connect.target.is_some() {
+                actions.disconnect = true;
+            } else if let Some(endpoints) = model.connect.remembered {
+                actions.connect = Some(ConnectRequest {
+                    endpoints,
+                    server_id: model.connect.remembered_id,
+                });
+            }
+        }
+        RowId::ManualIp => {
+            model.connect.manual = Some(String::new());
+            model.connect.manual_invalid = false;
+        }
+        RowId::Pairing => {
+            if model.pairing.view.phase.needs_attention() {
+                model.pairing.dismissed = false;
+            } else if std::mem::take(&mut model.pairing.confirm_forget) {
+                actions.pairing = Some(PairingCommand::Forget);
+            } else {
+                model.pairing.confirm_forget = true;
+            }
+        }
+        RowId::InVr => {
+            actions.toggle_vr_desktop = true;
+            actions.close = true;
+        }
+        RowId::Recenter => actions.desktop_recenter = true,
+        RowId::Keyboard => {
+            actions.toggle_keyboard = true;
+            actions.close = true;
+        }
+        RowId::Calibrate => actions.body_calibrate = true,
+        RowId::Floor => actions.body_request = Some(BodyRequest::RecenterFloor),
+        RowId::Feet => actions.body_request = Some(BodyRequest::ResetFeet),
+        RowId::SlimeReset(kind) => {
+            let delay = usize::from(state.reset_delay).min(RESET_DELAYS.len() - 1);
+            actions.tracking = Some(TrackingRequest::SlimeReset {
+                kind: slime_reset(kind),
+                delay_s: RESET_DELAYS[delay],
+            });
+        }
+        RowId::ResetMeasures => {
+            let source = if body_source(model) == 2 {
+                ProportionSource::SlimeVr
+            } else {
+                ProportionSource::Estimated
+            };
+            state.sent_part = None;
+            state.part_middle.clear();
+            actions.tracking = Some(TrackingRequest::ProportionsReset(source));
+        }
+        RowId::SaveClip => actions.save_clip = true,
+        RowId::SleepMode => {
+            actions.sleep_toggle = true;
+            // To sleep without the menu in front; it comes back with B.
+            actions.close = !model.night.running();
+        }
+        RowId::Alarm => state.alarms_open = Some(0),
+        _ => {}
+    }
+}
+
+/// Asks for the proportions when a page of measures opens.
+pub(crate) fn opened(model: &MenuModel, page: &Page, actions: &mut ScreenActions) {
+    if page.rows.iter().any(|row| matches!(row, RowId::Part(_))) && remote_away(model).is_none() {
+        let source = if body_source(model) == 2 {
+            ProportionSource::SlimeVr
+        } else {
+            ProportionSource::Estimated
+        };
+        actions.tracking = Some(TrackingRequest::ProportionsGet(source));
+    }
+}
+
+/// The PC, the latency and the pictures per second for the header.
+pub(crate) fn status(model: &MenuModel, language: Language) -> Vec<(String, bool)> {
+    let connected = established(&model.status) && model.connect.target.is_some();
+    let Some(endpoints) = model.connect.target.filter(|_| connected) else {
+        let view = describe(&model.status);
+        let text = match (&model.status, view.tone) {
+            (MenuStatus::Connection(_), Tone::Neutral) if model.connect.target.is_some() => {
+                TextId::StateConnecting
+            }
+            (_, Tone::Warning) if model.connect.target.is_some() => TextId::NotConnected,
+            _ => TextId::ArpaNoPc,
+        };
+        return vec![(text.text(language).to_owned(), true)];
+    };
+    let name = model.connect.name_of(endpoints).map_or_else(
+        || endpoints.control.ip().to_string(),
+        std::borrow::ToOwned::to_owned,
+    );
+    let mut items = vec![(name, false)];
+    let stats = &model.stats;
+    if stats.resolution.is_some() {
+        if let Some((ms, _)) = stats.latency_ms {
+            items.push((format!("{ms:.0} ms"), ms > BAD_LATENCY_MS));
+        }
+        if let Some(fps) = stats.frames_per_second {
+            let floor = model.display_refresh.current_hz.max(60.0) - REFRESH_SLACK;
+            items.push((format!("{fps:.0} fps"), fps < floor));
+        }
+    }
+    items
+}

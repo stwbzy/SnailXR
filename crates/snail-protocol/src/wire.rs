@@ -1,4 +1,4 @@
-//! Stable envelope constants and message tags through v0.17.
+//! Stable envelope constants and message tags through v0.18.
 
 use crate::messages::Message;
 use crate::types::CapabilityFlags;
@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 17;
+pub const PROTOCOL_MINOR: u16 = 18;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -68,6 +68,9 @@ pub const BODY_MINOR: u16 = 16;
 /// `TrackingStatus` and `BodyProportions` and settings 38–39
 /// (`TRACKING_V1`).
 pub const TRACKING_MINOR: u16 = 17;
+
+/// First minor with `HandTracking` (`HAND_TRACKING_V1`) and setting 43.
+pub const HAND_TRACKING_MINOR: u16 = 18;
 
 /// Exact encoded size of the common envelope.
 pub const HEADER_LEN: usize = 32;
@@ -252,6 +255,20 @@ pub const BODY_PROPORTIONS_HEADER_LEN: usize = 4 + 1 + 1 + 2 + 1 + 3;
 /// One part of a [`crate::BodyProportions`].
 pub const PROPORTION_ENTRY_LEN: usize = 1 + 1 + 2;
 
+/// Number of OpenXR joints per hand in [`crate::HandTrackingPacket`].
+pub const HAND_JOINT_COUNT: usize = snail_core::HAND_JOINT_COUNT;
+
+/// Fixed header bytes of [`crate::HandTrackingPacket`] (`sequence`, `pose_time`,
+/// `reference_space_generation`, `hand_mask`).
+pub const HAND_TRACKING_HEADER_LEN: usize = 4 + 9 + 4 + 1;
+
+/// Serialized byte length of one [`snail_core::HandTrackingHand`] on the wire.
+pub const HAND_STATE_WIRE_LEN: usize = 1 + 4 + 12 + 16 + 4 + HAND_JOINT_COUNT * (3 * 2 + 4 * 2);
+
+/// Maximum payload length for [`MessageType::HandTracking`] after [`HEADER_LEN`].
+pub const MAX_HAND_TRACKING_PAYLOAD_BYTES: usize =
+    HAND_TRACKING_HEADER_LEN + 2 * HAND_STATE_WIRE_LEN;
+
 pub(crate) const FLAG_REQUIRES_NEWER_MINOR: u8 = 1 << 0;
 pub(crate) const KNOWN_HEADER_FLAGS: u8 = FLAG_REQUIRES_NEWER_MINOR;
 
@@ -355,6 +372,8 @@ pub enum MessageType {
     TrackingStatus = 47,
     /// [`crate::BodyProportions`]
     BodyProportions = 48,
+    /// [`crate::HandTrackingPacket`]
+    HandTracking = 49,
 }
 
 impl MessageType {
@@ -409,6 +428,7 @@ impl MessageType {
             Message::TrackingCommand(_) => Self::TrackingCommand,
             Message::TrackingStatus(_) => Self::TrackingStatus,
             Message::BodyProportions(_) => Self::BodyProportions,
+            Message::HandTracking(_) => Self::HandTracking,
         }
     }
 
@@ -462,6 +482,7 @@ impl MessageType {
             46 => Some(Self::TrackingCommand),
             47 => Some(Self::TrackingStatus),
             48 => Some(Self::BodyProportions),
+            49 => Some(Self::HandTracking),
             _ => None,
         }
     }
@@ -475,6 +496,7 @@ impl MessageType {
             Self::SourceList => MAX_SOURCE_LIST_PAYLOAD_BYTES,
             Self::MotionFieldChunk => MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES,
             Self::AudioPacket => MAX_AUDIO_PACKET_PAYLOAD_BYTES,
+            Self::HandTracking => MAX_HAND_TRACKING_PAYLOAD_BYTES,
             _ => MAX_CONTROL_PAYLOAD_BYTES,
         }
     }
@@ -503,6 +525,7 @@ impl MessageType {
             Self::KeyEvent => KEYBOARD_MINOR,
             Self::BodyCommand | Self::BodyStatus => BODY_MINOR,
             Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => TRACKING_MINOR,
+            Self::HandTracking => HAND_TRACKING_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -538,6 +561,7 @@ impl MessageType {
             Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => {
                 CapabilityFlags::TRACKING_V1
             }
+            Self::HandTracking => CapabilityFlags::HAND_TRACKING_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

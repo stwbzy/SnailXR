@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::autostart::{self, Env};
 use crate::daemon::{self, Client, DaemonOptions};
 use crate::logfile::RotatingLog;
 use crate::net::Ipv4Cidr;
@@ -34,6 +35,9 @@ USAGE:
   snailxr-hub-cli ctl status|log [N]|start|stop|quit
   snailxr-hub-cli ctl pairings list|forget ID|reset
                                               talk to a running daemon
+  snailxr-hub-cli autostart status|enable|disable|fix-conflicts
+                                              start the daemon when you log in (nothing starts now;
+                                              fix-conflicts turns off snailxr.service of the tarball)
 
 The app never runs sudo: `script` only prints text for you to run.
 ";
@@ -259,6 +263,38 @@ fn ctl_command(paths: &Paths, args: &[String], out: &mut dyn Write) -> Result<i3
     Ok(0)
 }
 
+/// `autostart`: sets up, removes or reports the start at login. Keeps `hub.conf` in step.
+pub fn autostart_command(
+    system: &dyn System,
+    paths: &Paths,
+    env: &Env,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<i32, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let status = match words.as_slice() {
+        ["status"] => autostart::status(system, paths, env),
+        ["enable"] => autostart::enable(system, paths, env)?,
+        ["disable"] => autostart::disable(system, paths, env)?,
+        ["fix-conflicts"] => autostart::resolve_conflicts(system, paths, env)?,
+        _ => {
+            let _ = write!(out, "{USAGE}");
+            return Err("unknown autostart command".into());
+        }
+    };
+    if words != ["status"] {
+        let (mut config, _) = HubConfig::load(&paths.hub_conf());
+        if config.autostart != status.enabled {
+            config.autostart = status.enabled;
+            config
+                .save(&paths.hub_conf())
+                .map_err(|e| format!("{}: {e}", paths.hub_conf().display()))?;
+        }
+    }
+    let _ = write!(out, "{}", autostart::describe(&status));
+    Ok(0)
+}
+
 /// Entry point of `snailxr-hub-cli`. Returns the process exit code.
 pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -302,6 +338,7 @@ pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write
         }
         "daemon" => daemon_command(&paths, std::mem::take(&mut args), out),
         "ctl" => ctl_command(&paths, &args, out),
+        "autostart" => autostart_command(&RealSystem, &paths, &Env::from_process(), &args, out),
         other => {
             let _ = write!(out, "{USAGE}");
             Err(format!("unknown command: {other}"))
@@ -404,6 +441,35 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(doctor(&FakeSystem::new(), &paths, &mut out), 1);
         assert!(String::from_utf8(out).unwrap().contains("[FAIL]"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autostart_enable_and_disable_keep_the_settings_file_in_step() {
+        let (paths, root) = temp_paths("autostart");
+        let hub = paths.hub_bin();
+        std::fs::create_dir_all(hub.parent().unwrap()).unwrap();
+        std::fs::write(&hub, "x").unwrap();
+        let kde = Env::from_lookup(|k| (k == "XDG_CURRENT_DESKTOP").then(|| "KDE".into()));
+        let run = |word: &str| {
+            let mut out = Vec::new();
+            let code = autostart_command(
+                &FakeSystem::new(),
+                &paths,
+                &kde,
+                &[word.to_owned()],
+                &mut out,
+            );
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, text) = run("enable");
+        assert_eq!(code, Ok(0));
+        assert!(text.contains("enabled: yes"), "{text}");
+        assert!(HubConfig::load(&paths.hub_conf()).0.autostart);
+        assert!(run("status").1.contains("enabled: yes"));
+        assert!(run("disable").1.contains("enabled: no"));
+        assert!(!HubConfig::load(&paths.hub_conf()).0.autostart);
+        assert!(run("nonsense").0.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

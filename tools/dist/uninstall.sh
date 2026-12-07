@@ -62,9 +62,17 @@ remove_desktop() {
     sx_info "Removed SnailXR Server from the applications menu"
 }
 
+# What SnailXR Server's "Start with the PC" setting wrote: only files that carry the marker.
+remove_autostart() {
+    if [ -f "$SX_AUTOSTART_ENTRY" ] && grep -q "$SX_MARKER" "$SX_AUTOSTART_ENTRY"; then
+        rm -f "$SX_AUTOSTART_ENTRY"
+        sx_info "Removed $SX_AUTOSTART_ENTRY"
+    fi
+}
+
 remove_units() {
     local name unit removed=0
-    for name in snailxr-capture.service snailxr.service; do
+    for name in snailxr-hub.service snailxr-capture.service snailxr.service; do
         unit=$SX_UNIT_DIR/$name
         [ -f "$unit" ] && grep -q "$SX_MARKER" "$unit" || continue
         # Stopping first lets the server restore the audio defaults.
@@ -212,6 +220,7 @@ main() {
         exit 0
     fi
     stop_app
+    remove_autostart
     remove_units
     remove_desktop
     restore_openvr

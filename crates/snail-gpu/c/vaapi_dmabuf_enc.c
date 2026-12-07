@@ -72,6 +72,15 @@ struct SnailVaEnc {
 
     /* AV1: order_hint of the last encoded frame. */
     uint8_t av1_order_hint;
+    /* AV1 tiling: driver caps and the uniform grid chosen for this stream. */
+    uint8_t av1_tile_size_bytes_minus1;
+    uint16_t av1_max_tiles;
+    uint8_t av1_tile_cols_log2;
+    uint8_t av1_tile_rows_log2;
+    uint8_t av1_tile_cols;
+    uint8_t av1_tile_rows;
+    uint16_t av1_tile_width_sb[64];
+    uint16_t av1_tile_height_sb[64];
 
     uint32_t width;
     uint32_t height;
@@ -775,6 +784,107 @@ int snail_va_enc_supports_codec(const char *render_node, int codec) {
     return ok;
 }
 
+#if SNAIL_HAVE_VA_AV1
+/* AV1 tile_log2(blkSize, target) (spec 5.9.15). */
+static uint32_t av1_tile_log2(uint32_t blk, uint32_t target) {
+    uint32_t k = 0;
+    while ((blk << k) < target) {
+        k++;
+    }
+    return k;
+}
+
+static void av1_superblocks_for(uint32_t width, uint32_t height, uint32_t *sb_cols, uint32_t *sb_rows) {
+    uint32_t mi_cols = 2u * ((width + 7u) >> 3);
+    uint32_t mi_rows = 2u * ((height + 7u) >> 3);
+    *sb_cols = (mi_cols + 15u) >> 4;
+    *sb_rows = (mi_rows + 15u) >> 4;
+}
+
+static void av1_superblocks(const SnailVaEnc *enc, uint32_t *sb_cols, uint32_t *sb_rows) {
+    av1_superblocks_for(enc->width, enc->height, sb_cols, sb_rows);
+}
+
+/* Chooses the uniform tile grid (spec 5.9.15 uniform_tile_spacing_flag = 1)
+ * for the stream and stores it, with the exact superblock size of every tile,
+ * in `enc`. Wants 2x2 tiles from 2048x1080, 2x1 from 1920 wide and a single
+ * tile below, always at least what the 4096-wide / 4096x2304-area limits force
+ * and never more than the driver's tile cap. Returns -1 when even the forced
+ * minimum exceeds the cap. */
+static int av1_choose_tiles(SnailVaEnc *enc) {
+    uint32_t sb_cols, sb_rows;
+    av1_superblocks_for(enc->width, enc->height, &sb_cols, &sb_rows);
+    uint32_t max_tile_width_sb = 4096u >> 6;
+    uint32_t max_tile_area_sb = (4096u * 2304u) >> 12;
+    uint32_t min_cols_log2 = av1_tile_log2(max_tile_width_sb, sb_cols);
+    uint32_t max_cols_log2 = av1_tile_log2(1, sb_cols < 64u ? sb_cols : 64u);
+    uint32_t max_rows_log2 = av1_tile_log2(1, sb_rows < 64u ? sb_rows : 64u);
+    uint32_t min_tiles_log2 = av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols);
+    if (min_tiles_log2 < min_cols_log2) min_tiles_log2 = min_cols_log2;
+
+    uint32_t want_cols = 0, want_rows = 0;
+    if (enc->width >= 2048u && enc->height >= 1080u) {
+        want_cols = 1;
+        want_rows = 1;
+    } else if (enc->width >= 1920u) {
+        want_cols = 1;
+    }
+    /* SNAIL_AV1_TILES=<cols>x<rows> (powers of two) overrides the default for
+     * decoder experiments; the limits and the driver cap still apply. */
+    const char *forced = getenv("SNAIL_AV1_TILES");
+    unsigned f_cols = 0, f_rows = 0;
+    if (forced && sscanf(forced, "%ux%u", &f_cols, &f_rows) == 2 && f_cols >= 1 && f_rows >= 1 &&
+        f_cols <= 64 && f_rows <= 64 && (f_cols & (f_cols - 1u)) == 0 && (f_rows & (f_rows - 1u)) == 0) {
+        want_cols = av1_tile_log2(1, f_cols);
+        want_rows = av1_tile_log2(1, f_rows);
+    }
+    if (enc->av1_max_tiles <= 1u) {
+        want_cols = 0;
+        want_rows = 0;
+    }
+    uint32_t cols_log2 = want_cols > min_cols_log2 ? want_cols : min_cols_log2;
+    if (cols_log2 > max_cols_log2) cols_log2 = max_cols_log2;
+    uint32_t min_rows_log2 = min_tiles_log2 > cols_log2 ? min_tiles_log2 - cols_log2 : 0u;
+    uint32_t rows_log2 = want_rows > min_rows_log2 ? want_rows : min_rows_log2;
+    if (rows_log2 > max_rows_log2) rows_log2 = max_rows_log2;
+
+    for (;;) {
+        uint32_t tw = (sb_cols + (1u << cols_log2) - 1u) >> cols_log2;
+        uint32_t th = (sb_rows + (1u << rows_log2) - 1u) >> rows_log2;
+        uint32_t cols = (sb_cols + tw - 1u) / tw;
+        uint32_t rows = (sb_rows + th - 1u) / th;
+        if (cols * rows <= (uint32_t)enc->av1_max_tiles && cols * rows <= 128u && cols <= 64u &&
+            rows <= 64u) {
+            enc->av1_tile_cols_log2 = (uint8_t)cols_log2;
+            enc->av1_tile_rows_log2 = (uint8_t)rows_log2;
+            enc->av1_tile_cols = (uint8_t)cols;
+            enc->av1_tile_rows = (uint8_t)rows;
+            for (uint32_t i = 0; i < cols; ++i) {
+                uint32_t start = i * tw;
+                uint32_t end = start + tw < sb_cols ? start + tw : sb_cols;
+                enc->av1_tile_width_sb[i] = (uint16_t)(end - start);
+            }
+            for (uint32_t i = 0; i < rows; ++i) {
+                uint32_t start = i * th;
+                uint32_t end = start + th < sb_rows ? start + th : sb_rows;
+                enc->av1_tile_height_sb[i] = (uint16_t)(end - start);
+            }
+            return 0;
+        }
+        /* Over the driver cap: coarsen the optional part of the grid. */
+        if (rows_log2 > min_rows_log2) {
+            rows_log2--;
+        } else if (cols_log2 > min_cols_log2) {
+            cols_log2--;
+            min_rows_log2 = min_tiles_log2 > cols_log2 ? min_tiles_log2 - cols_log2 : 0u;
+            if (rows_log2 < min_rows_log2) rows_log2 = min_rows_log2;
+        } else {
+            return -1;
+        }
+    }
+}
+#endif
+
 static int init_stream_resources(
     SnailVaEnc *enc,
     uint32_t width,
@@ -790,15 +900,6 @@ static int init_stream_resources(
         set_err(err_buf, err_cap, "invalid VA-API stream parameters");
         return -1;
     }
-    if (enc->codec == SNAIL_VA_CODEC_AV1) {
-        uint32_t sb_cols = (width + 63u) / 64u;
-        uint32_t sb_rows = (height + 63u) / 64u;
-        if (sb_cols > 64u || sb_cols * sb_rows > 2304u) {
-            set_err(err_buf, err_cap, "AV1 single-tile limit exceeded (max 4096px width / 2304 SBs)");
-            return -1;
-        }
-    }
-
     enc->width = width;
     enc->height = height;
     enc->aligned_w = (width + 15u) & ~15u;
@@ -844,6 +945,33 @@ static int init_stream_resources(
         wanted_packed |= VA_ENC_PACKED_HEADER_SLICE;
     }
     enc->packed_hdr_mask = wanted_packed;
+
+    if (enc->codec == SNAIL_VA_CODEC_AV1) {
+#if SNAIL_HAVE_VA_AV1
+        VAConfigAttrib tile_query[2] = {
+            {.type = VAConfigAttribEncTileSupport},
+            {.type = VAConfigAttribEncAV1Ext2},
+        };
+        enc->av1_tile_size_bytes_minus1 = 3;
+        enc->av1_max_tiles = 1;
+        if (vaGetConfigAttributes(enc->dpy, enc->profile, enc->entrypoint, tile_query, 2) ==
+            VA_STATUS_SUCCESS) {
+            if (tile_query[1].value != VA_ATTRIB_NOT_SUPPORTED) {
+                VAConfigAttribValEncAV1Ext2 ext2;
+                ext2.value = tile_query[1].value;
+                enc->av1_tile_size_bytes_minus1 = (uint8_t)ext2.bits.tile_size_bytes_minus1;
+                if (tile_query[0].value != VA_ATTRIB_NOT_SUPPORTED && tile_query[0].value != 0) {
+                    uint32_t max_tiles = (uint32_t)ext2.bits.max_tile_num_minus1 + 1u;
+                    enc->av1_max_tiles = (uint16_t)(max_tiles > 128u ? 128u : max_tiles);
+                }
+            }
+        }
+        if (av1_choose_tiles(enc) != 0) {
+            set_err(err_buf, err_cap, "AV1 frame size needs more tiles than the driver supports");
+            return -1;
+        }
+#endif
+    }
 
     if (enc->codec == SNAIL_VA_CODEC_HEVC) {
         /* Defaults matching common VAProfileHEVCMain low-power drivers. */
@@ -1197,6 +1325,13 @@ static int submit_packed_header(
     return (st == VA_STATUS_SUCCESS) ? 0 : -1;
 }
 
+/* In VBR the driver's "bits_per_second" is the peak rate and the target is
+ * target_percentage (80) of it, so the peak is the configured bitrate / 0.8. */
+static uint32_t vbr_peak_bps(uint32_t bitrate_bps) {
+    uint64_t peak = ((uint64_t)bitrate_bps * 5u) / 4u;
+    return (peak > UINT32_MAX) ? UINT32_MAX : (uint32_t)peak;
+}
+
 static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *hrd_buf) {
     if (enc->rc_mode == VA_RC_CQP) {
         return;
@@ -1208,8 +1343,7 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     memset(&rc_msg, 0, sizeof(rc_msg));
     rc_msg.hdr.type = VAEncMiscParameterTypeRateControl;
     if (enc->rc_mode == VA_RC_VBR) {
-        uint64_t peak = ((uint64_t)enc->bitrate_bps * 5u) / 4u;
-        rc_msg.rc.bits_per_second = (peak > UINT32_MAX) ? UINT32_MAX : (uint32_t)peak;
+        rc_msg.rc.bits_per_second = vbr_peak_bps(enc->bitrate_bps);
         rc_msg.rc.target_percentage = 80;
     } else {
         rc_msg.rc.bits_per_second = enc->bitrate_bps;
@@ -1236,7 +1370,11 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     } hrd_msg;
     memset(&hrd_msg, 0, sizeof(hrd_msg));
     hrd_msg.hdr.type = VAEncMiscParameterTypeHRD;
-    uint32_t buf_bits = enc->bitrate_bps;
+    /* AV1 VBR: the HRD must agree with the peak the rate control works to. */
+    uint32_t buf_bits =
+        (enc->codec == SNAIL_VA_CODEC_AV1 && enc->rc_mode == VA_RC_VBR)
+            ? vbr_peak_bps(enc->bitrate_bps)
+            : enc->bitrate_bps;
     if (buf_bits < 100000u) buf_bits = 100000u;
     hrd_msg.hrd.initial_buffer_fullness = (buf_bits / 4u) * 3u;
     hrd_msg.hrd.buffer_size = buf_bits;
@@ -1253,7 +1391,12 @@ static void submit_fps_misc(SnailVaEnc *enc, VABufferID *fps_buf) {
     } fps_msg;
     memset(&fps_msg, 0, sizeof(fps_msg));
     fps_msg.hdr.type = VAEncMiscParameterTypeFrameRate;
-    fps_msg.fps.framerate = enc->fps_num;
+    /* VAEncMiscParameterFrameRate: numerator in the low 16 bits, denominator
+     * in the high 16. AV1 has no frame rate in its sequence parameters, and
+     * iHD reads a zero denominator as 30 fps, which made the VBR/HRD budget
+     * overshoot by fps/30. */
+    fps_msg.fps.framerate =
+        (enc->codec == SNAIL_VA_CODEC_AV1) ? ((1u << 16) | (enc->fps_num & 0xFFFFu)) : enc->fps_num;
     if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncMiscParameterBufferType,
                        sizeof(fps_msg), 1, &fps_msg, fps_buf) == VA_STATUS_SUCCESS) {
         vaRenderPicture(enc->dpy, enc->context_id, fps_buf, 1);
@@ -1688,6 +1831,13 @@ cleanup:
 #define AV1_LF_LEVEL_Y 15
 #define AV1_LF_LEVEL_UV 10
 
+/* Experiment (plan 1.2.4): P frames load their CDFs from the previous frame
+ * (primary_ref_frame = 0) instead of resetting them. Off by default. */
+static int av1_p_uses_primary_ref(void) {
+    const char *v = getenv("SNAIL_AV1_PRIMARY_REF");
+    return v && v[0] == '1';
+}
+
 static void av1_level_for_stream(
     const SnailVaEnc *enc,
     uint8_t *out_level_idx,
@@ -1721,22 +1871,6 @@ typedef struct {
 
 static uint32_t bw_bits(const BitWriter *bw) {
     return (uint32_t)(bw->byte_len * 8u + bw->bit_pos);
-}
-
-/* AV1 tile_log2(blkSize, target). */
-static uint32_t av1_tile_log2(uint32_t blk, uint32_t target) {
-    uint32_t k = 0;
-    while ((blk << k) < target) {
-        k++;
-    }
-    return k;
-}
-
-static void av1_superblocks(const SnailVaEnc *enc, uint32_t *sb_cols, uint32_t *sb_rows) {
-    uint32_t mi_cols = 2u * ((enc->width + 7u) >> 3);
-    uint32_t mi_rows = 2u * ((enc->height + 7u) >> 3);
-    *sb_cols = (mi_cols + 15u) >> 4;
-    *sb_rows = (mi_rows + 15u) >> 4;
 }
 
 /* OBU header (no extension, with size) + `payload` with a minimal leb128 size. */
@@ -1833,7 +1967,7 @@ static size_t build_av1_frame_header(
     bw_put_bit(&bw, 0);              /* frame_size_override_flag */
     bw_put_bits(&bw, order_hint, 8); /* order_hint */
     if (!is_key) {
-        bw_put_bits(&bw, AV1_PRIMARY_REF_NONE, 3); /* primary_ref_frame */
+        bw_put_bits(&bw, av1_p_uses_primary_ref() ? 0u : AV1_PRIMARY_REF_NONE, 3); /* primary_ref_frame */
         bw_put_bits(&bw, 0xFFu, 8);                /* refresh_frame_flags */
         bw_put_bit(&bw, 0);                        /* frame_refs_short_signaling */
         for (int i = 0; i < 7; ++i) {
@@ -1848,7 +1982,7 @@ static size_t build_av1_frame_header(
     }
     bw_put_bit(&bw, 0); /* disable_frame_end_update_cdf */
 
-    /* tile_info(): uniform spacing, a single tile. */
+    /* tile_info(): uniform spacing; the grid was chosen in av1_choose_tiles(). */
     uint32_t sb_cols, sb_rows;
     av1_superblocks(enc, &sb_cols, &sb_rows);
     uint32_t max_tile_width_sb = 4096u >> 6;
@@ -1859,13 +1993,28 @@ static size_t build_av1_frame_header(
     uint32_t min_log2_tiles = av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols);
     if (min_log2_tiles < min_log2_tile_cols) min_log2_tiles = min_log2_tile_cols;
     bw_put_bit(&bw, 1); /* uniform_tile_spacing_flag */
-    uint32_t tile_cols_log2 = min_log2_tile_cols;
-    if (tile_cols_log2 < max_log2_tile_cols) {
-        bw_put_bit(&bw, 0); /* increment_tile_cols_log2 */
+    uint32_t tile_cols_log2 = enc->av1_tile_cols_log2;
+    for (uint32_t l = min_log2_tile_cols; l < max_log2_tile_cols; ++l) {
+        if (l < tile_cols_log2) {
+            bw_put_bit(&bw, 1); /* increment_tile_cols_log2 */
+        } else {
+            bw_put_bit(&bw, 0);
+            break;
+        }
     }
-    uint32_t tile_rows_log2 = (min_log2_tiles > tile_cols_log2) ? min_log2_tiles - tile_cols_log2 : 0u;
-    if (tile_rows_log2 < max_log2_tile_rows) {
-        bw_put_bit(&bw, 0); /* increment_tile_rows_log2 */
+    uint32_t min_log2_tile_rows = (min_log2_tiles > tile_cols_log2) ? min_log2_tiles - tile_cols_log2 : 0u;
+    uint32_t tile_rows_log2 = enc->av1_tile_rows_log2;
+    for (uint32_t l = min_log2_tile_rows; l < max_log2_tile_rows; ++l) {
+        if (l < tile_rows_log2) {
+            bw_put_bit(&bw, 1); /* increment_tile_rows_log2 */
+        } else {
+            bw_put_bit(&bw, 0);
+            break;
+        }
+    }
+    if (tile_cols_log2 > 0 || tile_rows_log2 > 0) {
+        bw_put_bits(&bw, 0, tile_cols_log2 + tile_rows_log2); /* context_update_tile_id */
+        bw_put_bits(&bw, enc->av1_tile_size_bytes_minus1, 2); /* tile_size_bytes_minus_1 */
     }
 
     /* quantization_params() */
@@ -1981,7 +2130,9 @@ static int encode_av1_picture(
         uint32_t gop_len = allow_p ? (enc->max_gop_frames ? enc->max_gop_frames : 240u) : 1u;
         seq.intra_period = gop_len;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->bitrate_bps;
+        /* VBR: peak rate (see vbr_peak_bps); CBR: the bitrate itself. */
+        seq.bits_per_second =
+            (enc->rc_mode == VA_RC_VBR) ? vbr_peak_bps(enc->bitrate_bps) : enc->bitrate_bps;
         seq.order_hint_bits_minus_1 = 7;
         seq.seq_fields.bits.enable_order_hint = 1;
         seq.seq_fields.bits.enable_cdef = 1;
@@ -2021,8 +2172,6 @@ static int encode_av1_picture(
         goto cleanup;
     }
 
-    uint32_t sb_cols, sb_rows;
-    av1_superblocks(enc, &sb_cols, &sb_rows);
     int brc = (enc->rc_mode != VA_RC_CQP);
 
     VAEncPictureParameterBufferAV1 pic;
@@ -2037,7 +2186,7 @@ static int encode_av1_picture(
     for (int i = 0; i < 7; ++i) {
         pic.ref_frame_idx[i] = 0;
     }
-    pic.primary_ref_frame = AV1_PRIMARY_REF_NONE;
+    pic.primary_ref_frame = (!is_idr && av1_p_uses_primary_ref()) ? 0u : AV1_PRIMARY_REF_NONE;
     pic.order_hint = order_hint;
     pic.refresh_frame_flags = 0xFF;
     if (!is_idr) {
@@ -2060,10 +2209,16 @@ static int encode_av1_picture(
     pic.min_base_qindex = 1;
     pic.max_base_qindex = 255;
     pic.mode_control_flags.bits.tx_mode = 2; /* TX_MODE_SELECT */
-    pic.tile_cols = 1;
-    pic.tile_rows = 1;
-    pic.width_in_sbs_minus_1[0] = (uint16_t)(sb_cols - 1u);
-    pic.height_in_sbs_minus_1[0] = (uint16_t)(sb_rows - 1u);
+    pic.tile_cols = enc->av1_tile_cols;
+    pic.tile_rows = enc->av1_tile_rows;
+    for (uint32_t i = 0; i < enc->av1_tile_cols && i < 63u; ++i) {
+        pic.width_in_sbs_minus_1[i] = (uint16_t)(enc->av1_tile_width_sb[i] - 1u);
+    }
+    for (uint32_t i = 0; i < enc->av1_tile_rows && i < 63u; ++i) {
+        pic.height_in_sbs_minus_1[i] = (uint16_t)(enc->av1_tile_height_sb[i] - 1u);
+    }
+    pic.context_update_tile_id = 0;
+    pic.num_tile_groups_minus1 = 0;
     pic.bit_offset_qindex = brc ? off.qindex : 0u;
     pic.bit_offset_loopfilter_params = brc ? off.loopfilter : 0u;
     pic.bit_offset_cdef_params = brc ? off.cdef : 0u;
@@ -2089,7 +2244,7 @@ static int encode_av1_picture(
     VAEncTileGroupBufferAV1 tile;
     memset(&tile, 0, sizeof(tile));
     tile.tg_start = 0;
-    tile.tg_end = 0;
+    tile.tg_end = (uint8_t)(enc->av1_tile_cols * enc->av1_tile_rows - 1u);
     if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSliceParameterBufferType,
                        sizeof(tile), 1, &tile, &tile_buf) != VA_STATUS_SUCCESS ||
         vaRenderPicture(enc->dpy, enc->context_id, &tile_buf, 1) != VA_STATUS_SUCCESS) {

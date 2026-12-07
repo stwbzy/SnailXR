@@ -80,6 +80,7 @@ pub fn model(language: Language, appearance: usize, page: Page, status: DaemonSt
         Update::Paired(Ok(samples::paired())),
         Update::Settings(Ok(settings)),
         Update::Report(Box::new(samples::report())),
+        Update::Autostart(Box::new(samples::autostart(false))),
         Update::Script(Some(Ok(samples::script()))),
     ] {
         model.apply(update, now);
@@ -112,7 +113,7 @@ fn each(design: Design) -> Vec<Shot> {
         model.design = design;
         shots.push(Shot { name, size, model });
     };
-    for (look, appearance) in Appearance::ALL.into_iter().enumerate() {
+    for (look, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
         for language in Language::ALL {
             for page in Page::ALL {
                 let status = samples::playing(70.0, 2.0);
@@ -137,7 +138,7 @@ fn each(design: Design) -> Vec<Shot> {
         ("failed", samples::failed()),
         ("foreign", samples::foreign()),
     ];
-    for (look, appearance) in Appearance::ALL.into_iter().enumerate() {
+    for (look, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
         for (name, status) in &states {
             let name = format!("{}-state-{name}", appearance.key());
             add(name, SIZES[0], model(es, look, Page::State, status.clone()));

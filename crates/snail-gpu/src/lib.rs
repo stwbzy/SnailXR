@@ -7,6 +7,9 @@ mod capture;
 mod device;
 pub mod dmabuf;
 mod encoder;
+mod eye_readback;
+mod hsaa;
+mod hsaa_motion;
 mod live_encoder;
 mod luma_readback;
 mod motion;
@@ -39,6 +42,7 @@ pub use encoder::{
     encode_finite_avc, verify_avc_bt709_vui, verify_finite_avc_decode, EncodedAccessUnit,
     EncoderFrame, EncoderReport, HardwareAvcBackend,
 };
+pub use hsaa::{GpuHsaa, GpuHsaaOutput, GpuHsaaTiming};
 pub use live_encoder::{StreamingAvcEncoder, StreamingEncoderReport};
 pub use motion::{GpuMotionEstimator, GpuMotionTiming};
 pub use scene::{CalibrationScene, SceneEye};

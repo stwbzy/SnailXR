@@ -38,18 +38,19 @@ pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
 pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, CompositorVisualsMsg, FrameClientMessage,
     FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,
-    OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg,
-    UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,
-    FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM,
-    MAX_REGISTERED_IMAGES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
-    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
-    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    JitterMode, OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
+    SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,
+    FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_PACE_DIVISOR, MAX_RAW_UPLOAD_BYTES,
+    MAX_RAW_UPLOAD_DIM, MAX_REGISTERED_IMAGES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
+    OVERLAY_TRANSFORM_ABSOLUTE_STANDING, OVERLAY_TRANSFORM_HEAD_RELATIVE,
+    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 pub use input::{
-    bind_v2_listener, serve_v2_connection_until, touch_plus_buttons, HapticPulseCmd,
-    LatestPoseInputSlot, PoseV2Client, PoseV2Reply, PoseV3Reply, TouchPlusControllerState,
-    MAX_HAPTIC_COMMANDS, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, REQUEST_V2_LEN, REQUEST_V3_LEN,
-    RESPONSE_V2_LEN, RESPONSE_V3_LEN,
+    bind_v2_listener, serve_v2_connection_until, touch_plus_buttons, HandPoseSnapshot,
+    HapticPulseCmd, LatestPoseInputSlot, PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply,
+    TouchPlusControllerState, HAND_BLOCK_LEN, HAND_STATE_WIRE_LEN, MAX_HAPTIC_COMMANDS,
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, PROTOCOL_VERSION_V4, REQUEST_V2_LEN, REQUEST_V3_LEN,
+    REQUEST_V4_LEN, RESPONSE_V2_LEN, RESPONSE_V3_LEN, RESPONSE_V4_LEN,
 };
 pub use model::{InvalidationReason, PoseSource, PoseUpdate};
 pub use slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot, SlotStats};

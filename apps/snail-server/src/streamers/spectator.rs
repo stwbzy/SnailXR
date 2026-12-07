@@ -667,6 +667,8 @@ mod tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: snail_local_ipc::JitterMode::Off,
+            jitter_data: [0.0; 4],
         };
         // 4 s at 90 Hz with a slow head sweep and a little tremor.
         let start = 10_000_000_000_u64;

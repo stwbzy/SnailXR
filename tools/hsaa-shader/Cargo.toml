@@ -1,0 +1,21 @@
+# Builds the HSAA GPU kernel (Rust → SPIR-V with rust-gpu) into
+# `crates/snail-gpu/assets/hsaa.spv`. A separate workspace because rust-gpu
+# needs a pinned nightly; see `tools/compile_hsaa_shader.sh`.
+[workspace]
+resolver = "2"
+members = ["builder", "shader"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(target_arch, values("spirv"))'] }
+
+# rustc_codegen_spirv is a compiler backend: build it optimized or every shader
+# build takes minutes.
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 16

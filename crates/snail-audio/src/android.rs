@@ -246,6 +246,16 @@ impl Drop for QuestAudioRuntime {
     }
 }
 
+/// Plays what `fill` writes (interleaved stereo PCM16 from a sample frame
+/// on) in a stream and a thread of its own, until it returns `false`.
+#[cfg(target_os = "android")]
+pub(crate) fn play_generated(
+    name: &str,
+    fill: impl FnMut(&mut [i16], u64) -> bool + Send + 'static,
+) {
+    aaudio_backend::spawn_generated(name, fill);
+}
+
 #[cfg(target_os = "android")]
 mod aaudio_backend {
     use std::ffi::{c_int, c_void, CStr};
@@ -497,6 +507,71 @@ mod aaudio_backend {
         (out_handle, in_handle)
     }
 
+    pub(super) fn spawn_generated(
+        name: &str,
+        mut fill: impl FnMut(&mut [i16], u64) -> bool + Send + 'static,
+    ) {
+        let Some(api) = AAudioApi::load() else {
+            return;
+        };
+        // Detached: it ends by itself one buffer after `fill` says so.
+        let _ = thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                const RETRY: Duration = Duration::from_millis(250);
+                let channels = c_int::from(DOWNLINK_CHANNELS);
+                let mut samples = [0_i16; DOWNLINK_FRAME_SAMPLES_TOTAL];
+                let frames = DOWNLINK_FRAME_SAMPLES_TOTAL / usize::from(DOWNLINK_CHANNELS);
+                let mut first = 0_u64;
+                let mut stream: Option<*mut c_void> = None;
+                while fill(&mut samples, first) {
+                    if stream.is_none() {
+                        stream = api.open_configured_stream(AAUDIO_DIRECTION_OUTPUT, channels);
+                    }
+                    let Some(raw) = stream else {
+                        thread::sleep(RETRY);
+                        continue;
+                    };
+                    let mut done = 0;
+                    while done < frames {
+                        let left = &samples[done * usize::from(DOWNLINK_CHANNELS)..];
+                        // SAFETY: `raw` is an open, started stream and `left`
+                        // holds the `frames - done` frames asked for.
+                        let written = unsafe {
+                            (api.write)(
+                                raw,
+                                left.as_ptr().cast::<c_void>(),
+                                (frames - done) as i32,
+                                100_000_000,
+                            )
+                        };
+                        if written < 0 {
+                            // The audio route changed: open it again.
+                            // SAFETY: `raw` is open and not used afterwards.
+                            unsafe {
+                                let _ = (api.request_stop)(raw);
+                                let _ = (api.close_stream)(raw);
+                            }
+                            stream = None;
+                            break;
+                        }
+                        if written == 0 {
+                            break;
+                        }
+                        done += written as usize;
+                    }
+                    first += frames as u64;
+                }
+                if let Some(raw) = stream {
+                    // SAFETY: `raw` is open and not used afterwards.
+                    unsafe {
+                        let _ = (api.request_stop)(raw);
+                        let _ = (api.close_stream)(raw);
+                    }
+                }
+            });
+    }
+
     fn output_loop(api: Arc<AAudioApi>, shared: Arc<QuestSharedState>) {
         let mut stream: Option<*mut c_void> = None;
         let mut samples = [0_i16; DOWNLINK_FRAME_SAMPLES_TOTAL + 4];
@@ -536,9 +611,8 @@ mod aaudio_backend {
                 let remaining = total_frames - offset_frames;
                 let ptr = samples[(offset_frames as usize) * ch..].as_ptr();
                 // SAFETY: `raw_stream` is a valid started `AAudioStream*` and `ptr` points to `remaining * ch` valid `i16` elements.
-                let written = unsafe {
-                    (api.write)(raw_stream, ptr.cast::<c_void>(), remaining, timeout_ns)
-                };
+                let written =
+                    unsafe { (api.write)(raw_stream, ptr.cast::<c_void>(), remaining, timeout_ns) };
                 if written < 0 {
                     failed = true;
                     break;
@@ -615,9 +689,8 @@ mod aaudio_backend {
                 let remaining = target_frames - acc_frames;
                 let ptr = samples[acc_frames as usize..].as_mut_ptr();
                 // SAFETY: `raw_stream` is a valid started input `AAudioStream*` and `ptr` has space for `remaining` mono `i16` frames.
-                let read_frames = unsafe {
-                    (api.read)(raw_stream, ptr.cast::<c_void>(), remaining, timeout_ns)
-                };
+                let read_frames =
+                    unsafe { (api.read)(raw_stream, ptr.cast::<c_void>(), remaining, timeout_ns) };
                 if read_frames < 0 {
                     failed = true;
                     break;

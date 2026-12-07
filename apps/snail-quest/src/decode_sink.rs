@@ -270,59 +270,13 @@ fn input_metadata_with_policy(
     {
         return None;
     }
-    let units = snail_codec::parse_annex_b_access_units_for_codec::<1>(codec, &frame.bytes).ok()?;
-    if units.len() != 1 {
+    snail_codec::validate_access_unit(codec, is_keyframe, &frame.bytes).ok()?;
+    let dependency = if is_keyframe {
+        AccessUnitDependency::Independent
+    } else if m.flags.contains(FrameFlags::REFERENCE_FRAME) {
+        AccessUnitDependency::Reference
+    } else {
         return None;
-    }
-    let mut nal_types = 0u64;
-    for w in frame.bytes.windows(4) {
-        if w[..3] == [0, 0, 1] {
-            let nal = match codec {
-                VideoCodec::Avc => w[3] & 31,
-                VideoCodec::Hevc => (w[3] >> 1) & 63,
-            };
-            nal_types |= 1u64 << nal;
-        }
-    }
-    let dependency = match codec {
-        VideoCodec::Avc => {
-            if m.flags.contains(FrameFlags::KEYFRAME)
-                && nal_types & ((1 << 5) | (1 << 7) | (1 << 8)) == ((1 << 5) | (1 << 7) | (1 << 8))
-                && nal_types & 0b11110 == 0
-            {
-                AccessUnitDependency::Independent
-            } else if !m.flags.contains(FrameFlags::KEYFRAME)
-                && m.flags.contains(FrameFlags::REFERENCE_FRAME)
-                && nal_types & (1 << 1) != 0
-                && nal_types & ((1 << 5) | (1 << 7) | (1 << 8)) == 0
-                && nal_types & 0b11100 == 0
-            {
-                AccessUnitDependency::Reference
-            } else {
-                return None;
-            }
-        }
-        VideoCodec::Hevc => {
-            const IRAP_MASK: u64 = 0b11_1111 << 16;
-            const NON_IRAP_VCL_MASK: u64 = 0x3FF;
-            const PARAM_SET_MASK: u64 = (1 << 32) | (1 << 33) | (1 << 34);
-            if m.flags.contains(FrameFlags::KEYFRAME)
-                && (nal_types & PARAM_SET_MASK) == PARAM_SET_MASK
-                && (nal_types & ((1 << 19) | (1 << 20))) != 0
-                && (nal_types & NON_IRAP_VCL_MASK) == 0
-            {
-                AccessUnitDependency::Independent
-            } else if !m.flags.contains(FrameFlags::KEYFRAME)
-                && m.flags.contains(FrameFlags::REFERENCE_FRAME)
-                && (nal_types & (1 << 1)) != 0
-                && (nal_types & (IRAP_MASK | PARAM_SET_MASK)) == 0
-                && (nal_types & (NON_IRAP_VCL_MASK & !(1 << 1))) == 0
-            {
-                AccessUnitDependency::Reference
-            } else {
-                return None;
-            }
-        }
     };
     Some(AccessUnitMetadata {
         frame_id: m.frame_id,
@@ -550,8 +504,9 @@ mod android {
                     summary_prev = now_counters;
                     summary_at = std::time::Instant::now();
                 }
-                if let Some((target_w, target_h)) = handoff.negotiated_geometry() {
-                    let target_codec = handoff.negotiated_codec();
+                if let (Some((target_w, target_h)), Some(target_codec)) =
+                    (handoff.negotiated_geometry(), handoff.negotiated_codec())
+                {
                     if (target_w, target_h) != dimensions || target_codec != codec {
                         native_handoff.invalidate();
                         drain_returns(&mut retained, report);
@@ -577,10 +532,23 @@ mod android {
                             max_au_bytes,
                         )
                         .map_err(|e| e.to_string())?;
-                        if native {
-                            decoder.configure_native_output(config)?;
+                        let configure_result = if native {
+                            decoder.configure_native_output(config)
                         } else {
-                            decoder.configure(config).map_err(|e| e.to_string())?;
+                            decoder.configure(config).map_err(|e| e.to_string())
+                        };
+                        if let Err(error) = configure_result {
+                            if target_codec == VideoCodec::Av1 && !handoff.is_av1_runtime_disabled()
+                            {
+                                log::warn!(
+                                    "AV1 decoder configure failed ({error}); disabling AV1 and requesting reconnect"
+                                );
+                                handoff.disable_av1_and_request_reconnect();
+                                dimensions = (0, 0);
+                                thread::sleep(Duration::from_millis(2));
+                                continue;
+                            }
+                            return Err(error);
                         }
                         dimensions = (target_w, target_h);
                         codec = target_codec;
@@ -603,6 +571,10 @@ mod android {
                             report.geometry_reconfigs
                         );
                     }
+                }
+                if dimensions == (0, 0) {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
                 }
                 let (current, active) = handoff.decoder_generation();
                 if !active || current != generation {

@@ -6,8 +6,10 @@
 
 use std::path::PathBuf;
 
-use crate::frame_host::SswRecordAction;
+use crate::frame_host::{HsaaRecordAction, JitterAction, SswRecordAction};
+use crate::hsaa_record::{HsaaRecordRequest, DEFAULT_HSAA_RECORD_SECONDS};
 use crate::ssw_record::{SswRecordRequest, DEFAULT_SSW_RECORD_SECONDS};
+use snail_local_ipc::JitterMode;
 
 use super::settings::{
     parse_mbps, parse_resample, resample_name, CodecPreference, ServerSettings, SettingChange,
@@ -39,6 +41,10 @@ pub enum ControlCommand {
     Quit,
     /// Start, stop or report the SSW frame recorder.
     SswRecord(SswRecordAction),
+    /// Start, stop or report the HSAA raw stereo eye recorder.
+    HsaaRecord(HsaaRecordAction),
+    /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
+    Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
     ClipSave,
     /// Estimated body trackers: calibrate, reset or report.
@@ -74,10 +80,11 @@ commands:
   r <w> <h> [hz] [bps]      resize the stream per eye (new StreamStart + IDR)
   bitrate <mbps>            target bitrate, 1..100 (ABR steps down from it)
   abr on|off                adaptive bitrate
-  scale <pct>               manual render scale inside the DRS bounds (turns Auto-DRS off)
+  scale <pct>               manual render scale, 20..150 (turns Auto-DRS off)
   drs on|off                automatic render scale
-  drs <min%> <max%>         Auto-DRS bounds, 50..150
-  resample lanczos|bilinear-cas|bilinear|sgsr
+  drs <min%> <max%>         Auto-DRS bounds, 20..150
+  resample lanczos|bilinear-cas|bilinear|sgsr|hsaa
+  jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   codec auto|avc|hevc       used the next time the server starts
   set <name> <value>        any setting by its server.conf name
   settings [--json]         list settings, ranges and how they apply (--json: one JSON line)
@@ -89,6 +96,9 @@ commands:
   ssw-record <dir> [s] [delay]  record s seconds (default 10) of the stream for ssw-lab,
                             starting delay seconds after the next game frame
   ssw-record [stop]         recording progress, or end it early
+  hsaa-record <dir> [s] [delay]  record s seconds (default 5) of raw eyes for hsaa-lab,
+                            starting delay seconds after the next game frame
+  hsaa-record [stop]        HSAA recording progress, or end it early
   fbt off|3|6|8             estimated full-body trackers (6 = waist, feet, knees, chest)
   tracking off|estimated|slimevr   who feeds the body trackers (saved in tracking.conf)
   body calibrate|floor|reset|status   stand straight to calibrate; floor = lower controller
@@ -222,6 +232,17 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("quit" | "exit", []) => Ok(Some(ControlCommand::Quit)),
         ("ssw-record", []) => Ok(Some(ControlCommand::SswRecord(SswRecordAction::Status))),
         ("ssw-record", ["stop"]) => Ok(Some(ControlCommand::SswRecord(SswRecordAction::Stop))),
+        ("hsaa-record", []) => Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Status))),
+        ("hsaa-record", ["stop"]) => Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Stop))),
+        ("jitter", []) | ("jitter", ["status"]) => {
+            Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
+        }
+        ("jitter", [mode]) => {
+            let parsed = JitterMode::parse(mode).ok_or_else(|| {
+                format!("jitter: invalid mode '{mode}' (expected off, projection, or rotation)")
+            })?;
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(parsed))))
+        }
         ("ssw-record", [dir, rest @ ..]) if rest.len() <= 2 => {
             let number = |text: Option<&&str>, default: u32, what: &str| {
                 text.map_or(Ok(default), |t| {
@@ -239,10 +260,28 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
                 request,
             ))))
         }
+        ("hsaa-record", [dir, rest @ ..]) if rest.len() <= 2 => {
+            let number = |text: Option<&&str>, default: u32, what: &str| {
+                text.map_or(Ok(default), |t| {
+                    t.parse::<u32>()
+                        .map_err(|_| format!("hsaa-record: invalid {what} '{t}'"))
+                })
+            };
+            let request = HsaaRecordRequest {
+                dir: expand_home(dir, std::env::var_os("HOME")),
+                seconds: number(rest.first(), DEFAULT_HSAA_RECORD_SECONDS, "seconds")?,
+                delay_seconds: number(rest.get(1), 0, "delay")?,
+            };
+            request.validate()?;
+            Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Start(
+                request,
+            ))))
+        }
         (
-            "bitrate" | "abr" | "scale" | "drs" | "resample" | "codec" | "ssw" | "audio" | "mic"
-            | "set" | "settings" | "status" | "save" | "help" | "quit" | "exit" | "ssw-record"
-            | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror",
+            "bitrate" | "abr" | "scale" | "drs" | "resample" | "jitter" | "codec" | "ssw" | "audio"
+            | "mic" | "set" | "settings" | "status" | "save" | "help" | "quit" | "exit"
+            | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip"
+            | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -266,7 +305,8 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::ClipMic
         | SettingKey::MirrorEnabled
         | SettingKey::ControllerSafeguards
-        | SettingKey::BodyAutoReal => "on or off".to_owned(),
+        | SettingKey::BodyAutoReal
+        | SettingKey::HandTracking => "on or off".to_owned(),
         SettingKey::BodySource => super::settings::BODY_SOURCE_OPTIONS.join(", "),
         SettingKey::ClipSeconds => super::settings::CLIP_SECONDS_NAMES.join(", "),
         SettingKey::ClipQuality => super::settings::CLIP_QUALITY_OPTIONS.join(", "),
@@ -309,6 +349,14 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             let digits = text.strip_suffix('%').unwrap_or(text);
             digits.parse().ok().map(SettingValue::U32)
         }
+        SettingKey::SleepScalePercent | SettingKey::SleepFpsCap => match text {
+            "off" => Some(SettingValue::U32(0)),
+            _ => text
+                .trim_end_matches(['%', ' '])
+                .parse()
+                .ok()
+                .map(SettingValue::U32),
+        },
         SettingKey::BodyHeightCm => match text {
             "auto" => Some(SettingValue::U32(0)),
             _ => text
@@ -361,7 +409,8 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::ClipMic
         | SettingKey::MirrorEnabled
         | SettingKey::ControllerSafeguards
-        | SettingKey::BodyAutoReal => match text {
+        | SettingKey::BodyAutoReal
+        | SettingKey::HandTracking => match text {
             "on" | "true" | "yes" | "1" => Some(SettingValue::Bool(true)),
             "off" | "false" | "no" | "0" => Some(SettingValue::Bool(false)),
             _ => None,
@@ -443,6 +492,8 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::BodyHeightCm => settings.body_height_cm.to_string(),
         SettingKey::BodySmoothingPercent => settings.body_smoothing_percent.to_string(),
         SettingKey::SharpnessPercent => settings.sharpness_percent.to_string(),
+        SettingKey::SleepScalePercent => settings.sleep_scale_percent.to_string(),
+        SettingKey::SleepFpsCap => settings.sleep_fps_cap.to_string(),
         SettingKey::BodyStepLengthPercent => settings.body_step_length_percent.to_string(),
         SettingKey::BodySitMode => settings.display(SettingKey::BodySitMode),
         SettingKey::ClipSeconds => settings.streamers.clip_window_s().to_string(),
@@ -455,7 +506,8 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::ClipCodec
         | SettingKey::ControllerSafeguards
         | SettingKey::BodySource
-        | SettingKey::BodyAutoReal => settings.display(key),
+        | SettingKey::BodyAutoReal
+        | SettingKey::HandTracking => settings.display(key),
     }
 }
 
@@ -606,6 +658,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hsaa_record_commands() {
+        let start = |dir: &str, seconds, delay_seconds| {
+            Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Start(
+                HsaaRecordRequest {
+                    dir: PathBuf::from(dir),
+                    seconds,
+                    delay_seconds,
+                },
+            ))))
+        };
+        assert_eq!(
+            parse_command("hsaa-record /tmp/hsaa"),
+            start("/tmp/hsaa", DEFAULT_HSAA_RECORD_SECONDS, 0)
+        );
+        assert_eq!(parse_command("hsaa-record rec 10 5"), start("rec", 10, 5));
+        assert_eq!(
+            parse_command("hsaa-record"),
+            Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Status)))
+        );
+        assert_eq!(
+            parse_command("hsaa-record stop"),
+            Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Stop)))
+        );
+        assert!(parse_command("hsaa-record /tmp/a 0").is_err());
+        assert!(parse_command("hsaa-record /tmp/a 31").is_err());
+    }
+
     fn set(changes: &[(SettingKey, SettingValue)]) -> Option<ControlCommand> {
         Some(ControlCommand::Set(
             changes
@@ -670,6 +750,10 @@ mod tests {
             parse_command("resample sgsr"),
             Ok(set(&[(Resample, Choice(3))]))
         );
+        assert_eq!(
+            parse_command("resample hsaa"),
+            Ok(set(&[(Resample, Choice(4))]))
+        );
         assert_eq!(parse_command("codec h265"), Ok(set(&[(Codec, Choice(2))])));
         assert_eq!(
             parse_command("set bitrate_mbps 37.5"),
@@ -683,6 +767,34 @@ mod tests {
         );
         assert_eq!(parse_command("quit"), Ok(Some(ControlCommand::Quit)));
         assert_eq!(parse_command("exit"), Ok(Some(ControlCommand::Quit)));
+        assert_eq!(
+            parse_command("jitter"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
+        );
+        assert_eq!(
+            parse_command("jitter status"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
+        );
+        assert_eq!(
+            parse_command("jitter projection"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+                JitterMode::Projection
+            ))))
+        );
+        assert_eq!(
+            parse_command("jitter rotation"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+                JitterMode::Rotation
+            ))))
+        );
+        assert_eq!(
+            parse_command("jitter off"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+                JitterMode::Off
+            ))))
+        );
+        assert!(parse_command("jitter bogus").is_err());
+        assert!(parse_command("jitter a b").is_err());
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub enum ResampleQuality {
     /// Snapdragon Game Super Resolution 1 (edge direction) in the GPU shader.
     /// It has its own fixed sharpening; the offline CPU resampler lacks it.
     Sgsr,
+    /// HSAA (Helix Snail Anti-Aliasing): temporal reconstruction of each eye
+    /// at the stream size before compositing (`StereoHsaa`), then the user's
+    /// explicit CAS at 1:1. Where it cannot run (downscaling, no
+    /// `VK_KHR_vulkan_memory_model`) it falls back to Lanczos-2 + CAS. GPU
+    /// only.
+    Hsaa,
 }
 
 impl ResampleQuality {
@@ -28,6 +34,7 @@ impl ResampleQuality {
             Self::BilinearCas => "bilinear-cas",
             Self::Lanczos2Cas => "lanczos",
             Self::Sgsr => "sgsr",
+            Self::Hsaa => "hsaa",
         }
     }
 }
@@ -52,12 +59,40 @@ pub(crate) fn resolve_shader_sampling(
     let sharpness = f32::from(clamped) / 1_000.0;
     let mode = match (quality, filter) {
         (ResampleQuality::BilinearCas, _)
-        | (ResampleQuality::Lanczos2Cas, SamplingFilter::BilinearCas) => 1,
-        (ResampleQuality::Lanczos2Cas, SamplingFilter::Lanczos2Cas) => 2,
-        (ResampleQuality::Lanczos2Cas, SamplingFilter::EdgeAdaptiveCas) => 3,
+        | (ResampleQuality::Lanczos2Cas | ResampleQuality::Hsaa, SamplingFilter::BilinearCas) => 1,
+        (ResampleQuality::Lanczos2Cas | ResampleQuality::Hsaa, SamplingFilter::Lanczos2Cas) => 2,
+        (ResampleQuality::Lanczos2Cas | ResampleQuality::Hsaa, SamplingFilter::EdgeAdaptiveCas) => {
+            3
+        }
         (_, SamplingFilter::Bypass) | (ResampleQuality::Bilinear | ResampleQuality::Sgsr, _) => 0,
     };
     (mode, sharpness)
+}
+
+/// Gentle CAS post-filter for HSAA's `rgba16f` output (`rgb, weight`).
+/// Uses compositor shader mode `5` (`hsaa_confidence_CAS`), which scales
+/// sharpness locally by HSAA's accumulated weight (`raw.a`) so settled
+/// regions regain crispness without amplifying disocclusion edges.
+pub fn resolve_hsaa_post_sampling(
+    src_extent: Option<[u32; 2]>,
+    dst_extent: [u32; 2],
+    explicit_sharpness_percent: u8,
+) -> (u32, f32) {
+    if explicit_sharpness_percent > 0 {
+        return (5, f32::from(explicit_sharpness_percent.min(100)) / 100.0);
+    }
+    let Some([src_w, src_h]) = src_extent else {
+        return (0, 0.0);
+    };
+    let [dst_w, dst_h] = dst_extent;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0.0);
+    }
+    let ratio = (src_w as f32 / dst_w as f32)
+        .min(src_h as f32 / dst_h as f32)
+        .clamp(0.1, 1.0);
+    let auto_sharp = (0.12 + (1.0 - ratio) * 0.22).clamp(0.15, 0.30);
+    (5, auto_sharp)
 }
 
 /// Geometry-aware shader sampling resolution across upscaling (`src < dst`),
@@ -100,7 +135,8 @@ pub fn resolve_effective_shader_sampling(
         match quality {
             ResampleQuality::Bilinear => explicit_sharp.map_or((0, 0.0), |s| (1, s)),
             ResampleQuality::BilinearCas => (1, explicit_sharp.unwrap_or(auto_sharp)),
-            ResampleQuality::Lanczos2Cas => {
+            // HSAA lands here only when it could not run: Lanczos instead.
+            ResampleQuality::Lanczos2Cas | ResampleQuality::Hsaa => {
                 let mode = if min_ratio < 0.65 || drs_filter == SamplingFilter::EdgeAdaptiveCas {
                     3
                 } else {
@@ -121,9 +157,10 @@ pub fn resolve_effective_shader_sampling(
                     (0, 0.0)
                 }
             }
-            ResampleQuality::BilinearCas | ResampleQuality::Lanczos2Cas | ResampleQuality::Sgsr => {
-                (2, s)
-            }
+            ResampleQuality::BilinearCas
+            | ResampleQuality::Lanczos2Cas
+            | ResampleQuality::Sgsr
+            | ResampleQuality::Hsaa => (2, s),
         }
     }
 }
@@ -143,6 +180,10 @@ pub struct SamplingStats {
 }
 
 impl SamplingStats {
+    /// [`Self::last_filter_mode`] of frames HSAA reconstructed (not a
+    /// compositor shader mode: the compositor then samples HSAA's output).
+    pub const HSAA_MODE: u8 = 5;
+
     /// Human-readable name for [`Self::last_filter_mode`].
     pub const fn filter_mode_name(mode: u8) -> &'static str {
         match mode {
@@ -151,6 +192,7 @@ impl SamplingStats {
             2 => "lanczos2-cas",
             3 => "edge-cas",
             4 => "sgsr",
+            SamplingStats::HSAA_MODE => "hsaa",
             _ => "unknown",
         }
     }
@@ -310,7 +352,7 @@ impl I420Resampler {
         quality: ResampleQuality,
         sharpness_mille: u16,
     ) -> Result<I420Frame, SamplingError> {
-        if quality == ResampleQuality::Sgsr {
+        if matches!(quality, ResampleQuality::Sgsr | ResampleQuality::Hsaa) {
             return Err(SamplingError::GpuOnly);
         }
         let src_cfg = I420Geometry::new(src.width(), src.height())?;
@@ -367,7 +409,7 @@ impl I420Resampler {
                 ResampleQuality::Bilinear | ResampleQuality::BilinearCas => {
                     resize_plane_bilinear(s_y, sw, sh, d_y, dw, dh);
                 }
-                ResampleQuality::Sgsr => unreachable!("rejected above"),
+                ResampleQuality::Sgsr | ResampleQuality::Hsaa => unreachable!("rejected above"),
             }
             resize_plane_bilinear(s_u, sw / 2, sh / 2, d_u, dw / 2, dh / 2);
             resize_plane_bilinear(s_v, sw / 2, sh / 2, d_v, dw / 2, dh / 2);
@@ -761,5 +803,25 @@ mod tests {
             ),
             (2, 0.30)
         );
+    }
+
+    #[test]
+    fn hsaa_post_sampling_scales_gently_and_honors_explicit() {
+        let (mode_20, sharp_20) = resolve_hsaa_post_sampling(Some([320, 358]), [1600, 1792], 0);
+        let (mode_50, sharp_50) = resolve_hsaa_post_sampling(Some([800, 896]), [1600, 1792], 0);
+        let (mode_85, sharp_85) = resolve_hsaa_post_sampling(Some([1360, 1523]), [1600, 1792], 0);
+        assert_eq!((mode_20, mode_50, mode_85), (5, 5, 5));
+        assert!(
+            (0.15..=0.30).contains(&sharp_20)
+                && (0.15..=0.30).contains(&sharp_50)
+                && (0.15..=0.30).contains(&sharp_85),
+            "unexpected auto sharpness: 20%={sharp_20}, 50%={sharp_50}, 85%={sharp_85}"
+        );
+        assert!(sharp_20 > sharp_50 && sharp_50 > sharp_85);
+        assert_eq!(
+            resolve_hsaa_post_sampling(Some([320, 358]), [1600, 1792], 45),
+            (5, 0.45)
+        );
+        assert_eq!(resolve_hsaa_post_sampling(None, [1600, 1792], 0), (0, 0.0));
     }
 }

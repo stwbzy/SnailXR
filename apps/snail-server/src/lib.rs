@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod abr;
+mod auto_tpose;
 mod body;
 pub mod body_proportions;
 mod body_record;
@@ -17,6 +18,7 @@ mod fec_policy;
 mod frame_host;
 pub mod frame_rates;
 pub mod host_telemetry;
+mod hsaa_record;
 mod live_video;
 mod metrics;
 pub mod monitor_layout;
@@ -40,6 +42,7 @@ mod ssw_send;
 pub mod streamers;
 mod synthetic;
 pub mod tracking;
+pub mod vrchat_log;
 
 pub use abr::{AbrConfig, AbrController, AbrDecision};
 pub use body::{BodyControl, BodyService, BodyStatus, GESTURE_HOLD_S};
@@ -63,9 +66,13 @@ pub use events::{Event, Events, EventsSocketGuard, StreamStatus, EVENTS_SOCKET_N
 pub use fec_policy::FecPolicy;
 pub use frame_host::{
     DesktopHostConfig, DynamicStreamConfig, DynamicStreamController, FrameHostConfig,
-    FrameHostReport, FrameIpcHostService, SswRecordAction,
+    FrameHostReport, FrameIpcHostService, HsaaRecordAction, JitterAction, SswRecordAction,
 };
 pub use frame_rates::FrameRates;
+pub use hsaa_record::{
+    HsaaRecordFrame, HsaaRecordPhase, HsaaRecordRequest, HsaaRecordStatus, HsaaRecorder,
+    DEFAULT_HSAA_RECORD_SECONDS, HSAA_RECORDING_MAGIC, HSAA_RECORD_QUEUE, MAX_HSAA_RECORD_SECONDS,
+};
 pub use live_video::{LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport};
 pub use metrics::NsSummary;
 pub use pairing_gate::{

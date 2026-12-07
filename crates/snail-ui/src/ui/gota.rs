@@ -515,9 +515,9 @@ impl Ui<'_> {
     /// cell per appearance across `rect`, each one the target.
     pub fn appearance_drops(&mut self, key: &str, rect: Rect, selected: &mut usize) -> Response {
         let mut total = Response::default();
-        let width = rect.w / Appearance::ALL.len() as f32;
+        let width = rect.w / Appearance::CLASSIC.len() as f32;
         self.scope(key, |ui| {
-            for (index, appearance) in Appearance::ALL.into_iter().enumerate() {
+            for (index, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
                 let cell = Rect::new(rect.x + width * index as f32, rect.y, width, rect.h);
                 let id = ui.id_index(index);
                 let response = ui.interact(id, cell);

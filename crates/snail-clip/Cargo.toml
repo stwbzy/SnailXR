@@ -7,6 +7,7 @@ description = "Streamers clip replay buffer (RAM ring of whole keyframe interval
 readme = "README.md"
 
 [dependencies]
+snail-codec = { path = "../snail-codec" }
 
 [lints]
 workspace = true

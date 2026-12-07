@@ -87,6 +87,51 @@ pub struct UnregisterImageMsg {
     pub image_id: u64,
 }
 
+/// Sub-pixel jitter mode requested by the server and reported per submitted eye.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum JitterMode {
+    /// Disabled (default): no frustum or pose perturbation.
+    #[default]
+    Off = 0,
+    /// Shift `GetProjectionRaw` / `GetProjectionMatrix` tangents per frame.
+    Projection = 1,
+    /// Rotate the HMD render pose in `WaitGetPoses` by a sub-pixel arc per frame.
+    Rotation = 2,
+}
+
+impl JitterMode {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Off),
+            1 => Some(Self::Projection),
+            2 => Some(Self::Rotation),
+            _ => None,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Some(Self::Off),
+            "projection" | "proj" => Some(Self::Projection),
+            "rotation" | "rot" | "pose" => Some(Self::Rotation),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Projection => "projection",
+            Self::Rotation => "rotation",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Per-eye frame submission referencing a previously registered `image_id` (`+ 0/1 sync_fd`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubmitEyeMsg {
@@ -101,13 +146,37 @@ pub struct SubmitEyeMsg {
     pub render_work_ns: u64,
     /// True if frame pacing detected a missed vsync interval before submission.
     pub deadline_missed: bool,
+    /// Sub-pixel jitter actually applied by `snail-vrclient` to this eye frame.
+    pub jitter_mode: JitterMode,
+    /// Mode-specific jitter payload (`Projection`: `[d_tan_x, d_tan_y, 0, 0]`,
+    /// `Rotation`: unit quaternion `[qx, qy, qz, qw]`, `Off`: `[0; 4]`).
+    pub jitter_data: [f32; 4],
 }
 
 impl SubmitEyeMsg {
     pub fn is_well_formed(&self) -> bool {
-        self.eye <= 1 && self.image_id != 0 && self.uv_bounds.iter().all(|v| v.is_finite())
+        if self.eye > 1
+            || self.image_id == 0
+            || !self.uv_bounds.iter().all(|v| v.is_finite())
+            || !self.jitter_data.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        match self.jitter_mode {
+            JitterMode::Off => true,
+            JitterMode::Projection => {
+                self.jitter_data[0].abs() <= 0.1 && self.jitter_data[1].abs() <= 0.1
+            }
+            JitterMode::Rotation => {
+                let norm2: f32 = self.jitter_data.iter().map(|v| v * v).sum();
+                (0.95..=1.05).contains(&norm2) && self.jitter_data[3].abs() >= 0.98
+            }
+        }
     }
 }
+
+/// Most display refreshes one game frame may take: 10 fps at 144 Hz.
+pub const MAX_PACE_DIVISOR: u8 = 15;
 
 /// Nonblocking feedback from `snail-server`/`snail-gpu` to `snail-vrclient` carrying live target size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,10 +191,13 @@ pub struct ServerFrameFeedbackMsg {
     pub sharpness_mille: u16,
     /// Recommended negative texture LoD bias in milli-LoD (`-650..=0`).
     pub mip_lod_bias_mille: i16,
-    /// SSW game pacing (RFC-0007 §4): `WaitGetPoses` runs at
-    /// `active_refresh / pace_divisor`; `2` is `locked_half`. `0` (older
-    /// servers, header padding) and `1` mean full rate.
+    /// Game pacing: `WaitGetPoses` runs at `active_refresh / pace_divisor`.
+    /// `2` is `locked_half` (RFC-0007 §4); more is the frame cap of the
+    /// headset's sleep mode, up to [`MAX_PACE_DIVISOR`]. `0` (older servers,
+    /// header padding) and `1` mean full rate.
     pub pace_divisor: u8,
+    /// Sub-pixel jitter mode requested by the server for `snail-vrclient`.
+    pub jitter_mode: JitterMode,
 }
 
 impl ServerFrameFeedbackMsg {
@@ -134,7 +206,7 @@ impl ServerFrameFeedbackMsg {
             && self.recommended_eye_height > 0
             && self.active_refresh_millihz > 0
             && self.sharpness_mille <= 1_000
-            && self.pace_divisor <= 2
+            && self.pace_divisor <= MAX_PACE_DIVISOR
     }
 
     /// The divisor to pace with: at least 1.
@@ -786,6 +858,10 @@ fn encode_submit_eye(msg: SubmitEyeMsg) -> [u8; FRAME_CLIENT_MSG_LEN] {
     put_u64(&mut out, 48, msg.submitted_at_pc_ns as u64);
     put_u64(&mut out, 56, msg.render_work_ns);
     out[64] = u8::from(msg.deadline_missed);
+    out[65] = msg.jitter_mode as u8;
+    for idx in 0..4 {
+        put_u32(&mut out, 68 + idx * 4, msg.jitter_data[idx].to_bits());
+    }
     out
 }
 
@@ -912,6 +988,10 @@ fn decode_client_message(
                 1 => true,
                 _ => return Err(invalid_data("invalid deadline_missed flag in SubmitEyeMsg")),
             };
+            let jitter_mode = JitterMode::from_u8(bytes[65])
+                .ok_or_else(|| invalid_data("invalid jitter_mode in SubmitEyeMsg"))?;
+            let jitter_data =
+                std::array::from_fn(|idx| f32::from_bits(get_u32(bytes, 68 + idx * 4)));
             let msg = SubmitEyeMsg {
                 frame_id: get_u64(bytes, 12),
                 eye: bytes[9],
@@ -927,6 +1007,8 @@ fn decode_client_message(
                 has_acquire_sync_fd: has_fd,
                 render_work_ns: get_u64(bytes, 56),
                 deadline_missed,
+                jitter_mode,
+                jitter_data,
             };
             if !msg.is_well_formed() {
                 return Err(invalid_data("malformed SubmitEyeMsg"));
@@ -1013,8 +1095,15 @@ fn encode_feedback(msg: ServerFrameFeedbackMsg) -> [u8; FRAME_SERVER_MSG_LEN] {
     put_u16(&mut out, 4, FRAME_IPC_VERSION);
     put_u16(&mut out, 6, FRAME_SERVER_MSG_LEN as u16);
     out[8] = MSG_SERVER_FEEDBACK;
-    // Byte 9 was header padding: older readers ignore it.
-    out[9] = msg.pace_divisor;
+    // Bytes 9 and 10 were header padding. Byte 9 stops at 2, the most an
+    // older reader takes; a larger divisor goes in byte 10, which it ignores.
+    out[9] = msg.pace_divisor.min(2);
+    out[10] = if msg.pace_divisor > 2 {
+        msg.pace_divisor
+    } else {
+        0
+    };
+    out[11] = msg.jitter_mode as u8;
     put_u32(&mut out, 12, msg.config_revision);
     put_u32(&mut out, 16, msg.recommended_eye_width);
     put_u32(&mut out, 20, msg.recommended_eye_height);
@@ -1073,6 +1162,8 @@ fn decode_feedback(bytes: &[u8; FRAME_SERVER_MSG_LEN]) -> io::Result<ServerFrame
     {
         return Err(invalid_data("invalid ServerFrameFeedbackMsg header"));
     }
+    let jitter_mode = JitterMode::from_u8(bytes[11])
+        .ok_or_else(|| invalid_data("invalid jitter_mode in ServerFrameFeedbackMsg"))?;
     let msg = ServerFrameFeedbackMsg {
         config_revision: get_u32(bytes, 12),
         recommended_eye_width: get_u32(bytes, 16),
@@ -1082,7 +1173,8 @@ fn decode_feedback(bytes: &[u8; FRAME_SERVER_MSG_LEN]) -> io::Result<ServerFrame
         dropped_late_frames: get_u64(bytes, 36),
         sharpness_mille: get_u16(bytes, 44),
         mip_lod_bias_mille: get_u16(bytes, 46) as i16,
-        pace_divisor: bytes[9],
+        pace_divisor: bytes[9].max(bytes[10]),
+        jitter_mode,
     };
     if !msg.is_well_formed() {
         return Err(invalid_data("malformed ServerFrameFeedbackMsg"));
@@ -1135,6 +1227,8 @@ mod tests {
             has_acquire_sync_fd: true,
             render_work_ns: 8_500_000,
             deadline_missed: true,
+            jitter_mode: JitterMode::Off,
+            jitter_data: [0.0; 4],
         };
         client
             .submit_eye(submit, Some(sync_sim.as_raw_fd()), false)
@@ -1175,6 +1269,7 @@ mod tests {
             sharpness_mille: 450,
             mip_lod_bias_mille: -390,
             pace_divisor: 2,
+            jitter_mode: JitterMode::Off,
         };
         server.send_feedback(fb, true).unwrap();
         assert_eq!(client.try_recv_feedback().unwrap(), Some(fb));
@@ -1336,6 +1431,7 @@ mod tests {
             sharpness_mille: 0,
             mip_lod_bias_mille: 0,
             pace_divisor: 2,
+            jitter_mode: JitterMode::Off,
         };
         let mut bytes = encode_feedback(fb);
         assert_eq!(decode_feedback(&bytes).unwrap(), fb);
@@ -1343,7 +1439,107 @@ mod tests {
         bytes[9] = 0;
         let old = decode_feedback(&bytes).unwrap();
         assert_eq!(old.effective_pace_divisor(), 1);
-        bytes[9] = 3;
+        bytes[9] = MAX_PACE_DIVISOR + 1;
         assert!(decode_feedback(&bytes).is_err());
+
+        // The cap of sleep mode: an older reader, which only looks at byte 9,
+        // sees half rate.
+        let capped = ServerFrameFeedbackMsg {
+            pace_divisor: 5,
+            ..fb
+        };
+        let bytes = encode_feedback(capped);
+        assert_eq!(bytes[9], 2);
+        assert_eq!(decode_feedback(&bytes).unwrap(), capped);
+    }
+
+    #[test]
+    fn jitter_wire_fields_roundtrip_compatibly_and_validate_bounds() {
+        let base_fb = ServerFrameFeedbackMsg {
+            config_revision: 1,
+            recommended_eye_width: 1600,
+            recommended_eye_height: 1792,
+            active_refresh_millihz: 72_000,
+            released_image_id: 0,
+            dropped_late_frames: 0,
+            sharpness_mille: 0,
+            mip_lod_bias_mille: 0,
+            pace_divisor: 1,
+            jitter_mode: JitterMode::Projection,
+        };
+        let mut fb_bytes = encode_feedback(base_fb);
+        assert_eq!(decode_feedback(&fb_bytes).unwrap(), base_fb);
+        // Zero padding byte 11 (older server) decodes as Off.
+        fb_bytes[11] = 0;
+        assert_eq!(
+            decode_feedback(&fb_bytes).unwrap().jitter_mode,
+            JitterMode::Off
+        );
+        fb_bytes[11] = 9;
+        assert!(decode_feedback(&fb_bytes).is_err());
+
+        let base_eye = SubmitEyeMsg {
+            frame_id: 7,
+            eye: 1,
+            image_id: 11,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
+            pose_sequence: 3,
+            submitted_at_pc_ns: 99,
+            has_acquire_sync_fd: false,
+            render_work_ns: 0,
+            deadline_missed: false,
+            jitter_mode: JitterMode::Projection,
+            jitter_data: [0.0012, -0.0008, 0.0, 0.0],
+        };
+        let bytes = encode_submit_eye(base_eye);
+        match decode_client_message(&bytes, None).unwrap() {
+            FrameClientMessage::SubmitEye { msg, .. } => assert_eq!(msg, base_eye),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let rot_eye = SubmitEyeMsg {
+            jitter_mode: JitterMode::Rotation,
+            jitter_data: [0.001, -0.001, 0.0, 0.999_999],
+            ..base_eye
+        };
+        assert!(rot_eye.is_well_formed());
+        let rot_bytes = encode_submit_eye(rot_eye);
+        match decode_client_message(&rot_bytes, None).unwrap() {
+            FrameClientMessage::SubmitEye { msg, .. } => assert_eq!(msg, rot_eye),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Legacy zero bytes 65..84 decode cleanly as Off.
+        let mut legacy = encode_submit_eye(base_eye);
+        legacy[65..84].fill(0);
+        match decode_client_message(&legacy, None).unwrap() {
+            FrameClientMessage::SubmitEye { msg, .. } => {
+                assert_eq!(msg.jitter_mode, JitterMode::Off);
+                assert_eq!(msg.jitter_data, [0.0; 4]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Reject invalid enum byte, NaN, oversized projection shift, or non-unit rotation.
+        let mut bad_mode = encode_submit_eye(base_eye);
+        bad_mode[65] = 7;
+        assert!(decode_client_message(&bad_mode, None).is_err());
+
+        assert!(!SubmitEyeMsg {
+            jitter_data: [f32::NAN, 0.0, 0.0, 0.0],
+            ..base_eye
+        }
+        .is_well_formed());
+        assert!(!SubmitEyeMsg {
+            jitter_data: [0.25, 0.0, 0.0, 0.0],
+            ..base_eye
+        }
+        .is_well_formed());
+        assert!(!SubmitEyeMsg {
+            jitter_mode: JitterMode::Rotation,
+            jitter_data: [0.0, 0.5, 0.0, 0.866_025_4],
+            ..base_eye
+        }
+        .is_well_formed());
     }
 }

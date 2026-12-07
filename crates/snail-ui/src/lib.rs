@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 mod appearance;
+pub mod arpa;
+mod brush;
 mod canvas;
 mod color;
 pub mod demo;
@@ -13,11 +15,13 @@ pub mod motion;
 mod paint;
 mod ppm;
 mod raster;
+mod skin;
 mod theme;
 pub mod ttf;
 mod ui;
 
 pub use appearance::Appearance;
+pub use brush::{column_x, Pigment, Stroke};
 pub use canvas::goo::{smooth_min, GooField, GooShape, GooWave, LiquidStyle, MAX_GOO_SHAPES};
 pub use canvas::goo_scene::{
     GooScene, GooSprite, GooUniforms, GOO_SHADER_SPV, GOO_UNIFORM_WORDS, GOO_WORKGROUP,
@@ -34,6 +38,7 @@ pub use i18n::{Language, TextId};
 pub use icons::{battery_color, draw_battery, draw_battery_ring, draw_icon, icon_stroke, Icon};
 pub use paint::{lerp_color, Gradient, GradientKind, GradientStop, Paint};
 pub use ppm::{canvas_hash, encode_ppm};
+pub use skin::Skin;
 pub use theme::{TextRole, Theme};
 pub use ttf::FontError;
 pub use ui::{

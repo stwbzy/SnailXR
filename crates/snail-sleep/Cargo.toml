@@ -1,0 +1,17 @@
+[package]
+name = "snail-sleep"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Dependency-free logic of SnailXR sleep mode: dimming ramp, VR-game FPS cap, target resolution and wake-up alarms."
+readme = "README.md"
+
+# Deliberately no dependencies, like snail-ssw: it must build for the APK and the server.
+[dependencies]
+
+[dev-dependencies]
+# Only to guard `PIPELINE_FLOOR_PERCENT` against the real Auto-DRS floor.
+snail-timing = { path = "../snail-timing" }
+
+[lints]
+workspace = true

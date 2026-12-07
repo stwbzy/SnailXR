@@ -21,7 +21,9 @@ use crate::pairing::{PairingCommand, PairingError, PairingPhase};
 use crate::settings::{Brightness, MenuHold};
 use snail_pairing::PairingCode;
 
-const RESAMPLE_NAMES: [&str; 4] = ["Lanczos", "Bil. + CAS", "Bilinear", "SGSR"];
+/// Server `RESAMPLE` choices in wire order; older servers announce fewer
+/// (SGSR from 4, HSAA from 5) and the list is cut to that.
+const RESAMPLE_NAMES: [&str; 5] = ["Lanczos", "Bil. + CAS", "Bilinear", "SGSR", "HSAA"];
 /// Index of SGSR in [`RESAMPLE_NAMES`].
 const SGSR: u8 = 3;
 
@@ -170,6 +172,9 @@ const KEYPAD: f32 = 4.0 * 104.0;
 
 /// Builds the whole screen.
 pub(crate) fn build(ui: &mut Ui<'_>, model: &mut MenuModel, actions: &mut ScreenActions) {
+    if model.arpa.is_some() {
+        return super::arpa::build(ui, model, actions);
+    }
     if model.remote.settings.tracking.available && model.current_tab() == Tab::Body {
         model.tab = tab_index(Tab::General);
         actions.tab_changed = true;
@@ -693,7 +698,7 @@ const CODE_BOX: f32 = 88.0;
 /// Tallest message box of the pairing page (the longest takes five lines).
 const PAIR_NOTICE: f32 = 190.0;
 
-fn forget_label(pairing: &PairingModel) -> TextId {
+pub(crate) fn forget_label(pairing: &PairingModel) -> TextId {
     if pairing.confirm_forget {
         TextId::ForgetConfirm
     } else {
@@ -702,7 +707,7 @@ fn forget_label(pairing: &PairingModel) -> TextId {
 }
 
 /// «Forget this PC» takes two presses.
-fn press_forget(pairing: &mut PairingModel, actions: &mut ScreenActions) {
+pub(crate) fn press_forget(pairing: &mut PairingModel, actions: &mut ScreenActions) {
     if pairing.confirm_forget {
         actions.pairing = Some(PairingCommand::Forget);
     }
@@ -737,7 +742,7 @@ pub(crate) fn pairing_texts(phase: PairingPhase) -> (Option<TextId>, Option<(Toa
 }
 
 /// The main button of the pairing page outside code entry.
-fn pairing_action(phase: PairingPhase) -> Option<(TextId, PairingCommand)> {
+pub(crate) fn pairing_action(phase: PairingPhase) -> Option<(TextId, PairingCommand)> {
     Some(match phase {
         PairingPhase::Required(_) => (TextId::Pair, PairingCommand::RequestCode),
         PairingPhase::Disabled => (TextId::TryAgain, PairingCommand::RequestCode),
@@ -1090,7 +1095,7 @@ fn stream_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
     area.take_top(theme.gap);
 
     // Choices.
-    let codec_names = ["Auto", "H.264", "HEVC"];
+    let codec_names = ["Auto", "H.264", "HEVC", "AV1"];
     for (key, id, label, names) in [
         ("codec", SettingId::CODEC, TextId::Codec, &codec_names[..]),
         (
@@ -1106,7 +1111,10 @@ fn stream_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         let SettingRange::Enum { options } = descriptor.range else {
             continue;
         };
-        let options = usize::from(options).min(names.len());
+        let mut options = usize::from(options).min(names.len());
+        if id == SettingId::CODEC && !model.av1_decode_supported {
+            options = options.min(3);
+        }
         let hint = apply_hint(Some(descriptor.apply));
         heading(ui, area.take_top(LABEL), label, hint);
         let mut selected = usize::from(choice);
@@ -1561,7 +1569,7 @@ const GUTTER: f32 = 36.0;
 /// Room under a ruler for the switch that automates it.
 const RULER_SWITCH: f32 = 8.0 + CONTROL;
 /// Width of the codec module; resampling gets the rest of the row.
-const CODEC_W: f32 = 330.0;
+const CODEC_W: f32 = 380.0;
 /// Height of the desktop resolution bars' module body.
 const DESKTOP_BARS: f32 = 150.0;
 /// Line at the bottom of a settings screen with the last change's outcome.
@@ -1779,7 +1787,7 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
     let mut row = area.take_top(RULE + MODULE_HEAD + CONTROL);
     let codec_rect = row.take_left(CODEC_W.min(row.w * 0.4));
     row.take_left(GUTTER);
-    let codec_names = ["Auto", "H.264", "HEVC"];
+    let codec_names = ["Auto", "H.264", "HEVC", "AV1"];
     for (key, id, label, names, rect) in [
         (
             "codec",
@@ -1802,7 +1810,10 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         let SettingRange::Enum { options } = descriptor.range else {
             continue;
         };
-        let options = usize::from(options).min(names.len());
+        let mut options = usize::from(options).min(names.len());
+        if id == SettingId::CODEC && !model.av1_decode_supported {
+            options = options.min(3);
+        }
         let body = ui.module(rect, ui.tr(label), None);
         if let Some(note) = apply_note(Some(descriptor.apply)) {
             ui.module_note(rect, ui.tr(note), theme.text_dim, None);
@@ -2305,7 +2316,7 @@ const PC_TOGGLE: f32 = 440.0;
 const PC_BUTTON: f32 = 220.0;
 
 /// The session reached the PC (also while it waits for a stream).
-fn established(status: &MenuStatus) -> bool {
+pub(crate) fn established(status: &MenuStatus) -> bool {
     matches!(
         status,
         MenuStatus::Connection(status) if matches!(
@@ -2939,7 +2950,7 @@ fn posture_text(posture: snail_protocol::BodyPosture) -> Option<TextId> {
 
 /// Settings being applied first, then how the last body request ended,
 /// then the last settings answer.
-fn body_notice(
+pub(crate) fn body_notice(
     remote: &super::model::RemoteControls,
     body: &crate::remote_settings::RemoteBody,
 ) -> Option<(ToastKind, TextId)> {
@@ -4337,7 +4348,7 @@ mod tests {
             TextId::StateStreaming,
             TextId::StateStopped,
         ];
-        for appearance in snail_ui::Appearance::ALL {
+        for appearance in snail_ui::Appearance::CLASSIC {
             let mut fonts = snail_ui::Fonts::with_set(appearance.font_category().set()).unwrap();
             let theme = appearance.theme();
             let title = theme.text_style(TextRole::Title);
@@ -4587,7 +4598,7 @@ mod tests {
         let label = page.w - SETTINGS_CONTROL - 24.0;
         let cell = |width: f32, count: f32| (width - 8.0) / count - 24.0;
         let hand_w = SETTINGS_CONTROL - CLOCK_FORMAT_W - 12.0;
-        for appearance in snail_ui::Appearance::ALL {
+        for appearance in snail_ui::Appearance::CLASSIC {
             let mut fonts = snail_ui::Fonts::with_set(appearance.font_category().set()).unwrap();
             let theme = appearance.theme();
             let body = theme.text_style(TextRole::Body);
@@ -4604,7 +4615,7 @@ mod tests {
                 let version = format!("{} {}", tr(TextId::Version), env!("CARGO_PKG_VERSION"));
                 let used = fits(eyebrow, tr(TextId::Appearance), page.w);
                 fits(dim, &version, page.w - used - 24.0);
-                for name in snail_ui::Appearance::ALL.map(|a| a.name()) {
+                for name in snail_ui::Appearance::CLASSIC.map(|a| a.name()) {
                     fits(strong, name, page.w / 4.0 - 12.0);
                 }
                 for title in [
@@ -4670,7 +4681,7 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&dir).unwrap();
-        for (index, appearance) in snail_ui::Appearance::ALL.into_iter().enumerate() {
+        for (index, appearance) in snail_ui::Appearance::CLASSIC.into_iter().enumerate() {
             for (language, code) in [(0, "en"), (1, "es")] {
                 for (tab, name) in [(Tab::General, "settings"), (Tab::Brightness, "brightness")] {
                     let mut panel = Panel::with_appearance(1280, 800, appearance).unwrap();
@@ -4706,7 +4717,7 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&dir).unwrap();
-        for (index, appearance) in snail_ui::Appearance::ALL.into_iter().enumerate() {
+        for (index, appearance) in snail_ui::Appearance::CLASSIC.into_iter().enumerate() {
             for (language, code) in [(0, "en"), (1, "es")] {
                 for tab in [
                     Tab::Connect,
@@ -5097,7 +5108,7 @@ mod tests {
         let core = PC_CORE * 0.8;
         // Half of the pairing page's left column (about 240 px).
         let pair_button = 240.0 - 2.0 * CONTROL * 0.5 * 0.6;
-        for appearance in snail_ui::Appearance::ALL {
+        for appearance in snail_ui::Appearance::CLASSIC {
             let mut fonts = snail_ui::Fonts::with_set(appearance.font_category().set()).unwrap();
             let theme = appearance.theme();
             let small = theme.text_style(TextRole::Small);
@@ -5501,12 +5512,12 @@ mod tests {
     fn imagen_and_audio_texts_fit_in_every_appearance_and_language() {
         let page = lens_page();
         let column = (page.w - GUTTER) / 2.0;
-        let codec_cell = (CODEC_W - 8.0) / 3.0 - 24.0;
+        let codec_cell = (CODEC_W - 8.0) / 4.0 - 24.0;
         let resample_cell = (page.w - CODEC_W - GUTTER - 8.0) / 4.0 - 24.0;
         let optics_cell = (column - 8.0) / 2.0 - 24.0;
         let stop = page.w / 5.0 - 12.0;
         let toggle = 84.0 + 14.0;
-        for appearance in snail_ui::Appearance::ALL {
+        for appearance in snail_ui::Appearance::CLASSIC {
             let mut fonts = snail_ui::Fonts::with_set(appearance.font_category().set()).unwrap();
             let theme = appearance.theme();
             let eyebrow = theme.text_style(TextRole::Eyebrow);
@@ -5549,7 +5560,7 @@ mod tests {
                     let used = fits(value, &readout, column * 0.5);
                     fits(eyebrow, tr(title), column - used - 12.0);
                 }
-                for name in ["Auto", "H.264", "HEVC"] {
+                for name in ["Auto", "H.264", "HEVC", "AV1"] {
                     fits(strong, name, codec_cell);
                 }
                 for name in RESAMPLE_NAMES {

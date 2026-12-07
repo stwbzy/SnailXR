@@ -1,5 +1,6 @@
-# Release desde una etiqueta v*. Solo se ejecuta en el repo público y deja la
-# release en BORRADOR y marcada como pre-release: publicarla es siempre manual.
+# Release desde una etiqueta v*. Solo se ejecuta en el repo público: las
+# etiquetas con guion (p. ej. v0.1.0-alpha.1) se marcan como pre-release y
+# las estables (vX.Y.Z) como release normal, siempre en BORRADOR.
 # Pasos del mantenedor: docs/RELEASING.md.
 name: Release
 
@@ -174,8 +175,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd dist && sha256sum -c ./*.sha256)
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+            intro="Pre-release of SnailXR (wireless PCVR from Linux to Meta Quest)."
+          else
+            prerelease_flag=()
+            intro="SnailXR $VERSION — wireless PCVR from Linux to Meta Quest."
+          fi
           cat > notes.md <<NOTES
-          Alpha pre-release of SnailXR (wireless PCVR from Linux to Meta Quest).
+          $intro
 
           - \`SnailXR_Server-$VERSION-x86_64.AppImage\`: Linux host, with a window. Make it
             executable, open it and follow its three steps.
@@ -188,6 +196,6 @@ jobs:
           NOTES
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --draft --prerelease --verify-tag \
+            --draft "${prerelease_flag[@]}" --verify-tag \
             --title "SnailXR $VERSION" \
             --notes-file notes.md

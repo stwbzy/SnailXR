@@ -4,12 +4,12 @@ Guía de uso (RFC-0010). Todo está **desactivado** hasta que lo activas.
 
 ## Clips (replay buffer)
 
-1. En el visor, abre el menú (mantén B), toca la burbuja **Streamers** a la derecha de la lente y
-   activa **Guardar clips**.
-2. Elige la **duración**, de 10 s a 5 min. Se recomiendan **30 s**. Justo debajo de «Guardar clips»
+1. En el visor, abre el menú (mantén B), pulsa la burbuja **Streamers** de la columna y activa
+   **Guardar clips**.
+2. Elige la **duración**, de 10 s a 5 min. Se recomiendan **30 s**. Debajo del nombre
    verás cuánta memoria del PC usa (unos 80 MB para 30 s en calidad Alta).
 3. Para guardar, tienes tres opciones:
-   - El botón **Guardar clip** de la burbuja.
+   - El botón **Guardar clip** de la misma página.
    - La gota **Clip** del reloj, que aparece mientras los clips están activos.
    - En el PC: `snail-server ctl clip save`, que puedes asignar a una tecla de Hyprland, por
      ejemplo `bind = SUPER, F9, exec, snail-server ctl clip save`.
@@ -41,8 +41,8 @@ Desde stdin de `snail-server serve` también tienes:
    root.
 2. Reinicia OBS y añade la fuente: Fuentes → + → **SnailXR (vista VR)** (o **SnailXR (VR view)** si
    OBS está en inglés).
-3. En la burbuja Streamers, activa **Espejo para OBS**. Cuando OBS se conecte verás «OBS conectado
-   · 60 fps» y un punto morado en la burbuja.
+3. En Streamers, página **OBS**, activa **Espejo para OBS**. Cuando OBS se conecte verás «OBS
+   conectado» y los fps en la última fila.
 
 Solo OBS ve la imagen: no se abre ninguna ventana ni se crea ningún dispositivo de cámara o nodo
 de PipeWire. Para el audio, añade en OBS el monitor del sink `snailXR (Audio)`.

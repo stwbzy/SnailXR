@@ -17,6 +17,7 @@ use crate::codec_v14;
 use crate::codec_v15;
 use crate::codec_v16;
 use crate::codec_v17;
+use crate::codec_v18;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -522,6 +523,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::TrackingCommand(_) | Message::TrackingStatus(_) | Message::BodyProportions(_) => (
             MessageType::of(&envelope.message),
             codec_v17::payload_len(&envelope.message)?,
+        ),
+        Message::HandTracking(_) => (
+            MessageType::of(&envelope.message),
+            codec_v18::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1084,6 +1089,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         Message::TrackingCommand(_) | Message::TrackingStatus(_) | Message::BodyProportions(_) => {
             codec_v17::write(writer, message)
         }
+        Message::HandTracking(_) => codec_v18::write(writer, message),
     }
 }
 
@@ -1122,7 +1128,7 @@ fn write_capabilities(writer: &mut Writer<'_>, value: EndpointCapabilities) {
     writer.write_u64(value.features.bits());
 }
 
-fn write_timestamp(writer: &mut Writer<'_>, value: TimestampNs) {
+pub(crate) fn write_timestamp(writer: &mut Writer<'_>, value: TimestampNs) {
     writer.write_u8(value.domain() as u8);
     writer.write_u64(value.as_nanos());
 }
@@ -1462,6 +1468,7 @@ fn read_message<'a>(
         MessageType::TrackingCommand
         | MessageType::TrackingStatus
         | MessageType::BodyProportions => codec_v17::read(reader, message_type),
+        MessageType::HandTracking => codec_v18::read(reader),
     }
 }
 
@@ -1553,7 +1560,7 @@ fn read_capabilities(
     })
 }
 
-fn read_timestamp(reader: &mut Reader<'_>) -> Result<TimestampNs, DecodeError> {
+pub(crate) fn read_timestamp(reader: &mut Reader<'_>) -> Result<TimestampNs, DecodeError> {
     let domain = match reader.read_u8()? {
         0 => ClockDomain::Pc,
         1 => ClockDomain::Headset,
@@ -1562,7 +1569,7 @@ fn read_timestamp(reader: &mut Reader<'_>) -> Result<TimestampNs, DecodeError> {
     Ok(TimestampNs::new(domain, reader.read_u64()?))
 }
 
-fn ensure_domain(
+pub(crate) fn ensure_domain(
     value: TimestampNs,
     expected: ClockDomain,
     field: &'static str,

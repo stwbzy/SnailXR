@@ -201,6 +201,115 @@ impl Canvas {
         }
     }
 
+    /// Replaces every pixel with what `pixel` returns for its index, row by
+    /// row (premultiplied). For pictures made outside the canvas.
+    pub(crate) fn write_pixels(&mut self, mut pixel: impl FnMut(usize) -> [u8; 4]) {
+        for (index, slot) in self.pixels.iter_mut().enumerate() {
+            *slot = pixel(index);
+        }
+    }
+
+    /// Shades the pixels around `bounds` with premultiplied light: `sample`
+    /// returns red, green, blue and opacity in `0..=1` at a pixel center,
+    /// painted over what is there. For glass and liquid with their own
+    /// per-pixel look; the clip is respected.
+    pub(crate) fn shade_light(&mut self, bounds: Rect, sample: impl FnMut(f32, f32) -> [f32; 4]) {
+        self.shade_light_flat(bounds, |_| None, sample);
+    }
+
+    /// Like [`Self::shade_light`], but along some stretch of a row the light
+    /// is the same for every pixel: `flat` takes the `y` of the pixel
+    /// centers of a row and gives that stretch (the `x` of its first and of
+    /// its last pixel center) and its light, or `None`. Those pixels are
+    /// painted without calling `sample`, so `flat` must give exactly what
+    /// `sample` would there. A sheet or a card skips the per-pixel math
+    /// over its flat middle and keeps it for its rim.
+    pub(crate) fn shade_light_flat(
+        &mut self,
+        bounds: Rect,
+        mut flat: impl FnMut(f32) -> Option<(f32, f32, [f32; 4])>,
+        mut sample: impl FnMut(f32, f32) -> [f32; 4],
+    ) {
+        let Some((x0, y0, x1, y1)) = self.span(bounds) else {
+            return;
+        };
+        // Pixels fully inside the clip, where clip coverage is exactly 1.
+        let clip_x0 = self.clip.x.ceil().max(0.0) as u32;
+        let clip_x1 = (self.clip.right().floor().max(0.0) as u32).min(self.width);
+        let clip_y0 = self.clip.y.ceil().max(0.0) as u32;
+        let clip_y1 = (self.clip.bottom().floor().max(0.0) as u32).min(self.height);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let line = (y * self.width) as usize;
+            let inside_y = (clip_y0..clip_y1).contains(&y);
+            let mut solid = 0..0;
+            if inside_y {
+                if let Some((first, last, light)) = flat(py) {
+                    if first.is_finite() && last.is_finite() && first <= last {
+                        // Centers x + 0.5 in [first, last].
+                        let start = (first - 0.5).ceil().max(0.0) as u32;
+                        let end = ((last - 0.5).floor() + 1.0).clamp(0.0, self.width as f32) as u32;
+                        let (start, end) = (start.max(clip_x0).max(x0), end.min(clip_x1).min(x1));
+                        if start < end && light[3] > 0.0 {
+                            solid = start..end;
+                            let keep = 1.0 - light[3].min(1.0);
+                            let base = light.map(|value| value * 255.0);
+                            let span = line + start as usize..line + end as usize;
+                            for pixel in &mut self.pixels[span] {
+                                for (slot, base) in pixel.iter_mut().zip(base) {
+                                    let value = base + f32::from(*slot) * keep + 0.5;
+                                    *slot = value.clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // What is left of the row, either side of the flat stretch.
+            let sides = if solid.is_empty() {
+                [(x0, x1), (0, 0)]
+            } else {
+                [(x0, solid.start), (solid.end, x1)]
+            };
+            for (from, to) in sides {
+                for x in from..to {
+                    let px = x as f32 + 0.5;
+                    let light = sample(px, py);
+                    if light[3] <= 0.0 {
+                        continue;
+                    }
+                    let clip = if inside_y && x >= clip_x0 && x < clip_x1 {
+                        1.0
+                    } else {
+                        self.clip_coverage(px, py)
+                    };
+                    let keep = 1.0 - light[3].min(1.0) * clip;
+                    let pixel = &mut self.pixels[line + x as usize];
+                    for (slot, value) in pixel.iter_mut().zip(light) {
+                        let value = value * clip * 255.0 + f32::from(*slot) * keep + 0.5;
+                        *slot = value.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fades what is already painted inside the clip to `keep` of its opacity:
+    /// what stays behind something that opens over it.
+    pub fn fade(&mut self, keep: f32) {
+        let Some((x0, y0, x1, y1)) = self.span(self.clip) else {
+            return;
+        };
+        // In 256ths, so every repaint of a region gives the same pixels.
+        let keep = (keep.clamp(0.0, 1.0) * 256.0).round() as u32;
+        for y in y0..y1 {
+            let row = (y * self.width) as usize;
+            for pixel in &mut self.pixels[row + x0 as usize..row + x1 as usize] {
+                *pixel = pixel.map(|value| ((u32::from(value) * keep) >> 8) as u8);
+            }
+        }
+    }
+
     /// Integer pixel range `[x0, x1) × [y0, y1)` covering `rect` grown by
     /// one pixel, intersected with the clip.
     fn span(&self, rect: Rect) -> Option<(u32, u32, u32, u32)> {

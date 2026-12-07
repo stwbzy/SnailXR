@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use snail_codec::{
@@ -15,14 +16,21 @@ use crate::avc_fixture::{access_units, ACCESS_UNIT_COUNT, BYTES};
 
 const AVC_MIME: &CStr = c"video/avc";
 const HEVC_MIME: &CStr = c"video/hevc";
+const AV1_MIME: &CStr = c"video/av01";
 const KEY_MIME: &CStr = c"mime";
 
 const fn mime_for(codec: VideoCodec) -> &'static CStr {
     match codec {
         VideoCodec::Avc => AVC_MIME,
         VideoCodec::Hevc => HEVC_MIME,
+        VideoCodec::Av1 => AV1_MIME,
     }
 }
+/// Qualcomm's AV1 decoder variant that emits every frame as soon as it is
+/// decoded. `AMediaCodec_createDecoderByType("video/av01")` opens the plain
+/// `c2.qti.av1.decoder`, which holds one extra frame back (Quest 3S logs:
+/// p95 60.7 ms with `.low_latency` against 71.6 ms without).
+const AV1_LOW_LATENCY_DECODER: &CStr = c"c2.qti.av1.decoder.low_latency";
 const KEY_WIDTH: &CStr = c"width";
 const KEY_HEIGHT: &CStr = c"height";
 const KEY_MAX_INPUT_SIZE: &CStr = c"max-input-size";
@@ -122,6 +130,85 @@ pub(crate) enum AndroidDecoderError {
     FixtureInvalid,
 }
 
+/// Codec2 / OMX names of the platform's CPU decoders, which cannot keep up
+/// with a 3664x1920 AV1 stream and must never be chosen for it.
+fn is_software_decoder_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("c2.android.")
+        || name.starts_with("c2.google.")
+        || name.starts_with("omx.google.")
+}
+
+/// Name of the component behind `codec`, or `None` when it is unavailable.
+fn codec_name(codec: NonNull<ndk_sys::AMediaCodec>) -> Option<String> {
+    let mut name: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: codec is live; the out pointer is valid for one write.
+    let status = unsafe { ndk_sys::AMediaCodec_getName(codec.as_ptr(), &mut name) };
+    if status != ndk_sys::media_status_t::AMEDIA_OK || name.is_null() {
+        return None;
+    }
+    // SAFETY: getName returned a NUL-terminated string that stays valid until
+    // `releaseName`.
+    let text = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: `name` came from getName on this codec and is released once.
+    unsafe { ndk_sys::AMediaCodec_releaseName(codec.as_ptr(), name) };
+    Some(text)
+}
+
+/// Opens the decoder component for `codec`. AV1 prefers the hardware
+/// `.low_latency` component by name and falls back to the default hardware
+/// decoder; it never settles for a software one. Other codecs keep the
+/// system's default choice.
+fn create_decoder(codec: VideoCodec) -> Result<NonNull<ndk_sys::AMediaCodec>, AndroidDecoderError> {
+    if codec == VideoCodec::Av1 {
+        // SAFETY: permanent C string; a missing component returns null.
+        let named =
+            unsafe { ndk_sys::AMediaCodec_createCodecByName(AV1_LOW_LATENCY_DECODER.as_ptr()) };
+        if let Some(named) = NonNull::new(named) {
+            log::info!("MediaCodec AV1 decoder {AV1_LOW_LATENCY_DECODER:?} selected by name");
+            return Ok(named);
+        }
+        log::info!(
+            "MediaCodec AV1 {AV1_LOW_LATENCY_DECODER:?} unavailable; using the default decoder"
+        );
+    }
+    let mime = mime_for(codec);
+    // SAFETY: permanent MIME string; returned pointer is checked.
+    let created = unsafe { ndk_sys::AMediaCodec_createDecoderByType(mime.as_ptr()) };
+    let created = NonNull::new(created).ok_or(AndroidDecoderError::CodecCreationFailed)?;
+    if codec == VideoCodec::Av1 {
+        let software = codec_name(created).is_some_and(|name| is_software_decoder_name(&name));
+        if software {
+            log::warn!("MediaCodec AV1 resolved to a software decoder; refusing it");
+            // SAFETY: the codec has not been configured or shared.
+            unsafe { ndk_sys::AMediaCodec_delete(created.as_ptr()) };
+            return Err(AndroidDecoderError::CodecCreationFailed);
+        }
+    }
+    Ok(created)
+}
+
+/// Probes once per process whether a hardware AV1 decoder (`video/av01`, excluding
+/// software decoders) can be created on this device.
+pub(crate) fn probe_hardware_av1_decoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| match create_decoder(VideoCodec::Av1) {
+        Ok(codec) => {
+            let name = codec_name(codec).unwrap_or_else(|| "<unknown>".to_owned());
+            // SAFETY: the codec has not been configured or shared.
+            unsafe { ndk_sys::AMediaCodec_delete(codec.as_ptr()) };
+            log::info!("MediaCodec hardware AV1 decoder available: {name}");
+            true
+        }
+        Err(error) => {
+            log::info!("MediaCodec hardware AV1 decoder unavailable: {error}");
+            false
+        }
+    })
+}
+
 /// Creates one hardware decoder for `configuration.codec()` and configures it;
 /// the codec is deleted on failure so any fallback starts from a clean handle.
 fn create_configured_codec(
@@ -129,11 +216,8 @@ fn create_configured_codec(
     low_latency: bool,
     window: *mut ndk_sys::ANativeWindow,
 ) -> Result<NonNull<ndk_sys::AMediaCodec>, AndroidDecoderError> {
-    let mime = mime_for(configuration.codec());
     let format = Format::new(configuration, low_latency)?;
-    // SAFETY: permanent MIME string; returned pointer is checked.
-    let codec = unsafe { ndk_sys::AMediaCodec_createDecoderByType(mime.as_ptr()) };
-    let codec = NonNull::new(codec).ok_or(AndroidDecoderError::CodecCreationFailed)?;
+    let codec = create_decoder(configuration.codec())?;
     // SAFETY: codec/format are live; the optional window belongs to the
     // retained reader. A null window retains the byte-buffer probe path.
     let configure_status = unsafe {

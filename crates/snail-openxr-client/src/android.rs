@@ -2146,6 +2146,7 @@ where
         available.khr_composition_layer_color_scale_bias;
     extensions.fb_composition_layer_settings = available.fb_composition_layer_settings;
     extensions.khr_android_surface_swapchain = available.khr_android_surface_swapchain;
+    extensions.ext_hand_tracking = available.ext_hand_tracking;
 
     let instance = create_android_instance(&entry, &app, &extensions)?;
     let properties = instance
@@ -2232,6 +2233,32 @@ where
         .map_err(|error| BootstrapError::new("create OpenXR view space", error))?;
     let mut action_probe = ActionProbe::create(&instance, &session, &mut report)?;
     let mut tracking_observer = TrackingObserver::new();
+    let hand_trackers: [Option<xr::HandTracker>; 2] = if available.ext_hand_tracking
+        && instance.supports_hand_tracking(system).unwrap_or(false)
+    {
+        let left = session
+            .create_hand_tracker(xr::Hand::LEFT)
+            .map_err(|e| log::warn!("XR_EXT_hand_tracking left tracker unavailable: {e}"))
+            .ok();
+        let right = session
+            .create_hand_tracker(xr::Hand::RIGHT)
+            .map_err(|e| log::warn!("XR_EXT_hand_tracking right tracker unavailable: {e}"))
+            .ok();
+        log::info!(
+            "XR_EXT_hand_tracking initialized: left={} right={}",
+            left.is_some(),
+            right.is_some()
+        );
+        [left, right]
+    } else {
+        log::info!(
+            "XR_EXT_hand_tracking unavailable (ext={})",
+            available.ext_hand_tracking
+        );
+        [None, None]
+    };
+    let mut had_tracked_hands = false;
+    let mut optical_hands = crate::hands::OpticalHands::default();
 
     let dimensions = recommended_dimensions(&views);
     log::info!(
@@ -2538,17 +2565,46 @@ where
             // Raw controller input goes through the overlay first: while the
             // menu is open (or B is being held for it) it decides what reaches
             // the PC. Without overlay layers the input is forwarded unchanged.
-            let raw_inputs = if frame_focused {
+            let mut raw_inputs = if frame_focused {
                 action_probe.read_controller_inputs(&session)
             } else {
                 [None; 2]
             };
+            // Hands are located before the overlay: a bare hand clicks its UI
+            // and is not published to the PC as a controller.
+            let hands: [Option<snail_core::HandTrackingHand>; 2] =
+                if session_visible && frame.should_render && overlay.hand_tracking_enabled() {
+                    std::array::from_fn(|hand| {
+                        hand_trackers[hand].as_ref().and_then(|tracker| {
+                            locate_hand_tracking_hand(
+                                &local_space,
+                                tracker,
+                                frame.predicted_display_time,
+                            )
+                        })
+                    })
+                } else {
+                    [None; 2]
+                };
+            let optical = optical_hands.update(
+                overlay.hand_tracking_enabled() && overlay.hand_tracking_streaming(),
+                action_probe.physical_controllers(),
+                hands.map(|hand| hand.is_some()),
+            );
+            let bare_hands: [Option<snail_core::HandTrackingHand>; 2] =
+                std::array::from_fn(|hand| hands[hand].filter(|_| optical[hand]));
+            for (input, hand) in raw_inputs.iter_mut().zip(&bare_hands) {
+                if let Some(hand) = hand.as_ref().filter(|_| frame_focused) {
+                    *input = Some(crate::hands::pinch_input(hand));
+                }
+            }
             overlay_output.quads.clear();
             overlay_output.goo.clear();
             overlay_output.foreground_goo.clear();
             overlay_output.foreground_quads.clear();
             overlay_output.haptics.clear();
             overlay_output.forwarded_inputs = raw_inputs;
+            overlay_output.pinch_claimed = [false; 2];
             overlay_output.request_refresh_hz = None;
             overlay_output.desktop_recenter = false;
             overlay_output.surface_layer = None;
@@ -2599,6 +2655,7 @@ where
                     desktop_shape: current_desktop_shape,
                     goo_available: goo_layers.available(),
                     opacity_available: fade_available,
+                    optical_hands: bare_hands,
                 };
                 overlay.frame(&input, &mut overlay_output);
                 if let Some(requested) = overlay_output.request_refresh_hz {
@@ -2666,8 +2723,11 @@ where
                     frame.predicted_display_time,
                     current_generation,
                     frame_focused,
+                    optical,
                 ) {
                     Ok(snapshot) => {
+                        let observed_time = snapshot.observed_time;
+                        let pose_time = snapshot.pose_time;
                         tracking_observer.observe(snapshot, &mut report);
                         match publish_tracking(snapshot, overlay_output.forwarded_inputs) {
                             TrackingPublication::Published => {
@@ -2686,6 +2746,30 @@ where
                                     .saturating_add(1);
                             }
                             TrackingPublication::Disabled => {}
+                        }
+                        if hand_trackers.iter().any(Option::is_some) {
+                            let mut sent = hands;
+                            for (index, hand) in sent.iter_mut().enumerate() {
+                                if let Some(hand) = hand.as_mut().filter(|_| optical[index]) {
+                                    crate::hands::withhold_pinch(
+                                        hand,
+                                        raw_inputs[index],
+                                        overlay_output.forwarded_inputs[index],
+                                        overlay_output.pinch_claimed[index] || !frame_focused,
+                                    );
+                                }
+                            }
+                            // `sent` is empty while hand tracking is off.
+                            let any_tracked = sent.iter().any(Option::is_some);
+                            if any_tracked || had_tracked_hands {
+                                overlay.on_hand_tracking(snail_core::HandTrackingSnapshot {
+                                    observed_time,
+                                    pose_time,
+                                    reference_space_generation: current_generation,
+                                    hands: sent,
+                                });
+                                had_tracked_hands = any_tracked;
+                            }
                         }
                     }
                     Err(error) => {
@@ -4337,6 +4421,7 @@ impl ActionProbe {
     /// Head and controller tracking at `evaluation_time`. Without focus the
     /// grip actions are inactive (their `*_active` flags are from the last
     /// focused sync), so the controllers repeat their last focused pose.
+    #[allow(clippy::too_many_arguments)]
     fn locate_tracking(
         &mut self,
         instance: &xr::Instance,
@@ -4345,9 +4430,10 @@ impl ActionProbe {
         evaluation_time: xr::Time,
         generation: ReferenceSpaceGeneration,
         focused: bool,
+        optical: [bool; 2],
     ) -> Result<TrackingSnapshot, BootstrapError> {
         let head = locate_pose_sample(view_space, local_space, evaluation_time)?;
-        let left = (focused && self.left_active)
+        let left = (focused && self.left_active && !optical[0])
             .then(|| {
                 locate_pose_sample(&self.left_space, local_space, evaluation_time).map(|pose| {
                     ControllerPoseSample {
@@ -4357,7 +4443,7 @@ impl ActionProbe {
                 })
             })
             .transpose()?;
-        let right = (focused && self.right_active)
+        let right = (focused && self.right_active && !optical[1])
             .then(|| {
                 locate_pose_sample(&self.right_space, local_space, evaluation_time).map(|pose| {
                     ControllerPoseSample {
@@ -4384,7 +4470,13 @@ impl ActionProbe {
             self.controller_hold.observe(generation, located);
             located
         } else {
-            self.controller_hold.held(generation)
+            let mut held = self.controller_hold.held(generation);
+            for (controller, optical) in held.iter_mut().zip(optical) {
+                if optical {
+                    *controller = None;
+                }
+            }
+            held
         };
 
         Ok(TrackingSnapshot {
@@ -4394,6 +4486,14 @@ impl ActionProbe {
             reference_space_generation: generation,
             head,
             controllers,
+        })
+    }
+
+    /// `[left, right]`: a real Touch controller profile is bound (not the
+    /// `simple_controller` the headset emulates from a bare hand).
+    fn physical_controllers(&self) -> [bool; 2] {
+        [self.left_profile, self.right_profile].map(|profile| {
+            profile == self.touch_profile || self.touch_plus_profile == Some(profile)
         })
     }
 
@@ -4610,6 +4710,154 @@ impl ActionProbe {
         }
         Ok(())
     }
+}
+
+fn quat_normalize_xyzw(q: [f32; 4]) -> Option<[f32; 4]> {
+    if !q.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm_sq: f32 = q.iter().map(|v| v * v).sum();
+    if norm_sq < 1e-12 {
+        return None;
+    }
+    let inv = norm_sq.sqrt().recip();
+    Some(q.map(|v| v * inv))
+}
+
+fn quat_mul_xyzw(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_rotate_xyzw(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+fn locate_hand_tracking_hand(
+    space: &xr::Space,
+    tracker: &xr::HandTracker,
+    time: xr::Time,
+) -> Option<snail_core::HandTrackingHand> {
+    let locations = space.locate_hand_joints(tracker, time).ok()??;
+    let valid_flags =
+        xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+    let wrist = locations[xr::HandJoint::WRIST];
+    if !wrist.location_flags.contains(valid_flags) {
+        return None;
+    }
+    let wrist_pos = [
+        wrist.pose.position.x,
+        wrist.pose.position.y,
+        wrist.pose.position.z,
+    ];
+    if !wrist_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let wrist_orient = quat_normalize_xyzw([
+        wrist.pose.orientation.x,
+        wrist.pose.orientation.y,
+        wrist.pose.orientation.z,
+        wrist.pose.orientation.w,
+    ])?;
+    let wrist_inv = [
+        -wrist_orient[0],
+        -wrist_orient[1],
+        -wrist_orient[2],
+        wrist_orient[3],
+    ];
+
+    let mut valid_joint_mask = 0_u32;
+    let mut joints = [snail_core::CompactHandJoint::IDENTITY; snail_core::HAND_JOINT_COUNT];
+    for (idx, loc) in locations
+        .iter()
+        .take(snail_core::HAND_JOINT_COUNT)
+        .enumerate()
+    {
+        if !loc.location_flags.contains(valid_flags) {
+            continue;
+        }
+        let pos = [
+            loc.pose.position.x,
+            loc.pose.position.y,
+            loc.pose.position.z,
+        ];
+        let Some(orient) = quat_normalize_xyzw([
+            loc.pose.orientation.x,
+            loc.pose.orientation.y,
+            loc.pose.orientation.z,
+            loc.pose.orientation.w,
+        ]) else {
+            continue;
+        };
+        let delta = [
+            pos[0] - wrist_pos[0],
+            pos[1] - wrist_pos[1],
+            pos[2] - wrist_pos[2],
+        ];
+        let local_pos = quat_rotate_xyzw(wrist_inv, delta);
+        let local_orient = quat_mul_xyzw(wrist_inv, orient);
+        if let Some(encoded) = snail_core::CompactHandJoint::encode(local_pos, local_orient) {
+            joints[idx] = encoded;
+            valid_joint_mask |= 1_u32 << idx;
+        }
+    }
+
+    let thumb_tip = locations[xr::HandJoint::THUMB_TIP];
+    let mut flags = snail_core::HAND_FLAG_TRACKED;
+    let mut pinch_strength = [0_u8; 4];
+    if thumb_tip
+        .location_flags
+        .contains(xr::SpaceLocationFlags::POSITION_VALID)
+    {
+        let mut all_tips_valid = true;
+        let tip_indices = [
+            xr::HandJoint::INDEX_TIP,
+            xr::HandJoint::MIDDLE_TIP,
+            xr::HandJoint::RING_TIP,
+            xr::HandJoint::LITTLE_TIP,
+        ];
+        for (slot, joint_idx) in tip_indices.into_iter().enumerate() {
+            let tip = locations[joint_idx];
+            if tip
+                .location_flags
+                .contains(xr::SpaceLocationFlags::POSITION_VALID)
+            {
+                let dx = tip.pose.position.x - thumb_tip.pose.position.x;
+                let dy = tip.pose.position.y - thumb_tip.pose.position.y;
+                let dz = tip.pose.position.z - thumb_tip.pose.position.z;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist.is_finite() {
+                    let norm = ((0.055 - dist) / 0.035).clamp(0.0, 1.0);
+                    pinch_strength[slot] = (norm * 255.0).round() as u8;
+                }
+            } else {
+                all_tips_valid = false;
+            }
+        }
+        if all_tips_valid {
+            flags |= snail_core::HAND_FLAG_PINCH_VALID;
+        }
+    }
+
+    Some(snail_core::HandTrackingHand {
+        flags,
+        pinch_strength,
+        wrist_position: wrist_pos,
+        wrist_orientation: wrist_orient,
+        valid_joint_mask,
+        joints,
+    })
 }
 
 fn locate_pose_sample(

@@ -25,12 +25,13 @@ use snail_server::{
     load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
     supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl,
     CalibrationIpcService, CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig,
-    DynamicStreamController, FrameHostConfig, FrameIpcHostService, FrameRates, I420Frame,
-    I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer,
-    PairingGate, PoseInputIpcService, PoseInputTrackingSink, PoseIpcService, PoseSourceBinding,
-    ReceiverConfig, ResampleQuality, ServerConfig, SswMode, SswRecordAction, SswRecordRequest,
-    SswSendStats, SyntheticImpairment, SyntheticServerConfig, VaapiCodec, VideoSourceProfile,
-    DEFAULT_SSW_RECORD_SECONDS, SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
+    DynamicStreamController, FrameHostConfig, FrameIpcHostService, FrameRates, HsaaRecordAction,
+    HsaaRecordRequest, I420Frame, I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox,
+    M6Server, M7SyntheticServer, PairingGate, PoseInputIpcService, PoseInputTrackingSink,
+    PoseIpcService, PoseSourceBinding, ReceiverConfig, ResampleQuality, ServerConfig, SswMode,
+    SswRecordAction, SswRecordRequest, SswSendStats, SyntheticImpairment, SyntheticServerConfig,
+    VaapiCodec, VideoSourceProfile, DEFAULT_HSAA_RECORD_SECONDS, DEFAULT_SSW_RECORD_SECONDS,
+    SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
 };
 use snail_timing::{
     AutoDrsConfig, AutoDrsController, DrsBudgetSample, RenderScaleMille, SamplingRecommendation,
@@ -353,6 +354,8 @@ fn codec_label(codec: CodecId) -> &'static str {
         "hevc"
     } else if codec == CodecId::AVC {
         "avc"
+    } else if codec == CodecId::AV1 {
+        "av1"
     } else {
         "other"
     }
@@ -378,6 +381,8 @@ struct ZeroCopyStream<'a> {
     streamers: Option<&'a snail_server::streamers::StreamersLink>,
     /// Shared with the pose sink (MB-4): setting 37.
     controller_safeguards: &'a AtomicBool,
+    /// Shared with the pose sink: setting 43 (optical hand tracking).
+    hand_tracking: &'a AtomicBool,
 }
 
 impl ZeroCopyStream<'_> {
@@ -436,9 +441,19 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
+        self.hand_tracking.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String> {
         self.mailbox.set_ssw_mode(mode);
         self.mailbox.set_ssw_budget_kbps(budget_kbps);
+        Ok(())
+    }
+
+    fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
+        self.frame_host.set_vr_fps_cap(fps);
         Ok(())
     }
 
@@ -576,6 +591,10 @@ struct ZeroCopyOptions {
     ssw_record_dir: Option<PathBuf>,
     ssw_record_seconds: u32,
     ssw_record_delay: u32,
+    /// `--hsaa-record DIR` with its length and delay (HSAA plan HSAA-0).
+    hsaa_record_dir: Option<PathBuf>,
+    hsaa_record_seconds: u32,
+    hsaa_record_delay: u32,
     /// Machine-readable events (F2); readers attach in `serve` only when asked.
     events: snail_server::Events,
 }
@@ -607,6 +626,9 @@ impl ZeroCopyOptions {
             ssw_record_dir: None,
             ssw_record_seconds: DEFAULT_SSW_RECORD_SECONDS,
             ssw_record_delay: 0,
+            hsaa_record_dir: None,
+            hsaa_record_seconds: DEFAULT_HSAA_RECORD_SECONDS,
+            hsaa_record_delay: 0,
             events: snail_server::Events::new(),
         }
     }
@@ -628,6 +650,8 @@ impl ZeroCopyOptions {
             "--no-audio" => self.cli.push(toggle(SettingKey::AudioEnabled, false)),
             "--mic" => self.cli.push(toggle(SettingKey::MicEnabled, true)),
             "--no-mic" => self.cli.push(toggle(SettingKey::MicEnabled, false)),
+            "--hand-tracking" => self.cli.push(toggle(SettingKey::HandTracking, true)),
+            "--no-hand-tracking" => self.cli.push(toggle(SettingKey::HandTracking, false)),
             "--codec" | "--resample" | "--sharpness" | "--bitrate-mbps" | "--min-scale"
             | "--max-scale" | "--ssw" | "--ssw-budget-kbps" | "--audio-volume" | "--mic-gain"
             | "--fbt" | "--body-height-cm" => {
@@ -681,6 +705,23 @@ impl ZeroCopyOptions {
                     self.ssw_record_seconds = value;
                 } else {
                     self.ssw_record_delay = value;
+                }
+            }
+            "--hsaa-record" => {
+                self.hsaa_record_dir = Some(PathBuf::from(
+                    arguments.next().ok_or_else(|| usage(executable))?,
+                ));
+            }
+            "--hsaa-record-seconds" | "--hsaa-record-delay" => {
+                let value: u32 = arguments
+                    .next()
+                    .ok_or_else(|| usage(executable))?
+                    .parse()
+                    .map_err(|e| format!("invalid {arg}: {e}"))?;
+                if arg == "--hsaa-record-seconds" {
+                    self.hsaa_record_seconds = value;
+                } else {
+                    self.hsaa_record_delay = value;
                 }
             }
             _ => return Ok(false),
@@ -1027,6 +1068,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         ssw_record_dir,
         ssw_record_seconds,
         ssw_record_delay,
+        hsaa_record_dir,
+        hsaa_record_seconds,
+        hsaa_record_delay,
         events,
         control_socket: _,
         mirror_socket: _,
@@ -1040,6 +1084,14 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         delay_seconds: ssw_record_delay,
     });
     if let Some(request) = &ssw_record {
+        request.validate()?;
+    }
+    let hsaa_record = hsaa_record_dir.map(|dir| HsaaRecordRequest {
+        dir,
+        seconds: hsaa_record_seconds,
+        delay_seconds: hsaa_record_delay,
+    });
+    if let Some(request) = &hsaa_record {
         request.validate()?;
     }
 
@@ -1120,11 +1172,15 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let bitrate_bps = settings.bitrate_bps();
     let auto_drs = settings.auto_drs;
     let hevc_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Hevc);
-    let hardware_codecs = if hevc_hw {
+    let av1_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Av1);
+    let mut hardware_codecs = if hevc_hw {
         CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC)
     } else {
         CodecSet::EMPTY.with(CodecId::AVC)
     };
+    if av1_hw {
+        hardware_codecs = hardware_codecs.with(CodecId::AV1);
+    }
     let preferred_codec = match settings.codec {
         CodecPreference::Auto => {
             if hevc_hw {
@@ -1142,6 +1198,21 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             CodecId::HEVC
         }
         CodecPreference::Avc => CodecId::AVC,
+        CodecPreference::Av1 => {
+            if av1_hw {
+                CodecId::AV1
+            } else {
+                eprintln!(
+                    "warning: Hardware AV1 (VA-API on {render_node}) is not supported; falling back to Auto"
+                );
+                settings.codec = CodecPreference::Auto;
+                if hevc_hw {
+                    CodecId::HEVC
+                } else {
+                    CodecId::AVC
+                }
+            }
+        }
     };
     let pose_service = PoseInputIpcService::bind(&pose_socket)
         .map_err(|e| format!("pose v2 bind ({pose_socket}): {}", format_bind_io_error(&e)))?;
@@ -1173,6 +1244,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         settings.body_source,
     ));
     let controller_safeguards = Arc::new(AtomicBool::new(settings.controller_safeguards));
+    let hand_tracking = Arc::new(AtomicBool::new(settings.hand_tracking));
     let slimevr_bridge = snail_server::slimevr::slimevr_enabled().then(|| {
         snail_server::slimevr::SlimeVrBridge::start_gated(
             Arc::clone(&pose_slot),
@@ -1201,10 +1273,28 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     .with_udp_haptics()
     .with_dynamic_generation()
     .with_gated_body(Arc::clone(&body_control), Arc::clone(&body_gate))
-    .with_controller_safeguards(Arc::clone(&controller_safeguards));
+    .with_controller_safeguards(Arc::clone(&controller_safeguards))
+    .with_hand_tracking(Arc::clone(&hand_tracking));
     if let Some(bridge) = &slimevr_bridge {
         sink = sink.with_slimevr(bridge.input_handle());
     }
+    // «Calibrate FBT» in VRChat: the estimated trackers strike the T-pose.
+    // Its log is only read while they are the active source.
+    let _vrchat_log = if snail_server::vrchat_log::auto_tpose_enabled() {
+        let (control, gate) = (Arc::clone(&body_control), Arc::clone(&body_gate));
+        let events = Arc::clone(&body_control);
+        snail_server::vrchat_log::VrchatLogWatcher::start(
+            move || {
+                gate.active() == snail_server::body_source::BodySource::Estimated
+                    && control.config().is_some()
+            },
+            move |event| events.push_vrchat_event(event),
+        )
+        .map_err(|e| eprintln!("warning: VRChat auto T-pose unavailable: {e}"))
+        .ok()
+    } else {
+        None
+    };
     // Streamers (RFC-0010): clips and the OBS mirror, off until the user
     // turns them on. The link costs one idle writer thread.
     let streamers_link = match snail_server::streamers::default_clip_dir()
@@ -1280,6 +1370,17 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         if auto_drs {
             eprintln!(
                 "warning: Auto-DRS is on; a stream resize ends the SSW recording (--no-auto-drs avoids it)"
+            );
+        }
+    }
+    if let Some(request) = hsaa_record {
+        let armed = frame_host
+            .hsaa_record(HsaaRecordAction::Start(request))
+            .map_err(|e| format!("--hsaa-record: {e}"))?;
+        println!("{armed}");
+        if auto_drs {
+            eprintln!(
+                "warning: Auto-DRS is on; a render scale change ends the HSAA recording (--no-auto-drs avoids it)"
             );
         }
     }
@@ -1624,6 +1725,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         audio: audio_runtime.as_deref(),
                         streamers: streamers_link.as_ref(),
                         controller_safeguards: &controller_safeguards,
+                        hand_tracking: &hand_tracking,
                     };
                     let report = applier.apply(&changes, &mut stream);
                     let mut first_err: Option<String> = None;
@@ -1772,6 +1874,26 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         Err(error)
                     }
                 },
+                ControlCommand::HsaaRecord(action) => match frame_host.hsaa_record(action) {
+                    Ok(line) => {
+                        println!("{line}");
+                        Ok(line)
+                    }
+                    Err(error) => {
+                        eprintln!("hsaa-record: {error}");
+                        Err(error)
+                    }
+                },
+                ControlCommand::Jitter(action) => match frame_host.jitter(action) {
+                    Ok(line) => {
+                        println!("{line}");
+                        Ok(line)
+                    }
+                    Err(error) => {
+                        eprintln!("jitter: {error}");
+                        Err(error)
+                    }
+                },
                 ControlCommand::Quit => {
                     println!("QUIT ending the session and stopping the server");
                     events.emit(snail_server::Event::Stopping { reason: "quit" });
@@ -1839,6 +1961,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 audio: audio_runtime.as_deref(),
                 streamers: streamers_link.as_ref(),
                 controller_safeguards: &controller_safeguards,
+                hand_tracking: &hand_tracking,
             };
             let change = SettingChange {
                 key: SettingKey::BodySource,
@@ -1892,6 +2015,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     audio: audio_runtime.as_deref(),
                     streamers: streamers_link.as_ref(),
                     controller_safeguards: &controller_safeguards,
+                    hand_tracking: &hand_tracking,
                 };
                 let answer = serve_estimated_proportions(
                     &mut applier,
@@ -1955,6 +2079,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             audio: audio_runtime.as_deref(),
             streamers: streamers_link.as_ref(),
             controller_safeguards: &controller_safeguards,
+            hand_tracking: &hand_tracking,
         };
         for message in settings_host.serve(&mut applier, &mut stream) {
             if message.contains("REJECTED") || message.contains("failed") {
@@ -2491,7 +2616,7 @@ fn run_settings(
 
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--resample lanczos|bilinear-cas|bilinear|sgsr] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
     )
 }
 

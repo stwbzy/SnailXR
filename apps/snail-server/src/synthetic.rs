@@ -1483,7 +1483,8 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
-            .union(CapabilityFlags::OVERLAY_EX_V1);
+            .union(CapabilityFlags::OVERLAY_EX_V1)
+            .union(CapabilityFlags::HAND_TRACKING_V1);
         if self.settings.is_some() {
             features = features.union(CapabilityFlags::SETTINGS_V1);
         }
@@ -1667,9 +1668,10 @@ impl M7SyntheticServer {
             run.mailbox.set_ssw_peer(ssw.negotiated);
         }
         let mut next_motion_sequence = 0_u32;
-        if let Some(settings) = &self.settings {
-            settings.begin_session();
-        }
+        let _settings_session = self
+            .settings
+            .as_ref()
+            .map(crate::control::SessionSettings::open);
         // A peer that is already gone ends its session, not the server.
         let stream_offered = send_control(
             &mut session.control,
@@ -1701,7 +1703,13 @@ impl M7SyntheticServer {
                 break false;
             }
             if self
-                .send_settings_replies(&mut session, &mut next_control_sequence)
+                .send_settings_replies(
+                    &mut session,
+                    &mut next_control_sequence,
+                    dynamic_ctrl
+                        .as_ref()
+                        .is_some_and(|c| c.supported_codecs().contains(CodecId::AV1)),
+                )
                 .is_err()
             {
                 break false;
@@ -1894,7 +1902,7 @@ impl M7SyntheticServer {
                         })?;
                         if pending_live_frame.as_ref().is_some_and(|frame| {
                             frame.metadata.config_revision != pending_cfg.config_revision
-                                || frame.codec != expected_video_codec(pending_cfg.codec)
+                                || Some(frame.codec) != expected_video_codec(pending_cfg.codec)
                         }) {
                             pending_live_frame = None;
                         }
@@ -1953,7 +1961,13 @@ impl M7SyntheticServer {
                 }
 
                 if self
-                    .send_settings_replies(&mut session, &mut next_control_sequence)
+                    .send_settings_replies(
+                        &mut session,
+                        &mut next_control_sequence,
+                        dynamic_ctrl
+                            .as_ref()
+                            .is_some_and(|c| c.supported_codecs().contains(CodecId::AV1)),
+                    )
                     .is_err()
                 {
                     break SessionEndReason::ControlClosed;
@@ -2255,7 +2269,8 @@ impl M7SyntheticServer {
                                     }
                                     if pending_live_frame.as_ref().is_some_and(|frame| {
                                         frame.metadata.config_revision != ready.config_revision
-                                            || frame.codec != expected_video_codec(active_codec)
+                                            || Some(frame.codec)
+                                                != expected_video_codec(active_codec)
                                     }) {
                                         pending_live_frame = None;
                                     }
@@ -2787,6 +2802,9 @@ impl M7SyntheticServer {
                             run.bridge.poll(session.session_id, latest_tracking, *sink);
                         }
                         LiveSink::Dynamic(sink) => {
+                            if let Some(hands) = session.receiver.take_hand_tracking() {
+                                sink.publish_hand_tracking(hands);
+                            }
                             run.bridge
                                 .poll_live(session.session_id, latest_tracking, *sink);
                             if let Some(peer) = session.receiver.realtime_peer() {
@@ -3241,7 +3259,7 @@ impl M7SyntheticServer {
         };
         if let Err(request) = settings.submit(session.session_id, request) {
             if let Some(reply) = request.unserved_reply() {
-                self.send_settings_reply(session, &reply, next_control_sequence)?;
+                self.send_settings_reply(session, &reply, next_control_sequence, false)?;
             }
         }
         Ok(())
@@ -3470,12 +3488,13 @@ impl M7SyntheticServer {
         &self,
         session: &mut SyntheticHandshake,
         next_control_sequence: &mut u32,
+        av1_supported: bool,
     ) -> Result<(), ServerError> {
         let Some(settings) = &self.settings else {
             return Ok(());
         };
         while let Some(reply) = settings.next_reply(session.session_id) {
-            self.send_settings_reply(session, &reply, next_control_sequence)?;
+            self.send_settings_reply(session, &reply, next_control_sequence, av1_supported)?;
         }
         Ok(())
     }
@@ -3486,6 +3505,7 @@ impl M7SyntheticServer {
         session: &mut SyntheticHandshake,
         reply: &SettingsReply,
         next_control_sequence: &mut u32,
+        av1_supported: bool,
     ) -> Result<(), ServerError> {
         let version = session.receiver.version();
         let features = session.receiver.negotiated_features();
@@ -3517,6 +3537,11 @@ impl M7SyntheticServer {
                 features,
                 CapabilityFlags::TRACKING_V1,
             );
+        let hand_tracking_ok = snail_protocol::capability_negotiated(
+            version,
+            features,
+            CapabilityFlags::HAND_TRACKING_V1,
+        );
         let filtered;
         let reply = match reply {
             SettingsReply::Snapshot { revision, settings }
@@ -3526,7 +3551,9 @@ impl M7SyntheticServer {
                     || !layer_ok
                     || !body_ok
                     || !tracking_ok
-                    || !streamers_ok =>
+                    || !hand_tracking_ok
+                    || !streamers_ok
+                    || !av1_supported =>
             {
                 filtered = SettingsReply::Snapshot {
                     revision: *revision,
@@ -3539,9 +3566,21 @@ impl M7SyntheticServer {
                                 && (layer_ok || !crate::control::is_desktop_layer_setting(d.id))
                                 && (body_ok || !crate::control::is_body_setting(d.id))
                                 && (tracking_ok || !crate::control::is_tracking_setting(d.id))
+                                && (hand_tracking_ok
+                                    || !crate::control::is_hand_tracking_setting(d.id))
                                 && (streamers_ok || !crate::control::is_streamers_setting(d.id))
                         })
-                        .copied()
+                        .map(|d| {
+                            let mut desc = *d;
+                            if !av1_supported && desc.id == snail_protocol::SettingId::CODEC {
+                                if let snail_protocol::SettingRange::Enum { options } =
+                                    &mut desc.range
+                                {
+                                    *options = (*options).min(3);
+                                }
+                            }
+                            desc
+                        })
                         .collect(),
                 };
                 &filtered
@@ -4446,12 +4485,9 @@ pub(crate) fn negotiate_controller_codec(
     }
 }
 
-fn expected_video_codec(codec: CodecId) -> snail_codec::VideoCodec {
-    if codec == CodecId::HEVC {
-        snail_codec::VideoCodec::Hevc
-    } else {
-        snail_codec::VideoCodec::Avc
-    }
+/// Decodable family of a negotiated codec; `None` (never AVC) when it has none.
+fn expected_video_codec(codec: CodecId) -> Option<snail_codec::VideoCodec> {
+    snail_codec::VideoCodec::from_codec_id(codec).ok()
 }
 
 pub(crate) fn contains_nal_type(unit: &[u8], nal_type: u8) -> bool {
@@ -6066,9 +6102,9 @@ mod tests {
             panic!("a query is answered with a snapshot");
         };
         assert_eq!(revision, 1);
-        // 11 ungated settings plus CONTROLLER_SAFEGUARDS (37) and SHARPNESS_PERCENT (40),
-        // neither of which has a capability bit.
-        assert_eq!(settings.len(), 13);
+        // 11 ungated settings plus CONTROLLER_SAFEGUARDS (37), SHARPNESS_PERCENT (40) and
+        // the two of sleep mode (41, 42), none of which has a capability bit.
+        assert_eq!(settings.len(), 15);
         assert!(settings
             .iter()
             .any(|descriptor| descriptor.id == SettingId::BITRATE_KBPS

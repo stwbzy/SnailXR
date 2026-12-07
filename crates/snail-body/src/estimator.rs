@@ -29,6 +29,8 @@ use crate::posture::{Posture, PostureState, PostureTracker};
 pub const HOLD_S: f64 = 1.0;
 /// Height assumed until the first calibration when none is configured.
 pub const DEFAULT_HEIGHT_M: f32 = 1.70;
+/// Samples [`BodyEstimator::t_pose`] runs for its filters to settle (2 s).
+const T_POSE_SAMPLES: u32 = 180;
 /// Velocity limits on published trackers.
 const MAX_LINEAR_SPEED: f32 = 6.0;
 const MAX_ANGULAR_SPEED: f32 = 12.0;
@@ -363,6 +365,62 @@ impl BodyEstimator {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    /// Where this estimator puts the trackers of a user in a perfect T-pose:
+    /// upright, looking ahead, legs straight, arms out level.
+    ///
+    /// The poses are relative to the eyes: eye midpoint at the origin, facing
+    /// -Z. They come from running the estimator itself on an ideal T-pose, so
+    /// a game that binds its avatar to them gets the offsets of the neutral
+    /// standing body, whatever the real user is doing meanwhile.
+    pub fn t_pose(&self) -> Vec<TrackerPose> {
+        let config = BodyConfig {
+            sit_mode: SitMode::ForceStanding,
+            ..self.config
+        };
+        let Ok(mut est) = Self::new(config) else {
+            return Vec::new();
+        };
+        let p = self.calibration.proportions;
+        est.calibration = Calibration {
+            proportions: p,
+            floor_y: -p.eye_height,
+            reference_yaw: 0.0,
+            head_position: Vec3::ZERO,
+        };
+        est.calibrated = true;
+        let hand = |side: f32| {
+            // The forearm runs from the wrist back towards the shoulder.
+            let axis = Vec3::new(
+                FOREARM_AXIS_LEFT.x * -side,
+                FOREARM_AXIS_LEFT.y,
+                FOREARM_AXIS_LEFT.z,
+            );
+            let rotation =
+                Quat::from_rotation_arc(axis.normalize_or(Vec3::UP), Vec3::new(-side, 0.0, 0.0));
+            let neck_base = p.eye_to_c1 - Vec3::UP * p.neck_length;
+            let wrist = neck_base - Vec3::UP * p.shoulder_drop
+                + Vec3::new(side * (p.shoulder_half_width + p.arm_length()), 0.0, 0.0);
+            Transform::new(wrist - rotation.rotate(GRIP_TO_WRIST), rotation)
+        };
+        let mut trackers = Vec::new();
+        for i in 0..T_POSE_SAMPLES {
+            let update = est.update(&BodyInput {
+                time_s: f64::from(i) / 90.0,
+                head: Some(Transform::IDENTITY),
+                left_hand: Some(hand(-1.0)),
+                right_hand: Some(hand(1.0)),
+            });
+            if let Some(frame) = update.frame {
+                trackers = frame.trackers;
+            }
+        }
+        for t in &mut trackers {
+            t.linear_velocity = Vec3::ZERO;
+            t.angular_velocity = Vec3::ZERO;
+        }
+        trackers
     }
 
     pub fn update(&mut self, input: &BodyInput) -> BodyUpdate {
@@ -2070,6 +2128,78 @@ mod tests {
             for (a, b) in w[0].iter().zip(&w[1]) {
                 assert!(a.distance(*b) < 0.025, "{a:?} {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn t_pose_is_upright_symmetric_and_hangs_from_the_eyes() {
+        let config = BodyConfig {
+            trackers: crate::config::TrackerSet::Eight,
+            sit_mode: SitMode::ForceSitting,
+            ..BodyConfig::default()
+        };
+        let mut est = BodyEstimator::new(config).unwrap();
+        est.set_calibration(Calibration::assumed(1.62, 0.3, 1.2));
+        let p = est.calibration().unwrap().proportions;
+        let trackers = est.t_pose();
+        assert_eq!(trackers.len(), 8);
+        let at = |role| {
+            trackers
+                .iter()
+                .find(|t| t.role == role)
+                .unwrap()
+                .pose
+                .position
+        };
+        use TrackerRole::*;
+        for (l, r) in [
+            (LeftFoot, RightFoot),
+            (LeftKnee, RightKnee),
+            (LeftElbow, RightElbow),
+        ] {
+            let (l, r) = (at(l), at(r));
+            assert!(l.x < -0.03 && r.x > 0.03, "{l:?} {r:?}");
+            assert!((l.x + r.x).abs() < 0.01, "{l:?} {r:?}");
+            assert!((l.y - r.y).abs() < 0.01, "{l:?} {r:?}");
+            assert!((l.z - r.z).abs() < 0.02, "{l:?} {r:?}");
+        }
+        assert!(at(Waist).x.abs() < 0.01 && at(Chest).x.abs() < 0.01);
+        // Feet on the floor, below the eyes by the standing eye height.
+        let feet = at(LeftFoot).y + p.eye_height;
+        assert!((0.0..0.12).contains(&feet), "{feet}");
+        // Arms out level: the elbow is an upper arm away from the shoulder.
+        let elbow = at(RightElbow);
+        assert!(
+            (elbow.x - p.shoulder_half_width - p.upper_arm).abs() < 0.03,
+            "{elbow:?}"
+        );
+        let shoulder_y = p.eye_to_c1.y - p.neck_length - p.shoulder_drop;
+        assert!((elbow.y - shoulder_y).abs() < 0.03, "{elbow:?}");
+        assert!(trackers
+            .iter()
+            .all(|t| t.linear_velocity == Vec3::ZERO && t.pose.is_finite()));
+    }
+
+    #[test]
+    fn t_pose_legs_match_the_neutral_standing_body() {
+        let mut est = BodyEstimator::new(BodyConfig::default()).unwrap();
+        est.set_calibration(Calibration::assumed(1.75, 0.0, 0.0));
+        let t_pose = est.t_pose();
+        let eye = Vec3::new(0.0, est.calibration().unwrap().eye_height(), 0.0);
+        let mut frame = None;
+        for i in 0..180 {
+            let head = Transform::new(eye, Quat::IDENTITY);
+            frame = est
+                .update(&BodyInput::head_only(f64::from(i) / 90.0, head))
+                .frame;
+        }
+        let frame = frame.unwrap();
+        for t in &t_pose {
+            let live = frame.tracker(t.role).unwrap().pose;
+            let moved = (t.pose.position + eye).distance(live.position);
+            assert!(moved < 0.02, "{:?} {moved}", t.role);
+            let turned = t.pose.rotation.angle_to(live.rotation).to_degrees();
+            assert!(turned < 4.0, "{:?} {turned}", t.role);
         }
     }
 }

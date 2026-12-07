@@ -238,10 +238,16 @@ impl LayerEncoder {
         fps: u32,
         bitrate_kbps: u32,
     ) -> Result<Self, String> {
+        // Desktop layers are AVC or HEVC only (AV1_STREAMING_PLAN D3); no silent default.
         let codec = if config.codec == CodecId::HEVC {
             VaapiCodec::Hevc
-        } else {
+        } else if config.codec == CodecId::AVC {
             VaapiCodec::H264
+        } else {
+            return Err(format!(
+                "desktop layer does not support codec {:?}",
+                config.codec
+            ));
         };
         let mut session = ZeroCopyVideoSession::open_with_codec(
             gpu,

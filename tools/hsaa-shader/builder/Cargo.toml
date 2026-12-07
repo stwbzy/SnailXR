@@ -1,0 +1,9 @@
+[package]
+name = "hsaa-shader-builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+spirv-builder = "=0.11.0"

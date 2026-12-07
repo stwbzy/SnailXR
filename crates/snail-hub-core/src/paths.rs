@@ -112,6 +112,23 @@ impl Paths {
         self.staging().join("snailxr-admin.sh")
     }
 
+    /// `~/.config` (follows `XDG_CONFIG_HOME`): the parent of [`Paths::config`].
+    pub fn config_home(&self) -> PathBuf {
+        self.config
+            .parent()
+            .map_or_else(|| self.config.clone(), Path::to_path_buf)
+    }
+
+    /// The user unit that starts the daemon at login (systemd method).
+    pub fn autostart_unit(&self) -> PathBuf {
+        self.config_home().join("systemd/user/snailxr-hub.service")
+    }
+
+    /// The XDG autostart entry that starts the daemon at login (desktop method).
+    pub fn autostart_desktop(&self) -> PathBuf {
+        self.config_home().join("autostart/snailxr-hub.desktop")
+    }
+
     /// Settings of this app.
     pub fn hub_conf(&self) -> PathBuf {
         self.config.join("hub.conf")
@@ -240,6 +257,25 @@ mod tests {
         assert_eq!(paths.data, Path::new("/h/.local/share/snailxr"));
         assert!(Paths::from_lookup(env(&[("HOME", "h")])).is_err());
         assert!(Paths::from_lookup(env(&[])).is_err());
+    }
+
+    #[test]
+    fn autostart_files_follow_the_config_home() {
+        let paths = Paths::from_lookup(env(&[("HOME", "/home/ana")])).unwrap();
+        assert_eq!(
+            paths.autostart_unit(),
+            Path::new("/home/ana/.config/systemd/user/snailxr-hub.service")
+        );
+        assert_eq!(
+            paths.autostart_desktop(),
+            Path::new("/home/ana/.config/autostart/snailxr-hub.desktop")
+        );
+        let moved =
+            Paths::from_lookup(env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/cfg/")])).unwrap();
+        assert_eq!(
+            moved.autostart_desktop(),
+            Path::new("/cfg/autostart/snailxr-hub.desktop")
+        );
     }
 
     #[test]

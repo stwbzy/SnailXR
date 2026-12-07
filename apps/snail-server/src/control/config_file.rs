@@ -87,6 +87,12 @@ pub fn parse_server_conf(text: &str) -> ServerConf {
             }
             continue;
         };
+        if key.session_only() {
+            conf.warnings.push(format!(
+                "server.conf:{number}: ignored {name}, it only lasts while a headset sleeps"
+            ));
+            continue;
+        }
         match parse_value(key, value) {
             Some(value) => conf.changes.push(SettingChange::new(key, value)),
             None => conf.warnings.push(format!(
@@ -112,7 +118,9 @@ pub fn load_server_conf(path: &Path) -> io::Result<Option<ServerConf>> {
 pub fn render_server_conf(settings: &ServerSettings, previous: Option<&str>) -> String {
     let mut text = format!("{HEADER}\nversion={SERVER_CONF_VERSION}\n");
     for key in SettingKey::ALL {
-        text.push_str(&format!("{}={}\n", key.name(), format_value(settings, key)));
+        if !key.session_only() {
+            text.push_str(&format!("{}={}\n", key.name(), format_value(settings, key)));
+        }
     }
     let mut kept: Vec<(&str, &str)> = Vec::new();
     for raw in previous.unwrap_or_default().lines() {
@@ -285,14 +293,12 @@ pub fn resolve_startup_settings(
         settings.drs_min_percent = defaults.drs_min_percent;
         settings.drs_max_percent = defaults.drs_max_percent;
     }
-    // Auto-DRS starts at 100 % (clamped); a manual scale is kept, clamped.
-    let start_scale = if settings.auto_drs {
-        100
-    } else {
-        settings.render_scale_percent
-    };
-    settings.render_scale_percent =
-        start_scale.clamp(settings.drs_min_percent, settings.drs_max_percent);
+    // Auto-DRS starts at 100 % (clamped into its bounds); a manual scale is
+    // kept as saved, since it does not depend on the Auto-DRS bounds.
+    if settings.auto_drs {
+        settings.render_scale_percent =
+            100.clamp(settings.drs_min_percent, settings.drs_max_percent);
+    }
     if !explicit_bitrate {
         settings.bitrate_kbps =
             default_bitrate_kbps_for_eye(settings.eye_width, settings.eye_height);
@@ -500,13 +506,23 @@ mod tests {
     }
 
     #[test]
-    fn manual_scale_is_clamped_into_the_bounds_and_auto_starts_at_full() {
+    fn manual_scale_ignores_the_bounds_and_auto_starts_at_full() {
         let manual = [
             SettingChange::new(SettingKey::AutoDrs, SettingValue::Bool(false)),
             u32_setting(SettingKey::RenderScalePercent, 140),
         ];
-        let (settings, _) = resolve_startup_settings(&manual, &[]).unwrap();
+        let (settings, warnings) = resolve_startup_settings(&manual, &[]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.render_scale_percent, 140);
+        let low = [u32_setting(SettingKey::RenderScalePercent, 20)];
+        let (settings, _) = resolve_startup_settings(&low, &[]).unwrap();
+        assert_eq!(settings.render_scale_percent, 20);
+        // Outside 20..=150 the value is ignored and the default kept.
+        let (settings, warnings) =
+            resolve_startup_settings(&[u32_setting(SettingKey::RenderScalePercent, 15)], &[])
+                .unwrap();
         assert_eq!(settings.render_scale_percent, 100);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         // Default has Auto-DRS off, so a saved manual scale is kept.
         let (settings, _) =
             resolve_startup_settings(&[u32_setting(SettingKey::RenderScalePercent, 80)], &[])

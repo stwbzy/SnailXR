@@ -227,6 +227,130 @@ pub struct HapticPulse {
     pub amplitude: f32,
 }
 
+/// Number of joints reported per hand by OpenXR `XR_EXT_hand_tracking`.
+pub const HAND_JOINT_COUNT: usize = 26;
+
+/// Bitmask covering all 26 OpenXR hand joints (`0..26`).
+pub const HAND_ALL_JOINTS_MASK: u32 = (1_u32 << HAND_JOINT_COUNT) - 1;
+
+/// [`HandTrackingHand::flags`] bit: hand is currently tracked by the runtime.
+pub const HAND_FLAG_TRACKED: u8 = 1 << 0;
+
+/// [`HandTrackingHand::flags`] bit: [`HandTrackingHand::pinch_strength`] holds valid values.
+pub const HAND_FLAG_PINCH_VALID: u8 = 1 << 1;
+
+/// Known [`HandTrackingHand::flags`] bits.
+pub const HAND_FLAGS_KNOWN: u8 = HAND_FLAG_TRACKED | HAND_FLAG_PINCH_VALID;
+
+/// Compact wrist-local hand joint pose (14 bytes).
+///
+/// Position is relative to the wrist joint in 0.1 mm increments (`±3.2767 m`);
+/// orientation is wrist-local `xyzw` unit quaternion scaled by `32767`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompactHandJoint {
+    pub rel_pos_tenth_mm: [i16; 3],
+    pub local_orient_q15: [i16; 4],
+}
+
+impl CompactHandJoint {
+    pub const IDENTITY: Self = Self {
+        rel_pos_tenth_mm: [0; 3],
+        local_orient_q15: [0, 0, 0, i16::MAX],
+    };
+
+    /// Quantizes wrist-local position (metres) and orientation (`[x, y, z, w]`).
+    pub fn encode(rel_pos_m: [f32; 3], local_orient_xyzw: [f32; 4]) -> Option<Self> {
+        if !rel_pos_m.iter().all(|v| v.is_finite())
+            || !local_orient_xyzw.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let rel_pos_tenth_mm =
+            rel_pos_m.map(|v| (v * 10_000.0).round().clamp(-32_767.0, 32_767.0) as i16);
+        let norm_sq: f32 = local_orient_xyzw.iter().map(|v| v * v).sum();
+        let q = if norm_sq > 1e-12 {
+            let inv = norm_sq.sqrt().recip();
+            local_orient_xyzw.map(|v| v * inv)
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        let local_orient_q15 = q.map(|v| (v * 32_767.0).round().clamp(-32_767.0, 32_767.0) as i16);
+        Some(Self {
+            rel_pos_tenth_mm,
+            local_orient_q15,
+        })
+    }
+
+    /// Dequantizes to wrist-local `(position_m, orientation_xyzw)` with a normalized quaternion.
+    pub fn decode(self) -> ([f32; 3], [f32; 4]) {
+        let pos = self.rel_pos_tenth_mm.map(|v| f32::from(v) / 10_000.0);
+        let raw_q = self.local_orient_q15.map(|v| f32::from(v) / 32_767.0);
+        let norm_sq: f32 = raw_q.iter().map(|v| v * v).sum();
+        let q = if norm_sq > 1e-12 {
+            let inv = norm_sq.sqrt().recip();
+            raw_q.map(|v| v * inv)
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        (pos, q)
+    }
+}
+
+/// Tracked hand state in OpenXR STAGE space (`wrist_*`) with wrist-local joints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandTrackingHand {
+    pub flags: u8,
+    /// Pinch strength `[index, middle, ring, little]` in `0..=255`.
+    pub pinch_strength: [u8; 4],
+    /// Wrist joint position `[x, y, z]` in STAGE space (metres).
+    pub wrist_position: [f32; 3],
+    /// Wrist joint orientation `[x, y, z, w]` in STAGE space.
+    pub wrist_orientation: [f32; 4],
+    /// Bitmask of valid joints (`0..26`, matching `XrHandJointEXT`).
+    pub valid_joint_mask: u32,
+    pub joints: [CompactHandJoint; HAND_JOINT_COUNT],
+}
+
+impl Default for HandTrackingHand {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            pinch_strength: [0; 4],
+            wrist_position: [0.0; 3],
+            wrist_orientation: [0.0, 0.0, 0.0, 1.0],
+            valid_joint_mask: 0,
+            joints: [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT],
+        }
+    }
+}
+
+impl HandTrackingHand {
+    pub fn is_well_formed(&self) -> bool {
+        if (self.flags & !HAND_FLAGS_KNOWN) != 0 {
+            return false;
+        }
+        if (self.valid_joint_mask & !HAND_ALL_JOINTS_MASK) != 0 {
+            return false;
+        }
+        if !self.wrist_position.iter().all(|v| v.is_finite())
+            || !self.wrist_orientation.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let norm_sq: f32 = self.wrist_orientation.iter().map(|v| v * v).sum();
+        norm_sq.is_finite() && (norm_sq - 1.0).abs() <= 0.02
+    }
+}
+
+/// Latest-state local hand tracking sample (`[left, right]`) produced by OpenXR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandTrackingSnapshot {
+    pub observed_time: TimestampNs,
+    pub pose_time: TimestampNs,
+    pub reference_space_generation: ReferenceSpaceGeneration,
+    pub hands: [Option<HandTrackingHand>; 2],
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PoseComponentState, PoseSample, PoseValidity, ReferenceSpaceGeneration};
@@ -283,5 +407,27 @@ mod tests {
             !sample.is_long_hold(),
             "live angular velocity is not a marker"
         );
+    }
+
+    #[test]
+    fn compact_hand_joint_round_trips_and_hand_validates() {
+        let j =
+            super::CompactHandJoint::encode([0.0425, -0.015, 0.08], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let (pos, q) = j.decode();
+        assert!((pos[0] - 0.0425).abs() < 2e-4);
+        assert!((pos[1] + 0.015).abs() < 2e-4);
+        assert!((pos[2] - 0.08).abs() < 2e-4);
+        assert!((q[3] - 1.0).abs() < 1e-4);
+        assert!(
+            super::CompactHandJoint::encode([f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]).is_none()
+        );
+
+        let mut hand = super::HandTrackingHand::default();
+        assert!(hand.is_well_formed());
+        hand.valid_joint_mask = 1 << 26;
+        assert!(!hand.is_well_formed());
+        hand.valid_joint_mask = super::HAND_ALL_JOINTS_MASK;
+        hand.wrist_orientation = [0.0; 4];
+        assert!(!hand.is_well_formed());
     }
 }

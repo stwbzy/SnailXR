@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 use snail_openxr_client::{DisplayRefresh, OverlayImage};
 use snail_protocol::{SettingId, SettingValue};
 use snail_ui::{
-    Align, Appearance, Canvas, Color, Fonts, FrameOutcome, Panel, Point, PointerInput, Rect,
-    TextStyle, Theme, Weight,
+    Align, Appearance, Canvas, Color, FontCategory, Fonts, FrameOutcome, Panel, Point,
+    PointerInput, Rect, TextStyle, Theme, Weight,
 };
 
 use super::battery::BatterySource;
+use super::clock::LocalTime;
 use super::model::{
     rates, BodyCountdown, ConnectRequest, MenuModel, ScreenActions, StatsSample, StatsView, Tab,
     LANGUAGES,
@@ -38,6 +39,7 @@ use crate::network::VideoHandoff;
 use crate::pairing::{PairingHandle, PairingPhase};
 use crate::remote_settings::{RemoteSettingsHandle, UpdateRefused};
 use crate::settings::{self, AutoConnect, MenuHold, Optics, QuestSettings, WatchSettings};
+use crate::sleep::{SleepOrders, Sleeper};
 
 pub(crate) const PANEL_WIDTH: u32 = 1280;
 pub(crate) const PANEL_HEIGHT: u32 = 800;
@@ -86,6 +88,18 @@ pub(crate) enum MenuEvent {
     Brightness(crate::settings::Brightness),
     /// The UI language selector in Settings changed; propagates hot to XR surfaces.
     Language(snail_ui::Language),
+    /// The controller in use answers a gesture on the «Arpa» menu.
+    Touch(super::arpa::Touch),
+    /// The row in use, for the stroke behind it.
+    ArpaRow(Option<usize>),
+    /// «Drag space» was switched in the menu.
+    SpaceDrag(bool),
+    /// The body source was picked by hand: not worth a notice.
+    BodySource(u8),
+    /// Brightness of sleep mode in percent; `None` gives the user's back.
+    SleepBrightness(Option<u8>),
+    /// The alarm started or stopped ringing: the menu shows it by itself.
+    AlarmRinging(bool),
 }
 
 /// The live state the menu shows and drives. `None` when the network worker
@@ -135,6 +149,8 @@ struct Inbox {
     bubble: Option<Bubble>,
     /// The «Space drag» switch of the Streamers bubble (MB-2), to persist.
     space_drag: Option<bool>,
+    /// Buttons pressed while the «Arpa» menu is open.
+    commands: super::arpa::Commands,
     dirty: bool,
     shutdown: bool,
 }
@@ -260,6 +276,16 @@ impl MenuRenderer {
     /// Shows the screen of `bubble` in the lens.
     pub(crate) fn select_bubble(&self, bubble: Bubble) {
         self.send(|inbox| inbox.bubble = Some(bubble));
+    }
+
+    /// What a button of the controllers does in the «Arpa» menu.
+    pub(crate) fn command(&self, commands: super::arpa::Commands) {
+        self.send(|inbox| {
+            inbox.commands.undo |= commands.undo;
+            inbox.commands.next_color |= commands.next_color;
+            inbox.commands.dismiss |= commands.dismiss;
+            inbox.commands.section = commands.section.or(inbox.commands.section);
+        });
     }
 
     /// Latest atlas of the «Gota» layer only if its revision is greater than
@@ -592,6 +618,7 @@ impl Live {
         }
         self.next_stats = now + STATS_INTERVAL;
         let video = self.links.video.as_ref()?;
+        model.av1_decode_supported = video.av1_available();
         let report = video.report();
         let sample = StatsSample {
             at_seconds,
@@ -606,10 +633,13 @@ impl Live {
         let milliseconds = |nanoseconds: i64| nanoseconds as f32 / 1e6;
         let stats = StatsView {
             resolution,
-            codec: resolution.map(|_| match video.negotiated_codec() {
-                snail_codec::VideoCodec::Avc => "H.264",
-                snail_codec::VideoCodec::Hevc => "HEVC",
-            }),
+            codec: resolution
+                .and(video.negotiated_codec())
+                .map(|codec| match codec {
+                    snail_codec::VideoCodec::Avc => "H.264",
+                    snail_codec::VideoCodec::Hevc => "HEVC",
+                    snail_codec::VideoCodec::Av1 => "AV1",
+                }),
             frames_per_second: frames_per_second.filter(|_| resolution.is_some()),
             latency_ms: report
                 .e2e_latency
@@ -623,9 +653,22 @@ impl Live {
             model
                 .latency_history
                 .push(p50.filter(|_| stats.resolution.is_some()));
+            if let Some(arpa) = model.arpa.as_mut() {
+                arpa.sample(&stats);
+            }
         }
         Some(std::mem::replace(&mut model.stats, stats))
     }
+}
+
+/// How long to wait before asking a PC again for what it did not do.
+const NIGHT_RETRY: Duration = Duration::from_secs(5);
+
+/// Sleep mode on the menu thread.
+struct Night {
+    sleeper: Sleeper,
+    orders: SleepOrders,
+    ask_pc_after: Option<Instant>,
 }
 
 /// What the menu's repaints cost, logged every [`PAINT_LOG_INTERVAL`]
@@ -692,9 +735,16 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.connect.remembered_id = settings.server_id;
     model.connect.target = setup.links.as_ref().and_then(|links| links.target.get().1);
     model.desktop.layout = settings.desktop.layout();
-    model.set_appearance(settings.appearance);
+    model.set_appearance(shown_appearance(settings));
     model.reduce_motion = settings.reduce_motion;
+    model.haptics = settings.menu_haptics;
+    model.space_drag = settings.space_drag;
+    if settings.menu == settings::MenuKind::Arpa {
+        model.arpa = Some(Box::default());
+    }
     model.brightness = settings.brightness.percent();
+    model.sleep = settings.sleep;
+    model.night.wall = LocalTime::now().wall_clock();
     model.with_watch(settings.watch)
 }
 
@@ -883,6 +933,11 @@ impl Effects<'_> {
             // Saved once the trigger dragging the slider is released.
             model.brightness_unsaved = true;
         }
+        if actions.sleep_changed {
+            self.settings.sleep = model.sleep;
+            // Like the brightness: saved once the trigger is let go.
+            model.sleep_unsaved = true;
+        }
         if actions.body_cancel {
             model.body_countdown = None;
         } else if actions.body_calibrate && model.body_countdown.is_none() {
@@ -890,6 +945,27 @@ impl Effects<'_> {
         }
         if let Some(request) = actions.body_request {
             self.request_body(model, request);
+        }
+        if let Some(request) = actions.tracking {
+            self.request_tracking(model, request);
+        }
+        if actions.save_clip {
+            self.save_clip(model);
+        }
+        if let Some(source) = actions.source_picked {
+            let _ = self.events.send(MenuEvent::BodySource(source));
+        }
+        if let Some(touch) = actions.touch.filter(|_| model.haptics) {
+            let _ = self.events.send(MenuEvent::Touch(touch));
+        }
+        if actions.haptics_changed {
+            self.settings.menu_haptics = model.haptics;
+            save = true;
+        }
+        if actions.space_drag_changed {
+            self.settings.space_drag = model.space_drag;
+            let _ = self.events.send(MenuEvent::SpaceDrag(model.space_drag));
+            save = true;
         }
         if actions.hold_changed {
             self.settings.menu_hold = model.menu_hold();
@@ -914,6 +990,11 @@ impl Effects<'_> {
     /// Saves the brightness once the trigger dragging its slider is
     /// released, instead of writing the file on every step.
     fn save_brightness(&mut self, model: &mut MenuModel, trigger_held: bool) {
+        if model.sleep_unsaved && !trigger_held {
+            model.sleep_unsaved = false;
+            log::info!("SnailXR menu: sleep mode {:?}", self.settings.sleep);
+            self.save();
+        }
         if model.brightness_unsaved && !trigger_held {
             model.brightness_unsaved = false;
             log::info!(
@@ -921,6 +1002,46 @@ impl Effects<'_> {
                 self.settings.brightness.percent()
             );
             self.save();
+        }
+    }
+
+    /// Puts the night into effect: the XR loop dims and shows the alarm, and
+    /// the PC slows the game down.
+    fn follow_night(&self, model: &mut MenuModel, night: &mut Night, orders: SleepOrders) {
+        if night.orders.brightness_percent != orders.brightness_percent {
+            let _ = self
+                .events
+                .send(MenuEvent::SleepBrightness(orders.brightness_percent));
+        }
+        if night.orders.ringing != orders.ringing {
+            let _ = self.events.send(MenuEvent::AlarmRinging(orders.ringing));
+        }
+        if night.orders != orders {
+            night.ask_pc_after = None;
+        }
+        night.orders = orders;
+        self.ask_pc_for_the_night(model, night, Instant::now());
+    }
+
+    /// Asks the PC for the scale and the cap it does not have yet. The PC
+    /// forgets them with the session, so this is what puts them back when it
+    /// returns in the middle of the night.
+    fn ask_pc_for_the_night(&self, model: &mut MenuModel, night: &mut Night, now: Instant) {
+        if night.ask_pc_after.is_some_and(|after| now < after) {
+            return;
+        }
+        let orders = night.orders;
+        let wanted = [
+            (SettingId::SLEEP_SCALE_PERCENT, orders.scale_percent),
+            (SettingId::SLEEP_FPS_CAP, orders.fps_cap),
+        ];
+        for (id, value) in wanted {
+            let value = SettingValue::U32(value);
+            if model.remote.value(id).is_some_and(|now| now != value) {
+                model.remote.edit(id, value);
+                // A PC that refuses is not asked all night long.
+                night.ask_pc_after = Some(now + NIGHT_RETRY);
+            }
         }
     }
 
@@ -934,6 +1055,35 @@ impl Effects<'_> {
             Err(refused) => log::warn!("SnailXR menu: body {request:?} not sent: {refused:?}"),
         }
         // Show the request as in flight right away.
+        model.remote.settings = links.remote.snapshot();
+    }
+
+    /// Asks something of the PC's trackers (protocol v0.17).
+    fn request_tracking(&self, model: &mut MenuModel, request: snail_protocol::TrackingRequest) {
+        let Some(links) = self.links else {
+            return;
+        };
+        match links.remote.request_tracking(request) {
+            Ok(()) => log::info!("SnailXR menu: tracking {request:?}"),
+            Err(refused) => log::warn!("SnailXR menu: tracking {request:?} not sent: {refused:?}"),
+        }
+        model.remote.settings = links.remote.snapshot();
+    }
+
+    /// Saves the last moments of play on the PC.
+    fn save_clip(&self, model: &mut MenuModel) {
+        let Some(links) = self.links else {
+            return;
+        };
+        match links.remote.request_clip_save() {
+            Ok(request) => {
+                if let Some(arpa) = model.arpa.as_mut() {
+                    arpa.clip_request = Some(request);
+                }
+                log::info!("SnailXR menu: clip requested");
+            }
+            Err(refused) => log::warn!("SnailXR menu: clip not requested: {refused:?}"),
+        }
         model.remote.settings = links.remote.snapshot();
     }
 
@@ -1001,10 +1151,28 @@ impl Effects<'_> {
     }
 }
 
+/// The saved appearance as the menu shows it: «Arpa» has no light ones. The
+/// file keeps what it says until another one is picked.
+pub(crate) fn shown_appearance(settings: &QuestSettings) -> Appearance {
+    match settings.menu {
+        settings::MenuKind::Arpa => settings.appearance.in_arpa(),
+        settings::MenuKind::Rocio => settings.appearance,
+    }
+}
+
+/// Size of the panel of `menu` in pixels.
+pub(crate) const fn panel_size(menu: settings::MenuKind) -> (u32, u32) {
+    match menu {
+        settings::MenuKind::Arpa => super::arpa::PANEL_PX,
+        settings::MenuKind::Rocio => (PANEL_WIDTH, PANEL_HEIGHT),
+    }
+}
+
 fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
-    let mut appearance = setup.settings.appearance;
+    let mut appearance = shown_appearance(&setup.settings);
+    let (panel_width, panel_height) = panel_size(setup.settings.menu);
     let (mut panel, mut ring, mut atlas_fonts, mut keyboard) = match (
-        Panel::with_appearance(PANEL_WIDTH, PANEL_HEIGHT, appearance),
+        Panel::with_appearance(panel_width, panel_height, appearance),
         RingPainter::new(),
         Fonts::with_set(appearance.font_category().set()),
         super::keyboard::KeyboardPainter::new(appearance),
@@ -1019,6 +1187,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
     };
     let mut model = initial_model(&setup);
+    if model.arpa.is_some() {
+        // One voice for the whole menu, whatever the color.
+        if let Err(error) = panel.set_font_category(FontCategory::Console) {
+            log::error!("SnailXR menu keeps its fonts: {error}");
+        }
+        panel.set_region_repaint(true);
+    }
+    let mut arpa_row = None;
     let mut settings = setup.settings;
     let mut live = setup.links.clone().map(Live::new);
     panel.set_language(model.ui_language());
@@ -1100,6 +1276,11 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             .toolbar_atlas_revision
             .store(toolbar_atlas_revision, Ordering::Release);
     }
+    let mut night = Night {
+        sleeper: Sleeper::new(&settings.sleep),
+        orders: SleepOrders::default(),
+        ask_pc_after: None,
+    };
     // The first image is painted right away so the menu opens instantly.
     let mut paint_hidden = true;
     let mut was_visible = false;
@@ -1121,6 +1302,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             layout_rocio,
             bubble,
             space_drag,
+            commands,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -1144,6 +1326,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 if inbox.dirty
                     || stats_due
                     || countdown_due
+                    || night.sleeper.due(Instant::now())
                     || live.as_ref().is_some_and(Live::moved)
                 {
                     break;
@@ -1158,7 +1341,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                         .0;
                     break;
                 }
-                inbox = if live.is_some() {
+                inbox = if live.is_some() || night.sleeper.awaited() {
                     shared
                         .wake
                         .wait_timeout(inbox, STATUS_POLL)
@@ -1191,6 +1374,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.rocio.take(),
                 inbox.bubble.take(),
                 inbox.space_drag.take(),
+                std::mem::take(&mut inbox.commands),
             )
         };
 
@@ -1290,6 +1474,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         if let Some(on) = space_drag.filter(|on| *on != effects.settings.space_drag) {
             effects.settings.space_drag = on;
+            model.space_drag = on;
             log::info!("SnailXR menu: space drag {}", if on { "on" } else { "off" });
             effects.save();
         }
@@ -1306,7 +1491,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 // Only the open Stats page shows these; when it is in
                 // view, repaint just what changed (Pulso's wave moves on
                 // every sample).
-                let regions = (visible && !model_changed)
+                let regions = (visible && !model_changed && model.arpa.is_none())
                     .then(|| {
                         let bounds = panel.canvas().bounds();
                         screen::stats_live_regions(panel.theme(), bounds, &model, &before)
@@ -1329,6 +1514,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             }
         }
         model_changed |= effects.tick_body_countdown(&mut model);
+        model.night.wall = LocalTime::now().wall_clock();
+        if night.sleeper.due(Instant::now()) {
+            let wall = model.night.wall;
+            let orders = night.sleeper.tick(Instant::now(), wall, &mut model.night);
+            effects.follow_night(&mut model, &mut night, orders);
+        } else {
+            effects.ask_pc_for_the_night(&mut model, &mut night, Instant::now());
+        }
         model_changed |= effects.flush_edits(&mut model, last_pointer.primary);
         effects.save_brightness(&mut model, last_pointer.primary);
         if let Some(rocio) = layout_rocio.filter(|rocio| *rocio != model.rocio) {
@@ -1341,6 +1534,15 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         if was_visible && !visible {
             panel.cancel_fade();
+        }
+        if let Some(arpa) = model.arpa.as_mut() {
+            if visible && !was_visible {
+                arpa.opened();
+            }
+            if commands.any() {
+                arpa.commands = commands;
+                paint_hidden = true;
+            }
         }
         was_visible = visible;
         if let Some(bubble) = bubble {
@@ -1380,7 +1582,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 paint_hidden = true;
             }
         }
-        if model_changed {
+        // «Arpa» finds by itself what changed.
+        if model_changed && model.arpa.is_none() {
             panel.invalidate();
         }
 
@@ -1489,6 +1692,30 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 }
             }
             let relabel = effects.apply(&mut model, actions);
+            let (now, wall) = (Instant::now(), model.night.wall);
+            let night_changed = actions.sleep_changed
+                || actions.sleep_toggle
+                || actions.alarm_snooze
+                || actions.alarm_dismiss
+                || actions.alarm_test;
+            if night_changed {
+                let sleeper = &mut night.sleeper;
+                sleeper.configure(&model.sleep, now, wall);
+                if actions.sleep_toggle {
+                    sleeper.toggle(now, wall, model.brightness);
+                }
+                if actions.alarm_snooze {
+                    sleeper.snooze(now);
+                }
+                if actions.alarm_dismiss {
+                    sleeper.dismiss(now);
+                }
+                if actions.alarm_test {
+                    sleeper.test_sound(now);
+                }
+                let orders = sleeper.tick(now, wall, &mut model.night);
+                effects.follow_night(&mut model, &mut night, orders);
+            }
             let external_change = actions.connect.is_some()
                 || actions.disconnect
                 || actions.pairing.is_some()
@@ -1496,7 +1723,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 || (actions.tab_changed && model.current_tab() == Tab::Stats)
                 || actions.body_calibrate
                 || actions.body_cancel
-                || actions.body_request.is_some();
+                || actions.body_request.is_some()
+                || night_changed;
             let follow_up =
                 relabel || actions.appearance_changed || external_change || actions.tab_changed;
             if relabel {
@@ -1554,7 +1782,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 }
             }
             if follow_up {
-                if external_change {
+                if external_change && model.arpa.is_none() {
                     panel.invalidate();
                 }
                 // Show the effect of the action (new language, new target…).
@@ -1568,7 +1796,9 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             }
         }
         if effects.flush_edits(&mut model, last_pointer.primary) {
-            panel.invalidate();
+            if model.arpa.is_none() {
+                panel.invalidate();
+            }
             let started = Instant::now();
             panel.set_time(clock.elapsed().as_secs_f64());
             let outcome = panel.frame(last_pointer, |ui| {
@@ -1578,6 +1808,13 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             repainted |= outcome.repainted;
         }
         effects.save_brightness(&mut model, last_pointer.primary);
+        if let Some(arpa) = &model.arpa {
+            let row = arpa.row_in_use();
+            if arpa_row != Some(row) {
+                arpa_row = Some(row);
+                let _ = events.send(MenuEvent::ArpaRow(row));
+            }
+        }
         if repainted {
             let previous = lock(&shared.outbox).panel.take();
             panel_revision += 1;
@@ -1747,6 +1984,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// The PC slows down with the night, gets it again when it comes back in
+    /// the middle of it, and is left as it was.
+    #[test]
+    fn the_night_is_asked_of_the_pc_until_it_has_it() {
+        use crate::remote_settings::Outgoing;
+        use snail_protocol::{
+            Message, Sequence, SettingApply, SettingDescriptor, SettingRange, SettingsSnapshot,
+            WireList,
+        };
+        let remote = RemoteSettingsHandle::default();
+        let links = MenuLinks {
+            connection: ConnectionStatusHandle::new(None),
+            remote: remote.clone(),
+            target: ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: None,
+            overlay_ex: None,
+            pairing: None,
+        };
+        let mut live = Live::new(links.clone());
+        let mut model = MenuModel::default();
+        let (sender, events) = mpsc::channel();
+        let mut settings = QuestSettings::default();
+        let mut effects = Effects {
+            events: &sender,
+            links: Some(&links),
+            settings: &mut settings,
+            settings_dir: None,
+        };
+        let says = |revision: u32, scale: u32, cap: u32| {
+            let one = |id, value, maximum| SettingDescriptor {
+                id,
+                value: SettingValue::U32(value),
+                range: SettingRange::U32 {
+                    minimum: 0,
+                    maximum,
+                    step: 1,
+                },
+                apply: SettingApply::Live,
+            };
+            let list = [
+                one(SettingId::SLEEP_SCALE_PERCENT, scale, 100),
+                one(SettingId::SLEEP_FPS_CAP, cap, 144),
+            ];
+            remote.receive(&Message::SettingsSnapshot(SettingsSnapshot {
+                sequence: Sequence::new(revision),
+                revision,
+                settings: WireList::new(&list),
+            }));
+        };
+        let mut sequence = 0;
+        let mut asked = |effects: &mut Effects<'_>, model: &mut MenuModel| {
+            effects.flush_edits(model, false);
+            sequence += 1;
+            match remote.take_outgoing(Sequence::new(sequence)) {
+                Some(Outgoing::Update { changes, .. }) => changes
+                    .iter()
+                    .map(|change| (change.id.get(), change.value))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }
+        };
+        let mut night = Night {
+            sleeper: Sleeper::new(&effects.settings.sleep),
+            orders: SleepOrders::default(),
+            ask_pc_after: None,
+        };
+        let asleep = SleepOrders {
+            brightness_percent: Some(10),
+            scale_percent: 30,
+            fps_cap: 24,
+            ringing: false,
+        };
+        let wanted = vec![(41, SettingValue::U32(30)), (42, SettingValue::U32(24))];
+
+        // Without a PC the headset dims all the same.
+        effects.follow_night(&mut model, &mut night, asleep);
+        assert_eq!(events.try_recv(), Ok(MenuEvent::SleepBrightness(Some(10))));
+        assert!(events.try_recv().is_err());
+        assert!(asked(&mut effects, &mut model).is_empty());
+
+        // It connects in the middle of the night.
+        remote.begin_session(true);
+        let _ = remote.take_outgoing(Sequence::new(900));
+        says(1, 0, 0);
+        live.refresh(&mut model);
+        let now = Instant::now();
+        effects.ask_pc_for_the_night(&mut model, &mut night, now);
+        assert_eq!(asked(&mut effects, &mut model), wanted);
+        remote.end_session();
+        // The session falls: the PC forgot it and is asked again.
+        remote.begin_session(true);
+        let _ = remote.take_outgoing(Sequence::new(901));
+        says(5, 0, 0);
+        live.refresh(&mut model);
+        effects.ask_pc_for_the_night(&mut model, &mut night, now);
+        assert!(
+            asked(&mut effects, &mut model).is_empty(),
+            "not all the time"
+        );
+        effects.ask_pc_for_the_night(&mut model, &mut night, now + NIGHT_RETRY);
+        assert_eq!(asked(&mut effects, &mut model), wanted);
+        remote.end_session();
+        remote.begin_session(true);
+        let _ = remote.take_outgoing(Sequence::new(902));
+        says(6, 30, 24);
+        live.refresh(&mut model);
+        effects.ask_pc_for_the_night(&mut model, &mut night, now + NIGHT_RETRY * 3);
+        assert!(asked(&mut effects, &mut model).is_empty(), "it has it");
+
+        // The alarm: at once, without waiting for the next try.
+        let ringing = SleepOrders {
+            brightness_percent: Some(12),
+            ringing: true,
+            ..SleepOrders::default()
+        };
+        effects.follow_night(&mut model, &mut night, ringing);
+        assert_eq!(events.try_recv(), Ok(MenuEvent::SleepBrightness(Some(12))));
+        assert_eq!(events.try_recv(), Ok(MenuEvent::AlarmRinging(true)));
+        let back = vec![(41, SettingValue::U32(0)), (42, SettingValue::U32(0))];
+        assert_eq!(asked(&mut effects, &mut model), back);
+    }
+
+    /// The thread itself: sleep on its page, dim and wake up.
+    #[test]
+    fn arpa_thread_sleeps_and_wakes_up() {
+        use crate::menu::arpa::{self, Commands, Section};
+        let renderer = MenuRenderer::spawn(RendererSetup {
+            settings: QuestSettings::default(),
+            settings_dir: None,
+            links: None,
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+        wait_for(|| renderer.panel_image());
+        renderer.set_visible(true);
+        renderer.command(Commands {
+            section: Some(Section::Settings),
+            ..Commands::default()
+        });
+        let click = |point: Point| {
+            for primary in [false, true, false] {
+                renderer.send_pointer(PointerInput {
+                    position: Some(point),
+                    primary,
+                    scroll: 0.0,
+                });
+            }
+        };
+        click(arpa::sleep_page());
+        click(arpa::minus_of_row(0));
+        let brightness = || {
+            wait_for(|| match renderer.try_event() {
+                Some(MenuEvent::SleepBrightness(brightness)) => Some(brightness),
+                _ => None,
+            })
+        };
+        assert_eq!(brightness(), Some(100));
+        // It goes on by itself, with the menu closed and nobody touching.
+        renderer.set_visible(false);
+        assert!(brightness().is_some_and(|percent| percent < 100));
+        renderer.set_visible(true);
+        click(arpa::minus_of_row(0));
+        wait_for(|| brightness().is_none().then_some(()));
+    }
+
     #[test]
     fn effects_count_down_then_request_the_body_calibration() {
         use snail_protocol::{BodyRequest, Sequence};
@@ -1869,7 +2274,7 @@ mod tests {
         let reset = Point::new(1026.0, 260.0);
 
         let renderer = MenuRenderer::spawn(RendererSetup {
-            settings: QuestSettings::default(),
+            settings: QuestSettings::with_rocio(),
             settings_dir: Some(directory.clone()),
             links: None,
             open_at_start: false,
@@ -2044,12 +2449,90 @@ mod tests {
     }
 
     #[test]
+    fn arpa_thread_edits_undoes_and_saves() {
+        use crate::menu::arpa::{self, Commands, Section, Touch};
+        let directory = std::env::temp_dir().join(format!("snailxr-arpa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings = QuestSettings {
+            // Saved by the menu before: kept until another is picked.
+            appearance: Appearance::PinkBubblegum,
+            ..QuestSettings::default()
+        };
+        let renderer = MenuRenderer::spawn(RendererSetup {
+            settings,
+            settings_dir: Some(directory.clone()),
+            links: None,
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+        let first = wait_for(|| renderer.panel_image());
+        assert_eq!((first.width, first.height), arpa::PANEL_PX);
+        assert_eq!(
+            wait_for(|| renderer.try_event()),
+            MenuEvent::ArpaRow(Some(0))
+        );
+        renderer.set_visible(true);
+        renderer.command(Commands {
+            section: Some(Section::Settings),
+            ..Commands::default()
+        });
+        // The first row of Settings is how long B is held: one step down with
+        // `−`.
+        let click = |point: Point| {
+            for primary in [false, true, false] {
+                renderer.send_pointer(PointerInput {
+                    position: Some(point),
+                    primary,
+                    scroll: 0.0,
+                });
+            }
+        };
+        let saved = |check: &dyn Fn(&QuestSettings) -> bool| {
+            wait_for(|| {
+                let loaded = settings::load_settings(&directory).ok()?.parsed.settings;
+                check(&loaded).then_some(loaded)
+            })
+        };
+        click(arpa::minus_of_row(0));
+        let event = wait_for(|| match renderer.try_event() {
+            Some(MenuEvent::HoldChanged(hold)) => Some(hold.seconds()),
+            _ => None,
+        });
+        assert_eq!(event, 2.5);
+        let file = saved(&|settings| settings.menu_hold.seconds() == 2.5);
+        assert_eq!(file.appearance, Appearance::PinkBubblegum);
+        renderer.command(Commands {
+            undo: true,
+            ..Commands::default()
+        });
+        saved(&|settings| settings.menu_hold.seconds() == 3.0);
+        renderer.command(Commands {
+            next_color: true,
+            ..Commands::default()
+        });
+        // Pink shows as red here, and the next one is silver.
+        let file = saved(&|settings| settings.appearance != Appearance::PinkBubblegum);
+        assert_eq!(file.appearance, Appearance::Plata);
+        let mut felt = Vec::new();
+        while let Some(event) = renderer.try_event() {
+            if let MenuEvent::Touch(touch) = event {
+                felt.push(touch);
+            }
+        }
+        assert!(felt.contains(&Touch::Back), "{felt:?}");
+        drop(renderer);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn thread_prerenders_reacts_and_saves_preferences() {
         let directory = std::env::temp_dir().join(format!("snailxr-menu-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let renderer = MenuRenderer::spawn(RendererSetup {
-            settings: QuestSettings::default(),
+            settings: QuestSettings::with_rocio(),
             settings_dir: Some(directory.clone()),
             links: None,
             open_at_start: false,

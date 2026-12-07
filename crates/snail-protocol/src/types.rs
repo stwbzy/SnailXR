@@ -102,6 +102,11 @@ impl CodecId {
     pub const AVC: Self = Self(1);
     /// ISO/IEC 23008-2 High Efficiency Video Coding wire identifier.
     pub const HEVC: Self = Self(2);
+    /// AOMedia Video 1 wire identifier.
+    ///
+    /// Access units are low-overhead OBU temporal units (no Annex B start codes, no
+    /// access-unit delimiter): see `WIRE_FORMAT.md`.
+    pub const AV1: Self = Self(3);
     /// Opaque deterministic bytes used only by SnailXR transport laboratories.
     ///
     /// This ID never advertises a decodable production bitstream and must not
@@ -249,6 +254,9 @@ impl CapabilityFlags {
     /// (`VrNotification`), VRChat OSC chatbox text (`ChatboxText`), and
     /// desktop layer status/fallback (`DesktopLayerStatus`) (`v0.15`).
     pub const OVERLAY_EX_V1: Self = Self(1 << 19);
+
+    /// Endpoint exchanges `HandTracking` (`XR_EXT_hand_tracking` joints, `v0.18`).
+    pub const HAND_TRACKING_V1: Self = Self(1 << 21);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
@@ -635,6 +643,20 @@ mod tests {
 
         assert!(codecs.contains(first));
         assert!(codecs.contains(last));
+    }
+
+    #[test]
+    fn av1_has_its_own_wire_id_and_set_bit() {
+        assert_eq!(CodecId::AV1.get(), 3);
+        assert_eq!(CodecId::new(3), Some(CodecId::AV1));
+        let set = CodecSet::EMPTY.with(CodecId::AV1);
+        assert_eq!(set.bits(), 0b100);
+        assert!(set.contains(CodecId::AV1));
+        assert!(!set.contains(CodecId::AVC));
+        assert!(!set.contains(CodecId::HEVC));
+        // A peer that predates AV1 only sees an unknown optional bit and never selects it.
+        let legacy = CodecSet::EMPTY.with(CodecId::AVC).with(CodecId::HEVC);
+        assert!(legacy.intersection(set).is_empty());
     }
 
     #[test]

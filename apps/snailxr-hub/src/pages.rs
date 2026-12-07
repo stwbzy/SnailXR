@@ -37,6 +37,12 @@ pub enum Action {
     SkipPermits,
     /// Run the PC checks again.
     Recheck,
+    /// Start with the session (`true`) or no longer (`false`).
+    Autostart(bool),
+    /// Disable the older install's units that would start a second server.
+    AutostartFix,
+    /// Put the line for the window manager's configuration on the clipboard.
+    CopyAutostart(String),
     /// Prepare the administrator steps.
     PrepareScript,
     /// Put the administrator command on the clipboard.
@@ -57,7 +63,12 @@ pub enum Action {
 const RATES: [u32; 4] = [72, 80, 90, 120];
 /// Largest bitrate the server takes, in Mbps.
 const MOST_MBPS: f32 = 100.0;
-const CODECS: [(&str, &str); 3] = [("auto", "Auto"), ("hevc", "HEVC"), ("avc", "H.264")];
+const CODECS: [(&str, &str); 4] = [
+    ("auto", "Auto"),
+    ("hevc", "HEVC"),
+    ("avc", "H.264"),
+    ("av1", "AV1"),
+];
 
 /// Draws the page on screen.
 pub fn build(
@@ -347,6 +358,8 @@ fn codec_name(codec: &str) -> &str {
         "HEVC"
     } else if lower.contains("avc") || lower.contains("264") {
         "H.264"
+    } else if lower.contains("av1") || lower.contains("av01") {
+        "AV1"
     } else {
         codec
     }
@@ -508,7 +521,7 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
     let h = if perla { WIDE_ROW } else { ROW };
     if perla {
         // Shorter than the place it has: in the middle, beside the drop.
-        page.y = (layout.frame.h * 0.53 - 236.0).max(page.y);
+        page.y = (layout.frame.h * 0.53 - 252.0).max(page.y);
     }
     let mut head = Rect::new(page.x, page.y, page.w, 32.0);
     let title = t(
@@ -646,6 +659,20 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
     if kit.switch("background", cell(0, 1), closing, model.background_on_close) {
         model.background_on_close = !model.background_on_close;
         actions.push(Action::SaveSettings);
+    }
+    let hands_on = model.setting("hand_tracking") != Some("off");
+    if kit.switch(
+        "hand_tracking",
+        cell(0, 2),
+        t(l, "Hand tracking", "Seguimiento de manos"),
+        hands_on,
+    ) {
+        set(
+            model,
+            "hand_tracking",
+            if hands_on { "off" } else { "on" },
+            actions,
+        );
     }
 }
 
@@ -947,26 +974,148 @@ fn log(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: 
 
 // ------------------------------------------------------------------ this PC
 
-/// A card that says what is wrong and has the button that fixes it, at the top of `area`.
+/// A card that says what is wrong and has the button that fixes it, at `(x, *y)` with width `w`.
+/// It grows with its text and advances `*y`.
+#[allow(clippy::too_many_arguments)]
 fn offer(
     kit: &mut Kit<'_>,
-    area: &mut Rect,
+    x: f32,
+    w: f32,
+    y: &mut f32,
     name: &str,
     text: &str,
     label: &str,
+    width_label: &str,
     enabled: bool,
 ) -> bool {
-    let card = area.take_top(66.0);
-    area.take_top(10.0);
+    let bw = kit.button_width(width_label, 42.0).max(130.0);
+    let h = kit.height(text, BODY, w - 36.0 - bw - 16.0);
+    let card_h = (h + 28.0).max(66.0);
+    let card = Rect::new(x, *y, w, card_h);
+    *y += card_h + 10.0;
     kit.card(card, 20.0);
-    let mut card = card.inset_xy(18.0, 12.0);
-    let w = kit.button_width(label, 42.0).max(130.0);
-    let clicked = kit.button(name, card.take_right(w), label, Button::Go, enabled);
-    card.take_right(16.0);
-    let h = kit.height(text, BODY, card.w);
-    let at = Rect::new(card.x, card.y + (card.h - h) * 0.5, card.w, 0.0);
+    let mut inner = card.inset_xy(18.0, 12.0);
+    let button = inner.take_right(bw);
+    let button = Rect::new(button.x, inner.y + (inner.h - 42.0) * 0.5, button.w, 42.0);
+    let clicked = kit.button(name, button, label, Button::Go, enabled);
+    inner.take_right(16.0);
+    let at = Rect::new(inner.x, inner.y + (inner.h - h) * 0.5, inner.w, 0.0);
     kit.words(at, 0.0, text, BODY, kit.inks.ink);
     clicked
+}
+
+/// "Start with the PC": the switch, how it is done here, and what stands in the way.
+fn autostart(
+    kit: &mut Kit<'_>,
+    model: &mut Model,
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) {
+    use snail_hub_core::autostart::Method;
+    let l = model.language;
+    let Some(status) = model.autostart.clone() else {
+        return;
+    };
+    let name = t(l, "Start with the PC", "Iniciar con el PC");
+    let row = Rect::new(x, *y, w, 42.0);
+    *y += 42.0;
+    if status.method == Method::Manual {
+        // Nothing the app can set up: the line to add, with its place.
+        kit.line(row, 0.0, name, BODY, kit.inks.ink);
+        *y += 6.0;
+        let mut text = t(
+            l,
+            "This desktop starts nothing by itself. Add to your configuration:",
+            "Este escritorio no inicia nada por sí solo. Añade a tu configuración:",
+        )
+        .to_owned();
+        for line in &status.manual {
+            let place = line.file.as_deref().unwrap_or_else(|| {
+                t(
+                    l,
+                    "your session's startup script",
+                    "el script de inicio de tu sesión",
+                )
+            });
+            text += &format!("\n{place}\n{}", line.line);
+        }
+        let width_label = t(l, "Copy the line", "Copiar la línea");
+        let label = if model.just_copied(Copied::Autostart, now) {
+            t(l, "Copied", "Copiada")
+        } else {
+            width_label
+        };
+        if offer(
+            kit,
+            x,
+            w,
+            y,
+            "copy-autostart",
+            &text,
+            label,
+            width_label,
+            true,
+        ) {
+            if let Some(first) = status.manual.first() {
+                actions.push(Action::CopyAutostart(first.line.clone()));
+            }
+        }
+        return;
+    }
+    let note = if !status.installed {
+        t(
+            l,
+            "Finish the setup first.",
+            "Termina primero la instalación.",
+        )
+    } else if status.foreign {
+        t(
+            l,
+            "A file of another program is in the way.",
+            "Un archivo de otro programa estorba.",
+        )
+    } else {
+        match status.method {
+            Method::Systemd => t(
+                l,
+                "Starts when you log in, as a user service.",
+                "Se inicia al entrar, como servicio de usuario.",
+            ),
+            Method::Xdg => t(
+                l,
+                "Starts when you log in, with your desktop.",
+                "Se inicia al entrar, con tu escritorio.",
+            ),
+            Method::Manual => "",
+        }
+    };
+    if status.installed && !status.foreign {
+        if kit.switch("autostart", row, name, status.enabled) {
+            if let Some(shown) = model.autostart.as_mut() {
+                shown.enabled = !status.enabled;
+            }
+            actions.push(Action::Autostart(!status.enabled));
+        }
+    } else {
+        kit.line(row, 0.0, name, BODY, kit.inks.dim);
+    }
+    let under = Rect::new(x, *y - 2.0, w - 70.0, 0.0);
+    let h = kit.words(under, 0.0, note, SMALL, kit.inks.dim);
+    *y += h + 12.0;
+    if !status.conflicts.is_empty() {
+        let text = t(
+            l,
+            "The older install also starts a server at login: two would fight for the same port.",
+            "La instalación anterior también inicia un servidor al entrar: dos pelearían por el mismo puerto.",
+        );
+        let label = t(l, "Turn it off", "Desactivarla");
+        if offer(kit, x, w, y, "autostart-fix", text, label, label, true) {
+            actions.push(Action::AutostartFix);
+        }
+    }
 }
 
 fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &mut Vec<Action>) {
@@ -997,7 +1146,7 @@ fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &
     area.take_bottom(12.0);
     kit.rule(foot.x, foot.y, foot.w);
     foot.take_top(14.0);
-    let names = Appearance::ALL.map(Appearance::name);
+    let names = Appearance::CLASSIC.map(Appearance::name);
     if let Some(look) = kit.looks(foot.take_top(84.0), &names, model.appearance) {
         model.appearance = look;
         actions.push(Action::SaveSettings);
@@ -1032,70 +1181,73 @@ fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &
         actions.push(Action::SaveSettings);
     }
 
-    // The checks, what needs attention first.
-    let Some(report) = model.report.clone() else {
-        kit.rule(area.x, area.y, area.w);
-        let at = Rect::new(area.x, area.y + 24.0, area.w, 0.0);
-        kit.words(
-            at,
-            0.0,
-            t(l, "Checking…", "Comprobando…"),
-            BODY,
-            kit.inks.dim,
-        );
-        return;
-    };
-    if model.taken() {
-        let text = t(
-            l,
-            "Steam VR games open with another program.",
-            "Los juegos de VR de Steam se abren con otro programa.",
-        );
-        let label = t(l, "Use SnailXR", "Usar SnailXR");
-        if offer(kit, &mut area, "register", text, label, true) {
-            actions.push(Action::Register);
-        }
-    }
-    let installed = model.setup == Setup::Done;
-    if installed && selection_for(&report) != Selection::default() {
-        let text = match &model.script {
-            Some(Err(error)) => says::reason(l, error),
-            _ => t(
-                l,
-                "One command, run once, gives the missing permissions.",
-                "Una sola orden, una sola vez, da los permisos que faltan.",
-            )
-            .to_owned(),
-        };
-        let label = t(l, "See the command", "Ver la orden");
-        let ready = matches!(model.script, Some(Ok(_)));
-        if offer(kit, &mut area, "see-script", &text, label, ready) {
-            model.reading_script = true;
-        }
-    }
-    let mut checks: Vec<_> = report
-        .checks
-        .iter()
-        .filter(|c| says::worth_showing(c))
-        .collect();
-    checks.sort_by_key(|c| match c.status {
-        Status::Fail => 0,
-        Status::Warn => 1,
-        Status::Note | Status::Ok => 2,
-    });
     kit.scroller("checks", area, false, |kit, inside| {
+        let (x, w) = (inside.x, inside.w);
         let mut y = inside.y;
+        autostart(kit, model, x, w, &mut y, now, actions);
+
+        // The checks, what needs attention first.
+        let Some(report) = model.report.clone() else {
+            kit.rule(x, y, w);
+            let at = Rect::new(x, y + 24.0, w, 0.0);
+            let ch = kit.words(
+                at,
+                0.0,
+                t(l, "Checking…", "Comprobando…"),
+                BODY,
+                kit.inks.dim,
+            );
+            return y + 24.0 + ch;
+        };
+        if model.taken() {
+            let text = t(
+                l,
+                "Steam VR games open with another program.",
+                "Los juegos de VR de Steam se abren con otro programa.",
+            );
+            let label = t(l, "Use SnailXR", "Usar SnailXR");
+            if offer(kit, x, w, &mut y, "register", text, label, label, true) {
+                actions.push(Action::Register);
+            }
+        }
+        let installed = model.setup == Setup::Done;
+        if installed && selection_for(&report) != Selection::default() {
+            let text = match &model.script {
+                Some(Err(error)) => says::reason(l, error),
+                _ => t(
+                    l,
+                    "One command, run once, gives the missing permissions.",
+                    "Una sola orden, una sola vez, da los permisos que faltan.",
+                )
+                .to_owned(),
+            };
+            let label = t(l, "See the command", "Ver la orden");
+            let ready = matches!(model.script, Some(Ok(_)));
+            if offer(kit, x, w, &mut y, "see-script", &text, label, label, ready) {
+                model.reading_script = true;
+            }
+        }
+        let mut checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| says::worth_showing(c))
+            .collect();
+        checks.sort_by_key(|c| match c.status {
+            Status::Fail => 0,
+            Status::Warn => 1,
+            Status::Note | Status::Ok => 2,
+        });
         for check in checks {
             let (name, text) = says::check(l, check);
-            let column = Rect::new(inside.x + 40.0, 0.0, inside.w - 40.0, 0.0);
+            let column = Rect::new(x + 40.0, 0.0, w - 40.0, 0.0);
             let h = 26.0 + kit.height(&text, SMALL, column.w) + 14.0;
-            kit.rule(inside.x, y + 1.0, inside.w);
+            kit.rule(x, y + 1.0, w);
             let (icon, ink) = match check.status {
                 Status::Ok | Status::Note => (Icon::Check, kit.inks.accent_ink),
                 Status::Warn => (Icon::Alert, kit.inks.warn),
                 Status::Fail => (Icon::Alert, kit.inks.bad),
             };
-            kit.icon(icon, 22.0, inside.x + 13.0, y + h * 0.5 + 1.0, ink);
+            kit.icon(icon, 22.0, x + 13.0, y + h * 0.5 + 1.0, ink);
             let line = Rect::new(column.x, y + 8.0, column.w, 24.0);
             kit.line(line, 0.0, &name, BODY.bold(), kit.inks.ink);
             let under = Rect::new(column.x, y + 32.0, column.w, 0.0);

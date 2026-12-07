@@ -459,7 +459,7 @@ pub(crate) fn admit_with_policy(
         last_frame,
         now,
         reserve_ms,
-        frame.codec,
+        Some(frame.codec),
         policy,
     )
 }
@@ -475,7 +475,7 @@ pub(crate) fn admit_with_expected_codec(
     last_frame: Option<FrameId>,
     now: TimestampNs,
     reserve_ms: u64,
-    expected_codec: VideoCodec,
+    expected_codec: Option<VideoCodec>,
     policy: CalibrationPolicy,
 ) -> Result<TimestampNs, AdmissionError> {
     let tracking = frame.render_tracking;
@@ -487,7 +487,7 @@ pub(crate) fn admit_with_expected_codec(
     }
     let is_keyframe = metadata.flags == FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME);
     let is_p_frame = metadata.flags == FrameFlags::REFERENCE_FRAME;
-    if frame.codec != expected_codec
+    if Some(frame.codec) != expected_codec
         || metadata.frame_id.get() == 0
         || last_frame.is_some_and(|id| metadata.frame_id <= id)
         || (is_p_frame && last_frame.is_none())
@@ -506,56 +506,9 @@ pub(crate) fn admit_with_expected_codec(
     }
     let deadline =
         check_tracking_deadline(tracking, metadata.source_time, now, reserve_ms, policy)?;
-    let units = snail_codec::parse_annex_b_access_units_for_codec::<1>(frame.codec, &frame.bytes)
+    snail_codec::validate_access_unit(frame.codec, is_keyframe, &frame.bytes)
         .map_err(|_| AdmissionError::Invalid)?;
-    if units.len() != 1 || !valid_nal_set_for_codec(frame.codec, is_keyframe, &frame.bytes) {
-        return Err(AdmissionError::Invalid);
-    }
     Ok(deadline)
-}
-
-fn nal_type_mask(codec: VideoCodec, unit: &[u8]) -> u64 {
-    let mut mask = 0u64;
-    for window in unit.windows(4) {
-        if window[..3] == [0, 0, 1] {
-            let nal = match codec {
-                VideoCodec::Avc => window[3] & 0x1F,
-                VideoCodec::Hevc => (window[3] >> 1) & 0x3F,
-            };
-            mask |= 1u64 << nal;
-        }
-    }
-    mask
-}
-
-fn valid_nal_set_for_codec(codec: VideoCodec, is_keyframe: bool, unit: &[u8]) -> bool {
-    let mask = nal_type_mask(codec, unit);
-    match codec {
-        VideoCodec::Avc => {
-            if is_keyframe {
-                (mask & ((1 << 5) | (1 << 7) | (1 << 8))) == ((1 << 5) | (1 << 7) | (1 << 8))
-                    && (mask & 0b11110) == 0
-            } else {
-                (mask & (1 << 1)) != 0
-                    && (mask & ((1 << 5) | (1 << 7) | (1 << 8))) == 0
-                    && (mask & 0b11100) == 0
-            }
-        }
-        VideoCodec::Hevc => {
-            const IRAP_MASK: u64 = 0b11_1111 << 16;
-            const NON_IRAP_VCL_MASK: u64 = 0x3FF;
-            const PARAM_SET_MASK: u64 = (1 << 32) | (1 << 33) | (1 << 34);
-            if is_keyframe {
-                (mask & PARAM_SET_MASK) == PARAM_SET_MASK
-                    && (mask & ((1 << 19) | (1 << 20))) != 0
-                    && (mask & NON_IRAP_VCL_MASK) == 0
-            } else {
-                (mask & (1 << 1)) != 0
-                    && (mask & (IRAP_MASK | PARAM_SET_MASK)) == 0
-                    && (mask & (NON_IRAP_VCL_MASK & !(1 << 1))) == 0
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1061,7 +1014,7 @@ pub(crate) mod tests {
             None,
             pc(1_002_000_000),
             4,
-            VideoCodec::Hevc,
+            Some(VideoCodec::Hevc),
             CalibrationPolicy::default(),
         )
         .is_ok());
@@ -1076,7 +1029,7 @@ pub(crate) mod tests {
                 None,
                 pc(1_002_000_000),
                 4,
-                VideoCodec::Avc,
+                Some(VideoCodec::Avc),
                 CalibrationPolicy::default(),
             ),
             Err(AdmissionError::Invalid)
@@ -1097,7 +1050,7 @@ pub(crate) mod tests {
             Some(FrameId::new(1)),
             pc(1_002_000_000),
             4,
-            VideoCodec::Hevc,
+            Some(VideoCodec::Hevc),
             CalibrationPolicy::default(),
         )
         .is_ok());

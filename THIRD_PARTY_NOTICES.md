@@ -242,6 +242,8 @@ under the [SIL Open Font License 1.1](#sil-open-font-license-11).
   (https://github.com/hafontia/Fredoka-One)
 - Lexend: Copyright 2018 The Lexend Project Authors
   (https://github.com/googlefonts/lexend), with Reserved Font Name "RevReading Lexend"
+- M PLUS 1: Copyright 2021 The M+ FONTS Project Authors
+  (https://github.com/coz-m/MPLUS_FONTS)
 - Nunito: Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
 - Open Sans: Copyright 2020 The Open Sans Project Authors
   (https://github.com/googlefonts/opensans)

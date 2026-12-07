@@ -174,13 +174,15 @@ pub enum Copied {
     Log,
     /// The report.
     Report,
+    /// The line that starts SnailXR with a window manager that has no autostart of its own.
+    Autostart,
 }
 
 /// Everything the window shows.
 pub struct Model {
     /// Language of the window.
     pub language: Language,
-    /// Index into `Appearance::ALL`.
+    /// Index into `Appearance::CLASSIC`.
     pub appearance: usize,
     /// The design of the window.
     pub design: Design,
@@ -213,6 +215,8 @@ pub struct Model {
     pub forget: Option<(Forget, Instant)>,
     /// The PC checks.
     pub report: Option<Report>,
+    /// How starting with the session stands; `None` until read.
+    pub autostart: Option<snail_hub_core::autostart::Status>,
     /// The administrator steps that would fix them.
     pub script: Option<Result<Prepared, String>>,
     /// They were asked for since the last checks.
@@ -250,6 +254,7 @@ impl Model {
             paired: None,
             forget: None,
             report: None,
+            autostart: None,
             script: None,
             script_asked: false,
             reading_script: false,
@@ -322,6 +327,11 @@ impl Model {
                 self.permits_done |= self.saw_missing_local_permits && !has_local_missing;
                 self.saw_missing_local_permits |= has_local_missing;
                 self.report = Some(*report);
+                changed
+            }
+            Update::Autostart(status) => {
+                let changed = self.autostart.as_ref() != Some(&*status);
+                self.autostart = Some(*status);
                 changed
             }
             Update::Script(script) => {

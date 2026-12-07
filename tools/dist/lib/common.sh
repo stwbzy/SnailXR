@@ -32,6 +32,8 @@ sx_init_paths() {
     SX_CONFIG=$SX_XDG_CONFIG/snailxr
     SX_BIN=$HOME/.local/bin
     SX_UNIT_DIR=$SX_XDG_CONFIG/systemd/user
+    # Written by SnailXR Server's "Start with the PC" XDG autostart method.
+    SX_AUTOSTART_ENTRY=$SX_XDG_CONFIG/autostart/snailxr-hub.desktop
     SX_MENU_ENTRY=$SX_XDG_DATA/applications/io.github.stwbzy.snailxr.server.desktop
     SX_ICON_SVG=$SX_XDG_DATA/icons/hicolor/scalable/apps/io.github.stwbzy.snailxr.server.svg
     SX_ICON_PNG=$SX_XDG_DATA/icons/hicolor/256x256/apps/io.github.stwbzy.snailxr.server.png

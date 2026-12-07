@@ -2095,6 +2095,7 @@ const fn codec_name(c: CodecId) -> &'static str {
     match c {
         CodecId::AVC => "avc",
         CodecId::HEVC => "hevc",
+        CodecId::AV1 => "av1",
         CodecId::SYNTHETIC_LAB => "synthetic",
         _ => "unknown",
     }

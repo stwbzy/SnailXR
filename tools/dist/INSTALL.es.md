@@ -7,7 +7,7 @@ SnailXR transmite PCVR desde un PC con Linux a una Meta Quest por la red local. 
 
 ## Qué se ha probado
 
-Esto es una **alfa**. Solo se ha probado en una configuración:
+SnailXR se ha probado de extremo a extremo en una configuración de referencia:
 
 | Parte | Probado | Experimental (puede no funcionar) |
 | --- | --- | --- |
@@ -49,6 +49,16 @@ la contraseña ni ejecuta nada como administrador.
 Instala lo mismo que el tarball de abajo, sin el servicio, y añade **SnailXR Server** al menú de
 aplicaciones. Después se puede borrar el AppImage. Para actualizar, abre el nuevo. Cerrar la ventana
 deja el servidor en marcha; *Este PC > Salir y detener* lo termina.
+
+**Iniciar con el PC.** *Este PC > Iniciar con el PC* hace que SnailXR Server arranque (sin ventana)
+cada vez que entras en tu sesión, y el ajuste dice cómo lo hizo: con el autoarranque de KDE, GNOME,
+Xfce y similares (`~/.config/autostart/snailxr-hub.desktop`), o con un servicio de usuario de systemd
+(`~/.config/systemd/user/snailxr-hub.service`) en Hyprland, Sway, niri, i3 y otros gestores de
+ventanas que no inician nada por sí solos. Si la sesión no tiene ninguno, la app muestra la línea que
+añadir a la configuración de tu gestor de ventanas (nunca edita esos archivos). Arranca al entrar en
+la sesión, no antes: la captura de pantalla y el sonido la necesitan. Lo mismo desde una terminal:
+`snailxr-hub autostart status|enable|disable|fix-conflicts`. Si activaste `snailxr.service`, la app
+ofrece desactivarlo, porque dos servidores no pueden compartir el puerto.
 
 - `Cannot mount AppImage`: instala `fuse3`, o añade `--appimage-extract-and-run`.
 - La ventana va lenta o se ve mal: ábrela con `SNAILXR_HUB_RENDERER=cpu`.

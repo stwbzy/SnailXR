@@ -3,7 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,12 +18,12 @@ use snail_gpu::{
     OverlayRenderQuad, ResampleQuality, SamplingStats, VaapiCodec, ZeroCopyVideoSession,
 };
 use snail_local_ipc::{
-    CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn,
+    CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn, JitterMode,
     LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, ServerOpticsMsg,
     SlotSnapshot, SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState,
-    MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
-    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
-    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_PACE_DIVISOR, MAX_RAW_UPLOAD_BYTES,
+    OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_HEAD_RELATIVE,
+    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 use snail_protocol::{
     CodecId, CodecSet, FrameFlags, FrameMetadata, Sequence, StreamContent, StreamId,
@@ -33,6 +33,7 @@ use snail_runtime::{
     DynamicRenderTargetSink, NoopRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback,
     RuntimeTracking,
 };
+use snail_sleep::FpsCap;
 use snail_ssw::{EstimatorConfig, EyeIntrinsics, Quat, Scan};
 use snail_telemetry::{DrsTelemetry, DrsTelemetrySnapshot, E2eLatencyHooks, E2eLatencySnapshot};
 use snail_timing::{
@@ -45,6 +46,7 @@ use crate::desktop::{
     CaptureTargets, DesktopCapture, DesktopFrame, DesktopLink, DesktopOverlayState,
 };
 use crate::desktop_layer::{layer_stream_size, AsyncLayerOpener, LayerEncoder, LayerOpenSpec};
+use crate::hsaa_record::{HsaaRecordFrame, HsaaRecordRequest, HsaaRecorder};
 use crate::live_video::{
     admit_with_expected_codec, live_pcvr_policy, pre_encode_admit, AdmissionError,
 };
@@ -190,13 +192,7 @@ where
 }
 
 fn video_codec_for(codec: CodecId) -> Result<VideoCodec, String> {
-    if codec == CodecId::HEVC {
-        Ok(VideoCodec::Hevc)
-    } else if codec == CodecId::AVC {
-        Ok(VideoCodec::Avc)
-    } else {
-        Err(format!("unsupported video codec {codec:?}"))
-    }
+    VideoCodec::from_codec_id(codec).map_err(|error| error.to_string())
 }
 
 fn vaapi_codec_for(codec: CodecId) -> Result<VaapiCodec, String> {
@@ -204,6 +200,8 @@ fn vaapi_codec_for(codec: CodecId) -> Result<VaapiCodec, String> {
         Ok(VaapiCodec::Hevc)
     } else if codec == CodecId::AVC {
         Ok(VaapiCodec::H264)
+    } else if codec == CodecId::AV1 {
+        Ok(VaapiCodec::Av1)
     } else {
         Err(format!("unsupported VA-API codec {codec:?}"))
     }
@@ -211,9 +209,9 @@ fn vaapi_codec_for(codec: CodecId) -> Result<VaapiCodec, String> {
 
 fn session_video_codec(session: &ZeroCopyVideoSession) -> VideoCodec {
     match session.codec() {
+        VaapiCodec::H264 => VideoCodec::Avc,
         VaapiCodec::Hevc => VideoCodec::Hevc,
-        // The headset stream never opens AV1 (only the clip encoder does).
-        VaapiCodec::H264 | VaapiCodec::Av1 => VideoCodec::Avc,
+        VaapiCodec::Av1 => VideoCodec::Av1,
     }
 }
 
@@ -257,6 +255,26 @@ pub fn resolve_codec_for_caps(
                 }
             }
             Ok(CodecId::HEVC)
+        }
+        CodecPreference::Av1 => {
+            if !hardware_codecs.contains(CodecId::AV1) {
+                return Err("PC GPU does not support AV1".to_string());
+            }
+            if let Some(hs) = headset_codecs {
+                if !hs.contains(CodecId::AV1) {
+                    // Decision D4: fall back to Auto (HEVC -> AVC) with a warning
+                    // when the connected headset does not advertise AV1.
+                    eprintln!(
+                        "warning: codec=av1 requested, but connected headset does not advertise AV1; falling back to Auto"
+                    );
+                    return resolve_codec_for_caps(
+                        CodecPreference::Auto,
+                        hardware_codecs,
+                        headset_codecs,
+                    );
+                }
+            }
+            Ok(CodecId::AV1)
         }
     }
 }
@@ -323,6 +341,7 @@ impl DynamicStreamConfig {
             sharpness_mille: 0,
             mip_lod_bias_mille: 0,
             pace_divisor: 1,
+            jitter_mode: JitterMode::Off,
         }
     }
 }
@@ -349,6 +368,7 @@ struct ControllerState {
     headset_codecs: Option<CodecSet>,
     codec_preference: CodecPreference,
     render_override: RenderTargetOverride,
+    jitter_mode: JitterMode,
     confirmed: Option<(StreamId, u32)>,
     pending_start: Option<DynamicStreamConfig>,
     unsent_start: Option<(DynamicStreamConfig, FrameId)>,
@@ -362,6 +382,8 @@ pub struct DynamicStreamController {
     /// SSW game pacing sent with every feedback (`1` full rate, `2`
     /// `locked_half`; plan PR-9).
     pace_divisor: AtomicU8,
+    /// Frame cap of VR games while the headset sleeps; 0 is none.
+    vr_fps_cap: AtomicU16,
 }
 
 impl DynamicStreamController {
@@ -471,12 +493,14 @@ impl DynamicStreamController {
                     sharpness_mille: 0,
                     mip_lod_bias_mille: 0,
                 },
+                jitter_mode: JitterMode::Off,
                 confirmed: preconfirmed.then_some((stream_id, 1)),
                 pending_start: (!preconfirmed).then_some(active),
                 unsent_start: (!preconfirmed).then_some((active, FrameId::new(1))),
                 next_stream_id_raw: 2,
             }),
             pace_divisor: AtomicU8::new(1),
+            vr_fps_cap: AtomicU16::new(0),
         }))
     }
 
@@ -486,9 +510,22 @@ impl DynamicStreamController {
             .store(divisor.clamp(1, 2), Ordering::Release);
     }
 
-    /// The SSW pacing divisor currently sent.
-    pub fn pace_divisor(&self) -> u8 {
-        self.pace_divisor.load(Ordering::Acquire)
+    /// Frame cap of VR games (sleep mode), sent with the next feedback. The
+    /// desktop is not paced by it: it has no `WaitGetPoses`.
+    pub fn set_vr_fps_cap(&self, fps: Option<u16>) {
+        self.vr_fps_cap.store(fps.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Display refreshes per game frame at `refresh_millihz`: what SSW asks
+    /// for, or the cap when it is slower.
+    fn paced_at(&self, refresh_millihz: u32) -> u8 {
+        let refresh_hz = u16::try_from(refresh_millihz.div_ceil(1_000)).unwrap_or(u16::MAX);
+        let cap = FpsCap::new(self.vr_fps_cap.load(Ordering::Acquire))
+            .map_or(1, |cap| cap.display_divisor(refresh_hz));
+        u8::try_from(cap)
+            .unwrap_or(MAX_PACE_DIVISOR)
+            .min(MAX_PACE_DIVISOR)
+            .max(self.pace_divisor.load(Ordering::Acquire))
     }
 
     pub fn supported_codecs(&self) -> CodecSet {
@@ -648,6 +685,11 @@ impl DynamicStreamController {
         self.inner.lock().ok().and_then(|g| g.headset_optics)
     }
 
+    /// Returns the active sub-pixel jitter mode sent to `snail-vrclient`.
+    pub fn set_jitter_mode(&self, mode: JitterMode) {
+        self.inner.lock().expect("controller lock").jitter_mode = mode;
+    }
+
     /// Builds Canal B feedback including any Level 2 Auto-DRS render target scale + CAS sharpness.
     pub fn current_feedback(
         &self,
@@ -664,7 +706,8 @@ impl DynamicStreamController {
             dropped_late_frames,
             sharpness_mille: guard.render_override.sharpness_mille,
             mip_lod_bias_mille: guard.render_override.mip_lod_bias_mille,
-            pace_divisor: self.pace_divisor(),
+            pace_divisor: self.paced_at(guard.active.refresh_millihz),
+            jitter_mode: guard.jitter_mode,
         }
     }
 
@@ -694,7 +737,8 @@ impl DynamicStreamController {
             dropped_late_frames,
             sharpness_mille: guard.render_override.sharpness_mille,
             mip_lod_bias_mille: guard.render_override.mip_lod_bias_mille,
-            pace_divisor: self.pace_divisor(),
+            pace_divisor: self.paced_at(guard.active.refresh_millihz),
+            jitter_mode: guard.jitter_mode,
         }
     }
 
@@ -794,7 +838,7 @@ impl DynamicStreamController {
             content,
         };
         let mut feedback = cfg.to_feedback(0, 0);
-        feedback.pace_divisor = self.pace_divisor();
+        feedback.pace_divisor = self.paced_at(cfg.refresh_millihz);
         Ok((cfg, start, feedback))
     }
 
@@ -858,9 +902,9 @@ pub struct FrameHostConfig {
     pub auto_drs: bool,
     /// Spatial upscaling & CAS quality preset used when Auto-DRS scales below 100%.
     pub resample_quality: ResampleQuality,
-    /// Lower scale bound in per-mille (`500..=1500`).
+    /// Lower scale bound in per-mille (`200..=1500`).
     pub auto_drs_min_scale_mille: u16,
-    /// Upper scale bound in per-mille (`500..=1500`).
+    /// Upper scale bound in per-mille (`200..=1500`).
     pub auto_drs_max_scale_mille: u16,
     /// Desktop mode (UX-11): stream this capture while no VR application
     /// is connected and the headset understands desktop content.
@@ -979,6 +1023,34 @@ enum HostCommand {
         action: SswRecordAction,
         reply: mpsc::SyncSender<Result<String, String>>,
     },
+    HsaaRecord {
+        action: HsaaRecordAction,
+        reply: mpsc::SyncSender<Result<String, String>>,
+    },
+    Jitter {
+        action: JitterAction,
+        reply: mpsc::SyncSender<Result<String, String>>,
+    },
+}
+
+/// Console/CLI control of the HSAA raw-eye sequence recorder (plan HSAA-0).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HsaaRecordAction {
+    /// Arm a new recording; replaces a finished or stopped one.
+    Start(HsaaRecordRequest),
+    /// End the current recording early (frames already queued are kept).
+    Stop,
+    /// Report the current recording.
+    Status,
+}
+
+/// Console/CLI control of live HSAA-1 sub-pixel jitter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JitterAction {
+    /// Report requested, effective and client-applied jitter state.
+    Status,
+    /// Switch the requested jitter mode (`off`, `projection`, or `rotation`).
+    Set(JitterMode),
 }
 
 /// Console/CLI control of the SSW frame recorder (plan PR-4).
@@ -1001,10 +1073,17 @@ pub struct FrameIpcHostService {
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
     link_feedback: Arc<Mutex<Option<VideoFeedback>>>,
+    controller: Arc<DynamicStreamController>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FrameIpcHostService {
+    /// Frame cap of VR games (sleep mode); reaches the game with its next
+    /// frame. `None` lifts it.
+    pub fn set_vr_fps_cap(&self, fps: Option<u16>) {
+        self.controller.set_vr_fps_cap(fps);
+    }
+
     /// Binds `config.frame_socket` inside a private `0700` dir and launches the GPU + encoder worker.
     pub fn start(
         config: FrameHostConfig,
@@ -1022,6 +1101,7 @@ impl FrameIpcHostService {
         let latency = Arc::new(Mutex::new(E2eLatencyHooks::default()));
         let link_feedback = Arc::new(Mutex::new(None));
         let (reconfig_tx, reconfig_rx) = mpsc::channel::<HostCommand>();
+        let worker_controller = controller.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), io::Error>>(1);
 
         let worker_stop = stop.clone();
@@ -1036,7 +1116,7 @@ impl FrameIpcHostService {
                     listener,
                     pose_slot,
                     mailbox,
-                    controller,
+                    worker_controller,
                     reconfig_rx,
                     worker_stop,
                     worker_connected,
@@ -1054,6 +1134,7 @@ impl FrameIpcHostService {
                 report,
                 latency,
                 link_feedback,
+                controller,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
@@ -1130,7 +1211,7 @@ impl FrameIpcHostService {
     }
 
     /// Toggles automatic DRS evaluation and/or applies an explicit manual render scale in per-mille
-    /// (`500..=1500`) without restarting the VA-API encoder or Quest video stream.
+    /// (`200..=1500`) without restarting the VA-API encoder or Quest video stream.
     pub fn set_drs_control(
         &self,
         auto_enabled: Option<bool>,
@@ -1149,7 +1230,7 @@ impl FrameIpcHostService {
             .map_err(|_| "timed out waiting for DRS control update".to_string())?
     }
 
-    /// Changes the Auto-DRS bounds (per-mille, `500..=1500`) live. The current scale is
+    /// Changes the Auto-DRS bounds (per-mille, `200..=1500`) live. The current scale is
     /// clamped into them and the paused/automatic state is kept.
     pub fn set_drs_bounds(
         &self,
@@ -1212,6 +1293,34 @@ impl FrameIpcHostService {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "timed out waiting for the SSW recorder".to_string())?
+    }
+
+    /// Queries or switches HSAA sub-pixel jitter (`off`, `projection`, or `rotation`).
+    pub fn jitter(&self, action: JitterAction) -> Result<String, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::Jitter {
+                action,
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for jitter update".to_string())?
+    }
+
+    /// Starts, stops, or reports the HSAA raw-eye sequence recorder (plan HSAA-0).
+    pub fn hsaa_record(&self, action: HsaaRecordAction) -> Result<String, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::HsaaRecord {
+                action,
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for the HSAA recorder".to_string())?
     }
 
     /// Returns the shared multi-stage [`E2eLatencyHooks`] handle for coordinated telemetry updates.
@@ -1323,6 +1432,7 @@ struct HostDrsState {
     telemetry: DrsTelemetry,
     sink: NoopRenderTargetSink,
     quality: ResampleQuality,
+    requested_jitter: JitterMode,
     explicit_sharpness_percent: u8,
     /// Target scale to apply whenever Auto-DRS is disabled.
     manual_scale: RenderScaleMille,
@@ -1332,6 +1442,46 @@ struct HostDrsState {
     sample_filter: DrsSampleFilter,
     /// SSW game pacing (plan PR-9); shares the render-work samples.
     pacing: crate::ssw_pacing::SswPacing,
+}
+
+/// Enables requested sub-pixel jitter only when HSAA is active and the render
+/// target does not exceed stream output resolution on either axis.
+pub(crate) fn effective_jitter_mode(
+    requested: JitterMode,
+    quality: ResampleQuality,
+    rec_w: u32,
+    rec_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> JitterMode {
+    if quality == ResampleQuality::Hsaa && rec_w <= out_w && rec_h <= out_h {
+        requested
+    } else {
+        JitterMode::Off
+    }
+}
+
+fn format_jitter_status(
+    requested: JitterMode,
+    effective: JitterMode,
+    applied: JitterMode,
+    applied_frames: u64,
+    unapplied_frames: u64,
+    quality: ResampleQuality,
+) -> String {
+    let mut line = format!(
+        "jitter: requested={} effective={} applied={} (applied_frames={applied_frames} unapplied_frames={unapplied_frames}) [resample={}]",
+        requested.as_str(),
+        effective.as_str(),
+        applied.as_str(),
+        quality.as_str(),
+    );
+    if effective == JitterMode::Projection && applied_frames == 0 && unapplied_frames >= 15 {
+        line.push_str(" — game is not re-reading projection per frame; try 'jitter rotation'");
+    } else if requested != JitterMode::Off && effective == JitterMode::Off {
+        line.push_str(" (inactive: requires resample=hsaa and scale<=100%)");
+    }
+    line
 }
 
 /// Auto-DRS controller for `refresh_millihz` with the given bounds, starting
@@ -1374,6 +1524,7 @@ impl HostDrsState {
             telemetry: DrsTelemetry::new(initial_scale.get()),
             sink: NoopRenderTargetSink::new(config.initial_eye_width, config.initial_eye_height),
             quality: config.resample_quality,
+            requested_jitter: JitterMode::Off,
             explicit_sharpness_percent: 0,
             manual_scale: initial_scale,
             min_scale,
@@ -1421,12 +1572,18 @@ impl HostDrsState {
         let initial = if reset_manual_scale {
             None
         } else if was_paused {
-            Some(self.manual_scale.clamp(self.min_scale, self.max_scale))
+            Some(self.manual_scale)
         } else {
             None
         };
-        let mut controller =
-            build_drs_controller(refresh_millihz, self.min_scale, self.max_scale, initial)?;
+        // A reset forgets the manual scale, so the controller only needs the
+        // Auto-DRS bounds; otherwise a paused controller also spans it.
+        let (low, high) = if reset_manual_scale {
+            (self.min_scale, self.max_scale)
+        } else {
+            self.controller_bounds(was_paused)
+        };
+        let mut controller = build_drs_controller(refresh_millihz, low, high, initial)?;
         controller.set_paused(was_paused);
         if reset_manual_scale {
             self.manual_scale = controller.current_scale();
@@ -1442,35 +1599,72 @@ impl HostDrsState {
         Ok(())
     }
 
+    /// Bounds the controller must accept: the Auto-DRS bounds, widened to
+    /// hold the manual scale while Auto-DRS is paused (the manual scale
+    /// ranges over the whole `200..=1500‰`, the Auto-DRS bounds do not limit it).
+    fn controller_bounds(&self, paused: bool) -> (RenderScaleMille, RenderScaleMille) {
+        if paused {
+            (
+                self.min_scale.min(self.manual_scale),
+                self.max_scale.max(self.manual_scale),
+            )
+        } else {
+            (self.min_scale, self.max_scale)
+        }
+    }
+
     /// New Auto-DRS bounds without restarting the stream. Keeps the paused
-    /// state and the current scale, clamped into the new bounds.
+    /// state and the current scale; while automatic the scale is clamped into
+    /// the new bounds, while paused the manual scale is kept as is.
     fn set_bounds(&mut self, min_mille: u16, max_mille: u16) -> Result<(), String> {
         let min_scale = RenderScaleMille::new(min_mille).map_err(|e| e.to_string())?;
         let max_scale = RenderScaleMille::new(max_mille).map_err(|e| e.to_string())?;
         let was_paused = self.controller.is_paused();
         let current = self.controller.current_scale();
-        let mut controller =
-            build_drs_controller(self.refresh_millihz, min_scale, max_scale, Some(current))?;
+        let (low, high) = if was_paused {
+            (
+                min_scale.min(self.manual_scale),
+                max_scale.max(self.manual_scale),
+            )
+        } else {
+            (min_scale, max_scale)
+        };
+        let mut controller = build_drs_controller(self.refresh_millihz, low, high, Some(current))?;
         controller.set_paused(was_paused);
         self.telemetry = DrsTelemetry::new(controller.current_scale().get());
         self.controller = controller;
-        self.manual_scale = self.manual_scale.clamp(min_scale, max_scale);
         self.min_scale = min_scale;
         self.max_scale = max_scale;
         Ok(())
     }
 
-    /// Sets a fixed manual render scale and pauses Auto-DRS.
+    /// Makes the (paused) controller hold exactly `scale`, widening its
+    /// bounds when `scale` lies outside them.
+    fn hold_scale(&mut self, scale: RenderScaleMille) -> Result<(), String> {
+        let config = self.controller.config();
+        if scale < config.min_scale || scale > config.max_scale {
+            let (low, high) = (self.min_scale.min(scale), self.max_scale.max(scale));
+            let mut controller =
+                build_drs_controller(self.refresh_millihz, low, high, Some(scale))?;
+            controller.set_paused(true);
+            self.telemetry = DrsTelemetry::new(controller.current_scale().get());
+            self.controller = controller;
+        }
+        self.controller
+            .set_manual_scale(scale)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Sets a fixed manual render scale (`200..=1500‰`, independent of the
+    /// Auto-DRS bounds) and pauses Auto-DRS.
     fn set_manual_scale(
         &mut self,
         scale_raw: u16,
     ) -> Result<(RenderScaleMille, SamplingRecommendation), String> {
         let scale = RenderScaleMille::new(scale_raw).map_err(|e| e.to_string())?;
-        self.controller
-            .set_manual_scale(scale)
-            .map_err(|e| e.to_string())?;
-        self.manual_scale = scale;
         self.controller.set_paused(true);
+        self.hold_scale(scale)?;
+        self.manual_scale = scale;
         Ok((scale, self.controller.sampling_recommendation()))
     }
 
@@ -1482,13 +1676,25 @@ impl HostDrsState {
     ) -> Result<(RenderScaleMille, SamplingRecommendation), String> {
         self.controller.set_paused(!enabled);
         let scale = if enabled {
+            let config = self.controller.config();
+            if config.min_scale != self.min_scale || config.max_scale != self.max_scale {
+                // The controller was widened for a manual scale; Auto-DRS
+                // works inside its own bounds again.
+                let current = self.controller.current_scale();
+                let controller = build_drs_controller(
+                    self.refresh_millihz,
+                    self.min_scale,
+                    self.max_scale,
+                    Some(current),
+                )?;
+                self.telemetry = DrsTelemetry::new(controller.current_scale().get());
+                self.controller = controller;
+            }
             self.controller.discard_current_window();
             self.controller.current_scale()
         } else {
-            let target = self.manual_scale.clamp(self.min_scale, self.max_scale);
-            self.controller
-                .set_manual_scale(target)
-                .map_err(|e| e.to_string())?;
+            let target = self.manual_scale;
+            self.hold_scale(target)?;
             target
         };
         Ok((scale, self.controller.sampling_recommendation()))
@@ -1524,6 +1730,16 @@ impl HostDrsState {
             });
         session.set_sampling(sampling.filter, self.quality, sampling.sharpness_mille);
         session.set_explicit_sharpness(self.explicit_sharpness_percent);
+        let active_cfg = stream_ctrl.active_config();
+        let effective_jitter = effective_jitter_mode(
+            self.requested_jitter,
+            self.quality,
+            target_w,
+            target_h,
+            active_cfg.eye_width,
+            active_cfg.eye_height,
+        );
+        stream_ctrl.set_jitter_mode(effective_jitter);
         let fb = stream_ctrl.set_recommended_render_target(
             target_w,
             target_h,
@@ -2003,6 +2219,7 @@ fn run_frame_host_worker(
     let mut last_desktop_fail_at: Option<Instant> = None;
     let mut synced_refresh_millihz = config.refresh_millihz;
     let mut ssw_recorder: Option<SswRecorder> = None;
+    let mut hsaa_recorder: Option<HsaaRecorder> = None;
     let mut spectator = config.streamers.clone().map(|link| {
         crate::streamers::spectator::SpectatorHost::new(
             gpu.clone(),
@@ -2011,6 +2228,11 @@ fn run_frame_host_worker(
         )
     });
     let mut ssw = HostSsw::default();
+    let mut last_hsaa_spatial_rev: Option<u64> = None;
+    let mut last_applied_jitter = JitterMode::Off;
+    let mut jitter_applied_frames: u64 = 0;
+    let mut jitter_unapplied_frames: u64 = 0;
+    const HSAA_GAP_RESET_NS: u64 = 120_000_000;
 
     while !stop.load(Ordering::Acquire) {
         // 1. Sample latest pose into bounded ring cache for render_pose provenance lookup.
@@ -2280,6 +2502,42 @@ fn run_frame_host_worker(
                     let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
                     let _ = reply.send(handle_ssw_record(&mut ssw_recorder, action, refresh_hz));
                 }
+                HostCommand::HsaaRecord { action, reply } => {
+                    let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
+                    let _ = reply.send(handle_hsaa_record(&mut hsaa_recorder, action, refresh_hz));
+                }
+                HostCommand::Jitter { action, reply } => {
+                    if let JitterAction::Set(mode) = action {
+                        drs.requested_jitter = mode;
+                        jitter_applied_frames = 0;
+                        jitter_unapplied_frames = 0;
+                        let active_cfg = controller.active_config();
+                        let cur_fb = controller.current_feedback(0, dropped_late_frames);
+                        let effective = effective_jitter_mode(
+                            drs.requested_jitter,
+                            drs.quality,
+                            cur_fb.recommended_eye_width,
+                            cur_fb.recommended_eye_height,
+                            active_cfg.eye_width,
+                            active_cfg.eye_height,
+                        );
+                        controller.set_jitter_mode(effective);
+                        if let Some(c) = conn.as_ref() {
+                            let fb = controller.current_feedback(0, dropped_late_frames);
+                            let _ = send_feedback_with_retry(c, fb);
+                        }
+                    }
+                    let cur_fb = controller.current_feedback(0, dropped_late_frames);
+                    let line = format_jitter_status(
+                        drs.requested_jitter,
+                        cur_fb.jitter_mode,
+                        last_applied_jitter,
+                        jitter_applied_frames,
+                        jitter_unapplied_frames,
+                        drs.quality,
+                    );
+                    let _ = reply.send(Ok(line));
+                }
             }
         }
 
@@ -2401,26 +2659,35 @@ fn run_frame_host_worker(
             // headset shows and the desktop settings.
             let current_layer_gen = desktop_config.link.layer_session_generation();
             let active_codec = controller.active_config().codec;
-            let layer_target =
-                want_layer
-                    .then(|| capture.selected_output())
-                    .flatten()
-                    .map(|output| {
-                        let video = desktop_config.link.video_settings();
-                        let size =
-                            layer_stream_size(output.width, output.height, video.target_height);
-                        (output.crtc_id, size, video.bitrate_kbps)
-                    });
-            let wanted_spec = layer_target.map(|(source_id, (width, height), _)| LayerOpenSpec {
-                session_gen: current_layer_gen,
-                source_id,
-                codec: active_codec,
-                width,
-                height,
-            });
+            let layer_codec = if active_codec == CodecId::AV1 {
+                controller
+                    .resolve_codec_preference(CodecPreference::Auto)
+                    .ok()
+            } else {
+                Some(active_codec)
+            };
+            let layer_target = want_layer
+                .then(|| capture.selected_output())
+                .flatten()
+                .zip(layer_codec)
+                .map(|(output, layer_codec)| {
+                    let video = desktop_config.link.video_settings();
+                    let size = layer_stream_size(output.width, output.height, video.target_height);
+                    (output.crtc_id, size, video.bitrate_kbps, layer_codec)
+                });
+            let wanted_spec =
+                layer_target.map(
+                    |(source_id, (width, height), _, layer_codec)| LayerOpenSpec {
+                        session_gen: current_layer_gen,
+                        source_id,
+                        codec: layer_codec,
+                        width,
+                        height,
+                    },
+                );
             if let Some(open_result) = layer_opener.poll_ready(wanted_spec) {
                 match (open_result, layer_target) {
-                    (Ok(mut encoder), Some((_, (width, height), bitrate_kbps))) => {
+                    (Ok(mut encoder), Some((_, (width, height), bitrate_kbps, _))) => {
                         eprintln!(
                             "snail-server: desktop layer stream {} started: {width}x{height}@{layer_fps}fps {:?} {} Mbps",
                             encoder.config().stream_id.get(),
@@ -2453,11 +2720,11 @@ fn run_frame_host_worker(
                 }
             }
             match (layer.as_mut(), layer_target) {
-                (Some(encoder), Some((source_id, (width, height), bitrate_kbps)))
+                (Some(encoder), Some((source_id, (width, height), bitrate_kbps, layer_codec)))
                     if layer_session_gen == current_layer_gen
                         && desktop_config.link.layer() == Some(encoder.config())
                         && encoder.config().source_id == source_id
-                        && encoder.config().codec == active_codec
+                        && encoder.config().codec == layer_codec
                         && u32::from(encoder.config().width) == width
                         && u32::from(encoder.config().height) == height =>
                 {
@@ -2473,12 +2740,12 @@ fn run_frame_host_worker(
                         }
                     }
                 }
-                (_, Some((source_id, (width, height), bitrate_kbps)))
+                (_, Some((source_id, (width, height), bitrate_kbps, layer_codec)))
                     if layer_retry_after.is_none_or(|at| Instant::now() >= at) =>
                 {
                     let codec_switched = layer
                         .as_ref()
-                        .is_some_and(|enc| enc.config().codec != active_codec);
+                        .is_some_and(|enc| enc.config().codec != layer_codec);
                     if layer.take().is_some() {
                         layer_dirty = false;
                         layer_idr = false;
@@ -2500,7 +2767,7 @@ fn run_frame_host_worker(
                                     stream_id,
                                     config_revision: layer_revision,
                                     initial_frame_id: FrameId::new(1),
-                                    codec: active_codec,
+                                    codec: layer_codec,
                                     width: u16::try_from(width).map_err(|e| e.to_string())?,
                                     height: u16::try_from(height).map_err(|e| e.to_string())?,
                                     source_id,
@@ -2943,6 +3210,23 @@ fn run_frame_host_worker(
                 spectator.on_disconnect();
             }
         } else if let Some(((l_msg, l_fd), (r_msg, r_fd))) = batch.latest_pair {
+            let applied = if l_msg.jitter_mode == r_msg.jitter_mode {
+                l_msg.jitter_mode
+            } else {
+                JitterMode::Off
+            };
+            last_applied_jitter = applied;
+            if controller
+                .current_feedback(0, dropped_late_frames)
+                .jitter_mode
+                != JitterMode::Off
+            {
+                if applied != JitterMode::Off {
+                    jitter_applied_frames = jitter_applied_frames.saturating_add(1);
+                } else {
+                    jitter_unapplied_frames = jitter_unapplied_frames.saturating_add(1);
+                }
+            }
             comp_state.last_eyes = Some((l_msg, r_msg));
             comp_state.last_eye_at = Some(Instant::now());
             comp_state.dirty = false;
@@ -2989,6 +3273,11 @@ fn run_frame_host_worker(
                 if let Some(quad) = active_vr_desktop_quad {
                     append_desktop_overlay(&mut params, quad);
                 }
+                let spatial_changed = last_hsaa_spatial_rev
+                    .replace(prepared.spatial_revision)
+                    .is_some_and(|prev| prev != prepared.spatial_revision);
+                let gap_reset = inter_frame_gap_ns.is_some_and(|gap| gap > HSAA_GAP_RESET_NS);
+                params.hsaa_reset = spatial_changed || gap_reset;
                 let encode_started = Instant::now();
                 if !mailbox.ssw_active() {
                     ssw.chain.clear();
@@ -3070,6 +3359,22 @@ fn run_frame_host_worker(
                                 &l_msg,
                                 prepared.pose.head.pose.orientation,
                                 source_time.as_nanos(),
+                            );
+                        }
+                        if let Some(recorder) = hsaa_recorder.as_mut() {
+                            let active_cfg = controller.active_config();
+                            record_hsaa_frame(
+                                recorder,
+                                &mut session,
+                                &l_msg,
+                                &r_msg,
+                                &prepared,
+                                &params,
+                                [active_cfg.eye_width, active_cfg.eye_height],
+                                fid,
+                                timings.vk_shader_gpu_ns.unwrap_or(0),
+                                timings.vaapi_encode_ns,
+                                drs.quality.as_str(),
                             );
                         }
                         let fb = controller.current_feedback(r_msg.image_id, dropped_late_frames);
@@ -3498,6 +3803,92 @@ fn record_ssw_frame(
     }
 }
 
+fn handle_hsaa_record(
+    recorder: &mut Option<HsaaRecorder>,
+    action: HsaaRecordAction,
+    refresh_hz: u32,
+) -> Result<String, String> {
+    match action {
+        HsaaRecordAction::Start(request) => {
+            if recorder.as_ref().is_some_and(|r| !r.is_closed()) {
+                return Err(
+                    "an HSAA recording is already running ('hsaa-record stop' ends it)".into(),
+                );
+            }
+            *recorder = None;
+            let new = HsaaRecorder::start(&request, refresh_hz)?;
+            let status = new.status();
+            *recorder = Some(new);
+            Ok(format!(
+                "HSAA-RECORD armed: {} frames ({} s at {refresh_hz} Hz) to {}, starting {} s after the first game frame",
+                status.target_frames,
+                request.seconds,
+                request.dir.display(),
+                request.delay_seconds
+            ))
+        }
+        HsaaRecordAction::Stop => match recorder {
+            Some(r) if !r.is_closed() => {
+                r.stop("stopped from the console".into());
+                Ok(r.status().to_string())
+            }
+            _ => Err("no HSAA recording is running".into()),
+        },
+        HsaaRecordAction::Status => Ok(recorder.as_ref().map_or_else(
+            || "HSAA-RECORD idle ('hsaa-record <dir> [seconds] [delay]' starts one)".to_owned(),
+            |r| r.status().to_string(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_hsaa_frame(
+    recorder: &mut HsaaRecorder,
+    session: &mut ZeroCopyVideoSession,
+    left: &SubmitEyeMsg,
+    right: &SubmitEyeMsg,
+    prepared: &PreparedFrame,
+    params: &CompositorRenderParams,
+    stream_eye: [u32; 2],
+    frame_id: FrameId,
+    vk_shader_gpu_ns: u64,
+    vaapi_encode_ns: u64,
+    resample_name: &'static str,
+) {
+    if !recorder.wants_frame(Instant::now()) {
+        return;
+    }
+    let mut sbs_rgb = Vec::new();
+    match session.read_submitted_eyes_rgb(left, right, &mut sbs_rgb) {
+        Ok((eye_width, eye_height)) => recorder.push(HsaaRecordFrame {
+            frame_id: frame_id.get(),
+            render_ns: prepared.pose.pose_time_headset.as_nanos(),
+            config_revision: prepared.confirmed_rev,
+            reference_space_generation: prepared.pose.reference_space_generation.get(),
+            spatial_revision: prepared.spatial_revision as u32,
+            position: prepared.pose.head.pose.position,
+            orientation: prepared.pose.head.pose.orientation,
+            eye_width,
+            eye_height,
+            stream_eye_width: stream_eye[0],
+            stream_eye_height: stream_eye[1],
+            fov_tan: [params.left_fov_tan, params.right_fov_tan],
+            left_jitter_mode: left.jitter_mode,
+            left_jitter_data: left.jitter_data,
+            right_jitter_mode: right.jitter_mode,
+            right_jitter_data: right.jitter_data,
+            vk_shader_gpu_ns,
+            vaapi_encode_ns,
+            resample_name,
+            sbs_rgb,
+        }),
+        Err(error) => {
+            recorder.readback_failed(&error);
+            eprintln!("{}", recorder.status());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_reconfigure(
     session: &mut ZeroCopyVideoSession,
@@ -3874,7 +4265,7 @@ fn finish_publish_prepared(
         *last_published_frame,
         now_pc,
         min_send_lead_ms,
-        codec,
+        Some(codec),
         live_pcvr_policy(),
     ) {
         record_admission_drop(report, err);
@@ -3937,6 +4328,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_cap_of_sleep_mode_paces_the_game_in_whole_refreshes() {
+        let ctrl =
+            DynamicStreamController::new(SessionId::new(3), 640, 360, 72_000, 8_000_000).unwrap();
+        let divisor = || ctrl.current_feedback(0, 0).pace_divisor;
+        assert_eq!(divisor(), 1);
+        // 30 fps do not fit 72 Hz: every third refresh, 24 fps.
+        for (cap, expected) in [(30, 3), (36, 2), (72, 1), (10, 8)] {
+            ctrl.set_vr_fps_cap(Some(cap));
+            assert_eq!(divisor(), expected, "{cap} fps");
+        }
+        // The slower of the two wins, and SSW is back when the cap goes.
+        ctrl.set_pace_divisor(2);
+        ctrl.set_vr_fps_cap(Some(60));
+        assert_eq!(divisor(), 2);
+        ctrl.set_vr_fps_cap(Some(20));
+        assert_eq!(divisor(), 4);
+        ctrl.set_vr_fps_cap(None);
+        assert_eq!(divisor(), 2);
+        assert!(ctrl.current_feedback(0, 0).is_well_formed());
     }
 
     #[test]
@@ -4100,13 +4513,14 @@ mod tests {
         assert_eq!(fb3.recommended_eye_height, 540);
         assert_eq!(fb3.sharpness_mille, 0);
 
-        // Narrowing DRS bounds below 100 % clamps the active render target immediately,
-        // and a subsequent stream reconfigure starts at the clamped ceiling (750‰).
+        // Narrowing the DRS bounds below 100 % leaves a manual (paused) scale
+        // alone, since the manual scale is independent of them; a subsequent
+        // stream reconfigure starts at the clamped ceiling (750‰).
         let bounds_fb = host
             .set_drs_bounds(600, 750)
             .expect("set DRS bounds 600..750‰");
-        assert_eq!(bounds_fb.recommended_eye_width, 720);
-        assert_eq!(bounds_fb.recommended_eye_height, 400);
+        assert_eq!(bounds_fb.recommended_eye_width, 960);
+        assert_eq!(bounds_fb.recommended_eye_height, 540);
         assert_eq!(
             client
                 .recv_feedback()
@@ -4199,6 +4613,78 @@ mod tests {
         let raw_work_ns = 180_000_000;
         let halved_sample = DrsBudgetSample::new(raw_work_ns / 2, true);
         assert!(!filter.accept(&mut ctrl, halved_sample, raw_work_ns, None));
+    }
+
+    #[test]
+    fn manual_scale_spans_20_to_150_percent_outside_the_auto_drs_bounds() {
+        let mut drs = HostDrsState::new(&FrameHostConfig {
+            frame_socket: PathBuf::from("/tmp/unused.sock"),
+            render_node: PathBuf::from("/dev/dri/renderD128"),
+            initial_eye_width: 1_600,
+            initial_eye_height: 1_792,
+            refresh_millihz: 72_000,
+            bitrate_bps: 70_000_000,
+            codec: CodecId::HEVC,
+            min_send_lead_ms: 4,
+            standalone_preconfirmed: true,
+            auto_drs: true,
+            resample_quality: ResampleQuality::Lanczos2Cas,
+            auto_drs_min_scale_mille: 700,
+            auto_drs_max_scale_mille: 1_000,
+            desktop: None,
+            streamers: None,
+        })
+        .expect("init HostDrsState");
+        let stream_ctrl =
+            DynamicStreamController::new(SessionId::new(1), 1_600, 1_792, 72_000, 70_000_000)
+                .expect("DynamicStreamController");
+
+        // Extremes are accepted although Auto-DRS is bounded to 700..1000‰.
+        for raw in [200_u16, 450, 1_250, 1_500] {
+            let (scale, _) = drs.set_manual_scale(raw).expect("manual scale");
+            assert_eq!(scale.get(), raw);
+            assert!(drs.controller.is_paused());
+            assert_eq!(drs.controller.current_scale().get(), raw);
+        }
+        assert!(drs.set_manual_scale(199).is_err());
+        assert!(drs.set_manual_scale(1_501).is_err());
+        assert_eq!(
+            drs.controller.current_scale().get(),
+            1_500,
+            "failed set keeps it"
+        );
+
+        // The low sampling recommendation saturates instead of overflowing.
+        let (_, rec) = drs.set_manual_scale(200).expect("20 %");
+        assert_eq!(rec.filter, SamplingFilter::EdgeAdaptiveCas);
+        assert_eq!(rec.sharpness_mille, 800);
+        assert_eq!(rec.mip_lod_bias_mille, -650);
+
+        // A mode-switch rebase keeps the out-of-bounds manual scale.
+        drs.rebase(1_600, 1_792, 72_000, false, &stream_ctrl)
+            .expect("rebase");
+        assert_eq!(drs.controller.current_scale().get(), 200);
+
+        // Changing the Auto-DRS bounds does not touch a paused manual scale.
+        drs.set_bounds(800, 900).expect("bounds");
+        assert_eq!(drs.controller.current_scale().get(), 200);
+        assert!(drs.controller.is_paused());
+
+        // Auto-DRS goes back inside its own bounds, and disabling it
+        // restores the manual 20 %.
+        let (auto_scale, _) = drs.set_auto_enabled(true).expect("auto");
+        assert_eq!(auto_scale.get(), 800, "clamped into the Auto-DRS bounds");
+        assert!(!drs.controller.is_paused());
+        let config = drs.controller.config();
+        assert_eq!((config.min_scale.get(), config.max_scale.get()), (800, 900));
+        let (restored, _) = drs.set_auto_enabled(false).expect("manual again");
+        assert_eq!(restored.get(), 200);
+        assert_eq!(drs.controller.current_scale().get(), 200);
+
+        // A stream reconfigure resets to 100 % clamped into the bounds.
+        drs.rebase(1_824, 2_048, 90_000, true, &stream_ctrl)
+            .expect("reconfigure rebase");
+        assert_eq!(drs.controller.current_scale().get(), 900);
     }
 
     #[test]
@@ -4814,6 +5300,8 @@ mod tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: JitterMode::Off,
+            jitter_data: [0.0; 4],
         };
 
         // Send a burst of 3 complete stereo pairs interleaved with control updates.
@@ -4982,6 +5470,26 @@ mod tests {
                 .unwrap(),
             CodecId::HEVC
         );
+
+        // AV1 resolution (D1: Auto stays HEVC; D4: Av1 falls back to Auto if headset lacks AV1).
+        let with_av1 = both.with(CodecId::AV1);
+        assert_eq!(
+            resolve_codec_for_caps(CodecPreference::Auto, with_av1, Some(with_av1)).unwrap(),
+            CodecId::HEVC
+        );
+        assert_eq!(
+            resolve_codec_for_caps(CodecPreference::Av1, with_av1, Some(with_av1)).unwrap(),
+            CodecId::AV1
+        );
+        assert_eq!(
+            resolve_codec_for_caps(CodecPreference::Av1, with_av1, Some(both)).unwrap(),
+            CodecId::HEVC
+        );
+        assert_eq!(
+            resolve_codec_for_caps(CodecPreference::Av1, with_av1, Some(avc_only)).unwrap(),
+            CodecId::AVC
+        );
+        assert!(resolve_codec_for_caps(CodecPreference::Av1, both, Some(with_av1)).is_err());
     }
 
     #[test]
@@ -5024,5 +5532,58 @@ mod tests {
             config_revision: cfg.config_revision,
         }));
         assert!(!ctrl.has_pending_reconfigure());
+    }
+
+    #[test]
+    fn effective_jitter_requires_hsaa_and_sub_native_scale() {
+        assert_eq!(
+            effective_jitter_mode(
+                JitterMode::Projection,
+                ResampleQuality::Hsaa,
+                320,
+                358,
+                1600,
+                1792,
+            ),
+            JitterMode::Projection
+        );
+        assert_eq!(
+            effective_jitter_mode(
+                JitterMode::Rotation,
+                ResampleQuality::Hsaa,
+                1600,
+                1792,
+                1600,
+                1792,
+            ),
+            JitterMode::Rotation
+        );
+        // Oversampling (> 100% on either axis) or non-HSAA filters keep jitter Off.
+        assert_eq!(
+            effective_jitter_mode(
+                JitterMode::Projection,
+                ResampleQuality::Hsaa,
+                1601,
+                1792,
+                1600,
+                1792,
+            ),
+            JitterMode::Off
+        );
+        assert_eq!(
+            effective_jitter_mode(
+                JitterMode::Rotation,
+                ResampleQuality::Lanczos2Cas,
+                320,
+                358,
+                1600,
+                1792,
+            ),
+            JitterMode::Off
+        );
+        assert_eq!(
+            effective_jitter_mode(JitterMode::Off, ResampleQuality::Hsaa, 320, 358, 1600, 1792,),
+            JitterMode::Off
+        );
     }
 }

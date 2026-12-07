@@ -1566,7 +1566,7 @@ mod goo_gpu {
                 canvas.stats.gpu_ns_max / 1e6
             );
         }
-        assert_eq!(canvas.stats.atlas_uploads, 8);
+        assert_eq!(canvas.stats.atlas_uploads, 2 * Appearance::ALL.len() as u64);
         drop(canvas);
         drop(program);
     }

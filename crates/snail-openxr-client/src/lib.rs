@@ -3,6 +3,8 @@
 mod desktop;
 #[cfg(any(target_os = "android", test))]
 mod goo_pipeline;
+#[cfg(any(target_os = "android", test))]
+mod hands;
 mod overlay;
 mod projection;
 mod sequencing;

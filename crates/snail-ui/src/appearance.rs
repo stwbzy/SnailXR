@@ -6,6 +6,8 @@ use crate::canvas::goo::LiquidStyle;
 use crate::color::Color;
 use crate::fonts::FontCategory;
 use crate::geom::Point;
+use crate::paint::lerp_color;
+use crate::skin::Skin;
 use crate::theme::Theme;
 
 /// A user-selectable look. A local Quest setting (`appearance=<key>`); it
@@ -22,15 +24,72 @@ pub enum Appearance {
     CreamBubbles,
     /// Candy pink with a deep berry-pink accent.
     PinkBubblegum,
+    /// Night garden: moss strokes and lime liquid («Arpa» menu).
+    Rocio,
+    /// Deep to clear blue («Arpa» menu).
+    Azul,
+    /// Garnet to ember («Arpa» menu).
+    Rojo,
+    /// Graphite and silver («Arpa» menu).
+    Plata,
 }
 
 impl Appearance {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
+        Self::Nacar,
+        Self::FrutigerAereo,
+        Self::CreamBubbles,
+        Self::PinkBubblegum,
+        Self::Rocio,
+        Self::Azul,
+        Self::Rojo,
+        Self::Plata,
+    ];
+
+    /// The choices of the «Rocío» menu: the first ones of [`Self::ALL`], so
+    /// an index into one is an index into the other.
+    pub const CLASSIC: [Self; 4] = [
         Self::Nacar,
         Self::FrutigerAereo,
         Self::CreamBubbles,
         Self::PinkBubblegum,
     ];
+
+    /// The choices of the «Arpa» menu, in the order its picker and the left
+    /// stick's click go through them.
+    pub const ARPA: [Self; 5] = [
+        Self::Nacar,
+        Self::Rocio,
+        Self::Azul,
+        Self::Rojo,
+        Self::Plata,
+    ];
+
+    /// This appearance in the «Arpa» menu, which has no light ones: the
+    /// closest of [`Self::ARPA`].
+    pub const fn in_arpa(self) -> Self {
+        match self {
+            Self::FrutigerAereo => Self::Azul,
+            Self::CreamBubbles => Self::Plata,
+            Self::PinkBubblegum => Self::Rojo,
+            other => other,
+        }
+    }
+
+    /// The next choice of [`Self::ARPA`], going around.
+    pub fn next_in_arpa(self) -> Self {
+        let current = self.in_arpa();
+        let at = Self::ARPA
+            .into_iter()
+            .position(|other| other == current)
+            .unwrap_or(0);
+        Self::ARPA[(at + 1) % Self::ARPA.len()]
+    }
+
+    /// Strokes, liquid and ink of the «Arpa» menu.
+    pub fn skin(self) -> Skin {
+        Skin::of(self.in_arpa())
+    }
 
     /// Stable key for the settings file.
     pub const fn key(self) -> &'static str {
@@ -39,6 +98,10 @@ impl Appearance {
             Self::FrutigerAereo => "frutiger_aereo",
             Self::CreamBubbles => "cream_bubbles",
             Self::PinkBubblegum => "pink_bubblegum",
+            Self::Rocio => "rocio",
+            Self::Azul => "azul",
+            Self::Rojo => "rojo",
+            Self::Plata => "plata",
         }
     }
 
@@ -48,13 +111,18 @@ impl Appearance {
         Self::ALL.into_iter().find(|a| a.key() == key.trim())
     }
 
-    /// Display name. These are proper names, the same in every language.
+    /// Display name in the «Rocío» menu. These are proper names, the same in
+    /// every language. The «Arpa» menu translates its colors.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Nacar => "Nácar",
             Self::FrutigerAereo => "Frutiger aéreo",
             Self::CreamBubbles => "Cream & bubbles",
             Self::PinkBubblegum => "Pink bubblegum",
+            Self::Rocio => "Rocío",
+            Self::Azul => "Azul",
+            Self::Rojo => "Rojo",
+            Self::Plata => "Plata",
         }
     }
 
@@ -65,12 +133,16 @@ impl Appearance {
             Self::FrutigerAereo => FontCategory::BrightHumanist,
             Self::CreamBubbles => FontCategory::SoftRounded,
             Self::PinkBubblegum => FontCategory::Bubblegum,
+            Self::Rocio | Self::Azul | Self::Rojo | Self::Plata => FontCategory::Console,
         }
     }
 
     /// Light appearances put dark text on light surfaces.
     pub const fn is_light(self) -> bool {
-        !matches!(self, Self::Nacar)
+        matches!(
+            self,
+            Self::FrutigerAereo | Self::CreamBubbles | Self::PinkBubblegum
+        )
     }
 
     /// Widget colors for the lens screens.
@@ -153,6 +225,9 @@ impl Appearance {
                 on_danger: Color::WHITE,
                 ..base
             },
+            Self::Rocio | Self::Azul | Self::Rojo | Self::Plata => {
+                skin_theme(Skin::of(self), self == Self::Rojo, base)
+            }
         }
     }
 
@@ -232,6 +307,23 @@ impl Appearance {
                 glare_strength: 0.85,
                 light,
             },
+            Self::Rocio | Self::Azul | Self::Rojo | Self::Plata => {
+                let skin = Skin::of(self);
+                LiquidStyle {
+                    body: [
+                        lerp_color(skin.mid, skin.wave, 0.35).with_alpha(235),
+                        skin.mid.with_alpha(235),
+                        lerp_color(skin.deep, skin.mid, 0.45).with_alpha(238),
+                    ],
+                    core_opacity: 0.84,
+                    rim: [skin.liquid, skin.edge, skin.wave],
+                    rim_width: 7.0,
+                    rim_strength: 0.74,
+                    glare: Color::WHITE,
+                    glare_strength: 0.6,
+                    light,
+                }
+            }
         }
     }
 
@@ -241,6 +333,7 @@ impl Appearance {
             Self::Nacar => Color::hex(0xE8EDF5),
             Self::FrutigerAereo | Self::PinkBubblegum => Color::WHITE,
             Self::CreamBubbles => Color::hex(0x4A3426),
+            Self::Rocio | Self::Azul | Self::Rojo | Self::Plata => Skin::of(self).ink,
         }
     }
 
@@ -257,7 +350,38 @@ impl Appearance {
             Self::FrutigerAereo => Color::hex(0xF3FBFF).with_alpha(235),
             Self::CreamBubbles => Color::hex(0xFFFAF3).with_alpha(235),
             Self::PinkBubblegum => Color::hex(0xFFF3F8).with_alpha(235),
+            Self::Rocio | Self::Azul | Self::Rojo | Self::Plata => {
+                Skin::of(self).deep.with_alpha(228)
+            }
         }
+    }
+}
+
+/// Widget colors of a dark appearance from its strokes: surfaces are the
+/// deep color with a little of the stroke, and the accent is the liquid.
+fn skin_theme(skin: Skin, red: bool, base: Theme) -> Theme {
+    let surface = |amount| lerp_color(skin.deep, skin.mid, amount);
+    Theme {
+        background: skin.deep.with_alpha(242),
+        surface: surface(0.34),
+        surface_hover: surface(0.52),
+        surface_active: surface(0.72),
+        border: lerp_color(skin.mid, skin.wave, 0.35),
+        accent: skin.liquid,
+        accent_hover: lerp_color(skin.liquid, Color::WHITE, 0.45),
+        on_accent: skin.ink_dark,
+        accent_ink: skin.liquid,
+        liquid: [surface(0.95), surface(0.8), surface(0.62)],
+        liquid_rim: skin.edge,
+        liquid_ink: skin.ink,
+        text: skin.ink,
+        icon_on_lens: skin.ink,
+        text_dim: lerp_color(skin.ink, skin.wave, 0.3),
+        warning: if red { Color::hex(0xFFD36B) } else { skin.warn },
+        // On garnet a red would vanish: danger is a pale rose there.
+        danger: Color::hex(if red { 0xFFC2C8 } else { 0xFF9D94 }),
+        on_danger: Color::hex(0x2A0508),
+        ..base
     }
 }
 
@@ -293,6 +417,23 @@ mod tests {
         assert_eq!(Appearance::from_key("neon"), None);
         assert_eq!(Appearance::default(), Appearance::Nacar);
         assert_eq!(Appearance::Nacar.theme(), Theme::default());
+    }
+
+    #[test]
+    fn arpa_goes_around_its_five_choices_from_any_saved_one() {
+        assert_eq!(Appearance::ALL[..4], Appearance::CLASSIC);
+        let mut seen = vec![Appearance::default()];
+        for _ in 1..Appearance::ARPA.len() {
+            seen.push(seen[seen.len() - 1].next_in_arpa());
+        }
+        assert_eq!(seen, Appearance::ARPA);
+        assert_eq!(Appearance::Plata.next_in_arpa(), Appearance::Nacar);
+        for appearance in Appearance::ALL {
+            let shown = appearance.in_arpa();
+            assert!(Appearance::ARPA.contains(&shown) && !shown.is_light());
+            assert_eq!(appearance.skin(), shown.skin());
+        }
+        assert_eq!(Appearance::FrutigerAereo.next_in_arpa(), Appearance::Rojo);
     }
 
     #[test]

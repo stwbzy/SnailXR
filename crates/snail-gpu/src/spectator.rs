@@ -395,8 +395,10 @@ impl SpectatorRenderer {
                     coherent | vk::MemoryPropertyFlags::HOST_CACHED,
                 )
                 .or_else(|_| self.gpu.memory_type(requirements.memory_type_bits, cached))
-                .or_else(|_| self.gpu.memory_type(requirements.memory_type_bits, coherent))
-            {
+                .or_else(|_| {
+                    self.gpu
+                        .memory_type(requirements.memory_type_bits, coherent)
+                }) {
                 Ok(kind) => kind,
                 Err(error) => {
                     dev.destroy_buffer(buffer, None);
@@ -588,7 +590,12 @@ impl SpectatorRenderer {
                 .eyes
                 .touch_and_get(eye.image_id)
                 .ok_or(GpuError::Invalid("spectator eye image_id not registered"))?;
-            (meta.image, meta.view, meta.linear_sampling, [meta.width, meta.height])
+            (
+                meta.image,
+                meta.view,
+                meta.linear_sampling,
+                [meta.width, meta.height],
+            )
         };
         let readback = if pixels.is_some() {
             Some(self.ensure_readback()?)
@@ -1015,13 +1022,20 @@ mod tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: snail_local_ipc::JitterMode::Off,
+            jitter_data: [0.0; 4],
         };
         let src_fov = [-1.0, 1.0, 1.0, -1.0];
         // Output covers the middle half horizontally and a quarter vertically.
         let out_fov = [-0.5, 0.5, 0.25, -0.25];
         let mut pixels = Vec::new();
         renderer
-            .render_and_read(&eye, &SpectatorView::aligned(src_fov, out_fov), 0, &mut pixels)
+            .render_and_read(
+                &eye,
+                &SpectatorView::aligned(src_fov, out_fov),
+                0,
+                &mut pixels,
+            )
             .unwrap();
         let at = |pixels: &[u8], x: u32, y: u32| {
             let i = ((y * 128 + x) * 4) as usize;
@@ -1043,7 +1057,9 @@ mod tests {
             out_fov_tan: out_fov,
             camera_to_eye: camera_to_eye(yaw(0.0), yaw(10.0)),
         };
-        renderer.render_and_read(&eye, &view, 1, &mut pixels).unwrap();
+        renderer
+            .render_and_read(&eye, &view, 1, &mut pixels)
+            .unwrap();
         let expected_u = 0.5 - 0.5 * 10.0_f32.to_radians().tan();
         let c = at(&pixels, 64, 32);
         assert!(
@@ -1072,6 +1088,8 @@ mod tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: snail_local_ipc::JitterMode::Off,
+            jitter_data: [0.0; 4],
         }
     }
 
@@ -1291,6 +1309,8 @@ mod av1_tests {
             has_acquire_sync_fd: false,
             render_work_ns: 0,
             deadline_missed: false,
+            jitter_mode: snail_local_ipc::JitterMode::Off,
+            jitter_data: [0.0; 4],
         }
     }
 }

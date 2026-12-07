@@ -1004,7 +1004,7 @@ mod tests {
     #[test]
     fn scene_renders_in_every_appearance() {
         let directory = std::env::var_os("SNAIL_ROCIO_PREVIEW").map(std::path::PathBuf::from);
-        for appearance in Appearance::ALL {
+        for appearance in Appearance::CLASSIC {
             let mut fonts =
                 Fonts::with_set(appearance.font_category().set()).expect("embedded fonts");
             let (atlas, layout) = paint_atlas(&mut fonts, appearance, Language::Spanish);

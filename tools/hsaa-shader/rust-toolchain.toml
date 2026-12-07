@@ -1,0 +1,6 @@
+# The nightly that rust-gpu 0.11 is built against (its own rust-toolchain.toml).
+# Only this folder uses it: the SnailXR workspace stays on stable and loads the
+# checked-in `crates/snail-gpu/assets/hsaa.spv`.
+[toolchain]
+channel = "nightly-2026-08-15"
+components = ["rust-src", "rustc-dev", "llvm-tools"]

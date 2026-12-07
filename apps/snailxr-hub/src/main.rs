@@ -95,7 +95,7 @@ fn appearance_index(config: &HubConfig) -> usize {
         .appearance
         .as_deref()
         .and_then(Appearance::from_key)
-        .and_then(|a| Appearance::ALL.iter().position(|&x| x == a))
+        .and_then(|a| Appearance::CLASSIC.iter().position(|&x| x == a))
         .unwrap_or(0)
 }
 
@@ -342,7 +342,7 @@ impl App {
 
     fn save_settings(&mut self) {
         self.config.language = self.model.language.code().to_owned();
-        self.config.appearance = Some(Appearance::ALL[self.model.appearance].key().to_owned());
+        self.config.appearance = Some(Appearance::CLASSIC[self.model.appearance].key().to_owned());
         self.config.design = Some(self.model.design.key().to_owned());
         self.config.background_on_close = self.model.background_on_close;
         self.config.wizard_done = self.model.permits_done;
@@ -370,6 +370,11 @@ impl App {
                     self.save_settings();
                 }
                 Action::Recheck => self.send(Command::Recheck),
+                Action::Autostart(on) => {
+                    self.send(Command::Autostart(on));
+                }
+                Action::AutostartFix => self.send(Command::AutostartFix),
+                Action::CopyAutostart(line) => self.copy(line, Copied::Autostart),
                 Action::PrepareScript => self.send(Command::PrepareScript),
                 Action::Set(name, value) => self.send(Command::Set(name, value)),
                 Action::CopyCommand => {
@@ -422,6 +427,12 @@ impl App {
         let now = Instant::now();
         let mut changed = false;
         while let Ok(update) = self.updates.try_recv() {
+            if let worker::Update::Autostart(ref status) = update {
+                if self.config.autostart != status.enabled {
+                    self.config.autostart = status.enabled;
+                    self.save_settings();
+                }
+            }
             changed |= self.model.apply(update, now);
         }
         if self.model.gone {
@@ -773,7 +784,8 @@ snailxr-hub: SnailXR Server window
 
   snailxr-hub                              open the window
   snailxr-hub --daemon [flags]             run the background manager
-  snailxr-hub doctor | script | ctl ...    the same without a window (see snailxr-hub ctl --help)
+  snailxr-hub doctor | script | ctl | autostart ...
+                                           the same without a window (see snailxr-hub ctl --help)
   snailxr-hub --selftest [--dir D] [--gpu] render every page without a display
 
 SNAILXR_HUB_RENDERER=cpu draws the window without OpenGL.";
@@ -786,7 +798,7 @@ fn main() {
             args[0] = "daemon".to_owned();
             run_cli(args)
         }
-        Some("doctor" | "script" | "ctl") => run_cli(args),
+        Some("doctor" | "script" | "ctl" | "autostart") => run_cli(args),
         Some("--selftest") => {
             args.remove(0);
             selftest::run(&args)

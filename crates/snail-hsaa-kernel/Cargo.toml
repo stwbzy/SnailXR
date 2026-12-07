@@ -1,0 +1,12 @@
+[package]
+name = "snail-hsaa-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "HSAA per-pixel reconstruction, no_std and dependency-free: the one copy shared by the CPU reference (snail-hsaa) and the rust-gpu kernel (tools/hsaa-shader)."
+
+[dependencies]
+
+[lints]
+workspace = true
