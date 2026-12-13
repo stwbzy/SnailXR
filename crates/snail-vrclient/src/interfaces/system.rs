@@ -176,7 +176,13 @@ vr_methods! {
 
     fn GetTrackedDeviceActivityLevel(state: &VrClientState, unDeviceId: TrackedDeviceIndex_t) -> EDeviceActivityLevel {
         if state.is_device_connected(unDeviceId) {
-            k_EDeviceActivityLevel_UserInteraction
+            if unDeviceId == K_TRACKED_DEVICE_INDEX_HMD
+                && !state.feedback.hmd_on_head.load(std::sync::atomic::Ordering::Acquire)
+            {
+                k_EDeviceActivityLevel_Idle
+            } else {
+                k_EDeviceActivityLevel_UserInteraction
+            }
         } else {
             k_EDeviceActivityLevel_Unknown
         }
@@ -368,8 +374,11 @@ vr_methods! {
         }
     }
 
-    fn GetHiddenAreaMesh(_state: &VrClientState, _eEye: EVREye, _meshType: EHiddenAreaMeshType) -> HiddenAreaMesh_t {
-        HiddenAreaMesh_t::default()
+    fn GetHiddenAreaMesh(state: &VrClientState, eEye: EVREye, meshType: EHiddenAreaMeshType) -> HiddenAreaMesh_t {
+        match state.hidden_area_mesh(usize::from(eEye == Eye_Right), meshType) {
+            Some((pVertexData, unTriangleCount)) => HiddenAreaMesh_t { pVertexData, unTriangleCount },
+            None => HiddenAreaMesh_t::default(),
+        }
     }
 
     fn GetEyeTrackedFoveationCenter(_state: &VrClientState, _pNdcLeft: *mut HmdVector2_t, _pNdcRight: *mut HmdVector2_t) -> bool {

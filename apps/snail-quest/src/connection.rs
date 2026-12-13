@@ -93,7 +93,9 @@ impl ConnectionIssue {
             NetworkWorkerError::InvalidServerHello
             | NetworkWorkerError::InvalidPairingMessage
             | NetworkWorkerError::MissingServerTrackingCapability => Self::IncompatibleServer,
-            NetworkWorkerError::PeerTimedOut => Self::ConnectionLost,
+            NetworkWorkerError::PeerTimedOut
+            | NetworkWorkerError::WiredLinkLost
+            | NetworkWorkerError::SessionPanicked => Self::ConnectionLost,
             NetworkWorkerError::PeerDisconnected
             | NetworkWorkerError::ClosedBeforeResult
             | NetworkWorkerError::Transport(TransportError::ConnectionClosed) => {
@@ -169,7 +171,7 @@ impl ConnectionStatus {
             (ConnectionPhase::Idle, _) => "Not connected: choose a PC in the menu".to_owned(),
             (ConnectionPhase::Connecting, _) => format!("Connecting to {server}…"),
             (ConnectionPhase::AwaitingPairing, _) => {
-                format!("{server} needs pairing: open the menu (hold B)")
+                format!("{server} needs pairing: open the menu (hold the right stick)")
             }
             (ConnectionPhase::Retrying, Some(issue)) => {
                 format!("Cannot connect to {server}: {issue}. Retrying…")

@@ -27,7 +27,7 @@ pub struct AbrConfig {
 
 impl AbrConfig {
     pub fn for_ceiling(max_bitrate_bps: u32) -> Self {
-        let max_clamped = max_bitrate_bps.clamp(4_000_000, 100_000_000);
+        let max_clamped = max_bitrate_bps.clamp(4_000_000, 500_000_000);
         let min_bitrate_bps = (max_clamped / 4).clamp(4_000_000, max_clamped);
         Self {
             min_bitrate_bps,
@@ -42,6 +42,9 @@ impl AbrConfig {
         }
     }
 }
+
+/// Loss alone that lowers the bitrate once fast NACK repairs small gaps.
+const FAST_NACK_STEP_DOWN_LOSS_PPM: u32 = 30_000;
 
 /// Outcome of observing one [`VideoFeedback`] window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +72,7 @@ pub struct AbrController {
     last_feedback: Option<VideoFeedback>,
     clean_streak: u8,
     last_adjustment: Option<Instant>,
+    fast_nack: bool,
 }
 
 impl AbrController {
@@ -81,6 +85,7 @@ impl AbrController {
             last_feedback: None,
             clean_streak: 0,
             last_adjustment: None,
+            fast_nack: false,
         }
     }
 
@@ -123,6 +128,13 @@ impl AbrController {
     }
 
     /// Evaluates one [`VideoFeedback`] snapshot using deltas from the previous snapshot.
+    /// With `FAST_NACK_V1`, shards sent again are no longer missing from the
+    /// feedback and isolated loss costs little, so only a dropped frame or
+    /// heavy loss lowers the bitrate.
+    pub fn set_fast_nack(&mut self, fast_nack: bool) {
+        self.fast_nack = fast_nack;
+    }
+
     pub fn observe(&mut self, feedback: VideoFeedback, now: Instant) -> AbrDecision {
         let Some(prev) = self.last_feedback else {
             self.last_feedback = Some(feedback);
@@ -169,7 +181,12 @@ impl AbrController {
             .last_adjustment
             .is_some_and(|t| now.saturating_duration_since(t) < self.config.min_adjust_interval);
 
-        if window_loss_ppm >= self.config.step_down_loss_ppm || delta_dropped > 0 {
+        let step_down_loss_ppm = if self.fast_nack {
+            FAST_NACK_STEP_DOWN_LOSS_PPM
+        } else {
+            self.config.step_down_loss_ppm
+        };
+        if window_loss_ppm >= step_down_loss_ppm || delta_dropped > 0 {
             self.clean_streak = 0;
             if in_cooldown || self.current_bitrate_bps <= self.config.min_bitrate_bps {
                 return AbrDecision::Hold;
@@ -245,6 +262,22 @@ mod tests {
             dropped_frames: dropped,
             maximum_sequence_gap: 0,
         }
+    }
+
+    #[test]
+    fn fast_nack_tolerates_light_loss_but_not_dropped_frames() {
+        let mut abr = AbrController::for_initial_bitrate(50_000_000, true);
+        abr.set_fast_nack(true);
+        let t0 = Instant::now();
+        assert_eq!(abr.observe(fb(1, 1, 100, 0, 0), t0), AbrDecision::Hold);
+        assert_eq!(
+            abr.observe(fb(1, 2, 300, 2, 0), t0 + Duration::from_secs(1)),
+            AbrDecision::Hold
+        );
+        assert!(matches!(
+            abr.observe(fb(1, 3, 500, 2, 1), t0 + Duration::from_secs(2)),
+            AbrDecision::StepDown { .. }
+        ));
     }
 
     #[test]

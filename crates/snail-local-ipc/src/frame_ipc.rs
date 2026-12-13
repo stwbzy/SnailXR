@@ -132,6 +132,29 @@ impl JitterMode {
     }
 }
 
+/// OpenVR `EColorSpace` the application declared for a submitted eye texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorSpace {
+    /// The texture format decides: sRGB and float formats hold linear light
+    /// once sampled, UNORM formats hold gamma-encoded values.
+    #[default]
+    Auto = 0,
+    Gamma = 1,
+    Linear = 2,
+}
+
+impl ColorSpace {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Gamma),
+            2 => Some(Self::Linear),
+            _ => None,
+        }
+    }
+}
+
 /// Per-eye frame submission referencing a previously registered `image_id` (`+ 0/1 sync_fd`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubmitEyeMsg {
@@ -151,6 +174,8 @@ pub struct SubmitEyeMsg {
     /// Mode-specific jitter payload (`Projection`: `[d_tan_x, d_tan_y, 0, 0]`,
     /// `Rotation`: unit quaternion `[qx, qy, qz, qw]`, `Off`: `[0; 4]`).
     pub jitter_data: [f32; 4],
+    /// How the application declared the texture's values.
+    pub color_space: ColorSpace,
 }
 
 impl SubmitEyeMsg {
@@ -849,6 +874,7 @@ fn encode_submit_eye(msg: SubmitEyeMsg) -> [u8; FRAME_CLIENT_MSG_LEN] {
     out[8] = MSG_SUBMIT_EYE;
     out[9] = msg.eye;
     out[10] = u8::from(msg.has_acquire_sync_fd);
+    out[11] = msg.color_space as u8;
     put_u64(&mut out, 12, msg.frame_id);
     put_u64(&mut out, 20, msg.image_id);
     for idx in 0..4 {
@@ -990,6 +1016,8 @@ fn decode_client_message(
             };
             let jitter_mode = JitterMode::from_u8(bytes[65])
                 .ok_or_else(|| invalid_data("invalid jitter_mode in SubmitEyeMsg"))?;
+            let color_space = ColorSpace::from_u8(bytes[11])
+                .ok_or_else(|| invalid_data("invalid color_space in SubmitEyeMsg"))?;
             let jitter_data =
                 std::array::from_fn(|idx| f32::from_bits(get_u32(bytes, 68 + idx * 4)));
             let msg = SubmitEyeMsg {
@@ -1009,6 +1037,7 @@ fn decode_client_message(
                 deadline_missed,
                 jitter_mode,
                 jitter_data,
+                color_space,
             };
             if !msg.is_well_formed() {
                 return Err(invalid_data("malformed SubmitEyeMsg"));
@@ -1229,6 +1258,7 @@ mod tests {
             deadline_missed: true,
             jitter_mode: JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: ColorSpace::Auto,
         };
         client
             .submit_eye(submit, Some(sync_sim.as_raw_fd()), false)
@@ -1454,6 +1484,41 @@ mod tests {
     }
 
     #[test]
+    fn the_declared_color_space_survives_the_wire() {
+        for (color_space, raw) in [
+            (ColorSpace::Auto, 0),
+            (ColorSpace::Gamma, 1),
+            (ColorSpace::Linear, 2),
+        ] {
+            let msg = SubmitEyeMsg {
+                frame_id: 7,
+                eye: 1,
+                image_id: 3,
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_sequence: 1,
+                submitted_at_pc_ns: 1,
+                has_acquire_sync_fd: false,
+                render_work_ns: 0,
+                deadline_missed: false,
+                jitter_mode: JitterMode::Off,
+                jitter_data: [0.0; 4],
+                color_space,
+            };
+            let mut bytes = encode_submit_eye(msg);
+            // Byte 11 was zero padding before, which reads back as `Auto`.
+            assert_eq!(bytes[11], raw);
+            let FrameClientMessage::SubmitEye { msg: decoded, .. } =
+                decode_client_message(&bytes, None).unwrap()
+            else {
+                panic!("not a SubmitEye");
+            };
+            assert_eq!(decoded, msg);
+            bytes[11] = 3;
+            assert!(decode_client_message(&bytes, None).is_err());
+        }
+    }
+
+    #[test]
     fn jitter_wire_fields_roundtrip_compatibly_and_validate_bounds() {
         let base_fb = ServerFrameFeedbackMsg {
             config_revision: 1,
@@ -1490,6 +1555,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: JitterMode::Projection,
             jitter_data: [0.0012, -0.0008, 0.0, 0.0],
+            color_space: ColorSpace::Auto,
         };
         let bytes = encode_submit_eye(base_eye);
         match decode_client_message(&bytes, None).unwrap() {
@@ -1500,6 +1566,7 @@ mod tests {
         let rot_eye = SubmitEyeMsg {
             jitter_mode: JitterMode::Rotation,
             jitter_data: [0.001, -0.001, 0.0, 0.999_999],
+            color_space: ColorSpace::Auto,
             ..base_eye
         };
         assert!(rot_eye.is_well_formed());
@@ -1527,17 +1594,20 @@ mod tests {
 
         assert!(!SubmitEyeMsg {
             jitter_data: [f32::NAN, 0.0, 0.0, 0.0],
+            color_space: ColorSpace::Auto,
             ..base_eye
         }
         .is_well_formed());
         assert!(!SubmitEyeMsg {
             jitter_data: [0.25, 0.0, 0.0, 0.0],
+            color_space: ColorSpace::Auto,
             ..base_eye
         }
         .is_well_formed());
         assert!(!SubmitEyeMsg {
             jitter_mode: JitterMode::Rotation,
             jitter_data: [0.0, 0.5, 0.0, 0.866_025_4],
+            color_space: ColorSpace::Auto,
             ..base_eye
         }
         .is_well_formed());

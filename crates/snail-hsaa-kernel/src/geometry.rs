@@ -116,6 +116,36 @@ impl Projection {
     pub fn map(&self, x: f32, y: f32) -> Mapped {
         self.to.project(self.rel.apply(self.from.ray(x, y)))
     }
+
+    /// True when `from` and `to` share the same size and frustum and `rel` is
+    /// the identity rotation (1:1 unjittered native pass).
+    #[inline]
+    pub fn is_native_identity(&self) -> bool {
+        let eps = 1e-6f32;
+        if self.from.width <= 0.0
+            || self.from.height <= 0.0
+            || self.from.width != self.to.width
+            || self.from.height != self.to.height
+        {
+            return false;
+        }
+        if (self.from.tan_left - self.to.tan_left).abs() > eps
+            || (self.from.tan_right - self.to.tan_right).abs() > eps
+            || (self.from.tan_up - self.to.tan_up).abs() > eps
+            || (self.from.tan_down - self.to.tan_down).abs() > eps
+        {
+            return false;
+        }
+        (self.rel.r0.x - 1.0).abs() <= eps
+            && self.rel.r0.y.abs() <= eps
+            && self.rel.r0.z.abs() <= eps
+            && self.rel.r1.x.abs() <= eps
+            && (self.rel.r1.y - 1.0).abs() <= eps
+            && self.rel.r1.z.abs() <= eps
+            && self.rel.r2.x.abs() <= eps
+            && self.rel.r2.y.abs() <= eps
+            && (self.rel.r2.z - 1.0).abs() <= eps
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +184,28 @@ mod tests {
             to: k(10.0, 10.0),
         };
         assert!(!p.map(5.0, 5.0).valid);
+    }
+
+    #[test]
+    fn detects_native_identity_only_when_exact() {
+        let base = Projection {
+            rel: Mat3::IDENTITY,
+            from: k(1600.0, 1792.0),
+            to: k(1600.0, 1792.0),
+        };
+        assert!(base.is_native_identity());
+
+        let mut scaled = base;
+        scaled.to = k(1120.0, 1254.0);
+        assert!(!scaled.is_native_identity());
+
+        let mut jittered_tan = base;
+        jittered_tan.to.tan_left += 0.001;
+        jittered_tan.to.tan_right += 0.001;
+        assert!(!jittered_tan.is_native_identity());
+
+        let mut rotated = base;
+        rotated.rel = Mat3::from_rows([[0.999, 0.01, 0.0], [-0.01, 0.999, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(!rotated.is_native_identity());
     }
 }

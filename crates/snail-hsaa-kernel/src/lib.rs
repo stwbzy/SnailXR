@@ -34,8 +34,9 @@ pub use motion::{
 };
 pub use pixel::{reconstruct, Params, Pixel};
 pub use sample::{
-    bilinear_weight, bilinear_weighted, catmull_rom, history_sample, observe, observe_directed,
-    texel, History, Observation, Texels, Weighted, WeightedTexels,
+    bilinear_weight, bilinear_weighted, catmull_rom, history_sample, history_sample_adaptive,
+    observe, observe_directed, observe_native, texel, History, Observation, Texels, Weighted,
+    WeightedTexels,
 };
 pub use source::{GpuFrame, SourceRegion};
 pub use vec::{from_perceptual, rgb_to_ycocg, to_perceptual, ycocg_to_rgb, V2, V3};
@@ -48,6 +49,13 @@ pub trait Math {
     fn sqrt(x: f32) -> f32;
     /// `e^x`.
     fn exp(x: f32) -> f32;
+    /// Rounds `x` to IEEE-754 half precision (`f16`). CPU keeps software
+    /// [`half`] for parity; GPU overrides to identity because `rgba16f`
+    /// `imageStore` already converts in hardware.
+    #[inline]
+    fn quantize_half(x: f32) -> f32 {
+        crate::half(x)
+    }
 }
 
 #[cfg(test)]

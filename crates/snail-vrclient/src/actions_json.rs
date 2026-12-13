@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use snail_local_ipc::{touch_plus_buttons, TouchPlusControllerState};
 
+use crate::hand_mode::OpticalProfile;
+
 use crate::abi::{
     BoneIndex_t, TrackedDeviceIndex_t, VRSkeletalSummaryData_t, K_TRACKED_DEVICE_INDEX_HMD,
     K_TRACKED_DEVICE_INDEX_INVALID,
@@ -108,6 +110,11 @@ pub struct InputActionRegistry {
     pub actions: Vec<ActionDef>,
     pub states: Vec<ActionRuntimeState>,
     manifest_loaded: bool,
+    /// Pure hand-tracking profile the manifest declares, if any.
+    optical_profile: Option<OpticalProfile>,
+    /// Per action (same index as `actions`): the sources its optical binding keeps. A hand
+    /// served with the optical profile evaluates only these.
+    optical_sources: Vec<Vec<TouchPlusSource>>,
 }
 
 impl Default for InputActionRegistry {
@@ -126,6 +133,8 @@ impl InputActionRegistry {
             actions: Vec::new(),
             states: Vec::new(),
             manifest_loaded: false,
+            optical_profile: None,
+            optical_sources: Vec::new(),
         };
         // Pre-seed well-known input source handles (index + 1 = handle).
         for path in [
@@ -158,6 +167,12 @@ impl InputActionRegistry {
 
     pub fn is_manifest_loaded(&self) -> bool {
         self.manifest_loaded
+    }
+
+    /// Pure hand-tracking profile (`svl_hand_interaction_augmented` / `vd_hand_controller`)
+    /// declared and loadable from the manifest's `default_bindings`.
+    pub fn optical_profile(&self) -> Option<OpticalProfile> {
+        self.optical_profile
     }
 
     pub fn set_count(&self) -> usize {
@@ -242,6 +257,8 @@ impl InputActionRegistry {
         self.actions_by_name.clear();
         self.actions.clear();
         self.states.clear();
+        self.optical_profile = None;
+        self.optical_sources.clear();
 
         if let Some(sets) = obj.get("action_sets").and_then(JsonValue::as_array) {
             for (idx, item) in sets.iter().enumerate() {
@@ -365,6 +382,37 @@ impl InputActionRegistry {
                         break;
                     }
                 }
+
+                // The optical hand binding is kept apart: it replaces the controller binding
+                // only for a hand served with the optical profile.
+                'optical: for profile in OpticalProfile::PREFERENCE {
+                    for b in bindings {
+                        let Some(bobj) = b.as_object() else { continue };
+                        let ctype = bobj
+                            .get("controller_type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        let Some(url) = bobj.get("binding_url").and_then(JsonValue::as_str) else {
+                            continue;
+                        };
+                        if ctype != profile.controller_type() {
+                            continue;
+                        }
+                        let url_rel = url.replace('\\', "/");
+                        let trimmed = url_rel.trim_start_matches("./");
+                        let bpath = resolve_rel_case_insensitive(dir, trimmed)
+                            .unwrap_or_else(|| dir.join(trimmed));
+                        let Ok(btxt) = fs::read_to_string(&bpath) else {
+                            continue;
+                        };
+                        if btxt.len() <= MAX_MANIFEST_BYTES
+                            && self.load_optical_binding_json(&btxt).is_ok()
+                        {
+                            self.optical_profile = Some(profile);
+                            break 'optical;
+                        }
+                    }
+                }
             }
         }
 
@@ -400,13 +448,43 @@ impl InputActionRegistry {
     }
 
     pub fn apply_binding_json(&mut self, json_text: &str) -> Result<(), String> {
+        for (out_action, origin, mapped, meta) in self.parse_binding_json(json_text)? {
+            self.attach_binding(&out_action, origin, mapped, Some(meta));
+        }
+        Ok(())
+    }
+
+    /// Loads an optical hand binding without touching the controller bindings.
+    pub fn load_optical_binding_json(&mut self, json_text: &str) -> Result<(), String> {
+        let parsed = self.parse_binding_json(json_text)?;
+        let mut sources = vec![Vec::new(); self.actions.len()];
+        for (out_action, _, mapped, _) in parsed {
+            if let Some(&h) = self.actions_by_name.get(&normalize_path(&out_action)) {
+                if let Some(list) = sources.get_mut((h - 1) as usize) {
+                    if !list.contains(&mapped) {
+                        list.push(mapped);
+                    }
+                }
+            }
+        }
+        self.optical_sources = sources;
+        Ok(())
+    }
+
+    /// `(output action, origin handle, source, metadata)` for every mappable binding entry.
+    #[allow(clippy::type_complexity)]
+    fn parse_binding_json(
+        &mut self,
+        json_text: &str,
+    ) -> Result<Vec<(String, u64, TouchPlusSource, ActionBindingMeta)>, String> {
+        let mut out = Vec::new();
         let root = parse_json(json_text)?;
         let Some(bindings_obj) = root
             .as_object()
             .and_then(|o| o.get("bindings"))
             .and_then(JsonValue::as_object)
         else {
-            return Ok(());
+            return Ok(out);
         };
         for set_val in bindings_obj.values() {
             let Some(set_obj) = set_val.as_object() else {
@@ -450,7 +528,7 @@ impl InputActionRegistry {
                             map_touch_source_path(path, slot_name, click_threshold_mille)
                         {
                             let meta = build_binding_meta(path, mode_name, slot_name);
-                            self.attach_binding(out_action, origin, mapped, Some(meta));
+                            out.push((out_action.to_owned(), origin, mapped, meta));
                         }
                     }
                 }
@@ -478,13 +556,13 @@ impl InputActionRegistry {
                             map_touch_source_path(path, slot, DEFAULT_CLICK_THRESHOLD_MILLE)
                         {
                             let meta = build_binding_meta(path, slot, slot);
-                            self.attach_binding(out_action, origin, mapped, Some(meta));
+                            out.push((out_action.to_owned(), origin, mapped, meta));
                         }
                     }
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     fn attach_binding(
@@ -699,7 +777,31 @@ impl InputActionRegistry {
         right: &TouchPlusControllerState,
         hmd_present: bool,
     ) {
+        self.update_states_with_hand_profiles(active_sets, left, right, hmd_present, [false; 2]);
+    }
+
+    /// Like [`Self::update_states_with_restricted_sets`]; `optical_hands[side]` evaluates that
+    /// hand through the optical binding (`[left, right]`), so its controller-only sources
+    /// (`gesture_*` triggers, grips, sticks) stay inactive.
+    pub fn update_states_with_hand_profiles(
+        &mut self,
+        active_sets: &[(u64, Option<HandSide>)],
+        left: &TouchPlusControllerState,
+        right: &TouchPlusControllerState,
+        hmd_present: bool,
+        optical_hands: [bool; 2],
+    ) {
+        let optical_hands = if self.optical_profile.is_some() {
+            optical_hands
+        } else {
+            [false; 2]
+        };
         for (idx, def) in self.actions.iter().enumerate() {
+            let optical_allowed = self.optical_sources.get(idx).map_or(&[][..], Vec::as_slice);
+            let hand_driven = matches!(
+                def.kind,
+                ActionKind::Pose | ActionKind::Skeleton | ActionKind::Vibration
+            );
             let st = &mut self.states[idx];
             let bucket_active = if active_sets.is_empty() {
                 [true, true, true]
@@ -758,7 +860,8 @@ impl InputActionRegistry {
                         }
                         continue;
                     }
-                    let ctrl = match src_side(src) {
+                    let side = src_side(src);
+                    let ctrl = match side {
                         Some(HandSide::Left)
                             if filter_side != Some(HandSide::Right) && bucket_active[1] =>
                         {
@@ -771,6 +874,16 @@ impl InputActionRegistry {
                         }
                         _ => continue,
                     };
+                    let optical = match side {
+                        Some(HandSide::Left) => optical_hands[0],
+                        Some(HandSide::Right) => optical_hands[1],
+                        None => false,
+                    };
+                    // Poses, skeletons and haptics come from the hand itself; only buttons
+                    // and axes follow the optical binding.
+                    if optical && !hand_driven && !optical_allowed.contains(&src) {
+                        continue;
+                    }
                     if !ctrl.connected {
                         continue;
                     }
@@ -2187,5 +2300,214 @@ mod tests {
         assert_eq!(infos[0].mode_name, "button");
         assert_eq!(infos[0].slot_name, "click");
         assert_eq!(infos[0].input_source_type, "trigger");
+    }
+
+    fn write_test_manifest(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("snail_{tag}_{}_{uniq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        dir
+    }
+
+    const HAND_MANIFEST_ACTIONS: &str = r#"
+            "action_sets": [{"name": "/actions/Global", "usage": "leftright"}],
+            "actions": [
+                {"name": "/actions/Global/in/Gesture_Index", "type": "vector1"},
+                {"name": "/actions/Global/in/Interact", "type": "boolean"},
+                {"name": "/actions/Global/in/Move", "type": "vector2"},
+                {"name": "/actions/Global/in/LeftHand_Anim", "type": "skeleton", "skeleton": "/skeleton/hand/left"},
+                {"name": "/actions/Global/in/RightHand_Anim", "type": "skeleton", "skeleton": "/skeleton/hand/right"},
+                {"name": "/actions/Global/in/Hand_Pose", "type": "pose"}
+            ],"#;
+
+    const HAND_TOUCH_BINDING: &str = r#"{
+            "bindings": {
+                "/actions/global": {
+                    "sources": [
+                        {"path": "/user/hand/left/input/trigger", "mode": "trigger",
+                         "inputs": {"pull": {"output": "/actions/global/in/gesture_index"}}},
+                        {"path": "/user/hand/right/input/trigger", "mode": "trigger",
+                         "inputs": {"pull": {"output": "/actions/global/in/gesture_index"}}},
+                        {"path": "/user/hand/right/input/trigger", "mode": "button",
+                         "inputs": {"click": {"output": "/actions/global/in/interact"}}},
+                        {"path": "/user/hand/left/input/joystick", "mode": "joystick",
+                         "inputs": {"position": {"output": "/actions/global/in/move"}}}
+                    ],
+                    "skeleton": [
+                        {"output": "/actions/global/in/lefthand_anim", "path": "/user/hand/left/input/skeleton/left"},
+                        {"output": "/actions/global/in/righthand_anim", "path": "/user/hand/right/input/skeleton/right"}
+                    ],
+                    "poses": [
+                        {"output": "/actions/global/in/hand_pose", "path": "/user/hand/left/pose/raw"},
+                        {"output": "/actions/global/in/hand_pose", "path": "/user/hand/right/pose/raw"}
+                    ]
+                }
+            }
+        }"#;
+
+    /// VRChat's `svl_hand_interaction_augmented` binding: poses and skeletons only.
+    const HAND_OPTICAL_BINDING: &str = r#"{
+            "bindings": {
+                "/actions/global": {
+                    "sources": [],
+                    "skeleton": [
+                        {"output": "/actions/global/in/lefthand_anim", "path": "/user/hand/left/input/skeleton/left"},
+                        {"output": "/actions/global/in/righthand_anim", "path": "/user/hand/right/input/skeleton/right"}
+                    ],
+                    "poses": [
+                        {"output": "/actions/global/in/hand_pose", "path": "/user/hand/left/pose/raw"},
+                        {"output": "/actions/global/in/hand_pose", "path": "/user/hand/right/pose/raw"}
+                    ]
+                }
+            }
+        }"#;
+
+    fn pinching_hands() -> (TouchPlusControllerState, TouchPlusControllerState) {
+        // What `virtual_controller_from_hand` makes of two pinching hands.
+        let hand = TouchPlusControllerState {
+            connected: true,
+            trigger: 1.0,
+            thumbstick: [0.0, 0.5],
+            ..TouchPlusControllerState::DISCONNECTED
+        };
+        (hand, hand)
+    }
+
+    #[test]
+    fn optical_hands_drop_gesture_inputs_but_keep_poses_and_skeletons() {
+        let manifest = format!(
+            r#"{{{HAND_MANIFEST_ACTIONS}
+            "default_bindings": [
+                {{"controller_type": "oculus_touch", "binding_url": "bindings_oculus_touch.json"}},
+                {{"controller_type": "vd_hand_controller", "binding_url": "bindings_vd_hand_controller.json"}},
+                {{"controller_type": "svl_hand_interaction_augmented", "binding_url": "binding_svl.json"}}
+            ]}}"#
+        );
+        let dir = write_test_manifest(
+            "optical_hands",
+            &[
+                ("actions.json", &manifest),
+                ("bindings_oculus_touch.json", HAND_TOUCH_BINDING),
+                ("bindings_vd_hand_controller.json", HAND_OPTICAL_BINDING),
+                ("binding_svl.json", HAND_OPTICAL_BINDING),
+            ],
+        );
+        let mut reg = InputActionRegistry::new();
+        reg.load_manifest_file(&dir.join("actions.json")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        // Steam Link's profile wins over Virtual Desktop's.
+        assert_eq!(reg.optical_profile(), Some(OpticalProfile::SteamLink));
+
+        let h = |name: &str| (reg.get_action_handle(name).unwrap() - 1) as usize;
+        let (gesture, interact, mv) = (
+            h("/actions/Global/in/Gesture_Index"),
+            h("/actions/Global/in/Interact"),
+            h("/actions/Global/in/Move"),
+        );
+        let (skel_l, skel_r, pose) = (
+            h("/actions/Global/in/LeftHand_Anim"),
+            h("/actions/Global/in/RightHand_Anim"),
+            h("/actions/Global/in/Hand_Pose"),
+        );
+        let (left, right) = pinching_hands();
+
+        // Physical controllers: the Touch binding as before.
+        reg.update_states_with_hand_profiles(&[], &left, &right, true, [false, false]);
+        assert!(reg.states[gesture].active_origin[1] != 0);
+        assert_eq!(reg.states[gesture].curr_analog[1][0], 1.0);
+        assert!(reg.states[interact].curr_digital[2]);
+        assert_eq!(reg.states[mv].curr_analog[1], [0.0, 0.5, 0.0]);
+
+        // Both hands optical: no source of the optical binding drives gestures, so they read
+        // bActive = false (origin 0) and zero, while poses and skeletons keep their origins.
+        reg.update_states_with_hand_profiles(&[], &left, &right, true, [true, true]);
+        for bucket in 0..3 {
+            assert_eq!(
+                reg.states[gesture].active_origin[bucket], 0,
+                "bucket {bucket}"
+            );
+            assert_eq!(reg.states[gesture].curr_analog[bucket], [0.0; 3]);
+            assert_eq!(reg.states[interact].active_origin[bucket], 0);
+            assert!(!reg.states[interact].curr_digital[bucket]);
+            assert_eq!(reg.states[mv].active_origin[bucket], 0);
+        }
+        assert!(reg.states[skel_l].active_origin[1] != 0);
+        assert!(reg.states[skel_r].active_origin[2] != 0);
+        assert!(reg.states[pose].active_origin[1] != 0);
+        assert!(reg.states[pose].active_origin[2] != 0);
+
+        // One hand optical, one controller: only the optical side loses its gestures.
+        reg.update_states_with_hand_profiles(&[], &left, &right, true, [true, false]);
+        assert_eq!(reg.states[gesture].active_origin[1], 0);
+        assert!(reg.states[gesture].active_origin[2] != 0);
+        assert!(reg.states[interact].curr_digital[2]);
+        assert_eq!(reg.states[mv].active_origin[1], 0);
+
+        // Back to controllers: everything is restored.
+        reg.update_states_with_hand_profiles(&[], &left, &right, true, [false, false]);
+        assert!(reg.states[gesture].active_origin[1] != 0);
+        assert_eq!(reg.states[mv].curr_analog[1], [0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn manifest_without_optical_binding_keeps_legacy_inputs_for_hands() {
+        let manifest = format!(
+            r#"{{{HAND_MANIFEST_ACTIONS}
+            "default_bindings": [
+                {{"controller_type": "oculus_touch", "binding_url": "bindings_oculus_touch.json"}}
+            ]}}"#
+        );
+        let dir = write_test_manifest(
+            "legacy_hands",
+            &[
+                ("actions.json", &manifest),
+                ("bindings_oculus_touch.json", HAND_TOUCH_BINDING),
+            ],
+        );
+        let mut reg = InputActionRegistry::new();
+        reg.load_manifest_file(&dir.join("actions.json")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(reg.optical_profile(), None);
+
+        let gesture = (reg
+            .get_action_handle("/actions/Global/in/Gesture_Index")
+            .unwrap()
+            - 1) as usize;
+        let (left, right) = pinching_hands();
+        // Even if a hand is reported optical, a game without an optical profile keeps the
+        // pinch-as-trigger controller emulation.
+        reg.update_states_with_hand_profiles(&[], &left, &right, true, [true, true]);
+        assert!(reg.states[gesture].active_origin[1] != 0);
+        assert_eq!(reg.states[gesture].curr_analog[1][0], 1.0);
+    }
+
+    #[test]
+    fn virtual_desktop_profile_is_used_when_steam_link_is_missing() {
+        let manifest = format!(
+            r#"{{{HAND_MANIFEST_ACTIONS}
+            "default_bindings": [
+                {{"controller_type": "oculus_touch", "binding_url": "bindings_oculus_touch.json"}},
+                {{"controller_type": "vd_hand_controller", "binding_url": "bindings_vd_hand_controller.json"}}
+            ]}}"#
+        );
+        let dir = write_test_manifest(
+            "vd_hands",
+            &[
+                ("actions.json", &manifest),
+                ("bindings_oculus_touch.json", HAND_TOUCH_BINDING),
+                ("bindings_vd_hand_controller.json", HAND_OPTICAL_BINDING),
+            ],
+        );
+        let mut reg = InputActionRegistry::new();
+        reg.load_manifest_file(&dir.join("actions.json")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(reg.optical_profile(), Some(OpticalProfile::VirtualDesktop));
     }
 }

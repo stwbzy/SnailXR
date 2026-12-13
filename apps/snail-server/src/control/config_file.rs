@@ -20,6 +20,9 @@ use super::settings::{
 /// Format version written by this server.
 pub const SERVER_CONF_VERSION: u32 = 1;
 
+/// See [`ServerConf::hsaa_jitter`].
+const HSAA_JITTER_KEY: &str = "hsaa_jitter";
+
 const HEADER: &str = "\
 # SnailXR server settings. Written by snail-server ('save'); safe to edit.
 # Unknown keys are ignored and kept, so older and newer servers can share it.";
@@ -40,6 +43,9 @@ pub struct ServerConf {
     pub version: Option<u32>,
     /// Known settings, in file order (a repeated key: the last one wins).
     pub changes: Vec<SettingChange>,
+    /// `hsaa_jitter=on|off`: experimental sub-pixel jitter for HSAA. Not a
+    /// headset setting; `save` keeps the line as written.
+    pub hsaa_jitter: Option<bool>,
     /// Keys this server does not know.
     pub unknown_keys: Vec<String>,
     /// Problems found, one line each, ready to print.
@@ -78,6 +84,16 @@ pub fn parse_server_conf(text: &str) -> ServerConf {
                 Err(_) => conf
                     .warnings
                     .push(format!("server.conf:{number}: invalid version '{value}'")),
+            }
+            continue;
+        }
+        if name == HSAA_JITTER_KEY {
+            match value {
+                "on" => conf.hsaa_jitter = Some(true),
+                "off" => conf.hsaa_jitter = Some(false),
+                _ => conf.warnings.push(format!(
+                    "server.conf:{number}: ignored {name}='{value}' (expected on or off)"
+                )),
             }
             continue;
         }
@@ -405,6 +421,19 @@ mod tests {
     }
 
     #[test]
+    fn hsaa_jitter_is_opt_in_and_survives_a_save() {
+        assert_eq!(parse_server_conf("").hsaa_jitter, None);
+        let text = "hsaa_jitter=on\n";
+        let conf = parse_server_conf(text);
+        assert_eq!(conf.hsaa_jitter, Some(true));
+        assert!(conf.unknown_keys.is_empty() && conf.warnings.is_empty());
+        let saved = render_server_conf(&ServerSettings::default(), Some(text));
+        assert_eq!(parse_server_conf(&saved).hsaa_jitter, Some(true));
+        let bad = parse_server_conf("hsaa_jitter=yes\n");
+        assert_eq!((bad.hsaa_jitter, bad.warnings.len()), (None, 1));
+    }
+
+    #[test]
     fn parses_known_keys_and_reports_the_rest() {
         let conf = parse_server_conf(
             "# comment\nversion=1\nbitrate_mbps = 45\ncodec=hevc\nfuture_key=7\nabr=maybe\nnonsense\n",
@@ -483,7 +512,7 @@ mod tests {
     #[test]
     fn bad_file_values_warn_but_bad_flags_fail() {
         let file = [
-            u32_setting(SettingKey::BitrateKbps, 500_000),
+            u32_setting(SettingKey::BitrateKbps, 600_000),
             u32_setting(SettingKey::DrsMinPercent, 90),
             u32_setting(SettingKey::DrsMaxPercent, 80),
         ];

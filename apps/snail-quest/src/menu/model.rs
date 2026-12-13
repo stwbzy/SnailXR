@@ -21,7 +21,8 @@ use crate::discovery::DiscoveredServer;
 use crate::pairing::{PairingCommand, PairingPhase, PairingView};
 use crate::remote_settings::RemoteSettings;
 use crate::settings::{
-    Brightness, ClockFormat, MenuHold, ServerEndpoints, WatchHand, WatchMode, WatchSettings,
+    Brightness, ClockFormat, CompositorSettings, MenuHold, PassthroughSettings, ServerEndpoints,
+    WatchHand, WatchMode, WatchSettings,
 };
 use crate::sleep::{SleepSettings, SleepView};
 
@@ -365,6 +366,8 @@ pub(crate) struct ConnectModel {
     /// Keypad text while the Manual IP page is open.
     pub manual: Option<String>,
     pub manual_invalid: bool,
+    /// Since when the remembered PC on the cable has not answered.
+    pub cable_down: Option<std::time::Instant>,
 }
 
 impl ConnectModel {
@@ -377,6 +380,21 @@ impl ConnectModel {
                 && server.protocol.is_some()
                 && Some(server.endpoints) != self.remembered
         })
+    }
+
+    /// The PC at the other end of the cable, which `adb reverse` puts at
+    /// this headset's own address. Its identity is the remembered PC's, or
+    /// the only one on the LAN: with it the headset falls back to Wi-Fi when
+    /// the cable comes out.
+    pub(crate) fn usb_request(&self) -> ConnectRequest {
+        let only = match self.servers.as_slice() {
+            [server] => Some(server.server_id),
+            _ => None,
+        };
+        ConnectRequest {
+            endpoints: ServerEndpoints::with_default_ports(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            server_id: self.remembered_id.or(only),
+        }
     }
 
     /// Name of `endpoints` when a discovered PC has them.
@@ -496,6 +514,8 @@ pub(crate) struct MenuModel {
     pub arpa: Option<Box<super::arpa::ArpaState>>,
     /// VR brightness in percent, 20–100 (brightness plan).
     pub brightness: f32,
+    /// How the headset composes the PC's picture (NQ-1a).
+    pub compositor: CompositorSettings,
     /// The brightness changed and is not saved yet: it is saved once the
     /// trigger dragging the slider is released.
     pub brightness_unsaved: bool,
@@ -503,6 +523,9 @@ pub(crate) struct MenuModel {
     pub sleep: SleepSettings,
     /// They changed and are not saved yet, like the brightness.
     pub sleep_unsaved: bool,
+    /// How much of the room shows over the game, and whether it is unsaved.
+    pub passthrough: PassthroughSettings,
+    pub passthrough_unsaved: bool,
     /// How the night goes.
     pub night: SleepView,
     pub pairing: PairingModel,
@@ -618,9 +641,12 @@ impl Default for MenuModel {
             space_drag: false,
             arpa: None,
             brightness: Brightness::default().percent(),
+            compositor: CompositorSettings::default(),
             brightness_unsaved: false,
             sleep: SleepSettings::default(),
             sleep_unsaved: false,
+            passthrough: PassthroughSettings::default(),
+            passthrough_unsaved: false,
             night: SleepView::default(),
             pairing: PairingModel::default(),
             av1_decode_supported: true,
@@ -712,6 +738,8 @@ pub(crate) struct ScreenActions {
     pub motion_changed: bool,
     /// The VR brightness slider moved (brightness plan).
     pub brightness_changed: bool,
+    /// The room mix slider moved.
+    pub passthrough_changed: bool,
     pub connect: Option<ConnectRequest>,
     pub disconnect: bool,
     pub autoconnect_changed: bool,
@@ -723,6 +751,8 @@ pub(crate) struct ScreenActions {
     pub desktop_source: Option<u32>,
     /// Distance, width or shape of the desktop screen changed.
     pub desktop_layout_changed: bool,
+    /// The compositor settings changed (NQ-1a).
+    pub compositor_changed: bool,
     pub desktop_recenter: bool,
     /// Toggle the in-VR virtual desktop overlay (`DESKTOP_OVERLAY_V1`).
     pub toggle_vr_desktop: bool,

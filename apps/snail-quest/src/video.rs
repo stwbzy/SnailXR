@@ -1,9 +1,11 @@
 //! Bounded frame assembly owned by the Quest application; no codec parsing.
 
+use std::collections::VecDeque;
+
 use snail_core::{ClockDomain, DurationNs, FrameId, TimestampNs};
 use snail_protocol::{
     decode_frame_metadata, fec, FrameFlags, FrameMetadata, StreamId, VideoPacket, VideoShardPacket,
-    FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_VIDEO_DATA_BYTES,
+    FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_NACK_SHARDS, MAX_VIDEO_DATA_BYTES,
     MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME,
     MAX_VIDEO_SHARD_BYTES,
 };
@@ -11,9 +13,22 @@ use snail_protocol::{
 pub(crate) const SYNTHETIC_FRAME_BYTES: usize = 4_096;
 pub(crate) const APPLICATION_DATAGRAM_BYTES: usize = LAN_DATAGRAM_BYTES;
 pub(crate) const MAX_INCOMPLETE_FRAMES: usize = 4;
-pub(crate) const MAX_PCVR_FRAME_BYTES: usize = 1_024 * 1_024;
+/// Fast NACK (`FAST_NACK_V1`): a frame short of at most
+/// [`MAX_NACK_SHARDS`] data shards is asked for once and waited for, holding
+/// newer finished frames so the decoder still gets them in order.
+const NACK_MAX_HELD: usize = 3;
+/// Quiet time after the tail of a frame before its gaps count as lost.
+const NACK_TAIL_QUIET_NS: u64 = 500_000;
+/// Quiet time that counts as lost even when the tail never arrived.
+const NACK_QUIET_NS: u64 = 2_000_000;
+/// Longest wait for the answer (`2.5 × rtt` below this).
+const NACK_MAX_WAIT_NS: u64 = 8_000_000;
+pub(crate) const MAX_PCVR_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
 pub(crate) const MAX_ASSEMBLY_STORAGE_BYTES: usize = MAX_PCVR_FRAME_BYTES * MAX_INCOMPLETE_FRAMES;
-const MAX_ASSEMBLY_FRAGMENTS: usize = 1_024;
+const MAX_ASSEMBLY_FRAGMENTS: usize = 4_096;
+const FRAGMENT_MASK_WORDS: usize = MAX_ASSEMBLY_FRAGMENTS / 64;
+/// What a slot reserves up front. Larger frames grow it once and it stays.
+const INITIAL_SLOT_BYTES: usize = 1_024 * 1_024;
 const LEGACY_DATAGRAM_BYTES: usize = 1_200;
 const VIDEO_FIXED_BYTES: usize = HEADER_LEN + MAX_VIDEO_PAYLOAD_BYTES - MAX_VIDEO_DATA_BYTES;
 const FRAGMENT_DATA_BYTES: usize = LEGACY_DATAGRAM_BYTES - VIDEO_FIXED_BYTES;
@@ -85,6 +100,9 @@ pub(crate) struct AssemblyReport {
     pub incomplete_frames_dropped_after_completion: u64,
     pub fec_recovered_shards: u64,
     pub fec_recovered_frames: u64,
+    pub nack_requests: u64,
+    /// Frames completed after asking for some of their shards again.
+    pub nack_recovered_frames: u64,
     /// Parity shards discarded because interleaved FEC was not negotiated (RFC-0006).
     pub fec_parity_ignored: u64,
     pub late_reference_frames: u64,
@@ -164,15 +182,30 @@ impl SlotKind {
     }
 }
 
+/// A finished frame waiting behind an older one that was asked for again.
+#[derive(Debug)]
+struct HeldFrame {
+    frame: CompleteSyntheticFrame,
+    reassembly_ns: u64,
+    slack: DurationNs,
+    recovered_by_fec: bool,
+    recovered_by_nack: bool,
+}
+
 #[derive(Debug)]
 struct FrameSlot {
     kind: SlotKind,
     first_seen: TimestampNs,
-    received_mask: [u64; 16],
-    parity_mask: [u64; 16],
+    last_packet_at: TimestampNs,
+    /// The last data shard or a parity shard has arrived.
+    tail_seen: bool,
+    /// Set once this frame was asked for again: how long to wait for it.
+    nack_until: Option<TimestampNs>,
+    received_mask: [u64; FRAGMENT_MASK_WORDS],
+    parity_mask: [u64; FRAGMENT_MASK_WORDS],
     received_count: usize,
     recovered_any_shard: bool,
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     parity_bytes: Box<[u8]>,
 }
 
@@ -187,21 +220,53 @@ impl FrameSlot {
         Self {
             kind: SlotKind::Empty,
             first_seen: TimestampNs::new(ClockDomain::Headset, 0),
-            received_mask: [0; 16],
-            parity_mask: [0; 16],
+            last_packet_at: TimestampNs::new(ClockDomain::Headset, 0),
+            tail_seen: false,
+            nack_until: None,
+            received_mask: [0; FRAGMENT_MASK_WORDS],
+            parity_mask: [0; FRAGMENT_MASK_WORDS],
             received_count: 0,
             recovered_any_shard: false,
-            bytes: vec![0; FRAME_METADATA_LEN + maximum_frame_bytes].into_boxed_slice(),
+            bytes: vec![0; (FRAME_METADATA_LEN + maximum_frame_bytes).min(INITIAL_SLOT_BYTES)],
             parity_bytes: vec![0; max_parity_shards * MAX_VIDEO_SHARD_BYTES].into_boxed_slice(),
         }
     }
 
     fn reset(&mut self) {
         self.kind = SlotKind::Empty;
-        self.received_mask = [0; 16];
-        self.parity_mask = [0; 16];
+        self.received_mask = [0; FRAGMENT_MASK_WORDS];
+        self.parity_mask = [0; FRAGMENT_MASK_WORDS];
         self.received_count = 0;
         self.recovered_any_shard = false;
+        self.tail_seen = false;
+        self.nack_until = None;
+    }
+
+    /// The missing data shards of a compact frame, if there are few enough
+    /// to ask for.
+    fn nack_shards(&self) -> Option<(u8, [u16; MAX_NACK_SHARDS])> {
+        let SlotKind::Compact { data_shards, .. } = self.kind else {
+            return None;
+        };
+        let missing = usize::from(data_shards).saturating_sub(self.received_count);
+        if missing == 0 || missing > MAX_NACK_SHARDS {
+            return None;
+        }
+        let mut shards = [0; MAX_NACK_SHARDS];
+        let mut count = 0;
+        for index in (0..data_shards).filter(|&index| !self.has_fragment(index)) {
+            shards[count] = index;
+            count += 1;
+        }
+        Some((count as u8, shards))
+    }
+
+    /// Grows the slot to hold `length` bytes, which the caller has already
+    /// checked against the configured maximum. It never shrinks.
+    fn ensure_length(&mut self, length: usize) {
+        if length > self.bytes.len() {
+            self.bytes.resize(length, 0);
+        }
     }
 
     fn has_fragment(&self, index: u16) -> bool {
@@ -299,6 +364,12 @@ pub(crate) struct VideoAssembler {
     report: AssemblyReport,
     /// Whether parity shards may be stored and used for recovery.
     parity_recovery: bool,
+    /// Round trip to the PC when `FAST_NACK_V1` was negotiated.
+    nack_rtt_ns: Option<u64>,
+    /// Newest frame any shard was seen for.
+    newest_seen: FrameId,
+    /// Finished frames waiting for an older one, ascending.
+    held: VecDeque<HeldFrame>,
 }
 
 const REFERENCE_LOSS_WINDOW_BITS: u64 = 64;
@@ -354,6 +425,9 @@ impl VideoAssembler {
             reference_loss_window: ReferenceLossWindow::default(),
             report: AssemblyReport::default(),
             parity_recovery: true,
+            nack_rtt_ns: None,
+            newest_seen: FrameId::new(0),
+            held: VecDeque::with_capacity(NACK_MAX_HELD),
         })
     }
 
@@ -364,6 +438,86 @@ impl VideoAssembler {
     /// under identical headers, so its parity cannot be interpreted safely.
     pub(crate) fn disable_parity_recovery(&mut self) {
         self.parity_recovery = false;
+    }
+
+    /// Enables fast NACK with the current round-trip estimate, or updates it.
+    pub(crate) fn set_nack_rtt(&mut self, rtt_ns: u64) {
+        self.nack_rtt_ns = Some(rtt_ns);
+    }
+
+    fn nack_wait_ns(&self) -> Option<u64> {
+        let rtt = self.nack_rtt_ns?;
+        Some((rtt.saturating_mul(5) / 2).min(NACK_MAX_WAIT_NS))
+    }
+
+    /// Whether newer frames must still wait for the frame in `slot`: its
+    /// answer is pending, or it can still be asked for with time to spare.
+    fn awaits_nack(&self, slot: &FrameSlot, now: TimestampNs) -> bool {
+        let Some(wait) = self.nack_wait_ns() else {
+            return false;
+        };
+        if !slot.kind.is_active() || slot.nack_shards().is_none() {
+            return false;
+        }
+        let Some(deadline) = slot
+            .kind
+            .target_display_time()
+            .checked_sub(self.config.presentation_safety_margin)
+        else {
+            return false;
+        };
+        match slot.nack_until {
+            Some(until) => now <= until && now <= deadline,
+            None => now.as_nanos().saturating_add(wait) <= deadline.as_nanos(),
+        }
+    }
+
+    /// The next request to send, at most one per frame.
+    pub(crate) fn poll_nack(
+        &mut self,
+        now: TimestampNs,
+    ) -> Option<(FrameId, u8, [u16; MAX_NACK_SHARDS])> {
+        let wait = self.nack_wait_ns()?;
+        let index = self.slots.iter().position(|slot| {
+            if slot.nack_until.is_some() || !self.awaits_nack(slot, now) {
+                return false;
+            }
+            let quiet = now
+                .as_nanos()
+                .saturating_sub(slot.last_packet_at.as_nanos());
+            self.newest_seen > slot.kind.frame_id()
+                || quiet >= NACK_QUIET_NS
+                || (slot.tail_seen && quiet >= NACK_TAIL_QUIET_NS)
+        })?;
+        let slot = &mut self.slots[index];
+        let (count, shards) = slot.nack_shards()?;
+        slot.nack_until = Some(TimestampNs::new(
+            now.domain(),
+            now.as_nanos().saturating_add(wait),
+        ));
+        self.report.nack_requests = self.report.nack_requests.saturating_add(1);
+        Some((slot.kind.frame_id(), count, shards))
+    }
+
+    /// The oldest held frame once nothing older is being waited for. Call it
+    /// every loop iteration. `sink_ready` spaces the releases so one held
+    /// frame does not overwrite another that the decoder has not read; a full
+    /// queue releases regardless.
+    pub(crate) fn take_released(
+        &mut self,
+        now: TimestampNs,
+        sink_ready: bool,
+    ) -> Option<AssemblyUpdate> {
+        let next = self.held.front()?.frame.metadata.frame_id;
+        let blocked = self
+            .slots
+            .iter()
+            .any(|slot| slot.kind.frame_id() < next && self.awaits_nack(slot, now));
+        if (blocked || !sink_ready) && self.held.len() < NACK_MAX_HELD {
+            return None;
+        }
+        let held = self.held.pop_front()?;
+        Some(self.finish_frame(held))
     }
 
     pub(crate) fn push(
@@ -396,8 +550,8 @@ impl VideoAssembler {
                     encoded_frame_len: packet.encoded_frame_len as usize,
                 };
                 slot.first_seen = now;
-                slot.received_mask = [0; 16];
-                slot.parity_mask = [0; 16];
+                slot.received_mask = [0; FRAGMENT_MASK_WORDS];
+                slot.parity_mask = [0; FRAGMENT_MASK_WORDS];
                 slot.received_count = 0;
                 slot.recovered_any_shard = false;
             }
@@ -412,6 +566,7 @@ impl VideoAssembler {
             }
         }
 
+        slot.ensure_length(packet.encoded_frame_len as usize);
         let offset = packet.fragment_offset as usize;
         let end = offset + packet.payload.len();
         if slot.has_fragment(packet.packet_index) {
@@ -448,7 +603,16 @@ impl VideoAssembler {
         let reassembly_ns = now.as_nanos().saturating_sub(slot.first_seen.as_nanos());
         let bytes: Box<[u8]> = slot.bytes[..encoded_len].into();
         slot.reset();
-        Ok(self.complete_frame(metadata, bytes, reassembly_ns, slack, false))
+        Ok(self.complete_frame(
+            HeldFrame {
+                frame: CompleteSyntheticFrame { metadata, bytes },
+                reassembly_ns,
+                slack,
+                recovered_by_fec: false,
+                recovered_by_nack: false,
+            },
+            now,
+        ))
     }
 
     pub(crate) fn push_shard(
@@ -479,6 +643,7 @@ impl VideoAssembler {
             .checked_sub(self.config.presentation_safety_margin)
             .ok_or(AssemblyError::InvalidDeadline)?;
 
+        self.newest_seen = self.newest_seen.max(packet.frame_id);
         let payload_total_len = packet.payload_total_len as usize;
         let shard_bytes = usize::from(packet.shard_bytes);
         let slot_index = self.slot_for(packet.frame_id, now);
@@ -497,8 +662,8 @@ impl VideoAssembler {
                     group_size: packet.group_size,
                 };
                 slot.first_seen = now;
-                slot.received_mask = [0; 16];
-                slot.parity_mask = [0; 16];
+                slot.received_mask = [0; FRAGMENT_MASK_WORDS];
+                slot.parity_mask = [0; FRAGMENT_MASK_WORDS];
                 slot.received_count = 0;
                 slot.recovered_any_shard = false;
             }
@@ -527,6 +692,9 @@ impl VideoAssembler {
             }
         }
 
+        slot.ensure_length(payload_total_len);
+        slot.last_packet_at = now;
+        slot.tail_seen |= packet.shard_index.saturating_add(1) >= packet.data_shards;
         let fec_recovered_delta = if packet.is_parity() {
             let group = packet.shard_index - packet.data_shards;
             let p_off = usize::from(group) * shard_bytes;
@@ -590,6 +758,7 @@ impl VideoAssembler {
         let slot = &mut self.slots[slot_index];
         let reassembly_ns = now.as_nanos().saturating_sub(slot.first_seen.as_nanos());
         let recovered_by_fec = slot.recovered_any_shard;
+        let recovered_by_nack = slot.nack_until.is_some();
         let meta_decode = decode_frame_metadata(&slot.bytes[..FRAME_METADATA_LEN]);
         let Ok(metadata) = meta_decode else {
             slot.reset();
@@ -609,7 +778,16 @@ impl VideoAssembler {
         }
         let bytes: Box<[u8]> = slot.bytes[FRAME_METADATA_LEN..payload_total_len].into();
         slot.reset();
-        Ok(self.complete_frame(metadata, bytes, reassembly_ns, slack, recovered_by_fec))
+        Ok(self.complete_frame(
+            HeldFrame {
+                frame: CompleteSyntheticFrame { metadata, bytes },
+                reassembly_ns,
+                slack,
+                recovered_by_fec,
+                recovered_by_nack,
+            },
+            now,
+        ))
     }
 
     fn check_stale_or_late(
@@ -622,6 +800,10 @@ impl VideoAssembler {
         if self
             .last_completed
             .is_some_and(|completed| frame_id <= completed)
+            || self
+                .held
+                .iter()
+                .any(|held| held.frame.metadata.frame_id == frame_id)
         {
             self.report.stale_fragments = self.report.stale_fragments.saturating_add(1);
             return Ok(Some(AssemblyUpdate {
@@ -669,23 +851,54 @@ impl VideoAssembler {
         Ok(slack)
     }
 
-    fn complete_frame(
-        &mut self,
-        metadata: FrameMetadata,
-        bytes: Box<[u8]>,
-        reassembly_ns: u64,
-        slack: DurationNs,
-        recovered_by_fec: bool,
-    ) -> AssemblyUpdate {
-        self.last_completed = Some(metadata.frame_id);
+    /// Delivers a finished frame, or holds it behind an older one that may
+    /// still arrive through a NACK.
+    fn complete_frame(&mut self, held: HeldFrame, now: TimestampNs) -> AssemblyUpdate {
+        let frame_id = held.frame.metadata.frame_id;
+        let wait = self
+            .held
+            .front()
+            .is_some_and(|oldest| oldest.frame.metadata.frame_id < frame_id)
+            || self
+                .slots
+                .iter()
+                .any(|slot| slot.kind.frame_id() < frame_id && self.awaits_nack(slot, now));
+        if !wait {
+            return self.finish_frame(held);
+        }
+        let position = self
+            .held
+            .partition_point(|other| other.frame.metadata.frame_id < frame_id);
+        self.held.insert(position, held);
+        self.update_retained_metrics();
+        AssemblyUpdate {
+            completed: None,
+            disposition: FragmentDisposition::Accepted,
+            reassembly_ns: None,
+        }
+    }
+
+    fn finish_frame(&mut self, held: HeldFrame) -> AssemblyUpdate {
+        let HeldFrame {
+            frame,
+            reassembly_ns,
+            slack,
+            recovered_by_fec,
+            recovered_by_nack,
+        } = held;
+        let frame_id = frame.metadata.frame_id;
+        self.last_completed = Some(frame_id);
         self.report.frames_completed = self.report.frames_completed.saturating_add(1);
         if recovered_by_fec {
             self.report.fec_recovered_frames = self.report.fec_recovered_frames.saturating_add(1);
         }
+        if recovered_by_nack {
+            self.report.nack_recovered_frames = self.report.nack_recovered_frames.saturating_add(1);
+        }
         record_deadline_bucket(&mut self.report.completed_deadline_slack_buckets, slack);
-        self.report.last_completed_frame_id = Some(metadata.frame_id.get());
+        self.report.last_completed_frame_id = Some(frame_id.get());
         for candidate in &mut self.slots {
-            if candidate.kind.is_active() && candidate.kind.frame_id() < metadata.frame_id {
+            if candidate.kind.is_active() && candidate.kind.frame_id() < frame_id {
                 if is_reference(candidate.kind.flags()) {
                     record_reference_loss(
                         &mut self.report,
@@ -703,7 +916,7 @@ impl VideoAssembler {
         }
         self.update_retained_metrics();
         AssemblyUpdate {
-            completed: Some(CompleteSyntheticFrame { metadata, bytes }),
+            completed: Some(frame),
             disposition: FragmentDisposition::Accepted,
             reassembly_ns: Some(reassembly_ns),
         }
@@ -742,6 +955,7 @@ impl VideoAssembler {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.held.clear();
         for slot in &mut self.slots {
             slot.reset();
         }
@@ -927,6 +1141,10 @@ fn record_reference_loss(
 
 impl AssemblyReport {
     pub(crate) fn accumulate(&mut self, completed: Self) {
+        self.nack_requests = self.nack_requests.saturating_add(completed.nack_requests);
+        self.nack_recovered_frames = self
+            .nack_recovered_frames
+            .saturating_add(completed.nack_recovered_frames);
         self.fragments_accepted = self
             .fragments_accepted
             .saturating_add(completed.fragments_accepted);
@@ -1511,6 +1729,29 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_the_maximum_size_grows_the_slot_and_reassembles() {
+        let mut config = assembler().config;
+        config.maximum_frame_bytes = MAX_PCVR_FRAME_BYTES;
+        config.exact_frame_bytes = None;
+        let mut assembler = SyntheticAssembler::new(config).unwrap();
+        assert_eq!(assembler.slots[0].bytes.len(), INITIAL_SLOT_BYTES);
+        let bytes: Vec<u8> = (0..MAX_PCVR_FRAME_BYTES).map(|i| (i % 251) as u8).collect();
+        let count = bytes.len().div_ceil(FRAGMENT_DATA_BYTES);
+        assert!(count <= MAX_ASSEMBLY_FRAGMENTS);
+        let mut completed = None;
+        for index in (0..count).rev() {
+            completed = assembler
+                .push(variable_packet(1, &bytes, index), headset(1_000_000))
+                .unwrap()
+                .completed;
+        }
+        assert_eq!(
+            &*completed.expect("all fragments arrived").bytes,
+            &bytes[..]
+        );
+    }
+
+    #[test]
     fn invalid_storage_configuration_is_rejected_before_allocation() {
         for maximum_frame_bytes in [0, MAX_ASSEMBLY_STORAGE_BYTES, usize::MAX] {
             let mut config = assembler().config;
@@ -1524,6 +1765,117 @@ mod tests {
             fixed.push(variable_packet(1, &bytes, 0), headset(1_000_000)),
             Err(AssemblyError::InvalidFragment)
         );
+    }
+
+    /// Feeds the given data shards of a three-shard compact frame without
+    /// parity, all at `now`.
+    fn push_nack_shards(
+        assembler: &mut SyntheticAssembler,
+        frame: u64,
+        shards: &[u16],
+        now: TimestampNs,
+    ) -> Option<u64> {
+        let meta = FrameMetadata {
+            frame_id: FrameId::new(frame),
+            config_revision: 1,
+            source_time: TimestampNs::new(ClockDomain::Pc, frame),
+            target_display_time: headset(100_000_000),
+            render_pose_time: headset(1_000),
+            render_pose: Pose::IDENTITY,
+            reference_space_generation: 1,
+            flags: FrameFlags::REFERENCE_FRAME,
+        };
+        let mut logical = vec![0_u8; FRAME_METADATA_LEN + 2 * MAX_VIDEO_SHARD_BYTES];
+        snail_protocol::encode_frame_metadata(meta, &mut logical[..FRAME_METADATA_LEN]).unwrap();
+        let mut completed = None;
+        for &shard_index in shards {
+            let off = usize::from(shard_index) * MAX_VIDEO_SHARD_BYTES;
+            let end = (off + MAX_VIDEO_SHARD_BYTES).min(logical.len());
+            let update = assembler
+                .push_shard(
+                    VideoShardPacket {
+                        sequence: Sequence::new(u32::from(shard_index)),
+                        stream_id: STREAM,
+                        frame_id: meta.frame_id,
+                        config_revision: 1,
+                        target_display_time: meta.target_display_time,
+                        flags: meta.flags,
+                        payload_total_len: logical.len() as u32,
+                        shard_bytes: MAX_VIDEO_SHARD_BYTES as u16,
+                        data_shards: 3,
+                        parity_shards: 0,
+                        group_size: 0,
+                        shard_index,
+                        payload: &logical[off..end],
+                    },
+                    now,
+                )
+                .unwrap();
+            completed = completed.or(update.completed.map(|f| f.metadata.frame_id.get()));
+        }
+        completed
+    }
+
+    fn released(assembler: &mut SyntheticAssembler, now: TimestampNs) -> Option<u64> {
+        assembler
+            .take_released(now, true)
+            .and_then(|update| update.completed)
+            .map(|frame| frame.metadata.frame_id.get())
+    }
+
+    #[test]
+    fn nack_holds_the_newer_frame_until_the_older_one_is_repaired() {
+        let mut assembler = variable_assembler();
+        assembler.set_nack_rtt(2_000_000);
+        let now = headset(1_000_000);
+        assert_eq!(push_nack_shards(&mut assembler, 1, &[0, 2], now), None);
+        // The tail arrived but has not been quiet long enough.
+        assert_eq!(assembler.poll_nack(now), None);
+        assert_eq!(push_nack_shards(&mut assembler, 2, &[0, 1, 2], now), None);
+        assert_eq!(
+            assembler.poll_nack(now),
+            Some((FrameId::new(1), 1, [1, 0, 0, 0]))
+        );
+        assert_eq!(assembler.poll_nack(now), None, "asked only once");
+        assert_eq!(released(&mut assembler, now), None);
+        let later = headset(3_000_000);
+        assert_eq!(push_nack_shards(&mut assembler, 1, &[1], later), Some(1));
+        assert_eq!(released(&mut assembler, later), Some(2));
+        let report = assembler.report();
+        assert_eq!(report.nack_requests, 1);
+        assert_eq!(report.nack_recovered_frames, 1);
+        assert_eq!(report.reference_loss_events, 0);
+    }
+
+    #[test]
+    fn unanswered_nack_releases_the_held_frame_as_a_loss() {
+        let mut assembler = variable_assembler();
+        assembler.set_nack_rtt(2_000_000);
+        let now = headset(1_000_000);
+        push_nack_shards(&mut assembler, 1, &[0, 2], now);
+        push_nack_shards(&mut assembler, 2, &[0, 1, 2], now);
+        assert!(assembler.poll_nack(now).is_some());
+        // Waits 2.5 round trips, 5 ms.
+        assert_eq!(released(&mut assembler, headset(6_000_000)), None);
+        assert_eq!(released(&mut assembler, headset(6_000_001)), Some(2));
+        assert_eq!(assembler.report().reference_loss_events, 1);
+        assert_eq!(
+            push_nack_shards(&mut assembler, 1, &[1], headset(6_000_002)),
+            None
+        );
+    }
+
+    #[test]
+    fn without_nack_a_newer_frame_is_delivered_at_once() {
+        let mut assembler = variable_assembler();
+        let now = headset(1_000_000);
+        push_nack_shards(&mut assembler, 1, &[0, 2], now);
+        assert_eq!(assembler.poll_nack(now), None);
+        assert_eq!(
+            push_nack_shards(&mut assembler, 2, &[0, 1, 2], now),
+            Some(2)
+        );
+        assert_eq!(assembler.report().reference_loss_events, 1);
     }
 
     fn assembler() -> SyntheticAssembler {

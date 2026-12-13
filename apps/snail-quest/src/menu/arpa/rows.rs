@@ -22,7 +22,7 @@ use super::super::streamers_face::estimated_ram_mb;
 use super::super::tracking_face::{part_text, place_text, RESET_DELAYS};
 use super::{ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
 use crate::pairing::PairingCommand;
-use crate::settings::{Brightness, MenuHold};
+use crate::settings::{Brightness, MenuHold, PassthroughSettings, RoomMode};
 use crate::sleep::SleepSettings;
 
 /// Rows of a page.
@@ -99,6 +99,7 @@ pub(crate) enum RowId {
     Session,
     AutoConnect,
     ManualIp,
+    UsbCable,
     Pairing,
     // Image
     Quality,
@@ -108,10 +109,20 @@ pub(crate) enum RowId {
     RenderScale,
     AutoDrs,
     Resample,
+    Foveation,
     Sharpness,
     Brightness,
     Refresh,
     Optics,
+    PassthroughMode,
+    PassthroughMix,
+    WindowWidth,
+    WindowDistance,
+    WindowHeight,
+    StreamSized,
+    CompositorFilter,
+    ColorSpace,
+    Dither,
     // Desktop
     InVr,
     ScreenSize,
@@ -270,9 +281,42 @@ pub(crate) enum Back {
     Entries(Vec<SettingEntry>),
 }
 
+/// Ends of the window setting `row`.
+fn window_limits(row: RowId) -> (i16, i16) {
+    use PassthroughSettings as P;
+    match row {
+        RowId::WindowWidth => (P::MIN_WIDTH_CM.into(), P::MAX_WIDTH_CM.into()),
+        RowId::WindowDistance => (P::MIN_DISTANCE_CM.into(), P::MAX_DISTANCE_CM.into()),
+        _ => (P::MIN_HEIGHT_DEG.into(), P::MAX_HEIGHT_DEG.into()),
+    }
+}
+
+/// The slider of the window setting `row`, now at `value`.
+fn window_range(row: RowId, value: i16, unit: &'static str) -> Control {
+    let (min, max) = window_limits(row);
+    let stop = |value: i16| {
+        u32::try_from((value - min) / i16::from(PassthroughSettings::WINDOW_STEP)).unwrap_or(0)
+    };
+    let usual = PassthroughSettings::default();
+    let usual = match row {
+        RowId::WindowWidth => i16::from(usual.window_width_cm),
+        RowId::WindowDistance => i16::from(usual.window_distance_cm),
+        _ => i16::from(usual.window_height_deg),
+    };
+    Control::Range {
+        stop: stop(value),
+        last: stop(max),
+        usual: Some(stop(usual)),
+        nudge: 1,
+        phase: 0,
+        value: value.to_string(),
+        unit,
+    }
+}
+
 // -------------------------------------------------------------------- Pages
 
-/// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR.
+/// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR, 3 Standable.
 fn body_source(model: &MenuModel) -> u8 {
     model.remote.choice(SettingId::BODY_SOURCE).unwrap_or(0)
 }
@@ -305,7 +349,13 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 },
                 page(
                     TextId::ArpaPageLink,
-                    &[R::Session, R::AutoConnect, R::ManualIp, R::Pairing],
+                    &[
+                        R::Session,
+                        R::AutoConnect,
+                        R::UsbCable,
+                        R::ManualIp,
+                        R::Pairing,
+                    ],
                 ),
             ]
         }
@@ -316,12 +366,42 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             ),
             page(
                 TextId::ArpaPageScale,
-                &[R::RenderScale, R::AutoDrs, R::Resample, R::Sharpness],
+                &[
+                    R::RenderScale,
+                    R::AutoDrs,
+                    R::Resample,
+                    R::Sharpness,
+                    R::Foveation,
+                ],
             ),
             page(
                 TextId::ArpaPageHeadset,
                 &[R::Brightness, R::Refresh, R::Optics],
             ),
+            page(
+                TextId::ArpaPageCompositor,
+                &[
+                    R::StreamSized,
+                    R::CompositorFilter,
+                    R::ColorSpace,
+                    R::Dither,
+                ],
+            ),
+            match model.passthrough.mode {
+                RoomMode::Mix => page(
+                    TextId::ArpaPagePassthrough,
+                    &[R::PassthroughMode, R::PassthroughMix],
+                ),
+                RoomMode::Window => page(
+                    TextId::ArpaPagePassthrough,
+                    &[
+                        R::PassthroughMode,
+                        R::WindowWidth,
+                        R::WindowDistance,
+                        R::WindowHeight,
+                    ],
+                ),
+            },
         ],
         Section::Desktop => vec![
             page(
@@ -512,6 +592,7 @@ fn tracking_pages(source: u8) -> Vec<Page> {
                 &[R::ResetMeasures],
             ),
         ],
+        3 => vec![page(TextId::ArpaPageSource, &[R::Source])],
         _ => vec![page(TextId::ArpaPageSource, &[R::Source, R::AutoReal])],
     }
 }
@@ -534,7 +615,7 @@ struct Amount {
 
 const BITRATE: Amount = Amount {
     id: SettingId::BITRATE_KBPS,
-    fallback: (10_000, 100_000, 1_000),
+    fallback: (10_000, 500_000, 1_000),
     divisor: 1_000,
     unit: "Mbps",
     usual: None,
@@ -607,6 +688,16 @@ fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8
             fixed(&["Lanczos", "Bil. + CAS", "Bilinear", "SGSR", "HSAA"]),
             0,
         ),
+        RowId::Foveation => (
+            SettingId::FOVEATED_ENCODING,
+            texts(&[
+                T::FoveationOff,
+                T::FoveationSubtle,
+                T::FoveationBalanced,
+                T::FoveationStrong,
+            ]),
+            0,
+        ),
         RowId::Codec => (
             SettingId::CODEC,
             fixed(&["Auto", "H.264", "HEVC", "AV1"]),
@@ -623,7 +714,12 @@ fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8
         ),
         RowId::Source => (
             SettingId::BODY_SOURCE,
-            texts(&[T::TrackingOff, T::TrackingEstimated, T::TrackingSlimeVr]),
+            texts(&[
+                T::TrackingOff,
+                T::TrackingEstimated,
+                T::TrackingSlimeVr,
+                T::TrackingStandable,
+            ]),
             0,
         ),
         RowId::TrackerSet => (SettingId::BODY_TRACKING, fixed(&["3", "6", "8"]), 1),
@@ -905,6 +1001,14 @@ impl RowId {
                 view.control = action(tr(T::ArpaOpenPad));
                 name(T::ManualIp, T::ArpaManualIpSub, T::ArpaManualIpHelp)
             }
+            Self::UsbCable => {
+                view.control = action(tr(T::Connect));
+                view.enabled = model
+                    .connect
+                    .target
+                    .is_none_or(|target| !target.control.ip().is_loopback());
+                name(T::UsbCable, T::ArpaUsbSub, T::ArpaUsbHelp)
+            }
             Self::Pairing => {
                 let wanted = model.pairing.view.phase.needs_attention();
                 let stored = model.pairing.view.stored;
@@ -985,6 +1089,11 @@ impl RowId {
                 ) {
                     let (w, h) = (w * scale / 100, h * scale / 100);
                     texts.1 = format!("{w} × {h} {}", tr(T::PerEye));
+                    // The percentage is per axis; the cost follows the area.
+                    if scale != 100 {
+                        let area = (scale * scale + 50) / 100;
+                        texts.1 = format!("{} · {area} % {}", texts.1, tr(T::OfTheArea));
+                    }
                 }
                 texts
             }
@@ -1028,7 +1137,63 @@ impl RowId {
                 view.sub_warn = model.optics != model.startup_optics;
                 name(T::Optics, T::OnReopen, T::ArpaOpticsHelp)
             }
+            Self::StreamSized => {
+                view.control = Control::Toggle {
+                    on: model.compositor.stream_sized,
+                };
+                name(
+                    T::ArpaStreamSized,
+                    T::ArpaStreamSizedSub,
+                    T::ArpaStreamSizedHelp,
+                )
+            }
+            Self::CompositorFilter => {
+                view.control = Control::Options {
+                    names: vec![
+                        tr(T::ArpaFilterOff),
+                        tr(T::ArpaFilterSuper),
+                        tr(T::ArpaFilterSharp),
+                    ],
+                    selected: Some(usize::from(model.compositor.filter)),
+                    allowed: u16::MAX,
+                };
+                let sharpens_twice = model.compositor.filter == 2
+                    && remote
+                        .u32(SettingId::SHARPNESS_PERCENT)
+                        .is_some_and(|percent| percent > 0);
+                view.sub_warn = sharpens_twice;
+                let sub = if sharpens_twice {
+                    T::ArpaFilterDouble
+                } else {
+                    T::ArpaFilterSub
+                };
+                name(T::ArpaFilter, sub, T::ArpaFilterHelp)
+            }
+            Self::Dither => {
+                view.control = Control::Toggle {
+                    on: model.compositor.dither,
+                };
+                name(T::ArpaDither, T::ArpaDitherSub, T::ArpaDitherHelp)
+            }
+            Self::ColorSpace => {
+                view.control = Control::Options {
+                    names: vec![
+                        tr(T::ArpaColorSpaceAuto),
+                        "Rec.709".to_owned(),
+                        "Quest".to_owned(),
+                        tr(T::ArpaColorSpaceRaw),
+                    ],
+                    selected: Some(usize::from(model.compositor.color_space)),
+                    allowed: u16::MAX,
+                };
+                name(
+                    T::ArpaColorSpace,
+                    T::ArpaColorSpaceSub,
+                    T::ArpaColorSpaceHelp,
+                )
+            }
             Self::Resample => name(T::Resampling, T::ArpaResampleSub, T::ArpaResampleHelp),
+            Self::Foveation => name(T::Foveation, T::ArpaFoveationSub, T::ArpaFoveationHelp),
             Self::Codec => name(T::Codec, T::OnServerRestart, T::ArpaCodecHelp),
             Self::AutoDrs => name(T::AutoDrs, T::ArpaDrsSub, T::ArpaDrsHelp),
             Self::InVr => {
@@ -1434,6 +1599,46 @@ impl RowId {
                     unit: "%",
                 };
                 name(T::VrBrightness, T::VrBrightnessHelp, T::BrightnessKeepsMenu)
+            }
+            Self::PassthroughMode => {
+                view.control = Control::Options {
+                    names: vec![tr(T::ArpaRoomModeMix), tr(T::ArpaRoomWindow)],
+                    selected: RoomMode::ALL
+                        .into_iter()
+                        .position(|mode| mode == model.passthrough.mode),
+                    allowed: 0b11,
+                };
+                name(T::ArpaRoomMode, T::ArpaRoomModeSub, T::ArpaRoomMixHelp)
+            }
+            Self::WindowWidth => {
+                let value = i16::from(model.passthrough.window_width_cm);
+                view.control = window_range(self, value, "cm");
+                name(T::ArpaWindowWidth, T::ArpaWindowSub, T::ArpaWindowHelp)
+            }
+            Self::WindowDistance => {
+                let value = i16::from(model.passthrough.window_distance_cm);
+                view.control = window_range(self, value, "cm");
+                name(T::ArpaWindowDistance, T::ArpaWindowSub, T::ArpaWindowHelp)
+            }
+            Self::WindowHeight => {
+                let value = i16::from(model.passthrough.window_height_deg);
+                view.control = window_range(self, value, "°");
+                name(T::ArpaWindowHeight, T::ArpaWindowSub, T::ArpaWindowHelp)
+            }
+            Self::PassthroughMix => {
+                let step = PassthroughSettings::MIX_STEP;
+                let min = PassthroughSettings::MIN_MIX;
+                let stop = |percent: u8| u32::from(percent.saturating_sub(min) / step);
+                view.control = Control::Range {
+                    stop: stop(model.passthrough.mix_percent),
+                    last: stop(PassthroughSettings::MAX_MIX),
+                    usual: Some(stop(PassthroughSettings::default().mix_percent)),
+                    nudge: 1,
+                    phase: 0,
+                    value: model.passthrough.mix_percent.to_string(),
+                    unit: "%",
+                };
+                name(T::ArpaRoomMix, T::ArpaRoomMixSub, T::ArpaRoomMixHelp)
             }
             Self::MenuHold => {
                 let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
@@ -2135,6 +2340,29 @@ fn set_stop(
             );
             actions.brightness_changed = true;
         }
+        RowId::WindowWidth | RowId::WindowDistance | RowId::WindowHeight => {
+            let (min, max) = window_limits(row);
+            let offset = i16::try_from(stop)
+                .unwrap_or(i16::MAX)
+                .saturating_mul(i16::from(PassthroughSettings::WINDOW_STEP));
+            let value = min.saturating_add(offset).clamp(min, max);
+            let room = &mut model.passthrough;
+            match row {
+                RowId::WindowWidth => room.window_width_cm = value as u8,
+                RowId::WindowDistance => room.window_distance_cm = value as u8,
+                _ => room.window_height_deg = value as i8,
+            }
+            actions.passthrough_changed = true;
+        }
+        RowId::PassthroughMix => {
+            let offset = u8::try_from(stop)
+                .unwrap_or(u8::MAX)
+                .saturating_mul(PassthroughSettings::MIX_STEP);
+            model.passthrough.mix_percent = PassthroughSettings::MIN_MIX
+                .saturating_add(offset)
+                .min(PassthroughSettings::MAX_MIX);
+            actions.passthrough_changed = true;
+        }
         RowId::MenuHold => {
             let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
             model.hold_seconds = stop_value(stop, min, max, 0.5);
@@ -2183,6 +2411,14 @@ fn set_choice(
                 model.display_refresh.current_hz = hz;
             }
         }
+        RowId::CompositorFilter => {
+            model.compositor.filter = choice as u8;
+            actions.compositor_changed = true;
+        }
+        RowId::ColorSpace => {
+            model.compositor.color_space = choice as u8;
+            actions.compositor_changed = true;
+        }
         RowId::Optics => {
             model.optics = choice;
             actions.optics_changed = true;
@@ -2198,6 +2434,12 @@ fn set_choice(
         RowId::WatchMode => {
             model.watch_mode = choice;
             actions.watch_changed = true;
+        }
+        RowId::PassthroughMode => {
+            if let Some(mode) = RoomMode::ALL.get(choice) {
+                model.passthrough.mode = *mode;
+                actions.passthrough_changed = true;
+            }
         }
         RowId::WatchHand => {
             model.watch_hand = choice;
@@ -2234,6 +2476,14 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::ScreenCurved => {
             model.desktop.layout.curved = on;
             actions.desktop_layout_changed = true;
+        }
+        RowId::StreamSized => {
+            model.compositor.stream_sized = on;
+            actions.compositor_changed = true;
+        }
+        RowId::Dither => {
+            model.compositor.dither = on;
+            actions.compositor_changed = true;
         }
         RowId::PauseTracking => actions.tracking = Some(TrackingRequest::SlimePause(on)),
         RowId::SpaceDrag => {
@@ -2285,6 +2535,9 @@ fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActio
         RowId::ManualIp => {
             model.connect.manual = Some(String::new());
             model.connect.manual_invalid = false;
+        }
+        RowId::UsbCable => {
+            actions.connect = Some(model.connect.usb_request());
         }
         RowId::Pairing => {
             if model.pairing.view.phase.needs_attention() {

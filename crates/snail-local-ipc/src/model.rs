@@ -38,6 +38,8 @@ pub enum InvalidationReason {
     SpatialMappingUnavailable = 5,
     /// The local IPC publisher is stopping.
     ServerStopping = 6,
+    /// Headset proximity sensor reports the user took off the HMD.
+    UserAbsent = 7,
 }
 
 impl InvalidationReason {
@@ -49,6 +51,7 @@ impl InvalidationReason {
             4 => Some(Self::ClockMappingUnavailable),
             5 => Some(Self::SpatialMappingUnavailable),
             6 => Some(Self::ServerStopping),
+            7 => Some(Self::UserAbsent),
             _ => None,
         }
     }

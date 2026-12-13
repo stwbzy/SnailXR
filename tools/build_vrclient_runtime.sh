@@ -45,6 +45,8 @@ mkdir -p "$RUNTIME_DIR/bin/linux64"
 : > "$RUNTIME_DIR/bin/version.txt"
 cp -f "$REPO_ROOT/target/release/libsnail_vrclient.so" "$RUNTIME_DIR/bin/linux64/vrclient.so"
 chmod 755 "$RUNTIME_DIR/bin/linux64/vrclient.so"
+cp -f "$REPO_ROOT/tools/dist/vrpathreg.sh" "$RUNTIME_DIR/bin/vrpathreg.sh"
+chmod 755 "$RUNTIME_DIR/bin/vrpathreg.sh"
 
 printf '{"runtime":["%s"],"version":1}\n' "$RUNTIME_DIR" > "$RUNTIME_DIR/openvrpaths.vrpath"
 

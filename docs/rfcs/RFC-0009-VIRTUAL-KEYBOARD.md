@@ -40,10 +40,28 @@ or reordered:
 
 `snail_protocol::keyboard_v1_key_allowed(code)` defines the exact allow-list of
 injectable Linux evdev key codes: full US QWERTY letters, digits, punctuation,
-`F1`–`F12`, modifiers (`Shift`, `Ctrl`, `Alt`, `Meta`, `CapsLock`), and
+`F1`–`F12`, the ISO `< >` key (`KEY_102ND`), modifiers (`Shift`, `Ctrl`, `Alt`, `Meta`, `CapsLock`), and
 navigation/editing keys (`Esc`, `Tab`, `Enter`, `Backspace`, `Space`, arrows,
 `Home`, `End`, `PgUp`, `PgDn`, `Insert`, `Delete`, `SysRq`). System-control
 keys (`KEY_POWER`, `KEY_SLEEP`, media/vendor keys) are always ignored.
+
+### 2.1 Host keyboard layout
+
+`KeyEvent` carries key positions; the PC decides which character each one
+types. When the keycap layout (`EN`, `ES`, `LATAM`) changes, and before the
+first key of a session, the headset sends a press with a reserved code:
+
+| Code | XKB layout |
+| ---: | --- |
+| `0x2f0` | `us` |
+| `0x2f1` | `es` |
+| `0x2f2` | `latam` |
+
+The server never types these. It applies the layout to the
+`snailxr-virtual-keyboard` device only, so physical keyboards keep theirs
+(Hyprland: `hyprctl eval 'hl.device{…}'`, or `hyprctl keyword device[…]` on
+hyprlang configs). Other desktops are left unchanged. Older servers drop the
+codes through the allow-list, so no protocol bump is needed.
 
 ## 3. Server Injection (`snail-local-ipc` / `snail-server`)
 
@@ -74,7 +92,7 @@ keys (`KEY_POWER`, `KEY_SLEEP`, media/vendor keys) are always ignored.
   pressing the same key with both hands emits a single `down` and a single `up`.
   The desktop mouse remains single-cursor and is never stolen by a hand aiming
   at the keyboard or bubble.
-- Sticky one-shot modifiers (`Shift`, `Ctrl`, `Alt`, `Win`) and `Caps` are
+- Sticky one-shot modifiers (`Shift`, `Ctrl`, `Alt`, snail/Super) and `Caps` are
   shared between both hands: modifiers latch on click and auto-release once no
   normal key remains held by either hand.
 - **Hide fade & collapsed bubble**: pressing `Hide` (or toggling from the

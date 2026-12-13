@@ -228,7 +228,13 @@ SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129
 ```
 
 - Stream settings changed from the headset are stored in `~/.config/snailxr/server.conf`.
-- The OBS Studio mirror plugin is not part of this tarball; it is built from the source repository.
+- The OBS Studio mirror plugin comes built in `obs/snailxr-source.so`. In SnailXR Server, «This PC» →
+  **Install OBS plugin** copies it into native OBS and/or the OBS Flatpak (no root), or from a
+  terminal: `~/.local/share/snailxr/current/bin/snailxr-hub obs install`. Restart OBS afterwards.
+- The same plugin has the source «VRChat camera (SnailXR)»: VRChat's Spout camera, with no launch
+  options. The button also writes the user units `snail-spout.socket` and `snail-spout.service`.
+  They start `bin/snail-spout-bridge` only while OBS shows the source, and it exits by itself a
+  minute later. Without systemd, run `bin/snail-spout-bridge serve` yourself.
 
 ## Troubleshooting
 

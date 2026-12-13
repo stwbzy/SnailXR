@@ -166,6 +166,7 @@ fn messages() -> [Message<'static>; 17] {
             initial_frame_id: FrameId::new(40),
             configuration: stream_configuration(),
             content: snail_protocol::StreamContent::Immersive,
+            foveation: None,
         }),
         Message::StreamReady(StreamReady {
             sequence: Sequence::new(8),
@@ -289,6 +290,7 @@ fn av1_stream_start_and_hello_round_trip() {
             ..stream_configuration()
         },
         content: snail_protocol::StreamContent::Immersive,
+        foveation: None,
     });
     let original = envelope(start);
     let written = encode_message(&original, &mut buffer).expect("AV1 stream start must encode");
@@ -554,7 +556,7 @@ fn tracking_v04_rejects_invalid_generation_flags_and_pose_data() {
     let head_flags_offset = head_offset + 52;
     let mut invalid = bytes[..written].to_vec();
     invalid[head_flags_offset..head_flags_offset + 2]
-        .copy_from_slice(&(tracked_pose().flags.bits() | (1 << 8)).to_le_bytes());
+        .copy_from_slice(&(tracked_pose().flags.bits() | (1 << 9)).to_le_bytes());
     assert_eq!(
         decode_message(&invalid),
         Err(DecodeError::InvalidField("pose.flags"))

@@ -26,6 +26,11 @@
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
+    <!-- The room through the headset cameras (XR_FB_passthrough). The system
+         composes it: the app gets no camera permission and sees no pixels. -->
+    <uses-feature
+        android:name="com.oculus.feature.PASSTHROUGH"
+        android:required="false" />
 
     <application
         android:allowBackup="false"

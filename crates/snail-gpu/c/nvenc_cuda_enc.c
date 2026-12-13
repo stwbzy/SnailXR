@@ -373,6 +373,74 @@ static void apply_rate_control(
     rc->multiPass = NV_ENC_MULTI_PASS_DISABLED;
 }
 
+static GUID preset_guid_for(uint32_t preset) {
+    switch (preset) {
+    case 1:
+        return NV_ENC_PRESET_P1_GUID;
+    case 3:
+        return NV_ENC_PRESET_P3_GUID;
+    case 4:
+        return NV_ENC_PRESET_P4_GUID;
+    case 5:
+        return NV_ENC_PRESET_P5_GUID;
+    case 6:
+        return NV_ENC_PRESET_P6_GUID;
+    case 7:
+        return NV_ENC_PRESET_P7_GUID;
+    default:
+        return NV_ENC_PRESET_P2_GUID;
+    }
+}
+
+/* Applied over the preset config, after the rate control. Unset fields are left
+ * exactly as the preset has them. `intra_refresh_supported` comes from the
+ * encoder caps. */
+static void apply_tuning(
+    NV_ENC_CONFIG *cfg,
+    int codec,
+    const SnailNvTuning *tuning,
+    int intra_refresh_supported
+) {
+    if (tuning->aq_strength) {
+        cfg->rcParams.enableAQ = 1;
+        cfg->rcParams.aqStrength = tuning->aq_strength > 15u ? 15u : tuning->aq_strength;
+    }
+    uint32_t cycle = tuning->intra_refresh_frames;
+    if (cycle && !intra_refresh_supported) {
+        fprintf(stderr, "snail-nvenc: this GPU has no intra refresh, ignoring it\n");
+        cycle = 0;
+    }
+    if (codec == SNAIL_NVENC_CODEC_HEVC) {
+        NV_ENC_CONFIG_HEVC *hevc = &cfg->encodeCodecConfig.hevcConfig;
+        if (cycle) {
+            /* The count has to be smaller than the period: back-to-back waves
+             * with a single clean frame between them. */
+            hevc->enableIntraRefresh = 1;
+            hevc->intraRefreshPeriod = cycle + 1u;
+            hevc->intraRefreshCnt = cycle;
+#if SNAIL_NVENC_AT_LEAST(12, 0)
+            hevc->outputRecoveryPointSEI = 1;
+#endif
+        }
+        if (tuning->slices > 1u) {
+            hevc->sliceMode = 3;
+            hevc->sliceModeData = tuning->slices;
+        }
+    } else {
+        NV_ENC_CONFIG_H264 *h264 = &cfg->encodeCodecConfig.h264Config;
+        if (cycle) {
+            h264->enableIntraRefresh = 1;
+            h264->intraRefreshPeriod = cycle + 1u;
+            h264->intraRefreshCnt = cycle;
+            h264->outputRecoveryPointSEI = 1;
+        }
+        if (tuning->slices > 1u) {
+            h264->sliceMode = 3;
+            h264->sliceModeData = tuning->slices;
+        }
+    }
+}
+
 int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec) {
     if (codec != SNAIL_NVENC_CODEC_H264 && codec != SNAIL_NVENC_CODEC_HEVC) {
         return 0;
@@ -423,6 +491,7 @@ int snail_nvenc_open(
     uint32_t fps_num,
     uint32_t bitrate_bps,
     uint32_t ring_len,
+    const SnailNvTuning *tuning,
     SnailNvEnc **out_enc,
     char *err_buf,
     size_t err_cap
@@ -488,7 +557,12 @@ int snail_nvenc_open(
         goto fail;
     }
 
-    GUID preset_guid = NV_ENC_PRESET_P2_GUID;
+    SnailNvTuning tune;
+    memset(&tune, 0, sizeof(tune));
+    if (tuning) {
+        tune = *tuning;
+    }
+    GUID preset_guid = preset_guid_for(tune.preset);
     NV_ENC_PRESET_CONFIG preset_cfg;
     memset(&preset_cfg, 0, sizeof(preset_cfg));
     preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
@@ -543,6 +617,19 @@ int snail_nvenc_open(
 #endif
         fill_vui(&h264->h264VUIParameters);
     }
+
+    int intra_refresh_supported = 0;
+    if (tune.intra_refresh_frames) {
+        NV_ENC_CAPS_PARAM caps;
+        memset(&caps, 0, sizeof(caps));
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_INTRA_REFRESH;
+        if (enc->fn.nvEncGetEncodeCaps(enc->encoder, encode_guid, &caps,
+                                       &intra_refresh_supported) != NV_ENC_SUCCESS) {
+            intra_refresh_supported = 0;
+        }
+    }
+    apply_tuning(&enc->enc_cfg, codec, &tune, intra_refresh_supported);
 
     memset(&enc->init_params, 0, sizeof(enc->init_params));
     enc->init_params.version = NV_ENC_INITIALIZE_PARAMS_VER;

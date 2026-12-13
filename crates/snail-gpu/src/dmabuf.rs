@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ash::vk;
-use snail_core::{ClockDomain, FrameId, TimestampNs};
-use snail_local_ipc::{ImageTable, RegisterImageMsg, SubmitEyeMsg};
+use snail_core::{ClockDomain, FoveationParams, FrameId, TimestampNs};
+use snail_local_ipc::{ColorSpace, ImageTable, RegisterImageMsg, SubmitEyeMsg};
 
 use crate::device::{DeviceInner, GpuError};
-use crate::hsaa::{source_region, EyeJitter, EyeSource, StereoHsaa};
+use crate::hsaa::{source_region, EyeJitter, EyeSource, HsaaMotionSeed, Nv12Output, StereoHsaa};
 use crate::nvenc_encoder::NvencCudaEncoder;
 use crate::sampling::{
     resolve_effective_shader_sampling, resolve_hsaa_post_sampling, ResampleQuality, SamplingStats,
@@ -756,6 +756,32 @@ pub fn import_dmabuf_image(
     })
 }
 
+impl ImportedDmaBufImage {
+    /// Whether sampling this image yields linear light, so the compositor has
+    /// to apply the sRGB curve.
+    pub fn needs_oetf(&self, color_space: ColorSpace) -> bool {
+        needs_oetf(self.format, color_space)
+    }
+}
+
+/// A UNORM format says nothing by itself about its values: the application can
+/// declare linear light in it (OpenVR `EColorSpace`).
+fn needs_oetf(format: vk::Format, color_space: ColorSpace) -> bool {
+    is_linear_format(format) || (color_space == ColorSpace::Linear && is_unorm_color(format))
+}
+
+fn is_unorm_color(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::A8B8G8R8_UNORM_PACK32
+            | vk::Format::A2B10G10R10_UNORM_PACK32
+            | vk::Format::A2R10G10B10_UNORM_PACK32
+            | vk::Format::R16G16B16A16_UNORM
+    )
+}
+
 fn is_linear_format(format: vk::Format) -> bool {
     matches!(
         format,
@@ -1232,6 +1258,13 @@ impl Default for CompositorRenderParams {
     }
 }
 
+/// `SNAILXR_CHROMA=sharp` asks for chroma averaged in linear light with the
+/// luma corrected to match; anything else keeps the 2x2 mean of sRGB values.
+/// Off by default until it is compared in the headset.
+fn chroma_mode(value: Option<&str>) -> u32 {
+    u32::from(value.is_some_and(|value| value.trim().eq_ignore_ascii_case("sharp")))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DynamicSbsPushConstants {
@@ -1244,12 +1277,21 @@ struct DynamicSbsPushConstants {
     right_tex_size: [u32; 2],
     filter_mode: u32,
     sharpness: f32,
+    /// 0 = 2x2 mean of sRGB for chroma, 1 = linear-light mean + luma correction.
+    chroma_mode: u32,
     /// Keeps `cursor_rect` on the 16-byte boundary GLSL gives a `vec4`.
-    _pad: [u32; 2],
+    _pad: u32,
     cursor_rect: [f32; 4],
     cursor_enabled: u32,
     cursor_linear: u32,
+    /// Foveated encoding; `fov_ratio` of 1.0 writes a linear image.
+    fov_center_l: [f32; 2],
+    fov_center_r: [f32; 2],
+    fov_ratio: [f32; 2],
 }
+
+// Vulkan only guarantees 128 bytes of push constants.
+const _: () = assert!(std::mem::size_of::<DynamicSbsPushConstants>() == 128);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1279,7 +1321,7 @@ struct CompositorUniforms {
 fn create_compositor_uniform_buffer(
     gpu: &GpuDevice,
     size: vk::DeviceSize,
-) -> Result<(vk::Buffer, vk::DeviceMemory), GpuError> {
+) -> Result<(vk::Buffer, vk::DeviceMemory, MappedUniforms), GpuError> {
     let dev = &gpu.0.device;
     let buf_info = vk::BufferCreateInfo::default()
         .size(size)
@@ -1314,8 +1356,19 @@ fn create_compositor_uniform_buffer(
         }
         return Err(err.into());
     }
-    Ok((buffer, memory))
+    // SAFETY: the memory is HOST_VISIBLE and not mapped yet; freeing it unmaps.
+    let mapped = unsafe { dev.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }?;
+    let mapped =
+        std::ptr::NonNull::new(mapped).ok_or(GpuError::Invalid("uniform memory mapped to null"))?;
+    Ok((buffer, memory, MappedUniforms(mapped)))
 }
+
+/// The persistent mapping of the compositor uniform buffer.
+struct MappedUniforms(std::ptr::NonNull<std::ffi::c_void>);
+
+// SAFETY: the pointer is only written through by the pipeline that owns the
+// memory, which moves between threads as a whole.
+unsafe impl Send for MappedUniforms {}
 
 /// Image ID bit identifying desktop/cursor scanout buffers (`DESKTOP_IMAGE_BASE`),
 /// isolated into a dedicated LRU table so desktop capture never evicts live VR eyes.
@@ -1330,6 +1383,8 @@ pub struct DynamicSbsNv12Pipeline {
     fallback_view: vk::ImageView,
     uniform_buffer: vk::Buffer,
     uniform_memory: vk::DeviceMemory,
+    /// `uniform_memory` stays mapped for the life of the pipeline.
+    uniform_mapped: MappedUniforms,
     sampler: vk::Sampler,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -1345,13 +1400,25 @@ pub struct DynamicSbsNv12Pipeline {
     resample_quality: ResampleQuality,
     sharpness_mille: u16,
     explicit_sharpness_percent: u8,
+    foveation: Option<FoveationParams>,
     sampling_stats: SamplingStats,
+    /// `DynamicSbsPushConstants::chroma_mode`, from `SNAILXR_CHROMA` at start.
+    chroma_mode: u32,
     /// HSAA state while `resample_quality` is [`ResampleQuality::Hsaa`].
     hsaa: Option<StereoHsaa>,
     hsaa_status: HsaaStatus,
+    /// Experimental (`SNAIL_HSAA_NV12=1`): HSAA writes the planes itself on
+    /// frames with nothing to composite.
+    hsaa_nv12: bool,
+    hsaa_nv12_frames: u64,
+    /// The last composite showed the game's eyes without HSAA.
+    scene_without_hsaa: bool,
     /// Compositions in a row without HSAA; its memory is freed after
     /// [`HSAA_IDLE_FREE`].
     hsaa_idle: u32,
+    /// Device-local HSAA motion seed produced by the latest composition, cleared
+    /// whenever HSAA did not run or failed.
+    last_hsaa_motion_seed: Option<HsaaMotionSeed>,
     /// Lazy staging buffers for synchronous raw eye readback (`--hsaa-record` only).
     eye_readback: Option<crate::eye_readback::EyeReadback>,
 }
@@ -1438,7 +1505,7 @@ impl DynamicSbsNv12Pipeline {
             );
         // SAFETY: `fallback_rgba.image` is live R8G8B8A8_UNORM image.
         let fallback_view = unsafe { dev.create_image_view(&fallback_view_info, None) }?;
-        let (uniform_buffer, uniform_memory) = create_compositor_uniform_buffer(
+        let (uniform_buffer, uniform_memory, uniform_mapped) = create_compositor_uniform_buffer(
             gpu,
             std::mem::size_of::<CompositorUniforms>() as vk::DeviceSize,
         )?;
@@ -1599,6 +1666,7 @@ impl DynamicSbsNv12Pipeline {
             fallback_view,
             uniform_buffer,
             uniform_memory,
+            uniform_mapped,
             sampler,
             descriptor_layout,
             descriptor_pool,
@@ -1614,10 +1682,16 @@ impl DynamicSbsNv12Pipeline {
             resample_quality: ResampleQuality::Lanczos2Cas,
             sharpness_mille: 0,
             explicit_sharpness_percent: 0,
+            foveation: None,
             sampling_stats: SamplingStats::default(),
+            chroma_mode: chroma_mode(std::env::var("SNAILXR_CHROMA").ok().as_deref()),
             hsaa: None,
             hsaa_status: HsaaStatus::Untried,
+            hsaa_nv12: std::env::var("SNAIL_HSAA_NV12").is_ok_and(|v| v.trim() == "1"),
+            hsaa_nv12_frames: 0,
+            scene_without_hsaa: false,
             hsaa_idle: 0,
+            last_hsaa_motion_seed: None,
             eye_readback: None,
         })
     }
@@ -1664,6 +1738,7 @@ impl DynamicSbsNv12Pipeline {
 
     /// Frees the HSAA state (the next HSAA frame starts over).
     fn drop_hsaa(&mut self) {
+        self.last_hsaa_motion_seed = None;
         if self.hsaa.is_some() {
             // Only this pipeline's own submissions use the state and each is
             // waited for; idle the queue anyway before freeing.
@@ -1703,11 +1778,13 @@ impl DynamicSbsNv12Pipeline {
                         view: views[0],
                         region: left.0,
                         size: left.1,
+                        texture_size: (tex_sizes[0][0], tex_sizes[0][1]),
                     },
                     EyeSource {
                         view: views[1],
                         region: right.0,
                         size: right.1,
+                        texture_size: (tex_sizes[1][0], tex_sizes[1][1]),
                     },
                 ])
             })
@@ -1767,6 +1844,29 @@ impl DynamicSbsNv12Pipeline {
     /// Sets explicit user CAS sharpening strength (`0..=100%`), active even at 1:1 scale.
     pub fn set_explicit_sharpness(&mut self, percent: u8) {
         self.explicit_sharpness_percent = percent.min(100);
+    }
+
+    /// Warp of the following frames (foveated encoding); `None` or invalid
+    /// parameters write a linear image.
+    pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
+        self.foveation = foveation.filter(FoveationParams::is_valid);
+    }
+
+    /// Lets HSAA write the NV12 planes on frames with nothing to composite
+    /// (no sharpening, fade, grid, overlay, cursor or foveation).
+    pub fn set_hsaa_fused_nv12(&mut self, on: bool) {
+        self.hsaa_nv12 = on;
+    }
+
+    /// Whether the last composite showed the game's eyes without HSAA, which
+    /// leaves any projection jitter visible.
+    pub const fn scene_without_hsaa(&self) -> bool {
+        self.scene_without_hsaa
+    }
+
+    /// Frames composed by the fused HSAA → NV12 kernel.
+    pub const fn hsaa_fused_frames(&self) -> u64 {
+        self.hsaa_nv12_frames
     }
 
     /// Returns bounded shader sampling & CAS sharpening counters.
@@ -1868,7 +1968,7 @@ impl DynamicSbsNv12Pipeline {
                 view: lmeta.view,
                 tex_size: [lmeta.width, lmeta.height],
                 uv_bounds: left.uv_bounds,
-                linear_src: lmeta.linear_sampling,
+                linear_src: lmeta.needs_oetf(left.color_space),
             };
             (ext, src)
         };
@@ -1883,7 +1983,7 @@ impl DynamicSbsNv12Pipeline {
                 view: rmeta.view,
                 tex_size: [rmeta.width, rmeta.height],
                 uv_bounds: right.uv_bounds,
-                linear_src: rmeta.linear_sampling,
+                linear_src: rmeta.needs_oetf(right.color_space),
             };
             (ext, src)
         };
@@ -2032,7 +2132,7 @@ impl DynamicSbsNv12Pipeline {
                 .images
                 .touch_and_get(l.image_id)
                 .ok_or(GpuError::Invalid("left eye image_id not registered"))?;
-            let ll = left_meta.linear_sampling;
+            let ll = left_meta.needs_oetf(l.color_space);
             let lsz = [left_meta.width, left_meta.height];
             let lv = left_meta.view;
 
@@ -2040,7 +2140,7 @@ impl DynamicSbsNv12Pipeline {
                 .images
                 .touch_and_get(r.image_id)
                 .ok_or(GpuError::Invalid("right eye image_id not registered"))?;
-            let rl = right_meta.linear_sampling;
+            let rl = right_meta.needs_oetf(r.color_space);
             let rsz = [right_meta.width, right_meta.height];
             let rv = right_meta.view;
             (
@@ -2244,6 +2344,7 @@ impl DynamicSbsNv12Pipeline {
             params,
         );
         let hsaa_active = hsaa_views.is_some();
+        self.scene_without_hsaa = has_scene != 0 && !desktop_mode && !hsaa_active;
         let (filter_mode, sharpness) = if hsaa_active {
             resolve_hsaa_post_sampling(src_extent, [eye_out_w, h], self.explicit_sharpness_percent)
         } else {
@@ -2308,6 +2409,11 @@ impl DynamicSbsNv12Pipeline {
                 ),
             };
 
+        let foveation = self.foveation.unwrap_or(FoveationParams {
+            center_left: [0.5; 2],
+            center_right: [0.5; 2],
+            edge_ratio: [1.0; 2],
+        });
         let push = DynamicSbsPushConstants {
             bounds_left,
             bounds_right,
@@ -2318,11 +2424,34 @@ impl DynamicSbsNv12Pipeline {
             right_tex_size,
             filter_mode,
             sharpness,
-            _pad: [0; 2],
+            chroma_mode: self.chroma_mode,
+            _pad: 0,
             cursor_rect,
             cursor_enabled: cursor_slot,
             cursor_linear: u32::from(cursor_linear),
+            fov_center_l: foveation.center_left,
+            fov_center_r: foveation.center_right,
+            fov_ratio: foveation.edge_ratio,
         };
+        // Plan NQ-8a: with nothing but the 1:1 reconstruction to show, HSAA
+        // writes the planes itself and the compositor pass is skipped.
+        let fused = (self.hsaa_nv12
+            && hsaa_active
+            && filter_mode == 0
+            && eye_out_w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && has_scene != 0
+            && skybox_count == 0
+            && active_overlays == 0
+            && scene_fade[3] <= 0.0001
+            && grid_alpha <= 0.0001
+            && cursor_slot == 0
+            && foveation.edge_ratio.iter().all(|r| *r >= 1.0)
+            && self.hsaa.as_ref().is_some_and(StereoHsaa::can_write_nv12))
+        .then_some(Nv12Output {
+            linear: [left_linear, right_linear],
+            chroma_mode: self.chroma_mode,
+        });
         let push_bytes = unsafe {
             // SAFETY: DynamicSbsPushConstants is #[repr(C)] POD with only f32/u32 fields; its
             // only padding is the explicit, initialized `_pad` field.
@@ -2340,16 +2469,15 @@ impl DynamicSbsNv12Pipeline {
             .map_err(|_| GpuError::Invalid("queue lock poisoned"))?;
         let dev = &self.gpu.0.device;
 
-        // SAFETY: uniform_memory is HOST_VISIBLE | HOST_COHERENT and sized for CompositorUniforms; queue_lock serializes GPU access.
+        // SAFETY: the mapping covers one CompositorUniforms in coherent memory;
+        // `&mut self` and the fence wait of the previous frame mean the GPU is
+        // not reading it.
         unsafe {
-            let mapped = dev.map_memory(
-                self.uniform_memory,
-                0,
-                std::mem::size_of::<CompositorUniforms>() as vk::DeviceSize,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            std::ptr::copy_nonoverlapping(&uniforms as *const CompositorUniforms, mapped.cast(), 1);
-            dev.unmap_memory(self.uniform_memory);
+            std::ptr::copy_nonoverlapping(
+                &uniforms as *const CompositorUniforms,
+                self.uniform_mapped.0.cast().as_ptr(),
+                1,
+            );
         }
 
         let mut imported_semaphores = Vec::with_capacity(2);
@@ -2459,6 +2587,11 @@ impl DynamicSbsNv12Pipeline {
             // SAFETY: all referenced views are live and queue is serialized by queue_lock.
             unsafe {
                 dev.update_descriptor_sets(&writes, &[]);
+                if let Some(hsaa) = self.hsaa.as_mut().filter(|_| fused.is_some()) {
+                    // The previous submission was waited for, and the planes
+                    // outlive this one.
+                    hsaa.set_planes(y_plane.view, uv_plane.view);
+                }
                 dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
                 dev.begin_command_buffer(
                     self.cmd,
@@ -2549,27 +2682,29 @@ impl DynamicSbsNv12Pipeline {
                 if let Some(hsaa) = self.hsaa.as_ref().filter(|_| hsaa_active) {
                     // The eye images are in SHADER_READ_ONLY_OPTIMAL, and the
                     // game's sync fds are waited at the compute stage.
-                    hsaa.record(self.cmd);
+                    hsaa.record(self.cmd, fused);
                 }
-                dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    self.cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
-                    0,
-                    &[self.descriptor_set],
-                    &[],
-                );
-                dev.cmd_push_constants(
-                    self.cmd,
-                    self.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    push_bytes,
-                );
-                let gx = (w / 2).div_ceil(8);
-                let gy = (h / 2).div_ceil(8);
-                dev.cmd_dispatch(self.cmd, gx, gy, 1);
+                if fused.is_none() {
+                    dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                    dev.cmd_bind_descriptor_sets(
+                        self.cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipeline_layout,
+                        0,
+                        &[self.descriptor_set],
+                        &[],
+                    );
+                    dev.cmd_push_constants(
+                        self.cmd,
+                        self.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        push_bytes,
+                    );
+                    let gx = (w / 2).div_ceil(8);
+                    let gy = (h / 2).div_ceil(8);
+                    dev.cmd_dispatch(self.cmd, gx, gy, 1);
+                }
 
                 if let Some((copy_buf, pitch)) = nvenc_copy {
                     let pre_copy = [
@@ -2837,10 +2972,20 @@ impl DynamicSbsNv12Pipeline {
         }
         if let Some(hsaa) = self.hsaa.as_mut().filter(|_| hsaa_active) {
             if res.is_ok() {
+                if fused.is_some() {
+                    if self.hsaa_nv12_frames == 0 {
+                        eprintln!("HSAA: writing the NV12 planes directly (SNAIL_HSAA_NV12)");
+                    }
+                    self.hsaa_nv12_frames += 1;
+                }
                 hsaa.commit();
+                self.last_hsaa_motion_seed = hsaa.motion_seed();
             } else {
                 hsaa.reset();
+                self.last_hsaa_motion_seed = None;
             }
+        } else {
+            self.last_hsaa_motion_seed = None;
         }
         res
     }
@@ -2989,8 +3134,32 @@ impl ZeroCopyVideoSession {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<Self, String> {
+        Self::open_vaapi_tuned(
+            gpu,
+            render_node,
+            codec,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+            crate::VaapiTuning::from_env(),
+        )
+    }
+
+    /// [`Self::open_vaapi`] with explicit encoder tuning.
+    #[allow(clippy::too_many_arguments)]
+    fn open_vaapi_tuned(
+        gpu: &GpuDevice,
+        render_node: impl AsRef<Path>,
+        codec: crate::VaapiCodec,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+        tuning: crate::VaapiTuning,
+    ) -> Result<Self, String> {
         let pipeline = DynamicSbsNv12Pipeline::new(gpu).map_err(|e| e.to_string())?;
-        let encoder = VaapiDmaBufEncoder::open_with_codec(
+        let encoder = VaapiDmaBufEncoder::open_tuned(
             render_node,
             codec,
             stream_width,
@@ -2998,6 +3167,7 @@ impl ZeroCopyVideoSession {
             fps_num,
             bitrate_bps,
             2,
+            tuning,
         )?;
         let targets = Self::import_vaapi_targets(gpu, &encoder).map_err(|e| e.to_string())?;
         let meta = SessionMeta {
@@ -3178,6 +3348,26 @@ impl ZeroCopyVideoSession {
         self.pipeline.set_explicit_sharpness(percent);
     }
 
+    /// See [`DynamicSbsNv12Pipeline::set_foveation`].
+    pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
+        self.pipeline.set_foveation(foveation);
+    }
+
+    /// See [`DynamicSbsNv12Pipeline::set_hsaa_fused_nv12`].
+    pub fn set_hsaa_fused_nv12(&mut self, on: bool) {
+        self.pipeline.set_hsaa_fused_nv12(on);
+    }
+
+    /// See [`DynamicSbsNv12Pipeline::scene_without_hsaa`].
+    pub const fn scene_without_hsaa(&self) -> bool {
+        self.pipeline.scene_without_hsaa()
+    }
+
+    /// See [`DynamicSbsNv12Pipeline::hsaa_fused_frames`].
+    pub const fn hsaa_fused_frames(&self) -> u64 {
+        self.pipeline.hsaa_fused_frames()
+    }
+
     pub const fn sampling_stats(&self) -> SamplingStats {
         self.pipeline.sampling_stats()
     }
@@ -3247,6 +3437,24 @@ impl ZeroCopyVideoSession {
         };
         readback.read(plane, out).map_err(|e| e.to_string())?;
         Ok(extent)
+    }
+
+    /// The chroma plane of the last composited frame, for tests.
+    #[cfg(test)]
+    pub(crate) fn read_last_chroma(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        let slot = self.last_slot.ok_or("no composited frame to read")?;
+        let plane = match self.backend.as_ref().ok_or("no encode backend")? {
+            VideoEncodeBackend::Vaapi { targets, .. } => &targets[slot].uv_plane,
+            VideoEncodeBackend::Nvenc { targets, .. } => &targets[slot].uv_plane,
+        };
+        crate::luma_readback::LumaReadback::with_format(
+            self.pipeline.gpu(),
+            plane.width,
+            plane.height,
+            vk::Format::R8G8_UNORM,
+        )
+        .and_then(|mut readback| readback.read(plane, out))
+        .map_err(|e| e.to_string())
     }
 
     /// Reads the raw submitted stereo eye textures (cropped and converted to
@@ -3510,6 +3718,36 @@ impl ZeroCopyVideoSession {
         force_idr: bool,
         after_compose: impl FnOnce(&ImportedDmaBufImage),
     ) -> Result<(EncodedAccessUnit, CompositedEncodeTimings), String> {
+        self.compose_and_encode_composited_gop_with_seed(
+            left,
+            right,
+            left_sync_fd,
+            right_sync_fd,
+            frame_id,
+            source_time,
+            params,
+            allow_p,
+            force_idr,
+            |luma, _| after_compose(luma),
+        )
+    }
+
+    /// As [`Self::compose_and_encode_composited_gop_with`], also exposing any
+    /// device-local [`HsaaMotionSeed`] just produced by HSAA for SSW reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_and_encode_composited_gop_with_seed(
+        &mut self,
+        left: Option<&SubmitEyeMsg>,
+        right: Option<&SubmitEyeMsg>,
+        left_sync_fd: Option<OwnedFd>,
+        right_sync_fd: Option<OwnedFd>,
+        frame_id: FrameId,
+        source_time: TimestampNs,
+        params: &CompositorRenderParams,
+        allow_p: bool,
+        force_idr: bool,
+        after_compose: impl FnOnce(&ImportedDmaBufImage, Option<HsaaMotionSeed>),
+    ) -> Result<(EncodedAccessUnit, CompositedEncodeTimings), String> {
         if source_time.domain() != ClockDomain::Pc {
             return Err("source_time must be in ClockDomain::Pc".into());
         }
@@ -3569,9 +3807,14 @@ impl ZeroCopyVideoSession {
             .backend
             .as_ref()
             .ok_or_else(|| "encode backend unavailable after failed reconfigure".to_string())?;
+        let seed = self.pipeline.last_hsaa_motion_seed;
         match backend_ref {
-            VideoEncodeBackend::Vaapi { targets, .. } => after_compose(&targets[slot].y_plane),
-            VideoEncodeBackend::Nvenc { targets, .. } => after_compose(&targets[slot].y_plane),
+            VideoEncodeBackend::Vaapi { targets, .. } => {
+                after_compose(&targets[slot].y_plane, seed)
+            }
+            VideoEncodeBackend::Nvenc { targets, .. } => {
+                after_compose(&targets[slot].y_plane, seed)
+            }
         }
         let enc_started = std::time::Instant::now();
         let backend_mut = self
@@ -3755,6 +3998,10 @@ impl ZeroCopyVaapiSession {
         self.inner.set_explicit_sharpness(percent);
     }
 
+    pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
+        self.inner.set_foveation(foveation);
+    }
+
     pub const fn sampling_stats(&self) -> SamplingStats {
         self.inner.sampling_stats()
     }
@@ -3881,6 +4128,34 @@ impl ZeroCopyVaapiSession {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn compose_and_encode_composited_gop_with_seed(
+        &mut self,
+        left: Option<&SubmitEyeMsg>,
+        right: Option<&SubmitEyeMsg>,
+        left_sync_fd: Option<OwnedFd>,
+        right_sync_fd: Option<OwnedFd>,
+        frame_id: FrameId,
+        source_time: TimestampNs,
+        params: &CompositorRenderParams,
+        allow_p: bool,
+        force_idr: bool,
+        after_compose: impl FnOnce(&ImportedDmaBufImage, Option<HsaaMotionSeed>),
+    ) -> Result<(EncodedAccessUnit, CompositedEncodeTimings), String> {
+        self.inner.compose_and_encode_composited_gop_with_seed(
+            left,
+            right,
+            left_sync_fd,
+            right_sync_fd,
+            frame_id,
+            source_time,
+            params,
+            allow_p,
+            force_idr,
+            after_compose,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn compose_and_encode_composited_timed(
         &mut self,
         left: Option<&SubmitEyeMsg>,
@@ -3936,6 +4211,7 @@ mod tests {
         HardwareAvcBackend,
     };
     use crate::staging::rgba_stereo_to_nv12;
+    use snail_core::unwarp_axis;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -3985,6 +4261,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let sub_r = SubmitEyeMsg {
             frame_id: 1,
@@ -3998,6 +4275,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let ts = TimestampNs::new(ClockDomain::Pc, 1_000_000);
         let au1 = session
@@ -4115,8 +4393,10 @@ mod tests {
         verify_avc_bt709_vui(&au_scaled, Duration::from_secs(5)).unwrap();
         let stats = session.sampling_stats();
         assert_eq!(stats.frames_processed, 4);
-        assert_eq!(stats.upscaled_frames, 3);
-        assert_eq!(stats.cas_applied_frames, 3);
+        // Frame 1 is 1:1/downscaled (640x360 -> 320x360) and frame 3 is mixed-axis
+        // (640x360 -> 480x540), so only frames 2 and 4 count as pure upscales.
+        assert_eq!(stats.upscaled_frames, 2);
+        assert_eq!(stats.cas_applied_frames, 2);
         assert_eq!(stats.last_src_width, 448);
         assert_eq!(stats.last_dst_width, 480);
         assert_eq!(stats.last_sharpness_mille, 450);
@@ -4433,6 +4713,134 @@ mod tests {
         assert!(max_err <= 8, "desktop frame {frame}: max_err={max_err}");
     }
 
+    /// Intra refresh, frame cap, quality level, CBR and slices together: one IDR,
+    /// three slices in every picture, and a stream the headset's validator takes.
+    /// With `SNAILXR_TEST_DUMP=<dir>` the streams are written out for ffmpeg.
+    #[test]
+    fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
+        let node = Path::new("/dev/dri/renderD128");
+        if !node.exists() {
+            return;
+        }
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        if gpu.is_nvidia() {
+            return;
+        }
+        let (w, h) = (640_u32, 360_u32);
+        // Blocks of pseudo-random colour: enough detail for every slice to code.
+        let mut state = 0x2545_f491_u32;
+        let blocks: Vec<[u8; 4]> = (0..(w / 2 / 8) * (h / 8))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [r, g, b, _] = state.to_le_bytes();
+                [r, g, b, 255]
+            })
+            .collect();
+        let eye: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w / 2).map(move |x| (x, y)))
+            .flat_map(|(x, y)| blocks[((y / 8) * (w / 2 / 8) + x / 8) as usize])
+            .collect();
+        for (codec, video_codec) in [
+            (crate::VaapiCodec::H264, snail_codec::VideoCodec::Avc),
+            (crate::VaapiCodec::Hevc, snail_codec::VideoCodec::Hevc),
+            (crate::VaapiCodec::Av1, snail_codec::VideoCodec::Av1),
+        ] {
+            if !crate::supports_vaapi_codec(node, codec) {
+                continue;
+            }
+            let tuning = crate::VaapiTuning {
+                intra_refresh_frames: 16,
+                rate_control: 1,
+                rc_window_ms: 150,
+                max_frame_percent: 200,
+                quality_level: 4,
+                slices: 3,
+            };
+            let mut session = ZeroCopyVideoSession::open_vaapi_tuned(
+                &gpu, node, codec, w, h, 72, 8_000_000, tuning,
+            )
+            .unwrap();
+            let tex_l = ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &eye).unwrap();
+            let tex_r = ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &eye).unwrap();
+            let (reg_l, fd_l) = tex_l.export_dmabuf(1).unwrap();
+            let (reg_r, fd_r) = tex_r.export_dmabuf(2).unwrap();
+            session.register_image(&reg_l, fd_l).unwrap();
+            session.register_image(&reg_r, fd_r).unwrap();
+            let params = CompositorRenderParams {
+                has_scene_eyes: true,
+                ..CompositorRenderParams::default()
+            };
+            let mut annexb = Vec::new();
+            // Past one H.264 frame_num / POC wrap, well beyond the old 240 GOP.
+            for seq in 1..=300_u64 {
+                let sub_l = SubmitEyeMsg {
+                    frame_id: seq,
+                    eye: 0,
+                    image_id: 1,
+                    uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                    pose_sequence: 1,
+                    submitted_at_pc_ns: 1_000_000,
+                    has_acquire_sync_fd: false,
+                    render_work_ns: 0,
+                    deadline_missed: false,
+                    jitter_mode: snail_local_ipc::JitterMode::Off,
+                    jitter_data: [0.0; 4],
+                    color_space: snail_local_ipc::ColorSpace::Auto,
+                };
+                let sub_r = SubmitEyeMsg {
+                    eye: 1,
+                    image_id: 2,
+                    ..sub_l
+                };
+                let (au, _) = session
+                    .compose_and_encode_composited_gop(
+                        Some(&sub_l),
+                        Some(&sub_r),
+                        None,
+                        None,
+                        FrameId::new(seq),
+                        TimestampNs::new(ClockDomain::Pc, seq * 13_888_888),
+                        &params,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                let keyframe = au.dependency == snail_codec::AccessUnitDependency::Independent;
+                assert_eq!(keyframe, seq == 1, "{codec:?} frame {seq}");
+                snail_codec::validate_access_unit(video_codec, keyframe, &au.bytes)
+                    .unwrap_or_else(|error| panic!("{codec:?} frame {seq}: {error}"));
+                let slices = au
+                    .bytes
+                    .windows(4)
+                    .filter(|w| {
+                        w[..3] == [0, 0, 1]
+                            && match video_codec {
+                                snail_codec::VideoCodec::Avc => matches!(w[3] & 0x1f, 1 | 5),
+                                _ => matches!((w[3] >> 1) & 0x3f, 1 | 19 | 20),
+                            }
+                    })
+                    .count();
+                // AV1 has its own tiling and ignores the slice count.
+                if codec != crate::VaapiCodec::Av1 {
+                    assert_eq!(slices, 3, "{codec:?} frame {seq}");
+                }
+                annexb.extend_from_slice(&au.bytes);
+            }
+            if let Ok(dir) = std::env::var("SNAILXR_TEST_DUMP") {
+                let ext = match codec {
+                    crate::VaapiCodec::H264 => "h264",
+                    crate::VaapiCodec::Hevc => "hevc",
+                    crate::VaapiCodec::Av1 => "obu",
+                };
+                std::fs::write(Path::new(&dir).join(format!("tuned.{ext}")), &annexb).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn desktop_scanout_buffers_encode_one_to_one_with_the_cursor_on_top() {
         let render_node = Path::new("/dev/dri/renderD128");
@@ -4602,6 +5010,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let (_, timings) = session
             .compose_and_encode_composited_timed(
@@ -4646,6 +5055,96 @@ mod tests {
         msg.vk_format = format.as_raw() as u32;
         session.register_image(&msg, fd).unwrap();
         image
+    }
+
+    #[test]
+    fn hsaa_fused_nv12_writes_the_same_planes_as_the_compositor() {
+        let render_node = Path::new("/dev/dri/renderD128");
+        if !render_node.exists() {
+            return;
+        }
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        if !gpu.has_vulkan_memory_model()
+            || (!crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+                && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264))
+        {
+            return;
+        }
+        // Coloured eyes of 320×360, the stream's eye size, so HSAA is 1:1.
+        let size = (640, 360);
+        let pixels: Vec<u8> = (0..size.1)
+            .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+            .flat_map(|(x, y): (u32, u32)| {
+                let check = ((x / 3 + y / 5) % 2) as u8 * 160;
+                [(x % 256) as u8, (y % 256) as u8, check, 255]
+            })
+            .collect();
+        // A UNORM texture is shown as is; an sRGB one is decoded on the way
+        // and re-encoded by whoever writes the planes.
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB] {
+            for chroma in [0, 1] {
+                let planes = |fused: bool| {
+                    let mut session =
+                        ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000)
+                            .unwrap();
+                    session.pipeline.chroma_mode = chroma;
+                    session.set_hsaa_fused_nv12(fused);
+                    let image =
+                        ExportedDmaBufRgba::create_and_upload(&gpu, size.0, size.1, &pixels)
+                            .unwrap();
+                    let (mut msg, fd) = image.export_dmabuf(1).unwrap();
+                    msg.vk_format = format.as_raw() as u32;
+                    session.register_image(&msg, fd).unwrap();
+                    let mut planes = Vec::new();
+                    for frame in 1..=3 {
+                        left_eye_luma(
+                            &mut session,
+                            1,
+                            [0.0, 0.0, 0.5, 1.0],
+                            ResampleQuality::Hsaa,
+                            frame,
+                        );
+                        let (mut y, mut uv) = (Vec::new(), Vec::new());
+                        session.read_last_luma(&mut y).unwrap();
+                        session.read_last_chroma(&mut uv).unwrap();
+                        planes.push((y, uv));
+                    }
+                    assert_eq!(session.hsaa_fused_frames(), if fused { 3 } else { 0 });
+                    assert_eq!(session.sampling_stats().last_sharpness_mille, 0);
+                    planes
+                };
+                for (frame, (usual, fused)) in planes(false).iter().zip(planes(true)).enumerate() {
+                    let worst = |a: &[u8], b: &[u8]| {
+                        assert_eq!(a.len(), b.len());
+                        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+                    };
+                    let (y, uv) = (worst(&usual.0, &fused.0), worst(&usual.1, &fused.1));
+                    assert!(
+                        y <= 1 && uv <= 1,
+                        "{format:?} chroma {chroma} frame {frame}: Y {y}, UV {uv}"
+                    );
+                }
+            }
+        }
+        // An upscaled eye is sharpened after HSAA, which needs the compositor.
+        let mut session =
+            ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+        session.set_hsaa_fused_nv12(true);
+        let image = ExportedDmaBufRgba::create_and_upload(&gpu, 448, 252, &pixels[..448 * 252 * 4])
+            .unwrap();
+        let (msg, fd) = image.export_dmabuf(1).unwrap();
+        session.register_image(&msg, fd).unwrap();
+        left_eye_luma(
+            &mut session,
+            1,
+            [0.0, 0.0, 0.5, 1.0],
+            ResampleQuality::Hsaa,
+            1,
+        );
+        assert_eq!(session.hsaa_fused_frames(), 0);
+        assert!(session.sampling_stats().last_sharpness_mille > 0);
     }
 
     #[test]
@@ -4782,6 +5281,128 @@ mod tests {
             }
         }
         assert_eq!(session.sampling_stats().cas_applied_frames, 0);
+    }
+
+    #[test]
+    fn sharp_chroma_keeps_greys_and_restores_the_luminance_of_coloured_edges() {
+        assert_eq!(chroma_mode(None), 0);
+        assert_eq!(chroma_mode(Some("box")), 0);
+        assert_eq!(chroma_mode(Some("Sharp")), 1);
+        let render_node = Path::new("/dev/dri/renderD128");
+        if !render_node.exists() {
+            return;
+        }
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+            && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+        {
+            return;
+        }
+        let mut session =
+            ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+        // Left eye: flat grey above, one-pixel red and grey columns below.
+        let pixels: Vec<u8> = (0..360_u32)
+            .flat_map(|y| (0..640_u32).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                if y >= 180 && x % 2 == 0 {
+                    [230, 20, 20, 255]
+                } else {
+                    [60, 60, 60, 255]
+                }
+            })
+            .collect();
+        let image = ExportedDmaBufRgba::create_and_upload(&gpu, 640, 360, &pixels).unwrap();
+        let (mut msg, fd) = image.export_dmabuf(1).unwrap();
+        msg.vk_format = vk::Format::R8G8B8A8_UNORM.as_raw() as u32;
+        session.register_image(&msg, fd).unwrap();
+        let bounds = [0.0, 0.0, 0.5, 1.0];
+        session.pipeline.chroma_mode = 0;
+        let (plain, _) = left_eye_luma(&mut session, 1, bounds, ResampleQuality::Bilinear, 1);
+        session.pipeline.chroma_mode = 1;
+        let (sharp, _) = left_eye_luma(&mut session, 1, bounds, ResampleQuality::Bilinear, 2);
+        let width = 320;
+        let row = |image: &[u8], y: usize| image[y * width..(y + 1) * width].to_vec();
+        for (a, b) in row(&plain, 90).iter().zip(row(&sharp, 90)) {
+            assert!(a.abs_diff(b) <= 1, "grey changed: {a} -> {b}");
+        }
+        // Sharing one chroma value leaves the grey column too bright and the red
+        // one too dark: the correction moves them in opposite directions.
+        let (plain, sharp) = (row(&plain, 270), row(&sharp, 270));
+        assert!(
+            i16::from(sharp[100]) - i16::from(plain[100]) >= 4,
+            "red column luma {} -> {}",
+            plain[100],
+            sharp[100]
+        );
+        assert!(
+            i16::from(plain[101]) - i16::from(sharp[101]) >= 4,
+            "grey column luma {} -> {}",
+            plain[101],
+            sharp[101]
+        );
+    }
+
+    /// The compute shader and `snail-core` have to agree on the curve: the
+    /// headset unwarps with the Rust numbers.
+    #[test]
+    fn foveated_output_follows_the_shared_unwarp_curve() {
+        let render_node = Path::new("/dev/dri/renderD128");
+        if !render_node.exists() {
+            return;
+        }
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+            && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+        {
+            return;
+        }
+        let mut session =
+            ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+        let unorm = vk::Format::R8G8B8A8_UNORM;
+        let size = (640, 360);
+        // Ramps across the left eye and down both.
+        let _across = register_gray(&gpu, &mut session, 1, size, unorm, |x, _| {
+            (x.min(319) * 255 / 319) as u8
+        });
+        let _down = register_gray(&gpu, &mut session, 2, size, unorm, |_, y| {
+            (y * 255 / 359) as u8
+        });
+        let params = FoveationParams {
+            center_left: [0.54, 0.48],
+            center_right: [0.46, 0.48],
+            edge_ratio: [0.42, 0.55],
+        };
+        let bounds = [0.0, 0.0, 0.5, 1.0];
+        let quality = ResampleQuality::Bilinear;
+        let (linear, _) = left_eye_luma(&mut session, 1, bounds, quality, 1);
+        session.set_foveation(Some(params));
+        let (across, _) = left_eye_luma(&mut session, 1, bounds, quality, 2);
+        let (down, _) = left_eye_luma(&mut session, 2, bounds, quality, 3);
+        session.set_foveation(None);
+        let (off, _) = left_eye_luma(&mut session, 1, bounds, quality, 4);
+        assert_eq!(off, linear, "no parameters must leave the image linear");
+
+        let luma = |v: f32| 16.0 + 219.0 * v.clamp(0.0, 1.0);
+        // Source position of an encoded pixel, as a value of the ramp texture.
+        let ramp = |e: f32, center: f32, ratio: f32, texels: f32| {
+            (unwarp_axis(e, center, ratio) * texels - 0.5) / (texels - 1.0)
+        };
+        for x in 2..318_usize {
+            let e = (x as f32 + 0.5) / 320.0;
+            let want = luma(ramp(e, 0.54, 0.42, 320.0));
+            let got = f32::from(across[100 * 320 + x]);
+            assert!((got - want).abs() <= 2.0, "column {x}: {got} vs {want}");
+        }
+        for y in 2..358_usize {
+            let e = (y as f32 + 0.5) / 360.0;
+            let want = luma(ramp(e, 0.48, 0.55, 360.0));
+            let got = f32::from(down[y * 320 + 100]);
+            assert!((got - want).abs() <= 2.0, "row {y}: {got} vs {want}");
+        }
     }
 
     #[test]
@@ -5038,6 +5659,7 @@ mod tests {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let sub_r = SubmitEyeMsg {
                 eye: 1,
@@ -5207,6 +5829,7 @@ mod tests {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let sub_r = SubmitEyeMsg {
                 eye: 1,
@@ -5355,6 +5978,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let sub_r = SubmitEyeMsg {
             eye: 1,
@@ -5591,6 +6215,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let sub_r = SubmitEyeMsg {
             eye: 1,
@@ -5672,6 +6297,133 @@ mod tests {
         }
     }
 
+    /// P frames inherit the previous frame's entropy contexts, so decoding must
+    /// work both across the whole GOP and starting at a forced keyframe.
+    #[test]
+    fn zero_copy_av1_inherited_contexts_decode_and_recover_at_a_keyframe() {
+        const FRAMES: u64 = 24;
+        const RECOVERY: u64 = 12;
+        let node = std::path::Path::new("/dev/dri/renderD128");
+        if !node.exists() || !crate::supports_vaapi_codec(node, crate::VaapiCodec::Av1) {
+            return;
+        }
+        let Ok(gpu) = GpuDevice::create_external() else {
+            return;
+        };
+        let (eye_w, h) = (640_u32, 720_u32);
+        let Ok(mut session) = ZeroCopyVideoSession::open_with_codec(
+            &gpu,
+            node,
+            crate::VaapiCodec::Av1,
+            eye_w * 2,
+            h,
+            90,
+            8_000_000,
+        ) else {
+            return;
+        };
+        // Two textured pictures, so that P frames carry real residuals.
+        let texture = |shift: u32| {
+            let mut rgba = vec![0_u8; (eye_w * h * 4) as usize];
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % eye_w + shift, i as u32 / eye_w);
+                let grain = (x.wrapping_mul(7_919) ^ y.wrapping_mul(104_729)) >> 3 & 31;
+                *px = [
+                    (x / 4 + grain) as u8,
+                    (y / 4 + grain) as u8,
+                    ((x + y) / 8 + grain) as u8,
+                    255,
+                ];
+            }
+            ExportedDmaBufRgba::create_and_upload(&gpu, eye_w, h, &rgba).unwrap()
+        };
+        let textures = [texture(0), texture(6)];
+        for (image_id, tex) in (1_u64..).zip(&textures) {
+            let (reg, fd) = tex.export_dmabuf(image_id).unwrap();
+            session.register_image(&reg, fd).unwrap();
+        }
+        let params = CompositorRenderParams {
+            has_scene_eyes: true,
+            ..CompositorRenderParams::default()
+        };
+        let mut units = Vec::new();
+        for f in 0..FRAMES {
+            let image_id = 1 + f % 2;
+            let sub_l = SubmitEyeMsg {
+                frame_id: f + 1,
+                eye: 0,
+                image_id,
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_sequence: 1,
+                submitted_at_pc_ns: 1_000_000,
+                has_acquire_sync_fd: false,
+                render_work_ns: 0,
+                deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
+            };
+            let sub_r = SubmitEyeMsg { eye: 1, ..sub_l };
+            let (au, _) = session
+                .compose_and_encode_composited_gop(
+                    Some(&sub_l),
+                    Some(&sub_r),
+                    None,
+                    None,
+                    FrameId::new(f + 1),
+                    TimestampNs::new(ClockDomain::Pc, (f + 1) * 11_111_111),
+                    &params,
+                    true,
+                    f == 0 || f == RECOVERY,
+                )
+                .unwrap();
+            units.push(au.bytes);
+        }
+        let p_sizes: Vec<usize> = units
+            .iter()
+            .enumerate()
+            .filter(|(f, _)| *f != 0 && *f != RECOVERY as usize)
+            .map(|(_, au)| au.len())
+            .collect();
+        eprintln!(
+            "AV1 average P frame: {} bytes",
+            p_sizes.iter().sum::<usize>() / p_sizes.len()
+        );
+
+        for (label, first) in [("whole", 0), ("recovered", RECOVERY as usize)] {
+            let path = std::env::temp_dir().join(format!(
+                "snailxr_av1_ref_{label}_{}.obu",
+                std::process::id()
+            ));
+            // The stream carries no temporal delimiters; ffmpeg needs one per unit.
+            let stream: Vec<u8> = units[first..]
+                .iter()
+                .flat_map(|au| [0x12_u8, 0x00].iter().chain(au.iter()).copied())
+                .collect();
+            std::fs::write(&path, stream).unwrap();
+            let decode = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "obu", "-i"])
+                .arg(&path)
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output();
+            let _ = std::fs::remove_file(&path);
+            let Ok(decode) = decode else {
+                return;
+            };
+            assert!(
+                decode.status.success() && decode.stderr.is_empty(),
+                "ffmpeg rejected the {label} AV1 stream: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            let frame_bytes = (eye_w * 2 * h * 3 / 2) as usize;
+            assert_eq!(
+                decode.stdout.len(),
+                (FRAMES as usize - first) * frame_bytes,
+                "{label} stream lost frames"
+            );
+        }
+    }
+
     #[test]
     fn zero_copy_failed_reconfigure_keeps_session_usable() {
         let render_node = "/dev/dri/renderD128";
@@ -5710,6 +6462,22 @@ mod tests {
             )
             .expect("session must remain usable after failed reconfigure");
         assert!(!au.bytes.is_empty());
+    }
+
+    #[test]
+    fn only_a_unorm_texture_declared_linear_changes_its_transfer_curve() {
+        for format in [
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::R16G16B16A16_SFLOAT,
+        ] {
+            let from_format = is_linear_format(format);
+            assert_eq!(needs_oetf(format, ColorSpace::Auto), from_format);
+            assert_eq!(needs_oetf(format, ColorSpace::Gamma), from_format);
+            assert!(needs_oetf(format, ColorSpace::Linear));
+        }
     }
 
     #[test]
@@ -5760,6 +6528,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let l_sub = mk_submit(0, 1);
         let r_sub = mk_submit(1, 2);

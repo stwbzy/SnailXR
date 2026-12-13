@@ -16,6 +16,8 @@ pub(crate) struct LumaReadback {
     gpu: GpuDevice,
     width: u32,
     height: u32,
+    format: vk::Format,
+    len: usize,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pool: vk::CommandPool,
@@ -25,15 +27,32 @@ pub(crate) struct LumaReadback {
 
 impl LumaReadback {
     pub(crate) fn new(gpu: &GpuDevice, width: u32, height: u32) -> Result<Self, GpuError> {
+        Self::with_format(gpu, width, height, vk::Format::R8_UNORM)
+    }
+
+    /// Like [`Self::new`], also for the `R8G8` chroma plane.
+    pub(crate) fn with_format(
+        gpu: &GpuDevice,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<Self, GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::Invalid("luma readback extent must be nonzero"));
         }
-        let bytes = u64::from(width) * u64::from(height);
+        let texel = if format == vk::Format::R8G8_UNORM {
+            2
+        } else {
+            1
+        };
+        let bytes = u64::from(width) * u64::from(height) * texel;
         let dev = &gpu.0.device;
         let mut out = Self {
             gpu: gpu.clone(),
             width,
             height,
+            format,
+            len: bytes as usize,
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
             pool: vk::CommandPool::null(),
@@ -95,12 +114,10 @@ impl LumaReadback {
         plane: &ImportedDmaBufImage,
         out: &mut Vec<u8>,
     ) -> Result<(), GpuError> {
-        if (plane.width, plane.height) != (self.width, self.height)
-            || plane.format != vk::Format::R8_UNORM
-        {
+        if (plane.width, plane.height) != (self.width, self.height) || plane.format != self.format {
             return Err(GpuError::Invalid("luma readback plane mismatch"));
         }
-        let len = self.width as usize * self.height as usize;
+        let len = self.len;
         let _queue = self
             .gpu
             .0

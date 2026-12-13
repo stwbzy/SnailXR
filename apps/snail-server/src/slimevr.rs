@@ -106,13 +106,13 @@ pub fn socket_candidates() -> Vec<PathBuf> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SlimeVrInputState {
-    revision: u64,
-    pose_seq: u32,
-    pose_time_pc_ns: u64,
-    active: bool,
-    head: PoseSample,
-    controllers: [TouchPlusControllerState; 2],
+pub(crate) struct SlimeVrInputState {
+    pub(crate) revision: u64,
+    pub(crate) pose_seq: u32,
+    pub(crate) pose_time_pc_ns: u64,
+    pub(crate) active: bool,
+    pub(crate) head: PoseSample,
+    pub(crate) controllers: [TouchPlusControllerState; 2],
 }
 
 impl Default for SlimeVrInputState {
@@ -139,21 +139,22 @@ pub struct SlimeVrInputHandle {
     input: Arc<Mutex<SlimeVrInputState>>,
     tracker_count: Arc<AtomicU8>,
     gate: Option<Arc<BodySourceGate>>,
+    source: BodySource,
 }
 
-/// Writes the body block for SlimeVR: always without a gate, else only while
-/// SlimeVR is the active source.
-/// Where the worker writes the trackers: the slot, through the source gate
-/// when there is one.
+/// Writes the body block for a bridge's [`BodySource`]: always without a gate,
+/// else only while that source is active.
 #[derive(Clone, Copy)]
-struct BodyOut<'a> {
-    slot: &'a LatestPoseInputSlot,
-    gate: Option<&'a BodySourceGate>,
+pub(crate) struct BodyOut<'a> {
+    pub(crate) slot: &'a LatestPoseInputSlot,
+    pub(crate) gate: Option<&'a BodySourceGate>,
+    pub(crate) source: BodySource,
+    pub(crate) exit_when_unselected: bool,
 }
 
 impl BodyOut<'_> {
-    fn publish(self, body: BodySnapshot) {
-        publish_body(self.slot, self.gate, body);
+    fn publish(self, body: BodySnapshot) -> bool {
+        publish_body(self.slot, self.gate, self.source, body)
     }
 
     fn gate_generation(self) -> Option<u32> {
@@ -161,18 +162,36 @@ impl BodyOut<'_> {
     }
 }
 
-fn publish_body(slot: &LatestPoseInputSlot, gate: Option<&BodySourceGate>, body: BodySnapshot) {
+pub(crate) fn publish_body(
+    slot: &LatestPoseInputSlot,
+    gate: Option<&BodySourceGate>,
+    source: BodySource,
+    body: BodySnapshot,
+) -> bool {
     match gate {
-        Some(gate) => {
-            let _ = gate.publish(BodySource::SlimeVr, slot, body);
-        }
-        None => {
-            let _ = slot.try_publish_body(body);
-        }
+        Some(gate) => matches!(gate.publish(source, slot, body), Ok(true)),
+        None => slot.try_publish_body(body).is_ok(),
     }
 }
 
 impl SlimeVrInputHandle {
+    pub(crate) fn new(
+        slot: Arc<LatestPoseInputSlot>,
+        gate: Option<Arc<BodySourceGate>>,
+        source: BodySource,
+    ) -> (Self, Arc<Mutex<SlimeVrInputState>>, Arc<AtomicU8>) {
+        let input = Arc::new(Mutex::new(SlimeVrInputState::default()));
+        let tracker_count = Arc::new(AtomicU8::new(0));
+        let handle = Self {
+            slot,
+            input: Arc::clone(&input),
+            tracker_count: Arc::clone(&tracker_count),
+            gate,
+            source,
+        };
+        (handle, input, tracker_count)
+    }
+
     /// Nonblocking pose publish from the real-time tracking sink (`try_lock` only).
     pub fn update(
         &self,
@@ -200,7 +219,12 @@ impl SlimeVrInputHandle {
                 guard.controllers = [TouchPlusControllerState::DISCONNECTED; 2];
             }
         }
-        publish_body(&self.slot, self.gate.as_deref(), BodySnapshot::EMPTY);
+        publish_body(
+            &self.slot,
+            self.gate.as_deref(),
+            self.source,
+            BodySnapshot::EMPTY,
+        );
         self.tracker_count.store(0, Ordering::Relaxed);
     }
 }
@@ -247,14 +271,8 @@ impl SlimeVrBridge {
         gate: Option<Arc<BodySourceGate>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let input = Arc::new(Mutex::new(SlimeVrInputState::default()));
-        let tracker_count = Arc::new(AtomicU8::new(0));
-        let handle = SlimeVrInputHandle {
-            slot: Arc::clone(&slot),
-            input: Arc::clone(&input),
-            tracker_count: Arc::clone(&tracker_count),
-            gate: gate.clone(),
-        };
+        let (handle, input, tracker_count) =
+            SlimeVrInputHandle::new(Arc::clone(&slot), gate.clone(), BodySource::SlimeVr);
         let worker_stop = Arc::clone(&stop);
         let worker_count = Arc::clone(&tracker_count);
         let connected = Arc::new(AtomicBool::new(false));
@@ -306,6 +324,7 @@ impl SlimeVrBridge {
         publish_body(
             &self.handle.slot,
             self.handle.gate.as_deref(),
+            BodySource::SlimeVr,
             BodySnapshot::EMPTY,
         );
     }
@@ -376,7 +395,12 @@ fn run_slimevr_worker(
         run_connected_session(
             stream,
             socket_path,
-            BodyOut { slot: &slot, gate },
+            BodyOut {
+                slot: &slot,
+                gate,
+                source: BodySource::SlimeVr,
+                exit_when_unselected: false,
+            },
             &input,
             &stop,
             &tracker_count,
@@ -385,7 +409,7 @@ fn run_slimevr_worker(
 
         connected.store(false, Ordering::Release);
         tracker_count.store(0, Ordering::Relaxed);
-        publish_body(&slot, gate, BodySnapshot::EMPTY);
+        publish_body(&slot, gate, BodySource::SlimeVr, BodySnapshot::EMPTY);
         if !stop.load(Ordering::Acquire) {
             println!(
                 "SLIMEVR disconnected from {} (waiting for SlimeVR Server...)",
@@ -396,7 +420,7 @@ fn run_slimevr_worker(
     }
 }
 
-fn run_connected_session(
+pub(crate) fn run_connected_session(
     mut stream: UnixStream,
     socket_path: &std::path::Path,
     out: BodyOut<'_>,
@@ -417,6 +441,7 @@ fn run_connected_session(
     let mut session_active = false;
     let mut hmd_sent_ok = false;
     let mut ctrl_sent_ok = [false; 2];
+    let mut world_y_offset_m = 0.0_f32;
 
     queue_frame(&mut write_buf, &encode_version(SLIME_PROTO_VERSION));
     queue_frame(
@@ -456,6 +481,9 @@ fn run_connected_session(
 
     let mut tmp = [0_u8; 2048];
     while !stop.load(Ordering::Acquire) {
+        if out.exit_when_unselected && out.gate.is_some_and(|g| g.active() != out.source) {
+            return;
+        }
         let mut progressed = false;
         let mut trackers_dirty = false;
         let gate_generation = out.gate_generation();
@@ -581,9 +609,14 @@ fn run_connected_session(
             }
         }
 
-        while read_buf.len() >= 4 {
-            let frame_len =
-                u32::from_le_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]]) as usize;
+        let mut read_pos = 0usize;
+        while read_buf.len() - read_pos >= 4 {
+            let frame_len = u32::from_le_bytes([
+                read_buf[read_pos],
+                read_buf[read_pos + 1],
+                read_buf[read_pos + 2],
+                read_buf[read_pos + 3],
+            ]) as usize;
             if !(4..=MAX_INCOMING_FRAME_LEN).contains(&frame_len) {
                 eprintln!(
                     "snail-server: invalid SlimeVR frame length {} from {}",
@@ -592,28 +625,56 @@ fn run_connected_session(
                 );
                 return;
             }
-            if read_buf.len() < frame_len {
+            if read_buf.len() - read_pos < frame_len {
                 break;
             }
-            if let Ok(msg) = decode_protobuf_message(&read_buf[4..frame_len]) {
+            if let Ok(msg) = decode_protobuf_message(&read_buf[read_pos + 4..read_pos + frame_len])
+            {
+                if out.source == BodySource::Standable {
+                    if let SlimeIncomingMsg::Position(ref pos) = msg {
+                        if pos.tracker_id == HMD_TRACKER_ID {
+                            if pos.y.is_finite()
+                                && pos.y.abs() <= 10.0
+                                && (pos.y - world_y_offset_m).abs() > 1e-5
+                            {
+                                world_y_offset_m = pos.y;
+                                trackers_dirty = true;
+                            }
+                            read_pos += frame_len;
+                            continue;
+                        }
+                    }
+                }
                 trackers_dirty |= apply_incoming_message(msg, &mut remote_trackers);
             }
-            read_buf.drain(..frame_len);
+            read_pos += frame_len;
+        }
+        if read_pos > 0 {
+            if read_pos >= read_buf.len() {
+                read_buf.clear();
+            } else {
+                read_buf.drain(..read_pos);
+            }
         }
 
         if trackers_dirty && session_active {
             let still_active = input.try_lock().map_or(session_active, |g| g.active);
             if still_active {
-                let (snapshot, role_mask) = build_body_snapshot(
+                let (mut snapshot, role_mask) = build_body_snapshot(
                     &remote_trackers,
                     body_revision,
                     &mut last_role_mask,
                     last_pose_seq,
                     last_pose_time_pc_ns,
                 );
+                snapshot.world_y_offset_m = world_y_offset_m;
                 if role_mask != 0 || snapshot.count == 0 {
                     tracker_count.store(snapshot.count, Ordering::Relaxed);
-                    out.publish(snapshot);
+                    if !out.publish(snapshot) && out.gate.is_some_and(|g| g.active() == out.source)
+                    {
+                        // Gate lock was contended (`WouldBlock`): retry on the next iteration.
+                        seen_gate_generation = None;
+                    }
                 }
             }
         }
@@ -1387,6 +1448,7 @@ mod tests {
             input: Arc::clone(&input),
             tracker_count: Arc::clone(&tracker_count),
             gate: None,
+            source: BodySource::SlimeVr,
         };
 
         let w_slot = Arc::clone(&slot);
@@ -1401,6 +1463,8 @@ mod tests {
                 BodyOut {
                     slot: &w_slot,
                     gate: None,
+                    source: BodySource::SlimeVr,
+                    exit_when_unselected: false,
                 },
                 &w_input,
                 &w_stop,
@@ -1482,5 +1546,147 @@ mod tests {
         stop.store(true, Ordering::Release);
         drop(peer_stream);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn standable_session_propagates_world_y_offset_and_disconnect_resets() {
+        for (source, expected_y) in [
+            (BodySource::Standable, -0.53_f32),
+            (BodySource::SlimeVr, 0.0_f32),
+        ] {
+            let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
+            worker_stream.set_nonblocking(true).unwrap();
+
+            let slot = Arc::new(LatestPoseInputSlot::default());
+            let ts = TimestampNs::new(ClockDomain::Pc, 1_000_000);
+            slot.try_publish_head(PoseUpdate {
+                source: PoseSource::QuestM6,
+                source_space_id: 1,
+                session_id: SessionId::new(1),
+                sequence: 1,
+                reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+                clock_mapping_revision: 1,
+                spatial_transform_revision: 1,
+                observed_at_headset: TimestampNs::new(ClockDomain::Headset, 1_000_000),
+                pose_time_headset: TimestampNs::new(ClockDomain::Headset, 1_000_000),
+                target_display_time_headset: TimestampNs::new(ClockDomain::Headset, 12_000_000),
+                received_at_pc: ts,
+                observed_at_pc: ts,
+                pose_time_pc: ts,
+                target_display_time_pc: TimestampNs::new(ClockDomain::Pc, 12_000_000),
+                mapping_uncertainty: DurationNs::new(100_000),
+                head: PoseSample {
+                    pose: Pose::IDENTITY,
+                    validity: PoseValidity {
+                        position: PoseComponentState::Tracked,
+                        orientation: PoseComponentState::Tracked,
+                        linear_velocity_valid: true,
+                        angular_velocity_valid: false,
+                    },
+                    predicted: false,
+                },
+            })
+            .unwrap();
+
+            let input = Arc::new(Mutex::new(SlimeVrInputState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let tracker_count = Arc::new(AtomicU8::new(0));
+            let handle = SlimeVrInputHandle {
+                slot: Arc::clone(&slot),
+                input: Arc::clone(&input),
+                tracker_count: Arc::clone(&tracker_count),
+                gate: None,
+                source,
+            };
+
+            let w_slot = Arc::clone(&slot);
+            let w_input = Arc::clone(&input);
+            let w_stop = Arc::clone(&stop);
+            let w_count = Arc::clone(&tracker_count);
+            let worker = thread::spawn(move || {
+                let mut body_revision = 0_u32;
+                run_connected_session(
+                    worker_stream,
+                    std::path::Path::new("test-pair"),
+                    BodyOut {
+                        slot: &w_slot,
+                        gate: None,
+                        source,
+                        exit_when_unselected: false,
+                    },
+                    &w_input,
+                    &w_stop,
+                    &w_count,
+                    &mut body_revision,
+                );
+            });
+
+            handle.update(
+                2,
+                2_000_000,
+                PoseSample {
+                    pose: Pose {
+                        position: [0.0, 1.65, 0.0],
+                        ..Pose::IDENTITY
+                    },
+                    validity: PoseValidity {
+                        position: PoseComponentState::Tracked,
+                        orientation: PoseComponentState::Tracked,
+                        linear_velocity_valid: true,
+                        angular_velocity_valid: false,
+                    },
+                    predicted: false,
+                },
+                [TouchPlusControllerState::DISCONNECTED; 2],
+            );
+
+            peer_stream
+                .write_all(&encode_tracker_added(103, "Hips", "Hips", 1, "Standable"))
+                .unwrap();
+            peer_stream
+                .write_all(&encode_position(
+                    103,
+                    &Pose {
+                        position: [0.0, 0.42, 0.0],
+                        ..Pose::IDENTITY
+                    },
+                    SLIME_DATA_SOURCE_FULL,
+                ))
+                .unwrap();
+            peer_stream
+                .write_all(&encode_position(
+                    HMD_TRACKER_ID,
+                    &Pose {
+                        position: [0.0, -0.53, 0.0],
+                        ..Pose::IDENTITY
+                    },
+                    SLIME_DATA_SOURCE_FULL,
+                ))
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let body = slot.try_snapshot_body().unwrap();
+                if body.count == 1
+                    && (source != BodySource::Standable
+                        || (body.world_y_offset_m - expected_y).abs() < 1e-5)
+                {
+                    assert!((body.world_y_offset_m - expected_y).abs() < 1e-5);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for world_y_offset_m on {source:?}: {body:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            stop.store(true, Ordering::Release);
+            drop(peer_stream);
+            worker.join().unwrap();
+
+            publish_body(&slot, None, source, BodySnapshot::EMPTY);
+            assert_eq!(slot.try_snapshot_body().unwrap().world_y_offset_m, 0.0);
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Application-drawn quad layers composed over the projection (the in-headset
-//! menu, its laser and the hold-B ring).
+//! menu, its laser and the stick-hold ring).
 //!
 //! The frame loop owns OpenXR and Vulkan; the application owns the content.
 //! Each rendered frame the loop hands an [`OverlayClient`] the located head and
@@ -27,11 +27,13 @@ pub use snail_ui::GooUniforms;
 /// frame including the projection; with the [`MAX_GOO_LAYERS`] and the desktop
 /// layer this still keeps a margin: they are never all shown at once (the
 /// menu hides the keyboard, the toolbar and the second laser).
-pub const MAX_OVERLAY_LAYERS: usize = 13;
+pub const MAX_OVERLAY_LAYERS: usize = 14;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.
 pub const MAX_GOO_LAYERS: usize = 4;
+/// Smallest and largest side of a sky cube face in pixels.
+pub const SKY_FACE_RANGE: std::ops::RangeInclusive<u32> = 16..=2048;
 /// Largest side of an overlay swapchain in pixels.
 pub const MAX_OVERLAY_EXTENT: u32 = 2048;
 
@@ -270,6 +272,110 @@ pub struct SurfaceLayerRequest {
     pub visible: bool,
 }
 
+/// The six faces of a sky cube, painted by the application (zen mode). Faces
+/// are square, RGBA8 like [`OverlayImage`] (sRGB, premultiplied, opaque), in
+/// the order `+X, -X, +Y, -Y, +Z, -Z` of `XR_KHR_composition_layer_cube`,
+/// each with row 0 at its top, one after another.
+#[derive(Clone, Debug)]
+pub struct SkyCube {
+    /// Side of one face in pixels, within [`SKY_FACE_RANGE`].
+    pub face: u32,
+    /// Strictly increasing; the loop uploads only newer revisions.
+    pub revision: u64,
+    pub rgba: Vec<u8>,
+}
+
+impl SkyCube {
+    pub const FACES: usize = 6;
+
+    /// Bytes of the whole cube for faces of `face` pixels.
+    pub const fn byte_len(face: u32) -> usize {
+        face as usize * face as usize * 4 * Self::FACES
+    }
+
+    /// True when the extent is allowed and the pixels match it.
+    pub fn is_valid(&self) -> bool {
+        SKY_FACE_RANGE.contains(&self.face) && self.rgba.len() == Self::byte_len(self.face)
+    }
+}
+
+// Two cubes of one request source are the same picture when the face size and
+// revision agree: comparing megabytes of pixels each frame would be waste.
+impl PartialEq for SkyCube {
+    fn eq(&self, other: &Self) -> bool {
+        self.face == other.face && self.revision == other.revision
+    }
+}
+
+/// A sky around the user (`XR_KHR_composition_layer_cube`), composed right
+/// after the PC projection so a screen layer and the overlay stay in front of
+/// it. It is locked to the world and infinitely far: only the head turn moves
+/// it. Needs the extension; without it the request is ignored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkyRequest {
+    pub cube: Arc<SkyCube>,
+    /// Turn of the cube in the reference space.
+    pub orientation: [f32; 4],
+    /// Opacity in `0.0..=1.0`. While it is below `1.0` the PC projection
+    /// still shows through (cross-fade in and out of zen).
+    pub opacity: f32,
+    /// Also leave the PC projection out of the frame. Unlike
+    /// [`OverlayFrameOutput::hide_projection`] it does not wait for a native
+    /// screen layer: the sky itself fills the view.
+    pub hide_projection: bool,
+    /// The pictures of the scenery that goes with this sky, one swapchain
+    /// each (at most [`MAX_SCENERY_IMAGES`]). The loop keeps them while the
+    /// set of sizes stays the same and uploads a picture when its revision
+    /// moves.
+    pub scenery_images: Vec<Arc<OverlayImage>>,
+    /// Scenery composed over the sky and under everything else, far to
+    /// near. When the frame has no room for all of them the farthest go
+    /// first.
+    pub scenery: Vec<SceneryLayer>,
+}
+
+/// Most pictures one sky may bring along.
+pub const MAX_SCENERY_IMAGES: usize = 6;
+
+/// Shape of a [`SceneryLayer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SceneryShape {
+    /// A flat picture `size` metres wide and high, facing its pose's +Z.
+    Quad { size: [f32; 2] },
+    /// The inside of a cylinder round its pose's +Y, like
+    /// `XrCompositionLayerCylinderKHR` (the picture's middle column at the
+    /// pose's -Z). Ignored without `XR_KHR_composition_layer_cylinder`.
+    Cylinder {
+        radius: f32,
+        central_angle: f32,
+        aspect_ratio: f32,
+    },
+}
+
+/// One piece of scenery round the user (a floor, a window frame, a ribbon of
+/// light): a picture of [`SkyRequest::scenery_images`] with real depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneryLayer {
+    /// Index into [`SkyRequest::scenery_images`].
+    pub image: usize,
+    pub pose: RigidPose,
+    pub shape: SceneryShape,
+    /// Opacity in `0.0..=1.0`, on top of the sky's own.
+    pub opacity: f32,
+}
+
+/// What the PC is showing, as the loop last presented it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PcContent {
+    /// No picture from the PC: not connected, or the stream has not started.
+    #[default]
+    Nothing,
+    /// The PC desktop on a screen layer, with nothing around it.
+    Desktop,
+    /// A VR game in the projection.
+    Game,
+}
+
 /// A reference to an Android `ANativeWindow` that a video decoder renders
 /// into. Cloning acquires another reference and dropping releases one, so a
 /// decoder may keep using the window after the layer was destroyed (its
@@ -460,10 +566,118 @@ pub struct OverlayFrameOutput {
     /// Brightness of the content the PC sends (projection, desktop screen
     /// and native desktop layer). Kept between frames.
     pub brightness: ContentBrightness,
+    /// How the PC's picture is composed. Kept between frames.
+    pub compositor: CompositorPrefs,
     /// Native video layer to keep alive and compose (cleared each frame).
     /// The loop creates its surface on the first request, recreates it when
     /// the size changes and destroys it once no request comes.
     pub surface_layer: Option<SurfaceLayerRequest>,
+    /// Leave the PC projection out of the frame, so only the overlay layers
+    /// show (desktop mode). Honoured only while a native surface layer is
+    /// composed; otherwise the screen would vanish with it (cleared each
+    /// frame).
+    pub hide_projection: bool,
+    /// Sky cube to compose right after the projection (cleared each frame).
+    pub sky: Option<SkyRequest>,
+    /// The room seen through the headset's cameras (cleared each frame).
+    pub passthrough: Option<PassthroughRequest>,
+}
+
+/// The room around the user (`XR_FB_passthrough`), composed by the system
+/// over the PC projection and the sky, and under every screen and panel. The
+/// cameras run while requests keep coming, also at opacity `0.0`, and stop
+/// shortly after the last one. Without the extension it is ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PassthroughRequest {
+    /// Opacity in `0.0..=1.0`: below `1.0` what is underneath shows through.
+    pub opacity: f32,
+    /// Also leave the PC projection out of the frame: the room fills the
+    /// view. Honoured only while the room is actually composed.
+    pub hide_projection: bool,
+    /// Show the room only on this rectangle instead of all around
+    /// (`XR_FB_triangle_mesh`).
+    pub window: Option<PassthroughWindow>,
+}
+
+/// A rectangle of the room, fixed in the tracking space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassthroughWindow {
+    /// Centre of the rectangle; it faces its `+Z`.
+    pub pose: RigidPose,
+    /// Width and height in metres.
+    pub size: [f32; 2],
+}
+
+impl PassthroughWindow {
+    /// True when the pose is finite and both extents are positive and finite.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.pose.position.iter().all(|v| v.is_finite())
+            && self.pose.orientation.iter().all(|v| v.is_finite())
+            && self.size[0].is_finite()
+            && self.size[1].is_finite()
+            && self.size[0] > 0.0
+            && self.size[1] > 0.0
+    }
+}
+
+impl PassthroughRequest {
+    /// The opacity to apply: within `0.0..=1.0`, and `0.0` when not a number.
+    #[must_use]
+    pub fn opacity(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Filtering the headset compositor applies to the PC's picture
+/// (`XR_FB_composition_layer_settings`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CompositorFilter {
+    /// No flags: the compositor's plain bilinear sampling.
+    #[default]
+    Off,
+    /// Supersampling, without sharpening.
+    SuperSampling,
+    /// Supersampling and sharpening. The PC's own sharpening adds to it.
+    Sharpened,
+}
+
+impl CompositorFilter {
+    pub const ALL: [Self; 3] = [Self::Off, Self::SuperSampling, Self::Sharpened];
+}
+
+/// Colour space the panel reads the app's pictures in (`XR_FB_color_space`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PanelColorSpace {
+    /// Never set: whatever the runtime does on its own.
+    #[default]
+    Default,
+    /// The one the PC encodes in.
+    Rec709,
+    /// The Quest's own.
+    Quest,
+    /// The panel's full gamut, unconverted.
+    Unmanaged,
+}
+
+impl PanelColorSpace {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Rec709, Self::Quest, Self::Unmanaged];
+}
+
+/// How the headset shows the PC's picture. All off by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompositorPrefs {
+    /// Draw the projection at the size of the stream instead of the size the
+    /// runtime recommends, so the picture is not scaled twice.
+    pub stream_sized: bool,
+    pub filter: CompositorFilter,
+    pub color_space: PanelColorSpace,
+    /// Dither the decoded picture's last 8-bit write (C3).
+    pub dither: bool,
 }
 
 /// Application side of the overlay layers. Called on the XR thread: every
@@ -519,6 +733,20 @@ pub trait OverlayClient {
         crate::desktop_anchor(head)
     }
 
+    /// What the PC showed in the frame before this one; called before
+    /// [`Self::frame`]. A client may fill the empty view around it.
+    fn pc_content(&mut self, _content: PcContent) {}
+
+    /// Whether [`OverlayFrameOutput::passthrough`] can be honoured (`full`),
+    /// and also with a [`PassthroughWindow`] (`window`); called
+    /// before [`Self::frame`]. A client should not offer it otherwise.
+    fn passthrough_available(&mut self, _full: bool, _window: bool) {}
+
+    /// The wearer is resting (sleep mode), so the headset may slow down.
+    fn resting(&self) -> bool {
+        false
+    }
+
     /// Called whenever OpenXR reports initial or changed physical headset
     /// optics (IPD and per-eye FOV).
     fn on_headset_optics(&mut self, _optics: snail_core::HeadsetOptics) {}
@@ -537,6 +765,9 @@ pub trait OverlayClient {
 
     /// Publishes the latest optical OpenXR hand tracking sample (`[left, right]`).
     fn on_hand_tracking(&mut self, _snapshot: snail_core::HandTrackingSnapshot) {}
+
+    /// Called when OpenXR reports user presence change via `XR_EXT_user_presence`.
+    fn on_user_presence(&mut self, _present: bool) {}
 }
 
 /// Overlay that draws nothing and forwards input unchanged.
@@ -622,6 +853,22 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
         self.as_ref().is_none_or(T::hand_tracking_enabled)
     }
 
+    fn pc_content(&mut self, content: PcContent) {
+        if let Some(overlay) = self {
+            overlay.pc_content(content);
+        }
+    }
+
+    fn passthrough_available(&mut self, full: bool, window: bool) {
+        if let Some(overlay) = self {
+            overlay.passthrough_available(full, window);
+        }
+    }
+
+    fn resting(&self) -> bool {
+        self.as_ref().is_some_and(T::resting)
+    }
+
     fn hand_tracking_streaming(&self) -> bool {
         self.as_ref().is_some_and(T::hand_tracking_streaming)
     }
@@ -629,6 +876,12 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
     fn on_hand_tracking(&mut self, snapshot: snail_core::HandTrackingSnapshot) {
         if let Some(overlay) = self {
             overlay.on_hand_tracking(snapshot);
+        }
+    }
+
+    fn on_user_presence(&mut self, present: bool) {
+        if let Some(overlay) = self {
+            overlay.on_user_presence(present);
         }
     }
 }
@@ -891,5 +1144,21 @@ mod tests {
             },
             1
         ));
+    }
+
+    #[test]
+    fn passthrough_opacity_stays_in_range() {
+        let opacity = |value: f32| {
+            PassthroughRequest {
+                opacity: value,
+                hide_projection: false,
+                window: None,
+            }
+            .opacity()
+        };
+        assert_eq!(opacity(0.25), 0.25);
+        assert_eq!(opacity(-1.0), 0.0);
+        assert_eq!(opacity(2.0), 1.0);
+        assert_eq!(opacity(f32::NAN), 0.0);
     }
 }

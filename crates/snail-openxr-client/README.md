@@ -82,3 +82,8 @@ cargo clippy -p snail-openxr-client --all-targets --all-features
 The host checks exercise pure lifecycle, sequencing, time, tracking, and M7
 synthetic-pattern normalization models. Build the hardware integration through
 `apps/snail-quest/android` as documented by the app.
+
+`OverlayFrameOutput::passthrough` asks for the room around the user
+(`XR_FB_passthrough`, `src/android/passthrough_layer.rs`): the system composes
+the camera picture over the projection and the sky and under every screen and
+panel. The app never receives camera pixels.

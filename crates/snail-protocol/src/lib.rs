@@ -14,6 +14,7 @@ mod codec_v15;
 mod codec_v16;
 mod codec_v17;
 mod codec_v18;
+mod codec_v21;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -39,7 +40,9 @@ pub use codec::{
     encode_message, DecodeError, EncodeError,
 };
 pub use codec_v10::{MAX_DESKTOP_LAYER_SIDE, MIN_DESKTOP_LAYER_SIDE};
-pub use desktop::{keyboard_v1_key_allowed, PointerButtonId, Source, SourceKind, StreamContent};
+pub use desktop::{
+    keyboard_v1_key_allowed, HostKeyboardLayout, PointerButtonId, Source, SourceKind, StreamContent,
+};
 pub use discovery::{
     decode_discovery, encode_discovery, truncate_server_name, valid_server_name, DiscoveryError,
     DiscoveryPacket, DiscoveryProbe, ProtocolWindow, ServerBeacon, BEACON_FIXED_LEN,
@@ -56,9 +59,10 @@ pub use messages::{
     PointerButton, PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult,
     SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady,
     StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback,
-    VideoPacket, VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX,
+    VideoNack, VideoPacket, VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX,
     CHATBOX_FLAG_SEND_IMMEDIATELY, CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON,
-    MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA, MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
+    MAX_NACK_SHARDS, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA, MEDIA_FLAG_MUTED,
+    MEDIA_FLAG_PLAYING,
 };
 pub use pairing::{PairingKind, PairingStatus};
 pub use settings::{
@@ -94,6 +98,8 @@ pub use version::{
     accepts_negotiated_version, capability_negotiated, current_version, interleaved_fec_negotiated,
     message_permitted, negotiate_version, negotiate_version_within, next_older_proposal,
 };
+pub use wire::FAST_NACK_MINOR;
+pub use wire::WIRED_TCP_MINOR;
 pub use wire::{
     MessageType, AUDIO_MINOR, AUDIO_PACKET_HEADER_LEN, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, LAN_DATAGRAM_BYTES, MAX_AUDIO_PACKET_PAYLOAD_BYTES,
@@ -108,9 +114,10 @@ pub use wire::{
 };
 pub use wire::{BODY_COMMAND_LEN, BODY_MINOR, BODY_STATUS_LEN};
 pub use wire::{
-    BODY_PROPORTIONS_HEADER_LEN, HAND_JOINT_COUNT, HAND_STATE_WIRE_LEN, HAND_TRACKING_HEADER_LEN,
-    HAND_TRACKING_MINOR, MAX_HAND_TRACKING_PAYLOAD_BYTES, PROPORTION_ENTRY_LEN, TRACKER_ENTRY_LEN,
-    TRACKING_COMMAND_LEN, TRACKING_MINOR, TRACKING_STATUS_HEADER_LEN,
+    BODY_PROPORTIONS_HEADER_LEN, FOVEATION_MINOR, HAND_JOINT_COUNT, HAND_STATE_WIRE_LEN,
+    HAND_TRACKING_HEADER_LEN, HAND_TRACKING_MINOR, MAX_HAND_TRACKING_PAYLOAD_BYTES,
+    PROPORTION_ENTRY_LEN, TRACKER_ENTRY_LEN, TRACKING_COMMAND_LEN, TRACKING_MINOR,
+    TRACKING_STATUS_HEADER_LEN, USER_PRESENCE_MINOR,
 };
 pub use wire::{
     CLIP_COMMAND_LEN, DESKTOP_LAYER_STATUS_LEN, HEADSET_OPTICS_LEN, MAX_CHATBOX_BYTES,

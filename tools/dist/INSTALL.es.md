@@ -229,7 +229,13 @@ SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129
 ```
 
 - Los ajustes de stream cambiados desde el visor se guardan en `~/.config/snailxr/server.conf`.
-- El plugin espejo de OBS Studio no va en este tarball; se compila desde el repositorio.
+- El plugin espejo de OBS Studio viene compilado en `obs/snailxr-source.so`. En SnailXR Server,
+  «Este PC» → **Instalar plugin de OBS** lo copia a OBS nativo y/o al OBS Flatpak (sin root), o desde
+  una terminal: `~/.local/share/snailxr/current/bin/snailxr-hub obs install`. Después reinicia OBS.
+- El mismo plugin trae la fuente «Cámara de VRChat (SnailXR)»: la cámara Spout de VRChat, sin
+  parámetros de lanzamiento. El botón también escribe las unidades de usuario `snail-spout.socket`
+  y `snail-spout.service`. Arrancan `bin/snail-spout-bridge` solo mientras OBS muestra la fuente, y
+  este sale solo un minuto después. Sin systemd, arranca tú `bin/snail-spout-bridge serve`.
 
 ## Problemas frecuentes
 

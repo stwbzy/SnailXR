@@ -55,6 +55,14 @@ impl Paths {
         })
     }
 
+    /// The user's home directory (the root of [`Paths::ipc_dir`], which ignores `XDG_*`).
+    pub fn home(&self) -> PathBuf {
+        self.ipc_dir
+            .ancestors()
+            .nth(4)
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+    }
+
     /// The active payload (`versions/<ver>` through the `current` symlink).
     pub fn current(&self) -> PathBuf {
         self.data.join("current")

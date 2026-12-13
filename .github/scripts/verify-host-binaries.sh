@@ -11,15 +11,17 @@ release="${1:?falta el directorio release}"
 max_glibc="${MAX_GLIBC:-2.31}"
 server="$release/snail-server"
 capture="$release/snail-capture"
+standable_host="$release/snail-standable-host"
 hub="$release/snailxr-hub"
 vrclient="$release/libsnail_vrclient.so"
+bridge="$release/snail-spout-bridge"
 
 fail() {
     echo "ERROR: $*" >&2
     exit 1
 }
 
-for file in "$server" "$capture" "$hub" "$vrclient"; do
+for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$bridge"; do
     [ -f "$file" ] || fail "no existe $file"
 done
 
@@ -37,7 +39,7 @@ grep -aqF libnvidia-encode.so.1 "$server" || fail "snail-server no contiene el b
 echo "VA-API y NVENC presentes"
 
 echo "== glibc mínima (límite $max_glibc)"
-for file in "$server" "$capture" "$hub" "$vrclient"; do
+for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$bridge"; do
     required="$(objdump -T "$file" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
     [ -n "$required" ] || fail "no pude leer la versión de glibc de $file"
     echo "$(basename "$file"): GLIBC_$required"

@@ -41,6 +41,8 @@ pub enum Action {
     Autostart(bool),
     /// Disable the older install's units that would start a second server.
     AutostartFix,
+    /// Install the OBS source (`true`) or remove it (`false`).
+    ObsPlugin(bool),
     /// Put the line for the window manager's configuration on the clipboard.
     CopyAutostart(String),
     /// Prepare the administrator steps.
@@ -62,13 +64,16 @@ pub enum Action {
 /// Refresh rates offered, those of the Quest headsets.
 const RATES: [u32; 4] = [72, 80, 90, 120];
 /// Largest bitrate the server takes, in Mbps.
-const MOST_MBPS: f32 = 100.0;
+const MOST_MBPS: f32 = 250.0;
 const CODECS: [(&str, &str); 4] = [
     ("auto", "Auto"),
     ("hevc", "HEVC"),
     ("avc", "H.264"),
     ("av1", "AV1"),
 ];
+
+/// Keys of `foveated_encoding`, weakest first.
+const FOVEATION: [&str; 4] = ["off", "subtle", "balanced", "aggressive"];
 
 /// Draws the page on screen.
 pub fn build(
@@ -518,7 +523,15 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
     let l = model.language;
     let mut page = layout.narrow();
     let perla = layout.design == Design::Perla;
-    let h = if perla { WIDE_ROW } else { ROW };
+    // With the row of the foveated video the four rows sit closer.
+    let foveated = matches!(&model.settings, Some(Ok(s))
+        if s.list.iter().any(|setting| setting.name == "foveated_encoding"));
+    let h = match (perla, foveated) {
+        (true, false) => WIDE_ROW,
+        (false, false) => ROW,
+        (true, true) => WIDE_ROW - 14.0,
+        (false, true) => ROW - 12.0,
+    };
     if perla {
         // Shorter than the place it has: in the middle, beside the drop.
         page.y = (layout.frame.h * 0.53 - 252.0).max(page.y);
@@ -591,7 +604,7 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
         .and_then(|v| v.parse().ok())
         .unwrap_or(50.0);
     let place = Rect::new(page.x + 180.0, y + 6.0 + lower, page.w - 180.0, 56.0);
-    let marks = [1.0, 25.0, 50.0, 75.0, 100.0];
+    let marks = [1.0, 50.0, 100.0, 150.0, 200.0, 250.0];
     let (shown, keep) = kit.ruler("bitrate", place, mbps, (1.0, MOST_MBPS), &marks);
     let name = t(l, "Highest bitrate", "Bitrate máximo");
     row(
@@ -622,15 +635,38 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
     }
     y += h;
 
+    if let Some(preset) = model.setting("foveated_encoding").map(str::to_owned) {
+        let name = t(l, "Foveated video", "Vídeo foveado");
+        let note = if settings.live {
+            cut
+        } else {
+            t(l, "Smaller edges", "Bordes más pequeños")
+        };
+        row(kit, page, y, h, name, note);
+        let names = [
+            t(l, "Off", "No"),
+            t(l, "Light", "Suave"),
+            t(l, "Medium", "Media"),
+            t(l, "Strong", "Fuerte"),
+        ];
+        let index = FOVEATION.iter().position(|key| *key == preset);
+        let place = Rect::new(page.x + 180.0, y + 10.0 + lower, page.w - 180.0, 46.0);
+        if let Some(i) = kit.select("foveated_encoding", place, &names, index) {
+            set(model, "foveated_encoding", FOVEATION[i], actions);
+        }
+        y += h;
+    }
+
     // Switches, in two columns.
     kit.rule(page.x, y, page.w);
     let w = (page.w - 34.0) * 0.5;
+    let pitch = if foveated { 36.0 } else { 42.0 };
     let cell = |column: usize, line: usize| {
         Rect::new(
             page.x + (w + 34.0) * column as f32,
-            y + 8.0 + 42.0 * line as f32,
+            y + 8.0 + pitch * line as f32,
             w,
-            42.0,
+            pitch,
         )
     };
     let flips = [
@@ -1118,6 +1154,145 @@ fn autostart(
     }
 }
 
+/// The OBS source: what OBS this PC has, and the button that installs the plugin in it.
+fn obs_plugin(
+    kit: &mut Kit<'_>,
+    model: &Model,
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    actions: &mut Vec<Action>,
+) {
+    let l = model.language;
+    let Some(status) = model.obs.as_ref() else {
+        return;
+    };
+    let busy = model.obs_busy;
+    let name = t(l, "OBS plugin", "Plugin de OBS");
+    let note = |kit: &mut Kit<'_>, y: &mut f32, text: &str| {
+        let row = Rect::new(x, *y, w, 42.0);
+        kit.line(row, 0.0, name, BODY, kit.inks.dim);
+        let under = Rect::new(x, *y + 40.0, w - 70.0, 0.0);
+        let h = kit.words(under, 0.0, text, SMALL, kit.inks.dim);
+        *y += 40.0 + h + 12.0;
+    };
+    if !status.obs_found() {
+        let text = t(
+            l,
+            "OBS Studio is not installed. Install it to stream the headset's view.",
+            "OBS Studio no está instalado. Instálalo para transmitir la vista del visor.",
+        );
+        note(kit, y, text);
+        return;
+    }
+    if status.source.is_none() {
+        let text = t(
+            l,
+            "This build of SnailXR does not carry the OBS plugin.",
+            "Esta versión de SnailXR no trae el plugin de OBS.",
+        );
+        note(kit, y, text);
+        return;
+    }
+    if !status.installed() || status.stale() {
+        let text = if status.installed() {
+            t(
+                l,
+                "The OBS plugin is older than this SnailXR, or missing in one of your OBS.",
+                "El plugin de OBS es más antiguo que este SnailXR, o falta en uno de tus OBS.",
+            )
+        } else {
+            t(
+                l,
+                "Shows the headset's steady view in OBS as the source «SnailXR (VR view)», and VRChat's Spout camera as «VRChat camera (SnailXR)», with no launch options.",
+                "Muestra en OBS la vista estable del visor como la fuente «SnailXR (vista VR)» y la cámara Spout de VRChat como «Cámara de VRChat (SnailXR)», sin parámetros de lanzamiento.",
+            )
+        };
+        let (label, width_label) = if status.installed() {
+            (t(l, "Update", "Actualizar"), t(l, "Update", "Actualizar"))
+        } else {
+            let wide = t(l, "Install OBS plugin", "Instalar plugin de OBS");
+            (wide, wide)
+        };
+        let label = if busy {
+            t(l, "Installing…", "Instalando…")
+        } else {
+            label
+        };
+        if offer(kit, x, w, y, "obs-install", text, label, width_label, !busy) {
+            actions.push(Action::ObsPlugin(true));
+        }
+        return;
+    }
+    let mut row = Rect::new(x, *y, w, 42.0);
+    let label = t(l, "Remove", "Quitar");
+    let bw = kit.button_width(label, 42.0);
+    if kit.button(
+        "obs-remove",
+        row.take_right(bw),
+        label,
+        Button::Quiet,
+        !busy,
+    ) {
+        actions.push(Action::ObsPlugin(false));
+    }
+    kit.line(row, 0.0, name, BODY, kit.inks.ink);
+    let place = match (status.native.installed, status.flatpak.installed) {
+        (true, true) => t(
+            l,
+            "Installed in OBS and in the OBS Flatpak.",
+            "Instalado en OBS y en el OBS Flatpak.",
+        ),
+        (false, true) => t(
+            l,
+            "Installed in the OBS Flatpak.",
+            "Instalado en el OBS Flatpak.",
+        ),
+        _ => t(l, "Installed in OBS.", "Instalado en OBS."),
+    };
+    let then = if status.obs_running {
+        t(
+            l,
+            " Restart OBS to load it, then add the source «SnailXR (VR view)».",
+            " Reinicia OBS para cargarlo y añade la fuente «SnailXR (vista VR)».",
+        )
+    } else {
+        t(
+            l,
+            " In OBS, add the source «SnailXR (VR view)» and turn on «OBS mirror» in the headset.",
+            " En OBS, añade la fuente «SnailXR (vista VR)» y activa «Espejo para OBS» en el visor.",
+        )
+    };
+    let camera = &status.camera;
+    let camera = match &camera.bridge {
+        None => "",
+        Some(_) if !camera.systemd => t(
+            l,
+            " For «VRChat camera (SnailXR)», start snail-spout-bridge serve yourself: this session has no systemd.",
+            " Para «Cámara de VRChat (SnailXR)», arranca tú snail-spout-bridge serve: esta sesión no tiene systemd.",
+        ),
+        Some(_) if camera.foreign => t(
+            l,
+            " «VRChat camera (SnailXR)» is off: a file of another program is named snail-spout.",
+            " «Cámara de VRChat (SnailXR)» está apagada: un archivo de otro programa se llama snail-spout.",
+        ),
+        Some(_) => t(
+            l,
+            " For «VRChat camera (SnailXR)», turn on Spout in VRChat's camera.",
+            " Para «Cámara de VRChat (SnailXR)», activa Spout en la cámara de VRChat.",
+        ),
+    };
+    let under = Rect::new(x, *y + 40.0, w - 70.0, 0.0);
+    let h = kit.words(
+        under,
+        0.0,
+        &format!("{place}{then}{camera}"),
+        SMALL,
+        kit.inks.dim,
+    );
+    *y += 40.0 + h + 12.0;
+}
+
 fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &mut Vec<Action>) {
     let l = model.language;
     let mut area = body;
@@ -1185,6 +1360,7 @@ fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &
         let (x, w) = (inside.x, inside.w);
         let mut y = inside.y;
         autostart(kit, model, x, w, &mut y, now, actions);
+        obs_plugin(kit, model, x, w, &mut y, actions);
 
         // The checks, what needs attention first.
         let Some(report) = model.report.clone() else {

@@ -374,6 +374,11 @@ impl App {
                     self.send(Command::Autostart(on));
                 }
                 Action::AutostartFix => self.send(Command::AutostartFix),
+                Action::ObsPlugin(on) => {
+                    // Until the worker answers, a second click must not send it twice.
+                    self.model.obs_busy = true;
+                    self.send(Command::ObsPlugin(on));
+                }
                 Action::CopyAutostart(line) => self.copy(line, Copied::Autostart),
                 Action::PrepareScript => self.send(Command::PrepareScript),
                 Action::Set(name, value) => self.send(Command::Set(name, value)),
@@ -784,7 +789,7 @@ snailxr-hub: SnailXR Server window
 
   snailxr-hub                              open the window
   snailxr-hub --daemon [flags]             run the background manager
-  snailxr-hub doctor | script | ctl | autostart ...
+  snailxr-hub doctor | script | ctl | autostart | obs ...
                                            the same without a window (see snailxr-hub ctl --help)
   snailxr-hub --selftest [--dir D] [--gpu] render every page without a display
 
@@ -798,7 +803,7 @@ fn main() {
             args[0] = "daemon".to_owned();
             run_cli(args)
         }
-        Some("doctor" | "script" | "ctl" | "autostart") => run_cli(args),
+        Some("doctor" | "script" | "ctl" | "autostart" | "obs") => run_cli(args),
         Some("--selftest") => {
             args.remove(0);
             selftest::run(&args)

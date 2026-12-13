@@ -181,6 +181,15 @@ Copyright (C) The Android Open Source Project, Apache-2.0).
 The `ash` and `openxr-sys` crates are generated from the Khronos Vulkan and OpenXR
 registries. Copyright The Khronos Group Inc., Apache-2.0 OR MIT.
 
+## Spout2 shared-memory layout (Spout camera for OBS)
+
+`crates/snail-spout` and the Spout helper read the shared-memory layout that Spout2 senders
+publish (sender list, active sender, `SharedTextureInfo`), written from its description in the
+Spout2 SDK (<https://github.com/leadedge/Spout2>). No Spout2 code is included.
+
+Copyright (c) 2020, Lynn Jarvis. All rights reserved.
+[BSD 2-Clause licence](#bsd-2-clause-licence).
+
 ## Snapdragon Game Super Resolution 1 (Linux host)
 
 The SGSR upscaling shader (`crates/snail-gpu/assets/sgsr1_edge_direction.glsl`, adapted

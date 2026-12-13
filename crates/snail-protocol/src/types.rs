@@ -257,6 +257,18 @@ impl CapabilityFlags {
 
     /// Endpoint exchanges `HandTracking` (`XR_EXT_hand_tracking` joints, `v0.18`).
     pub const HAND_TRACKING_V1: Self = Self(1 << 21);
+    /// Headset reports IR proximity / user-absent state via
+    /// `PoseFlags::USER_ABSENT` on head poses (`v0.19`).
+    pub const USER_PRESENCE_V1: Self = Self(1 << 22);
+    /// Endpoint encodes (server) or unwarps (headset) foveated streams:
+    /// `StreamStart::foveation` and setting 44 (`v0.20`).
+    pub const FOVEATED_ENCODING_V1: Self = Self(1 << 23);
+    /// Headset may request a few lost video shards again (`VideoNack`) and the
+    /// server keeps recent frames to answer (`v0.21`).
+    pub const FAST_NACK_V1: Self = Self(1 << 24);
+    /// The realtime datagrams may travel over TCP, for a headset wired with
+    /// `adb reverse`. Offered only over a loopback control connection.
+    pub const WIRED_TCP_V1: Self = Self(1 << 25);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
@@ -356,9 +368,12 @@ impl PoseFlags {
     pub const POSITION_TRACKED: Self = Self(1 << 6);
     /// Orientation is actively tracked rather than only inferred.
     pub const ORIENTATION_TRACKED: Self = Self(1 << 7);
+    /// Headset proximity sensor reports user is not wearing the HMD
+    /// (head pose only, `v0.19`, `USER_PRESENCE_V1`).
+    pub const USER_ABSENT: Self = Self(1 << 8);
 
     pub(crate) const LEGACY_KNOWN_BITS: u16 = (1 << 6) - 1;
-    pub(crate) const KNOWN_BITS: u16 = (1 << 8) - 1;
+    pub(crate) const KNOWN_BITS: u16 = (1 << 9) - 1;
 
     /// Creates flags only when all bits are defined through v0.4.
     pub const fn from_bits(bits: u16) -> Option<Self> {
@@ -377,6 +392,11 @@ impl PoseFlags {
     /// Combines flags.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// Clears `excluded` bits.
+    pub const fn without(self, excluded: Self) -> Self {
+        Self(self.0 & !excluded.0)
     }
 
     /// Returns whether every requested flag is set.
@@ -533,6 +553,11 @@ impl FrameFlags {
     /// Combines flags.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// Clears `excluded` bits.
+    pub const fn without(self, excluded: Self) -> Self {
+        Self(self.0 & !excluded.0)
     }
 
     /// Returns whether every requested flag is set.

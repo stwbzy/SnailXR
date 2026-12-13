@@ -19,6 +19,7 @@ struct EyeParams {
     uvec4 cur_off;    // current frame, levels 0..3 (level 0 = raw slot)
     uvec4 warp_off;   // pre-warped previous frame, levels 0..3
     uvec4 raw;        // x: previous raw level 0, y: valid mask, z: sums offset, w: 0
+    vec4 fov;         // foveated encoding: centre x, y and edge ratios; ratios of 1 = linear
 };
 
 layout(std430, set = 0, binding = 0) buffer Pix { uint pix[]; };
@@ -36,14 +37,16 @@ layout(std430, set = 0, binding = 4) buffer Params {
     vec4 still;       // sharp_detail, sharp_residual, 0, 0
     EyeParams eye[2];
 } params;
+layout(std430, set = 0, binding = 5) readonly buffer HsaaMotion0 { vec4 hsaa0[]; };
+layout(std430, set = 0, binding = 6) readonly buffer HsaaMotion1 { vec4 hsaa1[]; };
 
 layout(push_constant) uniform Push {
     uint mode;        // see MODE_*
     uint level;
     uint pass_index;
-    uint src;         // vector slot read
+    uint src;         // vector slot read (or floatBitsToUint(hsaa_block_px) in MODE_SEED_HSAA)
     uint dst;         // vector slot written
-    uint coarse;      // vector slot of the coarser level
+    uint coarse;      // vector slot of the coarser level (or plane_scale in MODE_SEED_HSAA)
     uint temporal;    // vector slot of the temporal candidate, 0xffffffff = none
     uint eyes;
 } pc;
@@ -56,7 +59,11 @@ const uint MODE_PASS = 4u;
 const uint MODE_REFINE = 5u;
 const uint MODE_CONFIDENCE = 6u;
 const uint MODE_MEDIAN = 7u;
+const uint MODE_SEED_HSAA = 8u;
 const uint NONE = 0xffffffffu;
+
+shared uint s_cur_row[8][8];
+shared uint s_warp_row[8][8];
 
 // snail_ssw::UPDATES
 ivec2 update_offset(uint index) {
@@ -132,13 +139,67 @@ float block_cost(uint cur_off, uint prev_off, uint w, uint h, uvec4 win, vec2 v)
     return sum / float((win.z - win.x) * (win.w - win.y));
 }
 
+// Bit-exact integer-displacement fast path (1 SSBO read vs 4 per pixel).
+float block_cost_int(uint cur_off, uint prev_off, uint w, uint h, uvec4 win, ivec2 vi) {
+    uint sum = 0u;
+    int max_x = int(w) - 1;
+    int max_y = int(h) - 1;
+    for (uint y = win.y; y < win.w; y++) {
+        uint cy = uint(clamp(int(y) - vi.y, 0, max_y));
+        uint cur_row = cur_off + y * w;
+        uint prev_row = prev_off + cy * w;
+        for (uint x = win.x; x < win.z; x++) {
+            uint cx = uint(clamp(int(x) - vi.x, 0, max_x));
+            int diff = int(pix[cur_row + x]) - int(pix[prev_row + cx]);
+            sum += uint(abs(diff));
+        }
+    }
+    return float(sum) / float((win.z - win.x) * (win.w - win.y));
+}
+
 vec2 qpel_at_level(ivec2 v, uint level) {
     float d = 4.0 * float(1u << level);
     return vec2(float(v.x) / d, float(v.y) / d);
 }
 
+float block_cost_qpel(uint cur_off, uint prev_off, uint w, uint h, uvec4 win, ivec2 v, uint level) {
+    int unit = 4 * int(1u << level);
+    int mask = unit - 1;
+    if (((v.x | v.y) & mask) == 0) {
+        return block_cost_int(cur_off, prev_off, w, h, win, ivec2(v.x / unit, v.y / unit));
+    }
+    return block_cost(cur_off, prev_off, w, h, win, qpel_at_level(v, level));
+}
+
 uint slot_index(uint slot, uint e, uint block) {
     return (slot * 2u + e) * params.misc.w + block;
+}
+
+// Foveated encoding has no counterpart in the CPU reference; the test is
+// motion::gpu_tests::head_rotation_on_foveated_frames_leaves_no_motion.
+// snail_core::unwarp_axis (encoded to linear) and warp_axis (the inverse),
+// both continued as straight lines past the image edges.
+float unwarp_axis(float e, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return e;
+    }
+    float side = e < center ? -center : 1.0 - center;
+    float v = (e - center) / side;
+    float k = 2.0 - ratio;
+    float u = v > 1.0 ? 1.0 + (v - 1.0) / ratio
+                      : 2.0 * v / (k + sqrt(max(k * k - 4.0 * (k - 1.0) * v, 0.0)));
+    return center + side * u;
+}
+
+float warp_axis(float p, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return p;
+    }
+    float side = p < center ? -center : 1.0 - center;
+    float u = (p - center) / side;
+    float k = 2.0 - ratio;
+    float v = u > 1.0 ? 1.0 + (u - 1.0) * ratio : u * (k - (k - 1.0) * u);
+    return center + side * v;
 }
 
 void prewarp(uint x, uint y, uint e) {
@@ -148,8 +209,10 @@ void prewarp(uint x, uint y, uint e) {
         return;
     }
     EyeParams ep = params.eye[e];
-    float u = (float(x) + 0.5) / float(w);
-    float v = (float(y) + 0.5) / float(h);
+    // The plane holds encoded pixels; the rotation happens between linear
+    // (pinhole) coordinates.
+    float u = unwarp_axis((float(x) + 0.5) / float(w), ep.fov.x, ep.fov.z);
+    float v = unwarp_axis((float(y) + 0.5) / float(h), ep.fov.y, ep.fov.w);
     vec3 r = vec3(
         ep.tan_lrud.x + u * (ep.tan_lrud.y - ep.tan_lrud.x),
         ep.tan_lrud.z - v * (ep.tan_lrud.z - ep.tan_lrud.w),
@@ -166,6 +229,8 @@ void prewarp(uint x, uint y, uint e) {
         float ty = d.y / -d.z;
         float px = (tx - ep.tan_lrud.x) / (ep.tan_lrud.y - ep.tan_lrud.x) * float(w);
         float py = (ep.tan_lrud.z - ty) / (ep.tan_lrud.z - ep.tan_lrud.w) * float(h);
+        px = warp_axis(px / float(w), ep.fov.x, ep.fov.z) * float(w);
+        py = warp_axis(py / float(h), ep.fov.y, ep.fov.w) * float(h);
         if (px >= 0.0 && py >= 0.0 && px <= float(w) && py <= float(h)) {
             valid = 1u;
             value = uint(floor(sample_plane(ep.raw.x, w, h, px, py) + 0.5));
@@ -199,21 +264,34 @@ void downsample(uint x, uint y, uint e) {
     pix[ep.warp_off[l] + y * w + x] = downsample_at(ep.warp_off[l - 1u], sw, sh, x, y);
 }
 
-void rowsum(uint y, uint e) {
+void rowsum_wg(uint y, uint e) {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
     uint w = params.lw.x;
     uint h = params.lh.x;
-    if (y >= h) {
-        return;
-    }
-    EyeParams ep = params.eye[e];
     uint cur = 0u;
     uint warp = 0u;
-    for (uint x = 0u; x < w; x++) {
-        cur += pix[ep.cur_off.x + y * w + x];
-        warp += pix[ep.warp_off.x + y * w + x];
+    if (y < h) {
+        EyeParams ep = params.eye[e];
+        for (uint x = lx; x < w; x += 8u) {
+            cur += pix[ep.cur_off.x + y * w + x];
+            warp += pix[ep.warp_off.x + y * w + x];
+        }
     }
-    sums[ep.raw.z + y] = cur;
-    sums[ep.raw.z + h + y] = warp;
+    s_cur_row[ly][lx] = cur;
+    s_warp_row[ly][lx] = warp;
+    barrier();
+    if (lx == 0u && y < h) {
+        EyeParams ep = params.eye[e];
+        uint total_cur = 0u;
+        uint total_warp = 0u;
+        for (uint k = 0u; k < 8u; k++) {
+            total_cur += s_cur_row[ly][k];
+            total_warp += s_warp_row[ly][k];
+        }
+        sums[ep.raw.z + y] = total_cur;
+        sums[ep.raw.z + h + y] = total_warp;
+    }
 }
 
 void exhaustive(uint bx, uint by, uint e) {
@@ -230,11 +308,14 @@ void exhaustive(uint bx, uint by, uint e) {
     int r = int(params.misc.y);
     int unit = 4 * int(1u << level);
     ivec2 best = ivec2(0);
-    float best_cost = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win, vec2(0.0));
+    float best_cost = block_cost_int(ep.cur_off[level], ep.warp_off[level], w, h, win, ivec2(0));
     for (int dy = -r; dy <= r; dy++) {
         for (int dx = -r; dx <= r; dx++) {
-            float c = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win,
-                vec2(float(dx), float(dy)));
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            float c = block_cost_int(ep.cur_off[level], ep.warp_off[level], w, h, win,
+                ivec2(dx, dy));
             if (c < best_cost) {
                 best = ivec2(dx * unit, dy * unit);
                 best_cost = c;
@@ -244,12 +325,23 @@ void exhaustive(uint bx, uint by, uint e) {
     vecs[slot_index(pc.dst, e, i)] = best;
 }
 
-void try_candidate(inout ivec2 best, inout float best_cost, ivec2 v, float penalty,
-                   uint level, uint e, uvec4 win) {
+void try_candidate(inout ivec2 best, inout float best_cost,
+                   inout ivec2 seen_v[9], inout float seen_p[9], inout uint seen_n,
+                   ivec2 v, float penalty, uint level, uint e, uvec4 win) {
+    for (uint j = 0u; j < seen_n; j++) {
+        if (seen_v[j] == v && seen_p[j] <= penalty) {
+            return;
+        }
+    }
+    if (seen_n < 9u) {
+        seen_v[seen_n] = v;
+        seen_p[seen_n] = penalty;
+        seen_n += 1u;
+    }
     uint w = params.lw[level];
     uint h = params.lh[level];
     EyeParams ep = params.eye[e];
-    float c = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win, qpel_at_level(v, level))
+    float c = block_cost_qpel(ep.cur_off[level], ep.warp_off[level], w, h, win, v, level)
         + penalty;
     if (c < best_cost) {
         best = v;
@@ -274,10 +366,13 @@ void recursive_pass(uint bx, uint by, uint e) {
     float pen_update = params.pen.y;
     ivec2 best = own;
     float best_cost = 3.0e38;
-    try_candidate(best, best_cost, ivec2(0), 0.0, level, e, win);
-    try_candidate(best, best_cost, own, 0.0, level, e, win);
+    ivec2 seen_v[9];
+    float seen_p[9];
+    uint seen_n = 0u;
+    try_candidate(best, best_cost, seen_v, seen_p, seen_n, ivec2(0), 0.0, level, e, win);
+    try_candidate(best, best_cost, seen_v, seen_p, seen_n, own, 0.0, level, e, win);
     ivec2 u = parallel_update(pc.pass_index, level, i, 2u);
-    try_candidate(best, best_cost, own + u * scale, pen_update, level, e, win);
+    try_candidate(best, best_cost, seen_v, seen_p, seen_n, own + u * scale, pen_update, level, e, win);
     // Horizontal (k = 0) then vertical (k = 1) predecessor of this pass.
     for (uint k = 0u; k < 2u; k++) {
         int nx = int(bx);
@@ -291,20 +386,21 @@ void recursive_pass(uint bx, uint by, uint e) {
             continue;
         }
         ivec2 s = vecs[slot_index(pc.src, e, uint(ny) * gw + uint(nx))];
-        try_candidate(best, best_cost, s, 0.0, level, e, win);
+        try_candidate(best, best_cost, seen_v, seen_p, seen_n, s, 0.0, level, e, win);
         ivec2 su = parallel_update(pc.pass_index, level, i, k);
-        try_candidate(best, best_cost, s + su * scale, pen_update, level, e, win);
+        try_candidate(best, best_cost, seen_v, seen_p, seen_n, s + su * scale, pen_update, level, e, win);
     }
-    try_candidate(best, best_cost, vecs[slot_index(pc.coarse, e, i)], pen_predicted, level, e, win);
+    try_candidate(best, best_cost, seen_v, seen_p, seen_n, vecs[slot_index(pc.coarse, e, i)],
+        pen_predicted, level, e, win);
     int cx = int(bx) + (forward ? 1 : -1);
     int cy = int(by) + (forward ? 1 : -1);
     if (cx >= 0 && cy >= 0 && cx < int(gw) && cy < int(gh)) {
         ivec2 c = vecs[slot_index(pc.coarse, e, uint(cy) * gw + uint(cx))];
-        try_candidate(best, best_cost, c, pen_predicted, level, e, win);
+        try_candidate(best, best_cost, seen_v, seen_p, seen_n, c, pen_predicted, level, e, win);
     }
     if (pc.temporal != NONE) {
-        try_candidate(best, best_cost, vecs[slot_index(pc.temporal, e, i)], pen_predicted, level, e,
-            win);
+        try_candidate(best, best_cost, seen_v, seen_p, seen_n, vecs[slot_index(pc.temporal, e, i)],
+            pen_predicted, level, e, win);
     }
     vecs[slot_index(pc.dst, e, i)] = best;
 }
@@ -321,7 +417,7 @@ void refine(uint bx, uint by, uint e) {
         return;
     }
     ivec2 best = own;
-    float best_cost = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(own, 0u));
+    float best_cost = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, own, 0u);
     for (int step = 2; step >= 1; step--) {
         ivec2 center = best;
         for (int dy = -1; dy <= 1; dy++) {
@@ -330,7 +426,7 @@ void refine(uint bx, uint by, uint e) {
                     continue;
                 }
                 ivec2 v = center + ivec2(dx * step, dy * step);
-                float c = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(v, 0u));
+                float c = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, v, 0u);
                 if (c < best_cost) {
                     best = v;
                     best_cost = c;
@@ -339,6 +435,22 @@ void refine(uint bx, uint by, uint e) {
         }
     }
     vecs[slot_index(pc.dst, e, i)] = best;
+}
+
+void seed_hsaa(uint bx, uint by, uint e) {
+    float enc_block = float(params.grid.z * pc.coarse);
+    float enc_x = (float(bx) + 0.5) * enc_block;
+    float enc_y = (float(by) + 0.5) * enc_block;
+    float hsaa_bpx = uintBitsToFloat(pc.src);
+    uint hx = min(uint(floor(enc_x / hsaa_bpx)), pc.level - 1u);
+    uint hy = min(uint(floor(enc_y / hsaa_bpx)), pc.pass_index - 1u);
+    vec4 m = (e == 0u) ? hsaa0[hy * pc.level + hx] : hsaa1[hy * pc.level + hx];
+    ivec2 v = ivec2(0);
+    if (m.z > 0.15 && !isnan(m.x) && !isnan(m.y) && !isinf(m.x) && !isinf(m.y)) {
+        float to_qpel = 4.0 / float(pc.coarse);
+        v = clamp(ivec2(round(m.xy * to_qpel)), ivec2(-512), ivec2(512));
+    }
+    vecs[slot_index(pc.dst, e, by * params.grid.x + bx)] = v;
 }
 
 void confidence(uint bx, uint by, uint e) {
@@ -357,7 +469,7 @@ void confidence(uint bx, uint by, uint e) {
         return;
     }
     ivec2 v = vecs[slot_index(pc.src, e, i)];
-    float residual = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(v, 0u));
+    float residual = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, v, 0u);
     uint invalid_count = 0u;
     int second = 0; // estimate::second_difference, before the mean
     float s = 0.0;
@@ -422,40 +534,46 @@ void median(uint bx, uint by, uint e) {
         vecs[slot_index(pc.dst, e, i)] = own;
         return;
     }
-    ivec2 best = own;
-    int best_sum = 0x7fffffff;
+    ivec2 mv[9];
+    bool mg[9];
+    uint k = 0u;
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
             int ax = int(bx) + dx;
             int ay = int(by) + dy;
-            if (ax < 0 || ay < 0 || ax >= int(gw) || ay >= int(gh)) {
-                continue;
-            }
-            uint a = uint(ay) * gw + uint(ax);
-            if (blk[(e * params.misc.w + a) * 3u] == 0u) {
-                continue;
-            }
-            ivec2 va = vecs[slot_index(pc.src, e, a)];
-            int sum = 0;
-            for (int ey = -1; ey <= 1; ey++) {
-                for (int ex = -1; ex <= 1; ex++) {
-                    int qx = int(bx) + ex;
-                    int qy = int(by) + ey;
-                    if (qx < 0 || qy < 0 || qx >= int(gw) || qy >= int(gh)) {
-                        continue;
-                    }
-                    uint b = uint(qy) * gw + uint(qx);
-                    if (blk[(e * params.misc.w + b) * 3u] == 0u) {
-                        continue;
-                    }
-                    ivec2 vb = vecs[slot_index(pc.src, e, b)];
-                    sum += abs(va.x - vb.x) + abs(va.y - vb.y);
+            if (ax >= 0 && ay >= 0 && ax < int(gw) && ay < int(gh)) {
+                uint a = uint(ay) * gw + uint(ax);
+                if (blk[(e * params.misc.w + a) * 3u] != 0u) {
+                    mv[k] = vecs[slot_index(pc.src, e, a)];
+                    mg[k] = true;
+                } else {
+                    mv[k] = ivec2(0);
+                    mg[k] = false;
                 }
+            } else {
+                mv[k] = ivec2(0);
+                mg[k] = false;
             }
-            if (sum < best_sum) {
-                best = va;
-                best_sum = sum;
+            k += 1u;
+        }
+    }
+    ivec2 best = own;
+    int best_sum = 0x7fffffff;
+    for (uint a = 0u; a < 9u; a++) {
+        if (!mg[a]) {
+            continue;
+        }
+        ivec2 va = mv[a];
+        int sum = 0;
+        for (uint b = 0u; b < 9u; b++) {
+            if (mg[b]) {
+                ivec2 vb = mv[b];
+                sum += abs(va.x - vb.x) + abs(va.y - vb.y);
             }
+        }
+        if (sum < best_sum) {
+            best = va;
+            best_sum = sum;
         }
     }
     vecs[slot_index(pc.dst, e, i)] = best;
@@ -476,9 +594,7 @@ void main() {
         return;
     }
     if (pc.mode == MODE_ROWSUM) {
-        if (id.x == 0u) {
-            rowsum(id.y, e);
-        }
+        rowsum_wg(id.y, e);
         return;
     }
     if (id.x >= params.grid.x || id.y >= params.grid.y) {
@@ -494,5 +610,7 @@ void main() {
         confidence(id.x, id.y, e);
     } else if (pc.mode == MODE_MEDIAN) {
         median(id.x, id.y, e);
+    } else if (pc.mode == MODE_SEED_HSAA) {
+        seed_hsaa(id.x, id.y, e);
     }
 }

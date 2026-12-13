@@ -16,8 +16,8 @@ use snail_protocol::{
     negotiate_version, CapabilityFlags, CodecId, CodecSet, Disconnect, DisconnectReason,
     EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, HapticFeedback, Message,
     PairingResponse, ProtocolVersion, Sequence, ServerHello, StreamId, StreamProtocolConfiguration,
-    StreamStart, StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoPacket,
-    VideoShardPacket, ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES,
+    StreamStart, StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoNack,
+    VideoPacket, VideoShardPacket, ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES,
     MAX_CONTROL_PAYLOAD_BYTES, MAX_RELIABLE_MESSAGE_BYTES, MAX_VIDEO_DATA_BYTES,
     MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME,
     MAX_VIDEO_SHARD_BYTES,
@@ -26,11 +26,12 @@ use snail_runtime::TrackingSink;
 use snail_telemetry::{E2eLatencyHooks, LatencySummary};
 use snail_timing::MonotonicClock;
 use snail_transport::{
-    Channel, ControlReceiveOutcome, ControlSendOutcome, RealtimePacket, ReceiveOutcome,
-    SendOutcome, TcpControlStream, TransportMetrics, UdpTransport,
+    Channel, ControlReceiveOutcome, ControlSendOutcome, RealtimePacket, RealtimeTransport,
+    ReceiveOutcome, SendOutcome, TcpControlStream, TransportMetrics,
 };
 
 use crate::control::{SessionSettings, SettingsReply, SettingsRequest};
+use crate::nack_ring::NackRing;
 use crate::receiver::DatagramOutcome;
 use crate::{
     LiveTrackingSink, LiveVideoMailbox, LiveVideoReport, PairingGate, ReceiverConfig,
@@ -132,6 +133,9 @@ pub const M7_SYNTHETIC_DATAGRAM_BYTES: usize = LAN_DATAGRAM_BYTES;
 const LEGACY_DATAGRAM_BYTES: usize = 1_200;
 /// Bounded wait for SO_SNDBUF space before a fragment is abandoned.
 const LIVE_SEND_BLOCK_BUDGET: Duration = Duration::from_millis(2);
+/// Wired TCP (`adb reverse`) delivers frames reliably in order, so abandoning
+/// mid-frame on brief backpressure guarantees a broken frame and an IDR burst.
+const LIVE_SEND_BLOCK_BUDGET_WIRED: Duration = Duration::from_millis(12);
 const LIVE_SEND_BLOCK_BACKOFF: Duration = Duration::from_micros(50);
 /// A headset KeyframeRequest whose `last_good_frame` predates an IDR sent
 /// within this window was issued before that IDR could arrive (one Wi-Fi RTT
@@ -167,11 +171,37 @@ struct LiveSendOutcome {
 }
 
 const PACING_BATCH_PACKETS: usize = 8;
+/// Precise pacing sleeps only past this wait, and spins the last
+/// [`PACING_SPIN`] of it: a plain sleep overshoots by tens of microseconds.
+const PACING_SLEEP_ABOVE: Duration = Duration::from_micros(150);
+const PACING_SPIN: Duration = Duration::from_micros(80);
+
+/// `SNAILXR_PACER=precise` trades CPU time for even batch spacing.
+fn precise_pacing_enabled() -> bool {
+    static PRECISE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRECISE
+        .get_or_init(|| std::env::var("SNAILXR_PACER").is_ok_and(|value| value.trim() == "precise"))
+}
+
+/// Waits until `target` to within a few microseconds; true when it slept.
+fn wait_precisely(target: Instant) -> bool {
+    let mut slept = false;
+    let remaining = target.saturating_duration_since(Instant::now());
+    if remaining > PACING_SLEEP_ABOVE {
+        std::thread::sleep(remaining - PACING_SPIN);
+        slept = true;
+    }
+    while Instant::now() < target {
+        std::hint::spin_loop();
+    }
+    slept
+}
 
 struct BurstPacer {
     batch_interval: Duration,
     next_batch_at: Instant,
     deadline: TimestampNs,
+    precise: bool,
 }
 
 impl BurstPacer {
@@ -197,6 +227,7 @@ impl BurstPacer {
             batch_interval,
             next_batch_at: Instant::now() + batch_interval,
             deadline,
+            precise: precise_pacing_enabled(),
         })
     }
 
@@ -208,8 +239,9 @@ impl BurstPacer {
             return false;
         }
         let mut slept = false;
-        let now = Instant::now();
-        if let Some(remaining) = self.next_batch_at.checked_duration_since(now) {
+        if self.precise {
+            slept = wait_precisely(self.next_batch_at);
+        } else if let Some(remaining) = self.next_batch_at.checked_duration_since(Instant::now()) {
             if remaining >= Duration::from_micros(50) {
                 std::thread::sleep(remaining);
                 slept = true;
@@ -226,6 +258,16 @@ const LAYER_SEND_DEADLINE_NS: u64 = 250_000_000;
 
 /// `SNAILXR_DESKTOP_LAYER=0` keeps compositing the in-VR desktop into the eyes
 /// (no `DESKTOP_LAYER_V1`), for comparisons.
+/// The newest feedback for the bitrate controller, and whether its session
+/// negotiated fast NACK.
+pub type LinkFeedbackSlot = Arc<Mutex<Option<(VideoFeedback, bool)>>>;
+
+/// Selective retransmission is offered only on request until it has been
+/// measured on a headset.
+fn fast_nack_enabled() -> bool {
+    std::env::var("SNAILXR_FAST_NACK").is_ok_and(|value| value.trim() == "1")
+}
+
 fn desktop_layer_enabled() -> bool {
     std::env::var("SNAILXR_DESKTOP_LAYER").map_or(true, |value| value.trim() != "0")
 }
@@ -575,13 +617,21 @@ pub struct M7SyntheticServer {
     avc_units: Option<snail_codec::AnnexBTable<AVC_DEPENDENT_UNIT_COUNT>>,
     config: SyntheticServerConfig,
     listener: TcpListener,
-    udp: UdpTransport,
+    udp: RealtimeTransport,
     socket_tuning: Option<snail_transport::AppliedSocketTuning>,
     endpoints: SyntheticBoundEndpoints,
     clock: SourceClock,
     session_ids: SessionIdGenerator,
     /// Protocol version negotiated for the session currently being served (RFC-0006).
     session_version: ProtocolVersion,
+    /// Recent eye frames, filled only for sessions with `FAST_NACK_V1`.
+    nack_ring: NackRing,
+    /// Whether the frames of this session are kept in `nack_ring`.
+    keep_for_nack: bool,
+    /// Datagrams sent again after a `VideoNack`, for the session log.
+    nack_resent: u64,
+    /// The running session negotiated `WIRED_TCP_V1`.
+    wired_session: bool,
     /// Headset settings link; `SETTINGS_V1` is advertised only with it.
     settings: Option<SessionSettings>,
     /// Set while a session runs (the LAN beacon reports it as busy).
@@ -675,7 +725,7 @@ struct LiveRun<'a> {
     bridge: RuntimeTrackingBridge,
     controller: Option<Arc<crate::frame_host::DynamicStreamController>>,
     latency: Option<Arc<Mutex<E2eLatencyHooks>>>,
-    link_feedback: Option<Arc<Mutex<Option<VideoFeedback>>>>,
+    link_feedback: Option<LinkFeedbackSlot>,
 }
 
 fn quantiles_to_summary(q: TelemetryQuantiles) -> Option<LatencySummary> {
@@ -774,7 +824,13 @@ impl M7SyntheticServer {
         };
         let listener = TcpListener::bind(config.control_bind)?;
         listener.set_nonblocking(true)?;
-        let udp = UdpTransport::bind(config.realtime_bind, M7_SYNTHETIC_DATAGRAM_BYTES)?;
+        let mut udp = RealtimeTransport::bind(config.realtime_bind, M7_SYNTHETIC_DATAGRAM_BYTES)?;
+        if config.source == VideoSourceProfile::PcvrAvcSbs {
+            // USB through `adb reverse`; Wi-Fi does not depend on it.
+            if let Err(error) = udp.listen_wired() {
+                eprintln!("warning: USB (wired) streaming unavailable: {error}");
+            }
+        }
         let socket_tuning = Some(udp.apply_tuning(snail_transport::SocketTuning::pcvr_server()));
         let endpoints = SyntheticBoundEndpoints {
             control: listener.local_addr()?,
@@ -794,6 +850,10 @@ impl M7SyntheticServer {
             },
             session_ids: SessionIdGenerator::new(),
             session_version: snail_protocol::current_version(),
+            nack_ring: NackRing::default(),
+            keep_for_nack: false,
+            nack_resent: 0,
+            wired_session: false,
             settings: None,
             session_active: None,
             events: crate::events::Events::new(),
@@ -980,7 +1040,7 @@ impl M7SyntheticServer {
         mailbox: LiveVideoMailbox,
         controller: Arc<crate::frame_host::DynamicStreamController>,
         latency: Option<Arc<Mutex<E2eLatencyHooks>>>,
-        link_feedback: Option<Arc<Mutex<Option<VideoFeedback>>>>,
+        link_feedback: Option<LinkFeedbackSlot>,
     ) -> Result<SyntheticServerReport, ServerError> {
         if self.config.source != VideoSourceProfile::PcvrAvcSbs {
             return Err(ServerError::InvalidConfiguration(
@@ -1059,6 +1119,10 @@ impl M7SyntheticServer {
             });
             self.mark_session_active(true, audio_neg, mic_neg);
             let result = self.run_session(session, started, &mut live);
+            self.udp.expect_wired(None);
+            self.wired_session = false;
+            self.keep_for_nack = false;
+            self.nack_ring.clear();
             self.mark_session_active(false, false, false);
             self.events.emit(crate::events::Event::Headset {
                 connected: false,
@@ -1316,7 +1380,7 @@ impl M7SyntheticServer {
         let max_refresh = offered.limits.max_refresh_rate_millihz();
         let (configuration, mut capabilities) = if let Some(ctrl) = controller {
             let cfg = ctrl
-                .preview_for_headset(codec, max_refresh)
+                .preview_for_headset(codec, max_refresh, offered.limits.max_bitrate_bps())
                 .map_err(|_| HandshakeError::Rejected)?
                 .protocol_configuration()
                 .map_err(|_| ServerError::InvalidConfiguration("dynamic initial configuration"))
@@ -1328,6 +1392,11 @@ impl M7SyntheticServer {
                 self.config.source.capabilities(),
             )
         };
+        // Only a control connection from loopback can have come through
+        // `adb reverse`.
+        if controller.is_some() && self.udp.wired_available() && pending.peer.ip().is_loopback() {
+            capabilities.features = capabilities.features.union(CapabilityFlags::WIRED_TCP_V1);
+        }
         if must_pair {
             capabilities.features = capabilities.features.union(CapabilityFlags::PAIRING_V1);
         } else if restricted {
@@ -1484,7 +1553,12 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
-            .union(CapabilityFlags::HAND_TRACKING_V1);
+            .union(CapabilityFlags::HAND_TRACKING_V1)
+            .union(CapabilityFlags::USER_PRESENCE_V1)
+            .union(CapabilityFlags::FOVEATED_ENCODING_V1);
+        if fast_nack_enabled() {
+            features = features.union(CapabilityFlags::FAST_NACK_V1);
+        }
         if self.settings.is_some() {
             features = features.union(CapabilityFlags::SETTINGS_V1);
         }
@@ -1536,6 +1610,25 @@ impl M7SyntheticServer {
     ) -> Result<SyntheticSessionReport, ServerError> {
         let version = session.receiver.version();
         self.session_version = version;
+        self.nack_ring.clear();
+        self.nack_resent = 0;
+        self.wired_session = snail_protocol::capability_negotiated(
+            version,
+            session.receiver.negotiated_features(),
+            CapabilityFlags::WIRED_TCP_V1,
+        );
+        self.udp
+            .expect_wired(self.wired_session.then_some(session.session_id));
+        if self.wired_session {
+            println!("SnailXR USB (wired) session: TCP lanes, no FEC, no packet pacing");
+        }
+        // Nothing is lost on the cable, so there is nothing to keep.
+        self.keep_for_nack = !self.wired_session
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::FAST_NACK_V1,
+            );
         let dynamic_ctrl = live.as_ref().and_then(|run| run.controller.clone());
         let desktop_session = self.desktop.is_some()
             && snail_protocol::capability_negotiated(
@@ -1632,27 +1725,46 @@ impl M7SyntheticServer {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        let (mut active_stream_id, mut active_config_revision, initial_content, initial_config) =
-            if let Some(ctrl) = &dynamic_ctrl {
-                let _ = ctrl.take_pending_stream_start();
-                let active = ctrl.active_config();
-                let content = if desktop_session {
-                    active.content
-                } else {
-                    snail_protocol::StreamContent::Immersive
-                };
-                let config = active.protocol_configuration().map_err(|_| {
-                    ServerError::InvalidConfiguration("dynamic initial configuration")
-                })?;
-                (active.stream_id, active.config_revision, content, config)
+        let (
+            mut active_stream_id,
+            mut active_config_revision,
+            initial_content,
+            initial_config,
+            initial_foveation,
+        ) = if let Some(ctrl) = &dynamic_ctrl {
+            let _ = ctrl.take_pending_stream_start();
+            // Only a headset that can unwarp gets warped frames.
+            ctrl.set_foveation_peer(snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::FOVEATED_ENCODING_V1,
+            ));
+            let active = ctrl.active_config();
+            let content = if desktop_session {
+                active.content
             } else {
-                (
-                    STREAM_ID,
-                    CONFIG_REVISION,
-                    snail_protocol::StreamContent::Immersive,
-                    self.config.source.configuration(),
-                )
+                snail_protocol::StreamContent::Immersive
             };
+            let config = active
+                .protocol_configuration()
+                .map_err(|_| ServerError::InvalidConfiguration("dynamic initial configuration"))?;
+            let foveation = active.foveation;
+            (
+                active.stream_id,
+                active.config_revision,
+                content,
+                config,
+                foveation,
+            )
+        } else {
+            (
+                STREAM_ID,
+                CONFIG_REVISION,
+                snail_protocol::StreamContent::Immersive,
+                self.config.source.configuration(),
+                None,
+            )
+        };
         let mut active_codec = initial_config.codec;
         let mut next_control_sequence = 1_u32;
         let features = session.receiver.negotiated_features();
@@ -1685,6 +1797,7 @@ impl M7SyntheticServer {
                     initial_frame_id: FIRST_FRAME_ID,
                     configuration: initial_config,
                     content: initial_content,
+                    foveation: initial_foveation,
                 }),
             },
             self.config.handshake_timeout,
@@ -1922,6 +2035,7 @@ impl M7SyntheticServer {
                                     initial_frame_id: initial_fid,
                                     configuration: proto,
                                     content: pending_cfg.content,
+                                    foveation: pending_cfg.foveation,
                                 }),
                             },
                             self.config.handshake_timeout,
@@ -2232,7 +2346,15 @@ impl M7SyntheticServer {
                                         .as_ref()
                                         .is_some_and(|desktop| desktop.pointer_active());
                                     if keyboard_session {
-                                        if input_active || !event.pressed {
+                                        if let Some(layout) =
+                                            snail_protocol::HostKeyboardLayout::from_select_code(
+                                                event.key,
+                                            )
+                                        {
+                                            if event.pressed && virtual_keyboard.open() {
+                                                crate::keyboard_layout::apply(layout);
+                                            }
+                                        } else if input_active || !event.pressed {
                                             let _ = virtual_keyboard.key(event.key, event.pressed);
                                         }
                                     } else {
@@ -2625,7 +2747,7 @@ impl M7SyntheticServer {
                                 if let Some(live_run) = live.as_ref() {
                                     if let Some(ref fb_slot) = live_run.link_feedback {
                                         if let Ok(mut guard) = fb_slot.try_lock() {
-                                            *guard = Some(fb);
+                                            *guard = Some((fb, self.keep_for_nack));
                                         }
                                     }
                                 }
@@ -2795,6 +2917,12 @@ impl M7SyntheticServer {
                     }
                 }
 
+                while let Some(nack) = session.receiver.take_video_nack() {
+                    if let Some(peer) = session.receiver.realtime_peer() {
+                        self.resend_for_nack(peer, session.session_id, &nack)?;
+                    }
+                }
+
                 if let Some(run) = live.as_mut() {
                     let latest_tracking = session.receiver.latest();
                     match &mut run.sink {
@@ -2915,7 +3043,8 @@ impl M7SyntheticServer {
                                             version,
                                             session.receiver.negotiated_features(),
                                         )
-                                        .then(|| fec_policy.ratio_permille());
+                                        .then(|| fec_policy.ratio_permille())
+                                        .filter(|_| !self.wired_session);
                                         let outcome = if use_compact_fec {
                                             self.send_live_frame_compact(
                                                 peer,
@@ -3013,7 +3142,8 @@ impl M7SyntheticServer {
                                     version,
                                     session.receiver.negotiated_features(),
                                 )
-                                .then(|| fec_policy.ratio_permille());
+                                .then(|| fec_policy.ratio_permille())
+                                .filter(|_| !self.wired_session);
                                 let stream_id = frame.stream_id;
                                 let outcome = self.send_compact_frame(
                                     peer,
@@ -3024,6 +3154,7 @@ impl M7SyntheticServer {
                                     next_layer_sequence,
                                     deadline,
                                     fec_ratio_permille,
+                                    false,
                                     &|| {
                                         desktop
                                             .layer()
@@ -3088,6 +3219,9 @@ impl M7SyntheticServer {
                     break SessionEndReason::ControlClosed;
                 }
 
+                if self.wired_session && self.udp.wired_failed() {
+                    break SessionEndReason::WiredLinkLost;
+                }
                 if last_valid_peer_activity.elapsed() >= self.config.peer_timeout {
                     let _ = send_stream_stop_once(
                         &mut session.control,
@@ -3126,6 +3260,7 @@ impl M7SyntheticServer {
         if let Some(run) = live.as_ref() {
             run.mailbox.set_ssw_peer(false);
         }
+        eprintln!("snail-server: session ended: {end_reason:?}");
 
         // Backstop: peer disconnect or TCP close before frame budget still tries to flush
         // a StreamStop so Quest releases video leases before session shutdown.
@@ -3142,6 +3277,12 @@ impl M7SyntheticServer {
             );
         }
 
+        if self.keep_for_nack {
+            eprintln!(
+                "snail-server: fast NACK session summary: shards_resent={}",
+                self.nack_resent
+            );
+        }
         if layer_session {
             eprintln!(
                 "snail-server: desktop layer session summary: frames_sent={layer_frames_sent} keyframe_requests={layer_keyframe_requests} mailbox={:?}",
@@ -3542,6 +3683,11 @@ impl M7SyntheticServer {
             features,
             CapabilityFlags::HAND_TRACKING_V1,
         );
+        let foveation_ok = snail_protocol::capability_negotiated(
+            version,
+            features,
+            CapabilityFlags::FOVEATED_ENCODING_V1,
+        );
         let filtered;
         let reply = match reply {
             SettingsReply::Snapshot { revision, settings }
@@ -3552,6 +3698,7 @@ impl M7SyntheticServer {
                     || !body_ok
                     || !tracking_ok
                     || !hand_tracking_ok
+                    || !foveation_ok
                     || !streamers_ok
                     || !av1_supported =>
             {
@@ -3568,6 +3715,7 @@ impl M7SyntheticServer {
                                 && (tracking_ok || !crate::control::is_tracking_setting(d.id))
                                 && (hand_tracking_ok
                                     || !crate::control::is_hand_tracking_setting(d.id))
+                                && (foveation_ok || !crate::control::is_foveation_setting(d.id))
                                 && (streamers_ok || !crate::control::is_streamers_setting(d.id))
                         })
                         .map(|d| {
@@ -3626,13 +3774,20 @@ impl M7SyntheticServer {
             deadline: Some(deadline),
             bytes,
         };
+        let block_budget = if self.wired_session {
+            LIVE_SEND_BLOCK_BUDGET_WIRED
+        } else {
+            LIVE_SEND_BLOCK_BUDGET
+        };
         let mut retries = 0_u64;
         let wait_started = Instant::now();
         loop {
             match self.udp.try_send_to(packet, peer, self.clock.now()?)? {
                 SendOutcome::Sent { .. } => return Ok(LiveDatagramOutcome::Sent { retries }),
                 SendOutcome::WouldBlock => {
-                    if wait_started.elapsed() >= LIVE_SEND_BLOCK_BUDGET {
+                    if (self.wired_session && self.udp.wired_failed())
+                        || wait_started.elapsed() >= block_budget
+                    {
                         return Ok(LiveDatagramOutcome::TimedOut { retries });
                     }
                     retries += 1;
@@ -3641,6 +3796,36 @@ impl M7SyntheticServer {
                 SendOutcome::DroppedExpired => return Ok(LiveDatagramOutcome::Expired { retries }),
             }
         }
+    }
+
+    /// Sends the asked-for shards again, unchanged, if the frame is still held.
+    fn resend_for_nack(
+        &mut self,
+        peer: SocketAddr,
+        session_id: SessionId,
+        nack: &VideoNack,
+    ) -> Result<(), ServerError> {
+        let mut ring = std::mem::take(&mut self.nack_ring);
+        let mut result = Ok(());
+        for shard in ring.answer(nack) {
+            match self.send_live_datagram(
+                peer,
+                session_id,
+                shard.frame_id,
+                shard.sequence,
+                shard.deadline,
+                shard.datagram,
+            ) {
+                Ok(LiveDatagramOutcome::Sent { .. }) => self.nack_resent += 1,
+                Ok(_) => break,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.nack_ring = ring;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3662,7 +3847,9 @@ impl M7SyntheticServer {
         let remaining_ns = deadline
             .as_nanos()
             .saturating_sub(self.clock.now()?.as_nanos());
-        let mut pacer = BurstPacer::new(usize::from(count), remaining_ns, deadline);
+        let mut pacer = (!self.wired_session)
+            .then(|| BurstPacer::new(usize::from(count), remaining_ns, deadline))
+            .flatten();
         let mut sent = 0;
         let mut abandoned = 0;
         let mut would_block_retries = 0;
@@ -3756,6 +3943,7 @@ impl M7SyntheticServer {
             first_sequence,
             deadline,
             fec_ratio_permille,
+            self.keep_for_nack,
             &|| mailbox.can_send(frame),
         )
     }
@@ -3773,8 +3961,12 @@ impl M7SyntheticServer {
         first_sequence: Sequence,
         deadline: TimestampNs,
         fec_ratio_permille: Option<u16>,
+        keep_for_nack: bool,
         can_send: &dyn Fn() -> bool,
     ) -> Result<LiveSendOutcome, ServerError> {
+        if keep_for_nack {
+            self.nack_ring.begin(stream_id, metadata.frame_id, deadline);
+        }
         let mut meta_bytes = [0_u8; FRAME_METADATA_LEN];
         encode_frame_metadata(*metadata, &mut meta_bytes)?;
         let payload_total_len = FRAME_METADATA_LEN.checked_add(bytes.len()).ok_or(
@@ -3809,7 +4001,9 @@ impl M7SyntheticServer {
         let remaining_ns = deadline
             .as_nanos()
             .saturating_sub(self.clock.now()?.as_nanos());
-        let mut pacer = BurstPacer::new(usize::from(total_packets_u16), remaining_ns, deadline);
+        let mut pacer = (!self.wired_session)
+            .then(|| BurstPacer::new(usize::from(total_packets_u16), remaining_ns, deadline))
+            .flatten();
         let mut sent = 0_u64;
         let mut abandoned = 0_u64;
         let mut would_block_retries = 0_u64;
@@ -3873,6 +4067,9 @@ impl M7SyntheticServer {
                 },
                 &mut datagram,
             )?;
+            if keep_for_nack {
+                self.nack_ring.push(seq, &datagram[..encoded_len]);
+            }
             match self.send_live_datagram(
                 peer,
                 session_id,
@@ -4260,6 +4457,14 @@ fn apply_headset(
             f64::from(max_refresh) / 1_000.0,
         );
     }
+    let max_bitrate = accepted.hello.capabilities.limits.max_bitrate_bps();
+    if let Some(bps) = ctrl.negotiate_bitrate_bps(max_bitrate) {
+        eprintln!(
+            "snail-server: stream bitrate set to {} Mbps (headset limit {} Mbps)",
+            bps / 1_000_000,
+            max_bitrate / 1_000_000,
+        );
+    }
     ctrl.set_session_id(accepted.session_id);
 }
 
@@ -4432,7 +4637,7 @@ fn send_disconnect_with_reason(
 
 #[allow(clippy::too_many_arguments)]
 fn send_realtime(
-    udp: &mut UdpTransport,
+    udp: &mut RealtimeTransport,
     peer: SocketAddr,
     version: ProtocolVersion,
     session_id: SessionId,
@@ -4502,6 +4707,7 @@ fn elapsed_ns(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::wait_precisely;
     use snail_protocol::current_version;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
     use std::thread;
@@ -4526,6 +4732,15 @@ mod tests {
 
     fn localhost() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+    }
+
+    #[test]
+    fn precise_wait_reaches_its_target() {
+        for micros in [40, 400] {
+            let target = Instant::now() + Duration::from_micros(micros);
+            wait_precisely(target);
+            assert!(Instant::now() >= target);
+        }
     }
 
     #[test]
@@ -6830,6 +7045,89 @@ mod tests {
             };
             assert_eq!((pkt.parity_shards, pkt.group_size), (0, 0));
             assert!(!pkt.is_parity());
+        }
+    }
+
+    #[test]
+    fn a_frame_crosses_the_wired_lanes_without_touching_udp() {
+        let mut config =
+            SyntheticServerConfig::m7(localhost(), localhost(), Duration::from_secs(1), 4);
+        config.source = super::VideoSourceProfile::PcvrAvcSbs;
+        let mut server = M7SyntheticServer::bind(config).unwrap();
+        let session = SessionId::new(13);
+        server.wired_session = true;
+        server.udp.expect_wired(Some(session));
+        let mut headset =
+            snail_transport::RealtimeTransport::bind(localhost(), M7_SYNTHETIC_DATAGRAM_BYTES)
+                .unwrap();
+        headset
+            .connect_wired(server.endpoints.realtime, session, Duration::from_secs(1))
+            .unwrap();
+        // The lanes are accepted by the session's receive loop.
+        let mut buf = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
+        headset
+            .try_send_to(
+                snail_transport::RealtimePacket {
+                    channel: super::Channel::Tracking,
+                    session_id: session,
+                    sequence: 1,
+                    frame_id: None,
+                    deadline: None,
+                    bytes: b"hello",
+                },
+                server.endpoints.realtime,
+                server.clock.now().unwrap(),
+            )
+            .unwrap();
+        let started = Instant::now();
+        let peer = loop {
+            if let super::ReceiveOutcome::Received { peer, .. } =
+                server.udp.try_receive_from(&mut buf).unwrap()
+            {
+                break peer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
+        };
+
+        let server_now = server.clock.now().unwrap();
+        let mailbox = crate::LiveVideoMailbox::default();
+        assert!(mailbox.activate_spatial_revision(1));
+        let mut frame = crate::live_video::tests::frame(57);
+        frame.bytes = (0..18_000).map(|i| (i % 249) as u8).collect();
+        frame.metadata.source_time = server_now;
+        frame.metadata.flags = FrameFlags::KEYFRAME;
+        let deadline = server_now
+            .checked_add(DurationNs::new(1_000_000_000))
+            .unwrap();
+        let outcome = server
+            .send_live_frame_compact(
+                peer,
+                session,
+                STREAM_ID,
+                &frame,
+                Sequence::new(0),
+                deadline,
+                None,
+                &mailbox,
+            )
+            .unwrap();
+        assert_eq!((outcome.sent, outcome.pacing_sleeps), (14, 0));
+
+        let mut received = 0;
+        while received < outcome.sent {
+            server.udp.try_receive_from(&mut buf).unwrap();
+            let mut datagram = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
+            if let super::ReceiveOutcome::Received { bytes, .. } =
+                headset.try_receive_from(&mut datagram).unwrap()
+            {
+                let env = decode_message(&datagram[..bytes]).unwrap();
+                assert!(matches!(
+                    env.message,
+                    snail_protocol::Message::VideoShard(_)
+                ));
+                received += 1;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
         }
     }
 

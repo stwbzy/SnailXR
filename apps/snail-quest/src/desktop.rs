@@ -67,6 +67,10 @@ struct State {
     pending_buttons: VecDeque<(PointerButtonId, bool)>,
     pending_scroll: [f32; 2],
     pending_keys: VecDeque<(u16, bool)>,
+    /// Layout-select code already requested this session.
+    sent_layout: Option<u16>,
+    /// Layout-select code waiting to be sent, ahead of any queued key.
+    pending_layout: Option<u16>,
 }
 
 /// Shared by the network worker and the menu.
@@ -114,6 +118,8 @@ impl DesktopHandle {
             state.pending_buttons.clear();
             state.pending_scroll = [0.0; 2];
             state.pending_keys.clear();
+            state.sent_layout = None;
+            state.pending_layout = None;
         }
         self.change(|view| {
             view.available = available;
@@ -284,6 +290,29 @@ impl DesktopHandle {
             state.pending_keys.pop_front();
         }
         state.pending_keys.push_back((key, pressed));
+    }
+
+    /// Asks the PC to use `layout` for the virtual keyboard. Queued once per
+    /// session, and again when the layout changes.
+    pub(crate) fn select_keyboard_layout(&self, layout: snail_protocol::HostKeyboardLayout) {
+        let code = layout.select_code();
+        let mut state = self.lock();
+        if !state.keyboard_available || state.sent_layout == Some(code) {
+            return;
+        }
+        state.sent_layout = Some(code);
+        state.pending_layout = Some(code);
+    }
+
+    /// Takes the pending layout-select key code, if any.
+    pub(crate) fn take_layout_select(&self) -> Option<u16> {
+        self.lock().pending_layout.take()
+    }
+
+    /// Makes the next [`Self::select_keyboard_layout`] send again, in case the
+    /// PC desktop reloaded its configuration meanwhile.
+    pub(crate) fn forget_keyboard_layout(&self) {
+        self.lock().sent_layout = None;
     }
 
     /// Takes the next queued key event, if any.

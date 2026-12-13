@@ -88,6 +88,9 @@ pub fn resolve_hsaa_post_sampling(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0.0);
     }
+    if src_w.abs_diff(dst_w) <= 1 && src_h.abs_diff(dst_h) <= 1 {
+        return (0, 0.0);
+    }
     let ratio = (src_w as f32 / dst_w as f32)
         .min(src_h as f32 / dst_h as f32)
         .clamp(0.1, 1.0);
@@ -821,6 +824,18 @@ mod tests {
         assert_eq!(
             resolve_hsaa_post_sampling(Some([320, 358]), [1600, 1792], 45),
             (5, 0.45)
+        );
+        assert_eq!(
+            resolve_hsaa_post_sampling(Some([1600, 1792]), [1600, 1792], 0),
+            (0, 0.0)
+        );
+        assert_eq!(
+            resolve_hsaa_post_sampling(Some([1601, 1791]), [1600, 1792], 0),
+            (0, 0.0)
+        );
+        assert_eq!(
+            resolve_hsaa_post_sampling(Some([1600, 1792]), [1600, 1792], 35),
+            (5, 0.35)
         );
         assert_eq!(resolve_hsaa_post_sampling(None, [1600, 1792], 0), (0, 0.0));
     }

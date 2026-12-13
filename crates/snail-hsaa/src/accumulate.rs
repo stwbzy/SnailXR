@@ -432,8 +432,12 @@ pub fn view_params_with_motion_layout(
     if config.edge_directed {
         flags |= Params::EDGE_DIRECTED;
     }
+    let to_render = ViewMap::new(output_view, render_view).projection();
+    if to_render.is_native_identity() {
+        flags |= Params::NATIVE_1TO1;
+    }
     Ok(Params {
-        to_render: ViewMap::new(output_view, render_view).projection(),
+        to_render,
         to_previous,
         output_width: ok.width as u32,
         output_height: ok.height as u32,
@@ -841,5 +845,36 @@ mod tests {
             perceptual.p99_srgb,
             linear_space.p99_srgb
         );
+    }
+
+    #[test]
+    fn native_1to1_flag_set_only_for_unjittered_native_render() {
+        let out_k = EyeIntrinsics::symmetric(0.5, 1600, 1792);
+        let out_view = EyeView::new(Quat::IDENTITY, out_k);
+        let cfg = HsaaConfig::live_no_jitter();
+
+        let p_native =
+            view_params_with_motion_layout(&cfg, &out_view, &out_view, None, None, false).unwrap();
+        assert_ne!(p_native.flags & Params::NATIVE_1TO1, 0);
+
+        let scaled_view = EyeView::new(Quat::IDENTITY, out_k.scaled_to(1120, 1254));
+        let p_scaled =
+            view_params_with_motion_layout(&cfg, &scaled_view, &out_view, None, None, false)
+                .unwrap();
+        assert_eq!(p_scaled.flags & Params::NATIVE_1TO1, 0);
+
+        let proj_jitter = EyeView::new(
+            Quat::IDENTITY,
+            jitter_tangents(out_k, crate::jitter::Jitter { x: 0.25, y: -0.25 }),
+        );
+        let p_proj =
+            view_params_with_motion_layout(&cfg, &proj_jitter, &out_view, None, None, false)
+                .unwrap();
+        assert_eq!(p_proj.flags & Params::NATIVE_1TO1, 0);
+
+        let rot_jitter = EyeView::new(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.002), out_k);
+        let p_rot = view_params_with_motion_layout(&cfg, &rot_jitter, &out_view, None, None, false)
+            .unwrap();
+        assert_eq!(p_rot.flags & Params::NATIVE_1TO1, 0);
     }
 }

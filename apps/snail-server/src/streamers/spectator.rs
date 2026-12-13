@@ -669,6 +669,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         // 4 s at 90 Hz with a slow head sweep and a little tremor.
         let start = 10_000_000_000_u64;

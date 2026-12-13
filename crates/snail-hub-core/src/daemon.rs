@@ -20,6 +20,9 @@
 //! --events-socket`, F2), read by a thread here; nothing is scraped from the text log. The same
 //! thread asks for the live video numbers, only while a window is looking.
 //!
+//! While the server is wanted, another thread keeps the USB link of a plugged Quest ready
+//! ([`crate::usb`]).
+//!
 //! The daemon never uses `sudo` and opens no network port.
 
 use std::collections::VecDeque;
@@ -46,6 +49,7 @@ use crate::supervisor::{
     standard_specs, Event, LogLine, Policy, RunOptions, State, Stream, Supervisor,
 };
 use crate::system::RealSystem;
+use crate::usb::{self, UsbInfo};
 
 /// Longest request line accepted.
 const MAX_REQUEST: u64 = 512;
@@ -59,6 +63,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const VIDEO_EVERY: Duration = Duration::from_millis(900);
 /// Nobody asked for the status in this long: stop asking the server too.
 const WATCHED_FOR: Duration = Duration::from_secs(4);
+/// How often the USB cable is looked at while waiting for a ready link.
+const USB_EVERY: Duration = Duration::from_secs(2);
+/// Once `adb reverse` is already ready, recheck more gently so we do not poke
+/// `adbd` every 2 s during an active USB stream.
+const USB_READY_EVERY: Duration = Duration::from_secs(6);
 
 // ---------------------------------------------------------------- what the server reports
 
@@ -261,6 +270,8 @@ pub struct DaemonStatus {
     pub desktop: Option<DesktopInfo>,
     /// What is being sent, when the server says so.
     pub video: Option<VideoInfo>,
+    /// A headset on a USB cable.
+    pub usb: Option<UsbInfo>,
     /// Things to fix.
     pub warnings: Vec<Warning>,
     /// Sequence number of the newest log line.
@@ -329,6 +340,10 @@ impl DaemonStatus {
             .video
             .as_ref()
             .map_or_else(|| "null".to_owned(), VideoInfo::to_json);
+        let usb = self
+            .usb
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), UsbInfo::to_json);
         let warnings = self
             .warnings
             .iter()
@@ -345,7 +360,7 @@ impl DaemonStatus {
             "{{\"ok\":true,\"daemon_pid\":{},\"version\":{},\"state\":{},\"reason\":{},\
              \"wanted\":{},\"server_pid\":{},\"capture_pid\":{},\"foreign_server\":{},\
              \"events\":{},\"ready\":{ready},\"headset\":{},\"pairing\":{pairing},\
-             \"outcome\":{outcome},\"desktop\":{desktop},\"video\":{video},\
+             \"outcome\":{outcome},\"desktop\":{desktop},\"video\":{video},\"usb\":{usb},\
              \"warnings\":[{warnings}],\"log_end\":{}}}",
             self.daemon_pid,
             quote(&self.version),
@@ -413,6 +428,7 @@ impl DaemonStatus {
                     .unwrap_or_default(),
             }),
             video: object("video").and_then(VideoInfo::from_status),
+            usb: object("usb").and_then(UsbInfo::from_json),
             warnings: value
                 .get("warnings")
                 .and_then(Value::as_array)
@@ -454,6 +470,9 @@ impl DaemonStatus {
             );
         }
         out += &format!("\nheadset: {}", self.headset.as_deref().unwrap_or("none"));
+        if let Some(usb) = &self.usb {
+            out += &format!("\nusb: {}", usb.summary());
+        }
         if let Some(desktop) = &self.desktop {
             out += &format!(
                 "\ndesktop: {} of {}",
@@ -599,6 +618,44 @@ fn events_feed(path: PathBuf, control: PathBuf, live: Arc<Mutex<Live>>, stop: Ar
     }
 }
 
+/// What the USB thread knows.
+#[derive(Default)]
+struct UsbLink {
+    wanted: AtomicBool,
+    info: Mutex<Option<UsbInfo>>,
+}
+
+fn usb_feed(check: fn() -> Option<UsbInfo>, link: Arc<UsbLink>, stop: Arc<AtomicBool>) {
+    let mut looked: Option<Instant> = None;
+    let mut interval = USB_EVERY;
+    while !stop.load(Ordering::Acquire) {
+        if !link.wanted.load(Ordering::Acquire) {
+            looked = None;
+            interval = USB_EVERY;
+            if let Ok(mut info) = link.info.lock() {
+                *info = None;
+            }
+        } else if looked.is_none_or(|at| at.elapsed() >= interval) {
+            let found = check();
+            looked = Some(Instant::now());
+            interval = if found
+                .as_ref()
+                .is_some_and(|info| info.state == crate::usb::UsbState::Ready)
+            {
+                USB_READY_EVERY
+            } else {
+                USB_EVERY
+            };
+            if let Ok(mut info) = link.info.lock() {
+                *info = found;
+            }
+        }
+        if !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the daemon
 
 /// How the daemon runs.
@@ -617,6 +674,12 @@ pub struct DaemonOptions {
     /// Does another server already listen on the control port? Replaceable so tests never
     /// depend on (or disturb) a real server on this PC.
     pub foreign_check: fn() -> bool,
+    /// Prepares the USB link of a plugged headset. Replaceable so tests never run `adb`.
+    pub usb_check: fn() -> Option<UsbInfo>,
+}
+
+fn real_usb_check() -> Option<UsbInfo> {
+    usb::check(&RealSystem)
 }
 
 fn real_foreign_check() -> bool {
@@ -632,6 +695,7 @@ impl Default for DaemonOptions {
             idle_exit: Some(Duration::from_secs(30 * 60)),
             handle_signals: false,
             foreign_check: real_foreign_check,
+            usb_check: real_usb_check,
         }
     }
 }
@@ -641,6 +705,8 @@ struct Daemon<'a> {
     options: &'a DaemonOptions,
     supervisor: Supervisor,
     live: Arc<Mutex<Live>>,
+    usb: Arc<UsbLink>,
+    usb_noted: Option<UsbInfo>,
     log: VecDeque<LogEntry>,
     next_seq: u64,
     quit: bool,
@@ -699,6 +765,18 @@ impl Daemon<'_> {
                 self.remember(line);
             }
         }
+        self.usb
+            .wanted
+            .store(self.supervisor.wanted(), Ordering::Release);
+        let usb = self.usb.info.lock().ok().and_then(|info| info.clone());
+        if usb != self.usb_noted {
+            if let Some(usb) = &usb {
+                self.note(format!("USB: {}", usb.summary()));
+            } else if self.usb_noted.is_some() && self.supervisor.wanted() {
+                self.note("USB: headset unplugged");
+            }
+            self.usb_noted = usb;
+        }
         // Another server on the control port is only worth a look while ours is not running.
         let ours = self.supervisor.server_pid().is_some();
         if ours {
@@ -748,6 +826,7 @@ impl Daemon<'_> {
             outcome: live.outcome,
             desktop: live.desktop,
             video: live.video,
+            usb: self.usb_noted.clone(),
             warnings: live.warnings,
             log_end: self.next_seq.saturating_sub(1),
         }
@@ -1009,11 +1088,18 @@ pub fn serve(
         );
         std::thread::spawn(move || events_feed(path, control, live, stop))
     };
+    let usb = Arc::new(UsbLink::default());
+    let usb_thread = {
+        let (check, link, stop) = (options.usb_check, usb.clone(), stop_feed.clone());
+        std::thread::spawn(move || usb_feed(check, link, stop))
+    };
     let mut daemon = Daemon {
         paths,
         options,
         supervisor,
         live,
+        usb,
+        usb_noted: None,
         log: VecDeque::new(),
         next_seq: 1,
         quit: false,
@@ -1065,6 +1151,7 @@ pub fn serve(
     }
     stop_feed.store(true, Ordering::Release);
     let _ = feed.join();
+    let _ = usb_thread.join();
     // Remove the socket only when it is still ours.
     if std::fs::metadata(&socket).is_ok_and(|m| m.ino() == inode) {
         let _ = std::fs::remove_file(&socket);
@@ -1373,6 +1460,11 @@ mod tests {
                 ssw_fps: 2.0,
                 ssw_active: true,
                 uptime_s: 2_520,
+            }),
+            usb: Some(UsbInfo {
+                state: crate::usb::UsbState::Ready,
+                model: Some("Quest 3S".into()),
+                speed_mbps: Some(5000),
             }),
             warnings: vec![Warning {
                 code: "c".into(),

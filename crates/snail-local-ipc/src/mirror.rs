@@ -9,7 +9,7 @@
 //! | Offset | Size | Field |
 //! | ---: | ---: | --- |
 //! | 0 | 4 | magic `"SXMR"` |
-//! | 4 | 1 | type (1 hello, 2 config, 3 buffer, 4 frame, 5 release, 6 bye) |
+//! | 4 | 1 | type (1 hello, 2 config, 3 buffer, 4 frame, 5 release, 6 bye, 7 prefs) |
 //! | 5 | 1 | version ([`MIRROR_IPC_VERSION`]) |
 //! | 6 | 2 | reserved, zero |
 //! | 8 | 56 | body of the type, zero padded |
@@ -21,6 +21,10 @@
 //!    sends `Release{slot}` when it no longer reads it. The server never
 //!    writes a slot the client holds.
 //! 4. A new `Config` (with a new generation) replaces the buffers; `Bye` ends.
+//!
+//! `Prefs` (client to server, right after `Hello`, and again when the user
+//! changes them) is only sent to the Spout camera bridge (`spout.sock`); the
+//! headset mirror never receives it and ignores it if it does.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -28,9 +32,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::connect::{
-    accept_seqpacket, bind_seqpacket, connect_seqpacket_timeout, create_sealed_memfd,
-    create_seqpacket_pair, listen_seqpacket, poll_fd_readable, recv_seqpacket_with_fd,
-    send_seqpacket_with_fd, validate_private_parent, verify_same_user,
+    accept_seqpacket, activation_fd, adopt_listening_seqpacket, bind_seqpacket,
+    connect_seqpacket_timeout, create_sealed_memfd, create_seqpacket_pair, listen_seqpacket,
+    poll_fd_readable, recv_seqpacket_with_fd, send_seqpacket_with_fd, validate_private_parent,
+    verify_same_user,
 };
 
 /// Socket file name inside the server's IPC directory.
@@ -57,6 +62,49 @@ pub enum MirrorMode {
     DmaBuf = 1,
     /// Each buffer is a `memfd` with tightly packed RGBA rows.
     Shm = 2,
+}
+
+/// Longest Spout sender name a [`MirrorPrefs`] carries.
+pub const MIRROR_PREFS_SENDER_LEN: usize = 48;
+/// [`MirrorPrefs::flags`]: keep the sender's alpha instead of forcing opaque.
+pub const MIRROR_PREFS_KEEP_ALPHA: u32 = 1 << 0;
+
+/// What the client asks of a Spout bridge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MirrorPrefs {
+    /// Frames per second, 0 for the server's default.
+    pub fps: u32,
+    /// `MIRROR_PREFS_*` bits.
+    pub flags: u32,
+    /// Sender name, NUL padded; all zero picks one automatically.
+    pub sender: [u8; MIRROR_PREFS_SENDER_LEN],
+}
+
+impl MirrorPrefs {
+    /// `None` when `sender` does not fit (or holds a NUL).
+    pub fn new(fps: u32, flags: u32, sender: &str) -> Option<Self> {
+        let bytes = sender.as_bytes();
+        if bytes.len() > MIRROR_PREFS_SENDER_LEN || bytes.contains(&0) {
+            return None;
+        }
+        let mut name = [0_u8; MIRROR_PREFS_SENDER_LEN];
+        name[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            fps,
+            flags,
+            sender: name,
+        })
+    }
+
+    /// The sender name, empty for automatic.
+    pub fn sender_name(&self) -> String {
+        let end = self
+            .sender
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.sender.len());
+        String::from_utf8_lossy(&self.sender[..end]).into_owned()
+    }
 }
 
 /// Why the server ends the connection.
@@ -113,6 +161,7 @@ pub enum MirrorMessage {
     Bye {
         reason: MirrorByeReason,
     },
+    Prefs(MirrorPrefs),
 }
 
 fn put_u32(out: &mut [u8; MIRROR_MSG_LEN], at: usize, value: u32) {
@@ -144,6 +193,7 @@ impl MirrorMessage {
             Self::Frame { .. } => 4,
             Self::Release { .. } => 5,
             Self::Bye { .. } => 6,
+            Self::Prefs(_) => 7,
         }
     }
 
@@ -184,6 +234,11 @@ impl MirrorMessage {
                 put_u64(&mut out, 24, pts_ns);
             }
             Self::Bye { reason } => put_u32(&mut out, 8, reason as u32),
+            Self::Prefs(p) => {
+                put_u32(&mut out, 8, p.fps);
+                put_u32(&mut out, 12, p.flags);
+                out[16..16 + MIRROR_PREFS_SENDER_LEN].copy_from_slice(&p.sender);
+            }
         }
         out
     }
@@ -243,6 +298,13 @@ impl MirrorMessage {
                     _ => return Err(invalid("unknown bye reason")),
                 },
             },
+            7 => Self::Prefs(MirrorPrefs {
+                fps: get_u32(bytes, 8),
+                flags: get_u32(bytes, 12),
+                sender: bytes[16..16 + MIRROR_PREFS_SENDER_LEN]
+                    .try_into()
+                    .expect("in bounds"),
+            }),
             _ => return Err(invalid("unknown mirror message type")),
         })
     }
@@ -263,6 +325,28 @@ impl MirrorListener {
         let fd = bind_seqpacket(path)?;
         listen_seqpacket(&fd, 2)?;
         Ok(Self { fd })
+    }
+
+    /// The listening socket systemd passed to this process (socket
+    /// activation: `LISTEN_PID` is this process, `LISTEN_FDS` at least 1),
+    /// or `None` when it was not started that way. Fails if the inherited
+    /// descriptor is not a listening `SOCK_SEQPACKET` Unix socket.
+    ///
+    /// The variables stay in the environment; children started with a clean
+    /// environment never see them, and their `LISTEN_PID` names this process
+    /// anyway.
+    pub fn from_systemd() -> io::Result<Option<Self>> {
+        let get = |key: &str| std::env::var(key).ok();
+        let Some(raw) = activation_fd(
+            get("LISTEN_PID").as_deref(),
+            get("LISTEN_FDS").as_deref(),
+            std::process::id(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            fd: adopt_listening_seqpacket(raw)?,
+        }))
     }
 
     /// A waiting client from the same user, if any.
@@ -428,6 +512,9 @@ mod tests {
             MirrorMessage::Bye {
                 reason: MirrorByeReason::Busy,
             },
+            MirrorMessage::Prefs(
+                MirrorPrefs::new(30, MIRROR_PREFS_KEEP_ALPHA, "VRCSender1").unwrap(),
+            ),
         ] {
             assert_eq!(MirrorMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -436,6 +523,20 @@ mod tests {
         bad[5] = 9;
         assert!(MirrorMessage::decode(&bad).is_err());
         assert!(MirrorMessage::decode(&bytes[..60]).is_err());
+    }
+
+    #[test]
+    fn prefs_carry_a_short_sender_name() {
+        let prefs = MirrorPrefs::new(60, 0, "VRCSender1").unwrap();
+        let bytes = MirrorMessage::Prefs(prefs).encode();
+        assert_eq!(bytes[4], 7);
+        assert_eq!(&bytes[8..12], &60_u32.to_le_bytes());
+        assert_eq!(&bytes[16..26], b"VRCSender1");
+        assert!(bytes[26..].iter().all(|&b| b == 0));
+        assert_eq!(prefs.sender_name(), "VRCSender1");
+        assert_eq!(MirrorPrefs::new(0, 0, "").unwrap().sender_name(), "");
+        assert!(MirrorPrefs::new(0, 0, &"x".repeat(49)).is_none());
+        assert!(MirrorPrefs::new(0, 0, "a\0b").is_none());
     }
 
     #[test]

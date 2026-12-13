@@ -9,6 +9,7 @@ use crate::autostart::{self, Env};
 use crate::daemon::{self, Client, DaemonOptions};
 use crate::logfile::RotatingLog;
 use crate::net::Ipv4Cidr;
+use crate::obs_plugin::{self, Places};
 use crate::paths::Paths;
 use crate::preflight::{self, Status};
 use crate::scripts::{self, Selection};
@@ -16,6 +17,7 @@ use crate::signal;
 use crate::store::HubConfig;
 use crate::supervisor::{standard_specs, Event, Policy, RunOptions, State, Stream, Supervisor};
 use crate::system::{RealSystem, System};
+use crate::usb;
 
 const USAGE: &str = "\
 snailxr-hub-cli: SnailXR Server without a window
@@ -38,6 +40,13 @@ USAGE:
   snailxr-hub-cli autostart status|enable|disable|fix-conflicts
                                               start the daemon when you log in (nothing starts now;
                                               fix-conflicts turns off snailxr.service of the tarball)
+  snailxr-hub-cli obs status|install|uninstall
+                                              the «SnailXR (VR view)» source in native OBS and/or the
+                                              OBS Flatpak (no root; restart OBS afterwards)
+
+  snailxr-hub-cli usb                         a Quest on a USB cable: forward the server ports with
+                                              `adb reverse` and say what the cable negotiated (the
+                                              daemon does this by itself while the server runs)
 
 The app never runs sudo: `script` only prints text for you to run.
 ";
@@ -66,6 +75,16 @@ fn finish(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         return Err(format!("unexpected argument: {extra}"));
     }
     Ok(())
+}
+
+/// `usb`: prepares the cable once; exit code 1 unless the headset can use it.
+fn usb_command(system: &dyn System, out: &mut dyn Write) -> i32 {
+    let Some(info) = usb::check(system) else {
+        let _ = writeln!(out, "no Quest on a USB cable");
+        return 1;
+    };
+    let _ = writeln!(out, "{}", info.summary());
+    i32::from(info.state != usb::UsbState::Ready)
 }
 
 /// `doctor`: prints the report; exit code 1 when any check fails.
@@ -295,6 +314,31 @@ pub fn autostart_command(
     Ok(0)
 }
 
+/// `obs`: installs, removes or reports the OBS source. `exe` finds the plugin of this release.
+pub fn obs_command(
+    system: &dyn System,
+    paths: &Paths,
+    places: &Places,
+    exe: &std::path::Path,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<i32, String> {
+    let source = obs_plugin::find_source(paths, exe);
+    let source = source.as_deref();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let status = match words.as_slice() {
+        ["status"] => obs_plugin::status(places, source),
+        ["install"] => obs_plugin::install(system, places, source)?,
+        ["uninstall"] => obs_plugin::uninstall(system, places, source)?,
+        _ => {
+            let _ = write!(out, "{USAGE}");
+            return Err("unknown obs command".into());
+        }
+    };
+    let _ = write!(out, "{}", obs_plugin::describe(&status));
+    Ok(0)
+}
+
 /// Entry point of `snailxr-hub-cli`. Returns the process exit code.
 pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -336,9 +380,19 @@ pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write
             finish(&args, out)?;
             run(&paths, &options, Policy::default(), out)
         }
+        "usb" => {
+            finish(&args, out)?;
+            Ok(usb_command(&RealSystem, out))
+        }
         "daemon" => daemon_command(&paths, std::mem::take(&mut args), out),
         "ctl" => ctl_command(&paths, &args, out),
         "autostart" => autostart_command(&RealSystem, &paths, &Env::from_process(), &args, out),
+        "obs" => {
+            let exe =
+                std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+            let places = Places::from_process(&paths);
+            obs_command(&RealSystem, &paths, &places, &exe, &args, out)
+        }
         other => {
             let _ = write!(out, "{USAGE}");
             Err(format!("unknown command: {other}"))

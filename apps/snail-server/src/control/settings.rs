@@ -4,6 +4,7 @@
 //! the wire in v0.7 (`SettingsSnapshot` / `SettingsUpdate`), so a key that is
 //! retired keeps its number reserved.
 
+use snail_core::FoveationPreset;
 use snail_gpu::ResampleQuality;
 
 use crate::ssw_send::{
@@ -103,11 +104,14 @@ pub enum SettingKey {
     /// Forward optical hand tracking (XR_EXT_hand_tracking) into SteamVR, on
     /// by default.
     HandTracking = 43,
+    /// Foveated encoding preset (NQ-4). Listed only to
+    /// `FOVEATED_ENCODING_V1` sessions.
+    FoveatedEncoding = 44,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -148,6 +152,7 @@ impl SettingKey {
         Self::SleepScalePercent,
         Self::SleepFpsCap,
         Self::HandTracking,
+        Self::FoveatedEncoding,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -210,6 +215,7 @@ impl SettingKey {
             Self::SleepScalePercent => "sleep_scale",
             Self::SleepFpsCap => "sleep_fps_cap",
             Self::HandTracking => "hand_tracking",
+            Self::FoveatedEncoding => "foveated_encoding",
         }
     }
 
@@ -257,9 +263,11 @@ impl SettingKey {
             | Self::SleepScalePercent
             | Self::SleepFpsCap
             | Self::HandTracking => ApplyClass::Live,
-            Self::EyeWidth | Self::EyeHeight | Self::RefreshHz | Self::Codec => {
-                ApplyClass::RestartsStream
-            }
+            Self::EyeWidth
+            | Self::EyeHeight
+            | Self::RefreshHz
+            | Self::Codec
+            | Self::FoveatedEncoding => ApplyClass::RestartsStream,
         }
     }
 }
@@ -489,7 +497,7 @@ pub const BODY_STEP_LENGTH_PERCENT_MAX: u32 = 150;
 /// Setting 28 choices, in wire order.
 pub const BODY_SIT_MODE_OPTIONS: &[&str] = &["auto", "sitting", "standing"];
 /// Setting 38 choices, in wire order ([`crate::body_source::BodySource`]).
-pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr"];
+pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr", "standable"];
 /// Setting 30 choices: the clip window in seconds.
 pub const CLIP_SECONDS_NAMES: &[&str] = &[
     "10", "15", "20", "30", "45", "60", "90", "120", "180", "240", "300",
@@ -504,6 +512,7 @@ pub const SPECTATOR_VIEW_OPTIONS: &[&str] = &["16:9", "eye"];
 pub const CLIP_CODEC_OPTIONS: &[&str] = &["h264", "hevc", "av1"];
 
 /// Resampling choices, in wire order.
+pub const FOVEATION_OPTIONS: &[&str] = &["off", "subtle", "balanced", "aggressive"];
 pub const RESAMPLE_OPTIONS: &[&str] = &["lanczos", "bilinear-cas", "bilinear", "sgsr", "hsaa"];
 
 /// Parses a `--resample` / `resample` / `server.conf` filter name.
@@ -545,7 +554,9 @@ pub const fn resample_name(quality: ResampleQuality) -> &'static str {
 }
 
 pub const BITRATE_KBPS_MIN: u32 = 1_000;
-pub const BITRATE_KBPS_MAX: u32 = 100_000;
+/// The top of the range only reaches a headset on the USB cable: over Wi-Fi it
+/// advertises 250 Mbps and the stream is limited to that.
+pub const BITRATE_KBPS_MAX: u32 = 500_000;
 pub const EYE_EXTENT_MIN: u32 = 256;
 pub const EYE_EXTENT_MAX: u32 = 2_560;
 pub const REFRESH_HZ_MIN: u32 = 60;
@@ -638,6 +649,7 @@ pub struct ServerSettings {
     pub sleep_fps_cap: u16,
     /// Forward optical hand tracking into SteamVR (setting 43), on by default.
     pub hand_tracking: bool,
+    pub foveated_encoding: FoveationPreset,
 }
 
 impl Default for ServerSettings {
@@ -679,6 +691,7 @@ impl Default for ServerSettings {
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
             hand_tracking: true,
+            foveated_encoding: FoveationPreset::Off,
         }
     }
 }
@@ -803,6 +816,7 @@ impl ServerSettings {
             SettingKey::SleepScalePercent => SettingValue::U32(u32::from(self.sleep_scale_percent)),
             SettingKey::SleepFpsCap => SettingValue::U32(u32::from(self.sleep_fps_cap)),
             SettingKey::HandTracking => SettingValue::Bool(self.hand_tracking),
+            SettingKey::FoveatedEncoding => SettingValue::Choice(self.foveated_encoding.index()),
         }
     }
 
@@ -838,6 +852,9 @@ impl ServerSettings {
             | SettingKey::ControllerSafeguards
             | SettingKey::BodyAutoReal
             | SettingKey::HandTracking => SettingRange::Bool,
+            SettingKey::FoveatedEncoding => SettingRange::Choice {
+                options: FOVEATION_OPTIONS,
+            },
             SettingKey::BodySource => SettingRange::Choice {
                 options: BODY_SOURCE_OPTIONS,
             },
@@ -1070,6 +1087,11 @@ impl ServerSettings {
             (SettingKey::HandTracking, SettingValue::Bool(value)) => {
                 self.hand_tracking = value;
             }
+            (SettingKey::FoveatedEncoding, SettingValue::Choice(index)) => {
+                if let Some(preset) = FoveationPreset::from_index(index) {
+                    self.foveated_encoding = preset;
+                }
+            }
             _ => {}
         }
     }
@@ -1167,6 +1189,7 @@ impl ServerSettings {
                 fps => format!("{fps} fps"),
             },
             SettingKey::HandTracking => on_off(self.hand_tracking).to_owned(),
+            SettingKey::FoveatedEncoding => self.foveated_encoding.name().to_owned(),
         }
     }
 }
@@ -1224,7 +1247,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=44).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1242,7 +1265,12 @@ mod tests {
         assert_eq!(SettingKey::from_id(41), Some(SettingKey::SleepScalePercent));
         assert_eq!(SettingKey::from_id(42), Some(SettingKey::SleepFpsCap));
         assert_eq!(SettingKey::from_id(43), Some(SettingKey::HandTracking));
-        assert_eq!(SettingKey::from_id(44), None);
+        assert_eq!(SettingKey::from_id(44), Some(SettingKey::FoveatedEncoding));
+        assert!(FOVEATION_OPTIONS
+            .iter()
+            .zip(FoveationPreset::ALL)
+            .all(|(option, preset)| *option == preset.name()));
+        assert_eq!(SettingKey::from_id(45), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -1351,7 +1379,7 @@ mod tests {
             Err(RejectReason::WrongKind)
         );
         assert_eq!(
-            check(SettingKey::BitrateKbps, SettingValue::U32(100_001)),
+            check(SettingKey::BitrateKbps, SettingValue::U32(500_001)),
             Err(RejectReason::OutOfRange)
         );
         assert_eq!(

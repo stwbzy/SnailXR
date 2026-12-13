@@ -2,7 +2,7 @@
 //! it to `crates/snail-gpu/assets/hsaa.spv`, or to the path given as the
 //! first argument. Run through `tools/compile_hsaa_shader.sh`.
 
-use spirv_builder::{ModuleResult, SpirvBuilder};
+use spirv_builder::{Capability, ModuleResult, SpirvBuilder};
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13,6 +13,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| here.join("../../crates/snail-gpu/assets/hsaa.spv"));
     let result = SpirvBuilder::new(here.join("shader"), "spirv-unknown-vulkan1.1")
         .release(true)
+        // `r8`/`rg8` storage images, as the compositor's NV12 shader declares.
+        .capability(Capability::StorageImageExtendedFormats)
         .build()?;
     let ModuleResult::SingleModule(spv) = result.module else {
         return Err("expected a single SPIR-V module".into());

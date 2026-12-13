@@ -15,7 +15,7 @@ use crate::ssw_send::{LiveMotionField, SswMode, SSW_BUDGET_KBPS_DEFAULT};
 use snail_runtime::{CalibrationPolicy, RuntimeTracking};
 
 /// Bounded access-unit size ceiling admitted by the live PCVR video mailbox and UDP sender.
-pub(crate) const MAX_LIVE_FRAME_BYTES: usize = 1_024 * 1_024;
+pub(crate) const MAX_LIVE_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
 
 /// Pixels and the exact raw tracking sample used to render them, not the latest
 /// tracking sample at encoder completion. Carries IDR or single-reference P access units.
@@ -28,6 +28,13 @@ pub struct LiveEncodedFrame {
     pub metadata: FrameMetadata,
     pub render_tracking: RuntimeTracking,
     pub bytes: Vec<u8>,
+}
+
+/// Sent, replaced or dropped frames all hand their buffer back to the encoder.
+impl Drop for LiveEncodedFrame {
+    fn drop(&mut self) {
+        snail_gpu::recycle_bitstream(std::mem::take(&mut self.bytes));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

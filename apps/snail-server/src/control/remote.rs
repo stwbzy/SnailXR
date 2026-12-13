@@ -401,6 +401,12 @@ pub fn is_hand_tracking_setting(id: wire::SettingId) -> bool {
     id == wire::SettingId::HAND_TRACKING
 }
 
+/// Setting 44 (foveated encoding): listed only to sessions that negotiated
+/// `FOVEATED_ENCODING_V1`.
+pub fn is_foveation_setting(id: wire::SettingId) -> bool {
+    id == wire::SettingId::FOVEATED_ENCODING
+}
+
 /// Every snapshot entry as a wire descriptor.
 pub fn snapshot_to_wire(snapshot: &SettingsSnapshot) -> Vec<wire::SettingDescriptor> {
     snapshot
@@ -633,6 +639,10 @@ mod tests {
             ),
             (SettingKey::SleepFpsCap, wire::SettingId::SLEEP_FPS_CAP),
             (SettingKey::HandTracking, wire::SettingId::HAND_TRACKING),
+            (
+                SettingKey::FoveatedEncoding,
+                wire::SettingId::FOVEATED_ENCODING,
+            ),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());
         for (key, wire_id) in registry {
@@ -723,7 +733,7 @@ mod tests {
             value: wire::SettingValue::U32(20_000),
             range: wire::SettingRange::U32 {
                 minimum: 1_000,
-                maximum: 100_000,
+                maximum: 500_000,
                 step: 1_000,
             },
             apply: wire::SettingApply::Live,

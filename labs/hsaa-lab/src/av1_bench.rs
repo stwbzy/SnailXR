@@ -1099,12 +1099,14 @@ pub fn run_bench(args: &BenchArgs) -> Result<(), String> {
                     deadline_missed: false,
                     jitter_mode: jmode_l,
                     jitter_data: jdata_l,
+                    color_space: snail_local_ipc::ColorSpace::Auto,
                 };
                 let sub_r = SubmitEyeMsg {
                     eye: 1,
                     image_id: r_id,
                     jitter_mode: jmode_r,
                     jitter_data: jdata_r,
+                    color_space: snail_local_ipc::ColorSpace::Auto,
                     ..sub_l
                 };
                 let mut params = CompositorRenderParams {
@@ -1504,6 +1506,7 @@ mod tests {
                 deadline_missed: false,
                 jitter_mode: JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let sub_r = SubmitEyeMsg {
                 eye: 1,

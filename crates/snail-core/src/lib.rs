@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod config;
+mod foveation;
 mod ids;
 mod optics;
 mod pose;
@@ -8,6 +9,10 @@ mod time;
 mod tracking;
 
 pub use config::{Capabilities, ConfigurationError, StreamConfiguration};
+pub use foveation::{
+    unwarp_axis, warp_axis, FoveationParams, FoveationPreset, FOVEATION_CENTER_RANGE,
+    FOVEATION_CURVE_V1, FOVEATION_RATIO_RANGE,
+};
 pub use ids::{ControllerId, FrameId, SessionId};
 pub use optics::HeadsetOptics;
 pub use pose::Pose;

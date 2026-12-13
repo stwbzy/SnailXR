@@ -78,13 +78,15 @@ pub enum BodyAction {
 pub const COMMAND_HELP: &str = "\
 commands:
   r <w> <h> [hz] [bps]      resize the stream per eye (new StreamStart + IDR)
-  bitrate <mbps>            target bitrate, 1..100 (ABR steps down from it)
+  bitrate <mbps>            target bitrate, 1..500 (over 250 only on USB)
   abr on|off                adaptive bitrate
   scale <pct>               manual render scale, 20..150 (turns Auto-DRS off)
   drs on|off                automatic render scale
   drs <min%> <max%>         Auto-DRS bounds, 20..150
   resample lanczos|bilinear-cas|bilinear|sgsr|hsaa
+  set foveated_encoding off|subtle|balanced|aggressive
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
+  hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)
   codec auto|avc|hevc       used the next time the server starts
   set <name> <value>        any setting by its server.conf name
   settings [--json]         list settings, ranges and how they apply (--json: one JSON line)
@@ -237,6 +239,13 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
         }
+        // Same switch under the name of the `server.conf` key.
+        ("hsaa_jitter", ["on"]) => Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+            JitterMode::Projection,
+        )))),
+        ("hsaa_jitter", ["off"]) => Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+            JitterMode::Off,
+        )))),
         ("jitter", [mode]) => {
             let parsed = JitterMode::parse(mode).ok_or_else(|| {
                 format!("jitter: invalid mode '{mode}' (expected off, projection, or rotation)")
@@ -315,6 +324,7 @@ fn invalid(key: SettingKey, text: &str) -> String {
         SettingKey::ClipCodec => super::settings::CLIP_CODEC_OPTIONS.join(", "),
         SettingKey::Codec => CodecPreference::OPTIONS.join(", "),
         SettingKey::Resample => RESAMPLE_OPTIONS.join(", "),
+        SettingKey::FoveatedEncoding => super::settings::FOVEATION_OPTIONS.join(", "),
         SettingKey::BodyTracking => BODY_TRACKING_OPTIONS.join(", "),
         SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS.join(", "),
         SettingKey::BodyHeightCm => "0 (from calibration) or 120..220 cm".to_owned(),
@@ -443,6 +453,7 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             .parse()
             .ok()
             .map(SettingValue::U32),
+        SettingKey::FoveatedEncoding => choice(super::settings::FOVEATION_OPTIONS, text),
         SettingKey::SswEstimator => SswEstimator::OPTIONS
             .iter()
             .position(|name| *name == text)
@@ -507,7 +518,8 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::ControllerSafeguards
         | SettingKey::BodySource
         | SettingKey::BodyAutoReal
-        | SettingKey::HandTracking => settings.display(key),
+        | SettingKey::HandTracking
+        | SettingKey::FoveatedEncoding => settings.display(key),
     }
 }
 
@@ -785,6 +797,18 @@ mod tests {
             parse_command("jitter rotation"),
             Ok(Some(ControlCommand::Jitter(JitterAction::Set(
                 JitterMode::Rotation
+            ))))
+        );
+        assert_eq!(
+            parse_command("hsaa_jitter on"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+                JitterMode::Projection
+            ))))
+        );
+        assert_eq!(
+            parse_command("hsaa_jitter off"),
+            Ok(Some(ControlCommand::Jitter(JitterAction::Set(
+                JitterMode::Off
             ))))
         );
         assert_eq!(

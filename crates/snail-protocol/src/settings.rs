@@ -135,6 +135,9 @@ impl SettingId {
     /// Only listed after negotiating `HAND_TRACKING_V1` (`v0.18`). Controlled on
     /// the PC (`snail-server` / `snailxr-hub`), synced to the headset.
     pub const HAND_TRACKING: Self = Self(43);
+    /// Foveated encoding preset: 0 off, 1 subtle, 2 balanced, 3 aggressive.
+    /// Only listed after negotiating `FOVEATED_ENCODING_V1` (`v0.20`).
+    pub const FOVEATED_ENCODING: Self = Self(44);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -201,7 +204,7 @@ pub const BODY_STEP_LENGTH_RANGE: SettingRange = SettingRange::U32 {
 pub const BODY_SIT_MODE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
 
 /// Advertised range of [`SettingId::BODY_SOURCE`].
-pub const BODY_SOURCE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
+pub const BODY_SOURCE_RANGE: SettingRange = SettingRange::Enum { options: 4 };
 
 /// Wire type of a setting value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

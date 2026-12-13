@@ -176,6 +176,8 @@ pub struct MotionFrame {
     pub grid_h: u32,
     pub l0_scale: f32,
     pub flags: u32,
+    pub source_inv_w: f32,
+    pub source_inv_h: f32,
 }
 
 impl MotionFrame {

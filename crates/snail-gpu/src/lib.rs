@@ -3,6 +3,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("snail-gpu currently supports Linux hosts only");
 
+mod bitstream_pool;
 mod capture;
 mod device;
 pub mod dmabuf;
@@ -31,18 +32,19 @@ pub use sampling::{
     SamplingError, SamplingStats,
 };
 pub use vaapi_encoder::{
-    supports_vaapi_codec, VaapiCodec, VaapiDmaBufEncoder, VaapiSurfaceDescriptor,
+    supports_vaapi_codec, VaapiCodec, VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning,
 };
 
 mod staging;
 
+pub use bitstream_pool::recycle_bitstream;
 pub use capture::{CapturePool, CaptureReport, CapturedEye, SubmitResult};
 pub use device::{scanout_vk_format, select_hardware, GpuDevice, GpuError, GpuImage};
 pub use encoder::{
     encode_finite_avc, verify_avc_bt709_vui, verify_finite_avc_decode, EncodedAccessUnit,
     EncoderFrame, EncoderReport, HardwareAvcBackend,
 };
-pub use hsaa::{GpuHsaa, GpuHsaaOutput, GpuHsaaTiming};
+pub use hsaa::{GpuHsaa, GpuHsaaOutput, GpuHsaaTiming, HsaaMotionSeed};
 pub use live_encoder::{StreamingAvcEncoder, StreamingEncoderReport};
 pub use motion::{GpuMotionEstimator, GpuMotionTiming};
 pub use scene::{CalibrationScene, SceneEye};

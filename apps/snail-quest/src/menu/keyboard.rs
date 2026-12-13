@@ -1,10 +1,10 @@
-//! Full US QWERTY virtual keyboard (`KEYBOARD_V1`, RFC-0009), supporting
+//! Full QWERTY (US, Spain, Latin America) virtual keyboard (`KEYBOARD_V1`, RFC-0009), supporting
 //! simultaneous two-handed typing (PR #68) and a collapsed liquid bubble
 //! painter (PR #67).
 //!
 //! Renders to a 1440×544 `snail_ui::Canvas` (and 448×160 centered orb→pill bubble
 //! canvas) on the menu background thread and hit-tests laser rays on the XR
-//! thread. Modifiers (`Shift`, `Ctrl`, `Alt`, `Win`) are sticky one-shot toggles
+//! thread. Modifiers (`Shift`, `Ctrl`, `Alt`, snail/Super) are sticky one-shot toggles
 //! shared between both hands so shortcuts (`Ctrl+C`, `Alt+Tab`, capitals) work
 //! smoothly with one or two controllers.
 
@@ -30,8 +30,10 @@ pub(crate) const KEYBOARD_BUBBLE_ORB_PX: f32 = 132.0;
 /// Hovered pill width and height in texture pixels.
 pub(crate) const KEYBOARD_BUBBLE_PILL_W_PX: f32 = 396.0;
 pub(crate) const KEYBOARD_BUBBLE_PILL_H_PX: f32 = 118.0;
-/// Quantized morph steps between orb (`0`) and pill (`12`).
-pub(crate) const KEYBOARD_BUBBLE_MORPH_STEPS: u8 = 12;
+/// Quantized morph steps between orb (`0`) and pill (`96`): fine enough that
+/// the texture repainted every display frame never shows a visible step (12
+/// steps played back as ~15 distinct images over the 0.5 s spring).
+pub(crate) const KEYBOARD_BUBBLE_MORPH_STEPS: u8 = 96;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum KeyboardMode {
@@ -117,6 +119,7 @@ pub(crate) const KEY_F7: u16 = 65;
 pub(crate) const KEY_F8: u16 = 66;
 pub(crate) const KEY_F9: u16 = 67;
 pub(crate) const KEY_F10: u16 = 68;
+pub(crate) const KEY_102ND: u16 = 86;
 pub(crate) const KEY_F11: u16 = 87;
 pub(crate) const KEY_F12: u16 = 88;
 pub(crate) const KEY_RIGHTCTRL: u16 = 97;
@@ -138,6 +141,8 @@ pub(crate) const MOD_SHIFT: u8 = 1 << 0;
 pub(crate) const MOD_CTRL: u8 = 1 << 1;
 pub(crate) const MOD_ALT: u8 = 1 << 2;
 pub(crate) const MOD_META: u8 = 1 << 3;
+/// Painter-only flag: the latched `Alt` is the right one on a layout with AltGr.
+pub(crate) const MOD_ALTGR: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyKind {
@@ -362,7 +367,9 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
             key(6.25, "Space", "Space", KEY_SPACE),
             modifier(1.25, "Alt", KEY_RIGHTALT, MOD_ALT),
             modifier(1.25, "Ctrl", KEY_RIGHTCTRL, MOD_CTRL),
-            gap(2.5),
+            gap(0.25),
+            key(1.25, "<", ">", KEY_102ND),
+            gap(1.0),
             gap(0.5),
             key(1.0, "<", "<", KEY_LEFT),
             key(1.0, "v", "v", KEY_DOWN),
@@ -452,28 +459,108 @@ fn top_bar_hit_test(pixel: [f32; 2], mode: KeyboardMode) -> Option<KeyboardTopAc
         .map(|(_, action)| action)
 }
 
+/// What a Spanish layout types on `code`: `[plain, Shift, AltGr]`, with `""`
+/// for no AltGr symbol. Mirrors the XKB `es` and `latam` symbol tables.
+fn spanish_symbols(layout: KeyboardLayout, code: u16) -> Option<[&'static str; 3]> {
+    let latam = match layout {
+        KeyboardLayout::En => return None,
+        KeyboardLayout::Es => false,
+        KeyboardLayout::Latam => true,
+    };
+    let pick = |es: [&'static str; 3], la: [&'static str; 3]| if latam { la } else { es };
+    Some(match code {
+        KEY_GRAVE => pick(["º", "ª", "\\"], ["|", "°", "¬"]),
+        KEY_1 => ["1", "!", "|"],
+        KEY_2 => ["2", "\"", "@"],
+        KEY_3 => pick(["3", "·", "#"], ["3", "#", "·"]),
+        KEY_4 => ["4", "$", "~"],
+        KEY_5 => ["5", "%", "½"],
+        KEY_6 => ["6", "&", "¬"],
+        KEY_7 => ["7", "/", "{"],
+        KEY_8 => ["8", "(", "["],
+        KEY_9 => ["9", ")", "]"],
+        KEY_0 => ["0", "=", "}"],
+        KEY_MINUS => ["'", "?", "\\"],
+        KEY_EQUAL => pick(["¡", "¿", ""], ["¿", "¡", ""]),
+        KEY_Q => ["q", "Q", "@"],
+        KEY_E => ["e", "E", "€"],
+        KEY_LEFTBRACE => pick(["`", "^", "["], ["´", "¨", "¨"]),
+        KEY_RIGHTBRACE => pick(["+", "*", "]"], ["+", "*", "~"]),
+        KEY_SEMICOLON => ["ñ", "Ñ", "~"],
+        KEY_APOSTROPHE => pick(["´", "¨", "{"], ["{", "[", "^"]),
+        KEY_BACKSLASH => pick(["ç", "Ç", "}"], ["}", "]", "`"]),
+        KEY_102ND => pick(["<", ">", "|"], ["<", ">", "\\"]),
+        KEY_COMMA => [",", ";", ""],
+        KEY_DOT => [".", ":", ""],
+        KEY_SLASH => ["-", "_", ""],
+        _ => return None,
+    })
+}
+
+/// Whether the key waits for the next letter to put an accent on it.
+fn is_dead_key(layout: KeyboardLayout, code: u16, altgr: bool) -> bool {
+    match layout {
+        KeyboardLayout::En => false,
+        KeyboardLayout::Es => !altgr && matches!(code, KEY_LEFTBRACE | KEY_APOSTROPHE),
+        KeyboardLayout::Latam => {
+            code == KEY_LEFTBRACE || (altgr && matches!(code, KEY_APOSTROPHE | KEY_BACKSLASH))
+        }
+    }
+}
+
+/// `accent` applied to `letter`, when that pair exists.
+fn compose(accent: &str, letter: &str) -> Option<&'static str> {
+    const LETTERS: &str = "aeiouAEIOU";
+    let accented: [&'static str; 10] = match accent {
+        "´" => ["á", "é", "í", "ó", "ú", "Á", "É", "Í", "Ó", "Ú"],
+        "¨" => ["ä", "ë", "ï", "ö", "ü", "Ä", "Ë", "Ï", "Ö", "Ü"],
+        "`" => ["à", "è", "ì", "ò", "ù", "À", "È", "Ì", "Ò", "Ù"],
+        "^" => ["â", "ê", "î", "ô", "û", "Â", "Ê", "Î", "Ô", "Û"],
+        _ => return None,
+    };
+    let mut chars = letter.chars();
+    let (first, None) = (chars.next()?, chars.next()) else {
+        return None;
+    };
+    LETTERS.find(first).map(|index| accented[index])
+}
+
 fn localized_labels(
     spec: &KeySpec,
     layout: KeyboardLayout,
     shift_active: bool,
     letters_upper: bool,
+    altgr: bool,
 ) -> &'static str {
-    if layout == KeyboardLayout::Es {
-        if let KeyKind::Normal(code) = spec.kind {
-            match code {
-                KEY_SEMICOLON => return if letters_upper { "Ñ" } else { "ñ" },
-                KEY_MINUS => return if shift_active { "?" } else { "'" },
-                KEY_EQUAL => return if shift_active { "¿" } else { "¡" },
-                KEY_SLASH => return if shift_active { "_" } else { "-" },
-                KEY_2 => return if shift_active { "\"" } else { "2" },
-                KEY_6 => return if shift_active { "&" } else { "6" },
-                KEY_7 => return if shift_active { "/" } else { "7" },
-                KEY_8 => return if shift_active { "(" } else { "8" },
-                KEY_9 => return if shift_active { ")" } else { "9" },
-                KEY_0 => return if shift_active { "=" } else { "0" },
-                _ => {}
+    if let KeyKind::Normal(code) = spec.kind {
+        if let Some([plain, shifted, third]) = spanish_symbols(layout, code) {
+            if altgr && !third.is_empty() {
+                return third;
             }
+            // Letters follow Caps Lock, symbols only Shift.
+            let upper = if spec.is_letter || code == KEY_SEMICOLON {
+                letters_upper
+            } else {
+                shift_active
+            };
+            return match (upper, code) {
+                // Caps Lock also raises ç.
+                (false, KEY_BACKSLASH) if letters_upper && plain == "ç" => shifted,
+                (true, _) => shifted,
+                (false, _) => plain,
+            };
         }
+    }
+    if layout != KeyboardLayout::En
+        && matches!(
+            spec.kind,
+            KeyKind::StickyModifier {
+                code: KEY_RIGHTALT,
+                ..
+            }
+        )
+    {
+        return "AltGr";
     }
     if spec.is_letter {
         if letters_upper {
@@ -493,6 +580,7 @@ fn chatbox_char_for_key(
     layout: KeyboardLayout,
     shift_active: bool,
     letters_upper: bool,
+    altgr: bool,
 ) -> Option<&'static str> {
     let KeyKind::Normal(code) = spec.kind else {
         return None;
@@ -502,16 +590,16 @@ fn chatbox_char_for_key(
         KEY_TAB => Some("  "),
         KEY_A | KEY_B | KEY_C | KEY_D | KEY_E | KEY_F | KEY_G | KEY_H | KEY_I | KEY_J | KEY_K
         | KEY_L | KEY_M | KEY_N | KEY_O | KEY_P | KEY_Q | KEY_R | KEY_S | KEY_T | KEY_U | KEY_V
-        | KEY_W | KEY_X | KEY_Y | KEY_Z => Some(if letters_upper {
-            spec.shifted_label
-        } else {
-            spec.label
-        }),
-        KEY_1 | KEY_2 | KEY_3 | KEY_4 | KEY_5 | KEY_6 | KEY_7 | KEY_8 | KEY_9 | KEY_0
-        | KEY_MINUS | KEY_EQUAL | KEY_LEFTBRACE | KEY_RIGHTBRACE | KEY_BACKSLASH
-        | KEY_SEMICOLON | KEY_APOSTROPHE | KEY_GRAVE | KEY_COMMA | KEY_DOT | KEY_SLASH => {
-            Some(localized_labels(spec, layout, shift_active, letters_upper))
-        }
+        | KEY_W | KEY_X | KEY_Y | KEY_Z | KEY_1 | KEY_2 | KEY_3 | KEY_4 | KEY_5 | KEY_6 | KEY_7
+        | KEY_8 | KEY_9 | KEY_0 | KEY_MINUS | KEY_EQUAL | KEY_LEFTBRACE | KEY_RIGHTBRACE
+        | KEY_BACKSLASH | KEY_SEMICOLON | KEY_APOSTROPHE | KEY_GRAVE | KEY_COMMA | KEY_DOT
+        | KEY_SLASH | KEY_102ND => Some(localized_labels(
+            spec,
+            layout,
+            shift_active,
+            letters_upper,
+            altgr,
+        )),
         _ => None,
     }
 }
@@ -572,11 +660,18 @@ pub(crate) struct KeyboardState {
     /// Active sticky modifiers and the exact evdev keycode pressed for each slot:
     /// `[Shift, Ctrl, Alt, Meta]`.
     latched_mod_codes: [Option<u16>; 4],
+    /// Slots (bit `1 << slot`) already latched when a normal key went down:
+    /// only these are spent when the last normal key is released. A modifier
+    /// latched while another key is still held (fast typing with two hands)
+    /// waits for the next key instead of being dropped with the old one.
+    mods_in_use: u8,
     caps_lock: bool,
     mode: KeyboardMode,
     layout_lang: KeyboardLayout,
     ui_language: Language,
     chat_buffer: String,
+    /// Accent typed in VRC Chat mode, waiting for its letter.
+    chat_dead: Option<&'static str>,
     typing_notified: bool,
 }
 
@@ -593,11 +688,13 @@ impl KeyboardState {
             hands: [HandKeys::default(); 2],
             held_count: HeldCounts::default(),
             latched_mod_codes: [None; 4],
+            mods_in_use: 0,
             caps_lock: false,
             mode: KeyboardMode::Pc,
             layout_lang: KeyboardLayout::En,
             ui_language: Language::English,
             chat_buffer: String::new(),
+            chat_dead: None,
             typing_notified: false,
         }
     }
@@ -625,6 +722,9 @@ impl KeyboardState {
                 modifiers |= 1 << slot;
             }
         }
+        if self.altgr_latched() {
+            modifiers |= MOD_ALTGR;
+        }
         KeyboardVisualState {
             hovered: [self.hands[0].hovered, self.hands[1].hovered],
             pressed: [
@@ -639,6 +739,10 @@ impl KeyboardState {
             chat_buffer: self.chat_buffer.clone(),
             hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
         }
+    }
+
+    fn altgr_latched(&self) -> bool {
+        self.layout_lang != KeyboardLayout::En && self.latched_mod_codes[2] == Some(KEY_RIGHTALT)
     }
 
     pub(crate) fn hit_test(&self, pixel: [f32; 2]) -> Option<usize> {
@@ -658,11 +762,17 @@ impl KeyboardState {
             if self.held_count.decrement(code) {
                 events.push((code, false));
             }
-            // Auto-unlatch sticky modifiers once no normal key remains held by
-            // either hand.
+            // Auto-unlatch the sticky modifiers this key used once no normal
+            // key remains held by either hand. One latched after the key went
+            // down stays for the next key (Shift tapped while the other hand
+            // still holds the previous letter).
             if matches!(self.layout[idx].kind, KeyKind::Normal(_)) && !self.any_normal_key_held() {
-                for slot in &mut self.latched_mod_codes {
-                    if let Some(mod_code) = slot.take() {
+                let in_use = std::mem::take(&mut self.mods_in_use);
+                for (slot, latched) in self.latched_mod_codes.iter_mut().enumerate() {
+                    if in_use & (1 << slot) == 0 {
+                        continue;
+                    }
+                    if let Some(mod_code) = latched.take() {
                         events.push((mod_code, false));
                     }
                 }
@@ -710,7 +820,9 @@ impl KeyboardState {
                 match action {
                     KeyboardTopAction::ModePc => {
                         if self.mode != KeyboardMode::Pc {
+                            self.chat_dead = None;
                             self.latched_mod_codes = [None; 4];
+                            self.mods_in_use = 0;
                             self.mode = KeyboardMode::Pc;
                             if self.typing_notified {
                                 self.typing_notified = false;
@@ -723,13 +835,16 @@ impl KeyboardState {
                             out.events
                                 .extend(self.release_all_keys_keeping_trigger(hand));
                             self.latched_mod_codes = [None; 4];
+                            self.mods_in_use = 0;
                             self.mode = KeyboardMode::VrcChat;
                         }
                     }
                     KeyboardTopAction::ToggleLayout => {
+                        self.chat_dead = None;
                         self.layout_lang = self.layout_lang.toggled();
                     }
                     KeyboardTopAction::ChatClear => {
+                        self.chat_dead = None;
                         self.chat_buffer.clear();
                         if self.typing_notified {
                             self.typing_notified = false;
@@ -737,6 +852,7 @@ impl KeyboardState {
                         }
                     }
                     KeyboardTopAction::ChatSend => {
+                        self.chat_dead = None;
                         if !self.chat_buffer.is_empty() {
                             out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
                         }
@@ -755,10 +871,14 @@ impl KeyboardState {
                             out.hide_requested = true;
                             out.key_pressed_haptic = true;
                         }
-                        KeyKind::StickyModifier { mask, .. } => {
-                            if mask == MOD_SHIFT {
-                                if self.latched_mod_codes[0].take().is_none() {
-                                    self.latched_mod_codes[0] = Some(KEY_LEFTSHIFT);
+                        KeyKind::StickyModifier { code, mask } => {
+                            // Only the modifiers that change the character.
+                            let altgr =
+                                code == KEY_RIGHTALT && self.layout_lang != KeyboardLayout::En;
+                            if mask == MOD_SHIFT || altgr {
+                                let slot = mask.trailing_zeros() as usize;
+                                if self.latched_mod_codes[slot].take().is_none() {
+                                    self.latched_mod_codes[slot] = Some(code);
                                 }
                                 out.key_pressed_haptic = true;
                             }
@@ -770,13 +890,17 @@ impl KeyboardState {
                         KeyKind::Normal(code) => {
                             let shift_active = self.latched_mod_codes[0].is_some();
                             let letters_upper = shift_active ^ self.caps_lock;
+                            let altgr = self.altgr_latched();
                             if code == KEY_BACKSPACE {
-                                self.chat_buffer.pop();
+                                if self.chat_dead.take().is_none() {
+                                    self.chat_buffer.pop();
+                                }
                                 if self.chat_buffer.is_empty() && self.typing_notified {
                                     self.typing_notified = false;
                                     out.chatbox_typing = Some(false);
                                 }
                             } else if code == KEY_ENTER {
+                                self.chat_dead = None;
                                 if !self.chat_buffer.is_empty() {
                                     out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
                                 }
@@ -789,11 +913,14 @@ impl KeyboardState {
                                 self.layout_lang,
                                 shift_active,
                                 letters_upper,
+                                altgr,
                             ) {
-                                if self.chat_buffer.len() + ch_str.len()
-                                    <= snail_protocol::MAX_CHATBOX_BYTES
+                                if is_dead_key(self.layout_lang, code, altgr)
+                                    && self.chat_dead.is_none()
                                 {
-                                    self.chat_buffer.push_str(ch_str);
+                                    self.chat_dead = Some(ch_str);
+                                } else {
+                                    self.push_chat(ch_str);
                                 }
                                 if !self.typing_notified {
                                     self.typing_notified = true;
@@ -801,6 +928,7 @@ impl KeyboardState {
                                 }
                             }
                             self.latched_mod_codes[0] = None;
+                            self.latched_mod_codes[2] = None;
                             out.key_pressed_haptic = true;
                         }
                     }
@@ -809,6 +937,12 @@ impl KeyboardState {
                 match self.layout[idx].kind {
                     KeyKind::Normal(code) => {
                         self.release_held_for_hand(hand, &mut out.events);
+                        // The modifiers latched now apply to this key.
+                        for (slot, latched) in self.latched_mod_codes.iter().enumerate() {
+                            if latched.is_some() {
+                                self.mods_in_use |= 1 << slot;
+                            }
+                        }
                         if self.held_count.increment(code) {
                             out.events.push((code, true));
                         }
@@ -818,6 +952,7 @@ impl KeyboardState {
                     KeyKind::StickyModifier { code, mask } => {
                         let slot = mask.trailing_zeros() as usize;
                         if let Some(prev_code) = self.latched_mod_codes[slot].take() {
+                            self.mods_in_use &= !(1 << slot);
                             out.events.push((prev_code, false));
                         } else {
                             self.latched_mod_codes[slot] = Some(code);
@@ -847,6 +982,22 @@ impl KeyboardState {
         out
     }
 
+    /// Appends to the chatbox, applying a pending accent: accent + vowel
+    /// composes, accent + space is the bare accent.
+    fn push_chat(&mut self, text: &str) {
+        let full = match self.chat_dead.take() {
+            None => text.to_owned(),
+            Some(accent) => match compose(accent, text) {
+                Some(composed) => composed.to_owned(),
+                None if text == " " => accent.to_owned(),
+                None => format!("{accent}{text}"),
+            },
+        };
+        if self.chat_buffer.len() + full.len() <= snail_protocol::MAX_CHATBOX_BYTES {
+            self.chat_buffer.push_str(&full);
+        }
+    }
+
     fn release_all_keys_keeping_trigger(&mut self, active_hand: usize) -> Vec<(u16, bool)> {
         let mut events = Vec::new();
         for hand in 0..self.hands.len() {
@@ -859,7 +1010,9 @@ impl KeyboardState {
                 self.hands[hand].prev_trigger = false;
             }
         }
+        self.chat_dead = None;
         self.held_count.clear();
+        self.mods_in_use = 0;
         for slot in &mut self.latched_mod_codes {
             if let Some(mod_code) = slot.take() {
                 if self.mode == KeyboardMode::Pc {
@@ -898,7 +1051,9 @@ impl KeyboardState {
             self.hands[hand].hovered_top = None;
             self.hands[hand].prev_trigger = false;
         }
+        self.chat_dead = None;
         self.held_count.clear();
+        self.mods_in_use = 0;
         for slot in &mut self.latched_mod_codes {
             if let Some(mod_code) = slot.take() {
                 if self.mode == KeyboardMode::Pc {
@@ -940,6 +1095,7 @@ fn is_typing_island(kind: KeyKind, is_letter: bool) -> bool {
                 | KEY_COMMA
                 | KEY_DOT
                 | KEY_SLASH
+                | KEY_102ND
                 | KEY_SPACE
         )
     )
@@ -984,7 +1140,7 @@ impl KeyboardPainter {
         let mode_pool = Rect::new(14.0, 8.0, 290.0, 52.0);
         paint_pool(&mut self.canvas, &self.theme, mode_pool, mode_pool.h * 0.5);
 
-        // Top bar: PC / VRC Chat mode, EN / ES layout, and Chatbox buffer + Send/Clear.
+        // Top bar: PC / VRC Chat mode, EN / ES / LATAM layout, and Chatbox buffer + Send/Clear.
         for (rect, action) in top_bar_buttons(state.mode) {
             let active = matches!(
                 (action, state.mode),
@@ -1056,6 +1212,7 @@ impl KeyboardPainter {
                 KeyboardTopAction::ToggleLayout => match state.layout {
                     KeyboardLayout::En => "EN",
                     KeyboardLayout::Es => "ES",
+                    KeyboardLayout::Latam => "LATAM",
                 },
                 KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
                 KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
@@ -1125,6 +1282,15 @@ impl KeyboardPainter {
             let is_pressed = state.pressed.contains(&Some(idx));
             let is_hovered = state.hovered.contains(&Some(idx));
             let is_latched = match spec.kind {
+                // AltGr and Left Alt share MOD_ALT; light only the one actually latched.
+                KeyKind::StickyModifier {
+                    code: KEY_LEFTALT, ..
+                } if state.modifiers & MOD_ALTGR != 0 => false,
+                KeyKind::StickyModifier {
+                    code: KEY_RIGHTALT, ..
+                } if state.layout != KeyboardLayout::En && state.modifiers & MOD_ALTGR == 0 => {
+                    false
+                }
                 KeyKind::StickyModifier { mask, .. } => state.modifiers & mask != 0,
                 KeyKind::CapsLock => state.caps_lock,
                 _ => false,
@@ -1181,16 +1347,43 @@ impl KeyboardPainter {
                 self.theme.text.with_alpha(215)
             };
 
-            let label = localized_labels(spec, state.layout, shift_active, letters_upper);
+            if matches!(
+                spec.kind,
+                KeyKind::StickyModifier {
+                    code: KEY_LEFTMETA,
+                    ..
+                }
+            ) {
+                draw_icon(
+                    &mut self.canvas,
+                    Icon::Snail,
+                    spec.rect.center(),
+                    46.0,
+                    text_color,
+                );
+                continue;
+            }
 
-            let font_size = if label.len() <= 1 {
+            let altgr = state.modifiers & MOD_ALTGR != 0;
+            let label = localized_labels(spec, state.layout, shift_active, letters_upper, altgr);
+
+            let label = match label {
+                // The fonts have no euro sign.
+                "€" => "EUR",
+                // Both symbols, so it does not read as the left arrow.
+                "<" if spec.kind == KeyKind::Normal(KEY_102ND) => "< >",
+                other => other,
+            };
+
+            let glyphs = label.chars().count();
+            let font_size = if glyphs <= 1 {
                 26.0
-            } else if label.len() <= 3 {
+            } else if glyphs <= 3 {
                 20.0
             } else {
                 18.0
             };
-            let weight = if is_pressed || is_latched || label.len() == 1 {
+            let weight = if is_pressed || is_latched || glyphs == 1 {
                 Weight::Bold
             } else {
                 Weight::Medium
@@ -1328,6 +1521,45 @@ mod tests {
         }
     }
 
+    fn label_for(layout: KeyboardLayout, code: u16, shift: bool, altgr: bool) -> &'static str {
+        let keys = build_layout();
+        let spec = keys
+            .iter()
+            .find(|k| matches!(k.kind, KeyKind::Normal(c) if c == code))
+            .unwrap();
+        localized_labels(spec, layout, shift, shift, altgr)
+    }
+
+    #[test]
+    fn spanish_keycaps_follow_each_xkb_table() {
+        use KeyboardLayout::{En, Es, Latam};
+        // Same key position, three different characters.
+        assert_eq!(label_for(En, KEY_3, true, false), "#");
+        assert_eq!(label_for(Es, KEY_3, true, false), "·");
+        assert_eq!(label_for(Latam, KEY_3, true, false), "#");
+        assert_eq!(label_for(En, KEY_LEFTBRACE, false, false), "[");
+        assert_eq!(label_for(Es, KEY_LEFTBRACE, false, false), "`");
+        assert_eq!(label_for(Latam, KEY_LEFTBRACE, false, false), "´");
+        // `@` lives on AltGr+2 in Spain and also AltGr+Q.
+        assert_eq!(label_for(Es, KEY_2, false, true), "@");
+        assert_eq!(label_for(Latam, KEY_Q, false, true), "@");
+        assert_eq!(label_for(En, KEY_Q, false, true), "q");
+    }
+
+    #[test]
+    fn chat_accents_compose_with_the_next_vowel() {
+        assert_eq!(compose("´", "a"), Some("á"));
+        assert_eq!(compose("¨", "U"), Some("Ü"));
+        assert_eq!(compose("´", "n"), None);
+        assert_eq!(compose("´", " "), None);
+        let mut kb = KeyboardState::new();
+        for (accent, next) in [(Some("´"), "o"), (Some("´"), " "), (Some("´"), "n")] {
+            kb.chat_dead = accent;
+            kb.push_chat(next);
+        }
+        assert_eq!(kb.chat_buffer, "ó´´n");
+    }
+
     fn key_center(kb: &KeyboardState, pred: impl Fn(&KeySpec) -> bool) -> [f32; 2] {
         let c = kb.layout.iter().find(|k| pred(k)).unwrap().rect.center();
         [c.x, c.y]
@@ -1454,6 +1686,55 @@ mod tests {
         kb.update(0, Some(a_pt), true);
         kb.update(1, Some(a_pt), true);
         assert_eq!(kb.release_all(), vec![(KEY_A, false)]);
+    }
+
+    #[test]
+    fn shift_tapped_while_previous_key_is_still_held_waits_for_the_next_key() {
+        // Fast two-handed typing: the right hand still holds the previous
+        // letter when the left hand taps Shift for `Shift+7` (`/` on ES/LATAM).
+        let mut kb = KeyboardState::new();
+        kb.set_keyboard_layout(KeyboardLayout::Es);
+        let h_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_H)));
+        let seven_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_7)));
+        let shift_pt = key_center(&kb, |k| {
+            matches!(
+                k.kind,
+                KeyKind::StickyModifier {
+                    code: KEY_LEFTSHIFT,
+                    ..
+                }
+            )
+        });
+
+        assert_eq!(kb.update(1, Some(h_pt), true).events, vec![(KEY_H, true)]);
+        assert_eq!(
+            kb.update(0, Some(shift_pt), true).events,
+            vec![(KEY_LEFTSHIFT, true)]
+        );
+        kb.update(0, Some(shift_pt), false);
+
+        // Letting go of H must not spend the Shift meant for the 7.
+        assert_eq!(kb.update(1, Some(h_pt), false).events, vec![(KEY_H, false)]);
+        assert_eq!(kb.visual_state().modifiers, MOD_SHIFT);
+
+        assert_eq!(
+            kb.update(1, Some(seven_pt), true).events,
+            vec![(KEY_7, true)]
+        );
+        assert_eq!(
+            kb.update(1, Some(seven_pt), false).events,
+            vec![(KEY_7, false), (KEY_LEFTSHIFT, false)]
+        );
+        assert_eq!(kb.visual_state().modifiers, 0);
+
+        // A modifier the held key did use is still spent with it.
+        kb.update(0, Some(shift_pt), true);
+        kb.update(0, Some(shift_pt), false);
+        kb.update(1, Some(h_pt), true);
+        assert_eq!(
+            kb.update(1, Some(h_pt), false).events,
+            vec![(KEY_H, false), (KEY_LEFTSHIFT, false)]
+        );
     }
 
     #[test]

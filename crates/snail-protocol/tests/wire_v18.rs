@@ -27,7 +27,7 @@ fn sample_hand(seed: f32) -> HandTrackingHand {
 
 #[test]
 fn v018_constants_are_stable() {
-    assert_eq!(PROTOCOL_MINOR, HAND_TRACKING_MINOR);
+    const { assert!(PROTOCOL_MINOR >= HAND_TRACKING_MINOR) };
     assert_eq!(HAND_TRACKING_MINOR, 18);
     assert_eq!(MessageType::HandTracking as u8, 49);
     assert_eq!(CapabilityFlags::HAND_TRACKING_V1.bits(), 1 << 21);

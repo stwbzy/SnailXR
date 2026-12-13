@@ -52,7 +52,7 @@ fn command_valid(value: &TrackingCommand) -> Result<(), &'static str> {
 }
 
 fn status_valid(value: &TrackingStatus) -> Result<(), &'static str> {
-    if value.source > 2 {
+    if value.source > 3 {
         return Err("tracking_status.source");
     }
     if usize::from(value.count) > MAX_TRACKING_ENTRIES {

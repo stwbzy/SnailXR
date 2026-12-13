@@ -192,6 +192,7 @@ fn stream_start(content: StreamContent) -> StreamStart {
             view_layout: ViewLayout::Mono,
         },
         content,
+        foveation: None,
     }
 }
 

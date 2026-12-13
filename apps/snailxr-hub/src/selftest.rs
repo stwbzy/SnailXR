@@ -81,6 +81,7 @@ pub fn model(language: Language, appearance: usize, page: Page, status: DaemonSt
         Update::Settings(Ok(settings)),
         Update::Report(Box::new(samples::report())),
         Update::Autostart(Box::new(samples::autostart(false))),
+        Update::ObsPlugin(Box::new(samples::obs(false))),
         Update::Script(Some(Ok(samples::script()))),
     ] {
         model.apply(update, now);

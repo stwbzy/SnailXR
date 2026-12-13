@@ -74,6 +74,12 @@ impl VirtualKeyboard {
         }
     }
 
+    /// Creates the device now, so the desktop can configure it before the
+    /// first key press. Returns whether it is available.
+    pub fn open(&mut self) -> bool {
+        self.ensure_open().is_some()
+    }
+
     /// Whether `code` is currently held down by this device.
     pub fn is_held(&self, code: u16) -> bool {
         let index = usize::from(code);

@@ -2,12 +2,15 @@
 resolver = "2"
 # The desktop app has third-party dependencies (ADR-0014) and its own lockfile.
 # tools/hsaa-shader builds the HSAA GPU kernel with rust-gpu on a pinned nightly.
-exclude = ["apps/snailxr-hub", "tools/hsaa-shader"]
+# apps/snail-spout-helper and labs/spout-lab/receiver are Windows programs (x86_64-pc-windows-gnu).
+exclude = ["apps/snailxr-hub", "apps/snail-spout-helper", "tools/hsaa-shader", "labs/spout-lab/receiver"]
 members = [
     "crates/snail-audio",
     "crates/snail-body",
     "crates/snail-clip",
     "crates/snail-core",
+    "crates/snail-spout",
+    "crates/snail-spout-obs",
     "crates/snail-codec",
     "crates/snail-openxr-client",
     "crates/snail-openxr-layer",
@@ -29,6 +32,7 @@ members = [
     "crates/snail-vrclient",
     "apps/snail-capture",
     "apps/snail-server",
+    "apps/snail-spout-bridge",
     "apps/snail-quest",
     "labs/network-lab",
     "labs/pose-ipc-lab",
@@ -39,6 +43,7 @@ members = [
     "labs/ssw-lab",
     "labs/hsaa-lab",
     "labs/headset-sim",
+    "labs/spout-lab",
 ]
 
 [workspace.package]

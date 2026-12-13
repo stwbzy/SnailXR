@@ -207,6 +207,19 @@ impl UdpTransport {
         self.metrics
     }
 
+    pub(crate) fn metrics_mut(&mut self) -> &mut TransportMetrics {
+        &mut self.metrics
+    }
+
+    /// Counts a datagram that arrived by another route, as a socket one.
+    pub(crate) fn record_raw(&mut self, bytes: usize) {
+        self.metrics.raw_received_datagrams = self.metrics.raw_received_datagrams.saturating_add(1);
+        self.metrics.raw_received_bytes = self
+            .metrics
+            .raw_received_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
     /// Configured datagram ceiling.
     pub const fn maximum_datagram_bytes(&self) -> usize {
         self.maximum_datagram_bytes
@@ -261,10 +274,32 @@ impl UdpTransport {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-mod socket_opts {
-    use std::net::UdpSocket;
+pub(crate) mod socket_opts {
+    use std::net::{TcpStream, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::time::Duration;
+
+    pub fn poll_any_readable(streams: &[&TcpStream], timeout: Duration) -> bool {
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            i32::try_from(timeout.as_millis())
+                .unwrap_or(i32::MAX)
+                .max(1)
+        };
+        let mut fds: Vec<libc::pollfd> = streams
+            .iter()
+            .map(|stream| libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` holds as many entries as announced, each referencing
+        // a descriptor borrowed for the call.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        rc > 0
+    }
 
     pub fn poll_readable(socket: &UdpSocket, timeout: Duration) -> bool {
         let timeout_ms = if timeout.is_zero() {
@@ -286,9 +321,16 @@ mod socket_opts {
 }
 
 #[cfg(not(unix))]
-mod socket_opts {
-    use std::net::UdpSocket;
+pub(crate) mod socket_opts {
+    use std::net::{TcpStream, UdpSocket};
     use std::time::Duration;
+
+    pub fn poll_any_readable(_streams: &[&TcpStream], timeout: Duration) -> bool {
+        if !timeout.is_zero() {
+            std::thread::sleep(timeout);
+        }
+        false
+    }
 
     pub fn poll_readable(_socket: &UdpSocket, timeout: Duration) -> bool {
         if !timeout.is_zero() {

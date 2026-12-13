@@ -25,8 +25,11 @@ use snail_core::{
 mod desktop_layer;
 mod goo_layers;
 mod overlay_layers;
+mod passthrough_layer;
+mod sky_layer;
 mod surface_layer;
 
+use crate::headset::{performance_level, projection_size, PerformanceLevel, RefreshRequest};
 use crate::{
     synthetic::{
         FrameSelectionTime, PatternColor, PatternRect, SyntheticFrame, SyntheticFrameInput,
@@ -38,8 +41,9 @@ use crate::{
         pose_sample_is_well_formed, reference_change_is_effective, ControllerPoseHold,
         ObservationState,
     },
-    DisplayRefresh, FrameOrderError, FrameSequencer, NoOverlay, OverlayClient, OverlayFrameInput,
-    OverlayFrameOutput, SessionCommand, SessionLifecycle, SessionSignal,
+    CompositorFilter, DisplayRefresh, FrameOrderError, FrameSequencer, NoOverlay, OverlayClient,
+    OverlayFrameInput, OverlayFrameOutput, PanelColorSpace, SessionCommand, SessionLifecycle,
+    SessionSignal,
 };
 
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -676,20 +680,15 @@ impl AndroidVulkanProbeContext<'_> {
         }
         let format_key = ConversionFormatKey::from(format);
         if self.live_mode {
-            let Some(program) = self.vulkan.conversion_program.as_ref() else {
-                return Err(BootstrapError::new(
-                    "admit live Vulkan conversion",
-                    "startup conversion program was not prepared",
-                ));
-            };
-            if program.key != format_key {
-                return Err(BootstrapError::new(
-                    "admit live Vulkan conversion",
-                    format!(
-                        "decoded external format differs from prepared startup program: prepared={:?} decoded={:?}",
-                        program.key, format_key
-                    ),
-                ));
+            // A new decoder format (codec or bit depth changed) gets its own
+            // program: the sampler it was built with is immutable.
+            if self
+                .vulkan
+                .conversion_program
+                .as_ref()
+                .is_some_and(|program| program.key != format_key)
+            {
+                self.vulkan.retire_conversion_program(format_key);
             }
             if self.vulkan.conversion_workspace.is_none() {
                 return Err(BootstrapError::new(
@@ -1053,13 +1052,12 @@ impl AndroidVulkanProbeContext<'_> {
         pending.resources.completed = true;
         let sample = pending.complete()?;
         let resources = &mut pending.resources;
-        if matches!(install, SampleInstallTarget::Startup)
-            && self.vulkan.conversion_program.is_none()
-        {
+        // Startup, or the first frame of a new format while streaming.
+        if self.vulkan.conversion_program.is_none() {
             self.vulkan.conversion_program =
                 Some(ConversionProgram::take_from(resources, pending.format_key));
             log::info!(
-                "M8 immutable Vulkan conversion program prepared at startup: external_format={}",
+                "M8 immutable Vulkan conversion program prepared: external_format={}",
                 pending.format_key.external_format
             );
         }
@@ -2142,11 +2140,17 @@ where
     extensions.meta_touch_controller_plus = available.meta_touch_controller_plus;
     extensions.fb_display_refresh_rate = available.fb_display_refresh_rate;
     extensions.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
+    extensions.khr_composition_layer_cube = available.khr_composition_layer_cube;
     extensions.khr_composition_layer_color_scale_bias =
         available.khr_composition_layer_color_scale_bias;
     extensions.fb_composition_layer_settings = available.fb_composition_layer_settings;
+    extensions.fb_color_space = available.fb_color_space;
+    extensions.fb_passthrough = available.fb_passthrough;
+    extensions.fb_triangle_mesh = available.fb_triangle_mesh;
     extensions.khr_android_surface_swapchain = available.khr_android_surface_swapchain;
     extensions.ext_hand_tracking = available.ext_hand_tracking;
+    extensions.ext_user_presence = available.ext_user_presence;
+    extensions.ext_performance_settings = available.ext_performance_settings;
 
     let instance = create_android_instance(&entry, &app, &extensions)?;
     let properties = instance
@@ -2258,6 +2262,7 @@ where
         [None, None]
     };
     let mut had_tracked_hands = false;
+    let mut free_fingers = [crate::hands::FreeFingers::default(); 2];
     let mut optical_hands = crate::hands::OpticalHands::default();
 
     let dimensions = recommended_dimensions(&views);
@@ -2286,85 +2291,36 @@ where
         decoded_blit_filter = vulkan.validate_decoded_blit(format)?;
         swapchain_usage |= xr::SwapchainUsageFlags::TRANSFER_DST;
     }
-    let mut swapchain = session
-        .create_swapchain(&xr::SwapchainCreateInfo {
-            create_flags: xr::SwapchainCreateFlags::EMPTY,
-            usage_flags: swapchain_usage,
-            format: format.as_raw() as u32,
-            sample_count: 1,
-            width: dimensions.width,
-            height: dimensions.height,
-            face_count: 1,
-            array_size: report.view_count,
-            mip_count: 1,
-        })
-        .map_err(|error| BootstrapError::new("create OpenXR swapchain", error))?;
-    let images = swapchain
-        .enumerate_images()
-        .map_err(|error| BootstrapError::new("enumerate OpenXR swapchain images", error))?;
-    report.swapchain_image_count = u32::try_from(images.len())
-        .map_err(|_| BootstrapError::new("validate OpenXR swapchain", "image count exceeds u32"))?;
-    if images.is_empty() {
-        return Err(BootstrapError::new(
-            "validate OpenXR swapchain",
-            "runtime returned no swapchain images",
-        ));
-    }
-    if images.len() > MAX_SWAPCHAIN_IMAGE_COUNT {
-        return Err(BootstrapError::new(
-            "validate OpenXR swapchain",
-            format!(
-                "runtime returned {} images; M5 retains at most {MAX_SWAPCHAIN_IMAGE_COUNT}",
-                images.len()
-            ),
-        ));
-    }
-    let vulkan_images = images
-        .into_iter()
-        .map(vk::Image::from_raw)
-        .collect::<Vec<_>>();
-    let mut renderer = SyntheticRenderer::create(
-        vulkan.device(),
-        vulkan.queue,
-        vulkan.queue_family_index,
+    let projection_target = ProjectionTargetSpec {
         format,
-        dimensions,
-        report.view_count,
-        &vulkan_images,
-        decoded_blit_filter,
-    )?;
-    if report.view_count == 2 {
-        // SSW (PR-8): the mesh warp for refreshes without a new real frame.
-        // Without it the stream still works; repeats are plain blits.
-        // SAFETY: the instance, physical device and device belong to
-        // `vulkan`, and the swapchain images outlive the renderer.
-        let program = unsafe {
-            let properties = vulkan
-                .instance
-                .get_physical_device_properties(vulkan.physical_device);
-            let valid_bits = vulkan
-                .instance
-                .get_physical_device_queue_family_properties(vulkan.physical_device)
-                .get(vulkan.queue_family_index as usize)
-                .map_or(0, |family| family.timestamp_valid_bits);
-            crate::ssw_warp::SswWarpProgram::new(
-                vulkan.device(),
-                &vulkan
-                    .instance
-                    .get_physical_device_memory_properties(vulkan.physical_device),
-                format,
-                dimensions,
-                &vulkan_images,
-                decoded_blit_filter,
-                (valid_bits > 0).then_some((properties.limits.timestamp_period, valid_bits)),
-            )
-        };
-        match program {
-            Ok(program) => {
-                log::info!("SSW warp ready: {program:?}");
-                renderer.ssw_warp = Some(program);
-            }
-            Err(error) => log::warn!("SSW warp unavailable, repeats stay blits: {error}"),
+        usage: swapchain_usage,
+        view_count: report.view_count,
+        blit_filter: decoded_blit_filter,
+    };
+    let (mut swapchain, mut renderer) =
+        create_projection_target(&session, &vulkan, projection_target, dimensions)?;
+    report.swapchain_image_count = renderer.images.len() as u32;
+    // The largest eye the runtime takes, for a swapchain at the stream's size.
+    let max_projection = (
+        views
+            .iter()
+            .map(|view| view.max_image_rect_width)
+            .min()
+            .unwrap_or(1),
+        views
+            .iter()
+            .map(|view| view.max_image_rect_height)
+            .min()
+            .unwrap_or(1),
+    );
+    // A refused size is not retried every frame.
+    let mut projection_refused: Option<vk::Extent2D> = None;
+    let mut applied_color_space = PanelColorSpace::Default;
+    let mut applied_filter = CompositorFilter::Off;
+    if available.fb_color_space {
+        match session.enumerate_color_spaces() {
+            Ok(spaces) => log::info!("OpenXR color spaces: {spaces:?}"),
+            Err(error) => log::warn!("cannot list the OpenXR color spaces: {error}"),
         }
     }
     let max_layer_count = instance
@@ -2382,6 +2338,27 @@ where
         desktop_layer::DesktopLayer::create(&vulkan, format, decoded_blit_filter)?;
     let cylinder_available = available.khr_composition_layer_cylinder;
     let fade_available = available.khr_composition_layer_color_scale_bias;
+    let cube_available = available.khr_composition_layer_cube;
+    let mut sky_layer: Option<sky_layer::SkyLayer> = None;
+    // A refused face size is not retried every frame.
+    let mut sky_layer_refused: Option<u32> = None;
+    let mut sky_idle_frames = 0_u32;
+    // Swapchains of the scenery that comes with the sky (the zen capsule,
+    // the ribbons): made for one set of picture sizes, kept while it holds.
+    let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
+        None;
+    let mut scenery_refused: Option<Vec<crate::OverlayLayerSpec>> = None;
+    let mut passthrough = passthrough_layer::PassthroughLayer::new(
+        available.fb_passthrough,
+        available.fb_triangle_mesh,
+    );
+    log::info!(
+        "passthrough extension={} window={}",
+        available.fb_passthrough,
+        available.fb_triangle_mesh
+    );
+    // What the PC showed in the last presented frame, for the overlay.
+    let mut pc_content = crate::PcContent::Nothing;
     let layer_settings_available = available.fb_composition_layer_settings;
     let surface_swapchain_available = available.khr_android_surface_swapchain;
     log::info!(
@@ -2404,6 +2381,8 @@ where
         );
         DisplayRefresh::default()
     };
+    let mut refresh_request = RefreshRequest::default();
+    let mut performance: Option<PerformanceLevel> = None;
 
     let mut lifecycle = SessionLifecycle::new();
     let mut sequence = FrameSequencer::new();
@@ -2414,6 +2393,7 @@ where
     // VISIBLE or FOCUSED: the app is still on screen (VISIBLE = Meta Horizon
     // system menu open on top), so head tracking keeps flowing to the PC.
     let mut session_visible = false;
+    let mut user_present = true;
     let mut last_remote_synthetic = None;
     let mut last_decoded_remote_frame_id = None;
 
@@ -2461,7 +2441,13 @@ where
                                     BootstrapError::new("begin OpenXR session", error)
                                 })?;
                                 tracking_observer.on_session_begin(&mut report)?;
+                                // A new session starts at the runtime's level.
+                                performance = None;
                                 invalid_view_state_logged = false;
+                                if !user_present {
+                                    user_present = true;
+                                    overlay.on_user_presence(true);
+                                }
                                 report.session_begins = report.session_begins.saturating_add(1);
                             }
                             SessionCommand::End => {
@@ -2484,6 +2470,16 @@ where
                             event.from_display_refresh_rate()
                         );
                         display_refresh.current_hz = hz;
+                        refresh_request.changed(hz);
+                    }
+                    Event::PerfSettingsEXT(event) => {
+                        log::info!(
+                            "OpenXR performance notice: domain={:?} subdomain={:?} {:?} -> {:?}",
+                            event.domain(),
+                            event.sub_domain(),
+                            event.from_level(),
+                            event.to_level()
+                        );
                     }
                     Event::InstanceLossPending(_) => break 'application,
                     Event::EventsLost(event) => {
@@ -2501,6 +2497,14 @@ where
                     {
                         tracking_observer
                             .on_reference_space_change(event.change_time(), &mut report);
+                    }
+                    Event::UserPresenceChangedEXT(event) => {
+                        let present = event.is_user_present();
+                        if present != user_present {
+                            log::info!("OpenXR user presence changed: present={present}");
+                            user_present = present;
+                            overlay.on_user_presence(present);
+                        }
                     }
                     _ => {}
                 }
@@ -2529,12 +2533,26 @@ where
                 continue;
             }
 
+            let wanted = performance_level(
+                overlay.resting(),
+                pc_content != crate::PcContent::Nothing,
+                performance,
+            );
+            if let Some(level) = wanted.filter(|_| wanted != performance) {
+                set_performance_level(&instance, &session, level);
+                // Not asked again after a refusal until the wanted level changes.
+                performance = wanted;
+            }
+            if let Some(rate) = refresh_request.retry(Instant::now()) {
+                send_display_refresh(&session, rate);
+            }
+
             let frame_focused = if session_focused {
                 action_probe.synchronize(&instance, &session, &mut report)?
             } else {
                 false
             };
-            if frame_focused {
+            if frame_focused && user_present {
                 for _ in 0..4 {
                     let Some(pulse) = poll_haptic() else {
                         break;
@@ -2542,8 +2560,8 @@ where
                     action_probe.apply_haptic(&session, pulse);
                 }
             } else {
-                // Discard haptics queued while the system menu is open so they
-                // do not burst out on refocus.
+                // Discard haptics queued while the system menu is open or HMD is off-head so
+                // controllers do not vibrate on a desk or burst out on refocus.
                 for _ in 0..32 {
                     if poll_haptic().is_none() {
                         break;
@@ -2608,6 +2626,9 @@ where
             overlay_output.request_refresh_hz = None;
             overlay_output.desktop_recenter = false;
             overlay_output.surface_layer = None;
+            overlay_output.hide_projection = false;
+            overlay_output.sky = None;
+            overlay_output.passthrough = None;
             let current_generation =
                 tracking_observer.generation_at(frame.predicted_display_time, &mut report)?;
             if current_generation != last_tracking_generation {
@@ -2657,9 +2678,30 @@ where
                     opacity_available: fade_available,
                     optical_hands: bare_hands,
                 };
+                overlay.pc_content(pc_content);
+                overlay
+                    .passthrough_available(passthrough.available(), passthrough.window_available());
                 overlay.frame(&input, &mut overlay_output);
+                let compositor = overlay_output.compositor;
+                if compositor.color_space != applied_color_space
+                    && compositor.color_space != PanelColorSpace::Default
+                {
+                    applied_color_space = compositor.color_space;
+                    set_panel_color_space(&session, available.fb_color_space, applied_color_space);
+                }
+                if compositor.filter != applied_filter {
+                    applied_filter = compositor.filter;
+                    log::info!(
+                        "projection filter {applied_filter:?} (layer settings available: {layer_settings_available})"
+                    );
+                }
                 if let Some(requested) = overlay_output.request_refresh_hz {
-                    request_display_refresh(&session, &mut display_refresh, requested);
+                    request_display_refresh(
+                        &session,
+                        &display_refresh,
+                        &mut refresh_request,
+                        requested,
+                    );
                 }
                 // Keep the native video layer the client asked for.
                 let wanted = overlay_output
@@ -2756,12 +2798,13 @@ where
                                         raw_inputs[index],
                                         overlay_output.forwarded_inputs[index],
                                         overlay_output.pinch_claimed[index] || !frame_focused,
+                                        &mut free_fingers[index],
                                     );
                                 }
                             }
                             // `sent` is empty while hand tracking is off.
                             let any_tracked = sent.iter().any(Option::is_some);
-                            if any_tracked || had_tracked_hands {
+                            if user_present && (any_tracked || had_tracked_hands) {
                                 overlay.on_hand_tracking(snail_core::HandTrackingSnapshot {
                                     observed_time,
                                     pose_time,
@@ -2959,6 +3002,11 @@ where
             // up between frames while the desktop stream is active and falls
             // back to projection when immersive content or disconnect arrives.
             let desktop_now = decoded.is_some_and(|(frame, _)| frame.desktop);
+            pc_content = match decoded {
+                Some((frame, _)) if frame.desktop => crate::PcContent::Desktop,
+                Some(_) => crate::PcContent::Game,
+                None => crate::PcContent::Nothing,
+            };
             if desktop_now != presenting_desktop {
                 presenting_desktop = desktop_now;
                 presentation_changed_at = Instant::now();
@@ -2985,6 +3033,162 @@ where
             let fade_next = color_scale_bias.as_ref().map_or(ptr::null(), |bias| {
                 (bias as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
             });
+
+            // Zen sky (`XR_KHR_composition_layer_cube`): a cube swapchain made on
+            // the first request, uploaded when its revision moves, and kept a
+            // while after the last request so leaving and re-entering zen does
+            // not rebuild it.
+            let sky_request = overlay_output
+                .sky
+                .as_ref()
+                .filter(|_| cube_available)
+                .filter(|request| request.cube.is_valid() && request.opacity.is_finite());
+            if let Some(request) = sky_request {
+                sky_idle_frames = 0;
+                let face = request.cube.face;
+                if sky_layer.as_ref().is_some_and(|layer| layer.face() != face) {
+                    sky_layer = None;
+                }
+                if sky_layer.is_none() && sky_layer_refused != Some(face) {
+                    match sky_layer::SkyLayer::create(&session, &vulkan, format, face) {
+                        Ok(layer) => sky_layer = Some(layer),
+                        Err(error) => {
+                            log::warn!("zen sky unavailable at {face}px: {error}");
+                            sky_layer_refused = Some(face);
+                        }
+                    }
+                }
+                if let Some(layer) = sky_layer.as_mut() {
+                    layer.upload(&request.cube)?;
+                }
+            } else {
+                sky_idle_frames = sky_idle_frames.saturating_add(1);
+                if sky_idle_frames > 180 {
+                    sky_layer = None;
+                    sky_layer_refused = None;
+                    scenery_layers = None;
+                    scenery_refused = None;
+                }
+            }
+            let sky_alpha = sky_request.map_or(0.0, |request| request.opacity.clamp(0.0, 1.0));
+            let sky_scale = brightness.scale() * sky_alpha;
+            let sky_bias = (fade_available && (sky_alpha < 0.999 || brightness.scale() < 0.999))
+                .then(|| scale_bias([sky_scale, sky_scale, sky_scale, sky_alpha]));
+            let sky_next = sky_bias.as_ref().map_or(ptr::null(), |bias| {
+                (bias as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
+            });
+            let sky_flags = if fade_available && sky_alpha < 0.999 {
+                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+            } else {
+                xr::CompositionLayerFlags::EMPTY
+            };
+            let sky_cube = sky_layer
+                .as_ref()
+                .filter(|layer| layer.is_ready() && sky_alpha > 0.001)
+                .map(|layer| {
+                    let mut raw = xr::CompositionLayerCubeKHR::new()
+                        .layer_flags(sky_flags)
+                        .space(&local_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .swapchain(layer.swapchain())
+                        .image_array_index(0)
+                        .orientation(
+                            xr_pose(crate::RigidPose {
+                                position: [0.0; 3],
+                                orientation: sky_request
+                                    .map_or([0.0, 0.0, 0.0, 1.0], |request| request.orientation),
+                            })
+                            .orientation,
+                        )
+                        .into_raw();
+                    raw.next = sky_next;
+                    // SAFETY: built above with live handles; `next` points at
+                    // `sky_bias`, which outlives the xrEndFrame call below.
+                    unsafe { xr::CompositionLayerCubeKHR::from_raw(raw) }
+                });
+            // The scenery of the sky: swapchains for its set of picture sizes,
+            // uploads when a picture's revision moves, then its layers far to
+            // near (only while the sky itself is shown).
+            let scenery_request = sky_request.filter(|_| sky_cube.is_some());
+            if let Some(request) = scenery_request {
+                let specs: Vec<crate::OverlayLayerSpec> = request
+                    .scenery_images
+                    .iter()
+                    .take(crate::MAX_SCENERY_IMAGES)
+                    .map(|image| crate::OverlayLayerSpec {
+                        width: image.width,
+                        height: image.height,
+                    })
+                    .collect();
+                let current = scenery_layers.as_ref().map(|(held, _)| held);
+                if !specs.is_empty()
+                    && current != Some(&specs)
+                    && scenery_refused.as_ref() != Some(&specs)
+                {
+                    scenery_layers = None;
+                    match overlay_layers::OverlayLayers::create(&session, &vulkan, format, &specs) {
+                        Ok(layers) => scenery_layers = Some((specs, layers)),
+                        Err(error) => {
+                            log::warn!("zen scenery unavailable: {error}");
+                            scenery_refused = Some(specs);
+                        }
+                    }
+                }
+                if let Some((_, layers)) = scenery_layers.as_mut() {
+                    for (slot, image) in request.scenery_images.iter().enumerate() {
+                        layers.upload(slot, image)?;
+                    }
+                }
+            }
+            let scenery_shown: Vec<crate::SceneryLayer> = match (scenery_request, &scenery_layers) {
+                (Some(request), Some((_, layers))) => request
+                    .scenery
+                    .iter()
+                    .copied()
+                    .filter(|layer| layers.is_ready(layer.image))
+                    .filter(|layer| {
+                        cylinder_available
+                            || !matches!(layer.shape, crate::SceneryShape::Cylinder { .. })
+                    })
+                    .filter(|layer| {
+                        let alpha = sky_alpha * layer.opacity.clamp(0.0, 1.0);
+                        alpha > 0.001 && (fade_available || alpha >= 0.5)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let scenery_biases: Vec<Option<xr::sys::CompositionLayerColorScaleBiasKHR>> =
+                scenery_shown
+                    .iter()
+                    .map(|layer| {
+                        let alpha = sky_alpha * layer.opacity.clamp(0.0, 1.0);
+                        let scale = brightness.scale() * alpha;
+                        (fade_available && (alpha < 0.999 || brightness.scale() < 0.999))
+                            .then(|| scale_bias([scale, scale, scale, alpha]))
+                    })
+                    .collect();
+            let scenery_xr: Vec<SceneryXr<'_>> = scenery_layers
+                .as_ref()
+                .map(|(specs, layers)| {
+                    prepare_scenery_layers(
+                        &scenery_shown,
+                        layers,
+                        specs,
+                        &local_space,
+                        &scenery_biases,
+                    )
+                })
+                .unwrap_or_default();
+
+            // The room, when the overlay asks for it (`XR_FB_passthrough`).
+            passthrough.update(
+                &instance,
+                &session,
+                local_space.as_raw(),
+                frame.predicted_display_time,
+                overlay_output.passthrough,
+            );
+            let passthrough_xr = passthrough.composition();
 
             if presenting_desktop {
                 if let Some((frame, revision)) = decoded.filter(|(frame, _)| frame.desktop) {
@@ -3148,8 +3352,31 @@ where
                     None => {}
                 }
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                    1 + goo_quads.len() + quads.len() + fg_goo_quads.len() + fg_quads.len(),
+                    2 + scenery_xr.len()
+                        + goo_quads.len()
+                        + quads.len()
+                        + fg_goo_quads.len()
+                        + fg_quads.len(),
                 );
+                // The PC desktop floats in the scene instead of in black.
+                if let Some(sky) = &sky_cube {
+                    layers.push(sky);
+                }
+                let others = layers.len()
+                    + usize::from(passthrough_xr.is_some())
+                    + usize::from(cylinder.is_some() || flat.is_some())
+                    + goo_quads.len()
+                    + quads.len()
+                    + fg_goo_quads.len()
+                    + fg_quads.len();
+                push_scenery(
+                    &mut layers,
+                    &scenery_xr,
+                    max_layer_count.saturating_sub(others),
+                );
+                if let Some(room) = &passthrough_xr {
+                    layers.push(passthrough_layer::base(room));
+                }
                 if let Some(layer) = &cylinder {
                     layers.push(layer);
                 }
@@ -3195,38 +3422,128 @@ where
                 continue;
             }
 
-            let image_index = swapchain
-                .acquire_image()
-                .map_err(|error| BootstrapError::new("acquire OpenXR swapchain image", error))?;
-            sequence.acquire_image()?;
-            swapchain
-                .wait_image(xr::Duration::INFINITE)
-                .map_err(|error| BootstrapError::new("wait OpenXR swapchain image", error))?;
-            sequence.wait_image()?;
+            // The native desktop layer supports opacity + brightness scaling + quality sharpening.
+            let surface_request = overlay_output
+                .surface_layer
+                .filter(|request| request.visible)
+                .zip(surface_layer.as_ref())
+                .filter(|(request, _)| {
+                    crate::quad_is_submittable(
+                        &crate::OverlayQuad::new(0, request.pose, request.size),
+                        1,
+                    )
+                });
+            // Desktop mode: with the native screen layer up, the PC projection
+            // (VRChat) stays out of the frame. A fully shown sky hides it too:
+            // it fills the view on its own. Skip acquiring/rendering the stereo
+            // swapchain altogether when the projection layer will not be submitted.
+            let sky_hides_projection =
+                sky_cube.is_some() && sky_request.is_some_and(|request| request.hide_projection);
+            let room_hides_projection = passthrough_xr.is_some()
+                && overlay_output
+                    .passthrough
+                    .is_some_and(|request| request.hide_projection);
+            let skip_projection = (overlay_output.hide_projection && surface_request.is_some())
+                || sky_hides_projection
+                || room_hides_projection;
 
-            let decoded_presented = decoded.is_some();
-            if let Some((decoded, revision)) = decoded {
-                let warped = match ssw_warp.as_ref() {
-                    Some(warp) => {
-                        renderer.submit_warped(image_index as usize, decoded, revision, warp)?
-                    }
-                    None => false,
-                };
-                if !warped {
-                    renderer.submit_decoded(image_index as usize, decoded, revision)?;
-                }
+            // The projection swapchain follows the stream's eye size when
+            // asked to; between stream frames it is left as it is.
+            let compositor = overlay_output.compositor;
+            let stream_eye = decoded.and_then(|(frame, _)| {
+                let projection = frame.projection.filter(|_| !frame.desktop)?;
+                Some(crate::headset::linear_eye_size(
+                    (frame.extent.width / 2, frame.extent.height),
+                    projection.foveation(),
+                ))
+            });
+            let wanted = if compositor.stream_sized && stream_eye.is_none() {
+                renderer.dimensions
             } else {
-                renderer.submit(
-                    image_index as usize,
-                    synthetic_frame,
-                    last_remote_synthetic.is_some(),
-                )?;
+                let (width, height) = projection_size(
+                    stream_eye,
+                    compositor.stream_sized,
+                    (dimensions.width, dimensions.height),
+                    max_projection,
+                );
+                vk::Extent2D { width, height }
+            };
+            if !skip_projection
+                && wanted != renderer.dimensions
+                && projection_refused != Some(wanted)
+            {
+                match create_projection_target(&session, &vulkan, projection_target, wanted) {
+                    Ok((new_swapchain, new_renderer)) => {
+                        log::info!(
+                            "projection swapchain {}x{} -> {}x{} per eye",
+                            renderer.dimensions.width,
+                            renderer.dimensions.height,
+                            wanted.width,
+                            wanted.height
+                        );
+                        // The old renderer goes first: it draws into the old
+                        // swapchain's images.
+                        renderer = new_renderer;
+                        swapchain = new_swapchain;
+                        projection_refused = None;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "no projection swapchain of {}x{}, keeping the current one: {error}",
+                            wanted.width,
+                            wanted.height
+                        );
+                        projection_refused = Some(wanted);
+                    }
+                }
             }
-            sequence.submit_render()?;
-            swapchain
-                .release_image()
-                .map_err(|error| BootstrapError::new("release OpenXR swapchain image", error))?;
-            sequence.release_image()?;
+
+            let (image_index, decoded_presented) = if skip_projection {
+                (0u32, false)
+            } else {
+                let image_index = swapchain.acquire_image().map_err(|error| {
+                    BootstrapError::new("acquire OpenXR swapchain image", error)
+                })?;
+                sequence.acquire_image()?;
+                swapchain
+                    .wait_image(xr::Duration::INFINITE)
+                    .map_err(|error| BootstrapError::new("wait OpenXR swapchain image", error))?;
+                sequence.wait_image()?;
+
+                let decoded_presented = decoded.is_some();
+                if let Some(program) = renderer.ssw_warp.as_mut() {
+                    program.set_dither(compositor.dither);
+                }
+                if let Some((decoded, revision)) = decoded {
+                    let warped = match ssw_warp.as_ref() {
+                        Some(warp) => {
+                            renderer.submit_warped(image_index as usize, decoded, revision, warp)?
+                        }
+                        None => false,
+                    };
+                    // C3: the present pass replaces the blit for the dither,
+                    // and to undo the warp of a foveated stream.
+                    let foveated = decoded.projection.is_some_and(|p| p.foveation().is_some());
+                    let presented = !warped
+                        && (compositor.dither || foveated)
+                        && renderer.submit_presented(image_index as usize, decoded, revision)?;
+                    if !warped && !presented {
+                        renderer.submit_decoded(image_index as usize, decoded, revision)?;
+                    }
+                } else {
+                    renderer.submit(
+                        image_index as usize,
+                        synthetic_frame,
+                        last_remote_synthetic.is_some(),
+                    )?;
+                }
+                sequence.submit_render()?;
+                swapchain.release_image().map_err(|error| {
+                    BootstrapError::new("release OpenXR swapchain image", error)
+                })?;
+                sequence.release_image()?;
+                (image_index, decoded_presented)
+            };
 
             let projection_view = |index: usize| {
                 let configured = &views[index];
@@ -3280,9 +3597,16 @@ where
                             .image_array_index(index as u32)
                             .image_rect(xr::Rect2Di {
                                 offset: xr::Offset2Di { x: 0, y: 0 },
-                                extent: xr::Extent2Di {
-                                    width: configured.recommended_image_rect_width as i32,
-                                    height: configured.recommended_image_rect_height as i32,
+                                extent: if renderer.dimensions == dimensions {
+                                    xr::Extent2Di {
+                                        width: configured.recommended_image_rect_width as i32,
+                                        height: configured.recommended_image_rect_height as i32,
+                                    }
+                                } else {
+                                    xr::Extent2Di {
+                                        width: renderer.dimensions.width as i32,
+                                        height: renderer.dimensions.height as i32,
+                                    }
                                 },
                             }),
                     )
@@ -3292,9 +3616,14 @@ where
                 .space(&local_space)
                 .views(&projection_views)
                 .into_raw();
-            projection.next = fade_next;
+            let projection_settings =
+                projection_layer_settings(compositor.filter, fade_next, layer_settings_available);
+            projection.next = projection_settings.as_ref().map_or(fade_next, |entry| {
+                (entry as *const xr::sys::CompositionLayerSettingsFB).cast()
+            });
             // SAFETY: built above with live handles and views; `next` points at
-            // `color_scale_bias`, which outlives the xrEndFrame call below.
+            // `projection_settings` and `color_scale_bias`, which outlive the
+            // xrEndFrame call below.
             let projection = unsafe { xr::CompositionLayerProjection::from_raw(projection) };
             // Draw the «Gota» layers whose scene changed, then upload changed
             // overlay content (only when its revision moved), and compose
@@ -3376,17 +3705,6 @@ where
                 &fg_quad_biases,
                 &fg_quad_settings,
             );
-            // The native desktop layer supports opacity + brightness scaling + quality sharpening.
-            let surface_request = overlay_output
-                .surface_layer
-                .filter(|request| request.visible)
-                .zip(surface_layer.as_ref())
-                .filter(|(request, _)| {
-                    crate::quad_is_submittable(
-                        &crate::OverlayQuad::new(0, request.pose, request.size),
-                        1,
-                    )
-                });
             let surface_alpha = surface_request
                 .map(|(req, _)| {
                     if req.opacity.is_finite() {
@@ -3490,9 +3808,34 @@ where
                 last_surface_curved = None;
             }
             let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                2 + goo_quads.len() + quads.len() + fg_goo_quads.len() + fg_quads.len(),
+                4 + scenery_xr.len()
+                    + goo_quads.len()
+                    + quads.len()
+                    + fg_goo_quads.len()
+                    + fg_quads.len(),
             );
-            layers.push(&projection);
+            if !skip_projection {
+                layers.push(&projection);
+            }
+            if let Some(sky) = &sky_cube {
+                layers.push(sky);
+            }
+            let others = layers.len()
+                + usize::from(passthrough_xr.is_some())
+                + usize::from(surface_cylinder.is_some())
+                + usize::from(surface_quad.is_some())
+                + goo_quads.len()
+                + quads.len()
+                + fg_goo_quads.len()
+                + fg_quads.len();
+            push_scenery(
+                &mut layers,
+                &scenery_xr,
+                max_layer_count.saturating_sub(others),
+            );
+            if let Some(room) = &passthrough_xr {
+                layers.push(passthrough_layer::base(room));
+            }
             if let Some(cyl) = &surface_cylinder {
                 layers.push(cyl);
             }
@@ -3524,7 +3867,11 @@ where
             frame_stream
                 .end(frame.predicted_display_time, blend_mode, &layers)
                 .map_err(|error| BootstrapError::new("end OpenXR frame", error))?;
-            sequence.end_frame()?;
+            if skip_projection {
+                sequence.end_frame_without_image()?;
+            } else {
+                sequence.end_frame()?;
+            }
             let remote_presented = last_remote_synthetic.is_some();
             let decoded_remote_presented = remote_decoded.is_some();
             if decoded_remote_presented && report.decoded_remote_frames_presented == 0 {
@@ -4917,7 +5264,6 @@ fn locate_pose_sample(
     Ok(sample)
 }
 
-/// Supported and current display refresh rates (`XR_FB_display_refresh_rate`).
 /// Head pose at `time`, when the runtime tracks it.
 fn locate_head(
     view_space: &xr::Space,
@@ -4953,25 +5299,55 @@ fn query_display_refresh(session: &xr::Session<xr::Vulkan>) -> DisplayRefresh {
 }
 
 /// Asks the runtime for `requested` Hz when it is supported and not current.
-/// The change is confirmed later by `DisplayRefreshRateChangedFB`.
+/// `current_hz` only moves once `DisplayRefreshRateChangedFB` confirms it.
 fn request_display_refresh(
     session: &xr::Session<xr::Vulkan>,
-    refresh: &mut DisplayRefresh,
+    refresh: &DisplayRefresh,
+    request: &mut RefreshRequest,
     requested: f32,
 ) {
     let Some(rate) = refresh.matching(requested) else {
         return;
     };
-    if (rate - refresh.current_hz).abs() < 0.5 {
-        return;
+    if request.ask(refresh.current_hz, rate, Instant::now()) {
+        send_display_refresh(session, rate);
     }
+}
+
+fn send_display_refresh(session: &xr::Session<xr::Vulkan>, rate: f32) {
     match session.request_display_refresh_rate(rate) {
-        Ok(()) => {
-            log::info!("OpenXR display refresh rate requested: {rate} Hz");
-            // Not requested again every frame while the change is pending.
-            refresh.current_hz = rate;
-        }
+        Ok(()) => log::info!("OpenXR display refresh rate requested: {rate} Hz"),
         Err(error) => log::warn!("OpenXR display refresh rate {rate} Hz refused: {error}"),
+    }
+}
+
+/// `XR_EXT_performance_settings`; does nothing where it is not enabled.
+fn set_performance_level(
+    instance: &xr::Instance,
+    session: &xr::Session<xr::Vulkan>,
+    level: PerformanceLevel,
+) {
+    let Some(performance) = instance.exts().ext_performance_settings.as_ref() else {
+        return;
+    };
+    let raw = match level {
+        PerformanceLevel::SustainedLow => xr::sys::PerfSettingsLevelEXT::SUSTAINED_LOW,
+        PerformanceLevel::SustainedHigh => xr::sys::PerfSettingsLevelEXT::SUSTAINED_HIGH,
+    };
+    for domain in [
+        xr::sys::PerfSettingsDomainEXT::CPU,
+        xr::sys::PerfSettingsDomainEXT::GPU,
+    ] {
+        // SAFETY: the extension was enabled with this instance, which owns the
+        // live session handle.
+        let result = unsafe {
+            (performance.perf_settings_set_performance_level)(session.as_raw(), domain, raw)
+        };
+        if result == xr::sys::Result::SUCCESS {
+            log::info!("OpenXR performance level {domain:?}={raw:?}");
+        } else {
+            log::warn!("OpenXR performance level {domain:?}={raw:?} refused: {result:?}");
+        }
     }
 }
 
@@ -5056,6 +5432,147 @@ fn layer_settings_chain(
     }
 }
 
+/// The compositor's filtering of the PC's picture, ahead of `next` in the
+/// layer's chain. `None` when nothing was asked for.
+fn projection_layer_settings(
+    filter: CompositorFilter,
+    next: *const std::ffi::c_void,
+    layer_settings_available: bool,
+) -> Option<xr::sys::CompositionLayerSettingsFB> {
+    use xr::sys::CompositionLayerSettingsFlagsFB as Flags;
+    let layer_flags = match filter {
+        _ if !layer_settings_available => return None,
+        CompositorFilter::Off => return None,
+        CompositorFilter::SuperSampling => Flags::QUALITY_SUPER_SAMPLING,
+        CompositorFilter::Sharpened => Flags::QUALITY_SUPER_SAMPLING | Flags::QUALITY_SHARPENING,
+    };
+    Some(xr::sys::CompositionLayerSettingsFB {
+        ty: xr::sys::CompositionLayerSettingsFB::TYPE,
+        next,
+        layer_flags,
+    })
+}
+
+fn set_panel_color_space(
+    session: &xr::Session<xr::Vulkan>,
+    available: bool,
+    space: PanelColorSpace,
+) {
+    let wanted = match space {
+        PanelColorSpace::Default => return,
+        PanelColorSpace::Rec709 => xr::sys::ColorSpaceFB::REC709,
+        PanelColorSpace::Quest => xr::sys::ColorSpaceFB::QUEST,
+        PanelColorSpace::Unmanaged => xr::sys::ColorSpaceFB::UNMANAGED,
+    };
+    if !available {
+        log::warn!("XR_FB_color_space is unavailable: the panel colors stay as they are");
+        return;
+    }
+    match session.set_color_space(wanted) {
+        Ok(()) => log::info!("OpenXR color space {space:?}"),
+        Err(error) => log::warn!("the runtime refused the color space {space:?}: {error}"),
+    }
+}
+
+/// What the projection swapchain is made with, whatever its size.
+#[derive(Clone, Copy)]
+struct ProjectionTargetSpec {
+    format: vk::Format,
+    usage: xr::SwapchainUsageFlags,
+    view_count: u32,
+    blit_filter: vk::Filter,
+}
+
+/// The projection swapchain with eyes of `dimensions`, and what draws into it.
+/// The renderer must be dropped before the swapchain.
+fn create_projection_target(
+    session: &xr::Session<xr::Vulkan>,
+    vulkan: &VulkanContext,
+    spec: ProjectionTargetSpec,
+    dimensions: vk::Extent2D,
+) -> Result<(xr::Swapchain<xr::Vulkan>, SyntheticRenderer), BootstrapError> {
+    let swapchain = session
+        .create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: spec.usage,
+            format: spec.format.as_raw() as u32,
+            sample_count: 1,
+            width: dimensions.width,
+            height: dimensions.height,
+            face_count: 1,
+            array_size: spec.view_count,
+            mip_count: 1,
+        })
+        .map_err(|error| BootstrapError::new("create OpenXR swapchain", error))?;
+    let images = swapchain
+        .enumerate_images()
+        .map_err(|error| BootstrapError::new("enumerate OpenXR swapchain images", error))?;
+    if images.is_empty() {
+        return Err(BootstrapError::new(
+            "validate OpenXR swapchain",
+            "runtime returned no swapchain images",
+        ));
+    }
+    if images.len() > MAX_SWAPCHAIN_IMAGE_COUNT {
+        return Err(BootstrapError::new(
+            "validate OpenXR swapchain",
+            format!(
+                "runtime returned {} images; M5 retains at most {MAX_SWAPCHAIN_IMAGE_COUNT}",
+                images.len()
+            ),
+        ));
+    }
+    let vulkan_images = images
+        .into_iter()
+        .map(vk::Image::from_raw)
+        .collect::<Vec<_>>();
+    let mut renderer = SyntheticRenderer::create(
+        vulkan.device(),
+        vulkan.queue,
+        vulkan.queue_family_index,
+        spec.format,
+        dimensions,
+        spec.view_count,
+        &vulkan_images,
+        spec.blit_filter,
+    )?;
+    if spec.view_count == 2 {
+        // SSW (PR-8): the mesh warp for refreshes without a new real frame.
+        // Without it the stream still works; repeats are plain blits.
+        // SAFETY: the instance, physical device and device belong to
+        // `vulkan`, and the swapchain images outlive the renderer.
+        let program = unsafe {
+            let properties = vulkan
+                .instance
+                .get_physical_device_properties(vulkan.physical_device);
+            let valid_bits = vulkan
+                .instance
+                .get_physical_device_queue_family_properties(vulkan.physical_device)
+                .get(vulkan.queue_family_index as usize)
+                .map_or(0, |family| family.timestamp_valid_bits);
+            crate::ssw_warp::SswWarpProgram::new(
+                vulkan.device(),
+                &vulkan
+                    .instance
+                    .get_physical_device_memory_properties(vulkan.physical_device),
+                spec.format,
+                dimensions,
+                &vulkan_images,
+                spec.blit_filter,
+                (valid_bits > 0).then_some((properties.limits.timestamp_period, valid_bits)),
+            )
+        };
+        match program {
+            Ok(program) => {
+                log::info!("SSW warp ready: {program:?}");
+                renderer.ssw_warp = Some(program);
+            }
+            Err(error) => log::warn!("SSW warp unavailable, repeats stay blits: {error}"),
+        }
+    }
+    Ok((swapchain, renderer))
+}
+
 fn ui_quad_layer_settings(
     quad: &crate::OverlayQuad,
     bias: Option<&xr::sys::CompositionLayerColorScaleBiasKHR>,
@@ -5115,6 +5632,94 @@ fn prepare_overlay_quads<'a>(
             // SAFETY: `raw` came from the builder above with handles valid for `'a`,
             // and `raw.next` points into `settings`/`biases` whose slices live for `'a`.
             unsafe { xr::CompositionLayerQuad::from_raw(raw) }
+        })
+        .collect()
+}
+
+/// One piece of scenery as an OpenXR layer.
+enum SceneryXr<'a> {
+    Quad(xr::CompositionLayerQuad<'a, xr::Vulkan>),
+    Cylinder(xr::CompositionLayerCylinderKHR<'a, xr::Vulkan>),
+}
+
+/// Pushes the nearest `room` pieces of scenery (the farthest are the first
+/// to go when the frame is full).
+fn push_scenery<'a>(
+    layers: &mut Vec<&'a xr::CompositionLayerBase<'a, xr::Vulkan>>,
+    scenery: &'a [SceneryXr<'a>],
+    room: usize,
+) {
+    for layer in &scenery[scenery.len().saturating_sub(room)..] {
+        match layer {
+            SceneryXr::Quad(quad) => layers.push(quad),
+            SceneryXr::Cylinder(cylinder) => layers.push(cylinder),
+        }
+    }
+}
+
+fn prepare_scenery_layers<'a>(
+    shown: &[crate::SceneryLayer],
+    images: &'a overlay_layers::OverlayLayers,
+    specs: &[crate::OverlayLayerSpec],
+    local_space: &'a xr::Space,
+    biases: &'a [Option<xr::sys::CompositionLayerColorScaleBiasKHR>],
+) -> Vec<SceneryXr<'a>> {
+    shown
+        .iter()
+        .zip(biases)
+        .map(|(layer, bias)| {
+            let spec = specs[layer.image];
+            let sub_image = xr::SwapchainSubImage::new()
+                .swapchain(images.swapchain(layer.image))
+                .image_array_index(0)
+                .image_rect(xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: spec.width as i32,
+                        height: spec.height as i32,
+                    },
+                });
+            let next = bias.as_ref().map_or(ptr::null(), |entry| {
+                (entry as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
+            });
+            match layer.shape {
+                crate::SceneryShape::Quad { size } => {
+                    let mut raw = xr::CompositionLayerQuad::new()
+                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .space(local_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(sub_image)
+                        .pose(xr_pose(layer.pose))
+                        .size(xr::Extent2Df {
+                            width: size[0],
+                            height: size[1],
+                        })
+                        .into_raw();
+                    raw.next = next;
+                    // SAFETY: built above with handles valid for `'a`; `next`
+                    // points into `biases`, which lives for `'a`.
+                    SceneryXr::Quad(unsafe { xr::CompositionLayerQuad::from_raw(raw) })
+                }
+                crate::SceneryShape::Cylinder {
+                    radius,
+                    central_angle,
+                    aspect_ratio,
+                } => {
+                    let mut raw = xr::CompositionLayerCylinderKHR::new()
+                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .space(local_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(sub_image)
+                        .pose(xr_pose(layer.pose))
+                        .radius(radius)
+                        .central_angle(central_angle)
+                        .aspect_ratio(aspect_ratio)
+                        .into_raw();
+                    raw.next = next;
+                    // SAFETY: as for the quad above.
+                    SceneryXr::Cylinder(unsafe { xr::CompositionLayerCylinderKHR::from_raw(raw) })
+                }
+            }
         })
         .collect()
 }
@@ -5740,6 +6345,30 @@ impl VulkanContext {
 
     /// Recycles retired frames no submitted copy reads: neither the
     /// projection renderer (`active_revisions`) nor the desktop layer.
+    /// Drops the conversion program and the descriptor pool made for its
+    /// layout; the next admitted frame builds both again. Only called with no
+    /// conversion in flight, so nothing on the GPU still uses them.
+    fn retire_conversion_program(&mut self, next: ConversionFormatKey) {
+        let (Some(device), Some(program)) = (self.device.clone(), self.conversion_program.take())
+        else {
+            return;
+        };
+        log::info!(
+            "decoded external format changed: {} -> {}",
+            program.key.external_format,
+            next.external_format
+        );
+        if let Some(workspace) = self.conversion_workspace.as_mut() {
+            // SAFETY: the pool's only user was the last conversion, which
+            // completed at its fence before the workspace came back.
+            unsafe { device.destroy_descriptor_pool(workspace.descriptor_pool, None) };
+            workspace.descriptor_pool = vk::DescriptorPool::null();
+            workspace.descriptor_set = vk::DescriptorSet::null();
+        }
+        // SAFETY: as above; the pool that used its layout is already gone.
+        unsafe { program.destroy(&device) };
+    }
+
     fn retire_unused_live_frames(&mut self, active_revisions: &[u64], desktop_revision: u64) {
         for index in 0..self.retired_live_frames.len() {
             if self.retired_live_frames[index].is_some_and(|(revision, _)| {
@@ -5929,7 +6558,21 @@ struct SyntheticRenderer {
     dimensions: vk::Extent2D,
     view_count: u32,
     /// SSW mesh warp (PR-8); `None` when it could not be built or failed.
+    /// Its present pipeline also replaces the decoded blit (C3 dither).
     ssw_warp: Option<crate::ssw_warp::SswWarpProgram>,
+    /// Present pass (C3): A/B switch polling and GPU time log.
+    present: PresentStats,
+}
+
+/// Bookkeeping of the dithered present pass (plan
+/// `COLOR_10BIT_QUALITY_PLAN.md`, C3).
+#[derive(Default)]
+struct PresentStats {
+    /// Since the last log: GPU µs sum, samples, frames that fell back to the blit.
+    gpu_us_sum: u64,
+    gpu_samples: u32,
+    blit_fallbacks: u32,
+    logged_at: Option<std::time::Instant>,
 }
 
 impl SyntheticRenderer {
@@ -5993,6 +6636,7 @@ impl SyntheticRenderer {
                 dimensions,
                 view_count,
                 ssw_warp: None,
+                present: PresentStats::default(),
             };
 
             for image in images {
@@ -6360,6 +7004,7 @@ impl SyntheticRenderer {
                     image_view: decoded.view,
                     extent: decoded.extent,
                     eye_x: [left, right],
+                    foveation: projection.foveation(),
                 },
                 &warp.field,
                 warp.ratio,
@@ -6394,6 +7039,106 @@ impl SyntheticRenderer {
                 warp.gpu_us
                     .store(us.min(u32::MAX - 1), std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        Ok(true)
+    }
+
+    /// C3: presents `decoded` through the SSW program's present pipeline
+    /// (same stretch and filter as the blit, plus a dither of the final
+    /// 8-bit write). Returns `false` (nothing recorded) when the program is
+    /// missing or the frame is not a stereo projection, so the caller blits.
+    fn submit_presented(
+        &mut self,
+        image_index: usize,
+        decoded: DecodedFrame,
+        source_revision: u64,
+    ) -> Result<bool, BootstrapError> {
+        let eye_x = decoded.projection.map(|projection| {
+            [0_usize, 1].map(|eye| projection.source_x_range(eye, decoded.extent.width))
+        });
+        let (Some([Some(left), Some(right)]), true) = (eye_x, self.ssw_warp.is_some()) else {
+            self.present.blit_fallbacks = self.present.blit_fallbacks.saturating_add(1);
+            return Ok(false);
+        };
+        let now = std::time::Instant::now();
+        let command = self.commands[image_index];
+        let fence = self.fences[image_index];
+        // SAFETY: as in `submit_warped`: OpenXR completed wait_image, the
+        // per-image fence makes the command buffer and slot idle, and
+        // `decoded` stays alive in TRANSFER_SRC_OPTIMAL while recorded.
+        unsafe {
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|error| BootstrapError::new("wait Vulkan present fence", error))?;
+            self.decoded_source_revisions[image_index] = 0;
+            self.device
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+                .map_err(|error| BootstrapError::new("reset Vulkan present command", error))?;
+            self.device
+                .begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|error| BootstrapError::new("begin Vulkan present command", error))?;
+            let program = self.ssw_warp.as_mut().expect("checked above");
+            let recorded = program.record_present(
+                command,
+                image_index,
+                crate::ssw_warp::WarpSource {
+                    source_id: decoded.allocation_id,
+                    image: decoded.image,
+                    image_view: decoded.view,
+                    extent: decoded.extent,
+                    eye_x: [left, right],
+                    foveation: decoded.projection.and_then(|p| p.foveation()),
+                },
+            );
+            let previous_us = match recorded {
+                Ok(previous_us) => previous_us,
+                Err(error) => {
+                    log::error!("present pass disabled, back to blits: {error}");
+                    let _ = self.device.end_command_buffer(command);
+                    self.ssw_warp = None;
+                    return Ok(false);
+                }
+            };
+            self.device
+                .end_command_buffer(command)
+                .map_err(|error| BootstrapError::new("end Vulkan present command", error))?;
+            self.device
+                .reset_fences(&[fence])
+                .map_err(|error| BootstrapError::new("reset Vulkan present fence", error))?;
+            let commands = [command];
+            self.device
+                .queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    fence,
+                )
+                .map_err(|error| BootstrapError::new("submit Vulkan present frame", error))?;
+            self.decoded_source_revisions[image_index] = source_revision;
+            if let Some(us) = previous_us {
+                self.present.gpu_us_sum = self.present.gpu_us_sum.saturating_add(u64::from(us));
+                self.present.gpu_samples = self.present.gpu_samples.saturating_add(1);
+            }
+        }
+        let logged_at = *self.present.logged_at.get_or_insert(now);
+        if now.duration_since(logged_at) >= std::time::Duration::from_secs(10) {
+            let stats = &mut self.present;
+            log::info!(
+                "present pass: gpu avg {} us over {} frames, dither {}, blit fallbacks {}",
+                stats.gpu_us_sum / u64::from(stats.gpu_samples.max(1)),
+                stats.gpu_samples,
+                self.ssw_warp
+                    .as_ref()
+                    .is_some_and(|program| program.dither()),
+                stats.blit_fallbacks,
+            );
+            *stats = PresentStats {
+                logged_at: Some(now),
+                ..PresentStats::default()
+            };
         }
         Ok(true)
     }

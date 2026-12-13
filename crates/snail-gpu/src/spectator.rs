@@ -593,7 +593,7 @@ impl SpectatorRenderer {
             (
                 meta.image,
                 meta.view,
-                meta.linear_sampling,
+                meta.needs_oetf(eye.color_space),
                 [meta.width, meta.height],
             )
         };
@@ -1024,6 +1024,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let src_fov = [-1.0, 1.0, 1.0, -1.0];
         // Output covers the middle half horizontally and a quarter vertically.
@@ -1090,6 +1091,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         }
     }
 
@@ -1311,6 +1313,7 @@ mod av1_tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         }
     }
 }

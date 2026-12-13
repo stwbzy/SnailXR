@@ -43,6 +43,11 @@ pub(crate) const DASHBOARD_SPRITE_RECT: Rect = Rect::new(6.0, 118.0, 496.0, 488.
 /// Expanded Volume B vertical slider inner plate (`60 × 204 px`) and padded source rect.
 pub(crate) const VOL_BAR_RECT: Rect = Rect::new(520.0, 120.0, 60.0, 204.0);
 pub(crate) const VOL_BAR_SPRITE_RECT: Rect = Rect::new(518.0, 118.0, 64.0, 208.0);
+/// Room bubble (passthrough mix), off and on (`64 × 64 px`), and padded sources.
+const ROOM_OFF_RECT: Rect = Rect::new(522.0, 342.0, 64.0, 64.0);
+pub(crate) const ROOM_OFF_SPRITE_RECT: Rect = Rect::new(520.0, 340.0, 68.0, 68.0);
+const ROOM_ON_RECT: Rect = Rect::new(522.0, 422.0, 64.0, 64.0);
+pub(crate) const ROOM_ON_SPRITE_RECT: Rect = Rect::new(520.0, 420.0, 68.0, 68.0);
 /// Attached Notifications bubble (`448 × 224 px`) opening above the Notifications button.
 pub(crate) const INBOX_BUBBLE_RECT: Rect = Rect::new(8.0, 624.0, 448.0, 224.0);
 pub(crate) const INBOX_BUBBLE_SPRITE_RECT: Rect = Rect::new(6.0, 622.0, 452.0, 228.0);
@@ -72,6 +77,8 @@ pub(crate) enum WatchDashboardAction {
     MediaPlayPause,
     MediaNext,
     VolumeBubble,
+    /// Switches the real room over the game on and off.
+    RoomBubble,
     ShareToVrc,
     ToggleDesktop,
     ToggleKeyboard,
@@ -81,6 +88,15 @@ pub(crate) enum WatchDashboardAction {
     CloseDashboard,
     InboxBack,
     InboxClear,
+}
+
+/// What the room bubble shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RoomBadge {
+    pub on: bool,
+    pub mix_percent: u8,
+    /// It shows on a window, not as a mix.
+    pub window: bool,
 }
 
 /// The «Clip» drop of the watch (RFC-0010 R8), shown while clips are on.
@@ -95,6 +111,8 @@ pub(crate) struct ClipBadge {
 /// What the face shows.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FaceContent {
+    /// The room bubble; `None` when the headset has no passthrough.
+    pub room: Option<RoomBadge>,
     pub time: LocalTime,
     pub clock: ClockFormat,
     pub battery: Option<HeadsetBattery>,
@@ -158,12 +176,14 @@ impl FaceContent {
             && self.layout == other.layout
             && self.language == other.language
             && self.expanded == other.expanded
+            && self.room == other.room
             && glance_unchanged
     }
 
     #[cfg(test)]
     pub(crate) fn sample() -> Self {
         Self {
+            room: None,
             time: LocalTime::utc(1_795_530_727),
             clock: ClockFormat::H24,
             battery: Some(HeadsetBattery {
@@ -207,6 +227,8 @@ pub(crate) struct FaceLayout {
     pub vol_bar: Option<Rect>,
     /// Attached Notifications bubble sprite source rect (`Some(INBOX_BUBBLE_SPRITE_RECT)` when `expanded`).
     pub inbox_bubble: Option<Rect>,
+    /// Room bubble sources, off and on, when `expanded` with passthrough.
+    pub room: Option<(Rect, Rect)>,
 }
 
 fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f32, color: Color) {
@@ -533,6 +555,10 @@ pub(crate) fn paint(
     } else {
         (None, None, None, None)
     };
+    let room = content.room.filter(|_| content.expanded).map(|badge| {
+        paint_room_sprites(&mut canvas, fonts, appearance, content.language, badge);
+        (ROOM_OFF_SPRITE_RECT, ROOM_ON_SPRITE_RECT)
+    });
 
     (
         canvas,
@@ -543,6 +569,7 @@ pub(crate) fn paint(
             vol_idle,
             vol_bar,
             inbox_bubble,
+            room,
         },
     )
 }
@@ -675,6 +702,58 @@ fn effective_volume(content: &FaceContent) -> (u8, bool) {
         content.telemetry.media_volume_pct.min(100),
         content.telemetry.is_muted(),
     ))
+}
+
+/// The room bubble twice: clear glass with its name while off, filled with
+/// accent liquid and showing how much of the room comes through while on.
+fn paint_room_sprites(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    appearance: Appearance,
+    language: Language,
+    badge: RoomBadge,
+) {
+    let theme = appearance.theme();
+    let mix = if badge.window {
+        TextId::ArpaRoomWindow.text(language).to_owned()
+    } else {
+        format!("{}%", badge.mix_percent)
+    };
+    let name = TextId::ArpaPagePassthrough.text(language);
+    for (rect, fill, icon_color, text_color, label) in [
+        (
+            ROOM_OFF_RECT,
+            appearance.lens_plate(),
+            theme.icon_on_lens,
+            theme.text,
+            name,
+        ),
+        (
+            ROOM_ON_RECT,
+            theme.accent,
+            theme.on_accent,
+            theme.on_accent,
+            mix.as_str(),
+        ),
+    ] {
+        let radius = rect.w * 0.5;
+        canvas.fill_circle(rect.center(), radius, fill);
+        canvas.stroke_rounded_rect(rect, radius, 1.5, theme.liquid_rim.with_alpha(95));
+        draw_icon(
+            canvas,
+            Icon::Eye,
+            Point::new(rect.center().x, rect.y + 24.0),
+            30.0,
+            icon_color,
+        );
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(11.5, Weight::Bold, text_color).tabular(),
+            Rect::new(rect.x + 4.0, rect.y + 39.0, rect.w - 8.0, 18.0),
+            Align::Center,
+            label,
+        );
+    }
 }
 
 fn paint_volume_sprites(
@@ -1162,7 +1241,8 @@ fn paint_dashboard(
             }
             WatchDashboardAction::InboxBack
             | WatchDashboardAction::InboxClear
-            | WatchDashboardAction::VolumeBubble => {}
+            | WatchDashboardAction::VolumeBubble
+            | WatchDashboardAction::RoomBubble => {}
         }
     }
 }
@@ -1391,6 +1471,7 @@ struct Style {
     inbox_scroll_px: i16,
     inbox_swipe: Option<(u32, i16)>,
     hovered_action: Option<WatchDashboardAction>,
+    room: Option<RoomBadge>,
 }
 
 struct State {
@@ -1448,6 +1529,7 @@ impl WatchFaceThread {
                     inbox_scroll_px: 0,
                     inbox_swipe: None,
                     hovered_action: None,
+                    room: None,
                 },
                 shutdown: false,
             }),
@@ -1470,6 +1552,17 @@ impl WatchFaceThread {
         if state.style.appearance != appearance || state.style.clock != clock {
             state.style.appearance = appearance;
             state.style.clock = clock;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Repaints the room bubble (passthrough).
+    pub(crate) fn set_room(&self, room: Option<RoomBadge>) {
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return;
+        };
+        if state.style.room != room {
+            state.style.room = room;
             self.shared.wake.notify_one();
         }
     }
@@ -1638,6 +1731,7 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             inbox_scroll_px: style.inbox_scroll_px,
             inbox_swipe: style.inbox_swipe,
             hovered_action: style.hovered_action,
+            room: style.room,
         };
         let appearance = style.appearance;
         let same = painted.as_ref().is_some_and(|(painted_in, painted)| {

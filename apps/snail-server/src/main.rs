@@ -446,6 +446,11 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_foveation(&mut self, preset: snail_core::FoveationPreset) -> Result<(), String> {
+        self.frame_host.set_foveation(preset);
+        Ok(())
+    }
+
     fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String> {
         self.mailbox.set_ssw_mode(mode);
         self.mailbox.set_ssw_budget_kbps(budget_kbps);
@@ -1095,6 +1100,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         request.validate()?;
     }
 
+    let mut hsaa_jitter = false;
     let file_changes = match &config_path {
         Some(path) => {
             match load_server_conf(path).map_err(|e| format!("{}: {e}", path.display()))? {
@@ -1109,6 +1115,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                             conf.unknown_keys.join(", ")
                         );
                     }
+                    hsaa_jitter = conf.hsaa_jitter == Some(true);
                     conf.changes
                 }
                 None => {
@@ -1251,6 +1258,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             Arc::clone(&body_gate),
         )
     });
+    let standable_bridge = snail_server::standable::standable_enabled().then(|| {
+        snail_server::standable::StandableBridge::start_gated(
+            Arc::clone(&pose_slot),
+            Arc::clone(&body_gate),
+        )
+    });
     let slimevr_trackers = slimevr_bridge
         .as_ref()
         .map(snail_server::slimevr::SlimeVrBridge::tracker_count);
@@ -1277,6 +1290,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     .with_hand_tracking(Arc::clone(&hand_tracking));
     if let Some(bridge) = &slimevr_bridge {
         sink = sink.with_slimevr(bridge.input_handle());
+    }
+    if let Some(bridge) = &standable_bridge {
+        sink = sink.with_standable(bridge.input_handle());
     }
     // «Calibrate FBT» in VRChat: the estimated trackers strike the T-pose.
     // Its log is only read while they are the active source.
@@ -1362,6 +1378,15 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         )
     })?;
 
+    if hsaa_jitter {
+        match frame_host.jitter(snail_server::JitterAction::Set(
+            snail_local_ipc::JitterMode::Projection,
+        )) {
+            Ok(line) => eprintln!("hsaa_jitter=on (experimental): {line}"),
+            Err(error) => eprintln!("warning: hsaa_jitter: {error}"),
+        }
+    }
+
     if let Some(request) = ssw_record {
         let armed = frame_host
             .ssw_record(SswRecordAction::Start(request))
@@ -1392,6 +1417,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             .set_drs_control(None, Some(settings.render_scale_mille()))
             .map_err(|e| format!("initial render scale: {e}"))?;
     }
+    // Read when a headset connects (`foveated_encoding` in server.conf).
+    frame_host.set_foveation(settings.foveated_encoding);
     if settings.sharpness_percent > 0 {
         frame_host
             .set_sharpness_percent(settings.sharpness_percent)
@@ -2089,7 +2116,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             }
         }
         let latest_fb = abr_link_fb.try_lock().ok().and_then(|g| *g);
-        if let Some(fb) = latest_fb {
+        if let Some((fb, fast_nack)) = latest_fb {
+            abr.set_fast_nack(fast_nack);
             match abr.observe(fb, Instant::now()) {
                 AbrDecision::Hold => {}
                 AbrDecision::StepDown {

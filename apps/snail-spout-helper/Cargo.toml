@@ -1,0 +1,26 @@
+[package]
+name = "snail-spout-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Spout camera for OBS: read-only Spout2 receiver that runs inside the game's Wine prefix."
+
+# A Windows program (x86_64-pc-windows-gnu), kept out of the root workspace
+# with its own lockfile. Its only dependency is crates/snail-spout (pure, no
+# dependencies). The few Win32 and Direct3D 11 calls are declared by hand in
+# src/win.rs and src/d3d.rs and checked against mingw-w64's headers by build.rs.
+
+[workspace]
+
+[dependencies]
+snail-spout = { path = "../../crates/snail-spout" }
+
+[lints.rust]
+# Only src/win.rs and src/d3d.rs may use `unsafe`; they allow it themselves.
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true

@@ -258,6 +258,7 @@ fn stage_a_direct_zero_copy(render_node: &Path) -> Result<(usize, u8), String> {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let right_submit = SubmitEyeMsg {
                 frame_id: fid.get(),
@@ -271,6 +272,7 @@ fn stage_a_direct_zero_copy(render_node: &Path) -> Result<(usize, u8), String> {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let unit =
                 session.compose_and_encode(&left_submit, &right_submit, None, None, fid, now)?;
@@ -681,6 +683,7 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
                         deadline_missed: false,
                         jitter_mode: snail_local_ipc::JitterMode::Off,
                         jitter_data: [0.0; 4],
+                        color_space: snail_local_ipc::ColorSpace::Auto,
                     },
                     None,
                     false,
@@ -700,6 +703,7 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
                         deadline_missed: false,
                         jitter_mode: snail_local_ipc::JitterMode::Off,
                         jitter_data: [0.0; 4],
+                        color_space: snail_local_ipc::ColorSpace::Auto,
                     },
                     None,
                     false,

@@ -1,5 +1,5 @@
 //! Fixed controlled-PCVR profile, not a measured headset optical calibration.
-use snail_core::Pose;
+use snail_core::{FoveationParams, Pose};
 
 /// Raw Quest LOCAL head used to render these pixels. PC alignment transforms
 /// the scene, not this compositor-space provenance. Never replace with a newer head.
@@ -8,6 +8,7 @@ pub struct DecodedStereoProjection {
     head: Pose,
     headset_fov: bool,
     ipd_meters: f32,
+    foveation: Option<FoveationParams>,
 }
 
 impl DecodedStereoProjection {
@@ -27,6 +28,7 @@ impl DecodedStereoProjection {
             head,
             headset_fov: false,
             ipd_meters: 0.064,
+            foveation: None,
         })
     }
 
@@ -40,6 +42,18 @@ impl DecodedStereoProjection {
             self.ipd_meters = ipd_meters;
         }
         self
+    }
+
+    /// Warp of these pixels (foveated encoding, `StreamStart.foveation`);
+    /// invalid parameters are ignored.
+    pub fn with_foveation(mut self, foveation: Option<FoveationParams>) -> Self {
+        self.foveation = foveation.filter(FoveationParams::is_valid);
+        self
+    }
+
+    /// The warp to undo when presenting these pixels.
+    pub const fn foveation(self) -> Option<FoveationParams> {
+        self.foveation
     }
 
     pub const fn uses_headset_fov(self) -> bool {

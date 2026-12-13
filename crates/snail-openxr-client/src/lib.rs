@@ -5,6 +5,8 @@ mod desktop;
 mod goo_pipeline;
 #[cfg(any(target_os = "android", test))]
 mod hands;
+#[cfg(any(target_os = "android", test))]
+mod headset;
 mod overlay;
 mod projection;
 mod sequencing;
@@ -16,10 +18,12 @@ pub use desktop::{
 };
 pub use overlay::{
     copy_overlay_pixels, goo_quad_is_submittable, quad_color_scale, quad_is_submittable,
-    quad_should_submit, ContentBrightness, DisplayRefresh, GooLayerSpec, GooQuad, GooUniforms,
-    NativeWindow, NoOverlay, OverlayClient, OverlayFrameInput, OverlayFrameOutput, OverlayImage,
-    OverlayLayerSpec, OverlayQuad, RigidPose, SurfaceLayerRequest, MAX_GOO_LAYERS,
-    MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MIN_OPAQUE_FALLBACK_OPACITY,
+    quad_should_submit, CompositorFilter, CompositorPrefs, ContentBrightness, DisplayRefresh,
+    GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient, OverlayFrameInput,
+    OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad, PanelColorSpace,
+    PassthroughRequest, PassthroughWindow, PcContent, RigidPose, SceneryLayer, SceneryShape,
+    SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GOO_LAYERS, MAX_OVERLAY_EXTENT,
+    MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY, SKY_FACE_RANGE,
 };
 pub use projection::DecodedStereoProjection;
 #[cfg(any(target_os = "android", test))]

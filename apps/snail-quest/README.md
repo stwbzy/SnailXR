@@ -177,7 +177,7 @@ server=192.0.2.1             # default ports 39451/39452; or control=IP:port + r
 video=pcvr-avc-sbs           # synthetic | avc-fixture-sink | avc-native-sink | pcvr-avc-sbs (default)
 optics=headset               # nominal | headset (default)
 language=en                  # en (default) | es — used by the in-headset menu
-menu_hold=3.0                # seconds B is held to open/close the menu, 2.0–5.0
+stick_hold=1.0               # seconds the right stick is held (clicked) to open/close the menu, 0.5–3.0
 autoconnect=on               # on (default) | off: connect to server= at startup
 server_id=00112233445566778899aabbccddeeff  # the PC's beacon id, to follow it to a new IP
 refresh=90                   # headset refresh rate in Hz, 60–144 (absent: runtime default)
@@ -204,7 +204,7 @@ in the menu writes `server=` and `server_id=`. `tools/build_quest_apk.sh
 
 The legacy lab file below **keeps priority** when it exists, with its strict
 format unchanged (it additionally accepts `debug=probes`). Menu preferences
-(`language=`, `menu_hold=`, `refresh=`, `desktop_*=`, `watch=`, `watch_hand=`,
+(`language=`, `stick_hold=`, `refresh=`, `desktop_*=`, `watch=`, `watch_hand=`,
 `clock=`, `appearance=`) still come from
 `snailxr_settings.conf`, which is the file the menu writes (atomically, only
 if it loaded without errors). A PC chosen in the menu is saved there too, but
@@ -253,14 +253,26 @@ menu reads the same state.
 
 ## In-headset menu (UX-8, UX-9)
 
-Hold **B** on the right controller for 3 s (`menu_hold=`, 2–5 s) to open the
-menu; it appears 1.1 m in front of you. Close it with ✕, the Close button, a
-short B press or another long hold.
+Hold the **right thumbstick** (click it in) for 1 s (`stick_hold=`, 0.5–3 s) to
+open the menu; it appears 1.1 m in front of you. Close it with ✕, the Close
+button, a quick stick tap or another long hold. (B no longer opens it: it
+belongs to the game again, and still turns off a ringing alarm.)
 
-- B keeps reaching the game while it is held, so VRChat's radial menu (under
-  1 s) works as before. From 1 s a progress ring appears above the controller,
-  and the controller vibrates when the menu opens.
-- The frame the menu opens, the PC receives B released and both controllers
+- While a PC session has the overlay, the right stick click never reaches the
+  game, so a tap or a hold does not crouch or do anything else in VRChat. From
+  250 ms a progress ring appears above the controller, and the controller
+  vibrates when the menu opens.
+- **Desktop mode:** a single quick click of the right stick (under 250 ms) with
+  the menu closed hides VRChat and shows only the PC screen and the keyboard.
+  The PC sees you as away (`USER_ABSENT`, as with the headset off), so the avatar
+  stops and keeps its last valid pose and the controllers read neutral. Click
+  again to leave: the screen goes back to how it was. Closing the screen by any
+  other means (toolbar, Menu button, watch) also leaves the mode. VRChat is
+  only hidden once the native desktop layer shows the screen; with the older
+  PC-composited screen the mode freezes the avatar but cannot hide the world.
+  The right stick no longer middle-clicks on the screen (the left one still
+  does).
+- The frame the menu opens, the PC receives the stick released and both controllers
   neutral. Nothing is forwarded while it is open. After closing, any button,
   trigger, grip or stick still held stays masked until released. Controller
   poses are not altered.
@@ -427,7 +439,7 @@ saved to `appearance=`, `watch=`, `watch_hand=` and `clock=`; turning the watch
 on starts its thread even if it was `off` at startup.
 
 A new appearance repaints the lens screen, the drop icons, the keyboard, the
-hold-B ring and the watch face in its theme and fonts. On the «Gota» layers
+stick-hold ring and the watch face in its theme and fonts. On the «Gota» layers
 the new liquid then spreads as a **wave** from the lens centre (or the watch
 face) outward in 400 ms, starting when the atlas painted in the new
 appearance arrives, so icons and liquid agree.

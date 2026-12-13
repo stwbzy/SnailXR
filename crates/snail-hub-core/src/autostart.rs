@@ -237,7 +237,7 @@ pub fn manual_lines(compositor: Option<Compositor>, hub: &Path) -> Vec<ManualLin
 
 /// The installed daemon is quoted inside a unit and a `.desktop`; characters that would need a
 /// second level of escaping are refused instead of guessed.
-fn check_path(hub: &Path) -> Result<String, String> {
+pub(crate) fn check_path(hub: &Path) -> Result<String, String> {
     let text = hub
         .to_str()
         .ok_or("the installed app path is not valid UTF-8")?;

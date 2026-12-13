@@ -27,6 +27,10 @@
 
 #define SNAIL_MAX_SURFACE_RING 4
 #define SNAIL_QP_DEFAULT 24
+#define SNAIL_MAX_SLICES 4
+/* rc_window_ms and the cycle limits of the optional tuning. */
+#define SNAIL_RC_WINDOW_MS 500
+#define SNAIL_GOP_INFINITE_HINT 0x7fffu
 
 struct SnailVaEnc {
     int drm_fd;
@@ -89,6 +93,16 @@ struct SnailVaEnc {
     uint32_t fps_num;
     uint32_t bitrate_bps;
     uint32_t coded_buf_size;
+
+    /* Requested tuning (survives reconfigure) and what this driver accepted. */
+    SnailVaTuning tuning;
+    uint32_t rir_frames;      /* 0 = no rolling intra refresh */
+    uint32_t rir_flags;       /* VA_ENC_INTRA_REFRESH_ROLLING_* */
+    uint32_t rir_next;        /* next column/row to refresh, in coding units */
+    uint32_t max_frame_percent; /* 0 = driver default */
+    uint32_t quality_level;     /* 0 = driver default */
+    uint32_t num_slices;        /* >= 1 */
+    uint32_t slice_rows;        /* coding unit rows per slice */
 };
 
 static void set_err(char *err_buf, size_t err_cap, const char *msg) {
@@ -309,13 +323,14 @@ static size_t build_h264_slice_bits(
     uint16_t idr_pic_id,
     uint16_t frame_num,
     uint16_t poc,
+    uint32_t first_mb,
     uint8_t *out,
     size_t cap,
     uint32_t *out_bits
 ) {
     BitWriter bw;
     bw_init(&bw);
-    bw_put_ue(&bw, 0);
+    bw_put_ue(&bw, first_mb); /* first_mb_in_slice */
     bw_put_ue(&bw, is_idr ? 7u : 0u);
     bw_put_ue(&bw, 0);
     bw_put_bits(&bw, frame_num & 0xFu, 4);
@@ -549,17 +564,23 @@ static size_t build_hevc_slice_bits(
     const SnailVaEnc *enc,
     int is_idr,
     uint32_t poc,
+    uint32_t segment_address,
+    uint32_t address_bits,
     uint8_t *out,
     size_t cap,
     uint32_t *out_bits
 ) {
     BitWriter bw;
     bw_init(&bw);
-    bw_put_bit(&bw, 1); /* first_slice_segment_in_pic_flag */
+    bw_put_bit(&bw, segment_address == 0 ? 1u : 0u); /* first_slice_segment_in_pic_flag */
     if (is_idr) {
         bw_put_bit(&bw, 0); /* no_output_of_prior_pics_flag */
     }
     bw_put_ue(&bw, 0); /* slice_pic_parameter_set_id */
+    if (segment_address != 0) {
+        /* dependent_slice_segments are disabled in the PPS. */
+        bw_put_bits(&bw, segment_address, (int)address_bits); /* slice_segment_address */
+    }
     bw_put_ue(&bw, is_idr ? 2u : 1u); /* slice_type: 2=I, 1=P */
     if (!is_idr) {
         bw_put_bits(&bw, poc & 0xFFu, 8); /* slice_pic_order_cnt_lsb */
@@ -885,6 +906,78 @@ static int av1_choose_tiles(SnailVaEnc *enc) {
 }
 #endif
 
+/* Coding unit size for slice rows and intra refresh positions. */
+static uint32_t slice_unit(const SnailVaEnc *enc) {
+    return (enc->codec == SNAIL_VA_CODEC_HEVC) ? (1u << enc->hevc_log2_max_ctb) : 16u;
+}
+
+static uint32_t rir_unit(const SnailVaEnc *enc) {
+    return (enc->codec == SNAIL_VA_CODEC_HEVC) ? 32u : 16u;
+}
+
+/* Turns the requested tuning into what this profile/entrypoint accepts.
+ * Anything unsupported is left at the driver default and reported once. */
+static void apply_tuning(SnailVaEnc *enc) {
+    const SnailVaTuning *t = &enc->tuning;
+    enc->rir_frames = 0;
+    enc->rir_flags = 0;
+    enc->max_frame_percent = 0;
+    enc->quality_level = 0;
+    enc->num_slices = 1;
+    enc->slice_rows = 0;
+
+    VAConfigAttrib q[4] = {
+        {.type = VAConfigAttribEncIntraRefresh},
+        {.type = VAConfigAttribMaxFrameSize},
+        {.type = VAConfigAttribEncQualityRange},
+        {.type = VAConfigAttribEncMaxSlices},
+    };
+    if (vaGetConfigAttributes(enc->dpy, enc->profile, enc->entrypoint, q, 4) != VA_STATUS_SUCCESS) {
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (q[i].value == VA_ATTRIB_NOT_SUPPORTED) q[i].value = 0;
+    }
+
+    if (t->intra_refresh_frames > 0 && enc->codec != SNAIL_VA_CODEC_AV1) {
+        uint32_t modes = q[0].value &
+                         (VA_ENC_INTRA_REFRESH_ROLLING_COLUMN | VA_ENC_INTRA_REFRESH_ROLLING_ROW);
+        if (modes) {
+            enc->rir_flags = (modes & VA_ENC_INTRA_REFRESH_ROLLING_COLUMN)
+                                 ? VA_ENC_INTRA_REFRESH_ROLLING_COLUMN
+                                 : VA_ENC_INTRA_REFRESH_ROLLING_ROW;
+            enc->rir_frames = t->intra_refresh_frames;
+        } else {
+            fprintf(stderr, "snail-va: intra refresh unsupported, keeping periodic IDR\n");
+        }
+    }
+    if (t->max_frame_percent > 0 && enc->rc_mode != VA_RC_CQP) {
+        if (q[1].value) {
+            enc->max_frame_percent = t->max_frame_percent;
+        } else {
+            fprintf(stderr, "snail-va: max frame size unsupported\n");
+        }
+    }
+    if (t->quality_level > 0) {
+        if (q[2].value) {
+            enc->quality_level = t->quality_level < q[2].value ? t->quality_level : q[2].value;
+        } else {
+            fprintf(stderr, "snail-va: quality levels unsupported\n");
+        }
+    }
+    if (t->slices > 1 && enc->codec != SNAIL_VA_CODEC_AV1) {
+        uint32_t unit = slice_unit(enc);
+        uint32_t rows = (enc->aligned_h + unit - 1u) / unit;
+        uint32_t want = t->slices < SNAIL_MAX_SLICES ? t->slices : SNAIL_MAX_SLICES;
+        if (want > q[3].value) want = q[3].value;
+        if (want > rows) want = rows;
+        if (want > 1) {
+            enc->slice_rows = (rows + want - 1u) / want;
+            enc->num_slices = (rows + enc->slice_rows - 1u) / enc->slice_rows;
+        }
+    }
+}
+
 static int init_stream_resources(
     SnailVaEnc *enc,
     uint32_t width,
@@ -928,7 +1021,10 @@ static int init_stream_resources(
         set_err(err_buf, err_cap, "VA_RT_FORMAT_YUV420 unsupported");
         return -1;
     }
-    if (bitrate_bps > 0 && (query[1].value & VA_RC_VBR)) {
+    if (bitrate_bps > 0 && enc->tuning.rate_control == SNAIL_VA_RC_CBR &&
+        (query[1].value & VA_RC_CBR)) {
+        enc->rc_mode = VA_RC_CBR;
+    } else if (bitrate_bps > 0 && (query[1].value & VA_RC_VBR)) {
         enc->rc_mode = VA_RC_VBR;
     } else if (bitrate_bps > 0 && (query[1].value & VA_RC_CBR)) {
         enc->rc_mode = VA_RC_CBR;
@@ -1034,6 +1130,8 @@ static int init_stream_resources(
         return -1;
     }
 
+    apply_tuning(enc);
+
     VASurfaceAttrib surf_attrib = {
         .type = VASurfaceAttribPixelFormat,
         .flags = VA_SURFACE_ATTRIB_SETTABLE,
@@ -1066,7 +1164,11 @@ static int init_stream_resources(
     enc->has_ref = 0;
     enc->ref_slot = 0;
     enc->gop_pos = 0;
-    enc->max_gop_frames = 240;
+    /* With intra refresh (or a long AV1 GOP) IDRs are only sent on demand. */
+    int long_gop = enc->tuning.intra_refresh_frames > 0 &&
+                   (enc->codec == SNAIL_VA_CODEC_AV1 || enc->rir_frames > 0);
+    enc->max_gop_frames = long_gop ? 0u : 240u;
+    enc->rir_next = 0;
     enc->frame_num = 0;
     enc->poc = 0;
     enc->hevc_poc = 0;
@@ -1091,7 +1193,7 @@ static int init_stream_resources(
     return 0;
 }
 
-int snail_va_enc_open_with_codec(
+int snail_va_enc_open_tuned(
     const char *render_node,
     int codec,
     uint32_t width,
@@ -1099,13 +1201,14 @@ int snail_va_enc_open_with_codec(
     uint32_t fps_num,
     uint32_t bitrate_bps,
     uint32_t ring_len,
+    const SnailVaTuning *tuning,
     SnailVaEnc **out_enc,
     char *err_buf,
     size_t err_cap
 ) {
     if (!render_node || !out_enc ||
         (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC && codec != SNAIL_VA_CODEC_AV1)) {
-        set_err(err_buf, err_cap, "invalid arguments to snail_va_enc_open_with_codec");
+        set_err(err_buf, err_cap, "invalid arguments to snail_va_enc_open_tuned");
         return -1;
     }
     *out_enc = NULL;
@@ -1138,6 +1241,9 @@ int snail_va_enc_open_with_codec(
     enc->drm_fd = fd;
     enc->dpy = dpy;
     enc->codec = codec;
+    if (tuning) {
+        enc->tuning = *tuning;
+    }
     enc->config_id = VA_INVALID_ID;
     enc->context_id = VA_INVALID_ID;
     enc->coded_buf = VA_INVALID_ID;
@@ -1168,9 +1274,9 @@ int snail_va_enc_open(
     char *err_buf,
     size_t err_cap
 ) {
-    return snail_va_enc_open_with_codec(
+    return snail_va_enc_open_tuned(
         render_node, SNAIL_VA_CODEC_H264, width, height, fps_num, bitrate_bps, ring_len,
-        out_enc, err_buf, err_cap
+        NULL, out_enc, err_buf, err_cap
     );
 }
 
@@ -1349,7 +1455,8 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
         rc_msg.rc.bits_per_second = enc->bitrate_bps;
         rc_msg.rc.target_percentage = 100;
     }
-    rc_msg.rc.window_size = 500;
+    rc_msg.rc.window_size =
+        enc->tuning.rc_window_ms ? enc->tuning.rc_window_ms : SNAIL_RC_WINDOW_MS;
     rc_msg.rc.initial_qp = 18;
     rc_msg.rc.min_qp = 8;
     rc_msg.rc.max_qp = 36;
@@ -1420,6 +1527,11 @@ const char *snail_va_enc_profile_name(const SnailVaEnc *enc) {
     return "H264ConstrainedBaseline+CAVLC";
 }
 
+/* GOP length announced to the rate control; periodic IDRs follow max_gop_frames. */
+static uint32_t gop_length_hint(const SnailVaEnc *enc) {
+    return enc->max_gop_frames ? enc->max_gop_frames : SNAIL_GOP_INFINITE_HINT;
+}
+
 static int encode_h264_picture(
     SnailVaEnc *enc,
     uint32_t index,
@@ -1445,7 +1557,7 @@ static int encode_h264_picture(
         memset(&seq, 0, sizeof(seq));
         seq.seq_parameter_set_id = 0;
         seq.level_idc = 51;
-        uint32_t gop_len = allow_p ? (enc->max_gop_frames ? enc->max_gop_frames : 240u) : 1u;
+        uint32_t gop_len = allow_p ? gop_length_hint(enc) : 1u;
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
@@ -1547,48 +1659,58 @@ static int encode_h264_picture(
     }
 
     uint16_t idr_pic_id = is_idr ? (uint16_t)(frame_seq & 0xFFFFu) : 0u;
-    if (enc->packed_hdr_mask & VA_ENC_PACKED_HEADER_SLICE) {
-        uint8_t slice_nal[128];
-        uint32_t slice_bits = 0;
-        size_t slice_len = build_h264_slice_bits(
-            enc, is_idr, idr_pic_id, cur_frame_num, cur_poc, slice_nal, sizeof(slice_nal), &slice_bits);
-        if (slice_len == 0 || submit_packed_header(enc->dpy, enc->context_id,
-                                                   VAEncPackedHeaderSlice,
-                                                   slice_nal, slice_bits) != 0) {
-            set_err(err_buf, err_cap, "submit packed H264 slice header failed");
+    uint32_t mb_w = enc->aligned_w / 16u;
+    uint32_t mb_h = enc->aligned_h / 16u;
+    uint32_t slice_rows = enc->num_slices > 1 ? enc->slice_rows : mb_h;
+    for (uint32_t row = 0; row < mb_h; row += slice_rows) {
+        uint32_t rows = (mb_h - row < slice_rows) ? mb_h - row : slice_rows;
+        uint32_t first_mb = row * mb_w;
+        if (enc->packed_hdr_mask & VA_ENC_PACKED_HEADER_SLICE) {
+            uint8_t slice_nal[128];
+            uint32_t slice_bits = 0;
+            size_t slice_len = build_h264_slice_bits(
+                enc, is_idr, idr_pic_id, cur_frame_num, cur_poc, first_mb, slice_nal,
+                sizeof(slice_nal), &slice_bits);
+            if (slice_len == 0 || submit_packed_header(enc->dpy, enc->context_id,
+                                                       VAEncPackedHeaderSlice,
+                                                       slice_nal, slice_bits) != 0) {
+                set_err(err_buf, err_cap, "submit packed H264 slice header failed");
+                rc = -1;
+                goto cleanup;
+            }
+        }
+
+        VAEncSliceParameterBufferH264 slice;
+        memset(&slice, 0, sizeof(slice));
+        slice.macroblock_address = first_mb;
+        slice.num_macroblocks = rows * mb_w;
+        slice.macroblock_info = VA_INVALID_ID;
+        slice.slice_type = is_idr ? 2u : 0u;
+        slice.pic_parameter_set_id = 0;
+        slice.idr_pic_id = idr_pic_id;
+        slice.pic_order_cnt_lsb = cur_poc & 0xFFu;
+        slice.slice_qp_delta = SNAIL_QP_DEFAULT - 26;
+        slice.cabac_init_idc = 0;
+        for (int i = 0; i < 32; ++i) {
+            slice.RefPicList0[i].picture_id = VA_INVALID_SURFACE;
+            slice.RefPicList0[i].flags = VA_PICTURE_H264_INVALID;
+            slice.RefPicList1[i].picture_id = VA_INVALID_SURFACE;
+            slice.RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
+        }
+        if (!is_idr) {
+            slice.num_ref_idx_l0_active_minus1 = 0;
+            slice.RefPicList0[0] = enc->ref_pic;
+        }
+
+        if (slice_buf != VA_INVALID_ID) vaDestroyBuffer(enc->dpy, slice_buf);
+        slice_buf = VA_INVALID_ID;
+        if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSliceParameterBufferType,
+                           sizeof(slice), 1, &slice, &slice_buf) != VA_STATUS_SUCCESS ||
+            vaRenderPicture(enc->dpy, enc->context_id, &slice_buf, 1) != VA_STATUS_SUCCESS) {
+            set_err(err_buf, err_cap, "VAEncSliceParameterBuffer(H264) failed");
             rc = -1;
             goto cleanup;
         }
-    }
-
-    VAEncSliceParameterBufferH264 slice;
-    memset(&slice, 0, sizeof(slice));
-    slice.macroblock_address = 0;
-    slice.num_macroblocks = (enc->aligned_w / 16u) * (enc->aligned_h / 16u);
-    slice.macroblock_info = VA_INVALID_ID;
-    slice.slice_type = is_idr ? 2u : 0u;
-    slice.pic_parameter_set_id = 0;
-    slice.idr_pic_id = idr_pic_id;
-    slice.pic_order_cnt_lsb = cur_poc & 0xFFu;
-    slice.slice_qp_delta = SNAIL_QP_DEFAULT - 26;
-    slice.cabac_init_idc = 0;
-    for (int i = 0; i < 32; ++i) {
-        slice.RefPicList0[i].picture_id = VA_INVALID_SURFACE;
-        slice.RefPicList0[i].flags = VA_PICTURE_H264_INVALID;
-        slice.RefPicList1[i].picture_id = VA_INVALID_SURFACE;
-        slice.RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
-    }
-    if (!is_idr) {
-        slice.num_ref_idx_l0_active_minus1 = 0;
-        slice.RefPicList0[0] = enc->ref_pic;
-    }
-
-    if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSliceParameterBufferType,
-                       sizeof(slice), 1, &slice, &slice_buf) != VA_STATUS_SUCCESS ||
-        vaRenderPicture(enc->dpy, enc->context_id, &slice_buf, 1) != VA_STATUS_SUCCESS) {
-        set_err(err_buf, err_cap, "VAEncSliceParameterBuffer(H264) failed");
-        rc = -1;
-        goto cleanup;
     }
     (void)index;
 
@@ -1630,7 +1752,7 @@ static int encode_hevc_picture(
         seq.general_profile_idc = 1;
         seq.general_level_idc = 153;
         seq.general_tier_flag = 0;
-        uint32_t gop_len = allow_p ? (enc->max_gop_frames ? enc->max_gop_frames : 240u) : 1u;
+        uint32_t gop_len = allow_p ? gop_length_hint(enc) : 1u;
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
@@ -1746,56 +1868,66 @@ static int encode_hevc_picture(
         goto cleanup;
     }
 
-    if (enc->packed_hdr_mask & VA_ENC_PACKED_HEADER_SLICE) {
-        uint8_t slice_nal[128];
-        uint32_t slice_bits = 0;
-        size_t slice_len =
-            build_hevc_slice_bits(enc, is_idr, (uint32_t)cur_poc, slice_nal, sizeof(slice_nal), &slice_bits);
-        if (slice_len == 0 || submit_packed_header(enc->dpy, enc->context_id,
-                                                   VAEncPackedHeaderSlice,
-                                                   slice_nal, slice_bits) != 0) {
-            set_err(err_buf, err_cap, "submit packed HEVC slice header failed");
-            rc = -1;
-            goto cleanup;
-        }
-    }
-
     uint32_t ctb_size = 1u << enc->hevc_log2_max_ctb;
     uint32_t ctb_w = (enc->aligned_w + ctb_size - 1u) / ctb_size;
     uint32_t ctb_h = (enc->aligned_h + ctb_size - 1u) / ctb_size;
+    uint32_t address_bits = 0;
+    while ((1u << address_bits) < ctb_w * ctb_h) address_bits++;
+    uint32_t slice_rows = enc->num_slices > 1 ? enc->slice_rows : ctb_h;
 
-    VAEncSliceParameterBufferHEVC slice;
-    memset(&slice, 0, sizeof(slice));
-    slice.slice_segment_address = 0;
-    slice.num_ctu_in_slice = ctb_w * ctb_h;
-    slice.slice_type = is_idr ? 2u : 1u;
-    slice.slice_pic_parameter_set_id = 0;
-    slice.num_ref_idx_l0_active_minus1 = 0;
-    slice.num_ref_idx_l1_active_minus1 = 0;
-    for (int i = 0; i < 15; ++i) {
-        slice.ref_pic_list0[i].picture_id = VA_INVALID_SURFACE;
-        slice.ref_pic_list0[i].flags = VA_PICTURE_HEVC_INVALID;
-        slice.ref_pic_list1[i].picture_id = VA_INVALID_SURFACE;
-        slice.ref_pic_list1[i].flags = VA_PICTURE_HEVC_INVALID;
-    }
-    if (!is_idr) {
-        VAPictureHEVC ref_entry = enc->hevc_ref_pic;
-        ref_entry.flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
-        slice.ref_pic_list0[0] = ref_entry;
-    }
-    slice.max_num_merge_cand = 5;
-    slice.slice_qp_delta = hevc_slice_qp_delta(enc);
-    slice.slice_fields.bits.last_slice_of_pic_flag = 1u;
-    slice.slice_fields.bits.slice_sao_luma_flag = enc->hevc_sao;
-    slice.slice_fields.bits.slice_sao_chroma_flag = enc->hevc_sao;
-    slice.slice_fields.bits.slice_loop_filter_across_slices_enabled_flag = 1u;
+    for (uint32_t row = 0; row < ctb_h; row += slice_rows) {
+        uint32_t rows = (ctb_h - row < slice_rows) ? ctb_h - row : slice_rows;
+        uint32_t address = row * ctb_w;
+        if (enc->packed_hdr_mask & VA_ENC_PACKED_HEADER_SLICE) {
+            uint8_t slice_nal[128];
+            uint32_t slice_bits = 0;
+            size_t slice_len = build_hevc_slice_bits(
+                enc, is_idr, (uint32_t)cur_poc, address, address_bits, slice_nal,
+                sizeof(slice_nal), &slice_bits);
+            if (slice_len == 0 || submit_packed_header(enc->dpy, enc->context_id,
+                                                       VAEncPackedHeaderSlice,
+                                                       slice_nal, slice_bits) != 0) {
+                set_err(err_buf, err_cap, "submit packed HEVC slice header failed");
+                rc = -1;
+                goto cleanup;
+            }
+        }
 
-    if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSliceParameterBufferType,
-                       sizeof(slice), 1, &slice, &slice_buf) != VA_STATUS_SUCCESS ||
-        vaRenderPicture(enc->dpy, enc->context_id, &slice_buf, 1) != VA_STATUS_SUCCESS) {
-        set_err(err_buf, err_cap, "VAEncSliceParameterBuffer(HEVC) failed");
-        rc = -1;
-        goto cleanup;
+        VAEncSliceParameterBufferHEVC slice;
+        memset(&slice, 0, sizeof(slice));
+        slice.slice_segment_address = address;
+        slice.num_ctu_in_slice = rows * ctb_w;
+        slice.slice_type = is_idr ? 2u : 1u;
+        slice.slice_pic_parameter_set_id = 0;
+        slice.num_ref_idx_l0_active_minus1 = 0;
+        slice.num_ref_idx_l1_active_minus1 = 0;
+        for (int i = 0; i < 15; ++i) {
+            slice.ref_pic_list0[i].picture_id = VA_INVALID_SURFACE;
+            slice.ref_pic_list0[i].flags = VA_PICTURE_HEVC_INVALID;
+            slice.ref_pic_list1[i].picture_id = VA_INVALID_SURFACE;
+            slice.ref_pic_list1[i].flags = VA_PICTURE_HEVC_INVALID;
+        }
+        if (!is_idr) {
+            VAPictureHEVC ref_entry = enc->hevc_ref_pic;
+            ref_entry.flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+            slice.ref_pic_list0[0] = ref_entry;
+        }
+        slice.max_num_merge_cand = 5;
+        slice.slice_qp_delta = hevc_slice_qp_delta(enc);
+        slice.slice_fields.bits.last_slice_of_pic_flag = (row + rows >= ctb_h) ? 1u : 0u;
+        slice.slice_fields.bits.slice_sao_luma_flag = enc->hevc_sao;
+        slice.slice_fields.bits.slice_sao_chroma_flag = enc->hevc_sao;
+        slice.slice_fields.bits.slice_loop_filter_across_slices_enabled_flag = 1u;
+
+        if (slice_buf != VA_INVALID_ID) vaDestroyBuffer(enc->dpy, slice_buf);
+        slice_buf = VA_INVALID_ID;
+        if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSliceParameterBufferType,
+                           sizeof(slice), 1, &slice, &slice_buf) != VA_STATUS_SUCCESS ||
+            vaRenderPicture(enc->dpy, enc->context_id, &slice_buf, 1) != VA_STATUS_SUCCESS) {
+            set_err(err_buf, err_cap, "VAEncSliceParameterBuffer(HEVC) failed");
+            rc = -1;
+            goto cleanup;
+        }
     }
 
 cleanup:
@@ -1831,11 +1963,13 @@ cleanup:
 #define AV1_LF_LEVEL_Y 15
 #define AV1_LF_LEVEL_UV 10
 
-/* Experiment (plan 1.2.4): P frames load their CDFs from the previous frame
- * (primary_ref_frame = 0) instead of resetting them. Off by default. */
+/* P frames load their entropy contexts from the previous frame
+ * (primary_ref_frame = 0) instead of resetting them. A lost frame already
+ * breaks the reference chain until the next keyframe, so this costs no
+ * robustness. SNAIL_AV1_PRIMARY_REF=0 restores the reset. */
 static int av1_p_uses_primary_ref(void) {
     const char *v = getenv("SNAIL_AV1_PRIMARY_REF");
-    return v && v[0] == '1';
+    return !(v && v[0] == '0');
 }
 
 static void av1_level_for_stream(
@@ -2127,7 +2261,7 @@ static int encode_av1_picture(
         seq.seq_profile = 0;
         seq.seq_level_idx = level_idx;
         seq.seq_tier = tier;
-        uint32_t gop_len = allow_p ? (enc->max_gop_frames ? enc->max_gop_frames : 240u) : 1u;
+        uint32_t gop_len = allow_p ? gop_length_hint(enc) : 1u;
         seq.intra_period = gop_len;
         seq.ip_period = 1;
         /* VBR: peak rate (see vbr_peak_bps); CBR: the bitrate itself. */
@@ -2283,6 +2417,73 @@ static int encode_av1_picture(
 }
 #endif
 
+static void submit_misc(SnailVaEnc *enc, VAEncMiscParameterType type, const void *data,
+                        size_t size) {
+    union {
+        VAEncMiscParameterBuffer hdr;
+        uint8_t bytes[sizeof(VAEncMiscParameterBuffer) + 128];
+    } msg;
+    if (size > 128) return;
+    memset(&msg, 0, sizeof(msg));
+    msg.hdr.type = type;
+    memcpy(msg.bytes + sizeof(VAEncMiscParameterBuffer), data, size);
+    VABufferID buf = VA_INVALID_ID;
+    if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncMiscParameterBufferType,
+                       (unsigned int)(sizeof(VAEncMiscParameterBuffer) + size), 1, &msg,
+                       &buf) == VA_STATUS_SUCCESS) {
+        vaRenderPicture(enc->dpy, enc->context_id, &buf, 1);
+        vaDestroyBuffer(enc->dpy, buf);
+    }
+}
+
+/* Optional per-picture parameters; submits nothing with default tuning. */
+static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
+    if (enc->quality_level) {
+        VAEncMiscParameterBufferQualityLevel quality;
+        memset(&quality, 0, sizeof(quality));
+        quality.quality_level = enc->quality_level;
+        submit_misc(enc, VAEncMiscParameterTypeQualityLevel, &quality, sizeof(quality));
+    }
+    if (enc->max_frame_percent && enc->fps_num) {
+        VAEncMiscParameterBufferMaxFrameSize cap;
+        memset(&cap, 0, sizeof(cap));
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        cap.type = VAEncMiscParameterTypeMaxFrameSize;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+        /* The limit is for P frames; an IDR gets room to stay sharp. */
+        uint32_t percent = enc->max_frame_percent;
+        if (is_idr && percent < 1000u) percent = 1000u;
+        uint64_t bits = (uint64_t)(enc->bitrate_bps / enc->fps_num) * percent / 100u;
+        cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
+        submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
+    }
+    if (enc->rir_frames) {
+        uint32_t unit = rir_unit(enc);
+        int columns = enc->rir_flags == VA_ENC_INTRA_REFRESH_ROLLING_COLUMN;
+        uint32_t total = ((columns ? enc->aligned_w : enc->aligned_h) + unit - 1u) / unit;
+        if (is_idr) {
+            enc->rir_next = 0;
+            return;
+        }
+        uint32_t step = (total + enc->rir_frames - 1u) / enc->rir_frames;
+        if (enc->rir_next >= total) enc->rir_next = 0;
+        uint32_t size = (total - enc->rir_next < step) ? total - enc->rir_next : step;
+        VAEncMiscParameterRIR rir;
+        memset(&rir, 0, sizeof(rir));
+        rir.rir_flags.bits.enable_rir_column = columns ? 1u : 0u;
+        rir.rir_flags.bits.enable_rir_row = columns ? 0u : 1u;
+        rir.intra_insertion_location = (uint16_t)enc->rir_next;
+        rir.intra_insert_size = (uint16_t)size;
+        submit_misc(enc, VAEncMiscParameterTypeRIR, &rir, sizeof(rir));
+        enc->rir_next += size;
+    }
+}
+
 int snail_va_enc_encode_surface_gop(
     SnailVaEnc *enc,
     uint32_t index,
@@ -2328,6 +2529,8 @@ int snail_va_enc_encode_surface_gop(
         vaEndPicture(enc->dpy, enc->context_id);
         return -1;
     }
+
+    submit_tuning_misc(enc, is_idr);
 
     if (vaEndPicture(enc->dpy, enc->context_id) != VA_STATUS_SUCCESS) {
         set_err(err_buf, err_cap, "vaEndPicture failed");

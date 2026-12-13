@@ -43,9 +43,13 @@ layout(push_constant) uniform Params {
     uvec2 right_tex_size; // [width, height] of registered right VkImage
     uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1, 5=hsaa_confidence_CAS
     float sharpness;      // 0.0 .. 1.0 CAS sharpening strength (unused by SGSR)
+    uint chroma_mode;     // 0 = 2x2 mean of sRGB, 1 = linear-light mean + luma correction
     vec4 cursor_rect;     // desktop mode / overlay: cursor [uMin, vMin, uMax, vMax] in source UV
     uint cursor_enabled;  // 0 = disabled, 1..=10 = extra_textures[cursor_enabled - 1]
     uint cursor_linear;   // 1 if the cursor sampler returns linear values
+    vec2 fov_center_l;    // foveated encoding: optical centre of each eye
+    vec2 fov_center_r;
+    vec2 fov_ratio;       // edge density per axis; 1.0 = linear image
 } pc;
 
 const float PI = 3.14159265359;
@@ -86,6 +90,30 @@ vec2 bt709_uv(vec3 srgb_avg) {
     float u = (128.0 / 255.0) + (224.0 / 255.0) * dot(srgb_avg, vec3(-0.114572106, -0.385427894, 0.5));
     float v = (128.0 / 255.0) + (224.0 / 255.0) * dot(srgb_avg, vec3(0.5, -0.454152908, -0.045847092));
     return clamp(vec2(u, v), 16.0 / 255.0, 240.0 / 255.0);
+}
+
+const vec3 BT709 = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+// Luma that gives back the linear luminance of `srgb` once the headset adds the
+// shared chroma of the 2x2 block: one Newton step from the plain BT.709 luma.
+float corrected_luma(vec3 srgb, vec2 uv_val) {
+    vec2 c = (uv_val - vec2(128.0 / 255.0)) * (255.0 / 224.0);
+    vec3 chroma = vec3(1.5748 * c.y, -0.187324 * c.x - 0.468124 * c.y, 1.8556 * c.x);
+    float y = dot(srgb, BT709);
+    vec3 seen = clamp(vec3(y) + chroma, 0.0, 1.0);
+    float error = dot(srgb_to_linear(seen) - srgb_to_linear(srgb), BT709);
+    vec3 slope = mix(2.4 / 1.055 * pow((seen + 0.055) / 1.055, vec3(1.4)), vec3(1.0 / 12.92),
+                     lessThanEqual(seen, vec3(0.04045)));
+    // A channel clipped at 0 or 1 does not move with the luma.
+    slope *= vec3(greaterThan(vec3(y) + chroma, vec3(0.0))) * vec3(lessThan(vec3(y) + chroma, vec3(1.0)));
+    y = clamp(y - error / max(dot(slope, BT709), 0.08), 0.0, 1.0);
+    return clamp((16.0 / 255.0) + (219.0 / 255.0) * y, 16.0 / 255.0, 235.0 / 255.0);
 }
 
 vec3 sample_eye_bilinear(bool is_right, vec2 uv, vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
@@ -226,6 +254,38 @@ vec3 sample_eye_filtered(
     vec3 max_c = max(c, max(max(n, s), max(w, e)));
     vec3 sharpened = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
     return clamp(sharpened, min_c, max_c);
+}
+
+// Foveated encoding, curve v1 (the Rust reference is snail-core/foveation.rs):
+// where in the eye an encoded pixel at `e` comes from, and how many linear
+// pixels it covers on each axis (below 1 in the middle, 1/ratio at the edge).
+float unwarp_axis(float e, float center, float ratio, out float footprint) {
+    footprint = 1.0;
+    if (ratio >= 1.0) {
+        return e;
+    }
+    float side = e < center ? center : 1.0 - center;
+    float v = clamp(abs(e - center) / side, 0.0, 1.0);
+    float k = 2.0 - ratio;
+    float slope = sqrt(max(k * k - 4.0 * (k - 1.0) * v, ratio * ratio));
+    footprint = 1.0 / slope;
+    float u = 2.0 * v / (k + slope);
+    return e < center ? center - u * side : center + u * side;
+}
+
+// Scene sample for an encoded pixel covering `texels` source texels. Where the
+// warp shrinks the image the sharp filters would alias, so average a 2x2 box.
+vec3 sample_scene(bool is_right, vec2 src_uv, vec2 texels, vec2 tex_dim,
+                  vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
+    if (max(texels.x, texels.y) <= 1.5) {
+        return sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+    }
+    vec2 o = 0.25 * texels / tex_dim;
+    return 0.25 * (
+        sample_eye_bilinear(is_right, src_uv + vec2(-o.x, -o.y), uv_lo, uv_hi, need_oetf)
+        + sample_eye_bilinear(is_right, src_uv + vec2(o.x, -o.y), uv_lo, uv_hi, need_oetf)
+        + sample_eye_bilinear(is_right, src_uv + vec2(-o.x, o.y), uv_lo, uv_hi, need_oetf)
+        + sample_eye_bilinear(is_right, src_uv + vec2(o.x, o.y), uv_lo, uv_hi, need_oetf));
 }
 
 vec3 rotate_quat(vec4 q, vec3 v) {
@@ -379,20 +439,34 @@ void main() {
                         && (ubo.scene_fade.a <= 0.0001)
                         && (ubo.grid_params.x <= 0.0001);
 
+    bool warped = any(lessThan(pc.fov_ratio, vec2(1.0)));
+    vec2 fov_center = is_right ? pc.fov_center_r : pc.fov_center_l;
+    // Source texels under one pixel of an unwarped image.
+    vec2 base_texels = abs(bounds.zw - bounds.xy) * tex_dim / eye_dim;
+
     vec4 fov = is_right ? ubo.right_fov : ubo.left_fov;
     vec3 eye_local_offset = vec3(is_right ? ubo.hmd_pos_ipd.w : -ubo.hmd_pos_ipd.w, 0.0, 0.0);
     vec3 ray_origin = ubo.hmd_pos_ipd.xyz + rotate_quat(ubo.hmd_quat, eye_local_offset);
 
     vec3 rgb_sum = vec3(0.0);
+    vec3 block[4];
     for (uint dy = 0u; dy < 2u; ++dy) {
         for (uint dx = 0u; dx < 2u; ++dx) {
             uvec2 out_xy = uvec2(chroma.x * 2u + dx, chroma.y * 2u + dy);
             vec2 local_uv = (vec2(float(eye_x_base + dx) + 0.5, float(out_xy.y) + 0.5)) / eye_dim;
 
+            vec2 texels = vec2(0.0);
+            if (warped) {
+                vec2 footprint;
+                local_uv.x = unwarp_axis(local_uv.x, fov_center.x, pc.fov_ratio.x, footprint.x);
+                local_uv.y = unwarp_axis(local_uv.y, fov_center.y, pc.fov_ratio.y, footprint.y);
+                texels = base_texels * footprint;
+            }
+
             vec3 srgb;
             if (fast_scene_only) {
                 vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
-                srgb = sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+                srgb = sample_scene(is_right, src_uv, texels, tex_dim, uv_lo, uv_hi, need_oetf);
                 if (pc.cursor_enabled != 0u) {
                     srgb = composite_cursor(srgb, src_uv);
                 }
@@ -403,7 +477,7 @@ void main() {
 
                 if (ubo.mode_counts.x != 0u) {
                     vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
-                    srgb = sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+                    srgb = sample_scene(is_right, src_uv, texels, tex_dim, uv_lo, uv_hi, need_oetf);
                 } else {
                     srgb = sample_skybox(ray_dir, is_right);
                     srgb = mix(srgb, clamp(ubo.bg_fade.rgb, 0.0, 1.0), clamp(ubo.bg_fade.a, 0.0, 1.0));
@@ -418,11 +492,26 @@ void main() {
                 }
             }
 
-            rgb_sum += srgb;
-            imageStore(out_y, ivec2(out_xy), vec4(bt709_y(srgb), 0.0, 0.0, 0.0));
+            if (pc.chroma_mode == 0u) {
+                rgb_sum += srgb;
+                imageStore(out_y, ivec2(out_xy), vec4(bt709_y(srgb), 0.0, 0.0, 0.0));
+            } else {
+                rgb_sum += srgb_to_linear(srgb);
+                block[dy * 2u + dx] = srgb;
+            }
         }
     }
 
-    vec2 uv_val = bt709_uv(rgb_sum * 0.25);
+    vec3 mean = rgb_sum * 0.25;
+    if (pc.chroma_mode != 0u) {
+        mean = linear_to_srgb(mean);
+    }
+    vec2 uv_val = bt709_uv(mean);
+    if (pc.chroma_mode != 0u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            ivec2 out_xy = ivec2(chroma * 2u + uvec2(i & 1u, i >> 1u));
+            imageStore(out_y, out_xy, vec4(corrected_luma(block[i], uv_val), 0.0, 0.0, 0.0));
+        }
+    }
     imageStore(out_uv, ivec2(chroma), vec4(uv_val, 0.0, 0.0));
 }

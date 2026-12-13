@@ -1,16 +1,20 @@
-//! Hold-B gesture (D6): holding right-controller B for the threshold toggles
-//! the menu; a short press closes it.
+//! Right-stick gesture: holding the right thumbstick click for the threshold
+//! (1 s by default) toggles the menu; a tap released within [`TAP_NS`] is a
+//! short press (desktop mode when the menu is closed, close when it is open).
 //!
-//! B keeps reaching the PC while held (VRChat's radial menu opens in under a
-//! second), so nothing here consumes the button: [`super::gate`] masks it once
-//! the gesture fires.
+//! While the overlay is supported the click never reaches the PC ([`super::gate`]
+//! hides it), so nothing here has to consume it. Without the overlay it keeps
+//! reaching the game until the gesture fires.
+
+/// A click released before this is a tap, not the start of a hold.
+pub(crate) const TAP_NS: u64 = 250_000_000;
 
 /// Timing of the gesture, in nanoseconds of headset monotonic time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HoldTiming {
-    /// Hold time that toggles the menu (2–5 s, default 3 s).
+    /// Hold time that toggles the menu (0.5–3 s, default 1 s).
     pub threshold_ns: u64,
-    /// The progress ring appears only after this, so normal B use shows nothing.
+    /// The progress ring appears only after this, so a tap shows nothing.
     pub ring_delay_ns: u64,
     /// A press released before this counts as a short press.
     pub short_press_ns: u64,
@@ -20,8 +24,8 @@ impl HoldTiming {
     pub(crate) const fn with_threshold(threshold_ns: u64) -> Self {
         Self {
             threshold_ns,
-            ring_delay_ns: 1_000_000_000,
-            short_press_ns: 600_000_000,
+            ring_delay_ns: TAP_NS,
+            short_press_ns: TAP_NS,
         }
     }
 }
@@ -33,7 +37,7 @@ pub(crate) struct HoldUpdate {
     pub ring: Option<f32>,
     /// The threshold was reached on this update: toggle the menu.
     pub fired: bool,
-    /// B was released quickly (before `short_press_ns`, without firing).
+    /// The stick was released quickly (before `short_press_ns`, without firing).
     pub short_press: bool,
 }
 
@@ -82,7 +86,7 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
-    const TIMING: HoldTiming = HoldTiming::with_threshold(3_000 * MS);
+    const TIMING: HoldTiming = HoldTiming::with_threshold(1_000 * MS);
 
     /// Feeds `pressed` at 10 ms steps from `start` to `end` (milliseconds).
     fn run(
@@ -100,49 +104,50 @@ mod tests {
     }
 
     #[test]
-    fn fires_once_at_the_threshold_with_a_ring_after_one_second() {
+    fn fires_once_at_the_threshold_with_a_ring_after_a_tap() {
         let mut gesture = HoldGesture::default();
-        let updates = run(&mut gesture, 0, 4_000, true);
+        let updates = run(&mut gesture, 0, 2_000, true);
         let fired: Vec<u64> = updates
             .iter()
             .filter(|(_, update)| update.fired)
             .map(|(now, _)| *now / MS)
             .collect();
-        assert_eq!(fired, [3_000]);
+        assert_eq!(fired, [1_000]);
         let first_ring = updates
             .iter()
             .find(|(_, update)| update.ring.is_some())
             .unwrap();
-        assert_eq!(first_ring.0 / MS, 1_000);
-        assert!((first_ring.1.ring.unwrap() - 1.0 / 3.0).abs() < 1e-3);
+        assert_eq!(first_ring.0 / MS, 250);
+        assert!((first_ring.1.ring.unwrap() - 0.25).abs() < 1e-3);
         let last_ring = updates
             .iter()
             .rev()
             .find(|(_, update)| update.ring.is_some())
             .unwrap();
-        assert_eq!(last_ring.0 / MS, 2_990);
-        assert!(updates[301..]
+        assert_eq!(last_ring.0 / MS, 990);
+        assert!(updates[101..]
             .iter()
             .all(|(_, update)| *update == HoldUpdate::default()));
         // Releasing after firing is not a short press.
-        let release = gesture.update(4_010 * MS, false, TIMING);
+        let release = gesture.update(2_010 * MS, false, TIMING);
         assert_eq!(release, HoldUpdate::default());
     }
 
     #[test]
-    fn quick_presses_never_fire_and_report_short_presses() {
+    fn taps_never_fire_and_report_short_presses() {
         let mut gesture = HoldGesture::default();
         for start in [0_u64, 1_000, 2_000] {
-            let updates = run(&mut gesture, start, start + 500, true);
+            let updates = run(&mut gesture, start, start + 240, true);
             assert!(updates.iter().all(|(_, u)| !u.fired && u.ring.is_none()));
-            let release = gesture.update((start + 510) * MS, false, TIMING);
+            let release = gesture.update((start + 250) * MS - 1, false, TIMING);
             assert!(release.short_press);
         }
-        // A long-ish press (VRChat radial) that is released before the
-        // threshold: no ring before 1 s, no fire, not short.
-        let updates = run(&mut gesture, 10_000, 12_000, true);
+        // A click held a little longer is neither a tap nor a hold: ring, no
+        // fire, no short press.
+        let updates = run(&mut gesture, 10_000, 10_600, true);
         assert!(updates.iter().all(|(_, u)| !u.fired));
-        let release = gesture.update(12_010 * MS, false, TIMING);
+        assert!(updates.last().unwrap().1.ring.is_some());
+        let release = gesture.update(10_610 * MS, false, TIMING);
         assert_eq!(release, HoldUpdate::default());
     }
 

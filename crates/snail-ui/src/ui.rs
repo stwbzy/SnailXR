@@ -1058,7 +1058,7 @@ impl<'a> Ui<'a> {
         total
     }
 
-    /// Progress ring (e.g. the hold-B indicator); `progress` in [0, 1].
+    /// Progress ring (e.g. the stick-hold indicator); `progress` in [0, 1].
     pub fn progress_ring(&mut self, center: Point, radius: f32, thickness: f32, progress: f32) {
         if self.is_painting() {
             let track = self.theme.border.with_alpha(180);

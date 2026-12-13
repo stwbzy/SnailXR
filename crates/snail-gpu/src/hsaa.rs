@@ -29,10 +29,15 @@ use snail_hsaa::{
 
 use crate::device::{GpuDevice, GpuError};
 use crate::hsaa_motion::{HsaaMotionEye, HsaaMotionPipelines};
-use crate::motion::{create_buffer, Buffer, DEVICE, HOST, HOST_READ};
+use crate::motion::{create_buffer, Buffer, MappedBuffer, DEVICE, HOST, HOST_READ};
 
 pub(crate) const HSAA_SPV: &[u8] = include_bytes!("../assets/hsaa.spv");
 const ENTRY: &CStr = c"hsaa_cs";
+/// HSAA fused with the NV12 conversion (plan NQ-8a), one invocation per 2×2
+/// block.
+const ENTRY_NV12: &CStr = c"nv12::hsaa_nv12_cs";
+/// Bytes of the fused kernel's push constants: chroma column, OETF, chroma mode.
+const NV12_PUSH_BYTES: u32 = 12;
 /// Workgroup side (`threads(8, 8)` in the shader).
 pub(crate) const GROUP: u32 = 8;
 /// Bytes per block of the motion buffer (`vec4` of `f32`).
@@ -41,13 +46,16 @@ pub(crate) const TEXEL: u64 = 16;
 pub(crate) const OUTPUT_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Bytes per texel of [`OUTPUT_FORMAT`].
 const OUTPUT_TEXEL: u64 = 8;
-/// Descriptor types of bindings 0–4 (see the shader's module docs).
-const BINDINGS: [vk::DescriptorType; 5] = [
+/// Descriptor types of bindings 0–6 (see the shader's module docs); 5 and 6
+/// are the stream's planes, used only by [`ENTRY_NV12`].
+const BINDINGS: [vk::DescriptorType; 7] = [
     vk::DescriptorType::STORAGE_BUFFER,
     vk::DescriptorType::SAMPLED_IMAGE,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::STORAGE_IMAGE,
     vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
 ];
 /// Largest eye side the kernel accepts, like the CPU reference.
 const MAX_DIM: usize = Image::MAX_DIM;
@@ -185,6 +193,18 @@ pub(crate) struct HsaaKernel {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// Null when the device could not build it: callers then compose as usual.
+    nv12_pipeline: vk::Pipeline,
+}
+
+/// What the fused kernel needs to write the stream's planes, which the eyes'
+/// descriptor sets must already point at ([`StereoHsaa::set_planes`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Nv12Output {
+    /// Whether each eye's reconstruction holds linear light.
+    pub linear: [bool; 2],
+    /// The compositor's chroma mode (0 = 2×2 mean, 1 = sharp).
+    pub chroma_mode: u32,
 }
 
 impl HsaaKernel {
@@ -200,6 +220,7 @@ impl HsaaKernel {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            nv12_pipeline: vk::Pipeline::null(),
         };
         let dev = &gpu.0.device;
         let bindings: Vec<_> = BINDINGS
@@ -233,9 +254,13 @@ impl HsaaKernel {
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(NV12_PUSH_BYTES)];
             this.pipeline_layout = dev.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(std::slice::from_ref(&this.set_layout)),
+                    .set_layouts(std::slice::from_ref(&this.set_layout))
+                    .push_constant_ranges(&push),
                 None,
             )?;
             let module = dev
@@ -249,7 +274,16 @@ impl HsaaKernel {
                 )
                 .layout(this.pipeline_layout);
             let result = dev.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            let nv12 = dev.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[info.stage(info.stage.name(ENTRY_NV12))],
+                None,
+            );
             dev.destroy_shader_module(module, None);
+            match nv12 {
+                Ok(p) => this.nv12_pipeline = p[0],
+                Err((_, error)) => eprintln!("HSAA: no fused NV12 kernel ({error})"),
+            }
             this.pipeline = result.map(|p| p[0]).map_err(|(_, error)| error)?;
         }
         Ok(this)
@@ -257,20 +291,27 @@ impl HsaaKernel {
 
     /// Records the reconstruction of `eyes` (each prepared for this frame):
     /// motion uploads, one dispatch per eye, and each output image left in
-    /// `SHADER_READ_ONLY_OPTIMAL` for compute-shader reads.
+    /// `SHADER_READ_ONLY_OPTIMAL` for compute-shader reads. With `nv12` the
+    /// fused kernel also writes the stream's planes (left eye first).
     ///
     /// # Safety
     /// `cmd` is recording on this kernel's device; the eyes and their source
     /// images stay alive until the submission completes, and each source
-    /// image is in `SHADER_READ_ONLY_OPTIMAL` when the dispatch runs.
-    pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, eyes: &[&HsaaEye]) {
+    /// image is in `SHADER_READ_ONLY_OPTIMAL` when the dispatch runs. With
+    /// `nv12`, [`Self::can_write_nv12`] holds and the planes are in `GENERAL`.
+    pub(crate) unsafe fn record(
+        &self,
+        cmd: vk::CommandBuffer,
+        eyes: &[&HsaaEye],
+        nv12: Option<Nv12Output>,
+    ) {
         let dev = &self.gpu.0.device;
         // SAFETY: guaranteed by the caller.
         unsafe {
             for eye in eyes.iter().filter(|e| e.motion_blocks > 0) {
                 dev.cmd_copy_buffer(
                     cmd,
-                    eye.motion_staging.buffer,
+                    eye.motion_staging.vk_buffer(),
                     eye.motion.buffer,
                     &[vk::BufferCopy::default().size(eye.motion_blocks as u64 * TEXEL)],
                 );
@@ -309,17 +350,38 @@ impl HsaaKernel {
                 &[],
                 &before,
             );
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            for eye in eyes {
+            let pipeline = if nv12.is_some() {
+                self.nv12_pipeline
+            } else {
+                self.pipeline
+            };
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            for (i, eye) in eyes.iter().enumerate() {
                 dev.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
                     self.pipeline_layout,
                     0,
-                    &[eye.set],
+                    &[eye.sets[eye.current]],
                     &[],
                 );
-                let (w, h) = eye.output;
+                let (mut w, mut h) = eye.output;
+                if let Some(nv12) = nv12 {
+                    // One invocation per chroma block.
+                    (w, h) = (w / 2, h / 2);
+                    let words = [
+                        i as u32 * w,
+                        u32::from(nv12.linear[i.min(1)]),
+                        nv12.chroma_mode,
+                    ];
+                    dev.cmd_push_constants(
+                        cmd,
+                        self.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        words.map(u32::to_ne_bytes).as_flattened(),
+                    );
+                }
                 dev.cmd_dispatch(cmd, w.div_ceil(GROUP), h.div_ceil(GROUP), 1);
             }
             let to_read: Vec<_> = eyes
@@ -348,6 +410,13 @@ impl HsaaKernel {
     }
 }
 
+impl HsaaKernel {
+    /// Whether [`Self::record`] can write the NV12 planes itself.
+    pub(crate) fn can_write_nv12(&self) -> bool {
+        self.nv12_pipeline != vk::Pipeline::null()
+    }
+}
+
 impl Drop for HsaaKernel {
     fn drop(&mut self) {
         let dev = &self.gpu.0.device;
@@ -355,6 +424,7 @@ impl Drop for HsaaKernel {
         // null handles are no-ops.
         unsafe {
             dev.destroy_pipeline(self.pipeline, None);
+            dev.destroy_pipeline(self.nv12_pipeline, None);
             dev.destroy_pipeline_layout(self.pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
             dev.destroy_sampler(self.history_sampler, None);
@@ -370,6 +440,8 @@ pub(crate) struct EyeSource {
     pub region: SourceRegion,
     /// Render size in pixels.
     pub size: (u32, u32),
+    /// Full submitted texture size in pixels (for clamped hardware bilinear sampling).
+    pub texture_size: (u32, u32),
 }
 
 /// The rectangle of an eye submitted with UV `bounds` (`[u0, v0, u1, v1]`,
@@ -415,9 +487,9 @@ pub(crate) struct HsaaEye {
     history_sampler: vk::Sampler,
     output: (u32, u32),
     motion_capacity: usize,
-    frame: Buffer,
+    frame: MappedBuffer,
     motion: Buffer,
-    motion_staging: Buffer,
+    motion_staging: MappedBuffer,
     /// Motion blocks to upload with this frame.
     motion_blocks: usize,
     /// Output/history images; `images[current]` holds the last committed
@@ -430,7 +502,9 @@ pub(crate) struct HsaaEye {
     /// `UNDEFINED` (it is bound as the history even when unused).
     init_history: bool,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// Ping-pong descriptor sets pre-bound for `current == 0` and `current == 1`;
+    /// only binding 1 (`source`) is updated per frame.
+    sets: [vk::DescriptorSet; 2],
     current: usize,
     previous_view: Option<EyeView>,
     /// Output view of the prepared frame, kept by [`Self::commit`].
@@ -452,15 +526,15 @@ impl HsaaEye {
             history_sampler: kernel.history_sampler,
             output,
             motion_capacity,
-            frame: null_buffer(),
+            frame: MappedBuffer::NULL,
             motion: null_buffer(),
-            motion_staging: null_buffer(),
+            motion_staging: MappedBuffer::NULL,
             motion_blocks: 0,
             images: [GpuImage::NULL, GpuImage::NULL],
             ready: [false; 2],
             init_history: false,
             pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
+            sets: [vk::DescriptorSet::null(); 2],
             current: 0,
             previous_view: None,
             pending_view: None,
@@ -468,10 +542,10 @@ impl HsaaEye {
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let motion_bytes = motion_capacity as u64 * TEXEL;
-        this.frame = create_buffer(gpu, std::mem::size_of::<GpuFrame>() as u64, storage, HOST)?;
+        this.frame = MappedBuffer::new(gpu, std::mem::size_of::<GpuFrame>() as u64, storage, HOST)?;
         this.motion = create_buffer(gpu, motion_bytes, storage | transfer, DEVICE)?;
         this.motion_staging =
-            create_buffer(gpu, motion_bytes, vk::BufferUsageFlags::TRANSFER_SRC, HOST)?;
+            MappedBuffer::new(gpu, motion_bytes, vk::BufferUsageFlags::TRANSFER_SRC, HOST)?;
         for image in &mut this.images {
             *image = GpuImage::new(
                 gpu,
@@ -486,31 +560,73 @@ impl HsaaEye {
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(2),
+                .descriptor_count(4),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(2),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1),
+                .descriptor_count(2),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(6),
         ];
         // SAFETY: handles are stored in `this` right away, so `Drop` frees
-        // them on a later error.
+        // them on a later error; pre-baked ping-pong descriptors reference only
+        // persistent buffers/images owned by `this`.
         unsafe {
             this.pool = dev.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(2)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            this.set = dev.allocate_descriptor_sets(
+            let set_layouts = [kernel.set_layout, kernel.set_layout];
+            let allocated = dev.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(this.pool)
-                    .set_layouts(std::slice::from_ref(&kernel.set_layout)),
-            )?[0];
+                    .set_layouts(&set_layouts),
+            )?;
+            this.sets = [allocated[0], allocated[1]];
+
+            let buffer = |b: vk::Buffer| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(b)
+                    .range(vk::WHOLE_SIZE)]
+            };
+            let frame_info = buffer(this.frame.vk_buffer());
+            let motion_info = buffer(this.motion.buffer);
+            let hist0 = [vk::DescriptorImageInfo::default()
+                .sampler(this.history_sampler)
+                .image_view(this.images[0].view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let hist1 = [vk::DescriptorImageInfo::default()
+                .sampler(this.history_sampler)
+                .image_view(this.images[1].view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let out0 = [vk::DescriptorImageInfo::default()
+                .image_view(this.images[0].view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let out1 = [vk::DescriptorImageInfo::default()
+                .image_view(this.images[1].view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let hist_infos = [&hist0, &hist1];
+            let out_infos = [&out1, &out0];
+            let write = |set: vk::DescriptorSet, binding: u32| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(BINDINGS[binding as usize])
+            };
+            let mut writes = Vec::with_capacity(8);
+            for slot in 0..2 {
+                let set = this.sets[slot];
+                writes.push(write(set, 0).buffer_info(&frame_info));
+                writes.push(write(set, 2).image_info(hist_infos[slot]));
+                writes.push(write(set, 3).image_info(out_infos[slot]));
+                writes.push(write(set, 4).buffer_info(&motion_info));
+            }
+            dev.update_descriptor_sets(&writes, &[]);
         }
         Ok(this)
     }
@@ -588,7 +704,7 @@ impl HsaaEye {
             {
                 words.extend_from_slice(&[v[0], v[1], *c, *a]);
             }
-            write_host(&self.gpu, &self.motion_staging, f32_bytes(&words))?;
+            self.motion_staging.write_bytes(f32_bytes(&words))?;
             self.motion_blocks = blocks;
         }
         self.write_descriptors_and_frame(frame, source, output_view)
@@ -642,43 +758,25 @@ impl HsaaEye {
         source: &EyeSource,
         output_view: &EyeView,
     ) -> Result<(), GpuError> {
-        write_host(&self.gpu, &self.frame, frame_bytes(&frame))?;
+        self.frame.write_bytes(frame_bytes(&frame))?;
         let k = self.current;
         self.init_history = !self.ready[k];
-        let buffer = |b: &Buffer| {
-            [vk::DescriptorBufferInfo::default()
-                .buffer(b.buffer)
-                .range(vk::WHOLE_SIZE)]
-        };
-        let image = |view: vk::ImageView, layout: vk::ImageLayout| {
-            [vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(layout)]
-        };
-        let frame_info = buffer(&self.frame);
-        let motion_info = buffer(&self.motion);
-        let source_info = image(source.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let history_info = [vk::DescriptorImageInfo::default()
-            .sampler(self.history_sampler)
-            .image_view(self.images[k].view)
+        let source_info = [vk::DescriptorImageInfo::default()
+            .image_view(source.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let output_info = image(self.images[1 - k].view, vk::ImageLayout::GENERAL);
-        let write = |binding: u32| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(binding)
-                .descriptor_type(BINDINGS[binding as usize])
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.sets[k])
+            .dst_binding(1)
+            .descriptor_type(BINDINGS[1])
+            .image_info(&source_info);
+        // SAFETY: `sets[k]` is not in use by a pending submission (caller's
+        // contract) and `source.view` is alive until the submission completes.
+        unsafe {
+            self.gpu
+                .0
+                .device
+                .update_descriptor_sets(std::slice::from_ref(&write), &[])
         };
-        let writes = [
-            write(0).buffer_info(&frame_info),
-            write(1).image_info(&source_info),
-            write(2).image_info(&history_info),
-            write(3).image_info(&output_info),
-            write(4).buffer_info(&motion_info),
-        ];
-        // SAFETY: the set is not in use by a pending submission (caller's
-        // contract) and every referenced handle is alive.
-        unsafe { self.gpu.0.device.update_descriptor_sets(&writes, &[]) };
         self.pending_view = Some(*output_view);
         Ok(())
     }
@@ -704,9 +802,9 @@ impl Drop for HsaaEye {
         for image in &self.images {
             image.destroy(dev);
         }
-        for b in [&self.frame, &self.motion, &self.motion_staging] {
-            destroy_buffer(dev, b);
-        }
+        self.frame.destroy(dev);
+        destroy_buffer(dev, &self.motion);
+        self.motion_staging.destroy(dev);
     }
 }
 
@@ -740,6 +838,20 @@ impl EyeJitter {
     }
 }
 
+/// Device-local motion buffers produced by [`StereoHsaa`] for the current
+/// frame pair, reused by [`crate::GpuMotionEstimator`] (SSW) on the GPU when
+/// both run over the same `(previous_q, current_q)` head orientations.
+#[derive(Clone, Copy, Debug)]
+pub struct HsaaMotionSeed {
+    pub(crate) buffers: [vk::Buffer; 2],
+    pub(crate) grid_w: u32,
+    pub(crate) grid_h: u32,
+    pub(crate) block_px: f32,
+    pub(crate) output_size: (u32, u32),
+    pub(crate) previous_q: Quat,
+    pub(crate) current_q: Quat,
+}
+
 /// Both eyes of the stream (`resample hsaa`): estimates pre-HSAA scene motion
 /// at reduced render resolution and reconstructs the scene eyes the game
 /// submitted at the stream's eye size, before the compositor adds fades,
@@ -753,6 +865,9 @@ pub(crate) struct StereoHsaa {
     linear: [Option<bool>; 2],
     /// Whether sub-pixel jitter was active per eye on the previous frame.
     jitter_active: [Option<bool>; 2],
+    /// Seed computed during the latest `prepare`, exposed after `commit`.
+    pending_seed: Option<HsaaMotionSeed>,
+    committed_seed: Option<HsaaMotionSeed>,
 }
 
 impl StereoHsaa {
@@ -787,12 +902,19 @@ impl StereoHsaa {
             motion_eyes,
             linear: [None; 2],
             jitter_active: [None; 2],
+            pending_seed: None,
+            committed_seed: None,
         })
     }
 
     /// Eye size the instance was made for.
     pub(crate) const fn output(&self) -> (u32, u32) {
         self.eyes[0].output()
+    }
+
+    /// Motion seed produced by the last committed [`StereoHsaa`] dispatch.
+    pub(crate) const fn motion_seed(&self) -> Option<HsaaMotionSeed> {
+        self.committed_seed
     }
 
     /// Drops both histories.
@@ -805,6 +927,8 @@ impl StereoHsaa {
         }
         self.linear = [None; 2];
         self.jitter_active = [None; 2];
+        self.pending_seed = None;
+        self.committed_seed = None;
     }
 
     /// Prepares both eyes and returns the views the compositor samples
@@ -826,12 +950,15 @@ impl StereoHsaa {
     ) -> Result<[vk::ImageView; 2], GpuError> {
         let q = Quat(orientation).normalized().unwrap_or(Quat::IDENTITY);
         let (ow, oh) = self.output();
+        let mut eye_motion: [Option<(u32, u32, f32)>; 2] = [None; 2];
+        let mut prev_qs: [Option<Quat>; 2] = [None; 2];
         for (i, (eye, motion_eye)) in self
             .eyes
             .iter_mut()
             .zip(self.motion_eyes.iter_mut())
             .enumerate()
         {
+            prev_qs[i] = eye.previous_view.map(|v| v.orientation);
             let [tan_left, tan_right, tan_up, tan_down] = fov[i];
             if !fov[i].iter().all(|t| t.is_finite()) || tan_right <= tan_left || tan_up <= tan_down
             {
@@ -880,6 +1007,7 @@ impl StereoHsaa {
                 linear[i],
                 reset,
             )?;
+            eye_motion[i] = gpu_motion;
             eye.prepare_with_gpu_motion(
                 &eye_cfg,
                 &sources[i],
@@ -891,19 +1019,75 @@ impl StereoHsaa {
             self.linear[i] = Some(linear[i]);
             self.jitter_active[i] = Some(is_jittered);
         }
+        self.pending_seed = match (eye_motion[0], eye_motion[1], prev_qs[0], prev_qs[1]) {
+            (Some((gw, gh, bpx)), Some((gw1, gh1, bpx1)), Some(pq0), Some(pq1))
+                if !force_reset
+                    && gw == gw1
+                    && gh == gh1
+                    && (bpx - bpx1).abs() < 1e-4
+                    && pq0 == pq1 =>
+            {
+                Some(HsaaMotionSeed {
+                    buffers: [self.eyes[0].motion.buffer, self.eyes[1].motion.buffer],
+                    grid_w: gw,
+                    grid_h: gh,
+                    block_px: bpx,
+                    output_size: (ow, oh),
+                    previous_q: pq0,
+                    current_q: q,
+                })
+            }
+            _ => None,
+        };
         Ok([self.eyes[0].view(), self.eyes[1].view()])
+    }
+
+    /// Whether [`Self::record`] can also write the NV12 planes.
+    pub(crate) fn can_write_nv12(&self) -> bool {
+        self.kernel.can_write_nv12()
+    }
+
+    /// Points both prepared eyes at the planes the fused kernel writes.
+    ///
+    /// # Safety
+    /// No pending submission uses the eyes, and both views stay alive until
+    /// the next one completes.
+    pub(crate) unsafe fn set_planes(&mut self, luma: vk::ImageView, chroma: vk::ImageView) {
+        let infos = [luma, chroma].map(|view| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)]
+        });
+        for eye in &self.eyes {
+            let writes = [5, 6].map(|binding: u32| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(eye.sets[eye.current])
+                    .dst_binding(binding)
+                    .descriptor_type(BINDINGS[binding as usize])
+                    .image_info(&infos[binding as usize - 5])
+            });
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                self.kernel
+                    .gpu
+                    .0
+                    .device
+                    .update_descriptor_sets(&writes, &[])
+            };
+        }
     }
 
     /// Records both eyes (pre-HSAA motion estimation + HSAA reconstruction).
     ///
     /// # Safety
     /// As [`HsaaKernel::record`], after a successful [`Self::prepare`].
-    pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer) {
+    pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, nv12: Option<Nv12Output>) {
         // SAFETY: guaranteed by the caller.
         unsafe {
             self.motion_pipelines
                 .record(cmd, &[&self.motion_eyes[0], &self.motion_eyes[1]]);
-            self.kernel.record(cmd, &[&self.eyes[0], &self.eyes[1]]);
+            self.kernel
+                .record(cmd, &[&self.eyes[0], &self.eyes[1]], nv12);
         }
     }
 
@@ -915,6 +1099,7 @@ impl StereoHsaa {
         for motion in &mut self.motion_eyes {
             motion.commit();
         }
+        self.committed_seed = self.pending_seed.take();
     }
 }
 
@@ -1144,6 +1329,7 @@ impl GpuHsaa {
             view: self.source.view,
             region: self.region,
             size: (self.render.0 as u32, self.render.1 as u32),
+            texture_size: self.layout.texture,
         };
         self.eye.prepare(
             &self.config,
@@ -1223,7 +1409,7 @@ impl GpuHsaa {
                     dev.cmd_reset_query_pool(cmd, pool, 0, 2);
                     dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
                 }
-                kernel.record(cmd, &[eye]);
+                kernel.record(cmd, &[eye], None);
                 if let Some(pool) = timestamps {
                     dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
                 }
@@ -1694,7 +1880,7 @@ mod gpu_tests {
     }
 
     /// Dispatch time at the Quest 3S stream size (two eyes of 1600×1792)
-    /// for render scales of 20, 35 and 50 % per axis, from `RGBA8` renders
+    /// for render scales of 20, 35, 50, 70 and 100 % per axis, from `RGBA8` renders
     /// as games submit them.
     /// `cargo test -p snail-gpu --release -- --ignored hsaa_gpu_time --nocapture`
     #[test]
@@ -1704,7 +1890,7 @@ mod gpu_tests {
         eprintln!("device {}", gpu.name());
         let (ow, oh) = (1600usize, 1792usize);
         let out_k = EyeIntrinsics::symmetric(1.0, ow, oh);
-        for scale in [0.20f32, 0.35, 0.50] {
+        for scale in [0.20f32, 0.35, 0.50, 0.70, 1.00] {
             let (rw, rh) = (
                 (ow as f32 * scale).round() as usize,
                 (oh as f32 * scale).round() as usize,
@@ -1756,8 +1942,103 @@ mod gpu_tests {
         }
     }
 
-    /// End-to-end GPU time of `StereoHsaa` (pre-HSAA motion estimation +
-    /// dilation + HSAA reconstruction for both eyes at `2×1600×1792`), matching
+    struct GpuPowerSensor {
+        energy_path: Option<std::path::PathBuf>,
+        power_avg_path: Option<std::path::PathBuf>,
+        power_max_path: Option<std::path::PathBuf>,
+        freq_path: Option<std::path::PathBuf>,
+    }
+
+    impl GpuPowerSensor {
+        fn read_u64(path: &std::path::Path) -> Option<u64> {
+            std::fs::read_to_string(path).ok()?.trim().parse().ok()
+        }
+
+        fn discover() -> Option<Self> {
+            let drm = std::fs::read_dir("/sys/class/drm").ok()?;
+            for entry in drm.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let card_dir = entry.path();
+                let hwmon_root = card_dir.join("device/hwmon");
+                let Ok(hwmons) = std::fs::read_dir(&hwmon_root) else {
+                    continue;
+                };
+                for hw in hwmons.flatten() {
+                    let hw_path = hw.path();
+                    let energy_path = hw_path.join("energy1_input");
+                    let power_avg_path = hw_path.join("power1_average");
+                    let has_energy = Self::read_u64(&energy_path).is_some();
+                    let has_power = Self::read_u64(&power_avg_path).is_some();
+                    if !has_energy && !has_power {
+                        continue;
+                    }
+                    let power_max_path = hw_path.join("power1_max");
+                    let freq_candidates = [
+                        card_dir.join("gt_act_freq_mhz"),
+                        card_dir.join("gt/gt0/rps_act_freq_mhz"),
+                    ];
+                    let freq_path = freq_candidates
+                        .into_iter()
+                        .find(|p| Self::read_u64(p).is_some());
+                    return Some(Self {
+                        energy_path: has_energy.then_some(energy_path),
+                        power_avg_path: has_power.then_some(power_avg_path),
+                        power_max_path: Self::read_u64(&power_max_path)
+                            .is_some()
+                            .then_some(power_max_path),
+                        freq_path,
+                    });
+                }
+            }
+            None
+        }
+
+        fn power_limit_w(&self) -> Option<f64> {
+            self.power_max_path
+                .as_deref()
+                .and_then(Self::read_u64)
+                .map(|uw| uw as f64 / 1e6)
+        }
+
+        fn gt_act_freq_mhz(&self) -> Option<u64> {
+            self.freq_path.as_deref().and_then(Self::read_u64)
+        }
+
+        fn measure_watts_during<R>(&self, f: impl FnOnce() -> R) -> (R, Option<f64>) {
+            if let Some(ep) = self.energy_path.as_deref() {
+                let e0 = Self::read_u64(ep);
+                let t0 = std::time::Instant::now();
+                let res = f();
+                let dt = t0.elapsed().as_secs_f64();
+                let e1 = Self::read_u64(ep);
+                let watts = match (e0, e1) {
+                    (Some(a), Some(b)) if b >= a && dt > 0.0 => Some((b - a) as f64 / (dt * 1e6)),
+                    _ => None,
+                };
+                return (res, watts);
+            }
+            if let Some(pp) = self.power_avg_path.as_deref() {
+                let p0 = Self::read_u64(pp);
+                let res = f();
+                let p1 = Self::read_u64(pp);
+                let watts = match (p0, p1) {
+                    (Some(a), Some(b)) => Some((a + b) as f64 / 2e6),
+                    (Some(a), None) | (None, Some(a)) => Some(a as f64 / 1e6),
+                    (None, None) => None,
+                };
+                return (res, watts);
+            }
+            (f(), None)
+        }
+    }
+
+    /// End-to-end GPU time and 72 Hz real power draw (`ΔW`) of `StereoHsaa`
+    /// (pre-HSAA motion estimation + dilation + HSAA reconstruction for both
+    /// eyes at `2×1600×1792`), across scales `20, 35, 50, 70, 100 %`, matching
     /// the compositor command buffer path without CPU readback.
     /// `cargo test -p snail-gpu --release -- --ignored hsaa_stereo_with_motion_gpu_time --nocapture`
     #[test]
@@ -1769,6 +2050,22 @@ mod gpu_tests {
             return;
         }
         eprintln!("device {}", gpu.name());
+        let sensor = GpuPowerSensor::discover();
+        let idle_w = sensor.as_ref().and_then(|s| {
+            let ((), w) = s.measure_watts_during(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            });
+            let limit = s
+                .power_limit_w()
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1} W"));
+            let mhz = s
+                .gt_act_freq_mhz()
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v} MHz"));
+            let w_str = w.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2} W"));
+            eprintln!("power baseline (0.5 s idle): {w_str}, limit {limit}, gt_act {mhz}");
+            w
+        });
+
         let (ow, oh) = (1600u32, 1792u32);
         let fov = [[-1.0, 1.0, 1.0, -1.0], [-1.0, 1.0, 1.0, -1.0]];
         let dev = &gpu.0.device;
@@ -1810,7 +2107,7 @@ mod gpu_tests {
             (1u64 << bits) - 1
         };
 
-        for scale in [0.20f32, 0.35, 0.50] {
+        for scale in [0.20f32, 0.35, 0.50, 0.70, 1.00] {
             let rw = (ow as f32 * scale).round() as usize;
             let rh = (oh as f32 * scale).round() as usize;
             let mut stereo = StereoHsaa::new(&gpu, (ow, oh)).unwrap();
@@ -1900,15 +2197,17 @@ mod gpu_tests {
                 stgs.push(stg);
             }
 
-            let mut motion_times = Vec::new();
-            let mut hsaa_times = Vec::new();
-            let mut total_times = Vec::new();
-            for f in 0..72usize {
-                let idx = f % 2;
+            let run_step = |stereo: &mut StereoHsaa,
+                            f: usize,
+                            moving: bool,
+                            reset: bool|
+             -> (f64, f64, f64) {
+                let idx = if moving { f % 2 } else { 0 };
                 let src_eye = EyeSource {
                     view: imgs[idx].view,
                     region: SourceRegion::WHOLE,
                     size: (rw as u32, rh as u32),
+                    texture_size: (rw as u32, rh as u32),
                 };
                 let q = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.002 * f as f32).0;
                 stereo
@@ -1918,7 +2217,7 @@ mod gpu_tests {
                         fov,
                         q,
                         [EyeJitter::None; 2],
-                        false,
+                        reset,
                     )
                     .unwrap();
                 submit(&gpu, cmd, fence, |c| unsafe {
@@ -1933,7 +2232,9 @@ mod gpu_tests {
                         query_pool,
                         1,
                     );
-                    stereo.kernel.record(c, &[&stereo.eyes[0], &stereo.eyes[1]]);
+                    stereo
+                        .kernel
+                        .record(c, &[&stereo.eyes[0], &stereo.eyes[1]], None);
                     dev.cmd_write_timestamp(
                         c,
                         vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -1953,33 +2254,74 @@ mod gpu_tests {
                     )
                     .unwrap();
                 }
-                if f >= 8 {
-                    let ns_per_tick = f64::from(gpu.0.timestamp_period);
-                    let m_ms =
-                        ((stamps[1].wrapping_sub(stamps[0]) & mask) as f64 * ns_per_tick) / 1e6;
-                    let h_ms =
-                        ((stamps[2].wrapping_sub(stamps[1]) & mask) as f64 * ns_per_tick) / 1e6;
-                    let t_ms =
-                        ((stamps[2].wrapping_sub(stamps[0]) & mask) as f64 * ns_per_tick) / 1e6;
-                    motion_times.push(m_ms);
-                    hsaa_times.push(h_ms);
-                    total_times.push(t_ms);
+                let ns_per_tick = f64::from(gpu.0.timestamp_period);
+                let m_ms = ((stamps[1].wrapping_sub(stamps[0]) & mask) as f64 * ns_per_tick) / 1e6;
+                let h_ms = ((stamps[2].wrapping_sub(stamps[1]) & mask) as f64 * ns_per_tick) / 1e6;
+                let t_ms = ((stamps[2].wrapping_sub(stamps[0]) & mask) as f64 * ns_per_tick) / 1e6;
+                (m_ms, h_ms, t_ms)
+            };
+
+            for (label, moving) in [("static", false), ("moving", true)] {
+                stereo.reset();
+                let mut motion_times = Vec::new();
+                let mut hsaa_times = Vec::new();
+                let mut total_times = Vec::new();
+                for f in 0..72usize {
+                    let (m_ms, h_ms, t_ms) = run_step(&mut stereo, f, moving, f == 0);
+                    if f >= 8 {
+                        motion_times.push(m_ms);
+                        hsaa_times.push(h_ms);
+                        total_times.push(t_ms);
+                    }
                 }
+                for s in [&mut motion_times, &mut hsaa_times, &mut total_times] {
+                    s.sort_by(f64::total_cmp);
+                }
+                let mid = total_times.len() / 2;
+                eprintln!(
+                    "{:.0}% ({rw}×{rh} → 2×{ow}×{oh}, {label}): motion best {:.2} / med {:.2} ms, hsaa best {:.2} / med {:.2} ms, total best {:.2} / med {:.2} ms",
+                    scale * 100.0,
+                    motion_times[0],
+                    motion_times[mid],
+                    hsaa_times[0],
+                    hsaa_times[mid],
+                    total_times[0],
+                    total_times[mid]
+                );
             }
-            for s in [&mut motion_times, &mut hsaa_times, &mut total_times] {
-                s.sort_by(f64::total_cmp);
+
+            if let Some(sensor) = sensor.as_ref() {
+                stereo.reset();
+                let frame_period = std::time::Duration::from_secs_f64(1.0 / 72.0);
+                let (_, power_w) = sensor.measure_watts_during(|| {
+                    let start = std::time::Instant::now();
+                    for f in 0..72usize {
+                        let _ = run_step(&mut stereo, f, false, f == 0);
+                        let next_deadline = start + frame_period.saturating_mul((f + 1) as u32);
+                        if let Some(rem) =
+                            next_deadline.checked_duration_since(std::time::Instant::now())
+                        {
+                            std::thread::sleep(rem);
+                        }
+                    }
+                });
+                let p_str = power_w.map_or_else(|| "n/a".to_owned(), |w| format!("{w:.2} W"));
+                let dw_str = match (power_w, idle_w) {
+                    (Some(p), Some(i)) => format!("{:+.2} W", p - i),
+                    _ => "n/a".to_owned(),
+                };
+                let mhz = sensor
+                    .gt_act_freq_mhz()
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v} MHz"));
+                let limit = sensor
+                    .power_limit_w()
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1} W"));
+                eprintln!(
+                    "{:.0}% 72 Hz paced (static): power {p_str} (ΔW {dw_str}), gt_act {mhz}, limit {limit}",
+                    scale * 100.0
+                );
             }
-            let mid = total_times.len() / 2;
-            eprintln!(
-                "{:.0}% ({rw}×{rh} → 2×{ow}×{oh}): motion best {:.2} / med {:.2} ms, hsaa best {:.2} / med {:.2} ms, total best {:.2} / med {:.2} ms",
-                scale * 100.0,
-                motion_times[0],
-                motion_times[mid],
-                hsaa_times[0],
-                hsaa_times[mid],
-                total_times[0],
-                total_times[mid]
-            );
+
             for img in imgs {
                 img.destroy(dev);
             }
@@ -2142,6 +2484,7 @@ mod gpu_tests {
                     view: src_img.view,
                     region: SourceRegion::WHOLE,
                     size: (rw, rh),
+                    texture_size: (rw, rh),
                 };
                 stereo
                     .prepare(
@@ -2209,7 +2552,7 @@ mod gpu_tests {
                             ),
                         )],
                     );
-                    stereo.record(c);
+                    stereo.record(c, None);
                     if frame == 0 || frame + 1 == frames {
                         dev.cmd_pipeline_barrier(
                             c,
@@ -2343,6 +2686,527 @@ mod gpu_tests {
         destroy_buffer(dev, &stg);
         destroy_buffer(dev, &out_readback);
         destroy_buffer(dev, &motion_readback);
+        unsafe {
+            dev.destroy_fence(fence, None);
+            dev.destroy_command_pool(cmd_pool, None);
+        }
+    }
+
+    fn upload_sbs_r8_luma(
+        gpu: &GpuDevice,
+        cmd: vk::CommandBuffer,
+        fence: vk::Fence,
+        eye_img: &Image,
+    ) -> Option<(GpuImage, Buffer)> {
+        let dev = &gpu.0.device;
+        let props = unsafe {
+            gpu.0
+                .instance
+                .get_physical_device_format_properties(gpu.0.physical, vk::Format::R8_UNORM)
+        };
+        if !props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+        {
+            return None;
+        }
+        let (ew, eh) = (eye_img.width() as u32, eye_img.height() as u32);
+        let (sw, sh) = (ew * 2, eh);
+        let tex = GpuImage::new(
+            gpu,
+            (sw, sh),
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        let stg = create_buffer(
+            gpu,
+            u64::from(sw * sh),
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            HOST,
+        )
+        .unwrap();
+        let mut luma = vec![0u8; (sw * sh) as usize];
+        for y in 0..eh as usize {
+            for x in 0..ew as usize {
+                let p = eye_img.pixels()[y * ew as usize + x];
+                let y_f =
+                    16.0 + 219.0 * (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).clamp(0.0, 1.0);
+                let byte = y_f.round() as u8;
+                luma[y * sw as usize + x] = byte;
+                luma[y * sw as usize + ew as usize + x] = byte;
+            }
+        }
+        write_host(gpu, &stg, &luma).unwrap();
+        submit(gpu, cmd, fence, |c| unsafe {
+            dev.cmd_pipeline_barrier(
+                c,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[image_barrier(
+                    tex.image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                    (vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+                )],
+            );
+            dev.cmd_copy_buffer_to_image(
+                c,
+                stg.buffer,
+                tex.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: sw,
+                        height: sh,
+                        depth: 1,
+                    })],
+            );
+            dev.cmd_pipeline_barrier(
+                c,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[image_barrier(
+                    tex.image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                    ),
+                    (
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_WRITE,
+                    ),
+                )],
+            );
+        })
+        .unwrap();
+        Some((tex, stg))
+    }
+
+    fn upload_rgba8_source(
+        gpu: &GpuDevice,
+        cmd: vk::CommandBuffer,
+        fence: vk::Fence,
+        img: &Image,
+    ) -> (GpuImage, Buffer) {
+        let dev = &gpu.0.device;
+        let (rw, rh) = (img.width() as u32, img.height() as u32);
+        let tex = GpuImage::new(
+            gpu,
+            (rw, rh),
+            SourceFormat::Rgba8Unorm.vk(),
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        let stg = create_buffer(
+            gpu,
+            u64::from(rw * rh * 4),
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            HOST,
+        )
+        .unwrap();
+        let bytes: Vec<u8> = img
+            .pixels()
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 1.0])
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        write_host(gpu, &stg, &bytes).unwrap();
+        submit(gpu, cmd, fence, |c| unsafe {
+            dev.cmd_pipeline_barrier(
+                c,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[image_barrier(
+                    tex.image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                    (vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+                )],
+            );
+            dev.cmd_copy_buffer_to_image(
+                c,
+                stg.buffer,
+                tex.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: rw,
+                        height: rh,
+                        depth: 1,
+                    })],
+            );
+            dev.cmd_pipeline_barrier(
+                c,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[image_barrier(
+                    tex.image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    (
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                )],
+            );
+        })
+        .unwrap();
+        (tex, stg)
+    }
+
+    #[test]
+    fn hsaa_seeded_ssw_tracks_motion_and_static_scenes() {
+        use crate::motion::GpuMotionEstimator;
+        use snail_ssw::{EstimatorConfig, Scan};
+
+        let Some(gpu) = gpu() else { return };
+        let (ow, oh) = (384u32, 384u32);
+        let (rw, rh) = (192u32, 192u32);
+        let fov = [[-0.5f32, 0.5, 0.5, -0.5], [-0.5, 0.5, 0.5, -0.5]];
+        let out_k = EyeIntrinsics::symmetric(0.5, ow as usize, oh as usize);
+        let render_k = out_k.scaled_to(rw as usize, rh as usize);
+        let ssw_k = out_k.scaled_to((ow / 2) as usize, (oh / 2) as usize);
+        let ssw_cfg = EstimatorConfig {
+            scan: Scan::Parallel,
+            ..EstimatorConfig::default()
+        }
+        .fitting(2, (ow / 2) as usize, (oh / 2) as usize);
+
+        let dev = &gpu.0.device;
+        let cmd_pool = unsafe {
+            dev.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.0.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap()
+        };
+        let cmd = unsafe {
+            dev.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0]
+        };
+        let fence = unsafe {
+            dev.create_fence(&vk::FenceCreateInfo::default(), None)
+                .unwrap()
+        };
+
+        let render_world =
+            |k: EyeIntrinsics, q: Quat, obj_center: Option<[f32; 2]>, flash: bool| {
+                Image::from_fn(k.width, k.height, |x, y| {
+                    if flash {
+                        return [0.95, 0.95, 0.95];
+                    }
+                    let r = k.ray(x as f32 + 0.5, y as f32 + 0.5);
+                    let d = q.rotate(r);
+                    let (u, v) = (d[0] / -d[2], d[1] / -d[2]);
+                    let sx = u * ow as f32;
+                    let sy = -v * oh as f32;
+                    let tex = ((u * 24.0).sin() * (v * 24.0).cos()) * 0.5 + 0.5;
+                    let mut c = [0.04 + 0.06 * tex, 0.04 + 0.05 * tex, 0.06 + 0.08 * tex];
+                    if let Some([ox, oy]) = obj_center {
+                        let dx = sx - ox;
+                        let dy = sy - oy;
+                        if dx.abs() < 52.0 && dy.abs() < 52.0 {
+                            let pat = ((dx * 0.11).sin() * (dy * 0.17).cos()
+                                + 0.6 * ((dx + dy) * 0.07).cos())
+                                * 0.18
+                                + 0.68;
+                            let tint = (0.35 + 0.15 * (dx * 0.04)).clamp(0.1, 0.7);
+                            c = [pat, tint, (0.25 - 0.08 * (dy * 0.04)).clamp(0.05, 0.6)];
+                        }
+                    }
+                    c
+                })
+                .unwrap()
+            };
+
+        let mut stereo = StereoHsaa::new(&gpu, (ow, oh)).unwrap();
+        let mut ssw_seeded = GpuMotionEstimator::new(&gpu, &[ssw_k, ssw_k], ssw_cfg).unwrap();
+        let mut ssw_unseeded = GpuMotionEstimator::new(&gpu, &[ssw_k, ssw_k], ssw_cfg).unwrap();
+
+        let mut step = |q: Quat, obj: Option<[f32; 2]>, flash: bool, reset: bool| {
+            let r_img = render_world(render_k, q, obj, flash);
+            let o_img = render_world(out_k, q, obj, flash);
+            let (src_tex, src_stg) = upload_rgba8_source(&gpu, cmd, fence, &r_img);
+            let Some((luma_tex, luma_stg)) = upload_sbs_r8_luma(&gpu, cmd, fence, &o_img) else {
+                src_tex.destroy(dev);
+                destroy_buffer(dev, &src_stg);
+                return None;
+            };
+            let src_eye = EyeSource {
+                view: src_tex.view,
+                region: SourceRegion::WHOLE,
+                size: (rw, rh),
+                texture_size: (rw, rh),
+            };
+            stereo
+                .prepare(
+                    [src_eye, src_eye],
+                    [false, false],
+                    fov,
+                    q.0,
+                    [EyeJitter::None; 2],
+                    reset,
+                )
+                .unwrap();
+            submit(&gpu, cmd, fence, |c| unsafe { stereo.record(c, None) }).unwrap();
+            stereo.commit();
+            let seed = stereo.motion_seed();
+            let seeded_has = ssw_seeded
+                .submit_sbs_view_seeded(luma_tex.view, ow * 2, oh, q, None, seed)
+                .unwrap();
+            let seeded_res = ssw_seeded.collect().unwrap();
+            let unseeded_has = ssw_unseeded
+                .submit_sbs_view_seeded(luma_tex.view, ow * 2, oh, q, None, None)
+                .unwrap();
+            let unseeded_res = ssw_unseeded.collect().unwrap();
+            assert_eq!(seeded_has, unseeded_has);
+            luma_tex.destroy(dev);
+            destroy_buffer(dev, &luma_stg);
+            src_tex.destroy(dev);
+            destroy_buffer(dev, &src_stg);
+            Some((seeded_res.map(|x| x.0), unseeded_res.map(|x| x.0)))
+        };
+
+        // 1. Static rotated scene.
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.01);
+        let Some((s0, _)) = step(q0, None, false, true) else {
+            unsafe {
+                dev.destroy_fence(fence, None);
+                dev.destroy_command_pool(cmd_pool, None);
+            }
+            return;
+        };
+        assert!(s0.is_none());
+        let (Some(s_est), Some(_u_est)) = step(q1, None, false, false).unwrap() else {
+            panic!("expected static estimate");
+        };
+        assert!(!s_est.scene_cut);
+        assert!(
+            s_est.field.confident_fraction() > 0.7,
+            "confident_fraction={}",
+            s_est.field.confident_fraction()
+        );
+        let mut static_mags: Vec<f32> = s_est
+            .field
+            .vectors()
+            .iter()
+            .map(|v| f32::from(v[0]).hypot(f32::from(v[1])))
+            .collect();
+        static_mags.sort_by(f32::total_cmp);
+        let med_static = static_mags[static_mags.len() / 2];
+        assert!(med_static < 1.0, "static median vector {med_static}");
+
+        // 2. Moving textured square [+16, -8] encoded px/frame.
+        let q2 = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.02);
+        let _ = step(q1, Some([-16.0, 8.0]), false, true).unwrap();
+        let (Some(mv_s), Some(mv_u)) = step(q2, Some([0.0, 0.0]), false, false).unwrap() else {
+            panic!("expected moving estimate");
+        };
+        let gw = usize::from(mv_s.field.shape().grid_w());
+        let gh = usize::from(mv_s.field.shape().grid_h());
+        let scale = f32::from(mv_s.field.shape().quant());
+        let mut best_s = [0.0f32; 2];
+        let mut best_err_s = f32::INFINITY;
+        let mut best_u = [0.0f32; 2];
+        let mut best_err_u = f32::INFINITY;
+        for by in (gh / 2).saturating_sub(2)..=(gh / 2 + 2).min(gh - 1) {
+            for bx in (gw / 2).saturating_sub(2)..=(gw / 2 + 2).min(gw - 1) {
+                let idx = by * gw + bx;
+                let vs = mv_s.field.vectors()[idx];
+                let ps = [f32::from(vs[0]) / scale, f32::from(vs[1]) / scale];
+                let es = (ps[0] - 16.0).abs() + (ps[1] + 8.0).abs();
+                if es < best_err_s {
+                    best_err_s = es;
+                    best_s = ps;
+                }
+                let vu = mv_u.field.vectors()[idx];
+                let pu = [f32::from(vu[0]) / scale, f32::from(vu[1]) / scale];
+                let eu = (pu[0] - 16.0).abs() + (pu[1] + 8.0).abs();
+                if eu < best_err_u {
+                    best_err_u = eu;
+                    best_u = pu;
+                }
+            }
+        }
+        assert!(
+            best_err_s <= 2.5 && best_err_u <= 2.5,
+            "seeded={best_s:?} (err={best_err_s}) unseeded={best_u:?} (err={best_err_u})"
+        );
+
+        // 3. Global bright flash triggers scene_cut even when seeded.
+        let (Some(cut_est), _) = step(q2, None, true, false).unwrap() else {
+            panic!("expected scene-cut estimate");
+        };
+        assert!(cut_est.scene_cut, "expected scene_cut=true on flash");
+
+        unsafe {
+            dev.destroy_fence(fence, None);
+            dev.destroy_command_pool(cmd_pool, None);
+        }
+    }
+
+    /// `cargo test -p snail-gpu --release --lib -- --ignored me_gpu_time_with_hsaa_seed --nocapture`
+    #[test]
+    #[ignore = "timing; run on the target GPU"]
+    fn me_gpu_time_with_hsaa_seed() {
+        use crate::motion::GpuMotionEstimator;
+        use snail_ssw::{EstimatorConfig, Scan};
+
+        let Some(gpu) = gpu() else { return };
+        eprintln!("device {}", gpu.name());
+        let (ow, oh) = (1600u32, 1792u32);
+        let (rw, rh) = (800u32, 896u32);
+        let fov = [[-1.0, 1.0, 1.0, -1.0], [-1.0, 1.0, 1.0, -1.0]];
+        let out_k = EyeIntrinsics::symmetric(1.0, ow as usize, oh as usize);
+        let ssw_k = out_k.scaled_to((ow / 2) as usize, (oh / 2) as usize);
+        let ssw_cfg = EstimatorConfig {
+            scan: Scan::Parallel,
+            ..EstimatorConfig::default()
+        }
+        .fitting(2, (ow / 2) as usize, (oh / 2) as usize);
+
+        let dev = &gpu.0.device;
+        let cmd_pool = unsafe {
+            dev.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.0.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap()
+        };
+        let cmd = unsafe {
+            dev.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0]
+        };
+        let fence = unsafe {
+            dev.create_fence(&vk::FenceCreateInfo::default(), None)
+                .unwrap()
+        };
+
+        let r_k = out_k.scaled_to(rw as usize, rh as usize);
+        let mut src_imgs = Vec::with_capacity(2);
+        let mut src_stgs = Vec::with_capacity(2);
+        let mut luma_imgs = Vec::with_capacity(2);
+        let mut luma_stgs = Vec::with_capacity(2);
+        for shift in [0.0f32, 4.0] {
+            let r_img = scene(r_k, Quat::IDENTITY, shift);
+            let o_img = scene(out_k, Quat::IDENTITY, shift);
+            let (st, ss) = upload_rgba8_source(&gpu, cmd, fence, &r_img);
+            let Some((lt, ls)) = upload_sbs_r8_luma(&gpu, cmd, fence, &o_img) else {
+                eprintln!("SKIP: R8 storage images unsupported");
+                return;
+            };
+            src_imgs.push(st);
+            src_stgs.push(ss);
+            luma_imgs.push(lt);
+            luma_stgs.push(ls);
+        }
+
+        let mut stereo = StereoHsaa::new(&gpu, (ow, oh)).unwrap();
+        let mut est = GpuMotionEstimator::new(&gpu, &[ssw_k, ssw_k], ssw_cfg).unwrap();
+
+        for (label, use_seed) in [("unseeded", false), ("hsaa-seeded", true)] {
+            stereo.reset();
+            est.reset();
+            let mut times = Vec::new();
+            for f in 0..32usize {
+                let idx = f % 2;
+                let q = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.002 * f as f32);
+                let seed = if use_seed {
+                    let src_eye = EyeSource {
+                        view: src_imgs[idx].view,
+                        region: SourceRegion::WHOLE,
+                        size: (rw, rh),
+                        texture_size: (rw, rh),
+                    };
+                    stereo
+                        .prepare(
+                            [src_eye, src_eye],
+                            [false, false],
+                            fov,
+                            q.0,
+                            [EyeJitter::None; 2],
+                            f == 0,
+                        )
+                        .unwrap();
+                    submit(&gpu, cmd, fence, |c| unsafe { stereo.record(c, None) }).unwrap();
+                    stereo.commit();
+                    stereo.motion_seed()
+                } else {
+                    None
+                };
+                if est
+                    .submit_sbs_view_seeded(luma_imgs[idx].view, ow * 2, oh, q, None, seed)
+                    .unwrap()
+                {
+                    if let Some((_, timing)) = est.collect().unwrap() {
+                        if f >= 4 {
+                            times.push(timing.gpu_ns.unwrap_or(timing.wall_ns) as f64 / 1e6);
+                        }
+                    }
+                } else {
+                    let _ = est.collect().unwrap();
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "SSW ME at 2×{ow}×{oh} ({label}): best {:.2} ms, median {:.2} ms",
+                times[0],
+                times[times.len() / 2]
+            );
+        }
+
+        for img in src_imgs.into_iter().chain(luma_imgs) {
+            img.destroy(dev);
+        }
+        for stg in src_stgs.into_iter().chain(luma_stgs) {
+            destroy_buffer(dev, &stg);
+        }
         unsafe {
             dev.destroy_fence(fence, None);
             dev.destroy_command_pool(cmd_pool, None);

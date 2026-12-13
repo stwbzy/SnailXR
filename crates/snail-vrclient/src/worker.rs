@@ -16,22 +16,29 @@ use std::time::{Duration, Instant};
 use snail_core::HeadsetOptics;
 use snail_local_ipc::{
     BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
-    HapticPulseCmd, JitterMode, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client,
-    PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
+    HapticPulseCmd, InvalidationReason, JitterMode, OverlayLayerMsg, PoseCursor, PoseReplyState,
+    PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
     ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
 use crate::abi::{
-    VREvent_Data_t, VREvent_IpdChanged, VREvent_SteamVRSectionSettingChanged,
-    VREvent_TrackedDeviceActivated, VREvent_TrackedDeviceDeactivated,
+    VREvent_Data_t, VREvent_Input_BindingsLoaded, VREvent_IpdChanged,
+    VREvent_SteamVRSectionSettingChanged, VREvent_TrackedDeviceActivated,
+    VREvent_TrackedDeviceDeactivated, VREvent_TrackedDeviceUserInteractionEnded,
     VREvent_TrackedDeviceUserInteractionStarted, VREvent_t, K_TRACKED_DEVICE_INDEX_HMD,
 };
 use crate::frame_replay::FrameReplay;
+use crate::hand_mode::{
+    classify, transition_events, ControllerInputMode, HandProfilePolicy, ModeDebouncer,
+    OpticalProfile,
+};
 
 const MAX_HAPTIC_QUEUE: usize = 16;
 const MAX_FRAME_QUEUE: usize = 24;
 pub(crate) const MAX_EVENT_QUEUE: usize = 64;
+const POSE_AFK_DELAY: Duration = Duration::from_secs(4);
+const BODY_WAKE_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) fn push_event_bounded(events: &Mutex<VecDeque<VREvent_t>>, evt: VREvent_t) {
     if let Ok(mut q) = events.lock() {
@@ -183,6 +190,8 @@ pub struct SharedRuntimeFeedback {
     jitter_env_override: bool,
     pub config_revision: AtomicU32,
     pub hmd_connected: AtomicBool,
+    /// `true` while the user is wearing the headset (false on off-head IR sensor or sleep timeout).
+    pub hmd_on_head: AtomicBool,
     pub session_active: AtomicBool,
     pub dropped_late_frames: AtomicU64,
     pub last_render_work_ns: AtomicU64,
@@ -198,6 +207,22 @@ pub struct SharedRuntimeFeedback {
     /// Body tracker roles ever activated in this process (bit `role - 1`).
     /// Like SteamVR, a tracker keeps its class once it has existed.
     pub body_trackers_seen: AtomicU32,
+    /// Debounced [`ControllerInputMode`] of the left and right hand, written by the pose worker
+    /// before it announces a change.
+    pub hand_input_mode: [AtomicU8; 2],
+    /// [`crate::hand_mode::OpticalProfile`] declared by the loaded action manifest (0 = none).
+    pub optical_profile: AtomicU8,
+}
+
+impl SharedRuntimeFeedback {
+    pub fn hand_input_modes(&self) -> [ControllerInputMode; 2] {
+        [0, 1]
+            .map(|i| ControllerInputMode::from_u8(self.hand_input_mode[i].load(Ordering::Acquire)))
+    }
+
+    pub fn optical_profile(&self) -> Option<OpticalProfile> {
+        OpticalProfile::from_u8(self.optical_profile.load(Ordering::Acquire))
+    }
 }
 
 impl Default for SharedRuntimeFeedback {
@@ -230,6 +255,7 @@ impl Default for SharedRuntimeFeedback {
             jitter_env_override,
             config_revision: AtomicU32::new(1),
             hmd_connected: AtomicBool::new(true),
+            hmd_on_head: AtomicBool::new(true),
             session_active: AtomicBool::new(false),
             dropped_late_frames: AtomicU64::new(0),
             last_render_work_ns: AtomicU64::new(0),
@@ -243,6 +269,8 @@ impl Default for SharedRuntimeFeedback {
             optics_ready: AtomicBool::new(false),
             visuals: Mutex::new(CompositorVisualSync::default()),
             body_trackers_seen: AtomicU32::new(0),
+            hand_input_mode: [AtomicU8::new(0), AtomicU8::new(0)],
+            optical_profile: AtomicU8::new(0),
         }
     }
 }
@@ -723,7 +751,8 @@ fn run_pose_worker(
     let mut logged_connect_err = false;
     let mut logged_first_updated = false;
     let mut logged_invalidated = false;
-    let mut prev_ctrl_connected = [false; 2];
+    let mut hand_modes = ModeDebouncer::default();
+    let hand_policy = HandProfilePolicy::from_env();
     // v4 unless disabled; probed again on every reconnect so an upgraded
     // server is picked up without restarting the game.
     let v3_wanted = v3_enabled();
@@ -739,6 +768,11 @@ fn run_pose_worker(
     let mut conn_proto = initial_proto;
     let mut conn_answered = false;
     let mut prev_tracker_mask = 0_u32;
+    let mut had_live_pose = false;
+    let mut last_live_at: Option<Instant> = None;
+    let mut was_on_head = true;
+    let mut prev_live = false;
+    let mut body_wake_until: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         if client.is_none() {
@@ -836,36 +870,57 @@ fn run_pose_worker(
                     reply.v3.v2.head.state,
                     PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                 );
-                let was_live = feedback.session_active.swap(live, Ordering::AcqRel);
+                feedback.session_active.store(live, Ordering::Release);
                 feedback.hmd_connected.store(true, Ordering::Release);
-                if live && !was_live {
+                let now_on_head = if live {
+                    had_live_pose = true;
+                    let now = Instant::now();
+                    last_live_at = Some(now);
+                    if !prev_live && prev_tracker_mask != 0 {
+                        body_wake_until = Some(now + BODY_WAKE_GRACE);
+                    }
+                    if crate::devices::tracker_mask(&reply.v3.body) != 0 {
+                        body_wake_until = None;
+                    }
+                    true
+                } else {
+                    body_wake_until = None;
+                    !(matches!(
+                        reply.v3.v2.head.state,
+                        PoseReplyState::Invalidated(InvalidationReason::UserAbsent)
+                    ) || !was_on_head
+                        || (had_live_pose
+                            && last_live_at.is_some_and(|t| t.elapsed() >= POSE_AFK_DELAY)))
+                };
+                feedback.hmd_on_head.store(now_on_head, Ordering::Release);
+                if now_on_head != was_on_head {
+                    let event_type = if now_on_head {
+                        VREvent_TrackedDeviceUserInteractionStarted as u32
+                    } else {
+                        VREvent_TrackedDeviceUserInteractionEnded as u32
+                    };
                     push_event_bounded(
                         &events,
                         VREvent_t {
-                            eventType: VREvent_TrackedDeviceUserInteractionStarted as u32,
+                            eventType: event_type,
                             trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
                             eventAgeSeconds: 0.0,
                             data: VREvent_Data_t::default(),
                         },
                     );
+                    was_on_head = now_on_head;
                 }
-                let curr_ctrl_connected = [
-                    reply.v3.v2.left.connected || is_hand_tracked(reply.hands.hands[0]),
-                    reply.v3.v2.right.connected || is_hand_tracked(reply.hands.hands[1]),
-                ];
-                for (i, (&was, &now)) in prev_ctrl_connected
-                    .iter()
-                    .zip(curr_ctrl_connected.iter())
-                    .enumerate()
-                {
-                    if was != now {
-                        push_device_event(&events, (i + 1) as u32, now);
-                    }
-                }
-                prev_ctrl_connected = curr_ctrl_connected;
                 // Store the reply BEFORE emitting activation/deactivation events
                 // so a game calling IsTrackedDeviceConnected or WaitGetPoses
-                // inside its event handler sees the new tracker immediately.
+                // inside its event handler sees the new hand/tracker immediately.
+                let raw_modes = if live {
+                    Some([
+                        classify(&reply.v3.v2.left, reply.hands.hands[0]),
+                        classify(&reply.v3.v2.right, reply.hands.hands[1]),
+                    ])
+                } else {
+                    None
+                };
                 let body_snapshot = reply.v3.body;
                 if live {
                     let mask = crate::devices::tracker_mask(&body_snapshot);
@@ -876,11 +931,49 @@ fn run_pose_worker(
                 if let Ok(mut guard) = latest.lock() {
                     *guard = Some(reply);
                 }
-                // Trackers follow live replies only: during a Wi-Fi blip the
-                // runtime holds the last body, so they must not flap.
+                if let Some(raw_modes) = raw_modes {
+                    // A physical<->optical swap changes what the device is only when the game
+                    // has an optical profile and the policy switches per hand.
+                    let profile_swaps = hand_policy == HandProfilePolicy::Auto
+                        && feedback.optical_profile().is_some();
+                    for (i, prev, next) in hand_modes.update(raw_modes, Instant::now()) {
+                        // Publish the new mode before the events so a game reading the
+                        // controller type in its handler already sees the new profile.
+                        feedback.hand_input_mode[i].store(next as u8, Ordering::Release);
+                        if log_enabled {
+                            eprintln!(
+                                "[snail-vrclient] hand {} mode {prev:?} -> {next:?} (profile {})",
+                                if i == 0 { "L" } else { "R" },
+                                if profile_swaps { "switches" } else { "fixed" }
+                            );
+                        }
+                        for &event_type in transition_events(prev, next, profile_swaps) {
+                            push_event_bounded(
+                                &events,
+                                VREvent_t {
+                                    eventType: event_type as u32,
+                                    trackedDeviceIndex: if event_type
+                                        == VREvent_Input_BindingsLoaded
+                                    {
+                                        K_TRACKED_DEVICE_INDEX_HMD
+                                    } else {
+                                        (i + 1) as u32
+                                    },
+                                    eventAgeSeconds: 0.0,
+                                    data: VREvent_Data_t::default(),
+                                },
+                            );
+                        }
+                    }
+                }
+                // Trackers follow live replies only: while the headset is off-head,
+                // asleep, or waking up, held trackers must not flap.
                 if live {
                     let mask = crate::devices::tracker_mask(&body_snapshot);
-                    if mask != prev_tracker_mask {
+                    let suppress_wake_drop = mask == 0
+                        && prev_tracker_mask != 0
+                        && body_wake_until.is_some_and(|until| Instant::now() < until);
+                    if mask != prev_tracker_mask && !suppress_wake_drop {
                         if log_enabled {
                             eprintln!(
                                 "[snail-vrclient] body trackers {} (mask 0x{mask:02x})",
@@ -893,6 +986,7 @@ fn run_pose_worker(
                         prev_tracker_mask = mask;
                     }
                 }
+                prev_live = live;
             }
             Err(err) => {
                 let fallback = if !conn_answered && closed_by_peer(&err) {
@@ -924,6 +1018,23 @@ fn run_pose_worker(
                 client = None;
                 cursor = PoseCursor::EMPTY;
                 feedback.session_active.store(false, Ordering::Release);
+                prev_live = false;
+                if had_live_pose
+                    && was_on_head
+                    && last_live_at.is_some_and(|t| t.elapsed() >= POSE_AFK_DELAY)
+                {
+                    feedback.hmd_on_head.store(false, Ordering::Release);
+                    push_event_bounded(
+                        &events,
+                        VREvent_t {
+                            eventType: VREvent_TrackedDeviceUserInteractionEnded as u32,
+                            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+                            eventAgeSeconds: 0.0,
+                            data: VREvent_Data_t::default(),
+                        },
+                    );
+                    was_on_head = false;
+                }
             }
         }
 
@@ -940,6 +1051,7 @@ fn run_pose_worker(
                         let mask = crate::devices::tracker_mask(&body_snapshot);
                         if mask != 0 {
                             feedback.body_trackers_seen.fetch_or(mask, Ordering::AcqRel);
+                            body_wake_until = None;
                         }
                     }
                     cursor = cursor.after(reply.v3.v2.head);
@@ -948,7 +1060,10 @@ fn run_pose_worker(
                     }
                     if live_haptic {
                         let mask = crate::devices::tracker_mask(&body_snapshot);
-                        if mask != prev_tracker_mask {
+                        let suppress_wake_drop = mask == 0
+                            && prev_tracker_mask != 0
+                            && body_wake_until.is_some_and(|until| Instant::now() < until);
+                        if mask != prev_tracker_mask && !suppress_wake_drop {
                             for (idx, on) in
                                 crate::devices::tracker_changes(prev_tracker_mask, mask)
                             {
@@ -957,6 +1072,7 @@ fn run_pose_worker(
                             prev_tracker_mask = mask;
                         }
                     }
+                    prev_live = live_haptic;
                 }
             } else {
                 client = None;
@@ -1322,6 +1438,7 @@ mod tests {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             },
             acquire_sync_fd: None,
         }

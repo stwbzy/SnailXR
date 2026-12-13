@@ -8,7 +8,38 @@ use std::os::fd::OwnedFd;
 use snail_codec::AccessUnitDependency;
 use snail_core::{ClockDomain, FrameId, TimestampNs};
 
-use crate::{EncodedAccessUnit, GpuDevice, VaapiCodec};
+use crate::{EncodedAccessUnit, GpuDevice, VaapiCodec, VaapiTuning};
+
+/// Optional NVENC tuning; all zero keeps the preset behaviour. Matches
+/// `SnailNvTuning`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NvencTuning {
+    intra_refresh_frames: u32,
+    slices: u32,
+    aq_strength: u32,
+    preset: u32,
+}
+
+impl NvencTuning {
+    /// `SNAILXR_ENC_INTRA_REFRESH` and `_SLICES` mean the same as with VA-API;
+    /// AQ and preset exist only here.
+    #[cfg_attr(not(snail_has_nvenc), allow(dead_code))]
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let shared = VaapiTuning::from_vars(&var);
+        let number = |name: &str, max: u32| {
+            var(name)
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .map_or(0, |value| value.min(max))
+        };
+        Self {
+            intra_refresh_frames: shared.intra_refresh_frames,
+            slices: shared.slices,
+            aq_strength: number("SNAILXR_ENC_NVENC_AQ", 15),
+            preset: number("SNAILXR_ENC_NVENC_PRESET", 7),
+        }
+    }
+}
 
 /// Probes whether `gpu` (matched by Vulkan physical device UUID) exposes
 /// hardware NVENC encoding for `codec`.
@@ -66,6 +97,7 @@ mod ffi {
             fps_num: u32,
             bitrate_bps: u32,
             ring_len: u32,
+            tuning: *const super::NvencTuning,
             out_enc: *mut *mut SnailNvEnc,
             err_buf: *mut c_char,
             err_cap: usize,
@@ -151,7 +183,8 @@ impl NvencCudaEncoder {
         {
             let mut raw = std::ptr::null_mut();
             let mut err = [0 as std::ffi::c_char; 256];
-            // SAFETY: device_uuid, raw, and err are valid stack pointers.
+            let tuning = NvencTuning::from_vars(|name| std::env::var(name).ok());
+            // SAFETY: device_uuid, tuning, raw, and err are valid stack pointers.
             let rc = unsafe {
                 ffi::snail_nvenc_open(
                     gpu.0.device_uuid.as_ptr(),
@@ -161,6 +194,7 @@ impl NvencCudaEncoder {
                     fps_num,
                     bitrate_bps,
                     ring_len,
+                    &tuning,
                     &mut raw,
                     err.as_mut_ptr(),
                     err.len(),
@@ -366,7 +400,7 @@ impl NvencCudaEncoder {
                 frame_id,
                 source_time,
                 dependency,
-                bytes: self.scratch_au[..out_len].to_vec(),
+                bytes: crate::bitstream_pool::pooled_copy(&self.scratch_au[..out_len]),
             })
         }
     }
@@ -391,4 +425,35 @@ fn c_err_string(buf: &[std::ffi::c_char]) -> String {
     unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NvencTuning;
+
+    #[test]
+    fn nvenc_tuning_is_off_unless_asked_and_clamped() {
+        assert_eq!(NvencTuning::from_vars(|_| None), NvencTuning::default());
+        let set = |name: &str| {
+            Some(
+                match name {
+                    "SNAILXR_ENC_INTRA_REFRESH" => "1",
+                    "SNAILXR_ENC_SLICES" => "2",
+                    "SNAILXR_ENC_NVENC_AQ" => "99",
+                    "SNAILXR_ENC_NVENC_PRESET" => "4",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            NvencTuning::from_vars(set),
+            NvencTuning {
+                intra_refresh_frames: 24,
+                slices: 2,
+                aq_strength: 15,
+                preset: 4,
+            }
+        );
+    }
 }

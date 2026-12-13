@@ -8,12 +8,13 @@ use snail_hub_core::daemon::{DaemonStatus, PairingOutcome};
 use snail_hub_core::preflight::{Check, Status};
 use snail_hub_core::scripts::Selection;
 use snail_hub_core::server_link::Frames;
+use snail_hub_core::usb::{UsbInfo, UsbState};
 use snail_hub_core::CONTROL_PORT;
 use snail_ui::Language;
 
 use crate::liquid::Pose;
 use crate::model::{Link, Model, Page, Setup, Ssw};
-use crate::worker::{REGISTERED, UPDATED, UPDATED_LATER};
+use crate::worker::{OBS_INSTALLED, OBS_REMOVED, REGISTERED, UPDATED, UPDATED_LATER};
 
 /// English or Spanish.
 pub fn t<'a>(language: Language, en: &'a str, es: &'a str) -> &'a str {
@@ -346,6 +347,40 @@ pub fn step(language: Language, step: u8) -> String {
     }
 }
 
+/// What a headset on a USB cable adds to «waiting for the headset»; empty without one.
+fn usb_note(l: Language, usb: Option<&UsbInfo>) -> &'static str {
+    let Some(usb) = usb else {
+        return "";
+    };
+    match usb.state {
+        UsbState::Ready if usb.slow_cable() => t(
+            l,
+            " Cable found (USB 2.0: up to 250 Mbps). Or choose «USB cable».",
+            " Cable detectado (USB 2.0: hasta 250 Mbps). O elige «Cable USB».",
+        ),
+        UsbState::Ready => t(
+            l,
+            " Cable found: or choose «USB cable».",
+            " Cable detectado: o elige «Cable USB».",
+        ),
+        UsbState::Unauthorized => t(
+            l,
+            " For the cable, allow USB debugging in the headset.",
+            " Para usar el cable, permite la depuración USB en el visor.",
+        ),
+        UsbState::NoAdb => t(
+            l,
+            " For the cable, install adb (android-tools).",
+            " Para usar el cable, instala adb (android-tools).",
+        ),
+        UsbState::Failed(_) => t(
+            l,
+            " The cable could not be prepared: see the Log.",
+            " No se pudo preparar el cable: mira el Registro.",
+        ),
+    }
+}
+
 fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
     let l = model.language;
     let left = model.pairing_remaining(now).filter(|left| !left.is_zero());
@@ -433,7 +468,7 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
                 Language::Spanish => format!("Abre SnailXR en el visor y elige {pc}."),
             },
         };
-        let body = format!("{body}{blind}");
+        let body = format!("{body}{}{blind}", usb_note(l, status.usb.as_ref()));
         return Face {
             step: model.is_new().then_some(3),
             ..Face::new(
@@ -626,6 +661,11 @@ pub fn reason(language: Language, text: &str) -> String {
         "Headset forgotten" => return "Visor olvidado".to_owned(),
         "All headsets forgotten" => return "Todos los visores olvidados".to_owned(),
         REGISTERED => return "Los juegos de Steam usan SnailXR".to_owned(),
+        OBS_INSTALLED => {
+            return "Plugin de OBS instalado. Reinicia OBS y añade la fuente SnailXR (vista VR)"
+                .to_owned()
+        }
+        OBS_REMOVED => return "Plugin de OBS quitado".to_owned(),
         "no clipboard available" => return "No se puede usar el portapapeles".to_owned(),
         _ => {}
     }

@@ -77,6 +77,13 @@ pub fn android_main(app: AndroidApp) {
             .with_max_level(log::LevelFilter::Info)
             .with_tag("SnailXR"),
     );
+    // Android discards stderr, where the default hook writes.
+    std::panic::set_hook(Box::new(|panic| {
+        log::error!(
+            "SnailXR panic in thread {:?}: {panic}",
+            std::thread::current().name()
+        );
+    }));
 
     let settings_directory = app.internal_data_path();
     // Pairings live with the settings, even when those are not saved back.
@@ -237,7 +244,7 @@ pub fn android_main(app: AndroidApp) {
             server.control
         ),
         (None, None) => log::info!(
-            "SnailXR connection: no PC chosen yet; hold B to open the menu and pick one (or write server=<PC IP> to files/{})",
+            "SnailXR connection: no PC chosen yet; hold the right stick to open the menu and pick one (or write server=<PC IP> to files/{})",
             settings::SETTINGS_FILE_NAME
         ),
     }
@@ -729,8 +736,12 @@ impl LiveNativeConversion {
                         && metadata.reference_space_generation != 0
                 })
                 .and_then(|metadata| {
-                    snail_openxr_client::DecodedStereoProjection::new(metadata.render_pose)
-                        .map(|p| p.with_headset_fov(self.headset_optics))
+                    snail_openxr_client::DecodedStereoProjection::new(metadata.render_pose).map(
+                        |p| {
+                            p.with_headset_fov(self.headset_optics)
+                                .with_foveation(self.video.foveation())
+                        },
+                    )
                 });
             let Some(projection) = projection else {
                 self.stereo_metadata_drops = self.stereo_metadata_drops.saturating_add(1);

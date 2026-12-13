@@ -1,0 +1,28 @@
+[package]
+name = "spout-lab-receiver"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "SPT-0 spike: a read-only Spout2 receiver that runs inside a game's Wine prefix."
+
+# A Windows program (x86_64-pc-windows-gnu), so it is kept out of the
+# workspace (see the root Cargo.toml) and has its own lockfile. It has no
+# dependencies: the few Win32 and Direct3D 11 calls it makes are declared by
+# hand in src/win.rs and src/d3d.rs and checked against mingw-w64's headers by
+# build.rs. Its pure parts (src/spout.rs) also build and test on Linux.
+
+[workspace]
+
+[[bin]]
+name = "spout-lab-receiver"
+path = "src/main.rs"
+
+[lints.rust]
+# Only src/win.rs and src/d3d.rs may use `unsafe`; they allow it themselves.
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true

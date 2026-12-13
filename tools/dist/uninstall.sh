@@ -70,9 +70,27 @@ remove_autostart() {
     fi
 }
 
+# The OBS source and the OBS Flatpak's access to the socket directory.
+remove_obs_plugin() {
+    local dir
+    for dir in "$SX_OBS_PLUGIN_NATIVE" "$SX_OBS_PLUGIN_FLATPAK"; do
+        [ -d "$dir" ] || continue
+        rm -rf "$dir"
+        sx_info "Removed the OBS plugin from $dir"
+    done
+    if [ -f "$SX_OBS_OVERRIDE" ] && grep -Eq "^filesystems=(.*;)?$SX_IPC_DIR(:rw|:create)?;" "$SX_OBS_OVERRIDE" &&
+        sx_have flatpak; then
+        flatpak override --user "--nofilesystem=$SX_IPC_DIR" "$SX_FLATPAK_OBS" >/dev/null 2>&1 ||
+            sx_warn "could not take back the OBS Flatpak's access to $SX_IPC_DIR"
+    fi
+}
+
 remove_units() {
     local name unit removed=0
-    for name in snailxr-hub.service snailxr-capture.service snailxr.service; do
+    # snail-spout.*: the VRChat camera's bridge, written by the OBS plugin button.
+    # The socket goes first so nothing starts the bridge again while it stops.
+    for name in snail-spout.socket snail-spout.service snailxr-hub.service \
+        snailxr-capture.service snailxr.service; do
         unit=$SX_UNIT_DIR/$name
         [ -f "$unit" ] && grep -q "$SX_MARKER" "$unit" || continue
         # Stopping first lets the server restore the audio defaults.
@@ -221,6 +239,7 @@ main() {
     fi
     stop_app
     remove_autostart
+    remove_obs_plugin
     remove_units
     remove_desktop
     restore_openvr

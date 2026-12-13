@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use snail_hub_core::autostart::{self, Env};
 use snail_hub_core::daemon::{self, Client, DaemonStatus, LogEntry, PairedHeadset};
+use snail_hub_core::obs_plugin::{self, Places};
 use snail_hub_core::paths::Paths;
 use snail_hub_core::payload::{self, Installed, Payload};
 use snail_hub_core::preflight::{self, Report};
@@ -60,6 +61,8 @@ pub enum Command {
     Autostart(bool),
     /// Disable the tarball install's units that would start a second server.
     AutostartFix,
+    /// Install the OBS source (`true`) or remove it (`false`).
+    ObsPlugin(bool),
     /// Prepare the administrator steps that would fix what the checks found.
     PrepareScript,
     /// Stop everything, end the daemon and report [`Update::Gone`].
@@ -91,6 +94,8 @@ pub enum Update {
     Report(Box<Report>),
     /// How starting with the session stands.
     Autostart(Box<autostart::Status>),
+    /// How the OBS source stands.
+    ObsPlugin(Box<obs_plugin::Status>),
     /// The daemon cannot be reached.
     Lost(String),
     /// Something the user did worked (`true`) or failed, in words.
@@ -205,6 +210,7 @@ impl<W: Wake> Worker<W> {
         self.poll();
         self.recheck();
         self.autostart(None);
+        self.obs_plugin(None);
         self.refresh_paired();
         if self.settings_of.0.is_none() {
             self.refresh_settings(None);
@@ -355,6 +361,32 @@ impl<W: Wake> Worker<W> {
         }
     }
 
+    /// Reads how the OBS source stands. `change`: install or remove it first.
+    fn obs_plugin(&mut self, change: Option<bool>) {
+        let places = Places::from_process(&self.paths);
+        let source = obs_plugin::find_source(&self.paths, &self.exe);
+        let source = source.as_deref();
+        let result = match change {
+            Some(true) => obs_plugin::install(&RealSystem, &places, source).map(drop),
+            Some(false) => obs_plugin::uninstall(&RealSystem, &places, source).map(drop),
+            None => Ok(()),
+        };
+        let mut status = obs_plugin::status(&places, source);
+        // Installed by an older release, or OBS appeared in the other form since: the user
+        // already asked for it, so it follows quietly.
+        if change.is_none() && status.stale() && source.is_some() {
+            if let Ok(fixed) = obs_plugin::install(&RealSystem, &places, source) {
+                status = fixed;
+            }
+        }
+        self.send(Update::ObsPlugin(Box::new(status)));
+        match change {
+            Some(true) => self.notice(result, OBS_INSTALLED),
+            Some(false) => self.notice(result, OBS_REMOVED),
+            None => {}
+        }
+    }
+
     fn autostart_fix(&mut self) {
         let env = Env::from_process();
         let result = autostart::resolve_conflicts(&RealSystem, &self.paths, &env);
@@ -407,9 +439,11 @@ impl<W: Wake> Worker<W> {
             Command::Recheck => {
                 self.recheck();
                 self.autostart(None);
+                self.obs_plugin(None);
             }
             Command::Autostart(on) => self.autostart(Some(on)),
             Command::AutostartFix => self.autostart_fix(),
+            Command::ObsPlugin(on) => self.obs_plugin(Some(on)),
             Command::PrepareScript => self.prepare_script(),
             Command::QuitDaemon => {
                 let asked = self.client.quit();
@@ -432,6 +466,11 @@ impl<W: Wake> Worker<W> {
 pub const UPDATED: &str = " installed";
 /// The same with a server running, which keeps the old programs until it stops.
 pub const UPDATED_LATER: &str = " installed. Stop the server and start it to use it";
+/// Said after [`Command::ObsPlugin`]`(true)`; `says` translates it.
+pub const OBS_INSTALLED: &str =
+    "OBS plugin installed. Restart OBS and add the source SnailXR (VR view)";
+/// Said after [`Command::ObsPlugin`]`(false)`.
+pub const OBS_REMOVED: &str = "OBS plugin removed";
 /// Said after [`Command::Register`].
 pub const REGISTERED: &str = "Steam games use SnailXR";
 
@@ -481,6 +520,7 @@ pub fn spawn<W: Wake>(
         if worker.waiting {
             worker.recheck();
             worker.autostart(None);
+            worker.obs_plugin(None);
         } else {
             worker.refresh_all();
         }

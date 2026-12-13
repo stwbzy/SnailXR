@@ -720,6 +720,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: snail_local_ipc::JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
         let mut pts = 1_000_000_000_u64;
         let mut drive = || {
@@ -867,6 +868,7 @@ mod tests {
                 deadline_missed: false,
                 jitter_mode: snail_local_ipc::JitterMode::Off,
                 jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
             };
             let sock_deadline = Instant::now() + Duration::from_secs(3);
             while !path.exists() {

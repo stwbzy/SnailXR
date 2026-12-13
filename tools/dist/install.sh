@@ -146,7 +146,7 @@ install_version() {
     mkdir -p "$versions" "$SX_STATE"
     rm -rf "$stage"
     mkdir -p "$stage"
-    for item in bin openvr lib install.sh uninstall.sh snailxr-doctor snailxr.service \
+    for item in bin openvr lib obs install.sh uninstall.sh snailxr-doctor snailxr.service \
         snailxr-capture.service snailxr-server.desktop snailxr-server.svg snailxr-server.png \
         VERSION release-info LICENSE-MIT LICENSE-APACHE \
         THIRD_PARTY_NOTICES.md INSTALL.md INSTALL.es.md; do
@@ -159,6 +159,9 @@ install_version() {
         "$stage/snailxr-doctor"
     # Releases before the app did not have it.
     [ ! -e "$stage/bin/snailxr-hub" ] || chmod 0755 "$stage/bin/snailxr-hub"
+    [ ! -e "$stage/bin/snail-standable-host" ] || chmod 0755 "$stage/bin/snail-standable-host"
+    [ ! -e "$stage/openvr/bin/vrpathreg.sh" ] || chmod 0755 "$stage/openvr/bin/vrpathreg.sh"
+    [ ! -e "$stage/bin/snail-spout-bridge" ] || chmod 0755 "$stage/bin/snail-spout-bridge"
 
     # A running server or game keeps the old files open; only names change.
     if [ -e "$versions/$VERSION" ]; then

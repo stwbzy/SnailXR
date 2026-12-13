@@ -1,0 +1,13 @@
+[package]
+name = "snail-spout-bridge"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Spout camera for OBS: serves spout.sock and runs the helper next to the game, without launch options."
+
+[dependencies]
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-spout = { path = "../../crates/snail-spout" }
+
+[lints]
+workspace = true

@@ -48,11 +48,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cabeceras de libobs para el plugin de OBS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libobs-dev
+          test -f /usr/include/obs/obs-module.h
+      # La cámara de VRChat: el helper es un programa de Windows que corre junto
+      # al juego (Proton), así que no se compila en sniper sino aquí con mingw-w64.
+      - name: Helper de la cámara Spout (x86_64-pc-windows-gnu)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target x86_64-pc-windows-gnu
+          (cd apps/snail-spout-helper && cargo build --release --target x86_64-pc-windows-gnu --locked)
+          mkdir -p "$RUNNER_TEMP/host-bin"
+          install -m 644 \
+            apps/snail-spout-helper/target/x86_64-pc-windows-gnu/release/snail-spout-helper.exe \
+            "$RUNNER_TEMP/host-bin/"
       - name: Compilar y verificar dentro de sniper
         run: |
           mkdir -p "$RUNNER_TEMP/host-bin"
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume /usr/include/obs:/opt/obs-include/obs:ro \
             --volume "$RUNNER_TEMP/host-bin:/out" \
             --workdir /src \
             --env RUST_VERSION="$RUSTUP_TOOLCHAIN" \
@@ -67,7 +87,8 @@ jobs:
           tar -tzf "snailxr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/contents.txt"
           cat "$RUNNER_TEMP/contents.txt"
           for entry in bin/snail-server bin/snail-capture bin/snailxr-hub openvr/bin/linux64/vrclient.so \
-              openvr/bin/version.txt install.sh uninstall.sh THIRD_PARTY_NOTICES.md INSTALL.md; do
+              openvr/bin/version.txt obs/snailxr-source.so bin/snail-spout-bridge \
+              bin/snail-spout-helper.exe install.sh uninstall.sh THIRD_PARTY_NOTICES.md INSTALL.md; do
             grep -qE "^(\./)?snailxr-$VERSION/$entry\$" "$RUNNER_TEMP/contents.txt" \
               || { echo "falta $entry en el paquete" >&2; exit 1; }
           done

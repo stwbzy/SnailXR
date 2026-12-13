@@ -205,7 +205,7 @@ pub(crate) fn build(ui: &mut Ui<'_>, model: &mut MenuModel, actions: &mut Screen
         footer,
         TextRole::Dim,
         Align::Start,
-        ui.tr(TextId::HoldBToToggle),
+        ui.tr(TextId::HoldStickToToggle),
     );
     let version = format!("{} {}", ui.tr(TextId::Version), env!("CARGO_PKG_VERSION"));
     ui.label(footer, TextRole::Dim, Align::End, &version);
@@ -854,7 +854,7 @@ fn pairing_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mu
             hint,
             TextRole::Dim,
             Align::Start,
-            ui.tr(TextId::HoldBToToggle),
+            ui.tr(TextId::HoldStickToToggle),
         );
     }
     left.take_bottom(theme.gap);
@@ -2127,7 +2127,7 @@ fn settings_screen(
         .changed;
 
     let row = area.take_top(field_row);
-    let help = ui.tr(TextId::HoldBToToggle);
+    let help = ui.tr(TextId::HoldStickToToggle);
     let slot = ui.field_row(
         row,
         ui.tr(TextId::MenuHoldTime),
@@ -3325,6 +3325,7 @@ mod tests {
             merged.tab_changed |= actions.tab_changed;
             merged.desktop_source = merged.desktop_source.or(actions.desktop_source);
             merged.desktop_layout_changed |= actions.desktop_layout_changed;
+            merged.compositor_changed |= actions.compositor_changed;
             merged.desktop_recenter |= actions.desktop_recenter;
             merged.toggle_vr_desktop |= actions.toggle_vr_desktop;
             merged.body_calibrate |= actions.body_calibrate;
@@ -4632,7 +4633,7 @@ mod tests {
                 fits(body, tr(TextId::ControllerSafeguards), room);
                 fits(dim, tr(TextId::ControllerSafeguardsHelp), room);
                 for help in [
-                    TextId::HoldBToToggle,
+                    TextId::HoldStickToToggle,
                     TextId::ReduceMotionHelp,
                     TextId::VrBrightnessHelp,
                 ] {

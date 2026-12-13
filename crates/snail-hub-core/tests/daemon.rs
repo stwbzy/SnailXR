@@ -97,6 +97,7 @@ fn options(root: &std::path::Path, tweak: impl FnOnce(&mut DaemonOptions)) -> Da
         },
         policy: fast(),
         idle_exit: None,
+        usb_check: || None,
         ..DaemonOptions::default()
     };
     tweak(&mut options);

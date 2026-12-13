@@ -5,7 +5,7 @@ Guía de uso de **Tracking** en el menú del visor (plan `docs/plans/TRACKING_BU
 
 ## Abrirlo
 
-Abre el menú (mantén B) y pulsa **Tracking** en la columna. Las páginas de arriba cambian con la
+Abre el menú (mantén el joystick derecho) y pulsa **Tracking** en la columna. Las páginas de arriba cambian con la
 fuente: Fuente, Ajustar (o Resets con SlimeVR) y las medidas del cuerpo.
 
 Si el PC tiene un `snail-server` anterior a v0.17, las filas salen apagadas y lo dicen.
@@ -96,6 +96,20 @@ PC».
 Variables de entorno en el PC: `SNAILXR_SLIMEVR=0` apaga el puente de poses,
 `SNAILXR_SOLARXR=0` apaga solo el control y `SNAILXR_SOLARXR_PORT` cambia el puerto.
 
+## Standable (v3.1+ en Linux)
+
+Con la rama `open-beta` de Standable en Steam (que incluye `bin/linux64/driver_standable.so`),
+al elegir **Standable** como fuente (`tracking standable`), `snail-server` lanza bajo demanda el
+host nativo `snail-standable-host` para cargar el driver de Standable sin SteamVR, alimentarle
+casco y mandos y recoger sus hasta 8 trackers virtuales hacia `snail-vrclient`.
+
+- **UI de Standable:** abre Standable normal con Steam; se conecta por TCP local (`127.0.0.1`) al
+  driver cargado por `snail-standable-host`. Además `openvr/bin/vrpathreg.sh` responde al registro de
+  drivers (`standable_setup`) y `snail-vrclient` expone `IVRChaperoneSetup_006/007`.
+- **Variables de entorno:** `SNAILXR_STANDABLE=0` desactiva el puente, `SNAILXR_STANDABLE_DIR`
+  fuerza la carpeta de instalación de Standable y `SNAILXR_STANDABLE_HOST` apunta a un binario
+  `snail-standable-host` concreto.
+
 ## Proporciones
 
 Páginas **Torso**, **Piernas** y **Brazos** y, en SlimeVR, **Offsets** y **Manos**. Cada medida se
@@ -112,7 +126,7 @@ arrastra o sube y baja 0,5 cm con `−` y `+`; mantener pulsado repite. Se enví
 
 ## Consola del servidor
 
-- `tracking off|estimated|slimevr`
+- `tracking off|estimated|slimevr|standable`
 - `fbt off|3|6|8` (el ajuste antiguo: un número activa el estimado)
 - `set body_auto_real off`
 - `body calibrate|floor|reset|status`

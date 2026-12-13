@@ -12,8 +12,9 @@
 //!   watch, only that hand's trigger is held back (and stays masked until
 //!   released, like above); the rest of its input reaches the game.
 //!
-//! - Hidden buttons (MB-1): the left Menu button belongs to SnailXR while the
-//!   overlay is supported, so it is stripped from every forwarded input.
+//! - Hidden buttons (MB-1): the left Menu button and the right thumbstick
+//!   click belong to SnailXR while the overlay is supported, so they are
+//!   stripped from every forwarded input (per hand).
 //!
 //! Controller poses are not touched; only buttons and axes are.
 
@@ -100,14 +101,16 @@ pub(crate) enum HandGate {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InputGate {
     masks: [HandMask; 2],
-    /// Buttons the game never sees (e.g. Menu while the overlay owns it),
-    /// whether or not they are held. Unlike `masks` this is a standing rule.
-    hidden_buttons: u16,
+    /// Buttons the game never sees per hand (e.g. Menu on the left, the stick
+    /// click on the right, while the overlay owns them), whether or not they
+    /// are held. Unlike `masks` this is a standing rule.
+    hidden_buttons: [u16; 2],
 }
 
 impl InputGate {
-    /// Sets the buttons removed from every forwarded input (0 for none).
-    pub(crate) fn set_hidden_buttons(&mut self, buttons: u16) {
+    /// Sets the buttons removed from every forwarded input, `[left, right]`
+    /// (0 for none).
+    pub(crate) fn set_hidden_buttons(&mut self, buttons: [u16; 2]) {
         self.hidden_buttons = buttons;
     }
 
@@ -167,20 +170,20 @@ impl InputGate {
                     self.masks[hand].trigger |= HandMask::held(&input).trigger;
                     let mut mask = self.masks[hand];
                     mask.trigger = true;
-                    forwarded[hand] = Some(self.hide(mask.apply(input)));
+                    forwarded[hand] = Some(self.hide(hand, mask.apply(input)));
                 }
                 HandGate::Open => {
                     self.masks[hand].release(&input);
-                    forwarded[hand] = Some(self.hide(self.masks[hand].apply(input)));
+                    forwarded[hand] = Some(self.hide(hand, self.masks[hand].apply(input)));
                 }
             }
         }
         forwarded
     }
 
-    fn hide(&self, mut input: ControllerInputSnapshot) -> ControllerInputSnapshot {
-        input.buttons_pressed &= !self.hidden_buttons;
-        input.buttons_touched &= !self.hidden_buttons;
+    fn hide(&self, hand: usize, mut input: ControllerInputSnapshot) -> ControllerInputSnapshot {
+        input.buttons_pressed &= !self.hidden_buttons[hand];
+        input.buttons_touched &= !self.hidden_buttons[hand];
         input
     }
 
@@ -295,19 +298,37 @@ mod tests {
             gate.forward(raw, false)[0].unwrap().buttons_pressed,
             MENU | Y
         );
-        gate.set_hidden_buttons(MENU);
+        gate.set_hidden_buttons([MENU, 0]);
         for gates in [[HandGate::Open; 2], [HandGate::Trigger, HandGate::Open]] {
             let out = gate.forward_gated(raw, gates)[0].unwrap();
             assert_eq!((out.buttons_pressed, out.buttons_touched), (Y, Y));
         }
         // Held while the standing rule is on, released, and the rule lifted:
         // nothing stays latched in the per-hand mask.
-        gate.set_hidden_buttons(0);
+        gate.set_hidden_buttons([0, 0]);
         assert!(!gate.is_masking());
         assert_eq!(
             gate.forward(raw, false)[0].unwrap().buttons_pressed,
             MENU | Y
         );
+    }
+
+    #[test]
+    fn the_right_stick_click_is_hidden_on_the_right_hand_only() {
+        const CLICK: u16 = touch_plus_buttons::THUMBSTICK_CLICK as u16;
+        let mut gate = InputGate::default();
+        gate.set_hidden_buttons([0, CLICK]);
+        let pressed = Some(ControllerInputSnapshot {
+            buttons_pressed: CLICK | A,
+            buttons_touched: CLICK | A,
+            ..ControllerInputSnapshot::ZERO
+        });
+        let out = gate.forward([pressed, pressed], false);
+        // The left stick click still reaches the game; the right one never.
+        assert_eq!(out[0].unwrap().buttons_pressed, CLICK | A);
+        assert_eq!(out[1].unwrap().buttons_pressed, A);
+        assert_eq!(out[1].unwrap().buttons_touched, A);
+        assert!(!gate.is_masking());
     }
 
     #[test]
@@ -381,7 +402,10 @@ mod tests {
         assert!(!gate.is_masking());
         let immediate_off_watch = gate.forward_gated(left(TRIGGER, 0.8), open)[0].unwrap();
         assert_eq!(
-            (immediate_off_watch.buttons_pressed, immediate_off_watch.trigger),
+            (
+                immediate_off_watch.buttons_pressed,
+                immediate_off_watch.trigger
+            ),
             (TRIGGER, 0.8)
         );
 

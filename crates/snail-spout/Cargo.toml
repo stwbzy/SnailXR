@@ -1,0 +1,11 @@
+[package]
+name = "snail-spout"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Spout camera for OBS: Spout2 layout, helper/bridge channel and game discovery (pure, Linux and Windows)."
+
+[dependencies]
+
+[lints]
+workspace = true

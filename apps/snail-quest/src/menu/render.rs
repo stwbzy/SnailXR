@@ -7,7 +7,7 @@
 //! it: it reads the latest image with `try_lock` and uploads it when its
 //! revision moved.
 //!
-//! It also paints the hold-B progress ring, keeps the model in step with
+//! It also paints the stick-hold progress ring, keeps the model in step with
 //! the network worker, LAN discovery and the PC's settings, sends the user's
 //! setting edits, switches PCs and saves menu preferences.
 
@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 use snail_openxr_client::{DisplayRefresh, OverlayImage};
 use snail_protocol::{SettingId, SettingValue};
 use snail_ui::{
-    Align, Appearance, Canvas, Color, FontCategory, Fonts, FrameOutcome, Panel, Point,
-    PointerInput, Rect, TextStyle, Theme, Weight,
+    Appearance, Canvas, Color, FontCategory, Fonts, FrameOutcome, Panel, Point, PointerInput, Theme,
 };
 
 use super::battery::BatterySource;
@@ -48,6 +47,9 @@ pub(crate) const RING_SIZE: u32 = 128;
 pub(crate) const RING_STEPS: u16 = 48;
 /// Pointer inputs kept while the thread is busy; older ones are merged.
 const MAX_QUEUED_POINTER_INPUTS: usize = 64;
+/// How long a session over the USB cable may be gone before the headset goes
+/// back to the same PC over Wi-Fi.
+const CABLE_FALLBACK_AFTER: Duration = Duration::from_secs(5);
 /// How often the menu thread re-checks the worker, discovery and the PC's
 /// settings (four cheap atomic loads).
 const STATUS_POLL: Duration = Duration::from_millis(250);
@@ -70,6 +72,8 @@ pub(crate) enum MenuEvent {
     RefreshRate(f32),
     /// New desktop screen size or shape (UX-11).
     DesktopLayout(snail_openxr_client::DesktopLayout),
+    /// How the headset composes the PC's picture changed (NQ-1a).
+    Compositor(crate::settings::CompositorSettings),
     /// Put the desktop screen in front of the head again.
     DesktopRecenter,
     /// Open or close the in-VR virtual desktop overlay from the menu.
@@ -86,6 +90,8 @@ pub(crate) enum MenuEvent {
     /// The VR brightness slider moved (brightness plan); sent on every step
     /// so the world dims while it is dragged.
     Brightness(crate::settings::Brightness),
+    /// How much of the room shows over the game changed.
+    Passthrough(crate::settings::PassthroughSettings),
     /// The UI language selector in Settings changed; propagates hot to XR surfaces.
     Language(snail_ui::Language),
     /// The controller in use answers a gesture on the «Arpa» menu.
@@ -149,6 +155,13 @@ struct Inbox {
     bubble: Option<Bubble>,
     /// The «Space drag» switch of the Streamers bubble (MB-2), to persist.
     space_drag: Option<bool>,
+    /// Zen mode took the screen: the PC may go almost still (`zen` plan).
+    zen_rest: Option<bool>,
+    /// The scene whose sky the zen layer shows (`None`: free the cube).
+    zen_scene: Option<Option<crate::settings::ZenScene>>,
+    zen_bubble: Option<super::zen_art::BubbleState>,
+    /// The scene the user picked, to keep for the next session.
+    zen_saved_scene: Option<crate::settings::ZenScene>,
     /// Buttons pressed while the «Arpa» menu is open.
     commands: super::arpa::Commands,
     dirty: bool,
@@ -164,6 +177,7 @@ struct Outbox {
     toolbar: Option<Arc<OverlayImage>>,
     toolbar_atlas: Option<ToolbarAtlas>,
     toast: Option<Arc<OverlayImage>>,
+    zen_bubble: Option<Arc<OverlayImage>>,
     atlas: Option<RocioAtlas>,
 }
 
@@ -193,6 +207,83 @@ struct Shared {
     outbox: Mutex<Outbox>,
     atlas_revision: AtomicU64,
     toolbar_atlas_revision: AtomicU64,
+    /// The zen scene last painted, left here by its own painting thread.
+    zen_scenery: Arc<Mutex<ZenMailbox>>,
+}
+
+/// Where the zen painter leaves its work. `wanted` names the painting that
+/// still matters; an older one finishing late is thrown away.
+#[derive(Default)]
+struct ZenMailbox {
+    wanted: u64,
+    scenery: Option<Arc<super::zen_art::ZenScenery>>,
+}
+
+struct ZenPaintJob {
+    mailbox: Arc<Mutex<ZenMailbox>>,
+    scene: crate::settings::ZenScene,
+    appearance: Appearance,
+    revision: u64,
+}
+
+struct ZenPainterWorker {
+    pending: Mutex<Option<ZenPaintJob>>,
+    wake: Condvar,
+}
+
+fn zen_painter_worker() -> &'static ZenPainterWorker {
+    static WORKER: std::sync::OnceLock<ZenPainterWorker> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let state = ZenPainterWorker {
+            pending: Mutex::new(None),
+            wake: Condvar::new(),
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("snailxr-zen-paint".to_owned())
+            .spawn(zen_painter_loop)
+        {
+            log::warn!("SnailXR zen: cannot start the painter: {error}");
+        }
+        state
+    })
+}
+
+fn zen_painter_loop() {
+    let worker = zen_painter_worker();
+    loop {
+        let job = {
+            let mut guard = lock(&worker.pending);
+            while guard.is_none() {
+                guard = worker.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.take().unwrap()
+        };
+        // Skip work that was already superseded before starting.
+        if lock(&job.mailbox).wanted != job.revision {
+            continue;
+        }
+        let painted = super::zen_art::paint_scenery(job.scene, job.appearance, job.revision);
+        let mut mailbox = lock(&job.mailbox);
+        if mailbox.wanted == job.revision {
+            mailbox.scenery = Some(Arc::new(painted));
+        }
+    }
+}
+
+fn enqueue_zen_paint(
+    mailbox: Arc<Mutex<ZenMailbox>>,
+    scene: crate::settings::ZenScene,
+    appearance: Appearance,
+    revision: u64,
+) {
+    let worker = zen_painter_worker();
+    *lock(&worker.pending) = Some(ZenPaintJob {
+        mailbox,
+        scene,
+        appearance,
+        revision,
+    });
+    worker.wake.notify_one();
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,6 +310,7 @@ impl MenuRenderer {
             outbox: Mutex::new(Outbox::default()),
             atlas_revision: AtomicU64::new(0),
             toolbar_atlas_revision: AtomicU64::new(0),
+            zen_scenery: Arc::default(),
         });
         let (sender, events) = mpsc::channel();
         let thread_shared = shared.clone();
@@ -271,6 +363,26 @@ impl MenuRenderer {
     /// Persists the «Space drag» switch (`space_drag=` in the settings file).
     pub(crate) fn set_space_drag(&self, on: bool) {
         self.send(|inbox| inbox.space_drag = Some(on));
+    }
+
+    /// Zen mode is on or off: while on, the PC game is asked for the lowest
+    /// frame rate and scale, since nothing of it is on view.
+    pub(crate) fn set_zen_rest(&self, on: bool) {
+        self.send(|inbox| inbox.zen_rest = Some(on));
+    }
+
+    /// The scene to have painted as a sky (`None` frees it).
+    pub(crate) fn set_zen_scene(&self, scene: Option<crate::settings::ZenScene>) {
+        self.send(|inbox| inbox.zen_scene = Some(scene));
+    }
+
+    /// Keeps the scene picked in zen mode (`zen_scene=` in the settings file).
+    pub(crate) fn set_zen_saved_scene(&self, scene: crate::settings::ZenScene) {
+        self.send(|inbox| inbox.zen_saved_scene = Some(scene));
+    }
+
+    pub(crate) fn set_zen_bubble(&self, state: super::zen_art::BubbleState) {
+        self.send(|inbox| inbox.zen_bubble = Some(state));
     }
 
     /// Shows the screen of `bubble` in the lens.
@@ -373,6 +485,16 @@ impl MenuRenderer {
         self.shared.outbox.try_lock().ok()?.toolbar.clone()
     }
 
+    pub(crate) fn zen_bubble_image(&self) -> Option<Arc<OverlayImage>> {
+        self.shared.outbox.try_lock().ok()?.zen_bubble.clone()
+    }
+
+    /// The scene last painted for [`Self::set_zen_scene`] (it may still be
+    /// the previous scene or appearance while the new one is painted).
+    pub(crate) fn zen_scenery(&self) -> Option<Arc<super::zen_art::ZenScenery>> {
+        self.shared.zen_scenery.try_lock().ok()?.scenery.clone()
+    }
+
     pub(crate) fn toast_image(&self) -> Option<Arc<OverlayImage>> {
         self.shared.outbox.try_lock().ok()?.toast.clone()
     }
@@ -446,10 +568,9 @@ fn next_image(previous: Option<Arc<OverlayImage>>, canvas: &Canvas, revision: u6
     }
 }
 
-/// Paints the hold-B ring: a dark disc, a track, the fill and a "B".
+/// Paints the stick-hold ring: a dark disc, a track, the fill and a stick glyph.
 pub(crate) struct RingPainter {
     canvas: Canvas,
-    fonts: Fonts,
     theme: Theme,
 }
 
@@ -457,7 +578,6 @@ impl RingPainter {
     pub(crate) fn new() -> Result<Self, snail_ui::FontError> {
         Ok(Self {
             canvas: Canvas::new(RING_SIZE, RING_SIZE),
-            fonts: Fonts::embedded()?,
             theme: Theme::default(),
         })
     }
@@ -490,13 +610,11 @@ impl RingPainter {
             fill,
             self.theme.accent,
         );
-        self.fonts.draw_in(
-            &mut self.canvas,
-            TextStyle::new(size * 0.32, Weight::Bold, self.theme.text),
-            Rect::new(0.0, 0.0, size, size),
-            Align::Center,
-            "B",
-        );
+        // A thumbstick seen from above: its cap inside the dish.
+        self.canvas
+            .stroke_arc(center, size * 0.16, size * 0.045, 0.0, 1.0, self.theme.text);
+        self.canvas
+            .fill_circle(center, size * 0.085, self.theme.text);
         &self.canvas
     }
 }
@@ -669,6 +787,37 @@ struct Night {
     sleeper: Sleeper,
     orders: SleepOrders,
     ask_pc_after: Option<Instant>,
+    /// Zen mode is on: the night's scale and cap, or the lowest ones.
+    zen_rest: bool,
+}
+
+/// Scale and frame cap the PC runs the game at while zen mode covers it:
+/// the lowest it accepts (a real pause needs a protocol flag).
+const ZEN_REST_SCALE_PERCENT: u32 = 25;
+const ZEN_REST_FPS_CAP: u32 = snail_sleep::MIN_FPS_CAP as u32;
+
+impl Night {
+    /// What the PC is asked for: the night's own orders, and below them
+    /// zen's rest where the night asks for nothing.
+    fn pc_wants(&self) -> (u32, u32) {
+        let (scale, cap) = (self.orders.scale_percent, self.orders.fps_cap);
+        if self.zen_rest {
+            (
+                if scale == 0 {
+                    ZEN_REST_SCALE_PERCENT
+                } else {
+                    scale.min(ZEN_REST_SCALE_PERCENT)
+                },
+                if cap == 0 {
+                    ZEN_REST_FPS_CAP
+                } else {
+                    cap.min(ZEN_REST_FPS_CAP)
+                },
+            )
+        } else {
+            (scale, cap)
+        }
+    }
 }
 
 /// What the menu's repaints cost, logged every [`PAINT_LOG_INTERVAL`]
@@ -743,6 +892,8 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
         model.arpa = Some(Box::default());
     }
     model.brightness = settings.brightness.percent();
+    model.passthrough = settings.passthrough;
+    model.compositor = settings.compositor;
     model.sleep = settings.sleep;
     model.night.wall = LocalTime::now().wall_clock();
     model.with_watch(settings.watch)
@@ -784,11 +935,10 @@ impl Effects<'_> {
     }
 
     /// The remembered PC answered from a new address: follow it, unless a
-    /// session with the old address is up.
-    fn follow_moved_server(&mut self, model: &mut MenuModel) {
-        let Some(moved) = model.connect.moved_remembered_server().cloned() else {
-            return;
-        };
+    /// session with the old address is up. A PC on the cable is at another
+    /// address than its Wi-Fi one by design, so it is only left after
+    /// [`CABLE_FALLBACK_AFTER`] without a session. Returns whether it moved.
+    fn follow_moved_server(&mut self, model: &mut MenuModel, now: Instant) -> bool {
         let established = matches!(
             &model.status,
             MenuStatus::Connection(status) if matches!(
@@ -798,10 +948,28 @@ impl Effects<'_> {
                     | ConnectionPhase::Streaming
             )
         );
+        let on_cable = model
+            .connect
+            .remembered
+            .is_some_and(|endpoints| endpoints.control.ip().is_loopback());
+        // Typing the pairing code is not a broken cable.
+        let waits_for_user = on_cable && model.pairing.view.phase.needs_attention();
+        if established || waits_for_user || !on_cable {
+            model.connect.cable_down = None;
+        }
+        let Some(moved) = model.connect.moved_remembered_server().cloned() else {
+            return false;
+        };
         let aimed_at_old =
             model.connect.target.is_some() && model.connect.target == model.connect.remembered;
-        if established || !aimed_at_old {
-            return;
+        if established || waits_for_user || !aimed_at_old {
+            return false;
+        }
+        if on_cable {
+            let since = *model.connect.cable_down.get_or_insert(now);
+            if now.saturating_duration_since(since) < CABLE_FALLBACK_AFTER {
+                return false;
+            }
         }
         log::info!(
             "SnailXR menu: \"{}\" moved to {}; following it",
@@ -815,6 +983,7 @@ impl Effects<'_> {
                 server_id: Some(moved.server_id),
             },
         );
+        true
     }
 
     fn apply(&mut self, model: &mut MenuModel, actions: ScreenActions) -> bool {
@@ -897,6 +1066,11 @@ impl Effects<'_> {
             self.settings.desktop = crate::settings::DesktopScreen::from_layout(layout);
             save = true;
         }
+        if actions.compositor_changed {
+            self.settings.compositor = model.compositor;
+            let _ = self.events.send(MenuEvent::Compositor(model.compositor));
+            save = true;
+        }
         if actions.desktop_recenter {
             let _ = self.events.send(MenuEvent::DesktopRecenter);
         }
@@ -932,6 +1106,12 @@ impl Effects<'_> {
                 .send(MenuEvent::Brightness(self.settings.brightness));
             // Saved once the trigger dragging the slider is released.
             model.brightness_unsaved = true;
+        }
+        if actions.passthrough_changed {
+            self.settings.passthrough = model.passthrough;
+            let _ = self.events.send(MenuEvent::Passthrough(model.passthrough));
+            // Like the brightness: saved once the trigger is let go.
+            model.passthrough_unsaved = true;
         }
         if actions.sleep_changed {
             self.settings.sleep = model.sleep;
@@ -990,6 +1170,14 @@ impl Effects<'_> {
     /// Saves the brightness once the trigger dragging its slider is
     /// released, instead of writing the file on every step.
     fn save_brightness(&mut self, model: &mut MenuModel, trigger_held: bool) {
+        if model.passthrough_unsaved && !trigger_held {
+            model.passthrough_unsaved = false;
+            log::info!(
+                "SnailXR menu: room mix {} %",
+                self.settings.passthrough.mix_percent
+            );
+            self.save();
+        }
         if model.sleep_unsaved && !trigger_held {
             model.sleep_unsaved = false;
             log::info!("SnailXR menu: sleep mode {:?}", self.settings.sleep);
@@ -1030,10 +1218,10 @@ impl Effects<'_> {
         if night.ask_pc_after.is_some_and(|after| now < after) {
             return;
         }
-        let orders = night.orders;
+        let (scale_percent, fps_cap) = night.pc_wants();
         let wanted = [
-            (SettingId::SLEEP_SCALE_PERCENT, orders.scale_percent),
-            (SettingId::SLEEP_FPS_CAP, orders.fps_cap),
+            (SettingId::SLEEP_SCALE_PERCENT, scale_percent),
+            (SettingId::SLEEP_FPS_CAP, fps_cap),
         ];
         for (id, value) in wanted {
             let value = SettingValue::U32(value);
@@ -1228,6 +1416,12 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut toolbar_revision = 1_u64;
     let mut toolbar_atlas_revision = 1_u64;
     let mut toast_revision = 0_u64;
+    let mut zen_bubble_wanted = super::zen_art::BubbleState::default();
+    let mut painted_zen_bubble: Option<(super::zen_art::BubbleState, Appearance)> = None;
+    let mut zen_bubble_revision = 0_u64;
+    let mut zen_scene_wanted: Option<crate::settings::ZenScene> = None;
+    let mut painted_zen_sky: Option<(crate::settings::ZenScene, Appearance)> = None;
+    let mut zen_sky_revision = 0_u64;
     let mut painted_ring = None;
     let mut painted_keyboard = super::keyboard::KeyboardVisualState {
         layout: setup.settings.keyboard_layout,
@@ -1280,6 +1474,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         sleeper: Sleeper::new(&settings.sleep),
         orders: SleepOrders::default(),
         ask_pc_after: None,
+        zen_rest: false,
     };
     // The first image is painted right away so the menu opens instantly.
     let mut paint_hidden = true;
@@ -1302,6 +1497,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             layout_rocio,
             bubble,
             space_drag,
+            zen_rest,
+            zen_scene,
+            zen_bubble_state,
+            zen_saved_scene,
             commands,
         ) = {
             let mut inbox = lock(&shared.inbox);
@@ -1374,6 +1573,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.rocio.take(),
                 inbox.bubble.take(),
                 inbox.space_drag.take(),
+                inbox.zen_rest.take(),
+                inbox.zen_scene.take(),
+                inbox.zen_bubble.take(),
+                inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
             )
         };
@@ -1416,6 +1619,40 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 .toolbar_atlas_revision
                 .store(toolbar_atlas_revision, Ordering::Release);
             painted_toolbar_atlas = state;
+        }
+
+        if let Some(state) = zen_bubble_state {
+            zen_bubble_wanted = state;
+        }
+        if painted_zen_bubble != Some((zen_bubble_wanted, appearance)) {
+            zen_bubble_revision += 1;
+            let image =
+                super::zen_art::paint_bubble(appearance, zen_bubble_wanted, zen_bubble_revision);
+            lock(&shared.outbox).zen_bubble = Some(Arc::new(image));
+            painted_zen_bubble = Some((zen_bubble_wanted, appearance));
+        }
+        if let Some(scene) = zen_scene {
+            zen_scene_wanted = scene;
+        }
+        let sky_key = zen_scene_wanted.map(|scene| (scene, appearance));
+        if painted_zen_sky != sky_key {
+            // A whole scene takes about a second on the headset: it is painted
+            // on a single serialized worker thread so the menu keeps answering
+            // meanwhile and rapid appearance/scene switches coalesce instead of
+            // spawning concurrent 30+ MB paint jobs.
+            zen_sky_revision += 1;
+            let revision = zen_sky_revision;
+            {
+                let mut mailbox = lock(&shared.zen_scenery);
+                mailbox.wanted = revision;
+                if sky_key.is_none() {
+                    mailbox.scenery = None;
+                }
+            }
+            if let Some((scene, appearance)) = sky_key {
+                enqueue_zen_paint(shared.zen_scenery.clone(), scene, appearance, revision);
+            }
+            painted_zen_sky = sky_key;
         }
 
         if let Some(item) = toast_item {
@@ -1472,10 +1709,24 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 effects.save();
             }
         }
+        if let Some(on) = zen_rest.filter(|on| *on != night.zen_rest) {
+            night.zen_rest = on;
+            night.ask_pc_after = None;
+            log::info!(
+                "SnailXR zen: PC game {}",
+                if on { "at rest" } else { "back to normal" }
+            );
+            effects.ask_pc_for_the_night(&mut model, &mut night, Instant::now());
+        }
         if let Some(on) = space_drag.filter(|on| *on != effects.settings.space_drag) {
             effects.settings.space_drag = on;
             model.space_drag = on;
             log::info!("SnailXR menu: space drag {}", if on { "on" } else { "off" });
+            effects.save();
+        }
+        if let Some(scene) = zen_saved_scene.filter(|scene| *scene != effects.settings.zen.scene) {
+            effects.settings.zen.scene = scene;
+            log::info!("SnailXR menu: zen scene {}", scene.name());
             effects.save();
         }
         if let Some(refresh) = display_refresh.filter(|refresh| *refresh != model.display_refresh) {
@@ -1483,10 +1734,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             model_changed = true;
         }
         if let Some(live) = live.as_mut() {
-            if live.refresh(&mut model) {
-                effects.follow_moved_server(&mut model);
-                model_changed = true;
-            }
+            model_changed |= live.refresh(&mut model);
+            model_changed |= effects.follow_moved_server(&mut model, Instant::now());
             if let Some(before) = live.sample_stats(&mut model, false) {
                 // Only the open Stats page shows these; when it is in
                 // view, repaint just what changed (Pulso's wave moves on
@@ -2051,6 +2300,7 @@ mod tests {
             sleeper: Sleeper::new(&effects.settings.sleep),
             orders: SleepOrders::default(),
             ask_pc_after: None,
+            zen_rest: false,
         };
         let asleep = SleepOrders {
             brightness_percent: Some(10),
@@ -2442,9 +2692,19 @@ mod tests {
             busy: false,
             last_seen: Instant::now(),
         }];
-        effects.follow_moved_server(&mut model);
+        assert!(effects.follow_moved_server(&mut model, Instant::now()));
         assert_eq!(links.target.get().1, Some(moved));
         assert_eq!(effects.settings.server, Some(moved));
+
+        // On the cable the Wi-Fi address is not followed right away.
+        let cable = model.connect.usb_request();
+        assert_eq!(cable.server_id, Some([3; 16]));
+        effects.connect(&mut model, cable);
+        let start = Instant::now();
+        assert!(!effects.follow_moved_server(&mut model, start));
+        assert_eq!(links.target.get().1, Some(cable.endpoints));
+        assert!(effects.follow_moved_server(&mut model, start + CABLE_FALLBACK_AFTER));
+        assert_eq!(links.target.get().1, Some(moved));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -2478,7 +2738,7 @@ mod tests {
             section: Some(Section::Settings),
             ..Commands::default()
         });
-        // The first row of Settings is how long B is held: one step down with
+        // The first row of Settings is how long the right stick is held: one step down with
         // `−`.
         let click = |point: Point| {
             for primary in [false, true, false] {
@@ -2500,14 +2760,14 @@ mod tests {
             Some(MenuEvent::HoldChanged(hold)) => Some(hold.seconds()),
             _ => None,
         });
-        assert_eq!(event, 2.5);
-        let file = saved(&|settings| settings.menu_hold.seconds() == 2.5);
+        assert_eq!(event, 0.5);
+        let file = saved(&|settings| settings.menu_hold.seconds() == 0.5);
         assert_eq!(file.appearance, Appearance::PinkBubblegum);
         renderer.command(Commands {
             undo: true,
             ..Commands::default()
         });
-        saved(&|settings| settings.menu_hold.seconds() == 3.0);
+        saved(&|settings| settings.menu_hold.seconds() == 1.0);
         renderer.command(Commands {
             next_color: true,
             ..Commands::default()
@@ -2591,11 +2851,11 @@ mod tests {
             Some(MenuEvent::HoldChanged(hold)) => Some(hold),
             _ => None,
         });
-        assert!(hold.seconds() > 3.0, "{hold:?}");
+        assert!(hold.seconds() > 1.0, "{hold:?}");
         let saved = wait_for(|| {
             settings::load_settings(&directory)
                 .ok()
-                .filter(|loaded| loaded.parsed.settings.menu_hold.seconds() > 3.0)
+                .filter(|loaded| loaded.parsed.settings.menu_hold.seconds() > 1.0)
         });
         assert_eq!(saved.parsed.settings.server, None);
 
@@ -2629,7 +2889,7 @@ mod tests {
                     && loaded.parsed.settings.watch.mode == settings::WatchMode::Always
             })
         });
-        assert!(saved.parsed.settings.menu_hold.seconds() > 3.0);
+        assert!(saved.parsed.settings.menu_hold.seconds() > 1.0);
         drop(renderer);
         std::fs::remove_dir_all(&directory).unwrap();
     }

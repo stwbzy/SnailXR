@@ -219,6 +219,45 @@ fn set_settings_err(pe: *mut EVRSettingsError, code: EVRSettingsError) {
     }
 }
 
+fn write_default_play_area_size(sx: *mut f32, sz: *mut f32) -> bool {
+    if !sx.is_null() {
+        // SAFETY: caller provides writable f32 pointer when non-null.
+        unsafe { *sx = 2.5 };
+    }
+    if !sz.is_null() {
+        // SAFETY: caller provides writable f32 pointer when non-null.
+        unsafe { *sz = 2.5 };
+    }
+    true
+}
+
+fn write_default_play_area_rect(rect: *mut HmdQuad_t) -> bool {
+    if !rect.is_null() {
+        let hx = 1.25_f32;
+        let hz = 1.25_f32;
+        // SAFETY: caller provides writable HmdQuad_t.
+        unsafe {
+            *rect = HmdQuad_t {
+                vCorners: [
+                    HmdVector3_t { v: [hx, 0.0, -hz] },
+                    HmdVector3_t { v: [hx, 0.0, hz] },
+                    HmdVector3_t { v: [-hx, 0.0, hz] },
+                    HmdVector3_t { v: [-hx, 0.0, -hz] },
+                ],
+            };
+        }
+    }
+    true
+}
+
+fn write_identity_matrix34(mat: *mut HmdMatrix34_t) -> bool {
+    if !mat.is_null() {
+        // SAFETY: caller provides writable HmdMatrix34_t when non-null.
+        unsafe { *mat = identity_matrix34() };
+    }
+    true
+}
+
 vr_methods! {
     // --- IVRSettings ---
     fn GetSettingsErrorNameFromEnum(_state: &VrClientState, eError: EVRSettingsError) -> *const c_char {
@@ -376,22 +415,7 @@ vr_methods! {
     }
 
     fn GetPlayAreaRect(_state: &VrClientState, rect: *mut HmdQuad_t) -> bool {
-        if !rect.is_null() {
-            let hx = 1.25_f32;
-            let hz = 1.25_f32;
-            // SAFETY: caller provides writable HmdQuad_t.
-            unsafe {
-                *rect = HmdQuad_t {
-                    vCorners: [
-                        HmdVector3_t { v: [hx, 0.0, -hz] },
-                        HmdVector3_t { v: [hx, 0.0, hz] },
-                        HmdVector3_t { v: [-hx, 0.0, hz] },
-                        HmdVector3_t { v: [-hx, 0.0, -hz] },
-                    ],
-                };
-            }
-        }
-        true
+        write_default_play_area_rect(rect)
     }
 
     fn ReloadInfo(_state: &VrClientState) -> () {}
@@ -422,6 +446,85 @@ vr_methods! {
 
     fn ForceBoundsVisible(_state: &VrClientState, _bForce: bool) -> () {}
     fn ResetZeroPose(_state: &VrClientState, _eTrackingUniverseOrigin: ETrackingUniverseOrigin) -> () {}
+
+    // --- IVRChaperoneSetup_006 / 007 ---
+    fn CommitWorkingCopy(state: &VrClientState, _configFile: EChaperoneConfigFile) -> bool {
+        state.commit_chaperone_working_copy();
+        true
+    }
+    fn CommitWorkingCopy_007(state: &VrClientState, _configFile: EChaperoneConfigFile, _bSaveSetupStandingUsingStanding: bool) -> bool {
+        state.commit_chaperone_working_copy();
+        true
+    }
+    fn RevertWorkingCopy(state: &VrClientState) -> () {
+        state.revert_chaperone_working_copy();
+    }
+    fn GetWorkingPlayAreaSize(_state: &VrClientState, pSizeX: *mut f32, pSizeZ: *mut f32) -> bool {
+        write_default_play_area_size(pSizeX, pSizeZ)
+    }
+    fn GetWorkingPlayAreaRect(_state: &VrClientState, rect: *mut HmdQuad_t) -> bool {
+        write_default_play_area_rect(rect)
+    }
+    fn GetWorkingCollisionBoundsInfo(_state: &VrClientState, _pQuadsBuffer: *mut HmdQuad_t, punQuadsCount: *mut u32) -> bool {
+        if !punQuadsCount.is_null() {
+            unsafe { *punQuadsCount = 0 };
+        }
+        true
+    }
+    fn GetLiveCollisionBoundsInfo(_state: &VrClientState, _pQuadsBuffer: *mut HmdQuad_t, punQuadsCount: *mut u32) -> bool {
+        if !punQuadsCount.is_null() {
+            unsafe { *punQuadsCount = 0 };
+        }
+        true
+    }
+    fn GetWorkingSeatedZeroPoseToRawTrackingPose(_state: &VrClientState, pmat: *mut HmdMatrix34_t) -> bool {
+        write_identity_matrix34(pmat)
+    }
+    fn GetWorkingStandingZeroPoseToRawTrackingPose(state: &VrClientState, pmat: *mut HmdMatrix34_t) -> bool {
+        if pmat.is_null() {
+            return false;
+        }
+        // SAFETY: caller provides writable `HmdMatrix34_t` out pointer.
+        unsafe { *pmat = state.working_standing_zero_pose() };
+        true
+    }
+    fn SetWorkingPlayAreaSize(_state: &VrClientState, _sizeX: f32, _sizeZ: f32) -> () {}
+    fn SetWorkingCollisionBoundsInfo(_state: &VrClientState, _pQuadsBuffer: *mut HmdQuad_t, _unQuadsCount: u32) -> () {}
+    fn SetWorkingPerimeter(_state: &VrClientState, _pPointBuffer: *const HmdVector2_t, _unPointCount: u32) -> () {}
+    fn SetWorkingSeatedZeroPoseToRawTrackingPose(_state: &VrClientState, _pMat: *const HmdMatrix34_t) -> () {}
+    fn SetWorkingStandingZeroPoseToRawTrackingPose(state: &VrClientState, pMat: *const HmdMatrix34_t) -> () {
+        if !pMat.is_null() {
+            // SAFETY: caller provides valid readable `HmdMatrix34_t`.
+            state.set_working_standing_zero_pose(unsafe { *pMat });
+        }
+    }
+    fn SetWorkingSetupStandingZeroPoseToRawTrackingPose(_state: &VrClientState, _pMat: *const HmdMatrix34_t) -> () {}
+    fn ReloadFromDisk(_state: &VrClientState, _configFile: EChaperoneConfigFile) -> () {}
+    fn GetLiveSeatedZeroPoseToRawTrackingPose(_state: &VrClientState, pmat: *mut HmdMatrix34_t) -> bool {
+        write_identity_matrix34(pmat)
+    }
+    fn ExportLiveToBuffer(_state: &VrClientState, pBuffer: *mut c_char, pnBufferLength: *mut u32) -> bool {
+        if !pBuffer.is_null() && !pnBufferLength.is_null() && unsafe { *pnBufferLength } > 0 {
+            unsafe { *pBuffer = 0 };
+        }
+        if !pnBufferLength.is_null() {
+            unsafe { *pnBufferLength = 0 };
+        }
+        false
+    }
+    fn ExportLiveToBuffer_007(_state: &VrClientState, pBuffer: *mut c_char, pnBufferLength: *mut u32, _bSaveSetupStandingUsingStanding: bool) -> bool {
+        if !pBuffer.is_null() && !pnBufferLength.is_null() && unsafe { *pnBufferLength } > 0 {
+            unsafe { *pBuffer = 0 };
+        }
+        if !pnBufferLength.is_null() {
+            unsafe { *pnBufferLength = 0 };
+        }
+        false
+    }
+    fn ImportFromBufferToWorking(_state: &VrClientState, _pBuffer: *const c_char, _nImportFlags: u32) -> bool { true }
+    fn ShowWorkingSetPreview(_state: &VrClientState) -> () {}
+    fn HideWorkingSetPreview(_state: &VrClientState) -> () {}
+    fn RoomSetupStarting(_state: &VrClientState) -> () {}
 
     // --- IVRApplications ---
     fn AddApplicationManifest(_state: &VrClientState, p: *const c_char, t: bool) -> EVRApplicationError {
@@ -1613,6 +1716,59 @@ def_dual_vtables!(
     ]
 );
 
+// IVRChaperoneSetup_006 (20 methods) & 007 (21 methods)
+def_dual_vtables!(
+    ChaperoneSetupVTable006, ChaperoneSetupFnTable006,
+    [
+        CommitWorkingCopy: fn(EChaperoneConfigFile) -> bool,
+        RevertWorkingCopy: fn() -> (),
+        GetWorkingPlayAreaSize: fn(*mut f32, *mut f32) -> bool,
+        GetWorkingPlayAreaRect: fn(*mut HmdQuad_t) -> bool,
+        GetWorkingCollisionBoundsInfo: fn(*mut HmdQuad_t, *mut u32) -> bool,
+        GetLiveCollisionBoundsInfo: fn(*mut HmdQuad_t, *mut u32) -> bool,
+        GetWorkingSeatedZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        GetWorkingStandingZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        SetWorkingPlayAreaSize: fn(f32, f32) -> (),
+        SetWorkingCollisionBoundsInfo: fn(*mut HmdQuad_t, u32) -> (),
+        SetWorkingPerimeter: fn(*const HmdVector2_t, u32) -> (),
+        SetWorkingSeatedZeroPoseToRawTrackingPose: fn(*const HmdMatrix34_t) -> (),
+        SetWorkingStandingZeroPoseToRawTrackingPose: fn(*const HmdMatrix34_t) -> (),
+        ReloadFromDisk: fn(EChaperoneConfigFile) -> (),
+        GetLiveSeatedZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        ExportLiveToBuffer: fn(*mut c_char, *mut u32) -> bool,
+        ImportFromBufferToWorking: fn(*const c_char, u32) -> bool,
+        ShowWorkingSetPreview: fn() -> (),
+        HideWorkingSetPreview: fn() -> (),
+        RoomSetupStarting: fn() -> (),
+    ]
+);
+def_dual_vtables!(
+    ChaperoneSetupVTable007, ChaperoneSetupFnTable007,
+    [
+        CommitWorkingCopy_007: fn(EChaperoneConfigFile, bool) -> bool,
+        RevertWorkingCopy: fn() -> (),
+        GetWorkingPlayAreaSize: fn(*mut f32, *mut f32) -> bool,
+        GetWorkingPlayAreaRect: fn(*mut HmdQuad_t) -> bool,
+        GetWorkingCollisionBoundsInfo: fn(*mut HmdQuad_t, *mut u32) -> bool,
+        GetLiveCollisionBoundsInfo: fn(*mut HmdQuad_t, *mut u32) -> bool,
+        GetWorkingSeatedZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        GetWorkingStandingZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        SetWorkingPlayAreaSize: fn(f32, f32) -> (),
+        SetWorkingCollisionBoundsInfo: fn(*mut HmdQuad_t, u32) -> (),
+        SetWorkingPerimeter: fn(*const HmdVector2_t, u32) -> (),
+        SetWorkingSeatedZeroPoseToRawTrackingPose: fn(*const HmdMatrix34_t) -> (),
+        SetWorkingStandingZeroPoseToRawTrackingPose: fn(*const HmdMatrix34_t) -> (),
+        SetWorkingSetupStandingZeroPoseToRawTrackingPose: fn(*const HmdMatrix34_t) -> (),
+        ReloadFromDisk: fn(EChaperoneConfigFile) -> (),
+        GetLiveSeatedZeroPoseToRawTrackingPose: fn(*mut HmdMatrix34_t) -> bool,
+        ExportLiveToBuffer_007: fn(*mut c_char, *mut u32, bool) -> bool,
+        ImportFromBufferToWorking: fn(*const c_char, u32) -> bool,
+        ShowWorkingSetPreview: fn() -> (),
+        HideWorkingSetPreview: fn() -> (),
+        RoomSetupStarting: fn() -> (),
+    ]
+);
+
 // IVRApplications_007 (30 methods) & 008 (31 methods, RegisterSubprocess at 29)
 def_dual_vtables!(
     AppsVTable007, AppsFnTable007,
@@ -2111,6 +2267,14 @@ static CHAPERONE_CXX_004: CxxObject<ChaperoneVTable004> = CxxObject {
 };
 static mut CHAPERONE_FNTBL_003: ChaperoneFnTable003 = ChaperoneFnTable003::INIT;
 static mut CHAPERONE_FNTBL_004: ChaperoneFnTable004 = ChaperoneFnTable004::INIT;
+static CHAPERONE_SETUP_CXX_006: CxxObject<ChaperoneSetupVTable006> = CxxObject {
+    vtable: &ChaperoneSetupVTable006::INIT,
+};
+static CHAPERONE_SETUP_CXX_007: CxxObject<ChaperoneSetupVTable007> = CxxObject {
+    vtable: &ChaperoneSetupVTable007::INIT,
+};
+static mut CHAPERONE_SETUP_FNTBL_006: ChaperoneSetupFnTable006 = ChaperoneSetupFnTable006::INIT;
+static mut CHAPERONE_SETUP_FNTBL_007: ChaperoneSetupFnTable007 = ChaperoneSetupFnTable007::INIT;
 
 static APPS_CXX_007: CxxObject<AppsVTable007> = CxxObject {
     vtable: &AppsVTable007::INIT,
@@ -2182,6 +2346,20 @@ pub fn get_chaperone_fn_table(version: &str) -> Result<*mut c_void, EVRInitError
     match version {
         "IVRChaperone_003" => Ok(std::ptr::addr_of_mut!(CHAPERONE_FNTBL_003).cast()),
         "IVRChaperone_004" => Ok(std::ptr::addr_of_mut!(CHAPERONE_FNTBL_004).cast()),
+        _ => Err(VRInitError_Init_InterfaceNotFound),
+    }
+}
+pub fn get_chaperone_setup_cxx(version: &str) -> Result<*mut c_void, EVRInitError> {
+    match version {
+        "IVRChaperoneSetup_006" => Ok(&CHAPERONE_SETUP_CXX_006 as *const _ as *mut _),
+        "IVRChaperoneSetup_007" => Ok(&CHAPERONE_SETUP_CXX_007 as *const _ as *mut _),
+        _ => Err(VRInitError_Init_InterfaceNotFound),
+    }
+}
+pub fn get_chaperone_setup_fn_table(version: &str) -> Result<*mut c_void, EVRInitError> {
+    match version {
+        "IVRChaperoneSetup_006" => Ok(std::ptr::addr_of_mut!(CHAPERONE_SETUP_FNTBL_006).cast()),
+        "IVRChaperoneSetup_007" => Ok(std::ptr::addr_of_mut!(CHAPERONE_SETUP_FNTBL_007).cast()),
         _ => Err(VRInitError_Init_InterfaceNotFound),
     }
 }
@@ -2423,7 +2601,10 @@ mod tests {
             &mut cs_out
         ));
         assert_ne!(cs_out.uProperties & VRComponentProperty_IsVisible, 0);
-        assert_eq!(cs_out.uProperties & crate::abi::VRComponentProperty_IsStatic, 0);
+        assert_eq!(
+            cs_out.uProperties & crate::abi::VRComponentProperty_IsStatic,
+            0
+        );
         assert_ne!(cs_out.uProperties & VRComponentProperty_IsTouched, 0);
         assert_ne!(cs_out.uProperties & VRComponentProperty_IsPressed, 0);
 
@@ -2436,7 +2617,10 @@ mod tests {
             std::ptr::null(),
             &mut body_out
         ));
-        assert_ne!(body_out.uProperties & crate::abi::VRComponentProperty_IsStatic, 0);
+        assert_ne!(
+            body_out.uProperties & crate::abi::VRComponentProperty_IsStatic,
+            0
+        );
         assert!(RenderModelHasComponent(
             &state,
             c"oculus_quest2_controller_left".as_ptr(),
@@ -2534,5 +2718,61 @@ mod tests {
         assert!(!IsOverlayVisible(&state, h));
         assert_eq!(DestroyOverlay(&state, h), VROverlayError_None);
         assert_eq!(ShowOverlay(&state, h), VROverlayError_InvalidHandle);
+    }
+
+    #[test]
+    fn chaperone_setup_006_and_007_are_supported_and_return_defaults() {
+        use crate::abi::HmdMatrix34_t;
+        use crate::interfaces::{get_generic_interface, is_supported_interface};
+        use crate::math::identity_matrix34;
+
+        for iface in ["IVRChaperoneSetup_006", "IVRChaperoneSetup_007"] {
+            assert!(is_supported_interface(iface));
+            assert!(is_supported_interface(&format!("FnTable:{iface}")));
+            assert!(get_generic_interface(iface).is_ok_and(|p| !p.is_null()));
+            assert!(get_generic_interface(&format!("FnTable:{iface}")).is_ok_and(|p| !p.is_null()));
+        }
+
+        let state = VrClientState::new(0);
+        let (mut sx, mut sz) = (0.0_f32, 0.0_f32);
+        assert!(GetWorkingPlayAreaSize(&state, &mut sx, &mut sz));
+        assert!(sx > 0.0 && sz > 0.0);
+
+        let mut standing = HmdMatrix34_t::default();
+        assert!(GetWorkingStandingZeroPoseToRawTrackingPose(
+            &state,
+            &mut standing
+        ));
+        assert_eq!(standing, identity_matrix34());
+        assert!(CommitWorkingCopy(&state, 0));
+
+        let mut custom = identity_matrix34();
+        custom.m[1][3] = 0.53;
+        SetWorkingStandingZeroPoseToRawTrackingPose(&state, &custom);
+        let mut readback = HmdMatrix34_t::default();
+        assert!(GetWorkingStandingZeroPoseToRawTrackingPose(
+            &state,
+            &mut readback
+        ));
+        assert_eq!(readback, custom);
+
+        // Uncommitted changes revert back to the last committed pose.
+        RevertWorkingCopy(&state);
+        assert!(GetWorkingStandingZeroPoseToRawTrackingPose(
+            &state,
+            &mut readback
+        ));
+        assert_eq!(readback, identity_matrix34());
+
+        // Committed changes survive RevertWorkingCopy.
+        SetWorkingStandingZeroPoseToRawTrackingPose(&state, &custom);
+        assert!(CommitWorkingCopy_007(&state, 0, false));
+        SetWorkingStandingZeroPoseToRawTrackingPose(&state, &identity_matrix34());
+        RevertWorkingCopy(&state);
+        assert!(GetWorkingStandingZeroPoseToRawTrackingPose(
+            &state,
+            &mut readback
+        ));
+        assert_eq!(readback, custom);
     }
 }

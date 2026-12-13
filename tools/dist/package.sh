@@ -15,7 +15,10 @@ Usage: tools/dist/package.sh --version <v> --bin-dir <dir> --out <dir> [options]
 
   --version <v>             release version without "v", e.g. 0.1.0-alpha.1
   --bin-dir <dir>           release builds of snail-server, snail-capture,
-                            snailxr-hub and libsnail_vrclient.so
+                            snailxr-hub and libsnail_vrclient.so, and the OBS
+                            plugin snailxr-source.so, snail-spout-bridge and
+                            snail-spout-helper.exe (optional: the release
+                            workflow checks that they are there)
   --out <dir>               where the tarball and its .sha256 are written
   --allow-missing-notices   do not fail without THIRD_PARTY_NOTICES.md (testing)
   --allow-missing-vaapi     do not fail if snail-server was built without VA-API
@@ -80,7 +83,7 @@ done
 for tool in tar gzip sha256sum readelf nm install; do
     command -v "$tool" >/dev/null || die "'$tool' not found (readelf and nm come with binutils)"
 done
-for file in snail-server snail-capture snailxr-hub libsnail_vrclient.so; do
+for file in snail-server snail-capture snail-standable-host snailxr-hub libsnail_vrclient.so; do
     [ -f "$BIN_DIR/$file" ] || die "$BIN_DIR/$file not found"
     ELF_HEADER=$(readelf -h "$BIN_DIR/$file" 2>/dev/null || true)
     grep -q 'X86-64' <<<"$ELF_HEADER" || die "$BIN_DIR/$file is not an x86_64 ELF file"
@@ -117,7 +120,7 @@ fi
 case "${HOME:-}" in
     /home/?*)
         if [ "$HOME" != /home/runner ] &&
-            grep -aqF "$HOME/" "$BIN_DIR"/{snail-server,snail-capture,snailxr-hub,libsnail_vrclient.so}; then
+            grep -aqF "$HOME/" "$BIN_DIR"/{snail-server,snail-capture,snail-standable-host,snailxr-hub,libsnail_vrclient.so}; then
             warn "the binaries embed paths under your home directory; publish CI builds, or build with RUSTFLAGS=--remap-path-prefix=\$HOME=/build"
         fi
         ;;
@@ -141,8 +144,35 @@ ROOT=$STAGE/$NAME
 put() { install -D -m "$1" "$2" "$ROOT/$3"; }
 put 0755 "$BIN_DIR/snail-server" bin/snail-server
 put 0755 "$BIN_DIR/snail-capture" bin/snail-capture
+put 0755 "$BIN_DIR/snail-standable-host" bin/snail-standable-host
 put 0755 "$BIN_DIR/snailxr-hub" bin/snailxr-hub
 put 0755 "$BIN_DIR/libsnail_vrclient.so" openvr/bin/linux64/vrclient.so
+put 0755 "$SCRIPT_DIR/vrpathreg.sh" openvr/bin/vrpathreg.sh
+# SnailXR Server copies it into OBS with one button (crates/snail-hub-core/src/obs_plugin.rs).
+if [ -f "$BIN_DIR/snailxr-source.so" ]; then
+    readelf -h "$BIN_DIR/snailxr-source.so" 2>/dev/null | grep -q 'X86-64' ||
+        die "$BIN_DIR/snailxr-source.so is not an x86_64 ELF file"
+    put 0755 "$BIN_DIR/snailxr-source.so" obs/snailxr-source.so
+    OBS_PLUGIN=yes
+else
+    OBS_PLUGIN=no
+    warn "no snailxr-source.so in $BIN_DIR: the release will not carry the OBS plugin"
+fi
+# «VRChat camera (SnailXR)»: the bridge (Linux) and the helper it runs next to the
+# game (Windows, under the game's Proton). The OBS button writes units that run
+# bin/snail-spout-bridge, which finds the helper beside it.
+if [ -f "$BIN_DIR/snail-spout-bridge" ] && [ -f "$BIN_DIR/snail-spout-helper.exe" ]; then
+    readelf -h "$BIN_DIR/snail-spout-bridge" 2>/dev/null | grep -q 'X86-64' ||
+        die "$BIN_DIR/snail-spout-bridge is not an x86_64 ELF file"
+    head -c 2 "$BIN_DIR/snail-spout-helper.exe" | grep -q '^MZ' ||
+        die "$BIN_DIR/snail-spout-helper.exe is not a Windows program"
+    put 0755 "$BIN_DIR/snail-spout-bridge" bin/snail-spout-bridge
+    put 0644 "$BIN_DIR/snail-spout-helper.exe" bin/snail-spout-helper.exe
+    SPOUT_CAMERA=yes
+else
+    SPOUT_CAMERA=no
+    warn "no snail-spout-bridge or snail-spout-helper.exe in $BIN_DIR: the release will not carry the VRChat camera bridge"
+fi
 : >"$ROOT/openvr/bin/version.txt"
 put 0755 "$SCRIPT_DIR/install.sh" install.sh
 put 0755 "$SCRIPT_DIR/uninstall.sh" uninstall.sh
@@ -168,9 +198,12 @@ PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | 
     printf 'payload=%s\n' "$PAYLOAD"
     printf 'glibc_server=%s\n' "$(max_glibc "$BIN_DIR/snail-server")"
     printf 'glibc_capture=%s\n' "$(max_glibc "$BIN_DIR/snail-capture")"
+    printf 'glibc_standable_host=%s\n' "$(max_glibc "$BIN_DIR/snail-standable-host")"
     printf 'glibc_hub=%s\n' "$(max_glibc "$BIN_DIR/snailxr-hub")"
     printf 'glibc_vrclient=%s\n' "$(max_glibc "$BIN_DIR/libsnail_vrclient.so")"
     printf 'nvenc=%s\n' "$NVENC"
+    printf 'obs_plugin=%s\n' "$OBS_PLUGIN"
+    printf 'spout_camera=%s\n' "$SPOUT_CAMERA"
 } >"$ROOT/release-info"
 find "$STAGE" -type d -exec chmod 0755 {} +
 chmod 0644 "$ROOT/VERSION" "$ROOT/release-info" "$ROOT/openvr/bin/version.txt"

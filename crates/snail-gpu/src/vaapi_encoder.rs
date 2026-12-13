@@ -98,7 +98,7 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
-        pub fn snail_va_enc_open_with_codec(
+        pub fn snail_va_enc_open_tuned(
             render_node: *const c_char,
             codec: c_int,
             width: u32,
@@ -106,6 +106,7 @@ mod ffi {
             fps_num: u32,
             bitrate_bps: u32,
             ring_len: u32,
+            tuning: *const super::VaapiTuning,
             out_enc: *mut *mut SnailVaEnc,
             err_buf: *mut c_char,
             err_cap: usize,
@@ -182,6 +183,58 @@ mod ffi {
     }
 }
 
+/// Optional VA-API encoder tuning. The default (all zero) is the shipped
+/// behaviour; a driver that lacks a feature ignores that field.
+///
+/// Mirrors `SnailVaTuning` in `c/vaapi_dmabuf_enc.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaapiTuning {
+    /// Rolling intra refresh cycle in frames. Non-zero also drops the periodic
+    /// IDR (H.264/HEVC where supported; AV1 just uses the long GOP).
+    pub intra_refresh_frames: u32,
+    /// 0 keeps VBR, 1 asks for CBR.
+    pub rate_control: u32,
+    /// Rate control window in milliseconds.
+    pub rc_window_ms: u32,
+    /// Largest P frame, as a percentage of the average frame budget.
+    pub max_frame_percent: u32,
+    /// Driver quality level (1 = best/slowest on iHD, 7 = fastest).
+    pub quality_level: u32,
+    /// Horizontal slices per picture (2-4).
+    pub slices: u32,
+}
+
+impl VaapiTuning {
+    /// Reads the `SNAILXR_ENC_*` variables. Unset or unparsable values stay off.
+    pub fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let number = |name: &str, min: u32, max: u32| {
+            var(name)
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|&value| value != 0)
+                .map_or(0, |value| value.clamp(min, max))
+        };
+        Self {
+            // `1` means "on" with a default cycle.
+            intra_refresh_frames: match var("SNAILXR_ENC_INTRA_REFRESH").as_deref().map(str::trim) {
+                Some("1") => 24,
+                _ => number("SNAILXR_ENC_INTRA_REFRESH", 16, 32),
+            },
+            rate_control: u32::from(
+                var("SNAILXR_ENC_RC").is_some_and(|value| value.trim().eq_ignore_ascii_case("cbr")),
+            ),
+            rc_window_ms: number("SNAILXR_ENC_RC_WINDOW_MS", 50, 1_000),
+            max_frame_percent: number("SNAILXR_ENC_MAX_FRAME_PCT", 120, 1_000),
+            quality_level: number("SNAILXR_ENC_QUALITY", 1, 7),
+            slices: number("SNAILXR_ENC_SLICES", 1, 4),
+        }
+    }
+}
+
 /// Persistent direct VA-API hardware encoder operating on exported DRM_PRIME_2 surfaces.
 pub struct VaapiDmaBufEncoder {
     #[cfg(snail_has_vaapi)]
@@ -227,6 +280,31 @@ impl VaapiDmaBufEncoder {
         bitrate_bps: u32,
         ring_len: u32,
     ) -> Result<Self, String> {
+        Self::open_tuned(
+            render_node,
+            codec,
+            width,
+            height,
+            fps_num,
+            bitrate_bps,
+            ring_len,
+            VaapiTuning::from_env(),
+        )
+    }
+
+    /// [`Self::open_with_codec`] with explicit tuning instead of the environment's.
+    /// The tuning is kept across reconfigures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tuned(
+        render_node: impl AsRef<Path>,
+        codec: VaapiCodec,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+        ring_len: u32,
+        tuning: VaapiTuning,
+    ) -> Result<Self, String> {
         #[cfg(not(snail_has_vaapi))]
         {
             let _ = (
@@ -237,6 +315,7 @@ impl VaapiDmaBufEncoder {
                 fps_num,
                 bitrate_bps,
                 ring_len,
+                tuning,
             );
             Err("VA-API support was not available at build time".into())
         }
@@ -253,7 +332,7 @@ impl VaapiDmaBufEncoder {
             let mut err = [0 as std::ffi::c_char; 256];
             // SAFETY: node_c, raw, and err are valid stack pointers with explicit capacities.
             let rc = unsafe {
-                ffi::snail_va_enc_open_with_codec(
+                ffi::snail_va_enc_open_tuned(
                     node_c.as_ptr(),
                     codec as i32,
                     width,
@@ -261,6 +340,7 @@ impl VaapiDmaBufEncoder {
                     fps_num,
                     bitrate_bps,
                     ring_len,
+                    &tuning,
                     &mut raw,
                     err.as_mut_ptr(),
                     err.len(),
@@ -517,7 +597,7 @@ impl VaapiDmaBufEncoder {
                 frame_id,
                 source_time,
                 dependency,
-                bytes: self.scratch_au[..out_len].to_vec(),
+                bytes: crate::bitstream_pool::pooled_copy(&self.scratch_au[..out_len]),
             })
         }
     }
@@ -542,4 +622,42 @@ fn c_err_string(buf: &[std::ffi::c_char]) -> String {
     unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::VaapiTuning;
+
+    #[test]
+    fn tuning_is_off_unless_asked_and_out_of_range_values_are_clamped() {
+        assert_eq!(VaapiTuning::from_vars(|_| None), VaapiTuning::default());
+        for junk in ["", "0", "yes", "-3"] {
+            let tuning = VaapiTuning::from_vars(|_| Some(junk.to_owned()));
+            assert_eq!(tuning, VaapiTuning::default(), "{junk:?}");
+        }
+        let vars = |name: &str| {
+            Some(
+                match name {
+                    "SNAILXR_ENC_INTRA_REFRESH" => "1",
+                    "SNAILXR_ENC_RC" => "CBR",
+                    "SNAILXR_ENC_RC_WINDOW_MS" => "5",
+                    "SNAILXR_ENC_MAX_FRAME_PCT" => " 180 ",
+                    "SNAILXR_ENC_QUALITY" => "9",
+                    _ => "8",
+                }
+                .to_owned(),
+            )
+        };
+        assert_eq!(
+            VaapiTuning::from_vars(vars),
+            VaapiTuning {
+                intra_refresh_frames: 24,
+                rate_control: 1,
+                rc_window_ms: 50,
+                max_frame_percent: 180,
+                quality_level: 7,
+                slices: 4,
+            }
+        );
+    }
 }

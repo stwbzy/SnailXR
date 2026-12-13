@@ -44,7 +44,7 @@ impl Default for DemoState {
             dynamic_resolution: false,
             codec: 0,
             language: 0,
-            hold_seconds: 3.0,
+            hold_seconds: 1.0,
             hold_progress: 0.66,
             close_requested: false,
         }
@@ -257,8 +257,8 @@ fn general(ui: &mut Ui<'_>, mut area: Rect, state: &mut DemoState) {
         ui.tr(TextId::MenuHoldTime),
         &hold_text,
         &mut state.hold_seconds,
-        2.0,
-        5.0,
+        0.5,
+        3.0,
         0.5,
     );
     area.take_top(theme.gap * 2.0);
@@ -275,7 +275,7 @@ fn general(ui: &mut Ui<'_>, mut area: Rect, state: &mut DemoState) {
         text,
         TextRole::Body,
         Align::Start,
-        ui.tr(TextId::HoldBToOpen),
+        ui.tr(TextId::HoldStickToOpen),
     );
 }
 

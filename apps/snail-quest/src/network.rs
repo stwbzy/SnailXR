@@ -4,14 +4,15 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use snail_core::{
-    Capabilities, ClockDomain, ControllerInputSnapshot, DurationNs, FrameId, HandTrackingSnapshot,
-    HapticPulse, SessionId, TimestampNs, TrackingSnapshot,
+    Capabilities, ClockDomain, ControllerInputSnapshot, DurationNs, FoveationParams, FrameId,
+    HandTrackingSnapshot, HapticPulse, SessionId, TimestampNs, TrackingSnapshot,
 };
 use snail_protocol::{
     accepts_negotiated_version, capability_negotiated, current_version, decode_message,
@@ -19,9 +20,9 @@ use snail_protocol::{
     AudioCodecId, AudioDirection, AudioPacket, CapabilityFlags, ClientHello, ClientTelemetry,
     ClockSyncComplete, ClockSyncRequest, CodecId, CodecSet, ControllerState, Disconnect,
     DisconnectReason, EndpointCapabilities, Envelope, FrameFlags, HandTrackingPacket, Heartbeat,
-    KeyframeReason, KeyframeRequest, Message, PairingChallenge, PairingResult, ProtocolVersion,
-    Sequence, ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate, StreamReady,
-    StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
+    KeyframeReason, KeyframeRequest, Message, PairingChallenge, PairingResult, PoseFlags,
+    ProtocolVersion, Sequence, ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate,
+    StreamReady, StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
     DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ, MAX_RELIABLE_MESSAGE_BYTES,
 };
 use snail_telemetry::{E2eLatencyHooks, E2eLatencySnapshot, LatencySummary};
@@ -41,8 +42,8 @@ use crate::video::{
     APPLICATION_DATAGRAM_BYTES,
 };
 use snail_transport::{
-    Channel, ControlReceiveOutcome, ControlSendOutcome, RealtimePacket, ReceiveOutcome,
-    SendOutcome, TcpControlStream, UdpTransport,
+    Channel, ControlReceiveOutcome, ControlSendOutcome, RealtimePacket, RealtimeTransport,
+    ReceiveOutcome, SendOutcome, TcpControlStream,
 };
 
 /// Largest reliable message of any version (a v0.7 settings snapshot does not
@@ -54,6 +55,10 @@ const MAX_PENDING_HAPTICS: usize = 16;
 const RECOVERY_REQUEST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const MAX_DEBUG_CONFIG_BYTES: u64 = 512;
 const CLIENT_NAME: &str = "snail-quest";
+/// Highest video bitrate the headset accepts in a `StreamStart`.
+const MAX_PCVR_BITRATE_BPS: u64 = 250_000_000;
+/// What the headset takes over the USB cable, where nothing is lost on the way (NQ-7b).
+const MAX_WIRED_BITRATE_BPS: u64 = 500_000_000;
 /// Matches the PC PCVR receiver: mapping older than 30 s is rejected as stale.
 const QUEST_MAPPING_MAX_AGE: DurationNs = DurationNs::new(30_000_000_000);
 
@@ -376,6 +381,8 @@ struct VideoHandoffShared {
     clock_map_failures: AtomicU64,
     /// Desktop source of the current stream; 0 for immersive content.
     desktop_source: AtomicU32,
+    /// Warp of the current stream's frames (foveated encoding).
+    foveation: Mutex<Option<FoveationParams>>,
     /// Active headset display refresh rate in millihertz (`0` = unset / use default).
     headset_refresh_millihz: AtomicU32,
     /// Measured OpenXR physical IPD and per-eye FOV (`(revision, optics)`).
@@ -394,6 +401,11 @@ struct VideoHandoffShared {
     hand_tracking_negotiated: AtomicBool,
     /// Latest-state OpenXR optical hand tracking slot (`HAND_TRACKING_V1`).
     hand_slot: Mutex<Option<HandTrackingSnapshot>>,
+    /// Whether the OpenXR proximity sensor detects the user wearing the headset.
+    user_present: AtomicBool,
+    /// Desktop mode: the user looks at the PC screen only, so VRChat sees the
+    /// same frozen "user away" state as with the headset off the head.
+    desktop_mode: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -442,6 +454,7 @@ impl VideoHandoff {
                 clock_mapper_revisions: AtomicU64::new(0),
                 clock_map_failures: AtomicU64::new(0),
                 desktop_source: AtomicU32::new(0),
+                foveation: Mutex::new(None),
                 headset_refresh_millihz: AtomicU32::new(0),
                 headset_optics: Mutex::new(None),
                 ssw: crate::ssw::SswLink::default(),
@@ -451,6 +464,8 @@ impl VideoHandoff {
                 hand_tracking_enabled: AtomicBool::new(true),
                 hand_tracking_negotiated: AtomicBool::new(false),
                 hand_slot: Mutex::new(None),
+                user_present: AtomicBool::new(true),
+                desktop_mode: AtomicBool::new(false),
             }),
         }
     }
@@ -468,6 +483,29 @@ impl VideoHandoff {
     /// Tracked hands reach the PC: negotiated and switched on.
     pub(crate) fn hand_tracking_streaming(&self) -> bool {
         self.hand_tracking_enabled() && self.shared.hand_tracking_negotiated.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_user_present(&self, present: bool) {
+        self.shared.user_present.store(present, Ordering::Release);
+    }
+
+    pub(crate) fn user_present(&self) -> bool {
+        self.shared.user_present.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_desktop_mode(&self, on: bool) {
+        self.shared.desktop_mode.store(on, Ordering::Release);
+    }
+
+    pub(crate) fn desktop_mode(&self) -> bool {
+        self.shared.desktop_mode.load(Ordering::Acquire)
+    }
+
+    /// Whether the PC should see the user inside VRChat: wearing the headset
+    /// and not in desktop mode. When false, tracking carries `USER_ABSENT`
+    /// (the avatar keeps its last valid pose) and controller input is zeroed.
+    pub(crate) fn in_world(&self) -> bool {
+        self.user_present() && !self.desktop_mode()
     }
 
     pub(crate) fn try_publish_hands(&self, snapshot: HandTrackingSnapshot) {
@@ -556,6 +594,19 @@ impl VideoHandoff {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn desktop_source(&self) -> Option<u32> {
         Some(self.shared.desktop_source.load(Ordering::Acquire)).filter(|source| *source != 0)
+    }
+
+    /// Warp of the stream's frames, from its `StreamStart`.
+    pub(crate) fn set_foveation(&self, foveation: Option<FoveationParams>) {
+        if let Ok(mut slot) = self.shared.foveation.lock() {
+            *slot = foveation;
+        }
+    }
+
+    /// The warp to undo when presenting frames of the current stream.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn foveation(&self) -> Option<FoveationParams> {
+        self.shared.foveation.lock().ok().and_then(|slot| *slot)
     }
 
     pub(crate) fn set_negotiated_geometry(&self, width: u32, height: u32) {
@@ -704,6 +755,15 @@ impl VideoHandoff {
             .unwrap_or_default();
         let drops = self.shared.presentation_late_drops.load(Ordering::Relaxed);
         (snap, drops)
+    }
+
+    /// Whether the decoder thread has read the last published frame.
+    fn is_drained(&self) -> bool {
+        self.shared.slot.try_lock().is_ok_and(|slot| {
+            let generation = self.shared.generation.load(Ordering::Acquire);
+            slot.as_ref()
+                .is_none_or(|queued| queued.generation != generation)
+        })
     }
 
     fn try_publish(&self, frame: CompleteSyntheticFrame) -> VideoPublishOutcome {
@@ -1547,31 +1607,38 @@ where
                     session.negotiated_features,
                     CapabilityFlags::OVERLAY_EX_V1,
                 ));
-                let result = run_session(
-                    config,
-                    handoff,
-                    video_handoff,
-                    haptic_handoff,
-                    remote_settings,
-                    desktop,
-                    overlay_ex,
-                    target,
-                    target_revision,
-                    pairing,
-                    clock,
-                    &mut session,
-                    &mut report,
-                    &mut phases,
-                );
+                // A panic must end this session, not the worker: without the
+                // worker no PC can be reached until the app restarts.
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    run_session(
+                        config,
+                        handoff,
+                        video_handoff,
+                        haptic_handoff,
+                        remote_settings,
+                        desktop,
+                        overlay_ex,
+                        target,
+                        target_revision,
+                        pairing,
+                        clock,
+                        &mut session,
+                        &mut report,
+                        &mut phases,
+                    )
+                }))
+                .unwrap_or(Err(NetworkWorkerError::SessionPanicked));
                 remote_settings.end_session();
                 video_handoff.ssw().end_session();
                 desktop.layer().begin_session(false);
                 desktop.end_session();
                 overlay_ex.begin_session(false);
                 video_handoff.set_desktop_source(None);
+                video_handoff.set_foveation(None);
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => log::info!("SnailXR session closed by the headset"),
                     Err(error) => {
+                        log::warn!("SnailXR session ended: {error}");
                         report.disconnects = report.disconnects.saturating_add(1);
                         if matches!(error, NetworkWorkerError::PeerTimedOut) {
                             report.peer_timeouts = report.peer_timeouts.saturating_add(1);
@@ -1632,6 +1699,11 @@ where
                         }
                     };
                 }
+                let message = error.to_string();
+                // Every retry fails alike; say it once.
+                if report.terminal_error.as_ref() != Some(&message) {
+                    log::warn!("SnailXR connection to {address} failed: {message}");
+                }
                 if !matches!(error, NetworkWorkerError::Stopped) {
                     connection.update(|status| {
                         status.phase = ConnectionPhase::Retrying;
@@ -1690,10 +1762,12 @@ struct NetworkSession {
     /// Protocol version selected by the server for this session (RFC-0006).
     version: ProtocolVersion,
     control: TcpControlStream,
-    udp: UdpTransport,
+    udp: RealtimeTransport,
     session_id: SessionId,
     negotiated_features: CapabilityFlags,
     negotiated_codecs: CodecSet,
+    /// Realtime traffic runs over the USB cable's TCP lanes.
+    wired: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1812,6 +1886,10 @@ fn connect_session(
     );
     // Always announced: this app has no unpaired mode.
     client_caps.features = client_caps.features.union(CapabilityFlags::PAIRING_V1);
+    // A PC at a loopback address is at the other end of `adb reverse`.
+    if config.pcvr_avc_sbs && config.control_address.ip().is_loopback() {
+        client_caps.features = client_caps.features.union(CapabilityFlags::WIRED_TCP_V1);
+    }
     let mut control = TcpControlStream::connect_timeout(
         config.control_address,
         CONTROL_FRAME_LIMIT,
@@ -1917,12 +1995,25 @@ fn connect_session(
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    let udp = UdpTransport::bind(bind_address, DATAGRAM_LIMIT)?;
+    let mut udp = RealtimeTransport::bind(bind_address, DATAGRAM_LIMIT)?;
     // A keyframe arrives as hundreds of fragments within a few ms while
     // this thread may be parked; the ~200 KiB Android default overflows.
     report.udp_socket_tuning =
         Some(udp.apply_tuning(snail_transport::SocketTuning::pcvr_headset()));
     report.negotiated_minor = Some(server_hello.accepted_version.minor);
+    let wired = capability_negotiated(
+        server_hello.accepted_version,
+        negotiated_features,
+        CapabilityFlags::WIRED_TCP_V1,
+    );
+    if wired {
+        udp.connect_wired(
+            config.realtime_address,
+            server_hello.session_id,
+            config.connect_timeout,
+        )?;
+        log::info!("SnailXR USB (wired) session: realtime over TCP");
+    }
     Ok(NetworkSession {
         version: server_hello.accepted_version,
         control,
@@ -1930,6 +2021,7 @@ fn connect_session(
         session_id: server_hello.session_id,
         negotiated_features,
         negotiated_codecs,
+        wired,
     })
 }
 
@@ -2100,6 +2192,12 @@ where
     let mut body_sequence = Sequence::new(0);
     let mut tracking_command_sequence = Sequence::new(0);
     let mut hand_tracking_sequence = Sequence::new(0);
+    let mut video_nack_sequence = Sequence::new(0);
+    let fast_nack_negotiated = capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::FAST_NACK_V1,
+    );
     let mut sent_hands_active = false;
     video_handoff.set_hand_tracking_enabled(true);
     let hand_tracking_negotiated = capability_negotiated(
@@ -2382,6 +2480,9 @@ where
                 handoff,
             )?;
         }
+        if let Some(code) = desktop.take_layout_select() {
+            send_key_event(session, code, true, &mut settings_sequence, config, handoff)?;
+        }
         while let Some((key, pressed)) = desktop.take_key_event() {
             send_key_event(
                 session,
@@ -2546,6 +2647,22 @@ where
                 report,
                 active,
             )?;
+            if let Some(estimate) = fast_nack_negotiated
+                .then(|| clock_estimator.estimate())
+                .flatten()
+            {
+                service_fast_nack(
+                    read_clock(clock)?,
+                    estimate.best_rtt.as_nanos(),
+                    &mut video_nack_sequence,
+                    config,
+                    handoff,
+                    session,
+                    report,
+                    active,
+                    video_handoff,
+                )?;
+            }
         }
         if let Some(layer) = active_layer.as_mut() {
             let drops_before = recovery_drop_count(layer.assembler.report());
@@ -2630,6 +2747,14 @@ where
         {
             pending_sync = None;
             report.clock_sync_timeouts = report.clock_sync_timeouts.saturating_add(1);
+        }
+
+        // A dead USB lane drops frames silently, and control traffic can
+        // keep the session looking alive.
+        if session.wired && !session.udp.wired_connected() {
+            finish_stream(&mut active_stream, video_handoff, report);
+            video_handoff.clear_clock_mapper();
+            return Err(NetworkWorkerError::WiredLinkLost);
         }
 
         if last_peer_response.elapsed() >= config.peer_timeout {
@@ -2800,26 +2925,32 @@ where
         if hand_tracking_negotiated {
             let latest_hands = video_handoff.try_take_hands();
             if video_handoff.hand_tracking_enabled() {
-                if let Some(hand_snap) = latest_hands {
-                    let any_tracked = hand_snap.hands.iter().any(Option::is_some);
-                    if any_tracked || sent_hands_active {
-                        let pkt = HandTrackingPacket {
-                            sequence: hand_tracking_sequence,
-                            pose_time: hand_snap.pose_time,
-                            reference_space_generation: hand_snap.reference_space_generation.get(),
-                            hands: hand_snap.hands,
-                        };
-                        let _ = send_realtime(
-                            session,
-                            config.realtime_address,
-                            hand_snap.observed_time,
-                            Channel::Tracking,
-                            hand_tracking_sequence,
-                            Message::HandTracking(pkt),
-                            None,
-                        );
-                        hand_tracking_sequence = hand_tracking_sequence.next();
-                        sent_hands_active = any_tracked;
+                // Freeze bare-hand tracking when in desktop mode or with headset off,
+                // matching how body/controller TrackingPacket is gated on `in_world()`.
+                if video_handoff.in_world() {
+                    if let Some(hand_snap) = latest_hands {
+                        let any_tracked = hand_snap.hands.iter().any(Option::is_some);
+                        if any_tracked || sent_hands_active {
+                            let pkt = HandTrackingPacket {
+                                sequence: hand_tracking_sequence,
+                                pose_time: hand_snap.pose_time,
+                                reference_space_generation: hand_snap
+                                    .reference_space_generation
+                                    .get(),
+                                hands: hand_snap.hands,
+                            };
+                            let _ = send_realtime(
+                                session,
+                                config.realtime_address,
+                                hand_snap.observed_time,
+                                Channel::Tracking,
+                                hand_tracking_sequence,
+                                Message::HandTracking(pkt),
+                                None,
+                            );
+                            hand_tracking_sequence = hand_tracking_sequence.next();
+                            sent_hands_active = any_tracked;
+                        }
                     }
                 }
             } else if sent_hands_active {
@@ -2880,11 +3011,20 @@ where
                     }
                 }
             }
+            let user_present = video_handoff.in_world();
+            if !user_present
+                && !session
+                    .negotiated_features
+                    .contains(CapabilityFlags::USER_PRESENCE_V1)
+            {
+                continue;
+            }
             let packet = tracking_packet(
                 snapshot,
                 inputs,
                 tracking_sequence,
                 session.negotiated_features,
+                user_present,
             );
             let outcome = send_realtime(
                 session,
@@ -2988,6 +3128,7 @@ fn handle_session_control(
             };
             // Set before the new generation so its first frame is presented right.
             video_handoff.set_desktop_source(showing);
+            video_handoff.set_foveation(start.foveation);
             desktop.set_showing(showing);
             let _ = video_handoff.take_decoder_recovery_requests();
             video_handoff.begin_generation();
@@ -3605,6 +3746,156 @@ fn handle_realtime_response(
     Ok(true)
 }
 
+/// Publishes a frame the assembler finished, if any, and asks for recovery
+/// when the step from `before` lost one.
+#[allow(clippy::too_many_arguments)]
+fn deliver_assembly_update(
+    update: crate::video::AssemblyUpdate,
+    before: crate::video::AssemblyReport,
+    received_at: TimestampNs,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+    session: &mut NetworkSession,
+    report: &mut NetworkWorkerReport,
+    active: &mut ActiveSyntheticStream,
+    video_handoff: &VideoHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let drops_before = recovery_drop_count(before);
+    if let Some(reassembly_ns) = update.reassembly_ns {
+        video_handoff.observe_quest_reassembly_ns(i64::try_from(reassembly_ns).unwrap_or(i64::MAX));
+    }
+    let was_awaiting = active.awaiting_independent_frame;
+    if config.avc_fixture_sink
+        && active.assembler.report().reference_loss_events > before.reference_loss_events
+    {
+        if !was_awaiting {
+            video_handoff.request_decoder_flush();
+        }
+        active.awaiting_independent_frame = true;
+    }
+    let mut continuity_losses = 0_u64;
+    if let Some(frame) = update.completed {
+        video_handoff.observe_lan_source_to_receive_hs(received_at, frame.metadata.source_time);
+        let is_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
+        if config.avc_fixture_sink && !is_keyframe {
+            let missing = missing_frame_ids_since(
+                before.last_completed_frame_id,
+                frame.metadata.frame_id.get(),
+            );
+            if missing > 0 {
+                report.avc_frame_id_gap_events = report.avc_frame_id_gap_events.saturating_add(1);
+                report.avc_missing_frame_ids = report.avc_missing_frame_ids.saturating_add(missing);
+                if !active.awaiting_independent_frame {
+                    video_handoff.request_decoder_flush();
+                }
+                active.awaiting_independent_frame = true;
+                continuity_losses = 1;
+            }
+        }
+        if !admit_independent_frame(&mut active.awaiting_independent_frame, frame.metadata.flags) {
+            report.dependent_frames_suppressed =
+                report.dependent_frames_suppressed.saturating_add(1);
+            if config.avc_fixture_sink && !active.recovery_outstanding {
+                continuity_losses = 1;
+            }
+        } else {
+            let frame_id = frame.metadata.frame_id;
+            let outcome = video_handoff.try_publish(frame);
+            let published_ok = matches!(
+                outcome,
+                VideoPublishOutcome::Published | VideoPublishOutcome::Replaced
+            );
+            if config.avc_fixture_sink && !is_keyframe && outcome != VideoPublishOutcome::Published
+            {
+                if outcome == VideoPublishOutcome::Replaced {
+                    video_handoff.request_decoder_flush();
+                }
+                active.awaiting_independent_frame = true;
+                continuity_losses = continuity_losses.saturating_add(1);
+            } else if config.avc_fixture_sink && is_keyframe && !published_ok {
+                active.awaiting_independent_frame = true;
+                continuity_losses = continuity_losses.saturating_add(1);
+            } else {
+                active.last_good_frame = frame_id;
+                if active.recovery_outstanding && is_keyframe {
+                    active.recovery_outstanding = false;
+                    active.recovery_requested_at = None;
+                    if let Some(first_requested_at) = active.recovery_first_requested_at.take() {
+                        record_recovery_duration(report, first_requested_at.elapsed());
+                    }
+                    report.recovery_keyframes_completed =
+                        report.recovery_keyframes_completed.saturating_add(1);
+                }
+            }
+        }
+    }
+    request_recovery_after_drop(
+        drops_before,
+        continuity_losses,
+        config,
+        handoff,
+        session,
+        report,
+        active,
+    )
+}
+
+/// Hands over frames held behind a fast NACK and sends the next request.
+#[allow(clippy::too_many_arguments)]
+fn service_fast_nack(
+    now: TimestampNs,
+    rtt_ns: u64,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+    session: &mut NetworkSession,
+    report: &mut NetworkWorkerReport,
+    active: &mut ActiveSyntheticStream,
+    video_handoff: &VideoHandoff,
+) -> Result<(), NetworkWorkerError> {
+    active.assembler.set_nack_rtt(rtt_ns);
+    loop {
+        let before = active.assembler.report();
+        let Some(update) = active
+            .assembler
+            .take_released(now, video_handoff.is_drained())
+        else {
+            break;
+        };
+        deliver_assembly_update(
+            update,
+            before,
+            now,
+            config,
+            handoff,
+            session,
+            report,
+            active,
+            video_handoff,
+        )?;
+    }
+    while let Some((frame_id, count, shard_indices)) = active.assembler.poll_nack(now) {
+        let next = Sequence::new(sequence.get().wrapping_add(1));
+        *sequence = next;
+        send_realtime(
+            session,
+            config.realtime_address,
+            now,
+            Channel::Telemetry,
+            next,
+            Message::VideoNack(snail_protocol::VideoNack {
+                sequence: next,
+                stream_id: active.start.stream_id,
+                frame_id,
+                count,
+                shard_indices,
+            }),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_video_datagram<F>(
     packet_seq: Sequence,
@@ -3631,100 +3922,23 @@ where
     };
     report.video_datagrams_received = report.video_datagrams_received.saturating_add(1);
     let before = active.assembler.report();
-    let drops_before = recovery_drop_count(before);
     match push_fn(&mut active.assembler, t4) {
         Ok(update) => {
             active.packet_tracker.record_packet(
                 packet_seq,
                 update.disposition == crate::video::FragmentDisposition::Duplicate,
             );
-            if let Some(reassembly_ns) = update.reassembly_ns {
-                video_handoff
-                    .observe_quest_reassembly_ns(i64::try_from(reassembly_ns).unwrap_or(i64::MAX));
-            }
             session.udp.record_received(Channel::Video, datagram_len);
-            let was_awaiting = active.awaiting_independent_frame;
-            if config.avc_fixture_sink
-                && active.assembler.report().reference_loss_events > before.reference_loss_events
-            {
-                if !was_awaiting {
-                    video_handoff.request_decoder_flush();
-                }
-                active.awaiting_independent_frame = true;
-            }
-            let mut continuity_losses = 0_u64;
-            if let Some(frame) = update.completed {
-                video_handoff.observe_lan_source_to_receive_hs(t4, frame.metadata.source_time);
-                let is_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
-                if config.avc_fixture_sink && !is_keyframe {
-                    let missing = missing_frame_ids_since(
-                        before.last_completed_frame_id,
-                        frame.metadata.frame_id.get(),
-                    );
-                    if missing > 0 {
-                        report.avc_frame_id_gap_events =
-                            report.avc_frame_id_gap_events.saturating_add(1);
-                        report.avc_missing_frame_ids =
-                            report.avc_missing_frame_ids.saturating_add(missing);
-                        if !active.awaiting_independent_frame {
-                            video_handoff.request_decoder_flush();
-                        }
-                        active.awaiting_independent_frame = true;
-                        continuity_losses = 1;
-                    }
-                }
-                if !admit_independent_frame(
-                    &mut active.awaiting_independent_frame,
-                    frame.metadata.flags,
-                ) {
-                    report.dependent_frames_suppressed =
-                        report.dependent_frames_suppressed.saturating_add(1);
-                    if config.avc_fixture_sink && !active.recovery_outstanding {
-                        continuity_losses = 1;
-                    }
-                } else {
-                    let frame_id = frame.metadata.frame_id;
-                    let outcome = video_handoff.try_publish(frame);
-                    let published_ok = matches!(
-                        outcome,
-                        VideoPublishOutcome::Published | VideoPublishOutcome::Replaced
-                    );
-                    if config.avc_fixture_sink
-                        && !is_keyframe
-                        && outcome != VideoPublishOutcome::Published
-                    {
-                        if outcome == VideoPublishOutcome::Replaced {
-                            video_handoff.request_decoder_flush();
-                        }
-                        active.awaiting_independent_frame = true;
-                        continuity_losses = continuity_losses.saturating_add(1);
-                    } else if config.avc_fixture_sink && is_keyframe && !published_ok {
-                        active.awaiting_independent_frame = true;
-                        continuity_losses = continuity_losses.saturating_add(1);
-                    } else {
-                        active.last_good_frame = frame_id;
-                        if active.recovery_outstanding && is_keyframe {
-                            active.recovery_outstanding = false;
-                            active.recovery_requested_at = None;
-                            if let Some(first_requested_at) =
-                                active.recovery_first_requested_at.take()
-                            {
-                                record_recovery_duration(report, first_requested_at.elapsed());
-                            }
-                            report.recovery_keyframes_completed =
-                                report.recovery_keyframes_completed.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            request_recovery_after_drop(
-                drops_before,
-                continuity_losses,
+            deliver_assembly_update(
+                update,
+                before,
+                t4,
                 config,
                 handoff,
                 session,
                 report,
                 active,
+                video_handoff,
             )?;
             Ok(true)
         }
@@ -3983,8 +4197,10 @@ fn tracking_packet(
     inputs: [Option<ControllerInputSnapshot>; 2],
     sequence: Sequence,
     negotiated_features: CapabilityFlags,
+    user_present: bool,
 ) -> snail_protocol::TrackingPacket {
-    let include_inputs = negotiated_features.contains(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT);
+    let include_inputs =
+        user_present && negotiated_features.contains(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT);
     let drag = snail_core::touch_plus_buttons::SPACE_DRAG_MASK as u32;
     let wire_mask = if negotiated_features.contains(CapabilityFlags::SPACE_DRAG_V1) {
         u32::MAX
@@ -4042,13 +4258,17 @@ fn tracking_packet(
     } else {
         [None, None]
     };
+    let mut head = TrackedPose::from(snapshot.head);
+    if !user_present && negotiated_features.contains(CapabilityFlags::USER_PRESENCE_V1) {
+        head.flags = head.flags.union(PoseFlags::USER_ABSENT);
+    }
     snail_protocol::TrackingPacket {
         sequence,
         observed_time: snapshot.observed_time,
         pose_time: snapshot.pose_time,
         target_display_time: snapshot.target_display_time,
         reference_space_generation: Some(snapshot.reference_space_generation.get()),
-        head: TrackedPose::from(snapshot.head),
+        head,
         controllers,
     }
 }
@@ -4208,7 +4428,11 @@ fn capabilities_for_refresh_with_av1(
             crate::image_layout::MAX_NATIVE_EXTENT_WIDTH,
             crate::image_layout::MAX_NATIVE_EXTENT_HEIGHT,
             max_refresh_millihz,
-            100_000_000,
+            if config.control_address.ip().is_loopback() {
+                MAX_WIRED_BITRATE_BPS
+            } else {
+                MAX_PCVR_BITRATE_BPS
+            },
         )
     } else if config.avc_native_sink {
         Capabilities::new(1_280, 720, max_refresh_millihz, 10_000_000)
@@ -4236,9 +4460,16 @@ fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::OVERLAY_EX_V1)
             .union(CapabilityFlags::BODY_V1)
             .union(CapabilityFlags::TRACKING_V1)
-            .union(CapabilityFlags::HAND_TRACKING_V1);
+            .union(CapabilityFlags::HAND_TRACKING_V1)
+            .union(CapabilityFlags::USER_PRESENCE_V1)
+            // The server offers it only with `SNAILXR_FAST_NACK=1`.
+            .union(CapabilityFlags::FAST_NACK_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
+        }
+        // Only the headset build has the present pass that undoes the warp.
+        if cfg!(target_os = "android") {
+            features = features.union(CapabilityFlags::FOVEATED_ENCODING_V1);
         }
         features
     } else if config.avc_native_sink {
@@ -4418,6 +4649,10 @@ pub(crate) enum NetworkWorkerError {
     TrackingDeadlineOverflow,
     PeerDisconnected,
     PeerTimedOut,
+    /// A TCP lane of a USB session closed or broke.
+    WiredLinkLost,
+    /// The session panicked; the worker reconnects.
+    SessionPanicked,
     ShutdownTimeout,
     WorkerPanicked,
     Stopped,
@@ -4466,6 +4701,8 @@ impl fmt::Display for NetworkWorkerError {
             Self::TrackingDeadlineOverflow => formatter.write_str("tracking deadline overflowed"),
             Self::PeerDisconnected => formatter.write_str("M6 peer disconnected"),
             Self::PeerTimedOut => formatter.write_str("M6 peer liveness timed out"),
+            Self::WiredLinkLost => formatter.write_str("USB link lost"),
+            Self::SessionPanicked => formatter.write_str("session panicked"),
             Self::ShutdownTimeout => formatter.write_str("M6 worker shutdown timed out"),
             Self::WorkerPanicked => formatter.write_str("M6 worker panicked"),
             Self::Stopped => formatter.write_str("M6 worker was stopped"),
@@ -4621,11 +4858,12 @@ mod tests {
             version: current_version(),
             control: TcpControlStream::from_stream(client, CONTROL_FRAME_LIMIT)
                 .expect("client control wraps"),
-            udp: UdpTransport::bind("127.0.0.1:0".parse().unwrap(), DATAGRAM_LIMIT)
+            udp: RealtimeTransport::bind("127.0.0.1:0".parse().unwrap(), DATAGRAM_LIMIT)
                 .expect("UDP binds"),
             session_id: SessionId::new(88),
             negotiated_features: CapabilityFlags::HEAD_POSE,
             negotiated_codecs: CodecSet::EMPTY.with(CodecId::SYNTHETIC_LAB),
+            wired: false,
         };
         let stream_id = snail_protocol::StreamId::new(9).unwrap();
         let start = StreamStart {
@@ -4639,6 +4877,7 @@ mod tests {
                 view_layout: ViewLayout::Mono,
             },
             content: snail_protocol::StreamContent::Immersive,
+            foveation: None,
         };
         let mut assembler = SyntheticAssembler::new(AssemblerConfig {
             maximum_frame_bytes: crate::video::SYNTHETIC_FRAME_BYTES,
@@ -4863,7 +5102,7 @@ mod tests {
             .union(CapabilityFlags::PRIMARY_CONTROLLER_POSE)
             .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT);
         let buttons = |features| {
-            let packet = tracking_packet(snapshot(10, 1), inputs, Sequence::new(1), features);
+            let packet = tracking_packet(snapshot(10, 1), inputs, Sequence::new(1), features, true);
             let left = packet.controllers[0].expect("left controller present");
             snail_core::touch_plus_buttons::unpack_wire_buttons(left.buttons)
         };
@@ -4875,6 +5114,22 @@ mod tests {
                 X | SPACE_DRAG_HOLD | SPACE_DRAG_RESET
             )
         );
+    }
+
+    #[test]
+    fn desktop_mode_hides_the_user_from_the_world_like_an_absent_headset() {
+        let handoff = VideoHandoff::new();
+        assert!(handoff.in_world());
+        handoff.set_desktop_mode(true);
+        assert!(!handoff.in_world());
+        // The headset still being worn does not matter: the mode freezes the
+        // avatar, which the PC reads from `USER_ABSENT` in the tracking.
+        assert!(handoff.user_present());
+        handoff.set_user_present(false);
+        handoff.set_desktop_mode(false);
+        assert!(!handoff.in_world(), "headset off the head stays absent");
+        handoff.set_user_present(true);
+        assert!(handoff.in_world());
     }
 
     #[test]
@@ -4895,6 +5150,7 @@ mod tests {
             CapabilityFlags::HEAD_POSE
                 .union(CapabilityFlags::PRIMARY_CONTROLLER_POSE)
                 .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT),
+            true,
         );
         let left = packet_with.controllers[0].expect("left controller present");
         let (pressed, touched) = snail_core::touch_plus_buttons::unpack_wire_buttons(left.buttons);
@@ -4912,10 +5168,43 @@ mod tests {
             inputs,
             Sequence::new(2),
             CapabilityFlags::HEAD_POSE.union(CapabilityFlags::PRIMARY_CONTROLLER_POSE),
+            true,
         );
         let left_no_input = packet_without.controllers[0].expect("pose still sent");
         assert_eq!(left_no_input.buttons, 0);
         assert_eq!(left_no_input.trigger, 0.0);
+
+        let absent_with_cap = tracking_packet(
+            snap,
+            inputs,
+            Sequence::new(3),
+            CapabilityFlags::HEAD_POSE
+                .union(CapabilityFlags::PRIMARY_CONTROLLER_POSE)
+                .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT)
+                .union(CapabilityFlags::USER_PRESENCE_V1),
+            false,
+        );
+        assert!(absent_with_cap.head.flags.contains(PoseFlags::USER_ABSENT));
+        let left_absent = absent_with_cap.controllers[0].expect("pose present");
+        assert_eq!(left_absent.buttons, 0);
+        assert_eq!(left_absent.trigger, 0.0);
+        assert_eq!(left_absent.grip, 0.0);
+        assert_eq!(left_absent.thumbstick, [0.0, 0.0]);
+
+        let absent_without_cap = tracking_packet(
+            snap,
+            inputs,
+            Sequence::new(4),
+            CapabilityFlags::HEAD_POSE
+                .union(CapabilityFlags::PRIMARY_CONTROLLER_POSE)
+                .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT),
+            false,
+        );
+        assert!(!absent_without_cap
+            .head
+            .flags
+            .contains(PoseFlags::USER_ABSENT));
+        assert_eq!(absent_without_cap.controllers[0].unwrap().buttons, 0);
 
         let haptics = HapticHandoff::default();
         for idx in 0..(super::MAX_PENDING_HAPTICS + 4) {
@@ -5399,6 +5688,7 @@ mod tests {
                         initial_frame_id: snail_core::FrameId::new(1),
                         configuration,
                         content: snail_protocol::StreamContent::Immersive,
+                        foveation: None,
                     }),
                 },
             );
@@ -5646,9 +5936,11 @@ mod tests {
         );
     }
 
-    /// What a server without pairing would echo of the headset's features.
+    /// What a server without pairing, and without USB lanes, would echo of
+    /// the headset's features.
     fn unpaired(features: CapabilityFlags) -> CapabilityFlags {
-        CapabilityFlags::from_bits(features.bits() & !CapabilityFlags::PAIRING_V1.bits())
+        let omitted = CapabilityFlags::PAIRING_V1.bits() | CapabilityFlags::WIRED_TCP_V1.bits();
+        CapabilityFlags::from_bits(features.bits() & !omitted)
     }
 
     const PAIRING_PC: [u8; 16] = [9; 16];
@@ -6154,7 +6446,7 @@ mod tests {
         let mut session = NetworkSession {
             version: current_version(),
             control: client_ctl,
-            udp: UdpTransport::bind(
+            udp: RealtimeTransport::bind(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 DATAGRAM_LIMIT,
             )
@@ -6162,6 +6454,7 @@ mod tests {
             session_id,
             negotiated_features: CapabilityFlags::HEAD_POSE,
             negotiated_codecs: CodecSet::EMPTY.with(CodecId::AVC),
+            wired: false,
         };
         let handoff = TrackingHandoff::new();
         let video_handoff = VideoHandoff::new();
@@ -6180,6 +6473,7 @@ mod tests {
                 view_layout: ViewLayout::StereoSideBySide,
             },
             content: snail_protocol::StreamContent::Immersive,
+            foveation: None,
         };
 
         handle_session_control(
@@ -6756,6 +7050,7 @@ mod tests {
                         view_layout: ViewLayout::StereoSideBySide,
                     },
                     content: snail_protocol::StreamContent::Immersive,
+                    foveation: None,
                 }),
             },
         );
@@ -6991,6 +7286,7 @@ mod tests {
                         view_layout: ViewLayout::StereoSideBySide,
                     },
                     content: snail_protocol::StreamContent::Immersive,
+                    foveation: None,
                 }),
             },
         );
@@ -7289,6 +7585,7 @@ mod tests {
                         view_layout: ViewLayout::StereoSideBySide,
                     },
                     content: snail_protocol::StreamContent::Immersive,
+                    foveation: None,
                 }),
             },
         );
@@ -7428,6 +7725,7 @@ mod tests {
                         view_layout: ViewLayout::StereoSideBySide,
                     },
                     content: snail_protocol::StreamContent::Immersive,
+                    foveation: None,
                 }),
             },
         );
@@ -7495,6 +7793,7 @@ mod tests {
         assert!(features.contains(CapabilityFlags::BODY_V1));
         assert!(features.contains(CapabilityFlags::TRACKING_V1));
         assert!(features.contains(CapabilityFlags::HAND_TRACKING_V1));
+        assert!(features.contains(CapabilityFlags::FAST_NACK_V1));
     }
 
     #[test]

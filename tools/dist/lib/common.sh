@@ -8,6 +8,7 @@
 
 SX_MARKER="Installed by SnailXR"
 SX_FLATPAK_STEAM="com.valvesoftware.Steam"
+SX_FLATPAK_OBS="com.obsproject.Studio"
 
 sx_info() { printf '%s\n' "$*"; }
 sx_warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -44,6 +45,10 @@ sx_init_paths() {
     SX_IPC_DIR=$HOME/.local/share/snailxr/run
     SX_FLATPAK_HOME=$HOME/.var/app/$SX_FLATPAK_STEAM
     SX_FLATPAK_OVERRIDE=$SX_XDG_DATA/flatpak/overrides/$SX_FLATPAK_STEAM
+    # The OBS source that SnailXR Server's "Install OBS plugin" button copies.
+    SX_OBS_PLUGIN_NATIVE=$SX_XDG_CONFIG/obs-studio/plugins/snailxr-source
+    SX_OBS_PLUGIN_FLATPAK=$HOME/.var/app/$SX_FLATPAK_OBS/config/obs-studio/plugins/snailxr-source
+    SX_OBS_OVERRIDE=$SX_XDG_DATA/flatpak/overrides/$SX_FLATPAK_OBS
     SX_CAPTURE_PREFIX=${SNAILXR_CAPTURE_PREFIX:-/usr/local/libexec/snailxr}
     SX_SYSCONF=${SNAILXR_SYSCONF_DIR:-/etc}
     SX_DEV=${SNAILXR_DEV_DIR:-/dev}

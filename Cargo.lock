@@ -742,6 +742,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "snail-spout"
+version = "0.1.0"
+
+[[package]]
+name = "snail-spout-bridge"
+version = "0.1.0"
+dependencies = [
+ "snail-local-ipc",
+ "snail-spout",
+]
+
+[[package]]
+name = "snail-spout-obs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "snail-local-ipc",
+ "snail-spout",
+]
+
+[[package]]
 name = "snail-ssw"
 version = "0.1.0"
 
@@ -793,6 +814,10 @@ dependencies = [
  "libc",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "spout-lab"
+version = "0.1.0"
 
 [[package]]
 name = "ssw-lab"

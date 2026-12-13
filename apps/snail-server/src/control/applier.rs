@@ -1,5 +1,6 @@
 //! The single place where setting changes are validated and applied.
 
+use snail_core::FoveationPreset;
 use snail_gpu::ResampleQuality;
 
 use super::settings::{
@@ -98,6 +99,12 @@ pub trait StreamControl {
     /// publish and pushed to the headset over control settings sync.
     fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
         let _ = enabled;
+        Ok(())
+    }
+    /// Foveated encoding (setting 44). Only stores the preset; the change
+    /// reaches the headset with the next [`Self::restart_stream`].
+    fn set_foveation(&mut self, preset: FoveationPreset) -> Result<(), String> {
+        let _ = preset;
         Ok(())
     }
 }
@@ -344,11 +351,22 @@ impl ControlApplier {
         .any(|&key| accepted(key, &outcomes).is_some());
 
         let mut current = self.settings;
+        if accepted(SettingKey::FoveatedEncoding, &outcomes).is_some() {
+            if let Err(error) = stream.set_foveation(proposed.foveated_encoding) {
+                finish(
+                    &[SettingKey::FoveatedEncoding],
+                    Err(error),
+                    &mut outcomes,
+                    &mut current,
+                );
+            }
+        }
         let restart_keys = [
             SettingKey::EyeWidth,
             SettingKey::EyeHeight,
             SettingKey::RefreshHz,
             SettingKey::Codec,
+            SettingKey::FoveatedEncoding,
         ];
         if restart_keys
             .iter()
@@ -378,6 +396,7 @@ impl ControlApplier {
                     SettingKey::RefreshHz,
                     SettingKey::Codec,
                     SettingKey::BitrateKbps,
+                    SettingKey::FoveatedEncoding,
                 ];
                 finish(&keys, result, &mut outcomes, &mut current);
                 // A new stream starts Auto-DRS over at 100 % (clamped).
@@ -755,6 +774,9 @@ mod tests {
         fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
             self.call("hand_tracking", enabled.to_string())
         }
+        fn set_foveation(&mut self, preset: FoveationPreset) -> Result<(), String> {
+            self.call("foveation", preset.name().to_owned())
+        }
         fn set_body_source(
             &mut self,
             source: crate::body_source::BodySource,
@@ -957,6 +979,32 @@ mod tests {
             Some(SettingOutcome::Rejected(RejectReason::Failed))
         );
         assert!(applier.settings().controller_safeguards, "kept on failure");
+    }
+
+    #[test]
+    fn foveated_encoding_is_off_by_default_and_restarts_the_stream() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        assert_eq!(applier.settings().foveated_encoding, FoveationPreset::Off);
+
+        let report = applier.apply(
+            &[change(
+                SettingKey::FoveatedEncoding,
+                SettingValue::Choice(2),
+            )],
+            &mut stream,
+        );
+
+        assert_eq!(
+            report.outcome(SettingKey::FoveatedEncoding),
+            Some(SettingOutcome::RestartsStream)
+        );
+        assert_eq!(stream.calls[0], "foveation balanced");
+        assert!(stream.calls[1].starts_with("restart"));
+        assert_eq!(
+            applier.settings().foveated_encoding,
+            FoveationPreset::Balanced
+        );
     }
 
     #[test]

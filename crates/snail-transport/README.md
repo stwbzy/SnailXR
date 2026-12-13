@@ -34,7 +34,29 @@ stream. Callers that cannot tolerate operating-system connection waits can use
 the explicit finite `connect_timeout` entry point; established streams remain
 nonblocking.
 
-`BoundedQueue` rejects growth and returns ownership of a refused item.
+`RealtimeTransport` is `UdpTransport` plus, for a headset wired with
+`adb reverse` (`WIRED_TCP_V1`, protocol 0.22), the same datagrams over two TCP
+streams with the same two-byte prefix: one for video, one for everything else,
+so clock sync and tracking never queue behind a frame. The PC listens only on
+loopback, on the TCP port with the UDP socket's number. A wired session sends
+no FEC parity and does not pace packets; video is still cut into the usual
+datagrams, so both ends assemble frames exactly as over Wi-Fi.
+
+With the SnailXR Server app nothing has to be typed: while the server runs, the
+app sets up `adb reverse` for a plugged Quest, says whether the cable is USB 2.0
+or 3, and the headset's Connect page has a «USB cable» row. It needs `adb`
+(`android-tools`) on the PC and «Allow USB debugging» accepted in the headset.
+If the cable comes out, the headset goes back to the same PC over Wi-Fi after
+five seconds without a session (only when discovery sees that PC).
+
+Without the app, `snailxr-hub-cli usb` does the `adb` part once.
+
+Over the cable the video bitrate can be raised up to 500 Mbps (over Wi-Fi it
+stays limited to 250). Starting points, **not yet measured on hardware**:
+300–400 Mbps HEVC, 450–500 Mbps H.264, 200–250 Mbps AV1; on a USB 2.0 cable
+stay at 250 or below.
+
+ and returns ownership of a refused item.
 `LatestValue` stores exactly one complete value and counts replacements. These
 containers do not create worker threads or decide channel ownership.
 

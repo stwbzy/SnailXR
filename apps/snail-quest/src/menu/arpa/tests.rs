@@ -76,7 +76,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         list(I::DESKTOP_RESOLUTION, 1, 4),
         number(I::DESKTOP_BITRATE_KBPS, 12_000, 2_000, 50_000, 1_000),
         number(I::SHARPNESS_PERCENT, 40, 0, 100, 5),
-        list(I::BODY_SOURCE, source, 3),
+        list(I::BODY_SOURCE, source, 4),
         flag(I::BODY_AUTO_REAL, true),
         list(I::BODY_TRACKING, 2, 4),
         number(I::BODY_HEIGHT_CM, 0, 0, 220, 1),
@@ -850,7 +850,7 @@ fn picking_slimevr_by_hand_is_said_so_it_is_not_news() {
     menu.open(Section::Tracking, 4);
     menu.open(Section::Tracking, 0);
     let row = menu.row_of(RowId::Source);
-    let actions = menu.click(option_rect(row, 2, 3).center());
+    let actions = menu.click(option_rect(row, 2, 4).center());
     assert!(actions.iter().any(|a| a.source_picked == Some(2)));
     menu.rest();
     let pages = rows::pages(&menu.model, menu.state(), Section::Tracking);
@@ -1331,8 +1331,8 @@ fn the_render_scale_goes_from_20_to_150_and_says_what_the_game_draws() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Image, 1);
     for (x, percent, size) in [
-        (TRACK.0, 20, "320 × 358 por ojo"),
-        (TRACK.1, 150, "2400 × 2688 por ojo"),
+        (TRACK.0, 20, "320 × 358 por ojo · 4 % del área"),
+        (TRACK.1, 150, "2400 × 2688 por ojo · 225 % del área"),
     ] {
         menu.click(menu.control(RowId::RenderScale, x));
         menu.rest();

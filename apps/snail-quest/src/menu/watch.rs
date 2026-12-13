@@ -74,6 +74,12 @@ const VOL_IDLE_DIAMETER: f32 = 76.0;
 const VOL_BAR_WIDTH: f32 = 72.0;
 const VOL_BAR_HEIGHT: f32 = 216.0;
 
+/// Room bubble (passthrough), a second drop hanging under Volume B.
+const ROOM_CY: f32 = 328.0;
+const ROOM_DIAMETER: f32 = 72.0;
+/// The accent liquid filling the bubble when it is switched on.
+const ROOM_FILL_SPRING: SpringParams = SpringParams::new(2.30, 0.55);
+
 /// Center of Watch B's integrated Monitor button on the watch plane (metres).
 pub(crate) const MONITOR_CENTER: Point = Point::new(114.0 / WATCH_PX_PER_M, 0.0);
 /// Clip drop (RFC-0010 R8), to the left of Watch B, only while clips are on.
@@ -125,6 +131,51 @@ impl WatchDrop {
             Self::Clip => 0.10,
         }
     }
+}
+
+/// A watch on a bare hand floats this far off the wrist joint, out of the
+/// back of the hand: about 3 cm clear of the skin, so the other finger
+/// presses it in the air before it hits the real arm…
+const WRIST_LIFT_M: f32 = 0.055;
+/// …and this little up the forearm, right by the hand.
+const WRIST_BACK_M: f32 = 0.02;
+
+/// The menu of a watch on a bare wrist leaves the hand (camera tracking is
+/// too shaky to read a menu riding on it) and floats this far ahead along
+/// the gaze…
+const FLOAT_AHEAD_M: f32 = 0.54;
+/// …this far out to the side of the watch arm…
+const FLOAT_SIDE_M: f32 = 0.2;
+/// …and this far below the eyes: about 0.6 m from the eyes in all.
+const FLOAT_DROP_M: f32 = 0.16;
+/// Lazy follow: the floating menu stays put until the head leaves it this
+/// far from where it belongs (about 20° of head turn)…
+const FLOAT_LEAVE_M: f32 = 0.24;
+/// …then glides there with this time constant, and rests again this close.
+const FLOAT_GLIDE_S: f32 = 0.3;
+const FLOAT_SETTLE_M: f32 = 0.01;
+/// Closing, it glides back onto the wrist in this long.
+const FLOAT_RETURN_S: f64 = 0.35;
+
+/// Where the menu of a bare-wrist watch floats (see [`FLOAT_AHEAD_M`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Afloat {
+    plane: RigidPose,
+    /// Gliding to its place; otherwise resting where it is.
+    moving: bool,
+    last: f64,
+    /// Closing: when it started back to the wrist, and the pose it left from.
+    returning_from: Option<(f64, RigidPose)>,
+}
+
+/// Normalised blend from `a` to `b` by `t`, the short way round.
+fn nlerp(a: geometry::Quat, b: geometry::Quat, t: f32) -> geometry::Quat {
+    let sign = if a.iter().zip(&b).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    geometry::normalize_quat(core::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * sign * t))
 }
 
 // ------------------------------------------------------------------ Gesture
@@ -251,10 +302,15 @@ pub(crate) struct Watch {
     vol_pop: Spring,
     vol_hovered: bool,
     vol_leave_at: Option<f64>,
+    /// Whether the room bubble is on; `None` without passthrough.
+    room: Option<bool>,
+    room_fill: Spring,
+    room_hover: Spring,
     inbox_open: bool,
     inbox_anim: Spring,
     hovered_action: Option<WatchDashboardAction>,
     reduce_motion: bool,
+    afloat: Option<Afloat>,
 }
 
 impl Watch {
@@ -272,10 +328,14 @@ impl Watch {
             vol_pop: Spring::at_rest(VOL_POP_SPRING, 0.0),
             vol_hovered: false,
             vol_leave_at: None,
+            room: None,
+            room_fill: Spring::at_rest(ROOM_FILL_SPRING, 0.0),
+            room_hover: Spring::at_rest(SpringParams::HOVER, 1.0),
             inbox_open: false,
             inbox_anim: Spring::at_rest(INBOX_BUBBLE_SPRING, 0.0),
             hovered_action: None,
             reduce_motion: false,
+            afloat: None,
         }
     }
 
@@ -292,6 +352,8 @@ impl Watch {
             for spring in &mut self.hover {
                 spring.snap(spring.target());
             }
+            self.room_fill.snap(self.room_fill.target());
+            self.room_hover.snap(self.room_hover.target());
         }
         self.reduce_motion = on;
     }
@@ -416,8 +478,34 @@ impl Watch {
         self.hovered_action
     }
 
-    pub(crate) fn set_hovered_action(&mut self, action: Option<WatchDashboardAction>) {
+    pub(crate) fn set_hovered_action(&mut self, action: Option<WatchDashboardAction>, now: f64) {
         self.hovered_action = action;
+        let target = if action == Some(WatchDashboardAction::RoomBubble) {
+            1.08
+        } else {
+            1.0
+        };
+        if self.reduce_motion {
+            self.room_hover.snap(target);
+        } else if (self.room_hover.target() - target).abs() > f32::EPSILON {
+            self.room_hover.set_target(target, now);
+        }
+    }
+
+    /// Shows the room bubble and whether it is on; `None` hides it.
+    pub(crate) fn set_room(&mut self, room: Option<bool>, now: f64) {
+        if self.room == room {
+            return;
+        }
+        // Appearing with the state it already has: nothing to pour.
+        let appearing = self.room.is_none();
+        self.room = room;
+        let target = if room == Some(true) { 1.0 } else { 0.0 };
+        if self.reduce_motion || appearing {
+            self.room_fill.snap(target);
+        } else {
+            self.room_fill.set_target(target, now);
+        }
     }
 
     /// New settings from the menu (BUB-8). Moving it to the other hand
@@ -436,6 +524,7 @@ impl Watch {
             self.morph.snap(0.0);
             self.vol_pop.snap(0.0);
             self.inbox_anim.snap(0.0);
+            self.afloat = None;
             for spring in &mut self.hover {
                 spring.snap(1.0);
             }
@@ -470,29 +559,58 @@ impl Watch {
             to_back,
             geometry::mul_quat(face_up, along_arm),
         ));
-        let local_pos = geometry::add(
-            geometry::rotate(to_back, [0.0, 0.04, 0.16]),
-            [0.0, -0.048, 0.0],
-        );
+        let local_pos = self.controller_offset();
         let center = geometry::add(
             anchor.position,
             geometry::rotate(anchor.orientation, local_pos),
         );
         let orientation =
             geometry::normalize_quat(geometry::mul_quat(anchor.orientation, local_rot));
-        let plane = RigidPose {
+        Some(self.frame_at(RigidPose {
             position: center,
             orientation,
+        }))
+    }
+
+    /// The controller anchor ([`Self::place`]) that puts the watch on a bare
+    /// wrist: its face [`WRIST_LIFT_M`] off the back of the hand and
+    /// [`WRIST_BACK_M`] up the forearm, where a real watch sits.
+    ///
+    /// `wrist` is the OpenXR wrist joint (`-Z` to the fingers, `+Y` out of
+    /// the back of the hand). A hand holding a controller has its back
+    /// turned sideways (`-X` left / `+X` right of the aim pose), so the hand
+    /// is rolled a quarter turn into the controller's frame.
+    pub(crate) fn anchor_from_wrist(&self, wrist: RigidPose) -> RigidPose {
+        use core::f32::consts::FRAC_PI_2;
+        let roll = match self.config.hand {
+            WatchHand::Left => -FRAC_PI_2,
+            WatchHand::Right => FRAC_PI_2,
         };
-        let layer = self.layer_center();
-        let layer_pose = RigidPose {
-            position: geometry::add(
-                center,
-                geometry::rotate(orientation, [layer.x, -layer.y, 0.0]),
-            ),
+        let orientation = geometry::normalize_quat(geometry::mul_quat(
+            wrist.orientation,
+            geometry::roll_rotation(roll),
+        ));
+        let center = geometry::add(
+            wrist.position,
+            geometry::rotate(wrist.orientation, [0.0, WRIST_LIFT_M, WRIST_BACK_M]),
+        );
+        let local = self.controller_offset();
+        RigidPose {
+            position: geometry::sub(center, geometry::rotate(orientation, local)),
             orientation,
+        }
+    }
+
+    /// Watch centre in the controller's aim frame (see [`Self::place`]).
+    fn controller_offset(&self) -> geometry::Vec3 {
+        let turn = match self.config.hand {
+            WatchHand::Left => core::f32::consts::FRAC_PI_2,
+            WatchHand::Right => -core::f32::consts::FRAC_PI_2,
         };
-        Some(WatchFrame { layer_pose, plane })
+        geometry::add(
+            geometry::rotate(geometry::roll_rotation(turn), [0.0, 0.04, 0.16]),
+            [0.0, -0.048, 0.0],
+        )
     }
 
     /// Updates visibility at `now`. `anchor`/`head` are `None` when not tracked;
@@ -505,16 +623,19 @@ impl Watch {
         now: f64,
     ) {
         let tracked = anchor.zip(head);
+        // Floating free, the menu needs no wrist: only the head.
+        let afloat = self.afloat.is_some() && head.is_some();
         let wanted = match self.config.mode {
             WatchMode::Off => false,
-            WatchMode::Always => tracked.is_some(),
+            WatchMode::Always => tracked.is_some() || afloat,
             WatchMode::Gaze => {
                 let sample = tracked.and_then(|(anchor, head)| {
                     let frame = self.place(anchor, head)?;
                     GazeSample::measure(frame.plane, head)
                 });
                 let gaze = self.gaze.update(sample, now);
-                tracked.is_some() && (gaze || menu_open || self.expanded)
+                (tracked.is_some() && (gaze || menu_open || self.expanded))
+                    || (afloat && self.expanded)
             }
         };
         if wanted != self.shown {
@@ -527,7 +648,143 @@ impl Watch {
                 self.morph.snap(0.0);
                 self.vol_pop.snap(0.0);
                 self.inbox_anim.snap(0.0);
+                self.afloat = None;
             }
+        }
+    }
+
+    /// The menu floats free of the wrist ([`Self::follow`]).
+    pub(crate) fn is_afloat(&self) -> bool {
+        self.afloat.is_some()
+    }
+
+    /// Where the watch is drawn this frame: `wrist` ([`Self::place`]), or,
+    /// while the menu of a watch on a `bare` wrist is open, floating by the
+    /// side of the watch arm about 0.6 m away and lazily following the head:
+    /// it rests until the head turns away from it, then glides back into
+    /// place, always facing the eyes. Opening, it glides out of the wrist;
+    /// closing, back onto it.
+    pub(crate) fn follow(
+        &mut self,
+        wrist: Option<WatchFrame>,
+        head: Option<RigidPose>,
+        bare: bool,
+        now: f64,
+    ) -> Option<WatchFrame> {
+        if self.afloat.is_none() && self.expanded && bare {
+            if let Some(head) = head {
+                let plane = match wrist {
+                    Some(wrist) => wrist.plane,
+                    None => self.float_plane(self.float_target(head), head),
+                };
+                self.afloat = Some(Afloat {
+                    plane,
+                    moving: true,
+                    last: now,
+                    returning_from: None,
+                });
+            }
+        }
+        let Some(mut afloat) = self.afloat else {
+            return wrist;
+        };
+        let Some(head) = head else {
+            return Some(self.frame_at(afloat.plane));
+        };
+        let dt = (now - afloat.last).clamp(0.0, 0.1) as f32;
+        afloat.last = now;
+        let glide = if self.reduce_motion {
+            1.0
+        } else {
+            1.0 - (-dt / FLOAT_GLIDE_S).exp()
+        };
+        let plane = if self.expanded {
+            if afloat.returning_from.take().is_some() {
+                afloat.moving = true;
+            }
+            let target = self.float_target(head);
+            let off = geometry::length(geometry::sub(target, afloat.plane.position));
+            if !afloat.moving && off > FLOAT_LEAVE_M {
+                afloat.moving = true;
+            }
+            let position = if afloat.moving {
+                geometry::lerp_vec3(afloat.plane.position, target, glide)
+            } else {
+                afloat.plane.position
+            };
+            if geometry::length(geometry::sub(target, position)) < FLOAT_SETTLE_M {
+                afloat.moving = false;
+            }
+            self.float_plane(position, head)
+        } else {
+            let (since, from) = *afloat.returning_from.get_or_insert((now, afloat.plane));
+            let Some(wrist) = wrist.filter(|_| !self.reduce_motion) else {
+                self.afloat = None;
+                return wrist;
+            };
+            let t = ((now - since) / FLOAT_RETURN_S).clamp(0.0, 1.0) as f32;
+            if t >= 1.0 {
+                self.afloat = None;
+                return Some(wrist);
+            }
+            let ease = t * t * (3.0 - 2.0 * t);
+            RigidPose {
+                position: geometry::lerp_vec3(from.position, wrist.plane.position, ease),
+                orientation: nlerp(from.orientation, wrist.plane.orientation, ease),
+            }
+        };
+        afloat.plane = plane;
+        self.afloat = Some(afloat);
+        Some(self.frame_at(plane))
+    }
+
+    /// Where the floating menu belongs: ahead along the gaze, out to the
+    /// side of the watch arm and a little below the eyes.
+    fn float_target(&self, head: RigidPose) -> geometry::Vec3 {
+        let ahead = geometry::gaze_direction(head);
+        let right = geometry::normalize(geometry::cross(ahead, geometry::UP))
+            .unwrap_or_else(|| geometry::rotate(head.orientation, [1.0, 0.0, 0.0]));
+        let up = geometry::cross(right, ahead);
+        let side = match self.config.hand {
+            WatchHand::Left => -FLOAT_SIDE_M,
+            WatchHand::Right => FLOAT_SIDE_M,
+        };
+        geometry::add(
+            head.position,
+            geometry::add(
+                geometry::scale(ahead, FLOAT_AHEAD_M),
+                geometry::add(
+                    geometry::scale(right, side),
+                    geometry::scale(up, -FLOAT_DROP_M),
+                ),
+            ),
+        )
+    }
+
+    /// The floating plane at `position`, facing the eyes, upright (tilting
+    /// with the head only lying down).
+    fn float_plane(&self, position: geometry::Vec3, head: RigidPose) -> RigidPose {
+        let orientation = geometry::screen_facing_head_with_roll(position, head)
+            .or_else(|| geometry::billboard(position, head.position).map(|pose| pose.orientation))
+            .unwrap_or(head.orientation);
+        RigidPose {
+            position,
+            orientation,
+        }
+    }
+
+    /// The layer quad of the watch plane `plane`.
+    fn frame_at(&self, plane: RigidPose) -> WatchFrame {
+        let layer = self.layer_center();
+        WatchFrame {
+            layer_pose: RigidPose {
+                position: geometry::add(
+                    plane.position,
+                    geometry::rotate(plane.orientation, [layer.x, -layer.y, 0.0]),
+                ),
+                orientation: plane.orientation,
+            },
+            plane,
         }
     }
 
@@ -544,6 +801,8 @@ impl Watch {
             || !self.morph.is_settled(now, SETTLED)
             || !self.vol_pop.is_settled(now, SETTLED)
             || !self.inbox_anim.is_settled(now, SETTLED)
+            || !self.room_fill.is_settled(now, SETTLED)
+            || !self.room_hover.is_settled(now, SETTLED)
             || self.vol_leave_at.is_some()
             || self
                 .hover
@@ -649,10 +908,46 @@ impl Watch {
         (Rect::new(cx - w * 0.5, cy - h * 0.5, w, h), rx)
     }
 
-    fn volume_bubble_rect(&self, now: f64) -> (Rect, f32, f32) {
+    /// How far the drops beside the dashboard have grown: they sprout at the
+    /// end of the morph and retract while Notifications opens.
+    fn side_bubble_scale(&self, now: f64) -> f32 {
         let m = self.morph_progress(now);
         let ib = self.inbox_progress(now);
-        let bm = ((m - 0.55) / 0.45).clamp(0.0, 1.0) * (1.0 - ib * 1.8).clamp(0.0, 1.0);
+        ((m - 0.55) / 0.45).clamp(0.0, 1.0) * (1.0 - ib * 1.8).clamp(0.0, 1.0)
+    }
+
+    /// Centre, radius and growth of the room bubble.
+    fn room_bubble(&self, now: f64) -> (Point, f32, f32) {
+        let bm = self.side_bubble_scale(now);
+        let hover = if self.reduce_motion {
+            self.room_hover.target()
+        } else {
+            self.room_hover.value(now)
+        };
+        (
+            Point::new(VOL_CX, ROOM_CY),
+            ROOM_DIAMETER * 0.5 * bm * hover.clamp(0.9, 1.12),
+            bm,
+        )
+    }
+
+    /// Whether `local` is over the room bubble while the dashboard is open.
+    fn room_hit(&self, local: [f32; 2], now: f64) -> bool {
+        if self.room.is_none()
+            || !self.shown
+            || self.morph_progress(now) < 0.65
+            || self.inbox_open
+            || self.inbox_progress(now) > 0.35
+        {
+            return false;
+        }
+        let px = self.local_to_layer(local);
+        let (center, _, bm) = self.room_bubble(now);
+        bm >= 0.3 && (px.x - center.x).hypot(px.y - center.y) <= ROOM_DIAMETER * 0.5 + 8.0
+    }
+
+    fn volume_bubble_rect(&self, now: f64) -> (Rect, f32, f32) {
+        let bm = self.side_bubble_scale(now);
         let vp = self.volume_progress(now);
         let lerp = |a: f32, b: f32| a + (b - a) * vp;
         let vw = lerp(VOL_IDLE_DIAMETER, VOL_BAR_WIDTH) * bm;
@@ -744,6 +1039,9 @@ impl Watch {
         if self.volume_hit(local, now).is_some() {
             return Some(WatchDashboardAction::VolumeBubble);
         }
+        if self.room_hit(local, now) {
+            return Some(WatchDashboardAction::RoomBubble);
+        }
         let pt = self.dashboard_local_point(local);
         watch_face::dashboard_hit_test(pt.x, pt.y, self.inbox_open)
     }
@@ -765,7 +1063,7 @@ impl Watch {
         if !self.shown || !self.expanded || self.morph_progress(now) < 0.55 {
             return false;
         }
-        if self.volume_hit(local, now).is_some() {
+        if self.volume_hit(local, now).is_some() || self.room_hit(local, now) {
             return true;
         }
         let px = self.local_to_layer(local);
@@ -829,7 +1127,41 @@ impl Watch {
             field.push(GooShape::rounded_rect(vol_rect, vol_rx));
         }
 
+        // The room bubble, a second drop under Volume B.
+        let room = self
+            .room
+            .and(face.room)
+            .map(|sources| (sources, self.room_bubble(now)))
+            .filter(|(_, (_, _, bm))| *bm > 0.03);
+        if let Some((_, (center, radius, bm))) = room {
+            field.push(GooShape::circle(Point::new(VOL_NECK_X, ROOM_CY), 18.0 * bm));
+            field.push(GooShape::circle(center, radius));
+        }
+
         let mut scene = GooScene::new(field, appearance.liquid());
+
+        if let Some(((off, on), (center, radius, bm))) = room {
+            let size = off.w * radius / (ROOM_DIAMETER * 0.5);
+            scene.push_sprite(
+                GooSprite::new(off, center)
+                    .sized(size, size)
+                    .with_opacity(bm),
+            );
+            // Liquid pouring in from the middle, with the spring's bounce.
+            let fill = if self.reduce_motion || self.room_fill.is_settled(now, SETTLED) {
+                self.room_fill.target()
+            } else {
+                self.room_fill.value(now).clamp(0.0, 1.12)
+            };
+            if fill > 0.02 {
+                let poured = size * (0.25 + 0.75 * fill);
+                scene.push_sprite(
+                    GooSprite::new(on, center)
+                        .sized(poured, poured)
+                        .with_opacity((fill * 2.0).min(1.0) * bm),
+                );
+            }
+        }
 
         // Collapsed Watch B frosted sprite, fading cleanly out as Menú B opens.
         let w_op = (1.0 - m * 2.15).clamp(0.0, 1.0) * appear.min(1.0);
@@ -1085,6 +1417,45 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_wrist_wears_the_watch_on_its_back_on_both_hands() {
+        // Forearm turned so the back of the hand looks up and a little toward the head.
+        let tilt = geometry::normalize_quat(geometry::mul_quat(
+            geometry::yaw_rotation(0.6),
+            geometry::pitch_rotation(-0.4),
+        ));
+        let wrist = RigidPose {
+            position: [0.1, 1.2, -0.3],
+            orientation: tilt,
+        };
+        let back_of_hand = geometry::rotate(tilt, [0.0, 1.0, 0.0]);
+        let forearm = geometry::rotate(tilt, [0.0, 0.0, 1.0]);
+        for hand in [WatchHand::Left, WatchHand::Right] {
+            let watch = Watch::new(WatchSettings {
+                hand,
+                ..WatchSettings::default()
+            });
+            let frame = watch.place(watch.anchor_from_wrist(wrist), HEAD).unwrap();
+            let normal = geometry::rotate(frame.plane.orientation, [0.0, 0.0, 1.0]);
+            assert!(
+                geometry::dot(normal, back_of_hand) > 0.999,
+                "{hand:?}: the face looks out of the back of the hand"
+            );
+            let along = geometry::rotate(frame.plane.orientation, [1.0, 0.0, 0.0]);
+            assert!(
+                geometry::dot(along, forearm).abs() > 0.999,
+                "{hand:?}: the watch lies along the forearm"
+            );
+            let offset = geometry::sub(frame.plane.position, wrist.position);
+            assert!((geometry::dot(offset, back_of_hand) - WRIST_LIFT_M).abs() < 1e-4);
+            assert!((geometry::dot(offset, forearm) - WRIST_BACK_M).abs() < 1e-4);
+            assert!(
+                geometry::length(offset) < 0.065,
+                "within reach of the other hand"
+            );
+        }
+    }
+
+    #[test]
     fn drops_pop_in_with_a_bounce_and_pop_out() {
         let mut watch = Watch::new(WatchSettings {
             mode: WatchMode::Always,
@@ -1112,6 +1483,7 @@ mod tests {
             vol_idle: None,
             vol_bar: None,
             inbox_bubble: None,
+            room: None,
         };
         let scene = |now| {
             watch
@@ -1220,6 +1592,46 @@ mod tests {
     }
 
     #[test]
+    fn room_bubble_hangs_under_volume_only_with_passthrough() {
+        let mut watch = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            ..WatchSettings::default()
+        });
+        watch.update(Some(grip(false)), Some(HEAD), false, 0.0);
+        watch.set_expanded(true, 1.0);
+        let local = |x: f32, y: f32| {
+            [
+                (x / WATCH_SIZE_PX.0 as f32 - 0.5) * WATCH_SIZE_M[0],
+                (0.5 - y / WATCH_SIZE_PX.1 as f32) * WATCH_SIZE_M[1],
+            ]
+        };
+        let room = local(VOL_CX, ROOM_CY);
+        assert_eq!(watch.dashboard_target(room, 3.0), None);
+        watch.set_room(Some(false), 3.0);
+        assert_eq!(
+            watch.dashboard_target(room, 3.0),
+            Some(WatchDashboardAction::RoomBubble)
+        );
+        assert!(watch.contains_expanded_point(room, 3.0));
+        // Switching it on pours the liquid in, then rests.
+        watch.set_room(Some(true), 4.0);
+        assert!(watch.animating(4.1));
+        assert!(!watch.animating(8.0));
+        // The open volume bar never steals the bubble's presses.
+        watch.update_volume_hover(true, false, 8.0);
+        assert_eq!(
+            watch.dashboard_target(room, 10.0),
+            Some(WatchDashboardAction::RoomBubble)
+        );
+        // Notifications covers both drops.
+        watch.set_inbox_open(true, 11.0);
+        assert_ne!(
+            watch.dashboard_target(room, 13.0),
+            Some(WatchDashboardAction::RoomBubble)
+        );
+    }
+
+    #[test]
     fn scene_stays_inside_the_layer_across_morph_and_volume_springs_in_both_hands() {
         let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
         let collapsed_content = FaceContent {
@@ -1234,6 +1646,11 @@ mod tests {
         let expanded_content = FaceContent {
             expanded: true,
             desktop_open: true,
+            room: Some(watch_face::RoomBadge {
+                on: true,
+                mix_percent: 25,
+                window: false,
+            }),
             ..FaceContent::sample()
         };
         let (_, expanded_layout) =
@@ -1276,6 +1693,8 @@ mod tests {
 
             // Expanded Menú B + Volume B hover + Notifications bubble spring frames.
             watch.set_expanded(true, 3.0);
+            watch.set_room(Some(false), 3.0);
+            watch.set_room(Some(true), 3.1);
             watch.update_volume_hover(true, false, 3.2);
             for step in 1..=60 {
                 let t = 3.0 + step as f64 * 0.02;
@@ -1334,5 +1753,102 @@ mod tests {
             snail_ui::encode_ppm(&canvas, snail_ui::Color::hex(0x2B3036)),
         )
         .expect("write");
+    }
+
+    /// Opened on a bare wrist the menu leaves the hand, floats ~0.6 m away
+    /// by the watch arm, rests through small head turns, follows big ones
+    /// facing the eyes, does not mind losing the wrist, and goes back on
+    /// closing. A controller watch never floats.
+    #[test]
+    fn a_bare_wrist_menu_floats_by_the_arm_and_lazily_follows_the_head() {
+        let mut watch = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            hand: WatchHand::Right,
+            ..WatchSettings::default()
+        });
+        let anchor = grip(true);
+        let wrist = watch.place(anchor, HEAD);
+        watch.update(Some(anchor), Some(HEAD), false, 0.0);
+        assert_eq!(watch.follow(wrist, Some(HEAD), false, 0.0), wrist);
+        watch.set_expanded(true, 0.0);
+        assert_eq!(
+            watch.follow(wrist, Some(HEAD), false, 0.0),
+            wrist,
+            "a controller never floats"
+        );
+        assert!(!watch.is_afloat());
+
+        // It leaves from the wrist itself…
+        let first = watch.follow(wrist, Some(HEAD), true, 0.0).unwrap();
+        assert_eq!(first.plane.position, wrist.unwrap().plane.position);
+        // …and glides to its place, out to the right and a bit low.
+        let mut now = 0.0;
+        let mut frame = first;
+        while now < 3.0 {
+            now += 1.0 / 72.0;
+            frame = watch.follow(wrist, Some(HEAD), true, now).unwrap();
+        }
+        let offset = geometry::sub(frame.plane.position, HEAD.position);
+        let distance = geometry::length(offset);
+        assert!(
+            (0.5..=0.7).contains(&distance),
+            "{distance} m from the eyes"
+        );
+        assert!(
+            offset[0] > 0.1 && offset[1] < -0.1 && offset[2] < -0.5,
+            "{offset:?}"
+        );
+        let normal = geometry::rotate(frame.plane.orientation, [0.0, 0.0, 1.0]);
+        let to_eye = geometry::normalize(geometry::scale(offset, -1.0)).unwrap();
+        assert!(geometry::dot(normal, to_eye) > 0.999, "faces the eyes");
+
+        // A small head turn (10°) leaves it where it is, even with the wrist lost.
+        let turned = |yaw: f32| RigidPose {
+            orientation: geometry::yaw_rotation(yaw),
+            ..HEAD
+        };
+        let rest = frame.plane.position;
+        for _ in 0..72 {
+            now += 1.0 / 72.0;
+            watch.update(None, Some(turned(0.17)), false, now);
+            frame = watch.follow(None, Some(turned(0.17)), true, now).unwrap();
+        }
+        assert!(geometry::length(geometry::sub(frame.plane.position, rest)) < 1e-4);
+        assert!(watch.is_expanded(), "losing the wrist keeps it open");
+        // A big one (45°) brings it along, gliding rather than jumping.
+        now += 1.0 / 72.0;
+        let step = watch.follow(None, Some(turned(0.8)), true, now).unwrap();
+        let moved = geometry::length(geometry::sub(step.plane.position, rest));
+        assert!(moved > 0.0 && moved < 0.05, "{moved} m in one frame");
+        for _ in 0..216 {
+            now += 1.0 / 72.0;
+            frame = watch.follow(None, Some(turned(0.8)), true, now).unwrap();
+        }
+        let target = watch.float_target(turned(0.8));
+        assert!(geometry::length(geometry::sub(frame.plane.position, target)) < FLOAT_SETTLE_M);
+
+        // Closing, it goes back onto the wrist and is a watch again.
+        watch.set_expanded(false, now);
+        let leaving = watch.follow(wrist, Some(HEAD), true, now).unwrap();
+        assert_eq!(leaving.plane.position, frame.plane.position);
+        // Re-expanding halfway through the return glides smoothly from the
+        // midway position instead of snapping back to where it started closing.
+        now += FLOAT_RETURN_S * 0.5;
+        let midway = watch.follow(wrist, Some(HEAD), true, now).unwrap();
+        watch.set_expanded(true, now);
+        now += 1.0 / 72.0;
+        let reversed = watch.follow(wrist, Some(HEAD), true, now).unwrap();
+        let jump = geometry::length(geometry::sub(
+            reversed.plane.position,
+            midway.plane.position,
+        ));
+        assert!(jump < 0.05, "re-expanding mid-return jumped {jump} m");
+
+        // Closing again completes the return onto the wrist.
+        watch.set_expanded(false, now);
+        let _ = watch.follow(wrist, Some(HEAD), true, now).unwrap();
+        now += FLOAT_RETURN_S + 0.01;
+        assert_eq!(watch.follow(wrist, Some(HEAD), true, now), wrist);
+        assert!(!watch.is_afloat());
     }
 }

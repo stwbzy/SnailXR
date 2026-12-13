@@ -461,24 +461,66 @@ pub fn controller_pose_from_openxr_wrist(
     })
 }
 
-fn joint_distal_dir(hand: &HandTrackingHand, idx: usize) -> Option<[f32; 3]> {
+/// Wrist-local orientation of OpenXR joint `idx` (the wrist itself is the identity).
+fn joint_quat(hand: &HandTrackingHand, idx: usize) -> Option<Quat> {
     if idx == 1 {
-        return Some([0.0, 0.0, -1.0]);
+        return Some(Quat::IDENTITY);
     }
     if (hand.valid_joint_mask & (1_u32 << idx)) == 0 {
         return None;
     }
     let (_, q_xyzw) = hand.joints[idx].decode();
-    Some(Quat::from_xyzw(q_xyzw).rotate([0.0, 0.0, -1.0]))
+    Some(Quat::from_xyzw(q_xyzw))
 }
 
-fn joint_pair_angle(hand: &HandTrackingHand, a: usize, b: usize) -> f32 {
-    let (Some(da), Some(db)) = (joint_distal_dir(hand, a), joint_distal_dir(hand, b)) else {
+/// Flexion of joint `child` relative to joint `parent`, in radians: the child's distal axis
+/// (`-Z`) measured in the parent's flexion plane (distal `-Z`, palmar `-Y` in OpenXR joint
+/// frames). Bending toward the back of the hand (hyperextension) counts as 0, and sideways
+/// splay does not count at all.
+fn joint_flexion(hand: &HandTrackingHand, parent: usize, child: usize) -> f32 {
+    let (Some(qp), Some(qc)) = (joint_quat(hand, parent), joint_quat(hand, child)) else {
         return 0.0;
     };
-    let dot = (da[0] * db[0] + da[1] * db[1] + da[2] * db[2]).clamp(-1.0, 1.0);
-    dot.acos()
+    let local = qp.conjugate().rotate(qc.rotate([0.0, 0.0, -1.0]));
+    let (palmar, distal) = (-local[1], -local[2]);
+    if palmar.abs() < 1e-6 && distal.abs() < 1e-6 {
+        return 0.0;
+    }
+    palmar.atan2(distal).max(0.0)
 }
+
+/// Angle in the palm plane (wrist `XZ`, normal `+Y`) between two wrist-local directions.
+fn palm_plane_angle(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (ax, az, bx, bz) = (a[0], a[2], b[0], b[2]);
+    if (ax * ax + az * az) < 1e-8 || (bx * bx + bz * bz) < 1e-8 {
+        return 0.0;
+    }
+    (ax * bz - az * bx).atan2(ax * bx + az * bz).abs()
+}
+
+/// Sideways spread between two finger joints: the angle between their lateral axes (`+X`,
+/// the flexion hinge) in the palm plane. Flexing a finger turns it about that axis, so a bent
+/// finger next to a straight one reads no splay.
+fn joint_splay(hand: &HandTrackingHand, a: usize, b: usize) -> f32 {
+    let (Some(qa), Some(qb)) = (joint_quat(hand, a), joint_quat(hand, b)) else {
+        return 0.0;
+    };
+    palm_plane_angle(qa.rotate([1.0, 0.0, 0.0]), qb.rotate([1.0, 0.0, 0.0]))
+}
+
+/// Thumb spread: thumb proximal direction against the index metacarpal, in the palm plane,
+/// above a rough resting angle.
+fn thumb_splay(hand: &HandTrackingHand) -> f32 {
+    const THUMB_REST_RAD: f32 = 0.30;
+    let (Some(qt), Some(qi)) = (joint_quat(hand, 3), joint_quat(hand, 6)) else {
+        return 0.0;
+    };
+    let angle = palm_plane_angle(qt.rotate([0.0, 0.0, -1.0]), qi.rotate([0.0, 0.0, -1.0]));
+    (angle - THUMB_REST_RAD).max(0.0)
+}
+
+/// Full splay of adjacent fingers, in radians (summary value 1.0).
+const SPLAY_FULL_RAD: f32 = 0.55;
 
 /// Computes OpenVR `flFingerCurl` `[0..1]` and `flFingerSplay` `[0..1]` from
 /// an OpenXR 26-joint hand snapshot.
@@ -486,21 +528,22 @@ pub fn summarize_openxr_hand(hand: &HandTrackingHand) -> VRSkeletalSummaryData_t
     if (hand.flags & HAND_FLAG_TRACKED) == 0 || !hand.is_well_formed() {
         return VRSkeletalSummaryData_t::default();
     }
-    let thumb_bend = joint_pair_angle(hand, 2, 3) + joint_pair_angle(hand, 3, 4);
+    let thumb_bend = joint_flexion(hand, 2, 3) + joint_flexion(hand, 3, 4);
     let mut flFingerCurl = [0.0_f32; 5];
     flFingerCurl[0] = ((thumb_bend - 0.15) / 1.8).clamp(0.0, 1.0);
     for (slot, base) in [6_usize, 11, 16, 21].into_iter().enumerate() {
-        let bend = joint_pair_angle(hand, base, base + 1)
-            + joint_pair_angle(hand, base + 1, base + 2)
-            + joint_pair_angle(hand, base + 2, base + 3);
+        let bend = joint_flexion(hand, base, base + 1)
+            + joint_flexion(hand, base + 1, base + 2)
+            + joint_flexion(hand, base + 2, base + 3);
         flFingerCurl[slot + 1] = ((bend - 0.15) / 3.8).clamp(0.0, 1.0);
     }
     let flFingerSplay = [
-        (joint_pair_angle(hand, 3, 7) / 0.55).clamp(0.0, 1.0),
-        (joint_pair_angle(hand, 7, 12) / 0.55).clamp(0.0, 1.0),
-        (joint_pair_angle(hand, 12, 17) / 0.55).clamp(0.0, 1.0),
-        (joint_pair_angle(hand, 17, 22) / 0.55).clamp(0.0, 1.0),
-    ];
+        thumb_splay(hand),
+        joint_splay(hand, 7, 12),
+        joint_splay(hand, 12, 17),
+        joint_splay(hand, 17, 22),
+    ]
+    .map(|rad| (rad / SPLAY_FULL_RAD).clamp(0.0, 1.0));
     VRSkeletalSummaryData_t {
         flFingerCurl,
         flFingerSplay,
@@ -822,6 +865,273 @@ mod tests {
                 "tip {tip}: open {} fist {}",
                 dist(&open[tip]),
                 dist(&fist[tip])
+            );
+        }
+    }
+
+    /// Mirrors a left OpenXR hand across the YZ plane into the matching right hand. OpenXR
+    /// joint frames keep the same axes on both hands, so a mirrored frame is `M·R·M`, the
+    /// quaternion `(x, -y, -z, w)`.
+    fn mirror_openxr_hand(hand: &HandTrackingHand) -> HandTrackingHand {
+        use snail_core::CompactHandJoint;
+        let mirror_q = |q: [f32; 4]| [q[0], -q[1], -q[2], q[3]];
+        let mut out = *hand;
+        out.wrist_position[0] = -hand.wrist_position[0];
+        out.wrist_orientation = mirror_q(hand.wrist_orientation);
+        for j in 2..26 {
+            let (p, q) = hand.joints[j].decode();
+            out.joints[j] = CompactHandJoint::encode([-p[0], p[1], p[2]], mirror_q(q)).unwrap();
+        }
+        out
+    }
+
+    fn quat_dot(a: Quat, b: Quat) -> f32 {
+        (a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z).abs()
+    }
+
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    /// Valve's finger bones run along `+X` on the left hand and `-X` on the right, and curl
+    /// toward `+Y` (left) / `-Y` (right): the frame `build_hand_skeleton_bones` produces.
+    fn vr_distal_axis(side: HandSide, q: Quat) -> [f32; 3] {
+        q.rotate(if side == HandSide::Left {
+            [1.0, 0.0, 0.0]
+        } else {
+            [-1.0, 0.0, 0.0]
+        })
+    }
+
+    fn vr_palmar_axis(side: HandSide, q: Quat) -> [f32; 3] {
+        q.rotate(if side == HandSide::Left {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, -1.0, 0.0]
+        })
+    }
+
+    #[test]
+    fn reference_skeleton_axes_follow_valve_convention() {
+        // The axis helpers above must describe the reference skeleton itself: each finger bone
+        // points at its child joint, and curling bends the fingertip toward the palmar axis.
+        for side in [HandSide::Left, HandSide::Right] {
+            let open = build_hand_skeleton_bones(side, [0.0; 5], VRSkeletalTransformSpace_Model);
+            let fist = build_hand_skeleton_bones(side, [1.0; 5], VRSkeletalTransformSpace_Model);
+            for base in [7_usize, 12, 17, 22] {
+                let (p, q) = from_bone(&open[base]);
+                let (c, _) = from_bone(&open[base + 1]);
+                let to_child = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
+                let n = dot3(to_child, to_child).sqrt();
+                let along = dot3(vr_distal_axis(side, q), to_child) / n;
+                assert!(along > 0.999, "{side:?} bone {base} along={along}");
+                // In the fist every child bone turns toward its parent's palmar axis.
+                for k in 0..2 {
+                    let (_, qp) = from_bone(&fist[base + k]);
+                    let (_, qc) = from_bone(&fist[base + k + 1]);
+                    let bend = dot3(vr_distal_axis(side, qc), vr_palmar_axis(side, qp));
+                    assert!(
+                        bend > 0.3,
+                        "{side:?} bone {} bends away from palm: {bend}",
+                        base + k + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openxr_open_hand_matches_reference_axes_on_both_hands() {
+        // Straight fingers in OpenXR (all joints aligned with the wrist: distal -Z, back +Y)
+        // must point and face like the reference open hand, on the left and on the right.
+        use snail_core::{CompactHandJoint, HAND_ALL_JOINTS_MASK, HAND_JOINT_COUNT};
+        let mut left = make_openxr_test_hand(false);
+        left.joints = [CompactHandJoint::IDENTITY; HAND_JOINT_COUNT];
+        for (slot, base) in [6_usize, 11, 16, 21].into_iter().enumerate() {
+            let x = (slot as f32 - 1.5) * 0.018;
+            for k in 0..5 {
+                left.joints[base + k] = CompactHandJoint::encode(
+                    [x, 0.0, -0.03 - 0.03 * k as f32],
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            }
+        }
+        left.valid_joint_mask = HAND_ALL_JOINTS_MASK;
+        let right = mirror_openxr_hand(&left);
+        for (side, hand) in [(HandSide::Left, left), (HandSide::Right, right)] {
+            let got = build_hand_skeleton_from_openxr(side, &hand, VRSkeletalTransformSpace_Model);
+            let reference =
+                build_hand_skeleton_bones(side, [0.0; 5], VRSkeletalTransformSpace_Model);
+            for bone in [7_usize, 8, 12, 13, 17, 18, 22, 23] {
+                let (_, qg) = from_bone(&got[bone]);
+                let (_, qr) = from_bone(&reference[bone]);
+                let distal = dot3(vr_distal_axis(side, qg), vr_distal_axis(side, qr));
+                let palmar = dot3(vr_palmar_axis(side, qg), vr_palmar_axis(side, qr));
+                // The reference fans its fingers a little; the synthetic hand does not.
+                assert!(distal > 0.85, "{side:?} bone {bone} distal dot={distal}");
+                assert!(palmar > 0.85, "{side:?} bone {bone} palmar dot={palmar}");
+            }
+        }
+    }
+
+    #[test]
+    fn right_openxr_hand_is_the_mirror_of_the_left_for_all_31_bones() {
+        let left_xr = make_openxr_test_hand(true);
+        let right_xr = mirror_openxr_hand(&left_xr);
+        let l = build_hand_skeleton_from_openxr(
+            HandSide::Left,
+            &left_xr,
+            VRSkeletalTransformSpace_Model,
+        );
+        let r = build_hand_skeleton_from_openxr(
+            HandSide::Right,
+            &right_xr,
+            VRSkeletalTransformSpace_Model,
+        );
+        for bone in 1..SKELETON_BONE_COUNT {
+            let (lp, lq) = from_bone(&l[bone]);
+            let (rp, rq) = from_bone(&r[bone]);
+            assert!(
+                (lp[0] + rp[0]).abs() < 2e-3,
+                "bone {bone} x {} {}",
+                lp[0],
+                rp[0]
+            );
+            assert!((lp[1] - rp[1]).abs() < 2e-3, "bone {bone} y");
+            assert!((lp[2] - rp[2]).abs() < 2e-3, "bone {bone} z");
+            // Valve's right bones are the mirrored left frame (wrist) or the mirrored frame
+            // turned 180° about X (finger bones), exactly as `build_hand_skeleton_bones` does.
+            let mirrored = Quat {
+                w: lq.w,
+                x: lq.x,
+                y: -lq.y,
+                z: -lq.z,
+            };
+            let want = if bone == 1 {
+                mirrored
+            } else {
+                mirrored.mul(Quat {
+                    w: 0.0,
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                })
+            };
+            let d = quat_dot(rq.normalized(), want.normalized());
+            assert!(d > 0.999, "bone {bone} quat dot={d}");
+        }
+    }
+
+    #[test]
+    fn openxr_flexion_bends_toward_the_palm_on_both_hands() {
+        let left = make_openxr_test_hand(true);
+        let right = mirror_openxr_hand(&left);
+        for (side, hand) in [(HandSide::Left, left), (HandSide::Right, right)] {
+            let bones =
+                build_hand_skeleton_from_openxr(side, &hand, VRSkeletalTransformSpace_Model);
+            let (_, wq) = from_bone(&bones[1]);
+            // OpenXR palm (-Y of the wrist joint) in the skeleton's model space.
+            let palm = wq
+                .mul(q_xr_to_vr_wrist(side).conjugate())
+                .rotate([0.0, -1.0, 0.0]);
+            for proximal in [7_usize, 12, 17, 22] {
+                let (_, q) = from_bone(&bones[proximal]);
+                let toward_palm = dot3(vr_distal_axis(side, q), palm);
+                assert!(
+                    toward_palm > 0.8,
+                    "{side:?} bone {proximal} toward_palm={toward_palm}"
+                );
+            }
+        }
+    }
+
+    fn bend_about_x(rad: f32) -> [f32; 4] {
+        let (s, c) = (rad * 0.5).sin_cos();
+        [-s, 0.0, 0.0, c]
+    }
+
+    fn yaw_about_y(rad: f32) -> [f32; 4] {
+        let (s, c) = (rad * 0.5).sin_cos();
+        [0.0, s, 0.0, c]
+    }
+
+    fn open_hand_with(edit: impl Fn(&mut HandTrackingHand)) -> HandTrackingHand {
+        let mut hand = make_openxr_test_hand(false);
+        edit(&mut hand);
+        hand
+    }
+
+    fn set_joint_quat(hand: &mut HandTrackingHand, idx: usize, q: [f32; 4]) {
+        let (p, _) = hand.joints[idx].decode();
+        hand.joints[idx] = snail_core::CompactHandJoint::encode(p, q).unwrap();
+    }
+
+    #[test]
+    fn hyperextended_finger_reads_no_curl() {
+        let hand = open_hand_with(|h| {
+            // Index bent 0.5 rad toward the back of the hand at every joint.
+            for (k, rad) in [(7, -0.5), (8, -1.0), (9, -1.5), (10, -1.5)] {
+                set_joint_quat(h, k, bend_about_x(rad));
+            }
+        });
+        let s = summarize_openxr_hand(&hand);
+        assert_eq!(s.flFingerCurl[1], 0.0, "{:?}", s.flFingerCurl);
+    }
+
+    #[test]
+    fn bent_index_next_to_straight_middle_reads_no_splay() {
+        let hand = open_hand_with(|h| {
+            set_joint_quat(h, 7, bend_about_x(std::f32::consts::FRAC_PI_2));
+            set_joint_quat(h, 8, bend_about_x(std::f32::consts::FRAC_PI_2 + 0.6));
+            set_joint_quat(h, 9, bend_about_x(std::f32::consts::FRAC_PI_2 + 1.2));
+            set_joint_quat(h, 10, bend_about_x(std::f32::consts::FRAC_PI_2 + 1.2));
+        });
+        let s = summarize_openxr_hand(&hand);
+        assert!(s.flFingerCurl[1] > 0.4, "index curl {}", s.flFingerCurl[1]);
+        assert!(
+            s.flFingerCurl[2] < 0.05,
+            "middle curl {}",
+            s.flFingerCurl[2]
+        );
+        assert!(
+            s.flFingerSplay[1] < 0.15,
+            "index-middle splay {}",
+            s.flFingerSplay[1]
+        );
+    }
+
+    #[test]
+    fn fanned_fingers_raise_splay_proportionally() {
+        let fan = |rad: f32| {
+            open_hand_with(|h| {
+                for (slot, base) in [6_usize, 11, 16, 21].into_iter().enumerate() {
+                    let yaw = (1.5 - slot as f32) * rad;
+                    for k in 1..5 {
+                        set_joint_quat(h, base + k, yaw_about_y(yaw));
+                    }
+                }
+            })
+        };
+        let closed = summarize_openxr_hand(&fan(0.0));
+        let half = summarize_openxr_hand(&fan(0.12));
+        let wide = summarize_openxr_hand(&fan(0.24));
+        for f in 1..4 {
+            assert!(
+                closed.flFingerSplay[f] < 0.02,
+                "closed[{f}]={}",
+                closed.flFingerSplay[f]
+            );
+            assert!(
+                half.flFingerSplay[f] > 0.15,
+                "half[{f}]={}",
+                half.flFingerSplay[f]
+            );
+            assert!(
+                (wide.flFingerSplay[f] - 2.0 * half.flFingerSplay[f]).abs() < 0.05,
+                "wide[{f}]={} half={}",
+                wide.flFingerSplay[f],
+                half.flFingerSplay[f]
             );
         }
     }

@@ -265,6 +265,68 @@ pub(crate) fn listen_seqpacket(fd: &OwnedFd, backlog: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// The first descriptor of socket activation (`sd_listen_fds`): 3, when
+/// `LISTEN_PID` names this process and `LISTEN_FDS` is at least 1.
+pub(crate) fn activation_fd(
+    listen_pid: Option<&str>,
+    listen_fds: Option<&str>,
+    own_pid: u32,
+) -> Option<RawFd> {
+    let pid: u32 = listen_pid?.trim().parse().ok()?;
+    let count: u32 = listen_fds?.trim().parse().ok()?;
+    (pid == own_pid && count >= 1).then_some(3)
+}
+
+fn socket_option(fd: RawFd, option: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: value is int-sized writable storage and length says so; an fd
+    // that is not a socket only makes getsockopt fail.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// Takes `raw` (inherited from systemd) as the listening socket, after
+/// checking it really is a listening `AF_UNIX` `SOCK_SEQPACKET` socket. Makes
+/// it non-blocking and close-on-exec, like [`bind_seqpacket`]'s.
+pub(crate) fn adopt_listening_seqpacket(raw: RawFd) -> io::Result<OwnedFd> {
+    let wrong = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited fd {raw} is not {what}"),
+        )
+    };
+    if socket_option(raw, libc::SO_DOMAIN)? != libc::AF_UNIX {
+        return Err(wrong("a Unix socket"));
+    }
+    if socket_option(raw, libc::SO_TYPE)? != libc::SOCK_SEQPACKET {
+        return Err(wrong("a SOCK_SEQPACKET socket"));
+    }
+    if socket_option(raw, libc::SO_ACCEPTCONN)? != 1 {
+        return Err(wrong("listening"));
+    }
+    // SAFETY: getsockopt succeeded, so raw is an open socket; systemd handed
+    // it to this process and nothing else in it owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: F_SETFD with FD_CLOEXEC on an open fd owned here.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_nonblocking_fd(fd.as_raw_fd(), true)?;
+    Ok(fd)
+}
+
 pub(crate) fn accept_seqpacket(listener: &OwnedFd) -> io::Result<OwnedFd> {
     loop {
         // SAFETY: accept4 writes nothing through null peer ptrs and sets CLOEXEC on new fd.
@@ -544,6 +606,51 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn activation_fd_needs_this_pid_and_a_socket() {
+        assert_eq!(super::activation_fd(Some("42"), Some("1"), 42), Some(3));
+        assert_eq!(super::activation_fd(Some("42"), Some("2"), 42), Some(3));
+        assert_eq!(super::activation_fd(Some("41"), Some("1"), 42), None);
+        assert_eq!(super::activation_fd(Some("42"), Some("0"), 42), None);
+        assert_eq!(super::activation_fd(None, Some("1"), 42), None);
+        assert_eq!(super::activation_fd(Some("42"), None, 42), None);
+        assert_eq!(super::activation_fd(Some("x"), Some("1"), 42), None);
+    }
+
+    #[test]
+    fn adopts_only_a_listening_seqpacket_socket() {
+        use std::os::fd::IntoRawFd;
+
+        let (a, b) = super::create_seqpacket_pair().unwrap();
+        let err = super::adopt_listening_seqpacket(a.as_raw_fd()).unwrap_err();
+        assert!(err.to_string().contains("listening"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("sx-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream = UnixListener::bind(dir.join("stream.sock")).unwrap();
+        let err = super::adopt_listening_seqpacket(stream.as_raw_fd()).unwrap_err();
+        assert!(err.to_string().contains("SOCK_SEQPACKET"), "{err}");
+
+        let path = dir.join("seq.sock");
+        let bound = super::bind_seqpacket(&path).unwrap();
+        super::listen_seqpacket(&bound, 2).unwrap();
+        let raw = bound.into_raw_fd();
+        // SAFETY: raw is open: clear the flag bind_seqpacket set, to see the
+        // adopted socket get it back.
+        unsafe { libc::fcntl(raw, libc::F_SETFL, 0) };
+        let adopted = super::adopt_listening_seqpacket(raw).unwrap();
+        // SAFETY: adopted owns an open fd.
+        let flags = unsafe { libc::fcntl(adopted.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
+        let err = super::accept_seqpacket(&adopted).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        let _client = super::connect_seqpacket_timeout(&path, Duration::from_secs(1)).unwrap();
+        super::accept_seqpacket(&adopted).unwrap();
+        drop((a, b, stream, adopted));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn connects_to_same_user_and_a_full_backlog_never_blocks() {

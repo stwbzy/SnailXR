@@ -10,15 +10,16 @@ use snail_hsaa::kernel::{motion_grid_geometry, MotionFrame, MotionGridGeometry};
 use snail_hsaa::{EyeView, ViewMap};
 
 use crate::device::{GpuDevice, GpuError};
+#[cfg(test)]
+use crate::hsaa::write_host;
 use crate::hsaa::{
-    destroy_buffer, image_barrier, null_buffer, write_host, EyeSource, GpuImage, GROUP, HSAA_SPV,
+    destroy_buffer, image_barrier, null_buffer, EyeSource, GpuImage, GROUP, HSAA_SPV,
     OUTPUT_FORMAT, TEXEL,
 };
-use crate::motion::{create_buffer, Buffer, DEVICE, HOST};
+use crate::motion::{Buffer, MappedBuffer, HOST};
 
 const PREP_ENTRY: &CStr = c"motion::hsaa_motion_prep_cs";
-const DOWN1_ENTRY: &CStr = c"motion::hsaa_motion_down1_cs";
-const DOWN2_ENTRY: &CStr = c"motion::hsaa_motion_down2_cs";
+const DOWN_ENTRY: &CStr = c"motion::hsaa_motion_down_cs";
 const COARSE_ENTRY: &CStr = c"motion::hsaa_motion_coarse_cs";
 const L1_ENTRY: &CStr = c"motion::hsaa_motion_l1_cs";
 const L0_ENTRY: &CStr = c"motion::hsaa_motion_l0_cs";
@@ -26,16 +27,18 @@ const DILATE_ENTRY: &CStr = c"motion::hsaa_motion_dilate_cs";
 
 const PREP_BINDINGS: [vk::DescriptorType; 5] = [
     vk::DescriptorType::STORAGE_BUFFER,
-    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::STORAGE_IMAGE,
     vk::DescriptorType::STORAGE_IMAGE,
 ];
 
-const DOWN_BINDINGS: [vk::DescriptorType; 5] = [
+const DOWN_BINDINGS: [vk::DescriptorType; 7] = [
     vk::DescriptorType::STORAGE_BUFFER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
     vk::DescriptorType::STORAGE_IMAGE,
     vk::DescriptorType::STORAGE_IMAGE,
 ];
@@ -109,8 +112,7 @@ pub(crate) struct HsaaMotionPipelines {
     search_layout: vk::PipelineLayout,
     dilate_layout: vk::PipelineLayout,
     prep_pipeline: vk::Pipeline,
-    down1_pipeline: vk::Pipeline,
-    down2_pipeline: vk::Pipeline,
+    down_pipeline: vk::Pipeline,
     coarse_pipeline: vk::Pipeline,
     l1_pipeline: vk::Pipeline,
     l0_pipeline: vk::Pipeline,
@@ -130,8 +132,7 @@ impl HsaaMotionPipelines {
             search_layout: vk::PipelineLayout::null(),
             dilate_layout: vk::PipelineLayout::null(),
             prep_pipeline: vk::Pipeline::null(),
-            down1_pipeline: vk::Pipeline::null(),
-            down2_pipeline: vk::Pipeline::null(),
+            down_pipeline: vk::Pipeline::null(),
             coarse_pipeline: vk::Pipeline::null(),
             l1_pipeline: vk::Pipeline::null(),
             l0_pipeline: vk::Pipeline::null(),
@@ -162,8 +163,7 @@ impl HsaaMotionPipelines {
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let mut build = || -> Result<(), GpuError> {
                 this.prep_pipeline = make_pipeline(dev, module, this.prep_layout, PREP_ENTRY)?;
-                this.down1_pipeline = make_pipeline(dev, module, this.down_layout, DOWN1_ENTRY)?;
-                this.down2_pipeline = make_pipeline(dev, module, this.down_layout, DOWN2_ENTRY)?;
+                this.down_pipeline = make_pipeline(dev, module, this.down_layout, DOWN_ENTRY)?;
                 this.coarse_pipeline =
                     make_pipeline(dev, module, this.search_layout, COARSE_ENTRY)?;
                 this.l1_pipeline = make_pipeline(dev, module, this.search_layout, L1_ENTRY)?;
@@ -260,7 +260,7 @@ impl HsaaMotionPipelines {
 
             // Leave all eyes' `raw_l0[write_slot]` in SHADER_READ_ONLY_OPTIMAL
             // for next frame (or for L0 search if active).
-            let mut after_prep = Vec::with_capacity(eyes.len() * 4);
+            let mut after_prep = Vec::with_capacity(eyes.len() * 6);
             for eye in eyes {
                 let w = eye.write_slot();
                 after_prep.push(image_barrier(
@@ -281,16 +281,13 @@ impl HsaaMotionPipelines {
                     ),
                     (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
                 ));
-                after_prep.push(image_barrier(
-                    eye.cur_l1.image,
-                    (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL),
-                    (vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE),
-                ));
-                after_prep.push(image_barrier(
-                    eye.warp_l1.image,
-                    (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL),
-                    (vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE),
-                ));
+                for img in [&eye.cur_l1, &eye.warp_l1, &eye.cur_l2, &eye.warp_l2] {
+                    after_prep.push(image_barrier(
+                        img.image,
+                        (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL),
+                        (vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE),
+                    ));
+                }
             }
             dev.cmd_pipeline_barrier(
                 cmd,
@@ -306,8 +303,8 @@ impl HsaaMotionPipelines {
                 return;
             }
 
-            // Stage 2: L0 -> L1 downsample.
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.down1_pipeline);
+            // Stage 2: Fused L0 -> L1 -> L2 pyramid downsample (using SLM).
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.down_pipeline);
             for eye in &active {
                 let w = eye.write_slot();
                 dev.cmd_bind_descriptor_sets(
@@ -315,7 +312,7 @@ impl HsaaMotionPipelines {
                     vk::PipelineBindPoint::COMPUTE,
                     self.down_layout,
                     0,
-                    &[eye.down1_sets[w]],
+                    &[eye.down_sets[w]],
                     &[],
                 );
                 dev.cmd_dispatch(
@@ -325,34 +322,18 @@ impl HsaaMotionPipelines {
                     1,
                 );
             }
-            let mut after_down1 = Vec::with_capacity(active.len() * 4);
+            let mut after_down = Vec::with_capacity(active.len() * 4);
             for eye in &active {
-                after_down1.push(image_barrier(
-                    eye.cur_l1.image,
-                    (
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ),
-                    (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
-                ));
-                after_down1.push(image_barrier(
-                    eye.warp_l1.image,
-                    (
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ),
-                    (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
-                ));
-                after_down1.push(image_barrier(
-                    eye.cur_l2.image,
-                    (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL),
-                    (vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE),
-                ));
-                after_down1.push(image_barrier(
-                    eye.warp_l2.image,
-                    (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL),
-                    (vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE),
-                ));
+                for img in [&eye.cur_l1, &eye.warp_l1, &eye.cur_l2, &eye.warp_l2] {
+                    after_down.push(image_barrier(
+                        img.image,
+                        (
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                        (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
+                    ));
+                }
             }
             dev.cmd_pipeline_barrier(
                 cmd,
@@ -361,54 +342,7 @@ impl HsaaMotionPipelines {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &after_down1,
-            );
-
-            // Stage 3: L1 -> L2 downsample.
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.down2_pipeline);
-            for eye in &active {
-                dev.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.down_layout,
-                    0,
-                    &[eye.down2_set],
-                    &[],
-                );
-                dev.cmd_dispatch(
-                    cmd,
-                    eye.geom.l2_width.div_ceil(GROUP),
-                    eye.geom.l2_height.div_ceil(GROUP),
-                    1,
-                );
-            }
-            let mut after_down2 = Vec::with_capacity(active.len() * 2);
-            for eye in &active {
-                after_down2.push(image_barrier(
-                    eye.cur_l2.image,
-                    (
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ),
-                    (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
-                ));
-                after_down2.push(image_barrier(
-                    eye.warp_l2.image,
-                    (
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ),
-                    (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
-                ));
-            }
-            dev.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &after_down2,
+                &after_down,
             );
 
             // Stage 4: Coarse L2 search.
@@ -525,8 +459,7 @@ impl Drop for HsaaMotionPipelines {
         unsafe {
             for pipe in [
                 self.prep_pipeline,
-                self.down1_pipeline,
-                self.down2_pipeline,
+                self.down_pipeline,
                 self.coarse_pipeline,
                 self.l1_pipeline,
                 self.l0_pipeline,
@@ -557,8 +490,9 @@ impl Drop for HsaaMotionPipelines {
 /// One eye's persistent GPU pyramid & motion estimator state.
 pub(crate) struct HsaaMotionEye {
     gpu: GpuDevice,
+    linear_sampler: vk::Sampler,
     geom: MotionGridGeometry,
-    frame: Buffer,
+    frame: MappedBuffer,
     raw_l0: [GpuImage; 2],
     ready_l0: [bool; 2],
     warp_l0: GpuImage,
@@ -570,8 +504,7 @@ pub(crate) struct HsaaMotionEye {
     motion_mid: Buffer,
     pool: vk::DescriptorPool,
     prep_sets: [vk::DescriptorSet; 2],
-    down1_sets: [vk::DescriptorSet; 2],
-    down2_set: vk::DescriptorSet,
+    down_sets: [vk::DescriptorSet; 2],
     coarse_set: vk::DescriptorSet,
     l1_set: vk::DescriptorSet,
     l0_sets: [vk::DescriptorSet; 2],
@@ -594,8 +527,9 @@ impl HsaaMotionEye {
         let geom = motion_grid_geometry(output.0, output.1);
         let mut this = Self {
             gpu: gpu.clone(),
+            linear_sampler,
             geom,
-            frame: null_buffer(),
+            frame: MappedBuffer::NULL,
             raw_l0: [GpuImage::NULL, GpuImage::NULL],
             ready_l0: [false; 2],
             warp_l0: GpuImage::NULL,
@@ -607,8 +541,7 @@ impl HsaaMotionEye {
             motion_mid: null_buffer(),
             pool: vk::DescriptorPool::null(),
             prep_sets: [vk::DescriptorSet::null(); 2],
-            down1_sets: [vk::DescriptorSet::null(); 2],
-            down2_set: vk::DescriptorSet::null(),
+            down_sets: [vk::DescriptorSet::null(); 2],
             coarse_set: vk::DescriptorSet::null(),
             l1_set: vk::DescriptorSet::null(),
             l0_sets: [vk::DescriptorSet::null(); 2],
@@ -620,14 +553,16 @@ impl HsaaMotionEye {
         };
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let blocks = (geom.grid_w * geom.grid_h) as u64;
-        this.frame = create_buffer(
+        this.frame = MappedBuffer::new(
             gpu,
             std::mem::size_of::<MotionFrame>() as u64,
             storage,
             HOST,
         )?;
-        this.motion_tmp = create_buffer(gpu, blocks * TEXEL, storage, DEVICE)?;
-        this.motion_mid = create_buffer(gpu, blocks * TEXEL, storage, DEVICE)?;
+        this.motion_tmp =
+            crate::motion::create_buffer(gpu, blocks * TEXEL, storage, crate::motion::DEVICE)?;
+        this.motion_mid =
+            crate::motion::create_buffer(gpu, blocks * TEXEL, storage, crate::motion::DEVICE)?;
 
         let img_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
         for img in &mut this.raw_l0 {
@@ -675,27 +610,23 @@ impl HsaaMotionEye {
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(20),
             vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(2),
-            vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(16),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(10),
+                .descriptor_count(12),
         ];
         // SAFETY: all handles belong to `this` and are destroyed in `Drop`.
         unsafe {
             this.pool = dev.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(10)
+                    .max_sets(9)
                     .pool_sizes(&sizes),
                 None,
             )?;
             let layouts = [
                 pipelines.prep_set_layout,
                 pipelines.prep_set_layout,
-                pipelines.down_set_layout,
                 pipelines.down_set_layout,
                 pipelines.down_set_layout,
                 pipelines.search_set_layout,
@@ -710,12 +641,11 @@ impl HsaaMotionEye {
                     .set_layouts(&layouts),
             )?;
             this.prep_sets = [sets[0], sets[1]];
-            this.down1_sets = [sets[2], sets[3]];
-            this.down2_set = sets[4];
-            this.coarse_set = sets[5];
-            this.l1_set = sets[6];
-            this.l0_sets = [sets[7], sets[8]];
-            this.dilate_set = sets[9];
+            this.down_sets = [sets[2], sets[3]];
+            this.coarse_set = sets[4];
+            this.l1_set = sets[5];
+            this.l0_sets = [sets[6], sets[7]];
+            this.dilate_set = sets[8];
 
             let buf_info = |b: vk::Buffer| {
                 [vk::DescriptorBufferInfo::default()
@@ -767,7 +697,7 @@ impl HsaaMotionEye {
             let w_simg =
                 |set, binding, info| w_img(set, binding, vk::DescriptorType::STORAGE_IMAGE, info);
 
-            let f_info = buf_info(this.frame.buffer);
+            let f_info = buf_info(this.frame.vk_buffer());
             let tmp_info = buf_info(this.motion_tmp.buffer);
             let mid_info = buf_info(this.motion_mid.buffer);
             let out_info = buf_info(motion_out_buffer);
@@ -790,7 +720,7 @@ impl HsaaMotionEye {
             let warp2_samp = sampled_info(this.warp_l2.view);
             let warp2_simg = storage_img_info(this.warp_l2.view);
 
-            let mut writes = Vec::with_capacity(38);
+            let mut writes = Vec::with_capacity(41);
             for slot in 0..2usize {
                 let prev = 1 - slot;
                 // prep_sets[slot]: frame, (source updated in prepare), prev_l0, raw_l0[slot], warp_l0
@@ -799,12 +729,14 @@ impl HsaaMotionEye {
                 writes.push(w_simg(this.prep_sets[slot], 3, raw_simgs[slot]));
                 writes.push(w_simg(this.prep_sets[slot], 4, &warp0_simg));
 
-                // down1_sets[slot]: frame, raw_l0[slot], warp_l0, cur_l1, warp_l1
-                writes.push(w_buf(this.down1_sets[slot], 0, &f_info));
-                writes.push(w_samp(this.down1_sets[slot], 1, raw_samps[slot]));
-                writes.push(w_samp(this.down1_sets[slot], 2, &warp0_samp));
-                writes.push(w_simg(this.down1_sets[slot], 3, &cur1_simg));
-                writes.push(w_simg(this.down1_sets[slot], 4, &warp1_simg));
+                // down_sets[slot]: frame, raw_l0[slot], warp_l0, cur_l1, warp_l1, cur_l2, warp_l2
+                writes.push(w_buf(this.down_sets[slot], 0, &f_info));
+                writes.push(w_samp(this.down_sets[slot], 1, raw_samps[slot]));
+                writes.push(w_samp(this.down_sets[slot], 2, &warp0_samp));
+                writes.push(w_simg(this.down_sets[slot], 3, &cur1_simg));
+                writes.push(w_simg(this.down_sets[slot], 4, &warp1_simg));
+                writes.push(w_simg(this.down_sets[slot], 5, &cur2_simg));
+                writes.push(w_simg(this.down_sets[slot], 6, &warp2_simg));
 
                 // l0_sets[slot]: frame, raw_l0[slot], warp_l0, motion_mid, motion_tmp
                 writes.push(w_buf(this.l0_sets[slot], 0, &f_info));
@@ -813,12 +745,6 @@ impl HsaaMotionEye {
                 writes.push(w_buf(this.l0_sets[slot], 3, &mid_info));
                 writes.push(w_buf(this.l0_sets[slot], 4, &tmp_info));
             }
-            // down2_set
-            writes.push(w_buf(this.down2_set, 0, &f_info));
-            writes.push(w_samp(this.down2_set, 1, &cur1_samp));
-            writes.push(w_samp(this.down2_set, 2, &warp1_samp));
-            writes.push(w_simg(this.down2_set, 3, &cur2_simg));
-            writes.push(w_simg(this.down2_set, 4, &warp2_simg));
 
             // coarse_set: frame, cur_l2, warp_l2, motion_out (temporal), motion_tmp
             writes.push(w_buf(this.coarse_set, 0, &f_info));
@@ -897,10 +823,13 @@ impl HsaaMotionEye {
             grid_h: self.geom.grid_h,
             l0_scale: self.geom.l0_scale,
             flags,
+            source_inv_w: 1.0 / source.texture_size.0.max(1) as f32,
+            source_inv_h: 1.0 / source.texture_size.1.max(1) as f32,
         };
-        write_host(&self.gpu, &self.frame, motion_frame_bytes(&mf))?;
+        self.frame.write_bytes(motion_frame_bytes(&mf))?;
         let w = self.write_slot();
         let source_info = [vk::DescriptorImageInfo::default()
+            .sampler(self.linear_sampler)
             .image_view(source.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         // SAFETY: no pending submission references `prep_sets[w]` and `source.view` is valid.
@@ -909,7 +838,7 @@ impl HsaaMotionEye {
                 &[vk::WriteDescriptorSet::default()
                     .dst_set(self.prep_sets[w])
                     .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&source_info)],
                 &[],
             );
@@ -951,7 +880,8 @@ impl Drop for HsaaMotionEye {
         ] {
             img.destroy(dev);
         }
-        for buf in [&self.frame, &self.motion_tmp, &self.motion_mid] {
+        self.frame.destroy(dev);
+        for buf in [&self.motion_tmp, &self.motion_mid] {
             destroy_buffer(dev, buf);
         }
     }
@@ -971,12 +901,13 @@ fn motion_frame_bytes(frame: &MotionFrame) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{create_buffer, DEVICE};
     use snail_hsaa::kernel::SourceRegion;
     use snail_hsaa::{EyeIntrinsics, Image, Quat};
 
     #[test]
     fn motion_frame_matches_the_shader_layout() {
-        assert_eq!(std::mem::size_of::<MotionFrame>(), 232);
+        assert_eq!(std::mem::size_of::<MotionFrame>(), 240);
         assert_eq!(std::mem::align_of::<MotionFrame>(), 4);
     }
 
@@ -1196,6 +1127,7 @@ mod tests {
                 view: tex.view,
                 region: SourceRegion::WHOLE,
                 size: (rw, rh),
+                texture_size: (rw, rh),
             };
             let rv = EyeView::new(q, render_k);
             let ov = EyeView::new(q, out_k);

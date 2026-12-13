@@ -462,6 +462,37 @@ check "uninstall succeeds" uninstall
 check "foreign unit kept" grep -qx mine "$AUTO_UNIT"
 check "foreign entry kept" grep -qx mine "$AUTO_ENTRY"
 
+scenario "the OBS plugin the app installed is removed, and only it"
+new_sandbox obsplugin
+OBS_NATIVE=$H/.config/obs-studio/plugins
+OBS_FLATPAK=$H/.var/app/com.obsproject.Studio/config/obs-studio/plugins
+OBS_OVERRIDE=$H/.local/share/flatpak/overrides/com.obsproject.Studio
+check "install" install_p "$P1" --no-service
+mkdir -p "$OBS_NATIVE/snailxr-source/bin/64bit" "$OBS_NATIVE/other/bin/64bit" \
+    "$OBS_FLATPAK/snailxr-source/bin/64bit" "$(dirname "$OBS_OVERRIDE")"
+: >"$OBS_NATIVE/snailxr-source/bin/64bit/snailxr-source.so"
+: >"$OBS_NATIVE/other/bin/64bit/other.so"
+: >"$OBS_FLATPAK/snailxr-source/bin/64bit/snailxr-source.so"
+printf '[Context]\nfilesystems=%s;\n' "$H/.local/share/snailxr/run" >"$OBS_OVERRIDE"
+check "uninstall succeeds" uninstall
+check_not "native plugin removed" test -e "$OBS_NATIVE/snailxr-source"
+check_not "flatpak plugin removed" test -e "$OBS_FLATPAK/snailxr-source"
+check "another plugin kept" test -f "$OBS_NATIVE/other/bin/64bit/other.so"
+check "socket access taken back" grep -qF "flatpak override --user --nofilesystem=$H/.local/share/snailxr/run com.obsproject.Studio" "$LOG"
+
+scenario "the VRChat camera units the app wrote are stopped and removed, and only them"
+new_sandbox spoutunits
+UNITS=$H/.config/systemd/user
+check "install" install_p "$P1" --no-service
+mkdir -p "$UNITS"
+printf '# Installed by SnailXR. Rewritten by the app: do not edit.\n[Socket]\n' >"$UNITS/snail-spout.socket"
+printf '[Service]\nExecStart=/bin/true\n' >"$UNITS/snail-spout.service"
+check "uninstall succeeds" uninstall
+check_not "our socket unit removed" test -e "$UNITS/snail-spout.socket"
+check "socket stopped" grep -qF "systemctl --user disable --now snail-spout.socket" "$LOG"
+check "foreign service unit kept" test -f "$UNITS/snail-spout.service"
+check_not "foreign unit not stopped" grep -qF "disable --now snail-spout.service" "$LOG"
+
 scenario "root parts"
 new_sandbox root
 check_not "no terminal and no --yes fails" install_p "$P1" --with-capture --with-uinput-rule
@@ -591,8 +622,9 @@ if [ -n "${SNAILXR_TEST_BIN_DIR:-}" ]; then
     mkdir -p "$BOX/x"
     check "extracts" tar -xzf "$BOX/a/$tarball" -C "$BOX/x"
     root=$BOX/x/snailxr-0.1.0-alpha.1
-    for item in bin/snail-server bin/snail-capture bin/snailxr-hub snailxr-server.desktop \
-        snailxr-server.svg snailxr-server.png openvr/bin/linux64/vrclient.so \
+    for item in bin/snail-server bin/snail-capture bin/snail-standable-host bin/snailxr-hub \
+        snailxr-server.desktop snailxr-server.svg snailxr-server.png \
+        openvr/bin/linux64/vrclient.so openvr/bin/vrpathreg.sh \
         openvr/bin/version.txt install.sh uninstall.sh snailxr-doctor lib/common.sh \
         snailxr.service snailxr-capture.service LICENSE-MIT LICENSE-APACHE INSTALL.md \
         INSTALL.es.md VERSION release-info; do

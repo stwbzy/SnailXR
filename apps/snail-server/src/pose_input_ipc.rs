@@ -13,13 +13,14 @@ use snail_local_ipc::{
     InvalidationReason, LatestPoseInputSlot, PoseSource, PoseUpdate, ServerEpoch, SlotError,
     TouchPlusControllerState, MAX_HAPTIC_COMMANDS,
 };
-use snail_protocol::{ControllerState, HandTrackingPacket};
+use snail_protocol::{ControllerState, HandTrackingPacket, PoseFlags};
 use snail_runtime::{RuntimeTracking, TrackingSink, TrackingSubmit};
 
 use crate::body::{BodyControl, BodyService};
 use crate::controller_guard::ControllerGuard;
 use crate::slimevr::SlimeVrInputHandle;
 use crate::socket_guard::{validate_private_socket_parent, OwnedSocketPath};
+use crate::standable::StandableInputHandle;
 use crate::{
     IpcTrackingReport, LatestTracking, LiveTrackingSink, PoseServiceReport, PoseSourceBinding,
 };
@@ -207,6 +208,7 @@ pub struct PoseInputTrackingSink {
     guard: ControllerGuard,
     guard_epoch: Instant,
     slimevr: Option<SlimeVrInputHandle>,
+    standable: Option<StandableInputHandle>,
     /// Setting 43 (`hand_tracking`), shared with the settings applier.
     hand_tracking_enabled: Option<Arc<AtomicBool>>,
     latest_hands: HandPoseSnapshot,
@@ -229,6 +231,7 @@ impl PoseInputTrackingSink {
             guard: ControllerGuard::new(),
             guard_epoch: Instant::now(),
             slimevr: None,
+            standable: None,
             hand_tracking_enabled: None,
             latest_hands: HandPoseSnapshot::EMPTY,
             latest_hands_at: None,
@@ -256,6 +259,12 @@ impl PoseInputTrackingSink {
     /// Streams live head + controller poses nonblockingly to a [`crate::slimevr::SlimeVrBridge`].
     pub fn with_slimevr(mut self, handle: SlimeVrInputHandle) -> Self {
         self.slimevr = Some(handle);
+        self
+    }
+
+    /// Streams live head + controller poses nonblockingly to [`crate::standable::StandableBridge`].
+    pub fn with_standable(mut self, handle: StandableInputHandle) -> Self {
+        self.standable = Some(handle);
         self
     }
 
@@ -357,6 +366,13 @@ impl PoseInputTrackingSink {
         latest: LatestTracking,
         tracking: RuntimeTracking,
     ) -> TrackingSubmit {
+        if latest.packet.head.flags.contains(PoseFlags::USER_ABSENT) {
+            self.latest_hands = HandPoseSnapshot::EMPTY;
+            self.latest_hands_at = None;
+            self.hands_clear_pending = false;
+            self.slot.invalidate(InvalidationReason::UserAbsent);
+            return TrackingSubmit::Accepted;
+        }
         self.update_controllers_from_packet(latest.packet.controllers);
         self.try_submit_tracking(tracking)
     }
@@ -473,6 +489,14 @@ impl TrackingSink for PoseInputTrackingSink {
                 controllers,
             );
         }
+        if let Some(standable) = &self.standable {
+            standable.update(
+                tracking.sequence,
+                tracking.pose_time_pc.as_nanos(),
+                tracking.source.head,
+                controllers,
+            );
+        }
         if let Some(body) = &mut self.body {
             body.filter_controllers(&mut controllers);
         }
@@ -534,6 +558,9 @@ impl TrackingSink for PoseInputTrackingSink {
         self.guard.reset();
         if let Some(slimevr) = &self.slimevr {
             slimevr.clear();
+        }
+        if let Some(standable) = &self.standable {
+            standable.clear();
         }
         self.slot.invalidate(InvalidationReason::TrackingExpired);
         if let Some(body) = &mut self.body {
@@ -1217,6 +1244,85 @@ mod tests {
         assert_eq!(
             sink.try_submit_tracking(stale_in_new),
             TrackingSubmit::Unavailable
+        );
+        let _ = service.shutdown();
+    }
+
+    #[test]
+    fn publish_latest_with_user_absent_invalidates_slot_without_clearing_body() {
+        use snail_core::Pose;
+        use snail_local_ipc::{PoseCursor, PoseReplyState, PoseV2Client};
+        use snail_protocol::{Sequence, TrackedPose, TrackingPacket};
+
+        let dir = TempDir::new("user_absent_ipc", 0o700);
+        let sock = dir.0.join("pose.sock");
+        let service = PoseInputIpcService::bind(&sock).unwrap();
+        let binding = PoseSourceBinding {
+            source_space_id: 1,
+            generation: ReferenceSpaceGeneration::new(1).unwrap(),
+            spatial_transform_revision: 1,
+        };
+        let mut sink = PoseInputTrackingSink::new(service.slot(), binding);
+        let hs = |n| TimestampNs::new(ClockDomain::Headset, n);
+        let pc = |n| TimestampNs::new(ClockDomain::Pc, n);
+        let head = PoseSample {
+            pose: Pose::IDENTITY,
+            validity: snail_core::PoseValidity {
+                position: snail_core::PoseComponentState::Tracked,
+                orientation: snail_core::PoseComponentState::Tracked,
+                linear_velocity_valid: true,
+                angular_velocity_valid: true,
+            },
+            predicted: false,
+        };
+        let mut packet = TrackingPacket {
+            sequence: Sequence::new(1),
+            observed_time: hs(100),
+            pose_time: hs(110),
+            target_display_time: hs(120),
+            reference_space_generation: Some(1),
+            head: TrackedPose::from(head),
+            controllers: [None, None],
+        };
+        packet.head.flags = packet.head.flags.union(PoseFlags::USER_ABSENT);
+        let latest = LatestTracking {
+            packet,
+            received_at: pc(1000),
+            mapped_observed_at: Some(pc(1010)),
+            estimated_uplink_transit: None,
+            target_lead_ns: None,
+            mapping_revision: Some(1),
+            mapping_uncertainty: Some(DurationNs::new(500_000)),
+        };
+        let runtime = RuntimeTracking {
+            session_id: SessionId::new(1),
+            sequence: 1,
+            mapping_revision: 1,
+            mapping_uncertainty: DurationNs::new(500_000),
+            received_at_pc: pc(1000),
+            observed_at_pc: pc(1010),
+            pose_time_pc: pc(1020),
+            target_display_time_pc: pc(1030),
+            source: TrackingSnapshot {
+                observed_time: hs(100),
+                pose_time: hs(110),
+                target_display_time: hs(120),
+                reference_space_generation: ReferenceSpaceGeneration::new(1).unwrap(),
+                head,
+                controllers: [None, None],
+            },
+        };
+        assert_eq!(
+            sink.publish_latest(SessionId::new(1), latest, runtime),
+            TrackingSubmit::Accepted
+        );
+        let mut client = PoseV2Client::connect_timeout(&sock, Duration::from_secs(1)).unwrap();
+        let reply = client
+            .request_latest_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            reply.head.state,
+            PoseReplyState::Invalidated(InvalidationReason::UserAbsent)
         );
         let _ = service.shutdown();
     }

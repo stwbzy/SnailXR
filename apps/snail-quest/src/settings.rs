@@ -8,7 +8,7 @@
 //! The legacy lab file `files/snailxr_m6_endpoints.conf` keeps priority when
 //! present, with its strict format unchanged, so existing runbooks behave the
 //! same. It additionally accepts the `debug=` line described below. Menu
-//! preferences (`language=`, `menu_hold=`, `refresh=`, `desktop_*=`,
+//! preferences (`language=`, `stick_hold=`, `refresh=`, `desktop_*=`,
 //! `appearance=`, `watch=`, `watch_hand=`, `clock=`, `reduce_motion=`, `brightness=`,
 //! `space_drag=`, `sleep_*=`, `alarms=`) always come from
 //! `snailxr_settings.conf`, which is the file the menu writes.
@@ -19,7 +19,7 @@
 //! video=pcvr-avc-sbs           # synthetic | avc-fixture-sink | avc-native-sink | pcvr-avc-sbs
 //! optics=headset               # nominal | headset
 //! language=en                  # en | es
-//! menu_hold=3.0                # seconds B is held to open/close the menu, 2.0-5.0
+//! stick_hold=1.0               # seconds the right stick is held (clicked) to open/close the menu, 0.5-3.0
 //! autoconnect=on               # on | off: connect to server= at startup
 //! server_id=0123…cdef          # 32 hex digits: the PC's id from its beacon
 //! refresh=90                   # headset refresh rate in Hz (absent: runtime default)
@@ -167,6 +167,24 @@ impl Language {
     }
 }
 
+/// How the headset composes the PC's picture (NQ-1a). Everything is off by
+/// default: nothing changes until it is asked for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CompositorSettings {
+    pub stream_sized: bool,
+    /// Index into [`COMPOSITOR_FILTERS`].
+    pub filter: u8,
+    /// Index into [`PANEL_COLOR_SPACES`].
+    pub color_space: u8,
+    /// Dither the decoded picture's last 8-bit write.
+    pub dither: bool,
+}
+
+/// Names in the settings file, in the order of `CompositorFilter::ALL`.
+pub(crate) const COMPOSITOR_FILTERS: [&str; 3] = ["off", "supersampling", "sharpened"];
+/// Names in the settings file, in the order of `PanelColorSpace::ALL`.
+pub(crate) const PANEL_COLOR_SPACES: [&str; 4] = ["default", "rec709", "quest", "unmanaged"];
+
 /// Perceived brightness of the VR world, the desktop screen and the virtual
 /// keyboard (brightness plan): 20–100 % in 5 % steps, 100 % by default. The
 /// menu, the watch and the laser never dim, so it can always be raised again.
@@ -227,8 +245,9 @@ impl Brightness {
     }
 }
 
-/// Time right-controller B is held to open or close the menu (D6):
-/// 2.0–5.0 s in 0.1 s steps, 3.0 s by default.
+/// Time the right thumbstick is held (clicked in) to open or close the menu:
+/// 0.5–3.0 s in 0.1 s steps, 1.0 s by default. A click released within
+/// 250 ms is a tap (desktop mode), not a hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MenuHold {
     deciseconds: u8,
@@ -236,15 +255,15 @@ pub(crate) struct MenuHold {
 
 impl Default for MenuHold {
     fn default() -> Self {
-        Self { deciseconds: 30 }
+        Self { deciseconds: 10 }
     }
 }
 
 impl MenuHold {
-    pub(crate) const MIN_SECONDS: f32 = 2.0;
-    pub(crate) const MAX_SECONDS: f32 = 5.0;
+    pub(crate) const MIN_SECONDS: f32 = 0.5;
+    pub(crate) const MAX_SECONDS: f32 = 3.0;
 
-    /// Rounds to 0.1 s; `None` outside 2.0–5.0 s.
+    /// Rounds to 0.1 s; `None` outside 0.5–3.0 s.
     pub(crate) fn from_seconds(seconds: f32) -> Option<Self> {
         let deciseconds = (seconds * 10.0).round();
         (deciseconds.is_finite()
@@ -448,13 +467,23 @@ pub(crate) enum KeyboardLayout {
     #[default]
     En,
     Es,
+    Latam,
 }
 
 impl KeyboardLayout {
+    pub(crate) const fn host(self) -> snail_protocol::HostKeyboardLayout {
+        match self {
+            Self::En => snail_protocol::HostKeyboardLayout::Us,
+            Self::Es => snail_protocol::HostKeyboardLayout::Es,
+            Self::Latam => snail_protocol::HostKeyboardLayout::Latam,
+        }
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::Es => "es",
+            Self::Latam => "latam",
         }
     }
 
@@ -462,6 +491,7 @@ impl KeyboardLayout {
         match value {
             "en" => Some(Self::En),
             "es" => Some(Self::Es),
+            "latam" => Some(Self::Latam),
             _ => None,
         }
     }
@@ -469,7 +499,181 @@ impl KeyboardLayout {
     pub(crate) const fn toggled(self) -> Self {
         match self {
             Self::En => Self::Es,
-            Self::Es => Self::En,
+            Self::Es => Self::Latam,
+            Self::Latam => Self::En,
+        }
+    }
+}
+
+/// How the room is shown (`passthrough_mode=`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RoomMode {
+    /// All around, over the game.
+    #[default]
+    Mix,
+    /// Only on a rectangle.
+    Window,
+}
+
+impl RoomMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Mix, Self::Window];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mix => "mix",
+            Self::Window => "window",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == value)
+    }
+}
+
+/// The room through the cameras (`passthrough_*=`). Whether it shows is
+/// switched from the watch and not remembered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PassthroughSettings {
+    pub mode: RoomMode,
+    /// How much of the room shows in [`RoomMode::Mix`].
+    pub mix_percent: u8,
+    /// Width of the window; it is 16:10.
+    pub window_width_cm: u8,
+    /// From the eyes to the centre of the window.
+    pub window_distance_cm: u8,
+    /// Angle of the window above (positive) or below the eyes.
+    pub window_height_deg: i8,
+}
+
+impl PassthroughSettings {
+    pub(crate) const MIN_MIX: u8 = 10;
+    pub(crate) const MAX_MIX: u8 = 100;
+    pub(crate) const MIX_STEP: u8 = 5;
+    pub(crate) const MIN_WIDTH_CM: u8 = 20;
+    pub(crate) const MAX_WIDTH_CM: u8 = 150;
+    pub(crate) const MIN_DISTANCE_CM: u8 = 30;
+    pub(crate) const MAX_DISTANCE_CM: u8 = 200;
+    pub(crate) const MIN_HEIGHT_DEG: i8 = -60;
+    pub(crate) const MAX_HEIGHT_DEG: i8 = 30;
+    /// Step of the three window settings.
+    pub(crate) const WINDOW_STEP: u8 = 5;
+
+    fn parse_step(value: &str, min: i16, max: i16, step: u8) -> Option<i16> {
+        let step = i16::from(step);
+        value
+            .parse()
+            .ok()
+            .filter(|value| (min..=max).contains(value) && value % step == 0)
+    }
+
+    fn parse_mix(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            Self::MIN_MIX.into(),
+            Self::MAX_MIX.into(),
+            Self::MIX_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
+
+    fn parse_width(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            Self::MIN_WIDTH_CM.into(),
+            Self::MAX_WIDTH_CM.into(),
+            Self::WINDOW_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
+
+    fn parse_distance(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            Self::MIN_DISTANCE_CM.into(),
+            Self::MAX_DISTANCE_CM.into(),
+            Self::WINDOW_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
+
+    fn parse_height(value: &str) -> Option<i8> {
+        Self::parse_step(
+            value,
+            Self::MIN_HEIGHT_DEG.into(),
+            Self::MAX_HEIGHT_DEG.into(),
+            Self::WINDOW_STEP,
+        )
+        .and_then(|value| i8::try_from(value).ok())
+    }
+}
+
+impl Default for PassthroughSettings {
+    fn default() -> Self {
+        Self {
+            mode: RoomMode::Mix,
+            mix_percent: 25,
+            window_width_cm: 60,
+            window_distance_cm: 60,
+            window_height_deg: -30,
+        }
+    }
+}
+
+/// The scene of zen mode (`zen_scene=`): what surrounds the desktop screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ZenScene {
+    /// The stars of the capsule window, painted with the menu's brush strokes.
+    #[default]
+    PaintedSky,
+    /// A painted sunset sea with the ribbons of light of the PSP menu.
+    PaintedSea,
+    /// The user's own room, through the headset cameras (passthrough).
+    RealRoom,
+}
+
+impl ZenScene {
+    pub(crate) const ALL: [Self; 3] = [Self::PaintedSky, Self::PaintedSea, Self::RealRoom];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::PaintedSky => "cielo-pintado",
+            Self::PaintedSea => "mar-pintado",
+            Self::RealRoom => "cuarto-real",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scene| scene.name() == value)
+    }
+
+    /// The following scene, for the zen picker.
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::PaintedSky => Self::PaintedSea,
+            Self::PaintedSea => Self::RealRoom,
+            Self::RealRoom => Self::PaintedSky,
+        }
+    }
+
+    /// The scene is a picture the Quest paints (the room is not).
+    pub(crate) const fn is_painted(self) -> bool {
+        !matches!(self, Self::RealRoom)
+    }
+}
+
+/// Zen mode (plan `ZEN_MODE_PLAN.md`): local to the headset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ZenSettings {
+    pub scene: ZenScene,
+    /// A soft ambient sound while in zen (`zen_ambient=`), on by default.
+    pub ambient: bool,
+}
+
+impl Default for ZenSettings {
+    fn default() -> Self {
+        Self {
+            scene: ZenScene::default(),
+            ambient: true,
         }
     }
 }
@@ -623,6 +827,8 @@ pub(crate) struct QuestSettings {
     pub menu: MenuKind,
     /// Brightness of the VR world, desktop screen and keyboard.
     pub brightness: Brightness,
+    /// How the headset composes the PC's picture (NQ-1a).
+    pub compositor: CompositorSettings,
     /// Sleep mode and its alarms.
     pub sleep: SleepSettings,
     /// Hold Menu and move the left controller to drag the VR world (MB-2).
@@ -636,6 +842,10 @@ pub(crate) struct QuestSettings {
     pub vr_desktop_locked: bool,
     /// Virtual keyboard layout (`en` | `es`).
     pub keyboard_layout: KeyboardLayout,
+    /// Zen mode: scene and ambient sound.
+    pub zen: ZenSettings,
+    /// The room over the game.
+    pub passthrough: PassthroughSettings,
 }
 
 #[cfg(test)]
@@ -669,12 +879,15 @@ impl Default for QuestSettings {
             menu_haptics: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
+            compositor: CompositorSettings::default(),
             sleep: SleepSettings::default(),
             space_drag: false,
             vr_desktop_opacity: 100,
             vr_desktop_curved: false,
             vr_desktop_locked: false,
             keyboard_layout: KeyboardLayout::default(),
+            zen: ZenSettings::default(),
+            passthrough: PassthroughSettings::default(),
         }
     }
 }
@@ -827,6 +1040,10 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut menu_haptics = None;
     let mut menu = None;
     let mut brightness = None;
+    let mut stream_sized = None;
+    let mut compositor_filter = None;
+    let mut present_dither = None;
+    let mut panel_color_space = None;
     let mut sleep_brightness = None;
     let mut sleep_fps = None;
     let mut sleep_scale = None;
@@ -836,6 +1053,13 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut vr_desktop_curved = None;
     let mut vr_desktop_locked = None;
     let mut keyboard_layout = None;
+    let mut zen_scene = None;
+    let mut passthrough_mix = None;
+    let mut room_mode = None;
+    let mut window_width = None;
+    let mut window_distance = None;
+    let mut window_height = None;
+    let mut zen_ambient = None;
     for (index, raw) in input.lines().enumerate() {
         let line_number = index + 1;
         let line = strip_comment(raw).trim();
@@ -883,10 +1107,13 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value = Language::parse(value).ok_or_else(|| invalid("language"))?;
                 set_once(&mut language, "language", value)?;
             }
-            "menu_hold" => {
-                let value = MenuHold::parse(value).ok_or_else(|| invalid("menu_hold"))?;
-                set_once(&mut menu_hold, "menu_hold", value)?;
+            "stick_hold" => {
+                let value = MenuHold::parse(value).ok_or_else(|| invalid("stick_hold"))?;
+                set_once(&mut menu_hold, "stick_hold", value)?;
             }
+            // Legacy B-hold time (2–5 s): the menu now opens with the right
+            // stick, so the old value must not carry over.
+            "menu_hold" => {}
             "autoconnect" => {
                 let value = AutoConnect::parse(value).ok_or_else(|| invalid("autoconnect"))?;
                 set_once(&mut autoconnect, "autoconnect", value)?;
@@ -970,6 +1197,42 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                     KeyboardLayout::parse(value).ok_or_else(|| invalid("keyboard_layout"))?;
                 set_once(&mut keyboard_layout, "keyboard_layout", value)?;
             }
+            "passthrough_mix" => {
+                let value = PassthroughSettings::parse_mix(value)
+                    .ok_or_else(|| invalid("passthrough_mix"))?;
+                set_once(&mut passthrough_mix, "passthrough_mix", value)?;
+            }
+            "passthrough_mode" => {
+                let value = RoomMode::parse(value).ok_or_else(|| invalid("passthrough_mode"))?;
+                set_once(&mut room_mode, "passthrough_mode", value)?;
+            }
+            "passthrough_window_width" => {
+                let value = PassthroughSettings::parse_width(value)
+                    .ok_or_else(|| invalid("passthrough_window_width"))?;
+                set_once(&mut window_width, "passthrough_window_width", value)?;
+            }
+            "passthrough_window_distance" => {
+                let value = PassthroughSettings::parse_distance(value)
+                    .ok_or_else(|| invalid("passthrough_window_distance"))?;
+                set_once(&mut window_distance, "passthrough_window_distance", value)?;
+            }
+            "passthrough_window_height" => {
+                let value = PassthroughSettings::parse_height(value)
+                    .ok_or_else(|| invalid("passthrough_window_height"))?;
+                set_once(&mut window_height, "passthrough_window_height", value)?;
+            }
+            "zen_scene" => {
+                let value = ZenScene::parse(value).ok_or_else(|| invalid("zen_scene"))?;
+                set_once(&mut zen_scene, "zen_scene", value)?;
+            }
+            "zen_ambient" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("zen_ambient")),
+                };
+                set_once(&mut zen_ambient, "zen_ambient", value)?;
+            }
             "appearance" => {
                 let value = Appearance::from_key(value).ok_or_else(|| invalid("appearance"))?;
                 set_once(&mut appearance, "appearance", value)?;
@@ -985,6 +1248,36 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
             "brightness" => {
                 let value = Brightness::parse(value).ok_or_else(|| invalid("brightness"))?;
                 set_once(&mut brightness, "brightness", value)?;
+            }
+            "stream_sized_swapchain" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("stream_sized_swapchain")),
+                };
+                set_once(&mut stream_sized, "stream_sized_swapchain", value)?;
+            }
+            "present_dither" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("present_dither")),
+                };
+                set_once(&mut present_dither, "present_dither", value)?;
+            }
+            "compositor_filter" => {
+                let value = COMPOSITOR_FILTERS
+                    .iter()
+                    .position(|name| *name == value)
+                    .ok_or_else(|| invalid("compositor_filter"))?;
+                set_once(&mut compositor_filter, "compositor_filter", value as u8)?;
+            }
+            "panel_color_space" => {
+                let value = PANEL_COLOR_SPACES
+                    .iter()
+                    .position(|name| *name == value)
+                    .ok_or_else(|| invalid("panel_color_space"))?;
+                set_once(&mut panel_color_space, "panel_color_space", value as u8)?;
             }
             "sleep_brightness" => {
                 let value = SleepSettings::parse_brightness(value)
@@ -1081,6 +1374,12 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         menu_haptics: menu_haptics.unwrap_or(true),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
+        compositor: CompositorSettings {
+            stream_sized: stream_sized.unwrap_or(false),
+            filter: compositor_filter.unwrap_or(0),
+            color_space: panel_color_space.unwrap_or(0),
+            dither: present_dither.unwrap_or(false),
+        },
         sleep: {
             let defaults = SleepSettings::default();
             SleepSettings {
@@ -1095,6 +1394,23 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         vr_desktop_curved: vr_desktop_curved.unwrap_or(false),
         vr_desktop_locked: vr_desktop_locked.unwrap_or(false),
         keyboard_layout: keyboard_layout.unwrap_or_default(),
+        passthrough: {
+            let defaults = PassthroughSettings::default();
+            PassthroughSettings {
+                mode: room_mode.unwrap_or(defaults.mode),
+                mix_percent: passthrough_mix.unwrap_or(defaults.mix_percent),
+                window_width_cm: window_width.unwrap_or(defaults.window_width_cm),
+                window_distance_cm: window_distance.unwrap_or(defaults.window_distance_cm),
+                window_height_deg: window_height.unwrap_or(defaults.window_height_deg),
+            }
+        },
+        zen: {
+            let defaults = ZenSettings::default();
+            ZenSettings {
+                scene: zen_scene.unwrap_or(defaults.scene),
+                ambient: zen_ambient.unwrap_or(defaults.ambient),
+            }
+        },
     };
     // Reject unusable endpoints now rather than at worker start.
     parsed
@@ -1156,6 +1472,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             menu_haptics: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
+            compositor: CompositorSettings::default(),
             space_drag: false,
             ..QuestSettings::default()
         },
@@ -1181,7 +1498,7 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
         }
     }
     output.push_str(&format!(
-        "video={}\noptics={}\nlanguage={}\nmenu_hold={}\n",
+        "video={}\noptics={}\nlanguage={}\nstick_hold={}\n",
         settings.video.name(),
         settings.optics.name(),
         settings.language.code(),
@@ -1241,6 +1558,24 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
             settings.keyboard_layout.name()
         ));
     }
+    if settings.passthrough != PassthroughSettings::default() {
+        let room = settings.passthrough;
+        output.push_str(&format!(
+            "passthrough_mode={}\npassthrough_mix={}\npassthrough_window_width={}\n\
+             passthrough_window_distance={}\npassthrough_window_height={}\n",
+            room.mode.name(),
+            room.mix_percent,
+            room.window_width_cm,
+            room.window_distance_cm,
+            room.window_height_deg,
+        ));
+    }
+    if settings.zen.scene != ZenScene::default() {
+        output.push_str(&format!("zen_scene={}\n", settings.zen.scene.name()));
+    }
+    if !settings.zen.ambient {
+        output.push_str("zen_ambient=off\n");
+    }
     if settings.appearance != Appearance::default() {
         output.push_str(&format!("appearance={}\n", settings.appearance.key()));
     }
@@ -1252,6 +1587,23 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     }
     if settings.menu == MenuKind::Rocio {
         output.push_str("menu=rocio\n");
+    }
+    let compositor = settings.compositor;
+    if compositor.stream_sized {
+        output.push_str("stream_sized_swapchain=on\n");
+    }
+    if compositor.dither {
+        output.push_str("present_dither=on\n");
+    }
+    if compositor.filter != 0 {
+        if let Some(name) = COMPOSITOR_FILTERS.get(usize::from(compositor.filter)) {
+            output.push_str(&format!("compositor_filter={name}\n"));
+        }
+    }
+    if compositor.color_space != 0 {
+        if let Some(name) = PANEL_COLOR_SPACES.get(usize::from(compositor.color_space)) {
+            output.push_str(&format!("panel_color_space={name}\n"));
+        }
     }
     if settings.brightness != Brightness::default() {
         output.push_str(&format!("brightness={}\n", settings.brightness.percent));
@@ -1314,6 +1666,8 @@ pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, Settings
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
+            parsed.settings.compositor = preferences.settings.compositor;
+            parsed.settings.passthrough = preferences.settings.passthrough;
             parsed.settings.sleep = preferences.settings.sleep;
             parsed.settings.space_drag = preferences.settings.space_drag;
         }
@@ -1438,7 +1792,7 @@ mod tests {
         assert_eq!(parsed.settings.video, VideoProfile::PcvrAvcSbs);
         assert_eq!(parsed.settings.optics, Optics::Headset);
         assert_eq!(parsed.settings.language, Language::English);
-        assert_eq!(parsed.settings.menu_hold.seconds(), 3.0);
+        assert_eq!(parsed.settings.menu_hold.seconds(), 1.0);
         assert!(!parsed.settings.debug.probes);
         let config = parsed.settings.worker_config().unwrap().unwrap();
         assert!(config.pcvr_avc_sbs && config.avc_native_sink && config.headset_optics);
@@ -1515,9 +1869,9 @@ mod tests {
             ("version=1\nserver", "not key=value"),
             ("version=1\nvideo=hevc", "video="),
             ("version=1\nlanguage=fr", "language="),
-            ("version=1\nmenu_hold=1.5", "menu_hold="),
-            ("version=1\nmenu_hold=6", "menu_hold="),
-            ("version=1\nmenu_hold=NaN", "menu_hold="),
+            ("version=1\nstick_hold=0.4", "stick_hold="),
+            ("version=1\nstick_hold=6", "stick_hold="),
+            ("version=1\nstick_hold=NaN", "stick_hold="),
             (
                 "version=1\nserver=10.0.0.2\ncontrol=10.0.0.2:1",
                 "either server=",
@@ -1576,7 +1930,7 @@ mod tests {
                 video: VideoProfile::AvcFixtureSink,
                 optics: Optics::Nominal,
                 language: Language::Spanish,
-                menu_hold: MenuHold::from_seconds(4.5).unwrap(),
+                menu_hold: MenuHold::from_seconds(2.5).unwrap(),
                 debug: DebugFlags {
                     probes: true,
                     goo: true,
@@ -1612,6 +1966,23 @@ mod tests {
                 vr_desktop_curved: true,
                 vr_desktop_locked: true,
                 keyboard_layout: KeyboardLayout::Es,
+                passthrough: PassthroughSettings {
+                    mode: RoomMode::Window,
+                    mix_percent: 60,
+                    window_width_cm: 80,
+                    window_distance_cm: 45,
+                    window_height_deg: -50,
+                },
+                zen: ZenSettings {
+                    scene: ZenScene::PaintedSea,
+                    ambient: false,
+                },
+                compositor: CompositorSettings {
+                    stream_sized: true,
+                    filter: 2,
+                    color_space: 1,
+                    dither: true,
+                },
             },
             QuestSettings {
                 watch: WatchSettings {
@@ -1752,6 +2123,8 @@ mod tests {
             "vr_desktop_curved=maybe",
             "vr_desktop_locked=maybe",
             "keyboard_layout=fr",
+            "zen_scene=mirador",
+            "zen_ambient=maybe",
             "brightness=abc",
             "space_drag=maybe",
         ] {
@@ -1767,15 +2140,22 @@ mod tests {
     }
 
     #[test]
-    fn menu_hold_accepts_two_to_five_seconds_in_tenths() {
-        for (text, seconds) in [("2", 2.0), ("3.0", 3.0), ("4.46", 4.5), ("5", 5.0)] {
-            let parsed = parse_settings(&format!("version=1\nmenu_hold={text}")).unwrap();
+    fn stick_hold_accepts_half_to_three_seconds_in_tenths() {
+        for (text, seconds) in [("0.5", 0.5), ("1.0", 1.0), ("1.46", 1.5), ("3", 3.0)] {
+            let parsed = parse_settings(&format!("version=1\nstick_hold={text}")).unwrap();
             assert_eq!(parsed.settings.menu_hold.seconds(), seconds, "{text}");
         }
-        assert_eq!(MenuHold::default().nanos(), 3_000_000_000);
+        assert_eq!(MenuHold::default().nanos(), 1_000_000_000);
         assert_eq!(MenuHold::from_seconds(2.5).unwrap().name(), "2.5");
-        assert!(MenuHold::from_seconds(1.94).is_none());
+        assert!(MenuHold::from_seconds(0.44).is_none());
         assert!(MenuHold::from_seconds(f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn legacy_menu_hold_from_the_b_button_is_dropped_silently() {
+        let parsed = parse_settings("version=1\nmenu_hold=3.0\n").unwrap();
+        assert_eq!(parsed.settings.menu_hold, MenuHold::default());
+        assert_eq!(parsed.ignored_key_count, 0);
     }
 
     #[test]

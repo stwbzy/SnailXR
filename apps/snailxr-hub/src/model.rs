@@ -217,6 +217,10 @@ pub struct Model {
     pub report: Option<Report>,
     /// How starting with the session stands; `None` until read.
     pub autostart: Option<snail_hub_core::autostart::Status>,
+    /// How the OBS source stands; `None` until read.
+    pub obs: Option<snail_hub_core::obs_plugin::Status>,
+    /// Installing or removing it was asked and not answered yet.
+    pub obs_busy: bool,
     /// The administrator steps that would fix them.
     pub script: Option<Result<Prepared, String>>,
     /// They were asked for since the last checks.
@@ -255,6 +259,8 @@ impl Model {
             forget: None,
             report: None,
             autostart: None,
+            obs: None,
+            obs_busy: false,
             script: None,
             script_asked: false,
             reading_script: false,
@@ -332,6 +338,12 @@ impl Model {
             Update::Autostart(status) => {
                 let changed = self.autostart.as_ref() != Some(&*status);
                 self.autostart = Some(*status);
+                changed
+            }
+            Update::ObsPlugin(status) => {
+                let changed = self.obs.as_ref() != Some(&*status) || self.obs_busy;
+                self.obs = Some(*status);
+                self.obs_busy = false;
                 changed
             }
             Update::Script(script) => {

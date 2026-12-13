@@ -19,6 +19,7 @@ use std::io::Cursor;
 use std::time::Instant;
 
 use ash::vk;
+use snail_core::FoveationParams;
 use snail_ssw::{
     finish, temporal_qpel, Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape,
     MotionField, PlaneRef, Quat,
@@ -26,6 +27,7 @@ use snail_ssw::{
 
 use crate::device::{GpuDevice, GpuError};
 use crate::dmabuf::ImportedDmaBufImage;
+use crate::hsaa::HsaaMotionSeed;
 
 const MOTION_SPV: &[u8] = include_bytes!("../assets/ssw_motion.spv");
 const HALVE_SPV: &[u8] = include_bytes!("../assets/ssw_halve.spv");
@@ -38,6 +40,7 @@ const MODE_PASS: u32 = 4;
 const MODE_REFINE: u32 = 5;
 const MODE_CONFIDENCE: u32 = 6;
 const MODE_MEDIAN: u32 = 7;
+const MODE_SEED_HSAA: u32 = 8;
 const NO_SLOT: u32 = u32::MAX;
 
 /// Vector slots in the `vecs` buffer.
@@ -48,7 +51,9 @@ const SLOT_OUT: u32 = 5;
 const SLOTS: u32 = 6;
 
 /// Bytes of the `Params` storage buffer (std430, see the shader).
-const PARAMS_WORDS: usize = 28 + 2 * 28;
+const PARAMS_WORDS: usize = 28 + 2 * 32;
+/// Foveation of an eye whose pixels are linear: centre, then edge ratios.
+const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
 
 /// Where everything lives in the GPU buffers, from the frame geometry alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +178,7 @@ fn pack_params(
     intrinsics: &[EyeIntrinsics],
     rotation: [[f32; 3]; 3],
     current_slot: usize,
+    foveation: [[f32; 4]; 2],
 ) -> Vec<u32> {
     let mut w = Vec::with_capacity(PARAMS_WORDS);
     w.extend_from_slice(&layout.lw);
@@ -194,7 +200,7 @@ fn pack_params(
     let [t3, t2, t1] = config.confidence_residual;
     w.extend_from_slice(&[f(t3), f(t2), f(t1), 0]);
     w.extend_from_slice(&[f(config.sharp_detail), f(config.sharp_residual), 0, 0]);
-    for e in 0..2 {
+    for (e, fov) in foveation.iter().enumerate() {
         let k = intrinsics.get(e).copied().unwrap_or(intrinsics[0]);
         w.extend_from_slice(&[f(k.tan_left), f(k.tan_right), f(k.tan_up), f(k.tan_down)]);
         for row in rotation {
@@ -210,6 +216,7 @@ fn pack_params(
             layout.sums[e],
             0,
         ]);
+        w.extend_from_slice(&fov.map(f));
     }
     debug_assert_eq!(w.len(), PARAMS_WORDS);
     w
@@ -244,6 +251,38 @@ fn vector_schedule(levels: u32, passes: u32) -> (Vec<[u32; 6]>, u32) {
     (steps, dst)
 }
 
+/// Vector stages when `MODE_SEED_HSAA` populates `SLOT_WORK[0]` directly on
+/// level 0, skipping the L1..L3 pyramid and coarse exhaustive search.
+fn seeded_vector_schedule(passes: u32) -> (Vec<[u32; 6]>, u32) {
+    let mut steps = Vec::new();
+    let coarse = SLOT_WORK[0];
+    let mut current = coarse;
+    let free = |a: u32, b: u32| {
+        SLOT_WORK
+            .into_iter()
+            .find(|s| *s != a && *s != b)
+            .expect("three work slots")
+    };
+    for pass in 0..passes {
+        let dst = free(coarse, current);
+        steps.push([MODE_PASS, 0, pass, current, dst, coarse]);
+        current = dst;
+    }
+    let dst = free(current, current);
+    steps.push([MODE_REFINE, 0, 0, current, dst, NO_SLOT]);
+    (steps, dst)
+}
+
+fn quats_match(a: Quat, b: Quat) -> bool {
+    match (a.normalized(), b.normalized()) {
+        (Some(an), Some(bn)) => {
+            let dot = an.0[0] * bn.0[0] + an.0[1] * bn.0[1] + an.0[2] * bn.0[2] + an.0[3] * bn.0[3];
+            dot.abs() >= 1.0 - 1e-5
+        }
+        _ => false,
+    }
+}
+
 /// GPU timing of one estimate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMotionTiming {
@@ -258,6 +297,109 @@ pub(crate) struct Buffer {
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size: u64,
+}
+
+/// Host-visible buffer kept persistently mapped for zero-syscall per-frame
+/// parameter/staging updates and readback.
+pub(crate) struct MappedBuffer {
+    pub(crate) buffer: Buffer,
+    ptr: *mut u8,
+}
+
+// SAFETY: callers wait on GPU fences (`wait_pending` / `wait_fence`) before
+// reading, writing or dropping mapped memory on any host thread.
+unsafe impl Send for MappedBuffer {}
+unsafe impl Sync for MappedBuffer {}
+
+impl MappedBuffer {
+    pub(crate) const NULL: Self = Self {
+        buffer: Buffer {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 0,
+        },
+        ptr: std::ptr::null_mut(),
+    };
+
+    pub(crate) fn new(
+        gpu: &GpuDevice,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        preferred: &[vk::MemoryPropertyFlags],
+    ) -> Result<Self, GpuError> {
+        let buffer = create_buffer(gpu, size, usage, preferred)?;
+        let dev = &gpu.0.device;
+        // SAFETY: `buffer.memory` is host-visible and mapped once for `WHOLE_SIZE`;
+        // `destroy` unmaps before freeing memory.
+        let ptr = match unsafe {
+            dev.map_memory(
+                buffer.memory,
+                0,
+                vk::WHOLE_SIZE,
+                vk::MemoryMapFlags::empty(),
+            )
+        } {
+            Ok(ptr) => ptr.cast::<u8>(),
+            Err(error) => {
+                // SAFETY: handles were created above and no submission references them.
+                unsafe {
+                    dev.destroy_buffer(buffer.buffer, None);
+                    dev.free_memory(buffer.memory, None);
+                }
+                return Err(error.into());
+            }
+        };
+        Ok(Self { buffer, ptr })
+    }
+
+    #[inline]
+    pub(crate) fn vk_buffer(&self) -> vk::Buffer {
+        self.buffer.buffer
+    }
+
+    pub(crate) fn write_bytes(&self, bytes: &[u8]) -> Result<(), GpuError> {
+        if bytes.len() as u64 > self.buffer.size || self.ptr.is_null() {
+            return Err(GpuError::Invalid("GPU mapped buffer: write out of range"));
+        }
+        // SAFETY: host owns exclusive access between waited GPU submissions; `bytes.len() <= buffer.size`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, bytes.len());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_u32s(&self, words: &[u32]) -> Result<(), GpuError> {
+        // SAFETY: `u32` has no padding; slice spans `words.len() * 4` valid bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        self.write_bytes(bytes)
+    }
+
+    pub(crate) fn read_u32s(&self, count: usize) -> Result<Vec<u32>, GpuError> {
+        if count as u64 * 4 > self.buffer.size || self.ptr.is_null() {
+            return Err(GpuError::Invalid("GPU mapped buffer: read out of range"));
+        }
+        // SAFETY: coherent host-visible mapping, read after transfer->host barrier + fence wait.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), count).to_vec() })
+    }
+
+    pub(crate) fn destroy(&mut self, dev: &ash::Device) {
+        // SAFETY: callers ensure no pending submission references this buffer; null handles are no-ops.
+        unsafe {
+            if !self.ptr.is_null() && self.buffer.memory != vk::DeviceMemory::null() {
+                dev.unmap_memory(self.buffer.memory);
+                self.ptr = std::ptr::null_mut();
+            }
+            dev.destroy_buffer(self.buffer.buffer, None);
+            dev.free_memory(self.buffer.memory, None);
+        }
+        self.buffer = Buffer {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 0,
+        };
+    }
 }
 
 pub(crate) fn create_buffer(
@@ -337,13 +479,15 @@ pub struct GpuMotionEstimator {
     layout: Layout,
     config: EstimatorConfig,
     intrinsics: Vec<EyeIntrinsics>,
+    /// Warp of the frames pushed (foveated encoding).
+    foveation: Option<FoveationParams>,
     pix: Buffer,
     vecs: Buffer,
     blk: Buffer,
     sums: Buffer,
-    params: Buffer,
-    staging: Buffer,
-    readback: Buffer,
+    params: MappedBuffer,
+    staging: MappedBuffer,
+    readback: MappedBuffer,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -362,6 +506,8 @@ pub struct GpuMotionEstimator {
     /// Orientations of the previous and newest frames (`None` = no frame).
     previous_q: Option<Quat>,
     current_q: Option<Quat>,
+    /// True when bindings 5–6 currently reference external HSAA motion buffers.
+    seed_bound: bool,
     /// Submitted by `submit_sbs_luma`, not yet waited for.
     pending: Option<Pending>,
 }
@@ -397,13 +543,14 @@ impl GpuMotionEstimator {
             layout,
             config,
             intrinsics: eyes.to_vec(),
+            foveation: None,
             pix: null(),
             vecs: null(),
             blk: null(),
             sums: null(),
-            params: null(),
-            staging: null(),
-            readback: null(),
+            params: MappedBuffer::NULL,
+            staging: MappedBuffer::NULL,
+            readback: MappedBuffer::NULL,
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
@@ -420,6 +567,7 @@ impl GpuMotionEstimator {
             current_slot: 0,
             previous_q: None,
             current_q: None,
+            seed_bound: false,
             pending: None,
         };
         let l = &this.layout;
@@ -440,10 +588,10 @@ impl GpuMotionEstimator {
         this.vecs = create_buffer(gpu, sizes[1], storage | transfer, DEVICE)?;
         this.blk = create_buffer(gpu, sizes[2], storage | transfer, DEVICE)?;
         this.sums = create_buffer(gpu, sizes[3], storage | transfer, DEVICE)?;
-        this.params = create_buffer(gpu, sizes[4], storage, HOST)?;
-        this.staging = create_buffer(gpu, sizes[5], vk::BufferUsageFlags::TRANSFER_SRC, HOST)?;
+        this.params = MappedBuffer::new(gpu, sizes[4], storage, HOST)?;
+        this.staging = MappedBuffer::new(gpu, sizes[5], vk::BufferUsageFlags::TRANSFER_SRC, HOST)?;
         this.readback =
-            create_buffer(gpu, sizes[6], vk::BufferUsageFlags::TRANSFER_DST, HOST_READ)?;
+            MappedBuffer::new(gpu, sizes[6], vk::BufferUsageFlags::TRANSFER_DST, HOST_READ)?;
         this.init_pipelines()?;
         Ok(this)
     }
@@ -458,7 +606,15 @@ impl GpuMotionEstimator {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
-        let motion_bindings = [storage(0), storage(1), storage(2), storage(3), storage(4)];
+        let motion_bindings = [
+            storage(0),
+            storage(1),
+            storage(2),
+            storage(3),
+            storage(4),
+            storage(5),
+            storage(6),
+        ];
         let halve_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -501,7 +657,7 @@ impl GpuMotionEstimator {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(6),
+                    .descriptor_count(8),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(1),
@@ -520,15 +676,22 @@ impl GpuMotionEstimator {
             )?;
             self.set = sets[0];
             self.halve_set = sets[1];
-            let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
-                [&self.pix, &self.vecs, &self.blk, &self.sums, &self.params]
-                    .iter()
-                    .map(|b| {
-                        [vk::DescriptorBufferInfo::default()
-                            .buffer(b.buffer)
-                            .range(vk::WHOLE_SIZE)]
-                    })
-                    .collect();
+            let infos: Vec<[vk::DescriptorBufferInfo; 1]> = [
+                self.pix.buffer,
+                self.vecs.buffer,
+                self.blk.buffer,
+                self.sums.buffer,
+                self.params.vk_buffer(),
+                self.vecs.buffer,
+                self.vecs.buffer,
+            ]
+            .into_iter()
+            .map(|b| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(b)
+                    .range(vk::WHOLE_SIZE)]
+            })
+            .collect();
             let mut writes: Vec<vk::WriteDescriptorSet<'_>> = infos
                 .iter()
                 .enumerate()
@@ -580,6 +743,16 @@ impl GpuMotionEstimator {
         self.layout.shape
     }
 
+    /// Warp of the frames that follow (foveated encoding). Vectors stay in
+    /// encoded pixels; the rotation between frames is applied in linear ones.
+    /// A change drops the history, since the two warps do not compare.
+    pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
+        if self.foveation != foveation {
+            self.foveation = foveation;
+            self.reset();
+        }
+    }
+
     /// Forgets the previous frame (recentering, new stream revision): the
     /// next push only primes the estimator.
     pub fn reset(&mut self) {
@@ -614,7 +787,7 @@ impl GpuMotionEstimator {
                 }
             }
         }
-        self.write_host(&self.staging, &words)?;
+        self.staging.write_u32s(&words)?;
         let regions: Vec<vk::BufferCopy> = (0..planes.len())
             .map(|e| {
                 vk::BufferCopy::default()
@@ -624,7 +797,7 @@ impl GpuMotionEstimator {
             })
             .collect();
         let dev = &self.gpu.0.device;
-        let (pix, staging) = (self.pix.buffer, self.staging.buffer);
+        let (pix, staging) = (self.pix.buffer, self.staging.vk_buffer());
         self.submit(|cmd| {
             // SAFETY: recording into this estimator's command buffer.
             unsafe {
@@ -687,10 +860,30 @@ impl GpuMotionEstimator {
         orientation: Quat,
         temporal: Option<&MotionField>,
     ) -> Result<bool, GpuError> {
-        Self::check_r8(luma)?;
-        self.submit_sbs_view(luma.view, luma.width, luma.height, orientation, temporal)
+        self.submit_sbs_luma_seeded(luma, orientation, temporal, None)
     }
 
+    /// As [`Self::submit_sbs_luma`], optionally seeding level-0 3DRS passes from
+    /// HSAA's already-estimated motion buffers when both ran on the same pose pair.
+    pub fn submit_sbs_luma_seeded(
+        &mut self,
+        luma: &ImportedDmaBufImage,
+        orientation: Quat,
+        temporal: Option<&MotionField>,
+        hsaa_seed: Option<HsaaMotionSeed>,
+    ) -> Result<bool, GpuError> {
+        Self::check_r8(luma)?;
+        self.submit_sbs_view_seeded(
+            luma.view,
+            luma.width,
+            luma.height,
+            orientation,
+            temporal,
+            hsaa_seed,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn submit_sbs_view(
         &mut self,
         view: vk::ImageView,
@@ -699,11 +892,23 @@ impl GpuMotionEstimator {
         orientation: Quat,
         temporal: Option<&MotionField>,
     ) -> Result<bool, GpuError> {
+        self.submit_sbs_view_seeded(view, width, height, orientation, temporal, None)
+    }
+
+    pub(crate) fn submit_sbs_view_seeded(
+        &mut self,
+        view: vk::ImageView,
+        width: u32,
+        height: u32,
+        orientation: Quat,
+        temporal: Option<&MotionField>,
+        hsaa_seed: Option<HsaaMotionSeed>,
+    ) -> Result<bool, GpuError> {
         self.wait_pending()?;
         let halve = self.prepare_halve(view, width, height)?;
         let started = Instant::now();
         self.advance(halve.slot, orientation);
-        let estimate = match self.prepare_estimate(temporal) {
+        let estimate = match self.prepare_estimate(temporal, hsaa_seed) {
             Ok(estimate) => estimate,
             Err(error) => {
                 self.reset();
@@ -839,7 +1044,7 @@ impl GpuMotionEstimator {
     ) -> Result<Option<(Estimate, GpuMotionTiming)>, GpuError> {
         self.wait_pending()?;
         let started = Instant::now();
-        let Some(estimate) = self.prepare_estimate(temporal)? else {
+        let Some(estimate) = self.prepare_estimate(temporal, None)? else {
             return Ok(None);
         };
         let dev = &self.gpu.0.device;
@@ -857,11 +1062,65 @@ impl GpuMotionEstimator {
     fn prepare_estimate(
         &mut self,
         temporal: Option<&MotionField>,
+        hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<Option<EstimateRecord>, GpuError> {
         let (Some(previous_q), Some(current_q)) = (self.previous_q, self.current_q) else {
             return Ok(None);
         };
         let layout = &self.layout;
+        let scale = u32::from(self.config.plane_scale);
+        let matched_seed = hsaa_seed.filter(|seed| {
+            layout.eyes == 2
+                && seed.grid_w > 0
+                && seed.grid_h > 0
+                && seed.block_px > 0.0
+                && seed.output_size == (layout.lw[0] * scale, layout.lh[0] * scale)
+                && quats_match(seed.previous_q, previous_q)
+                && quats_match(seed.current_q, current_q)
+        });
+        if let Some(seed) = matched_seed {
+            let b0 = [vk::DescriptorBufferInfo::default()
+                .buffer(seed.buffers[0])
+                .range(vk::WHOLE_SIZE)];
+            let b1 = [vk::DescriptorBufferInfo::default()
+                .buffer(seed.buffers[1])
+                .range(vk::WHOLE_SIZE)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b0),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b1),
+            ];
+            // SAFETY: any previous submission was waited for (`wait_pending`), and the
+            // caller keeps `seed.buffers` alive until this submission is collected.
+            unsafe { self.gpu.0.device.update_descriptor_sets(&writes, &[]) };
+            self.seed_bound = true;
+        } else if self.seed_bound {
+            let dummy = [vk::DescriptorBufferInfo::default()
+                .buffer(self.vecs.buffer)
+                .range(vk::WHOLE_SIZE)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&dummy),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&dummy),
+            ];
+            // SAFETY: no submission is pending; rebinds internal placeholder buffers.
+            unsafe { self.gpu.0.device.update_descriptor_sets(&writes, &[]) };
+            self.seed_bound = false;
+        }
         let rotation = (previous_q.conjugate() * current_q).matrix();
         let intrinsics: Vec<EyeIntrinsics> = self
             .intrinsics
@@ -874,21 +1133,42 @@ impl GpuMotionEstimator {
             &intrinsics,
             rotation,
             self.current_slot,
+            self.foveation.map_or([LINEAR_FOV; 2], |warp| {
+                [false, true].map(|right| {
+                    let [cx, cy] = warp.center(right);
+                    [cx, cy, warp.edge_ratio[0], warp.edge_ratio[1]]
+                })
+            }),
         );
-        self.write_host(&self.params, &params)?;
+        self.params.write_u32s(&params)?;
         let temporal = temporal.filter(|t| t.shape() == layout.shape);
         if let Some(t) = temporal {
             let words: Vec<u32> = (0..layout.eyes as usize)
                 .flat_map(|e| temporal_qpel(t, e, &self.config))
                 .flat_map(|v| [v[0] as u32, v[1] as u32])
                 .collect();
-            self.write_host(&self.staging, &words)?;
+            self.staging.write_u32s(&words)?;
         }
-        let (steps, final_slot) = vector_schedule(layout.levels, u32::from(self.config.passes));
+        let (hsaa_seed, (steps, final_slot)) = if let Some(seed) = matched_seed {
+            (
+                Some(HsaaSeedRecord {
+                    grid_w: seed.grid_w,
+                    grid_h: seed.grid_h,
+                    block_px: seed.block_px,
+                }),
+                seeded_vector_schedule(u32::from(self.config.passes)),
+            )
+        } else {
+            (
+                None,
+                vector_schedule(layout.levels, u32::from(self.config.passes)),
+            )
+        };
         Ok(Some(EstimateRecord {
             steps,
             final_slot,
             has_temporal: temporal.is_some(),
+            hsaa_seed,
         }))
     }
 
@@ -907,8 +1187,8 @@ impl GpuMotionEstimator {
             self.vecs.buffer,
             self.blk.buffer,
             self.sums.buffer,
-            self.staging.buffer,
-            self.readback.buffer,
+            self.staging.vk_buffer(),
+            self.readback.vk_buffer(),
         );
         let timestamps = self.timestamps;
         let eyes = layout.eyes;
@@ -971,11 +1251,27 @@ impl GpuMotionEstimator {
                 [MODE_ROWSUM, 0, 0, none, none, none, none, eyes],
                 [1, layout.lh[0].div_ceil(8), eyes],
             );
-            for l in 1..layout.levels {
+            if let Some(seed) = rec.hsaa_seed {
                 dispatch(
-                    [MODE_DOWNSAMPLE, l, 0, none, none, none, none, eyes],
-                    pixels(l as usize),
+                    [
+                        MODE_SEED_HSAA,
+                        seed.grid_w,
+                        seed.grid_h,
+                        seed.block_px.to_bits(),
+                        SLOT_WORK[0],
+                        u32::from(self.config.plane_scale),
+                        none,
+                        eyes,
+                    ],
+                    blocks,
                 );
+            } else {
+                for l in 1..layout.levels {
+                    dispatch(
+                        [MODE_DOWNSAMPLE, l, 0, none, none, none, none, eyes],
+                        pixels(l as usize),
+                    );
+                }
             }
             for [mode, level, pass, src, dst, coarse] in &rec.steps {
                 dispatch(
@@ -1077,7 +1373,9 @@ impl GpuMotionEstimator {
     /// Reads back a completed estimate (`wall_ns` is set by the caller).
     fn read_estimate(&self) -> Result<(Estimate, GpuMotionTiming), GpuError> {
         let gpu_ns = self.read_timestamps();
-        let words = self.read_host(&self.readback)?;
+        let words = self
+            .readback
+            .read_u32s((self.readback.buffer.size / 4) as usize)?;
         let raws = unpack_results(&self.layout, &words);
         let estimate = finish(self.layout.shape, &self.config, &raws);
         Ok((estimate, GpuMotionTiming { gpu_ns, wall_ns: 0 }))
@@ -1103,37 +1401,6 @@ impl GpuMotionEstimator {
         let ticks = stamps[1].wrapping_sub(stamps[0]) & mask;
         let ns = ticks as f64 * f64::from(self.gpu.0.timestamp_period);
         (ns.is_finite() && ns >= 0.0).then_some(ns as u64)
-    }
-
-    fn write_host(&self, buffer: &Buffer, words: &[u32]) -> Result<(), GpuError> {
-        let bytes = std::mem::size_of_val(words) as u64;
-        if bytes > buffer.size {
-            return Err(GpuError::Invalid("SSW estimator: host write too large"));
-        }
-        let dev = &self.gpu.0.device;
-        // SAFETY: host-visible coherent memory, not in use by the GPU (every
-        // submission is waited for), mapped for exactly `bytes`.
-        unsafe {
-            let mapped =
-                dev.map_memory(buffer.memory, 0, bytes.max(4), vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(words.as_ptr(), mapped.cast::<u32>(), words.len());
-            dev.unmap_memory(buffer.memory);
-        }
-        Ok(())
-    }
-
-    fn read_host(&self, buffer: &Buffer) -> Result<Vec<u32>, GpuError> {
-        let dev = &self.gpu.0.device;
-        let len = (buffer.size / 4) as usize;
-        // SAFETY: as in `write_host`; the transfer was made host-visible by
-        // the final barrier and the fence wait.
-        unsafe {
-            let mapped =
-                dev.map_memory(buffer.memory, 0, buffer.size, vk::MemoryMapFlags::empty())?;
-            let words = std::slice::from_raw_parts(mapped.cast::<u32>(), len).to_vec();
-            dev.unmap_memory(buffer.memory);
-            Ok(words)
-        }
     }
 
     /// Records `record` into the command buffer, submits it and waits.
@@ -1204,11 +1471,20 @@ struct HalveRecord {
     groups: [u32; 3],
 }
 
+/// HSAA motion grid metadata needed to seed SSW on GPU.
+#[derive(Clone, Copy)]
+struct HsaaSeedRecord {
+    grid_w: u32,
+    grid_h: u32,
+    block_px: f32,
+}
+
 /// The stages of one estimate, with parameters already written.
 struct EstimateRecord {
     steps: Vec<[u32; 6]>,
     final_slot: u32,
     has_temporal: bool,
+    hsaa_seed: Option<HsaaSeedRecord>,
 }
 
 /// An uncollected streaming submission.
@@ -1332,19 +1608,14 @@ impl Drop for GpuMotionEstimator {
             dev.destroy_pipeline_layout(self.halve_pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
             dev.destroy_descriptor_set_layout(self.halve_set_layout, None);
-            for b in [
-                &self.pix,
-                &self.vecs,
-                &self.blk,
-                &self.sums,
-                &self.params,
-                &self.staging,
-                &self.readback,
-            ] {
+            for b in [&self.pix, &self.vecs, &self.blk, &self.sums] {
                 dev.destroy_buffer(b.buffer, None);
                 dev.free_memory(b.memory, None);
             }
         }
+        self.params.destroy(dev);
+        self.staging.destroy(dev);
+        self.readback.destroy(dev);
     }
 }
 
@@ -1394,12 +1665,14 @@ mod tests {
             EyeIntrinsics::symmetric(0.8, 64, 48),
         ];
         let m = Quat::IDENTITY.matrix();
-        let p = pack_params(&l, &config, &k, m, 1);
+        let p = pack_params(&l, &config, &k, m, 1, [LINEAR_FOV; 2]);
         assert_eq!(p.len(), PARAMS_WORDS);
         assert_eq!(&p[0..4], &l.lw);
         assert_eq!(p[8..12], [l.gw, l.gh, 8, 4]);
-        // eye[1].tan_lrud starts after the 28 header words and eye[0] (28).
-        assert_eq!(f32::from_bits(p[28 + 28 + 1]), 0.8);
+        // eye[1].tan_lrud starts after the 28 header words and eye[0] (32).
+        assert_eq!(f32::from_bits(p[28 + 32 + 1]), 0.8);
+        // The warp closes each eye; off is a ratio of 1.
+        assert_eq!(f32::from_bits(p[28 + 28 + 2]), 1.0);
         // eye[0].cur_off.x is the current raw slot; raw.x the previous one.
         assert_eq!(p[28 + 16], l.raw[0][1]);
         assert_eq!(p[28 + 24], l.raw[0][0]);
@@ -1632,6 +1905,59 @@ mod gpu_tests {
         let reference = estimate(&eyes, still, still, &config, None).unwrap();
         assert_close("1824x2048", &found, &reference);
         assert!(!found.scene_cut && found.field.confident_fraction() > 0.9);
+    }
+
+    /// On a foveated luma the rotation is removed in linear pixels, so a
+    /// head turn over a still scene leaves next to no motion behind.
+    #[test]
+    fn head_rotation_on_foveated_frames_leaves_no_motion() {
+        let Some(gpu) = gpu() else { return };
+        let (w, h) = (192usize, 160usize);
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        let turn = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.06)
+            * Quat::from_axis_angle([1.0, 0.0, 0.0], -0.03);
+        let foveation = FoveationParams {
+            center_left: [0.535, 0.48],
+            center_right: [0.465, 0.48],
+            edge_ratio: [0.42, 0.42],
+        };
+        let encode = |linear: &Plane| {
+            Plane::from_fn(w, h, |x, y| {
+                let at = foveation.unwarp(
+                    false,
+                    [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32],
+                );
+                linear
+                    .view()
+                    .sample(at[0] * w as f32, at[1] * h as f32)
+                    .round() as u8
+            })
+            .unwrap()
+        };
+        let previous = encode(&environment(k, Quat::IDENTITY));
+        let current = encode(&environment(k, turn));
+        // Mean vector length of the confident blocks, in wire units.
+        let residual = |warp: Option<FoveationParams>| {
+            let mut estimator = GpuMotionEstimator::new(&gpu, &[k], config()).unwrap();
+            estimator.set_foveation(warp);
+            estimator
+                .push_planes(&[previous.view()], Quat::IDENTITY)
+                .unwrap();
+            estimator.push_planes(&[current.view()], turn).unwrap();
+            let found = estimator.estimate(None).unwrap().unwrap().0.field;
+            let lengths: Vec<f32> = found
+                .vectors()
+                .iter()
+                .zip(found.confidence())
+                .filter(|(_, confidence)| **confidence > 0)
+                .map(|(v, _)| f32::from(v[0]).hypot(f32::from(v[1])))
+                .collect();
+            assert!(lengths.len() * 2 > found.vectors().len(), "few blocks");
+            lengths.iter().sum::<f32>() / lengths.len() as f32
+        };
+        let (aware, blind) = (residual(Some(foveation)), residual(None));
+        eprintln!("rotation left behind: {aware:.3} aware, {blind:.3} blind (wire units)");
+        assert!(aware < 0.5 && aware * 4.0 < blind, "{aware} vs {blind}");
     }
 
     #[test]

@@ -1,0 +1,21 @@
+[package]
+name = "snail-spout-obs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "«VRChat camera (SnailXR)» OBS source in Rust: reads spout.sock and draws the Spout camera. Linked into snailxr-source.so."
+
+[lib]
+# staticlib: linked into integrations/obs-snailxr's snailxr-source.so.
+# rlib: unit tests of the pure parts.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+snail-local-ipc = { path = "../snail-local-ipc" }
+snail-spout = { path = "../snail-spout" }
+
+[lints.rust]
+# The hand-written libobs FFI (src/obs.rs) and the OBS callbacks
+# (src/source.rs) need it; src/state.rs and src/texts.rs forbid it.
+unsafe_code = "allow"

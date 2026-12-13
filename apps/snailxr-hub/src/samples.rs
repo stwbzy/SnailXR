@@ -25,6 +25,7 @@ pub fn status(state: &str) -> DaemonStatus {
         outcome: None,
         desktop: None,
         video: None,
+        usb: None,
         warnings: Vec::new(),
         log_end: 0,
     }
@@ -130,6 +131,7 @@ pub fn settings(ssw: &str) -> Settings {
             item("bitrate_mbps", "65", Apply::Live),
             item("refresh_hz", "72", Apply::Stream),
             item("codec", "auto", Apply::Stream),
+            item("foveated_encoding", "off", Apply::Stream),
             item("abr", "on", Apply::Live),
             item("ssw_mode", ssw, Apply::Live),
             item("audio", "on", Apply::Live),
@@ -227,6 +229,30 @@ pub fn script() -> Prepared {
         one_liner: format!(
             "printf '%s  %s\\n' {sha256} {path} | sha256sum -c - >/dev/null && bash {path}"
         ),
+    }
+}
+
+/// The OBS source: native OBS found, `installed` or not yet.
+pub fn obs(installed: bool) -> snail_hub_core::obs_plugin::Status {
+    use snail_hub_core::obs_plugin::{Status, Target};
+    let file = "/home/user/.config/obs-studio/plugins/snailxr-source/bin/64bit/snailxr-source.so";
+    Status {
+        source: Some("/home/user/.local/share/snailxr/current/obs/snailxr-source.so".into()),
+        native: Target {
+            found: true,
+            installed,
+            current: installed,
+            file: file.into(),
+        },
+        flatpak: Target {
+            found: false,
+            installed: false,
+            current: false,
+            file: "/home/user/.var/app/com.obsproject.Studio/config/obs-studio/plugins/snailxr-source/bin/64bit/snailxr-source.so".into(),
+        },
+        flatpak_access: false,
+        obs_running: false,
+        camera: snail_hub_core::obs_plugin::Camera::default(),
     }
 }
 

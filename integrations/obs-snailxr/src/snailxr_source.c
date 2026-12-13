@@ -649,9 +649,17 @@ static struct obs_source_info snailxr_source_info = {
 	.icon_type = OBS_ICON_TYPE_GAME_CAPTURE,
 };
 
+#ifdef SNAILXR_SPOUT
+/* crates/snail-spout-obs: the «VRChat camera (SnailXR)» source, in Rust. */
+extern void snail_spout_register(void);
+#endif
+
 bool obs_module_load(void)
 {
 	obs_register_source(&snailxr_source_info);
 	blog(LOG_INFO, "[snailxr] SnailXR VR view source loaded");
+#ifdef SNAILXR_SPOUT
+	snail_spout_register();
+#endif
 	return true;
 }

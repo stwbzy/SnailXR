@@ -464,11 +464,17 @@ fn submit_texture_common(
         // SAFETY: `Submit_VulkanTextureWithArrayData` flag certifies handle points to `VRVulkanTextureArrayData_t`.
         let arr = unsafe { &*(tex.handle.cast::<VRVulkanTextureArrayData_t>()) };
         let layer = explicit_array_index.unwrap_or(arr.m_unArrayIndex);
-        state.submit_vulkan_eye(eEye, &arr.base, layer, bounds)
+        state.submit_vulkan_eye(eEye, &arr.base, layer, bounds, tex.eColorSpace)
     } else {
         // SAFETY: Vulkan texture handle points to `VRVulkanTextureData_t`.
         let vk_tex = unsafe { &*(tex.handle.cast::<VRVulkanTextureData_t>()) };
-        state.submit_vulkan_eye(eEye, vk_tex, explicit_array_index.unwrap_or(0), bounds)
+        state.submit_vulkan_eye(
+            eEye,
+            vk_tex,
+            explicit_array_index.unwrap_or(0),
+            bounds,
+            tex.eColorSpace,
+        )
     }
 }
 

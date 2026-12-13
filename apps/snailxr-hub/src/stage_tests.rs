@@ -221,6 +221,10 @@ fn every_option_asks_the_server_for_its_value() {
         assert_eq!(desk.click_at("codec", 0.375), set("codec", "hevc"));
         assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
         assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
+        assert_eq!(
+            desk.click_at("foveated_encoding", 0.625),
+            set("foveated_encoding", "balanced")
+        );
         assert_eq!(desk.click("abr"), set("abr", "off"));
         assert_eq!(desk.click("abr"), set("abr", "on"));
         assert_eq!(desk.click("audio"), set("audio", "off"));
@@ -230,9 +234,9 @@ fn every_option_asks_the_server_for_its_value() {
         assert_eq!(desk.click("background"), [Action::SaveSettings]);
         assert!(!desk.model.background_on_close);
         let asked = desk.click_at("bitrate", 0.99);
-        assert_eq!(asked, set("bitrate_mbps", "100"));
+        assert_eq!(asked, set("bitrate_mbps", "250"));
         let words = desk.look().words();
-        assert!(words.contains(&"100 Mbps".to_owned()), "{words:?}");
+        assert!(words.contains(&"250 Mbps".to_owned()), "{words:?}");
     }
 }
 
@@ -726,4 +730,46 @@ fn setup_steps_and_idle_degraded_fit_without_overlap_in_both_designs() {
             }
         }
     }
+}
+
+#[test]
+fn the_obs_plugin_is_installed_with_one_button_and_removed_with_another() {
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        desk.model.obs = Some(samples::obs(false));
+        desk.look();
+        assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
+        desk.model.obs = Some(samples::obs(true));
+        desk.look();
+        assert!(desk.stage.place("obs-install").is_none());
+        assert_eq!(desk.click("obs-remove"), [Action::ObsPlugin(false)]);
+    }
+}
+
+#[test]
+fn the_obs_plugin_is_not_offered_without_obs_or_without_a_plugin() {
+    for design in Design::ALL {
+        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
+        let mut status = samples::obs(false);
+        status.native.found = false;
+        desk.model.obs = Some(status.clone());
+        desk.look();
+        assert!(desk.stage.place("obs-install").is_none());
+        status.native.found = true;
+        status.source = None;
+        desk.model.obs = Some(status);
+        desk.look();
+        assert!(desk.stage.place("obs-install").is_none());
+        assert!(desk.stage.place("obs-remove").is_none());
+    }
+}
+
+#[test]
+fn an_older_obs_plugin_offers_an_update() {
+    let mut desk = Desk::new(Design::Rocio, Page::Pc, samples::playing(70.0, 2.0));
+    let mut status = samples::obs(true);
+    status.native.current = false;
+    desk.model.obs = Some(status);
+    desk.look();
+    assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
 }

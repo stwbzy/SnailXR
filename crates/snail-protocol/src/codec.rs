@@ -3,8 +3,8 @@
 use core::fmt;
 
 use snail_core::{
-    Capabilities, ClockDomain, ControllerId, FrameId, Pose, SessionId, StreamConfiguration,
-    TimestampNs,
+    Capabilities, ClockDomain, ControllerId, FoveationParams, FrameId, Pose, SessionId,
+    StreamConfiguration, TimestampNs, FOVEATION_CURVE_V1,
 };
 
 use crate::codec_v07;
@@ -18,6 +18,7 @@ use crate::codec_v15;
 use crate::codec_v16;
 use crate::codec_v17;
 use crate::codec_v18;
+use crate::codec_v21;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -31,11 +32,11 @@ use crate::types::{
     StreamProtocolConfiguration, StreamStopReason, TrackedPose, ViewLayout,
 };
 use crate::wire::{
-    MessageType, FLAG_REQUIRES_NEWER_MINOR, FRAME_METADATA_LEN, HEADER_LEN, INTERLEAVED_FEC_MINOR,
-    KNOWN_HEADER_FLAGS, MAX_CLIENT_NAME_BYTES, MAX_ENCODED_FRAME_BYTES, MAX_VIDEO_DATA_BYTES,
-    MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_SHARDS_PER_FRAME, MAX_VIDEO_SHARD_BYTES,
-    MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
-    VIDEO_SHARD_FIXED_PAYLOAD_LEN,
+    MessageType, FLAG_REQUIRES_NEWER_MINOR, FOVEATION_MINOR, FRAME_METADATA_LEN, HEADER_LEN,
+    INTERLEAVED_FEC_MINOR, KNOWN_HEADER_FLAGS, MAX_CLIENT_NAME_BYTES, MAX_ENCODED_FRAME_BYTES,
+    MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_SHARDS_PER_FRAME,
+    MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    SETTINGS_DESKTOP_MINOR, USER_PRESENCE_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
 
 const CAPABILITIES_LEN: usize = 36;
@@ -46,6 +47,8 @@ const CONTROLLER_LEN: usize = 76;
 const STREAM_CONFIGURATION_LEN: usize = 22;
 const STREAM_START_LEGACY_LEN: usize = 20 + STREAM_CONFIGURATION_LEN;
 const STREAM_CONTENT_LEN: usize = 1 + 4;
+/// Curve identifier plus both centres and the two ratios (`v0.20`).
+const STREAM_FOVEATION_LEN: usize = 1 + 6 * 4;
 const VIDEO_FIXED_PAYLOAD_LEN: usize = 4 + 4 + FRAME_METADATA_LEN + 2 + 2 + 4 + 4 + 2;
 const VIDEO_FEEDBACK_PAYLOAD_LEN: usize = 4 + 4 + TIMESTAMP_LEN + 8 + 8 + 8 + 4 + 4 + 8 + 8 + 4;
 const HAPTIC_FEEDBACK_PAYLOAD_LEN: usize = 4 + 2 + 8 + 4 + 4;
@@ -70,6 +73,9 @@ const fn message_requires_known_suffix(
 const fn pose_flags_valid_for_version(flags: PoseFlags, version: ProtocolVersion) -> bool {
     if version.minor < TRACKING_GENERATION_MINOR {
         return flags.bits() & !PoseFlags::LEGACY_KNOWN_BITS == 0;
+    }
+    if version.minor < USER_PRESENCE_MINOR && flags.contains(PoseFlags::USER_ABSENT) {
+        return false;
     }
 
     let position_tracked = flags.contains(PoseFlags::POSITION_TRACKED);
@@ -430,9 +436,20 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
                     return Err(EncodeError::InvalidField("stream_start.content"));
                 }
             }
+            let has_foveation = envelope.version.minor >= FOVEATION_MINOR;
+            if let Some(params) = message.foveation {
+                if !has_foveation
+                    || !params.is_valid()
+                    || message.content != StreamContent::Immersive
+                {
+                    return Err(EncodeError::InvalidField("stream_start.foveation"));
+                }
+            }
             (
                 MessageType::StreamStart,
-                STREAM_START_LEGACY_LEN + usize::from(has_content) * STREAM_CONTENT_LEN,
+                STREAM_START_LEGACY_LEN
+                    + usize::from(has_content) * STREAM_CONTENT_LEN
+                    + usize::from(has_foveation) * STREAM_FOVEATION_LEN,
             )
         }
         Message::StreamReady(message) => {
@@ -527,6 +544,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::HandTracking(_) => (
             MessageType::of(&envelope.message),
             codec_v18::payload_len(&envelope.message)?,
+        ),
+        Message::VideoNack(_) => (
+            MessageType::of(&envelope.message),
+            codec_v21::payload_len(&envelope.message)?,
         ),
     };
 
@@ -687,6 +708,9 @@ fn validate_controller(
     value: ControllerState,
     version: ProtocolVersion,
 ) -> Result<(), EncodeError> {
+    if value.tracked_pose.flags.contains(PoseFlags::USER_ABSENT) {
+        return Err(EncodeError::InvalidField("tracking.controller.flags"));
+    }
     validate_tracked_pose(value.tracked_pose, version, "tracking.controller.pose")?;
     if !in_unit_range(value.trigger) || !in_unit_range(value.grip) {
         return Err(EncodeError::InvalidField("tracking.controller.analog"));
@@ -1001,6 +1025,9 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
                 writer.write_u8(content);
                 writer.write_u32(source_id);
             }
+            if version.minor >= FOVEATION_MINOR {
+                write_foveation(writer, value.foveation);
+            }
         }
         Message::StreamReady(value) => {
             writer.write_u32(value.sequence.get());
@@ -1090,6 +1117,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
             codec_v17::write(writer, message)
         }
         Message::HandTracking(_) => codec_v18::write(writer, message),
+        Message::VideoNack(_) => codec_v21::write(writer, message),
     }
 }
 
@@ -1178,6 +1206,55 @@ fn write_tracking(writer: &mut Writer<'_>, value: &TrackingPacket, version: Prot
                 .reference_space_generation
                 .expect("v0.4 tracking generation was validated"),
         );
+    }
+}
+
+/// `v0.20` suffix of `StreamStart`: curve identifier (0 = none) and its six
+/// parameters, all zero when there is no warp.
+fn write_foveation(writer: &mut Writer<'_>, value: Option<FoveationParams>) {
+    let (curve, fields) = match value {
+        Some(p) => (
+            FOVEATION_CURVE_V1,
+            [
+                p.center_left[0],
+                p.center_left[1],
+                p.center_right[0],
+                p.center_right[1],
+                p.edge_ratio[0],
+                p.edge_ratio[1],
+            ],
+        ),
+        None => (0, [0.0; 6]),
+    };
+    writer.write_u8(curve);
+    for field in fields {
+        writer.write_f32(field);
+    }
+}
+
+fn read_foveation(reader: &mut Reader<'_>) -> Result<Option<FoveationParams>, DecodeError> {
+    const INVALID: DecodeError = DecodeError::InvalidField("stream_start.foveation");
+    let curve = reader.read_u8()?;
+    let mut fields = [0.0_f32; 6];
+    for field in &mut fields {
+        *field = reader.read_f32()?;
+    }
+    match curve {
+        0 if fields.iter().all(|f| f.to_bits() == 0) => Ok(None),
+        FOVEATION_CURVE_V1 => {
+            let [lx, ly, rx, ry, ratio_x, ratio_y] = fields;
+            let params = FoveationParams {
+                center_left: [lx, ly],
+                center_right: [rx, ry],
+                edge_ratio: [ratio_x, ratio_y],
+            };
+            if params.is_valid() {
+                Ok(Some(params))
+            } else {
+                Err(INVALID)
+            }
+        }
+        _ => Err(INVALID),
     }
 }
 
@@ -1324,6 +1401,14 @@ fn read_message<'a>(
             } else {
                 StreamContent::Immersive
             };
+            let foveation = if envelope_version.minor >= FOVEATION_MINOR {
+                read_foveation(reader)?
+            } else {
+                None
+            };
+            if foveation.is_some() && content != StreamContent::Immersive {
+                return Err(DecodeError::InvalidField("stream_start.foveation"));
+            }
             Ok(Message::StreamStart(StreamStart {
                 sequence,
                 stream_id,
@@ -1331,6 +1416,7 @@ fn read_message<'a>(
                 initial_frame_id,
                 configuration,
                 content,
+                foveation,
             }))
         }
         MessageType::StreamReady => {
@@ -1469,6 +1555,7 @@ fn read_message<'a>(
         | MessageType::TrackingStatus
         | MessageType::BodyProportions => codec_v17::read(reader, message_type),
         MessageType::HandTracking => codec_v18::read(reader),
+        MessageType::VideoNack => codec_v21::read(reader),
     }
 }
 
@@ -1631,6 +1718,9 @@ fn read_controller(
         grip: reader.read_f32()?,
         thumbstick: [reader.read_f32()?, reader.read_f32()?],
     };
+    if value.tracked_pose.flags.contains(PoseFlags::USER_ABSENT) {
+        return Err(DecodeError::InvalidField("tracking.controller.flags"));
+    }
     if !in_unit_range(value.trigger) || !in_unit_range(value.grip) {
         return Err(DecodeError::InvalidField("tracking.controller.analog"));
     }

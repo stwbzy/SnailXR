@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use snail_core::{touch_plus_buttons, ClockDomain, DurationNs, SessionId, TimestampNs};
 use snail_protocol::{
     capability_negotiated, decode_message, AudioDirection, CapabilityFlags, ClientTelemetry,
-    ClockSyncResponse, ControllerState, Heartbeat, Message, ProtocolVersion, Sequence,
+    ClockSyncResponse, ControllerState, Heartbeat, Message, PoseFlags, ProtocolVersion, Sequence,
     SswTelemetry, StreamId, TrackingPacket, VideoFeedback,
 };
 use snail_timing::{
@@ -228,8 +228,13 @@ pub struct TrackingReceiver {
     /// Newest `HandTracking` (`HAND_TRACKING_V1`), until the network thread consumes it.
     pending_hand_tracking: Option<snail_protocol::HandTrackingPacket>,
     last_hand_tracking_sequence: Option<Sequence>,
+    /// `VideoNack`s (`FAST_NACK_V1`) not yet answered, oldest first.
+    pending_video_nacks: VecDeque<snail_protocol::VideoNack>,
     report: SessionReport,
 }
+
+/// `VideoNack`s held between two passes of the network loop.
+const MAX_PENDING_NACKS: usize = 4;
 
 /// Fixed-capacity received uplink microphone frame (`MIC_V1`) avoiding per-packet heap allocations.
 #[derive(Clone, Copy, Debug)]
@@ -315,6 +320,7 @@ impl TrackingReceiver {
             pending_desktop_overlay: None,
             last_desktop_overlay_sequence: None,
             pending_hand_tracking: None,
+            pending_video_nacks: VecDeque::new(),
             last_hand_tracking_sequence: None,
             report,
         })
@@ -494,6 +500,20 @@ impl TrackingReceiver {
                 }
                 DatagramOutcome::Accepted(Channel::Telemetry)
             }
+            Message::VideoNack(nack)
+                if capability_negotiated(
+                    self.version,
+                    self.negotiated_features,
+                    CapabilityFlags::FAST_NACK_V1,
+                ) =>
+            {
+                // Only the newest requests can still arrive in time.
+                if self.pending_video_nacks.len() == MAX_PENDING_NACKS {
+                    self.pending_video_nacks.pop_front();
+                }
+                self.pending_video_nacks.push_back(nack);
+                DatagramOutcome::Accepted(Channel::Telemetry)
+            }
             _ => return Ok(self.reject()),
         };
 
@@ -587,6 +607,11 @@ impl TrackingReceiver {
     /// Consumes the newest validated `HandTrackingPacket` (`HAND_TRACKING_V1`), if any.
     pub fn take_hand_tracking(&mut self) -> Option<snail_protocol::HandTrackingPacket> {
         self.pending_hand_tracking.take()
+    }
+
+    /// Consumes the oldest unanswered `VideoNack` (`FAST_NACK_V1`), if any.
+    pub fn take_video_nack(&mut self) -> Option<snail_protocol::VideoNack> {
+        self.pending_video_nacks.pop_front()
     }
 
     pub const fn realtime_peer(&self) -> Option<SocketAddr> {
@@ -687,6 +712,13 @@ impl TrackingReceiver {
                 .iter_mut()
                 .flatten()
                 .for_each(|c| c.buttons &= !drag);
+        }
+        if !capability_negotiated(
+            self.version,
+            self.negotiated_features,
+            CapabilityFlags::USER_PRESENCE_V1,
+        ) {
+            packet.head.flags = packet.head.flags.without(PoseFlags::USER_ABSENT);
         }
 
         if let Some(previous) = self.last_tracking_sequence {
@@ -1089,6 +1121,51 @@ mod tests {
             ),
             wire
         );
+    }
+
+    #[test]
+    fn user_absent_flag_survives_only_with_the_negotiated_capability() {
+        let mut packet = tracking(1, 1_000, 1);
+        packet.head.flags = packet.head.flags.union(PoseFlags::USER_ABSENT);
+        let at = TimestampNs::new(ClockDomain::Pc, 10_000);
+        let base = CapabilityFlags::HEAD_POSE
+            .union(CapabilityFlags::PRIMARY_CONTROLLER_POSE)
+            .union(CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT);
+        let flags_for = |version: snail_protocol::ProtocolVersion, features: CapabilityFlags| {
+            let mut msg_bytes = [0_u8; HEADER_LEN + MAX_TRACKING_PAYLOAD_BYTES];
+            let written = encode_message(
+                &Envelope {
+                    version,
+                    session_id: SESSION,
+                    message: Message::Tracking(packet),
+                },
+                &mut msg_bytes,
+            )
+            .expect("test message encodes");
+            let mut rx = TrackingReceiver::new_negotiated(
+                ReceiverConfig::m6(),
+                version,
+                SESSION,
+                Ipv4Addr::LOCALHOST.into(),
+                features,
+            )
+            .unwrap();
+            assert_eq!(
+                rx.receive_datagram(peer(4000), &msg_bytes[..written], at)
+                    .unwrap(),
+                DatagramOutcome::Accepted(snail_transport::Channel::Tracking)
+            );
+            rx.latest().unwrap().packet.head.flags
+        };
+        assert!(
+            !flags_for(snail_protocol::ProtocolVersion::new(0, 19), base)
+                .contains(PoseFlags::USER_ABSENT)
+        );
+        assert!(flags_for(
+            snail_protocol::ProtocolVersion::new(0, 19),
+            base.union(CapabilityFlags::USER_PRESENCE_V1),
+        )
+        .contains(PoseFlags::USER_ABSENT));
     }
 
     #[test]

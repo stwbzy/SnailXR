@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod alarm;
+pub mod ambient;
 pub mod android;
 pub mod dsp;
 pub mod jitter;
@@ -8,6 +9,7 @@ pub mod jitter;
 pub mod linux;
 
 pub use alarm::{chime, AlarmPlayer, CHIME_SECONDS};
+pub use ambient::{ambient_sample, AmbientKind, AmbientPlayer, LOOP_SECONDS};
 pub use android::QuestAudioRuntime;
 pub use dsp::{
     apply_gain_le_bytes_in_place, apply_gain_pcm16_in_place, decode_pcm16_le, encode_pcm16_le,

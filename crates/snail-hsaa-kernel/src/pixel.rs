@@ -2,9 +2,9 @@
 
 use crate::geometry::Projection;
 use crate::motion::{motion_at, MotionBlocks, MotionSample};
-use crate::sample::{history_sample, observe_directed, History, Texels};
+use crate::sample::{history_sample_adaptive, observe_directed, observe_native, History, Texels};
 use crate::vec::{from_perceptual, rgb_to_ycocg, to_perceptual, ycocg_to_rgb, V2, V3};
-use crate::{half, Math};
+use crate::Math;
 
 /// Everything one frame of one eye needs, as plain 4-byte fields so the same
 /// struct is the GPU's parameter buffer (std430 layout without padding).
@@ -18,7 +18,7 @@ pub struct Params {
     pub output_width: u32,
     pub output_height: u32,
     /// [`Params::HAS_HISTORY`] | [`Params::HAS_MOTION`] | [`Params::LINEAR_INPUT`]
-    /// | [`Params::TIGHT_2X2`] | [`Params::EDGE_DIRECTED`].
+    /// | [`Params::TIGHT_2X2`] | [`Params::EDGE_DIRECTED`] | [`Params::NATIVE_1TO1`].
     pub flags: u32,
     /// `1 / R²` of the sample-closeness bump, in render pixels.
     pub inv_radius2: f32,
@@ -61,6 +61,9 @@ impl Params {
     /// Blend diagonal edges in `observe_directed` toward edge-tangent
     /// interpolation inside the 2×2 cell to soften low-scale stairstepping.
     pub const EDGE_DIRECTED: u32 = 16;
+    /// `to_render` maps output `(x, y)` 1:1 without rotation or jitter; read
+    /// only the 3×3 window with [`observe_native`].
+    pub const NATIVE_1TO1: u32 = 32;
 }
 
 /// Result for one output pixel.
@@ -123,25 +126,28 @@ pub fn reconstruct<M: Math, R: Texels, H: History, B: MotionBlocks>(
 ) -> Pixel {
     let px = x as f32 + 0.5;
     let py = y as f32 + 0.5;
-    let r = p.to_render.map(px, py);
-    if !r.valid {
-        return Pixel::default();
-    }
-    let rx = r.x;
-    let ry = r.y;
     let linear = p.flags & Params::LINEAR_INPUT != 0;
 
-    // 1. Render samples around p: the 3×3 statistics and the interpolated
-    // render, from one read of the 4×4 window.
-    let obs = observe_directed::<M, R>(
-        render,
-        rx,
-        ry,
-        p.inv_radius2,
-        p.flags & Params::EDGE_DIRECTED != 0,
-    );
+    // 1. Render samples around p: use the 3×3 native fast path when 1:1
+    // unjittered, otherwise map through `to_render` and read the 4×4 window.
+    let obs = if p.flags & Params::NATIVE_1TO1 != 0 {
+        observe_native(render, x, y, p.inv_radius2)
+    } else {
+        let r = p.to_render.map(px, py);
+        if !r.valid {
+            return Pixel::default();
+        }
+        observe_directed::<M, R>(
+            render,
+            r.x,
+            r.y,
+            p.inv_radius2,
+            p.flags & Params::EDGE_DIRECTED != 0,
+        )
+    };
     let mean = obs.sum * (1.0 / 9.0);
     let var = (obs.sum2 * (1.0 / 9.0) - mean.mul_v(mean)).max(V3::ZERO);
+    let low_contrast = var.x < 0.000225 && (var.y + var.z) < 0.000225;
     let dev =
         V3::new(M::sqrt(var.x), M::sqrt(var.y), M::sqrt(var.z)).max(V3::splat(p.min_deviation));
     // This frame's observation at p is always the interpolated render (it
@@ -186,7 +192,7 @@ pub fn reconstruct<M: Math, R: Texels, H: History, B: MotionBlocks>(
             } else {
                 1.0
             };
-            let prev = history_sample::<M, H>(history, h.x, h.y);
+            let prev = history_sample_adaptive::<M, H>(history, h.x, h.y, low_contrast);
             let w_prev = prev.weight;
             let c_prev = rgb_to_ycocg(prev.color);
             let own = rgb_to_ycocg(obs.color);
@@ -214,40 +220,46 @@ pub fn reconstruct<M: Math, R: Texels, H: History, B: MotionBlocks>(
             } else {
                 rectified_rgb
             };
-            let (prev_p, hist_p) = if linear {
-                (
-                    to_perceptual::<M>(prev.color),
-                    to_perceptual::<M>(clamped_rgb),
-                )
+            let (decayed_w, hist_p) = if is_static {
+                let hp = if linear {
+                    to_perceptual::<M>(clamped_rgb)
+                } else {
+                    clamped_rgb
+                };
+                (w_prev, hp)
             } else {
-                (prev.color, clamped_rgb)
-            };
-            let y_jump = (0.25 * (prev_p.x - obs_p.x)
-                + 0.5 * (prev_p.y - obs_p.y)
-                + 0.25 * (prev_p.z - obs_p.z))
-                .abs();
-            let c_jump = (prev_p.x - obs_p.x)
-                .abs()
-                .max((prev_p.y - obs_p.y).abs())
-                .max((prev_p.z - obs_p.z).abs());
-            let jump = y_jump.max(c_jump * 0.75);
-            let clip_excess = if is_static {
-                0.0
-            } else {
-                (ratio - p.clip_reset_ratio).max(0.0)
-            };
-            let react_excess = if is_static {
-                0.0
-            } else {
-                (jump - 0.08).max(0.0)
-            };
-            let decay = clip_excess * p.clip_weight_falloff + react_excess * p.luma_reactivity;
-            let decayed_w = if decay > 0.0 {
-                let keep = M::exp(-decay);
-                let floor_w = p.min_clipped_weight.min(w_prev);
-                (w_prev * keep).max(floor_w)
-            } else {
-                w_prev
+                let prev_p = if linear {
+                    to_perceptual::<M>(prev.color)
+                } else {
+                    prev.color
+                };
+                let hist_p = if flags & Pixel::CLIPPED == 0 {
+                    prev_p
+                } else if linear {
+                    to_perceptual::<M>(clamped_rgb)
+                } else {
+                    clamped_rgb
+                };
+                let y_jump = (0.25 * (prev_p.x - obs_p.x)
+                    + 0.5 * (prev_p.y - obs_p.y)
+                    + 0.25 * (prev_p.z - obs_p.z))
+                    .abs();
+                let c_jump = (prev_p.x - obs_p.x)
+                    .abs()
+                    .max((prev_p.y - obs_p.y).abs())
+                    .max((prev_p.z - obs_p.z).abs());
+                let jump = y_jump.max(c_jump * 0.75);
+                let clip_excess = (ratio - p.clip_reset_ratio).max(0.0);
+                let react_excess = (jump - 0.08).max(0.0);
+                let decay = clip_excess * p.clip_weight_falloff + react_excess * p.luma_reactivity;
+                let decayed_w = if decay > 0.0 {
+                    let keep = M::exp(-decay);
+                    let floor_w = p.min_clipped_weight.min(w_prev);
+                    (w_prev * keep).max(floor_w)
+                } else {
+                    w_prev
+                };
+                (decayed_w, hist_p)
             };
             hist_w = decayed_w * motion_trust;
             hist_c = hist_p;
@@ -278,8 +290,12 @@ pub fn reconstruct<M: Math, R: Texels, H: History, B: MotionBlocks>(
         blended
     };
     Pixel {
-        color: V3::new(half(color.x), half(color.y), half(color.z)),
-        weight: half(total.min(p.max_history_weight)),
+        color: V3::new(
+            M::quantize_half(color.x),
+            M::quantize_half(color.y),
+            M::quantize_half(color.z),
+        ),
+        weight: M::quantize_half(total.min(p.max_history_weight)),
         flags,
     }
 }

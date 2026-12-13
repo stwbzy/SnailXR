@@ -11,7 +11,8 @@
 //! | 16 | 1 | `calibrated` (0/1) |
 //! | 17 | 1 | `count` (0..=8 valid entries, at the front) |
 //! | 18 | 1 | `posture` (0 unknown, 1 standing, 2 crouching, 3 sitting, 4 lying) |
-//! | 19 | 5 | reserved, zero |
+//! | 19 | 1 | reserved, zero |
+//! | 20 | 4 | `world_y_offset_m` (`f32`, little-endian, vertical world shift) |
 //! | 24 | 8 × 64 | tracker entries |
 //!
 //! Tracker entry (64 B): `role u8`, `flags u8`, reserved `u16`, pose as 13
@@ -106,6 +107,7 @@ pub struct BodySnapshot {
     /// 0 unknown, 1 standing, 2 crouching, 3 sitting, 4 lying.
     pub posture: u8,
     pub count: u8,
+    pub world_y_offset_m: f32,
     pub trackers: [BodyTrackerState; MAX_BODY_TRACKERS],
 }
 
@@ -117,6 +119,7 @@ impl BodySnapshot {
         calibrated: false,
         posture: 0,
         count: 0,
+        world_y_offset_m: 0.0,
         trackers: [BodyTrackerState::EMPTY; MAX_BODY_TRACKERS],
     };
 
@@ -129,11 +132,14 @@ impl BodySnapshot {
         self.trackers().iter().find(|t| t.role == role)
     }
 
-    /// Valid counts and postures, well-formed entries with unique roles, and
-    /// zeroed unused entries.
+    /// Valid counts, finite bounded world Y offset, and well-formed entries.
     pub fn is_well_formed(&self) -> bool {
         let count = usize::from(self.count);
-        if count > MAX_BODY_TRACKERS || self.posture > 4 {
+        if count > MAX_BODY_TRACKERS
+            || self.posture > 4
+            || !self.world_y_offset_m.is_finite()
+            || self.world_y_offset_m.abs() > 10.0
+        {
             return false;
         }
         let used = &self.trackers[..count];
@@ -163,6 +169,7 @@ pub(crate) fn encode_body(dst: &mut [u8], body: &BodySnapshot) {
     dst[16] = u8::from(body.calibrated);
     dst[17] = body.count;
     dst[18] = body.posture;
+    put_u32(dst, 20, body.world_y_offset_m.to_bits());
     for (i, t) in body.trackers().iter().enumerate() {
         let e = &mut dst[BODY_HEADER_LEN + i * BODY_TRACKER_WIRE_LEN..][..BODY_TRACKER_WIRE_LEN];
         e[0] = t.role;
@@ -173,7 +180,7 @@ pub(crate) fn encode_body(dst: &mut [u8], body: &BodySnapshot) {
 }
 
 pub(crate) fn decode_body(src: &[u8]) -> io::Result<BodySnapshot> {
-    if src.len() != BODY_BLOCK_LEN || src[16] > 1 || !is_zero(&src[19..BODY_HEADER_LEN]) {
+    if src.len() != BODY_BLOCK_LEN || src[16] > 1 || src[19] != 0 {
         return Err(invalid_data("invalid body block header"));
     }
     let mut body = BodySnapshot {
@@ -183,6 +190,7 @@ pub(crate) fn decode_body(src: &[u8]) -> io::Result<BodySnapshot> {
         calibrated: src[16] == 1,
         count: src[17],
         posture: src[18],
+        world_y_offset_m: f32::from_bits(get_u32(src, 20)),
         ..BodySnapshot::EMPTY
     };
     if usize::from(body.count) > MAX_BODY_TRACKERS {
@@ -257,7 +265,8 @@ mod tests {
     #[test]
     fn body_block_round_trips() {
         for count in [0, 3, 6, 8] {
-            let body = sample_body(count);
+            let mut body = sample_body(count);
+            body.world_y_offset_m = if count > 0 { -0.53 } else { 0.0 };
             assert!(body.is_well_formed());
             let mut bytes = [0xAA_u8; BODY_BLOCK_LEN];
             encode_body(&mut bytes, &body);
@@ -282,7 +291,20 @@ mod tests {
         assert!(tamper(16, 2).is_err(), "calibrated must be 0/1");
         assert!(tamper(17, 9).is_err(), "count > 8");
         assert!(tamper(18, 5).is_err(), "unknown posture");
-        assert!(tamper(20, 1).is_err(), "header reserved");
+        assert!(tamper(19, 1).is_err(), "header reserved");
+        let mut bad_buf = [0_u8; BODY_BLOCK_LEN];
+        let mut bad_offset = body;
+        bad_offset.world_y_offset_m = f32::NAN;
+        assert!(!bad_offset.is_well_formed());
+        encode_body(&mut bad_buf, &bad_offset);
+        assert!(decode_body(&bad_buf).is_err(), "NaN world_y_offset_m");
+        bad_offset.world_y_offset_m = 15.0;
+        assert!(!bad_offset.is_well_formed());
+        encode_body(&mut bad_buf, &bad_offset);
+        assert!(
+            decode_body(&bad_buf).is_err(),
+            "out-of-range world_y_offset_m"
+        );
         assert!(tamper(BODY_HEADER_LEN, 0).is_err(), "role 0");
         assert!(tamper(BODY_HEADER_LEN + 1, 0).is_err(), "VALID missing");
         assert!(tamper(BODY_HEADER_LEN + 1, 0x80).is_err(), "unknown flag");

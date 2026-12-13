@@ -388,7 +388,7 @@ pub(crate) fn layout(content: &TrackingContent) -> Vec<(Rect, TrackingControl)> 
     let mut out = vec![(FOLD, C::Fold)];
     match content.page {
         TrackingPage::Home => {
-            for (i, chip) in chips(SOURCE_ROW, 3, CHIPS_X).enumerate() {
+            for (i, chip) in chips(SOURCE_ROW, 4, 136.0).enumerate() {
                 out.push((chip, C::Source(i as u8)));
             }
             out.push((AUTO_ROW, C::AutoReal));
@@ -810,8 +810,9 @@ fn paint_home(p: &mut Painter<'_>, content: &TrackingContent) {
         p.text(TextId::TrackingOff),
         p.text(TextId::TrackingEstimated),
         p.text(TextId::TrackingSlimeVr),
+        p.text(TextId::TrackingStandable),
     ];
-    for (i, chip) in chips(SOURCE_ROW, 3, CHIPS_X).enumerate() {
+    for (i, chip) in chips(SOURCE_ROW, 4, 136.0).enumerate() {
         p.chip(
             chip,
             names[i],
@@ -836,6 +837,10 @@ fn paint_home(p: &mut Painter<'_>, content: &TrackingContent) {
     match content.source {
         1 => paint_estimated(p, content),
         2 => paint_slimevr(p, content),
+        3 => {
+            let hint = p.text(TextId::TrackingStandableHint);
+            p.label(hint, PAD, 212.0, 17.0, Weight::Medium, theme.text_dim);
+        }
         _ => {
             let hint = p.text(TextId::TrackingOffHint);
             p.label(hint, PAD, 212.0, 17.0, Weight::Medium, theme.text_dim);
@@ -1185,6 +1190,7 @@ mod tests {
             (TrackingPage::Home, 0, 1),
             (TrackingPage::Home, 1, 1),
             (TrackingPage::Home, 2, 1),
+            (TrackingPage::Home, 3, 1),
             (TrackingPage::Proportions, 1, 3),
             (TrackingPage::Proportions, 2, 4),
         ] {
@@ -1245,7 +1251,7 @@ mod tests {
         ));
         for language in [Language::Spanish, Language::English] {
             for page in [TrackingPage::Home, TrackingPage::Proportions] {
-                for source in 0..3 {
+                for source in 0..4 {
                     content.language = language;
                     content.page = page;
                     content.source = source;

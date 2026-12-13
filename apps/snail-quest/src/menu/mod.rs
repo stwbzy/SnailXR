@@ -21,6 +21,7 @@ mod battery;
 mod click_hold;
 mod clock;
 mod desktop_toolbar;
+mod finger_touch;
 mod gate;
 mod geometry;
 mod goo_demo;
@@ -33,6 +34,7 @@ mod model;
 mod pointer;
 mod render;
 mod rocio;
+mod room_mix;
 mod screen;
 mod side;
 mod side_face;
@@ -43,13 +45,16 @@ mod tracking;
 mod tracking_face;
 mod watch;
 mod watch_face;
+mod zen;
+mod zen_art;
 
 use std::sync::Arc;
 
 use snail_core::{touch_plus_buttons, ControllerId, HapticPulse, ReferenceSpaceGeneration};
 use snail_openxr_client::{
     DesktopShape, DisplayRefresh, GooLayerSpec, GooQuad, GooUniforms, OverlayClient,
-    OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad, RigidPose,
+    OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad,
+    PassthroughRequest, RigidPose, SkyRequest,
 };
 use snail_protocol::PointerButtonId;
 use snail_ui::{Appearance, Canvas, Color, Point, PointerInput, Rect};
@@ -105,13 +110,19 @@ const BEAM_2: usize = 6;
 const CURSOR_2: usize = 7;
 const TOOLBAR: usize = 8;
 const TOAST: usize = 9;
+/// The zen-mode bubble beside the desktop screen (desktop mode only).
+const ZEN_BUBBLE: usize = 10;
 /// The strokes behind the «Arpa» menu, in the order of `snail_ui::Stroke::ALL`.
-const STROKES: usize = 10;
+const STROKES: usize = 11;
+/// Volume of the zen ambient sound; it stays under a game's voices.
+const ZEN_AMBIENT_VOLUME_PERCENT: u8 = 35;
 
 /// «Gota» layers: the Rocío menu, the watch, the «Streamers» bubble, then
 /// the retractable desktop toolbar (or the `debug=goo` demo when enabled).
 /// Left Menu (≡) button bit: owned by the overlay while it is supported.
 const MENU: u16 = touch_plus_buttons::MENU as u16;
+const BUTTON_B: u16 = touch_plus_buttons::B as u16;
+const STICK_CLICK: u16 = touch_plus_buttons::THUMBSTICK_CLICK as u16;
 const GOO_MENU: usize = 0;
 const GOO_WATCH: usize = 1;
 const GOO_SIDE: usize = 2;
@@ -119,6 +130,8 @@ const GOO_TOOLBAR: usize = 3;
 const GOO_DEMO: usize = 3;
 /// Automatically collapse Menú B back to Watch B after this many seconds without laser aim.
 const WATCH_MENU_IDLE_CLOSE_S: f64 = 3.0;
+/// The same for the menu floating free of a bare wrist.
+const WATCH_FLOAT_IDLE_CLOSE_S: f64 = 8.0;
 /// Right-stick flick that steps through the drops, and its re-arm.
 const STICK_STEP: f32 = 0.7;
 const STICK_REARM: f32 = 0.3;
@@ -176,12 +189,50 @@ struct VrDesktopGrab {
     aim_to_screen_orient: [f32; 4],
     /// Snapshot of free 3D orientation mode when this grab began.
     free_rotate: bool,
+    /// Grabbed by a bare hand (thumb to little finger): it only carries the
+    /// screen, it never resizes, rolls or pushes it away.
+    optical: bool,
+}
+
+/// The saved choices as the XR loop takes them.
+fn compositor_prefs(
+    settings: crate::settings::CompositorSettings,
+) -> snail_openxr_client::CompositorPrefs {
+    use snail_openxr_client::{CompositorFilter, CompositorPrefs, PanelColorSpace};
+    CompositorPrefs {
+        stream_sized: settings.stream_sized,
+        dither: settings.dither,
+        filter: CompositorFilter::ALL
+            .get(usize::from(settings.filter))
+            .copied()
+            .unwrap_or_default(),
+        color_space: PanelColorSpace::ALL
+            .get(usize::from(settings.color_space))
+            .copied()
+            .unwrap_or_default(),
+    }
 }
 
 /// Menu state machine and XR-thread side of the overlay.
 pub(crate) struct MenuOverlay {
     timing: HoldTiming,
     hold: HoldGesture,
+    /// Right B was held last frame (it only dismisses a ringing alarm now).
+    b_was_held: bool,
+    /// Desktop mode (right-stick tap): only the screen and keyboard are
+    /// visible, VRChat is hidden and the avatar keeps its last valid pose.
+    desktop_mode: bool,
+    /// The screen was closed when desktop mode started, so leaving closes it.
+    desktop_mode_opened_screen: bool,
+    zen: zen::Zen,
+    zen_state: ZenSync,
+    /// A laser rests on the zen bubble (set while pointing, used by `frame_zen`).
+    zen_hovered: bool,
+    zen_ambient: snail_audio::AmbientPlayer,
+    /// The zen scene behind an empty view (starting up, PC desktop only).
+    zen_backdrop: zen::Backdrop,
+    /// Where the zen scenery stands and how it moves.
+    zen_stage: zen::Stage,
     menu_button: MenuButton,
     monitor_pinch: hand_gestures::MonitorPinch,
     /// Synthetic left-hand bits of the space drag (MB-2).
@@ -228,6 +279,7 @@ pub(crate) struct MenuOverlay {
     pairing_pending: bool,
     /// Desktop screen size and shape, handed to the loop every frame.
     desktop_layout: snail_openxr_client::DesktopLayout,
+    compositor: snail_openxr_client::CompositorPrefs,
     /// Shared video handoff updated with the runtime's real display refresh rate (`FX-4`).
     video: Option<VideoHandoff>,
     /// Shared desktop handle for forwarding desktop laser pointer events (`POINTER_V1`).
@@ -269,6 +321,10 @@ pub(crate) struct MenuOverlay {
     /// VR brightness of Settings (brightness plan): the world, the monitor
     /// and the keyboard; never this menu, the watch or the laser.
     brightness: crate::settings::Brightness,
+    passthrough: crate::settings::PassthroughSettings,
+    room_mix: room_mix::RoomMix,
+    room_available: bool,
+    room_windows: bool,
     /// What sleep mode does to it.
     sleep_dim: SleepDim,
     alarm: AlarmShown,
@@ -291,6 +347,10 @@ pub(crate) struct MenuOverlay {
     watch_inbox_scroll: f32,
     watch_inbox_gesture: Option<InboxGesture>,
     watch_inbox_swipe_haptic_fired: bool,
+    /// A bare index finger touching the watch like a phone.
+    watch_touch: [finger_touch::FingerTouch; 2],
+    /// The hand working the floating menu: either may, the watch's own too.
+    watch_hand: Option<usize>,
     /// Virtual keyboard anchored below the virtual desktop screen (`KEYBOARD_V1`).
     keyboard_presence: KeyboardPresence,
     keyboard: keyboard::KeyboardState,
@@ -556,7 +616,7 @@ impl KeyboardAnchor {
                 position,
                 orientation: self.kbd_pose.orientation,
             },
-            [self.kbd_size[0] * k.scale, self.kbd_size[1] * k.scale],
+            [self.kbd_size[0] * k.scale[0], self.kbd_size[1] * k.scale[1]],
         )
     }
 
@@ -602,6 +662,8 @@ enum DesktopTarget {
         pixel: [f32; 2],
     },
     Screen(geometry::DesktopHit),
+    /// The zen-mode bubble beside the screen.
+    Zen(geometry::QuadHit),
     Nothing,
 }
 
@@ -609,7 +671,7 @@ impl DesktopTarget {
     fn is_keyboard_or_bubble(self) -> bool {
         matches!(
             self,
-            Self::Bubble(_) | Self::Keyboard { .. } | Self::Toolbar { .. }
+            Self::Bubble(_) | Self::Zen(_) | Self::Keyboard { .. } | Self::Toolbar { .. }
         )
     }
 
@@ -621,9 +683,20 @@ impl DesktopTarget {
         match self {
             Self::Bubble(h) | Self::Keyboard { hit: h, .. } => Some((h.distance, h.point)),
             Self::Screen(h) => Some((h.distance, h.point)),
-            Self::Toolbar { .. } | Self::Nothing => None,
+            Self::Toolbar { .. } | Self::Zen(_) | Self::Nothing => None,
         }
     }
+}
+
+/// What the menu thread and the PC were last told about zen mode, so that
+/// each is told only when it changes.
+#[derive(Default)]
+struct ZenSync {
+    scene: Option<crate::settings::ZenScene>,
+    bubble: Option<zen_art::BubbleState>,
+    rest: bool,
+    ambient: Option<snail_audio::AmbientKind>,
+    saved_scene: Option<crate::settings::ZenScene>,
 }
 
 /// What the watch did this frame.
@@ -682,6 +755,7 @@ impl MenuOverlay {
         let open_at_start = setup.open_at_start;
         let pairing = setup.links.as_ref().and_then(|links| links.pairing.clone());
         let desktop_layout = setup.settings.desktop.layout();
+        let compositor = compositor_prefs(setup.settings.compositor);
         let video = setup.links.as_ref().and_then(|links| links.video.clone());
         let desktop = setup.links.as_ref().and_then(|links| links.desktop.clone());
         let overlay_ex = setup
@@ -718,6 +792,26 @@ impl MenuOverlay {
         Ok(Self {
             timing,
             hold: HoldGesture::default(),
+            b_was_held: false,
+            desktop_mode: false,
+            desktop_mode_opened_screen: false,
+            zen: zen::Zen::new(setup.settings.zen.scene, setup.settings.zen.ambient),
+            passthrough: setup.settings.passthrough,
+            room_mix: room_mix::RoomMix::default(),
+            room_available: false,
+            room_windows: false,
+            zen_state: ZenSync {
+                saved_scene: Some(setup.settings.zen.scene),
+                ..ZenSync::default()
+            },
+            zen_hovered: false,
+            zen_ambient: snail_audio::AmbientPlayer::default(),
+            zen_backdrop: zen::Backdrop::default(),
+            zen_stage: zen::Stage::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0x5EED, |elapsed| elapsed.subsec_nanos()),
+            ),
             menu_button: MenuButton::new(false),
             monitor_pinch: hand_gestures::MonitorPinch::default(),
             space_drag: SpaceDragSignal::default(),
@@ -755,6 +849,7 @@ impl MenuOverlay {
             pairing_prompt: 0,
             pairing_pending: false,
             desktop_layout,
+            compositor,
             video,
             desktop,
             desktop_left: false,
@@ -797,6 +892,8 @@ impl MenuOverlay {
             watch_inbox_scroll: 0.0,
             watch_inbox_gesture: None,
             watch_inbox_swipe_haptic_fired: false,
+            watch_touch: Default::default(),
+            watch_hand: None,
             keyboard_presence,
             keyboard,
             last_keyboard_visual: None,
@@ -879,7 +976,16 @@ impl MenuOverlay {
             }) => Some((row_id, offset_x.round() as i16)),
             _ => None,
         };
+        // The room bubble, only on a headset that has passthrough.
+        let room = self.room_available.then(|| self.room_mix.is_on());
+        self.watch.set_room(room, now);
         if let Some(face) = &self.watch_face {
+            face.set_room(room.map(|on| watch_face::RoomBadge {
+                on,
+                mix_percent: self.passthrough.mix_percent,
+                window: self.room_windows
+                    && self.passthrough.mode == crate::settings::RoomMode::Window,
+            }));
             let ui = &self.streamers;
             let clips_on = ui.available && ui.values().is_some_and(|values| values.clips);
             face.set_clip(clips_on.then_some(watch_face::ClipBadge {
@@ -917,19 +1023,28 @@ impl MenuOverlay {
             );
         }
         let config = self.watch.config();
-        let wrist_anchor = input.aim[config.hand.index()]
-            .or(input.grip[config.hand.index()])
-            .filter(|_| input.focused);
+        // A bare hand wears the watch on its real wrist; a controller on its aim.
+        let wrist_anchor = match input.optical_hands[config.hand.index()] {
+            Some(hand) => Some(self.watch.anchor_from_wrist(RigidPose {
+                position: hand.wrist_position,
+                orientation: hand.wrist_orientation,
+            })),
+            None => input.aim[config.hand.index()].or(input.grip[config.hand.index()]),
+        }
+        .filter(|_| input.focused);
         let head = input.head.filter(|_| input.focused);
         self.watch.update(wrist_anchor, head, self.open, now);
         let mut outcome = WatchOutcome::default();
-        let placed = wrist_anchor
+        let on_wrist = wrist_anchor
             .zip(head)
             .and_then(|(wrist, head)| self.watch.place(wrist, head));
+        // Opened on a bare wrist, its menu floats free by the arm.
+        let bare_wrist = input.optical_hands[config.hand.index()].is_some();
+        let placed = self.watch.follow(on_wrist, head, bare_wrist, now);
         let (Some(atlas), Some(frame), true) = (&self.watch_atlas, placed, input.goo_available)
         else {
             self.watch.set_hovered(None, now);
-            self.watch.set_hovered_action(None);
+            self.watch.set_hovered_action(None, now);
             self.watch.update_volume_hover(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
@@ -940,10 +1055,12 @@ impl MenuOverlay {
             self.watch_inbox_gesture = None;
             self.watch_inbox_swipe_haptic_fired = false;
             self.watch_uniforms = None;
+            self.watch_touch = Default::default();
+            self.watch_hand = None;
             return outcome;
         };
         if !self.watch.drawn(now) {
-            self.watch.set_hovered_action(None);
+            self.watch.set_hovered_action(None, now);
             self.watch.update_volume_hover(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
@@ -954,14 +1071,82 @@ impl MenuOverlay {
             self.watch_inbox_gesture = None;
             self.watch_inbox_swipe_haptic_fired = false;
             self.watch_uniforms = None;
+            self.watch_touch = Default::default();
+            self.watch_hand = None;
             return outcome;
         }
 
-        let laser = config.hand.laser();
-        let trigger = input.inputs[laser].map_or(0.0, |input| input.trigger);
-        let thumb_y = input.inputs[laser].map_or(0.0, |input| input.thumbstick[1]);
-        let aim = input.aim[laser].filter(|_| input.focused);
         let quad_size = self.watch.quad_size();
+        let afloat = self.watch.is_afloat();
+        // A bare hand touches the watch with its index finger, like a phone:
+        // the fingertip becomes the laser and reaching the face the trigger.
+        // On the wrist only the other hand can; floating free by the arm,
+        // either hand works it, by touch or by its ray and pinch.
+        let mut touches = [None; 2];
+        for hand in [LEFT, RIGHT] {
+            let finger = input.optical_hands[hand]
+                .filter(|_| input.focused && (afloat || hand == config.hand.laser()));
+            touches[hand] = self.watch_touch[hand].update(
+                finger.as_ref().and_then(finger_touch::index_tip),
+                frame.layer_pose,
+                quad_size,
+            );
+        }
+        let laser = if afloat {
+            let rays = |hand: usize| {
+                input.aim[hand]
+                    .filter(|_| input.focused)
+                    .is_some_and(|aim| {
+                        let direction = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+                        geometry::ray_hit_quad(aim.position, direction, frame.layer_pose, quad_size)
+                            .is_some_and(|hit| hit.inside)
+                    })
+            };
+            let keep = self.watch_hand.filter(|_| self.watch_primary);
+            let hand = keep
+                .or_else(|| [LEFT, RIGHT].into_iter().find(|&h| touches[h].is_some()))
+                .or_else(|| self.watch_hand.filter(|&h| rays(h)))
+                .or_else(|| {
+                    [config.hand.laser(), config.hand.index()]
+                        .into_iter()
+                        .find(|&h| rays(h))
+                })
+                .unwrap_or(config.hand.laser());
+            if self.watch_hand.is_some_and(|h| h != hand) {
+                // Changing hands drops what the old one held.
+                self.watch_armed = false;
+                self.watch_primary = false;
+            }
+            self.watch_hand = Some(hand);
+            hand
+        } else {
+            if self
+                .watch_hand
+                .take()
+                .is_some_and(|h| h != config.hand.laser())
+            {
+                self.watch_armed = false;
+                self.watch_primary = false;
+            }
+            config.hand.laser()
+        };
+        let finger = input.optical_hands[laser].filter(|_| input.focused);
+        let touch = touches[laser];
+        // Floating ~0.6 m away the menu is out of reach of most fingers: the
+        // hand's own ray and pinch work it, unless the fingertip reaches it.
+        let touching = finger.is_some() && (touch.is_some() || !afloat);
+        let (trigger, aim) = if touching {
+            (
+                touch.map_or(0.0, |touch| touch.trigger),
+                touch.map(|touch| touch.aim),
+            )
+        } else {
+            (
+                input.inputs[laser].map_or(0.0, |input| input.trigger),
+                input.aim[laser].filter(|_| input.focused),
+            )
+        };
+        let thumb_y = input.inputs[laser].map_or(0.0, |input| input.thumbstick[1]);
         let hit = aim.and_then(|aim| {
             let direction = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
             let hit = geometry::ray_hit_quad(aim.position, direction, frame.layer_pose, quad_size)
@@ -995,7 +1180,13 @@ impl MenuOverlay {
                 self.watch_menu_idle_since = None;
             } else {
                 let since = *self.watch_menu_idle_since.get_or_insert(now);
-                if now - since >= WATCH_MENU_IDLE_CLOSE_S {
+                // Floating, the hand needs longer to come and point at it.
+                let idle_close = if self.watch.is_afloat() {
+                    WATCH_FLOAT_IDLE_CLOSE_S
+                } else {
+                    WATCH_MENU_IDLE_CLOSE_S
+                };
+                if now - since >= idle_close {
                     self.watch.set_expanded(false, now);
                     self.watch_uniforms = None;
                     self.watch_menu_idle_since = None;
@@ -1035,7 +1226,7 @@ impl MenuOverlay {
             if hovered_action.is_some() && hovered_action != self.watch.hovered_action() {
                 output.haptics.push(pulse_hand(controller, 0.2, 8));
             }
-            self.watch.set_hovered_action(hovered_action);
+            self.watch.set_hovered_action(hovered_action, now);
             let vol_hovered =
                 claimed.is_some_and(|(_, h, _, _)| self.watch.volume_hit(h.local, now).is_some());
             if self
@@ -1045,7 +1236,7 @@ impl MenuOverlay {
                 self.watch_uniforms = None;
             }
         } else {
-            self.watch.set_hovered_action(None);
+            self.watch.set_hovered_action(None, now);
             if self.watch.update_volume_hover(false, false, now) {
                 self.watch_uniforms = None;
             }
@@ -1059,7 +1250,9 @@ impl MenuOverlay {
         if let Some((aim, hit, drop_opt, action_opt)) = claimed {
             outcome.claimed = Some(laser);
             let eye = input.head.map_or([0.0; 3], |head| head.position);
-            if let Some((pose, length)) = geometry::beam_pose(aim.position, hit.point, eye) {
+            // A finger needs no beam: the cursor under it is enough.
+            let beam = geometry::beam_pose(aim.position, hit.point, eye).filter(|_| !touching);
+            if let Some((pose, length)) = beam {
                 output
                     .foreground_quads
                     .push(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
@@ -1213,6 +1406,7 @@ impl MenuOverlay {
                                 ex.send_media(snail_protocol::MediaAction::Next, 0);
                             }
                         }
+                        Act::RoomBubble => self.room_mix.toggle(),
                         Act::VolumeBubble => {
                             self.watch_vol_dragging = true;
                             let layer_y = self.watch.local_to_layer(hit.local).y;
@@ -2414,6 +2608,9 @@ impl MenuOverlay {
     fn begin_hide_keyboard(&mut self) {
         self.release_keyboard();
         self.keyboard_presence.hide();
+        if let Some(desktop) = &self.desktop {
+            desktop.forget_keyboard_layout();
+        }
     }
 
     /// Processes one hand's interaction with the virtual keyboard. Returns
@@ -2425,8 +2622,14 @@ impl MenuOverlay {
         trigger: bool,
         output: &mut OverlayFrameOutput,
     ) -> bool {
+        if pixel.is_some() {
+            // The laser on the keyboard counts as using it: no idle close.
+            self.keyboard_presence.note_activity();
+        }
         let result = self.keyboard.update(hand, pixel, trigger);
         if let Some(desktop) = &self.desktop {
+            // Before any key, so the PC reads it with the layout on the keycaps.
+            desktop.select_keyboard_layout(self.keyboard.keyboard_layout().host());
             for (key, pressed) in result.events {
                 desktop.push_key_event(key, pressed);
             }
@@ -2534,6 +2737,121 @@ impl MenuOverlay {
         self.vr_desktop_generation = Some(input.reference_space_generation);
     }
 
+    /// The zen bubble hangs beside the screen while desktop mode is on.
+    fn zen_bubble_visible(&self) -> bool {
+        self.desktop_mode && self.vr_desktop_open
+    }
+
+    /// Steps zen mode and the backdrop: fades, the sky and its scenery, the
+    /// bubble look, the ambient sound and the rest of the PC game behind it.
+    fn frame_zen(&mut self, dt: f32, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
+        if self.zen.is_active() && (!self.desktop_mode || self.open) {
+            self.zen.leave();
+        }
+        let hovered = std::mem::take(&mut self.zen_hovered);
+        let scenery = self
+            .renderer
+            .zen_scenery()
+            .filter(|scenery| scenery.scene == self.zen.scene());
+        // The room needs no painting: it is there as soon as it is asked for.
+        let ready = !self.zen.scene().is_painted() || scenery.is_some();
+        self.zen.set_sky_ready(ready);
+        let frame = self.zen.step(dt);
+        let backdrop = self.zen_backdrop.step(dt, ready);
+
+        // The scene to paint: zen's own, or the saved one as a backdrop.
+        let wanted = frame
+            .scene
+            .or_else(|| self.zen_backdrop.wanted().then(|| self.zen.scene()));
+        let sync = &mut self.zen_state;
+        // On the way to the room, the scene being left stays painted until it
+        // has faded out; in the room nothing needs to be.
+        let wanted = match wanted {
+            Some(scene) if !scene.is_painted() => {
+                sync.scene.filter(|_| self.zen.scene().is_painted())
+            }
+            other => other,
+        };
+        if sync.scene != wanted {
+            self.renderer.set_zen_scene(wanted);
+            sync.scene = wanted;
+        }
+        let bubble = zen_art::BubbleState {
+            hovered,
+            // Inside, a tap goes on to the other scene; outside, into this one.
+            leads_to: if self.zen.is_entered() {
+                self.zen.next_scene()
+            } else {
+                self.zen.scene()
+            },
+        };
+        if sync.bubble != Some(bubble) {
+            self.renderer.set_zen_bubble(bubble);
+            sync.bubble = Some(bubble);
+        }
+        if sync.rest != frame.pause_video {
+            self.renderer.set_zen_rest(frame.pause_video);
+            sync.rest = frame.pause_video;
+        }
+        if self.zen_state.saved_scene != Some(self.zen.scene()) {
+            self.renderer.set_zen_saved_scene(self.zen.scene());
+            self.zen_state.saved_scene = Some(self.zen.scene());
+        }
+        let sync = &mut self.zen_state;
+        if sync.ambient != frame.ambient {
+            match frame.ambient {
+                Some(kind) => self.zen_ambient.play(kind, ZEN_AMBIENT_VOLUME_PERCENT),
+                None => self.zen_ambient.stop(),
+            }
+            sync.ambient = frame.ambient;
+        }
+
+        // Through a scene switch the dip to black wins over the backdrop.
+        let opacity = if self.zen.is_switching() {
+            frame.sky_opacity
+        } else {
+            frame.sky_opacity.max(backdrop)
+        };
+        if opacity <= 0.0 {
+            if !self.zen.is_active() && backdrop <= 0.0 {
+                self.zen_stage.reset();
+            }
+            return;
+        }
+        let hide_projection = frame.hide_projection || self.zen_backdrop.covers();
+        if !self.zen.scene().is_painted() {
+            output.passthrough = Some(PassthroughRequest {
+                opacity,
+                hide_projection,
+                window: None,
+            });
+            return;
+        }
+        let Some(scenery) = scenery else {
+            return;
+        };
+        let mut layers = self.zen_stage.step(
+            dt,
+            scenery.scene,
+            input.head,
+            input.reference_space_generation,
+        );
+        let screen = input
+            .desktop_shape
+            .or_else(|| self.zen_bubble_visible().then(|| self.vr_desktop_shape()));
+        if screen.is_some_and(|shape| !zen::screen_clears_windows(shape, input.head)) {
+            layers.retain(|layer| layer.image != zen_art::WINDOWS);
+        }
+        output.sky = Some(SkyRequest {
+            cube: scenery.sky.clone(),
+            orientation: self.zen_stage.orientation(),
+            opacity,
+            hide_projection,
+            scenery_images: scenery.images.clone(),
+            scenery: layers,
+        });
+    }
+
     fn recenter_vr_desktop(&mut self, input: &OverlayFrameInput) {
         self.vr_desktop_free_orient = false;
         self.place_vr_desktop(input);
@@ -2562,6 +2880,44 @@ impl MenuOverlay {
         self.publish_vr_desktop(true);
         output.haptics.push(pulse_hand(ControllerId::LEFT, 0.5, 40));
         log::info!("SnailXR in-VR desktop overlay opened");
+    }
+
+    /// Desktop mode: the in-VR screen and keyboard open at once, VRChat is
+    /// hidden (see `request_desktop_layer`) and the PC sees the user as away,
+    /// so the avatar holds its last valid pose. Leaving restores the screen
+    /// state from before.
+    fn set_desktop_mode(
+        &mut self,
+        on: bool,
+        input: &OverlayFrameInput,
+        output: &mut OverlayFrameOutput,
+    ) {
+        if self.desktop_mode == on {
+            return;
+        }
+        self.desktop_mode = on;
+        if let Some(video) = &self.video {
+            video.set_desktop_mode(on);
+        }
+        if on {
+            self.desktop_mode_opened_screen = !self.vr_desktop_open;
+            if !self.vr_desktop_open {
+                self.keyboard_presence.show_immediate();
+                self.open_vr_desktop(input, output);
+            }
+            output
+                .haptics
+                .push(pulse_hand(ControllerId::RIGHT, 0.5, 40));
+            log::info!("SnailXR desktop mode on");
+        } else {
+            if std::mem::take(&mut self.desktop_mode_opened_screen) {
+                self.close_vr_desktop(output);
+            }
+            output
+                .haptics
+                .push(pulse_hand(ControllerId::RIGHT, 0.25, 25));
+            log::info!("SnailXR desktop mode off");
+        }
     }
 
     fn close_vr_desktop(&mut self, output: &mut OverlayFrameOutput) {
@@ -2612,6 +2968,9 @@ impl MenuOverlay {
         }
         let layer = desktop.layer();
         if let Some((width, height)) = layer.wanted_surface() {
+            // Only once the native layer really shows the screen: otherwise
+            // hiding VRChat would leave nothing to look at.
+            output.hide_projection = self.desktop_mode && layer.showing();
             output.surface_layer = Some(snail_openxr_client::SurfaceLayerRequest {
                 width,
                 height,
@@ -2961,9 +3320,15 @@ impl MenuOverlay {
                 .any(|t| matches!(t, DesktopTarget::Bubble(_)));
         self.keyboard_presence
             .set_bubble_hovered(bubble_hovered, now_s);
-        if presence.accepts_bubble_input {
-            let hover_morph = presence.bubble.map_or(0.0, |b| b.hover_morph);
-            self.sync_keyboard_bubble_visual(bubble_hovered, hover_morph);
+        // Also while the bubble forms under a closing keyboard or bursts
+        // open, so its texture is the resting orb from the first frame.
+        if let Some(b) = presence.bubble {
+            let hovered = if presence.accepts_bubble_input {
+                bubble_hovered
+            } else {
+                b.hovered
+            };
+            self.sync_keyboard_bubble_visual(hovered, b.hover_morph);
         }
         let mut bubble_tapped = false;
         if let (Some(anchor), Some(bubble_tf)) = (anchor, presence.bubble) {
@@ -3008,6 +3373,51 @@ impl MenuOverlay {
                             output.haptics.push(pulse_hand(controller, 0.25, 15));
                         }
                     }
+                }
+            }
+        }
+
+        // 2b. The zen bubble: into the scene, or on to the next one.
+        if self.zen_bubble_visible() {
+            let (zen_pose, _) = zen::bubble_beside(self.vr_desktop_shape());
+            let zen_normal = geometry::rotate(zen_pose.orientation, [0.0, 0.0, 1.0]);
+            let mut zen_tapped = false;
+            for hand in [LEFT, RIGHT] {
+                let DesktopTarget::Zen(hit) = targets[hand] else {
+                    continue;
+                };
+                if let Some(aim) = input.aim[hand] {
+                    if let Some((pose, length)) = geometry::beam_pose(aim.position, hit.point, eye)
+                    {
+                        beams[hand] = Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+                    }
+                    cursors[hand] = Some(OverlayQuad::new(
+                        CURSOR,
+                        RigidPose {
+                            position: geometry::add(
+                                hit.point,
+                                geometry::scale(zen_normal, CURSOR_LIFT),
+                            ),
+                            orientation: zen_pose.orientation,
+                        },
+                        [CURSOR_SIZE; 2],
+                    ));
+                }
+                let entry_blocked = if in_vr_overlay {
+                    self.vr_entry_blocked_mask[hand]
+                } else {
+                    0
+                };
+                let (_, rising) = trigger_state[hand];
+                if !zen_tapped && rising && (entry_blocked & ENTRY_MASK_TRIGGER == 0) {
+                    zen_tapped = true;
+                    self.zen.tap();
+                    let controller = if hand == LEFT {
+                        ControllerId::LEFT
+                    } else {
+                        ControllerId::RIGHT
+                    };
+                    output.haptics.push(pulse_hand(controller, 0.3, 20));
                 }
             }
         }
@@ -3253,9 +3663,13 @@ impl MenuOverlay {
                     let right_now = right_raw
                         && (entry_blocked & ENTRY_MASK_RIGHT_CLICK == 0)
                         && (hit.is_some() || self.desktop_right || anchored);
-                    let middle_raw = ctrl.is_some_and(|c| {
-                        c.buttons_pressed & touch_plus_buttons::THUMBSTICK_CLICK as u16 != 0
-                    });
+                    // The right stick click is the desktop-mode / menu gesture
+                    // while the overlay is up, so it is no middle click there.
+                    let stick_is_gesture = in_vr_overlay && mouse_hand == RIGHT;
+                    let middle_raw = !stick_is_gesture
+                        && ctrl.is_some_and(|c| {
+                            c.buttons_pressed & touch_plus_buttons::THUMBSTICK_CLICK as u16 != 0
+                        });
                     let middle_now = middle_raw
                         && (entry_blocked & ENTRY_MASK_MIDDLE_CLICK == 0)
                         && (hit.is_some() || self.desktop_middle || anchored);
@@ -3646,6 +4060,7 @@ fn classify_desktop_targets(
     shape: DesktopShape,
     kbd_hit_quad: Option<(RigidPose, [f32; 2])>,
     bubble_hit_capsule: Option<(RigidPose, [f32; 2])>,
+    zen_hit_capsule: Option<(RigidPose, [f32; 2])>,
     toolbar_hit_quad: Option<(
         RigidPose,
         [f32; 2],
@@ -3666,6 +4081,13 @@ fn classify_desktop_targets(
                 geometry::ray_hit_capsule(aim.position, dir, b_pose, b_size[0], b_size[1])
             {
                 return DesktopTarget::Bubble(hit);
+            }
+        }
+        if let Some((z_pose, z_size)) = zen_hit_capsule {
+            if let Some(hit) =
+                geometry::ray_hit_capsule(aim.position, dir, z_pose, z_size[0], z_size[1])
+            {
+                return DesktopTarget::Zen(hit);
             }
         }
         let screen_hit = geometry::ray_hit_desktop(aim.position, dir, shape);
@@ -3729,6 +4151,20 @@ fn entry_button_mask(ctrl: Option<snail_core::ControllerInputSnapshot>) -> u8 {
 }
 
 impl OverlayClient for MenuOverlay {
+    fn pc_content(&mut self, content: snail_openxr_client::PcContent) {
+        self.zen_backdrop.set_content(content);
+    }
+
+    fn passthrough_available(&mut self, full: bool, window: bool) {
+        self.room_available = full;
+        self.room_windows = window;
+        self.zen.set_room_available(full);
+    }
+
+    fn resting(&self) -> bool {
+        self.sleep_dim.target.is_some()
+    }
+
     fn on_headset_optics(&mut self, optics: snail_core::HeadsetOptics) {
         if let Some(video) = &self.video {
             video.set_headset_optics(optics);
@@ -3750,6 +4186,12 @@ impl OverlayClient for MenuOverlay {
     fn on_hand_tracking(&mut self, snapshot: snail_core::HandTrackingSnapshot) {
         if let Some(video) = &self.video {
             video.try_publish_hands(snapshot);
+        }
+    }
+
+    fn on_user_presence(&mut self, present: bool) {
+        if let Some(video) = &self.video {
+            video.set_user_present(present);
         }
     }
 
@@ -3778,6 +4220,7 @@ impl OverlayClient for MenuOverlay {
                 desktop_toolbar::TOOLBAR_HEIGHT,
             ),
             spec(toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
+            spec(zen_art::BUBBLE_PX, zen_art::BUBBLE_PX),
         ];
         if self.arpa.is_some() {
             debug_assert_eq!(specs.len(), STROKES);
@@ -3921,6 +4364,7 @@ impl OverlayClient for MenuOverlay {
                 }
                 MenuEvent::RefreshRate(hz) => output.request_refresh_hz = Some(hz),
                 MenuEvent::DesktopLayout(layout) => self.desktop_layout = layout,
+                MenuEvent::Compositor(settings) => self.compositor = compositor_prefs(settings),
                 MenuEvent::DesktopRecenter => {
                     output.desktop_recenter = true;
                     if self.open {
@@ -3961,6 +4405,7 @@ impl OverlayClient for MenuOverlay {
                     self.goo_uniforms = None;
                 }
                 MenuEvent::Brightness(brightness) => self.brightness = brightness,
+                MenuEvent::Passthrough(passthrough) => self.passthrough = passthrough,
                 MenuEvent::SleepBrightness(percent) => {
                     self.sleep_dim.target = percent.map(f32::from);
                 }
@@ -3997,19 +4442,25 @@ impl OverlayClient for MenuOverlay {
             }
         }
         output.desktop_layout = self.desktop_layout;
+        output.compositor = self.compositor;
         self.follow_refresh(input.display_refresh, output);
 
         let right = input.inputs[RIGHT].filter(|_| input.focused);
         let gesture = match right {
             Some(right) => {
-                let b = right.buttons_pressed & touch_plus_buttons::B as u16 != 0;
-                self.hold.update(now, b, self.timing)
+                let stick =
+                    right.buttons_pressed & touch_plus_buttons::THUMBSTICK_CLICK as u16 != 0;
+                self.hold.update(now, stick, self.timing)
             }
             None => {
                 self.hold.reset();
                 hold::HoldUpdate::default()
             }
         };
+        let b_held = right.is_some_and(|right| right.buttons_pressed & BUTTON_B != 0);
+        let b_pressed = b_held && !self.b_was_held;
+        self.b_was_held = b_held;
+        let mut stick_tap = false;
         if self.open_at_start && input.focused && input.head.is_some() {
             self.open_at_start = false;
             if !self.open {
@@ -4018,8 +4469,9 @@ impl OverlayClient for MenuOverlay {
         }
         self.follow_pairing(input, output);
         self.follow_alarm(input, output);
-        if self.alarm.ringing && (gesture.fired || gesture.short_press) {
-            // B turns the alarm off, which closes what the alarm opened.
+        if self.alarm.ringing && (gesture.fired || gesture.short_press || b_pressed) {
+            // The stick or B turns the alarm off, which closes what the alarm
+            // opened.
             self.renderer.command(arpa::Commands {
                 dismiss: true,
                 ..arpa::Commands::default()
@@ -4031,7 +4483,11 @@ impl OverlayClient for MenuOverlay {
                 self.open(input, output);
             }
         } else if gesture.short_press {
-            self.close(output);
+            if self.open {
+                self.close(output);
+            } else {
+                stick_tap = true;
+            }
         }
 
         // The watch takes the laser first; while it is claimed (or Monitor was
@@ -4127,6 +4583,12 @@ impl OverlayClient for MenuOverlay {
             }
         }
 
+        // Desktop mode lasts as long as the screen: closing it (toolbar, Menu
+        // button, watch, a new session) leaves the mode too.
+        if self.desktop_mode && !self.vr_desktop_open {
+            self.set_desktop_mode(false, input, output);
+        }
+
         let is_standalone_desktop = input.desktop_shape.is_some();
         if self.was_standalone_desktop && !is_standalone_desktop {
             // Transitioning from the initial standalone desktop screen into VR
@@ -4143,8 +4605,12 @@ impl OverlayClient for MenuOverlay {
         let menu_owned = overlay_supported || drag_on;
         // Menu (≡) belongs to SnailXR while the overlay exists or space drag
         // is on: the game never sees it (VRChat would get ApplicationMenu).
-        self.gate
-            .set_hidden_buttons(if menu_owned { MENU } else { 0 });
+        // The right stick click belongs to SnailXR too (menu hold, desktop
+        // mode), but only where the overlay exists.
+        self.gate.set_hidden_buttons([
+            if menu_owned { MENU } else { 0 },
+            if overlay_supported { STICK_CLICK } else { 0 },
+        ]);
         let left_menu_held = raw.inputs[LEFT].is_some_and(|left| left.buttons_pressed & MENU != 0);
         self.menu_button.set_drag_enabled(drag_on, left_menu_held);
         if !self.streamers.space_drag_session {
@@ -4188,6 +4654,10 @@ impl OverlayClient for MenuOverlay {
             } else {
                 self.open_vr_desktop(input, output);
             }
+        }
+
+        if stick_tap && input.desktop_shape.is_none() && overlay_supported {
+            self.set_desktop_mode(!self.desktop_mode, input, output);
         }
 
         let dt_clamped = if dt.is_finite() {
@@ -4291,7 +4761,7 @@ impl OverlayClient for MenuOverlay {
                         (pose, hit_size)
                     })
                 });
-            let targets = classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None);
+            let targets = classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None, None);
             self.point_desktop(input, anchor, presence, targets, dt, now_s, output, false);
         } else if self.vr_desktop_open {
             // Every desktop laser (mouse, keyboard, bubble, screen grab) uses the
@@ -4326,6 +4796,10 @@ impl OverlayClient for MenuOverlay {
                         (pose, hit_size)
                     })
                 });
+            let zen_hit = self.zen_bubble_visible().then(|| {
+                let (pose, diameter) = zen::bubble_beside(initial_shape);
+                (pose, [diameter; 2])
+            });
             let base_tb_quad = self.vr_desktop_toolbar_quad();
             let (reveal_pose, reveal_size) = self.vr_desktop_toolbar_reveal_quad();
             let prev_tb_snapshot = self.toolbar_state();
@@ -4428,8 +4902,13 @@ impl OverlayClient for MenuOverlay {
                 initial_shape,
                 initial_kbd_hit,
                 initial_bubble_hit,
+                zen_hit,
                 initial_toolbar_hit,
             );
+
+            self.zen_hovered = targets
+                .iter()
+                .any(|target| matches!(target, DesktopTarget::Zen(_)));
 
             // Update Grab state (rising-edge grip while aiming at screen, keyboard
             // or bubble; release below GRAB_RELEASE). Defer beam emission until
@@ -4443,7 +4922,7 @@ impl OverlayClient for MenuOverlay {
                     self.capture_vr_desktop_anchor_offset(input);
                     self.publish_vr_desktop(true);
                 } else if let Some(aim) = aim {
-                    if let Some(ctrl) = input.inputs[grab.hand] {
+                    if let Some(ctrl) = input.inputs[grab.hand].filter(|_| !grab.optical) {
                         let stick_y = ctrl.thumbstick[1];
                         let defl_y = ((stick_y.abs() - 0.25) / 0.75).max(0.0);
                         if defl_y > 0.0 {
@@ -4551,6 +5030,7 @@ impl OverlayClient for MenuOverlay {
                                 local_offset,
                                 aim_to_screen_orient,
                                 free_rotate: self.vr_desktop_free_orient,
+                                optical: input.optical_hands[hand].is_some(),
                             });
                             self.release_desktop_pointer();
                             self.release_keyboard();
@@ -4597,6 +5077,12 @@ impl OverlayClient for MenuOverlay {
                 .then(|| KeyboardAnchor::below_quad(self.vr_desktop_pose, self.vr_desktop_size));
             if let Some(anchor) = post_anchor {
                 Self::push_keyboard_and_bubble_quads(anchor, presence, output);
+            }
+            if self.zen_bubble_visible() {
+                let (pose, diameter) = zen::bubble_beside(self.vr_desktop_shape());
+                output
+                    .quads
+                    .push(OverlayQuad::new(ZEN_BUBBLE, pose, [diameter; 2]));
             }
             if tb_frame.visible {
                 let (base_tb_pose, base_tb_size) = self.vr_desktop_toolbar_quad();
@@ -4720,6 +5206,15 @@ impl OverlayClient for MenuOverlay {
                 }
             }
         }
+        self.frame_zen(dt_clamped, input, output);
+        let room = room_mix::RoomFrame {
+            allowed: self.room_available && self.sleep_dim.target.is_none(),
+            windows: self.room_windows,
+            head: input.head,
+            placing: self.watch.is_expanded(),
+        };
+        self.room_mix
+            .step(dt_clamped, &self.passthrough, room, output);
         self.request_desktop_layer(input, output);
         self.append_space_drag_bits(now, output);
         self.apply_brightness(dt, output);
@@ -4779,6 +5274,7 @@ impl OverlayClient for MenuOverlay {
             KEYBOARD_BUBBLE => self.renderer.keyboard_bubble_image().and_then(newer),
             TOOLBAR => self.renderer.toolbar_image().and_then(newer),
             TOAST => self.renderer.toast_image().and_then(newer),
+            ZEN_BUBBLE => self.renderer.zen_bubble_image().and_then(newer),
             _ => {
                 let images = self.arpa.as_ref()?.strokes.images()?;
                 let image = images.get(layer.checked_sub(STROKES)?)?;
@@ -4832,7 +5328,8 @@ mod tests {
     use super::*;
     use crate::settings::{MenuHold, QuestSettings};
 
-    const B: u16 = touch_plus_buttons::B as u16;
+    /// The right stick click: the menu gesture.
+    const B: u16 = touch_plus_buttons::THUMBSTICK_CLICK as u16;
 
     fn overlay(hold_seconds: f32) -> MenuOverlay {
         overlay_with(hold_seconds, QuestSettings::default())
@@ -5204,51 +5701,49 @@ mod tests {
     }
 
     #[test]
-    fn holding_b_opens_after_the_threshold_and_blocks_input() {
-        let mut menu = overlay(3.0);
+    fn holding_the_right_stick_opens_after_the_threshold_and_blocks_input() {
+        let mut menu = overlay(1.0);
+        // The click never reaches the PC while the overlay owns it, and a
+        // press longer than a tap but shorter than the hold opens nothing.
         let mut ms = 0;
-        // Short use of B (VRChat radial) passes through and opens nothing.
         while ms <= 800 {
             let output = step(&mut menu, &input(ms, B, 0.0));
-            assert_eq!(output.forwarded_inputs[1].unwrap().buttons_pressed, B);
-            assert!(output.quads.is_empty());
+            assert_eq!(output.forwarded_inputs[1].unwrap().buttons_pressed, 0);
             ms += 10;
         }
         step(&mut menu, &input(ms, 0, 0.0));
-        assert!(!menu.open);
+        assert!(!menu.open && !menu.desktop_mode);
 
         let start = ms + 100;
         let mut opened_at = None;
-        for t in (start..start + 3_200).step_by(10) {
+        for t in (start..start + 1_200).step_by(10) {
             let output = step(&mut menu, &input(t, B, 0.0));
             if menu.open && opened_at.is_none() {
                 opened_at = Some(t - start);
-                // The opening frame already tells the PC that B is up.
                 assert_eq!(
                     output.forwarded_inputs[1],
                     Some(ControllerInputSnapshot::ZERO)
                 );
                 assert_eq!(output.haptics.len(), 1);
                 assert_eq!(layers(&output)[0], PANEL);
-            } else if !menu.open {
-                assert_eq!(output.forwarded_inputs[1].unwrap().buttons_pressed, B);
             }
         }
-        assert_eq!(opened_at, Some(3_000));
-        // Still holding B after opening: neither closes nor leaks B.
-        let output = step(&mut menu, &input(start + 3_300, B, 0.0));
+        assert_eq!(opened_at, Some(1_000));
+        // Still holding after opening: neither closes nor leaks the click.
+        let output = step(&mut menu, &input(start + 1_300, B, 0.0));
         assert!(menu.open);
         assert_eq!(
             output.forwarded_inputs[1],
             Some(ControllerInputSnapshot::ZERO)
         );
-        // Releasing that B does not close it (it fired, it was not short).
-        step(&mut menu, &input(start + 3_400, 0, 0.0));
-        assert!(menu.open);
+        // Releasing that click does not close it (it fired, it was not a tap),
+        // nor does it switch desktop mode.
+        step(&mut menu, &input(start + 1_400, 0, 0.0));
+        assert!(menu.open && !menu.desktop_mode);
     }
 
     #[test]
-    fn open_menu_shows_laser_and_cursor_and_short_b_closes() {
+    fn open_menu_shows_laser_and_cursor_and_a_tap_closes() {
         let mut menu = overlay(2.0);
         for t in (0..=2_000).step_by(10) {
             step(&mut menu, &input(t, B, 0.0));
@@ -5261,7 +5756,7 @@ mod tests {
         let cursor = output.quads[2];
         assert!(cursor.pose.position[2] < -1.0);
 
-        // Short B press closes; B released means nothing leaks afterwards.
+        // A tap closes; nothing leaks afterwards.
         step(&mut menu, &input(2_200, B, 0.0));
         assert!(menu.open);
         let closing = step(&mut menu, &input(2_300, 0, 0.0));
@@ -5269,6 +5764,88 @@ mod tests {
         assert!(closing.quads.is_empty());
         let after = step(&mut menu, &input(2_400, 0, 0.7));
         assert_eq!(after.forwarded_inputs[1].unwrap().trigger, 0.7);
+    }
+
+    /// One click of the right stick lasting `ms` from `at`.
+    fn click_stick(menu: &mut MenuOverlay, at: u64, ms: u64) -> OverlayFrameOutput {
+        for t in (at..at + ms).step_by(10) {
+            step(menu, &input(t, B, 0.0));
+        }
+        step(menu, &input(at + ms, 0, 0.0))
+    }
+
+    #[test]
+    fn tapping_the_right_stick_toggles_desktop_mode() {
+        let mut menu = overlay(1.0);
+        step(&mut menu, &input(0, 0, 0.0));
+        assert!(!menu.desktop_mode && !menu.vr_desktop_open);
+
+        // A tap well under 250 ms: the screen opens with the keyboard.
+        let out = click_stick(&mut menu, 100, 120);
+        assert!(menu.desktop_mode && menu.vr_desktop_open && !menu.open);
+        assert!(!out.haptics.is_empty());
+        // Another tap leaves it and puts the screen back as it was (closed);
+        // its click never reached the PC.
+        let held = step(&mut menu, &input(1_000, B, 0.0));
+        assert_eq!(held.forwarded_inputs[1].unwrap().buttons_pressed, 0);
+        step(&mut menu, &input(1_100, 0, 0.0));
+        assert!(!menu.desktop_mode && !menu.vr_desktop_open);
+    }
+
+    #[test]
+    fn desktop_mode_keeps_a_screen_that_was_already_open() {
+        let mut menu = overlay(1.0);
+        let mut out = OverlayFrameOutput::default();
+        menu.open_vr_desktop(&input(0, 0, 0.0), &mut out);
+        click_stick(&mut menu, 100, 100);
+        assert!(menu.desktop_mode && menu.vr_desktop_open);
+        click_stick(&mut menu, 600, 100);
+        assert!(!menu.desktop_mode);
+        assert!(menu.vr_desktop_open, "it was open before the mode");
+    }
+
+    #[test]
+    fn closing_the_screen_leaves_desktop_mode() {
+        let mut menu = overlay(1.0);
+        click_stick(&mut menu, 0, 100);
+        assert!(menu.desktop_mode);
+        let mut out = OverlayFrameOutput::default();
+        menu.close_vr_desktop(&mut out);
+        step(&mut menu, &input(500, 0, 0.0));
+        assert!(!menu.desktop_mode);
+    }
+
+    #[test]
+    fn a_hold_opens_the_menu_and_never_toggles_desktop_mode() {
+        let mut menu = overlay(1.0);
+        for t in (0..1_100).step_by(10) {
+            step(&mut menu, &input(t, B, 0.0));
+        }
+        step(&mut menu, &input(1_200, 0, 0.0));
+        assert!(menu.open && !menu.desktop_mode && !menu.vr_desktop_open);
+        // With the menu open a tap closes it, and that tap is not a toggle.
+        click_stick(&mut menu, 2_000, 100);
+        assert!(!menu.open && !menu.desktop_mode);
+    }
+
+    #[test]
+    fn a_click_between_a_tap_and_a_hold_does_nothing() {
+        let mut menu = overlay(1.0);
+        click_stick(&mut menu, 0, 600);
+        assert!(!menu.open && !menu.desktop_mode);
+    }
+
+    #[test]
+    fn b_no_longer_opens_the_menu() {
+        let mut menu = overlay(1.0);
+        let b = touch_plus_buttons::B as u16;
+        for t in (0..1_500).step_by(10) {
+            let out = step(&mut menu, &input(t, b, 0.0));
+            // B belongs to the game again.
+            assert_eq!(out.forwarded_inputs[1].unwrap().buttons_pressed, b);
+        }
+        step(&mut menu, &input(1_600, 0, 0.0));
+        assert!(!menu.open && !menu.desktop_mode);
     }
 
     /// `input` with the «Gota» layer and the right laser aimed from 30 cm
@@ -5394,6 +5971,186 @@ mod tests {
         assert!(!output.desktop_recenter);
         assert_eq!(output.forwarded_inputs[LEFT].unwrap().trigger, 0.8);
         assert!(!output.foreground_quads.iter().any(|q| q.layer == BEAM));
+    }
+
+    /// Bare hands: the watch sits on the real right wrist and the left index
+    /// finger presses it by touching it, with no laser and no pinch.
+    #[test]
+    fn a_bare_finger_presses_the_watch_on_a_bare_wrist() {
+        let mut menu = overlay(3.0);
+        let eye = [0.0, 1.6, 0.0];
+        // Right forearm across the chest, back of the hand turned to the eyes.
+        let wrist_position = [0.05, 1.32, -0.25];
+        let to_eye = geometry::normalize(geometry::sub(eye, wrist_position)).unwrap();
+        let across = [1.0, 0.0, 0.0];
+        let z = geometry::normalize(geometry::sub(
+            across,
+            geometry::scale(to_eye, geometry::dot(across, to_eye)),
+        ))
+        .unwrap();
+        let wrist = RigidPose {
+            position: wrist_position,
+            orientation: geometry::from_axes(geometry::cross(to_eye, z), to_eye, z),
+        };
+        let placed = menu
+            .watch
+            .place(menu.watch.anchor_from_wrist(wrist), RigidPose::IDENTITY)
+            .unwrap();
+        let back = geometry::normalize(geometry::sub(eye, placed.plane.position)).unwrap();
+        let side = geometry::normalize(geometry::cross([0.0, 1.0, 0.0], back)).unwrap();
+        let head = RigidPose {
+            position: eye,
+            orientation: geometry::from_axes(side, geometry::cross(back, side), back),
+        };
+        let monitor = offset_pose(
+            placed.plane,
+            watch::MONITOR_CENTER.x,
+            watch::MONITOR_CENTER.y,
+        )
+        .position;
+        let normal = geometry::rotate(placed.plane.orientation, [0.0, 0.0, 1.0]);
+        let tracked = snail_core::HAND_FLAG_TRACKED | snail_core::HAND_FLAG_PINCH_VALID;
+        // The left index tip `depth` in front of `point` (`None`: far away).
+        let frame_at = |ms: u64, point: [f32; 3], depth: Option<f32>| {
+            let mut frame = input(ms, 0, 0.0);
+            frame.goo_available = true;
+            frame.head = Some(head);
+            // Bare hands bring no controller aim of their own here.
+            frame.aim = [None; 2];
+            frame.inputs = [Some(ControllerInputSnapshot::ZERO); 2];
+            frame.optical_hands[RIGHT] = Some(snail_core::HandTrackingHand {
+                flags: tracked,
+                wrist_position: wrist.position,
+                wrist_orientation: wrist.orientation,
+                ..snail_core::HandTrackingHand::default()
+            });
+            let tip = depth.map_or([-0.4, 1.0, -0.2], |depth| {
+                geometry::add(point, geometry::scale(normal, depth))
+            });
+            let left_wrist = [-0.2, 1.2, -0.2];
+            let mut left = snail_core::HandTrackingHand {
+                flags: tracked,
+                wrist_position: left_wrist,
+                valid_joint_mask: 1 << 10,
+                ..snail_core::HandTrackingHand::default()
+            };
+            left.joints[10] = snail_core::CompactHandJoint::encode(
+                geometry::sub(tip, left_wrist),
+                [0.0, 0.0, 0.0, 1.0],
+            )
+            .unwrap();
+            frame.optical_hands[LEFT] = Some(left);
+            frame
+        };
+        let frame = |ms: u64, depth: Option<f32>| frame_at(ms, monitor, depth);
+
+        let mut ms = 0;
+        let started = std::time::Instant::now();
+        loop {
+            let output = step(&mut menu, &frame(ms, None));
+            if !output.foreground_goo.is_empty() || started.elapsed().as_secs() > 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ms += 10;
+        }
+        ms += 2_000;
+        let output = step(&mut menu, &frame(ms, None));
+        assert_eq!(output.foreground_goo.len(), 1, "the glance shows the watch");
+
+        // Coming close hovers: a cursor under the finger, no beam, no press.
+        let output = step(&mut menu, &frame(ms + 10, Some(0.03)));
+        assert!(output.foreground_quads.iter().any(|q| q.layer == CURSOR));
+        assert!(!output.foreground_quads.iter().any(|q| q.layer == BEAM));
+        assert!(!output.desktop_recenter);
+        // Touching it presses Monitor.
+        let output = step(&mut menu, &frame(ms + 20, Some(0.002)));
+        assert!(output.desktop_recenter, "the touch pressed Monitor");
+        // Holding the finger there does not press again; lifting and touching does.
+        let output = step(&mut menu, &frame(ms + 30, Some(-0.005)));
+        assert!(!output.desktop_recenter);
+        step(&mut menu, &frame(ms + 40, Some(0.03)));
+        step(&mut menu, &frame(ms + 50, None));
+        // A finger arriving through the wrist (from behind) presses nothing.
+        step(&mut menu, &frame(ms + 60, Some(-0.01)));
+        let output = step(&mut menu, &frame(ms + 70, Some(0.002)));
+        assert!(!output.desktop_recenter);
+
+        // Touching the face opens the menu, which leaves the wrist and
+        // floats about 0.7 m away, by the right arm.
+        step(&mut menu, &frame(ms + 80, None));
+        step(
+            &mut menu,
+            &frame_at(ms + 90, placed.plane.position, Some(0.03)),
+        );
+        step(
+            &mut menu,
+            &frame_at(ms + 100, placed.plane.position, Some(0.002)),
+        );
+        assert!(menu.watch.is_expanded(), "the touch opened the menu");
+        let mut ms = ms + 110;
+        let mut output = step(&mut menu, &frame(ms, None));
+        assert!(menu.watch.is_afloat());
+        for _ in 0..300 {
+            ms += 10;
+            output = step(&mut menu, &frame(ms, None));
+        }
+        let floating = output.foreground_goo[0].pose;
+        let away = geometry::length(geometry::sub(floating.position, eye));
+        assert!((0.5..=0.7).contains(&away), "{away} m from the eyes");
+        assert!(floating.position[0] > eye[0] + 0.1, "by the right arm");
+        // Out of reach of the finger, the left hand's ray and pinch work it.
+        let ray_from = [-0.2, 1.25, -0.25];
+        let to_menu = geometry::normalize(geometry::sub(floating.position, ray_from)).unwrap();
+        let ray = |ms: u64, pinch: f32| {
+            let mut frame = frame(ms, None);
+            frame.aim[LEFT] = Some(RigidPose {
+                position: ray_from,
+                orientation: geometry::billboard(ray_from, geometry::sub(ray_from, to_menu))
+                    .unwrap()
+                    .orientation,
+            });
+            frame.inputs[LEFT] = Some(ControllerInputSnapshot {
+                trigger: pinch,
+                ..ControllerInputSnapshot::ZERO
+            });
+            frame
+        };
+        let output = step(&mut menu, &ray(ms + 10, 0.0));
+        assert!(output.foreground_quads.iter().any(|q| q.layer == CURSOR));
+        assert!(output.foreground_quads.iter().any(|q| q.layer == BEAM));
+        let output = step(&mut menu, &ray(ms + 20, 1.0));
+        assert_eq!(
+            output.forwarded_inputs[LEFT].map(|input| input.trigger),
+            Some(0.0),
+            "the pinch stays out of the game"
+        );
+        // The watch's own hand works it just as well, by its ray and pinch.
+        let ray_from = [0.25, 1.25, -0.25];
+        let to_menu = geometry::normalize(geometry::sub(floating.position, ray_from)).unwrap();
+        let right_ray = |ms: u64, pinch: f32| {
+            let mut frame = frame(ms, None);
+            frame.aim[RIGHT] = Some(RigidPose {
+                position: ray_from,
+                orientation: geometry::billboard(ray_from, geometry::sub(ray_from, to_menu))
+                    .unwrap()
+                    .orientation,
+            });
+            frame.inputs[RIGHT] = Some(ControllerInputSnapshot {
+                trigger: pinch,
+                ..ControllerInputSnapshot::ZERO
+            });
+            frame
+        };
+        step(&mut menu, &ray(ms + 30, 0.0));
+        let output = step(&mut menu, &right_ray(ms + 40, 0.0));
+        assert!(output.foreground_quads.iter().any(|q| q.layer == CURSOR));
+        let output = step(&mut menu, &right_ray(ms + 50, 1.0));
+        assert_eq!(
+            output.forwarded_inputs[RIGHT].map(|input| input.trigger),
+            Some(0.0),
+            "the watch hand's pinch stays out of the game too"
+        );
     }
 
     /// A PC with clips on: the bubble pops in with the menu, a tap unfolds
@@ -6007,19 +6764,19 @@ mod tests {
     }
 
     #[test]
-    fn ring_appears_after_one_second_of_b() {
+    fn ring_appears_after_a_tap_of_the_right_stick() {
         let mut menu = overlay(3.0);
-        for t in (0..1_000).step_by(10) {
+        for t in (0..250).step_by(10) {
             assert!(step(&mut menu, &input(t, B, 0.0)).quads.is_empty(), "{t}");
         }
-        step(&mut menu, &input(1_500, B, 0.0));
+        step(&mut menu, &input(500, B, 0.0));
         // The menu thread paints the ring asynchronously (after its first panel).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while menu.renderer.ring_image().is_none() {
             assert!(std::time::Instant::now() < deadline, "ring never painted");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let output = step(&mut menu, &input(1_510, B, 0.0));
+        let output = step(&mut menu, &input(510, B, 0.0));
         assert_eq!(layers(&output), [RING]);
         let ring = output.quads[0];
         assert!((ring.pose.position[1] - (1.3 + RING_LIFT)).abs() < 1e-5);
@@ -6272,6 +7029,122 @@ mod tests {
         let closing = step(&mut menu, &frame_with(600, MENU, aim_away, 0.0, 0.0));
         assert!(!menu.vr_desktop_open);
         assert_eq!(closing.forwarded_inputs[LEFT].unwrap().buttons_pressed, 0);
+    }
+
+    #[test]
+    fn a_bare_hand_carries_the_screen_but_never_resizes_or_pushes_it() {
+        let mut menu = overlay(3.0);
+        let frame_with = |ms: u64,
+                          left_btn: u16,
+                          right_aim: RigidPose,
+                          right: ControllerInputSnapshot,
+                          optical: bool|
+         -> OverlayFrameInput {
+            let mut frame = OverlayFrameInput {
+                display_time: TimestampNs::new(ClockDomain::Headset, ms * 1_000_000),
+                reference_space_generation: ReferenceSpaceGeneration::INITIAL,
+                focused: true,
+                head: Some(RigidPose {
+                    position: [0.0, 1.6, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                }),
+                aim: [
+                    Some(RigidPose {
+                        position: [-0.2, 1.2, -0.3],
+                        orientation: geometry::yaw_rotation(-core::f32::consts::FRAC_PI_2),
+                    }),
+                    Some(right_aim),
+                ],
+                inputs: [
+                    Some(ControllerInputSnapshot {
+                        buttons_pressed: left_btn,
+                        buttons_touched: left_btn,
+                        ..ControllerInputSnapshot::ZERO
+                    }),
+                    Some(right),
+                ],
+                display_refresh: snail_openxr_client::DisplayRefresh::new(72.0, &[72.0, 90.0]),
+                desktop_shape: None,
+                grip: [None; 2],
+                goo_available: false,
+                opacity_available: true,
+                optical_hands: [None; 2],
+            };
+            if optical {
+                frame.optical_hands[RIGHT] = Some(snail_core::HandTrackingHand {
+                    flags: snail_core::HAND_FLAG_TRACKED | snail_core::HAND_FLAG_PINCH_VALID,
+                    pinch_strength: [0, 0, 0, (right.grip * 255.0) as u8],
+                    ..snail_core::HandTrackingHand::default()
+                });
+            }
+            frame
+        };
+        let aim_at_screen = RigidPose {
+            position: [0.1, 1.5, -0.3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let moved_aim = RigidPose {
+            position: [0.6, 1.5, -0.3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let idle = ControllerInputSnapshot::ZERO;
+        // The thumb-to-little-finger pinch arrives as grip (`hands::pinch_input`).
+        // A stick never comes from a hand; it is set here to prove it is ignored.
+        let pinch = ControllerInputSnapshot {
+            grip: 0.9,
+            thumbstick: [1.0, 1.0],
+            ..ControllerInputSnapshot::ZERO
+        };
+
+        step(&mut menu, &frame_with(0, 0, aim_at_screen, idle, true));
+        step(&mut menu, &frame_with(40, MENU, aim_at_screen, idle, true));
+        step(&mut menu, &frame_with(80, 0, aim_at_screen, idle, true));
+        assert!(menu.vr_desktop_open);
+        let size = menu.vr_desktop_size;
+        let before = menu.vr_desktop_pose.position;
+
+        let grabbing = step(&mut menu, &frame_with(120, 0, aim_at_screen, pinch, true));
+        let grab = menu.vr_desktop_grab.expect("the pinch grabs the screen");
+        assert!(grab.optical);
+        assert_eq!(
+            grabbing.forwarded_inputs[RIGHT],
+            Some(ControllerInputSnapshot::ZERO),
+            "the grabbing pinch does not reach the game"
+        );
+        for ms in (160..=1_000).step_by(40) {
+            step(&mut menu, &frame_with(ms, 0, moved_aim, pinch, true));
+        }
+        assert!(
+            menu.vr_desktop_pose.position[0] > before[0] + 0.3,
+            "it follows the hand"
+        );
+        assert_eq!(
+            menu.vr_desktop_size, size,
+            "a hand never resizes the screen"
+        );
+        assert_eq!(
+            menu.vr_desktop_grab.map(|grab| grab.distance),
+            Some(grab.distance),
+            "a hand never pushes the screen away or pulls it closer"
+        );
+        step(&mut menu, &frame_with(1_040, 0, moved_aim, idle, true));
+        assert!(
+            menu.vr_desktop_grab.is_none(),
+            "opening the fingers drops it"
+        );
+
+        // The same stick on a controller still resizes and pushes it away.
+        let held = ControllerInputSnapshot {
+            thumbstick: [0.0; 2],
+            ..pinch
+        };
+        step(&mut menu, &frame_with(1_080, 0, moved_aim, held, false));
+        let distance = menu.vr_desktop_grab.expect("controller grab").distance;
+        for ms in (1_120..=1_600).step_by(40) {
+            step(&mut menu, &frame_with(ms, 0, moved_aim, pinch, false));
+        }
+        assert!(menu.vr_desktop_size[0] > size[0]);
+        assert!(menu.vr_desktop_grab.unwrap().distance > distance);
     }
 
     #[test]
@@ -7194,28 +8067,35 @@ mod tests {
         );
         step(&mut menu, &frame(70, aim_hide, 0.0));
 
-        // During fade-out (~110 ms): keyboard opacity < 1, no key input accepted,
-        // and no extra keyboard visual requests during the fade.
+        // While it pours into the bubble (~150 ms in): the keyboard shrinks,
+        // no key input is accepted, and no extra keyboard visual requests.
         let visual_after_hide = menu.last_keyboard_visual.clone();
-        let fading = step(&mut menu, &frame(150, aim_ctrl, 0.9));
+        let full_size = KeyboardAnchor::below_desktop(shape).kbd_size;
+        let fading = step(&mut menu, &frame(200, aim_ctrl, 0.9));
         let kbd_quad = fading.quads.iter().find(|q| q.layer == KEYBOARD).unwrap();
-        assert!(kbd_quad.opacity < 1.0 && kbd_quad.opacity > 0.0);
+        assert!(kbd_quad.size[1] < full_size[1] * 0.95, "{kbd_quad:?}");
+        assert!(kbd_quad.opacity > 0.0);
         assert!(
             desktop.take_key_event().is_none(),
             "no key events during fade"
         );
         assert_eq!(menu.last_keyboard_visual, visual_after_hide);
 
-        // After > 220 ms: keyboard gone, KEYBOARD_BUBBLE appears.
-        let mut ms = 200;
+        // The bubble forms under the last of the keyboard, then stays alone.
+        let mut ms = 240;
+        let mut overlapped = false;
         let hidden = loop {
             let out = step(&mut menu, &frame(ms, aim_bubble, 0.0));
-            if out.quads.iter().any(|q| q.layer == KEYBOARD_BUBBLE) {
+            let bubble = out.quads.iter().any(|q| q.layer == KEYBOARD_BUBBLE);
+            let keyboard = out.quads.iter().any(|q| q.layer == KEYBOARD);
+            overlapped |= bubble && keyboard;
+            if menu.keyboard_presence.is_hidden() {
                 break out;
             }
-            ms += 40;
-            assert!(ms < 600, "bubble never appeared");
+            ms += 20;
+            assert!(ms < 700, "bubble never appeared");
         };
+        assert!(overlapped, "the keyboard pours into a bubble already there");
         assert!(!hidden.quads.iter().any(|q| q.layer == KEYBOARD));
         assert!(hidden.quads.iter().any(|q| q.layer == KEYBOARD_BUBBLE));
 
@@ -7224,13 +8104,17 @@ mod tests {
         assert!(!tap.haptics.is_empty(), "tapping bubble gives haptic pulse");
         let rising = step(&mut menu, &frame(ms + 80, aim_bubble, 0.0));
         let kbd_in = rising.quads.iter().find(|q| q.layer == KEYBOARD).unwrap();
-        assert!(kbd_in.opacity > 0.0 && kbd_in.opacity < 1.0);
+        assert!(kbd_in.opacity > 0.0);
+        assert!(
+            kbd_in.size[1] < full_size[1] * 0.95,
+            "still growing: {kbd_in:?}"
+        );
 
         let mut t = ms + 120;
         let restored = loop {
             let out = step(&mut menu, &frame(t, aim_bubble, 0.0));
             if let Some(q) = out.quads.iter().find(|q| q.layer == KEYBOARD) {
-                if (q.opacity - 1.0).abs() < 1e-4 {
+                if (q.opacity - 1.0).abs() < 1e-4 && (q.size[1] - full_size[1]).abs() < 1e-4 {
                     break out;
                 }
             }
@@ -7306,7 +8190,7 @@ mod tests {
 
         menu.begin_hide_keyboard();
         let mut ms = 360;
-        for _ in 0..8 {
+        for _ in 0..14 {
             step(&mut menu, &make_frame(ms, 0, aim_away, 0.0));
             ms += 40;
         }
@@ -7912,7 +8796,7 @@ mod tests {
         menu.begin_hide_keyboard();
 
         let mut ms = 20_u64;
-        for _ in 0..10 {
+        for _ in 0..16 {
             step(&mut menu, &make_frame(ms, away, 0.0));
             ms += 40;
         }
@@ -8353,6 +9237,7 @@ mod tests {
             shape,
             None,
             None,
+            None,
             Some((tb_pose, tb_size, &tb_state, tb_frame)),
         );
         assert!(
@@ -8605,5 +9490,123 @@ mod tests {
             !menu.watch.is_expanded(),
             "expanded Menú B must close back to Watch B after 3.0s without laser aim"
         );
+    }
+
+    #[test]
+    fn the_scene_fills_the_empty_view_until_the_game_arrives() {
+        let mut menu = overlay(3.0);
+        menu.pc_content(snail_openxr_client::PcContent::Nothing);
+        let mut covered = None;
+        for ms in (0..60_000).step_by(100) {
+            let out = step(&mut menu, &input(ms, 0, 0.0));
+            if out.sky.as_ref().is_some_and(|sky| sky.hide_projection) {
+                covered = out.sky;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sky = covered.expect("the backdrop covers the empty view once painted");
+        assert_eq!(sky.opacity, 1.0);
+        // The capsule stands round the eyes: windows and floor at least.
+        assert!(sky.scenery.len() >= 2, "{:?}", sky.scenery.len());
+        assert!(sky
+            .scenery
+            .iter()
+            .all(|layer| layer.image < sky.scenery_images.len()));
+        assert!(
+            !menu.zen.is_active(),
+            "a backdrop is not zen: no sound, no rest"
+        );
+
+        // The game comes: the scene gives way within a moment.
+        menu.pc_content(snail_openxr_client::PcContent::Game);
+        let mut ms = 70_000;
+        let mut gone = false;
+        for _ in 0..20 {
+            ms += 50;
+            if step(&mut menu, &input(ms, 0, 0.0)).sky.is_none() {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "the backdrop leaves when the game is shown");
+    }
+
+    #[test]
+    fn zen_bubble_enters_a_sky_and_desktop_mode_ending_leaves_it() {
+        let mut menu = overlay(3.0);
+        let base = input(0, 0, 0.0);
+        let mut ready = OverlayFrameOutput::default();
+        menu.set_desktop_mode(true, &base, &mut ready);
+        assert!(menu.desktop_mode && menu.vr_desktop_open);
+        let (pose, _) = zen::bubble_beside(menu.vr_desktop_shape());
+        let normal = geometry::rotate(pose.orientation, [0.0, 0.0, 1.0]);
+        let aim = RigidPose {
+            position: geometry::add(pose.position, geometry::scale(normal, 0.5)),
+            orientation: pose.orientation,
+        };
+        let frame_at = |ms: u64, trigger: f32| {
+            let mut frame = input(ms, 0, trigger);
+            frame.aim[RIGHT] = Some(aim);
+            frame.inputs[RIGHT] = Some(ControllerInputSnapshot {
+                trigger,
+                ..ControllerInputSnapshot::ZERO
+            });
+            frame
+        };
+
+        let seen = step(&mut menu, &frame_at(100, 0.0));
+        assert!(layers(&seen).contains(&ZEN_BUBBLE), "{:?}", layers(&seen));
+        assert!(!menu.zen.is_active());
+        // The laser on the bubble blocks the game's hand; a pull enters zen.
+        step(&mut menu, &frame_at(160, 0.9));
+        assert!(menu.zen.is_entered());
+
+        // The renderer paints the sky; once there it is asked for.
+        let mut sky = None;
+        for ms in (220..4000).step_by(60) {
+            let out = step(&mut menu, &frame_at(ms, 0.0));
+            if out.sky.is_some() {
+                sky = out.sky;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sky = sky.expect("the sky layer is requested once painted");
+        assert!(sky.opacity > 0.0);
+        assert!(sky.cube.is_valid());
+
+        // Desktop mode ending (screen closed) takes the user out of zen.
+        let mut out = OverlayFrameOutput::default();
+        menu.set_desktop_mode(false, &base, &mut out);
+        step(&mut menu, &input(5000, 0, 0.0));
+        assert!(!menu.zen.is_entered());
+    }
+
+    #[test]
+    fn the_room_scene_asks_for_passthrough_and_paints_nothing() {
+        let mut menu = overlay(3.0);
+        menu.zen = zen::Zen::new(crate::settings::ZenScene::RealRoom, true);
+        menu.passthrough_available(true, true);
+        let base = input(0, 0, 0.0);
+        let mut ready = OverlayFrameOutput::default();
+        menu.set_desktop_mode(true, &base, &mut ready);
+        menu.zen.enter();
+
+        let mut seen = OverlayFrameOutput::default();
+        for ms in (60..2400).step_by(60) {
+            seen = step(&mut menu, &input(ms, 0, 0.0));
+        }
+        assert!(seen.sky.is_none());
+        let room = seen.passthrough.expect("the room is asked for");
+        assert!(room.opacity > 0.99 && room.hide_projection, "{room:?}");
+    }
+
+    #[test]
+    fn without_passthrough_a_saved_room_scene_becomes_the_sky() {
+        let mut menu = overlay(3.0);
+        menu.zen = zen::Zen::new(crate::settings::ZenScene::RealRoom, true);
+        menu.passthrough_available(false, false);
+        assert_eq!(menu.zen.scene(), crate::settings::ZenScene::PaintedSky);
     }
 }

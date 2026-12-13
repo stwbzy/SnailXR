@@ -122,11 +122,7 @@ mod tests {
             .apply(scene(Appearance::CreamBubbles), center, 2.2)
             .wave
             .unwrap();
-        assert!(
-            half.radius > 60.0 && half.radius < 160.0,
-            "{}",
-            half.radius
-        );
+        assert!(half.radius > 60.0 && half.radius < 160.0, "{}", half.radius);
         assert!(wave.animating(2.0 + WAVE_SECONDS - 0.01));
 
         let done = 2.0 + WAVE_SECONDS + 1e-3;

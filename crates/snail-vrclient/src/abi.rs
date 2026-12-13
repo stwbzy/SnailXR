@@ -225,6 +225,7 @@ pub const VRScreenshotError_NotFound: EVRScreenshotError = 101;
 
 pub type ChaperoneCalibrationState = i32;
 pub const ChaperoneCalibrationState_OK: ChaperoneCalibrationState = 1;
+pub type EChaperoneConfigFile = i32;
 
 pub type EVRApplicationError = i32;
 pub const VRApplicationError_None: EVRApplicationError = 0;

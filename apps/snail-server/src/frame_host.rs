@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use snail_codec::{AccessUnitDependency, VideoCodec};
 use snail_core::{
-    ControllerPoseSample, FrameId, Pose, SessionId, StreamConfiguration, TimestampNs,
-    TrackingSnapshot,
+    ControllerPoseSample, FoveationParams, FoveationPreset, FrameId, Pose, SessionId,
+    StreamConfiguration, TimestampNs, TrackingSnapshot,
 };
 use snail_gpu::{
     CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, ImportedDmaBufImage,
@@ -293,6 +293,9 @@ pub struct DynamicStreamConfig {
     /// the frame `2 * eye_width` wide: the encoder pipeline sees the desktop
     /// as two halves.
     pub content: StreamContent,
+    /// Foveated encoding of this revision (`v0.20`, setting 44); `None` is a
+    /// linear image and the only value for desktop content.
+    pub foveation: Option<FoveationParams>,
 }
 
 impl DynamicStreamConfig {
@@ -362,8 +365,17 @@ struct ControllerState {
     configured_refresh_millihz: u32,
     /// Negotiated ceiling advertised by the connected headset (`FX-4`).
     headset_refresh_ceiling_millihz: Option<u32>,
+    /// Immersive bitrate asked for, before clamping to the headset.
+    configured_bitrate_bps: u32,
+    /// Highest bitrate the connected headset advertises. It refuses a
+    /// `StreamStart` above it.
+    headset_bitrate_ceiling_bps: Option<u32>,
     /// Live headset optical parameters (`OPTICS_V1`), paired with a monotonic revision.
     headset_optics: Option<(u64, snail_core::HeadsetOptics)>,
+    /// Setting 44, applied only while `foveation_peer`.
+    foveation_preset: FoveationPreset,
+    /// The connected headset negotiated `FOVEATED_ENCODING_V1`.
+    foveation_peer: bool,
     supported_codecs: CodecSet,
     headset_codecs: Option<CodecSet>,
     codec_preference: CodecPreference,
@@ -373,6 +385,27 @@ struct ControllerState {
     pending_start: Option<DynamicStreamConfig>,
     unsent_start: Option<(DynamicStreamConfig, FrameId)>,
     next_stream_id_raw: u32,
+}
+
+fn negotiated_bitrate(state: &ControllerState, headset_max_bitrate_bps: u64) -> u32 {
+    let ceiling = u32::try_from(headset_max_bitrate_bps).unwrap_or(u32::MAX);
+    // The desktop stream has its own bitrate, already far below any headset.
+    let wanted = match state.active.content {
+        StreamContent::Immersive => state.configured_bitrate_bps,
+        StreamContent::Desktop { .. } => state.active.bitrate_bps,
+    };
+    wanted.min(ceiling)
+}
+
+impl ControllerState {
+    /// Warp of a revision showing `content`, from the live headset optics.
+    fn foveation_for(&self, content: StreamContent) -> Option<FoveationParams> {
+        if !self.foveation_peer || content != StreamContent::Immersive {
+            return None;
+        }
+        let optics = self.headset_optics.map(|(_, o)| o).unwrap_or_default();
+        FoveationParams::from_optics(self.foveation_preset, &optics)
+    }
 }
 
 /// Coordinates Level 1 (Quest `StreamStart`/`StreamReady`) & Level 2 (`ServerFrameFeedbackMsg`)
@@ -475,6 +508,7 @@ impl DynamicStreamController {
             bitrate_bps,
             codec,
             content: StreamContent::Immersive,
+            foveation: None,
         };
         let _ = active.protocol_configuration()?;
         Ok(Arc::new(Self {
@@ -483,7 +517,11 @@ impl DynamicStreamController {
                 active,
                 configured_refresh_millihz: refresh_millihz,
                 headset_refresh_ceiling_millihz: None,
+                configured_bitrate_bps: bitrate_bps,
+                headset_bitrate_ceiling_bps: None,
                 headset_optics: None,
+                foveation_preset: FoveationPreset::Off,
+                foveation_peer: false,
                 supported_codecs,
                 headset_codecs: None,
                 codec_preference: CodecPreference::Auto,
@@ -544,6 +582,9 @@ impl DynamicStreamController {
         let mut guard = self.inner.lock().expect("controller lock");
         guard.headset_codecs = None;
         guard.headset_refresh_ceiling_millihz = None;
+        guard.headset_bitrate_ceiling_bps = None;
+        guard.foveation_peer = false;
+        guard.active.foveation = None;
     }
 
     pub fn set_codec_preference(&self, pref: CodecPreference) {
@@ -575,13 +616,15 @@ impl DynamicStreamController {
         Ok(())
     }
 
-    /// The configuration [`Self::set_active_codec`] and
+    /// The configuration [`Self::set_active_codec`],
+    /// [`Self::negotiate_bitrate_bps`] and
     /// [`Self::negotiate_refresh_millihz`] would leave for this headset,
     /// without changing anything: used before pairing has authenticated it.
     pub fn preview_for_headset(
         &self,
         codec: CodecId,
         headset_max_millihz: u32,
+        headset_max_bitrate_bps: u64,
     ) -> Result<DynamicStreamConfig, String> {
         let _ = video_codec_for(codec)?;
         let guard = self.inner.lock().expect("controller lock");
@@ -590,6 +633,9 @@ impl DynamicStreamController {
         }
         let mut preview = guard.active;
         preview.codec = codec;
+        if headset_max_bitrate_bps != 0 {
+            preview.bitrate_bps = negotiated_bitrate(&guard, headset_max_bitrate_bps);
+        }
         if headset_max_millihz != 0 {
             let mut candidate = preview;
             candidate.refresh_millihz = guard
@@ -600,6 +646,37 @@ impl DynamicStreamController {
             }
         }
         Ok(preview)
+    }
+
+    /// Clamps the stream bitrate to the headset's advertised maximum,
+    /// restoring up to the configured one for a headset that allows more.
+    pub fn negotiate_bitrate_bps(&self, headset_max_bitrate_bps: u64) -> Option<u32> {
+        if headset_max_bitrate_bps == 0 {
+            return None;
+        }
+        let mut guard = self.inner.lock().expect("controller lock");
+        let target = negotiated_bitrate(&guard, headset_max_bitrate_bps);
+        guard.headset_bitrate_ceiling_bps =
+            Some(u32::try_from(headset_max_bitrate_bps).unwrap_or(u32::MAX));
+        if guard.active.bitrate_bps == target {
+            return None;
+        }
+        guard.active.bitrate_bps = target;
+        if let Some(pending) = guard.pending_start.as_mut() {
+            pending.bitrate_bps = target;
+        }
+        if let Some((unsent, _)) = guard.unsent_start.as_mut() {
+            unsent.bitrate_bps = target;
+        }
+        Some(target)
+    }
+
+    /// `requested_bps`, limited to what the connected headset advertises.
+    pub fn clamp_bitrate_bps(&self, requested_bps: u32) -> u32 {
+        let guard = self.inner.lock().expect("controller lock");
+        guard
+            .headset_bitrate_ceiling_bps
+            .map_or(requested_bps, |cap| requested_bps.min(cap))
     }
 
     /// Negotiates the active stream refresh rate against the headset's
@@ -646,7 +723,12 @@ impl DynamicStreamController {
             return Err("bitrate_bps must be nonzero".to_string());
         }
         let mut guard = self.inner.lock().expect("controller lock");
-        guard.active.bitrate_bps = bitrate_bps;
+        if matches!(guard.active.content, StreamContent::Immersive) {
+            guard.configured_bitrate_bps = bitrate_bps;
+        }
+        guard.active.bitrate_bps = guard
+            .headset_bitrate_ceiling_bps
+            .map_or(bitrate_bps, |cap| bitrate_bps.min(cap));
         Ok(())
     }
 
@@ -678,6 +760,44 @@ impl DynamicStreamController {
                 .map_or(1, |(rev, _)| rev.saturating_add(1));
             guard.headset_optics = Some((next_rev, optics));
         }
+    }
+
+    /// Records whether the session being set up can unwarp foveated frames
+    /// and refreshes the warp of the revision it is about to receive. Call
+    /// before reading [`Self::active_config`] for its first `StreamStart`.
+    pub fn set_foveation_peer(&self, negotiated: bool) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        guard.foveation_peer = negotiated;
+        let foveation = guard.foveation_for(guard.active.content);
+        guard.active.foveation = foveation;
+        let revision = guard.active.config_revision;
+        if let Some(pending) = &mut guard.pending_start {
+            if pending.config_revision == revision {
+                pending.foveation = foveation;
+            }
+        }
+        if let Some((unsent, _)) = &mut guard.unsent_start {
+            if unsent.config_revision == revision {
+                unsent.foveation = foveation;
+            }
+        }
+    }
+
+    /// Stores setting 44. Returns whether the active revision has to be
+    /// replaced for the change to reach the headset.
+    pub fn set_foveation_preset(&self, preset: FoveationPreset) {
+        self.inner.lock().expect("controller lock").foveation_preset = preset;
+    }
+
+    /// Whether the active revision no longer matches setting 44 and has to be
+    /// replaced for the headset to learn about it.
+    pub fn foveation_stale(&self) -> bool {
+        let guard = self.inner.lock().expect("controller lock");
+        let preset = guard.active.foveation.map(|f| f.edge_ratio);
+        let wanted = guard
+            .foveation_for(guard.active.content)
+            .map(|f| f.edge_ratio);
+        preset != wanted
     }
 
     /// Returns the latest live headset optics and its monotonic revision.
@@ -805,15 +925,19 @@ impl DynamicStreamController {
             eye_width,
             eye_height,
             refresh_millihz: effective_refresh,
-            bitrate_bps,
+            bitrate_bps: guard
+                .headset_bitrate_ceiling_bps
+                .map_or(bitrate_bps, |cap| bitrate_bps.min(cap)),
             codec,
             content,
+            foveation: guard.foveation_for(content),
         };
         let proto = cfg.protocol_configuration()?;
         guard.next_stream_id_raw = guard.next_stream_id_raw.saturating_add(1);
         guard.active = cfg;
         if matches!(content, StreamContent::Immersive) {
             guard.configured_refresh_millihz = refresh_millihz;
+            guard.configured_bitrate_bps = bitrate_bps;
         }
         guard.render_override = RenderTargetOverride {
             recommended_eye_width: eye_width,
@@ -836,6 +960,7 @@ impl DynamicStreamController {
             initial_frame_id,
             configuration: proto,
             content,
+            foveation: cfg.foveation,
         };
         let mut feedback = cfg.to_feedback(0, 0);
         feedback.pace_divisor = self.paced_at(cfg.refresh_millihz);
@@ -1072,7 +1197,7 @@ pub struct FrameIpcHostService {
     reconfig_tx: mpsc::Sender<HostCommand>,
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
-    link_feedback: Arc<Mutex<Option<VideoFeedback>>>,
+    link_feedback: crate::synthetic::LinkFeedbackSlot,
     controller: Arc<DynamicStreamController>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1197,6 +1322,12 @@ impl FrameIpcHostService {
     }
 
     /// Updates VA-API encoder target bitrate dynamically without tearing down the stream or VA surfaces.
+    /// Setting 44. The next [`Self::reconfigure_with_codec`] replaces the
+    /// stream if the warp changed.
+    pub fn set_foveation(&self, preset: FoveationPreset) {
+        self.controller.set_foveation_preset(preset);
+    }
+
     pub fn set_bitrate_bps(&self, bitrate_bps: u32) -> Result<u32, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.reconfig_tx
@@ -1329,7 +1460,7 @@ impl FrameIpcHostService {
     }
 
     /// Returns the shared slot updated whenever Quest reports live `VideoFeedback`.
-    pub fn shared_link_feedback(&self) -> Arc<Mutex<Option<VideoFeedback>>> {
+    pub fn shared_link_feedback(&self) -> crate::synthetic::LinkFeedbackSlot {
         Arc::clone(&self.link_feedback)
     }
 
@@ -1339,7 +1470,7 @@ impl FrameIpcHostService {
             snap.e2e_latency = lat.snapshot();
         }
         if let Ok(fb) = self.link_feedback.lock() {
-            snap.link_feedback = *fb;
+            snap.link_feedback = fb.map(|(feedback, _)| feedback);
         }
         snap
     }
@@ -1459,6 +1590,21 @@ pub(crate) fn effective_jitter_mode(
     } else {
         JitterMode::Off
     }
+}
+
+/// Jittered frames in a row that HSAA may skip before jitter is turned off.
+const JITTER_UNRECONSTRUCTED_LIMIT: u32 = 15;
+
+/// Counts jittered frames that reached the stream without HSAA (unavailable,
+/// or the game renders larger than the stream), which shows as a shaking
+/// image. True once there have been too many in a row.
+fn jitter_must_stop(streak: &mut u32, jittered: bool, without_hsaa: bool) -> bool {
+    *streak = if jittered && without_hsaa {
+        streak.saturating_add(1)
+    } else {
+        0
+    };
+    *streak >= JITTER_UNRECONSTRUCTED_LIMIT
 }
 
 fn format_jitter_status(
@@ -2232,6 +2378,7 @@ fn run_frame_host_worker(
     let mut last_applied_jitter = JitterMode::Off;
     let mut jitter_applied_frames: u64 = 0;
     let mut jitter_unapplied_frames: u64 = 0;
+    let mut jitter_unreconstructed: u32 = 0;
     const HSAA_GAP_RESET_NS: u64 = 120_000_000;
 
     while !stop.load(Ordering::Acquire) {
@@ -2292,7 +2439,11 @@ fn run_frame_host_worker(
                         && immersive.eye_height == eye_height
                         && immersive.refresh_millihz == refresh_millihz
                         && immersive.bitrate_bps == bitrate_bps;
+                    // A new foveation preset changes the revision with the
+                    // same eye size, rate and bitrate.
+                    let same_warp = !controller.foveation_stale();
                     if same_immersive
+                        && same_warp
                         && target_codec == controller.active_config().codec
                         && session.codec() == target_vaapi
                     {
@@ -2318,6 +2469,8 @@ fn run_frame_host_worker(
                             != controller.active_config().codec
                             || session.codec() != target_vaapi;
                         let desktop_refresh_changed = refresh != current_desktop_refresh;
+                        // Desktop frames are never warped, so a preset change
+                        // waits for the next immersive revision.
                         if !desktop_codec_changed && !desktop_refresh_changed {
                             controller.set_codec_preference(codec);
                             immersive = ImmersiveTarget {
@@ -2418,11 +2571,12 @@ fn run_frame_host_worker(
                         // keep `immersive.bitrate_bps` updated for when VR resumes.
                         Ok(bitrate_bps)
                     } else {
-                        session.set_bitrate_bps(bitrate_bps).and_then(|()| {
-                            let applied = session.bitrate_bps();
-                            controller.set_bitrate_bps(applied)?;
-                            Ok(applied)
-                        })
+                        session
+                            .set_bitrate_bps(controller.clamp_bitrate_bps(bitrate_bps))
+                            .and_then(|()| {
+                                controller.set_bitrate_bps(bitrate_bps)?;
+                                Ok(session.bitrate_bps())
+                            })
                     };
                     let _ = reply.send(res);
                 }
@@ -2556,6 +2710,21 @@ fn run_frame_host_worker(
             if let Ok(target_codec) = vaapi_codec_for(desired_cfg.codec) {
                 let codec_changed = target_codec != session.codec();
                 let refresh_changed = desired_cfg.refresh_millihz != synced_refresh_millihz;
+                if !codec_changed
+                    && !refresh_changed
+                    && desired_cfg.bitrate_bps != session.bitrate_bps()
+                {
+                    // A headset with a lower (or higher) maximum connected.
+                    match session.set_bitrate_bps(desired_cfg.bitrate_bps) {
+                        Ok(()) => eprintln!(
+                            "snail-server: encoder bitrate synced to {} Mbps",
+                            desired_cfg.bitrate_bps / 1_000_000
+                        ),
+                        Err(err) => {
+                            eprintln!("snail-server: encoder bitrate sync failed: {err}");
+                        }
+                    }
+                }
                 if codec_changed || refresh_changed {
                     let sbs_w = desired_cfg.eye_width.saturating_mul(2);
                     let fps = desired_cfg.fps_num();
@@ -3284,7 +3453,9 @@ fn run_frame_host_worker(
                 }
                 let ssw_frame = mailbox.ssw_active().then(|| ssw_frame_of(&prepared, fid));
                 let mut ssw_submitted = None;
-                match session.compose_and_encode_composited_gop_with(
+                let foveation = controller.active_config().foveation;
+                session.set_foveation(foveation);
+                match session.compose_and_encode_composited_gop_with_seed(
                     Some(&l_msg),
                     Some(&r_msg),
                     l_fd,
@@ -3296,13 +3467,34 @@ fn run_frame_host_worker(
                     force_idr,
                     // The estimator works on the GPU while the
                     // media engine encodes this frame.
-                    |luma| {
+                    |luma, hsaa_seed| {
                         if let Some(frame) = ssw_frame {
-                            ssw_submitted = ssw.submit(&gpu, luma, frame, live_optics_entry);
+                            ssw_submitted = ssw.submit(
+                                &gpu,
+                                luma,
+                                frame,
+                                live_optics_entry,
+                                hsaa_seed,
+                                foveation,
+                            );
                         }
                     },
                 ) {
                     Ok((au, timings)) => {
+                        if jitter_must_stop(
+                            &mut jitter_unreconstructed,
+                            last_applied_jitter != JitterMode::Off,
+                            session.scene_without_hsaa(),
+                        ) {
+                            eprintln!(
+                                "warning: jitter turned off: HSAA is not reconstructing these frames"
+                            );
+                            drs.requested_jitter = JitterMode::Off;
+                            controller.set_jitter_mode(JitterMode::Off);
+                            let fb = controller.current_feedback(0, dropped_late_frames);
+                            let _ = send_feedback_with_retry(active_conn, fb);
+                            jitter_unreconstructed = 0;
+                        }
                         let elapsed_u64 =
                             u64::try_from(encode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         observe_encode_timings(
@@ -3339,10 +3531,12 @@ fn run_frame_host_worker(
                         }
                         let publish_codec = session_video_codec(&session);
                         let publish_now = SystemMonotonicClock.now().unwrap_or(source_time);
+                        let independent =
+                            matches!(au.dependency, AccessUnitDependency::Independent);
                         let published = finish_publish_prepared(
                             &prepared,
                             publish_codec,
-                            &au,
+                            au,
                             &mut last_published_frame,
                             &mailbox,
                             publish_now,
@@ -3381,8 +3575,7 @@ fn run_frame_host_worker(
                         let _ = send_feedback_with_retry(active_conn, fb);
                         if let Some(estimating) = ssw_submitted {
                             let field = if estimating {
-                                let keyframe =
-                                    matches!(au.dependency, AccessUnitDependency::Independent);
+                                let keyframe = independent;
                                 ssw.collect(
                                     keyframe,
                                     mailbox.ssw_budget_kbps(),
@@ -3514,6 +3707,7 @@ fn run_frame_host_worker(
                         let force_idr =
                             last_published_frame.is_none() || mailbox.take_idr_request();
                         let idle_encode_started = Instant::now();
+                        session.set_foveation(controller.active_config().foveation);
                         match session.compose_and_encode_composited_gop(
                             opt_l.as_ref(),
                             opt_r.as_ref(),
@@ -3545,7 +3739,7 @@ fn run_frame_host_worker(
                                 let published = finish_publish_prepared(
                                     &prepared,
                                     publish_codec,
-                                    &au,
+                                    au,
                                     &mut last_published_frame,
                                     &mailbox,
                                     publish_now,
@@ -3609,6 +3803,8 @@ impl HostSsw {
         luma: &ImportedDmaBufImage,
         frame: SswFrame,
         live_optics: Option<(u64, snail_core::HeadsetOptics)>,
+        hsaa_seed: Option<snail_gpu::HsaaMotionSeed>,
+        foveation: Option<FoveationParams>,
     ) -> Option<bool> {
         let extent = (luma.width, luma.height);
         let optics_rev = live_optics.map_or(0, |(rev, _)| rev);
@@ -3652,11 +3848,19 @@ impl HostSsw {
         }
         let reset = self.chain.begin(frame);
         let estimator = self.estimator.as_mut()?;
+        estimator.set_foveation(foveation);
+        // The HSAA vectors are measured on the linear eyes, not on this luma.
+        let hsaa_seed = hsaa_seed.filter(|_| foveation.is_none());
         if reset {
             estimator.reset();
             self.stats.resets += 1;
         }
-        match estimator.submit_sbs_luma(luma, frame.orientation, self.chain.temporal()) {
+        match estimator.submit_sbs_luma_seeded(
+            luma,
+            frame.orientation,
+            self.chain.temporal(),
+            hsaa_seed,
+        ) {
             Ok(estimating) => Some(estimating),
             Err(error) => {
                 self.fail(extent, &error.to_string());
@@ -3918,16 +4122,18 @@ fn apply_reconfigure(
         bitrate_bps,
         codec,
         content,
+        foveation: None,
     }
     .protocol_configuration()?;
-    session.reconfigure_with_codec(target_codec, sbs_w, eye_height, fps, bitrate_bps)?;
+    let effective_bitrate = controller.clamp_bitrate_bps(bitrate_bps);
+    session.reconfigure_with_codec(target_codec, sbs_w, eye_height, fps, effective_bitrate)?;
     eprintln!(
         "snail-server: encoder {:?} reconfigured {}x{}@{}fps bitrate={}Mbps (profile={})",
         session.codec(),
         sbs_w,
         eye_height,
         fps,
-        bitrate_bps / 1_000_000,
+        effective_bitrate / 1_000_000,
         session.profile_name(),
     );
     let (_, start, _) = controller.request_reconfigure_with_content(
@@ -3999,6 +4205,7 @@ fn encode_desktop_frame(
         ..CompositorRenderParams::default()
     };
     let started = Instant::now();
+    session.set_foveation(controller.active_config().foveation);
     match session.compose_and_encode_composited_gop(
         None,
         None,
@@ -4022,7 +4229,7 @@ fn encode_desktop_frame(
             if !finish_publish_prepared(
                 &prepared,
                 session_video_codec(session),
-                &au,
+                au,
                 last_published_frame,
                 mailbox,
                 now,
@@ -4224,7 +4431,7 @@ fn observe_encode_timings(
 fn finish_publish_prepared(
     prepared: &PreparedFrame,
     codec: VideoCodec,
-    au: &EncodedAccessUnit,
+    au: EncodedAccessUnit,
     last_published_frame: &mut Option<FrameId>,
     mailbox: &LiveVideoMailbox,
     now_pc: TimestampNs,
@@ -4254,7 +4461,7 @@ fn finish_publish_prepared(
             flags,
         },
         render_tracking: prepared.render_tracking,
-        bytes: au.bytes.clone(),
+        bytes: au.bytes,
     };
 
     if let Err(err) = admit_with_expected_codec(
@@ -5231,6 +5438,33 @@ mod tests {
     }
 
     #[test]
+    fn the_bitrate_follows_what_the_headset_accepts() {
+        let session = SessionId::new(1);
+        let ctrl = DynamicStreamController::new(session, 640, 640, 90_000, 200_000_000).unwrap();
+        // An older headset tops out at 100 Mbps and would refuse the stream.
+        let preview = ctrl
+            .preview_for_headset(CodecId::AVC, 90_000, 100_000_000)
+            .unwrap();
+        assert_eq!(preview.bitrate_bps, 100_000_000);
+        assert_eq!(ctrl.active_config().bitrate_bps, 200_000_000);
+        assert_eq!(ctrl.negotiate_bitrate_bps(100_000_000), Some(100_000_000));
+        assert_eq!(ctrl.clamp_bitrate_bps(180_000_000), 100_000_000);
+        // A live change keeps the request but stays under the limit.
+        ctrl.set_bitrate_bps(160_000_000).unwrap();
+        assert_eq!(ctrl.active_config().bitrate_bps, 100_000_000);
+        // A newer headset gets the requested bitrate back.
+        ctrl.clear_headset_session();
+        assert_eq!(ctrl.negotiate_bitrate_bps(250_000_000), Some(160_000_000));
+
+        // Ending a foveated session clears active foveation for the next peer.
+        ctrl.set_foveation_preset(FoveationPreset::Balanced);
+        ctrl.set_foveation_peer(true);
+        assert!(ctrl.active_config().foveation.is_some());
+        ctrl.clear_headset_session();
+        assert!(ctrl.active_config().foveation.is_none());
+    }
+
+    #[test]
     fn controller_negotiates_refresh_down_and_restores_on_higher_headset_limit() {
         let ctrl = DynamicStreamController::new(SessionId::new(1), 1280, 1280, 90_000, 30_000_000)
             .unwrap();
@@ -5302,6 +5536,7 @@ mod tests {
             deadline_missed: false,
             jitter_mode: JitterMode::Off,
             jitter_data: [0.0; 4],
+            color_space: snail_local_ipc::ColorSpace::Auto,
         };
 
         // Send a burst of 3 complete stereo pairs interleaved with control updates.
@@ -5532,6 +5767,20 @@ mod tests {
             config_revision: cfg.config_revision,
         }));
         assert!(!ctrl.has_pending_reconfigure());
+    }
+
+    #[test]
+    fn jitter_stops_only_after_a_run_of_frames_without_hsaa() {
+        let mut streak = 0;
+        for _ in 1..JITTER_UNRECONSTRUCTED_LIMIT {
+            assert!(!jitter_must_stop(&mut streak, true, true));
+        }
+        assert!(!jitter_must_stop(&mut streak, true, false));
+        for _ in 1..JITTER_UNRECONSTRUCTED_LIMIT {
+            assert!(!jitter_must_stop(&mut streak, true, true));
+        }
+        assert!(jitter_must_stop(&mut streak, true, true));
+        assert!(!jitter_must_stop(&mut streak, false, true));
     }
 
     #[test]

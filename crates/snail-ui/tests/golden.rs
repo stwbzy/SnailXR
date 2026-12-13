@@ -310,7 +310,7 @@ fn pulso_live_in_every_appearance_and_language() {
 
 const CONNECT_EN: u64 = 0x6d42_a0de_29df_240f;
 const STREAM_ES: u64 = 0x3228_c30c_e1bd_dee8;
-const GENERAL_EN: u64 = 0x9b37_2d0d_c92a_2948;
+const GENERAL_EN: u64 = 0x1316_9dd2_1adf_d618;
 const CONNECT_EN_HOVER: u64 = 0xbd0a_4577_0352_a52e;
 const SCENE_NACAR: u64 = 0xc871_a482_00fd_a329;
 const SCENE_FRUTIGER_AEREO: u64 = 0x4b2d_31f8_ee21_a674;
@@ -327,10 +327,10 @@ const FONTS_NACAR: u64 = 0x058e_62d5_73b5_e137;
 const FONTS_FRUTIGER_AEREO: u64 = 0xa0a7_3e52_8a28_03dd;
 const FONTS_CREAM_BUBBLES: u64 = 0x1370_a762_def2_a131;
 const FONTS_PINK_BUBBLEGUM: u64 = 0xd0aa_aa7e_dd25_b9df;
-const ICONS_NACAR: u64 = 0x6764_0578_1f0f_4adf;
-const ICONS_FRUTIGER_AEREO: u64 = 0x1011_2430_6036_ffc7;
-const ICONS_CREAM_BUBBLES: u64 = 0x4a93_5483_b7d0_5706;
-const ICONS_PINK_BUBBLEGUM: u64 = 0x23b9_b70c_96f6_79bb;
+const ICONS_NACAR: u64 = 0x9895_49be_4ef7_877b;
+const ICONS_FRUTIGER_AEREO: u64 = 0xcc02_9f52_c6d1_0fd7;
+const ICONS_CREAM_BUBBLES: u64 = 0x945a_aed6_c9a7_5ac2;
+const ICONS_PINK_BUBBLEGUM: u64 = 0x5e84_a467_827e_fc2f;
 const TYPE_NACAR: u64 = 0x7df0_1ce8_97a8_f96e;
 const TYPE_FRUTIGER_AEREO: u64 = 0xab1f_8308_37db_ebdc;
 const TYPE_CREAM_BUBBLES: u64 = 0xa03b_020a_52ea_07b1;

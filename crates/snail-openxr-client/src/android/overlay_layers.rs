@@ -233,10 +233,6 @@ impl OverlayLayers {
         self.layers.len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.layers.is_empty()
-    }
-
     /// Revision currently shown by `layer` (0 = never uploaded).
     pub(super) fn uploaded_revision(&self, layer: usize) -> u64 {
         self.layers

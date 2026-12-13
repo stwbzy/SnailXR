@@ -86,6 +86,7 @@ pub enum SessionEndReason {
     PeerRequested,
     ControlClosed,
     PeerTimedOut,
+    WiredLinkLost,
     ServerDurationElapsed,
     LocalSourceStopped,
 }

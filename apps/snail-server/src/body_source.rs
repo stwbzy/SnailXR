@@ -1,11 +1,12 @@
 //! Which source feeds the body trackers the game sees (plan
 //! `TRACKING_BUBBLE_PLAN.md` §1): nothing, the estimator
-//! ([`crate::body::BodyService`]) or physical trackers from SlimeVR
-//! ([`crate::slimevr::SlimeVrBridge`]).
+//! ([`crate::body::BodyService`]), physical trackers from SlimeVR
+//! ([`crate::slimevr::SlimeVrBridge`]), or Standable
+//! ([`crate::standable::StandableBridge`]).
 //!
-//! Both producers write the same Canal A v3 body block
+//! Producers write the same Canal A v3 body block
 //! ([`LatestPoseInputSlot::try_publish_body`]). Without a referee they
-//! overwrite each other: SlimeVR clears the block when it loses its session
+//! overwrite each other: bridges clear the block when they lose a session
 //! and the estimator rewrites it on every head sample. [`BodySourceGate`]
 //! lets only the active source write; switching publishes one empty block so
 //! `snail-vrclient` deactivates the old trackers before the new source fills
@@ -31,10 +32,12 @@ pub enum BodySource {
     Estimated = 1,
     /// Physical trackers through SlimeVR.
     SlimeVr = 2,
+    /// Virtual trackers computed by Standable FBE.
+    Standable = 3,
 }
 
 impl BodySource {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Estimated, Self::SlimeVr];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Estimated, Self::SlimeVr, Self::Standable];
 
     pub fn from_index(index: u8) -> Option<Self> {
         Self::ALL.get(usize::from(index)).copied()
@@ -50,6 +53,7 @@ impl BodySource {
             Self::Off => "off",
             Self::Estimated => "estimated",
             Self::SlimeVr => "slimevr",
+            Self::Standable => "standable",
         }
     }
 }
@@ -197,8 +201,8 @@ impl RealFbtDetector {
         if self.handled || !enabled {
             return None;
         }
-        if current == BodySource::SlimeVr {
-            // Already there (by hand or at startup): nothing to do until the
+        if matches!(current, BodySource::SlimeVr | BodySource::Standable) {
+            // Already on an external FBT source: nothing to do until the
             // trackers come back after going away.
             self.handled = true;
             return None;
@@ -331,6 +335,9 @@ mod tests {
         );
         let mut d = RealFbtDetector::default();
         assert_eq!(d.tick(t0, true, 4, BodySource::SlimeVr), None);
+        // Standable stays active when physical trackers appear.
+        let mut d = RealFbtDetector::default();
+        assert_eq!(d.tick(t0, true, 4, BodySource::Standable), None);
         // Picking Off by hand afterwards is respected.
         assert_eq!(
             d.tick(t0 + REAL_FBT_SETTLE * 2, true, 4, BodySource::Off),

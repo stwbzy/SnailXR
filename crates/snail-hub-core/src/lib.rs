@@ -14,8 +14,10 @@
 //! * [`supervisor`]: starts `snail-capture` then `snail-server`, restarts, stops cleanly.
 //! * [`json`]: the small JSON reader/writer for the server's events and the daemon's replies.
 //! * [`daemon`]: the supervisor in its own process, with a local socket for the window and the CLI.
+//! * [`usb`]: a Quest on a cable: `adb reverse` for the server ports.
 //! * [`autostart`]: start the daemon at login (desktop autostart, systemd user unit, or the line to add).
-//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl | autostart` commands.
+//! * [`obs_plugin`]: the OBS source the release carries, copied into native OBS and/or the Flatpak.
+//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl | autostart | obs` commands.
 //!
 //! The app never runs `sudo` itself: it only generates text for the user to run.
 
@@ -29,6 +31,7 @@ pub mod firewall;
 pub mod json;
 pub mod logfile;
 pub mod net;
+pub mod obs_plugin;
 pub mod paths;
 pub mod payload;
 pub mod preflight;
@@ -39,6 +42,7 @@ pub mod signal;
 pub mod store;
 pub mod supervisor;
 pub mod system;
+pub mod usb;
 
 /// TCP port of the server control channel.
 pub const CONTROL_PORT: u16 = 39451;

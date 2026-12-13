@@ -4,7 +4,7 @@ Guía de uso (RFC-0010). Todo está **desactivado** hasta que lo activas.
 
 ## Clips (replay buffer)
 
-1. En el visor, abre el menú (mantén B), pulsa la burbuja **Streamers** de la columna y activa
+1. En el visor, abre el menú (mantén el joystick derecho), pulsa la burbuja **Streamers** de la columna y activa
    **Guardar clips**.
 2. Elige la **duración**, de 10 s a 5 min. Se recomiendan **30 s**. Debajo del nombre
    verás cuánta memoria del PC usa (unos 80 MB para 30 s en calidad Alta).
@@ -37,8 +37,10 @@ Desde stdin de `snail-server serve` también tienes:
 
 ## Espejo para OBS
 
-1. Instala el plugin: `tools/install_obs_plugin.sh`. Funciona con OBS nativo y con Flatpak, sin
-   root.
+1. Instala el plugin: en SnailXR Server, «Este PC» → **Instalar plugin de OBS** (o
+   `snailxr-hub obs install`). Funciona con OBS nativo y con Flatpak, sin root ni compilador: el
+   release trae el plugin ya compilado. Desde el repositorio también sirve
+   `tools/install_obs_plugin.sh`, que lo compila.
 2. Reinicia OBS y añade la fuente: Fuentes → + → **SnailXR (vista VR)** (o **SnailXR (VR view)** si
    OBS está en inglés).
 3. En Streamers, página **OBS**, activa **Espejo para OBS**. Cuando OBS se conecte verás «OBS
@@ -46,6 +48,37 @@ Desde stdin de `snail-server serve` también tienes:
 
 Solo OBS ve la imagen: no se abre ninguna ventana ni se crea ningún dispositivo de cámara o nodo
 de PipeWire. Para el audio, añade en OBS el monitor del sink `snailXR (Audio)`.
+
+## Cámara de VRChat en OBS
+
+El mismo plugin trae una segunda fuente, **Cámara de VRChat (SnailXR)** (**VRChat camera
+(SnailXR)** en inglés). Muestra la cámara de VRChat sin parámetros de lanzamiento, sin PipeWire y
+sin el visor: basta con VRChat en Steam (Proton), sea Steam nativo o el Flatpak de Flathub.
+
+1. Instala el plugin como arriba. El botón también deja listo el puente de la cámara: dos unidades
+   de usuario de systemd, `snail-spout.socket` y `snail-spout.service`.
+2. Reinicia OBS y añade la fuente **Cámara de VRChat (SnailXR)**.
+3. En VRChat, abre la cámara y activa **Spout** en sus opciones.
+
+Solo hay algo en marcha mientras OBS muestra la fuente. Al mostrarla, systemd arranca
+`snail-spout-bridge`, que lanza un receptor Spout junto al juego. Al ocultarla, la fuente se
+desconecta a los 3 s y el receptor se cierra. Un minuto después también sale el puente. El
+receptor solo lee la textura que VRChat comparte por Spout: no abre el proceso del juego, no lee su
+memoria y no inyecta nada.
+
+Con Steam Flatpak el puente copia el receptor a
+`~/.var/app/com.valvesoftware.Steam/.cache/snailxr/spout/`, porque ese Steam no ve tu carpeta
+personal. El anillo de imágenes queda en el `/dev/shm` propio del Flatpak. No hay que dar permisos
+extra con `flatpak override`.
+
+Las propiedades de la fuente dejan elegir el emisor Spout, las imágenes por segundo, la
+transparencia y voltear la imagen. Su línea de estado dice qué falta.
+
+- **Ver qué pasa:** `journalctl --user -u snail-spout -f`.
+- **Sin systemd:** arranca el puente a mano con
+  `~/.local/share/snailxr/current/bin/snail-spout-bridge serve`.
+- **Quitarlo:** «Quitar» en el mismo sitio (o `snailxr-hub obs uninstall`) borra el plugin y las
+  unidades. El desinstalador de SnailXR también lo quita.
 
 **Diagnóstico sin OBS** (compilado al ejecutar `tools/install_obs_plugin.sh` o `integrations/obs-snailxr/build.sh`):
 `integrations/obs-snailxr/build/snailxr-mirror-probe --frames 60` muestra la configuración y los

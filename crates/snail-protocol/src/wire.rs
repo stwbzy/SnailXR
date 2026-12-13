@@ -1,4 +1,4 @@
-//! Stable envelope constants and message tags through v0.18.
+//! Stable envelope constants and message tags through v0.19.
 
 use crate::messages::Message;
 use crate::types::CapabilityFlags;
@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 18;
+pub const PROTOCOL_MINOR: u16 = 22;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -71,6 +71,22 @@ pub const TRACKING_MINOR: u16 = 17;
 
 /// First minor with `HandTracking` (`HAND_TRACKING_V1`) and setting 43.
 pub const HAND_TRACKING_MINOR: u16 = 18;
+
+/// First minor with headset user-presence / `PoseFlags::USER_ABSENT` and
+/// `CapabilityFlags::USER_PRESENCE_V1`.
+pub const USER_PRESENCE_MINOR: u16 = 19;
+
+/// First minor with foveated encoding (`FOVEATED_ENCODING_V1`): the curve
+/// suffix of `StreamStart` and setting 44.
+pub const FOVEATION_MINOR: u16 = 20;
+
+/// First minor with `VideoNack` (`FAST_NACK_V1`).
+pub const FAST_NACK_MINOR: u16 = 21;
+/// First minor with `WIRED_TCP_V1`; it adds no message.
+pub const WIRED_TCP_MINOR: u16 = 22;
+
+/// Fixed bytes of [`crate::VideoNack`] before its shard indices.
+pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
 
 /// Exact encoded size of the common envelope.
 pub const HEADER_LEN: usize = 32;
@@ -374,6 +390,8 @@ pub enum MessageType {
     BodyProportions = 48,
     /// [`crate::HandTrackingPacket`]
     HandTracking = 49,
+    /// [`crate::VideoNack`]
+    VideoNack = 50,
 }
 
 impl MessageType {
@@ -429,6 +447,7 @@ impl MessageType {
             Message::TrackingStatus(_) => Self::TrackingStatus,
             Message::BodyProportions(_) => Self::BodyProportions,
             Message::HandTracking(_) => Self::HandTracking,
+            Message::VideoNack(_) => Self::VideoNack,
         }
     }
 
@@ -483,6 +502,7 @@ impl MessageType {
             47 => Some(Self::TrackingStatus),
             48 => Some(Self::BodyProportions),
             49 => Some(Self::HandTracking),
+            50 => Some(Self::VideoNack),
             _ => None,
         }
     }
@@ -526,6 +546,7 @@ impl MessageType {
             Self::BodyCommand | Self::BodyStatus => BODY_MINOR,
             Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => TRACKING_MINOR,
             Self::HandTracking => HAND_TRACKING_MINOR,
+            Self::VideoNack => FAST_NACK_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -562,6 +583,7 @@ impl MessageType {
                 CapabilityFlags::TRACKING_V1
             }
             Self::HandTracking => CapabilityFlags::HAND_TRACKING_V1,
+            Self::VideoNack => CapabilityFlags::FAST_NACK_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

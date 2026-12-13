@@ -36,7 +36,7 @@ pub use capture_ipc::{
 };
 pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
 pub use frame_ipc::{
-    create_raw_rgba_memfd, seqpacket_pair, CompositorVisualsMsg, FrameClientMessage,
+    create_raw_rgba_memfd, seqpacket_pair, ColorSpace, CompositorVisualsMsg, FrameClientMessage,
     FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,
     JitterMode, OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
     SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,

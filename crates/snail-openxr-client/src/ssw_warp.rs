@@ -19,15 +19,24 @@ use std::fmt;
 use std::io::Cursor;
 
 use ash::vk;
+use snail_core::FoveationParams;
 use snail_ssw::{anchor_mask, MotionField, MAX_GRID_DIM};
 
 const VERTEX_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.vert.spv");
 const FRAGMENT_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.frag.spv");
+/// Full-eye quad of the present pass (plan COLOR_10BIT_QUALITY_PLAN.md, C3).
+const PRESENT_VERTEX_SPV: &[u8] = include_bytes!("../shaders/present.vert.spv");
 const DEPTH_FORMAT: vk::Format = vk::Format::D16_UNORM;
 /// Largest field: two eyes of 160×160 blocks, one word each.
 const MAX_FIELD_WORDS: usize = 2 * MAX_GRID_DIM as usize * MAX_GRID_DIM as usize;
 const FIELD_BYTES: u64 = (MAX_FIELD_WORDS * 4) as u64;
-const PUSH_BYTES: usize = 48;
+/// One range for both stages: the mesh block (bytes 0..48), `uint dither`
+/// (48) and the eye's `vec4 fov` (64).
+const PUSH_BYTES: usize = 80;
+const DITHER_OFFSET: usize = 48;
+const FOV_OFFSET: usize = 64;
+/// Centre and edge ratios that leave the eye linear.
+const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
 const COLOR_LAYER_RANGE: fn(u32) -> vk::ImageSubresourceRange = |layer| vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     base_mip_level: 0,
@@ -73,6 +82,16 @@ pub(crate) struct WarpSource {
     pub(crate) extent: vk::Extent2D,
     /// `[x0, x1)` of each eye inside the image.
     pub(crate) eye_x: [(i32, i32); 2],
+    /// Warp of the eyes (foveated encoding); the output is linear again.
+    pub(crate) foveation: Option<FoveationParams>,
+}
+
+/// `[center_x, center_y, ratio_x, ratio_y]` of one eye.
+fn eye_fov(foveation: Option<FoveationParams>, eye: usize) -> [f32; 4] {
+    foveation.map_or(LINEAR_FOV, |f| {
+        let [cx, cy] = f.center(eye == 1);
+        [cx, cy, f.edge_ratio[0], f.edge_ratio[1]]
+    })
 }
 
 /// One swapchain image: its two eye layers and the per-image field buffer.
@@ -96,7 +115,9 @@ pub(crate) struct SswWarpProgram {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    shaders: [vk::ShaderModule; 2],
+    /// Same render pass and fragment shader, one full-eye quad, no depth test.
+    present_pipeline: vk::Pipeline,
+    shaders: [vk::ShaderModule; 3],
     sampler: vk::Sampler,
     descriptor_pool: vk::DescriptorPool,
     depth_image: vk::Image,
@@ -107,6 +128,8 @@ pub(crate) struct SswWarpProgram {
     query_pool: vk::QueryPool,
     /// `(ns per timestamp tick, valid bit width)` when the queue supports timestamps.
     timestamp_timing: Option<(f32, u32)>,
+    /// Dither the final 8-bit write (C3). Off until asked for.
+    dither: bool,
 }
 
 // SAFETY: the mapped pointers belong to memory owned by this program and are
@@ -158,7 +181,8 @@ impl SswWarpProgram {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
-            shaders: [vk::ShaderModule::null(); 2],
+            present_pipeline: vk::Pipeline::null(),
+            shaders: [vk::ShaderModule::null(); 3],
             sampler: vk::Sampler::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             depth_image: vk::Image::null(),
@@ -168,6 +192,7 @@ impl SswWarpProgram {
             slots: Vec::with_capacity(images.len()),
             query_pool: vk::QueryPool::null(),
             timestamp_timing: timestamp_timing.filter(|&(_, bits)| bits > 0),
+            dither: false,
         };
         // SAFETY: every object is created on `device`; on error `program`
         // drops and destroys whatever was created so far.
@@ -268,7 +293,7 @@ impl SswWarpProgram {
                 .map_err(|e| WarpError::new("create descriptor set layout", e))?;
             let set_layouts = [self.set_layout];
             let push = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(PUSH_BYTES as u32)];
             self.pipeline_layout = device
                 .create_pipeline_layout(
@@ -279,22 +304,46 @@ impl SswWarpProgram {
                 )
                 .map_err(|e| WarpError::new("create pipeline layout", e))?;
 
-            for (slot, spv) in [VERTEX_SPV, FRAGMENT_SPV].into_iter().enumerate() {
+            for (slot, spv) in [VERTEX_SPV, FRAGMENT_SPV, PRESENT_VERTEX_SPV]
+                .into_iter()
+                .enumerate()
+            {
                 let words = ash::util::read_spv(&mut Cursor::new(spv))
                     .map_err(|e| WarpError::new("read SPIR-V", e))?;
                 self.shaders[slot] = device
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
                     .map_err(|e| WarpError::new("create shader module", e))?;
             }
+            // SRGB_TARGET (constant_id 0): the view encodes on write, so
+            // the shader dithers in the encoded domain.
+            let srgb_target = u32::from(is_srgb(format));
+            let spec_entries = [vk::SpecializationMapEntry {
+                constant_id: 0,
+                offset: 0,
+                size: 4,
+            }];
+            let spec_data = srgb_target.to_le_bytes();
+            let spec = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(&spec_data);
+            let fragment_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(self.shaders[1])
+                .name(c"main")
+                .specialization_info(&spec);
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
                     .module(self.shaders[0])
                     .name(c"main"),
+                fragment_stage,
+            ];
+            let present_stages = [
                 vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(self.shaders[1])
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(self.shaders[2])
                     .name(c"main"),
+                fragment_stage,
             ];
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -314,6 +363,7 @@ impl SswWarpProgram {
                 .depth_test_enable(true)
                 .depth_write_enable(true)
                 .depth_compare_op(vk::CompareOp::LESS);
+            let no_depth = vk::PipelineDepthStencilStateCreateInfo::default();
             let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(vk::ColorComponentFlags::RGBA)];
             let blend =
@@ -321,22 +371,39 @@ impl SswWarpProgram {
             let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let dynamic =
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let info = [vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .depth_stencil_state(&depth_state)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic)
-                .layout(self.pipeline_layout)
-                .render_pass(self.render_pass)
-                .subpass(0)];
-            self.pipeline = device
+            let info = [
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&depth_state)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(self.pipeline_layout)
+                    .render_pass(self.render_pass)
+                    .subpass(0),
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&present_stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&no_depth)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(self.pipeline_layout)
+                    .render_pass(self.render_pass)
+                    .subpass(0),
+            ];
+            let pipelines = device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
-                .map_err(|(_, e)| WarpError::new("create graphics pipeline", e))?[0];
+                .map_err(|(_, e)| WarpError::new("create graphics pipelines", e))?;
+            self.pipeline = pipelines[0];
+            self.present_pipeline = pipelines[1];
 
             self.sampler = device
                 .create_sampler(
@@ -592,31 +659,7 @@ impl SswWarpProgram {
         // SAFETY: see the function contract; the slot's buffer, views and
         // descriptor set are no longer read by the GPU.
         unsafe {
-            let previous_us = match (slot.timing_pending, timestamp_timing) {
-                (true, Some((period, valid_bits))) => {
-                    let mut stamps = [0_u64; 2];
-                    device
-                        .get_query_pool_results(
-                            query_pool,
-                            slot_index as u32 * 2,
-                            &mut stamps,
-                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                        )
-                        .ok()
-                        .map(|()| {
-                            let mask = if valid_bits >= 64 {
-                                u64::MAX
-                            } else {
-                                (1_u64 << valid_bits) - 1
-                            };
-                            let ticks = stamps[1].wrapping_sub(stamps[0]) & mask;
-                            let ns = ticks as f64 * f64::from(period);
-                            (ns / 1_000.0).round().min(f64::from(u32::MAX)) as u32
-                        })
-                }
-                _ => None,
-            };
-            slot.timing_pending = false;
+            let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
 
             // Field: one word per block, dx | dy << 8 | confidence << 16 |
             // anchor << 18.
@@ -650,23 +693,12 @@ impl SswWarpProgram {
                 slot.source_id = Some(source.source_id);
             }
 
-            let to_read = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(source.image)
-                .subresource_range(COLOR_LAYER_RANGE(0));
-            device.cmd_pipeline_barrier(
+            source_barrier(
+                &device,
                 command,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_read],
+                source.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
             if timestamp_timing.is_some() {
                 device.cmd_reset_query_pool(command, query_pool, slot_index as u32 * 2, 2);
@@ -708,6 +740,8 @@ impl SswWarpProgram {
                         u32::from(shape.block_px()),
                         eye as u32 * quads,
                     ],
+                    u32::from(self.dither),
+                    eye_fov(source.foveation, eye),
                 );
                 device.cmd_begin_render_pass(
                     command,
@@ -743,7 +777,7 @@ impl SswWarpProgram {
                 device.cmd_push_constants(
                     command,
                     self.pipeline_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     &push,
                 );
@@ -761,27 +795,279 @@ impl SswWarpProgram {
                 );
                 slot.timing_pending = true;
             }
-            let back = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(source.image)
-                .subresource_range(COLOR_LAYER_RANGE(0));
-            device.cmd_pipeline_barrier(
+            source_barrier(
+                &device,
                 command,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[back],
+                source.image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             );
             Ok(previous_us)
         }
     }
+
+    /// Turns the dither of the final 8-bit write on or off (C3 A/B).
+    pub(crate) fn set_dither(&mut self, on: bool) {
+        self.dither = on;
+    }
+
+    /// Whether the final write is dithered.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn dither(&self) -> bool {
+        self.dither
+    }
+
+    /// Records the plain present of `source` (each eye stretched over its
+    /// layer with the program's filter, like the blit it replaces, then
+    /// dithered) into the swapchain image of `slot`, leaving it in
+    /// `COLOR_ATTACHMENT_OPTIMAL`. Returns the GPU time of the previous
+    /// recording of this slot, in µs.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(crate) unsafe fn record_present(
+        &mut self,
+        command: vk::CommandBuffer,
+        slot_index: usize,
+        source: WarpSource,
+    ) -> Result<Option<u32>, WarpError> {
+        let extent = self.extent;
+        let query_pool = self.query_pool;
+        let timestamp_timing = self.timestamp_timing;
+        let device = self.device.clone();
+        let sampler = self.sampler;
+        let dither = u32::from(self.dither);
+        let slot = self
+            .slots
+            .get_mut(slot_index)
+            .ok_or_else(|| WarpError::new("select slot", "index out of range"))?;
+        // SAFETY: see the function contract.
+        unsafe {
+            let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
+            if slot.source_id != Some(source.source_id) {
+                let image_info = [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(source.image_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(slot.descriptor_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&image_info)],
+                    &[],
+                );
+                slot.source_id = Some(source.source_id);
+            }
+            source_barrier(
+                &device,
+                command,
+                source.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            if timestamp_timing.is_some() {
+                device.cmd_reset_query_pool(command, query_pool, slot_index as u32 * 2, 2);
+                device.cmd_write_timestamp(
+                    command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    query_pool,
+                    slot_index as u32 * 2,
+                );
+            }
+            let clear = [
+                vk::ClearValue::default(),
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                },
+            ];
+            let area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            let width = source.extent.width as f32;
+            for eye in 0..2 {
+                let (x0, x1) = source.eye_x[eye];
+                let eye_w = (x1 - x0).max(1) as f32;
+                let push = push_constants(
+                    [x0 as f32 / width, 0.0, eye_w / width, 1.0],
+                    [eye_w, source.extent.height as f32],
+                    0.0,
+                    1.0,
+                    [0; 4],
+                    dither,
+                    eye_fov(source.foveation, eye),
+                );
+                device.cmd_begin_render_pass(
+                    command,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(self.render_pass)
+                        .framebuffer(slot.framebuffers[eye])
+                        .render_area(area)
+                        .clear_values(&clear),
+                    vk::SubpassContents::INLINE,
+                );
+                device.cmd_bind_pipeline(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.present_pipeline,
+                );
+                device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    &[slot.descriptor_set],
+                    &[],
+                );
+                device.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: extent.width as f32,
+                        height: extent.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                device.cmd_set_scissor(command, 0, &[area]);
+                device.cmd_push_constants(
+                    command,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push,
+                );
+                device.cmd_draw(command, 6, 1, 0, 0);
+                device.cmd_end_render_pass(command);
+            }
+            if timestamp_timing.is_some() {
+                device.cmd_write_timestamp(
+                    command,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    query_pool,
+                    slot_index as u32 * 2 + 1,
+                );
+                slot.timing_pending = true;
+            }
+            source_barrier(
+                &device,
+                command,
+                source.image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            );
+            Ok(previous_us)
+        }
+    }
+}
+
+/// Reads the previous GPU time of `slot` (µs), if its timestamps are pending.
+///
+/// # Safety
+/// The previous submission that used `slot` has completed.
+unsafe fn take_timing(
+    device: &ash::Device,
+    query_pool: vk::QueryPool,
+    timestamp_timing: Option<(f32, u32)>,
+    slot_index: usize,
+    slot: &mut Slot,
+) -> Option<u32> {
+    let result = match (slot.timing_pending, timestamp_timing) {
+        (true, Some((period, valid_bits))) => {
+            let mut stamps = [0_u64; 2];
+            // SAFETY: the queries were written by a completed submission.
+            unsafe {
+                device.get_query_pool_results(
+                    query_pool,
+                    slot_index as u32 * 2,
+                    &mut stamps,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            }
+            .ok()
+            .map(|()| {
+                let mask = if valid_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << valid_bits) - 1
+                };
+                let ticks = stamps[1].wrapping_sub(stamps[0]) & mask;
+                let ns = ticks as f64 * f64::from(period);
+                (ns / 1_000.0).round().min(f64::from(u32::MAX)) as u32
+            })
+        }
+        _ => None,
+    };
+    slot.timing_pending = false;
+    result
+}
+
+/// Moves the side-by-side source between transfer-source and sampled layouts.
+///
+/// # Safety
+/// `command` is recording and `image` is in `old` (layer 0, mip 0).
+unsafe fn source_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+) {
+    let to_read = new == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(if to_read {
+            vk::AccessFlags::MEMORY_WRITE
+        } else {
+            vk::AccessFlags::SHADER_READ
+        })
+        .dst_access_mask(if to_read {
+            vk::AccessFlags::SHADER_READ
+        } else {
+            vk::AccessFlags::TRANSFER_READ
+        })
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(COLOR_LAYER_RANGE(0));
+    let (src_stage, dst_stage) = if to_read {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        )
+    };
+    // SAFETY: see the function contract.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
+/// Whether writes through a view of `format` are sRGB-encoded by the hardware.
+fn is_srgb(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32
+    )
 }
 
 fn push_constants(
@@ -790,6 +1076,8 @@ fn push_constants(
     ratio: f32,
     inv_quant: f32,
     ints: [u32; 4],
+    dither: u32,
+    fov: [f32; 4],
 ) -> [u8; PUSH_BYTES] {
     let mut bytes = [0_u8; PUSH_BYTES];
     let floats = src_rect.into_iter().chain(eye_px).chain([ratio, inv_quant]);
@@ -798,6 +1086,10 @@ fn push_constants(
     }
     for (i, value) in ints.into_iter().enumerate() {
         bytes[32 + i * 4..36 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[DITHER_OFFSET..DITHER_OFFSET + 4].copy_from_slice(&dither.to_le_bytes());
+    for (i, value) in fov.into_iter().enumerate() {
+        bytes[FOV_OFFSET + i * 4..FOV_OFFSET + 4 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     bytes
 }
@@ -830,6 +1122,7 @@ impl Drop for SswWarpProgram {
             }
             device.destroy_sampler(self.sampler, None);
             device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline(self.present_pipeline, None);
             for shader in self.shaders {
                 device.destroy_shader_module(shader, None);
             }
@@ -858,6 +1151,10 @@ mod gpu_tests {
         queue: vk::Queue,
         family: u32,
         memory: vk::PhysicalDeviceMemoryProperties,
+        /// Format of the source and target images (UNORM unless a test sets it).
+        /// Warp of the source eyes in the next recordings.
+        foveation: std::cell::Cell<Option<FoveationParams>>,
+        format: std::cell::Cell<vk::Format>,
         timestamp_timing: Option<(f32, u32)>,
         name: String,
     }
@@ -910,6 +1207,8 @@ mod gpu_tests {
                 Some(Self {
                     queue: device.get_device_queue(family, 0),
                     memory: instance.get_physical_device_memory_properties(physical),
+                    format: std::cell::Cell::new(FORMAT),
+                    foveation: std::cell::Cell::new(None),
                     timestamp_timing: (valid_bits > 0)
                         .then_some((properties.limits.timestamp_period, valid_bits)),
                     name: properties
@@ -938,7 +1237,7 @@ mod gpu_tests {
                     .create_image(
                         &vk::ImageCreateInfo::default()
                             .image_type(vk::ImageType::TYPE_2D)
-                            .format(FORMAT)
+                            .format(self.format.get())
                             .extent(vk::Extent3D {
                                 width,
                                 height,
@@ -1020,6 +1319,7 @@ mod gpu_tests {
             dst_extent: (u32, u32),
             field: &MotionField,
             ratio: f32,
+            present: Option<bool>,
         ) -> ([Plane; 2], Option<u32>) {
             let (w, h) = (
                 eyes[0].view().width() as u32,
@@ -1066,7 +1366,7 @@ mod gpu_tests {
                         &vk::ImageViewCreateInfo::default()
                             .image(source)
                             .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(FORMAT)
+                            .format(self.format.get())
                             .subresource_range(COLOR_LAYER_RANGE(0)),
                         None,
                     )
@@ -1080,7 +1380,8 @@ mod gpu_tests {
                 let src_bytes = u64::from(2 * w * h * 4);
                 let dst_bytes = u64::from(2 * dw * dh * 4);
                 let (staging, staging_memory, mapped) = self.buffer(src_bytes.max(dst_bytes));
-                let pixels = std::slice::from_raw_parts_mut(mapped, src_bytes.max(dst_bytes) as usize);
+                let pixels =
+                    std::slice::from_raw_parts_mut(mapped, src_bytes.max(dst_bytes) as usize);
                 for y in 0..h as usize {
                     for x in 0..2 * w as usize {
                         let eye = x / w as usize;
@@ -1092,7 +1393,7 @@ mod gpu_tests {
                 let mut program = SswWarpProgram::new(
                     device,
                     &self.memory,
-                    FORMAT,
+                    self.format.get(),
                     vk::Extent2D {
                         width: dw,
                         height: dh,
@@ -1168,24 +1469,25 @@ mod gpu_tests {
                             1,
                         )],
                     );
-                    let previous = program
-                        .record(
-                            command,
-                            0,
-                            WarpSource {
-                                source_id: 1,
-                                image: source,
-                                image_view: source_view,
-                                extent: vk::Extent2D {
-                                    width: 2 * w,
-                                    height: h,
-                                },
-                                eye_x: [(0, w as i32), (w as i32, 2 * w as i32)],
-                            },
-                            field,
-                            ratio,
-                        )
-                        .unwrap();
+                    let source_desc = WarpSource {
+                        source_id: 1,
+                        image: source,
+                        image_view: source_view,
+                        extent: vk::Extent2D {
+                            width: 2 * w,
+                            height: h,
+                        },
+                        eye_x: [(0, w as i32), (w as i32, 2 * w as i32)],
+                        foveation: self.foveation.get(),
+                    };
+                    let previous = match present {
+                        Some(dither) => {
+                            program.set_dither(dither);
+                            program.record_present(command, 0, source_desc)
+                        }
+                        None => program.record(command, 0, source_desc, field, ratio),
+                    }
+                    .unwrap();
                     if pass == 1 {
                         gpu_us = previous;
                     }
@@ -1276,7 +1578,20 @@ mod gpu_tests {
                 eyes[0].view().width() as u32,
                 eyes[0].view().height() as u32,
             );
-            self.warp_to(eyes, (w, h), field, ratio)
+            self.warp_to(eyes, (w, h), field, ratio, None)
+        }
+
+        /// The present pass (C3) of `eyes` stretched to `dst_extent`.
+        fn present(
+            &self,
+            eyes: [&Plane; 2],
+            dst_extent: (u32, u32),
+            dither: bool,
+        ) -> ([Plane; 2], Option<u32>) {
+            let (w, h) = (eyes[0].view().width(), eyes[0].view().height());
+            let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+            let field = MotionField::zeroed(shape);
+            self.warp_to(eyes, dst_extent, &field, 0.0, Some(dither))
         }
     }
 
@@ -1372,6 +1687,70 @@ mod gpu_tests {
         }
     }
 
+    /// A foveated stream comes out linear: the present pass samples the
+    /// encoded eye at `warp(p)`, and the mesh agrees with it on static and on
+    /// moving blocks, although the field is measured in encoded pixels.
+    #[test]
+    fn foveated_eyes_are_presented_linear() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: foveation GPU test skipped");
+            return;
+        };
+        let (w, h) = (256_usize, 176_usize);
+        let foveation = FoveationParams {
+            center_left: [0.535, 0.48],
+            center_right: [0.465, 0.48],
+            edge_ratio: [0.45, 0.55],
+        };
+        let smooth = |x: usize, y: usize| {
+            (128.0 + 90.0 * (x as f32 / 9.0).sin() * (y as f32 / 11.0).cos()).round() as u8
+        };
+        let encoded = Plane::from_fn(w, h, smooth).unwrap();
+        // What a linear eye shows at pixel (x, y) when the encoded image is
+        // displaced by `shift` pixels.
+        let expected = |eye: usize, x: usize, y: usize, shift: f32| {
+            let linear = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+            let at = foveation.warp(eye == 1, linear);
+            encoded.view().sample(at[0] * w as f32 - shift, at[1] * h as f32)
+        };
+        // Largest difference away from the edges, where moved pixels enter.
+        let worst = |plane: &Plane, eye: usize, shift: f32| {
+            (16..h - 16)
+                .flat_map(|y| (16..w - 16).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    (f32::from(plane.view().at(x, y)) - expected(eye, x, y, shift)).abs()
+                })
+                .fold(0.0_f32, f32::max)
+        };
+        host.foveation.set(Some(foveation));
+        let (presented, _) = host.present([&encoded, &encoded], (w as u32, h as u32), false);
+        for (eye, plane) in presented.iter().enumerate() {
+            let error = worst(plane, eye, 0.0);
+            assert!(error <= 2.0, "present, eye {eye}: {error} levels");
+            // Without the unwarp this would be far off.
+            assert!(mean_abs_diff(plane.view(), encoded.view()) > 10.0);
+        }
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        // Every block moves 8 wire units = 4 encoded pixels to the right.
+        let mut moving = MotionField::zeroed(shape);
+        for eye in 0..2 {
+            for by in 0..usize::from(shape.grid_h()) {
+                for bx in 0..usize::from(shape.grid_w()) {
+                    moving.set(eye, bx, by, [8, 0], 3);
+                }
+            }
+        }
+        let still = MotionField::zeroed(shape);
+        for (field, shift, limit) in [(&still, 0.0, 2.0), (&moving, 4.0, 6.0)] {
+            let (warped, _) = host.warp([&encoded, &encoded], field, 1.0);
+            for (eye, plane) in warped.iter().enumerate() {
+                let error = worst(plane, eye, shift);
+                assert!(error <= limit, "mesh shift {shift}, eye {eye}: {error} levels");
+            }
+        }
+        host.foveation.set(None);
+    }
+
     #[test]
     fn upscaled_sbs_warp_does_not_bleed_across_eye_seam() {
         let Some(host) = Host::new() else {
@@ -1383,11 +1762,182 @@ mod gpu_tests {
         let left = Plane::from_fn(w, h, |_, _| 20).unwrap();
         let right = Plane::from_fn(w, h, |_, _| 240).unwrap();
         let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
-        let (gpu, _) =
-            host.warp_to([&left, &right], (dw as u32, dh as u32), &scene_field(shape), 0.5);
+        let (gpu, _) = host.warp_to(
+            [&left, &right],
+            (dw as u32, dh as u32),
+            &scene_field(shape),
+            0.5,
+            None,
+        );
         for y in 0..dh {
             assert_eq!(gpu[0].view().at(dw - 1, y), 20, "left eye bled at y={y}");
             assert_eq!(gpu[1].view().at(0, y), 240, "right eye bled at y={y}");
         }
+    }
+
+    #[test]
+    fn present_with_dither_keeps_exact_levels() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: present GPU test skipped");
+            return;
+        };
+        let (w, h) = (128, 96);
+        let eyes = [textured(w, h, [0.0, 0.0], 5), textured(w, h, [2.0, 1.0], 6)];
+        for dither in [false, true] {
+            let (gpu, timing) = host.present([&eyes[0], &eyes[1]], (w as u32, h as u32), dither);
+            eprintln!(
+                "{}: present 1:1 dither {dither}: gpu {timing:?} µs",
+                host.name
+            );
+            for eye in 0..2 {
+                assert_eq!(gpu[eye], eyes[eye], "eye {eye}, dither {dither}");
+            }
+        }
+    }
+
+    #[test]
+    fn present_dither_follows_a_smooth_gradient() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: present GPU test skipped");
+            return;
+        };
+        // A dark ramp one level per source column, stretched 8x: the linear
+        // filter makes values between 8-bit levels, which the plain write
+        // rounds into 8-px steps.
+        let (w, h) = (24, 8);
+        let (dw, dh) = (w as u32 * 8, 64);
+        let ramp = Plane::from_fn(w, h, |x, _| 20 + x as u8).unwrap();
+        let expected = |x: u32| {
+            let u = (x as f64 + 0.5) / f64::from(dw) * w as f64 - 0.5;
+            20.0 + u.clamp(0.0, (w - 1) as f64)
+        };
+        let column_error = |plane: &Plane| {
+            let mut sum = 0.0;
+            for x in 0..dw {
+                let mean = (0..dh)
+                    .map(|y| f64::from(plane.view().at(x as usize, y as usize)))
+                    .sum::<f64>()
+                    / f64::from(dh);
+                sum += (mean - expected(x)).abs();
+            }
+            sum / f64::from(dw)
+        };
+        let (plain, _) = host.present([&ramp, &ramp], (dw, dh), false);
+        let (dithered, _) = host.present([&ramp, &ramp], (dw, dh), true);
+        let (plain_error, dithered_error) = (column_error(&plain[0]), column_error(&dithered[0]));
+        eprintln!(
+            "{}: column mean error: plain {plain_error:.3} levels, dithered {dithered_error:.3}",
+            host.name
+        );
+        // Plain rounding is off by ~0.25 level on average; dither keeps the
+        // local mean on the true value.
+        assert!(plain_error > 0.15, "plain {plain_error}");
+        assert!(
+            dithered_error < plain_error / 2.0,
+            "dithered {dithered_error}"
+        );
+        // Never more than one level away from the true value.
+        for x in 0..dw {
+            for y in 0..dh {
+                let v = f64::from(dithered[0].view().at(x as usize, y as usize));
+                assert!((v - expected(x)).abs() <= 1.0, "x={x} y={y} v={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn present_dither_on_an_srgb_swapchain() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: present GPU test skipped");
+            return;
+        };
+        // As on the headset: the sampled source decodes sRGB to linear and
+        // the _SRGB target encodes on write, so the dither runs in the
+        // encoded domain (SRGB_TARGET).
+        host.format.set(vk::Format::R8G8B8A8_SRGB);
+        let (w, h) = (96, 64);
+        let eyes = [textured(w, h, [0.0, 0.0], 7), textured(w, h, [1.0, 3.0], 8)];
+        // Exact levels: the sRGB round trips of shader and hardware are not
+        // exact, so some pixels move by one level, never more, with a small
+        // bias.
+        let (plain, _) = host.present([&eyes[0], &eyes[1]], (w as u32, h as u32), false);
+        let (gpu, _) = host.present([&eyes[0], &eyes[1]], (w as u32, h as u32), true);
+        for eye in 0..2 {
+            assert_eq!(plain[eye], eyes[eye], "eye {eye} without dither");
+            let mut moved = 0_usize;
+            let mut bias = 0_i64;
+            for y in 0..h {
+                for x in 0..w {
+                    let (out, src) = (gpu[eye].view().at(x, y), eyes[eye].view().at(x, y));
+                    assert!(
+                        out.abs_diff(src) <= 1,
+                        "eye {eye} x={x} y={y}: {out} vs {src}"
+                    );
+                    moved += usize::from(out != src);
+                    bias += i64::from(out) - i64::from(src);
+                }
+            }
+            eprintln!(
+                "{}: sRGB exact levels, eye {eye}: {moved} px moved, bias {bias}",
+                host.name
+            );
+            // Measured on the A750: ~7 % of pixels move by one (its sRGB
+            // sampler decode is not exact), no bias; real decoded video is
+            // almost never exactly on a level anyway.
+            assert!(moved * 100 < w * h * 15, "{moved} px moved");
+            assert!(bias.unsigned_abs() as usize * 10 < w * h, "bias {bias}");
+        }
+        // A dark ramp stretched 8x: the filter mixes in linear light, so the
+        // reference is the encoded mix of the two decoded neighbors.
+        let (rw, rh) = (16, 8);
+        let (dw, dh) = (rw as u32 * 8, 64);
+        let ramp = Plane::from_fn(rw, rh, |x, _| 10 + 2 * x as u8).unwrap();
+        let decode = |v: f64| {
+            let s = v / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let encode = |c: f64| {
+            let s = if c <= 0.0031308 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            s * 255.0
+        };
+        let expected = |x: u32| {
+            let u =
+                ((x as f64 + 0.5) / f64::from(dw) * rw as f64 - 0.5).clamp(0.0, (rw - 1) as f64);
+            let (i, f) = (u.floor(), u.fract());
+            let a = decode(10.0 + 2.0 * i);
+            let b = decode(10.0 + 2.0 * (i + 1.0).min((rw - 1) as f64));
+            encode(a + (b - a) * f)
+        };
+        let column_error = |plane: &Plane| {
+            (0..dw)
+                .map(|x| {
+                    let mean = (0..dh)
+                        .map(|y| f64::from(plane.view().at(x as usize, y as usize)))
+                        .sum::<f64>()
+                        / f64::from(dh);
+                    (mean - expected(x)).abs()
+                })
+                .sum::<f64>()
+                / f64::from(dw)
+        };
+        let (plain, _) = host.present([&ramp, &ramp], (dw, dh), false);
+        let (dithered, _) = host.present([&ramp, &ramp], (dw, dh), true);
+        let (plain_error, dithered_error) = (column_error(&plain[0]), column_error(&dithered[0]));
+        eprintln!(
+            "{}: sRGB column mean error: plain {plain_error:.3} levels, dithered {dithered_error:.3}",
+            host.name
+        );
+        assert!(
+            dithered_error < plain_error / 2.0,
+            "plain {plain_error}, dithered {dithered_error}"
+        );
     }
 }

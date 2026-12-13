@@ -364,16 +364,84 @@ pub fn observe_directed<M: Math, T: Texels>(
     }
 }
 
-/// History colour (5-tap bilinear Catmull-Rom approximation, dropping the 4
+/// 1:1 unjittered native fast path: reads only the `3×3` neighbourhood
+/// around texel `(x, y)` (9 fetches vs 16), skips Catmull-Rom and
+/// `edge_directed`, and computes `closeness` analytically.
+pub fn observe_native<T: Texels>(t: &T, x: u32, y: u32, inv_radius2: f32) -> Observation {
+    let w = t.width();
+    let h = t.height();
+    let xm = if x > 0 { x - 1 } else { 0 };
+    let xp = (x + 1).min(w - 1);
+    let ym = if y > 0 { y - 1 } else { 0 };
+    let yp = (y + 1).min(h - 1);
+
+    let mut sum = V3::ZERO;
+    let mut sum2 = V3::ZERO;
+    let mut acc_stat = |v: V3| {
+        let ycc = rgb_to_ycocg(v);
+        sum = sum + ycc;
+        sum2 = sum2 + ycc.mul_v(ycc);
+    };
+
+    acc_stat(t.fetch(xm, ym));
+    acc_stat(t.fetch(x, ym));
+    acc_stat(t.fetch(xp, ym));
+
+    acc_stat(t.fetch(xm, y));
+    let center = t.fetch(x, y);
+    acc_stat(center);
+    let right = t.fetch(xp, y);
+    acc_stat(right);
+
+    acc_stat(t.fetch(xm, yp));
+    let bot = t.fetch(x, yp);
+    acc_stat(bot);
+    let bot_right = t.fetch(xp, yp);
+    acc_stat(bot_right);
+
+    let lo_2x2 = center.min(right).min(bot).min(bot_right);
+    let hi_2x2 = center.max(right).max(bot).max(bot_right);
+
+    let t1 = 1.0 - inv_radius2;
+    let c1 = if t1 > 0.0 { t1 * t1 } else { 0.0 };
+    let t2 = 1.0 - 2.0 * inv_radius2;
+    let c2 = if t2 > 0.0 { t2 * t2 } else { 0.0 };
+    let closeness = c2 + c1 + c2 + c1 + 1.0 + c1 + c2 + c1 + c2;
+
+    Observation {
+        color: center,
+        lo_2x2,
+        hi_2x2,
+        sum,
+        sum2,
+        closeness,
+    }
+}
+
+/// History colour (adaptive 1-tap bilinear on texel centers or low-contrast
+/// regions, 5-tap bilinear Catmull-Rom approximation otherwise, dropping the 4
 /// outer corner taps with ≤ 0.0156 total weight) and bilinear weight at
 /// continuous `(x, y)` inside the image.
-pub fn history_sample<M: Math, H: History>(h: &H, x: f32, y: f32) -> Weighted {
+pub fn history_sample_adaptive<M: Math, H: History>(
+    h: &H,
+    x: f32,
+    y: f32,
+    low_contrast: bool,
+) -> Weighted {
+    if low_contrast {
+        return h.sample_bilinear(x, y);
+    }
     let fx = x - 0.5;
     let fy = y - 0.5;
     let x0f = M::floor(fx);
     let y0f = M::floor(fy);
-    let wx = cubic_weights(fx - x0f);
-    let wy = cubic_weights(fy - y0f);
+    let tx = fx - x0f;
+    let ty = fy - y0f;
+    if tx.min(1.0 - tx) <= 0.02 && ty.min(1.0 - ty) <= 0.02 {
+        return h.sample_bilinear(x, y);
+    }
+    let wx = cubic_weights(tx);
+    let wy = cubic_weights(ty);
     let w12x = wx.w1 + wx.w2;
     let w12y = wy.w1 + wy.w2;
     let px0 = x0f - 0.5;
@@ -404,6 +472,13 @@ pub fn history_sample<M: Math, H: History>(h: &H, x: f32, y: f32) -> Weighted {
         color,
         weight: center.weight,
     }
+}
+
+/// History colour (5-tap bilinear Catmull-Rom approximation, dropping the 4
+/// outer corner taps with ≤ 0.0156 total weight) and bilinear weight at
+/// continuous `(x, y)` inside the image.
+pub fn history_sample<M: Math, H: History>(h: &H, x: f32, y: f32) -> Weighted {
+    history_sample_adaptive::<M, H>(h, x, y, false)
 }
 
 /// Bilinear history weight at continuous `(x, y)`, clamp-to-edge.
@@ -717,5 +792,84 @@ mod tests {
         let w = bilinear_weight::<TestMath, _>(&img, 2.5, 2.0);
         assert!((w - 1.5).abs() < 1e-6, "{w}");
         assert_eq!(bilinear_weight::<TestMath, _>(&img, 0.0, 99.0), 4.0);
+    }
+
+    #[test]
+    fn observe_native_matches_observe_directed_bit_for_bit() {
+        let img = noise();
+        for inv_r2 in [1.0f32, 0.6, 0.3] {
+            for y in 0..img.h {
+                for x in 0..img.w {
+                    let nat = observe_native(&img, x, y, inv_r2);
+                    for edge_directed in [false, true] {
+                        let dir = observe_directed::<TestMath, _>(
+                            &img,
+                            x as f32 + 0.5,
+                            y as f32 + 0.5,
+                            inv_r2,
+                            edge_directed,
+                        );
+                        assert_eq!(
+                            nat, dir,
+                            "mismatch at ({x},{y}) inv_r2={inv_r2} edge_directed={edge_directed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_sample_adaptive_preserves_centers_axes_and_smooth_fields() {
+        let img = ramp();
+        // Exact texel centers match input colour bit-for-bit via 1-tap path.
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let cx = x as f32 + 0.5;
+                let cy = y as f32 + 0.5;
+                assert_eq!(
+                    history_sample_adaptive::<TestMath, _>(&img, cx, cy, false),
+                    history_sample::<TestMath, _>(&img, cx, cy),
+                    "center mismatch at ({x},{y})"
+                );
+            }
+        }
+        // Horizontal-only and vertical-only shifts (3-tap paths) stay linear on ramps
+        // and close to full 5-tap on smooth fields.
+        let h_mid = history_sample_adaptive::<TestMath, _>(&img, 3.0, 1.52, false);
+        assert!((h_mid.color.x - 0.5).abs() < 1e-5, "{h_mid:?}");
+        let v_mid = history_sample_adaptive::<TestMath, _>(&img, 2.52, 2.0, false);
+        assert!((v_mid.weight - 1.5).abs() < 1e-6, "{v_mid:?}");
+
+        let lc = history_sample_adaptive::<TestMath, _>(&img, 3.0, 2.0, true);
+        assert_eq!(lc, bilinear_weighted::<TestMath, _>(&img, 3.0, 2.0));
+
+        let (w, h) = (8u32, 8u32);
+        let smooth = Img {
+            w,
+            h,
+            c: (0..w * h)
+                .map(|i| {
+                    let fx = (i % w) as f32 / w as f32;
+                    let fy = (i / w) as f32 / h as f32;
+                    V3::new(
+                        0.5 + 0.4 * (fx * 4.0 + fy * 1.5).sin(),
+                        0.5 + 0.3 * (fy * 3.5).cos(),
+                        0.5 - 0.3 * (fx * 2.5).sin(),
+                    )
+                })
+                .collect(),
+            wt: vec![1.0; (w * h) as usize],
+        };
+        let mut max_err_3tap = 0.0f32;
+        for (x, y) in [(3.0, 3.53), (3.53, 4.0), (2.75, 4.49), (4.51, 2.75)] {
+            let ad = history_sample_adaptive::<TestMath, _>(&smooth, x, y, false).color;
+            let full = history_sample::<TestMath, _>(&smooth, x, y).color;
+            max_err_3tap = max_err_3tap
+                .max((ad.x - full.x).abs())
+                .max((ad.y - full.y).abs())
+                .max((ad.z - full.z).abs());
+        }
+        assert!(max_err_3tap < 5e-3, "3-tap axis diff {max_err_3tap}");
     }
 }

@@ -15,6 +15,9 @@ layout(push_constant) uniform Push {
     uint grid_h;
     uint block_px;
     uint eye_offset; // first block of this eye
+    // Foveated encoding (snail_core::foveation): centre and edge ratios of
+    // this eye. Ratios of 1 leave it linear.
+    layout(offset = 64) vec4 fov;
 } pc;
 
 // One word per block: dx i8 | dy i8 << 8 | confidence << 16 | anchor << 18
@@ -34,6 +37,25 @@ const uvec2 CORNERS[6] = uvec2[](
 // Mesh depth stays in front of the background quad.
 const float MESH_FAR = 0.99;
 const float BACKGROUND = 0.995;
+
+// snail_core::unwarp_axis (encoded to linear), continued as a straight line
+// past the image edge, where a moved corner may land.
+float unwarp_axis(float e, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return e;
+    }
+    float side = e < center ? -center : 1.0 - center;
+    float v = (e - center) / side;
+    float k = 2.0 - ratio;
+    float u = v > 1.0 ? 1.0 + (v - 1.0) / ratio
+                      : 2.0 * v / (k + sqrt(max(k * k - 4.0 * (k - 1.0) * v, 0.0)));
+    return center + side * u;
+}
+
+// Encoded eye UV to linear eye UV.
+vec2 unwarp(vec2 e) {
+    return vec2(unwarp_axis(e.x, pc.fov.x, pc.fov.z), unwarp_axis(e.y, pc.fov.y, pc.fov.w));
+}
 
 bool is_anchor(uint word) {
     return (word & 0x40000u) != 0u;
@@ -97,7 +119,9 @@ void main() {
 
     vec2 src = min(vec2(corner) * float(pc.block_px), pc.eye_px);
     vec2 dst = src + pc.ratio * mv;
-    v_uv = pc.src_rect.xy + src / pc.eye_px * pc.src_rect.zw;
+    // The field and the mesh live in encoded pixels; the screen and v_uv are
+    // linear, and the fragment shader warps each sample back.
+    v_uv = pc.src_rect.xy + unwarp(src / pc.eye_px) * pc.src_rect.zw;
     float depth = MESH_FAR * (1.0 - clamp(length(mv) / 256.0, 0.0, 0.99));
-    gl_Position = vec4(dst / pc.eye_px * 2.0 - 1.0, depth, 1.0);
+    gl_Position = vec4(unwarp(dst / pc.eye_px) * 2.0 - 1.0, depth, 1.0);
 }

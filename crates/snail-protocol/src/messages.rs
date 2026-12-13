@@ -1,6 +1,6 @@
 //! SnailXR M2 message contracts.
 
-use snail_core::{FrameId, HeadsetOptics, SessionId, TimestampNs};
+use snail_core::{FoveationParams, FrameId, HeadsetOptics, SessionId, TimestampNs};
 
 use crate::audio::{AudioCodecId, AudioDirection};
 use crate::desktop::{PointerButtonId, Source, StreamContent};
@@ -173,6 +173,10 @@ pub struct StreamStart {
     /// What the stream shows. Sent from v0.7; older sessions decode it as
     /// [`StreamContent::Immersive`] and cannot encode anything else.
     pub content: StreamContent,
+    /// Warp applied to every frame of this revision; `None` is a linear
+    /// image. Sent from v0.20 and only `Some` for sessions that negotiated
+    /// `FOVEATED_ENCODING_V1`, never for desktop content.
+    pub foveation: Option<FoveationParams>,
 }
 
 /// Reliable acknowledgement that a stream configuration is ready.
@@ -275,6 +279,35 @@ pub struct KeyframeRequest {
     pub reason: KeyframeReason,
     /// Last frame known to have decoded correctly.
     pub last_good_frame: FrameId,
+}
+
+/// Most shards one [`VideoNack`] can ask for.
+pub const MAX_NACK_SHARDS: usize = 4;
+
+/// Headset request to resend a few missing data shards of one recent frame
+/// (`v0.21`, `FAST_NACK_V1`).
+///
+/// Best effort on the unreliable channel: the server resends what it still
+/// holds and stays silent otherwise, so the headset bounds its own wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoNack {
+    /// Request sequence number.
+    pub sequence: Sequence,
+    /// Video stream generation that owns the frame.
+    pub stream_id: StreamId,
+    /// Incomplete frame.
+    pub frame_id: FrameId,
+    /// Used entries of `shard_indices`, `1..=MAX_NACK_SHARDS`.
+    pub count: u8,
+    /// Ascending [`VideoShardPacket::shard_index`] values; unused slots are zero.
+    pub shard_indices: [u16; MAX_NACK_SHARDS],
+}
+
+impl VideoNack {
+    /// The requested shard indices.
+    pub fn shards(&self) -> &[u16] {
+        &self.shard_indices[..usize::from(self.count).min(MAX_NACK_SHARDS)]
+    }
 }
 
 /// Replaceable cumulative observation of one unreliable video stream.
@@ -1093,6 +1126,8 @@ pub enum Message<'a> {
     BodyProportions(crate::tracking::BodyProportions),
     /// Optical OpenXR hand tracking snapshot (`v0.18`, `HAND_TRACKING_V1`).
     HandTracking(HandTrackingPacket),
+    /// Selective retransmission request (`v0.21`, `FAST_NACK_V1`).
+    VideoNack(VideoNack),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

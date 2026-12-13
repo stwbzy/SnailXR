@@ -14,6 +14,19 @@ typedef struct SnailNvEnc SnailNvEnc;
  * NVENC hardware encode for `codec` (0 = H.264, 1 = HEVC); 0 otherwise. */
 int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec);
 
+/* Optional tuning; zero in every field (or a NULL pointer) keeps the preset
+ * behaviour. */
+typedef struct SnailNvTuning {
+    /* Rolling intra refresh cycle in frames (H.264 / HEVC). */
+    uint32_t intra_refresh_frames;
+    /* Horizontal slices per picture (2-4). */
+    uint32_t slices;
+    /* Spatial AQ strength 1 (low) - 15; 0 leaves AQ as the preset has it. */
+    uint32_t aq_strength;
+    /* NVENC preset P1-P7; 0 keeps P2. */
+    uint32_t preset;
+} SnailNvTuning;
+
 /* Opens a zero-copy CUDA + NVENC encoder session bound to the CUDA device whose
  * UUID matches `vk_uuid` (16 bytes). Returns 0 on success. */
 int snail_nvenc_open(
@@ -24,6 +37,7 @@ int snail_nvenc_open(
     uint32_t fps_num,
     uint32_t bitrate_bps,
     uint32_t ring_len,
+    const SnailNvTuning *tuning,
     SnailNvEnc **out_enc,
     char *err_buf,
     size_t err_cap

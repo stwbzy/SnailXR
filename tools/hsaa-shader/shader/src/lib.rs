@@ -16,6 +16,9 @@
 //!    reads rgb).
 //! 4. Storage buffer: motion grid, `vec4` per block (vx, vy, confidence, 0).
 //!
+//! `hsaa_nv12_cs` (see [`nv12`]) also writes the stream's planes: bindings 5
+//! (`r8` luma) and 6 (`rg8` chroma) and a push constant [`nv12::Push`].
+//!
 //! Built by `tools/compile_hsaa_shader.sh` into
 //! `crates/snail-gpu/assets/hsaa.spv`.
 
@@ -23,10 +26,11 @@
 
 mod motion;
 pub use motion::*;
+mod nv12;
+pub use nv12::*;
 
 use snail_hsaa_kernel::{
-    reconstruct, GpuFrame, History, Math, MotionBlocks, MotionSample, NoMotion, Params, Texels,
-    Weighted, V2, V3,
+    reconstruct, GpuFrame, History, Math, MotionBlocks, MotionSample, Texels, Weighted, V2, V3,
 };
 use spirv_std::glam::{IVec2, UVec2, UVec3, Vec2, Vec4};
 use spirv_std::image::SampledImage;
@@ -54,6 +58,10 @@ impl Math for GpuMath {
     #[inline]
     fn exp(x: f32) -> f32 {
         Float::exp(x)
+    }
+    #[inline]
+    fn quantize_half(x: f32) -> f32 {
+        x
     }
 }
 
@@ -166,7 +174,8 @@ pub fn hsaa_cs(
     let y = id.y;
     let params = &frame.params;
     let ow = params.output_width;
-    if x >= ow || y >= params.output_height {
+    let oh = params.output_height;
+    if x >= ow || y >= oh {
         return;
     }
     let render = Source {
@@ -178,7 +187,6 @@ pub fn hsaa_cs(
         width: params.to_render.to.width as u32,
         height: params.to_render.to.height as u32,
     };
-    let oh = params.output_height;
     let history = HistoryImage {
         image: history_in,
         width: ow,
@@ -186,17 +194,13 @@ pub fn hsaa_cs(
         inv_w: 1.0 / ow as f32,
         inv_h: 1.0 / oh as f32,
     };
-    let p = if params.flags & Params::HAS_MOTION != 0 {
-        let motion = Motion {
-            data: motion,
-            grid_w: params.motion_grid_w,
-            grid_h: params.motion_grid_h,
-            block_px: params.motion_block_px,
-        };
-        reconstruct::<GpuMath, _, _, _>(params, x, y, &render, &history, &motion)
-    } else {
-        reconstruct::<GpuMath, _, _, _>(params, x, y, &render, &history, &NoMotion)
+    let motion_grid = Motion {
+        data: motion,
+        grid_w: params.motion_grid_w,
+        grid_h: params.motion_grid_h,
+        block_px: params.motion_block_px,
     };
+    let p = reconstruct::<GpuMath, _, _, _>(params, x, y, &render, &history, &motion_grid);
     // SAFETY: (x, y) is inside the output image, which nothing else
     // accesses during the dispatch.
     unsafe {

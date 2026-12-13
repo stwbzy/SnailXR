@@ -9,6 +9,11 @@ compiled to SPIR-V with [rust-gpu](https://github.com/Rust-GPU/rust-gpu) 0.11.
   pixel. It reads the eye straight from the texture the game submitted and
   writes an `rgba16f` image per eye (rgb + accumulated weight) that is both
   the next frame's history and what the stream compositor samples.
+  `nv12::hsaa_nv12_cs` does the same per 2×2 block and also writes the
+  stream's NV12 planes, mirroring the colour math of
+  `dynamic_sbs_nv12.comp`. It is experimental and off by default
+  (`SNAIL_HSAA_NV12=1` on the server), and only used when that pass would
+  copy the reconstruction 1:1.
 - `builder/`: runs `spirv-builder` and writes `crates/snail-gpu/assets/hsaa.spv`.
 
 It is a separate workspace (excluded from the root one) because rust-gpu needs

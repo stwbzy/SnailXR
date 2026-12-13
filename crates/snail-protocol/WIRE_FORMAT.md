@@ -91,6 +91,10 @@ tracked component also requires its corresponding valid bit. A v0.1-v0.3 body
 may use only the original bits; its legacy tracked bit is interpreted as both
 position and orientation actively tracked.
 
+v0.19 adds `USER_PRESENCE_V1 = 1<<22` and assigns `PoseFlags::USER_ABSENT =
+1<<8` (head pose only; invalid in minors below v0.19 and on controllers) to
+report when the headset IR proximity sensor detects the user has removed the HMD.
+
 v0.4 assigns these optional `CapabilityFlags` bits:
 
 | Bit | Capability |
@@ -536,8 +540,9 @@ key is released when desktop input stops or the session ends.
 
 With `TRACKING_V1 = 1<<20` negotiated, the headset's «Tracking» bubble picks
 who feeds the game's body trackers (setting 38 `BODY_SOURCE`: `0` off, `1`
-estimated, `2` SlimeVR; setting 39 `BODY_AUTO_REAL`: switch to SlimeVR when
-physical trackers appear, never back to the estimator), drives SlimeVR and
+estimated, `2` SlimeVR, `3` Standable; setting 39 `BODY_AUTO_REAL`: switch to
+SlimeVR when physical trackers appear, never back to the estimator), drives
+SlimeVR and
 edits body proportions. Servers list settings 38–39 only to `TRACKING_V1`
 peers; older headsets keep using setting 24 (`0` stops the estimator, `3/6/8`
 selects it). All three messages are reliable (TCP).

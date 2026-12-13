@@ -87,6 +87,8 @@ pub const fn keyboard_v1_key_allowed(code: u16) -> bool {
         1..=54
         // LEFTALT, SPACE, CAPSLOCK, F1..F10.
         | 56..=68
+        // 102ND: the extra `< >` key of ISO (Spanish, Latin American) layouts.
+        | 86
         // F11, F12.
         | 87 | 88
         // RIGHTCTRL, SYSRQ (Print Screen), RIGHTALT.
@@ -98,9 +100,67 @@ pub const fn keyboard_v1_key_allowed(code: u16) -> bool {
     )
 }
 
+/// Host keyboard layout a headset can ask a `KEYBOARD_V1` server to apply to
+/// its virtual keyboard (RFC-0009 §2.1).
+///
+/// The request travels as a `KeyEvent` press with a reserved code above every
+/// real key. A server that predates it drops the code with its allow-list, so
+/// no protocol bump is needed.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum HostKeyboardLayout {
+    /// XKB `us`.
+    Us,
+    /// XKB `es` (Spain).
+    Es,
+    /// XKB `latam` (Latin America).
+    Latam,
+}
+
+impl HostKeyboardLayout {
+    /// Reserved `KeyEvent` code that selects this layout.
+    pub const fn select_code(self) -> u16 {
+        match self {
+            Self::Us => 0x2f0,
+            Self::Es => 0x2f1,
+            Self::Latam => 0x2f2,
+        }
+    }
+
+    /// The layout selected by `code`, if it is one of the reserved codes.
+    pub const fn from_select_code(code: u16) -> Option<Self> {
+        match code {
+            0x2f0 => Some(Self::Us),
+            0x2f1 => Some(Self::Es),
+            0x2f2 => Some(Self::Latam),
+            _ => None,
+        }
+    }
+
+    /// XKB layout name.
+    pub const fn xkb_name(self) -> &'static str {
+        match self {
+            Self::Us => "us",
+            Self::Es => "es",
+            Self::Latam => "latam",
+        }
+    }
+}
+
 #[cfg(test)]
 mod keyboard_tests {
-    use super::keyboard_v1_key_allowed;
+    use super::{keyboard_v1_key_allowed, HostKeyboardLayout};
+
+    #[test]
+    fn layout_select_codes_round_trip_and_are_never_typed() {
+        use HostKeyboardLayout::{Es, Latam, Us};
+        for layout in [Us, Es, Latam] {
+            let code = layout.select_code();
+            assert_eq!(HostKeyboardLayout::from_select_code(code), Some(layout));
+            assert!(code <= crate::MAX_KEY_CODE);
+            assert!(!keyboard_v1_key_allowed(code));
+        }
+        assert_eq!(HostKeyboardLayout::from_select_code(30), None);
+    }
 
     #[test]
     fn keyboard_allow_list_has_typing_keys_but_no_system_keys() {

@@ -1,0 +1,11 @@
+[package]
+name = "spout-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SPT-0 spike: start a read-only Spout receiver next to a running Proton game, without launch options."
+
+[dependencies]
+
+[lints]
+workspace = true

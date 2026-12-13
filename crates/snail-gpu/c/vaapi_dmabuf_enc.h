@@ -12,7 +12,21 @@ extern "C" {
 #define SNAIL_VA_CODEC_HEVC 1
 #define SNAIL_VA_CODEC_AV1 2
 
+#define SNAIL_VA_RC_DEFAULT 0
+#define SNAIL_VA_RC_CBR 1
+
 typedef struct SnailVaEnc SnailVaEnc;
+
+/* Optional encoder tuning. All zeroes keeps the default behaviour; anything the
+ * driver does not offer is ignored. */
+typedef struct SnailVaTuning {
+    uint32_t intra_refresh_frames; /* refresh cycle; also drops the periodic IDR */
+    uint32_t rate_control;         /* SNAIL_VA_RC_* */
+    uint32_t rc_window_ms;
+    uint32_t max_frame_percent;    /* P frame cap, percent of bitrate / fps */
+    uint32_t quality_level;
+    uint32_t slices;               /* horizontal slices per picture */
+} SnailVaTuning;
 
 typedef struct SnailVaSurfaceExport {
     int dmabuf_fd;
@@ -42,7 +56,7 @@ int snail_va_enc_open(
     size_t err_cap
 );
 
-int snail_va_enc_open_with_codec(
+int snail_va_enc_open_tuned(
     const char *render_node,
     int codec,
     uint32_t width,
@@ -50,6 +64,7 @@ int snail_va_enc_open_with_codec(
     uint32_t fps_num,
     uint32_t bitrate_bps,
     uint32_t ring_len,
+    const SnailVaTuning *tuning,
     SnailVaEnc **out_enc,
     char *err_buf,
     size_t err_cap

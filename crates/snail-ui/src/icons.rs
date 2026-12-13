@@ -17,6 +17,9 @@ use crate::theme::Theme;
 /// Icons drawn with canvas primitives.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Icon {
+    /// Lag, the SnailXR snail: VR visor, eyes on stalks, spiral shell and
+    /// foot. Used on the keyboard's Super key.
+    Snail,
     Backspace,
     Close,
     ArrowLeft,
@@ -92,10 +95,12 @@ pub enum Icon {
     Sliders,
     /// «Tracking» bubble: a standing figure with arms out.
     Body,
+    /// The real room (passthrough): an open eye.
+    Eye,
 }
 
 impl Icon {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -135,6 +140,7 @@ impl Icon {
         Self::Sun,
         Self::Sliders,
         Self::Body,
+        Self::Eye,
     ];
 }
 
@@ -300,6 +306,31 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
             canvas.fill_circle(p(0.58, 0.14), stroke * 0.85, color);
         }
         Icon::Drop => canvas.fill_polygon(&drop_outline(center, s), color),
+        Icon::Snail => {
+            // Lag, the SnailXR snail: a VR visor for a face, eyes on
+            // stalks, a big spiral shell and a long foot.
+            // Shell: a crescent behind the visor, rolled into a spiral.
+            canvas.stroke_arc(p(0.36, -0.14), 0.58 * s, stroke * 1.3, 0.95, 0.53, color);
+            canvas.stroke_arc(p(0.54, -0.14), 0.2 * s, stroke, 0.85, 0.7, color);
+            canvas.stroke_rounded_rect(r(-0.94, -0.28, 0.36, 0.46), 0.28 * s, stroke, color);
+            for x in [-0.5_f32, -0.08] {
+                canvas.fill_rounded_rect(r(x - 0.09, -0.04, x + 0.09, 0.2), 0.09 * s, color);
+                canvas.line(p(x, -0.3), p(x, -0.52), stroke, color);
+                canvas.fill_circle(p(x, -0.64), 0.17 * s, color);
+            }
+            // Foot under the visor, thinning toward the tail.
+            canvas.fill_polygon(
+                &[
+                    p(-0.82, 0.6),
+                    p(0.3, 0.6),
+                    p(0.94, 0.72),
+                    p(0.94, 0.84),
+                    p(-0.82, 0.84),
+                ],
+                color,
+            );
+            canvas.fill_circle(p(-0.82, 0.72), 0.12 * s, color);
+        }
         Icon::Keyboard => {
             canvas.stroke_rounded_rect(r(-0.92, -0.62, 0.92, 0.62), 0.18 * s, stroke, color);
             let key_r = 0.05 * s;
@@ -367,6 +398,12 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
             canvas.stroke_arc(p(0.0, 1.32), 1.18 * s, stroke, 0.895, 0.21, color);
             canvas.line(p(-0.74, -0.22), p(-0.74, 0.38), stroke, color);
             canvas.line(p(0.74, -0.22), p(0.74, 0.38), stroke, color);
+        }
+        Icon::Eye => {
+            // Two lids (arcs of two circles meeting at the corners) and a pupil.
+            canvas.stroke_arc(p(0.0, 0.66), 1.125 * s, stroke, 0.85, 0.3, color);
+            canvas.stroke_arc(p(0.0, -0.66), 1.125 * s, stroke, 0.35, 0.3, color);
+            canvas.fill_circle(p(0.0, 0.0), 0.24 * s, color);
         }
         Icon::Opacity => {
             // Half-filled circle ring.

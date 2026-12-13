@@ -484,7 +484,13 @@ mod tests {
         // must not trigger DoubleTap and must still emit Tap when the window expires.
         let events = run(
             &mut b,
-            &[(0, true), (60, false), (65, true), (75, false), (400, false)],
+            &[
+                (0, true),
+                (60, false),
+                (65, true),
+                (75, false),
+                (400, false),
+            ],
         );
         assert_eq!(events, [(400, MenuButtonEvent::Tap)]);
     }

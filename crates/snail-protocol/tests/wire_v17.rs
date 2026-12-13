@@ -157,7 +157,7 @@ fn v017_constants_are_stable() {
     assert_eq!(PROPORTION_ENTRY_LEN, 4);
     assert_eq!(SettingId::BODY_SOURCE.get(), 38);
     assert_eq!(SettingId::BODY_AUTO_REAL.get(), 39);
-    assert_eq!(BODY_SOURCE_RANGE, SettingRange::Enum { options: 3 });
+    assert_eq!(BODY_SOURCE_RANGE, SettingRange::Enum { options: 4 });
     assert_eq!(BodyPart::ALL.len(), 25);
     for (index, part) in BodyPart::ALL.iter().enumerate() {
         assert_eq!(*part as usize, index + 1);
@@ -177,6 +177,18 @@ fn fixed_vectors_round_trip() {
     for (message, tag, payload) in [
         (set, 46, &SET_PAYLOAD[..]),
         (Message::TrackingStatus(status()), 47, &STATUS_PAYLOAD[..]),
+        (
+            Message::TrackingStatus(TrackingStatus {
+                source: 3,
+                ..status()
+            }),
+            47,
+            &{
+                let mut p = STATUS_PAYLOAD;
+                p[5] = 0x03;
+                p
+            }[..],
+        ),
         (
             Message::BodyProportions(proportions()),
             48,
@@ -346,7 +358,7 @@ fn invalid_tracking_messages_are_rejected_both_ways() {
     bad.trackers[1].role = 21;
     invalid(Message::TrackingStatus(bad), "tracking_status.role");
     let mut bad = status();
-    bad.source = 3;
+    bad.source = 4;
     invalid(Message::TrackingStatus(bad), "tracking_status.source");
     let mut bad = proportions();
     bad.push(ProportionEntry {

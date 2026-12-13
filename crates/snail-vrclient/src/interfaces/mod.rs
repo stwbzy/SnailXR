@@ -194,6 +194,8 @@ pub fn is_supported_interface(name: &str) -> bool {
             | "IVRSettings_003"
             | "IVRChaperone_003"
             | "IVRChaperone_004"
+            | "IVRChaperoneSetup_006"
+            | "IVRChaperoneSetup_007"
             | "IVRApplications_006"
             | "IVRApplications_007"
             | "IVRApplications_008"
@@ -230,6 +232,7 @@ pub fn get_generic_interface(name: &str) -> Result<*mut c_void, EVRInitError> {
         v if v.starts_with("IVRInput_") => input::get_cxx(v),
         v if v.starts_with("IVRSettings_") => stubs::get_settings_cxx(v),
         v if v.starts_with("IVRChaperone_") => stubs::get_chaperone_cxx(v),
+        v if v.starts_with("IVRChaperoneSetup_") => stubs::get_chaperone_setup_cxx(v),
         v if v.starts_with("IVRApplications_") => stubs::get_applications_cxx(v),
         v if v.starts_with("IVROverlayView_") => stubs::get_overlay_view_cxx(v),
         v if v.starts_with("IVROverlay_") => stubs::get_overlay_cxx(v),
@@ -251,6 +254,7 @@ fn get_fn_table(bare: &str) -> Result<*mut c_void, EVRInitError> {
         v if v.starts_with("IVRInput_") => input::get_fn_table(v),
         v if v.starts_with("IVRSettings_") => stubs::get_settings_fn_table(v),
         v if v.starts_with("IVRChaperone_") => stubs::get_chaperone_fn_table(v),
+        v if v.starts_with("IVRChaperoneSetup_") => stubs::get_chaperone_setup_fn_table(v),
         v if v.starts_with("IVRApplications_") => stubs::get_applications_fn_table(v),
         v if v.starts_with("IVROverlayView_") => stubs::get_overlay_view_fn_table(v),
         v if v.starts_with("IVROverlay_") => stubs::get_overlay_fn_table(v),

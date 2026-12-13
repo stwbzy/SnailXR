@@ -1521,4 +1521,23 @@ mod tests {
         drop(client);
         srv.join().unwrap().unwrap();
     }
+
+    #[test]
+    fn v4_round_trips_user_absent_invalidation_reason() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(23);
+        let (mut client, srv) = spawn_server(slot.clone(), epoch);
+
+        slot.invalidate(InvalidationReason::UserAbsent);
+        let reply = client
+            .request_latest_v4_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            reply.v3.v2.head.state,
+            PoseReplyState::Invalidated(InvalidationReason::UserAbsent)
+        );
+
+        drop(client);
+        srv.join().unwrap().unwrap();
+    }
 }
