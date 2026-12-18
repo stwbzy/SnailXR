@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use snail_hub_core::daemon::DaemonStatus;
 use snail_hub_core::preflight::Status;
-use snail_ui::{Appearance, Canvas, Language};
+use snail_ui::{Canvas, Language};
 
 use crate::gl_context::Headless;
 use crate::gpu::Painter;
@@ -114,16 +114,14 @@ fn each(design: Design) -> Vec<Shot> {
         model.design = design;
         shots.push(Shot { name, size, model });
     };
-    for (look, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
-        for language in Language::ALL {
-            for page in Page::ALL {
-                let status = samples::playing(70.0, 2.0);
-                add(
-                    format!("{}-{page:?}-{}", appearance.key(), language.code()),
-                    SIZES[0],
-                    model(language, look, page, status),
-                );
-            }
+    for language in Language::ALL {
+        for page in Page::ALL {
+            let status = samples::playing(70.0, 2.0);
+            add(
+                format!("vision-{page:?}-{}", language.code()),
+                SIZES[0],
+                model(language, 0, page, status),
+            );
         }
     }
     let es = Language::Spanish;
@@ -139,11 +137,12 @@ fn each(design: Design) -> Vec<Shot> {
         ("failed", samples::failed()),
         ("foreign", samples::foreign()),
     ];
-    for (look, appearance) in Appearance::CLASSIC.into_iter().enumerate() {
-        for (name, status) in &states {
-            let name = format!("{}-state-{name}", appearance.key());
-            add(name, SIZES[0], model(es, look, Page::State, status.clone()));
-        }
+    for (name, status) in &states {
+        add(
+            format!("vision-state-{name}"),
+            SIZES[0],
+            model(es, 0, Page::State, status.clone()),
+        );
     }
     for (name, mode, game, made) in [
         ("off", "off", 61.0, 0.0),
@@ -241,14 +240,9 @@ fn each(design: Design) -> Vec<Shot> {
     shots
 }
 
-/// Every picture, in both designs (Perla as primary, Rocío with `rocio-`).
+/// Every picture of the pure visionOS dark spatial glass launcher.
 fn shots() -> Vec<Shot> {
-    let mut all = each(Design::Perla);
-    all.extend(each(Design::Rocio).into_iter().map(|mut shot| {
-        shot.name = format!("rocio-{}", shot.name);
-        shot
-    }));
-    all
+    each(Design::Vision)
 }
 
 pub fn run(args: &[String]) -> i32 {

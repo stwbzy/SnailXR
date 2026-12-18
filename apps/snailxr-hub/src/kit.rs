@@ -258,14 +258,28 @@ impl<'a> Kit<'a> {
         water.with_alpha(water.a.saturating_add(more))
     }
 
-    /// A card for something to read apart from the rest.
+    /// A subtle card for grouped options or readouts.
     pub fn card(&mut self, rect: Rect, radius: f32) {
+        if self.inks.glare < 0.35 {
+            self.glass_card(rect, radius);
+            return;
+        }
         let color = if self.scene.pool.is_none() {
             self.inks.ink.with_alpha(18)
         } else {
             self.inks.plate.with_alpha(165)
         };
         self.plate(rect, radius, Finish::Flat(color), 1.0);
+    }
+
+    /// A smoked dark visionOS floating glass window.
+    pub fn glass_window(&mut self, rect: Rect, radius: f32) {
+        self.plate(rect, radius, Finish::GlassWindow, 1.0);
+    }
+
+    /// An elevated visionOS sub-card inside a floating glass window.
+    pub fn glass_card(&mut self, rect: Rect, radius: f32) {
+        self.plate(rect, radius, Finish::GlassCard, 1.0);
     }
 
     /// The liquid of the look.
@@ -509,16 +523,25 @@ impl<'a> Kit<'a> {
         } else {
             Response::default()
         };
-        // Liquid gives: wider under the pointer, narrower and taller while pressed.
-        let (sx, sy) = if response.held {
+        let vision = self.inks.glare < 0.35;
+        let (sx, sy) = if vision {
+            if response.held && response.hovered {
+                (0.975, 0.975)
+            } else if response.hovered {
+                (1.015, 1.015)
+            } else {
+                (1.0, 1.0)
+            }
+        } else if response.held {
             (0.955, 1.035)
         } else if response.hovered {
             (1.03, 0.98)
         } else {
             (1.0, 1.0)
         };
-        let sx = self.follow(child(id, "x"), sx, 2.8, 0.42);
-        let sy = self.follow(child(id, "y"), sy, 2.8, 0.42);
+        let (freq, damp) = if vision { (4.2, 0.94) } else { (2.8, 0.42) };
+        let sx = self.follow(child(id, "x"), sx, freq, damp);
+        let sy = self.follow(child(id, "y"), sy, freq, damp);
         let c = rect.center();
         let shape = Rect::new(
             c.x - rect.w * sx * 0.5,
@@ -575,7 +598,12 @@ impl<'a> Kit<'a> {
             .filter(|_| response.hovered)
             .map(|p| (((p.x - inner.x) / column) as usize).min(options.len() - 1));
         if let Some(chosen) = chosen {
-            let x = self.follow(child(id, "x"), chosen as f32, 2.1, 0.62);
+            let (freq, damp) = if self.inks.glare < 0.35 {
+                (4.6, 0.96)
+            } else {
+                (2.1, 0.62)
+            };
+            let x = self.follow(child(id, "x"), chosen as f32, freq, damp);
             let pill = Rect::new(inner.x + column * x, inner.y, column, inner.h);
             self.plate(pill.intersect(inner), inner.h * 0.5, Finish::Liquid, 1.0);
         }
@@ -793,7 +821,12 @@ impl<'a> Kit<'a> {
         let ink = self.inks.ink;
         self.line(words, 0.0, label, BODY, ink);
         self.plate(channel, 16.0, Finish::Pool, 1.0);
-        let t = self.follow(child(id, "x"), f32::from(u8::from(on)), 2.6, 0.6);
+        let t = self.follow(
+            child(id, "x"),
+            f32::from(u8::from(on)),
+            if self.inks.glare < 0.35 { 4.4 } else { 2.6 },
+            if self.inks.glare < 0.35 { 0.95 } else { 0.6 },
+        );
         self.plate(channel, 16.0, Finish::Channel, t.clamp(0.0, 1.0));
         let wide = if response.hovered { 28.0 } else { 24.0 };
         let wide = self.follow(child(id, "w"), wide, 3.5, 0.8);

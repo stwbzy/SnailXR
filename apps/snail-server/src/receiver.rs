@@ -228,6 +228,9 @@ pub struct TrackingReceiver {
     /// Newest `HandTracking` (`HAND_TRACKING_V1`), until the network thread consumes it.
     pending_hand_tracking: Option<snail_protocol::HandTrackingPacket>,
     last_hand_tracking_sequence: Option<Sequence>,
+    /// Newest `BodyJoints` (`META_BODY_V1`), until the network thread consumes it.
+    pending_body_joints: Option<snail_protocol::BodyJointsPacket>,
+    last_body_joints_sequence: Option<Sequence>,
     /// `VideoNack`s (`FAST_NACK_V1`) not yet answered, oldest first.
     pending_video_nacks: VecDeque<snail_protocol::VideoNack>,
     report: SessionReport,
@@ -322,6 +325,8 @@ impl TrackingReceiver {
             pending_hand_tracking: None,
             pending_video_nacks: VecDeque::new(),
             last_hand_tracking_sequence: None,
+            pending_body_joints: None,
+            last_body_joints_sequence: None,
             report,
         })
     }
@@ -500,6 +505,22 @@ impl TrackingReceiver {
                 }
                 DatagramOutcome::Accepted(Channel::Telemetry)
             }
+            Message::BodyJoints(joints)
+                if capability_negotiated(
+                    self.version,
+                    self.negotiated_features,
+                    CapabilityFlags::META_BODY_V1,
+                ) =>
+            {
+                let newer = self
+                    .last_body_joints_sequence
+                    .is_none_or(|last| joints.sequence.is_newer_than(last));
+                if newer {
+                    self.last_body_joints_sequence = Some(joints.sequence);
+                    self.pending_body_joints = Some(joints);
+                }
+                DatagramOutcome::Accepted(Channel::Tracking)
+            }
             Message::VideoNack(nack)
                 if capability_negotiated(
                     self.version,
@@ -607,6 +628,11 @@ impl TrackingReceiver {
     /// Consumes the newest validated `HandTrackingPacket` (`HAND_TRACKING_V1`), if any.
     pub fn take_hand_tracking(&mut self) -> Option<snail_protocol::HandTrackingPacket> {
         self.pending_hand_tracking.take()
+    }
+
+    /// Consumes the newest validated `BodyJointsPacket` (`META_BODY_V1`), if any.
+    pub fn take_body_joints(&mut self) -> Option<snail_protocol::BodyJointsPacket> {
+        self.pending_body_joints.take()
     }
 
     /// Consumes the oldest unanswered `VideoNack` (`FAST_NACK_V1`), if any.

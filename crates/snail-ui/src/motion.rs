@@ -188,6 +188,17 @@ impl Spring {
         self.target = target;
     }
 
+    /// Moves both target and spring parameters from `now` on without a jump in value or velocity.
+    pub fn retarget(&mut self, target: f32, params: SpringParams, now: f64) {
+        if target == self.target && params == self.params {
+            return;
+        }
+        self.restart(now);
+        self.offset += self.target - target;
+        self.target = target;
+        self.params = params;
+    }
+
     /// Adds `velocity` at `now` (a flick, a landing).
     pub fn kick(&mut self, velocity: f32, now: f64) {
         self.restart(now);
@@ -1336,5 +1347,24 @@ mod tests {
         assert_eq!(smoothstep(0.0, 1.0, 2.0), 1.0);
         assert_eq!(smoothstep(1.0, 1.0, 0.5), 0.0);
         assert_eq!(smoothstep(1.0, 1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn retarget_preserves_position_and_velocity_mid_flight() {
+        let open = SpringParams::new(3.2, 0.94);
+        let close = SpringParams::new(4.8, 1.0);
+        let mut spring = Spring::at_rest(open, 0.0);
+        spring.set_target(1.0, 0.0);
+        let (pos_before, vel_before) = spring.sample(0.08);
+        assert!(pos_before > 0.1 && pos_before < 0.95);
+        assert!(vel_before > 0.5);
+
+        spring.retarget(0.0, close, 0.08);
+        let (pos_after, vel_after) = spring.sample(0.08);
+        assert!((pos_after - pos_before).abs() < 1e-6);
+        assert!((vel_after - vel_before).abs() < 1e-5);
+        // Velocity reverses smoothly rather than teleporting.
+        let (pos_next, _) = spring.sample(0.25);
+        assert!(pos_next < pos_after);
     }
 }

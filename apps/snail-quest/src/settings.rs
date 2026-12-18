@@ -45,7 +45,9 @@
 //!                              # up to 4: at a time on some weekdays (1 is Monday), or
 //!                              # that long after sleep mode starts
 //! debug=probes,goo             # comma list; startup codec/native-image probes,
-//!                              # «Gota» layer demo + GPU timing (BUB-5)
+//!                              # «Gota» layer demo + GPU timing (BUB-5),
+//!                              # meta_body: Meta body tracking without the PC, recorded
+//!                              # to files/meta_body_probe.txt (MF-0)
 //! ```
 
 use std::fmt;
@@ -759,6 +761,8 @@ pub(crate) struct DebugFlags {
     /// Show the «Rocío» demo scene on a «Gota» layer (BUB-5) in front of
     /// the user, cycling the appearances, and log its GPU time.
     pub goo: bool,
+    /// Run Meta body tracking whatever the PC chose and record it (MF-0).
+    pub meta_body: bool,
 }
 
 /// Explicit server endpoints.
@@ -821,6 +825,8 @@ pub(crate) struct QuestSettings {
     pub appearance: Appearance,
     /// The menu's drops stop floating and bouncing (HUD-8).
     pub reduce_motion: bool,
+    /// Real GPU backdrop blur (`false` = Sin blur default, `true` = Con blur).
+    pub glass_blur: bool,
     /// The controller taps while the menu is used (the «Arpa» menu).
     pub menu_haptics: bool,
     /// Which menu opens with B.
@@ -876,6 +882,7 @@ impl Default for QuestSettings {
             watch: WatchSettings::default(),
             appearance: Appearance::default(),
             reduce_motion: false,
+            glass_blur: false,
             menu_haptics: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1037,6 +1044,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut watch_layout = None;
     let mut appearance = None;
     let mut reduce_motion = None;
+    let mut glass_blur = None;
     let mut menu_haptics = None;
     let mut menu = None;
     let mut brightness = None;
@@ -1245,6 +1253,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut reduce_motion, "reduce_motion", value)?;
             }
+            "glass_blur" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("glass_blur")),
+                };
+                set_once(&mut glass_blur, "glass_blur", value)?;
+            }
             "brightness" => {
                 let value = Brightness::parse(value).ok_or_else(|| invalid("brightness"))?;
                 set_once(&mut brightness, "brightness", value)?;
@@ -1371,6 +1387,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         },
         appearance: appearance.unwrap_or_default(),
         reduce_motion: reduce_motion.unwrap_or(false),
+        glass_blur: glass_blur.unwrap_or(false),
         menu_haptics: menu_haptics.unwrap_or(true),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
@@ -1430,6 +1447,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             let (flags, unknown) = parse_debug_flags(value);
             debug.probes |= flags.probes;
             debug.goo |= flags.goo;
+            debug.meta_body |= flags.meta_body;
             ignored_debug_flags += unknown;
         } else {
             endpoints.push_str(line);
@@ -1469,6 +1487,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             watch: WatchSettings::default(),
             appearance: Appearance::default(),
             reduce_motion: false,
+            glass_blur: false,
             menu_haptics: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1582,6 +1601,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if settings.reduce_motion {
         output.push_str("reduce_motion=on\n");
     }
+    if settings.glass_blur {
+        output.push_str("glass_blur=on\n");
+    }
     if !settings.menu_haptics {
         output.push_str("menu_haptics=off\n");
     }
@@ -1630,6 +1652,7 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     let debug: Vec<&str> = [
         ("probes", settings.debug.probes),
         ("goo", settings.debug.goo),
+        ("meta_body", settings.debug.meta_body),
     ]
     .into_iter()
     .filter_map(|(name, on)| on.then_some(name))
@@ -1663,6 +1686,7 @@ pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, Settings
             parsed.settings.watch = preferences.settings.watch;
             parsed.settings.appearance = preferences.settings.appearance;
             parsed.settings.reduce_motion = preferences.settings.reduce_motion;
+            parsed.settings.glass_blur = preferences.settings.glass_blur;
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
@@ -1765,6 +1789,7 @@ fn parse_debug_flags(value: &str) -> (DebugFlags, usize) {
         match flag {
             "probes" => flags.probes = true,
             "goo" => flags.goo = true,
+            "meta_body" => flags.meta_body = true,
             _ => unknown += 1,
         }
     }
@@ -1934,6 +1959,7 @@ mod tests {
                 debug: DebugFlags {
                     probes: true,
                     goo: true,
+                    meta_body: true,
                 },
                 autoconnect: AutoConnect::Off,
                 server_id: Some([0xA5; 16]),
@@ -1952,6 +1978,7 @@ mod tests {
                 },
                 appearance: Appearance::CreamBubbles,
                 reduce_motion: true,
+                glass_blur: true,
                 menu_haptics: false,
                 menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(35.0).unwrap(),
@@ -2084,6 +2111,15 @@ mod tests {
                 .unwrap()
                 .settings;
             assert_eq!(parsed.reduce_motion, expected, "{line}");
+        }
+        // Glass blur: off by default (`Sin blur`) and only written when on.
+        assert!(!defaults.glass_blur);
+        assert!(!serialize_settings(&defaults).contains("glass_blur"));
+        for (line, expected) in [("glass_blur=on", true), ("glass_blur=off", false)] {
+            let parsed = parse_settings(&format!("version=1\n{line}\n"))
+                .unwrap()
+                .settings;
+            assert_eq!(parsed.glass_blur, expected, "{line}");
         }
         // Brightness: 100 % by default and only written when lower.
         assert_eq!(defaults.brightness.percent(), 100.0);

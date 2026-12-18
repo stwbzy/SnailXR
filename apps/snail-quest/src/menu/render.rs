@@ -64,7 +64,7 @@ const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const PAINT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Something the user did in the menu that the XR thread acts on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuEvent {
     Close,
     HoldChanged(MenuHold),
@@ -87,6 +87,10 @@ pub(crate) enum MenuEvent {
     Watch(WatchSettings),
     /// «Reduce motion» of Settings changed (HUD-8).
     ReduceMotion(bool),
+    /// Interface haptics (`menu_haptics`) toggled in Settings.
+    Haptics(bool),
+    /// Backdrop glass blur (`false` = Sin blur, `true` = Con blur) changed.
+    GlassBlur(bool),
     /// The VR brightness slider moved (brightness plan); sent on every step
     /// so the world dims while it is dragged.
     Brightness(crate::settings::Brightness),
@@ -106,6 +110,10 @@ pub(crate) enum MenuEvent {
     SleepBrightness(Option<u8>),
     /// The alarm started or stopped ringing: the menu shows it by itself.
     AlarmRinging(bool),
+    /// Sleep mode phase (`Awake`, `FadingIn`, `Asleep`, `Ringing`, `Waking`).
+    SleepPhase(snail_sleep::SleepPhase),
+    /// Connected host PC display name (or IP fallback), `None` when disconnected.
+    HostName(Option<String>),
 }
 
 /// The live state the menu shows and drives. `None` when the network worker
@@ -147,6 +155,7 @@ struct Inbox {
     toolbar_atlas_state: Option<super::desktop_toolbar::ToolbarAtlasState>,
     toast_item: Option<crate::overlay_ex::VrNotificationItem>,
     brightness_override: Option<(crate::settings::Brightness, bool)>,
+    passthrough_override: Option<(crate::settings::PassthroughSettings, bool)>,
     vr_desktop_prefs: Option<(u8, bool, bool, crate::settings::KeyboardLayout)>,
     display_refresh: Option<DisplayRefresh>,
     /// «Rocío» layout on or off (plan B), from the XR thread.
@@ -164,6 +173,12 @@ struct Inbox {
     zen_saved_scene: Option<crate::settings::ZenScene>,
     /// Buttons pressed while the «Arpa» menu is open.
     commands: super::arpa::Commands,
+    /// Watch/Control Center sleep mode toggle requested from the XR thread.
+    sleep_toggle: bool,
+    /// Pointer is hovering over the bottom grab bar of the settings window.
+    arpa_grab_hovered: Option<bool>,
+    /// Live GPU cost in microseconds of backdrop glass blur.
+    glass_blur_gpu_us: Option<u32>,
     dirty: bool,
     shutdown: bool,
 }
@@ -445,6 +460,26 @@ impl MenuRenderer {
 
     pub(crate) fn set_brightness(&self, brightness: crate::settings::Brightness, commit: bool) {
         self.send(|inbox| inbox.brightness_override = Some((brightness, commit)));
+    }
+
+    pub(crate) fn set_passthrough(
+        &self,
+        passthrough: crate::settings::PassthroughSettings,
+        commit: bool,
+    ) {
+        self.send(|inbox| inbox.passthrough_override = Some((passthrough, commit)));
+    }
+
+    pub(crate) fn toggle_sleep(&self) {
+        self.send(|inbox| inbox.sleep_toggle = true);
+    }
+
+    pub(crate) fn set_arpa_grab_hovered(&self, hovered: bool) {
+        self.send(|inbox| inbox.arpa_grab_hovered = Some(hovered));
+    }
+
+    pub(crate) fn set_glass_blur_gpu_us(&self, us: u32) {
+        self.send(|inbox| inbox.glass_blur_gpu_us = Some(us));
     }
 
     pub(crate) fn save_vr_desktop_prefs(
@@ -886,6 +921,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.desktop.layout = settings.desktop.layout();
     model.set_appearance(shown_appearance(settings));
     model.reduce_motion = settings.reduce_motion;
+    model.glass_blur = settings.glass_blur;
     model.haptics = settings.menu_haptics;
     model.space_drag = settings.space_drag;
     if settings.menu == settings::MenuKind::Arpa {
@@ -1099,6 +1135,11 @@ impl Effects<'_> {
                 .send(MenuEvent::ReduceMotion(model.reduce_motion));
             save = true;
         }
+        if actions.glass_blur_changed {
+            self.settings.glass_blur = model.glass_blur;
+            let _ = self.events.send(MenuEvent::GlassBlur(model.glass_blur));
+            save = true;
+        }
         if actions.brightness_changed {
             self.settings.brightness = model.brightness();
             let _ = self
@@ -1140,6 +1181,7 @@ impl Effects<'_> {
         }
         if actions.haptics_changed {
             self.settings.menu_haptics = model.haptics;
+            let _ = self.events.send(MenuEvent::Haptics(model.haptics));
             save = true;
         }
         if actions.space_drag_changed {
@@ -1426,10 +1468,12 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut painted_keyboard = super::keyboard::KeyboardVisualState {
         layout: setup.settings.keyboard_layout,
         language: model.ui_language(),
+        glass_blur: setup.settings.glass_blur,
         ..super::keyboard::KeyboardVisualState::default()
     };
     let mut painted_keyboard_bubble = super::keyboard::KeyboardBubbleVisualState {
         language: model.ui_language(),
+        glass_blur: setup.settings.glass_blur,
         ..super::keyboard::KeyboardBubbleVisualState::default()
     };
     let mut painted_toolbar = super::desktop_toolbar::ToolbarState {
@@ -1438,6 +1482,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         opacity_pct: settings.vr_desktop_opacity,
         appearance,
         language: model.ui_language(),
+        glass_blur: settings.glass_blur,
         ..super::desktop_toolbar::ToolbarState::default()
     };
     let mut painted_toolbar_atlas = painted_toolbar.atlas_state();
@@ -1479,6 +1524,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     // The first image is painted right away so the menu opens instantly.
     let mut paint_hidden = true;
     let mut was_visible = false;
+    let mut last_sleep_phase = model.night.phase;
+    let mut last_host_name: Option<String> = None;
     // Flows and fades of the lens run on this clock (HUD-9).
     let clock = Instant::now();
     loop {
@@ -1492,6 +1539,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             toolbar_atlas_state,
             toast_item,
             brightness_override,
+            passthrough_override,
             vr_desktop_prefs,
             display_refresh,
             layout_rocio,
@@ -1502,6 +1550,9 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             zen_bubble_state,
             zen_saved_scene,
             commands,
+            sleep_toggle,
+            arpa_grab_hovered,
+            glass_blur_gpu_us,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -1568,6 +1619,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.toolbar_atlas_state.take(),
                 inbox.toast_item.take(),
                 inbox.brightness_override.take(),
+                inbox.passthrough_override.take(),
                 inbox.vr_desktop_prefs.take(),
                 inbox.display_refresh.take(),
                 inbox.rocio.take(),
@@ -1578,6 +1630,9 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.zen_bubble.take(),
                 inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
+                std::mem::take(&mut inbox.sleep_toggle),
+                inbox.arpa_grab_hovered.take(),
+                inbox.glass_blur_gpu_us.take(),
             )
         };
 
@@ -1658,7 +1713,12 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         if let Some(item) = toast_item {
             let previous = lock(&shared.outbox).toast.take();
             toast_revision += 1;
-            let canvas = super::toast::paint(&mut atlas_fonts, appearance, &item);
+            let canvas = super::toast::paint_vision(
+                &mut atlas_fonts,
+                &item,
+                model.glass_blur,
+                model.ui_language(),
+            );
             let image = next_image(previous, &canvas, toast_revision);
             lock(&shared.outbox).toast = Some(Arc::new(image));
         }
@@ -1692,6 +1752,17 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             effects.settings.brightness = brightness;
             if commit {
                 model.brightness_unsaved = true;
+                effects.save_brightness(&mut model, false);
+            }
+        }
+        if let Some((passthrough, commit)) = passthrough_override {
+            if model.passthrough != passthrough {
+                model.passthrough = passthrough;
+                model_changed = true;
+            }
+            effects.settings.passthrough = passthrough;
+            if commit {
+                model.passthrough_unsaved = true;
                 effects.save_brightness(&mut model, false);
             }
         }
@@ -1733,6 +1804,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             model.display_refresh = refresh;
             model_changed = true;
         }
+        if let Some(us) = glass_blur_gpu_us {
+            let new_centi = us / 10;
+            let old_centi = model.glass_blur_gpu_us / 10;
+            if new_centi != old_centi || (us == 0) != (model.glass_blur_gpu_us == 0) {
+                model.glass_blur_gpu_us = us;
+                model_changed = true;
+            }
+        }
         if let Some(live) = live.as_mut() {
             model_changed |= live.refresh(&mut model);
             model_changed |= effects.follow_moved_server(&mut model, Instant::now());
@@ -1764,6 +1843,15 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         model_changed |= effects.tick_body_countdown(&mut model);
         model.night.wall = LocalTime::now().wall_clock();
+        if sleep_toggle {
+            let now = Instant::now();
+            let wall = model.night.wall;
+            night.sleeper.configure(&model.sleep, now, wall);
+            night.sleeper.toggle(now, wall, model.brightness);
+            let orders = night.sleeper.tick(now, wall, &mut model.night);
+            effects.follow_night(&mut model, &mut night, orders);
+            model_changed = true;
+        }
         if night.sleeper.due(Instant::now()) {
             let wall = model.night.wall;
             let orders = night.sleeper.tick(Instant::now(), wall, &mut model.night);
@@ -1787,6 +1875,12 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         if let Some(arpa) = model.arpa.as_mut() {
             if visible && !was_visible {
                 arpa.opened();
+            }
+            if let Some(hovered) = arpa_grab_hovered {
+                if arpa.grab_hovered != hovered {
+                    arpa.grab_hovered = hovered;
+                    paint_hidden = true;
+                }
             }
             if commands.any() {
                 arpa.commands = commands;
@@ -2057,6 +2151,23 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             repainted |= outcome.repainted;
         }
         effects.save_brightness(&mut model, last_pointer.primary);
+        if model.night.phase != last_sleep_phase {
+            last_sleep_phase = model.night.phase;
+            let _ = events.send(MenuEvent::SleepPhase(last_sleep_phase));
+        }
+        let host_name = screen::established(&model.status)
+            .then_some(model.connect.target)
+            .flatten()
+            .map(|endpoints| {
+                model.connect.name_of(endpoints).map_or_else(
+                    || endpoints.control.ip().to_string(),
+                    std::borrow::ToOwned::to_owned,
+                )
+            });
+        if host_name != last_host_name {
+            last_host_name = host_name.clone();
+            let _ = events.send(MenuEvent::HostName(host_name));
+        }
         if let Some(arpa) = &model.arpa {
             let row = arpa.row_in_use();
             if arpa_row != Some(row) {
@@ -2386,7 +2497,7 @@ mod tests {
             }
         };
         click(arpa::sleep_page());
-        click(arpa::minus_of_row(0));
+        click(arpa::action_of_row(0));
         let brightness = || {
             wait_for(|| match renderer.try_event() {
                 Some(MenuEvent::SleepBrightness(brightness)) => Some(brightness),
@@ -2398,7 +2509,7 @@ mod tests {
         renderer.set_visible(false);
         assert!(brightness().is_some_and(|percent| percent < 100));
         renderer.set_visible(true);
-        click(arpa::minus_of_row(0));
+        click(arpa::action_of_row(0));
         wait_for(|| brightness().is_none().then_some(()));
     }
 
@@ -2710,7 +2821,7 @@ mod tests {
 
     #[test]
     fn arpa_thread_edits_undoes_and_saves() {
-        use crate::menu::arpa::{self, Commands, Section, Touch};
+        use crate::menu::arpa::{self, Commands, Section};
         let directory = std::env::temp_dir().join(format!("snailxr-arpa-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
@@ -2738,8 +2849,7 @@ mod tests {
             section: Some(Section::Settings),
             ..Commands::default()
         });
-        // The first row of Settings is how long the right stick is held: one step down with
-        // `−`.
+        // Row 0 is Glass Blur (`Sin blur` | `Con blur`); row 1 is MenuHold: one step down with `−`.
         let click = |point: Point| {
             for primary in [false, true, false] {
                 renderer.send_pointer(PointerInput {
@@ -2755,7 +2865,7 @@ mod tests {
                 check(&loaded).then_some(loaded)
             })
         };
-        click(arpa::minus_of_row(0));
+        click(arpa::minus_of_row(1));
         let event = wait_for(|| match renderer.try_event() {
             Some(MenuEvent::HoldChanged(hold)) => Some(hold.seconds()),
             _ => None,
@@ -2768,20 +2878,21 @@ mod tests {
             ..Commands::default()
         });
         saved(&|settings| settings.menu_hold.seconds() == 1.0);
+        // Under visionOS redesign, left-stick next_color does not cycle appearances.
         renderer.command(Commands {
             next_color: true,
             ..Commands::default()
         });
-        // Pink shows as red here, and the next one is silver.
-        let file = saved(&|settings| settings.appearance != Appearance::PinkBubblegum);
-        assert_eq!(file.appearance, Appearance::Plata);
-        let mut felt = Vec::new();
-        while let Some(event) = renderer.try_event() {
-            if let MenuEvent::Touch(touch) = event {
-                felt.push(touch);
-            }
-        }
-        assert!(felt.contains(&Touch::Back), "{felt:?}");
+        // Row 0 toggles backdrop blur: Sin blur (false) -> Con blur (true).
+        click(arpa::option_of_row(0, 1, 2));
+        let blur_event = wait_for(|| match renderer.try_event() {
+            Some(MenuEvent::GlassBlur(on)) => Some(on),
+            _ => None,
+        });
+        assert!(blur_event);
+        let file = saved(&|settings| settings.glass_blur);
+        assert!(file.glass_blur);
+        assert_eq!(file.appearance, Appearance::PinkBubblegum);
         drop(renderer);
         std::fs::remove_dir_all(&directory).unwrap();
     }

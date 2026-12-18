@@ -664,7 +664,7 @@ fn cm(mm: i16) -> String {
 fn health_color(theme: &snail_ui::Theme, health: TrackerHealth) -> Color {
     match health {
         TrackerHealth::Ok => theme.accent,
-        TrackerHealth::Busy | TrackerHealth::Occluded => theme.warning,
+        TrackerHealth::Busy | TrackerHealth::Occluded | TrackerHealth::Held => theme.warning,
         TrackerHealth::Error | TrackerHealth::TimedOut => theme.danger,
         TrackerHealth::Disconnected => theme.text_dim,
     }
@@ -839,6 +839,10 @@ fn paint_home(p: &mut Painter<'_>, content: &TrackingContent) {
         2 => paint_slimevr(p, content),
         3 => {
             let hint = p.text(TextId::TrackingStandableHint);
+            p.label(hint, PAD, 212.0, 17.0, Weight::Medium, theme.text_dim);
+        }
+        4 => {
+            let hint = p.text(TextId::TrackingMetaHint);
             p.label(hint, PAD, 212.0, 17.0, Weight::Medium, theme.text_dim);
         }
         _ => {

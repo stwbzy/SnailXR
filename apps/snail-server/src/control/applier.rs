@@ -74,6 +74,14 @@ pub trait StreamControl {
         let _ = config;
         Ok(())
     }
+    /// Meta body trackers (settings 24, 38 and 46); `None` switches them off.
+    fn set_meta_body(
+        &mut self,
+        config: Option<crate::meta_body::MetaBodyConfig>,
+    ) -> Result<(), String> {
+        let _ = config;
+        Ok(())
+    }
     /// Who feeds the body trackers (setting 38): only that source may write
     /// the body block.
     fn set_body_source(&mut self, source: crate::body_source::BodySource) -> Result<(), String> {
@@ -564,11 +572,14 @@ impl ControlApplier {
             SettingKey::BodySmoothingPercent,
             SettingKey::BodyStepLengthPercent,
             SettingKey::BodySitMode,
+            SettingKey::BodyMetaSupervisor,
+            SettingKey::BodyMetaLegLock,
         ];
         if body.iter().any(|&key| accepted(key, &outcomes).is_some()) {
             let result = stream
                 .set_body_source(proposed.body_source)
                 .and_then(|()| stream.set_body(proposed.body_config()))
+                .and_then(|()| stream.set_meta_body(proposed.meta_body_config()))
                 .map(|()| SettingOutcome::Applied);
             finish(&body, result, &mut outcomes, &mut current);
         }
@@ -617,9 +628,10 @@ impl ControlApplier {
             );
         }
 
-        // Read by the main loop's physical tracker detector: nothing to apply.
+        // Read by the main loop's physical tracker detector and by the
+        // headset: nothing to apply.
         finish(
-            &[SettingKey::BodyAutoReal],
+            &[SettingKey::BodyAutoReal, SettingKey::BodyMetaFidelity],
             Ok(SettingOutcome::Applied),
             &mut outcomes,
             &mut current,
@@ -789,6 +801,16 @@ mod tests {
                 config.map_or("off".to_owned(), |c| c.trackers.count().to_string()),
             )
         }
+        fn set_meta_body(
+            &mut self,
+            config: Option<crate::meta_body::MetaBodyConfig>,
+        ) -> Result<(), String> {
+            // Only the active case: every other source test stays readable.
+            match config {
+                Some(c) => self.call("meta", format!("{} {:?}", c.trackers.count(), c.profile)),
+                None => Ok(()),
+            }
+        }
     }
 
     fn change(key: SettingKey, value: SettingValue) -> SettingChange {
@@ -916,6 +938,59 @@ mod tests {
             Some(SettingOutcome::Applied)
         );
         assert!(!applier.settings().body_auto_real);
+    }
+
+    #[test]
+    fn meta_source_configures_its_supervisor_and_shares_setting_24() {
+        use crate::body_source::BodySource;
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        let apply = |applier: &mut ControlApplier, stream: &mut Recorder, key, value| {
+            stream.calls.clear();
+            let report = applier.apply(&[change(key, value)], stream);
+            assert_eq!(report.outcome(key), Some(SettingOutcome::Applied));
+        };
+        apply(
+            &mut applier,
+            &mut stream,
+            SettingKey::BodySource,
+            SettingValue::Choice(4),
+        );
+        assert_eq!(
+            stream.calls,
+            ["source meta", "body off", "meta 6 Some(Balanced)"]
+        );
+        // The number of trackers keeps the source.
+        apply(
+            &mut applier,
+            &mut stream,
+            SettingKey::BodyTracking,
+            SettingValue::Choice(3),
+        );
+        assert_eq!(applier.settings().body_source, BodySource::Meta);
+        assert!(stream.calls.contains(&"meta 8 Some(Balanced)".to_owned()));
+        apply(
+            &mut applier,
+            &mut stream,
+            SettingKey::BodyMetaSupervisor,
+            SettingValue::Choice(0),
+        );
+        assert!(stream.calls.contains(&"meta 8 None".to_owned()));
+        // The headset acts on the fidelity; here it is plain state.
+        apply(
+            &mut applier,
+            &mut stream,
+            SettingKey::BodyMetaFidelity,
+            SettingValue::Bool(false),
+        );
+        assert!(stream.calls.is_empty());
+        apply(
+            &mut applier,
+            &mut stream,
+            SettingKey::BodyTracking,
+            SettingValue::Choice(0),
+        );
+        assert_eq!(applier.settings().body_source, BodySource::Off);
     }
 
     #[test]

@@ -11,10 +11,10 @@ use crate::messages::Message;
 use crate::types::{CapabilityFlags, ProtocolVersion};
 use crate::wire::{
     MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR,
-    HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, OLDEST_NEGOTIATED_MINOR,
-    OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
-    SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR,
-    WIRED_TCP_MINOR,
+    HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, META_BODY_MINOR,
+    OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TRACKING_MINOR,
+    USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -127,6 +127,11 @@ pub fn message_permitted(
             AudioDirection::Downlink => CapabilityFlags::AUDIO_V1,
             AudioDirection::UplinkMic => CapabilityFlags::MIC_V1,
         },
+        Message::BodyCommand(command)
+            if command.request == crate::body::BodyRequest::ResetCalibration =>
+        {
+            CapabilityFlags::META_BODY_V1
+        }
         _ => message_type.required_capability(),
     };
     required.bits() == 0 || capability_negotiated(version, negotiated_features, required)
@@ -134,7 +139,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 26] = [
+    const KNOWN: [(CapabilityFlags, u16); 27] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -164,6 +169,7 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::FOVEATED_ENCODING_V1, FOVEATION_MINOR),
         (CapabilityFlags::FAST_NACK_V1, FAST_NACK_MINOR),
         (CapabilityFlags::WIRED_TCP_V1, WIRED_TCP_MINOR),
+        (CapabilityFlags::META_BODY_V1, META_BODY_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -254,12 +260,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.22} × server {0.5 exact, 0.6 … 0.22}:
+    /// Client {0.5 … 0.23} × server {0.5 exact, 0.6 … 0.23}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v22() {
+    fn compatibility_matrix_v05_to_v23() {
         assert_eq!(
-            PROTOCOL_MINOR, WIRED_TCP_MINOR,
+            PROTOCOL_MINOR, META_BODY_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -281,6 +287,7 @@ mod tests {
             Server::Negotiating(20),
             Server::Negotiating(21),
             Server::Negotiating(22),
+            Server::Negotiating(23),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -305,7 +312,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 324);
+        assert_eq!(pairs, 361);
     }
 
     #[test]

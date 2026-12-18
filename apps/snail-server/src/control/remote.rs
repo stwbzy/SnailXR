@@ -389,6 +389,17 @@ pub fn is_tracking_setting(id: wire::SettingId) -> bool {
     .contains(&id)
 }
 
+/// Settings 45–47 (Meta body source): listed only to sessions that negotiated
+/// `META_BODY_V1`, which also see the fifth option of setting 38.
+pub fn is_meta_body_setting(id: wire::SettingId) -> bool {
+    [
+        wire::SettingId::BODY_META_FIDELITY,
+        wire::SettingId::BODY_META_SUPERVISOR,
+        wire::SettingId::BODY_META_LEG_LOCK,
+    ]
+    .contains(&id)
+}
+
 /// Settings 29–36 (RFC-0010): listed only to sessions that negotiated
 /// `STREAMERS_V1`.
 pub fn is_streamers_setting(id: wire::SettingId) -> bool {
@@ -642,6 +653,18 @@ mod tests {
             (
                 SettingKey::FoveatedEncoding,
                 wire::SettingId::FOVEATED_ENCODING,
+            ),
+            (
+                SettingKey::BodyMetaFidelity,
+                wire::SettingId::BODY_META_FIDELITY,
+            ),
+            (
+                SettingKey::BodyMetaSupervisor,
+                wire::SettingId::BODY_META_SUPERVISOR,
+            ),
+            (
+                SettingKey::BodyMetaLegLock,
+                wire::SettingId::BODY_META_LEG_LOCK,
             ),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());

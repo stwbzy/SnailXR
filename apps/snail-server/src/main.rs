@@ -407,6 +407,14 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_meta_body(
+        &mut self,
+        config: Option<snail_server::meta_body::MetaBodyConfig>,
+    ) -> Result<(), String> {
+        self.body.set_meta_config(config);
+        Ok(())
+    }
+
     fn set_body(&mut self, config: Option<snail_body::BodyConfig>) -> Result<(), String> {
         config
             .map(|c| c.validate())
@@ -1246,6 +1254,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     )?;
     controller.set_codec_preference(settings.codec);
     let body_control = Arc::new(BodyControl::new(settings.body_config()));
+    body_control.set_meta_config(settings.meta_body_config());
     // Only the chosen source writes the body trackers (tracking plan §1).
     let body_gate = Arc::new(snail_server::body_source::BodySourceGate::new(
         settings.body_source,
@@ -1301,8 +1310,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         let events = Arc::clone(&body_control);
         snail_server::vrchat_log::VrchatLogWatcher::start(
             move || {
-                gate.active() == snail_server::body_source::BodySource::Estimated
-                    && control.config().is_some()
+                use snail_server::body_source::BodySource;
+                matches!(gate.active(), BodySource::Estimated | BodySource::Meta) && control.is_on()
             },
             move |event| events.push_vrchat_event(event),
         )
@@ -1604,6 +1613,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             snail_server::GESTURE_HOLD_S
         );
     }
+    if let Some(config) = settings.meta_body_config() {
+        println!(
+            "BODY {} Meta trackers on (the headset needs the body tracking permission)",
+            config.trackers.count()
+        );
+    }
     if let Some(socket) = &capture_socket {
         println!(
             "DESKTOP shown while no VR app runs (v0.7 headsets), captured by snail-capture on {}",
@@ -1854,7 +1869,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     Ok(line)
                 }
                 ControlCommand::Body(action) => {
-                    if body_control.config().is_none() {
+                    if body_control.status().meta.is_some() {
+                        let msg =
+                            "BODY meta: the headset calibrates this body on its own".to_owned();
+                        eprintln!("{msg}");
+                        Err(msg)
+                    } else if !body_control.is_on() {
                         let msg = "BODY is off (fbt 3|6|8 turns it on)".to_owned();
                         eprintln!("{msg}");
                         Err(msg)
@@ -2017,7 +2037,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             };
             state.paused = slime.paused;
             state.resetting = slime.resetting;
-            state.set_trackers(&slime.trackers);
+            if state.source == snail_server::body_source::BodySource::Meta {
+                let meta = body_control.status().meta.unwrap_or_default();
+                state.set_trackers(&meta.entries());
+            } else {
+                state.set_trackers(&slime.trackers);
+            }
         });
         for (sequence, request) in tracking_control.take_requests() {
             use snail_protocol::{ProportionSource, TrackingRequest};

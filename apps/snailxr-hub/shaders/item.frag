@@ -61,6 +61,18 @@ vec4 liquid(vec2 p, vec2 h, float r, int palette, bool go) {
   float glare = outline.a;
   float d = box(p, h, r);
   vec4 acc = vec4(0.0);
+  if (glare < 0.35) {
+    put(acc, shade.rgb, shade.a * 0.65 * shadow(p, h, r, 6.0, 16.0, 4.0));
+    float y_norm = clamp(0.5 - p.y / max(2.0 * h.y, 1.0), 0.0, 1.0);
+    vec3 c = go
+      ? mix(uGo[1].rgb, uGo[0].rgb, smoothstep(0.15, 0.95, y_norm))
+      : mix(l3, l1, smoothstep(0.1, 0.95, y_norm));
+    float top_rim = smoothstep(0.25, 0.98, y_norm);
+    float rim = clamp(0.5 - (abs(d + 0.65 * u) - 0.65 * u), 0.0, 1.0);
+    c = over(c, vec3(1.0), rim * (0.08 + (go ? 0.22 : 0.30) * top_rim));
+    put(acc, c, clamp(0.5 - d, 0.0, 1.0));
+    return acc;
+  }
   put(acc, shade.rgb, shade.a * (go ? shadow(p, h, r, 14.0, 26.0, 10.0) : shadow(p, h, r, 9.0, 18.0, 8.0)));
   float ring = go ? 0.22 : 0.46;
   put(acc, go ? uGo[3].rgb : outline.rgb, ring * clamp(u + 0.5 - d, 0.0, 1.0));
@@ -123,6 +135,22 @@ void main() {
     float rim = clamp(0.5 - (abs(d + 0.5 * u) - 0.5 * u), 0.0, 1.0);
     c = over(c, uPalette[36].rgb, 0.6 * rim);
     put(acc, c, body);
+  } else if (kind == 8) {
+    vec4 shade = uPalette[39];
+    put(acc, shade.rgb, shade.a * shadow(vAt, vHalf, vKind.y, 10.0, 26.0, 4.0));
+    float y_norm = clamp(0.5 - vAt.y / max(2.0 * vHalf.y, 1.0), 0.0, 1.0);
+    float top_wash = 0.030 * smoothstep(0.35, 1.0, y_norm);
+    vec3 body_rgb = vColor.rgb + vec3(top_wash * 0.9, top_wash * 0.95, top_wash * 1.1);
+    float rim_band = clamp(0.5 - (abs(d + 0.7 * u) - 0.7 * u), 0.0, 1.0);
+    float rim_a = mix(0.04, 0.24, pow(y_norm, 1.55));
+    put(acc, body_rgb, vColor.a * body);
+    put(acc, vec3(1.0), rim_band * rim_a * body);
+  } else if (kind == 9) {
+    float y_norm = clamp(0.5 - vAt.y / max(2.0 * vHalf.y, 1.0), 0.0, 1.0);
+    float rim_band = clamp(0.5 - (abs(d + 0.55 * u) - 0.55 * u), 0.0, 1.0);
+    float rim_a = mix(0.035, 0.145, pow(y_norm, 1.6));
+    put(acc, vColor.rgb, vColor.a * body);
+    put(acc, vec3(1.0), rim_band * rim_a * body);
   } else {
     float ring = clamp(0.5 - (abs(d - 4.5 * u) - 1.5 * u), 0.0, 1.0);
     put(acc, vColor.rgb, vColor.a * ring);

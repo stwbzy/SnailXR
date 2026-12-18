@@ -32,6 +32,8 @@ mod spring;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
+mod vision;
+mod vision_pages;
 mod worker;
 
 use std::num::NonZeroU32;

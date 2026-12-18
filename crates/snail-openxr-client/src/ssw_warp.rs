@@ -1711,15 +1711,15 @@ mod gpu_tests {
         let expected = |eye: usize, x: usize, y: usize, shift: f32| {
             let linear = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
             let at = foveation.warp(eye == 1, linear);
-            encoded.view().sample(at[0] * w as f32 - shift, at[1] * h as f32)
+            encoded
+                .view()
+                .sample(at[0] * w as f32 - shift, at[1] * h as f32)
         };
         // Largest difference away from the edges, where moved pixels enter.
         let worst = |plane: &Plane, eye: usize, shift: f32| {
             (16..h - 16)
                 .flat_map(|y| (16..w - 16).map(move |x| (x, y)))
-                .map(|(x, y)| {
-                    (f32::from(plane.view().at(x, y)) - expected(eye, x, y, shift)).abs()
-                })
+                .map(|(x, y)| (f32::from(plane.view().at(x, y)) - expected(eye, x, y, shift)).abs())
                 .fold(0.0_f32, f32::max)
         };
         host.foveation.set(Some(foveation));
@@ -1745,7 +1745,10 @@ mod gpu_tests {
             let (warped, _) = host.warp([&encoded, &encoded], field, 1.0);
             for (eye, plane) in warped.iter().enumerate() {
                 let error = worst(plane, eye, shift);
-                assert!(error <= limit, "mesh shift {shift}, eye {eye}: {error} levels");
+                assert!(
+                    error <= limit,
+                    "mesh shift {shift}, eye {eye}: {error} levels"
+                );
             }
         }
         host.foveation.set(None);

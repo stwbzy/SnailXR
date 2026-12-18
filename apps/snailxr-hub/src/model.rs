@@ -46,22 +46,28 @@ impl Page {
     ];
 }
 
-/// The designs of the window. They show the same things and take the same looks.
+/// The designs of the window. Vision is the single pure visionOS dark-mode spatial glass design;
+/// Rocio and Perla are retained only for legacy unit tests and hub.conf migration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Design {
-    /// Five drops and a lens, as the headset's menu.
+    /// Pure Apple visionOS dark spatial glass with a leading vertical sidebar.
+    Vision,
+    /// Legacy liquid lens design.
+    #[allow(dead_code)]
     Rocio,
-    /// One big drop over still water.
+    /// Legacy water-pool design.
+    #[allow(dead_code)]
     Perla,
 }
 
 impl Design {
     /// In the order shown.
-    pub const ALL: [Self; 2] = [Self::Perla, Self::Rocio];
+    pub const ALL: [Self; 1] = [Self::Vision];
 
     /// The value of `design` in `hub.conf`.
     pub const fn key(self) -> &'static str {
         match self {
+            Self::Vision => "vision",
             Self::Rocio => "rocio",
             Self::Perla => "perla",
         }
@@ -70,14 +76,18 @@ impl Design {
     /// Its name, the same in every language.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Vision => "visionOS",
             Self::Rocio => "Rocío",
             Self::Perla => "Perla",
         }
     }
 
-    /// The design a setting value means.
+    /// The design a setting value means. Old config values map cleanly into pure visionOS.
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|design| design.key() == key)
+        match key {
+            "vision" | "perla" | "rocio" => Some(Self::Vision),
+            _ => None,
+        }
     }
 }
 
@@ -243,7 +253,7 @@ impl Model {
         Self {
             language,
             appearance,
-            design: Design::Perla,
+            design: Design::Vision,
             background_on_close,
             page: Page::State,
             setup: Setup::Done,
@@ -729,8 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn perla_is_the_primary_and_default_design() {
-        assert_eq!(Design::ALL[0], Design::Perla);
-        assert_eq!(model().design, Design::Perla);
+    fn vision_is_the_primary_and_default_design() {
+        assert_eq!(Design::ALL, [Design::Vision]);
+        assert_eq!(model().design, Design::Vision);
+        assert_eq!(Design::from_key("perla"), Some(Design::Vision));
+        assert_eq!(Design::from_key("rocio"), Some(Design::Vision));
+        assert_eq!(Design::from_key("vision"), Some(Design::Vision));
     }
 }

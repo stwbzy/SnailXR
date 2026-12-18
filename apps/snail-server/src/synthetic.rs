@@ -144,6 +144,32 @@ const LIVE_SEND_BLOCK_BACKOFF: Duration = Duration::from_micros(50);
 /// because the IDR itself was lost is still honoured.
 const LIVE_IDR_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(150);
 
+/// What settings 24 and 38 look like to a headset that cannot feed the Meta
+/// source.
+fn hide_meta_source(desc: &mut snail_protocol::SettingDescriptor, meta_active: bool) {
+    use snail_protocol::{SettingId, SettingRange, SettingValue};
+    if desc.id == SettingId::BODY_SOURCE {
+        desc.range = snail_protocol::BODY_SOURCE_RANGE;
+    } else if desc.id != SettingId::BODY_TRACKING
+        || !matches!(desc.range, SettingRange::Enum { .. })
+    {
+        return;
+    }
+    if meta_active {
+        desc.value = SettingValue::Enum(0);
+    }
+}
+
+/// The same for the tracking state: no Meta source, no trackers of it.
+fn hide_meta_status(mut status: snail_protocol::TrackingStatus) -> snail_protocol::TrackingStatus {
+    if status.source == crate::body_source::BodySource::Meta.index() {
+        status.source = 0;
+        status.count = 0;
+        status.trackers = Default::default();
+    }
+    status
+}
+
 fn idr_already_in_flight(
     last_idr_sent: Option<(FrameId, Instant)>,
     last_good_frame: FrameId,
@@ -1593,6 +1619,9 @@ impl M7SyntheticServer {
         }
         if self.tracking.is_some() && self.settings.is_some() {
             features = features.union(CapabilityFlags::TRACKING_V1);
+            if self.body.is_some() {
+                features = features.union(CapabilityFlags::META_BODY_V1);
+            }
         }
         EndpointCapabilities {
             limits: Capabilities::new(4_096, 2_160, 120_000, 100_000_000)
@@ -1663,6 +1692,12 @@ impl M7SyntheticServer {
                 version,
                 session.receiver.negotiated_features(),
                 CapabilityFlags::BODY_V1,
+            );
+        let meta_body_session = body_session
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::META_BODY_V1,
             );
         if let Some(b) = &self.body {
             b.discard_pending_answers();
@@ -2136,6 +2171,18 @@ impl M7SyntheticServer {
                                 Message::BodyCommand(command) => {
                                     if body_session {
                                         body_command = Some(command);
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::BodySkeleton(skeleton) => {
+                                    if meta_body_session {
+                                        if let Some(LiveSink::Dynamic(sink)) =
+                                            live.as_mut().map(|run| &mut run.sink)
+                                        {
+                                            sink.publish_body_skeleton(&skeleton);
+                                        }
                                     } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
@@ -2935,6 +2982,10 @@ impl M7SyntheticServer {
                             }
                             run.bridge
                                 .poll_live(session.session_id, latest_tracking, *sink);
+                            // After the head sample of the same frame.
+                            if let Some(joints) = session.receiver.take_body_joints() {
+                                sink.publish_body_joints(&joints);
+                            }
                             if let Some(peer) = session.receiver.realtime_peer() {
                                 for cmd in sink.drain_pending_haptics() {
                                     let duration_ns = if cmd.duration_s.is_finite()
@@ -3465,11 +3516,12 @@ impl M7SyntheticServer {
             BodyRequest::Calibrate => Some(crate::control::BodyAction::Calibrate),
             BodyRequest::RecenterFloor => Some(crate::control::BodyAction::RecenterFloor),
             BodyRequest::ResetFeet => Some(crate::control::BodyAction::ResetFeet),
-            BodyRequest::Status => None,
+            // The headset resets its own calibration: only report the state.
+            BodyRequest::Status | BodyRequest::ResetCalibration => None,
         };
         let result = match action {
             None => BodyResult::Report,
-            Some(_) if body.config().is_none() => BodyResult::Off,
+            Some(_) if !body.is_on() => BodyResult::Off,
             Some(action) if body.push_request(action, command.sequence.get()) => BodyResult::Report,
             Some(_) => BodyResult::Busy,
         };
@@ -3579,6 +3631,18 @@ impl M7SyntheticServer {
         message: Message<'_>,
     ) -> Result<(), ServerError> {
         let version = session.receiver.version();
+        let message = match message {
+            Message::TrackingStatus(status)
+                if !snail_protocol::capability_negotiated(
+                    version,
+                    session.receiver.negotiated_features(),
+                    CapabilityFlags::META_BODY_V1,
+                ) =>
+            {
+                Message::TrackingStatus(hide_meta_status(status))
+            }
+            message => message,
+        };
         if !snail_protocol::message_permitted(
             version,
             session.receiver.negotiated_features(),
@@ -3678,6 +3742,14 @@ impl M7SyntheticServer {
                 features,
                 CapabilityFlags::TRACKING_V1,
             );
+        // Headsets without the Meta source see it as «off», which is what
+        // their trackers are, and the two sets they can still choose.
+        let meta_body_ok = tracking_ok
+            && snail_protocol::capability_negotiated(
+                version,
+                features,
+                CapabilityFlags::META_BODY_V1,
+            );
         let hand_tracking_ok = snail_protocol::capability_negotiated(
             version,
             features,
@@ -3697,11 +3769,19 @@ impl M7SyntheticServer {
                     || !layer_ok
                     || !body_ok
                     || !tracking_ok
+                    || !meta_body_ok
                     || !hand_tracking_ok
                     || !foveation_ok
                     || !streamers_ok
                     || !av1_supported =>
             {
+                let meta_source = settings.iter().any(|d| {
+                    d.id == snail_protocol::SettingId::BODY_SOURCE
+                        && d.value
+                            == snail_protocol::SettingValue::Enum(
+                                crate::body_source::BodySource::Meta.index(),
+                            )
+                });
                 filtered = SettingsReply::Snapshot {
                     revision: *revision,
                     settings: settings
@@ -3713,6 +3793,7 @@ impl M7SyntheticServer {
                                 && (layer_ok || !crate::control::is_desktop_layer_setting(d.id))
                                 && (body_ok || !crate::control::is_body_setting(d.id))
                                 && (tracking_ok || !crate::control::is_tracking_setting(d.id))
+                                && (meta_body_ok || !crate::control::is_meta_body_setting(d.id))
                                 && (hand_tracking_ok
                                     || !crate::control::is_hand_tracking_setting(d.id))
                                 && (foveation_ok || !crate::control::is_foveation_setting(d.id))
@@ -3726,6 +3807,9 @@ impl M7SyntheticServer {
                                 {
                                     *options = (*options).min(3);
                                 }
+                            }
+                            if !meta_body_ok {
+                                hide_meta_source(&mut desc, meta_source);
                             }
                             desc
                         })
@@ -7537,6 +7621,80 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         let (session, _, _) = loopback.finish(control, version, sid);
         assert_eq!(session.invalid_control_frames, 1);
+    }
+
+    #[test]
+    fn meta_source_is_only_shown_to_headsets_that_can_feed_it() {
+        use crate::body_source::BodySource;
+        use crate::tracking::TrackingControl;
+        use std::sync::Arc;
+        let body = Arc::new(crate::BodyControl::new(None));
+        let tracking = Arc::new(TrackingControl::new());
+        tracking.update_state(|s| {
+            s.source = BodySource::Meta;
+            s.set_trackers(&[snail_protocol::TrackerEntry {
+                role: 5,
+                health: snail_protocol::TrackerHealth::Held,
+                battery_percent: None,
+                tps: 0,
+            }]);
+        });
+        let version = current_version();
+        let old = CapabilityFlags::HEAD_POSE
+            .union(CapabilityFlags::SETTINGS_V1)
+            .union(CapabilityFlags::BODY_V1)
+            .union(CapabilityFlags::TRACKING_V1);
+        for (features, meta) in [
+            (old, false),
+            (old.union(CapabilityFlags::META_BODY_V1), true),
+        ] {
+            let loopback = SettingsLoopback::start_tracking(
+                None,
+                Some(Arc::clone(&body)),
+                Some(Arc::clone(&tracking)),
+            );
+            let (mut control, sid, negotiated) = loopback.connect(version, features);
+            assert_eq!(negotiated.contains(CapabilityFlags::META_BODY_V1), meta);
+            let state = receive_matching(&mut control, |m| match m {
+                Message::TrackingStatus(s) => Some(*s),
+                _ => None,
+            });
+            assert_eq!(
+                (state.source, state.count),
+                if meta { (4, 1) } else { (0, 0) }
+            );
+            let ids = snapshot_ids(&mut control, version, sid);
+            assert_eq!(ids.contains(&45) && ids.contains(&46), meta, "{ids:?}");
+            assert_eq!(ids.contains(&45) || ids.contains(&46), meta, "{ids:?}");
+            let (session, _, _) = loopback.finish(control, version, sid);
+            assert_eq!(session.invalid_control_frames, 0);
+        }
+    }
+
+    #[test]
+    fn settings_hide_the_meta_source_from_older_headsets() {
+        use crate::body_source::BodySource;
+        use crate::control::{ControlApplier, ServerSettings};
+        use snail_protocol::{SettingId, SettingRange, SettingValue};
+        let described = |source| {
+            let applier = ControlApplier::new(ServerSettings {
+                body_source: source,
+                ..ServerSettings::default()
+            });
+            let mut settings = crate::control::snapshot_to_wire(&applier.snapshot());
+            for desc in &mut settings {
+                super::hide_meta_source(desc, source == BodySource::Meta);
+            }
+            let find = |id| *settings.iter().find(|d| d.id == id).unwrap();
+            (find(SettingId::BODY_SOURCE), find(SettingId::BODY_TRACKING))
+        };
+        let (source, set) = described(BodySource::Meta);
+        assert_eq!(source.range, SettingRange::Enum { options: 4 });
+        assert_eq!(source.value, SettingValue::Enum(0));
+        assert_eq!(set.value, SettingValue::Enum(0));
+        let (source, set) = described(BodySource::Estimated);
+        assert_eq!(source.value, SettingValue::Enum(1));
+        assert_eq!(set.value, SettingValue::Enum(2));
     }
 
     #[test]

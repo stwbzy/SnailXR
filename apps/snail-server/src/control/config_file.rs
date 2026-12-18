@@ -324,7 +324,7 @@ pub fn resolve_startup_settings(
 
 /// Settings the headset's «Tracking» bubble changes, saved on their own as
 /// soon as they settle (tracking plan §2) so no `--fbt` flag is needed.
-pub const TRACKING_KEYS: [SettingKey; 7] = [
+pub const TRACKING_KEYS: [SettingKey; 10] = [
     SettingKey::BodyTracking,
     SettingKey::BodyHeightCm,
     SettingKey::BodySmoothingPercent,
@@ -332,6 +332,9 @@ pub const TRACKING_KEYS: [SettingKey; 7] = [
     SettingKey::BodySitMode,
     SettingKey::BodySource,
     SettingKey::BodyAutoReal,
+    SettingKey::BodyMetaFidelity,
+    SettingKey::BodyMetaSupervisor,
+    SettingKey::BodyMetaLegLock,
 ];
 
 /// `tracking.conf` next to `server_conf`: read after it at startup.
@@ -396,7 +399,7 @@ pub fn save_tracking_conf(path: &Path, settings: &ServerSettings) -> io::Result<
 
 /// What `tracking.conf` holds, to notice a change.
 pub type TrackingValues = (
-    [SettingValue; 7],
+    [SettingValue; 10],
     crate::body_proportions::BodyProportionsMm,
 );
 
@@ -621,6 +624,9 @@ mod tests {
             body_tracking: 3,
             body_height_cm: 178,
             body_auto_real: false,
+            body_meta_fidelity: false,
+            body_meta_supervisor: 3,
+            body_meta_leg_lock: 1,
             ..ServerSettings::default()
         };
         let mut settings = settings;
@@ -649,6 +655,9 @@ mod tests {
         assert_eq!(loaded.body_tracking, 3);
         assert_eq!(loaded.body_height_cm, 178);
         assert!(!loaded.body_auto_real);
+        assert!(!loaded.body_meta_fidelity);
+        assert_eq!(loaded.body_meta_supervisor, 3);
+        assert_eq!(loaded.body_meta_leg_lock, 1);
         // Proportions travel apart from the setting changes.
         assert_eq!(tracking_values(&loaded).0, tracking_values(&settings).0);
 

@@ -272,6 +272,9 @@ pub enum TrackerHealth {
     Error = 3,
     Occluded = 4,
     TimedOut = 5,
+    /// The supervisor found its pose anomalous and the game gets the last
+    /// good one (`v0.23`, Meta source only).
+    Held = 6,
 }
 
 impl TrackerHealth {
@@ -283,6 +286,7 @@ impl TrackerHealth {
             3 => Some(Self::Error),
             4 => Some(Self::Occluded),
             5 => Some(Self::TimedOut),
+            6 => Some(Self::Held),
             _ => None,
         }
     }
@@ -307,7 +311,8 @@ pub struct TrackerEntry {
 pub struct TrackingStatus {
     pub sequence: Sequence,
     pub result: TrackingResult,
-    /// Active source (setting 38): 0 off, 1 estimated, 2 SlimeVR.
+    /// Active source (setting 38): 0 off, 1 estimated, 2 SlimeVR,
+    /// 3 Standable, 4 Meta (`v0.23`).
     pub source: u8,
     pub link: SlimeLink,
     /// SlimeVR's skeleton is paused.

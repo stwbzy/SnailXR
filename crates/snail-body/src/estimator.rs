@@ -1112,7 +1112,7 @@ fn elbow_filter_params(smoothing: f32) -> OneEuroParams {
 }
 
 /// Finite-difference velocities, clamped.
-fn velocities(from: &Transform, to: &Transform, dt: f32) -> (Vec3, Vec3) {
+pub(crate) fn velocities(from: &Transform, to: &Transform, dt: f32) -> (Vec3, Vec3) {
     let linear = ((to.position - from.position) / dt).clamp_length(MAX_LINEAR_SPEED);
     let mut delta = to.rotation * from.rotation.conjugate();
     if delta.w < 0.0 {

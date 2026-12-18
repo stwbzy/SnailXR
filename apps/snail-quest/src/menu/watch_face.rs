@@ -21,36 +21,41 @@ use snail_ui::{
 use super::battery::{BatteryReader, BatterySource, HeadsetBattery};
 use super::clock::LocalTime;
 use super::toast::sanitize_latin1;
+use super::watch::WatchDrop;
 use crate::overlay_ex::{HostTelemetryState, VrNotificationItem};
 use crate::settings::{ClockFormat, WatchLayout};
 
-/// Atlas of the watch layer (top row: Watch B face, Clip cell, Volume B idle;
-/// middle: expanded Menú B dashboard + Volume B vertical bar; bottom: attached Notifications bubble).
-pub(crate) const ATLAS_SIZE: (u32, u32) = (608, 864);
-/// Collapsed Watch B frosted pill inner plate (`320 × 92 px`).
-pub(crate) const FACE_RECT: Rect = Rect::new(2.0, 2.0, 320.0, 92.0);
+/// Atlas of the watch layer (top row: Watch v2 capsule + mini media pill, Clip cell, Volume B idle;
+/// middle: expanded Bento Control Center + Volume B vertical bar + Room bubbles;
+/// bottom: legacy Inbox bubble + full visionOS Inbox sheet).
+pub(crate) const ATLAS_SIZE: (u32, u32) = (688, 1540);
+/// Collapsed Watch B frosted pill + optional Now-Playing micro pill inner plate (`488 × 176 px`).
+pub(crate) const FACE_RECT: Rect = Rect::new(2.0, 2.0, 488.0, 176.0);
 /// Collapsed Watch B sprite source rectangle with a 2 px transparent margin.
-pub(crate) const FACE_SPRITE_RECT: Rect = Rect::new(0.0, 0.0, 324.0, 96.0);
+pub(crate) const FACE_SPRITE_RECT: Rect = Rect::new(0.0, 0.0, 492.0, 180.0);
 /// Clip drop icon cell (`96 × 96 px`) and content diameter.
-pub(crate) const CONTENT_DIAMETER: f32 = 84.0;
-const CLIP_CELL_RECT: Rect = Rect::new(336.0, 2.0, 96.0, 96.0);
+pub(super) const CONTENT_DIAMETER: f32 = 84.0;
+pub(super) const CLIP_CELL_RECT: Rect = Rect::new(504.0, 2.0, 96.0, 96.0);
 /// Collapsed Volume B bubble inner sprite (`64 × 64 px`) and padded source rect.
-pub(crate) const VOL_IDLE_RECT: Rect = Rect::new(444.0, 2.0, 64.0, 64.0);
-pub(crate) const VOL_IDLE_SPRITE_RECT: Rect = Rect::new(442.0, 0.0, 68.0, 68.0);
-/// Expanded Menú B dashboard inner plate (`492 × 484 px`) and padded source rect.
-pub(crate) const DASHBOARD_RECT: Rect = Rect::new(8.0, 120.0, 492.0, 484.0);
-pub(crate) const DASHBOARD_SPRITE_RECT: Rect = Rect::new(6.0, 118.0, 496.0, 488.0);
+pub(crate) const VOL_IDLE_RECT: Rect = Rect::new(612.0, 2.0, 64.0, 64.0);
+pub(crate) const VOL_IDLE_SPRITE_RECT: Rect = Rect::new(610.0, 0.0, 68.0, 68.0);
+/// Expanded Menú B dashboard inner plate (`544 × 536 px`) and padded source rect.
+pub(crate) const DASHBOARD_RECT: Rect = Rect::new(8.0, 194.0, 544.0, 536.0);
+pub(crate) const DASHBOARD_SPRITE_RECT: Rect = Rect::new(6.0, 192.0, 548.0, 540.0);
 /// Expanded Volume B vertical slider inner plate (`60 × 204 px`) and padded source rect.
-pub(crate) const VOL_BAR_RECT: Rect = Rect::new(520.0, 120.0, 60.0, 204.0);
-pub(crate) const VOL_BAR_SPRITE_RECT: Rect = Rect::new(518.0, 118.0, 64.0, 208.0);
+pub(crate) const VOL_BAR_RECT: Rect = Rect::new(572.0, 194.0, 60.0, 204.0);
+pub(crate) const VOL_BAR_SPRITE_RECT: Rect = Rect::new(570.0, 192.0, 64.0, 208.0);
 /// Room bubble (passthrough mix), off and on (`64 × 64 px`), and padded sources.
-const ROOM_OFF_RECT: Rect = Rect::new(522.0, 342.0, 64.0, 64.0);
-pub(crate) const ROOM_OFF_SPRITE_RECT: Rect = Rect::new(520.0, 340.0, 68.0, 68.0);
-const ROOM_ON_RECT: Rect = Rect::new(522.0, 422.0, 64.0, 64.0);
-pub(crate) const ROOM_ON_SPRITE_RECT: Rect = Rect::new(520.0, 420.0, 68.0, 68.0);
-/// Attached Notifications bubble (`448 × 224 px`) opening above the Notifications button.
-pub(crate) const INBOX_BUBBLE_RECT: Rect = Rect::new(8.0, 624.0, 448.0, 224.0);
-pub(crate) const INBOX_BUBBLE_SPRITE_RECT: Rect = Rect::new(6.0, 622.0, 452.0, 228.0);
+pub(super) const ROOM_OFF_RECT: Rect = Rect::new(574.0, 416.0, 64.0, 64.0);
+pub(crate) const ROOM_OFF_SPRITE_RECT: Rect = Rect::new(572.0, 414.0, 68.0, 68.0);
+pub(super) const ROOM_ON_RECT: Rect = Rect::new(574.0, 496.0, 64.0, 64.0);
+pub(crate) const ROOM_ON_SPRITE_RECT: Rect = Rect::new(572.0, 494.0, 68.0, 68.0);
+/// Attached Notifications bubble (`448 × 212 px`) opening above the Notifications button.
+pub(crate) const INBOX_BUBBLE_RECT: Rect = Rect::new(8.0, 744.0, 448.0, 212.0);
+pub(crate) const INBOX_BUBBLE_SPRITE_RECT: Rect = Rect::new(6.0, 742.0, 452.0, 216.0);
+/// Dedicated visionOS Control Center Notifications sheet (`544 × 536 px`) below `INBOX_BUBBLE_SPRITE_RECT`.
+pub(crate) const VISION_INBOX_RECT: Rect = Rect::new(8.0, 980.0, 544.0, 536.0);
+pub(crate) const VISION_INBOX_SPRITE_RECT: Rect = Rect::new(6.0, 978.0, 548.0, 540.0);
 /// Origin `(x, y)` where [`INBOX_BUBBLE_RECT`] overlays local Menú B coordinates (`[0..492, 0..484]`).
 pub(crate) const INBOX_BUBBLE_ORIGIN_LOCAL: Point = Point::new(22.0, 54.0);
 /// Scrollable notification list viewport in local Menú B coordinates (fits 4 rows × 38 px + 3 × 4 px gaps = 164 px).
@@ -82,7 +87,10 @@ pub(crate) enum WatchDashboardAction {
     ShareToVrc,
     ToggleDesktop,
     ToggleKeyboard,
+    ToggleMic,
+    ToggleSleep,
     ToggleMenu,
+    TogglePerf,
     SetBrightness(u8),
     OpenInbox,
     CloseDashboard,
@@ -123,17 +131,27 @@ pub(crate) struct FaceContent {
     pub unread_notifications: usize,
     pub expanded: bool,
     pub inbox_open: bool,
+    pub glass_blur: bool,
     pub desktop_open: bool,
     pub keyboard_open: bool,
     pub settings_open: bool,
+    pub perf_open: bool,
+    /// Quantized Telemetry drawer unfold progress (`0..=12`), 0 when settled closed.
+    pub perf_progress: u8,
+    pub mic_enabled: Option<bool>,
+    pub sleep_active: bool,
+    pub host_name: Option<String>,
+    pub latency_ms: Option<u16>,
     pub share_vrc_confirmed: bool,
     pub brightness_pct: u8,
     pub volume_override: Option<(u8, bool)>,
-    pub hovered_watch_monitor: bool,
+    pub hovered_watch_drop: Option<WatchDrop>,
+    pub pressed_watch_drop: Option<WatchDrop>,
     pub inbox: Vec<VrNotificationItem>,
     pub inbox_scroll_px: i16,
     pub inbox_swipe: Option<(u32, i16)>,
     pub hovered_action: Option<WatchDashboardAction>,
+    pub pressed_action: Option<WatchDashboardAction>,
 }
 
 impl FaceContent {
@@ -152,22 +170,41 @@ impl FaceContent {
         {
             self.unread_notifications == other.unread_notifications
                 && self.desktop_open == other.desktop_open
-                && self.hovered_watch_monitor == other.hovered_watch_monitor
+                && self.glass_blur == other.glass_blur
+                && self.mic_enabled == other.mic_enabled
+                && self.host_name == other.host_name
+                && self.latency_ms == other.latency_ms
+                && self.hovered_watch_drop == other.hovered_watch_drop
+                && self.pressed_watch_drop == other.pressed_watch_drop
+                && self.telemetry.has_media() == other.telemetry.has_media()
+                && self.telemetry.is_playing() == other.telemetry.is_playing()
+                && self.telemetry.media_title == other.telemetry.media_title
+                && self.telemetry.media_artist == other.telemetry.media_artist
+                && self.telemetry.host_fps_tenths == other.telemetry.host_fps_tenths
         } else {
             self.telemetry == other.telemetry
                 && self.inbox_open == other.inbox_open
+                && self.glass_blur == other.glass_blur
                 && self.desktop_open == other.desktop_open
                 && self.keyboard_open == other.keyboard_open
                 && self.settings_open == other.settings_open
+                && self.perf_open == other.perf_open
+                && self.perf_progress == other.perf_progress
+                && self.mic_enabled == other.mic_enabled
+                && self.sleep_active == other.sleep_active
+                && self.host_name == other.host_name
+                && self.latency_ms == other.latency_ms
                 && self.share_vrc_confirmed == other.share_vrc_confirmed
                 && self.brightness_pct == other.brightness_pct
                 && self.volume_override == other.volume_override
-                && self.hovered_watch_monitor == other.hovered_watch_monitor
+                && self.hovered_watch_drop == other.hovered_watch_drop
+                && self.pressed_watch_drop == other.pressed_watch_drop
                 && self.inbox == other.inbox
                 && self.inbox_scroll_px == other.inbox_scroll_px
                 && self.inbox_swipe == other.inbox_swipe
                 && self.unread_notifications == other.unread_notifications
                 && self.hovered_action == other.hovered_action
+                && self.pressed_action == other.pressed_action
         };
         self.time.same_minute(other.time)
             && self.clock == other.clock
@@ -197,17 +234,26 @@ impl FaceContent {
             unread_notifications: 0,
             expanded: false,
             inbox_open: false,
+            glass_blur: false,
             desktop_open: false,
             keyboard_open: false,
             settings_open: false,
+            perf_open: false,
+            perf_progress: 0,
+            mic_enabled: None,
+            sleep_active: false,
+            host_name: None,
+            latency_ms: None,
             share_vrc_confirmed: false,
             brightness_pct: 100,
             volume_override: None,
-            hovered_watch_monitor: false,
+            hovered_watch_drop: None,
+            pressed_watch_drop: None,
             inbox: Vec::new(),
             inbox_scroll_px: 0,
             inbox_swipe: None,
             hovered_action: None,
+            pressed_action: None,
         }
     }
 }
@@ -227,11 +273,19 @@ pub(crate) struct FaceLayout {
     pub vol_bar: Option<Rect>,
     /// Attached Notifications bubble sprite source rect (`Some(INBOX_BUBBLE_SPRITE_RECT)` when `expanded`).
     pub inbox_bubble: Option<Rect>,
+    /// Dedicated visionOS Notifications sheet sprite source rect when `expanded`.
+    pub vision_inbox: Option<Rect>,
     /// Room bubble sources, off and on, when `expanded` with passthrough.
     pub room: Option<(Rect, Rect)>,
 }
 
-fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f32, color: Color) {
+pub(super) fn fill_clipped_progress(
+    canvas: &mut Canvas,
+    rect: Rect,
+    radius: f32,
+    fill_w: f32,
+    color: Color,
+) {
     if fill_w <= 0.5 || rect.is_empty() {
         return;
     }
@@ -239,6 +293,30 @@ fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f
     let prev = canvas.set_clip(clip_rect.intersect(canvas.clip()));
     canvas.fill_rounded_rect(rect, radius, color);
     canvas.set_clip(prev);
+}
+
+/// Maps dashboard-local point (`[0..DASHBOARD_RECT.w, 0..DASHBOARD_RECT.h]`) to clamped brightness `20..=100` in 5 % steps.
+pub(crate) fn brightness_from_dashboard_in(local_pt: Point, perf_open: bool) -> u8 {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::brightness_from_dashboard_y(local_pt.y, perf_open);
+    }
+    brightness_from_dashboard_x(local_pt.x)
+}
+
+/// Maps dashboard-local point to passthrough mix (`0` = off, `10..=100` in 5 % steps).
+pub(crate) fn room_mix_from_dashboard_in(local_pt: Point, perf_open: bool) -> u8 {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::room_mix_from_dashboard_x(local_pt.x, perf_open);
+    }
+    0
+}
+
+/// True when clicking the left icon/toggle region of the horizontal passthrough slider.
+pub(crate) fn is_room_toggle_zone_in(local_pt: Point, perf_open: bool) -> bool {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::is_room_toggle_zone(local_pt.x, perf_open);
+    }
+    true
 }
 
 /// Maps dashboard-local X (`[0..DASHBOARD_RECT.w]`) to clamped brightness `20..=100` in 5 % steps.
@@ -250,14 +328,35 @@ pub(crate) fn brightness_from_dashboard_x(local_px_x: f32) -> u8 {
 }
 
 /// Maps watch-layer Y (`px`) on the expanded Volume B vertical slider 1:1 to `0..=100`.
-pub(crate) fn volume_from_bar_y(layer_y: f32) -> u8 {
+pub(crate) fn volume_from_bar_y_in(layer_y: f32, perf_open: bool) -> u8 {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::volume_from_layer_y(layer_y, perf_open);
+    }
     let span = (VOL_BAR_TRACK_BOTTOM_Y - VOL_BAR_TRACK_TOP_Y).max(1.0);
     let t = (1.0 - (layer_y - VOL_BAR_TRACK_TOP_Y) / span).clamp(0.0, 1.0);
     (t * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
+/// Maps watch-layer Y (`px`) on the expanded Volume B vertical slider 1:1 to `0..=100`.
+#[cfg(test)]
+pub(crate) fn volume_from_bar_y(layer_y: f32) -> u8 {
+    volume_from_bar_y_in(layer_y, false)
+}
+
+/// Active scrollable inbox viewport in Menú B local coordinates.
+pub(crate) fn active_inbox_list_rect() -> Rect {
+    if super::vision_watch::ENABLED {
+        super::vision_watch::INBOX_LIST_RECT
+    } else {
+        INBOX_LIST_RECT
+    }
+}
+
 /// Maximum vertical scroll offset (px) for `count` notifications inside [`INBOX_LIST_RECT`].
 pub(crate) fn inbox_max_scroll(count: usize) -> f32 {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::inbox_max_scroll(count);
+    }
     if count == 0 {
         return 0.0;
     }
@@ -271,6 +370,9 @@ pub(crate) fn inbox_row_at(
     scroll_px: f32,
     inbox: &[VrNotificationItem],
 ) -> Option<u32> {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::inbox_row_at(local_pt, scroll_px, inbox);
+    }
     if !INBOX_LIST_RECT.contains(local_pt) || inbox.is_empty() {
         return None;
     }
@@ -318,6 +420,9 @@ pub(crate) fn paint(
     appearance: Appearance,
     content: &FaceContent,
 ) -> (Canvas, FaceLayout) {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::paint(fonts, content);
+    }
     let (width, height) = ATLAS_SIZE;
     let mut canvas = Canvas::new(width, height);
     let theme = appearance.theme();
@@ -481,7 +586,7 @@ pub(crate) fn paint(
         );
         let mon_rect = Rect::new(face_plate.x + 236.0, face_plate.y + 8.0, 76.0, 76.0);
         canvas.fill_rounded_rect(mon_rect, 38.0, theme.surface_hover);
-        if content.desktop_open || content.hovered_watch_monitor {
+        if content.desktop_open || content.hovered_watch_drop == Some(WatchDrop::Monitor) {
             canvas.stroke_rounded_rect(mon_rect, 38.0, 2.4, theme.accent);
         }
         let mon_fg = if content.desktop_open {
@@ -569,13 +674,28 @@ pub(crate) fn paint(
             vol_idle,
             vol_bar,
             inbox_bubble,
+            vision_inbox: None,
             room,
         },
     )
 }
 
 /// Interactive button hitboxes in `[0..DASHBOARD_RECT.w, 0..DASHBOARD_RECT.h]` local dashboard pixels.
+pub(crate) fn dashboard_buttons_in(
+    inbox_open: bool,
+    perf_open: bool,
+) -> Vec<(Rect, WatchDashboardAction)> {
+    if super::vision_watch::ENABLED {
+        return super::vision_watch::dashboard_buttons(inbox_open, perf_open);
+    }
+    dashboard_buttons_legacy(inbox_open)
+}
+
 pub(crate) fn dashboard_buttons(inbox_open: bool) -> Vec<(Rect, WatchDashboardAction)> {
+    dashboard_buttons_in(inbox_open, false)
+}
+
+fn dashboard_buttons_legacy(inbox_open: bool) -> Vec<(Rect, WatchDashboardAction)> {
     let mut out = Vec::with_capacity(14);
     if inbox_open {
         out.push((
@@ -641,26 +761,35 @@ pub(crate) fn dashboard_buttons(inbox_open: bool) -> Vec<(Rect, WatchDashboardAc
     out
 }
 
-pub(crate) fn dashboard_hit_test(
+pub(crate) fn dashboard_hit_test_in(
     local_px_x: f32,
     local_px_y: f32,
     inbox_open: bool,
+    perf_open: bool,
 ) -> Option<WatchDashboardAction> {
     let pt = Point::new(local_px_x, local_px_y);
-    let action = dashboard_buttons(inbox_open)
+    let action = dashboard_buttons_in(inbox_open, perf_open)
         .into_iter()
         .find(|(rect, _)| rect.contains(pt))
         .map(|(_, action)| action)?;
     if matches!(action, WatchDashboardAction::SetBrightness(_)) {
         Some(WatchDashboardAction::SetBrightness(
-            brightness_from_dashboard_x(local_px_x),
+            brightness_from_dashboard_in(pt, perf_open),
         ))
     } else {
         Some(action)
     }
 }
 
-fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static str {
+pub(crate) fn dashboard_hit_test(
+    local_px_x: f32,
+    local_px_y: f32,
+    inbox_open: bool,
+) -> Option<WatchDashboardAction> {
+    dashboard_hit_test_in(local_px_x, local_px_y, inbox_open, false)
+}
+
+pub(super) fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static str {
     match (action, lang) {
         (WatchDashboardAction::ToggleDesktop, Language::English) => "Screen",
         (WatchDashboardAction::ToggleDesktop, Language::Spanish) => "Pantalla",
@@ -697,7 +826,7 @@ fn paint_telemetry_bar(canvas: &mut Canvas, theme: &Theme, bar: Rect, pct: Optio
     );
 }
 
-fn effective_volume(content: &FaceContent) -> (u8, bool) {
+pub(super) fn effective_volume(content: &FaceContent) -> (u8, bool) {
     content.volume_override.unwrap_or((
         content.telemetry.media_volume_pct.min(100),
         content.telemetry.is_muted(),
@@ -1242,7 +1371,10 @@ fn paint_dashboard(
             WatchDashboardAction::InboxBack
             | WatchDashboardAction::InboxClear
             | WatchDashboardAction::VolumeBubble
-            | WatchDashboardAction::RoomBubble => {}
+            | WatchDashboardAction::RoomBubble
+            | WatchDashboardAction::ToggleMic
+            | WatchDashboardAction::ToggleSleep
+            | WatchDashboardAction::TogglePerf => {}
         }
     }
 }
@@ -1458,19 +1590,28 @@ struct Style {
     language: Language,
     expanded: bool,
     inbox_open: bool,
+    glass_blur: bool,
     desktop_open: bool,
     keyboard_open: bool,
     settings_open: bool,
+    perf_open: bool,
+    perf_progress: u8,
+    mic_enabled: Option<bool>,
+    sleep_active: bool,
+    host_name: Option<String>,
+    latency_ms: Option<u16>,
     share_vrc_confirmed: bool,
     brightness_pct: u8,
     volume_override: Option<(u8, bool)>,
-    hovered_watch_monitor: bool,
+    hovered_watch_drop: Option<WatchDrop>,
+    pressed_watch_drop: Option<WatchDrop>,
     telemetry: HostTelemetryState,
     unread_notifications: usize,
     inbox: Vec<VrNotificationItem>,
     inbox_scroll_px: i16,
     inbox_swipe: Option<(u32, i16)>,
     hovered_action: Option<WatchDashboardAction>,
+    pressed_action: Option<WatchDashboardAction>,
     room: Option<RoomBadge>,
 }
 
@@ -1516,19 +1657,28 @@ impl WatchFaceThread {
                     language: Language::English,
                     expanded: false,
                     inbox_open: false,
+                    glass_blur: false,
                     desktop_open: false,
                     keyboard_open: false,
                     settings_open: false,
+                    perf_open: false,
+                    perf_progress: 0,
+                    mic_enabled: None,
+                    sleep_active: false,
+                    host_name: None,
+                    latency_ms: None,
                     share_vrc_confirmed: false,
                     brightness_pct: 100,
                     volume_override: None,
-                    hovered_watch_monitor: false,
+                    hovered_watch_drop: None,
+                    pressed_watch_drop: None,
                     telemetry: HostTelemetryState::default(),
                     unread_notifications: 0,
                     inbox: Vec::new(),
                     inbox_scroll_px: 0,
                     inbox_swipe: None,
                     hovered_action: None,
+                    pressed_action: None,
                     room: None,
                 },
                 shutdown: false,
@@ -1556,6 +1706,15 @@ impl WatchFaceThread {
         }
     }
 
+    /// Switches between solid (`Sin blur`) and translucent frosted (`Con blur`) glass surfaces.
+    pub(crate) fn set_glass_blur(&self, glass_blur: bool) {
+        let mut state = lock(&self.shared);
+        if state.style.glass_blur != glass_blur {
+            state.style.glass_blur = glass_blur;
+            self.shared.wake.notify_one();
+        }
+    }
+
     /// Repaints the room bubble (passthrough).
     pub(crate) fn set_room(&self, room: Option<RoomBadge>) {
         let Ok(mut state) = self.shared.state.try_lock() else {
@@ -1578,16 +1737,24 @@ impl WatchFaceThread {
         desktop_open: bool,
         keyboard_open: bool,
         settings_open: bool,
+        perf_open: bool,
+        perf_progress: u8,
+        mic_enabled: Option<bool>,
+        sleep_active: bool,
+        host_name: Option<String>,
+        latency_ms: Option<u16>,
         share_vrc_confirmed: bool,
         brightness_pct: u8,
         volume_override: Option<(u8, bool)>,
-        hovered_watch_monitor: bool,
+        hovered_watch_drop: Option<WatchDrop>,
+        pressed_watch_drop: Option<WatchDrop>,
         telemetry: HostTelemetryState,
         inbox: Vec<VrNotificationItem>,
         unread_notifications: usize,
         inbox_scroll_px: i16,
         inbox_swipe: Option<(u32, i16)>,
         hovered_action: Option<WatchDashboardAction>,
+        pressed_action: Option<WatchDashboardAction>,
     ) {
         let Ok(mut state) = self.shared.state.try_lock() else {
             return;
@@ -1599,16 +1766,24 @@ impl WatchFaceThread {
             || state.style.desktop_open != desktop_open
             || state.style.keyboard_open != keyboard_open
             || state.style.settings_open != settings_open
+            || state.style.perf_open != perf_open
+            || state.style.perf_progress != perf_progress
+            || state.style.mic_enabled != mic_enabled
+            || state.style.sleep_active != sleep_active
+            || state.style.host_name != host_name
+            || state.style.latency_ms != latency_ms
             || state.style.share_vrc_confirmed != share_vrc_confirmed
             || state.style.brightness_pct != brightness_pct
             || state.style.volume_override != volume_override
-            || state.style.hovered_watch_monitor != hovered_watch_monitor
+            || state.style.hovered_watch_drop != hovered_watch_drop
+            || state.style.pressed_watch_drop != pressed_watch_drop
             || state.style.telemetry != telemetry
             || state.style.inbox != inbox
             || state.style.inbox_scroll_px != inbox_scroll_px
             || state.style.inbox_swipe != inbox_swipe
             || state.style.unread_notifications != unread_notifications
-            || state.style.hovered_action != hovered_action;
+            || state.style.hovered_action != hovered_action
+            || state.style.pressed_action != pressed_action;
         if changed {
             state.style.layout = layout;
             state.style.language = language;
@@ -1617,16 +1792,24 @@ impl WatchFaceThread {
             state.style.desktop_open = desktop_open;
             state.style.keyboard_open = keyboard_open;
             state.style.settings_open = settings_open;
+            state.style.perf_open = perf_open;
+            state.style.perf_progress = perf_progress;
+            state.style.mic_enabled = mic_enabled;
+            state.style.sleep_active = sleep_active;
+            state.style.host_name = host_name;
+            state.style.latency_ms = latency_ms;
             state.style.share_vrc_confirmed = share_vrc_confirmed;
             state.style.brightness_pct = brightness_pct;
             state.style.volume_override = volume_override;
-            state.style.hovered_watch_monitor = hovered_watch_monitor;
+            state.style.hovered_watch_drop = hovered_watch_drop;
+            state.style.pressed_watch_drop = pressed_watch_drop;
             state.style.telemetry = telemetry;
             state.style.inbox = inbox;
             state.style.inbox_scroll_px = inbox_scroll_px;
             state.style.inbox_swipe = inbox_swipe;
             state.style.unread_notifications = unread_notifications;
             state.style.hovered_action = hovered_action;
+            state.style.pressed_action = pressed_action;
             self.shared.wake.notify_one();
         }
     }
@@ -1720,17 +1903,26 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             unread_notifications: style.unread_notifications,
             expanded: style.expanded,
             inbox_open: style.inbox_open,
+            glass_blur: style.glass_blur,
             desktop_open: style.desktop_open,
             keyboard_open: style.keyboard_open,
             settings_open: style.settings_open,
+            perf_open: style.perf_open,
+            perf_progress: style.perf_progress,
+            mic_enabled: style.mic_enabled,
+            sleep_active: style.sleep_active,
+            host_name: style.host_name.clone(),
+            latency_ms: style.latency_ms,
             share_vrc_confirmed: style.share_vrc_confirmed,
             brightness_pct: style.brightness_pct,
             volume_override: style.volume_override,
-            hovered_watch_monitor: style.hovered_watch_monitor,
+            hovered_watch_drop: style.hovered_watch_drop,
+            pressed_watch_drop: style.pressed_watch_drop,
             inbox: style.inbox.clone(),
             inbox_scroll_px: style.inbox_scroll_px,
             inbox_swipe: style.inbox_swipe,
             hovered_action: style.hovered_action,
+            pressed_action: style.pressed_action,
             room: style.room,
         };
         let appearance = style.appearance;
@@ -1998,7 +2190,12 @@ mod tests {
     #[test]
     fn expanded_dashboard_and_volume_b_hitboxes_and_all_appearances_render_cleanly() {
         let buttons = dashboard_buttons(false);
-        assert_eq!(buttons.len(), 10, "4 media + 3 row1 + 3 row2");
+        let expected_len = if super::super::vision_watch::ENABLED {
+            15
+        } else {
+            10
+        };
+        assert_eq!(buttons.len(), expected_len);
         for (rect, action) in buttons {
             let expected = match action {
                 WatchDashboardAction::SetBrightness(_) => WatchDashboardAction::SetBrightness(60),
@@ -2007,28 +2204,45 @@ mod tests {
             let hit = dashboard_hit_test(rect.center().x, rect.center().y, false);
             assert_eq!(hit, Some(expected), "{action:?}");
         }
-        assert_eq!(
-            dashboard_hit_test(
-                BRIGHTNESS_SLIDER_RECT.x + 1.0,
-                BRIGHTNESS_SLIDER_RECT.center().y,
-                false
-            ),
-            Some(WatchDashboardAction::SetBrightness(20))
-        );
-        assert_eq!(
-            dashboard_hit_test(
-                BRIGHTNESS_SLIDER_RECT.right() - 1.0,
-                BRIGHTNESS_SLIDER_RECT.center().y,
-                false
-            ),
-            Some(WatchDashboardAction::SetBrightness(100))
-        );
-        assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_TOP_Y), 100);
-        assert_eq!(
-            volume_from_bar_y((VOL_BAR_TRACK_TOP_Y + VOL_BAR_TRACK_BOTTOM_Y) * 0.5),
-            50
-        );
-        assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_BOTTOM_Y), 0);
+        if super::super::vision_watch::ENABLED {
+            let br = super::super::vision_watch::brightness_rect(false);
+            assert_eq!(
+                dashboard_hit_test(br.center().x, br.bottom() - 1.0, false),
+                Some(WatchDashboardAction::SetBrightness(20))
+            );
+            assert_eq!(
+                dashboard_hit_test(br.center().x, br.y + 1.0, false),
+                Some(WatchDashboardAction::SetBrightness(100))
+            );
+            let vr = super::super::vision_watch::volume_rect(false);
+            let dy = super::super::watch::DASHBOARD_ORIGIN_PX.y;
+            assert_eq!(volume_from_bar_y(dy + vr.y + 12.0), 100);
+            assert_eq!(volume_from_bar_y(dy + vr.center().y), 50);
+            assert_eq!(volume_from_bar_y(dy + vr.bottom() - 12.0), 0);
+        } else {
+            assert_eq!(
+                dashboard_hit_test(
+                    BRIGHTNESS_SLIDER_RECT.x + 1.0,
+                    BRIGHTNESS_SLIDER_RECT.center().y,
+                    false
+                ),
+                Some(WatchDashboardAction::SetBrightness(20))
+            );
+            assert_eq!(
+                dashboard_hit_test(
+                    BRIGHTNESS_SLIDER_RECT.right() - 1.0,
+                    BRIGHTNESS_SLIDER_RECT.center().y,
+                    false
+                ),
+                Some(WatchDashboardAction::SetBrightness(100))
+            );
+            assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_TOP_Y), 100);
+            assert_eq!(
+                volume_from_bar_y((VOL_BAR_TRACK_TOP_Y + VOL_BAR_TRACK_BOTTOM_Y) * 0.5),
+                50
+            );
+            assert_eq!(volume_from_bar_y(VOL_BAR_TRACK_BOTTOM_Y), 0);
+        }
 
         for (rect, action) in dashboard_buttons(true) {
             if matches!(
@@ -2067,19 +2281,22 @@ mod tests {
                 received_at: Instant::now(),
             })
             .collect();
-        assert!(inbox_max_scroll(6) > 70.0);
+        let list_r = active_inbox_list_rect();
+        let row_pitch = if super::super::vision_watch::ENABLED {
+            super::super::vision_watch::INBOX_ROW_PITCH
+        } else {
+            INBOX_ROW_PITCH
+        };
+        assert!(inbox_max_scroll(6) > 40.0);
+        assert!(inbox_max_scroll(8) > 70.0);
         assert_eq!(
-            inbox_row_at(
-                Point::new(100.0, INBOX_LIST_RECT.y + 10.0),
-                0.0,
-                &inbox_items
-            ),
+            inbox_row_at(Point::new(100.0, list_r.y + 10.0), 0.0, &inbox_items),
             Some(1)
         );
         assert_eq!(
             inbox_row_at(
-                Point::new(100.0, INBOX_LIST_RECT.y + 10.0),
-                INBOX_ROW_PITCH * 2.0,
+                Point::new(100.0, list_r.y + 10.0),
+                row_pitch * 2.0,
                 &inbox_items
             ),
             Some(3)

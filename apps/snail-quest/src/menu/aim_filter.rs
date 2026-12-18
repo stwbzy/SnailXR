@@ -362,6 +362,7 @@ mod tests {
             goo_available: false,
             opacity_available: true,
             optical_hands: [None; 2],
+            glass_blur_gpu_us: 0,
         };
         desktop.smooth(&frame);
         frame.display_time =

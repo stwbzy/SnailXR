@@ -19,6 +19,7 @@ use crate::codec_v16;
 use crate::codec_v17;
 use crate::codec_v18;
 use crate::codec_v21;
+use crate::codec_v23;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -347,6 +348,9 @@ pub fn decode_message_prefix(input: &[u8]) -> Result<(Envelope<'_>, usize), Deco
     let mut payload = Reader::new(&input[HEADER_LEN..total_len]);
     let message = read_message(&mut payload, message_type, version)?;
     validate_decoded_session(session_id, &message)?;
+    if let Some(field) = codec_v23::older_message_field(&message, version.minor) {
+        return Err(DecodeError::InvalidField(field));
+    }
 
     if payload.remaining() != 0 && version.minor <= PROTOCOL_MINOR {
         return Err(DecodeError::TrailingBytes(payload.remaining()));
@@ -364,6 +368,9 @@ pub fn decode_message_prefix(input: &[u8]) -> Result<(Envelope<'_>, usize), Deco
 
 fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), EncodeError> {
     validate_encode_session(envelope.session_id, &envelope.message)?;
+    if let Some(field) = codec_v23::older_message_field(&envelope.message, envelope.version.minor) {
+        return Err(EncodeError::InvalidField(field));
+    }
 
     let result = match &envelope.message {
         Message::ClientHello(message) => {
@@ -548,6 +555,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::VideoNack(_) => (
             MessageType::of(&envelope.message),
             codec_v21::payload_len(&envelope.message)?,
+        ),
+        Message::BodyJoints(_) | Message::BodySkeleton(_) => (
+            MessageType::of(&envelope.message),
+            codec_v23::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1118,6 +1129,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         }
         Message::HandTracking(_) => codec_v18::write(writer, message),
         Message::VideoNack(_) => codec_v21::write(writer, message),
+        Message::BodyJoints(_) | Message::BodySkeleton(_) => codec_v23::write(writer, message),
     }
 }
 
@@ -1556,6 +1568,9 @@ fn read_message<'a>(
         | MessageType::BodyProportions => codec_v17::read(reader, message_type),
         MessageType::HandTracking => codec_v18::read(reader),
         MessageType::VideoNack => codec_v21::read(reader),
+        MessageType::BodyJoints | MessageType::BodySkeleton => {
+            codec_v23::read(reader, message_type)
+        }
     }
 }
 

@@ -45,57 +45,73 @@ impl WatchHand {
 
 /// The «Gota» layer of the watch: pixels per metre, size, and centre on the watch plane.
 pub(crate) const WATCH_PX_PER_M: f32 = 2400.0;
-pub(crate) const WATCH_SIZE_PX: (u32, u32) = (720, 600);
+pub(crate) const WATCH_SIZE_PX: (u32, u32) = (720, 680);
 pub(crate) const WATCH_SIZE_M: [f32; 2] = [
     WATCH_SIZE_PX.0 as f32 / WATCH_PX_PER_M,
     WATCH_SIZE_PX.1 as f32 / WATCH_PX_PER_M,
 ];
-/// Layer centre relative to the collapsed Watch B capsule center `(308, 486)` on the watch plane.
+/// Layer centre relative to the collapsed Watch capsule center `(360, 480)` on the watch plane.
 const LAYER_CENTER: Point = Point::new(
-    (WATCH_SIZE_PX.0 as f32 * 0.5 - 308.0) / WATCH_PX_PER_M,
-    (WATCH_SIZE_PX.1 as f32 * 0.5 - 486.0) / WATCH_PX_PER_M,
+    (WATCH_SIZE_PX.0 as f32 * 0.5 - 360.0) / WATCH_PX_PER_M,
+    (WATCH_SIZE_PX.1 as f32 * 0.5 - 480.0) / WATCH_PX_PER_M,
 );
 
-/// Collapsed Watch B outer liquid capsule in layer pixels (`340 × 112 px`).
-const COLLAPSED_SHELL: Rect = Rect::new(138.0, 430.0, 340.0, 112.0);
-const COLLAPSED_RX: f32 = 56.0;
-/// Expanded Menú B outer liquid capsule in layer pixels (`516 × 508 px`).
-const EXPANDED_SHELL: Rect = Rect::new(50.0, 38.0, 516.0, 508.0);
-const EXPANDED_RX: f32 = 40.0;
-/// Inner Menú B dashboard rectangle inside `WATCH_SIZE_PX` (`492 × 484 px`).
-const DASHBOARD_ORIGIN_PX: Point = Point::new(62.0, 50.0);
+/// Collapsed Watch outer capsule in layer pixels (`464 × 92 px`, centered horizontally).
+pub(crate) const COLLAPSED_SHELL: Rect = Rect::new(128.0, 434.0, 464.0, 92.0);
+const COLLAPSED_RX: f32 = 46.0;
+/// Expanded Menú B outer shell in layer pixels (`544 × 536 px`).
+const EXPANDED_SHELL: Rect = Rect::new(88.0, 56.0, 544.0, 536.0);
+const EXPANDED_RX: f32 = 34.0;
+/// Inner Menú B dashboard origin inside `WATCH_SIZE_PX` (`544 × 536 px`).
+pub(crate) const DASHBOARD_ORIGIN_PX: Point = Point::new(88.0, 56.0);
 
-/// Volume B floating liquid bubble coordinates in layer pixels (`cx = 636, y_bottom = 268`).
-const VOL_CX: f32 = 636.0;
-const VOL_NECK_X: f32 = 582.0;
+/// Volume B floating liquid bubble coordinates (legacy only).
+const VOL_CX: f32 = 656.0;
+const VOL_NECK_X: f32 = 600.0;
 const VOL_IDLE_CY: f32 = 232.0;
 const VOL_BAR_BOTTOM_Y: f32 = 268.0;
 const VOL_IDLE_DIAMETER: f32 = 76.0;
 const VOL_BAR_WIDTH: f32 = 72.0;
 const VOL_BAR_HEIGHT: f32 = 216.0;
 
-/// Room bubble (passthrough), a second drop hanging under Volume B.
+/// Room bubble (passthrough), a second drop hanging under Volume B (legacy only).
 const ROOM_CY: f32 = 328.0;
 const ROOM_DIAMETER: f32 = 72.0;
 /// The accent liquid filling the bubble when it is switched on.
 const ROOM_FILL_SPRING: SpringParams = SpringParams::new(2.30, 0.55);
 
-/// Center of Watch B's integrated Monitor button on the watch plane (metres).
-pub(crate) const MONITOR_CENTER: Point = Point::new(114.0 / WATCH_PX_PER_M, 0.0);
-/// Clip drop (RFC-0010 R8), to the left of Watch B, only while clips are on.
-pub(crate) const CLIP_CENTER: Point = Point::new((76.0 - 308.0) / WATCH_PX_PER_M, 0.0);
+/// Center of Watch v2's integrated Monitor button on the watch plane (metres).
+pub(crate) const MONITOR_CENTER: Point = Point::new(186.0 / WATCH_PX_PER_M, 0.0);
+/// Clip drop (RFC-0010 R8), to the left of Watch, only while clips are on.
+pub(crate) const CLIP_CENTER: Point = Point::new((64.0 - 360.0) / WATCH_PX_PER_M, 0.0);
 const CLIP_RADIUS: f32 = 30.0 / WATCH_PX_PER_M;
 
 /// Liquid smoothness in metres (`14.4 px` at `2400 px/m`).
 const SMOOTHNESS: f32 = 0.006;
 const HIT_MARGIN_PX: f32 = 12.0;
 
-/// Morph, Notifications bubble, and Volume B springs (matching Rocío spring parameters).
-const MORPH_OPEN_SPRING: SpringParams = SpringParams::new(2.05, 0.56);
-const MORPH_CLOSE_SPRING: SpringParams = SpringParams::new(2.55, 0.78);
-const INBOX_BUBBLE_SPRING: SpringParams = SpringParams::new(2.25, 0.62);
+/// Morph, Notifications bubble, and Watch appear/hover springs (disciplined Apple visionOS damping).
+const WATCH_APPEAR_SPRING: SpringParams = SpringParams::new(3.4, 0.96);
+const WATCH_HIDE_SPRING: SpringParams = SpringParams::new(4.2, 1.0);
+const WATCH_HOVER_SPRING: SpringParams = SpringParams::new(4.5, 0.95);
+const MORPH_OPEN_SPRING: SpringParams = SpringParams::new(3.1, 0.92);
+const MORPH_CLOSE_SPRING: SpringParams = SpringParams::new(3.8, 1.0);
+const INBOX_OPEN_SPRING: SpringParams = SpringParams::new(3.8, 0.96);
+const INBOX_CLOSE_SPRING: SpringParams = SpringParams::new(4.8, 1.0);
+const PERF_OPEN_SPRING: SpringParams = SpringParams::new(4.4, 0.96);
+const PERF_CLOSE_SPRING: SpringParams = SpringParams::new(5.0, 1.0);
+const REDUCE_FADE_S: f64 = 0.14;
 const VOL_POP_SPRING: SpringParams = SpringParams::new(2.30, 0.62);
 const VOL_LEAVE_GRACE_S: f64 = 0.22;
+
+fn smooth_fade(from: f32, to: f32, started_at: f64, now: f64) -> f32 {
+    if started_at == f64::NEG_INFINITY {
+        return to;
+    }
+    let t = ((now - started_at) / REDUCE_FADE_S).clamp(0.0, 1.0) as f32;
+    let s = t * t * (3.0 - 2.0 * t);
+    from + (to - from) * s
+}
 
 /// Distance from the watch capsule centre `(308, 486)` to the Notifications button centre in layer px.
 const INBOX_ANCHOR_PX: Point =
@@ -109,16 +125,26 @@ const INBOX_FULL_CENTER_PX: Point = Point::new(
         + watch_face::INBOX_BUBBLE_RECT.h * 0.5,
 );
 
-/// The parts of the collapsed Watch B layer.
+/// The parts of the collapsed Watch layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WatchDrop {
     Face,
+    Mic,
+    Room,
     Monitor,
+    MediaPlayPause,
     Clip,
 }
 
 impl WatchDrop {
-    const ALL: [Self; 3] = [Self::Face, Self::Monitor, Self::Clip];
+    const ALL: [Self; 6] = [
+        Self::Face,
+        Self::Mic,
+        Self::Room,
+        Self::Monitor,
+        Self::MediaPlayPause,
+        Self::Clip,
+    ];
 
     const fn index(self) -> usize {
         self as usize
@@ -127,8 +153,8 @@ impl WatchDrop {
     /// Pop-in delay after the face.
     const fn stagger(self) -> f32 {
         match self {
-            Self::Face | Self::Monitor => 0.0,
             Self::Clip => 0.10,
+            _ => 0.0,
         }
     }
 }
@@ -272,7 +298,7 @@ impl GazeGesture {
 // ------------------------------------------------------------------ Watch
 
 /// Pop-out: seconds after which every drop is surely gone.
-const HIDE_SECONDS: f32 = 0.45;
+const HIDE_SECONDS: f32 = 0.24;
 /// Scale error under which a spring counts as settled.
 const SETTLED: f32 = 0.001;
 /// Scale under which a drop is not drawn.
@@ -294,8 +320,8 @@ pub(crate) struct Watch {
     shown: bool,
     /// When `shown` last changed, and each part's scale then.
     changed_at: f64,
-    from: [f32; 3],
-    hover: [Spring; 3],
+    from: [f32; 6],
+    hover: [Spring; 6],
     hovered: Option<WatchDrop>,
     expanded: bool,
     morph: Spring,
@@ -307,7 +333,12 @@ pub(crate) struct Watch {
     room_fill: Spring,
     room_hover: Spring,
     inbox_open: bool,
+    perf_open: bool,
+    perf_anim: Spring,
     inbox_anim: Spring,
+    appear_fade: (f32, f32, f64),
+    morph_fade: (f32, f32, f64),
+    inbox_fade: (f32, f32, f64),
     hovered_action: Option<WatchDashboardAction>,
     reduce_motion: bool,
     afloat: Option<Afloat>,
@@ -320,8 +351,8 @@ impl Watch {
             gaze: GazeGesture::default(),
             shown: false,
             changed_at: f64::NEG_INFINITY,
-            from: [0.0; 3],
-            hover: [Spring::at_rest(SpringParams::HOVER, 1.0); 3],
+            from: [0.0; 6],
+            hover: [Spring::at_rest(WATCH_HOVER_SPRING, 1.0); 6],
             hovered: None,
             expanded: false,
             morph: Spring::at_rest(MORPH_OPEN_SPRING, 0.0),
@@ -330,9 +361,14 @@ impl Watch {
             vol_leave_at: None,
             room: None,
             room_fill: Spring::at_rest(ROOM_FILL_SPRING, 0.0),
-            room_hover: Spring::at_rest(SpringParams::HOVER, 1.0),
+            room_hover: Spring::at_rest(WATCH_HOVER_SPRING, 1.0),
             inbox_open: false,
-            inbox_anim: Spring::at_rest(INBOX_BUBBLE_SPRING, 0.0),
+            perf_open: false,
+            perf_anim: Spring::at_rest(PERF_OPEN_SPRING, 0.0),
+            inbox_anim: Spring::at_rest(INBOX_OPEN_SPRING, 0.0),
+            appear_fade: (0.0, 0.0, f64::NEG_INFINITY),
+            morph_fade: (0.0, 0.0, f64::NEG_INFINITY),
+            inbox_fade: (0.0, 0.0, f64::NEG_INFINITY),
             hovered_action: None,
             reduce_motion: false,
             afloat: None,
@@ -345,15 +381,22 @@ impl Watch {
 
     pub(crate) fn set_reduce_motion(&mut self, on: bool) {
         if on && !self.reduce_motion {
-            self.morph.snap(if self.expanded { 1.0 } else { 0.0 });
+            let ap = if self.shown { 1.0 } else { 0.0 };
+            let mp = if self.expanded { 1.0 } else { 0.0 };
+            let ip = if self.inbox_open { 1.0 } else { 0.0 };
+            let pp = if self.perf_open { 1.0 } else { 0.0 };
+            self.morph.snap(mp);
             self.vol_pop.snap(if self.vol_hovered { 1.0 } else { 0.0 });
-            self.inbox_anim
-                .snap(if self.inbox_open { 1.0 } else { 0.0 });
+            self.inbox_anim.snap(ip);
+            self.perf_anim.snap(pp);
+            self.appear_fade = (ap, ap, f64::NEG_INFINITY);
+            self.morph_fade = (mp, mp, f64::NEG_INFINITY);
+            self.inbox_fade = (ip, ip, f64::NEG_INFINITY);
             for spring in &mut self.hover {
-                spring.snap(spring.target());
+                spring.snap(1.0);
             }
             self.room_fill.snap(self.room_fill.target());
-            self.room_hover.snap(self.room_hover.target());
+            self.room_hover.snap(1.0);
         }
         self.reduce_motion = on;
     }
@@ -366,8 +409,42 @@ impl Watch {
         self.expanded
     }
 
+    pub(crate) fn is_perf_open(&self) -> bool {
+        self.perf_open
+    }
+
+    pub(crate) fn set_perf_open(&mut self, perf_open: bool, now: f64) {
+        if self.perf_open == perf_open {
+            return;
+        }
+        self.perf_open = perf_open;
+        let target = if perf_open { 1.0 } else { 0.0 };
+        let params = if perf_open {
+            PERF_OPEN_SPRING
+        } else {
+            PERF_CLOSE_SPRING
+        };
+        if self.reduce_motion {
+            self.perf_anim.params = params;
+            self.perf_anim.snap(target);
+        } else {
+            self.perf_anim.retarget(target, params, now);
+        }
+    }
+
+    pub(crate) fn perf_progress(&self, now: f64) -> f32 {
+        if self.reduce_motion || self.perf_anim.is_settled(now, SETTLED) {
+            self.perf_anim.target()
+        } else {
+            self.perf_anim.value(now).clamp(0.0, 1.0)
+        }
+    }
+
     pub(crate) fn morph_progress(&self, now: f64) -> f32 {
-        if self.reduce_motion || self.morph.is_settled(now, SETTLED) {
+        if self.reduce_motion {
+            let (from, to, at) = self.morph_fade;
+            smooth_fade(from, to, at, now)
+        } else if self.morph.is_settled(now, SETTLED) {
             self.morph.target()
         } else {
             self.morph.value(now).clamp(-0.03, 1.05)
@@ -383,7 +460,10 @@ impl Watch {
     }
 
     pub(crate) fn inbox_progress(&self, now: f64) -> f32 {
-        if self.reduce_motion || self.inbox_anim.is_settled(now, SETTLED) {
+        if self.reduce_motion {
+            let (from, to, at) = self.inbox_fade;
+            smooth_fade(from, to, at, now)
+        } else if self.inbox_anim.is_settled(now, SETTLED) {
             self.inbox_anim.target()
         } else {
             self.inbox_anim.value(now).clamp(0.0, 1.05)
@@ -394,17 +474,20 @@ impl Watch {
         if self.expanded == expanded {
             return;
         }
+        let cur = self.morph_progress(now);
         self.expanded = expanded;
         let target = if expanded { 1.0 } else { 0.0 };
-        self.morph.params = if expanded {
+        let params = if expanded {
             MORPH_OPEN_SPRING
         } else {
             MORPH_CLOSE_SPRING
         };
         if self.reduce_motion {
+            self.morph.params = params;
             self.morph.snap(target);
+            self.morph_fade = (cur.clamp(0.0, 1.0), target, now);
         } else {
-            self.morph.set_target(target, now);
+            self.morph.retarget(target, params, now);
         }
         if !expanded {
             self.set_inbox_open(false, now);
@@ -465,12 +548,20 @@ impl Watch {
         if self.inbox_open == open {
             return;
         }
+        let cur = self.inbox_progress(now);
         self.inbox_open = open;
         let target = if open { 1.0 } else { 0.0 };
-        if self.reduce_motion {
-            self.inbox_anim.snap(target);
+        let params = if open {
+            INBOX_OPEN_SPRING
         } else {
-            self.inbox_anim.set_target(target, now);
+            INBOX_CLOSE_SPRING
+        };
+        if self.reduce_motion {
+            self.inbox_anim.params = params;
+            self.inbox_anim.snap(target);
+            self.inbox_fade = (cur.clamp(0.0, 1.0), target, now);
+        } else {
+            self.inbox_anim.retarget(target, params, now);
         }
     }
 
@@ -639,15 +730,25 @@ impl Watch {
             }
         };
         if wanted != self.shown {
+            let cur_appear = self.appear_scale(WatchDrop::Face, now);
             self.from = WatchDrop::ALL.map(|drop| self.appear_scale(drop, now));
             self.shown = wanted;
             self.changed_at = now;
+            if self.reduce_motion {
+                self.appear_fade = (
+                    cur_appear.clamp(0.0, 1.0),
+                    if wanted { 1.0 } else { 0.0 },
+                    now,
+                );
+            }
             if !wanted {
                 self.set_hovered(None, now);
                 self.set_expanded(false, now);
                 self.morph.snap(0.0);
                 self.vol_pop.snap(0.0);
                 self.inbox_anim.snap(0.0);
+                self.morph_fade = (0.0, 0.0, f64::NEG_INFINITY);
+                self.inbox_fade = (0.0, 0.0, f64::NEG_INFINITY);
                 self.afloat = None;
             }
         }
@@ -788,19 +889,31 @@ impl Watch {
         }
     }
 
-    /// Something is drawn (shown, or still popping out).
+    /// Something is drawn (shown, or still popping out / fading out).
     pub(crate) fn drawn(&self, now: f64) -> bool {
-        self.shown || (now - self.changed_at) < f64::from(HIDE_SECONDS)
+        if self.reduce_motion {
+            self.shown || self.appear_scale(WatchDrop::Face, now) > 0.02
+        } else {
+            self.shown || (now - self.changed_at) < f64::from(HIDE_SECONDS)
+        }
     }
 
-    /// Any spring or leave-grace timer is active at `now` (used to skip repacking
+    /// Any spring, fade, or leave-grace timer is active at `now` (used to skip repacking
     /// GPU uniforms while settled).
     pub(crate) fn animating(&self, now: f64) -> bool {
+        if self.reduce_motion {
+            let active_fade =
+                |(_, _, at): (f32, f32, f64)| at != f64::NEG_INFINITY && (now - at) < REDUCE_FADE_S;
+            return active_fade(self.appear_fade)
+                || active_fade(self.morph_fade)
+                || active_fade(self.inbox_fade);
+        }
         let settle = if self.shown { 2.0 } else { HIDE_SECONDS };
         (now - self.changed_at) < f64::from(settle)
             || !self.morph.is_settled(now, SETTLED)
             || !self.vol_pop.is_settled(now, SETTLED)
             || !self.inbox_anim.is_settled(now, SETTLED)
+            || !self.perf_anim.is_settled(now, SETTLED)
             || !self.room_fill.is_settled(now, SETTLED)
             || !self.room_hover.is_settled(now, SETTLED)
             || self.vol_leave_at.is_some()
@@ -810,38 +923,46 @@ impl Watch {
                 .any(|spring| !spring.is_settled(now, SETTLED))
     }
 
-    /// Pop-in (arrive spring with its short bounce) or pop-out of `drop`.
+    /// Pop-in (calm visionOS arrive spring) or asymmetric fast pop-out of `drop`.
     fn appear_scale(&self, drop: WatchDrop, now: f64) -> f32 {
+        if self.reduce_motion {
+            let (from, to, at) = self.appear_fade;
+            return smooth_fade(from, to, at, now);
+        }
         let from = self.from[drop.index()];
         let t = (now - self.changed_at) as f32;
         if self.shown {
-            if self.reduce_motion {
-                return 1.0;
-            }
             let t = t - drop.stagger();
             if t <= 0.0 {
                 return from;
             }
             // Snapped once settled, so the uniforms (and the GPU) rest.
-            if SpringParams::ARRIVE.envelope(from - 1.0, 0.0, t) < SETTLED {
+            if WATCH_APPEAR_SPRING.envelope(from - 1.0, 0.0, t) < SETTLED {
                 return 1.0;
             }
-            (1.0 + SpringParams::ARRIVE.solve(from - 1.0, 0.0, t).0).max(0.0)
-        } else if t >= HIDE_SECONDS || self.reduce_motion {
+            (1.0 + WATCH_APPEAR_SPRING.solve(from - 1.0, 0.0, t).0).clamp(0.0, 1.05)
+        } else if t >= HIDE_SECONDS {
             0.0
         } else {
-            SpringParams::LEAVE.solve(from, 0.0, t).0.max(0.0)
+            WATCH_HIDE_SPRING.solve(from, 0.0, t).0.max(0.0)
         }
     }
 
     /// Hover growth of `drop`, snapped to its target once settled.
     fn hover_scale(&self, drop: WatchDrop, now: f64) -> f32 {
+        if self.reduce_motion {
+            return 1.0;
+        }
         let spring = &self.hover[drop.index()];
         if spring.is_settled(now, SETTLED) {
             spring.target()
         } else {
             spring.value(now)
         }
+    }
+
+    pub(crate) fn appear_progress(&self, now: f64) -> f32 {
+        self.appear_scale(WatchDrop::Face, now).clamp(0.0, 1.0)
     }
 
     pub(crate) fn hovered(&self) -> Option<WatchDrop> {
@@ -852,11 +973,13 @@ impl Watch {
         if drop == self.hovered {
             return;
         }
-        if let Some(old) = self.hovered {
-            self.hover[old.index()].set_target(1.0, now);
-        }
-        if let Some(new) = drop {
-            self.hover[new.index()].set_target(HOVER_SCALE, now);
+        if !self.reduce_motion {
+            if let Some(old) = self.hovered {
+                self.hover[old.index()].set_target(1.0, now);
+            }
+            if let Some(new) = drop {
+                self.hover[new.index()].set_target(HOVER_SCALE, now);
+            }
         }
         self.hovered = drop;
     }
@@ -876,11 +999,11 @@ impl Watch {
     fn clip_center_layer(&self, now: f64) -> (Point, f32) {
         let base = Point::new(
             if self.config.hand == WatchHand::Right {
-                76.0
+                64.0
             } else {
-                538.0
+                656.0
             },
-            486.0,
+            480.0,
         );
         let scale = self.appear_scale(WatchDrop::Clip, now);
         let morph_fade = (1.0 - self.morph_progress(now).clamp(0.0, 1.0) * 2.0).clamp(0.0, 1.0);
@@ -895,7 +1018,9 @@ impl Watch {
         let m = self.morph_progress(now);
         let lerp = |a: f32, b: f32| a + (b - a) * m;
         let appear = self.appear_scale(WatchDrop::Face, now);
-        let scale = if self.expanded || m > 0.25 {
+        let scale = if self.reduce_motion {
+            1.0
+        } else if self.expanded || m > 0.25 {
             appear.min(1.0)
         } else {
             appear
@@ -962,7 +1087,7 @@ impl Watch {
     pub(crate) fn target(
         &self,
         point: Point,
-        _battery: bool,
+        has_media: bool,
         clip: bool,
         now: f64,
     ) -> Option<WatchDrop> {
@@ -975,6 +1100,18 @@ impl Watch {
             if clip_r > 2.0 && (px.x - clip_c.x).hypot(px.y - clip_c.y) <= clip_r + HIT_MARGIN_PX {
                 return Some(WatchDrop::Clip);
             }
+        }
+        if super::vision_watch::ENABLED {
+            let face_local = Point::new(
+                px.x - (COLLAPSED_SHELL.x - 12.0),
+                px.y - (COLLAPSED_SHELL.y - 12.0),
+            );
+            return super::vision_watch::collapsed_hit_test(
+                face_local,
+                has_media,
+                self.config.layout,
+                self.room.is_some(),
+            );
         }
         let (shell, _) = self.watch_capsule_rect(now);
         let hit_shell = Rect::new(
@@ -1010,6 +1147,9 @@ impl Watch {
     /// Whether `local` (`[-w/2..w/2, -h/2..h/2]` metres) is over the Volume B
     /// hover sensor / expanded bar when expanded.
     pub(crate) fn volume_hit(&self, local: [f32; 2], now: f64) -> Option<f32> {
+        if super::vision_watch::ENABLED {
+            return None;
+        }
         if !self.shown
             || self.morph_progress(now) < 0.65
             || self.inbox_open
@@ -1036,6 +1176,15 @@ impl Watch {
         if !self.shown || !self.expanded || self.morph_progress(now) < 0.55 {
             return None;
         }
+        if super::vision_watch::ENABLED {
+            let pt = self.dashboard_local_point(local);
+            let action =
+                watch_face::dashboard_hit_test_in(pt.x, pt.y, self.inbox_open, self.perf_open)?;
+            if action == WatchDashboardAction::RoomBubble && self.room.is_none() {
+                return None;
+            }
+            return Some(action);
+        }
         if self.volume_hit(local, now).is_some() {
             return Some(WatchDashboardAction::VolumeBubble);
         }
@@ -1050,11 +1199,6 @@ impl Watch {
     pub(crate) fn dashboard_local_point(&self, local: [f32; 2]) -> Point {
         let px = self.local_to_layer(local);
         Point::new(px.x - DASHBOARD_ORIGIN_PX.x, px.y - DASHBOARD_ORIGIN_PX.y)
-    }
-
-    /// Local X inside Menú B dashboard (`[0..DASHBOARD_RECT.w]`), used for continuous brightness drag.
-    pub(crate) fn dashboard_local_x(&self, local: [f32; 2]) -> f32 {
-        self.dashboard_local_point(local).x
     }
 
     /// Whether `local` (`[-w/2..w/2, -h/2..h/2]` metres) lies over the expanded
@@ -1079,6 +1223,9 @@ impl Watch {
     /// Whether `layer_y` falls on the bottom speaker tap region (or still-collapsed
     /// Volume B orb) so a tap toggles mute while dragging smoothly adjusts volume.
     pub(crate) fn is_volume_mute_zone(&self, layer_y: f32, now: f64) -> bool {
+        if super::vision_watch::ENABLED {
+            return super::vision_watch::is_volume_mute_zone(layer_y, self.perf_open);
+        }
         self.volume_progress(now) <= 0.65 || layer_y >= VOL_MUTE_TAP_Y
     }
 
@@ -1106,20 +1253,24 @@ impl Watch {
         }
 
         let mut field = GooField::new(SMOOTHNESS * WATCH_PX_PER_M);
-        field.push(GooShape::rounded_rect(shell, rx));
+        if !super::vision_watch::ENABLED {
+            field.push(GooShape::rounded_rect(shell, rx));
+        }
 
         // Optional Clip drop when collapsed.
         let clip_info = face.clip.and_then(|source| {
             let (clip_c, clip_r) = self.clip_center_layer(now);
             (clip_r >= MIN_SCALE * CLIP_RADIUS * WATCH_PX_PER_M).then_some((source, clip_c, clip_r))
         });
-        if let Some((_, clip_c, clip_r)) = clip_info {
-            field.push(GooShape::circle(clip_c, clip_r));
+        if !super::vision_watch::ENABLED {
+            if let Some((_, clip_c, clip_r)) = clip_info {
+                field.push(GooShape::circle(clip_c, clip_r));
+            }
         }
 
         // Volume B fused right-hand drop when expanded.
         let (vol_rect, vol_rx, bm) = self.volume_bubble_rect(now);
-        if bm > 0.03 {
+        if !super::vision_watch::ENABLED && bm > 0.03 {
             field.push(GooShape::circle(
                 Point::new(VOL_NECK_X, VOL_IDLE_CY),
                 18.0 * bm,
@@ -1133,49 +1284,77 @@ impl Watch {
             .and(face.room)
             .map(|sources| (sources, self.room_bubble(now)))
             .filter(|(_, (_, _, bm))| *bm > 0.03);
-        if let Some((_, (center, radius, bm))) = room {
-            field.push(GooShape::circle(Point::new(VOL_NECK_X, ROOM_CY), 18.0 * bm));
-            field.push(GooShape::circle(center, radius));
+        if !super::vision_watch::ENABLED {
+            if let Some((_, (center, radius, bm))) = room {
+                field.push(GooShape::circle(Point::new(VOL_NECK_X, ROOM_CY), 18.0 * bm));
+                field.push(GooShape::circle(center, radius));
+            }
         }
 
         let mut scene = GooScene::new(field, appearance.liquid());
 
-        if let Some(((off, on), (center, radius, bm))) = room {
-            let size = off.w * radius / (ROOM_DIAMETER * 0.5);
-            scene.push_sprite(
-                GooSprite::new(off, center)
-                    .sized(size, size)
-                    .with_opacity(bm),
-            );
-            // Liquid pouring in from the middle, with the spring's bounce.
-            let fill = if self.reduce_motion || self.room_fill.is_settled(now, SETTLED) {
-                self.room_fill.target()
-            } else {
-                self.room_fill.value(now).clamp(0.0, 1.12)
-            };
-            if fill > 0.02 {
-                let poured = size * (0.25 + 0.75 * fill);
+        if !super::vision_watch::ENABLED {
+            if let Some(((off, on), (center, radius, bm))) = room {
+                let size = off.w * radius / (ROOM_DIAMETER * 0.5);
                 scene.push_sprite(
-                    GooSprite::new(on, center)
-                        .sized(poured, poured)
-                        .with_opacity((fill * 2.0).min(1.0) * bm),
+                    GooSprite::new(off, center)
+                        .sized(size, size)
+                        .with_opacity(bm),
                 );
+                // Liquid pouring in from the middle, with the spring's bounce.
+                let fill = if self.reduce_motion || self.room_fill.is_settled(now, SETTLED) {
+                    self.room_fill.target()
+                } else {
+                    self.room_fill.value(now).clamp(0.0, 1.12)
+                };
+                if fill > 0.02 {
+                    let poured = size * (0.25 + 0.75 * fill);
+                    scene.push_sprite(
+                        GooSprite::new(on, center)
+                            .sized(poured, poured)
+                            .with_opacity((fill * 2.0).min(1.0) * bm),
+                    );
+                }
             }
         }
 
-        // Collapsed Watch B frosted sprite, fading cleanly out as Menú B opens.
-        let w_op = (1.0 - m * 2.15).clamp(0.0, 1.0) * appear.min(1.0);
+        // Collapsed Watch sprite, materializing cleanly without scale(0) and cross-dissolving into Control Center.
+        let appear_clamped = appear.clamp(0.0, 1.0);
+        let w_op = (1.0 - m * 1.85).clamp(0.0, 1.0) * appear_clamped;
         if w_op > 0.02 {
-            let scale = if self.expanded || m > 0.25 {
-                appear.min(1.0)
+            let visual_scale = if self.reduce_motion {
+                1.0
+            } else if super::vision_watch::ENABLED {
+                0.90 + 0.10 * appear_clamped
+            } else if self.expanded || m > 0.25 {
+                appear_clamped
             } else {
                 appear
             };
-            let wy = -12.0 * (1.0 - w_op);
-            let center = Point::new(shell.center().x, shell.center().y + wy);
+            let rise_y = if super::vision_watch::ENABLED && !self.reduce_motion {
+                (1.0 - appear_clamped) * 8.0
+            } else {
+                0.0
+            };
+            let expand_scale = if super::vision_watch::ENABLED && !self.reduce_motion {
+                visual_scale * (1.0 + 0.04 * m.clamp(0.0, 1.0))
+            } else {
+                visual_scale
+            };
+            let wy = if self.reduce_motion {
+                0.0
+            } else {
+                -12.0 * (1.0 - w_op) + rise_y
+            };
+            let dy_face = if super::vision_watch::ENABLED {
+                30.0 * expand_scale
+            } else {
+                0.0
+            };
+            let center = Point::new(shell.center().x, shell.center().y + wy + dy_face);
             scene.push_sprite(
                 GooSprite::new(face.face, center)
-                    .sized(face.face.w * scale, face.face.h * scale)
+                    .sized(face.face.w * expand_scale, face.face.h * expand_scale)
                     .with_opacity(w_op),
             );
         }
@@ -1194,44 +1373,109 @@ impl Watch {
             }
         }
 
-        // Expanded Menú B dashboard sprite.
-        let m_op = ((m - 0.34) / 0.54).clamp(0.0, 1.0) * appear.min(1.0);
-        if let Some(dashboard) = face.dashboard {
-            if m_op > 0.02 {
-                let sc = 0.92 + 0.08 * m_op;
-                let my = (1.0 - m_op) * 14.0;
-                let center = Point::new(
-                    DASHBOARD_ORIGIN_PX.x + DASHBOARD_RECT.w * 0.5,
-                    DASHBOARD_ORIGIN_PX.y + DASHBOARD_RECT.h * 0.5 + my,
-                );
-                scene.push_sprite(
-                    GooSprite::new(dashboard, center)
-                        .sized(dashboard.w * sc, dashboard.h * sc)
-                        .with_opacity(m_op),
-                );
-            }
-        }
-
-        // Attached Notifications bubble springing directly out of the Notifications button.
+        // Expanded Control Center + dedicated Notifications sheet (cross-fading at full GPU smoothness).
+        let m_op = if self.reduce_motion {
+            m.clamp(0.0, 1.0) * appear_clamped
+        } else {
+            ((m - 0.18) / 0.62).clamp(0.0, 1.0) * appear_clamped
+        };
         let ib = self.inbox_progress(now).clamp(0.0, 1.05);
-        if ib > 0.01 && m_op > 0.02 {
-            if let Some(inbox_bubble) = face.inbox_bubble {
-                let sc = (0.14 + 0.86 * ib).clamp(0.05, 1.05);
-                let center = Point::new(
-                    INBOX_ANCHOR_PX.x + (INBOX_FULL_CENTER_PX.x - INBOX_ANCHOR_PX.x) * ib,
-                    INBOX_ANCHOR_PX.y + (INBOX_FULL_CENTER_PX.y - INBOX_ANCHOR_PX.y) * ib,
-                );
-                let op = (ib / 0.28).clamp(0.0, 1.0) * m_op;
-                scene.push_sprite(
-                    GooSprite::new(inbox_bubble, center)
-                        .sized(inbox_bubble.w * sc, inbox_bubble.h * sc)
-                        .with_opacity(op),
-                );
+        if super::vision_watch::ENABLED {
+            let ib_clamped = ib.clamp(0.0, 1.0);
+            let dash_op = if self.reduce_motion {
+                m_op * (1.0 - ib_clamped)
+            } else {
+                m_op * (1.0 - ib_clamped * 1.35).clamp(0.0, 1.0)
+            };
+            if let Some(dashboard) = face.dashboard {
+                if dash_op > 0.02 {
+                    let sc = if self.reduce_motion {
+                        1.0
+                    } else {
+                        (0.93 + 0.07 * m_op) * (1.0 - 0.03 * ib_clamped)
+                    };
+                    let my = if self.reduce_motion {
+                        0.0
+                    } else {
+                        (1.0 - m_op) * 12.0 - 6.0 * ib_clamped
+                    };
+                    let center = Point::new(
+                        DASHBOARD_ORIGIN_PX.x + DASHBOARD_RECT.w * 0.5,
+                        DASHBOARD_ORIGIN_PX.y + DASHBOARD_RECT.h * 0.5 + my,
+                    );
+                    scene.push_sprite(
+                        GooSprite::new(dashboard, center)
+                            .sized(dashboard.w * sc, dashboard.h * sc)
+                            .with_opacity(dash_op),
+                    );
+                }
+            }
+            if let Some(vision_inbox) = face.vision_inbox {
+                let inbox_op = m_op
+                    * if self.reduce_motion {
+                        ib_clamped
+                    } else {
+                        ((ib_clamped - 0.10) / 0.90).clamp(0.0, 1.0)
+                    };
+                if inbox_op > 0.02 {
+                    let sc = if self.reduce_motion {
+                        1.0
+                    } else {
+                        (0.93 + 0.07 * m_op) * (0.94 + 0.06 * ib_clamped)
+                    };
+                    let my = if self.reduce_motion {
+                        0.0
+                    } else {
+                        (1.0 - m_op) * 12.0 + (1.0 - ib_clamped) * 18.0
+                    };
+                    let center = Point::new(
+                        DASHBOARD_ORIGIN_PX.x + DASHBOARD_RECT.w * 0.5,
+                        DASHBOARD_ORIGIN_PX.y + DASHBOARD_RECT.h * 0.5 + my,
+                    );
+                    scene.push_sprite(
+                        GooSprite::new(vision_inbox, center)
+                            .sized(vision_inbox.w * sc, vision_inbox.h * sc)
+                            .with_opacity(inbox_op),
+                    );
+                }
+            }
+        } else {
+            if let Some(dashboard) = face.dashboard {
+                if m_op > 0.02 {
+                    let sc = 0.93 + 0.07 * m_op;
+                    let my = (1.0 - m_op) * 12.0;
+                    let center = Point::new(
+                        DASHBOARD_ORIGIN_PX.x + DASHBOARD_RECT.w * 0.5,
+                        DASHBOARD_ORIGIN_PX.y + DASHBOARD_RECT.h * 0.5 + my,
+                    );
+                    scene.push_sprite(
+                        GooSprite::new(dashboard, center)
+                            .sized(dashboard.w * sc, dashboard.h * sc)
+                            .with_opacity(m_op),
+                    );
+                }
+            }
+
+            // Attached Notifications bubble springing directly out of the Notifications button (legacy only).
+            if ib > 0.01 && m_op > 0.02 {
+                if let Some(inbox_bubble) = face.inbox_bubble {
+                    let sc = (0.14 + 0.86 * ib).clamp(0.05, 1.05);
+                    let center = Point::new(
+                        INBOX_ANCHOR_PX.x + (INBOX_FULL_CENTER_PX.x - INBOX_ANCHOR_PX.x) * ib,
+                        INBOX_ANCHOR_PX.y + (INBOX_FULL_CENTER_PX.y - INBOX_ANCHOR_PX.y) * ib,
+                    );
+                    let op = (ib / 0.28).clamp(0.0, 1.0) * m_op;
+                    scene.push_sprite(
+                        GooSprite::new(inbox_bubble, center)
+                            .sized(inbox_bubble.w * sc, inbox_bubble.h * sc)
+                            .with_opacity(op),
+                    );
+                }
             }
         }
 
-        // Volume B sprites (crossfade between compact bubble and vertical Control Center bar).
-        if bm > 0.03 {
+        // Volume B sprites (legacy only; Bento has integrated vertical volume slider).
+        if !super::vision_watch::ENABLED && bm > 0.03 {
             let vp = self.volume_progress(now);
             if let Some(vol_idle) = face.vol_idle {
                 let idle_op = (1.0 - vp * 2.4).clamp(0.0, 1.0) * bm;
@@ -1472,7 +1716,10 @@ mod tests {
         let peak = (0..60)
             .map(|step| watch.appear_scale(WatchDrop::Face, 10.0 + f64::from(step) * 0.01))
             .fold(0.0_f32, f32::max);
-        assert!(peak > 1.02 && peak < 1.3, "short bounce, peak {peak}");
+        assert!(
+            (0.99..=1.05).contains(&peak),
+            "calm visionOS settle, peak {peak}"
+        );
         assert!((watch.appear_scale(WatchDrop::Clip, 12.0) - 1.0).abs() < 1e-3);
         assert!(!watch.animating(12.0));
         // Settled drops are exactly still: the layer is not redrawn.
@@ -1483,6 +1730,7 @@ mod tests {
             vol_idle: None,
             vol_bar: None,
             inbox_bubble: None,
+            vision_inbox: None,
             room: None,
         };
         let scene = |now| {
@@ -1492,14 +1740,14 @@ mod tests {
                 .uniforms()
         };
         assert_eq!(scene(12.1), scene(13.0));
-        assert_ne!(scene(10.3), scene(10.31), "still popping");
+        assert_ne!(scene(10.1), scene(10.12), "still materializing");
 
-        // Tracking lost: shrinks away, then nothing is drawn.
+        // Tracking lost: closes quickly, then nothing is drawn.
         watch.update(None, Some(HEAD), false, 20.0);
         assert!(!watch.shown());
-        assert!(watch.drawn(20.1) && watch.animating(20.1));
-        assert!(watch.appear_scale(WatchDrop::Face, 20.2) < 0.7);
-        assert!(!watch.drawn(20.5));
+        assert!(watch.drawn(20.08) && watch.animating(20.08));
+        assert!(watch.appear_scale(WatchDrop::Face, 20.08) < 0.7);
+        assert!(!watch.drawn(20.28));
 
         // Off never shows, not even with the menu open.
         let mut off = Watch::new(WatchSettings {
@@ -1535,7 +1783,15 @@ mod tests {
             watch.target(Point::new(-0.02, 0.0), true, false, now),
             Some(WatchDrop::Face)
         );
-        assert_eq!(watch.target(Point::new(-0.09, 0.0), true, false, now), None);
+        let outside_x = if super::super::vision_watch::ENABLED {
+            -0.115
+        } else {
+            -0.09
+        };
+        assert_eq!(
+            watch.target(Point::new(outside_x, 0.0), true, false, now),
+            None
+        );
         // Clip drop on right hand (left edge) and left hand (mirrored right edge).
         assert_eq!(
             watch.target(CLIP_CENTER, true, true, now),
@@ -1561,7 +1817,7 @@ mod tests {
             ..WatchSettings::default()
         });
         left.update(Some(grip(false)), Some(HEAD), false, 0.0);
-        let clip_right_px = Point::new((538.0 - 308.0) / WATCH_PX_PER_M, 0.0);
+        let clip_right_px = Point::new((656.0 - 360.0) / WATCH_PX_PER_M, 0.0);
         assert_eq!(
             left.target(clip_right_px, true, true, now),
             Some(WatchDrop::Clip)
@@ -1573,10 +1829,20 @@ mod tests {
         assert!(watch.morph_progress(12.0) > 0.99);
         assert!(!watch.animating(12.0));
 
-        let vol_local = [
-            (VOL_CX / WATCH_SIZE_PX.0 as f32 - 0.5) * WATCH_SIZE_M[0],
-            (0.5 - VOL_IDLE_CY / WATCH_SIZE_PX.1 as f32) * WATCH_SIZE_M[1],
-        ];
+        let vol_local = if super::super::vision_watch::ENABLED {
+            let v_center = super::super::vision_watch::volume_rect(false).center();
+            let px = DASHBOARD_ORIGIN_PX.x + v_center.x;
+            let py = DASHBOARD_ORIGIN_PX.y + v_center.y;
+            [
+                (px / WATCH_SIZE_PX.0 as f32 - 0.5) * WATCH_SIZE_M[0],
+                (0.5 - py / WATCH_SIZE_PX.1 as f32) * WATCH_SIZE_M[1],
+            ]
+        } else {
+            [
+                (VOL_CX / WATCH_SIZE_PX.0 as f32 - 0.5) * WATCH_SIZE_M[0],
+                (0.5 - VOL_IDLE_CY / WATCH_SIZE_PX.1 as f32) * WATCH_SIZE_M[1],
+            ]
+        };
         assert_eq!(
             watch.dashboard_target(vol_local, 12.0),
             Some(WatchDashboardAction::VolumeBubble)
@@ -1605,7 +1871,15 @@ mod tests {
                 (0.5 - y / WATCH_SIZE_PX.1 as f32) * WATCH_SIZE_M[1],
             ]
         };
-        let room = local(VOL_CX, ROOM_CY);
+        let room = if super::super::vision_watch::ENABLED {
+            let r_center = super::super::vision_watch::room_rect(false).center();
+            local(
+                DASHBOARD_ORIGIN_PX.x + r_center.x,
+                DASHBOARD_ORIGIN_PX.y + r_center.y,
+            )
+        } else {
+            local(VOL_CX, ROOM_CY)
+        };
         assert_eq!(watch.dashboard_target(room, 3.0), None);
         watch.set_room(Some(false), 3.0);
         assert_eq!(
@@ -1850,5 +2124,61 @@ mod tests {
         now += FLOAT_RETURN_S + 0.01;
         assert_eq!(watch.follow(wrist, Some(HEAD), true, now), wrist);
         assert!(!watch.is_afloat());
+    }
+
+    #[test]
+    fn inbox_sheet_crossfades_smoothly_and_reduce_motion_uses_opacity_only() {
+        let mut watch = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            ..WatchSettings::default()
+        });
+        let grip = Some(RigidPose {
+            position: [0.05, 1.22, -0.25],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        });
+        watch.update(grip, Some(HEAD), false, 0.0);
+        watch.set_expanded(true, 1.0);
+        let layout = FaceLayout {
+            face: watch_face::FACE_SPRITE_RECT,
+            clip: None,
+            dashboard: Some(watch_face::DASHBOARD_SPRITE_RECT),
+            vol_idle: None,
+            vol_bar: None,
+            inbox_bubble: None,
+            vision_inbox: Some(watch_face::VISION_INBOX_SPRITE_RECT),
+            room: None,
+        };
+        watch.set_inbox_open(true, 3.0);
+        let mid = watch.scene(Appearance::Nacar, &layout, 3.10).unwrap();
+        assert_eq!(
+            mid.sprites().len(),
+            2,
+            "dashboard & inbox cross-fade mid-transition"
+        );
+        let end = watch.scene(Appearance::Nacar, &layout, 5.0).unwrap();
+        assert_eq!(
+            end.sprites().len(),
+            1,
+            "settled inbox shows only the inbox sheet"
+        );
+
+        // Reduce motion: fades opacity at fixed scale instead of 1-frame snap or spatial zoom.
+        let mut rm = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            ..WatchSettings::default()
+        });
+        rm.set_reduce_motion(true);
+        rm.update(grip, Some(HEAD), false, 10.0);
+        assert!(rm.animating(10.05));
+        let fade_in = rm.scene(Appearance::Nacar, &layout, 10.07).unwrap();
+        assert_eq!(fade_in.sprites().len(), 1);
+        let sprite = &fade_in.sprites()[0];
+        assert!(sprite.opacity > 0.2 && sprite.opacity < 0.8);
+        assert!((sprite.width - watch_face::FACE_SPRITE_RECT.w).abs() < 1e-3);
+        rm.set_expanded(true, 11.0);
+        assert!(rm.animating(11.05));
+        rm.set_inbox_open(true, 12.0);
+        assert!(rm.animating(12.05));
+        assert!(!rm.animating(12.20));
     }
 }

@@ -16,6 +16,10 @@ pub enum BodyRequest {
     ResetFeet = 3,
     /// Only report the current state.
     Status = 4,
+    /// Forget the Meta runtime's body calibration and measure again
+    /// (`v0.23`, `META_BODY_V1` only). The headset resets the runtime itself;
+    /// the PC drops its T-pose and supervisor state.
+    ResetCalibration = 5,
 }
 
 impl BodyRequest {
@@ -25,6 +29,7 @@ impl BodyRequest {
             2 => Some(Self::RecenterFloor),
             3 => Some(Self::ResetFeet),
             4 => Some(Self::Status),
+            5 => Some(Self::ResetCalibration),
             _ => None,
         }
     }

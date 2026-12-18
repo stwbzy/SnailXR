@@ -2978,7 +2978,10 @@ pub(crate) fn body_notice(
         (BodyRequest::ResetFeet, BodyResult::Failed) => {
             Some((ToastKind::Warning, TextId::BodyIsOff))
         }
-        (_, BodyResult::Report) | (BodyRequest::Status, _) => None,
+        // The Meta texts arrive with its menu pages.
+        (_, BodyResult::Report) | (BodyRequest::Status, _) | (BodyRequest::ResetCalibration, _) => {
+            None
+        }
     });
     from_body.or_else(|| remote.notice())
 }

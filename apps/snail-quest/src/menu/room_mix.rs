@@ -83,13 +83,21 @@ impl RoomMix {
         self.on
     }
 
-    /// Called by the watch bubble.
-    pub(crate) fn toggle(&mut self) {
-        self.on = !self.on;
+    /// Called by the watch bubble or horizontal slider.
+    pub(crate) fn set_on(&mut self, on: bool) {
+        if self.on == on {
+            return;
+        }
+        self.on = on;
         if self.on {
             // Switched on again, the window is put anew.
             self.anchor = None;
         }
+    }
+
+    /// Called by the watch bubble.
+    pub(crate) fn toggle(&mut self) {
+        self.set_on(!self.on);
     }
 
     /// Adds the room to the frame, after zen has said what it wants.

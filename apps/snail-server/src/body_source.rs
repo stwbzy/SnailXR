@@ -1,6 +1,6 @@
 //! Which source feeds the body trackers the game sees (plan
-//! `TRACKING_BUBBLE_PLAN.md` §1): nothing, the estimator
-//! ([`crate::body::BodyService`]), physical trackers from SlimeVR
+//! `TRACKING_BUBBLE_PLAN.md` §1): nothing, the estimator or Meta's body
+//! tracking (both in [`crate::body::BodyService`]), physical trackers from SlimeVR
 //! ([`crate::slimevr::SlimeVrBridge`]), or Standable
 //! ([`crate::standable::StandableBridge`]).
 //!
@@ -34,10 +34,19 @@ pub enum BodySource {
     SlimeVr = 2,
     /// Virtual trackers computed by Standable FBE.
     Standable = 3,
+    /// Meta body tracking from the headset, supervised here (plan
+    /// `FBT_META_XR_PLAN.md`).
+    Meta = 4,
 }
 
 impl BodySource {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Estimated, Self::SlimeVr, Self::Standable];
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Estimated,
+        Self::SlimeVr,
+        Self::Standable,
+        Self::Meta,
+    ];
 
     pub fn from_index(index: u8) -> Option<Self> {
         Self::ALL.get(usize::from(index)).copied()
@@ -54,6 +63,7 @@ impl BodySource {
             Self::Estimated => "estimated",
             Self::SlimeVr => "slimevr",
             Self::Standable => "standable",
+            Self::Meta => "meta",
         }
     }
 }

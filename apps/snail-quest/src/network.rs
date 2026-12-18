@@ -76,6 +76,8 @@ pub(crate) struct NetworkWorkerConfig {
     /// Whether the OpenXR runtime supports `XR_KHR_android_surface_swapchain`
     /// for `DESKTOP_LAYER_V1`.
     pub desktop_layer_supported: bool,
+    /// Whether the OpenXR runtime has Meta full-body tracking (`META_BODY_V1`).
+    pub meta_body_supported: bool,
     /// Whether this device has a hardware `video/av01` MediaCodec decoder.
     pub av1_decode_supported: bool,
     pub control_address: SocketAddr,
@@ -100,6 +102,7 @@ impl NetworkWorkerConfig {
             headset_optics: false,
             headset_refresh_millihz: 0,
             desktop_layer_supported: true,
+            meta_body_supported: false,
             av1_decode_supported: false,
             control_address,
             realtime_address,
@@ -401,6 +404,8 @@ struct VideoHandoffShared {
     hand_tracking_negotiated: AtomicBool,
     /// Latest-state OpenXR optical hand tracking slot (`HAND_TRACKING_V1`).
     hand_slot: Mutex<Option<HandTrackingSnapshot>>,
+    /// Meta body tracking (`META_BODY_V1`).
+    meta_body: crate::meta_body::MetaBodyLink,
     /// Whether the OpenXR proximity sensor detects the user wearing the headset.
     user_present: AtomicBool,
     /// Desktop mode: the user looks at the PC screen only, so VRChat sees the
@@ -464,6 +469,7 @@ impl VideoHandoff {
                 hand_tracking_enabled: AtomicBool::new(true),
                 hand_tracking_negotiated: AtomicBool::new(false),
                 hand_slot: Mutex::new(None),
+                meta_body: crate::meta_body::MetaBodyLink::default(),
                 user_present: AtomicBool::new(true),
                 desktop_mode: AtomicBool::new(false),
             }),
@@ -506,6 +512,11 @@ impl VideoHandoff {
     /// (the avatar keeps its last valid pose) and controller input is zeroed.
     pub(crate) fn in_world(&self) -> bool {
         self.user_present() && !self.desktop_mode()
+    }
+
+    /// Meta body tracking between the render thread and the network.
+    pub(crate) fn meta_body(&self) -> &crate::meta_body::MetaBodyLink {
+        &self.shared.meta_body
     }
 
     pub(crate) fn try_publish_hands(&self, snapshot: HandTrackingSnapshot) {
@@ -2209,6 +2220,18 @@ where
         .shared
         .hand_tracking_negotiated
         .store(hand_tracking_negotiated, Ordering::Release);
+    let meta_body_negotiated = capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::META_BODY_V1,
+    );
+    video_handoff
+        .meta_body()
+        .set_negotiated(meta_body_negotiated);
+    let mut meta_body_sequence = Sequence::new(0);
+    let mut meta_skeleton_sequence = Sequence::new(0);
+    // Every session gets the rest pose again.
+    let mut meta_skeleton_sent: Option<u64> = None;
     let audio_negotiated = capability_negotiated(
         session.version,
         session.negotiated_features,
@@ -2282,6 +2305,7 @@ where
                         sync_audio_settings_from_message(&audio_runtime, &envelope.message);
                         sync_ssw_settings_from_message(video_handoff.ssw(), &envelope.message);
                         sync_hand_tracking_settings_from_message(video_handoff, &envelope.message);
+                        video_handoff.meta_body().sync_settings(&envelope.message);
                     } else {
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
@@ -2922,6 +2946,18 @@ where
             }
         }
 
+        if meta_body_negotiated {
+            send_meta_body(
+                session,
+                video_handoff,
+                &mut meta_body_sequence,
+                &mut meta_skeleton_sequence,
+                &mut meta_skeleton_sent,
+                config,
+                handoff,
+            )?;
+        }
+
         if hand_tracking_negotiated {
             let latest_hands = video_handoff.try_take_hands();
             if video_handoff.hand_tracking_enabled() {
@@ -3210,6 +3246,64 @@ fn send_settings(
         config.poll_interval,
         handoff,
     )
+}
+
+/// Sends the Meta body (`META_BODY_V1`): the rest pose reliably when it is
+/// new to this session, then the latest joints. Frozen like the controllers
+/// while the user is away or in desktop mode.
+#[allow(clippy::too_many_arguments)]
+fn send_meta_body(
+    session: &mut NetworkSession,
+    video_handoff: &VideoHandoff,
+    joints_sequence: &mut Sequence,
+    skeleton_sequence: &mut Sequence,
+    skeleton_sent: &mut Option<u64>,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let link = video_handoff.meta_body();
+    let latest = link.take();
+    if !link.streaming() || !video_handoff.in_world() {
+        return Ok(());
+    }
+    if let Some((serial, skeleton)) = link.skeleton_after(*skeleton_sent) {
+        // Zero is not a valid reliable sequence.
+        let next = Sequence::new(skeleton_sequence.get().wrapping_add(1).max(1));
+        *skeleton_sent = Some(serial);
+        if let Some(packet) = crate::meta_body::pack_skeleton(&skeleton, next) {
+            *skeleton_sequence = next;
+            let message = Message::BodySkeleton(packet);
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                send_control(
+                    &mut session.control,
+                    Envelope {
+                        version: session.version,
+                        session_id: session.session_id,
+                        message,
+                    },
+                    config.handshake_timeout,
+                    config.poll_interval,
+                    handoff,
+                )?;
+            }
+        } else {
+            log::warn!("Meta body skeleton has a non-finite joint; not sent");
+        }
+    }
+    if let Some(body) = latest {
+        let packet = crate::meta_body::pack_joints(&body, *joints_sequence);
+        let _ = send_realtime(
+            session,
+            config.realtime_address,
+            body.observed_time,
+            Channel::Tracking,
+            *joints_sequence,
+            Message::BodyJoints(packet),
+            None,
+        );
+        *joints_sequence = joints_sequence.next();
+    }
+    Ok(())
 }
 
 /// Sends the body request the menu queued (v0.16 with `BODY_V1` only).
@@ -4466,6 +4560,9 @@ fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::FAST_NACK_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
+        }
+        if config.meta_body_supported {
+            features = features.union(CapabilityFlags::META_BODY_V1);
         }
         // Only the headset build has the present pass that undoes the warp.
         if cfg!(target_os = "android") {
@@ -7788,12 +7885,31 @@ mod tests {
 
         config.desktop_layer_supported = false;
         let features = capabilities_for_refresh(config, 72_000).features;
+        assert!(!features.contains(CapabilityFlags::META_BODY_V1));
         assert!(!features.contains(CapabilityFlags::DESKTOP_LAYER_V1));
         assert!(features.contains(CapabilityFlags::DESKTOP_OVERLAY_V1));
         assert!(features.contains(CapabilityFlags::BODY_V1));
         assert!(features.contains(CapabilityFlags::TRACKING_V1));
         assert!(features.contains(CapabilityFlags::HAND_TRACKING_V1));
         assert!(features.contains(CapabilityFlags::FAST_NACK_V1));
+    }
+
+    #[test]
+    fn meta_body_capability_follows_the_runtime_pre_check() {
+        let mut config = NetworkWorkerConfig::m6_debug(
+            "127.0.0.1:39451".parse().unwrap(),
+            "127.0.0.1:39452".parse().unwrap(),
+        );
+        config.avc_fixture_sink = true;
+        config.avc_native_sink = true;
+        config.pcvr_avc_sbs = true;
+        assert!(!capabilities_for_refresh(config, 72_000)
+            .features
+            .contains(CapabilityFlags::META_BODY_V1));
+        config.meta_body_supported = true;
+        assert!(capabilities_for_refresh(config, 72_000)
+            .features
+            .contains(CapabilityFlags::META_BODY_V1));
     }
 
     #[test]

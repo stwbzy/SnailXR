@@ -35,9 +35,10 @@ pub use local_socket::{
 };
 pub use remote::{
     is_audio_setting, is_body_setting, is_desktop_layer_setting, is_foveation_setting,
-    is_hand_tracking_setting, is_mic_setting, is_ssw_setting, is_streamers_setting,
-    is_tracking_setting, settings_link, OpenSettingsSession, SessionSettings, SettingsHost,
-    SettingsReply, SettingsRequest, MAX_PENDING_SETTINGS_REQUESTS,
+    is_hand_tracking_setting, is_meta_body_setting, is_mic_setting, is_ssw_setting,
+    is_streamers_setting, is_tracking_setting, settings_link, snapshot_to_wire,
+    OpenSettingsSession, SessionSettings, SettingsHost, SettingsReply, SettingsRequest,
+    MAX_PENDING_SETTINGS_REQUESTS,
 };
 pub use settings::{
     default_bitrate_kbps_for_eye, desktop_resolution_height, parse_resample, resample_name,

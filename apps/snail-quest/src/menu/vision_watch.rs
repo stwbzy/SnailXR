@@ -1,0 +1,2073 @@
+//! Pure visionOS dark-mode spatial glass painters for the compact watch pill,
+//! Prototype v2 Bento Control Center (with collapsible telemetry), and Inbox sheet.
+//!
+//! Shares exact hit-test geometry with `watch.rs` and `watch_face.rs` so the
+//! collapsed watch capsule, now-playing micro pill, and expanded 2×2 Bento grid
+//! match Prototype v2 1:1.
+
+use snail_ui::vision;
+use snail_ui::{
+    draw_icon, Align, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
+};
+
+use super::toast::sanitize_latin1;
+use super::watch::{WatchDrop, COLLAPSED_SHELL, DASHBOARD_ORIGIN_PX};
+use super::watch_face::{
+    effective_volume, FaceContent, FaceLayout, RoomBadge, WatchDashboardAction, ATLAS_SIZE,
+    CLIP_CELL_RECT, CONTENT_DIAMETER, DASHBOARD_RECT, DASHBOARD_SPRITE_RECT, FACE_RECT,
+    FACE_SPRITE_RECT, INBOX_BUBBLE_RECT, INBOX_BUBBLE_SPRITE_RECT, INBOX_SWIPE_DISMISS_PX,
+    ROOM_OFF_RECT, ROOM_OFF_SPRITE_RECT, ROOM_ON_RECT, ROOM_ON_SPRITE_RECT, VISION_INBOX_RECT,
+    VISION_INBOX_SPRITE_RECT, VOL_BAR_RECT, VOL_BAR_SPRITE_RECT, VOL_IDLE_RECT,
+    VOL_IDLE_SPRITE_RECT,
+};
+use crate::overlay_ex::VrNotificationItem;
+use crate::settings::WatchLayout;
+
+/// Master switch for the visionOS dark-mode watch & Prototype v2 Bento Control Center.
+pub(crate) const ENABLED: bool = true;
+
+// ------------------------------------------------------------------ Collapsed Geometry (FACE_RECT-local 488 × 176)
+
+/// Outer capsule (`464 × 92 px`) inset by 12 px inside `FACE_RECT` for drop-shadow headroom.
+const CAPSULE_LOCAL: Rect = Rect::new(12.0, 12.0, COLLAPSED_SHELL.w, COLLAPSED_SHELL.h);
+const MIC_BTN_LOCAL: Rect = Rect::new(251.0, 25.0, 66.0, 66.0);
+const ROOM_BTN_LOCAL: Rect = Rect::new(324.0, 25.0, 66.0, 66.0);
+const MONITOR_BTN_LOCAL: Rect = Rect::new(397.0, 25.0, 66.0, 66.0);
+
+/// Floating Now-Playing micro pill centered 12 px beneath the collapsed capsule.
+const NP_PILL_LOCAL: Rect = Rect::new(96.0, 116.0, 296.0, 48.0);
+const NP_PLAY_LOCAL: Rect = Rect::new(350.0, 122.0, 36.0, 36.0);
+const NP_PLAY_HIT_LOCAL: Rect = Rect::new(344.0, 116.0, 48.0, 48.0);
+
+// ------------------------------------------------------------------ Dashboard Layout Geometry (DASHBOARD_RECT-local 544 × 536)
+
+/// Inner 520 px Bento shell inset 12 px inside `DASHBOARD_RECT` for shadow headroom.
+const BENTO_PAD: f32 = 12.0;
+const BENTO_W: f32 = 520.0;
+
+const TOP_BAR_RECT: Rect = Rect::new(BENTO_PAD, BENTO_PAD, BENTO_W, 50.0);
+const BTN_PERF_RECT: Rect = Rect::new(BENTO_PAD + 312.0, BENTO_PAD + 8.0, 112.0, 34.0);
+const BTN_SETTINGS_RECT: Rect = Rect::new(BENTO_PAD + 432.0, BENTO_PAD + 8.0, 34.0, 34.0);
+const BTN_CLOSE_RECT: Rect = Rect::new(BENTO_PAD + 474.0, BENTO_PAD + 8.0, 34.0, 34.0);
+
+const TELEMETRY_RECT: Rect = Rect::new(BENTO_PAD, BENTO_PAD + 62.0, BENTO_W, 62.0);
+
+/// Bento module rectangles computed from whether the top telemetry strip is expanded.
+struct BentoRects {
+    media: Rect,
+    vrc: Rect,
+    prev: Rect,
+    play: Rect,
+    next: Rect,
+    screen: Rect,
+    keys: Rect,
+    mic: Rect,
+    sleep: Rect,
+    notif: Rect,
+    brightness: Rect,
+    volume: Rect,
+    room: Rect,
+}
+
+fn bento_rects_at(perf_t: f32) -> BentoRects {
+    let t = perf_t.clamp(0.0, 1.0);
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    let x0 = BENTO_PAD;
+    let y0 = BENTO_PAD + mix(62.0, 136.0);
+    let left_w = 344.0;
+    let media_h = mix(146.0, 144.0);
+    let media = Rect::new(x0, y0, left_w, media_h);
+    let vrc = Rect::new(media.x + media.w - 68.0, media.y + 18.0, 52.0, 30.0);
+
+    let play_y = media.y + media_h - 58.0;
+    let prev_y = play_y + 3.0;
+    let ctrl_cx = media.x + left_w * 0.5;
+    let prev = Rect::new(ctrl_cx - 74.0, prev_y, 38.0, 38.0);
+    let play = Rect::new(ctrl_cx - 22.0, play_y, 44.0, 44.0);
+    let next = Rect::new(ctrl_cx + 36.0, prev_y, 38.0, 38.0);
+
+    let tile_w = 166.0;
+    let tile_h = mix(80.0, 72.0);
+    let col_gap = 12.0;
+    let row_gap = mix(12.0, 10.0);
+    let grid_y1 = y0 + media_h + 12.0;
+    let grid_y2 = grid_y1 + tile_h + row_gap;
+
+    let screen = Rect::new(x0, grid_y1, tile_w, tile_h);
+    let keys = Rect::new(x0 + tile_w + col_gap, grid_y1, tile_w, tile_h);
+    let mic = Rect::new(x0, grid_y2, tile_w, tile_h);
+    let sleep = Rect::new(x0 + tile_w + col_gap, grid_y2, tile_w, tile_h);
+
+    let notif_y = grid_y2 + tile_h + 12.0;
+    let notif = Rect::new(x0, notif_y, left_w, 54.0);
+
+    let right_x = x0 + left_w + 12.0;
+    let vslider_h = (grid_y2 + tile_h) - y0;
+    let brightness = Rect::new(right_x, y0, 76.0, vslider_h);
+    let volume = Rect::new(right_x + 88.0, y0, 76.0, vslider_h);
+    let room = Rect::new(right_x, notif_y, 164.0, 54.0);
+
+    BentoRects {
+        media,
+        vrc,
+        prev,
+        play,
+        next,
+        screen,
+        keys,
+        mic,
+        sleep,
+        notif,
+        brightness,
+        volume,
+        room,
+    }
+}
+
+fn bento_rects(perf_open: bool) -> BentoRects {
+    bento_rects_at(if perf_open { 1.0 } else { 0.0 })
+}
+
+/// Full-height Bento Notifications card (`inbox_open == true`).
+const INBOX_CARD_RECT: Rect = Rect::new(BENTO_PAD, BENTO_PAD + 62.0, BENTO_W, 438.0);
+const BTN_INBOX_BACK_RECT: Rect = Rect::new(BENTO_PAD + 16.0, BENTO_PAD + 74.0, 96.0, 34.0);
+const BTN_INBOX_CLEAR_RECT: Rect = Rect::new(BENTO_PAD + 400.0, BENTO_PAD + 74.0, 104.0, 34.0);
+
+pub(crate) const INBOX_LIST_RECT: Rect =
+    Rect::new(BENTO_PAD + 16.0, BENTO_PAD + 128.0, 488.0, 356.0);
+pub(crate) const INBOX_ROW_H: f32 = 60.0;
+pub(crate) const INBOX_ROW_GAP: f32 = 8.0;
+pub(crate) const INBOX_ROW_PITCH: f32 = INBOX_ROW_H + INBOX_ROW_GAP;
+
+// ------------------------------------------------------------------ Interactive Helpers
+
+/// Hit-tests `face_local` (relative to `FACE_RECT` top-left, `[0..488, 0..176]`) for collapsed interactions.
+pub(crate) fn collapsed_hit_test(
+    face_local: Point,
+    has_media: bool,
+    layout: WatchLayout,
+    room_available: bool,
+) -> Option<WatchDrop> {
+    let margin = 10.0;
+    let compact = layout == WatchLayout::Compact;
+    let shell_hit = if compact {
+        Rect::new(
+            112.0 - margin,
+            CAPSULE_LOCAL.y - margin,
+            264.0 + margin * 2.0,
+            CAPSULE_LOCAL.h + margin * 2.0,
+        )
+    } else {
+        CAPSULE_LOCAL.inset(-margin)
+    };
+    if shell_hit.contains(face_local) {
+        if !compact {
+            if MIC_BTN_LOCAL.contains(face_local) {
+                return Some(WatchDrop::Mic);
+            }
+            if ROOM_BTN_LOCAL.contains(face_local) && room_available {
+                return Some(WatchDrop::Room);
+            }
+            if MONITOR_BTN_LOCAL.contains(face_local) {
+                return Some(WatchDrop::Monitor);
+            }
+        }
+        return Some(WatchDrop::Face);
+    }
+    if has_media && NP_PILL_LOCAL.inset(-8.0).contains(face_local) {
+        if NP_PLAY_HIT_LOCAL.contains(face_local) {
+            return Some(WatchDrop::MediaPlayPause);
+        }
+        return Some(WatchDrop::Face);
+    }
+    None
+}
+
+pub(crate) fn dashboard_buttons(
+    inbox_open: bool,
+    perf_open: bool,
+) -> Vec<(Rect, WatchDashboardAction)> {
+    let mut out = Vec::with_capacity(15);
+    if !inbox_open {
+        out.push((BTN_PERF_RECT, WatchDashboardAction::TogglePerf));
+    }
+    out.push((BTN_SETTINGS_RECT, WatchDashboardAction::ToggleMenu));
+    out.push((BTN_CLOSE_RECT, WatchDashboardAction::CloseDashboard));
+
+    if inbox_open {
+        out.push((BTN_INBOX_BACK_RECT, WatchDashboardAction::InboxBack));
+        out.push((BTN_INBOX_CLEAR_RECT, WatchDashboardAction::InboxClear));
+    } else {
+        let r = bento_rects(perf_open);
+        out.push((r.prev, WatchDashboardAction::MediaPrev));
+        out.push((r.play, WatchDashboardAction::MediaPlayPause));
+        out.push((r.next, WatchDashboardAction::MediaNext));
+        out.push((r.vrc, WatchDashboardAction::ShareToVrc));
+        out.push((r.screen, WatchDashboardAction::ToggleDesktop));
+        out.push((r.keys, WatchDashboardAction::ToggleKeyboard));
+        out.push((r.mic, WatchDashboardAction::ToggleMic));
+        out.push((r.sleep, WatchDashboardAction::ToggleSleep));
+        out.push((r.notif, WatchDashboardAction::OpenInbox));
+        out.push((r.brightness, WatchDashboardAction::SetBrightness(100)));
+        out.push((r.volume, WatchDashboardAction::VolumeBubble));
+        out.push((r.room, WatchDashboardAction::RoomBubble));
+    }
+    out
+}
+
+pub(crate) fn brightness_rect(perf_open: bool) -> Rect {
+    bento_rects(perf_open).brightness
+}
+
+pub(crate) fn volume_rect(perf_open: bool) -> Rect {
+    bento_rects(perf_open).volume
+}
+
+pub(crate) fn room_rect(perf_open: bool) -> Rect {
+    bento_rects(perf_open).room
+}
+
+/// Left icon/label tap zone of the horizontal passthrough slider that toggles ON/OFF cleanly.
+pub(crate) fn is_room_toggle_zone(local_px_x: f32, perf_open: bool) -> bool {
+    local_px_x <= room_rect(perf_open).x + 46.0
+}
+
+/// Maps dashboard-local X inside the bottom-right passthrough slider to `0` (off) or `10..=100` in 5 % steps.
+pub(crate) fn room_mix_from_dashboard_x(local_px_x: f32, perf_open: bool) -> u8 {
+    let r = room_rect(perf_open);
+    let left = r.x + 14.0;
+    let right = r.right() - 14.0;
+    let span = (right - left).max(1.0);
+    let t = ((local_px_x - left) / span).clamp(0.0, 1.0);
+    if t <= 0.06 {
+        return 0;
+    }
+    let raw = 10.0 + ((t - 0.06) / 0.94) * 90.0;
+    ((raw / 5.0).round() * 5.0).clamp(10.0, 100.0) as u8
+}
+
+pub(crate) fn brightness_from_dashboard_y(local_px_y: f32, perf_open: bool) -> u8 {
+    let r = brightness_rect(perf_open);
+    let t = (1.0 - (local_px_y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
+    let raw = 20.0 + t * 80.0;
+    ((raw / 5.0).round() * 5.0).clamp(20.0, 100.0) as u8
+}
+
+pub(crate) fn volume_from_layer_y(layer_y: f32, perf_open: bool) -> u8 {
+    let r = volume_rect(perf_open);
+    let top = DASHBOARD_ORIGIN_PX.y + r.y + 12.0;
+    let bottom = DASHBOARD_ORIGIN_PX.y + r.bottom() - 12.0;
+    let span = (bottom - top).max(1.0);
+    let t = (1.0 - (layer_y - top) / span).clamp(0.0, 1.0);
+    (t * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+pub(crate) fn is_volume_mute_zone(layer_y: f32, perf_open: bool) -> bool {
+    layer_y >= DASHBOARD_ORIGIN_PX.y + volume_rect(perf_open).bottom() - 52.0
+}
+
+pub(crate) fn inbox_max_scroll(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let total_h = count as f32 * INBOX_ROW_PITCH - INBOX_ROW_GAP;
+    (total_h - INBOX_LIST_RECT.h).max(0.0)
+}
+
+pub(crate) fn inbox_row_at(
+    local_pt: Point,
+    scroll_px: f32,
+    inbox: &[VrNotificationItem],
+) -> Option<u32> {
+    if !INBOX_LIST_RECT.contains(local_pt) || inbox.is_empty() {
+        return None;
+    }
+    let y_in_list = (local_pt.y - INBOX_LIST_RECT.y) + scroll_px.max(0.0);
+    if y_in_list < 0.0 {
+        return None;
+    }
+    let idx = (y_in_list / INBOX_ROW_PITCH).floor() as usize;
+    let within_row = y_in_list - idx as f32 * INBOX_ROW_PITCH;
+    (within_row <= INBOX_ROW_H)
+        .then(|| inbox.get(idx).map(|item| item.id))
+        .flatten()
+}
+
+/// Returns layer-space `(Rect, corner_radius_px)` regions for real GPU backdrop blur.
+pub(crate) fn blur_rects(
+    expanded: bool,
+    inbox_open: bool,
+    perf_open: bool,
+    layout: WatchLayout,
+    has_media: bool,
+) -> Vec<(Rect, f32)> {
+    let mut out = Vec::with_capacity(11);
+    if !expanded {
+        if layout == WatchLayout::Compact {
+            out.push((
+                Rect::new(
+                    COLLAPSED_SHELL.x + 100.0,
+                    COLLAPSED_SHELL.y,
+                    264.0,
+                    COLLAPSED_SHELL.h,
+                ),
+                46.0,
+            ));
+        } else {
+            out.push((COLLAPSED_SHELL, 46.0));
+            if has_media {
+                out.push((
+                    Rect::new(
+                        COLLAPSED_SHELL.x - 12.0 + NP_PILL_LOCAL.x,
+                        COLLAPSED_SHELL.y - 12.0 + NP_PILL_LOCAL.y,
+                        NP_PILL_LOCAL.w,
+                        NP_PILL_LOCAL.h,
+                    ),
+                    24.0,
+                ));
+            }
+        }
+        return out;
+    }
+
+    let shift = |r: Rect| {
+        Rect::new(
+            DASHBOARD_ORIGIN_PX.x + r.x,
+            DASHBOARD_ORIGIN_PX.y + r.y,
+            r.w,
+            r.h,
+        )
+    };
+    out.push((shift(TOP_BAR_RECT), 25.0));
+    if inbox_open {
+        out.push((shift(INBOX_CARD_RECT), 22.0));
+        return out;
+    }
+    if perf_open {
+        out.push((shift(TELEMETRY_RECT), 18.0));
+    }
+    let b = bento_rects(perf_open);
+    out.push((shift(b.media), 26.0));
+    out.push((shift(b.screen), 24.0));
+    out.push((shift(b.keys), 24.0));
+    out.push((shift(b.mic), 24.0));
+    out.push((shift(b.sleep), 24.0));
+    out.push((shift(b.notif), 27.0));
+    out.push((shift(b.brightness), 28.0));
+    out.push((shift(b.volume), 28.0));
+    out.push((shift(b.room), 27.0));
+    out
+}
+
+// ------------------------------------------------------------------ Drawing Helpers
+
+fn semantic_battery_color(level: f32) -> Color {
+    if level <= 0.20 {
+        vision::RED
+    } else if level <= 0.40 {
+        vision::ORANGE
+    } else {
+        vision::GREEN
+    }
+}
+
+fn draw_badge_pip(canvas: &mut Canvas, fonts: &mut Fonts, center: Point, count: usize) {
+    if count == 0 {
+        return;
+    }
+    canvas.fill_circle(center, 10.5, vision::BLUE);
+    let txt = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    fonts.draw_in(
+        canvas,
+        TextStyle::new(11.0, Weight::Bold, Color::WHITE).tabular(),
+        Rect::new(center.x - 12.0, center.y - 8.0, 24.0, 16.0),
+        Align::Center,
+        &txt,
+    );
+}
+
+fn draw_eq_bars(canvas: &mut Canvas, x: f32, baseline_y: f32, playing: bool) {
+    let heights = if playing {
+        [6.0_f32, 11.0, 5.0]
+    } else {
+        [3.0, 3.0, 3.0]
+    };
+    let col = if playing {
+        vision::INK_2
+    } else {
+        vision::INK_3
+    };
+    for (i, h) in heights.into_iter().enumerate() {
+        canvas.fill_rounded_rect(
+            Rect::new(x + i as f32 * 4.5, baseline_y - h, 2.5, h),
+            1.2,
+            col,
+        );
+    }
+}
+
+// ------------------------------------------------------------------ Atlas Painter
+
+/// Paints the compact Watch capsule, Now-Playing micro pill, and Prototype v2 Bento Control Center atlas.
+pub(crate) fn paint(fonts: &mut Fonts, content: &FaceContent) -> (Canvas, FaceLayout) {
+    let (width, height) = ATLAS_SIZE;
+    let mut canvas = Canvas::new(width, height);
+
+    paint_collapsed_watch(&mut canvas, fonts, content);
+
+    // 2. Clip quick capsule.
+    let mode = vision::GlassMode::from(content.glass_blur);
+    let clip = content.clip.map(|badge| {
+        let cell = CLIP_CELL_RECT;
+        let plate = cell.inset(6.0);
+        vision::glass_ornament_mode(&mut canvas, plate, plate.w * 0.5, mode);
+        let center = cell.center();
+        let color = if badge.recording {
+            vision::RED
+        } else {
+            vision::INK_1
+        };
+        draw_icon(&mut canvas, Icon::Clip, center, 40.0, color);
+        if badge.saving {
+            canvas.stroke_arc(
+                center,
+                CONTENT_DIAMETER * 0.5 - 6.0,
+                3.5,
+                0.0,
+                0.7,
+                vision::INK_1,
+            );
+        }
+        cell
+    });
+
+    // 3. Expanded Prototype v2 Bento Control Center + dedicated Inbox sheet for smooth GPU cross-fade.
+    let (dashboard, vol_idle, vol_bar, inbox_bubble, vision_inbox) = if content.expanded {
+        paint_dashboard_bento(&mut canvas, fonts, content);
+        paint_vision_inbox_sheet(&mut canvas, fonts, content);
+        // Keep secondary atlas slots non-empty cleanly for generic sprite checks.
+        vision::glass_ornament_mode(&mut canvas, VOL_IDLE_RECT, VOL_IDLE_RECT.w * 0.5, mode);
+        draw_icon(
+            &mut canvas,
+            Icon::Audio,
+            VOL_IDLE_RECT.center(),
+            24.0,
+            vision::INK_1,
+        );
+        vision::vertical_slider_mode(&mut canvas, VOL_BAR_RECT, VOL_BAR_RECT.w * 0.5, 0.8, mode);
+        vision::glass_ornament_mode(&mut canvas, INBOX_BUBBLE_RECT, 24.0, mode);
+        draw_icon(
+            &mut canvas,
+            Icon::Bell,
+            INBOX_BUBBLE_RECT.center(),
+            28.0,
+            vision::INK_2,
+        );
+        (
+            Some(DASHBOARD_SPRITE_RECT),
+            Some(VOL_IDLE_SPRITE_RECT),
+            Some(VOL_BAR_SPRITE_RECT),
+            Some(INBOX_BUBBLE_SPRITE_RECT),
+            Some(VISION_INBOX_SPRITE_RECT),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+    let room = content.room.filter(|_| content.expanded).map(|badge| {
+        paint_room_atlas_fallback(&mut canvas, badge);
+        (ROOM_OFF_SPRITE_RECT, ROOM_ON_SPRITE_RECT)
+    });
+
+    (
+        canvas,
+        FaceLayout {
+            face: FACE_SPRITE_RECT,
+            clip,
+            dashboard,
+            vol_idle,
+            vol_bar,
+            inbox_bubble,
+            vision_inbox,
+            room,
+        },
+    )
+}
+
+fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceContent) {
+    let compact = content.layout == WatchLayout::Compact;
+    let ox = FACE_RECT.x;
+    let oy = FACE_RECT.y;
+    let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
+
+    let mode = vision::GlassMode::from(content.glass_blur);
+    let capsule = if compact {
+        shift(Rect::new(112.0, CAPSULE_LOCAL.y, 264.0, CAPSULE_LOCAL.h))
+    } else {
+        shift(CAPSULE_LOCAL)
+    };
+    vision::drop_shadow(canvas, capsule, capsule.h * 0.5, 7.0);
+    vision::glass_window_mode(canvas, capsule, capsule.h * 0.5, mode);
+
+    let time = content.time.time_text(content.clock);
+    let suffix = content.time.meridiem(content.clock);
+    let clock_left = capsule.x + 24.0;
+    let clock_zone_right = if compact {
+        capsule.right() - 24.0
+    } else {
+        ox + 228.0
+    };
+    let max_w = (clock_zone_right - clock_left).max(60.0);
+
+    let mut digits = TextStyle::new(
+        if suffix.is_some() { 31.0 } else { 34.0 },
+        Weight::Bold,
+        vision::INK_1,
+    )
+    .display()
+    .tabular()
+    .tracked(-0.028);
+    let mut meridiem = TextStyle::new(11.5, Weight::Bold, vision::INK_2)
+        .display()
+        .tracked(0.02);
+    let gap = 3.0;
+    let mut time_w = fonts.measure(digits, &time);
+    let mut suffix_w = suffix.map_or(0.0, |t| gap + fonts.measure(meridiem, t));
+    let reserve_icons = 26.0;
+    if time_w + suffix_w + reserve_icons > max_w && time_w + suffix_w > 0.0 {
+        let scale = ((max_w - reserve_icons).max(52.0) / (time_w + suffix_w)).clamp(0.58, 1.0);
+        digits.size = (digits.size * scale).floor().max(20.0);
+        meridiem.size = (meridiem.size * scale).floor().max(10.0);
+        time_w = fonts.measure(digits, &time);
+        suffix_w = suffix.map_or(0.0, |t| gap + fonts.measure(meridiem, t));
+    }
+
+    let digits_x = if !compact || content.battery.is_some() {
+        clock_left
+    } else {
+        (capsule.center().x - (time_w + suffix_w) * 0.5).round()
+    };
+    let digits_box = Rect::new(digits_x, capsule.y + 14.0, max_w, 34.0);
+    let baseline =
+        (digits_box.y + (digits_box.h + fonts.line_metrics(digits).cap_height) * 0.5).round();
+    let pen = fonts.draw(canvas, digits, digits_x, baseline, &time);
+    let mut dot_x = pen + 7.0;
+    if let Some(text) = suffix {
+        let end_pen = fonts.draw(canvas, meridiem, (pen + gap).round(), baseline, text);
+        dot_x = end_pen + 7.0;
+    }
+
+    let connected = content.host_name.is_some() || content.telemetry.host_fps_tenths > 0;
+    if dot_x + 8.0 <= clock_zone_right {
+        let dot_col = if connected {
+            vision::GREEN
+        } else {
+            vision::ORANGE
+        };
+        canvas.fill_circle(Point::new(dot_x, digits_box.center().y + 1.0), 3.6, dot_col);
+        dot_x += 9.0;
+    }
+    if content.telemetry.has_media() && dot_x + 14.0 <= clock_zone_right {
+        draw_eq_bars(
+            canvas,
+            dot_x + 2.0,
+            digits_box.center().y + 6.0,
+            content.telemetry.is_playing(),
+        );
+    }
+
+    let sub_y = capsule.y + 54.0;
+    let mut sub_x = digits_x;
+    if let Some(battery) = content.battery {
+        let bat_col = semantic_battery_color(battery.level);
+        if battery.charging {
+            draw_icon(
+                canvas,
+                Icon::Bolt,
+                Point::new(sub_x + 6.0, sub_y + 10.0),
+                12.5,
+                bat_col,
+            );
+        } else {
+            canvas.fill_circle(Point::new(sub_x + 4.5, sub_y + 10.0), 3.5, bat_col);
+        }
+        let pct_str = format!("{}%", battery.percent());
+        let pct_style = TextStyle::new(12.0, Weight::Bold, vision::INK_1).tabular();
+        let pct_w = fonts.measure(pct_style, &pct_str);
+        fonts.draw_in(
+            canvas,
+            pct_style,
+            Rect::new(sub_x + 14.0, sub_y, pct_w + 4.0, 20.0),
+            Align::Start,
+            &pct_str,
+        );
+        sub_x += 14.0 + pct_w + 7.0;
+    }
+    let sub_text = if content.telemetry.host_fps_tenths > 0 {
+        let fps = content.telemetry.host_fps_tenths / 10;
+        if let Some(ms) = content.latency_ms {
+            format!("{fps} fps · {ms} ms")
+        } else {
+            format!("{fps} fps")
+        }
+    } else if let Some(host) = &content.host_name {
+        sanitize_latin1(host)
+    } else {
+        content.time.date_text()
+    };
+    let sub_rect = Rect::new(sub_x, sub_y, (clock_zone_right - sub_x).max(24.0), 20.0);
+    let sub_style = TextStyle::new(12.0, Weight::Medium, vision::INK_2).tabular();
+    let sub_fit = fonts.ellipsize(sub_style, &sub_text, sub_rect.w);
+    fonts.draw_in(canvas, sub_style, sub_rect, Align::Start, &sub_fit);
+
+    if !compact {
+        vision::hairline_v_faded(
+            canvas,
+            ox + 238.0,
+            capsule.y + 18.0,
+            capsule.bottom() - 18.0,
+        );
+
+        let mic_muted = content.mic_enabled == Some(false);
+        let mic_rect = shift(MIC_BTN_LOCAL);
+        let mic_hovered = content.hovered_watch_drop == Some(WatchDrop::Mic);
+        let mic_pressed = content.pressed_watch_drop == Some(WatchDrop::Mic);
+        let mic_r = mic_rect.w * 0.5 - if mic_pressed { 1.5 } else { 0.0 };
+        let mic_fg = if mic_muted {
+            vision::muted_circle_btn(canvas, mic_rect.center(), mic_r, mic_hovered || mic_pressed)
+        } else {
+            vision::circle_btn(
+                canvas,
+                mic_rect.center(),
+                mic_r,
+                false,
+                mic_hovered || mic_pressed,
+            )
+        };
+        draw_icon(
+            canvas,
+            if mic_muted { Icon::MicOff } else { Icon::Mic },
+            Point::new(mic_rect.center().x, mic_rect.y + 22.0),
+            21.0,
+            mic_fg,
+        );
+        let mic_lbl = if content.language == Language::Spanish {
+            "Micro"
+        } else {
+            "Mic"
+        };
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(10.0, Weight::Medium, mic_fg),
+            Rect::new(mic_rect.x + 4.0, mic_rect.y + 40.0, mic_rect.w - 8.0, 15.0),
+            Align::Center,
+            mic_lbl,
+        );
+
+        let room_avail = content.room.is_some();
+        let room_on = content.room.is_some_and(|r| r.on);
+        let room_rect = shift(ROOM_BTN_LOCAL);
+        let room_hovered = room_avail && content.hovered_watch_drop == Some(WatchDrop::Room);
+        let room_pressed = room_avail && content.pressed_watch_drop == Some(WatchDrop::Room);
+        let room_r = room_rect.w * 0.5 - if room_pressed { 1.5 } else { 0.0 };
+        let room_fg = vision::circle_btn(
+            canvas,
+            room_rect.center(),
+            room_r,
+            room_on,
+            room_hovered || room_pressed,
+        );
+        let room_fg = if room_avail { room_fg } else { vision::INK_3 };
+        draw_icon(
+            canvas,
+            Icon::Eye,
+            Point::new(room_rect.center().x, room_rect.y + 22.0),
+            21.0,
+            room_fg,
+        );
+        let room_lbl = TextId::ArpaPagePassthrough.text(content.language);
+        let room_style = TextStyle::new(10.0, Weight::Medium, room_fg);
+        let room_fit = fonts.ellipsize(room_style, room_lbl, room_rect.w - 8.0);
+        fonts.draw_in(
+            canvas,
+            room_style,
+            Rect::new(
+                room_rect.x + 4.0,
+                room_rect.y + 40.0,
+                room_rect.w - 8.0,
+                15.0,
+            ),
+            Align::Center,
+            &room_fit,
+        );
+
+        let mon_rect = shift(MONITOR_BTN_LOCAL);
+        let mon_hovered = content.hovered_watch_drop == Some(WatchDrop::Monitor);
+        let mon_pressed = content.pressed_watch_drop == Some(WatchDrop::Monitor);
+        let mon_r = mon_rect.w * 0.5 - if mon_pressed { 1.5 } else { 0.0 };
+        let mon_fg = vision::circle_btn(
+            canvas,
+            mon_rect.center(),
+            mon_r,
+            content.desktop_open,
+            mon_hovered || mon_pressed,
+        );
+        draw_icon(
+            canvas,
+            Icon::Monitor,
+            Point::new(mon_rect.center().x, mon_rect.y + 22.0),
+            21.0,
+            mon_fg,
+        );
+        let mon_lbl = TextId::WatchMonitor.text(content.language);
+        let mon_style = TextStyle::new(10.0, Weight::Medium, mon_fg);
+        let mon_fit = fonts.ellipsize(mon_style, mon_lbl, mon_rect.w - 8.0);
+        fonts.draw_in(
+            canvas,
+            mon_style,
+            Rect::new(mon_rect.x + 4.0, mon_rect.y + 40.0, mon_rect.w - 8.0, 15.0),
+            Align::Center,
+            &mon_fit,
+        );
+    }
+
+    if content.unread_notifications > 0 {
+        draw_badge_pip(
+            canvas,
+            fonts,
+            Point::new(capsule.x + 14.0, capsule.y + 12.0),
+            content.unread_notifications,
+        );
+    }
+
+    // Dynamic floating Now-Playing micro pill below the capsule.
+    if content.telemetry.has_media() {
+        let np = shift(NP_PILL_LOCAL);
+        vision::drop_shadow(canvas, np, np.h * 0.5, 6.0);
+        vision::glass_ornament_mode(canvas, np, np.h * 0.5, mode);
+
+        let disc_c = Point::new(np.x + 24.0, np.center().y);
+        canvas.fill_circle(disc_c, 15.0, Color::rgba(255, 255, 255, 28));
+        draw_icon(canvas, Icon::Music, disc_c, 15.0, vision::INK_1);
+
+        let title = sanitize_latin1(&content.telemetry.media_title);
+        let artist = sanitize_latin1(&content.telemetry.media_artist);
+        let np_play = shift(NP_PLAY_LOCAL);
+        let txt_x = np.x + 46.0;
+        let txt_max_w = (np_play.x - txt_x - 8.0).max(40.0);
+        let title_str = if title.is_empty() {
+            TextId::NoMediaPlaying.text(content.language).to_owned()
+        } else {
+            title
+        };
+        let t_style = TextStyle::new(12.5, Weight::Bold, vision::INK_1);
+        let t_fit = fonts.ellipsize(t_style, &title_str, txt_max_w);
+        let t_w = fonts.measure(t_style, &t_fit);
+        fonts.draw_in(
+            canvas,
+            t_style,
+            Rect::new(txt_x, np.y, t_w + 2.0, np.h),
+            Align::Start,
+            &t_fit,
+        );
+        if !artist.is_empty() && t_w + 24.0 < txt_max_w {
+            let art_x = txt_x + t_w + 4.0;
+            let art_w = (txt_x + txt_max_w - art_x).max(0.0);
+            let a_style = TextStyle::new(12.0, Weight::Medium, vision::INK_2);
+            let a_txt = format!("· {artist}");
+            let a_fit = fonts.ellipsize(a_style, &a_txt, art_w);
+            fonts.draw_in(
+                canvas,
+                a_style,
+                Rect::new(art_x, np.y, art_w, np.h),
+                Align::Start,
+                &a_fit,
+            );
+        }
+
+        let play_hovered = content.hovered_watch_drop == Some(WatchDrop::MediaPlayPause);
+        let play_pressed = content.pressed_watch_drop == Some(WatchDrop::MediaPlayPause);
+        let play_r = np_play.w * 0.5 - if play_pressed { 1.5 } else { 0.0 };
+        let play_fill = if play_pressed {
+            Color::rgba(255, 255, 255, 58)
+        } else if play_hovered {
+            vision::CARD_ACTIVE
+        } else {
+            vision::CARD_HOVER
+        };
+        canvas.fill_circle(np_play.center(), play_r, play_fill);
+        draw_icon(
+            canvas,
+            if content.telemetry.is_playing() {
+                Icon::Pause
+            } else {
+                Icon::Play
+            },
+            np_play.center(),
+            14.5,
+            vision::INK_1,
+        );
+    }
+}
+
+fn paint_room_atlas_fallback(canvas: &mut Canvas, _badge: RoomBadge) {
+    vision::glass_ornament(canvas, ROOM_OFF_RECT, ROOM_OFF_RECT.w * 0.5);
+    draw_icon(
+        canvas,
+        Icon::Eye,
+        ROOM_OFF_RECT.center(),
+        24.0,
+        vision::INK_1,
+    );
+    canvas.fill_circle(
+        ROOM_ON_RECT.center(),
+        ROOM_ON_RECT.w * 0.5,
+        vision::PILL_SELECTED,
+    );
+    draw_icon(
+        canvas,
+        Icon::Eye,
+        ROOM_ON_RECT.center(),
+        24.0,
+        vision::INK_DARK,
+    );
+}
+
+fn paint_telemetry_bar(canvas: &mut Canvas, bar: Rect, pct: Option<u8>, green: bool) {
+    canvas.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 24));
+    let Some(pct) = pct.filter(|&v| v <= 100) else {
+        return;
+    };
+    if pct == 0 {
+        return;
+    }
+    let fill_w = (bar.w * (f32::from(pct) / 100.0)).max(bar.h);
+    let color = if green {
+        vision::GREEN
+    } else if pct >= 85 {
+        vision::ORANGE
+    } else {
+        Color::rgba(255, 255, 255, 218)
+    };
+    canvas.fill_rounded_rect(
+        Rect::new(bar.x, bar.y, fill_w.min(bar.w), bar.h),
+        bar.h * 0.5,
+        color,
+    );
+}
+
+fn paint_top_status_bar(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    shift: impl Fn(Rect) -> Rect,
+    mode: vision::GlassMode,
+    inbox_sheet: bool,
+) {
+    // Module A: Detached Top Slim Status Ornament Pill
+    let top_bar = shift(TOP_BAR_RECT);
+    vision::drop_shadow(canvas, top_bar, top_bar.h * 0.5, 6.0);
+    vision::glass_ornament_mode(canvas, top_bar, top_bar.h * 0.5, mode);
+
+    let time_str = content.time.time_text(content.clock);
+    let suffix = content.time.meridiem(content.clock).unwrap_or("");
+    let clock_full = if suffix.is_empty() {
+        time_str
+    } else {
+        format!("{time_str} {suffix}")
+    };
+    let clock_style = TextStyle::new(15.5, Weight::Bold, vision::INK_1)
+        .display()
+        .tabular()
+        .tracked(-0.02);
+    let clock_w = fonts.measure(clock_style, &clock_full).min(100.0);
+    fonts.draw_in(
+        canvas,
+        clock_style,
+        Rect::new(top_bar.x + 18.0, top_bar.y, clock_w, top_bar.h),
+        Align::Start,
+        &clock_full,
+    );
+
+    let mut cur_x = top_bar.x + 18.0 + clock_w + 12.0;
+
+    let connected = content.host_name.is_some() || content.telemetry.host_fps_tenths > 0;
+    let dot_col = if connected {
+        vision::GREEN
+    } else if let Some(b) = content.battery {
+        semantic_battery_color(b.level)
+    } else {
+        vision::ORANGE
+    };
+    canvas.fill_circle(Point::new(cur_x + 3.5, top_bar.center().y), 3.6, dot_col);
+    cur_x += 13.0;
+
+    let mut parts = Vec::with_capacity(3);
+    if let Some(host) = &content.host_name {
+        parts.push(sanitize_latin1(host));
+    } else if let Some(b) = content.battery {
+        parts.push(format!("{}%", b.percent()));
+    }
+    if content.telemetry.host_fps_tenths > 0 {
+        parts.push(format!("{} fps", content.telemetry.host_fps_tenths / 10));
+    }
+    if let Some(ms) = content.latency_ms {
+        parts.push(format!("{ms} ms"));
+    } else if parts.is_empty() {
+        parts.push(content.time.date_text());
+    }
+    let meta_str = parts.join(" · ");
+    let meta_style = TextStyle::new(12.5, Weight::Medium, vision::INK_2).tabular();
+    let max_meta_right = if inbox_sheet {
+        shift(BTN_SETTINGS_RECT).x - 10.0
+    } else {
+        shift(BTN_PERF_RECT).x - 8.0
+    };
+    let meta_w = (max_meta_right - cur_x).max(32.0);
+    let meta_fit = fonts.ellipsize(meta_style, &meta_str, meta_w);
+    fonts.draw_in(
+        canvas,
+        meta_style,
+        Rect::new(cur_x, top_bar.y, meta_w, top_bar.h),
+        Align::Start,
+        &meta_fit,
+    );
+
+    // Collapsible Telemetry Pill ("Rendimiento" / "Telemetry")
+    if !inbox_sheet {
+        let pressed = content.pressed_action == Some(WatchDashboardAction::TogglePerf);
+        let r = vision::press_inset(shift(BTN_PERF_RECT), pressed);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::TogglePerf);
+        let fg = vision::pill(canvas, r, content.perf_open, hovered || pressed);
+        let fg = if content.perf_open {
+            vision::INK_DARK
+        } else if hovered || pressed {
+            fg
+        } else {
+            vision::INK_1
+        };
+        let perf_txt = if content.language == Language::Spanish {
+            "Rendimiento"
+        } else {
+            "Telemetry"
+        };
+        let label_r = Rect::new(r.x + 10.0, r.y, r.w - 28.0, r.h);
+        let p_style = TextStyle::new(12.0, Weight::Bold, fg);
+        let fit = fonts.ellipsize(p_style, perf_txt, label_r.w);
+        fonts.draw_in(canvas, p_style, label_r, Align::Center, &fit);
+
+        let cx = r.right() - 13.0;
+        let cy = r.center().y;
+        if content.perf_open {
+            canvas.line(
+                Point::new(cx - 3.5, cy + 1.5),
+                Point::new(cx, cy - 2.0),
+                1.6,
+                fg,
+            );
+            canvas.line(
+                Point::new(cx, cy - 2.0),
+                Point::new(cx + 3.5, cy + 1.5),
+                1.6,
+                fg,
+            );
+        } else {
+            draw_icon(canvas, Icon::ChevronDown, Point::new(cx, cy), 11.0, fg);
+        }
+    }
+
+    // Settings circular button (calm frosted ring when open — never solid white block in top bar)
+    {
+        let r = shift(BTN_SETTINGS_RECT);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::ToggleMenu);
+        let pressed = content.pressed_action == Some(WatchDashboardAction::ToggleMenu);
+        let rad = r.w * 0.5 - if pressed { 1.5 } else { 0.0 };
+        if content.settings_open {
+            canvas.fill_circle(r.center(), rad, vision::TAB_SELECTED);
+            canvas.stroke_rounded_rect(vision::press_inset(r, pressed), rad, 1.0, vision::RIM_TOP);
+            draw_icon(canvas, Icon::Settings, r.center(), 17.5, vision::INK_1);
+        } else {
+            let fg = vision::circle_btn(canvas, r.center(), rad, false, hovered || pressed);
+            draw_icon(canvas, Icon::Settings, r.center(), 17.5, fg);
+        }
+    }
+    // Calm Close circular button (turns Apple Red on hover/press)
+    {
+        let r = shift(BTN_CLOSE_RECT);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::CloseDashboard);
+        let pressed = content.pressed_action == Some(WatchDashboardAction::CloseDashboard);
+        let rad = r.w * 0.5 - if pressed { 1.5 } else { 0.0 };
+        vision::circle_btn(canvas, r.center(), rad, false, hovered || pressed);
+        let icon_col = if hovered || pressed {
+            canvas.fill_circle(r.center(), (rad - 1.0).max(1.0), vision::RED.with_alpha(48));
+            vision::RED
+        } else {
+            vision::INK_1
+        };
+        draw_icon(canvas, Icon::Close, r.center(), 15.0, icon_col);
+    }
+}
+
+fn paint_vision_inbox_sheet(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceContent) {
+    let ox = VISION_INBOX_RECT.x;
+    let oy = VISION_INBOX_RECT.y;
+    let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
+    let mode = vision::GlassMode::from(content.glass_blur);
+    paint_top_status_bar(canvas, fonts, content, shift, mode, true);
+    paint_bento_inbox(canvas, fonts, content, shift);
+}
+
+fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceContent) {
+    let ox = DASHBOARD_RECT.x;
+    let oy = DASHBOARD_RECT.y;
+    let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
+    let mode = vision::GlassMode::from(content.glass_blur);
+    paint_top_status_bar(canvas, fonts, content, shift, mode, false);
+
+    // Optional Telemetry Strip (unfolds smoothly as `perf_progress` animates `0..=12`)
+    let perf_t = if content.perf_progress > 0 {
+        f32::from(content.perf_progress) / 12.0
+    } else if content.perf_open {
+        1.0
+    } else {
+        0.0
+    };
+    if perf_t > 0.01 {
+        let full_tele = shift(TELEMETRY_RECT);
+        let reveal_h = (full_tele.h + 12.0) * perf_t;
+        let clip_rect = Rect::new(
+            full_tele.x - 6.0,
+            full_tele.y - 6.0,
+            full_tele.w + 12.0,
+            reveal_h,
+        );
+        let prev_clip = canvas.set_clip(clip_rect.intersect(canvas.clip()));
+        let slide_y = -(1.0 - perf_t) * 10.0;
+        let tele = Rect::new(full_tele.x, full_tele.y + slide_y, full_tele.w, full_tele.h);
+        vision::drop_shadow(canvas, tele, 22.0, 5.0 * perf_t);
+        vision::glass_window_mode(canvas, tele, 22.0, mode);
+        let cpu_pct =
+            (content.telemetry.cpu_percent <= 100).then_some(content.telemetry.cpu_percent);
+        let gpu_pct =
+            (content.telemetry.gpu_percent <= 100).then_some(content.telemetry.gpu_percent);
+        let vram_pct = if content.telemetry.vram_total_mb > 0 {
+            let ratio = (f32::from(content.telemetry.vram_used_mb)
+                / f32::from(content.telemetry.vram_total_mb))
+            .clamp(0.0, 1.0);
+            Some((ratio * 100.0).round() as u8)
+        } else {
+            None
+        };
+        let bat_pct = content.battery.map(|b| b.percent().min(100) as u8);
+
+        let cpu_s = cpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+        let gpu_s = gpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+        let vram_s = if content.telemetry.vram_total_mb > 0 {
+            format!("{:.1}G", f32::from(content.telemetry.vram_used_mb) / 1024.0)
+        } else {
+            "--".to_owned()
+        };
+        let visor_s = bat_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+        let visor_lbl = TextId::WatchHeadset.text(content.language);
+
+        let cols = [
+            ("CPU", cpu_s, cpu_pct, false),
+            ("GPU", gpu_s, gpu_pct, false),
+            (
+                TextId::VramLabel.text(content.language),
+                vram_s,
+                vram_pct,
+                false,
+            ),
+            (visor_lbl, visor_s, bat_pct, true),
+        ];
+        let cell_w = 113.0_f32;
+        let gap = 12.0_f32;
+        for (i, (key, val, pct, is_green)) in cols.into_iter().enumerate() {
+            let sx = tele.x + 16.0 + i as f32 * (cell_w + gap);
+            fonts.draw_in(
+                canvas,
+                TextStyle::new(11.0, Weight::Bold, vision::INK_2),
+                Rect::new(sx, tele.y + 8.0, cell_w, 15.0),
+                Align::Start,
+                key,
+            );
+            fonts.draw_in(
+                canvas,
+                TextStyle::new(14.0, Weight::Bold, vision::INK_1).tabular(),
+                Rect::new(sx, tele.y + 24.0, cell_w, 18.0),
+                Align::Start,
+                &val,
+            );
+            paint_telemetry_bar(
+                canvas,
+                Rect::new(sx, tele.y + 47.0, cell_w, 4.0),
+                pct,
+                is_green,
+            );
+        }
+        canvas.set_clip(prev_clip);
+    }
+
+    let br = bento_rects_at(perf_t);
+
+    // Module B: Left Bento Media Card
+    let media_card = shift(br.media);
+    vision::drop_shadow(canvas, media_card, 26.0, 6.0);
+    vision::glass_window_mode(canvas, media_card, 26.0, mode);
+    {
+        let art_rect = Rect::new(media_card.x + 16.0, media_card.y + 16.0, 42.0, 42.0);
+        vision::glass_card(canvas, art_rect, 11.0);
+        draw_icon(canvas, Icon::Music, art_rect.center(), 20.0, vision::INK_1);
+
+        let has_media = content.telemetry.has_media() && !content.telemetry.media_title.is_empty();
+        let title_text = if has_media {
+            sanitize_latin1(&content.telemetry.media_title)
+        } else {
+            TextId::NoMediaPlaying.text(content.language).to_owned()
+        };
+        let artist_text = if has_media {
+            let artist = sanitize_latin1(&content.telemetry.media_artist);
+            if artist.is_empty() {
+                sanitize_latin1(&content.telemetry.media_app)
+            } else if !content.telemetry.media_app.is_empty() {
+                format!(
+                    "{artist} · {}",
+                    sanitize_latin1(&content.telemetry.media_app)
+                )
+            } else {
+                artist
+            }
+        } else {
+            TextId::NoMediaPlayingSub.text(content.language).to_owned()
+        };
+
+        let meta_x = media_card.x + 70.0;
+        let meta_w = (shift(br.vrc).x - meta_x - 10.0).max(80.0);
+        let t_style = TextStyle::new(
+            14.5,
+            Weight::Bold,
+            if has_media {
+                vision::INK_1
+            } else {
+                vision::INK_2
+            },
+        );
+        let t_fit = fonts.ellipsize(t_style, &title_text, meta_w);
+        if artist_text.is_empty() {
+            fonts.draw_in(
+                canvas,
+                t_style,
+                Rect::new(meta_x, art_rect.y, meta_w, art_rect.h),
+                Align::Start,
+                &t_fit,
+            );
+        } else {
+            fonts.draw_in(
+                canvas,
+                t_style,
+                Rect::new(meta_x, art_rect.y + 1.0, meta_w, 22.0),
+                Align::Start,
+                &t_fit,
+            );
+            let a_style = TextStyle::new(12.5, Weight::Medium, vision::INK_2);
+            let a_fit = fonts.ellipsize(a_style, &artist_text, meta_w);
+            fonts.draw_in(
+                canvas,
+                a_style,
+                Rect::new(meta_x, art_rect.y + 23.0, meta_w, 18.0),
+                Align::Start,
+                &a_fit,
+            );
+        }
+    }
+
+    // VRC pill & centered transport buttons
+    {
+        let pressed = content.pressed_action == Some(WatchDashboardAction::ShareToVrc);
+        let r = vision::press_inset(shift(br.vrc), pressed);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::ShareToVrc);
+        let fg = if content.share_vrc_confirmed {
+            vision::accent_pill(canvas, r, vision::BLUE, hovered || pressed)
+        } else {
+            let c = vision::pill(canvas, r, false, hovered || pressed);
+            if hovered || pressed {
+                c
+            } else {
+                vision::INK_1
+            }
+        };
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(12.5, Weight::Bold, fg),
+            r,
+            Align::Center,
+            "VRC",
+        );
+    }
+    for (local_r, action) in [
+        (br.prev, WatchDashboardAction::MediaPrev),
+        (br.play, WatchDashboardAction::MediaPlayPause),
+        (br.next, WatchDashboardAction::MediaNext),
+    ] {
+        let r = shift(local_r);
+        let hovered = content.hovered_action == Some(action);
+        let pressed = content.pressed_action == Some(action);
+        let is_play = action == WatchDashboardAction::MediaPlayPause;
+        let rad = r.w * 0.5 - if pressed { 1.5 } else { 0.0 };
+        let fg = vision::circle_btn(canvas, r.center(), rad, is_play, hovered || pressed);
+        let ic = match action {
+            WatchDashboardAction::MediaPrev => Icon::SkipPrev,
+            WatchDashboardAction::MediaNext => Icon::SkipNext,
+            _ if content.telemetry.is_playing() => Icon::Pause,
+            _ => Icon::Play,
+        };
+        draw_icon(
+            canvas,
+            ic,
+            r.center(),
+            if is_play { 19.0 } else { 16.5 },
+            fg,
+        );
+    }
+
+    // Module C: Authentic Apple Control Center Horizontal Icon-Badge Bento Tiles
+    let mic_muted = content.mic_enabled == Some(false);
+    let es = content.language == Language::Spanish;
+    let screen_sub = match (es, content.desktop_open) {
+        (true, true) => "Activa",
+        (true, false) => "Apagada",
+        (false, true) => "On",
+        (false, false) => "Off",
+    };
+    let keys_sub = match (es, content.keyboard_open) {
+        (true, true) => "Visible",
+        (true, false) => "Oculto",
+        (false, true) => "Shown",
+        (false, false) => "Hidden",
+    };
+    let mic_sub = match (es, mic_muted) {
+        (true, true) => "Silenciado",
+        (true, false) => "Activo",
+        (false, true) => "Muted",
+        (false, false) => "On",
+    };
+    let sleep_sub = match (es, content.sleep_active) {
+        (true, true) => "Activo",
+        (true, false) => "Apagado",
+        (false, true) => "On",
+        (false, false) => "Off",
+    };
+
+    for (local_r, action, active, danger, accent, icon, title, sub) in [
+        (
+            br.screen,
+            WatchDashboardAction::ToggleDesktop,
+            content.desktop_open,
+            false,
+            vision::BLUE,
+            Icon::Monitor,
+            if es { "Pantalla" } else { "Screen" },
+            screen_sub,
+        ),
+        (
+            br.keys,
+            WatchDashboardAction::ToggleKeyboard,
+            content.keyboard_open,
+            false,
+            vision::BLUE,
+            Icon::Keyboard,
+            if es { "Teclado" } else { "Keyboard" },
+            keys_sub,
+        ),
+        (
+            br.mic,
+            WatchDashboardAction::ToggleMic,
+            false,
+            mic_muted,
+            vision::GREEN,
+            if mic_muted { Icon::MicOff } else { Icon::Mic },
+            if es { "Micro" } else { "Mic" },
+            mic_sub,
+        ),
+        (
+            br.sleep,
+            WatchDashboardAction::ToggleSleep,
+            content.sleep_active,
+            false,
+            vision::ORANGE,
+            Icon::Moon,
+            if es { "Modo sueño" } else { "Sleep mode" },
+            sleep_sub,
+        ),
+    ] {
+        let pressed = content.pressed_action == Some(action);
+        let r = vision::press_inset(shift(local_r), pressed);
+        let hovered = content.hovered_action == Some(action);
+        vision::drop_shadow(canvas, r, 24.0, 5.0);
+        let tile_fg =
+            vision::glass_tile_mode(canvas, r, 24.0, active, danger, hovered || pressed, mode);
+
+        let badge_c = Point::new(r.x + 28.0, r.center().y);
+        let badge_r = 18.5;
+        let (badge_bg, icon_fg, title_ink, sub_ink) = if danger {
+            (vision::RED, Color::WHITE, vision::INK_1, vision::RED)
+        } else if active {
+            (
+                accent,
+                Color::WHITE,
+                vision::INK_DARK,
+                Color::rgba(17, 19, 24, 175),
+            )
+        } else if action == WatchDashboardAction::ToggleMic {
+            (
+                Color::rgba(48, 209, 88, 38),
+                vision::GREEN,
+                tile_fg,
+                vision::INK_2,
+            )
+        } else {
+            (
+                Color::rgba(255, 255, 255, 24),
+                vision::INK_1,
+                tile_fg,
+                vision::INK_2,
+            )
+        };
+        canvas.fill_circle(badge_c, badge_r, badge_bg);
+        draw_icon(canvas, icon, badge_c, 19.0, icon_fg);
+
+        let text_x = r.x + 56.0;
+        let text_w = (r.w - 66.0).max(40.0);
+        let top_y = r.center().y - 16.0;
+        let t_style = TextStyle::new(13.0, Weight::Bold, title_ink);
+        let t_fit = fonts.ellipsize(t_style, title, text_w);
+        fonts.draw_in(
+            canvas,
+            t_style,
+            Rect::new(text_x, top_y, text_w, 17.0),
+            Align::Start,
+            &t_fit,
+        );
+        let s_style = TextStyle::new(11.5, Weight::Medium, sub_ink);
+        let s_fit = fonts.ellipsize(s_style, sub, text_w);
+        fonts.draw_in(
+            canvas,
+            s_style,
+            Rect::new(text_x, top_y + 16.0, text_w, 16.0),
+            Align::Start,
+            &s_fit,
+        );
+    }
+
+    // Module D: Sleek Notifications Strip
+    {
+        let pressed = content.pressed_action == Some(WatchDashboardAction::OpenInbox);
+        let r = vision::press_inset(shift(br.notif), pressed);
+        let rad = r.h * 0.5;
+        let hovered = content.hovered_action == Some(WatchDashboardAction::OpenInbox);
+        vision::drop_shadow(canvas, r, rad, 5.0);
+        vision::glass_window_mode(canvas, r, rad, mode);
+        if hovered || pressed {
+            canvas.fill_rounded_rect(
+                r,
+                rad,
+                Color::rgba(255, 255, 255, if pressed { 26 } else { 16 }),
+            );
+        }
+        draw_icon(
+            canvas,
+            Icon::Bell,
+            Point::new(r.x + 24.0, r.center().y),
+            18.5,
+            vision::INK_1,
+        );
+        let preview_w = if content.unread_notifications > 0 {
+            r.w - 88.0
+        } else {
+            r.w - 62.0
+        };
+        let preview = if let Some(first) = content.inbox.first() {
+            let title = sanitize_latin1(&first.title);
+            let app = sanitize_latin1(&first.app_name);
+            if app.is_empty() {
+                title
+            } else {
+                format!("{title} · {app}")
+            }
+        } else {
+            TextId::NotificationsEmpty.text(content.language).to_owned()
+        };
+        let p_style = TextStyle::new(12.5, Weight::Medium, vision::INK_2);
+        let p_fit = fonts.ellipsize(p_style, &preview, preview_w);
+        fonts.draw_in(
+            canvas,
+            p_style,
+            Rect::new(r.x + 44.0, r.y, preview_w, r.h),
+            Align::Start,
+            &p_fit,
+        );
+        if content.unread_notifications > 0 {
+            draw_badge_pip(
+                canvas,
+                fonts,
+                Point::new(r.right() - 24.0, r.center().y),
+                content.unread_notifications,
+            );
+        }
+    }
+
+    // Module E: Apple Dual Vertical Sliders (Brightness + Volume) with pixel-exact dual-clip contrast
+    {
+        let b_rect = shift(br.brightness);
+        let pct = content.brightness_pct.clamp(20, 100);
+        let frac = f32::from(pct - 20) / 80.0;
+        vision::drop_shadow(canvas, b_rect, 28.0, 5.0);
+        vision::vertical_slider_mode(canvas, b_rect, 28.0, frac, mode);
+        if matches!(
+            content.hovered_action,
+            Some(WatchDashboardAction::SetBrightness(_))
+        ) {
+            canvas.stroke_rounded_rect(b_rect, 28.0, 1.5, Color::rgba(255, 255, 255, 96));
+        }
+        let pct_str = format!("{pct}%");
+        let draw_b_fg = |canvas: &mut Canvas, fonts: &mut Fonts, ink: Color| {
+            fonts.draw_in(
+                canvas,
+                TextStyle::new(12.0, Weight::Bold, ink).tabular(),
+                Rect::new(b_rect.x + 4.0, b_rect.y + 12.0, b_rect.w - 8.0, 20.0),
+                Align::Center,
+                &pct_str,
+            );
+            draw_icon(
+                canvas,
+                Icon::Sun,
+                Point::new(b_rect.center().x, b_rect.bottom() - 24.0),
+                22.0,
+                ink,
+            );
+        };
+        let fill_top = b_rect.bottom() - (b_rect.h * frac).round();
+        let prev_clip = canvas.clip();
+        if fill_top > b_rect.y {
+            let above = Rect::new(b_rect.x, b_rect.y, b_rect.w, fill_top - b_rect.y);
+            canvas.set_clip(above.intersect(prev_clip));
+            draw_b_fg(canvas, fonts, vision::INK_1);
+        }
+        if fill_top < b_rect.bottom() {
+            let below = Rect::new(b_rect.x, fill_top, b_rect.w, b_rect.bottom() - fill_top);
+            canvas.set_clip(below.intersect(prev_clip));
+            draw_b_fg(canvas, fonts, vision::INK_DARK);
+        }
+        canvas.set_clip(prev_clip);
+    }
+    {
+        let v_rect = shift(br.volume);
+        let (vol_pct, muted) = effective_volume(content);
+        let frac = if muted {
+            0.0
+        } else {
+            f32::from(vol_pct.min(100)) / 100.0
+        };
+        vision::drop_shadow(canvas, v_rect, 28.0, 5.0);
+        vision::vertical_slider_mode(canvas, v_rect, 28.0, frac, mode);
+        if content.hovered_action == Some(WatchDashboardAction::VolumeBubble) {
+            canvas.stroke_rounded_rect(v_rect, 28.0, 1.5, Color::rgba(255, 255, 255, 96));
+        }
+        let vol_str = if muted {
+            TextId::WatchMute.text(content.language).to_owned()
+        } else {
+            format!("{vol_pct}%")
+        };
+        let top_default_ink = if muted { vision::RED } else { vision::INK_1 };
+        let draw_v_fg = |canvas: &mut Canvas, fonts: &mut Fonts, ink: Color| {
+            fonts.draw_in(
+                canvas,
+                TextStyle::new(12.0, Weight::Bold, ink).tabular(),
+                Rect::new(v_rect.x + 4.0, v_rect.y + 12.0, v_rect.w - 8.0, 20.0),
+                Align::Center,
+                &vol_str,
+            );
+            draw_icon(
+                canvas,
+                if muted { Icon::VolumeMute } else { Icon::Audio },
+                Point::new(v_rect.center().x, v_rect.bottom() - 24.0),
+                22.0,
+                ink,
+            );
+        };
+        let fill_top = v_rect.bottom() - (v_rect.h * frac).round();
+        let prev_clip = canvas.clip();
+        if fill_top > v_rect.y {
+            let above = Rect::new(v_rect.x, v_rect.y, v_rect.w, fill_top - v_rect.y);
+            canvas.set_clip(above.intersect(prev_clip));
+            draw_v_fg(canvas, fonts, top_default_ink);
+        }
+        if fill_top < v_rect.bottom() {
+            let below = Rect::new(v_rect.x, fill_top, v_rect.w, v_rect.bottom() - fill_top);
+            canvas.set_clip(below.intersect(prev_clip));
+            draw_v_fg(canvas, fonts, vision::INK_DARK);
+        }
+        canvas.set_clip(prev_clip);
+    }
+
+    // Module F: Passthrough Horizontal Capsule Slider (mirrors Volume & Brightness with dual-clip readability)
+    {
+        let pressed = content.pressed_action == Some(WatchDashboardAction::RoomBubble);
+        let r = vision::press_inset(shift(br.room), pressed);
+        let rad = r.h * 0.5;
+        let hovered = content.hovered_action == Some(WatchDashboardAction::RoomBubble);
+        let room_state = content.room;
+        let is_on = room_state.is_some_and(|b| b.on);
+        let frac = match room_state {
+            Some(badge) if badge.on && badge.window => 1.0,
+            Some(badge) if badge.on => {
+                (f32::from(badge.mix_percent.min(100)) / 100.0).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
+        vision::drop_shadow(canvas, r, rad, 5.0);
+        vision::horizontal_slider_mode(canvas, r, rad, frac, mode);
+        if hovered && room_state.is_some() {
+            canvas.stroke_rounded_rect(r, rad, 1.5, Color::rgba(255, 255, 255, 96));
+        }
+
+        let name = TextId::ArpaPagePassthrough.text(content.language);
+        let sub = match room_state {
+            Some(badge) if badge.on => {
+                if badge.window {
+                    TextId::ArpaRoomWindow.text(content.language).to_owned()
+                } else {
+                    format!("{}%", badge.mix_percent)
+                }
+            }
+            Some(_) => TextId::ArpaOff.text(content.language).to_owned(),
+            None => "--".to_owned(),
+        };
+        let lbl_r = Rect::new(r.x + 46.0, r.y, (r.w - 60.0).max(40.0), r.h);
+        let draw_room_fg =
+            |canvas: &mut Canvas, fonts: &mut Fonts, primary: Color, secondary: Color| {
+                let icon_col = if room_state.is_some() {
+                    primary
+                } else {
+                    vision::INK_3
+                };
+                draw_icon(
+                    canvas,
+                    Icon::Eye,
+                    Point::new(r.x + 25.0, r.center().y),
+                    19.5,
+                    icon_col,
+                );
+                let name_style = TextStyle::new(11.0, Weight::Medium, secondary);
+                let name_fit = fonts.ellipsize(name_style, name, lbl_r.w);
+                fonts.draw_in(
+                    canvas,
+                    name_style,
+                    Rect::new(lbl_r.x, r.y + 10.0, lbl_r.w, 15.0),
+                    Align::End,
+                    &name_fit,
+                );
+                let sub_style = TextStyle::new(13.0, Weight::Bold, primary).tabular();
+                let sub_fit = fonts.ellipsize(sub_style, &sub, lbl_r.w);
+                fonts.draw_in(
+                    canvas,
+                    sub_style,
+                    Rect::new(lbl_r.x, r.y + 25.0, lbl_r.w, 18.0),
+                    Align::End,
+                    &sub_fit,
+                );
+            };
+
+        let fill_x = r.x + (r.w * frac).round();
+        let prev_clip = canvas.clip();
+        if fill_x < r.right() {
+            let right_part = Rect::new(fill_x, r.y, r.right() - fill_x, r.h);
+            canvas.set_clip(right_part.intersect(prev_clip));
+            let (p_col, s_col) = if room_state.is_some() {
+                (vision::INK_1, vision::INK_2)
+            } else {
+                (vision::INK_3, vision::INK_3)
+            };
+            draw_room_fg(canvas, fonts, p_col, s_col);
+        }
+        if is_on && fill_x > r.x {
+            let left_part = Rect::new(r.x, r.y, fill_x - r.x, r.h);
+            canvas.set_clip(left_part.intersect(prev_clip));
+            draw_room_fg(
+                canvas,
+                fonts,
+                vision::INK_DARK,
+                Color::rgba(17, 19, 24, 185),
+            );
+        }
+        canvas.set_clip(prev_clip);
+    }
+}
+
+fn paint_bento_inbox(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    shift: impl Fn(Rect) -> Rect,
+) {
+    let card = shift(INBOX_CARD_RECT);
+    vision::drop_shadow(canvas, card, 28.0, 6.0);
+    vision::glass_window_mode(
+        canvas,
+        card,
+        28.0,
+        vision::GlassMode::from(content.glass_blur),
+    );
+
+    let count = content.inbox.len();
+    let title_str = if count > 0 {
+        format!(
+            "{} ({count})",
+            TextId::NotificationsTitle.text(content.language)
+        )
+    } else {
+        TextId::NotificationsTitle.text(content.language).to_owned()
+    };
+    let title_style = TextStyle::new(17.0, Weight::Bold, vision::INK_1);
+    let title_rect = Rect::new(card.x + 120.0, card.y + 12.0, card.w - 240.0, 34.0);
+    let title_fit = fonts.ellipsize(title_style, &title_str, title_rect.w);
+    fonts.draw_in(canvas, title_style, title_rect, Align::Center, &title_fit);
+
+    {
+        let r = shift(BTN_INBOX_BACK_RECT);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::InboxBack);
+        let fg = vision::pill(canvas, r, false, hovered);
+        let ink = if hovered { fg } else { vision::INK_1 };
+        draw_icon(
+            canvas,
+            Icon::ChevronLeft,
+            Point::new(r.x + 16.0, r.center().y),
+            12.0,
+            ink,
+        );
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(13.0, Weight::Bold, ink),
+            Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h),
+            Align::Center,
+            TextId::Back.text(content.language),
+        );
+    }
+    {
+        let r = shift(BTN_INBOX_CLEAR_RECT);
+        let hovered = content.hovered_action == Some(WatchDashboardAction::InboxClear);
+        let fill = if hovered {
+            vision::RED.with_alpha(58)
+        } else {
+            vision::RED.with_alpha(28)
+        };
+        canvas.fill_rounded_rect(r, r.h * 0.5, fill);
+        canvas.stroke_rounded_rect(r, r.h * 0.5, 1.0, vision::RED.with_alpha(72));
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(13.0, Weight::Bold, vision::RED),
+            r,
+            Align::Center,
+            TextId::ClearAll.text(content.language),
+        );
+    }
+
+    vision::hairline_h(canvas, card.x + 16.0, card.right() - 16.0, card.y + 56.0);
+
+    let list_clip = shift(INBOX_LIST_RECT);
+    let prev_clip = canvas.set_clip(list_clip.intersect(canvas.clip()));
+    if content.inbox.is_empty() {
+        draw_icon(
+            canvas,
+            Icon::Bell,
+            Point::new(list_clip.center().x, list_clip.center().y - 24.0),
+            34.0,
+            vision::INK_3,
+        );
+        fonts.draw_in(
+            canvas,
+            TextStyle::new(14.5, Weight::Medium, vision::INK_2),
+            Rect::new(list_clip.x, list_clip.center().y + 6.0, list_clip.w, 28.0),
+            Align::Center,
+            TextId::NotificationsEmpty.text(content.language),
+        );
+    } else {
+        let scroll = f32::from(content.inbox_scroll_px.max(0));
+        let max_scroll = inbox_max_scroll(content.inbox.len());
+        let scrollbar_pad = if max_scroll > 0.5 { 10.0 } else { 0.0 };
+        let row_w = list_clip.w - scrollbar_pad;
+        for (idx, item) in content.inbox.iter().enumerate() {
+            let row_y = list_clip.y + idx as f32 * INBOX_ROW_PITCH - scroll;
+            if row_y + INBOX_ROW_H < list_clip.y || row_y > list_clip.bottom() {
+                continue;
+            }
+            let base_row = Rect::new(list_clip.x, row_y, row_w, INBOX_ROW_H);
+            let swipe_dx = content
+                .inbox_swipe
+                .filter(|(id, _)| *id == item.id)
+                .map_or(0.0, |(_, dx)| f32::from(dx));
+            if swipe_dx.abs() > 1.0 {
+                let frac = (swipe_dx.abs() / INBOX_SWIPE_DISMISS_PX).clamp(0.25, 1.0);
+                let alpha = (frac * 225.0).round() as u8;
+                canvas.fill_rounded_rect(base_row, 16.0, vision::RED.with_alpha(alpha));
+                let ic_x = if swipe_dx > 0.0 {
+                    base_row.x + 22.0
+                } else {
+                    base_row.right() - 22.0
+                };
+                draw_icon(
+                    canvas,
+                    Icon::Close,
+                    Point::new(ic_x, base_row.center().y),
+                    18.0,
+                    Color::WHITE,
+                );
+            }
+            let item_card = Rect::new(base_row.x + swipe_dx, base_row.y, base_row.w, base_row.h);
+            vision::glass_card(canvas, item_card, 16.0);
+
+            let app = sanitize_latin1(&item.app_name);
+            let title = sanitize_latin1(&item.title);
+            let body_txt = sanitize_latin1(&item.body);
+
+            let app_style = TextStyle::new(11.5, Weight::Bold, vision::BLUE);
+            let app_fit = fonts.ellipsize(app_style, &app, 100.0);
+            let app_w = fonts.measure(app_style, &app_fit).min(104.0);
+            let app_pill = Rect::new(item_card.x + 12.0, item_card.y + 8.0, app_w + 14.0, 20.0);
+            canvas.fill_rounded_rect(app_pill, 10.0, vision::BLUE.with_alpha(38));
+            fonts.draw_in(canvas, app_style, app_pill, Align::Center, &app_fit);
+
+            let title_x = app_pill.right() + 10.0;
+            let title_w = (item_card.right() - 12.0 - title_x).max(40.0);
+            let title_style = TextStyle::new(13.5, Weight::Bold, vision::INK_1);
+            let title_fit = fonts.ellipsize(title_style, &title, title_w);
+            fonts.draw_in(
+                canvas,
+                title_style,
+                Rect::new(title_x, item_card.y + 8.0, title_w, 20.0),
+                Align::Start,
+                &title_fit,
+            );
+
+            let body_style = TextStyle::new(12.5, Weight::Medium, vision::INK_2);
+            let body_fit = fonts.ellipsize(body_style, &body_txt, item_card.w - 24.0);
+            fonts.draw_in(
+                canvas,
+                body_style,
+                Rect::new(
+                    item_card.x + 12.0,
+                    item_card.y + 33.0,
+                    item_card.w - 24.0,
+                    19.0,
+                ),
+                Align::Start,
+                &body_fit,
+            );
+        }
+        if max_scroll > 0.5 {
+            let track = Rect::new(
+                list_clip.right() - 4.0,
+                list_clip.y + 2.0,
+                4.0,
+                list_clip.h - 4.0,
+            );
+            canvas.fill_rounded_rect(track, 2.0, Color::rgba(255, 255, 255, 24));
+            let thumb_h =
+                ((list_clip.h / (list_clip.h + max_scroll)) * track.h).clamp(28.0, track.h);
+            let thumb_y = track.y + (scroll / max_scroll).clamp(0.0, 1.0) * (track.h - thumb_h);
+            canvas.fill_rounded_rect(
+                Rect::new(track.x, thumb_y, track.w, thumb_h),
+                2.0,
+                Color::rgba(255, 255, 255, 165),
+            );
+        }
+    }
+    canvas.set_clip(prev_clip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::menu::battery::HeadsetBattery;
+    use crate::menu::watch::{Watch, WATCH_SIZE_PX};
+    use crate::overlay_ex::HostTelemetryState;
+    use crate::settings::{ClockFormat, WatchHand, WatchMode, WatchSettings};
+    use snail_openxr_client::RigidPose;
+    use snail_ui::Appearance;
+
+    #[test]
+    fn vision_watch_renders_collapsed_bento_and_inbox_cleanly() {
+        let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
+
+        let sample_inbox = vec![
+            VrNotificationItem {
+                id: 1,
+                timeout_ms: 4000,
+                urgency: 1,
+                app_name: "Discord".to_owned(),
+                title: "Zoink te envió un mensaje".to_owned(),
+                body: "¿Entras a VRChat en 5 mins?".to_owned(),
+                received_at: std::time::Instant::now(),
+            },
+            VrNotificationItem {
+                id: 2,
+                timeout_ms: 4000,
+                urgency: 0,
+                app_name: "SteamVR".to_owned(),
+                title: "Standable FBE listo".to_owned(),
+                body: "8 puntos de cuerpo activos en línea.".to_owned(),
+                received_at: std::time::Instant::now(),
+            },
+            VrNotificationItem {
+                id: 3,
+                timeout_ms: 4000,
+                urgency: 0,
+                app_name: "Sistema".to_owned(),
+                title: "Batería al 99%".to_owned(),
+                body: "Cargando por cable USB.".to_owned(),
+                received_at: std::time::Instant::now(),
+            },
+        ];
+
+        let collapsed = FaceContent {
+            clock: ClockFormat::H12,
+            language: Language::Spanish,
+            host_name: Some("CachyUwU".to_owned()),
+            latency_ms: Some(38),
+            mic_enabled: Some(true),
+            battery: Some(HeadsetBattery {
+                level: 0.99,
+                charging: true,
+            }),
+            room: Some(RoomBadge {
+                on: false,
+                mix_percent: 35,
+                window: false,
+            }),
+            telemetry: HostTelemetryState {
+                host_fps_tenths: 900,
+                media_flags: snail_protocol::MEDIA_FLAG_HAS_MEDIA
+                    | snail_protocol::MEDIA_FLAG_PLAYING,
+                media_app: "Mozilla zen".to_owned(),
+                media_title: "HELIOPOLIS".to_owned(),
+                media_artist: "Zoink".to_owned(),
+                media_volume_pct: 100,
+                ..HostTelemetryState::default()
+            },
+            ..FaceContent::sample()
+        };
+        let (c_atlas, c_layout) = paint(&mut fonts, &collapsed);
+
+        let cc_default = FaceContent {
+            expanded: true,
+            desktop_open: true,
+            clock: ClockFormat::H12,
+            language: Language::Spanish,
+            host_name: Some("CachyUwU".to_owned()),
+            latency_ms: Some(38),
+            mic_enabled: Some(true),
+            sleep_active: false,
+            battery: Some(HeadsetBattery {
+                level: 0.99,
+                charging: true,
+            }),
+            room: Some(RoomBadge {
+                on: true,
+                mix_percent: 35,
+                window: false,
+            }),
+            telemetry: HostTelemetryState {
+                cpu_percent: 39,
+                gpu_percent: 42,
+                vram_used_mb: 4_710,
+                vram_total_mb: 8_192,
+                host_fps_tenths: 900,
+                media_flags: snail_protocol::MEDIA_FLAG_HAS_MEDIA
+                    | snail_protocol::MEDIA_FLAG_PLAYING,
+                media_app: "Mozilla zen".to_owned(),
+                media_title: "HELIOPOLIS 80%x3, 79%".to_owned(),
+                media_artist: "Zoink".to_owned(),
+                media_volume_pct: 100,
+                ..HostTelemetryState::default()
+            },
+            unread_notifications: 3,
+            inbox: sample_inbox.clone(),
+            brightness_pct: 70,
+            ..FaceContent::sample()
+        };
+        let (d_atlas, d_layout) = paint(&mut fonts, &cc_default);
+
+        let cc_perf = FaceContent {
+            perf_open: true,
+            ..cc_default.clone()
+        };
+        let (p_atlas, p_layout) = paint(&mut fonts, &cc_perf);
+
+        let cc_offline = FaceContent {
+            expanded: true,
+            keyboard_open: true,
+            mic_enabled: Some(false),
+            sleep_active: true,
+            language: Language::Spanish,
+            battery: Some(HeadsetBattery {
+                level: 0.99,
+                charging: true,
+            }),
+            room: Some(RoomBadge {
+                on: true,
+                mix_percent: 35,
+                window: false,
+            }),
+            brightness_pct: 100,
+            ..FaceContent::sample()
+        };
+        let cc_room_off = FaceContent {
+            room: Some(RoomBadge {
+                on: false,
+                mix_percent: 35,
+                window: false,
+            }),
+            ..cc_default.clone()
+        };
+        let cc_room_75 = FaceContent {
+            room: Some(RoomBadge {
+                on: true,
+                mix_percent: 75,
+                window: false,
+            }),
+            ..cc_default.clone()
+        };
+        let cc_blur = FaceContent {
+            glass_blur: true,
+            ..cc_default.clone()
+        };
+        let (r_off_atlas, r_off_layout) = paint(&mut fonts, &cc_room_off);
+        let (r_75_atlas, r_75_layout) = paint(&mut fonts, &cc_room_75);
+        let (b_atlas, b_layout) = paint(&mut fonts, &cc_blur);
+        let (o_atlas, o_layout) = paint(&mut fonts, &cc_offline);
+
+        let inbox_open = FaceContent {
+            inbox_open: true,
+            ..cc_default.clone()
+        };
+        let (i_atlas, i_layout) = paint(&mut fonts, &inbox_open);
+
+        let head = RigidPose {
+            position: [0.0, 1.6, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let grip = RigidPose {
+            position: [0.05, 1.22, -0.25],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut watch = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            hand: WatchHand::Right,
+            ..WatchSettings::default()
+        });
+        watch.update(Some(grip), Some(head), false, 0.0);
+        let c_scene = watch.scene(Appearance::Nacar, &c_layout, 1.0).unwrap();
+        assert!(c_scene.field.shapes().is_empty());
+
+        watch.set_expanded(true, 2.0);
+        watch.set_room(Some(true), 2.0);
+        let d_scene = watch.scene(Appearance::Nacar, &d_layout, 4.0).unwrap();
+        let r_off_scene = watch.scene(Appearance::Nacar, &r_off_layout, 4.0).unwrap();
+        let r_75_scene = watch.scene(Appearance::Nacar, &r_75_layout, 4.0).unwrap();
+        let b_scene = watch.scene(Appearance::Nacar, &b_layout, 4.0).unwrap();
+        let p_scene = watch.scene(Appearance::Nacar, &p_layout, 4.0).unwrap();
+        let o_scene = watch.scene(Appearance::Nacar, &o_layout, 4.0).unwrap();
+
+        watch.set_inbox_open(true, 4.5);
+        let i_scene = watch.scene(Appearance::Nacar, &i_layout, 6.0).unwrap();
+        assert_eq!(i_scene.sprites().len(), 1);
+
+        let render = |scene: &snail_ui::GooScene, atlas: &Canvas| {
+            let mut out = Canvas::new(WATCH_SIZE_PX.0, WATCH_SIZE_PX.1);
+            out.goo_scene(scene, atlas);
+            out
+        };
+        let c_out = render(&c_scene, &c_atlas);
+        let d_out = render(&d_scene, &d_atlas);
+        let r_off_out = render(&r_off_scene, &r_off_atlas);
+        let r_75_out = render(&r_75_scene, &r_75_atlas);
+        let b_out = render(&b_scene, &b_atlas);
+        let p_out = render(&p_scene, &p_atlas);
+        let o_out = render(&o_scene, &o_atlas);
+        let i_out = render(&i_scene, &i_atlas);
+
+        // Verify Passthrough horizontal slider hitzones & mapping.
+        let r_box = room_rect(false);
+        assert!(is_room_toggle_zone(r_box.x + 24.0, false));
+        assert!(!is_room_toggle_zone(r_box.right() - 24.0, false));
+        assert_eq!(room_mix_from_dashboard_x(r_box.x + 8.0, false), 0);
+        assert_eq!(room_mix_from_dashboard_x(r_box.right() - 8.0, false), 100);
+
+        // Verify collapsed hit zones match 3 buttons + mini media pill.
+        assert_eq!(
+            collapsed_hit_test(MIC_BTN_LOCAL.center(), true, WatchLayout::Standard, true),
+            Some(WatchDrop::Mic)
+        );
+        assert_eq!(
+            collapsed_hit_test(ROOM_BTN_LOCAL.center(), true, WatchLayout::Standard, true),
+            Some(WatchDrop::Room)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                MONITOR_BTN_LOCAL.center(),
+                true,
+                WatchLayout::Standard,
+                true
+            ),
+            Some(WatchDrop::Monitor)
+        );
+        assert_eq!(
+            collapsed_hit_test(NP_PLAY_LOCAL.center(), true, WatchLayout::Standard, true),
+            Some(WatchDrop::MediaPlayPause)
+        );
+        assert_eq!(
+            collapsed_hit_test(Point::new(150.0, 140.0), true, WatchLayout::Standard, true),
+            Some(WatchDrop::Face)
+        );
+
+        if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                format!("{dir}/watch_collapsed.rgba"),
+                vision::encode_rgba_dump(&c_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_default.rgba"),
+                vision::encode_rgba_dump(&d_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_room_off.rgba"),
+                vision::encode_rgba_dump(&r_off_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_room_75.rgba"),
+                vision::encode_rgba_dump(&r_75_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_blur.rgba"),
+                vision::encode_rgba_dump(&b_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_perf.rgba"),
+                vision::encode_rgba_dump(&p_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_cc_offline.rgba"),
+                vision::encode_rgba_dump(&o_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_inbox.rgba"),
+                vision::encode_rgba_dump(&i_out),
+            );
+        }
+    }
+}

@@ -269,6 +269,11 @@ impl CapabilityFlags {
     /// The realtime datagrams may travel over TCP, for a headset wired with
     /// `adb reverse`. Offered only over a loopback control connection.
     pub const WIRED_TCP_V1: Self = Self(1 << 25);
+    /// The headset streams Meta body tracking joints (`BodyJoints`,
+    /// `BodySkeleton`) and the PC offers Meta as body source (`v0.23`).
+    /// The headset sets it only when its runtime supports
+    /// `XR_FB_body_tracking` and `XR_META_body_tracking_full_body`.
+    pub const META_BODY_V1: Self = Self(1 << 26);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

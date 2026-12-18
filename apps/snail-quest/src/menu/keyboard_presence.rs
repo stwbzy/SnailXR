@@ -36,54 +36,38 @@ const DOZE_RATE: f32 = 9.0;
 /// Laser dwell on the bubble that reopens a keyboard closed for inactivity.
 pub(crate) const HOVER_REOPEN_S: f32 = 0.24;
 
-/// Duration of a close asked for (Hide key, toolbar, watch).
-pub(crate) const HIDE_DURATION_S: f32 = 0.40;
+/// Duration of a close asked for (Hide key, toolbar, watch) — faster asymmetric exit.
+pub(crate) const HIDE_DURATION_S: f32 = 0.22;
 /// Duration of the slower, softer close after [`AUTO_HIDE_IDLE_S`].
-pub(crate) const AUTO_HIDE_DURATION_S: f32 = 0.75;
+pub(crate) const AUTO_HIDE_DURATION_S: f32 = 0.50;
 /// Duration of the opening from the bubble.
-pub(crate) const SHOW_DURATION_S: f32 = 0.46;
-/// The bubble swells and bursts during the first part of the opening.
-pub(crate) const BUBBLE_BURST_S: f32 = 0.20;
-/// Openness below which the bubble starts to form while closing, so the
-/// keyboard pours into a drop that is already there.
-const BUBBLE_EMERGE_V: f32 = 0.30;
+pub(crate) const SHOW_DURATION_S: f32 = 0.28;
+/// The bubble swells gently and fades out during the opening.
+pub(crate) const BUBBLE_BURST_S: f32 = 0.14;
+/// Openness below which the bubble starts to form while closing.
+const BUBBLE_EMERGE_V: f32 = 0.35;
 
 /// Bubble scale factor while hovered by a controller laser.
-pub(crate) const BUBBLE_HOVER_SCALE: f32 = 1.12;
+pub(crate) const BUBBLE_HOVER_SCALE: f32 = 1.05;
 /// How much the bubble swells while bursting open.
-const BUBBLE_BURST_SWELL: f32 = 0.30;
+const BUBBLE_BURST_SWELL: f32 = 0.08;
 
-/// Smallest keyboard width and height, as a fraction of the full size, at
-/// `v = 0` (about the bubble's size, so the keyboard ends inside the drop).
+/// Hardware-no-alpha fallback scales when layer opacity is unavailable.
 const MIN_SCALE_X: f32 = 0.07;
 const MIN_SCALE_Y: f32 = 0.025;
-/// Openness at which the keyboard is fully wide; height starts filling at
-/// [`FILL_Y_FROM`]. The width leading the height is what makes it read as
-/// liquid spreading out of the drop.
-const SPREAD_X_UNTIL: f32 = 0.70;
-const FILL_Y_FROM: f32 = 0.18;
-/// Openness at which the keyboard is fully opaque.
-const OPAQUE_FROM: f32 = 0.6;
-/// Openness below which the keyboard is fully transparent.
-const OPAQUE_UNTIL: f32 = 0.05;
-/// Overshoot past `v = 1` stretches the height more than the width: jelly.
-const JELLY_X: f32 = 0.45;
-const JELLY_Y: f32 = 1.10;
-/// Spring of the opening: starts from rest (no first-frame jump), bursts, and
-/// overshoots ~4 % (jelly) before settling inside [`SHOW_DURATION_S`].
-const SHOW_SPRING: SpringParams = SpringParams::new(2.4, 0.72);
-/// Depth of the short inhale that opens a requested close.
-const HIDE_INHALE: f32 = 0.06;
+/// Spatial scale range when layer opacity is supported (never scale from 0).
+const SPATIAL_START_SCALE: f32 = 0.90;
+/// Subtle spring opening: calm visionOS materialize, zero jelly wobble.
+const SHOW_SPRING: SpringParams = SpringParams::new(3.6, 0.95);
 
-/// Pop-in spring of the bubble after a requested close: snappy, bouncy.
-const BUBBLE_POP_SPRING: SpringParams = SpringParams::new(3.2, 0.50);
-/// Pop-in spring after an idle close: slower and calm, it is going to sleep.
-const BUBBLE_SLEEP_SPRING: SpringParams = SpringParams::new(2.0, 0.78);
+/// Pop-in spring of the bubble after a requested close: calm, crisp.
+const BUBBLE_POP_SPRING: SpringParams = SpringParams::new(3.6, 0.92);
+/// Pop-in spring after an idle close: slower and calm.
+const BUBBLE_SLEEP_SPRING: SpringParams = SpringParams::new(2.4, 0.96);
 /// Spring driving the centered orb → pill hover expansion.
-const BUBBLE_MORPH_SPRING: SpringParams = SpringParams::new(2.4, 0.66);
-/// Initial non-zero scale when the bubble spawns so the quad is valid on its
-/// first frame and grows smoothly from tiny to full size.
-const BUBBLE_POP_START_SCALE: f32 = 0.10;
+const BUBBLE_MORPH_SPRING: SpringParams = SpringParams::new(4.2, 0.96);
+/// Initial non-zero scale when the bubble spawns (never scale from 0).
+const BUBBLE_POP_START_SCALE: f32 = 0.84;
 /// Deterministic seed for `snail_ui::motion::idle_float`.
 const BUBBLE_FLOAT_ID: u32 = 0x4B42_4442;
 
@@ -391,12 +375,17 @@ impl KeyboardPresence {
                 }
                 let mut keyboard = shape(v, self.reduce_motion, opacity_supported);
                 keyboard.opacity *= 1.0 - DOZE_DIM * dim;
-                let bubble = pop.map(|pop| BubbleVisualTransform {
-                    scale: pop.value(now).max(BUBBLE_POP_START_SCALE),
-                    opacity: 1.0,
-                    float_offset: [0.0, 0.0],
-                    hovered: false,
-                    hover_morph: 0.0,
+                let bubble = pop.map(|pop| {
+                    let s = pop.value(now).max(BUBBLE_POP_START_SCALE);
+                    let pop_op = ((s - BUBBLE_POP_START_SCALE) / (1.0 - BUBBLE_POP_START_SCALE))
+                        .clamp(0.15, 1.0);
+                    BubbleVisualTransform {
+                        scale: s,
+                        opacity: pop_op,
+                        float_offset: [0.0, 0.0],
+                        hovered: false,
+                        hover_morph: 0.0,
+                    }
                 });
                 PresenceFrame {
                     keyboard: Some(keyboard),
@@ -598,14 +587,12 @@ impl KeyboardPresence {
     }
 }
 
-/// The keyboard's shape at openness `v` (may pass `1` slightly: jelly).
+/// Calm Apple spatial materialize when layer opacity is supported, or proportional fallback shrink.
 fn shape(v: f32, reduce_motion: bool, opacity_supported: bool) -> KeyboardVisualTransform {
     let u = v.clamp(0.0, 1.0);
     if reduce_motion {
-        // A plain cross-fade in place with a hint of scale.
-        let s = 0.94 + 0.06 * u;
         return KeyboardVisualTransform {
-            scale: [s, s],
+            scale: [1.0, 1.0],
             slide: 0.0,
             opacity: if opacity_supported {
                 u
@@ -614,22 +601,21 @@ fn shape(v: f32, reduce_motion: bool, opacity_supported: bool) -> KeyboardVisual
             },
         };
     }
-    let over = (v - 1.0).max(0.0);
-    let spread = smoothstep(0.0, SPREAD_X_UNTIL, u);
-    let fill = smoothstep(FILL_Y_FROM, 1.0, u);
-    let opacity = if opacity_supported {
-        smoothstep(OPAQUE_UNTIL, OPAQUE_FROM, u)
-    } else {
-        // Without layer alpha it simply shrinks into the drop.
-        f32::from(u8::from(u > 0.02))
-    };
+    if !opacity_supported {
+        let s_x = MIN_SCALE_X + (1.0 - MIN_SCALE_X) * ease_out_cubic(u);
+        let s_y = MIN_SCALE_Y + (1.0 - MIN_SCALE_Y) * smoothstep(0.15, 1.0, u);
+        return KeyboardVisualTransform {
+            scale: [s_x, s_y],
+            slide: 1.0 - smoothstep(0.0, 0.85, u),
+            opacity: f32::from(u8::from(u > 0.02)),
+        };
+    }
+    let eased = ease_out_cubic(u);
+    let s = SPATIAL_START_SCALE + (1.0 - SPATIAL_START_SCALE) * eased;
     KeyboardVisualTransform {
-        scale: [
-            MIN_SCALE_X + (1.0 - MIN_SCALE_X) * spread + over * JELLY_X,
-            MIN_SCALE_Y + (1.0 - MIN_SCALE_Y) * fill + over * JELLY_Y,
-        ],
-        slide: 1.0 - smoothstep(0.0, 0.85, u),
-        opacity,
+        scale: [s, s],
+        slide: 0.22 * (1.0 - eased),
+        opacity: smoothstep(0.0, 0.65, u),
     }
 }
 
@@ -648,12 +634,7 @@ fn hide_openness(style: HideStyle, from: f32, p: f32, reduce_motion: bool) -> f3
         p
     } else {
         match style {
-            // A short inhale (v slightly above `from`), then it pours in
-            // and settles into the drop without a hard stop.
-            HideStyle::Asked => {
-                smoothstep(0.0, 1.0, p)
-                    - HIDE_INHALE * (core::f32::consts::PI * p).sin() * (1.0 - p)
-            }
+            HideStyle::Asked => ease_out_cubic(p),
             HideStyle::Idle => ease_in_out_sine(p),
         }
     };
@@ -721,29 +702,33 @@ mod tests {
         p.hide();
         let hiding = run(&mut p, &mut now, HIDE_DURATION_S - 0.02);
         assert!(hiding.iter().all(|f| !f.accepts_keyboard_input));
-        // A tiny inhale first, then it shrinks toward the bubble.
+        // Clean monotonic visionOS close (no cartoon inhale above 1.0 or pancake squish).
         let first = hiding[1].keyboard.unwrap();
-        assert!(first.scale[0] >= 1.0, "inhale: {first:?}");
+        assert!(
+            first.scale[0] >= SPATIAL_START_SCALE && first.scale[0] <= 1.0,
+            "clean scale: {first:?}"
+        );
         let mid = hiding[hiding.len() / 2].keyboard.unwrap();
         assert!(
-            mid.scale[1] < mid.scale[0],
-            "height collapses first: {mid:?}"
+            (mid.scale[0] - mid.scale[1]).abs() < 1e-4,
+            "uniform spatial scale: {mid:?}"
         );
-        assert!(mid.slide > 0.0 && mid.slide < 1.0);
-        // The bubble is already forming before the keyboard is gone.
+        assert!(mid.slide > 0.0 && mid.slide < 0.25);
+        // The bubble emerges calmly without scaling from zero.
         let last = hiding.last().unwrap();
         assert!(last.keyboard.is_some() && last.bubble.is_some(), "{last:?}");
-        assert!(area(last.keyboard.unwrap()) < 0.05);
+        assert!(last.keyboard.unwrap().scale[0] >= SPATIAL_START_SCALE);
+        assert!(last.bubble.unwrap().scale >= BUBBLE_POP_START_SCALE);
 
         run(&mut p, &mut now, 0.05);
         assert!(p.is_hidden());
 
-        // Bubble pops in with a spring overshoot above 1.0.
+        // Bubble settles cleanly around 1.0 without exaggerated bounce.
         let peak = run(&mut p, &mut now, 0.6)
             .iter()
             .map(|f| f.bubble.unwrap().scale)
             .fold(0.0_f32, f32::max);
-        assert!(peak > 1.05, "bubble pop should bounce: {peak}");
+        assert!((0.99..=1.06).contains(&peak), "calm bubble settle: {peak}");
 
         // Hover grows the bubble and morphs orb → pill.
         p.set_bubble_hovered(true, now);
@@ -759,19 +744,22 @@ mod tests {
             "after a requested close, hover alone never reopens"
         );
 
-        // Tap: the bubble swells and bursts, the keyboard spreads out of it.
+        // Tap: bubble swells subtly while fading, keyboard materializes cleanly from 0.90 -> 1.0.
         p.show(now);
         let showing = run(&mut p, &mut now, SHOW_DURATION_S - 0.02);
-        let early = showing[3];
+        let early = showing[2];
         assert!(early.bubble.unwrap().scale > hovered.scale, "bubble swells");
         let k = early.keyboard.unwrap();
-        assert!(k.scale[0] > k.scale[1], "width leads the height: {k:?}");
-        assert!(showing.iter().skip(20).all(|f| f.bubble.is_none()));
+        assert!(k.scale[0] >= SPATIAL_START_SCALE && k.scale[1] >= SPATIAL_START_SCALE);
+        assert!(showing.iter().skip(12).all(|f| f.bubble.is_none()));
         let peak_y = showing
             .iter()
             .map(|f| f.keyboard.unwrap().scale[1])
             .fold(0.0_f32, f32::max);
-        assert!(peak_y > 1.0 && peak_y < 1.08, "jelly overshoot: {peak_y}");
+        assert!(
+            peak_y <= 1.005,
+            "calm settle without jelly overshoot: {peak_y}"
+        );
 
         let back = run(&mut p, &mut now, 0.05).last().copied().unwrap();
         assert!(p.is_shown());
@@ -804,7 +792,7 @@ mod tests {
         let mut p = KeyboardPresence::new();
         let mut now = 5.0;
         p.hide();
-        let hiding = run(&mut p, &mut now, 0.15)
+        let hiding = run(&mut p, &mut now, 0.11)
             .last()
             .unwrap()
             .keyboard

@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 22;
+pub const PROTOCOL_MINOR: u16 = 23;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -84,6 +84,11 @@ pub const FOVEATION_MINOR: u16 = 20;
 pub const FAST_NACK_MINOR: u16 = 21;
 /// First minor with `WIRED_TCP_V1`; it adds no message.
 pub const WIRED_TCP_MINOR: u16 = 22;
+
+/// First minor with Meta body tracking (`META_BODY_V1`): `BodyJoints`,
+/// `BodySkeleton`, value 4 of setting 38, settings 45 and 46,
+/// `BodyRequest::ResetCalibration` and `TrackerHealth::Held`.
+pub const META_BODY_MINOR: u16 = 23;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -285,6 +290,21 @@ pub const HAND_STATE_WIRE_LEN: usize = 1 + 4 + 12 + 16 + 4 + HAND_JOINT_COUNT * 
 pub const MAX_HAND_TRACKING_PAYLOAD_BYTES: usize =
     HAND_TRACKING_HEADER_LEN + 2 * HAND_STATE_WIRE_LEN;
 
+/// Fixed header bytes of [`crate::BodyJointsPacket`] (`sequence`,
+/// `pose_time`, `reference_space_generation`, flags, confidence,
+/// `skeleton_changed_count`, fidelity, calibration).
+pub const BODY_JOINTS_HEADER_LEN: usize = 4 + 9 + 4 + 1 + 1 + 4 + 1 + 1;
+
+/// One [`crate::BodyJoint`]: position, packed orientation, flags.
+pub const BODY_JOINT_WIRE_LEN: usize = 12 + 4 + 1;
+
+/// Exact payload length of [`crate::BodyJointsPacket`].
+pub const BODY_JOINTS_LEN: usize =
+    BODY_JOINTS_HEADER_LEN + crate::meta_body::META_BODY_JOINT_COUNT * BODY_JOINT_WIRE_LEN;
+
+/// Exact payload length of [`crate::BodySkeleton`].
+pub const BODY_SKELETON_LEN: usize = 4 + 4 + crate::meta_body::META_BODY_JOINT_COUNT * (12 + 4);
+
 pub(crate) const FLAG_REQUIRES_NEWER_MINOR: u8 = 1 << 0;
 pub(crate) const KNOWN_HEADER_FLAGS: u8 = FLAG_REQUIRES_NEWER_MINOR;
 
@@ -392,6 +412,10 @@ pub enum MessageType {
     HandTracking = 49,
     /// [`crate::VideoNack`]
     VideoNack = 50,
+    /// [`crate::BodyJointsPacket`]
+    BodyJoints = 51,
+    /// [`crate::BodySkeleton`]
+    BodySkeleton = 52,
 }
 
 impl MessageType {
@@ -448,6 +472,8 @@ impl MessageType {
             Message::BodyProportions(_) => Self::BodyProportions,
             Message::HandTracking(_) => Self::HandTracking,
             Message::VideoNack(_) => Self::VideoNack,
+            Message::BodyJoints(_) => Self::BodyJoints,
+            Message::BodySkeleton(_) => Self::BodySkeleton,
         }
     }
 
@@ -503,6 +529,8 @@ impl MessageType {
             48 => Some(Self::BodyProportions),
             49 => Some(Self::HandTracking),
             50 => Some(Self::VideoNack),
+            51 => Some(Self::BodyJoints),
+            52 => Some(Self::BodySkeleton),
             _ => None,
         }
     }
@@ -547,6 +575,7 @@ impl MessageType {
             Self::TrackingCommand | Self::TrackingStatus | Self::BodyProportions => TRACKING_MINOR,
             Self::HandTracking => HAND_TRACKING_MINOR,
             Self::VideoNack => FAST_NACK_MINOR,
+            Self::BodyJoints | Self::BodySkeleton => META_BODY_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -584,6 +613,7 @@ impl MessageType {
             }
             Self::HandTracking => CapabilityFlags::HAND_TRACKING_V1,
             Self::VideoNack => CapabilityFlags::FAST_NACK_V1,
+            Self::BodyJoints | Self::BodySkeleton => CapabilityFlags::META_BODY_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

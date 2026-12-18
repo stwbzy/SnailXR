@@ -637,6 +637,8 @@ impl Painter {
                     }
                     let (kind, color, palette) = match plate.finish {
                         Finish::Flat(color) => (0.0, rgba(color), 4.0),
+                        Finish::GlassWindow => (8.0, rgba(Color::rgba(22, 25, 32, 224)), 4.0),
+                        Finish::GlassCard => (9.0, rgba(Color::rgba(255, 255, 255, 13)), 4.0),
                         Finish::Pool => (1.0, [0.0; 4], 4.0),
                         Finish::Liquid => (2.0, [0.0; 4], 4.0),
                         Finish::Sample(look) => (2.0, [0.0; 4], look.min(3) as f32),

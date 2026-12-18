@@ -22,6 +22,12 @@ public final class SnailActivity extends NativeActivity {
     private static final String AVC_MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
     private static final int REPORT_LIMIT = 32;
     private static final int REQUEST_RECORD_AUDIO = 1001;
+    private static final int REQUEST_BODY_TRACKING = 1002;
+    /** Older and newer names of the Meta body tracking permission. */
+    private static final String[] BODY_TRACKING_PERMISSIONS = {
+        "com.oculus.permission.BODY_TRACKING",
+        "horizonos.permission.BODY_TRACKING",
+    };
     private static final String LAB_STOP_EXTRA = "snailxr_lab_stop";
     private WifiManager.WifiLock wifiLock;
 
@@ -48,6 +54,40 @@ public final class SnailActivity extends NativeActivity {
         }
     }
 
+    /** Called from native code (any thread): Meta body tracking may run. */
+    public boolean bodyTrackingPermissionGranted() {
+        for (String permission : BODY_TRACKING_PERMISSIONS) {
+            try {
+                if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+                    return true;
+                }
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Unable to check " + permission + ": " + error.getMessage());
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Called from native code (any thread) the first time the PC chooses
+     * Meta body tracking. Returns whether the prompt was scheduled.
+     */
+    public boolean requestBodyTrackingPermission() {
+        try {
+            runOnUiThread(() -> {
+                try {
+                    requestPermissions(BODY_TRACKING_PERMISSIONS, REQUEST_BODY_TRACKING);
+                } catch (RuntimeException error) {
+                    Log.w(TAG, "Unable to request body tracking: " + error.getMessage());
+                }
+            });
+            return true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to schedule body tracking request: " + error.getMessage());
+            return false;
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(
             int requestCode, String[] permissions, int[] grantResults) {
@@ -57,6 +97,9 @@ public final class SnailActivity extends NativeActivity {
                     && grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             Log.i(TAG, "RECORD_AUDIO permission result: granted=" + granted);
+        } else if (requestCode == REQUEST_BODY_TRACKING) {
+            Log.i(TAG, "BODY_TRACKING permission result: granted="
+                    + bodyTrackingPermissionGranted());
         }
     }
 

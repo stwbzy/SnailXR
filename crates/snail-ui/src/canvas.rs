@@ -11,7 +11,7 @@ pub mod goo_scene;
 use crate::color::{blend, Color};
 use crate::geom::{Point, Rect};
 use crate::math;
-use crate::paint::Paint;
+use crate::paint::{GradientKind, Paint};
 use crate::raster::Rasterizer;
 
 /// Pixel buffer the menu is drawn into and uploaded from.
@@ -101,6 +101,21 @@ impl Canvas {
         for (row, y) in (y0..y1).enumerate() {
             self.pixels[y * width + x0..y * width + x1]
                 .copy_from_slice(&pixels[row * span..(row + 1) * span]);
+        }
+    }
+
+    /// Copies the pixels of `rect` from a same-sized full-canvas snapshot.
+    /// Ignores the clip.
+    pub fn copy_rect_from(&mut self, rect: Rect, src_pixels: &[[u8; 4]]) {
+        if src_pixels.len() != self.pixels.len() {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.pixel_span(rect);
+        let width = self.width as usize;
+        for y in y0..y1 {
+            let start = y * width + x0;
+            let end = y * width + x1;
+            self.pixels[start..end].copy_from_slice(&src_pixels[start..end]);
         }
     }
 
@@ -452,12 +467,165 @@ impl Canvas {
     pub fn fill_rounded_rect_paint(&mut self, rect: Rect, radius: f32, paint: impl Into<Paint>) {
         match paint.into() {
             Paint::Solid(color) => self.fill_rounded_rect(rect, radius, color),
-            paint => {
+            Paint::Gradient(gradient) => {
                 if rect.is_empty() {
                     return;
                 }
+                let Some((x0, y0, x1, y1)) = self.span(rect) else {
+                    return;
+                };
                 let shape = RoundedRect::new(rect, radius);
-                self.shade_paint(rect, &paint, |x, y| shape.distance(x, y));
+                let r = shape.radius + 1.0;
+                let core = [
+                    Rect::new(rect.x + 1.0, rect.y + r, rect.w - 2.0, rect.h - 2.0 * r),
+                    Rect::new(rect.x + r, rect.y + 1.0, rect.w - 2.0 * r, rect.h - 2.0),
+                ];
+                let clip_x0 = self.clip.x.ceil().max(0.0) as u32;
+                let clip_x1 = (self.clip.right().floor().max(0.0) as u32).min(self.width);
+                let clip_y0 = self.clip.y.ceil().max(0.0) as u32;
+                let clip_y1 = (self.clip.bottom().floor().max(0.0) as u32).min(self.height);
+                let vertical = matches!(
+                    gradient.kind,
+                    GradientKind::Linear { from, to } if (to.x - from.x).abs() < 1e-4
+                );
+                for y in y0..y1 {
+                    let py = y as f32 + 0.5;
+                    let row_color = vertical.then(|| gradient.color_at(0.0, py));
+                    if let Some(c) = row_color {
+                        if c.a == 0 {
+                            continue;
+                        }
+                    }
+                    let row = (y * self.width) as usize;
+                    let (mut solid_start, mut solid_end) = (u32::MAX, 0_u32);
+                    if (clip_y0..clip_y1).contains(&y) {
+                        for cr in core {
+                            if cr.is_empty() || py < cr.y || py >= cr.bottom() {
+                                continue;
+                            }
+                            let start = (cr.x - 0.5).ceil().max(0.0) as u32;
+                            let end = ((cr.right() - 0.5).ceil().max(0.0) as u32).min(self.width);
+                            solid_start = solid_start.min(start);
+                            solid_end = solid_end.max(end);
+                        }
+                        solid_start = solid_start.max(clip_x0).max(x0);
+                        solid_end = solid_end.min(clip_x1).min(x1);
+                    }
+                    for x in x0..x1 {
+                        let px = x as f32 + 0.5;
+                        let color = row_color.unwrap_or_else(|| gradient.color_at(px, py));
+                        if color.a == 0 {
+                            continue;
+                        }
+                        let index = row + x as usize;
+                        if x >= solid_start && x < solid_end {
+                            if color.a == 255 {
+                                self.pixels[index] = color.premultiplied();
+                            } else {
+                                blend(&mut self.pixels[index], color, 255);
+                            }
+                            continue;
+                        }
+                        let coverage = (0.5 - shape.distance(px, py)).clamp(0.0, 1.0)
+                            * self.clip_coverage(px, py);
+                        if coverage > 0.0 {
+                            blend(
+                                &mut self.pixels[index],
+                                color,
+                                (coverage * 255.0 + 0.5) as u8,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn stroke_rounded_rect_inner(&mut self, rect: Rect, radius: f32, width: f32, paint: Paint) {
+        if rect.is_empty() || width <= 0.0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.span(rect) else {
+            return;
+        };
+        let shape = RoundedRect::new(rect, radius);
+        let half = width * 0.5;
+        let inset_side = width + 1.0;
+        let r_pad = shape.radius + width + 1.0;
+        let hole = [
+            Rect::new(
+                rect.x + inset_side,
+                rect.y + r_pad,
+                rect.w - 2.0 * inset_side,
+                rect.h - 2.0 * r_pad,
+            ),
+            Rect::new(
+                rect.x + r_pad,
+                rect.y + inset_side,
+                rect.w - 2.0 * r_pad,
+                rect.h - 2.0 * inset_side,
+            ),
+        ];
+        let (solid_color, gradient) = match &paint {
+            Paint::Solid(c) => (Some(*c), None),
+            Paint::Gradient(g) => (None, Some(*g)),
+        };
+        if solid_color.is_some_and(|c| c.a == 0) {
+            return;
+        }
+        let vertical = gradient.filter(|g| {
+            matches!(
+                g.kind,
+                GradientKind::Linear { from, to } if (to.x - from.x).abs() < 1e-4
+            )
+        });
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let row_color = solid_color.or_else(|| vertical.map(|g| g.color_at(0.0, py)));
+            if row_color.is_some_and(|c| c.a == 0) {
+                continue;
+            }
+            let (mut skip_start, mut skip_end) = (u32::MAX, 0_u32);
+            for hr in hole {
+                if hr.is_empty() || py < hr.y || py >= hr.bottom() {
+                    continue;
+                }
+                let start = (hr.x - 0.5).ceil().max(0.0) as u32;
+                let end = ((hr.right() - 0.5).ceil().max(0.0) as u32).min(self.width);
+                skip_start = skip_start.min(start);
+                skip_end = skip_end.max(end);
+            }
+            skip_start = skip_start.max(x0);
+            skip_end = skip_end.min(x1);
+            let spans = if skip_start < skip_end {
+                [(x0, skip_start), (skip_end, x1)]
+            } else {
+                [(x0, x1), (0, 0)]
+            };
+            let row = (y * self.width) as usize;
+            for (from, to) in spans {
+                for x in from..to {
+                    let px = x as f32 + 0.5;
+                    let d = (shape.distance(px, py) + half).abs() - half;
+                    let coverage = (0.5 - d).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let color = row_color.unwrap_or_else(|| {
+                        gradient.map_or(Color::TRANSPARENT, |g| g.color_at(px, py))
+                    });
+                    if color.a == 0 {
+                        continue;
+                    }
+                    let coverage = coverage * self.clip_coverage(px, py);
+                    if coverage > 0.0 {
+                        blend(
+                            &mut self.pixels[row + x as usize],
+                            color,
+                            (coverage * 255.0 + 0.5) as u8,
+                        );
+                    }
+                }
             }
         }
     }
@@ -471,14 +639,7 @@ impl Canvas {
         width: f32,
         paint: impl Into<Paint>,
     ) {
-        if rect.is_empty() || width <= 0.0 {
-            return;
-        }
-        let shape = RoundedRect::new(rect, radius);
-        let half = width * 0.5;
-        self.shade_paint(rect, &paint.into(), |x, y| {
-            (shape.distance(x, y) + half).abs() - half
-        });
+        self.stroke_rounded_rect_inner(rect, radius, width, paint.into());
     }
 
     /// Circle filled with a solid color or a gradient.
@@ -520,14 +681,7 @@ impl Canvas {
 
     /// Border of `width` pixels drawn inside `rect`.
     pub fn stroke_rounded_rect(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
-        if rect.is_empty() || width <= 0.0 {
-            return;
-        }
-        let shape = RoundedRect::new(rect, radius);
-        let half = width * 0.5;
-        self.shade(rect, color, |x, y| {
-            (shape.distance(x, y) + half).abs() - half
-        });
+        self.stroke_rounded_rect_inner(rect, radius, width, Paint::Solid(color));
     }
 
     pub fn fill_circle(&mut self, center: Point, radius: f32, color: Color) {
@@ -895,5 +1049,39 @@ mod tests {
         assert_eq!(alpha(&canvas, 10, 4), 255);
         assert_eq!(alpha(&canvas, 10, 7), 0);
         assert_eq!(alpha(&canvas, 17, 4), 0);
+    }
+
+    #[test]
+    fn fast_paint_fill_and_stroke_match_reference() {
+        let rect = Rect::new(4.3, 5.7, 72.5, 48.2);
+        let grad = crate::paint::Gradient::new(
+            GradientKind::Linear {
+                from: Point::new(rect.x, rect.y),
+                to: Point::new(rect.x, rect.bottom()),
+            },
+            &[
+                crate::paint::GradientStop::new(0.0, Color::rgba(255, 255, 255, 90)),
+                crate::paint::GradientStop::new(0.35, Color::rgba(255, 255, 255, 18)),
+                crate::paint::GradientStop::new(0.55, Color::rgba(255, 255, 255, 0)),
+            ],
+        );
+        for clip in [
+            Rect::new(0.0, 0.0, 84.0, 62.0),
+            Rect::new(9.5, 11.25, 52.0, 34.5),
+        ] {
+            let mut fast = Canvas::new(84, 62);
+            fast.set_clip(clip);
+            fast.fill_rounded_rect_paint(rect, 14.0, grad);
+            fast.stroke_rounded_rect_paint(rect, 14.0, 1.5, grad);
+
+            let mut reference = Canvas::new(84, 62);
+            reference.set_clip(clip);
+            let shape = RoundedRect::new(rect, 14.0);
+            reference.shade_paint(rect, &Paint::Gradient(grad), |x, y| shape.distance(x, y));
+            reference.shade_paint(rect, &Paint::Gradient(grad), |x, y| {
+                (shape.distance(x, y) + 0.75).abs() - 0.75
+            });
+            assert_eq!(fast.pixels(), reference.pixels(), "clip {clip:?}");
+        }
     }
 }

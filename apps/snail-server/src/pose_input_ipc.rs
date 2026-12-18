@@ -371,6 +371,9 @@ impl PoseInputTrackingSink {
             self.latest_hands_at = None;
             self.hands_clear_pending = false;
             self.slot.invalidate(InvalidationReason::UserAbsent);
+            if let Some(body) = &mut self.body {
+                body.on_absent();
+            }
             return TrackingSubmit::Accepted;
         }
         self.update_controllers_from_packet(latest.packet.controllers);
@@ -498,7 +501,7 @@ impl TrackingSink for PoseInputTrackingSink {
             );
         }
         if let Some(body) = &mut self.body {
-            body.filter_controllers(&mut controllers);
+            body.filter_controllers(&tracking, &mut controllers);
         }
         const HAND_TRACKING_STALE_AFTER: Duration = Duration::from_millis(250);
         let hands_enabled = self
@@ -590,6 +593,18 @@ impl LiveTrackingSink for PoseInputTrackingSink {
 
     fn publish_hand_tracking(&mut self, packet: HandTrackingPacket) {
         PoseInputTrackingSink::publish_hand_tracking(self, packet);
+    }
+
+    fn publish_body_joints(&mut self, packet: &snail_protocol::BodyJointsPacket) {
+        if let Some(body) = &mut self.body {
+            body.on_body_joints(packet, &self.slot);
+        }
+    }
+
+    fn publish_body_skeleton(&mut self, skeleton: &snail_protocol::BodySkeleton) {
+        if let Some(body) = &mut self.body {
+            body.on_body_skeleton(skeleton);
+        }
     }
 }
 

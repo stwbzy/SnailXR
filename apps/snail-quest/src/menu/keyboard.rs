@@ -17,11 +17,14 @@ use super::rocio::{paint_liquid, paint_pool};
 use super::toast::sanitize_latin1;
 use crate::settings::KeyboardLayout;
 
-/// Keyboard quad texture dimensions (top 64 px bar + 480 px key grid).
+/// Keyboard quad texture dimensions (`1408×540` window + bottom `window_chrome` bar).
 pub(crate) const KEYBOARD_WIDTH: u32 = 1440;
-pub(crate) const KEYBOARD_HEIGHT: u32 = 544;
+pub(crate) const KEYBOARD_HEIGHT: u32 = 624;
 pub(crate) const KEYBOARD_ASPECT: f32 = KEYBOARD_WIDTH as f32 / KEYBOARD_HEIGHT as f32;
-pub(crate) const TOP_BAR_HEIGHT: f32 = 64.0;
+pub(super) const WINDOW_RECT: Rect = Rect::new(16.0, 12.0, 1408.0, 540.0);
+pub(crate) const TOP_BAR_HEIGHT: f32 = 88.0;
+pub(super) const CHROME_CX: f32 = 720.0;
+pub(super) const CHROME_Y: f32 = 588.0;
 /// Centered bottom keyboard orb → pill texture dimensions (`448 × 160` px).
 pub(crate) const KEYBOARD_BUBBLE_WIDTH: u32 = 448;
 pub(crate) const KEYBOARD_BUBBLE_HEIGHT: u32 = 160;
@@ -47,8 +50,10 @@ pub(crate) enum KeyboardTopAction {
     ModePc,
     ModeVrc,
     ToggleLayout,
+    ToggleCompact,
     ChatClear,
     ChatSend,
+    Hide,
 }
 
 // Linux evdev key codes (<linux/input-event-codes.h>).
@@ -147,8 +152,12 @@ pub(crate) const MOD_ALTGR: u8 = 1 << 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyKind {
     Normal(u16),
-    StickyModifier { code: u16, mask: u8 },
+    StickyModifier {
+        code: u16,
+        mask: u8,
+    },
     CapsLock,
+    #[allow(dead_code)]
     Hide,
 }
 
@@ -170,6 +179,8 @@ pub(crate) struct KeyboardVisualState {
     pub caps_lock: bool,
     pub mode: KeyboardMode,
     pub layout: KeyboardLayout,
+    pub full_layout: bool,
+    pub glass_blur: bool,
     pub language: Language,
     pub chat_buffer: String,
     pub hovered_top: [Option<KeyboardTopAction>; 2],
@@ -181,6 +192,7 @@ pub(crate) struct KeyboardBubbleVisualState {
     pub hovered: bool,
     pub morph_step: u8,
     pub language: Language,
+    pub glass_blur: bool,
 }
 
 /// Outcome of one XR frame of one hand's interaction with the virtual keyboard.
@@ -190,6 +202,7 @@ pub(crate) struct KeyboardFrameOutput {
     pub events: Vec<(u16, bool)>,
     pub hide_requested: bool,
     pub key_pressed_haptic: bool,
+    pub key_hovered_haptic: bool,
     pub top_action: Option<KeyboardTopAction>,
     pub chatbox_send: Option<String>,
     pub chatbox_typing: Option<bool>,
@@ -244,23 +257,150 @@ const fn modifier(width_units: f32, label: &'static str, code: u16, mask: u8) ->
     }
 }
 
-/// Builds the 6-row full US QWERTY + F1–F12 + navigation layout in pixel space.
+/// Builds the active virtual keyboard layout (`false` = compact 5-row default, `true` = full F1–F12 + nav).
 pub(crate) fn build_layout() -> Vec<KeySpec> {
+    build_layout_for(false)
+}
+
+/// Builds either the 5-row Compact layout or 6-row Full (F1–F12 + Nav) layout in pixel space.
+pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
+    if !full {
+        let rows: [&[RowEntry]; 5] = [
+            // Row 0: Numbers + Backspace (15.0u)
+            &[
+                key(1.0, "`", "~", KEY_GRAVE),
+                key(1.0, "1", "!", KEY_1),
+                key(1.0, "2", "@", KEY_2),
+                key(1.0, "3", "#", KEY_3),
+                key(1.0, "4", "$", KEY_4),
+                key(1.0, "5", "%", KEY_5),
+                key(1.0, "6", "^", KEY_6),
+                key(1.0, "7", "&", KEY_7),
+                key(1.0, "8", "*", KEY_8),
+                key(1.0, "9", "(", KEY_9),
+                key(1.0, "0", ")", KEY_0),
+                key(1.0, "-", "_", KEY_MINUS),
+                key(1.0, "=", "+", KEY_EQUAL),
+                key(2.0, "Bksp", "Bksp", KEY_BACKSPACE),
+            ],
+            // Row 1: QWERTY (15.0u)
+            &[
+                key(1.5, "Tab", "Tab", KEY_TAB),
+                letter("q", "Q", KEY_Q),
+                letter("w", "W", KEY_W),
+                letter("e", "E", KEY_E),
+                letter("r", "R", KEY_R),
+                letter("t", "T", KEY_T),
+                letter("y", "Y", KEY_Y),
+                letter("u", "U", KEY_U),
+                letter("i", "I", KEY_I),
+                letter("o", "O", KEY_O),
+                letter("p", "P", KEY_P),
+                key(1.0, "[", "{", KEY_LEFTBRACE),
+                key(1.0, "]", "}", KEY_RIGHTBRACE),
+                key(1.5, "\\", "|", KEY_BACKSLASH),
+            ],
+            // Row 2: Home row (15.0u)
+            &[
+                RowEntry {
+                    width_units: 1.75,
+                    label: "Caps",
+                    shifted: "Caps",
+                    is_letter: false,
+                    kind: Some(KeyKind::CapsLock),
+                },
+                letter("a", "A", KEY_A),
+                letter("s", "S", KEY_S),
+                letter("d", "D", KEY_D),
+                letter("f", "F", KEY_F),
+                letter("g", "G", KEY_G),
+                letter("h", "H", KEY_H),
+                letter("j", "J", KEY_J),
+                letter("k", "K", KEY_K),
+                letter("l", "L", KEY_L),
+                key(1.0, ";", ":", KEY_SEMICOLON),
+                key(1.0, "'", "\"", KEY_APOSTROPHE),
+                key(2.25, "Enter", "Enter", KEY_ENTER),
+            ],
+            // Row 3: Shift row (15.0u)
+            &[
+                modifier(2.25, "Shift", KEY_LEFTSHIFT, MOD_SHIFT),
+                letter("z", "Z", KEY_Z),
+                letter("x", "X", KEY_X),
+                letter("c", "C", KEY_C),
+                letter("v", "V", KEY_V),
+                letter("b", "B", KEY_B),
+                letter("n", "N", KEY_N),
+                letter("m", "M", KEY_M),
+                key(1.0, ",", "<", KEY_COMMA),
+                key(1.0, ".", ">", KEY_DOT),
+                key(1.0, "/", "?", KEY_SLASH),
+                modifier(2.75, "Shift", KEY_RIGHTSHIFT, MOD_SHIFT),
+            ],
+            // Row 4: Modifiers + Space + < > + Esc (15.0u)
+            &[
+                modifier(1.25, "Ctrl", KEY_LEFTCTRL, MOD_CTRL),
+                modifier(1.25, "Win", KEY_LEFTMETA, MOD_META),
+                modifier(1.25, "Alt", KEY_LEFTALT, MOD_ALT),
+                key(6.25, "Space", "Space", KEY_SPACE),
+                modifier(1.25, "Alt", KEY_RIGHTALT, MOD_ALT),
+                modifier(1.25, "Ctrl", KEY_RIGHTCTRL, MOD_CTRL),
+                key(1.25, "<", ">", KEY_102ND),
+                key(1.25, "Esc", "Esc", KEY_ESC),
+            ],
+        ];
+
+        let pad_x = 18.0_f32;
+        let pad_top = 12.0_f32;
+        let key_gap = 8.0_f32;
+        let total_units = 15.0_f32;
+        let inner_w = WINDOW_RECT.w - pad_x * 2.0;
+        let inner_h = WINDOW_RECT.bottom() - 16.0 - (TOP_BAR_HEIGHT + pad_top);
+        let unit_w = inner_w / total_units;
+        let row_h = (inner_h - key_gap * 4.0) / 5.0;
+
+        let mut specs = Vec::with_capacity(64);
+        for (row_idx, row) in rows.iter().enumerate() {
+            let y = TOP_BAR_HEIGHT + pad_top + row_idx as f32 * (row_h + key_gap);
+            let mut x = WINDOW_RECT.x + pad_x;
+            for entry in *row {
+                let span = entry.width_units * unit_w;
+                if let Some(kind) = entry.kind {
+                    let rect = Rect::new(
+                        (x + key_gap * 0.5).round(),
+                        y.round(),
+                        (span - key_gap).max(8.0).round(),
+                        row_h.round(),
+                    );
+                    specs.push(KeySpec {
+                        rect,
+                        label: entry.label,
+                        shifted_label: entry.shifted,
+                        is_letter: entry.is_letter,
+                        kind,
+                    });
+                }
+                x += span;
+            }
+        }
+        return specs;
+    }
+
     let rows: [&[RowEntry]; 6] = [
-        // Row 0: Function keys + PrtSc / Ins / Del / Hide (total 18.5u)
+        // Row 0: Function keys + Prt / Ins / Del (total 18.5u)
         &[
-            key(1.15, "Esc", "Esc", KEY_ESC),
-            gap(0.35),
+            key(1.5, "Esc", "Esc", KEY_ESC),
+            gap(0.5),
             key(1.0, "F1", "F1", KEY_F1),
             key(1.0, "F2", "F2", KEY_F2),
             key(1.0, "F3", "F3", KEY_F3),
             key(1.0, "F4", "F4", KEY_F4),
-            gap(0.25),
+            gap(0.5),
             key(1.0, "F5", "F5", KEY_F5),
             key(1.0, "F6", "F6", KEY_F6),
             key(1.0, "F7", "F7", KEY_F7),
             key(1.0, "F8", "F8", KEY_F8),
-            gap(0.25),
+            gap(0.5),
             key(1.0, "F9", "F9", KEY_F9),
             key(1.0, "F10", "F10", KEY_F10),
             key(1.0, "F11", "F11", KEY_F11),
@@ -268,15 +408,9 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
             gap(0.5),
             key(1.0, "Prt", "Prt", KEY_SYSRQ),
             key(1.0, "Ins", "Ins", KEY_INSERT),
-            RowEntry {
-                width_units: 1.0,
-                label: "Hide",
-                shifted: "Hide",
-                is_letter: false,
-                kind: Some(KeyKind::Hide),
-            },
+            key(1.0, "Del", "Del", KEY_DELETE),
         ],
-        // Row 1: Number row + Home / PgUp / Del (total 18.5u)
+        // Row 1: Number row + Del / Home / PgUp (total 18.5u)
         &[
             key(1.0, "`", "~", KEY_GRAVE),
             key(1.0, "1", "!", KEY_1),
@@ -378,18 +512,31 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
     ];
 
     let pad_x = 18.0_f32;
-    let pad_y = 14.0_f32;
-    let key_gap = 7.0_f32;
+    let pad_top = 12.0_f32;
+    let key_gap = 8.0_f32;
+    let fn_row_h = 52.0_f32;
+    let fn_gap = 10.0_f32;
     let total_units = 18.5_f32;
-    let inner_w = KEYBOARD_WIDTH as f32 - pad_x * 2.0;
-    let inner_h = KEYBOARD_HEIGHT as f32 - TOP_BAR_HEIGHT - pad_y * 2.0;
+    let inner_w = WINDOW_RECT.w - pad_x * 2.0;
+    let total_h = WINDOW_RECT.bottom() - 16.0 - (TOP_BAR_HEIGHT + pad_top);
     let unit_w = inner_w / total_units;
-    let row_h = (inner_h - key_gap * 5.0) / 6.0;
+    let main_row_h = (total_h - fn_row_h - fn_gap - key_gap * 4.0) / 5.0;
 
     let mut specs = Vec::with_capacity(90);
     for (row_idx, row) in rows.iter().enumerate() {
-        let y = TOP_BAR_HEIGHT + pad_y + row_idx as f32 * (row_h + key_gap);
-        let mut x = pad_x;
+        let (y, h) = if row_idx == 0 {
+            (TOP_BAR_HEIGHT + pad_top, fn_row_h)
+        } else {
+            (
+                TOP_BAR_HEIGHT
+                    + pad_top
+                    + fn_row_h
+                    + fn_gap
+                    + (row_idx - 1) as f32 * (main_row_h + key_gap),
+                main_row_h,
+            )
+        };
+        let mut x = WINDOW_RECT.x + pad_x;
         for entry in *row {
             let span = entry.width_units * unit_w;
             if let Some(kind) = entry.kind {
@@ -397,7 +544,7 @@ pub(crate) fn build_layout() -> Vec<KeySpec> {
                     (x + key_gap * 0.5).round(),
                     y.round(),
                     (span - key_gap).max(8.0).round(),
-                    row_h.round(),
+                    h.round(),
                 );
                 specs.push(KeySpec {
                     rect,
@@ -423,28 +570,36 @@ struct HandKeys {
     prev_trigger: bool,
 }
 
-fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopAction)> {
+pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopAction)> {
+    let close_rect = snail_ui::vision::window_chrome_geometry(CHROME_CX, CHROME_Y, false)
+        .1
+        .inset(-8.0);
     let mut out = vec![
         (
-            Rect::new(18.0, 12.0, 134.0, 44.0),
+            Rect::new(38.0, 30.0, 142.0, 40.0),
             KeyboardTopAction::ModePc,
         ),
         (
-            Rect::new(160.0, 12.0, 140.0, 44.0),
+            Rect::new(184.0, 30.0, 142.0, 40.0),
             KeyboardTopAction::ModeVrc,
         ),
         (
-            Rect::new(312.0, 12.0, 82.0, 44.0),
+            Rect::new(1144.0, 29.0, 88.0, 42.0),
             KeyboardTopAction::ToggleLayout,
         ),
+        (
+            Rect::new(1240.0, 29.0, 166.0, 42.0),
+            KeyboardTopAction::ToggleCompact,
+        ),
+        (close_rect, KeyboardTopAction::Hide),
     ];
     if mode == KeyboardMode::VrcChat {
         out.push((
-            Rect::new(1176.0, 12.0, 114.0, 44.0),
+            Rect::new(920.0, 29.0, 102.0, 42.0),
             KeyboardTopAction::ChatClear,
         ));
         out.push((
-            Rect::new(1298.0, 12.0, 124.0, 44.0),
+            Rect::new(1030.0, 29.0, 106.0, 42.0),
             KeyboardTopAction::ChatSend,
         ));
     }
@@ -525,7 +680,7 @@ fn compose(accent: &str, letter: &str) -> Option<&'static str> {
     LETTERS.find(first).map(|index| accented[index])
 }
 
-fn localized_labels(
+pub(super) fn localized_labels(
     spec: &KeySpec,
     layout: KeyboardLayout,
     shift_active: bool,
@@ -668,6 +823,8 @@ pub(crate) struct KeyboardState {
     caps_lock: bool,
     mode: KeyboardMode,
     layout_lang: KeyboardLayout,
+    full_layout: bool,
+    glass_blur: bool,
     ui_language: Language,
     chat_buffer: String,
     /// Accent typed in VRC Chat mode, waiting for its letter.
@@ -684,7 +841,7 @@ impl Default for KeyboardState {
 impl KeyboardState {
     pub(crate) fn new() -> Self {
         Self {
-            layout: build_layout(),
+            layout: build_layout_for(false),
             hands: [HandKeys::default(); 2],
             held_count: HeldCounts::default(),
             latched_mod_codes: [None; 4],
@@ -692,6 +849,8 @@ impl KeyboardState {
             caps_lock: false,
             mode: KeyboardMode::Pc,
             layout_lang: KeyboardLayout::En,
+            full_layout: false,
+            glass_blur: false,
             ui_language: Language::English,
             chat_buffer: String::new(),
             chat_dead: None,
@@ -709,6 +868,10 @@ impl KeyboardState {
 
     pub(crate) fn set_ui_language(&mut self, language: Language) {
         self.ui_language = language;
+    }
+
+    pub(crate) fn set_glass_blur(&mut self, glass_blur: bool) {
+        self.glass_blur = glass_blur;
     }
 
     pub(crate) fn mode(&self) -> KeyboardMode {
@@ -735,6 +898,8 @@ impl KeyboardState {
             caps_lock: self.caps_lock,
             mode: self.mode,
             layout: self.layout_lang,
+            full_layout: self.full_layout,
+            glass_blur: self.glass_blur,
             language: self.ui_language,
             chat_buffer: self.chat_buffer.clone(),
             hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
@@ -745,9 +910,24 @@ impl KeyboardState {
         self.layout_lang != KeyboardLayout::En && self.latched_mod_codes[2] == Some(KEY_RIGHTALT)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn hit_test(&self, pixel: [f32; 2]) -> Option<usize> {
         let pt = Point::new(pixel[0], pixel[1]);
         self.layout.iter().position(|k| k.rect.contains(pt))
+    }
+
+    /// Key hit test with 3 px edge hysteresis across inter-key gaps so sweeping
+    /// a laser smoothly from key A to key B does not flicker `None` in the gap.
+    pub(crate) fn hit_test_hover(&self, pixel: [f32; 2]) -> Option<usize> {
+        let pt = Point::new(pixel[0], pixel[1]);
+        self.layout
+            .iter()
+            .position(|k| k.rect.contains(pt))
+            .or_else(|| {
+                self.layout
+                    .iter()
+                    .position(|k| k.rect.inset(-3.0).contains(pt))
+            })
     }
 
     fn any_normal_key_held(&self) -> bool {
@@ -799,10 +979,14 @@ impl KeyboardState {
         if hand >= self.hands.len() {
             return out;
         }
-        let hovered = pixel.and_then(|p| self.hit_test(p));
+        let prev_hovered = self.hands[hand].hovered;
+        let prev_hovered_top = self.hands[hand].hovered_top;
+        let hovered = pixel.and_then(|p| self.hit_test_hover(p));
         let hovered_top = pixel.and_then(|p| top_bar_hit_test(p, self.mode));
         self.hands[hand].hovered = hovered;
         self.hands[hand].hovered_top = hovered_top;
+        out.key_hovered_haptic = (hovered.is_some() && hovered != prev_hovered)
+            || (hovered_top.is_some() && hovered_top != prev_hovered_top);
 
         let rising = trigger && !self.hands[hand].prev_trigger;
         let falling = !trigger && self.hands[hand].prev_trigger;
@@ -842,6 +1026,17 @@ impl KeyboardState {
                     KeyboardTopAction::ToggleLayout => {
                         self.chat_dead = None;
                         self.layout_lang = self.layout_lang.toggled();
+                    }
+                    KeyboardTopAction::ToggleCompact => {
+                        out.events
+                            .extend(self.release_all_keys_keeping_trigger(hand));
+                        self.full_layout = !self.full_layout;
+                        self.layout = build_layout_for(self.full_layout);
+                        self.hands[0].hovered = None;
+                        self.hands[1].hovered = None;
+                    }
+                    KeyboardTopAction::Hide => {
+                        out.hide_requested = true;
                     }
                     KeyboardTopAction::ChatClear => {
                         self.chat_dead = None;
@@ -1065,7 +1260,7 @@ impl KeyboardState {
     }
 }
 
-fn is_typing_island(kind: KeyKind, is_letter: bool) -> bool {
+pub(super) fn is_typing_island(kind: KeyKind, is_letter: bool) -> bool {
     if is_letter {
         return true;
     }
@@ -1101,13 +1296,44 @@ fn is_typing_island(kind: KeyKind, is_letter: bool) -> bool {
     )
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct KeyboardBaseCacheKey {
+    modifiers: u8,
+    caps_lock: bool,
+    mode: KeyboardMode,
+    layout: KeyboardLayout,
+    full_layout: bool,
+    glass_blur: bool,
+    language: Language,
+    chat_buffer: String,
+}
+
+impl From<&KeyboardVisualState> for KeyboardBaseCacheKey {
+    fn from(s: &KeyboardVisualState) -> Self {
+        Self {
+            modifiers: s.modifiers,
+            caps_lock: s.caps_lock,
+            mode: s.mode,
+            layout: s.layout,
+            full_layout: s.full_layout,
+            glass_blur: s.glass_blur,
+            language: s.language,
+            chat_buffer: s.chat_buffer.clone(),
+        }
+    }
+}
+
 /// Renders the virtual keyboard canvas on the menu background thread.
 pub(crate) struct KeyboardPainter {
     canvas: Canvas,
     fonts: Fonts,
     appearance: Appearance,
     theme: Theme,
-    layout: Vec<KeySpec>,
+    compact_layout: Vec<KeySpec>,
+    full_layout: Vec<KeySpec>,
+    base_key: Option<KeyboardBaseCacheKey>,
+    base_pixels: Vec<[u8; 4]>,
+    last_state: Option<KeyboardVisualState>,
 }
 
 impl KeyboardPainter {
@@ -1117,11 +1343,197 @@ impl KeyboardPainter {
             fonts: Fonts::with_set(appearance.font_category().set())?,
             appearance,
             theme: appearance.theme(),
-            layout: build_layout(),
+            compact_layout: build_layout_for(false),
+            full_layout: build_layout_for(true),
+            base_key: None,
+            base_pixels: Vec::new(),
+            last_state: None,
         })
     }
 
     pub(crate) fn paint(&mut self, state: KeyboardVisualState) -> &Canvas {
+        let active_layout = if state.full_layout {
+            &self.full_layout
+        } else {
+            &self.compact_layout
+        };
+        if super::vision_keyboard::ENABLED {
+            let key = KeyboardBaseCacheKey::from(&state);
+            if self.base_key.as_ref() == Some(&key)
+                && self.base_pixels.len() == self.canvas.pixels().len()
+            {
+                if let Some(prev) = &self.last_state {
+                    // Dirty-rect keycap repaint: only restore & repaint changed keys/top buttons.
+                    let mut dirty_keys = [None; 8];
+                    let mut dk_len = 0;
+                    for candidate in [
+                        prev.hovered[0],
+                        prev.hovered[1],
+                        prev.pressed[0],
+                        prev.pressed[1],
+                        state.hovered[0],
+                        state.hovered[1],
+                        state.pressed[0],
+                        state.pressed[1],
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if candidate < active_layout.len()
+                            && !dirty_keys[..dk_len].contains(&Some(candidate))
+                        {
+                            dirty_keys[dk_len] = Some(candidate);
+                            dk_len += 1;
+                        }
+                    }
+                    for &idx in dirty_keys[..dk_len].iter().flatten() {
+                        let was_h = prev.hovered.contains(&Some(idx));
+                        let was_p = prev.pressed.contains(&Some(idx));
+                        let now_h = state.hovered.contains(&Some(idx));
+                        let now_p = state.pressed.contains(&Some(idx));
+                        if (was_h, was_p) == (now_h, now_p) {
+                            continue;
+                        }
+                        let damage = active_layout[idx].rect.inset(-3.0);
+                        self.canvas.copy_rect_from(damage, &self.base_pixels);
+                        if now_h || now_p {
+                            let old_clip = self.canvas.set_clip(damage);
+                            super::vision_keyboard::paint_key(
+                                &mut self.canvas,
+                                &mut self.fonts,
+                                &active_layout[idx],
+                                idx,
+                                &state,
+                            );
+                            self.canvas.set_clip(old_clip);
+                        }
+                    }
+
+                    let mut dirty_top = [None; 4];
+                    let mut dt_len = 0;
+                    for candidate in [
+                        prev.hovered_top[0],
+                        prev.hovered_top[1],
+                        state.hovered_top[0],
+                        state.hovered_top[1],
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !dirty_top[..dt_len].contains(&Some(candidate)) {
+                            dirty_top[dt_len] = Some(candidate);
+                            dt_len += 1;
+                        }
+                    }
+                    if dt_len > 0 {
+                        let buttons = top_bar_buttons(state.mode);
+                        for &action in dirty_top[..dt_len].iter().flatten() {
+                            let was_h = prev.hovered_top.contains(&Some(action));
+                            let now_h = state.hovered_top.contains(&Some(action));
+                            if was_h == now_h {
+                                continue;
+                            }
+                            let Some((rect, _)) = buttons.iter().find(|(_, a)| *a == action) else {
+                                continue;
+                            };
+                            let damage = if action == KeyboardTopAction::Hide {
+                                super::vision_keyboard::chrome_dirty_rect()
+                            } else {
+                                rect.inset(-3.0)
+                            };
+                            self.canvas.copy_rect_from(damage, &self.base_pixels);
+                            if now_h {
+                                let old_clip = self.canvas.set_clip(damage);
+                                super::vision_keyboard::paint_top_button(
+                                    &mut self.canvas,
+                                    &mut self.fonts,
+                                    &state,
+                                    *rect,
+                                    action,
+                                );
+                                self.canvas.set_clip(old_clip);
+                            }
+                        }
+                    }
+                    self.last_state = Some(state);
+                    return &self.canvas;
+                }
+            }
+
+            // Neutral base pass cached for instant subsequent hover transitions.
+            let base_state = KeyboardVisualState {
+                hovered: [None, None],
+                pressed: [None, None],
+                hovered_top: [None, None],
+                ..state.clone()
+            };
+            super::vision_keyboard::paint_keyboard(
+                &mut self.canvas,
+                &mut self.fonts,
+                active_layout,
+                &base_state,
+            );
+            self.base_pixels.clear();
+            self.base_pixels.extend_from_slice(self.canvas.pixels());
+            self.base_key = Some(key);
+
+            // Overlay active hover/press states on top of base snapshot.
+            let mut active_keys = [None; 4];
+            let mut ak_len = 0;
+            for idx in [
+                state.hovered[0],
+                state.hovered[1],
+                state.pressed[0],
+                state.pressed[1],
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if idx < active_layout.len() && !active_keys[..ak_len].contains(&Some(idx)) {
+                    active_keys[ak_len] = Some(idx);
+                    ak_len += 1;
+                }
+            }
+            for &idx in active_keys[..ak_len].iter().flatten() {
+                let damage = active_layout[idx].rect.inset(-3.0);
+                let old_clip = self.canvas.set_clip(damage);
+                super::vision_keyboard::paint_key(
+                    &mut self.canvas,
+                    &mut self.fonts,
+                    &active_layout[idx],
+                    idx,
+                    &state,
+                );
+                self.canvas.set_clip(old_clip);
+            }
+            let buttons = top_bar_buttons(state.mode);
+            let mut painted_top = [None; 2];
+            for (i, action) in state.hovered_top.into_iter().enumerate() {
+                let Some(action) = action else { continue };
+                if i > 0 && painted_top[0] == Some(action) {
+                    continue;
+                }
+                painted_top[i] = Some(action);
+                if let Some((rect, _)) = buttons.iter().find(|(_, a)| *a == action) {
+                    let damage = if action == KeyboardTopAction::Hide {
+                        super::vision_keyboard::chrome_dirty_rect()
+                    } else {
+                        rect.inset(-3.0)
+                    };
+                    let old_clip = self.canvas.set_clip(damage);
+                    super::vision_keyboard::paint_top_button(
+                        &mut self.canvas,
+                        &mut self.fonts,
+                        &state,
+                        *rect,
+                        action,
+                    );
+                    self.canvas.set_clip(old_clip);
+                }
+            }
+            self.last_state = Some(state);
+            return &self.canvas;
+        }
         self.canvas.clear(Color::TRANSPARENT);
         let bounds = self.canvas.bounds();
         self.canvas
@@ -1169,7 +1581,10 @@ impl KeyboardPainter {
                         self.theme.text_dim
                     }
                 }
-                KeyboardTopAction::ToggleLayout | KeyboardTopAction::ChatClear => {
+                KeyboardTopAction::ToggleLayout
+                | KeyboardTopAction::ToggleCompact
+                | KeyboardTopAction::ChatClear
+                | KeyboardTopAction::Hide => {
                     paint_pool(&mut self.canvas, &self.theme, rect, 16.0);
                     if hovered {
                         self.canvas
@@ -1214,6 +1629,8 @@ impl KeyboardPainter {
                     KeyboardLayout::Es => "ES",
                     KeyboardLayout::Latam => "LATAM",
                 },
+                KeyboardTopAction::ToggleCompact => "F1-F12",
+                KeyboardTopAction::Hide => "",
                 KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
                 KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
             };
@@ -1278,7 +1695,7 @@ impl KeyboardPainter {
         let shift_active = state.modifiers & MOD_SHIFT != 0;
         let letters_upper = shift_active ^ state.caps_lock;
 
-        for (idx, spec) in self.layout.iter().enumerate() {
+        for (idx, spec) in active_layout.iter().enumerate() {
             let is_pressed = state.pressed.contains(&Some(idx));
             let is_hovered = state.hovered.contains(&Some(idx));
             let is_latched = match spec.kind {
@@ -1417,6 +1834,10 @@ impl KeyboardBubblePainter {
     }
 
     pub(crate) fn paint(&mut self, fonts: &mut Fonts, state: KeyboardBubbleVisualState) -> &Canvas {
+        if super::vision_keyboard::ENABLED {
+            super::vision_keyboard::paint_bubble(&mut self.canvas, fonts, state);
+            return &self.canvas;
+        }
         self.canvas.clear(Color::TRANSPARENT);
         let theme = self.appearance.theme();
         let liquid = self.appearance.liquid();
@@ -1484,39 +1905,44 @@ mod tests {
 
     #[test]
     fn layout_keys_fit_canvas_never_overlap_and_are_all_allowed() {
-        let layout = build_layout();
-        assert!(layout.len() >= 75, "expected full US QWERTY + F-keys + nav");
-        let canvas = Rect::new(0.0, 0.0, KEYBOARD_WIDTH as f32, KEYBOARD_HEIGHT as f32);
-        for (i, a) in layout.iter().enumerate() {
+        for (full, min_keys) in [(false, 60_usize), (true, 75_usize)] {
+            let layout = build_layout_for(full);
             assert!(
-                a.rect.x >= canvas.x && a.rect.right() <= canvas.right(),
-                "{a:?}"
+                layout.len() >= min_keys,
+                "layout full={full} expected >= {min_keys} keys, got {}",
+                layout.len()
             );
-            assert!(
-                a.rect.y >= canvas.y && a.rect.bottom() <= canvas.bottom(),
-                "{a:?}"
-            );
-            assert!(a.rect.w > 0.0 && a.rect.h > 0.0);
-            match a.kind {
-                KeyKind::Normal(code) | KeyKind::StickyModifier { code, .. } => {
+            for (i, a) in layout.iter().enumerate() {
+                assert!(
+                    a.rect.x >= WINDOW_RECT.x && a.rect.right() <= WINDOW_RECT.right(),
+                    "full={full}: {a:?}"
+                );
+                assert!(
+                    a.rect.y >= TOP_BAR_HEIGHT && a.rect.bottom() <= WINDOW_RECT.bottom(),
+                    "full={full}: {a:?}"
+                );
+                assert!(a.rect.w > 0.0 && a.rect.h > 0.0);
+                match a.kind {
+                    KeyKind::Normal(code) | KeyKind::StickyModifier { code, .. } => {
+                        assert!(
+                            snail_protocol::keyboard_v1_key_allowed(code),
+                            "key {} ({code}) must be allowed by KEYBOARD_V1",
+                            a.label
+                        );
+                    }
+                    KeyKind::CapsLock => {
+                        assert!(snail_protocol::keyboard_v1_key_allowed(KEY_CAPSLOCK));
+                    }
+                    KeyKind::Hide => {}
+                }
+                for b in &layout[i + 1..] {
                     assert!(
-                        snail_protocol::keyboard_v1_key_allowed(code),
-                        "key {} ({code}) must be allowed by KEYBOARD_V1",
-                        a.label
+                        a.rect.intersect(b.rect).is_empty(),
+                        "keys {} and {} overlap",
+                        a.label,
+                        b.label
                     );
                 }
-                KeyKind::CapsLock => {
-                    assert!(snail_protocol::keyboard_v1_key_allowed(KEY_CAPSLOCK));
-                }
-                KeyKind::Hide => {}
-            }
-            for b in &layout[i + 1..] {
-                assert!(
-                    a.rect.intersect(b.rect).is_empty(),
-                    "keys {} and {} overlap",
-                    a.label,
-                    b.label
-                );
             }
         }
     }
@@ -1612,7 +2038,13 @@ mod tests {
         });
         let a_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
         let b_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_B)));
-        let hide_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Hide));
+        let hide_c = top_bar_buttons(KeyboardMode::Pc)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::Hide)
+            .unwrap()
+            .0
+            .center();
+        let hide_pt = [hide_c.x, hide_c.y];
 
         kb.update(1, Some(ctrl_pt), true);
         kb.update(1, Some(ctrl_pt), false);
@@ -1629,6 +2061,22 @@ mod tests {
         let hide = kb.update(1, Some(hide_pt), true);
         assert!(hide.hide_requested);
         assert!(hide.events.is_empty());
+
+        // ToggleCompact switches cleanly between Compact and Full layouts.
+        let toggle_c = top_bar_buttons(KeyboardMode::Pc)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ToggleCompact)
+            .unwrap()
+            .0
+            .center();
+        assert!(!kb.visual_state().full_layout);
+        kb.update(0, Some([toggle_c.x, toggle_c.y]), true);
+        kb.update(0, Some([toggle_c.x, toggle_c.y]), false);
+        assert!(kb.visual_state().full_layout);
+        assert!(kb
+            .layout
+            .iter()
+            .any(|k| matches!(k.kind, KeyKind::Normal(KEY_F1))));
     }
 
     #[test]
@@ -1799,6 +2247,7 @@ mod tests {
                     hovered: false,
                     morph_step: 0,
                     language: Language::English,
+                    glass_blur: false,
                 },
             ));
             let h_pill_en = snail_ui::canvas_hash(bp.paint(
@@ -1807,6 +2256,7 @@ mod tests {
                     hovered: true,
                     morph_step: KEYBOARD_BUBBLE_MORPH_STEPS,
                     language: Language::English,
+                    glass_blur: false,
                 },
             ));
             let h_pill_es = snail_ui::canvas_hash(bp.paint(
@@ -1815,6 +2265,7 @@ mod tests {
                     hovered: true,
                     morph_step: KEYBOARD_BUBBLE_MORPH_STEPS,
                     language: Language::Spanish,
+                    glass_blur: false,
                 },
             ));
             assert_ne!(h_orb, h_pill_en, "{appearance:?} hover morph must repaint");
@@ -1827,9 +2278,11 @@ mod tests {
             );
             idle_hashes.push(h_orb);
         }
-        for i in 0..idle_hashes.len() {
-            for j in (i + 1)..idle_hashes.len() {
-                assert_ne!(idle_hashes[i], idle_hashes[j]);
+        if !crate::menu::vision_keyboard::ENABLED {
+            for i in 0..idle_hashes.len() {
+                for j in (i + 1)..idle_hashes.len() {
+                    assert_ne!(idle_hashes[i], idle_hashes[j]);
+                }
             }
         }
     }
@@ -1909,9 +2362,11 @@ mod tests {
             assert_ne!(pc_hash, vrc_hash);
             hashes.push(vrc_hash);
         }
-        for i in 0..hashes.len() {
-            for j in (i + 1)..hashes.len() {
-                assert_ne!(hashes[i], hashes[j]);
+        if !crate::menu::vision_keyboard::ENABLED {
+            for i in 0..hashes.len() {
+                for j in (i + 1)..hashes.len() {
+                    assert_ne!(hashes[i], hashes[j]);
+                }
             }
         }
     }
@@ -1986,5 +2441,36 @@ mod tests {
         assert_eq!(down.events, vec![(KEY_A, true)]);
         let up = kb.update(0, Some(a_pt), false);
         assert_eq!(up.events, vec![(KEY_A, false)]);
+    }
+
+    #[test]
+    fn keyboard_hover_haptics_fire_on_key_change_and_not_while_resting() {
+        let mut kb = KeyboardState::new();
+        let a_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let s_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_S)));
+
+        let first = kb.update(0, Some(a_pt), false);
+        assert!(
+            first.key_hovered_haptic,
+            "entering first key emits hover haptic"
+        );
+
+        let resting = kb.update(0, Some(a_pt), false);
+        assert!(
+            !resting.key_hovered_haptic,
+            "resting on same key must not re-fire"
+        );
+
+        let next = kb.update(0, Some(s_pt), false);
+        assert!(
+            next.key_hovered_haptic,
+            "moving to another key emits hover haptic"
+        );
+
+        let exit = kb.update(0, None, false);
+        assert!(
+            !exit.key_hovered_haptic,
+            "leaving keyboard must not fire hover haptic"
+        );
     }
 }

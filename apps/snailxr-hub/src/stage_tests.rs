@@ -132,7 +132,7 @@ fn the_first_steps_are_one_button_each() {
 
 #[test]
 fn steam_games_come_back_with_a_button() {
-    let mut desk = Desk::new(Design::Rocio, Page::Pc, samples::waiting());
+    let mut desk = Desk::new(Design::Vision, Page::Pc, samples::waiting());
     assert!(desk.stage.place("register").is_none());
     let report = desk.model.report.as_mut().unwrap();
     for check in report.checks.iter_mut().filter(|c| c.id == "openvr") {
@@ -166,8 +166,8 @@ fn every_drop_opens_its_page_with_the_mouse_and_the_keyboard() {
 }
 
 #[test]
-fn the_three_ssw_modes_are_chosen_on_their_drops() {
-    let mut desk = Desk::new(Design::Rocio, Page::Options, samples::playing(70.0, 2.0));
+fn the_three_ssw_modes_are_chosen_and_shown() {
+    let mut desk = Desk::new(Design::Vision, Page::Options, samples::playing(70.0, 2.0));
     assert_eq!(desk.model.ssw(), Some(Ssw::Auto));
     assert_eq!(desk.click_at("ssw", 0.5), set("ssw_mode", "locked-half"));
     assert_eq!(desk.model.ssw(), Some(Ssw::Half), "shown at once");
@@ -175,42 +175,7 @@ fn the_three_ssw_modes_are_chosen_on_their_drops() {
     assert_eq!(desk.click_at("ssw", 0.9), set("ssw_mode", "auto"));
     assert!(desk.click_at("ssw", 0.9).is_empty(), "already chosen");
     let words = desk.look().words().join(" | ");
-    for text in ["70 y 2 repetidos", "36 y 36 generados", "70 y 2 generados"] {
-        assert!(words.contains(text), "{text} in {words}");
-    }
-}
-
-#[test]
-fn in_perla_the_drops_show_the_chosen_mode_with_its_numbers() {
-    // Nothing to count: an example, and it says so.
-    for status in [samples::waiting(), samples::status("stopped")] {
-        let mut desk = Desk::new(Design::Perla, Page::Options, status);
-        for (at, expected) in [
-            (0.5, ["36", "del juego", "36", "de SSW"]),
-            (0.1, ["70", "del juego", "2", "repetidos"]),
-            (0.9, ["70", "del juego", "2", "de SSW"]),
-        ] {
-            desk.click_at("ssw", at);
-            let words = desk.look().words();
-            assert!(words.ends_with(&expected.map(str::to_owned)), "{words:?}");
-            assert!(words.contains(&"Ejemplo a 72 Hz".to_owned()), "{words:?}");
-        }
-        desk.click(nav_name(Page::State));
-        assert!(!desk.look().words().contains(&"de SSW".to_owned()));
-    }
-    // In a game, what is counted, with the drop of the mode there even if it makes nothing.
-    let mut desk = Desk::new(Design::Perla, Page::Options, samples::playing(72.0, 0.0));
-    let counted = |desk: &mut Desk| desk.look().words().join(" ");
-    let words = counted(&mut desk);
-    assert!(words.ends_with("72 del juego 0 de SSW"), "{words}");
-    assert!(!words.contains("Ejemplo"), "{words}");
-    // Those counts are not of the mode just chosen. A moment later they are.
-    desk.click_at("ssw", 0.5);
-    let words = counted(&mut desk);
-    assert!(words.ends_with("36 del juego 36 de SSW"), "{words}");
-    desk.later = Duration::from_secs(4);
-    let words = counted(&mut desk);
-    assert!(words.ends_with("72 del juego 0 de SSW"), "{words}");
+    assert!(words.contains("72 fps"), "{words}");
 }
 
 #[test]
@@ -358,12 +323,7 @@ fn pc_page_with_stacked_cards_never_overflows_or_overlaps() {
                 let mut stage = Stage::new(0).unwrap();
                 let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
                 let what = format!("pc-stacked {design:?} {language:?} manual={manual_hyprland}");
-                if design == Design::Perla {
-                    check_texts(&mut stage, &scene, &what);
-                } else {
-                    let lens = crate::liquid::Layout::new(Design::Rocio, scene.size).lens();
-                    check_lens(&scene, lens, &what);
-                }
+                check_texts(&mut stage, &scene, &what);
             }
         }
     }
@@ -411,25 +371,13 @@ fn the_log_is_filtered_and_copied() {
 }
 
 #[test]
-fn the_pc_page_changes_the_look_and_the_language_and_closes() {
+fn the_pc_page_changes_the_language_and_closes() {
     for design in Design::ALL {
         let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        assert_eq!(desk.click_at("look", 0.9), [Action::SaveSettings]);
-        assert_eq!(desk.model.appearance, 3);
         assert_eq!(desk.click_at("language", 0.2), [Action::SaveSettings]);
         assert_eq!(desk.model.language, Language::English);
         assert!(desk.look().words().contains(&"This PC".to_owned()));
         assert_eq!(desk.click("copy-report"), [Action::CopyReport]);
-        let other = if design == Design::Perla {
-            Design::Rocio
-        } else {
-            Design::Perla
-        };
-        let index = Design::ALL.iter().position(|&d| d == other).unwrap();
-        let side = if index == 0 { 0.1 } else { 0.9 };
-        assert_eq!(desk.click_at("design", side), [Action::SaveSettings]);
-        assert_eq!(desk.model.design, other);
-        assert!(desk.look().pool.is_some() == (other == Design::Perla));
         let asked = desk.click("recheck");
         assert!(asked.contains(&Action::Recheck), "{asked:?}");
         assert_eq!(desk.click("quit"), [Action::QuitAndStop]);
@@ -488,57 +436,35 @@ fn the_code_is_four_drops_and_never_a_text_in_the_log() {
 }
 
 #[test]
-fn nothing_is_drawn_outside_the_lens_and_no_text_is_cut_in_spanish_or_english() {
-    for size in [(1100, 720), (825, 540), (950, 1060), (2200, 1300)] {
+fn vision_window_stays_readable_and_clean_across_all_sizes_and_states() {
+    for size in [
+        (1100, 720),
+        (825, 540),
+        (950, 1060),
+        (2200, 1300),
+        (2400, 720),
+    ] {
         for language in Language::ALL {
-            for look in 0..4 {
-                for page in Page::ALL {
-                    for status in [
-                        samples::playing(70.0, 2.0),
-                        samples::status("stopped"),
-                        samples::degraded(),
-                        samples::pairing(),
-                        samples::failed(),
-                        samples::foreign(),
-                    ] {
-                        let mut stage = Stage::new(look).unwrap();
-                        let mut model = full(language, look, page, status);
-                        model.design = Design::Rocio;
-                        let scene = still(&mut stage, &mut model, size, Instant::now());
-                        let lens = crate::liquid::Layout::new(Design::Rocio, scene.size).lens();
-                        let cut: Vec<String> = scene
-                            .words()
-                            .into_iter()
-                            .filter(|w| w.ends_with('…') && !w.contains("Preparando"))
-                            .collect();
-                        assert!(cut.is_empty(), "{size:?} {page:?} look {look}: {cut:?}");
-                        check_lens(&scene, lens, &format!("{size:?} {page:?} look {look}"));
-                    }
+            for page in Page::ALL {
+                for status in [
+                    samples::playing(70.0, 2.0),
+                    samples::playing(36.0, 36.0),
+                    samples::playing(58.0, 10.0),
+                    samples::playing(20.0, 0.0),
+                    samples::status("stopped"),
+                    samples::degraded(),
+                    samples::pairing(),
+                    samples::failed(),
+                    samples::foreign(),
+                ] {
+                    let what = format!("{size:?} {language:?} {page:?} {}", status.state);
+                    let mut stage = Stage::new(0).unwrap();
+                    let mut model = full(language, 0, page, status);
+                    model.design = Design::Vision;
+                    let scene = still(&mut stage, &mut model, size, Instant::now());
+                    check_texts(&mut stage, &scene, &what);
                 }
             }
-        }
-    }
-}
-
-fn check_lens(scene: &Scene, lens: Rect, what: &str) {
-    use crate::scene::{Finish, Item};
-    for item in &scene.items {
-        if let Item::Plate(plate) = item {
-            if plate.finish == Finish::Ring {
-                continue;
-            }
-            let seen = plate.rect.intersect(plate.clip);
-            if seen.is_empty() {
-                continue;
-            }
-            assert!(
-                seen.x >= lens.x + 20.0
-                    && seen.right() <= lens.right() - 20.0
-                    && seen.y >= lens.y + 20.0
-                    && seen.bottom() <= lens.bottom() - 20.0,
-                "{what}: {:?} at {seen:?} leaves the lens {lens:?}",
-                plate.finish
-            );
         }
     }
 }
@@ -573,125 +499,7 @@ fn a_still_window_asks_for_no_more_frames() {
 }
 
 #[test]
-fn over_the_water_no_text_is_cut_lies_on_another_or_leaves_the_window() {
-    for size in [
-        (1100, 720),
-        (825, 540),
-        (950, 1060),
-        (2200, 1300),
-        (2400, 720),
-    ] {
-        for language in Language::ALL {
-            for look in 0..4 {
-                for page in Page::ALL {
-                    for status in [
-                        samples::playing(70.0, 2.0),
-                        samples::playing(36.0, 36.0),
-                        samples::playing(58.0, 10.0),
-                        samples::playing(20.0, 0.0),
-                        samples::status("stopped"),
-                        samples::degraded(),
-                        samples::pairing(),
-                        samples::failed(),
-                        samples::foreign(),
-                    ] {
-                        let what = format!("{size:?} {page:?} look {look} {}", status.state);
-                        let mut stage = Stage::new(look).unwrap();
-                        let mut model = full(language, look, page, status);
-                        model.design = Design::Perla;
-                        let scene = still(&mut stage, &mut model, size, Instant::now());
-                        check_texts(&mut stage, &scene, &what);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
-    use crate::scene::Item;
-    let mut seen: Vec<(String, Rect)> = Vec::new();
-    for item in &scene.items {
-        let Item::Text(text) = item else { continue };
-        let Some(words) = text.run.words().filter(|_| text.alpha > 0.5) else {
-            continue;
-        };
-        let w = stage.glyphs.width(&text.run) / scene.scale;
-        let cap = stage.glyphs.cap_height(&text.run) / scene.scale;
-        let ink = Rect::new(text.at.x, text.at.y - cap, w, cap).intersect(text.clip);
-        if ink.is_empty() || words.trim().is_empty() {
-            continue;
-        }
-        assert!(
-            !words.ends_with('…') || words.contains("repar"),
-            "{what}: {words}"
-        );
-        assert!(
-            ink.x >= 16.0
-                && ink.y >= 16.0
-                && ink.right() <= scene.size.0 - 16.0
-                && ink.bottom() <= scene.size.1 - 16.0,
-            "{what}: «{words}» leaves the window: {ink:?}"
-        );
-        for (other, at) in &seen {
-            assert!(
-                ink.intersect(*at).is_empty(),
-                "{what}: «{words}» on «{other}»"
-            );
-        }
-        seen.push((words.to_owned(), ink));
-    }
-}
-
-#[test]
-fn pressing_the_drop_moves_it_and_changes_nothing() {
-    let mut desk = Desk::new(Design::Perla, Page::State, samples::playing(70.0, 2.0));
-    let press = |x: f32, y: f32| Input {
-        pointer: Some(Point::new(x, y)),
-        pressed: true,
-        held: true,
-        ..Input::default()
-    };
-    assert!(desk.frame(&press(724.0, 300.0)).is_empty());
-    let scene = desk.stage.frame(
-        &mut desk.model,
-        &Input::default(),
-        desk.size,
-        0.016,
-        false,
-        Instant::now(),
-    );
-    assert!(scene.moving && scene.scene.pool.unwrap().rings.len() == 1);
-}
-
-#[test]
-fn behind_the_game_new_counts_cost_one_frame() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, samples::playing(70.0, 2.0));
-        let update = |desk: &mut Desk, game, ssw, awake| {
-            let now = Instant::now();
-            let status = Box::new(samples::playing(game, ssw));
-            desk.model
-                .apply(crate::worker::Update::Status(status, now), now);
-            let input = Input::default();
-            desk.stage
-                .frame(&mut desk.model, &input, desk.size, 0.016, awake, now)
-        };
-        // It comes to rest with nobody there...
-        update(&mut desk, 70.0, 2.0, false);
-        let out = update(&mut desk, 60.0, 12.0, false);
-        assert!(
-            !out.moving && !out.drifting,
-            "{design:?} animates for nobody"
-        );
-        assert!(out.scene.words().contains(&"60".to_owned()));
-        // ...and someone who looks sees the drops change.
-        assert!(update(&mut desk, 40.0, 10.0, true).moving);
-    }
-}
-
-#[test]
-fn setup_steps_and_idle_degraded_fit_without_overlap_in_both_designs() {
+fn setup_steps_and_idle_degraded_fit_without_overlap() {
     let idle_degraded = snail_hub_core::daemon::DaemonStatus {
         headset: None,
         ..samples::degraded()
@@ -707,26 +515,15 @@ fn setup_steps_and_idle_degraded_fit_without_overlap_in_both_designs() {
                 model.setup = setup;
                 let mut stage = Stage::new(0).unwrap();
                 let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
-                if design == Design::Perla {
-                    check_texts(&mut stage, &scene, "setup");
-                } else {
-                    let lens = crate::liquid::Layout::new(Design::Rocio, scene.size).lens();
-                    check_lens(&scene, lens, "setup");
-                }
+                check_texts(&mut stage, &scene, "setup");
             }
-            // Step 2 (permits) and idle degraded (fix + Continue) in both designs.
             for status in [samples::waiting(), idle_degraded.clone()] {
                 let mut model = full(language, 0, Page::State, status);
                 model.design = design;
                 model.paired = Some(Ok(Vec::new()));
                 let mut stage = Stage::new(0).unwrap();
                 let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
-                if design == Design::Perla {
-                    check_texts(&mut stage, &scene, "permits");
-                } else {
-                    let lens = crate::liquid::Layout::new(Design::Rocio, scene.size).lens();
-                    check_lens(&scene, lens, "permits");
-                }
+                check_texts(&mut stage, &scene, "permits");
             }
         }
     }
@@ -766,10 +563,45 @@ fn the_obs_plugin_is_not_offered_without_obs_or_without_a_plugin() {
 
 #[test]
 fn an_older_obs_plugin_offers_an_update() {
-    let mut desk = Desk::new(Design::Rocio, Page::Pc, samples::playing(70.0, 2.0));
+    let mut desk = Desk::new(Design::Vision, Page::Pc, samples::playing(70.0, 2.0));
     let mut status = samples::obs(true);
     status.native.current = false;
     desk.model.obs = Some(status);
     desk.look();
     assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
+}
+
+fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
+    use crate::scene::Item;
+    let mut seen: Vec<(String, Rect)> = Vec::new();
+    for item in &scene.items {
+        let Item::Text(text) = item else { continue };
+        let Some(words) = text.run.words().filter(|_| text.alpha > 0.5) else {
+            continue;
+        };
+        let w = stage.glyphs.width(&text.run) / scene.scale;
+        let cap = stage.glyphs.cap_height(&text.run) / scene.scale;
+        let ink = Rect::new(text.at.x, text.at.y - cap, w, cap).intersect(text.clip);
+        if ink.is_empty() || words.trim().is_empty() {
+            continue;
+        }
+        assert!(
+            !words.ends_with('…') || words.contains("repar"),
+            "{what}: {words}"
+        );
+        assert!(
+            ink.x >= 16.0
+                && ink.y >= 16.0
+                && ink.right() <= scene.size.0 - 16.0
+                && ink.bottom() <= scene.size.1 - 16.0,
+            "{what}: «{words}» leaves the window: {ink:?}"
+        );
+        for (other, at) in &seen {
+            assert!(
+                ink.intersect(*at).is_empty(),
+                "{what}: «{words}» on «{other}»"
+            );
+        }
+        seen.push((words.to_owned(), ink));
+    }
 }

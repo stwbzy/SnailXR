@@ -125,6 +125,46 @@ impl Look {
         }
     }
 
+    /// Pure Apple visionOS dark spatial glass look for the PC desktop window.
+    pub fn vision() -> Self {
+        Self {
+            inks: Inks {
+                ink: Color::hex(0xF5F5F7),
+                dim: Color::hex(0xA6AEBC),
+                accent: Color::hex(0x30D158),
+                accent_ink: Color::hex(0x30D158),
+                warn: Color::hex(0xFF9F0A),
+                bad: Color::hex(0xFF5A52),
+                on_bad: Color::hex(0x180505),
+                liquid: hex3([0xF5F6F8, 0xEFF1F5, 0xE7EAEF]),
+                liquid_rim: Color::rgba(255, 255, 255, 200),
+                liquid_ink: Color::hex(0x111318),
+                rim: hex3([0xFFFFFF, 0xC2CCE0, 0x8C96AA]),
+                go: hex3([0x1485FF, 0x006CE0, 0x0058BD]),
+                go_ink: Color::WHITE,
+                on_drop: Color::hex(0xF5F5F7),
+                on_ssw: Color::hex(0x30D158),
+                on_room: Color::hex(0xF5F5F7),
+                plate: Color::hex(0x161920),
+                water: Color::rgba(255, 255, 255, 18),
+                shadow: Color::rgba(0, 0, 0, 130),
+                glare: 0.22,
+            },
+            matter: Matter {
+                body: lin3([0xF5F6F8, 0xEFF1F5, 0xE7EAEF]),
+                rim: lin3([0xFFFFFF, 0xC2CCE0, 0x8C96AA]),
+                ssw: lin3([0x30D158, 0x28B84C, 0x1E8F3B]),
+                sky: lin3([0x06080C, 0x0A0D13, 0x0E121B]),
+                lit: lin3([0x141A24, 0x10151F, 0x0C1018]),
+                key: lin(0xDDE6F5),
+                room: [0.0, 0.0, 0.0, 0.0],
+                coat: [0.0, 0.0, 0.22, 0.90],
+                light: [0.25, 1.0],
+                plate: plate(0x161920, 0.88),
+            },
+        }
+    }
+
     fn nacar() -> Self {
         Self {
             inks: Inks {
@@ -389,7 +429,12 @@ mod tests {
 
     #[test]
     fn every_ink_reads_on_what_is_under_it() {
-        for appearance in Appearance::CLASSIC {
+        let mut looks: Vec<(String, Inks)> = Appearance::CLASSIC
+            .into_iter()
+            .map(|a| (format!("{a:?}"), Look::of(a).inks))
+            .collect();
+        looks.push(("Vision".to_owned(), Look::vision().inks));
+        for (tag, inks) in looks {
             let Inks {
                 ink,
                 dim,
@@ -403,7 +448,7 @@ mod tests {
                 go_ink,
                 plate,
                 ..
-            } = Look::of(appearance).inks;
+            } = inks;
             let mut pairs = vec![
                 ("ink", ink, plate, 7.0),
                 ("dim", dim, plate, 4.5),
@@ -419,16 +464,20 @@ mod tests {
             }
             for (name, front, back, least) in pairs {
                 let ratio = contrast(front, back);
-                assert!(ratio >= least, "{appearance:?} {name}: {ratio:.2}");
+                assert!(ratio >= least, "{tag} {name}: {ratio:.2}");
             }
         }
     }
 
     #[test]
     fn every_ink_reads_over_the_room_too() {
-        // Perla has no plate: the darkest and the lightest the room gets behind a text.
-        for appearance in Appearance::CLASSIC {
-            let Look { inks, matter } = Look::of(appearance);
+        // Perla & Vision: the darkest and the lightest the room gets behind a text.
+        let mut checks: Vec<(String, Look)> = Appearance::CLASSIC
+            .into_iter()
+            .map(|a| (format!("{a:?}"), Look::of(a)))
+            .collect();
+        checks.push(("Vision".to_owned(), Look::vision()));
+        for (tag, Look { inks, matter }) in checks {
             let inks = inks.over_water();
             for sky in matter.sky.map(srgb) {
                 for (name, ink, least) in [
@@ -438,7 +487,7 @@ mod tests {
                     ("warn", inks.warn, 3.0),
                 ] {
                     let ratio = contrast(ink, sky);
-                    assert!(ratio >= least, "{appearance:?} {name}: {ratio:.2}");
+                    assert!(ratio >= least, "{tag} {name}: {ratio:.2}");
                 }
             }
         }

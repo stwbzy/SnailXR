@@ -147,6 +147,7 @@ mod tests {
             goo_available,
             opacity_available: true,
             optical_hands: [None; 2],
+            glass_blur_gpu_us: 0,
         }
     }
 

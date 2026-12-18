@@ -10,7 +10,7 @@ use super::super::model::MenuModel;
 use super::rows::{clock_text, duration_text};
 use super::{
     area, bold, fitted, medium, over_liquid, step_due, ArpaState, Commands, Hands, Scene, Spot,
-    Touch, DROP, ROWS,
+    Touch, ROWS,
 };
 use crate::sleep::{timer, timer_minutes, ALARMS, TIMER_MAX_MINUTES};
 
@@ -674,7 +674,12 @@ fn draw_list(
         let (from, to) = (art::TOGGLE_END, art::TOGGLE - art::TOGGLE_END);
         let target = if slot.on { to } else { from };
         let key = format!("alarm{}", slot.id);
-        let (x, speed) = ui.glide(&key, DROP, target, switch.inset(-8.0));
+        let (x, speed) = ui.glide(
+            &key,
+            SpringParams::new(4.8, 0.96),
+            target,
+            switch.inset(-8.0),
+        );
         let x = x.clamp(from - 4.0, to + 4.0);
         ui.paint(|canvas, fonts| {
             if !seen(canvas, rect) {

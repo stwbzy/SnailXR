@@ -1,6 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(any(target_os = "android", test))]
+mod body_meta;
 mod desktop;
+#[cfg(any(target_os = "android", test))]
+mod glass_blur;
 #[cfg(any(target_os = "android", test))]
 mod goo_pipeline;
 #[cfg(any(target_os = "android", test))]
@@ -19,11 +23,12 @@ pub use desktop::{
 pub use overlay::{
     copy_overlay_pixels, goo_quad_is_submittable, quad_color_scale, quad_is_submittable,
     quad_should_submit, CompositorFilter, CompositorPrefs, ContentBrightness, DisplayRefresh,
-    GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient, OverlayFrameInput,
-    OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad, PanelColorSpace,
-    PassthroughRequest, PassthroughWindow, PcContent, RigidPose, SceneryLayer, SceneryShape,
-    SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GOO_LAYERS, MAX_OVERLAY_EXTENT,
-    MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY, SKY_FACE_RANGE,
+    GlassBlurQuad, GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient,
+    OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad,
+    PanelColorSpace, PassthroughRequest, PassthroughWindow, PcContent, RigidPose, SceneryLayer,
+    SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS, MAX_GOO_LAYERS,
+    MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY,
+    SKY_FACE_RANGE,
 };
 pub use projection::DecodedStereoProjection;
 #[cfg(any(target_os = "android", test))]
@@ -47,8 +52,8 @@ mod android;
 
 #[cfg(target_os = "android")]
 pub use android::{
-    android_surface_swapchain_supported, headset_monotonic_now, run_android,
-    run_android_with_pcvr_controls, run_android_with_tracking,
+    android_surface_swapchain_supported, headset_monotonic_now, meta_body_tracking_supported,
+    run_android, run_android_with_pcvr_controls, run_android_with_tracking,
     run_android_with_tracking_and_synthetic,
     run_android_with_tracking_and_synthetic_and_vulkan_probe,
     run_android_with_tracking_synthetic_and_live_vulkan, AndroidHardwareBufferFormatReport,

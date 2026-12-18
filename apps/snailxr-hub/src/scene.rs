@@ -193,6 +193,10 @@ impl Pool {
 pub enum Finish {
     /// One color.
     Flat(Color),
+    /// A smoked dark visionOS floating glass window with top-heavy specular rim.
+    GlassWindow,
+    /// An elevated visionOS sub-card over a glass window.
+    GlassCard,
     /// A hollow where liquid sits.
     Pool,
     /// Liquid: a chosen option, a slider's drop.

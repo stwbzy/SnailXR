@@ -3,6 +3,7 @@
 mod config;
 mod foveation;
 mod ids;
+mod meta_body;
 mod optics;
 mod pose;
 mod time;
@@ -14,6 +15,12 @@ pub use foveation::{
     FOVEATION_CURVE_V1, FOVEATION_RATIO_RANGE,
 };
 pub use ids::{ControllerId, FrameId, SessionId};
+pub use meta_body::{
+    MetaBodyCalibration, MetaBodyFidelity, MetaBodyJoint, MetaBodyJointSample, MetaBodyRequest,
+    MetaBodySkeletonSnapshot, MetaBodySnapshot, BODY_JOINT_KNOWN_FLAGS,
+    BODY_JOINT_ORIENTATION_TRACKED, BODY_JOINT_ORIENTATION_VALID, BODY_JOINT_POSITION_TRACKED,
+    BODY_JOINT_POSITION_VALID, META_BODY_JOINT_COUNT,
+};
 pub use optics::HeadsetOptics;
 pub use pose::Pose;
 pub use time::{ClockDomain, DurationNs, TimeArithmeticError, TimestampNs};

@@ -61,6 +61,20 @@ impl Layout {
         let h = size.1.clamp(DESIGN.1, LARGEST.1);
         let (x, y) = ((size.0 - w) * 0.5, (size.1 - h) * 0.5);
         match design {
+            Design::Vision => {
+                let frame = Rect::new(x, y, w, h);
+                let window = Rect::new(
+                    frame.x + 268.0,
+                    frame.y + 20.0,
+                    frame.w - 288.0,
+                    frame.h - 40.0,
+                );
+                Self {
+                    design,
+                    frame,
+                    body: window.inset_xy(36.0, 28.0),
+                }
+            }
             Design::Rocio => {
                 let frame = Rect::new(x, y, w, h);
                 let lens = Self::lens_of(frame);
@@ -83,6 +97,26 @@ impl Layout {
         }
     }
 
+    /// Leading vertical glass sidebar in `Design::Vision`.
+    pub fn sidebar(&self) -> Rect {
+        Rect::new(
+            self.frame.x + 20.0,
+            self.frame.y + 20.0,
+            232.0,
+            self.frame.h - 40.0,
+        )
+    }
+
+    /// Main frosted dark glass content window in `Design::Vision`.
+    pub fn window(&self) -> Rect {
+        Rect::new(
+            self.frame.x + 268.0,
+            self.frame.y + 20.0,
+            self.frame.w - 288.0,
+            self.frame.h - 40.0,
+        )
+    }
+
     fn lens_of(frame: Rect) -> Rect {
         Rect::new(
             frame.x + 332.0,
@@ -100,6 +134,11 @@ impl Layout {
     /// Middle of the bottom edge of the messages that come and go, and how wide they may be.
     pub fn foot(&self, page: Page) -> (Point, f32) {
         match self.design {
+            Design::Vision => {
+                let win = self.window();
+                let at = Point::new(win.center().x, win.bottom() - 26.0);
+                (at, self.body.w)
+            }
             Design::Rocio => {
                 let lens = self.lens();
                 let at = Point::new(lens.center().x, lens.bottom() - 34.0);

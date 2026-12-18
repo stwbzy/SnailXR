@@ -1128,6 +1128,10 @@ pub enum Message<'a> {
     HandTracking(HandTrackingPacket),
     /// Selective retransmission request (`v0.21`, `FAST_NACK_V1`).
     VideoNack(VideoNack),
+    /// Meta body tracking joints (`v0.23`, `META_BODY_V1`).
+    BodyJoints(crate::meta_body::BodyJointsPacket),
+    /// Meta body skeleton rest pose (`v0.23`, `META_BODY_V1`).
+    BodySkeleton(crate::meta_body::BodySkeleton),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

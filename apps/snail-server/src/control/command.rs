@@ -315,7 +315,10 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::MirrorEnabled
         | SettingKey::ControllerSafeguards
         | SettingKey::BodyAutoReal
-        | SettingKey::HandTracking => "on or off".to_owned(),
+        | SettingKey::HandTracking
+        | SettingKey::BodyMetaFidelity => "on or off".to_owned(),
+        SettingKey::BodyMetaSupervisor => super::settings::BODY_META_SUPERVISOR_OPTIONS.join(", "),
+        SettingKey::BodyMetaLegLock => super::settings::BODY_META_LEG_LOCK_OPTIONS.join(", "),
         SettingKey::BodySource => super::settings::BODY_SOURCE_OPTIONS.join(", "),
         SettingKey::ClipSeconds => super::settings::CLIP_SECONDS_NAMES.join(", "),
         SettingKey::ClipQuality => super::settings::CLIP_QUALITY_OPTIONS.join(", "),
@@ -420,7 +423,8 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::MirrorEnabled
         | SettingKey::ControllerSafeguards
         | SettingKey::BodyAutoReal
-        | SettingKey::HandTracking => match text {
+        | SettingKey::HandTracking
+        | SettingKey::BodyMetaFidelity => match text {
             "on" | "true" | "yes" | "1" => Some(SettingValue::Bool(true)),
             "off" | "false" | "no" | "0" => Some(SettingValue::Bool(false)),
             _ => None,
@@ -433,6 +437,10 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             };
             choice(super::settings::BODY_SOURCE_OPTIONS, text)
         }
+        SettingKey::BodyMetaSupervisor => {
+            choice(super::settings::BODY_META_SUPERVISOR_OPTIONS, text)
+        }
+        SettingKey::BodyMetaLegLock => choice(super::settings::BODY_META_LEG_LOCK_OPTIONS, text),
         SettingKey::Codec => {
             let codec = CodecPreference::parse(text)?;
             let index = CodecPreference::OPTIONS
@@ -519,7 +527,10 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::BodySource
         | SettingKey::BodyAutoReal
         | SettingKey::HandTracking
-        | SettingKey::FoveatedEncoding => settings.display(key),
+        | SettingKey::FoveatedEncoding
+        | SettingKey::BodyMetaFidelity
+        | SettingKey::BodyMetaSupervisor
+        | SettingKey::BodyMetaLegLock => settings.display(key),
     }
 }
 

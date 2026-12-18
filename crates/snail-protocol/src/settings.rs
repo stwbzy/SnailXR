@@ -111,8 +111,9 @@ impl SettingId {
     /// instead of letting the game extrapolate (`Bool`, default off; `Live`).
     /// No capability bit: a PC that does not list it simply has no such row.
     pub const CONTROLLER_SAFEGUARDS: Self = Self(37);
-    /// Source of the body trackers (`Enum`: 0 off, 1 estimated, 2 SlimeVR;
-    /// default off; `Live`). Only listed after negotiating `TRACKING_V1`.
+    /// Source of the body trackers (`Enum`: 0 off, 1 estimated, 2 SlimeVR,
+    /// 3 Standable, 4 Meta; default off; `Live`). Only listed after
+    /// negotiating `TRACKING_V1`; value 4 only after `META_BODY_V1` (`v0.23`).
     pub const BODY_SOURCE: Self = Self(38);
     /// Switch to SlimeVR when physical trackers appear (`Bool`, default on;
     /// never turns the estimator on; `Live`). `TRACKING_V1` only.
@@ -138,6 +139,17 @@ impl SettingId {
     /// Foveated encoding preset: 0 off, 1 subtle, 2 balanced, 3 aggressive.
     /// Only listed after negotiating `FOVEATED_ENCODING_V1` (`v0.20`).
     pub const FOVEATED_ENCODING: Self = Self(44);
+    /// Meta body tracking at high fidelity, with the cameras (`Bool`, default
+    /// on; `Live`). Only listed after negotiating `META_BODY_V1` (`v0.23`).
+    pub const BODY_META_FIDELITY: Self = Self(45);
+    /// Profile of the per-tracker supervisor of the Meta source (`Enum`,
+    /// [`BODY_META_SUPERVISOR_PROFILES`], default balanced; `Live`). Only
+    /// listed after negotiating `META_BODY_V1` (`v0.23`).
+    pub const BODY_META_SUPERVISOR: Self = Self(46);
+    /// When the legs of the Meta body are locked (`Enum`, see
+    /// [`BODY_META_LEG_LOCK_MODES`], default off; `Live`). Only listed after
+    /// negotiating `META_BODY_V1` (`v0.23`).
+    pub const BODY_META_LEG_LOCK: Self = Self(47);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -205,6 +217,29 @@ pub const BODY_SIT_MODE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
 
 /// Advertised range of [`SettingId::BODY_SOURCE`].
 pub const BODY_SOURCE_RANGE: SettingRange = SettingRange::Enum { options: 4 };
+
+/// Advertised range of [`SettingId::BODY_SOURCE`] to a headset that
+/// negotiated `META_BODY_V1` (`v0.23`): value 4 is Meta.
+pub const BODY_SOURCE_META_RANGE: SettingRange = SettingRange::Enum { options: 5 };
+
+/// Options of [`SettingId::BODY_META_LEG_LOCK`], by wire index.
+pub const BODY_META_LEG_LOCK_MODES: [&str; 3] = ["off", "lying", "always"];
+
+/// Advertised range of [`SettingId::BODY_META_LEG_LOCK`].
+pub const BODY_META_LEG_LOCK_RANGE: SettingRange = SettingRange::Enum {
+    options: BODY_META_LEG_LOCK_MODES.len() as u8,
+};
+
+/// Options of [`SettingId::BODY_META_SUPERVISOR`], by wire index.
+pub const BODY_META_SUPERVISOR_PROFILES: [&str; 4] = ["off", "stable", "balanced", "responsive"];
+
+/// Default index into [`BODY_META_SUPERVISOR_PROFILES`] (balanced).
+pub const BODY_META_SUPERVISOR_DEFAULT: u8 = 2;
+
+/// Advertised range of [`SettingId::BODY_META_SUPERVISOR`].
+pub const BODY_META_SUPERVISOR_RANGE: SettingRange = SettingRange::Enum {
+    options: BODY_META_SUPERVISOR_PROFILES.len() as u8,
+};
 
 /// Wire type of a setting value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

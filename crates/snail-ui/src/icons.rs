@@ -97,10 +97,22 @@ pub enum Icon {
     Body,
     /// The real room (passthrough): an open eye.
     Eye,
+    /// Microphone active (outline capsule + cradle).
+    Mic,
+    /// Microphone muted (capsule + cradle + diagonal slash).
+    MicOff,
+    /// Crescent moon (sleep mode).
+    Moon,
+    /// Musical beamed notes (media artwork & now playing).
+    Music,
+    /// Downward disclosure chevron.
+    ChevronDown,
+    /// Leftward navigation chevron.
+    ChevronLeft,
 }
 
 impl Icon {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 46] = [
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -141,6 +153,12 @@ impl Icon {
         Self::Sliders,
         Self::Body,
         Self::Eye,
+        Self::Mic,
+        Self::MicOff,
+        Self::Moon,
+        Self::Music,
+        Self::ChevronDown,
+        Self::ChevronLeft,
     ];
 }
 
@@ -504,6 +522,65 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
                 canvas.line(p(-0.82, y), p(0.82, y), stroke, color);
                 canvas.fill_circle(p(knob_x, y), stroke * 0.95, color);
             }
+        }
+        Icon::Mic => {
+            canvas.stroke_rounded_rect(r(-0.30, -0.86, 0.30, 0.16), 0.30 * s, stroke, color);
+            canvas.stroke_arc(p(0.0, -0.14), 0.56 * s, stroke, 0.25, 0.50, color);
+            canvas.line(p(0.0, 0.42), p(0.0, 0.80), stroke, color);
+            canvas.line(p(-0.34, 0.80), p(0.34, 0.80), stroke, color);
+        }
+        Icon::MicOff => {
+            canvas.stroke_rounded_rect(r(-0.30, -0.86, 0.30, 0.16), 0.30 * s, stroke, color);
+            canvas.stroke_arc(p(0.0, -0.14), 0.56 * s, stroke, 0.25, 0.50, color);
+            canvas.line(p(0.0, 0.42), p(0.0, 0.80), stroke, color);
+            canvas.line(p(-0.34, 0.80), p(0.34, 0.80), stroke, color);
+            canvas.line(p(-0.74, -0.74), p(0.74, 0.74), stroke * 1.15, color);
+        }
+        Icon::Moon => {
+            // Smooth Apple crescent moon via exact outer/inner circle intersection arcs.
+            let r1 = 0.80_f32;
+            let cx2 = 0.36_f32;
+            let cy2 = -0.34_f32;
+            let r2 = 0.66_f32;
+            let t0 = 0.275_f32;
+            let t1 = 0.965_f32;
+            let mut pts = Vec::with_capacity(32);
+            for i in 0..=18 {
+                let t = t0 + (t1 - t0) * (i as f32 / 18.0);
+                let (sin, cos) = math::sin_cos_turns(t);
+                pts.push(p(r1 * sin, -r1 * cos));
+            }
+            let (s_end, c_end) = math::sin_cos_turns(t1);
+            let (s_start, c_start) = math::sin_cos_turns(t0);
+            let inner_a = math::atan2(-(r1 * c_end + cy2), r1 * s_end - cx2);
+            let inner_b = math::atan2(-(r1 * c_start + cy2), r1 * s_start - cx2);
+            let tau = core::f32::consts::TAU;
+            let mut b = inner_b;
+            while b > inner_a {
+                b -= tau;
+            }
+            if (inner_a - b) > core::f32::consts::PI {
+                b += tau;
+            }
+            for i in 1..13 {
+                let ang = inner_a + (b - inner_a) * (i as f32 / 13.0);
+                let (sin, cos) = math::sin_cos_turns(ang / tau + 0.25);
+                pts.push(p(cx2 + r2 * sin, cy2 - r2 * cos));
+            }
+            canvas.fill_polygon(&pts, color);
+        }
+        Icon::Music => {
+            canvas.fill_circle(p(-0.42, 0.54), 0.25 * s, color);
+            canvas.fill_circle(p(0.42, 0.38), 0.25 * s, color);
+            canvas.line(p(-0.22, 0.50), p(-0.22, -0.56), stroke, color);
+            canvas.line(p(0.62, 0.34), p(0.62, -0.72), stroke, color);
+            canvas.line(p(-0.24, -0.56), p(0.64, -0.72), stroke * 1.35, color);
+        }
+        Icon::ChevronDown => {
+            polyline(canvas, &[(-0.56, -0.22), (0.0, 0.34), (0.56, -0.22)]);
+        }
+        Icon::ChevronLeft => {
+            polyline(canvas, &[(0.26, -0.56), (-0.30, 0.0), (0.26, 0.56)]);
         }
     }
 }

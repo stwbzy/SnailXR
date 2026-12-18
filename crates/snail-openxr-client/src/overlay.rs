@@ -499,6 +499,36 @@ impl DisplayRefresh {
     }
 }
 
+/// Backdrop blur region rounded-rectangle quad in world space (`Con blur` mode).
+/// When `OverlayFrameOutput::glass_blur_quads` is empty, `snail-openxr-client`
+/// performs zero GPU blur work (`0` GPU cost).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassBlurQuad {
+    /// Quad center and orientation; faces `+Z` of `pose`.
+    pub pose: RigidPose,
+    /// Width and height in metres.
+    pub size: [f32; 2],
+    /// Corner radius in metres (`0` for rectangular).
+    pub corner_radius_m: f32,
+}
+
+impl GlassBlurQuad {
+    #[must_use]
+    pub fn is_submittable(&self) -> bool {
+        self.pose.position.iter().all(|v| v.is_finite())
+            && self.pose.orientation.iter().all(|v| v.is_finite())
+            && self.size[0].is_finite()
+            && self.size[1].is_finite()
+            && self.size[0] >= 1e-3
+            && self.size[1] >= 1e-3
+            && self.corner_radius_m.is_finite()
+            && self.corner_radius_m >= 0.0
+    }
+}
+
+/// Maximum number of backdrop blur quads submitted per frame.
+pub const MAX_GLASS_BLUR_QUADS: usize = 16;
+
 /// What the loop knows this frame. Poses are `None` when not located (session
 /// not focused, controller asleep, tracking lost).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -531,6 +561,8 @@ pub struct OverlayFrameInput {
     /// `[left, right]` tracked bare hands that replaced their controller, in
     /// the same space as `head`. Their pinches are already in `inputs`.
     pub optical_hands: [Option<snail_core::HandTrackingHand>; 2],
+    /// Measured GPU cost of backdrop glass blur in microseconds (`0` when inactive).
+    pub glass_blur_gpu_us: u32,
 }
 
 /// What the client wants this frame. The loop clears it before each call and
@@ -538,6 +570,8 @@ pub struct OverlayFrameInput {
 /// forwards everything unchanged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OverlayFrameOutput {
+    /// Real GPU backdrop blur quads composed behind [`Self::goo`] and [`Self::quads`].
+    pub glass_blur_quads: Vec<GlassBlurQuad>,
     /// Composed in order, after the projection layer and [`Self::goo`].
     pub quads: Vec<OverlayQuad>,
     /// «Gota» layers, composed in order before [`Self::quads`] (cleared each
@@ -768,6 +802,17 @@ pub trait OverlayClient {
 
     /// Called when OpenXR reports user presence change via `XR_EXT_user_presence`.
     fn on_user_presence(&mut self, _present: bool) {}
+
+    /// What the Meta body tracker should do, read every frame. Off by default.
+    fn meta_body_request(&self) -> snail_core::MetaBodyRequest {
+        snail_core::MetaBodyRequest::default()
+    }
+
+    /// Publishes the latest Meta body sample while the tracker runs.
+    fn on_meta_body(&mut self, _snapshot: snail_core::MetaBodySnapshot) {}
+
+    /// The user's rest skeleton, once per `skeleton_changed_count`.
+    fn on_meta_body_skeleton(&mut self, _skeleton: snail_core::MetaBodySkeletonSnapshot) {}
 }
 
 /// Overlay that draws nothing and forwards input unchanged.
@@ -876,6 +921,22 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
     fn on_hand_tracking(&mut self, snapshot: snail_core::HandTrackingSnapshot) {
         if let Some(overlay) = self {
             overlay.on_hand_tracking(snapshot);
+        }
+    }
+
+    fn meta_body_request(&self) -> snail_core::MetaBodyRequest {
+        self.as_ref().map(T::meta_body_request).unwrap_or_default()
+    }
+
+    fn on_meta_body(&mut self, snapshot: snail_core::MetaBodySnapshot) {
+        if let Some(overlay) = self {
+            overlay.on_meta_body(snapshot);
+        }
+    }
+
+    fn on_meta_body_skeleton(&mut self, skeleton: snail_core::MetaBodySkeletonSnapshot) {
+        if let Some(overlay) = self {
+            overlay.on_meta_body_skeleton(skeleton);
         }
     }
 

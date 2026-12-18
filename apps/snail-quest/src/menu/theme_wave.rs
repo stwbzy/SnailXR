@@ -19,6 +19,7 @@ pub(crate) struct ThemeWave {
     current: Appearance,
     /// Appearance being washed away and when the wave started.
     from: Option<(Appearance, f64)>,
+    reduce_motion: bool,
 }
 
 impl ThemeWave {
@@ -26,6 +27,15 @@ impl ThemeWave {
         Self {
             current,
             from: None,
+            reduce_motion: false,
+        }
+    }
+
+    /// Stops active/future spatial ripples when Reduce Motion is active.
+    pub(crate) fn set_reduce_motion(&mut self, on: bool) {
+        self.reduce_motion = on;
+        if on {
+            self.from = None;
         }
     }
 
@@ -38,14 +48,18 @@ impl ThemeWave {
     /// layer's. A wave interrupted midway restarts from the newest look.
     pub(crate) fn follow(&mut self, appearance: Appearance, now: f64) {
         if appearance != self.current {
-            self.from = Some((self.current, now));
+            self.from = if self.reduce_motion {
+                None
+            } else {
+                Some((self.current, now))
+            };
             self.current = appearance;
         }
     }
 
     /// The wave still moves at `now` (the layer redraws every frame).
     pub(crate) fn animating(&self, now: f64) -> bool {
-        self.progress(now).is_some()
+        !self.reduce_motion && self.progress(now).is_some()
     }
 
     /// `0..1` while running.

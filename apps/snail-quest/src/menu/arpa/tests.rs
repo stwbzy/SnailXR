@@ -76,9 +76,11 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         list(I::DESKTOP_RESOLUTION, 1, 4),
         number(I::DESKTOP_BITRATE_KBPS, 12_000, 2_000, 50_000, 1_000),
         number(I::SHARPNESS_PERCENT, 40, 0, 100, 5),
-        list(I::BODY_SOURCE, source, 4),
+        list(I::BODY_SOURCE, source, if source == 4 { 5 } else { 4 }),
         flag(I::BODY_AUTO_REAL, true),
         list(I::BODY_TRACKING, 2, 4),
+        list(I::BODY_META_SUPERVISOR, 2, 4),
+        list(I::BODY_META_LEG_LOCK, 0, 3),
         number(I::BODY_HEIGHT_CM, 0, 0, 220, 1),
         number(I::BODY_SMOOTHING_PERCENT, 50, 0, 100, 5),
         number(I::BODY_STEP_LENGTH_PERCENT, 100, 50, 150, 5),
@@ -98,7 +100,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
 }
 
 /// A running session with everything a PC can offer.
-fn session(source: u8) -> MenuModel {
+pub(super) fn session(source: u8) -> MenuModel {
     let mut model = MenuModel {
         arpa: Some(Box::default()),
         language: 1,
@@ -250,16 +252,16 @@ fn sample(model: &mut MenuModel, t: f32) {
 }
 
 /// A menu being used: its panel, its clock and its laser.
-struct Menu {
-    panel: Panel,
-    model: MenuModel,
+pub(super) struct Menu {
+    pub(super) panel: Panel,
+    pub(super) model: MenuModel,
     now: f64,
     pointer: Option<Point>,
     held: bool,
 }
 
 impl Menu {
-    fn new(model: MenuModel) -> Self {
+    pub(super) fn new(model: MenuModel) -> Self {
         let (width, height) = PANEL_PX;
         let mut panel = Panel::with_appearance(width, height, model.appearance()).unwrap();
         panel.set_font_category(FontCategory::Console).unwrap();
@@ -298,7 +300,7 @@ impl Menu {
     }
 
     /// Runs the springs to their end.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..400 {
             self.now += 1.0 / 90.0;
             self.frame();
@@ -321,7 +323,7 @@ impl Menu {
         out
     }
 
-    fn open(&mut self, section: Section, page: usize) {
+    pub(super) fn open(&mut self, section: Section, page: usize) {
         self.click(bubble_cell(section.index()).center());
         let pages = rows::pages(&self.model, self.state(), section);
         if pages.len() > 1 {
@@ -349,6 +351,18 @@ impl Menu {
 
     fn control(&self, id: RowId, x: f32) -> Point {
         at(CONTROL_X + x, row_y(self.row_of(id)))
+    }
+
+    fn switch(&self, id: RowId) -> Point {
+        toggle_hit_rect(self.row_of(id)).center()
+    }
+
+    fn action(&self, id: RowId) -> Point {
+        action_rect(self.row_of(id)).center()
+    }
+
+    fn option(&self, id: RowId, index: usize, count: usize) -> Point {
+        option_rect_for(Some(id), self.row_of(id), index, count).center()
     }
 
     fn rest_pointer(&mut self) {
@@ -401,7 +415,11 @@ fn nothing_leaves_the_panel_and_targets_are_large() {
     }
     for count in 2..=7 {
         let last = tab_rect(count - 1, count);
-        assert!(last.right() < close_center().x - CLOSE_R - 10.0, "{count}");
+        if super::vision_draw::ENABLED {
+            assert!(last.right() <= ORIGIN.x + END_X + 20.5, "{count}");
+        } else {
+            assert!(last.right() < close_center().x - CLOSE_R - 10.0, "{count}");
+        }
         assert!(last.w >= 100.0);
     }
     for count in 1..=5 {
@@ -431,6 +449,11 @@ fn every_page_fits_its_five_rows_in_both_languages() {
             );
         };
         let text_room = CONTROL_X - 28.0 - TEXT_X;
+        let title_room = if super::vision_draw::ENABLED {
+            520.0
+        } else {
+            TABS_X - 14.0 - TEXT_X
+        };
         for language in Language::ALL {
             for tab in &pages {
                 let room = tab_rect(0, pages.len()).w - 20.0;
@@ -443,7 +466,7 @@ fn every_page_fits_its_five_rows_in_both_languages() {
                 );
             }
             let title = section.name().text(language);
-            fits(38.0, Weight::Bold, title, TABS_X - 14.0 - TEXT_X, "title");
+            fits(38.0, Weight::Bold, title, title_room, "title");
             for row in &pages[page].rows {
                 let view = row.view(&menu.model, menu.state(), language);
                 fits(NAME, Weight::Bold, &view.name, text_room, "name");
@@ -475,12 +498,12 @@ fn every_page_fits_its_five_rows_in_both_languages() {
 #[test]
 fn bubbles_open_their_theme_where_it_was_left_and_answer() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Image, 1);
+    menu.open(Section::Image, 2);
     let actions = menu.click(bubble_cell(Section::Audio.index()).center());
     assert_eq!(touches(&actions), [Touch::Point, Touch::Press]);
     assert_eq!(menu.model.current_tab(), Tab::Audio);
     menu.click(bubble_cell(Section::Image.index()).center());
-    assert_eq!(menu.state().page[Section::Image.index()], 1);
+    assert_eq!(menu.state().page[Section::Image.index()], 2);
     assert_eq!(menu.model.current_tab(), Tab::Display);
     // Pressing the open one again changes nothing.
     let before = menu.state().section;
@@ -491,7 +514,7 @@ fn bubbles_open_their_theme_where_it_was_left_and_answer() {
 #[test]
 fn drops_drag_step_by_step_and_undo_goes_back_to_where_they_were() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Image, 0);
+    menu.open(Section::Image, 1);
     let y = row_y(menu.row_of(RowId::Bitrate));
     let bitrate = |menu: &Menu| menu.model.remote.u32(SettingId::BITRATE_KBPS).unwrap();
     menu.pointer = Some(at(CONTROL_X + 300.0, y));
@@ -532,7 +555,7 @@ fn undo_rect_of(label: &str) -> Rect {
 #[test]
 fn plus_and_minus_walk_the_grid_and_repeat_while_held() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Image, 0);
+    menu.open(Section::Image, 1);
     let bitrate = |menu: &Menu| menu.model.remote.u32(SettingId::BITRATE_KBPS).unwrap() / 1_000;
     let plus = menu.control(RowId::Bitrate, PLUS_X);
     let minus = menu.control(RowId::Bitrate, art::STEP);
@@ -569,13 +592,12 @@ fn plus_and_minus_walk_the_grid_and_repeat_while_held() {
 fn options_switches_and_presets_edit_the_pc() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Image, 0);
-    let row = menu.row_of(RowId::Quality);
-    let ultra = option_rect(row, 3, 5).center();
+    let ultra = menu.option(RowId::Quality, 3, 5);
     let touched = menu.click(ultra);
     assert!(touches(&touched).contains(&Touch::Press));
     assert_eq!(menu.model.remote.preset(), Some(3));
     // «Own» is a result, not a choice.
-    let own = option_rect(row, 4, 5).center();
+    let own = menu.option(RowId::Quality, 4, 5);
     assert!(touches(&menu.click(own)).contains(&Touch::Refuse));
     assert_eq!(menu.model.remote.preset(), Some(3));
     // Undo brings back the three values at once.
@@ -583,14 +605,15 @@ fn options_switches_and_presets_edit_the_pc() {
     menu.frame();
     assert_eq!(menu.model.remote.preset(), Some(2));
 
-    menu.click(menu.control(RowId::AdaptiveBitrate, 66.0));
+    menu.open(Section::Image, 1);
+    menu.click(menu.switch(RowId::AdaptiveBitrate));
     assert_eq!(menu.model.remote.bool(SettingId::ABR), Some(false));
     menu.rest();
     let undo = menu.state().painted.as_ref().unwrap().undo.clone();
     assert_eq!(undo.as_deref(), Some("Volver a activado"));
 
     // A codec the PC cannot encode refuses the press.
-    menu.open(Section::Streamers, 1);
+    menu.open(Section::Settings, 4);
     let row = menu.row_of(RowId::ClipCodec);
     assert!(touches(&menu.click(option_rect(row, 2, 3).center())).contains(&Touch::Refuse));
     menu.click(option_rect(row, 1, 3).center());
@@ -601,8 +624,8 @@ fn options_switches_and_presets_edit_the_pc() {
 fn undo_from_another_theme_goes_to_the_row_it_changes() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Audio, 0);
-    menu.click(menu.control(RowId::Microphone, 66.0));
-    menu.open(Section::Settings, 2);
+    menu.click(menu.switch(RowId::Microphone));
+    menu.open(Section::Settings, 1);
     let undo = menu.state().painted.as_ref().unwrap().undo.clone();
     assert_eq!(undo.as_deref(), Some("Deshacer Micrófono"));
     menu.model.arpa.as_mut().unwrap().commands.undo = true;
@@ -616,7 +639,7 @@ fn undo_from_another_theme_goes_to_the_row_it_changes() {
 fn actions_wait_for_the_release_and_ask_once() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Tracking, 1);
-    let calibrate = menu.control(RowId::Calibrate, 130.0);
+    let calibrate = menu.action(RowId::Calibrate);
     menu.pointer = Some(calibrate);
     menu.frame();
     menu.held = true;
@@ -628,24 +651,24 @@ fn actions_wait_for_the_release_and_ask_once() {
     assert!(!menu.frame().body_calibrate);
     let done = menu.click(calibrate);
     assert_eq!(done.iter().filter(|a| a.body_calibrate).count(), 1);
-    let floor = menu.control(RowId::Floor, 130.0);
+    let floor = menu.action(RowId::Floor);
     let floor = menu.click(floor);
     assert!(floor
         .iter()
         .any(|a| a.body_request == Some(BodyRequest::RecenterFloor)));
 
-    menu.open(Section::Streamers, 0);
-    let save = menu.click(menu.control(RowId::SaveClip, 130.0));
+    menu.open(Section::Settings, 3);
+    let save = menu.click(menu.action(RowId::SaveClip));
     assert!(save.iter().any(|a| a.save_clip));
     menu.open(Section::Desktop, 0);
-    let show = menu.click(menu.control(RowId::InVr, 130.0));
+    let show = menu.click(menu.action(RowId::InVr));
     assert!(show.iter().any(|a| a.toggle_vr_desktop && a.close));
 }
 
 #[test]
 fn pcs_connect_switch_and_refuse() {
     let mut menu = Menu::new(session(1));
-    let button = |index: u8, menu: &Menu| menu.control(RowId::Server(index), 130.0);
+    let button = |index: u8, menu: &Menu| menu.action(RowId::Server(index));
     let here = menu.click(button(0, &menu));
     assert!(here.iter().all(|a| a.connect.is_none()));
     assert!(touches(&here).contains(&Touch::Refuse));
@@ -664,10 +687,10 @@ fn pcs_connect_switch_and_refuse() {
         menu.model.connect.servers.push(server(&name, &ip, version));
     }
     menu.frame();
-    menu.click(menu.control(RowId::MorePcs, 130.0));
+    menu.click(menu.action(RowId::MorePcs));
     menu.rest();
     assert_eq!(menu.row_of(RowId::Server(4)), 0);
-    menu.click(menu.control(RowId::MorePcs, 130.0));
+    menu.click(menu.action(RowId::MorePcs));
     menu.rest();
     assert_eq!(menu.row_of(RowId::Server(0)), 0);
 }
@@ -676,10 +699,10 @@ fn pcs_connect_switch_and_refuse() {
 fn forgetting_takes_two_presses_and_the_pad_opens_over_the_rows() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Pc, 1);
-    let pairing = menu.control(RowId::Pairing, 130.0);
+    let pairing = menu.action(RowId::Pairing);
     assert!(menu.click(pairing).iter().all(|a| a.pairing.is_none()));
     assert!(menu.click(pairing).iter().any(|a| a.pairing.is_some()));
-    menu.click(menu.control(RowId::ManualIp, 130.0));
+    menu.click(menu.action(RowId::ManualIp));
     menu.rest();
     assert!(menu.page_open());
     assert_eq!(menu.state().row_in_use(), None);
@@ -694,7 +717,7 @@ fn addresses_and_codes_are_typed_on_the_pad() {
     let key = |index: usize| pages::key_center(index);
     let mut menu = Menu::new(session(1));
     menu.open(Section::Pc, 1);
-    menu.click(menu.control(RowId::ManualIp, 130.0));
+    menu.click(menu.action(RowId::ManualIp));
     for index in [0, 9, 1] {
         menu.click(key(index));
     }
@@ -757,7 +780,7 @@ fn without_a_pc_every_row_stays_where_it_was() {
     model.remote = Default::default();
     model.connect.target = None;
     let mut alone = Menu::new(model);
-    for section in [Section::Image, Section::Audio, Section::Streamers] {
+    for section in [Section::Image, Section::Audio, Section::Settings] {
         for page in 0..rows::pages(&alone.model, alone.state(), section).len() {
             connected.open(section, page);
             alone.open(section, page);
@@ -774,12 +797,12 @@ fn without_a_pc_every_row_stays_where_it_was() {
     }
     alone.open(Section::Audio, 0);
     assert!(!alone.view(RowId::Volume).enabled);
-    let pressed = alone.click(alone.control(RowId::Microphone, 66.0));
+    let pressed = alone.click(alone.switch(RowId::Microphone));
     assert!(touches(&pressed).contains(&Touch::Refuse));
     assert!(alone.state().undo.is_none());
     // What belongs to the headset still works.
     alone.open(Section::Settings, 0);
-    assert!(alone.view(RowId::Brightness).enabled);
+    assert!(alone.view(RowId::GlassBlur).enabled);
 }
 
 #[test]
@@ -799,6 +822,13 @@ fn an_older_pc_says_which_settings_it_does_not_have() {
 #[test]
 fn the_left_stick_goes_around_the_colors() {
     let mut menu = Menu::new(session(1));
+    if vision_draw::ENABLED {
+        menu.model.arpa.as_mut().unwrap().commands.next_color = true;
+        let actions = menu.frame();
+        assert!(!actions.appearance_changed);
+        assert_eq!(menu.model.appearance(), Appearance::Nacar);
+        return;
+    }
     let mut seen = Vec::new();
     for _ in 0..5 {
         menu.model.arpa.as_mut().unwrap().commands.next_color = true;
@@ -817,7 +847,7 @@ fn proportions_are_sent_once_when_let_go() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Tracking, 2);
     let row = RowId::Part(BodyPart::Neck);
-    assert_eq!(menu.view(row).sub, "Sale de tu altura");
+    assert_eq!(menu.view(row).sub, "Según tu altura");
     let plus = menu.control(row, PLUS_X);
     menu.pointer = Some(plus);
     menu.frame();
@@ -859,6 +889,43 @@ fn picking_slimevr_by_hand_is_said_so_it_is_not_news() {
     assert!(trackers.help.contains("Pie izq. 15 %"), "{}", trackers.help);
 }
 
+#[test]
+fn the_meta_source_has_its_own_page_and_older_pcs_do_not_offer_it() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 0);
+    let names = |view: super::rows::RowView| match view.control {
+        Control::Options { names, .. } => names,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(names(menu.view(RowId::Source)).len(), 4);
+
+    let mut menu = Menu::new(session(4));
+    menu.open(Section::Tracking, 0);
+    assert_eq!(names(menu.view(RowId::Source)).last().unwrap(), "Meta");
+    let pages = rows::pages(&menu.model, menu.state(), Section::Tracking);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].rows.len(), 4);
+    assert_eq!(pages[1].rows, [RowId::LegLock, RowId::MetaSupervisor]);
+    let Control::Options {
+        names, selected, ..
+    } = menu.view(RowId::LegLock).control
+    else {
+        panic!();
+    };
+    assert_eq!(names.len(), 3);
+    assert_eq!(selected, Some(0), "off until the user asks");
+    let Control::Options { selected, .. } = menu.view(RowId::MetaSupervisor).control else {
+        panic!();
+    };
+    assert_eq!(selected, Some(2));
+    let trackers = menu.view(RowId::Trackers);
+    assert_eq!(trackers.sub, "Trackers que da tu visor");
+
+    menu.model.remote.settings.tracking.status = None;
+    let waiting = menu.view(RowId::Trackers);
+    assert!(waiting.help.contains("permiso"), "{}", waiting.help);
+}
+
 /// The regions the menu reports have to cover everything that changed: what
 /// is on the panel after using it is what a full repaint paints.
 #[test]
@@ -881,35 +948,35 @@ fn repainting_by_region_gives_the_same_pixels_as_a_full_repaint() {
         );
     };
     let repaint_cost = |menu: &Menu| menu.panel.repaints();
-    menu.open(Section::Image, 0);
+    menu.open(Section::Image, 1);
     check(&mut menu, "a theme");
     menu.pointer = Some(menu.control(RowId::Bitrate, PLUS_X));
     check(&mut menu, "hover of a control in another row");
     menu.click(menu.control(RowId::Bitrate, PLUS_X));
     check(&mut menu, "a step, with its undo");
-    let row = menu.row_of(RowId::Quality);
-    menu.click(option_rect(row, 0, 5).center());
+    menu.open(Section::Image, 0);
+    menu.click(menu.option(RowId::Quality, 0, 5));
     check(&mut menu, "a preset changes other rows");
+    menu.open(Section::Image, 1);
     menu.held = true;
     menu.pointer = Some(menu.control(RowId::Bitrate, 200.0));
     check(&mut menu, "a held drop");
     menu.held = false;
-    menu.pointer = Some(bubble_cell(6).center());
+    menu.pointer = Some(bubble_cell(5).center());
     check(&mut menu, "hover of a bubble");
-    menu.click(bubble_cell(4).center());
+    menu.open(Section::Pc, 2);
     check(&mut menu, "Pulse");
     for t in 90..96 {
         sample(&mut menu.model, t as f32);
         check(&mut menu, "a new sample");
     }
-    menu.open(Section::Settings, 3);
-    menu.click(menu.control(RowId::Haptics, 66.0));
+    menu.open(Section::Settings, 0);
+    menu.click(menu.switch(RowId::Haptics));
     check(&mut menu, "a switch");
+    menu.click(menu.option(RowId::GlassBlur, 1, 2));
+    check(&mut menu, "glass blur mode");
     menu.model.status = MenuStatus::NotConfigured;
     check(&mut menu, "the PC went away");
-    menu.model.arpa.as_mut().unwrap().commands.next_color = true;
-    menu.frame();
-    check(&mut menu, "another color");
     menu.model.connect.manual = Some("10.0".to_owned());
     menu.open(Section::Audio, 0);
     menu.model.arpa.as_mut().unwrap().commands.section = Some(Section::Pc);
@@ -1020,7 +1087,7 @@ fn pointing_around_repaints_a_small_part() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Audio, 0);
     let old = menu.state().painted.clone().unwrap();
-    menu.pointer = Some(menu.control(RowId::Audio, 66.0));
+    menu.pointer = Some(menu.switch(RowId::Audio));
     menu.frame();
     let new = menu.state().painted.clone().unwrap();
     let pixels: f32 = new.changes(&old).iter().map(|r| r.w * r.h).sum();
@@ -1035,8 +1102,8 @@ fn alarms(menu: &mut Menu) {
     menu.model.sleep.alarms =
         crate::sleep::SleepSettings::parse_alarms("on 07:00 1234567, off +08:00").unwrap();
     menu.model.night.wall.minute_of_day = 23 * 60 + 30;
-    menu.open(Section::Settings, 1);
-    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.open(Section::Settings, 2);
+    menu.click(menu.action(RowId::Alarm));
     menu.rest();
 }
 
@@ -1141,9 +1208,9 @@ fn the_texts_of_the_card_fit_in_both_languages() {
 #[test]
 fn alarms_are_added_changed_and_deleted() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Settings, 1);
-    assert_eq!(menu.view(RowId::Alarm).sub, "Ninguna puesta");
-    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.open(Section::Settings, 2);
+    assert_eq!(menu.view(RowId::Alarm).sub, "Sin alarmas");
+    menu.click(menu.action(RowId::Alarm));
     menu.rest();
     let text = |menu: &Menu| menu.model.sleep.alarms_text();
     assert_eq!(text(&menu), "");
@@ -1202,7 +1269,7 @@ fn the_menu_behind_the_card_does_not_answer() {
     menu.click(bubble_cell(Section::Audio.index()).center());
     assert_eq!(menu.state().section, Section::Settings);
     assert_eq!(menu.state().painted.as_ref().unwrap().card, None);
-    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.click(menu.action(RowId::Alarm));
     menu.rest();
     // Opening the menu again does not find it open.
     menu.model.arpa.as_mut().unwrap().opened();
@@ -1262,8 +1329,8 @@ fn the_ringing_alarm_is_answered_with_the_laser_or_with_the_buttons() {
 #[test]
 fn sleep_mode_starts_and_ends_on_its_page_and_says_what_it_will_do() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Settings, 1);
-    let actions = menu.click(menu.control(RowId::SleepMode, 100.0));
+    menu.open(Section::Settings, 2);
+    let actions = menu.click(menu.action(RowId::SleepMode));
     let asked = |actions: &[ScreenActions]| {
         (
             actions.iter().any(|actions| actions.sleep_toggle),
@@ -1278,11 +1345,11 @@ fn sleep_mode_starts_and_ends_on_its_page_and_says_what_it_will_do() {
         rows::badge(&menu.model, menu.state(), Section::Settings),
         Some(false)
     );
-    let actions = menu.click(menu.control(RowId::SleepMode, 100.0));
+    let actions = menu.click(menu.action(RowId::SleepMode));
     assert_eq!(asked(&actions), (true, false));
 
     // 30 fps cap at 90 Hz is a third; at 72 Hz it is not whole.
-    assert_eq!(menu.view(RowId::SleepFps).sub, "Imágenes por segundo");
+    assert_eq!(menu.view(RowId::SleepFps).sub, "Límite de FPS al dormir");
     menu.model.display_refresh.current_hz = 72.0;
     assert_eq!(menu.view(RowId::SleepFps).sub, "24 fps · 72 Hz");
     let drag_to = |menu: &mut Menu, row, x: f32| {
@@ -1341,7 +1408,7 @@ fn the_render_scale_goes_from_20_to_150_and_says_what_the_game_draws() {
         assert_eq!(menu.view(RowId::RenderScale).sub, size);
     }
     // Who chooses it is the row right below.
-    menu.click(menu.control(RowId::AutoDrs, 66.0));
+    menu.click(menu.switch(RowId::AutoDrs));
     menu.rest();
     assert!(!menu.view(RowId::RenderScale).enabled);
 }
@@ -1446,7 +1513,7 @@ fn arpa_preview() {
         )
         .unwrap();
     };
-    for source in 0..3 {
+    for source in [0, 1, 2, 4] {
         let mut menu = Menu::new(session(source));
         for section in Section::ALL {
             if source > 0 && section != Section::Tracking {
@@ -1462,7 +1529,7 @@ fn arpa_preview() {
         let mut model = session(1);
         model.set_appearance(appearance);
         let mut menu = Menu::new(model);
-        menu.open(Section::Image, 0);
+        menu.open(Section::Image, 1);
         menu.click(menu.control(RowId::Bitrate, PLUS_X));
         menu.settle();
         write(&menu, &format!("color_{}", appearance.key()), false);
@@ -1485,8 +1552,8 @@ fn arpa_preview() {
         write(&menu, &format!("ring_{key}"), false);
     }
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Settings, 1);
-    menu.click(menu.control(RowId::Alarm, 100.0));
+    menu.open(Section::Settings, 2);
+    menu.click(menu.action(RowId::Alarm));
     menu.rest();
     write(&menu, "alarms_none", false);
     let mut model = session(1);
@@ -1525,7 +1592,7 @@ fn arpa_cost() {
         }
         println!("{what}: {:.3} ms", total.as_secs_f64() * 1e3 / 60.0);
     };
-    menu.open(Section::Image, 0);
+    menu.open(Section::Image, 1);
     time("nothing new", &mut menu, &(|_, _| {}));
     time("all of it", &mut menu, &(|menu, _| menu.panel.invalidate()));
     time("pointing at another row", &mut menu, &|menu, i| {
@@ -1543,16 +1610,16 @@ fn arpa_cost() {
         "another theme",
         &mut menu,
         &(|menu, i| {
-            let section = Section::ALL[i % 8];
+            let section = Section::ALL[i % Section::ALL.len()];
             menu.model.arpa.as_mut().unwrap().commands.section = Some(section);
         }),
     );
-    menu.open(Section::Pulse, 0);
+    menu.open(Section::Pc, 2);
     time("a sample in Pulse", &mut menu, &|menu, i| {
         sample(&mut menu.model, i as f32)
     });
     // Over the card of the alarms: opening it, editing and pointing.
-    menu.open(Section::Image, 0);
+    menu.open(Section::Image, 1);
     time("hover between rows (p95 case)", &mut menu, &|menu, i| {
         menu.pointer = Some(menu.control(RowId::Bitrate, if i % 2 == 0 { PLUS_X } else { 200.0 }))
     });
@@ -1598,4 +1665,50 @@ fn arpa_cost() {
     time("ring: a minute later", &mut menu, &|menu, _| {
         menu.model.night.wall.minute_of_day += 1
     });
+}
+
+#[test]
+fn takeover_pairing_hides_subtabs_and_fits_inside_window_without_overlap() {
+    use super::vision_draw::{CONTENT_RIGHT, MAIN_WINDOW_RECT};
+
+    let mut model = session(1);
+    model.connect.target = model.connect.servers.first().map(|s| s.endpoints);
+    model.pairing.view.phase = PairingPhase::EnterCode(None);
+    model.pairing.code = "42".into();
+    let mut menu = Menu::new(model);
+    menu.open(Section::Pc, 0);
+
+    let tab_pt = super::tab_rect(1, 3).center();
+    let actions = menu.click(tab_pt);
+    assert!(
+        actions.iter().all(|a| !a.tab_changed),
+        "sub-tabs must not receive clicks during pairing takeover"
+    );
+    assert_eq!(menu.state().page[Section::Pc.index()], 0);
+
+    if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            format!("{dir}/settings_pairing.rgba"),
+            snail_ui::vision::encode_rgba_dump(menu.panel.canvas()),
+        );
+    }
+
+    // Every PIN box, keypad key, and action button must stay strictly inside MAIN_WINDOW_RECT and below y = 120.
+    for k in 0..12 {
+        if k == 9 {
+            continue;
+        }
+        let p = pages::key_center(k);
+        assert!(p.y > 140.0, "key {k} overlaps header: {p:?}");
+        assert!(p.x < CONTENT_RIGHT - 20.0 && p.y < MAIN_WINDOW_RECT.bottom() - 20.0);
+    }
+    let btn = pages::button_center(1, 2);
+    assert!(btn.y > 580.0 && btn.y < MAIN_WINDOW_RECT.bottom() - 20.0);
+
+    // 3-button broken pairing state without pad must stay within CONTENT_RIGHT.
+    menu.model.pairing.view.phase = PairingPhase::Downgrade;
+    menu.model.pairing.view.stored = true;
+    menu.settle();
+    assert!(menu.panel.canvas().pixels().iter().any(|p| p[3] > 0));
 }

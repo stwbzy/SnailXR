@@ -26,6 +26,12 @@ pub trait LiveTrackingSink: TrackingSink {
     }
 
     fn publish_hand_tracking(&mut self, _packet: snail_protocol::HandTrackingPacket) {}
+
+    /// Newest joints of the Meta body source.
+    fn publish_body_joints(&mut self, _packet: &snail_protocol::BodyJointsPacket) {}
+
+    /// Rest pose of the body the headset tracks.
+    fn publish_body_skeleton(&mut self, _skeleton: &snail_protocol::BodySkeleton) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

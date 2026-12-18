@@ -107,11 +107,20 @@ pub enum SettingKey {
     /// Foveated encoding preset (NQ-4). Listed only to
     /// `FOVEATED_ENCODING_V1` sessions.
     FoveatedEncoding = 44,
+    /// Ask the headset for Meta's high-fidelity body tracking. Listed only to
+    /// `META_BODY_V1` sessions; the headset reads it, nothing to apply here.
+    BodyMetaFidelity = 45,
+    /// Per-tracker supervisor of the Meta body source. Listed only to
+    /// `META_BODY_V1` sessions.
+    BodyMetaSupervisor = 46,
+    /// When the legs of the Meta body are locked. Listed only to
+    /// `META_BODY_V1` sessions.
+    BodyMetaLegLock = 47,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 44] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -153,6 +162,9 @@ impl SettingKey {
         Self::SleepFpsCap,
         Self::HandTracking,
         Self::FoveatedEncoding,
+        Self::BodyMetaFidelity,
+        Self::BodyMetaSupervisor,
+        Self::BodyMetaLegLock,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -216,6 +228,9 @@ impl SettingKey {
             Self::SleepFpsCap => "sleep_fps_cap",
             Self::HandTracking => "hand_tracking",
             Self::FoveatedEncoding => "foveated_encoding",
+            Self::BodyMetaFidelity => "body_meta_fidelity",
+            Self::BodyMetaSupervisor => "body_meta_supervisor",
+            Self::BodyMetaLegLock => "body_meta_leg_lock",
         }
     }
 
@@ -262,7 +277,10 @@ impl SettingKey {
             | Self::BodyAutoReal
             | Self::SleepScalePercent
             | Self::SleepFpsCap
-            | Self::HandTracking => ApplyClass::Live,
+            | Self::HandTracking
+            | Self::BodyMetaFidelity
+            | Self::BodyMetaSupervisor
+            | Self::BodyMetaLegLock => ApplyClass::Live,
             Self::EyeWidth
             | Self::EyeHeight
             | Self::RefreshHz
@@ -497,7 +515,12 @@ pub const BODY_STEP_LENGTH_PERCENT_MAX: u32 = 150;
 /// Setting 28 choices, in wire order.
 pub const BODY_SIT_MODE_OPTIONS: &[&str] = &["auto", "sitting", "standing"];
 /// Setting 38 choices, in wire order ([`crate::body_source::BodySource`]).
-pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr", "standable"];
+pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr", "standable", "meta"];
+
+/// Setting 46 choices, in wire order.
+pub const BODY_META_SUPERVISOR_OPTIONS: &[&str] = &snail_protocol::BODY_META_SUPERVISOR_PROFILES;
+/// Setting 47 choices, in wire order.
+pub const BODY_META_LEG_LOCK_OPTIONS: &[&str] = &snail_protocol::BODY_META_LEG_LOCK_MODES;
 /// Setting 30 choices: the clip window in seconds.
 pub const CLIP_SECONDS_NAMES: &[&str] = &[
     "10", "15", "20", "30", "45", "60", "90", "120", "180", "240", "300",
@@ -641,6 +664,14 @@ pub struct ServerSettings {
     pub body_source: crate::body_source::BodySource,
     /// Switch to SlimeVR when physical trackers appear (setting 39), on by default.
     pub body_auto_real: bool,
+    /// High-fidelity Meta body tracking (setting 45), on by default.
+    pub body_meta_fidelity: bool,
+    /// Supervisor of the Meta trackers (setting 46), index into
+    /// [`BODY_META_SUPERVISOR_OPTIONS`].
+    pub body_meta_supervisor: u8,
+    /// Leg lock of the Meta body (setting 47), index into
+    /// [`BODY_META_LEG_LOCK_OPTIONS`], off by default.
+    pub body_meta_leg_lock: u8,
     /// Estimator segments set by hand in the Tracking bubble (`tracking.conf`).
     pub body_proportions: crate::body_proportions::BodyProportionsMm,
     /// Scale asked for by a sleeping headset (setting 41); 0 is off.
@@ -687,6 +718,9 @@ impl Default for ServerSettings {
             controller_safeguards: false,
             body_source: crate::body_source::BodySource::Off,
             body_auto_real: true,
+            body_meta_fidelity: true,
+            body_meta_supervisor: snail_protocol::BODY_META_SUPERVISOR_DEFAULT,
+            body_meta_leg_lock: 0,
             body_proportions: crate::body_proportions::BodyProportionsMm([0; 11]),
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
@@ -728,11 +762,11 @@ impl ServerSettings {
         self.drs_max_percent.saturating_mul(10)
     }
 
-    /// Estimator settings, or `None` while body tracking is off.
     /// Setting 24 as the wire shows it: the tracker set while the estimator
-    /// is the source, else 0 (off).
+    /// or Meta is the source, else 0 (off).
     pub fn estimated_set(&self) -> u8 {
-        if self.body_source == crate::body_source::BodySource::Estimated {
+        use crate::body_source::BodySource;
+        if matches!(self.body_source, BodySource::Estimated | BodySource::Meta) {
             match self.body_tracking {
                 1..=3 => self.body_tracking,
                 _ => 2,
@@ -742,17 +776,43 @@ impl ServerSettings {
         }
     }
 
+    /// Tracker set of the estimator and the Meta source.
+    fn tracker_set(&self) -> snail_body::TrackerSet {
+        match self.body_tracking {
+            1 => snail_body::TrackerSet::Three,
+            3 => snail_body::TrackerSet::Eight,
+            _ => snail_body::TrackerSet::Six,
+        }
+    }
+
+    /// Meta body settings, or `None` while another source is active.
+    pub fn meta_body_config(&self) -> Option<crate::meta_body::MetaBodyConfig> {
+        use snail_body::{LegLockMode, SupervisorProfile};
+        (self.body_source == crate::body_source::BodySource::Meta).then(|| {
+            crate::meta_body::MetaBodyConfig {
+                trackers: self.tracker_set(),
+                profile: match self.body_meta_supervisor {
+                    0 => None,
+                    1 => Some(SupervisorProfile::Stable),
+                    3 => Some(SupervisorProfile::Responsive),
+                    _ => Some(SupervisorProfile::Balanced),
+                },
+                leg_lock: match self.body_meta_leg_lock {
+                    1 => LegLockMode::Lying,
+                    2 => LegLockMode::Always,
+                    _ => LegLockMode::Off,
+                },
+            }
+        })
+    }
+
+    /// Estimator settings, or `None` while the estimator is not the source.
     pub fn body_config(&self) -> Option<snail_body::BodyConfig> {
         if self.body_source != crate::body_source::BodySource::Estimated {
             return None;
         }
-        let trackers = match self.body_tracking {
-            1 => snail_body::TrackerSet::Three,
-            3 => snail_body::TrackerSet::Eight,
-            _ => snail_body::TrackerSet::Six,
-        };
         Some(snail_body::BodyConfig {
-            trackers,
+            trackers: self.tracker_set(),
             user_height_m: (self.body_height_cm != 0)
                 .then(|| f32::from(self.body_height_cm) / 100.0),
             smoothing: f32::from(self.body_smoothing_percent.min(100)) / 100.0,
@@ -817,6 +877,9 @@ impl ServerSettings {
             SettingKey::SleepFpsCap => SettingValue::U32(u32::from(self.sleep_fps_cap)),
             SettingKey::HandTracking => SettingValue::Bool(self.hand_tracking),
             SettingKey::FoveatedEncoding => SettingValue::Choice(self.foveated_encoding.index()),
+            SettingKey::BodyMetaFidelity => SettingValue::Bool(self.body_meta_fidelity),
+            SettingKey::BodyMetaSupervisor => SettingValue::Choice(self.body_meta_supervisor),
+            SettingKey::BodyMetaLegLock => SettingValue::Choice(self.body_meta_leg_lock),
         }
     }
 
@@ -851,7 +914,14 @@ impl ServerSettings {
             | SettingKey::MirrorEnabled
             | SettingKey::ControllerSafeguards
             | SettingKey::BodyAutoReal
-            | SettingKey::HandTracking => SettingRange::Bool,
+            | SettingKey::HandTracking
+            | SettingKey::BodyMetaFidelity => SettingRange::Bool,
+            SettingKey::BodyMetaSupervisor => SettingRange::Choice {
+                options: BODY_META_SUPERVISOR_OPTIONS,
+            },
+            SettingKey::BodyMetaLegLock => SettingRange::Choice {
+                options: BODY_META_LEG_LOCK_OPTIONS,
+            },
             SettingKey::FoveatedEncoding => SettingRange::Choice {
                 options: FOVEATION_OPTIONS,
             },
@@ -1008,9 +1078,14 @@ impl ServerSettings {
                 self.desktop_bitrate_kbps = value;
             }
             // Setting 24 as older headsets and `--fbt` use it: off stops
-            // the estimator, a set turns it on (tracking plan §2).
+            // the estimator, a set turns it on (tracking plan §2). The Meta
+            // source shares the set and stays selected when it changes.
             (SettingKey::BodyTracking, SettingValue::Choice(0)) => {
-                if self.body_source == crate::body_source::BodySource::Estimated {
+                if matches!(
+                    self.body_source,
+                    crate::body_source::BodySource::Estimated
+                        | crate::body_source::BodySource::Meta
+                ) {
                     self.body_source = crate::body_source::BodySource::Off;
                 }
             }
@@ -1018,7 +1093,9 @@ impl ServerSettings {
                 if usize::from(index) < BODY_TRACKING_OPTIONS.len() =>
             {
                 self.body_tracking = index;
-                self.body_source = crate::body_source::BodySource::Estimated;
+                if self.body_source != crate::body_source::BodySource::Meta {
+                    self.body_source = crate::body_source::BodySource::Estimated;
+                }
             }
             (SettingKey::BodySource, SettingValue::Choice(index)) => {
                 if let Some(source) = crate::body_source::BodySource::from_index(index) {
@@ -1026,6 +1103,19 @@ impl ServerSettings {
                 }
             }
             (SettingKey::BodyAutoReal, SettingValue::Bool(value)) => self.body_auto_real = value,
+            (SettingKey::BodyMetaFidelity, SettingValue::Bool(value)) => {
+                self.body_meta_fidelity = value;
+            }
+            (SettingKey::BodyMetaSupervisor, SettingValue::Choice(index)) => {
+                if usize::from(index) < BODY_META_SUPERVISOR_OPTIONS.len() {
+                    self.body_meta_supervisor = index;
+                }
+            }
+            (SettingKey::BodyMetaLegLock, SettingValue::Choice(index)) => {
+                if usize::from(index) < BODY_META_LEG_LOCK_OPTIONS.len() {
+                    self.body_meta_leg_lock = index;
+                }
+            }
             (SettingKey::BodyHeightCm, SettingValue::U32(value)) => {
                 self.body_height_cm = narrow(value);
             }
@@ -1190,6 +1280,17 @@ impl ServerSettings {
             },
             SettingKey::HandTracking => on_off(self.hand_tracking).to_owned(),
             SettingKey::FoveatedEncoding => self.foveated_encoding.name().to_owned(),
+            SettingKey::BodyMetaFidelity => on_off(self.body_meta_fidelity).to_owned(),
+            SettingKey::BodyMetaLegLock => BODY_META_LEG_LOCK_OPTIONS
+                .get(usize::from(self.body_meta_leg_lock))
+                .copied()
+                .unwrap_or("?")
+                .to_owned(),
+            SettingKey::BodyMetaSupervisor => BODY_META_SUPERVISOR_OPTIONS
+                .get(usize::from(self.body_meta_supervisor))
+                .copied()
+                .unwrap_or("?")
+                .to_owned(),
         }
     }
 }
@@ -1247,7 +1348,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=44).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=47).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1270,7 +1371,13 @@ mod tests {
             .iter()
             .zip(FoveationPreset::ALL)
             .all(|(option, preset)| *option == preset.name()));
-        assert_eq!(SettingKey::from_id(45), None);
+        assert_eq!(SettingKey::from_id(45), Some(SettingKey::BodyMetaFidelity));
+        assert_eq!(
+            SettingKey::from_id(46),
+            Some(SettingKey::BodyMetaSupervisor)
+        );
+        assert_eq!(SettingKey::from_id(47), Some(SettingKey::BodyMetaLegLock));
+        assert_eq!(SettingKey::from_id(48), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));

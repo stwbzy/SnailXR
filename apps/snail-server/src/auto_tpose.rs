@@ -15,7 +15,7 @@
 //! the user can still confirm by hand.
 
 use snail_body::math::smoothstep;
-use snail_body::{BodyFrame, Quat, TrackerPose, Transform, Vec3};
+use snail_body::{Quat, TrackerPose, Transform, Vec3};
 use snail_local_ipc::{touch_plus_buttons, TouchPlusControllerState};
 
 /// Trackers in T-pose, triggers released, before the first pull.
@@ -93,8 +93,7 @@ impl AutoTPose {
         self.run = None;
     }
 
-    #[cfg(test)]
-    fn is_running(&self) -> bool {
+    pub fn is_running(&self) -> bool {
         self.run.is_some()
     }
 
@@ -129,7 +128,7 @@ impl AutoTPose {
     }
 
     /// Replaces the trackers of `frame` with the T-pose under `head`.
-    pub fn apply(&self, frame: &mut BodyFrame, head: &Transform, time_s: f64) {
+    pub fn apply(&self, trackers: &mut Vec<TrackerPose>, head: &Transform, time_s: f64) {
         let Some(run) = &self.run else { return };
         let t_pose = match run.phase {
             Phase::Return => 1.0 - (time_s - run.phase_since_s) / BLEND_OUT_S,
@@ -138,17 +137,21 @@ impl AutoTPose {
         let weight = smoothstep(t_pose as f32);
         // Upright under the headset, as the avatar hangs from it.
         let under = Transform::new(head.position, Quat::from_yaw(head.rotation.robust_yaw()));
-        frame.trackers = run
+        *trackers = run
             .template
             .iter()
             .map(|t| {
                 let target = under * t.pose;
-                let pose = frame.tracker(t.role).map_or(target, |live| {
-                    Transform::new(
-                        live.pose.position.lerp(target.position, weight),
-                        live.pose.rotation.slerp(target.rotation, weight),
-                    )
-                });
+                let pose =
+                    trackers
+                        .iter()
+                        .find(|live| live.role == t.role)
+                        .map_or(target, |live| {
+                            Transform::new(
+                                live.pose.position.lerp(target.position, weight),
+                                live.pose.rotation.slerp(target.rotation, weight),
+                            )
+                        });
                 TrackerPose {
                     role: t.role,
                     pose,
@@ -311,8 +314,8 @@ mod tests {
         auto.start(est.t_pose(), 1.0);
 
         let mut frame = live.clone();
-        auto.apply(&mut frame, &head, 1.0);
-        let moved = |frame: &BodyFrame, role| {
+        auto.apply(&mut frame.trackers, &head, 1.0);
+        let moved = |frame: &snail_body::BodyFrame, role| {
             frame
                 .tracker(role)
                 .unwrap()
@@ -323,7 +326,7 @@ mod tests {
         assert!(moved(&frame, TrackerRole::Waist) < 1e-5, "starts live");
 
         let mut frame = live.clone();
-        auto.apply(&mut frame, &head, 2.0);
+        auto.apply(&mut frame.trackers, &head, 2.0);
         assert_eq!(frame.trackers.len(), 6);
         let at = |role| frame.tracker(role).unwrap().pose.position;
         let (l, r) = (at(TrackerRole::LeftFoot), at(TrackerRole::RightFoot));

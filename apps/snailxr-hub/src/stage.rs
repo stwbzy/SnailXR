@@ -17,6 +17,8 @@ use crate::rocio::Rocio;
 use crate::says;
 use crate::scene::Scene;
 use crate::spring::MAX_DT;
+use crate::vision::VisionBackdrop;
+use crate::vision_pages;
 
 /// Seconds a page takes to come in.
 const ENTER: f32 = 0.34;
@@ -88,10 +90,13 @@ impl Stage {
     }
 
     /// The liquid and the colors right now, and whose fonts to use.
-    fn colors(&mut self, wanted: usize, dt: f32) -> (Look, usize) {
+    fn colors(&mut self, design: Design, wanted: usize, dt: f32) -> (Look, usize) {
+        if design == Design::Vision {
+            return (Look::vision(), 0);
+        }
         let to = Look::of(Appearance::CLASSIC[wanted]);
         if wanted != self.look {
-            let (now, _) = self.colors(self.look, 0.0);
+            let (now, _) = self.colors(design, self.look, 0.0);
             self.from = (now.matter, now.inks);
             self.look = wanted;
             self.blend = if self.calm { 1.0 } else { 0.0 };
@@ -163,6 +168,7 @@ impl Stage {
         let before = self.liquid.as_ref().map(|(design, _)| *design);
         if before != Some(design) {
             let mut new: Box<dyn Liquid> = match design {
+                Design::Vision => Box::new(VisionBackdrop),
                 Design::Rocio => Box::new(Rocio::new(layout, goal.clone())),
                 Design::Perla => Box::new(Perla::new(layout, goal.clone())),
             };
@@ -186,11 +192,11 @@ impl Stage {
         let mut moving = liquid.step(dt, awake);
         self.rested = (!moving && !liquid.drifting()).then_some(goal);
         let (drifting, time) = (liquid.drifting(), liquid.time());
-        let (mut look, fonts) = self.colors(model.appearance, dt);
+        let (mut look, fonts) = self.colors(design, model.appearance, dt);
         if design == Design::Perla {
             look.inks = look.inks.over_water();
         }
-        moving |= self.blend < 1.0;
+        moving |= design != Design::Vision && self.blend < 1.0;
 
         // A page (or another face of it) comes in with a short rise.
         let face_kind = match face.main {
@@ -261,6 +267,14 @@ impl Stage {
                 model.page = page;
             }
         }
+        if design == Design::Vision {
+            vision_pages::shell(&mut kit, &layout);
+            if let Some(page) = vision_pages::sidebar(&mut kit, model, &face, &layout) {
+                if !model.leaving {
+                    model.page = page;
+                }
+            }
+        }
         if design == Design::Perla {
             let asked = perla_pages::nav(&mut kit, model, &layout);
             if let Some(page) = asked.filter(|_| !model.leaving) {
@@ -275,7 +289,14 @@ impl Stage {
                 });
             }
         }
-        kit.entering(arrived, 8.0 * (1.0 - arrived), |kit| {
+        let slide = if self.calm {
+            0.0
+        } else if design == Design::Vision {
+            5.0 * (1.0 - arrived)
+        } else {
+            8.0 * (1.0 - arrived)
+        };
+        kit.entering(arrived, slide, |kit| {
             // The page that was on screen when the frame began: a click changes the next one.
             let chosen = std::mem::replace(&mut model.page, before);
             pages::build(kit, model, &face, &layout, now, &mut actions);

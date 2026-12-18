@@ -15,6 +15,7 @@ use crate::perla_pages;
 use crate::rocio::DIGITS_Y;
 use crate::says::{self, t, Face, Main};
 use crate::scene::Finish;
+use crate::vision_pages;
 
 /// What the user asked for this frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +92,9 @@ pub fn build(
         actions.push(Action::PrepareScript);
     }
     match model.page {
+        Page::State if layout.design == Design::Vision => {
+            vision_pages::state_page(kit, model, face, layout, now, actions);
+        }
         Page::State if layout.design == Design::Perla => {
             perla_pages::state(kit, model, face, layout, now, actions);
         }
@@ -287,7 +291,7 @@ pub fn facts(model: &Model) -> Facts {
 }
 
 /// Two columns of facts at the foot of the page.
-fn fact_table(kit: &mut Kit<'_>, model: &Model, body: Rect) {
+pub fn fact_table(kit: &mut Kit<'_>, model: &Model, body: Rect) {
     if model.setup != Setup::Done {
         return;
     }
@@ -522,6 +526,7 @@ const WIDE_ROW: f32 = 74.0;
 fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut Vec<Action>) {
     let l = model.language;
     let mut page = layout.narrow();
+    let vision = layout.design == Design::Vision;
     let perla = layout.design == Design::Perla;
     // With the row of the foveated video the four rows sit closer.
     let foveated = matches!(&model.settings, Some(Ok(s))
@@ -536,6 +541,17 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
         // Shorter than the place it has: in the middle, beside the drop.
         page.y = (layout.frame.h * 0.53 - 252.0).max(page.y);
     }
+    if vision {
+        let ssw_h = if matches!(model.settings, Some(Ok(_))) {
+            138.0
+        } else {
+            154.0
+        };
+        kit.glass_card(
+            Rect::new(page.x - 16.0, page.y - 10.0, page.w + 32.0, ssw_h),
+            18.0,
+        );
+    }
     let mut head = Rect::new(page.x, page.y, page.w, 32.0);
     let title = t(
         l,
@@ -543,17 +559,21 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
         "SSW, cuando falta un frame",
     );
     let used = kit.line(head, 0.0, title, HEADING, kit.inks.ink);
-    let closing = t(l, "Keep on when closed", "Seguir al cerrar");
+    let closing = t(l, "Keep running when closed", "Mantener activo al cerrar");
     let Some(Ok(settings)) = model.settings.clone() else {
         let text = match &model.settings {
             Some(Err(error)) => says::reason(l, error),
             _ if model.setup != Setup::Done => not_yet(l),
             _ => t(l, "Reading the settings…", "Leyendo los ajustes…").to_owned(),
         };
-        let (down, align) = if perla { (52.0, 0.0) } else { (196.0, 0.5) };
+        let (down, align) = if perla || vision {
+            (48.0, 0.0)
+        } else {
+            (196.0, 0.5)
+        };
         let at = Rect::new(page.x, page.y + down, page.w, 0.0);
         let h = kit.words(at, align, &text, BODY, kit.inks.dim);
-        let y = at.y + h.max(48.0) + 30.0;
+        let y = at.y + h.max(48.0) + 34.0;
         kit.rule(page.x, y, page.w);
         let row = Rect::new(page.x, y + 8.0, (page.w - 34.0) * 0.5, 42.0);
         if kit.switch("background", row, closing, model.background_on_close) {
@@ -569,11 +589,22 @@ fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut 
     }
     let hz = model.hz();
 
-    let mut y = if perla {
+    let mut y = if vision {
+        ssw_select(kit, model, page, hz, actions) - 24.0
+    } else if perla {
         ssw_select(kit, model, page, hz, actions)
     } else {
         ssw_drops(kit, model, page, hz, actions)
     };
+    if vision {
+        let card_top = y;
+        let switch_h = if foveated { 132.0 } else { 148.0 };
+        let total_h = (if foveated { 4.0 } else { 3.0 }) * h + switch_h + 20.0;
+        kit.glass_card(
+            Rect::new(page.x - 16.0, card_top - 10.0, page.w + 32.0, total_h),
+            18.0,
+        );
+    }
 
     // The stream.
     let cut = t(l, "Restarts the video", "Reinicia el vídeo");
@@ -1317,14 +1348,17 @@ fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &
     area.take_top(10.0);
 
     // The window itself, at the foot.
-    let mut foot = area.take_bottom(156.0);
+    let vision = model.design == Design::Vision;
+    let mut foot = area.take_bottom(if vision { 74.0 } else { 156.0 });
     area.take_bottom(12.0);
     kit.rule(foot.x, foot.y, foot.w);
     foot.take_top(14.0);
-    let names = Appearance::CLASSIC.map(Appearance::name);
-    if let Some(look) = kit.looks(foot.take_top(84.0), &names, model.appearance) {
-        model.appearance = look;
-        actions.push(Action::SaveSettings);
+    if !vision {
+        let names = Appearance::CLASSIC.map(Appearance::name);
+        if let Some(look) = kit.looks(foot.take_top(84.0), &names, model.appearance) {
+            model.appearance = look;
+            actions.push(Action::SaveSettings);
+        }
     }
     let mut row = foot.take_bottom(46.0);
     let label = t(l, "Quit and stop", "Salir y detener");
@@ -1342,18 +1376,31 @@ fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &
         actions.push(Action::QuitAndStop);
     }
     row.take_right(14.0);
-    let mut left = row.take_left((row.w - 14.0) * 0.5);
-    row.take_left(14.0);
-    let names = Design::ALL.map(Design::name);
-    let index = Design::ALL.iter().position(|&d| d == model.design);
-    if let Some(i) = kit.select("design", left.take_top(46.0), &names, index) {
-        model.design = Design::ALL[i];
-        actions.push(Action::SaveSettings);
-    }
-    let index = usize::from(l == Language::Spanish);
-    if let Some(i) = kit.select("language", row, &["English", "Español"], Some(index)) {
-        model.language = Language::ALL[i];
-        actions.push(Action::SaveSettings);
+    if vision {
+        let index = usize::from(l == Language::Spanish);
+        if let Some(i) = kit.select(
+            "language",
+            row.take_left(220.0),
+            &["English", "Español"],
+            Some(index),
+        ) {
+            model.language = Language::ALL[i];
+            actions.push(Action::SaveSettings);
+        }
+    } else {
+        let mut left = row.take_left((row.w - 14.0) * 0.5);
+        row.take_left(14.0);
+        let names = Design::ALL.map(Design::name);
+        let index = Design::ALL.iter().position(|&d| d == model.design);
+        if let Some(i) = kit.select("design", left.take_top(46.0), &names, index) {
+            model.design = Design::ALL[i];
+            actions.push(Action::SaveSettings);
+        }
+        let index = usize::from(l == Language::Spanish);
+        if let Some(i) = kit.select("language", row, &["English", "Español"], Some(index)) {
+            model.language = Language::ALL[i];
+            actions.push(Action::SaveSettings);
+        }
     }
 
     kit.scroller("checks", area, false, |kit, inside| {

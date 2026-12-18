@@ -50,7 +50,7 @@ const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_
 const VULKAN_API_VERSION: u32 = vk::make_api_version(0, 1, 1, 0);
 const VULKAN_XR_VERSION: xr::Version = xr::Version::new(1, 1, 0);
 const STEREO_VIEW_COUNT: usize = 2;
-const MAX_SWAPCHAIN_IMAGE_COUNT: usize = 8;
+pub(crate) const MAX_SWAPCHAIN_IMAGE_COUNT: usize = 8;
 const MAX_CONVERTED_IMAGE_COUNT: usize = MAX_SWAPCHAIN_IMAGE_COUNT + 2;
 
 /// Bounded summary retained when the Quest OpenXR client stops.
@@ -253,7 +253,7 @@ pub struct BootstrapError {
 }
 
 impl BootstrapError {
-    fn new(stage: &'static str, detail: impl fmt::Display) -> Self {
+    pub(crate) fn new(stage: &'static str, detail: impl fmt::Display) -> Self {
         Self {
             stage,
             detail: detail.to_string(),
@@ -2045,6 +2045,27 @@ pub fn android_surface_swapchain_supported() -> bool {
     }
 }
 
+fn meta_body_extensions_available(available: &xr::ExtensionSet) -> bool {
+    available.fb_body_tracking && available.meta_body_tracking_full_body
+}
+
+/// The runtime has Meta full-body tracking (`META_BODY_V1` can be offered).
+/// Whether the headset model and the permission allow it is only known when
+/// the tracker is created.
+pub fn meta_body_tracking_supported() -> bool {
+    match load_android_entry().and_then(|entry| {
+        entry
+            .enumerate_extensions()
+            .map_err(|error| BootstrapError::new("enumerate OpenXR extensions", error))
+    }) {
+        Ok(available) => meta_body_extensions_available(&available),
+        Err(error) => {
+            log::warn!("OpenXR pre-check for Meta body tracking failed: {error}");
+            false
+        }
+    }
+}
+
 pub fn run_android_with_pcvr_controls<F, P, G, H, L, O>(
     app: AndroidApp,
     publish_tracking: F,
@@ -2151,6 +2172,26 @@ where
     extensions.ext_hand_tracking = available.ext_hand_tracking;
     extensions.ext_user_presence = available.ext_user_presence;
     extensions.ext_performance_settings = available.ext_performance_settings;
+    let meta_body_available = meta_body_extensions_available(&available);
+    let meta_body_fidelity = meta_body_available
+        && available
+            .other
+            .iter()
+            .any(|name| name.as_slice() == crate::body_meta::device::FIDELITY_EXTENSION);
+    if meta_body_available {
+        extensions.fb_body_tracking = true;
+        extensions.meta_body_tracking_full_body = true;
+        extensions.meta_body_tracking_calibration = available.meta_body_tracking_calibration;
+        if meta_body_fidelity {
+            extensions
+                .other
+                .push(crate::body_meta::device::FIDELITY_EXTENSION.to_vec());
+        }
+    }
+    log::info!(
+        "Meta body tracking: available={meta_body_available} calibration={} fidelity={meta_body_fidelity}",
+        available.meta_body_tracking_calibration
+    );
 
     let instance = create_android_instance(&entry, &app, &extensions)?;
     let properties = instance
@@ -2262,6 +2303,10 @@ where
         [None, None]
     };
     let mut had_tracked_hands = false;
+    // Created only while the app asks for Meta body tracking.
+    let mut meta_body_control = crate::body_meta::MetaBodyControl::default();
+    let mut meta_body_tracker: Option<crate::body_meta::device::MetaBodyTracker> = None;
+    let mut meta_body_skeleton = crate::body_meta::SkeletonWatch::default();
     let mut free_fingers = [crate::hands::FreeFingers::default(); 2];
     let mut optical_hands = crate::hands::OpticalHands::default();
 
@@ -2343,6 +2388,9 @@ where
     // A refused face size is not retried every frame.
     let mut sky_layer_refused: Option<u32> = None;
     let mut sky_idle_frames = 0_u32;
+    let mut glass_blur_layer: Option<crate::glass_blur::GlassBlurLayer> = None;
+    let mut glass_blur_refused = false;
+    let mut last_glass_blur_gpu_us = 0_u32;
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -2511,8 +2559,17 @@ where
             }
 
             renderer.poll_completed_decoded_sources()?;
+            if let Some(blur) = glass_blur_layer.as_mut() {
+                blur.poll_completed_sources();
+            }
+            let blur_active_revisions = glass_blur_layer
+                .as_ref()
+                .map_or([0; MAX_SWAPCHAIN_IMAGE_COUNT], |blur| {
+                    blur.active_revisions()
+                });
             vulkan.retire_unused_live_frames(
                 &renderer.decoded_source_revisions,
+                &blur_active_revisions,
                 desktop_layer.in_flight_revision()?,
             );
             let replacement_safe = vulkan.has_live_retirement_capacity();
@@ -2616,6 +2673,7 @@ where
                     *input = Some(crate::hands::pinch_input(hand));
                 }
             }
+            overlay_output.glass_blur_quads.clear();
             overlay_output.quads.clear();
             overlay_output.goo.clear();
             overlay_output.foreground_goo.clear();
@@ -2677,6 +2735,7 @@ where
                     goo_available: goo_layers.available(),
                     opacity_available: fade_available,
                     optical_hands: bare_hands,
+                    glass_blur_gpu_us: last_glass_blur_gpu_us,
                 };
                 overlay.pc_content(pc_content);
                 overlay
@@ -2751,6 +2810,40 @@ where
                 }
             }
 
+            let actions = meta_body_control.plan(overlay.meta_body_request(), meta_body_available);
+            if actions.destroy {
+                meta_body_tracker = None;
+                meta_body_skeleton.reset();
+                log::info!("Meta body tracker destroyed");
+            }
+            if actions.create {
+                match crate::body_meta::device::MetaBodyTracker::create(
+                    &instance,
+                    &session,
+                    meta_body_fidelity,
+                ) {
+                    Ok(tracker) => {
+                        log::info!("Meta body tracker created");
+                        meta_body_tracker = Some(tracker);
+                    }
+                    Err(error) => {
+                        log::warn!("Meta body tracker unavailable: {error}");
+                        meta_body_control.creation_failed();
+                    }
+                }
+            }
+            if let Some(tracker) = &meta_body_tracker {
+                if let Some(high) = actions.request_fidelity {
+                    tracker.request_fidelity(high);
+                }
+                if actions.reset_calibration {
+                    tracker.reset_calibration();
+                }
+                if let Some(height_cm) = actions.suggest_height_cm {
+                    tracker.suggest_height(height_cm);
+                }
+            }
+
             // Not gated on focus: without fresh tracking the PC drops every
             // video frame as late and the stream freezes behind the system menu.
             // Still gated on `should_render`: when the app is hidden or fully
@@ -2812,6 +2905,41 @@ where
                                     hands: sent,
                                 });
                                 had_tracked_hands = any_tracked;
+                            }
+                        }
+                        // The body shares the head pose time and reference
+                        // space with the controllers.
+                        if let Some(tracker) = meta_body_tracker.as_mut().filter(|_| user_present) {
+                            // Meta serves the body to the app with the focus
+                            // only: behind the system menu the call fails and
+                            // the PC holds the body until it is back.
+                            let body = tracker
+                                .locate(&local_space, frame.predicted_display_time)
+                                .or_else(|| {
+                                    (!frame_focused).then_some(crate::body_meta::device::NO_BODY)
+                                });
+                            if let Some(body) = body {
+                                if meta_body_skeleton.due(body.active, body.skeleton_changed_count)
+                                {
+                                    if let Some(skeleton) =
+                                        tracker.skeleton(body.skeleton_changed_count)
+                                    {
+                                        meta_body_skeleton.sent(body.skeleton_changed_count);
+                                        overlay.on_meta_body_skeleton(skeleton);
+                                    }
+                                }
+                                overlay.on_meta_body(snail_core::MetaBodySnapshot {
+                                    observed_time,
+                                    pose_time,
+                                    reference_space_generation: current_generation,
+                                    active: body.active,
+                                    paused: !frame_focused && !body.active,
+                                    confidence: body.confidence,
+                                    skeleton_changed_count: body.skeleton_changed_count,
+                                    fidelity: body.fidelity,
+                                    calibration: body.calibration,
+                                    joints: body.joints,
+                                });
                             }
                         }
                     }
@@ -2924,8 +3052,17 @@ where
             // or acquiring any swapchain image. Keep exact token/fence ownership
             // and recompute retirement capacity; never replace an in-use image.
             renderer.poll_completed_decoded_sources()?;
+            if let Some(blur) = glass_blur_layer.as_mut() {
+                blur.poll_completed_sources();
+            }
+            let blur_active_revisions = glass_blur_layer
+                .as_ref()
+                .map_or([0; MAX_SWAPCHAIN_IMAGE_COUNT], |blur| {
+                    blur.active_revisions()
+                });
             vulkan.retire_unused_live_frames(
                 &renderer.decoded_source_revisions,
+                &blur_active_revisions,
                 desktop_layer.in_flight_revision()?,
             );
             let replacement_safe = vulkan.has_live_retirement_capacity();
@@ -3351,8 +3488,48 @@ where
                     }
                     None => {}
                 }
+                let submittable_blur: Vec<crate::GlassBlurQuad> = overlay_output
+                    .glass_blur_quads
+                    .iter()
+                    .copied()
+                    .filter(|q| q.is_submittable())
+                    .take(crate::MAX_GLASS_BLUR_QUADS)
+                    .collect();
+                let blur_source = sky_cube.as_ref().and_then(|_| {
+                    let cube_view = sky_layer.as_ref()?.blur_cube_view()?;
+                    let sky_orientation =
+                        sky_request.map_or([0.0, 0.0, 0.0, 1.0], |request| request.orientation);
+                    Some(crate::glass_blur::BlurSourceInput::Sky {
+                        cube_view,
+                        sky_orientation,
+                    })
+                });
+                let blur_rendered = render_glass_blur(
+                    &session,
+                    &vulkan,
+                    format,
+                    &mut glass_blur_layer,
+                    &mut glass_blur_refused,
+                    &mut last_glass_blur_gpu_us,
+                    &submittable_blur,
+                    &located_views,
+                    blur_source,
+                    brightness.scale(),
+                );
+                let blur_views = blur_rendered.then(|| {
+                    glass_blur_projection_views(
+                        glass_blur_layer.as_ref().expect("rendered above"),
+                        &located_views,
+                    )
+                });
+                let blur_projection = blur_views.as_ref().map(|views| {
+                    xr::CompositionLayerProjection::new()
+                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .space(&local_space)
+                        .views(views)
+                });
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                    2 + scenery_xr.len()
+                    3 + scenery_xr.len()
                         + goo_quads.len()
                         + quads.len()
                         + fg_goo_quads.len()
@@ -3365,6 +3542,7 @@ where
                 let others = layers.len()
                     + usize::from(passthrough_xr.is_some())
                     + usize::from(cylinder.is_some() || flat.is_some())
+                    + usize::from(blur_projection.is_some())
                     + goo_quads.len()
                     + quads.len()
                     + fg_goo_quads.len()
@@ -3382,6 +3560,9 @@ where
                 }
                 if let Some(layer) = &flat {
                     layers.push(layer);
+                }
+                if let Some(blur) = &blur_projection {
+                    layers.push(blur);
                 }
                 for quad in &goo_quads {
                     layers.push(quad);
@@ -3807,8 +3988,68 @@ where
             } else {
                 last_surface_curved = None;
             }
+            let submittable_blur: Vec<crate::GlassBlurQuad> = overlay_output
+                .glass_blur_quads
+                .iter()
+                .copied()
+                .filter(|q| q.is_submittable())
+                .take(crate::MAX_GLASS_BLUR_QUADS)
+                .collect();
+            let pcvr_blur_source =
+                (!skip_projection)
+                    .then_some(decoded)
+                    .flatten()
+                    .and_then(|(dec, rev)| {
+                        let projection = dec.projection?;
+                        let [Some(left), Some(right)] = [0_usize, 1]
+                            .map(|eye| projection.source_x_range(eye, dec.extent.width))
+                        else {
+                            return None;
+                        };
+                        Some(crate::glass_blur::BlurSourceInput::Pcvr {
+                            revision: rev,
+                            image: dec.image,
+                            view: dec.view,
+                            extent: dec.extent,
+                            eye_x: [left, right],
+                            foveation: projection.foveation(),
+                        })
+                    });
+            let sky_blur_source = sky_cube.as_ref().and_then(|_| {
+                let cube_view = sky_layer.as_ref()?.blur_cube_view()?;
+                let sky_orientation =
+                    sky_request.map_or([0.0, 0.0, 0.0, 1.0], |request| request.orientation);
+                Some(crate::glass_blur::BlurSourceInput::Sky {
+                    cube_view,
+                    sky_orientation,
+                })
+            });
+            let blur_rendered = render_glass_blur(
+                &session,
+                &vulkan,
+                format,
+                &mut glass_blur_layer,
+                &mut glass_blur_refused,
+                &mut last_glass_blur_gpu_us,
+                &submittable_blur,
+                &located_views,
+                pcvr_blur_source.or(sky_blur_source),
+                brightness.scale(),
+            );
+            let blur_views = blur_rendered.then(|| {
+                glass_blur_projection_views(
+                    glass_blur_layer.as_ref().expect("rendered above"),
+                    &located_views,
+                )
+            });
+            let blur_projection = blur_views.as_ref().map(|views| {
+                xr::CompositionLayerProjection::new()
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                    .space(&local_space)
+                    .views(views)
+            });
             let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                4 + scenery_xr.len()
+                5 + scenery_xr.len()
                     + goo_quads.len()
                     + quads.len()
                     + fg_goo_quads.len()
@@ -3824,6 +4065,7 @@ where
                 + usize::from(passthrough_xr.is_some())
                 + usize::from(surface_cylinder.is_some())
                 + usize::from(surface_quad.is_some())
+                + usize::from(blur_projection.is_some())
                 + goo_quads.len()
                 + quads.len()
                 + fg_goo_quads.len()
@@ -3841,6 +4083,9 @@ where
             }
             if let Some(quad) = &surface_quad {
                 layers.push(quad);
+            }
+            if let Some(blur) = &blur_projection {
+                layers.push(blur);
             }
             for quad in &goo_quads {
                 layers.push(quad);
@@ -5657,6 +5902,81 @@ fn push_scenery<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_glass_blur(
+    session: &xr::Session<xr::Vulkan>,
+    vulkan: &VulkanContext,
+    format: vk::Format,
+    layer: &mut Option<crate::glass_blur::GlassBlurLayer>,
+    refused: &mut bool,
+    last_gpu_us: &mut u32,
+    quads: &[crate::GlassBlurQuad],
+    located_views: &[xr::View],
+    source: Option<crate::glass_blur::BlurSourceInput>,
+    brightness: f32,
+) -> bool {
+    if quads.is_empty() || *refused {
+        *last_gpu_us = 0;
+        return false;
+    }
+    let Some(source) = source else {
+        *last_gpu_us = 0;
+        return false;
+    };
+    if layer.is_none() {
+        match crate::glass_blur::GlassBlurLayer::create(session, vulkan, format) {
+            Ok(created) => *layer = Some(created),
+            Err(error) => {
+                log::warn!("glass blur unavailable: {error}");
+                *refused = true;
+                *last_gpu_us = 0;
+                return false;
+            }
+        }
+    }
+    let Some(blur) = layer.as_mut() else {
+        return false;
+    };
+    match blur.render(quads, located_views, source, brightness) {
+        Ok(us) => {
+            *last_gpu_us = us;
+            true
+        }
+        Err(error) => {
+            log::warn!("glass blur frame skipped: {error}");
+            *last_gpu_us = 0;
+            false
+        }
+    }
+}
+
+fn glass_blur_projection_views<'a>(
+    layer: &'a crate::glass_blur::GlassBlurLayer,
+    located_views: &[xr::View],
+) -> [xr::CompositionLayerProjectionView<'a, xr::Vulkan>; 2] {
+    let ext = layer.extent();
+    let image_rect = xr::Rect2Di {
+        offset: xr::Offset2Di { x: 0, y: 0 },
+        extent: xr::Extent2Di {
+            width: ext.width as i32,
+            height: ext.height as i32,
+        },
+    };
+    let make = |eye: usize| {
+        let v = &located_views[eye];
+        xr::CompositionLayerProjectionView::new()
+            .pose(v.pose)
+            .fov(v.fov)
+            .sub_image(
+                xr::SwapchainSubImage::new()
+                    .swapchain(layer.swapchain())
+                    .image_array_index(eye as u32)
+                    .image_rect(image_rect),
+            )
+    };
+    [make(0), make(1)]
+}
+
 fn prepare_scenery_layers<'a>(
     shown: &[crate::SceneryLayer],
     images: &'a overlay_layers::OverlayLayers,
@@ -6070,13 +6390,13 @@ struct DecodedFrame {
     desktop: bool,
 }
 
-struct VulkanContext {
+pub(crate) struct VulkanContext {
     _entry: VulkanEntry,
-    instance: ash::Instance,
+    pub(crate) instance: ash::Instance,
     device: Option<ash::Device>,
-    physical_device: vk::PhysicalDevice,
-    queue_family_index: u32,
-    queue: vk::Queue,
+    pub(crate) physical_device: vk::PhysicalDevice,
+    pub(crate) queue_family_index: u32,
+    pub(crate) queue: vk::Queue,
     conversion_program: Option<ConversionProgram>,
     conversion_workspace: Option<ConversionWorkspace>,
     conversion_workspace_reuses: u64,
@@ -6309,7 +6629,7 @@ impl VulkanContext {
         Ok(context)
     }
 
-    fn device(&self) -> &ash::Device {
+    pub(crate) fn device(&self) -> &ash::Device {
         self.device
             .as_ref()
             .expect("VulkanContext publishes only fully initialized devices")
@@ -6369,10 +6689,17 @@ impl VulkanContext {
         unsafe { program.destroy(&device) };
     }
 
-    fn retire_unused_live_frames(&mut self, active_revisions: &[u64], desktop_revision: u64) {
+    fn retire_unused_live_frames(
+        &mut self,
+        active_revisions: &[u64],
+        extra_revisions: &[u64],
+        desktop_revision: u64,
+    ) {
         for index in 0..self.retired_live_frames.len() {
             if self.retired_live_frames[index].is_some_and(|(revision, _)| {
-                !active_revisions.contains(&revision) && revision != desktop_revision
+                !active_revisions.contains(&revision)
+                    && !extra_revisions.contains(&revision)
+                    && revision != desktop_revision
             }) {
                 let (_, frame) = self.retired_live_frames[index]
                     .take()

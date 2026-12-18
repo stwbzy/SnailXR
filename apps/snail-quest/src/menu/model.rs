@@ -506,6 +506,10 @@ pub(crate) struct MenuModel {
     pub watch_layout: usize,
     /// The drops stop floating and bouncing (HUD-8).
     pub reduce_motion: bool,
+    /// Real GPU backdrop blur (`false` = Sin blur default, `true` = Con blur).
+    pub glass_blur: bool,
+    /// Measured GPU cost of backdrop blur in microseconds (`0` when off/idle).
+    pub glass_blur_gpu_us: u32,
     /// The controller taps while the menu is used.
     pub haptics: bool,
     /// «Drag space» switch (Quest-local).
@@ -637,6 +641,8 @@ impl Default for MenuModel {
             clock: 0,
             watch_layout: 0,
             reduce_motion: false,
+            glass_blur: false,
+            glass_blur_gpu_us: 0,
             haptics: true,
             space_drag: false,
             arpa: None,
@@ -736,6 +742,8 @@ pub(crate) struct ScreenActions {
     pub watch_changed: bool,
     /// «Reduce motion» was switched in Settings (HUD-8).
     pub motion_changed: bool,
+    /// «Glass blur» (`Sin blur` / `Con blur`) in Settings changed.
+    pub glass_blur_changed: bool,
     /// The VR brightness slider moved (brightness plan).
     pub brightness_changed: bool,
     /// The room mix slider moved.

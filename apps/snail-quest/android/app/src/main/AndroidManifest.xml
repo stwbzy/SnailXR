@@ -13,6 +13,13 @@
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
     <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
     <uses-permission android:name="horizonos.permission.HAND_TRACKING" />
+    <!-- Meta body tracking (FBT Meta XR). Asked at runtime the first time
+         the PC chooses the Meta source, never at startup. -->
+    <uses-permission android:name="com.oculus.permission.BODY_TRACKING" />
+    <uses-permission android:name="horizonos.permission.BODY_TRACKING" />
+    <uses-feature
+        android:name="com.oculus.software.body_tracking"
+        android:required="false" />
     <uses-feature
         android:name="oculus.software.handtracking"
         android:required="false" />
@@ -35,7 +42,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${appLabel}"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <meta-data
             android:name="com.oculus.intent.category.VR"

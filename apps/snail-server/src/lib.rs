@@ -21,6 +21,7 @@ pub mod host_telemetry;
 mod hsaa_record;
 mod keyboard_layout;
 mod live_video;
+pub mod meta_body;
 mod metrics;
 pub mod monitor_layout;
 mod nack_ring;

@@ -28,4 +28,6 @@ openxr = { version = "0.21.1", default-features = false, features = ["loaded"] }
 # The «Gota» layer pipeline also runs on the PC in a test, against the CPU
 # reference of snail-ui (skipped when the host has no Vulkan).
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
+# Checks the Meta body joint indices against the OpenXR registry.
+openxr-sys = { version = "0.13.1", default-features = false }
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }

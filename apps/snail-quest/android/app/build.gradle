@@ -31,7 +31,11 @@ android {
     ndkVersion "29.0.14206865"
 
     defaultConfig {
-        applicationId "io.github.stwbzy.snailxr"
+        // -PsideBySide: otro identificador y otro nombre, para probar junto a la
+        // app instalada sin tocarla ni sus ajustes.
+        def sideBySide = project.hasProperty("sideBySide")
+        applicationId sideBySide ? "io.github.stwbzy.snailxr.prueba" : "io.github.stwbzy.snailxr"
+        manifestPlaceholders = [appLabel: sideBySide ? "SnailXR prueba" : "@string/app_name"]
         minSdk 29
         targetSdk 34
         versionCode((envValue("SNAILXR_VERSION_CODE") ?: defaultVersionCode.toString()).toInteger())

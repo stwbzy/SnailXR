@@ -19,6 +19,7 @@ mod skin;
 mod theme;
 pub mod ttf;
 mod ui;
+pub mod vision;
 
 pub use appearance::Appearance;
 pub use brush::{column_x, Pigment, Stroke};

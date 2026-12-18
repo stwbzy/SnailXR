@@ -12,7 +12,7 @@ use snail_protocol::{
     DESKTOP_BITRATE_DEFAULT_KBPS,
 };
 use snail_sleep::{AlarmTrigger, FpsCap, SleepPhase};
-use snail_ui::{Appearance, Icon, Language, TextId};
+use snail_ui::{Icon, Language, TextId};
 
 use super::super::model::{
     ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, LANGUAGES, PRESETS,
@@ -39,21 +39,17 @@ pub(crate) enum Section {
     Image,
     Desktop,
     Audio,
-    Pulse,
     Tracking,
-    Streamers,
     Settings,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Pc,
         Self::Image,
         Self::Desktop,
         Self::Audio,
-        Self::Pulse,
         Self::Tracking,
-        Self::Streamers,
         Self::Settings,
     ];
 
@@ -67,23 +63,19 @@ impl Section {
             Self::Image => Icon::Image,
             Self::Desktop => Icon::Desktop,
             Self::Audio => Icon::Audio,
-            Self::Pulse => Icon::Pulse,
             Self::Tracking => Icon::Body,
-            Self::Streamers => Icon::Broadcast,
             Self::Settings => Icon::Settings,
         }
     }
 
     pub(crate) const fn name(self) -> TextId {
         match self {
-            Self::Pc => TextId::DropPc,
+            Self::Pc => TextId::ArpaTabConnection,
             Self::Image => TextId::DropImage,
             Self::Desktop => TextId::TabDesktop,
             Self::Audio => TextId::TabAudio,
-            Self::Pulse => TextId::DropPulse,
-            Self::Tracking => TextId::Tracking,
-            Self::Streamers => TextId::Streamers,
-            Self::Settings => TextId::DropSettings,
+            Self::Tracking => TextId::ArpaTabBody,
+            Self::Settings => TextId::ArpaTabSystem,
         }
     }
 }
@@ -151,6 +143,8 @@ pub(crate) enum RowId {
     Sitting,
     Posture,
     Trackers,
+    MetaSupervisor,
+    LegLock,
     PauseTracking,
     Calibrate,
     Floor,
@@ -188,7 +182,7 @@ pub(crate) enum RowId {
     WatchHand,
     Clock,
     WatchLayout,
-    Color,
+    GlassBlur,
     Haptics,
     ReduceMotion,
     Version,
@@ -316,7 +310,8 @@ fn window_range(row: RowId, value: i16, unit: &'static str) -> Control {
 
 // -------------------------------------------------------------------- Pages
 
-/// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR, 3 Standable.
+/// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR, 3 Standable,
+/// 4 Meta.
 fn body_source(model: &MenuModel) -> u8 {
     model.remote.choice(SettingId::BODY_SOURCE).unwrap_or(0)
 }
@@ -357,42 +352,55 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                         R::Pairing,
                     ],
                 ),
+                page(
+                    TextId::DropPulse,
+                    &[R::Latency, R::Frames, R::RoundTrip, R::Late, R::Received],
+                ),
             ]
         }
-        Section::Image => vec![
-            page(
-                TextId::ArpaPageStream,
-                &[R::Quality, R::Bitrate, R::AdaptiveBitrate, R::Codec],
-            ),
-            page(
-                TextId::ArpaPageScale,
-                &[
-                    R::RenderScale,
-                    R::AutoDrs,
-                    R::Resample,
-                    R::Sharpness,
-                    R::Foveation,
-                ],
-            ),
-            page(
-                TextId::ArpaPageHeadset,
-                &[R::Brightness, R::Refresh, R::Optics],
-            ),
-            page(
-                TextId::ArpaPageCompositor,
-                &[
-                    R::StreamSized,
-                    R::CompositorFilter,
-                    R::ColorSpace,
-                    R::Dither,
-                ],
-            ),
-            match model.passthrough.mode {
-                RoomMode::Mix => page(
-                    TextId::ArpaPagePassthrough,
-                    &[R::PassthroughMode, R::PassthroughMix],
+        Section::Image => {
+            let mut image_pages = vec![
+                page(
+                    TextId::ArpaPageGeneral,
+                    match model.passthrough.mode {
+                        RoomMode::Mix => &[
+                            R::Quality,
+                            R::Brightness,
+                            R::Refresh,
+                            R::PassthroughMode,
+                            R::PassthroughMix,
+                        ],
+                        RoomMode::Window => {
+                            &[R::Quality, R::Brightness, R::Refresh, R::PassthroughMode]
+                        }
+                    },
                 ),
-                RoomMode::Window => page(
+                page(
+                    TextId::ArpaPageVideo,
+                    &[
+                        R::Bitrate,
+                        R::AdaptiveBitrate,
+                        R::Codec,
+                        R::RenderScale,
+                        R::AutoDrs,
+                    ],
+                ),
+                page(
+                    TextId::ArpaPageScale,
+                    &[R::Resample, R::Sharpness, R::Foveation, R::Optics],
+                ),
+                page(
+                    TextId::ArpaPageAdvanced,
+                    &[
+                        R::StreamSized,
+                        R::CompositorFilter,
+                        R::ColorSpace,
+                        R::Dither,
+                    ],
+                ),
+            ];
+            if model.passthrough.mode == RoomMode::Window {
+                image_pages.push(page(
                     TextId::ArpaPagePassthrough,
                     &[
                         R::PassthroughMode,
@@ -400,9 +408,10 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                         R::WindowDistance,
                         R::WindowHeight,
                     ],
-                ),
-            },
-        ],
+                ));
+            }
+            image_pages
+        }
         Section::Desktop => vec![
             page(
                 TextId::ArpaPageScreen,
@@ -428,32 +437,21 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             TextId::TabAudio,
             &[R::Audio, R::Volume, R::Microphone, R::MicGain],
         )],
-        Section::Pulse => vec![page(
-            TextId::DropPulse,
-            &[R::Latency, R::Frames, R::RoundTrip, R::Late, R::Received],
-        )],
         Section::Tracking => tracking_pages(body_source(model)),
-        Section::Streamers => vec![
-            page(
-                TextId::ArpaPageClips,
-                &[
-                    R::Clips,
-                    R::ClipLength,
-                    R::SaveClip,
-                    R::ClipVoice,
-                    R::ClipBuffer,
-                ],
-            ),
-            page(TextId::ArpaPageQuality, &[R::ClipQuality, R::ClipCodec]),
-            page(
-                TextId::ArpaPageObs,
-                &[R::Mirror, R::MirrorSize, R::MirrorView, R::MirrorStatus],
-            ),
-        ],
         Section::Settings => vec![
             page(
-                TextId::ArpaPageHeadset,
-                &[R::MenuHold, R::Language, R::Safeguards, R::SpaceDrag],
+                TextId::ArpaPageInterface,
+                &[
+                    R::GlassBlur,
+                    R::MenuHold,
+                    R::Haptics,
+                    R::ReduceMotion,
+                    R::Language,
+                ],
+            ),
+            page(
+                TextId::ArpaPageWatch,
+                &[R::WatchMode, R::WatchHand, R::Clock, R::WatchLayout],
             ),
             page(
                 TextId::ArpaPageSleep,
@@ -466,12 +464,28 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 ],
             ),
             page(
-                TextId::ArpaPageWatch,
-                &[R::WatchMode, R::WatchHand, R::Clock, R::WatchLayout],
+                TextId::ArpaPageClips,
+                &[
+                    R::Clips,
+                    R::ClipLength,
+                    R::SaveClip,
+                    R::ClipVoice,
+                    R::ClipBuffer,
+                ],
             ),
             page(
-                TextId::ArpaPageMenu,
-                &[R::Color, R::Haptics, R::ReduceMotion, R::Version],
+                TextId::ArpaPageObs,
+                &[
+                    R::Mirror,
+                    R::MirrorSize,
+                    R::MirrorView,
+                    R::ClipQuality,
+                    R::ClipCodec,
+                ],
+            ),
+            page(
+                TextId::ArpaPageHeadset,
+                &[R::Safeguards, R::SpaceDrag, R::MirrorStatus, R::Version],
             ),
         ],
     }
@@ -593,6 +607,13 @@ fn tracking_pages(source: u8) -> Vec<Page> {
             ),
         ],
         3 => vec![page(TextId::ArpaPageSource, &[R::Source])],
+        4 => vec![
+            page(
+                TextId::ArpaPageSource,
+                &[R::Source, R::AutoReal, R::TrackerSet, R::Trackers],
+            ),
+            page(TextId::ArpaPageStability, &[R::LegLock, R::MetaSupervisor]),
+        ],
         _ => vec![page(TextId::ArpaPageSource, &[R::Source, R::AutoReal])],
     }
 }
@@ -719,7 +740,23 @@ fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8
                 T::TrackingEstimated,
                 T::TrackingSlimeVr,
                 T::TrackingStandable,
+                T::TrackingMeta,
             ]),
+            0,
+        ),
+        RowId::MetaSupervisor => (
+            SettingId::BODY_META_SUPERVISOR,
+            texts(&[
+                T::TrackingOff,
+                T::MetaSupervisorStable,
+                T::MetaSupervisorBalanced,
+                T::MetaSupervisorFast,
+            ]),
+            0,
+        ),
+        RowId::LegLock => (
+            SettingId::BODY_META_LEG_LOCK,
+            texts(&[T::TrackingOff, T::LegLockLying, T::LegLockAlways]),
             0,
         ),
         RowId::TrackerSet => (SettingId::BODY_TRACKING, fixed(&["3", "6", "8"]), 1),
@@ -769,16 +806,6 @@ fn watch_layouts() -> [TextId; 4] {
         TextId::WatchLayoutPerformance,
         TextId::WatchLayoutCompact,
     ]
-}
-
-fn color_name(appearance: Appearance) -> TextId {
-    match appearance.in_arpa() {
-        Appearance::Rocio => TextId::ArpaColorDew,
-        Appearance::Azul => TextId::ArpaColorBlue,
-        Appearance::Rojo => TextId::ArpaColorRed,
-        Appearance::Plata => TextId::ArpaColorSilver,
-        _ => TextId::ArpaColorNacre,
-    }
 }
 
 /// `30 s`, `2 min`, `1.5 min`.
@@ -939,11 +966,12 @@ impl RowId {
                 _ => names.len() as u8,
             };
             let mut allowed = (1_u16 << u16::from(options).min(15)) - 1;
-            if self == Self::Codec {
+            // A PC without the Meta source offers one option less.
+            if matches!(self, Self::Codec | Self::Source) {
                 names.truncate(usize::from(options).min(names.len()));
-                if !model.av1_decode_supported {
-                    allowed &= !(1 << 3);
-                }
+            }
+            if self == Self::Codec && !model.av1_decode_supported {
+                allowed &= !(1 << 3);
             }
             if self == Self::ClipCodec {
                 let codecs = remote
@@ -980,7 +1008,11 @@ impl RowId {
             Self::MorePcs => {
                 view.control = action(tr(T::ArpaMorePcs));
                 let mut texts = name(T::OtherPcs, T::ArpaSearchingSub, T::ArpaMorePcsHelp);
-                texts.1 = model.connect.servers.len().to_string() + " PC";
+                let unit = match language {
+                    Language::Spanish => " PCs",
+                    Language::English => " PC",
+                };
+                texts.1 = model.connect.servers.len().to_string() + unit;
                 texts
             }
             Self::Session => {
@@ -1305,6 +1337,30 @@ impl RowId {
                     warn: !calibrated,
                 };
                 name(T::BodyPosture, T::ArpaPostureSub, T::ArpaPostureHelp)
+            }
+            Self::LegLock => name(T::LegLock, T::ArpaLegLockSub, T::ArpaLegLockHelp),
+            Self::MetaSupervisor => name(
+                T::MetaSupervisor,
+                T::ArpaMetaSupervisorSub,
+                T::ArpaMetaSupervisorHelp,
+            ),
+            Self::Trackers if body_source(model) == 4 => {
+                let status = remote.settings.tracking.status;
+                let entries = status.as_ref().map_or(&[][..], |status| status.entries());
+                let held = entries
+                    .iter()
+                    .filter(|tracker| tracker.health != TrackerHealth::Ok)
+                    .count();
+                view.control = Control::Fact {
+                    value: entries.len().to_string(),
+                    warn: entries.is_empty() || held > 0,
+                };
+                let help = if entries.is_empty() {
+                    tr(T::ArpaMetaWaiting)
+                } else {
+                    trackers_text(entries, language)
+                };
+                (tr(T::ArpaMetaState), tr(T::ArpaMetaTrackersSub), help)
             }
             Self::Trackers => {
                 let status = remote.settings.tracking.status;
@@ -1808,14 +1864,26 @@ impl RowId {
                     T::ArpaWatchLayoutHelp,
                 )
             }
-            Self::Color => {
-                let shown = model.appearance().in_arpa();
+            Self::GlassBlur => {
                 view.control = Control::Options {
-                    names: Appearance::ARPA.map(|a| tr(color_name(a))).to_vec(),
-                    selected: Appearance::ARPA.into_iter().position(|a| a == shown),
-                    allowed: u16::MAX,
+                    names: vec![tr(T::ArpaGlassBlurOff), tr(T::ArpaGlassBlurOn)],
+                    selected: Some(usize::from(model.glass_blur)),
+                    allowed: 0b11,
                 };
-                name(T::ArpaLegendColor, T::ArpaColorSub, T::ArpaColorHelp)
+                let ms = model.glass_blur_gpu_us as f32 / 1000.0;
+                let sub = match (model.glass_blur, model.glass_blur_gpu_us > 0, language) {
+                    (false, _, Language::Spanish) => "Sin desenfoque · 0.00 ms GPU".to_owned(),
+                    (false, _, Language::English) => "No blur · 0.00 ms GPU".to_owned(),
+                    (true, true, Language::Spanish) => {
+                        format!("Desenfoque en vivo · {ms:.2} ms GPU")
+                    }
+                    (true, true, Language::English) => format!("Live GPU blur · {ms:.2} ms GPU"),
+                    (true, false, Language::Spanish) => {
+                        "Desenfoque activo · 0.00 ms GPU".to_owned()
+                    }
+                    (true, false, Language::English) => "Blur active · 0.00 ms GPU".to_owned(),
+                };
+                (tr(T::ArpaGlassBlur), sub, tr(T::ArpaGlassBlurHelp))
             }
             Self::Haptics => {
                 view.control = Control::Toggle { on: model.haptics };
@@ -1835,13 +1903,6 @@ impl RowId {
                 name(T::Version, T::ArpaVersionSub, T::ArpaVersionHelp)
             }
         };
-        if self == Self::Color {
-            // «color» is a word of the legend: here it starts a line.
-            let mut letters = view.name.chars();
-            if let Some(first) = letters.next() {
-                view.name = first.to_uppercase().chain(letters).collect();
-            }
-        }
 
         // A setting of the PC that is not here to be set.
         if from_pc || missing || self.needs_pc() {
@@ -2149,13 +2210,10 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
 pub(crate) fn badge(model: &MenuModel, state: &ArpaState, section: Section) -> Option<bool> {
     match section {
         Section::Pc => {
-            let broken = model.pairing.view.phase.needs_attention()
+            let link_broken = model.pairing.view.phase.needs_attention()
                 || (model.connect.target.is_some()
                     && describe(&model.status).tone == Tone::Warning);
-            broken.then_some(true)
-        }
-        Section::Pulse => {
-            let bad = [RowId::Latency, RowId::Frames, RowId::RoundTrip]
+            let pulse_bad = [RowId::Latency, RowId::Frames, RowId::RoundTrip]
                 .into_iter()
                 .any(|row| {
                     matches!(
@@ -2163,18 +2221,17 @@ pub(crate) fn badge(model: &MenuModel, state: &ArpaState, section: Section) -> O
                         Control::Read { bad: true, .. }
                     )
                 });
-            bad.then_some(true)
+            (link_broken || pulse_bad).then_some(true)
         }
-        Section::Streamers => {
+        Section::Settings => {
             let recording = model
                 .remote
                 .settings
                 .streamers
                 .status
                 .is_some_and(|s| s.flags.contains(snail_protocol::StreamersFlags::RECORDING));
-            (recording && remote_away(model).is_none()).then_some(false)
+            (model.night.running() || (recording && remote_away(model).is_none())).then_some(false)
         }
-        Section::Settings => model.night.running().then_some(false),
         _ => None,
     }
 }
@@ -2453,11 +2510,9 @@ fn set_choice(
             model.watch_layout = choice;
             actions.watch_changed = true;
         }
-        RowId::Color => {
-            if let Some(appearance) = Appearance::ARPA.get(choice) {
-                model.set_appearance(*appearance);
-                actions.appearance_changed = true;
-            }
+        RowId::GlassBlur => {
+            model.glass_blur = choice == 1;
+            actions.glass_blur_changed = true;
         }
         _ => {}
     }

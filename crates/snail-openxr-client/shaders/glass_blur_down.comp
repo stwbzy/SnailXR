@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D decoded_src;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2DArray mip0;
+
+layout(push_constant) uniform DownPush {
+    vec4 src_rects[2]; // per eye: (u0, v0, uw, vh)
+    vec4 fov_warp[2];  // per eye: (cx, cy, rx, ry)
+    vec2 texel_size;   // 1.0 / textureSize(decoded_src, 0)
+} pc;
+
+float warp_axis(float p, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return p;
+    }
+    float side = p < center ? -center : 1.0 - center;
+    float u = (p - center) / side;
+    float k = 2.0 - ratio;
+    return center + side * (u * (k - (k - 1.0) * u));
+}
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID;
+    ivec3 dst_size = imageSize(mip0);
+    if (gid.x >= uint(dst_size.x) || gid.y >= uint(dst_size.y) || gid.z >= 2u) {
+        return;
+    }
+
+    uint eye = gid.z;
+    vec4 sr = pc.src_rects[eye];
+    vec4 fv = pc.fov_warp[eye];
+    vec2 eye_uv = (vec2(gid.xy) + vec2(0.5)) / vec2(dst_size.xy);
+    if (min(fv.z, fv.w) < 1.0) {
+        eye_uv = vec2(
+            warp_axis(eye_uv.x, fv.x, fv.z),
+            warp_axis(eye_uv.y, fv.y, fv.w)
+        );
+    }
+
+    vec2 half_t = 0.5 * pc.texel_size;
+    vec2 lo = sr.xy + half_t;
+    vec2 hi = sr.xy + sr.zw - half_t;
+    vec2 center = sr.xy + eye_uv * sr.zw;
+    vec2 off = pc.texel_size * 1.5;
+
+    vec3 c0 = texture(decoded_src, clamp(center + vec2(-off.x, -off.y), lo, hi)).rgb;
+    vec3 c1 = texture(decoded_src, clamp(center + vec2( off.x, -off.y), lo, hi)).rgb;
+    vec3 c2 = texture(decoded_src, clamp(center + vec2(-off.x,  off.y), lo, hi)).rgb;
+    vec3 c3 = texture(decoded_src, clamp(center + vec2( off.x,  off.y), lo, hi)).rgb;
+    vec3 avg = 0.25 * (c0 + c1 + c2 + c3);
+    imageStore(mip0, ivec3(gid.xy, eye), vec4(max(avg, vec3(0.0)), 1.0));
+}

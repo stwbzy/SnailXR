@@ -30,6 +30,10 @@ mod layer_decoder;
 #[cfg(any(target_os = "android", test))]
 mod menu;
 #[cfg(any(target_os = "android", test))]
+mod meta_body;
+#[cfg(any(target_os = "android", test))]
+mod meta_body_probe;
+#[cfg(any(target_os = "android", test))]
 mod native_handoff;
 #[cfg(target_os = "android")]
 mod native_image_probe;
@@ -204,6 +208,8 @@ pub fn android_main(app: AndroidApp) {
 
     // BUB-7: the watch reads the headset battery through the activity.
     let (java_vm, activity) = (app.vm_as_ptr(), app.activity_as_ptr());
+    // SAFETY: as for the battery below.
+    unsafe { meta_body::permission::install(java_vm, activity) };
     let menu = |links| match menu::MenuOverlay::new(menu::MenuSetup {
         settings,
         settings_dir: menu_settings_directory.clone(),
@@ -259,6 +265,7 @@ pub fn android_main(app: AndroidApp) {
                 .map_or(72_000, |hz| u32::from(hz).saturating_mul(1_000));
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
+            config.meta_body_supported = snail_openxr_client::meta_body_tracking_supported();
             config.av1_decode_supported = (config.pcvr_avc_sbs || config.avc_native_sink)
                 && android_decoder::probe_hardware_av1_decoder();
             let spawn_layer_decoder = config.desktop_layer_supported;

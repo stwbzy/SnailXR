@@ -138,6 +138,29 @@ fn lay(scene: &Scene, canvas: &mut Canvas, plate: &Plate) {
     let alpha = plate.alpha;
     canvas.set_clip(scaled(plate.clip, s));
     let mut liquid = |inks: &Inks, body: &[Color; 3]| {
+        if inks.glare < 0.35 {
+            let shadow = faded(inks.shadow, alpha * 0.45);
+            canvas.fill_rounded_rect(rect.translate(0.0, 2.0 * s), radius, shadow);
+            canvas.fill_rounded_rect_paint(
+                rect,
+                radius,
+                Gradient::linear(
+                    Point::new(rect.x, rect.y),
+                    Point::new(rect.x, rect.bottom()),
+                    &[faded(body[0], alpha), faded(body[2], alpha)],
+                ),
+            );
+            let rim = Gradient::linear(
+                Point::new(rect.x, rect.y),
+                Point::new(rect.x, rect.bottom()),
+                &[
+                    faded(Color::rgba(255, 255, 255, 76), alpha),
+                    faded(Color::rgba(255, 255, 255, 18), alpha),
+                ],
+            );
+            canvas.stroke_rounded_rect_paint(rect, radius, 1.2 * s, rim);
+            return;
+        }
         let shadow = faded(inks.shadow, alpha * 0.5);
         canvas.fill_rounded_rect(rect.translate(0.0, 3.0 * s), radius, shadow);
         canvas.fill_rounded_rect_paint(rect, radius, down(rect, body, alpha));
@@ -154,6 +177,35 @@ fn lay(scene: &Scene, canvas: &mut Canvas, plate: &Plate) {
     let inks = &scene.inks;
     match plate.finish {
         Finish::Flat(color) => canvas.fill_rounded_rect(rect, radius, faded(color, alpha)),
+        Finish::GlassWindow => {
+            canvas.fill_rounded_rect(
+                rect.translate(0.0, 6.0 * s),
+                radius,
+                faded(Color::rgba(0, 0, 0, 96), alpha),
+            );
+            canvas.fill_rounded_rect(rect, radius, faded(Color::rgba(22, 25, 32, 224), alpha));
+            let rim = Gradient::linear(
+                Point::new(rect.x, rect.y),
+                Point::new(rect.x, rect.bottom()),
+                &[
+                    faded(Color::rgba(255, 255, 255, 62), alpha),
+                    faded(Color::rgba(255, 255, 255, 10), alpha),
+                ],
+            );
+            canvas.stroke_rounded_rect_paint(rect, radius, 1.3 * s, rim);
+        }
+        Finish::GlassCard => {
+            canvas.fill_rounded_rect(rect, radius, faded(Color::rgba(255, 255, 255, 13), alpha));
+            let rim = Gradient::linear(
+                Point::new(rect.x, rect.y),
+                Point::new(rect.x, rect.bottom()),
+                &[
+                    faded(Color::rgba(255, 255, 255, 38), alpha),
+                    faded(Color::rgba(255, 255, 255, 9), alpha),
+                ],
+            );
+            canvas.stroke_rounded_rect_paint(rect, radius, 1.0 * s, rim);
+        }
         Finish::Pool => {
             canvas.fill_rounded_rect(rect, radius, faded(scene.hollow(), alpha));
         }

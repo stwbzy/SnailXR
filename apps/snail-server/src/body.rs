@@ -31,19 +31,22 @@ use std::sync::{Mutex, TryLockError};
 use snail_body::recording::RecordingEvent;
 use snail_body::skeleton::BodyProportions;
 use snail_body::{
-    BodyConfig, BodyEstimator, BodyFrame, BodyInput, Calibration, CalibrationStatus, Posture, Quat,
-    Transform, Vec3,
+    BodyConfig, BodyEstimator, BodyFrame, BodyInput, Calibration, CalibrationStatus, MetaSkeleton,
+    Posture, Quat, SupervisedTracker, TrackerPose, TrackerRole, Transform, Vec3,
 };
 use snail_core::{PoseSample, ReferenceSpaceGeneration, SessionId};
 use snail_local_ipc::{
     body_flags, BodySnapshot, BodyTrackerState, HapticPulseCmd, LatestPoseInputSlot,
     TouchPlusControllerState, MAX_BODY_TRACKERS,
 };
+use snail_protocol::{BodyJointsPacket, BodySkeleton};
 use snail_runtime::RuntimeTracking;
 
 use crate::auto_tpose::{AutoTPose, TPoseOutcome};
 use crate::body_record::{BodyRecorder, BodyRecorderSender};
+use crate::body_source::BodySource;
 use crate::control::BodyAction;
+use crate::meta_body::{self, MetaBodyConfig, MetaBodyDriver, MetaBodyStatus, MetaHead, MetaTick};
 use crate::vrchat_log::VrchatEvent;
 
 /// How long both triggers and both grips must be held to start a calibration.
@@ -89,6 +92,8 @@ pub struct BodyStatus {
     /// The last finished request and how many have finished so far.
     pub last_answer: Option<BodyAnswer>,
     pub answers: u32,
+    /// Set while the trackers come from Meta body tracking.
+    pub meta: Option<MetaBodyStatus>,
 }
 
 impl BodyStatus {
@@ -96,6 +101,16 @@ impl BodyStatus {
     pub fn line(&self) -> String {
         if self.trackers == 0 {
             return "BODY off (fbt 3|6|8 turns it on)".to_owned();
+        }
+        if let Some(meta) = &self.meta {
+            return format!(
+                "BODY meta trackers={} publishing={} held={} calibration={:?} fidelity={:?}",
+                self.trackers,
+                self.publishing,
+                meta.held.count_ones(),
+                meta.calibration,
+                meta.fidelity
+            );
         }
         let calibration = match (self.calibrating, self.calibrated) {
             (Some(p), _) => format!("calibrating {:.0} %", p * 100.0),
@@ -162,7 +177,9 @@ fn posture_name(posture: Posture) -> &'static str {
 #[derive(Debug)]
 struct ControlInner {
     config: Option<BodyConfig>,
-    /// Bumped on every `set_config`.
+    /// Meta body source; never set together with `config`.
+    meta: Option<MetaBodyConfig>,
+    /// Bumped on every `set_config` and `set_meta_config`.
     serial: u64,
     /// Queued actions with the request that asked for them.
     actions: Vec<(BodyAction, u32)>,
@@ -178,6 +195,23 @@ struct ControlInner {
     recorder_update: Option<Option<BodyRecorderSender>>,
 }
 
+impl ControlInner {
+    /// Shows new settings before the service applies them.
+    fn settings_changed(&mut self) {
+        let set = self
+            .config
+            .map(|c| c.trackers)
+            .or(self.meta.map(|m| m.trackers));
+        self.status.trackers = set.map_or(0, |set| set.count());
+        if set.is_none() {
+            self.status.publishing = 0;
+        }
+        if self.meta.is_none() {
+            self.status.meta = None;
+        }
+    }
+}
+
 /// Shared handle between the settings applier, the operator and the service.
 #[derive(Debug)]
 pub struct BodyControl {
@@ -190,6 +224,7 @@ impl BodyControl {
         Self {
             inner: Mutex::new(ControlInner {
                 config,
+                meta: None,
                 serial: 1,
                 actions: Vec::new(),
                 vrchat_events: Vec::new(),
@@ -214,11 +249,24 @@ impl BodyControl {
         if inner.config != config {
             inner.config = config;
             inner.serial += 1;
-            inner.status.trackers = config.map_or(0, |c| c.trackers.count());
-            if config.is_none() {
-                inner.status.publishing = 0;
-            }
+            inner.settings_changed();
         }
+    }
+
+    /// New settings of the Meta body source.
+    pub fn set_meta_config(&self, meta: Option<MetaBodyConfig>) {
+        let mut inner = self.lock();
+        if inner.meta != meta {
+            inner.meta = meta;
+            inner.serial += 1;
+            inner.settings_changed();
+        }
+    }
+
+    /// The estimator or the Meta source is on.
+    pub fn is_on(&self) -> bool {
+        let inner = self.lock();
+        inner.config.is_some() || inner.meta.is_some()
     }
 
     pub fn config(&self) -> Option<BodyConfig> {
@@ -387,11 +435,18 @@ impl CalibrationGesture {
     }
 }
 
-/// Drives the estimator from tracking samples and publishes its trackers.
+/// Drives the estimator (or supervises Meta's body) from tracking samples and
+/// publishes its trackers.
 pub struct BodyService {
     control: std::sync::Arc<BodyControl>,
     seen_serial: u64,
     estimator: Option<BodyEstimator>,
+    /// Meta body source; never on together with `estimator`.
+    meta: Option<MetaBodyDriver>,
+    /// Last rest pose the headset sent, kept while another source is active.
+    meta_skeleton: Option<MetaSkeleton>,
+    /// `BodySnapshot::revision` of the Meta trackers.
+    meta_revision: u32,
     /// Kept while switched off, so turning it back on needs no new calibration.
     saved_calibration: Option<Calibration>,
     saved_floor_y: f32,
@@ -421,6 +476,9 @@ impl BodyService {
             control,
             seen_serial: 0,
             estimator: None,
+            meta: None,
+            meta_skeleton: None,
+            meta_revision: 0,
             saved_calibration: None,
             saved_floor_y: 0.0,
             gesture: CalibrationGesture::new(),
@@ -439,8 +497,8 @@ impl BodyService {
         }
     }
 
-    /// Publishes through `gate`: nothing is written unless the estimator is
-    /// the active body source.
+    /// Publishes through `gate`: nothing is written unless the estimator or
+    /// Meta is the active body source.
     pub fn with_gate(mut self, gate: std::sync::Arc<crate::body_source::BodySourceGate>) -> Self {
         self.gate = Some(gate);
         self
@@ -455,6 +513,7 @@ impl BodyService {
         if let Some(est) = &mut self.estimator {
             est.cancel_calibration();
         }
+        self.suspend_meta();
         if let Some(request) = self.calibration_request.take() {
             self.answer(request, false);
         }
@@ -469,6 +528,112 @@ impl BodyService {
                 &mut inner,
             );
         }
+    }
+
+    /// The user took the headset off: the caller invalidated the slot, body
+    /// block included.
+    pub fn on_absent(&mut self) {
+        if self.meta.is_some() {
+            self.last_published = 0;
+            self.auto_tpose.cancel();
+            self.suspend_meta();
+        }
+    }
+
+    /// The Meta body waits frozen for the user to be back.
+    fn suspend_meta(&mut self) {
+        if let Some(meta) = &mut self.meta {
+            meta.suspend();
+            self.meta_revision = self.meta_revision.wrapping_add(1);
+        }
+    }
+
+    fn reset_meta(&mut self) {
+        if let Some(meta) = &mut self.meta {
+            meta.reset();
+            self.meta_revision = self.meta_revision.wrapping_add(1);
+        }
+    }
+
+    /// Rest pose of the body the headset tracks.
+    pub fn on_body_skeleton(&mut self, message: &BodySkeleton) {
+        let Some(skeleton) = meta_body::skeleton(message) else {
+            eprintln!("BODY meta: the headset sent a broken skeleton, ignored");
+            return;
+        };
+        if self.meta_skeleton == Some(skeleton) {
+            return;
+        }
+        self.meta_skeleton = Some(skeleton);
+        if let Some(meta) = &mut self.meta {
+            meta.set_skeleton(skeleton);
+        }
+    }
+
+    /// Joints of one headset frame; they follow the head sample of that frame.
+    pub fn on_body_joints(&mut self, packet: &BodyJointsPacket, slot: &LatestPoseInputSlot) {
+        let Some(meta) = &mut self.meta else { return };
+        let Some(trackers) = meta.joints(packet) else {
+            return;
+        };
+        self.publish_meta(trackers, packet.pose_time.as_nanos(), slot);
+    }
+
+    /// A head sample with the Meta source on.
+    fn tick_meta(&mut self, head: MetaHead, slot: &LatestPoseInputSlot) {
+        let Some(meta) = &mut self.meta else { return };
+        match meta.tick(head) {
+            MetaTick::Keep => {}
+            MetaTick::Hold(trackers) => self.publish_meta(trackers, head.headset_ns, slot),
+            MetaTick::Lost => self.publish(slot, BodySnapshot::EMPTY),
+        }
+        let Some(meta) = &self.meta else { return };
+        let info = meta.status();
+        self.write_status(BodyStatus {
+            trackers: meta.config().trackers.count(),
+            publishing: self.last_published,
+            calibrated: info.calibration == snail_protocol::BodyCalibration::Valid,
+            meta: Some(info),
+            ..BodyStatus::default()
+        });
+    }
+
+    fn publish_meta(
+        &mut self,
+        supervised: Vec<SupervisedTracker>,
+        headset_ns: u64,
+        slot: &LatestPoseInputSlot,
+    ) {
+        let Some(meta) = &self.meta else { return };
+        let Some(head) = meta.head().copied() else {
+            return;
+        };
+        let pose_time_pc_ns = head.to_pc(headset_ns);
+        let mut trackers: Vec<TrackerPose> = supervised.iter().map(|t| t.tracker).collect();
+        let mut held: Vec<TrackerRole> = supervised
+            .iter()
+            .filter(|t| t.held)
+            .map(|t| t.tracker.role)
+            .collect();
+        if self.auto_tpose.is_running() {
+            if let Some(pose) = &head.pose {
+                let time_s = pose_time_pc_ns as f64 * 1.0e-9;
+                self.auto_tpose.apply(&mut trackers, pose, time_s);
+                held.clear();
+            }
+        }
+        let snapshot = trackers_snapshot(
+            BodySnapshot {
+                revision: self.meta_revision,
+                source_sequence: head.sequence,
+                pose_time_pc_ns,
+                calibrated: true,
+                ..BodySnapshot::EMPTY
+            },
+            &trackers,
+            |role| held.contains(&role),
+        );
+        self.publish(slot, snapshot);
     }
 
     /// One head sample (already published to the head slot). `controllers`
@@ -495,6 +660,7 @@ impl BodyService {
             self.auto_tpose.cancel();
         }
         if new_session {
+            self.reset_meta();
             // Whatever VRChat asked for while nobody was streaming is stale.
             self.control.clear_vrchat_events();
             self.gesture.reset();
@@ -570,6 +736,19 @@ impl BodyService {
             }
         }
 
+        if self.meta.is_some() {
+            if let Some(request) = self.calibration_request.take() {
+                self.answer(request, false);
+            }
+            self.tick_meta(
+                MetaHead {
+                    pose: input.head,
+                    ..meta_head(tracking)
+                },
+                slot,
+            );
+            return;
+        }
         let Some(est) = &mut self.estimator else {
             self.publish(slot, BodySnapshot::EMPTY);
             if let Some(request) = self.calibration_request.take() {
@@ -607,7 +786,7 @@ impl BodyService {
         }
         let mut frame = update.frame;
         if let (Some(frame), Some(head)) = (&mut frame, &input.head) {
-            self.auto_tpose.apply(frame, head, time_s);
+            self.auto_tpose.apply(&mut frame.trackers, head, time_s);
         }
         let snapshot = frame.as_ref().map_or(BodySnapshot::EMPTY, |frame| {
             to_snapshot(frame, tracking.sequence, tracking.pose_time_pc.as_nanos())
@@ -638,23 +817,44 @@ impl BodyService {
         self.write_status(status);
     }
 
-    /// Hands VRChat the T-pose it asks for; only with the estimator driving
-    /// the trackers and the headset tracked.
+    /// Who this service publishes for.
+    fn source(&self) -> BodySource {
+        if self.meta.is_some() {
+            BodySource::Meta
+        } else {
+            BodySource::Estimated
+        }
+    }
+
+    /// Hands VRChat the T-pose it asks for; only with the estimator or Meta
+    /// driving the trackers and the headset tracked.
     fn run_auto_tpose(&mut self, input: &BodyInput, slot: &LatestPoseInputSlot) {
         let events = std::mem::take(&mut self.vrchat_events);
         let driving = self
             .gate
             .as_ref()
-            .is_none_or(|gate| gate.active() == crate::body_source::BodySource::Estimated);
-        let est = match &self.estimator {
-            Some(est) if driving && input.head.is_some() && !est.is_calibrating() => est,
-            _ => return self.auto_tpose.cancel(),
+            .is_none_or(|gate| gate.active() == self.source());
+        let ready = match (&self.meta, &self.estimator) {
+            (Some(meta), _) => meta.status().active != 0,
+            (None, Some(est)) => !est.is_calibrating(),
+            (None, None) => false,
         };
+        if !driving || !ready || input.head.is_none() {
+            return self.auto_tpose.cancel();
+        }
         for event in events {
             match event {
                 VrchatEvent::CalibrationStarted => {
                     println!("BODY VRChat calibration: T-pose sent, look straight ahead");
-                    self.auto_tpose.start(est.t_pose(), input.time_s);
+                    let template = match (&self.meta, &self.estimator) {
+                        (Some(meta), _) => meta.t_pose().unwrap_or_default(),
+                        (None, Some(est)) => est.t_pose(),
+                        (None, None) => Vec::new(),
+                    };
+                    if let Some(meta) = &mut self.meta {
+                        meta.release_legs();
+                    }
+                    self.auto_tpose.start(template, input.time_s);
                     buzz_now(slot, 0.08, 0.5);
                 }
                 VrchatEvent::Measured => self.auto_tpose.measured(),
@@ -678,8 +878,20 @@ impl BodyService {
     }
 
     /// The controllers as the game must see them: during VRChat's calibration
-    /// the triggers are pulled for the user.
-    pub fn filter_controllers(&mut self, controllers: &mut [TouchPlusControllerState; 2]) {
+    /// the triggers are pulled for the user, and behind the system menu the
+    /// hands go with the frozen body. Comes before [`Self::on_tracking`] with
+    /// the same sample.
+    pub fn filter_controllers(
+        &mut self,
+        tracking: &RuntimeTracking,
+        controllers: &mut [TouchPlusControllerState; 2],
+    ) {
+        let same_session = self
+            .last_session_id
+            .is_none_or(|last| last == tracking.session_id);
+        if let Some(meta) = self.meta.as_mut().filter(|_| same_session) {
+            meta.hold_hands(&meta_head(tracking), controllers);
+        }
         self.auto_tpose.filter_controllers(controllers);
     }
 
@@ -722,6 +934,7 @@ impl BodyService {
         if inner.serial != self.seen_serial {
             self.seen_serial = inner.serial;
             self.apply_config(inner.config);
+            self.apply_meta_config(inner.meta);
         }
         if let Some(recorder) = inner.recorder_update.take() {
             self.recorder = recorder;
@@ -788,6 +1001,23 @@ impl BodyService {
         }
     }
 
+    fn apply_meta_config(&mut self, config: Option<MetaBodyConfig>) {
+        match (config, &mut self.meta) {
+            (None, None) => return,
+            (None, Some(_)) => self.meta = None,
+            (Some(config), Some(meta)) => {
+                if *meta.config() == config {
+                    return;
+                }
+                meta.set_config(config);
+            }
+            (Some(config), None) => {
+                self.meta = Some(MetaBodyDriver::new(config, self.meta_skeleton));
+            }
+        }
+        self.meta_revision = self.meta_revision.wrapping_add(1);
+    }
+
     fn run_action(
         &mut self,
         action: BodyAction,
@@ -797,7 +1027,11 @@ impl BodyService {
     ) {
         let Some(est) = &mut self.estimator else {
             if action != BodyAction::Status {
-                eprintln!("BODY is off (fbt 3|6|8 turns it on)");
+                if self.meta.is_some() {
+                    eprintln!("BODY meta: calibration, floor and feet belong to the headset");
+                } else {
+                    eprintln!("BODY is off (fbt 3|6|8 turns it on)");
+                }
                 self.answer(request, false);
             }
             return;
@@ -852,9 +1086,9 @@ impl BodyService {
     }
 
     fn publish(&mut self, slot: &LatestPoseInputSlot, snapshot: BodySnapshot) {
-        use crate::body_source::BodySource;
+        let source = self.source();
         if let Some(gate) = &self.gate {
-            if gate.active() != BodySource::Estimated {
+            if gate.active() != source {
                 // Another source owns the block (the switch emptied it).
                 self.last_published = 0;
                 return;
@@ -864,9 +1098,7 @@ impl BodyService {
             return;
         }
         let written = match &self.gate {
-            Some(gate) => gate
-                .publish(BodySource::Estimated, slot, snapshot)
-                .unwrap_or(false),
+            Some(gate) => gate.publish(source, slot, snapshot).unwrap_or(false),
             None => slot.try_publish_body(snapshot).is_ok(),
         };
         if written {
@@ -902,6 +1134,16 @@ fn flush_answers_locked(
     }
 }
 
+fn meta_head(tracking: &RuntimeTracking) -> MetaHead {
+    MetaHead {
+        pose: transform(&tracking.source.head),
+        headset_ns: tracking.source.pose_time.as_nanos(),
+        pc_ns: tracking.pose_time_pc.as_nanos(),
+        generation: tracking.reference_space_generation().get(),
+        sequence: tracking.sequence,
+    }
+}
+
 /// Tracked pose as an estimator transform; `None` unless position and
 /// orientation are both valid.
 fn transform(sample: &PoseSample) -> Option<Transform> {
@@ -915,19 +1157,31 @@ fn transform(sample: &PoseSample) -> Option<Transform> {
 }
 
 fn to_snapshot(frame: &BodyFrame, sequence: u32, pose_time_pc_ns: u64) -> BodySnapshot {
-    let mut snapshot = BodySnapshot {
-        revision: frame.revision,
-        source_sequence: sequence,
-        pose_time_pc_ns,
-        calibrated: frame.calibrated,
-        posture: frame.posture.current.id(),
-        count: 0,
-        ..BodySnapshot::EMPTY
-    };
+    trackers_snapshot(
+        BodySnapshot {
+            revision: frame.revision,
+            source_sequence: sequence,
+            pose_time_pc_ns,
+            calibrated: frame.calibrated,
+            posture: frame.posture.current.id(),
+            count: 0,
+            ..BodySnapshot::EMPTY
+        },
+        &frame.trackers,
+        |_| frame.held,
+    )
+}
+
+/// `snapshot` with `trackers` in it, or empty if one of them is broken.
+fn trackers_snapshot(
+    mut snapshot: BodySnapshot,
+    trackers: &[TrackerPose],
+    held: impl Fn(TrackerRole) -> bool,
+) -> BodySnapshot {
     for (slot, t) in snapshot
         .trackers
         .iter_mut()
-        .zip(frame.trackers.iter().take(MAX_BODY_TRACKERS))
+        .zip(trackers.iter().take(MAX_BODY_TRACKERS))
     {
         let q = t.pose.rotation.normalize();
         let p = t.pose.position;
@@ -935,7 +1189,7 @@ fn to_snapshot(frame: &BodyFrame, sequence: u32, pose_time_pc_ns: u64) -> BodySn
         if t.planted {
             flags |= body_flags::PLANTED;
         }
-        if frame.held {
+        if held(t.role) {
             flags |= body_flags::HELD;
         }
         *slot = BodyTrackerState {
@@ -1133,7 +1387,7 @@ pub(crate) mod tests {
         let slot = slot();
         let sent = |service: &mut BodyService| {
             let mut c = hands(0.3, 0.0);
-            service.filter_controllers(&mut c);
+            service.filter_controllers(&tracking(0, tracked([0.0, 1.1, 0.0])), &mut c);
             c.map(|c| c.trigger)
         };
         // Sitting: the live feet are on the floor, the T-pose ones below it.
@@ -1450,5 +1704,525 @@ pub(crate) mod tests {
         let (status2, answers2) = control.try_status_and_drain_answers().unwrap();
         assert!(status2.calibrating.is_none());
         assert!(answers2.is_empty());
+    }
+
+    // --- Meta body source -------------------------------------------------
+
+    use crate::body_source::BodySourceGate;
+    use snail_body::{LegLockMode, SupervisorProfile, TrackerSet};
+    use snail_protocol::{
+        BodyCalibration, BodyFidelity, BodyJoint, BodySkeletonJoint, MetaBodyJoint, PackedQuat,
+        Sequence,
+    };
+
+    const META: MetaBodyConfig = MetaBodyConfig {
+        trackers: TrackerSet::Six,
+        profile: Some(SupervisorProfile::Balanced),
+        leg_lock: LegLockMode::Off,
+    };
+
+    /// Standing T-pose, facing -Z, floor at 0.
+    const STANCE: [[f32; 3]; 17] = [
+        [0.0, 0.95, 0.0],
+        [0.0, 1.15, 0.0],
+        [0.0, 1.30, 0.0],
+        [0.0, 1.48, 0.0],
+        [0.0, 1.58, 0.0],
+        [-0.18, 1.42, 0.0],
+        [-0.46, 1.42, 0.0],
+        [0.18, 1.42, 0.0],
+        [0.46, 1.42, 0.0],
+        [-0.09, 0.90, 0.0],
+        [-0.09, 0.50, 0.0],
+        [-0.09, 0.08, 0.0],
+        [-0.09, 0.02, -0.13],
+        [0.09, 0.90, 0.0],
+        [0.09, 0.50, 0.0],
+        [0.09, 0.08, 0.0],
+        [0.09, 0.02, -0.13],
+    ];
+
+    fn skeleton_message() -> BodySkeleton {
+        BodySkeleton {
+            sequence: Sequence::new(1),
+            skeleton_changed_count: 1,
+            joints: STANCE.map(|position| BodySkeletonJoint {
+                position,
+                orientation: PackedQuat::IDENTITY,
+            }),
+        }
+    }
+
+    /// The stance, shifted along X, located with the head sample `seq`.
+    fn joints(seq: u32, shift: f32) -> BodyJointsPacket {
+        BodyJointsPacket {
+            sequence: Sequence::new(seq),
+            pose_time: tracking(seq, tracked([0.0; 3])).source.pose_time,
+            reference_space_generation: 1,
+            active: true,
+            paused: false,
+            confidence: 100,
+            skeleton_changed_count: 1,
+            fidelity: BodyFidelity::High,
+            calibration: BodyCalibration::Valid,
+            joints: STANCE.map(|[x, y, z]| BodyJoint {
+                position: [x + shift, y, z],
+                orientation: PackedQuat::IDENTITY,
+                flags: 15,
+            }),
+        }
+    }
+
+    struct Meta {
+        control: Arc<BodyControl>,
+        gate: Arc<BodySourceGate>,
+        service: BodyService,
+        slot: LatestPoseInputSlot,
+    }
+
+    impl Meta {
+        fn new(config: MetaBodyConfig) -> Self {
+            let control = Arc::new(BodyControl::new(None));
+            control.set_meta_config(Some(config));
+            let gate = Arc::new(BodySourceGate::new(BodySource::Meta));
+            let mut service = BodyService::new(Arc::clone(&control)).with_gate(Arc::clone(&gate));
+            // Before the first head sample, as after a source change.
+            service.on_body_skeleton(&skeleton_message());
+            Self {
+                control,
+                gate,
+                service,
+                slot: slot(),
+            }
+        }
+
+        fn head(&mut self, seq: u32) {
+            let head = tracking(seq, tracked([0.0, 1.6, 0.0]));
+            self.service
+                .on_tracking(&head, &hands(0.0, 0.0), &self.slot);
+        }
+
+        fn frame(&mut self, seq: u32, packet: &BodyJointsPacket) {
+            self.head(seq);
+            self.service.on_body_joints(packet, &self.slot);
+        }
+
+        fn run(&mut self, seqs: std::ops::Range<u32>) {
+            for seq in seqs {
+                self.frame(seq, &joints(seq, 0.0));
+            }
+        }
+
+        fn body(&self) -> BodySnapshot {
+            self.slot.try_snapshot_body().unwrap()
+        }
+
+        fn tracker(&self, role: TrackerRole) -> BodyTrackerState {
+            let body = self.body();
+            *body.trackers[..usize::from(body.count)]
+                .iter()
+                .find(|t| t.role == role.id())
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn meta_joints_become_trackers_with_the_pc_time_of_their_frame() {
+        let mut meta = Meta::new(META);
+        // No head sample yet: nothing to hang the body from.
+        meta.service.on_body_joints(&joints(1, 0.0), &meta.slot);
+        assert_eq!(meta.body().count, 0);
+        meta.run(1..60);
+        let body = meta.body();
+        assert_eq!(body.count, 6);
+        let head = tracking(59, tracked([0.0; 3]));
+        assert_eq!(body.pose_time_pc_ns, head.pose_time_pc.as_nanos());
+        assert_eq!(body.source_sequence, 59);
+        let waist = meta.tracker(TrackerRole::Waist);
+        assert!((waist.pose.position[1] - 0.95).abs() < 0.02, "{waist:?}");
+        assert_eq!(waist.flags & body_flags::HELD, 0);
+
+        meta.head(60);
+        let status = meta.control.status();
+        assert_eq!((status.trackers, status.publishing), (6, 6));
+        assert!(status.calibrated);
+        let entries = status.meta.unwrap().entries();
+        assert_eq!(entries.len(), 6);
+        assert!(entries
+            .iter()
+            .all(|e| e.health == snail_protocol::TrackerHealth::Ok));
+        assert!(status.line().contains("BODY meta trackers=6"));
+    }
+
+    #[test]
+    fn meta_holds_only_the_anomalous_tracker() {
+        let mut meta = Meta::new(META);
+        // The head walks on, or the calm hold would stop everybody.
+        let frame = |meta: &mut Meta, seq: u32, packet: &BodyJointsPacket| {
+            look(meta, seq, [seq as f32 * 0.003, 1.6, 0.0], 1);
+            meta.service.on_body_joints(packet, &meta.slot);
+        };
+        for seq in 1..60 {
+            frame(&mut meta, seq, &joints(seq, 0.0));
+        }
+        let good = meta.tracker(TrackerRole::LeftFoot);
+        for seq in 60..75 {
+            // Everybody moves slowly; the left ankle is thrown 3 m away.
+            let mut packet = joints(seq, (seq - 59) as f32 * 0.002);
+            packet.joints[MetaBodyJoint::LeftFootAnkle.index()].position[2] -= 3.0;
+            frame(&mut meta, seq, &packet);
+            let foot = meta.tracker(TrackerRole::LeftFoot);
+            assert_ne!(foot.flags & body_flags::HELD, 0, "frame {seq}");
+            for (held, last) in foot.pose.position.iter().zip(good.pose.position) {
+                assert!((held - last).abs() < 1e-3, "{foot:?}");
+            }
+            assert_eq!(foot.pose.linear_velocity, [0.0; 3]);
+        }
+        for role in [TrackerRole::Waist, TrackerRole::RightFoot] {
+            let tracker = meta.tracker(role);
+            assert_eq!(tracker.flags & body_flags::HELD, 0);
+        }
+        assert!(meta.tracker(TrackerRole::Waist).pose.position[0] > 0.015);
+        look(&mut meta, 75, [0.225, 1.6, 0.0], 1);
+        let entries = meta.control.status().meta.unwrap().entries();
+        let held: Vec<u8> = entries
+            .iter()
+            .filter(|e| e.health == snail_protocol::TrackerHealth::Held)
+            .map(|e| e.role)
+            .collect();
+        assert_eq!(held, [snail_protocol::tracker_place::LEFT_FOOT]);
+
+        // Back to normal: the foot follows again.
+        for seq in 75..140 {
+            frame(&mut meta, seq, &joints(seq, 0.03));
+        }
+        let foot = meta.tracker(TrackerRole::LeftFoot);
+        assert_eq!(foot.flags & body_flags::HELD, 0);
+        assert!((foot.pose.position[0] + 0.06).abs() < 0.01, "{foot:?}");
+    }
+
+    #[test]
+    fn meta_data_loss_holds_and_then_disconnects() {
+        let mut meta = Meta::new(META);
+        meta.run(1..60);
+        // Two lost frames are not a hold.
+        meta.head(60);
+        meta.head(61);
+        assert_eq!(meta.tracker(TrackerRole::Waist).flags & body_flags::HELD, 0);
+        for seq in 62..100 {
+            meta.head(seq);
+        }
+        let body = meta.body();
+        assert_eq!(body.count, 6);
+        assert!(body.trackers[..6]
+            .iter()
+            .all(|t| t.flags & body_flags::HELD != 0));
+        // Nobody sends for 2 s: the trackers go.
+        for seq in 100..260 {
+            meta.head(seq);
+        }
+        assert_eq!(meta.body().count, 0);
+        assert_eq!(meta.control.status().publishing, 0);
+        meta.run(260..320);
+        assert_eq!(meta.body().count, 6);
+
+        // Unsupervised, the last pose stands for half a second.
+        let mut raw = Meta::new(MetaBodyConfig {
+            profile: None,
+            ..META
+        });
+        raw.run(1..10);
+        assert_eq!(raw.body().count, 6);
+        for seq in 10..70 {
+            raw.head(seq);
+        }
+        assert_eq!(raw.body().count, 0);
+    }
+
+    #[test]
+    fn meta_ignores_joints_of_another_space_and_an_absent_user() {
+        let mut meta = Meta::new(META);
+        meta.head(1);
+        for seq in 2..60 {
+            let mut packet = joints(seq, 0.0);
+            packet.reference_space_generation = 2;
+            meta.frame(seq, &packet);
+        }
+        assert_eq!(meta.body().count, 0);
+        meta.run(60..120);
+        assert_eq!(meta.body().count, 6);
+
+        // Headset off: the sink empties the slot and tells the service.
+        meta.slot.invalidate(InvalidationReason::UserAbsent);
+        meta.service.on_absent();
+        meta.service.on_body_joints(&joints(120, 0.0), &meta.slot);
+        assert!(meta
+            .slot
+            .try_snapshot_body()
+            .map_or(true, |body| body.count == 0));
+    }
+
+    #[test]
+    fn changing_the_source_swaps_the_estimator_and_meta() {
+        let mut meta = Meta::new(META);
+        meta.run(1..60);
+        assert_eq!(meta.body().count, 6);
+
+        // Estimated: Meta's joints are ignored.
+        meta.gate.set(BodySource::Estimated, &meta.slot);
+        meta.control.set_config(Some(BodyConfig::default()));
+        meta.control.set_meta_config(None);
+        assert_eq!(meta.body().count, 0, "the switch empties the block");
+        meta.service.on_body_joints(&joints(60, 0.0), &meta.slot);
+        assert_eq!(meta.body().count, 0);
+        meta.run(60..120);
+        assert_eq!(meta.body().count, 6);
+        assert!(meta.control.status().meta.is_none());
+
+        // Off.
+        meta.gate.set(BodySource::Off, &meta.slot);
+        meta.control.set_config(None);
+        meta.run(120..140);
+        assert_eq!(meta.body().count, 0);
+        assert!(!meta.control.is_on());
+
+        // Meta again, with the skeleton from before.
+        meta.gate.set(BodySource::Meta, &meta.slot);
+        meta.control.set_meta_config(Some(META));
+        meta.run(140..200);
+        assert_eq!(meta.body().count, 6);
+        // Its calibration belongs to the headset.
+        assert!(meta.control.push_request(BodyAction::Calibrate, 7));
+        meta.head(200);
+        let answer = meta.control.status().last_answer.unwrap();
+        assert_eq!((answer.request, answer.ok), (7, false));
+    }
+
+    /// `head` in the space `generation`, hands as the headset sends them.
+    fn look(meta: &mut Meta, seq: u32, head: [f32; 3], generation: u32) -> [[f32; 3]; 2] {
+        let mut sample = tracking(seq, tracked(head));
+        sample.source.reference_space_generation =
+            ReferenceSpaceGeneration::new(generation).unwrap();
+        let sent = hands(0.0, 0.0);
+        let mut game = sent;
+        meta.service.filter_controllers(&sample, &mut game);
+        meta.service.on_tracking(&sample, &sent, &meta.slot);
+        game.map(|hand| hand.sample.pose.position)
+    }
+
+    fn pause(meta: &mut Meta, seq: u32, generation: u32) {
+        let mut packet = joints(seq, 0.0);
+        packet.active = false;
+        packet.paused = true;
+        packet.confidence = 0;
+        packet.calibration = BodyCalibration::Unknown;
+        packet.reference_space_generation = generation;
+        packet.joints = [BodyJoint::MISSING; 17];
+        meta.service.on_body_joints(&packet, &meta.slot);
+    }
+
+    fn moved(now: [f32; 3], before: [f32; 3], by: [f32; 3]) {
+        for axis in 0..3 {
+            let error = now[axis] - before[axis] - by[axis];
+            assert!(error.abs() < 2e-3, "{now:?} {before:?} {by:?}");
+        }
+    }
+
+    #[test]
+    fn behind_the_system_menu_the_whole_body_hangs_from_the_head() {
+        for profile in [Some(SupervisorProfile::Balanced), None] {
+            let mut meta = Meta::new(MetaBodyConfig { profile, ..META });
+            let mut resting = [[0.0; 3]; 2];
+            for seq in 1..60 {
+                resting = look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+                meta.service.on_body_joints(&joints(seq, 0.0), &meta.slot);
+            }
+            let before = meta.body();
+
+            // A minute walking about and crouching with the menu open.
+            let mut by = [0.0; 3];
+            for seq in 60..5460 {
+                let t = (seq - 59) as f32 / 5400.0;
+                by = [0.8 * t, -0.3 * t, -1.2 * t];
+                let head = [by[0], 1.6 + by[1], by[2]];
+                let hands = look(&mut meta, seq, head, 1);
+                pause(&mut meta, seq, 1);
+                let body = meta.body();
+                assert_eq!(body.count, 6, "frame {seq}");
+                if seq > 61 {
+                    for (now, rest) in hands.iter().zip(resting) {
+                        moved(*now, rest, by);
+                    }
+                    for (now, rest) in body.trackers[..6].iter().zip(&before.trackers) {
+                        let role = TrackerRole::from_id(now.role).unwrap();
+                        let mut by = by;
+                        if matches!(role, TrackerRole::LeftFoot | TrackerRole::RightFoot) {
+                            // On the floor.
+                            by[1] = 0.0;
+                        }
+                        if !matches!(role, TrackerRole::LeftKnee | TrackerRole::RightKnee) {
+                            moved(now.pose.position, rest.pose.position, by);
+                        }
+                        assert_eq!(now.pose.linear_velocity, [0.0; 3]);
+                    }
+                }
+            }
+            assert!(meta.control.status().calibrated);
+
+            // Back: it eases into the live body, which is elsewhere.
+            let mut last = meta.tracker(TrackerRole::Waist).pose.position;
+            for seq in 5460..5600 {
+                let head = [by[0], 1.6 + by[1], by[2]];
+                let hands = look(&mut meta, seq, head, 1);
+                meta.service.on_body_joints(&joints(seq, 0.0), &meta.slot);
+                let now = meta.tracker(TrackerRole::Waist).pose.position;
+                let step: f32 = (0..3).map(|i| (now[i] - last[i]).powi(2)).sum();
+                assert!(step.sqrt() < 0.08, "frame {seq}: {last:?} {now:?}");
+                last = now;
+                if seq > 5461 {
+                    assert_eq!(hands, resting, "live hands again");
+                }
+            }
+            moved(last, before.trackers[0].pose.position, [0.0; 3]);
+            let waist = meta.tracker(TrackerRole::Waist);
+            assert_eq!(waist.flags & body_flags::HELD, 0);
+        }
+    }
+
+    #[test]
+    fn a_recenter_never_drops_the_meta_trackers() {
+        // With the menu open and without it.
+        for paused in [true, false] {
+            let mut meta = Meta::new(META);
+            let mut resting = [[0.0; 3]; 2];
+            for seq in 1..60 {
+                resting = look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+                meta.service.on_body_joints(&joints(seq, 0.0), &meta.slot);
+            }
+            let before = meta.body();
+            if paused {
+                for seq in 60..80 {
+                    look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+                    pause(&mut meta, seq, 1);
+                }
+            }
+            for seq in 80..90 {
+                let hands = look(&mut meta, seq, [2.0, 1.6, -1.0], 2);
+                if paused {
+                    pause(&mut meta, seq, 2);
+                    moved(hands[0], resting[0], [2.0, 0.0, -1.0]);
+                }
+                let body = meta.body();
+                assert_eq!(body.count, 6);
+                for (now, rest) in body.trackers[..6].iter().zip(&before.trackers) {
+                    moved(now.pose.position, rest.pose.position, [2.0, 0.0, -1.0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_meta_body_waits_for_the_app_to_be_back() {
+        let mut meta = Meta::new(META);
+        for seq in 1..60 {
+            look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+            meta.service.on_body_joints(&joints(seq, 0.0), &meta.slot);
+        }
+        let before = meta.body();
+        // Home for ten seconds: no samples at all, then another space.
+        meta.slot.invalidate(InvalidationReason::TrackingExpired);
+        meta.service.on_clear();
+        look(&mut meta, 1000, [0.5, 1.6, 0.0], 2);
+        let waist = meta.service.meta.as_ref().unwrap().status();
+        assert_eq!(waist.active.count_ones(), 6);
+        assert_eq!(waist.held, waist.active);
+        // Nothing comes: it does not stay for ever.
+        for seq in 1001..1200 {
+            look(&mut meta, seq, [0.5, 1.6, 0.0], 2);
+        }
+        assert_eq!(meta.service.meta.as_ref().unwrap().status().active, 0);
+        assert_eq!(before.count, 6);
+    }
+
+    #[test]
+    fn locked_legs_survive_the_system_menu_and_a_recenter() {
+        let mut meta = Meta::new(MetaBodyConfig {
+            leg_lock: LegLockMode::Always,
+            ..META
+        });
+        let shifted = |seq, shift, generation| {
+            let mut packet = joints(seq, shift);
+            packet.reference_space_generation = generation;
+            packet
+        };
+        look(&mut meta, 1, [0.0, 1.6, 0.0], 1);
+        meta.service.on_body_joints(&joints(1, 0.0), &meta.slot);
+        let before = meta.body();
+        let same = |meta: &Meta, by| {
+            for role in [TrackerRole::Waist, TrackerRole::LeftFoot] {
+                let rest = before.tracker(role.id()).unwrap();
+                moved(meta.tracker(role).pose.position, rest.pose.position, by);
+            }
+        };
+        // The legs drift, the head does not.
+        for seq in 2..200 {
+            look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+            let drift = shifted(seq, (seq as f32 * 0.002).min(0.2), 1);
+            meta.service.on_body_joints(&drift, &meta.slot);
+        }
+        same(&meta, [0.0; 3]);
+        // Neither does the chest: the neck is where it was.
+        let chest = before.tracker(TrackerRole::Chest.id()).unwrap();
+        moved(
+            meta.tracker(TrackerRole::Chest).pose.position,
+            chest.pose.position,
+            [0.0; 3],
+        );
+        for seq in 200..260 {
+            look(&mut meta, seq, [0.0, 1.6, 0.0], 1);
+            pause(&mut meta, seq, 1);
+        }
+        for seq in 260..400 {
+            look(&mut meta, seq, [2.0, 1.6, 0.0], 2);
+            let live = shifted(seq, 2.1, 2);
+            meta.service.on_body_joints(&live, &meta.slot);
+        }
+        same(&meta, [2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn vrchat_gets_the_t_pose_of_the_meta_skeleton() {
+        let mut meta = Meta::new(META);
+        meta.run(1..60);
+        // The user sits: the feet go forward.
+        let sitting = |seq| {
+            let mut packet = joints(seq, 0.0);
+            for joint in [
+                MetaBodyJoint::LeftLowerLeg,
+                MetaBodyJoint::LeftFootAnkle,
+                MetaBodyJoint::LeftFootBall,
+                MetaBodyJoint::RightLowerLeg,
+                MetaBodyJoint::RightFootAnkle,
+                MetaBodyJoint::RightFootBall,
+            ] {
+                packet.joints[joint.index()].position[2] -= 0.4;
+            }
+            packet
+        };
+        for seq in 60..200 {
+            meta.frame(seq, &sitting(seq));
+        }
+        assert!(meta.tracker(TrackerRole::LeftFoot).pose.position[2] < -0.3);
+        meta.control
+            .push_vrchat_event(VrchatEvent::CalibrationStarted);
+        for seq in 200..300 {
+            meta.frame(seq, &sitting(seq));
+        }
+        let (foot, waist) = (
+            meta.tracker(TrackerRole::LeftFoot).pose.position,
+            meta.tracker(TrackerRole::Waist).pose.position,
+        );
+        assert!((foot[2] - waist[2]).abs() < 0.02, "{foot:?} {waist:?}");
+        assert!((waist[1] - foot[1] - 0.87).abs() < 0.02);
     }
 }
