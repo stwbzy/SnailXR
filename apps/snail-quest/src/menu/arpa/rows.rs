@@ -1874,6 +1874,12 @@ impl RowId {
                 let sub = match (model.glass_blur, model.glass_blur_gpu_us > 0, language) {
                     (false, _, Language::Spanish) => "Sin desenfoque · 0.00 ms GPU".to_owned(),
                     (false, _, Language::English) => "No blur · 0.00 ms GPU".to_owned(),
+                    (true, false, Language::Spanish) if !model.glass_blur_live => {
+                        "Sin imagen detrás · fondo sólido".to_owned()
+                    }
+                    (true, false, Language::English) if !model.glass_blur_live => {
+                        "Nothing behind · solid backdrop".to_owned()
+                    }
                     (true, true, Language::Spanish) => {
                         format!("Desenfoque en vivo · {ms:.2} ms GPU")
                     }

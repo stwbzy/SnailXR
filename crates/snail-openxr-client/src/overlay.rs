@@ -510,9 +510,18 @@ pub struct GlassBlurQuad {
     pub size: [f32; 2],
     /// Corner radius in metres (`0` for rectangular).
     pub corner_radius_m: f32,
+    /// Fade in `0.0..=1.0`, normally the opacity of the panel it sits under.
+    pub opacity: f32,
 }
 
 impl GlassBlurQuad {
+    /// Returns this quad faded to `opacity`.
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
     #[must_use]
     pub fn is_submittable(&self) -> bool {
         self.pose.position.iter().all(|v| v.is_finite())
@@ -523,6 +532,8 @@ impl GlassBlurQuad {
             && self.size[1] >= 1e-3
             && self.corner_radius_m.is_finite()
             && self.corner_radius_m >= 0.0
+            && self.opacity.is_finite()
+            && self.opacity > 0.0
     }
 }
 
@@ -563,6 +574,9 @@ pub struct OverlayFrameInput {
     pub optical_hands: [Option<snail_core::HandTrackingHand>; 2],
     /// Measured GPU cost of backdrop glass blur in microseconds (`0` when inactive).
     pub glass_blur_gpu_us: u32,
+    /// Last frame had something to blur (PC stream or sky). Without it glass
+    /// panels should fall back to their solid look.
+    pub glass_blur_source: bool,
 }
 
 /// What the client wants this frame. The loop clears it before each call and

@@ -455,7 +455,7 @@ impl Canvas {
             Paint::Gradient(gradient) => self.shade_pixels(bounds, |x, y| {
                 let coverage = (0.5 - distance(x, y)).clamp(0.0, 1.0);
                 if coverage > 0.0 {
-                    (gradient.color_at(x, y), coverage)
+                    (gradient.color_at_dithered(x as u32, y as u32), coverage)
                 } else {
                     (Color::TRANSPARENT, 0.0)
                 }
@@ -490,11 +490,9 @@ impl Canvas {
                 );
                 for y in y0..y1 {
                     let py = y as f32 + 0.5;
-                    let row_color = vertical.then(|| gradient.color_at(0.0, py));
-                    if let Some(c) = row_color {
-                        if c.a == 0 {
-                            continue;
-                        }
+                    let row_color = vertical.then(|| gradient.color_at_unrounded(0.0, py));
+                    if row_color.is_some_and(|c| c[3] <= 0.0) {
+                        continue;
                     }
                     let row = (y * self.width) as usize;
                     let (mut solid_start, mut solid_end) = (u32::MAX, 0_u32);
@@ -513,7 +511,10 @@ impl Canvas {
                     }
                     for x in x0..x1 {
                         let px = x as f32 + 0.5;
-                        let color = row_color.unwrap_or_else(|| gradient.color_at(px, py));
+                        let color = row_color.map_or_else(
+                            || gradient.color_at_dithered(x, y),
+                            |c| crate::paint::dither(c, x, y),
+                        );
                         if color.a == 0 {
                             continue;
                         }
@@ -581,8 +582,10 @@ impl Canvas {
         });
         for y in y0..y1 {
             let py = y as f32 + 0.5;
-            let row_color = solid_color.or_else(|| vertical.map(|g| g.color_at(0.0, py)));
-            if row_color.is_some_and(|c| c.a == 0) {
+            let row_color = solid_color.map(|c| [c.r, c.g, c.b, c.a].map(f32::from)).or_else(|| {
+                vertical.map(|g| g.color_at_unrounded(0.0, py))
+            });
+            if row_color.is_some_and(|c| c[3] <= 0.0) {
                 continue;
             }
             let (mut skip_start, mut skip_end) = (u32::MAX, 0_u32);
@@ -611,9 +614,11 @@ impl Canvas {
                     if coverage <= 0.0 {
                         continue;
                     }
-                    let color = row_color.unwrap_or_else(|| {
-                        gradient.map_or(Color::TRANSPARENT, |g| g.color_at(px, py))
-                    });
+                    let color = match (row_color, gradient) {
+                        (Some(c), _) => crate::paint::dither(c, x, y),
+                        (None, Some(g)) => g.color_at_dithered(x, y),
+                        (None, None) => Color::TRANSPARENT,
+                    };
                     if color.a == 0 {
                         continue;
                     }

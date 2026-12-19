@@ -1,24 +1,33 @@
 #version 450
 
-struct QuadData {
-    vec4 center_radius; // xyz world center, w corner_radius_m
-    vec4 right_half;    // xyz world right * half_w, w half_w
-    vec4 up_half;       // xyz world up * half_h, w half_h
+// One draw per blur group: a full-viewport quad over the group's atlas tile.
+// The tile maps onto the group's world quad (row 0 = top edge, +Y).
+
+struct GroupData {
+    vec4 center_opacity; // xyz world centre, w opacity
+    vec4 right_half;     // xyz world right * half_w, w half_w
+    vec4 up_half;        // xyz world up * half_h, w half_h
+};
+
+struct MemberData {
+    vec4 rect;   // xy centre in the group plane (m), zw half size (m)
+    vec4 radius; // x corner radius (m)
 };
 
 layout(set = 0, binding = 1, std140) uniform BlurUbo {
     mat4 eye_view_proj[2];
-    QuadData quads[16];
+    GroupData groups[16];
+    MemberData members[16];
 } ubo;
 
 layout(push_constant) uniform ApplyPush {
-    uint eye;
+    uint group;
+    uint first;
+    uint count;
     float brightness;
 } pc;
 
-layout(location = 0) out vec2 v_uv;
-layout(location = 1) flat out vec2 v_half_size;
-layout(location = 2) flat out float v_corner_r;
+layout(location = 0) out vec2 v_local;
 
 const vec2 CORNERS[6] = vec2[](
     vec2(-1.0,  1.0), vec2( 1.0,  1.0), vec2( 1.0, -1.0),
@@ -26,14 +35,9 @@ const vec2 CORNERS[6] = vec2[](
 );
 
 void main() {
-    QuadData q = ubo.quads[gl_InstanceIndex];
+    GroupData g = ubo.groups[pc.group];
     vec2 c = CORNERS[gl_VertexIndex % 6];
-    vec3 world_pos = q.center_radius.xyz
-        + c.x * q.right_half.xyz
-        + c.y * q.up_half.xyz;
-
-    v_uv = c * 0.5 + 0.5;
-    v_half_size = vec2(q.right_half.w, q.up_half.w);
-    v_corner_r = q.center_radius.w;
-    gl_Position = ubo.eye_view_proj[pc.eye] * vec4(world_pos, 1.0);
+    v_local = c * vec2(g.right_half.w, g.up_half.w);
+    // Vulkan NDC -1 is the top of the viewport: the quad's +Y edge.
+    gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
 }

@@ -1070,6 +1070,9 @@ impl AndroidVulkanProbeContext<'_> {
             image: mem::replace(&mut resources.converted_image, vk::Image::null()),
             memory: mem::replace(&mut resources.converted_memory, vk::DeviceMemory::null()),
             view: mem::replace(&mut resources.converted_view, vk::ImageView::null()),
+            seed_image: mem::replace(&mut resources.seed_image, vk::Image::null()),
+            seed_memory: mem::replace(&mut resources.seed_memory, vk::DeviceMemory::null()),
+            seed_view: mem::replace(&mut resources.seed_view, vk::ImageView::null()),
             allocation_id: pending.converted_allocation_id,
             extent: vk::Extent2D {
                 width: sample.report.converted_width,
@@ -1207,6 +1210,9 @@ impl AndroidVulkanProbeContext<'_> {
             resources.converted_image = frame.image;
             resources.converted_memory = frame.memory;
             resources.converted_view = frame.view;
+            resources.seed_image = frame.seed_image;
+            resources.seed_memory = frame.seed_memory;
+            resources.seed_view = frame.seed_view;
             self.vulkan.converted_output_reuses =
                 self.vulkan.converted_output_reuses.saturating_add(1);
             (frame.memory_type_index, frame.allocation_id)
@@ -1301,6 +1307,71 @@ impl AndroidVulkanProbeContext<'_> {
                 )
             }
             .map_err(|error| BootstrapError::new("create converted Vulkan image view", error))?;
+            let seed_extent = blur_seed_extent(converted_extent);
+            let seed_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R16G16B16A16_SFLOAT)
+                .extent(vk::Extent3D {
+                    width: seed_extent.width,
+                    height: seed_extent.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            resources.seed_image = unsafe { device.create_image(&seed_info, None) }
+                .map_err(|error| BootstrapError::new("create blur seed Vulkan image", error))?;
+            let seed_requirements =
+                unsafe { device.get_image_memory_requirements(resources.seed_image) };
+            let seed_memory_type = memory_properties.memory_types
+                [..memory_properties.memory_type_count as usize]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| seed_requirements.memory_type_bits & (1_u32 << index) != 0)
+                .max_by_key(|(_, memory_type)| {
+                    memory_type
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .and_then(|(index, _)| u32::try_from(index).ok())
+                .ok_or_else(|| {
+                    BootstrapError::new(
+                        "select blur seed Vulkan image memory",
+                        "no compatible memory type",
+                    )
+                })?;
+            resources.seed_memory = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(seed_requirements.size)
+                        .memory_type_index(seed_memory_type),
+                    None,
+                )
+            }
+            .map_err(|error| BootstrapError::new("allocate blur seed Vulkan memory", error))?;
+            unsafe { device.bind_image_memory(resources.seed_image, resources.seed_memory, 0) }
+                .map_err(|error| BootstrapError::new("bind blur seed Vulkan memory", error))?;
+            resources.seed_view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(resources.seed_image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::R16G16B16A16_SFLOAT)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+            }
+            .map_err(|error| BootstrapError::new("create blur seed Vulkan image view", error))?;
             if self.live_mode {
                 self.vulkan.converted_output_count += 1;
                 self.vulkan.converted_output_allocations =
@@ -1327,6 +1398,11 @@ impl AndroidVulkanProbeContext<'_> {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -1396,7 +1472,7 @@ impl AndroidVulkanProbeContext<'_> {
                     .descriptor_count(1),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1),
+                    .descriptor_count(2),
             ];
             resources.descriptor_pool = unsafe {
                 device.create_descriptor_pool(
@@ -1428,6 +1504,9 @@ impl AndroidVulkanProbeContext<'_> {
         let converted_image_info = [vk::DescriptorImageInfo::default()
             .image_view(resources.converted_view)
             .image_layout(vk::ImageLayout::GENERAL)];
+        let seed_image_info = [vk::DescriptorImageInfo::default()
+            .image_view(resources.seed_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(resources.descriptor_set)
@@ -1444,6 +1523,11 @@ impl AndroidVulkanProbeContext<'_> {
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&converted_image_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(resources.descriptor_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&seed_image_info),
         ];
         // SAFETY: all referenced descriptor resources remain live.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
@@ -1513,7 +1597,14 @@ impl AndroidVulkanProbeContext<'_> {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[acquire_barrier, converted_acquire_barrier],
+                &[
+                    acquire_barrier,
+                    converted_acquire_barrier,
+                    vk::ImageMemoryBarrier {
+                        image: resources.seed_image,
+                        ..converted_acquire_barrier
+                    },
+                ],
             );
             device.cmd_bind_pipeline(resources.command, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_bind_descriptor_sets(
@@ -1575,7 +1666,16 @@ impl AndroidVulkanProbeContext<'_> {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[output_barrier],
-                &[release_barrier, converted_release_barrier],
+                &[
+                    release_barrier,
+                    converted_release_barrier,
+                    vk::ImageMemoryBarrier {
+                        image: resources.seed_image,
+                        dst_access_mask: vk::AccessFlags::SHADER_READ,
+                        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ..converted_release_barrier
+                    },
+                ],
             );
             device
                 .end_command_buffer(resources.command)
@@ -1771,6 +1871,9 @@ struct ImportedHardwareBufferProbe {
     converted_image: vk::Image,
     converted_memory: vk::DeviceMemory,
     converted_view: vk::ImageView,
+    seed_image: vk::Image,
+    seed_memory: vk::DeviceMemory,
+    seed_view: vk::ImageView,
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set: vk::DescriptorSet,
@@ -1800,6 +1903,9 @@ impl ImportedHardwareBufferProbe {
             converted_image: vk::Image::null(),
             converted_memory: vk::DeviceMemory::null(),
             converted_view: vk::ImageView::null(),
+            seed_image: vk::Image::null(),
+            seed_memory: vk::DeviceMemory::null(),
+            seed_view: vk::ImageView::null(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             descriptor_set: vk::DescriptorSet::null(),
@@ -1870,6 +1976,15 @@ impl Drop for ImportedHardwareBufferProbe {
             }
             if self.converted_memory != vk::DeviceMemory::null() {
                 self.device.free_memory(self.converted_memory, None);
+            }
+            if self.seed_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.seed_view, None);
+            }
+            if self.seed_image != vk::Image::null() {
+                self.device.destroy_image(self.seed_image, None);
+            }
+            if self.seed_memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.seed_memory, None);
             }
             if self.sampler != vk::Sampler::null() {
                 self.device.destroy_sampler(self.sampler, None);
@@ -2391,6 +2506,7 @@ where
     let mut glass_blur_layer: Option<crate::glass_blur::GlassBlurLayer> = None;
     let mut glass_blur_refused = false;
     let mut last_glass_blur_gpu_us = 0_u32;
+    let mut last_glass_blur_source = false;
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -2736,6 +2852,7 @@ where
                     opacity_available: fade_available,
                     optical_hands: bare_hands,
                     glass_blur_gpu_us: last_glass_blur_gpu_us,
+                    glass_blur_source: last_glass_blur_source,
                 };
                 overlay.pc_content(pc_content);
                 overlay
@@ -3504,6 +3621,7 @@ where
                         sky_orientation,
                     })
                 });
+                last_glass_blur_source = !glass_blur_refused && blur_source.is_some();
                 let blur_rendered = render_glass_blur(
                     &session,
                     &vulkan,
@@ -3516,18 +3634,10 @@ where
                     blur_source,
                     brightness.scale(),
                 );
-                let blur_views = blur_rendered.then(|| {
-                    glass_blur_projection_views(
-                        glass_blur_layer.as_ref().expect("rendered above"),
-                        &located_views,
-                    )
-                });
-                let blur_projection = blur_views.as_ref().map(|views| {
-                    xr::CompositionLayerProjection::new()
-                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                        .space(&local_space)
-                        .views(views)
-                });
+                let blur_quads = match (blur_rendered, glass_blur_layer.as_ref()) {
+                    (true, Some(blur)) => glass_blur_quad_layers(blur, &local_space),
+                    _ => Vec::new(),
+                };
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
                     3 + scenery_xr.len()
                         + goo_quads.len()
@@ -3542,11 +3652,14 @@ where
                 let others = layers.len()
                     + usize::from(passthrough_xr.is_some())
                     + usize::from(cylinder.is_some() || flat.is_some())
-                    + usize::from(blur_projection.is_some())
                     + goo_quads.len()
                     + quads.len()
                     + fg_goo_quads.len()
                     + fg_quads.len();
+                // Blur layers sit under the UI: they give way before any UI quad,
+                // and scenery only gets what is left after them.
+                let blur_room = blur_quads.len().min(max_layer_count.saturating_sub(others));
+                let others = others + blur_room;
                 push_scenery(
                     &mut layers,
                     &scenery_xr,
@@ -3561,7 +3674,7 @@ where
                 if let Some(layer) = &flat {
                     layers.push(layer);
                 }
-                if let Some(blur) = &blur_projection {
+                for blur in blur_quads.iter().take(blur_room) {
                     layers.push(blur);
                 }
                 for quad in &goo_quads {
@@ -4008,8 +4121,7 @@ where
                         };
                         Some(crate::glass_blur::BlurSourceInput::Pcvr {
                             revision: rev,
-                            image: dec.image,
-                            view: dec.view,
+                            view: dec.seed_view,
                             extent: dec.extent,
                             eye_x: [left, right],
                             foveation: projection.foveation(),
@@ -4024,6 +4136,8 @@ where
                     sky_orientation,
                 })
             });
+            let blur_source = pcvr_blur_source.or(sky_blur_source);
+            last_glass_blur_source = !glass_blur_refused && blur_source.is_some();
             let blur_rendered = render_glass_blur(
                 &session,
                 &vulkan,
@@ -4033,21 +4147,13 @@ where
                 &mut last_glass_blur_gpu_us,
                 &submittable_blur,
                 &located_views,
-                pcvr_blur_source.or(sky_blur_source),
+                blur_source,
                 brightness.scale(),
             );
-            let blur_views = blur_rendered.then(|| {
-                glass_blur_projection_views(
-                    glass_blur_layer.as_ref().expect("rendered above"),
-                    &located_views,
-                )
-            });
-            let blur_projection = blur_views.as_ref().map(|views| {
-                xr::CompositionLayerProjection::new()
-                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                    .space(&local_space)
-                    .views(views)
-            });
+            let blur_quads = match (blur_rendered, glass_blur_layer.as_ref()) {
+                (true, Some(blur)) => glass_blur_quad_layers(blur, &local_space),
+                _ => Vec::new(),
+            };
             let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
                 5 + scenery_xr.len()
                     + goo_quads.len()
@@ -4065,11 +4171,14 @@ where
                 + usize::from(passthrough_xr.is_some())
                 + usize::from(surface_cylinder.is_some())
                 + usize::from(surface_quad.is_some())
-                + usize::from(blur_projection.is_some())
                 + goo_quads.len()
                 + quads.len()
                 + fg_goo_quads.len()
                 + fg_quads.len();
+            // Blur layers sit under the UI: they give way before any UI quad,
+            // and scenery only gets what is left after them.
+            let blur_room = blur_quads.len().min(max_layer_count.saturating_sub(others));
+            let others = others + blur_room;
             push_scenery(
                 &mut layers,
                 &scenery_xr,
@@ -4084,7 +4193,7 @@ where
             if let Some(quad) = &surface_quad {
                 layers.push(quad);
             }
-            if let Some(blur) = &blur_projection {
+            for blur in blur_quads.iter().take(blur_room) {
                 layers.push(blur);
             }
             for quad in &goo_quads {
@@ -5950,31 +6059,42 @@ fn render_glass_blur(
     }
 }
 
-fn glass_blur_projection_views<'a>(
+/// One quad layer per blur group, each showing its tile of the blur atlas.
+fn glass_blur_quad_layers<'a>(
     layer: &'a crate::glass_blur::GlassBlurLayer,
-    located_views: &[xr::View],
-) -> [xr::CompositionLayerProjectionView<'a, xr::Vulkan>; 2] {
-    let ext = layer.extent();
-    let image_rect = xr::Rect2Di {
-        offset: xr::Offset2Di { x: 0, y: 0 },
-        extent: xr::Extent2Di {
-            width: ext.width as i32,
-            height: ext.height as i32,
-        },
-    };
-    let make = |eye: usize| {
-        let v = &located_views[eye];
-        xr::CompositionLayerProjectionView::new()
-            .pose(v.pose)
-            .fov(v.fov)
-            .sub_image(
-                xr::SwapchainSubImage::new()
-                    .swapchain(layer.swapchain())
-                    .image_array_index(eye as u32)
-                    .image_rect(image_rect),
-            )
-    };
-    [make(0), make(1)]
+    local_space: &'a xr::Space,
+) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
+    layer
+        .groups()
+        .iter()
+        .map(|group| {
+            let [x, y, w, h] = group.tile;
+            xr::CompositionLayerQuad::new()
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .space(local_space)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(
+                    xr::SwapchainSubImage::new()
+                        .swapchain(layer.swapchain())
+                        .image_array_index(0)
+                        .image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di {
+                                x: x as i32,
+                                y: y as i32,
+                            },
+                            extent: xr::Extent2Di {
+                                width: w as i32,
+                                height: h as i32,
+                            },
+                        }),
+                )
+                .pose(xr_pose(group.pose))
+                .size(xr::Extent2Df {
+                    width: group.size[0],
+                    height: group.size[1],
+                })
+        })
+        .collect()
 }
 
 fn prepare_scenery_layers<'a>(
@@ -6377,11 +6497,47 @@ fn create_session(
     .map_err(|error| BootstrapError::new("create OpenXR Vulkan session", error))
 }
 
+/// Extent of the glass blur seed for a converted frame: one texel per 8x8
+/// conversion workgroup.
+pub(crate) fn blur_seed_extent(extent: vk::Extent2D) -> vk::Extent2D {
+    vk::Extent2D {
+        width: extent.width.div_ceil(8).max(1),
+        height: extent.height.div_ceil(8).max(1),
+    }
+}
+
+/// # Safety
+/// The frame must be retired (no pending GPU use) and owned by `device`.
+unsafe fn destroy_decoded_frame_handles(device: &ash::Device, frame: &DecodedFrame) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        if frame.view != vk::ImageView::null() {
+            device.destroy_image_view(frame.view, None);
+        }
+        device.destroy_image(frame.image, None);
+        device.free_memory(frame.memory, None);
+        if frame.seed_view != vk::ImageView::null() {
+            device.destroy_image_view(frame.seed_view, None);
+        }
+        if frame.seed_image != vk::Image::null() {
+            device.destroy_image(frame.seed_image, None);
+        }
+        if frame.seed_memory != vk::DeviceMemory::null() {
+            device.free_memory(frame.seed_memory, None);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DecodedFrame {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Glass blur seed: the frame averaged over 8x8 blocks, written by the
+    /// same conversion pass, left in SHADER_READ_ONLY_OPTIMAL.
+    seed_image: vk::Image,
+    seed_memory: vk::DeviceMemory,
+    seed_view: vk::ImageView,
     allocation_id: u64,
     extent: vk::Extent2D,
     memory_type_index: u32,
@@ -6639,13 +6795,7 @@ impl VulkanContext {
         if let Some(previous) = self.decoded_frame.replace(decoded_frame) {
             // SAFETY: startup conversion has completed before replacement and
             // these handles were allocated from this device.
-            unsafe {
-                if previous.view != vk::ImageView::null() {
-                    self.device().destroy_image_view(previous.view, None);
-                }
-                self.device().destroy_image(previous.image, None);
-                self.device().free_memory(previous.memory, None);
-            }
+            unsafe { destroy_decoded_frame_handles(self.device(), &previous) };
         }
     }
 
@@ -6737,13 +6887,7 @@ impl VulkanContext {
 
     fn destroy_decoded_frame(&mut self, frame: DecodedFrame) {
         // SAFETY: callers only pass retired/unreferenced frames owned by this device.
-        unsafe {
-            if frame.view != vk::ImageView::null() {
-                self.device().destroy_image_view(frame.view, None);
-            }
-            self.device().destroy_image(frame.image, None);
-            self.device().free_memory(frame.memory, None);
-        }
+        unsafe { destroy_decoded_frame_handles(self.device(), &frame) };
         self.converted_output_count = self.converted_output_count.saturating_sub(1);
     }
 
@@ -6832,35 +6976,19 @@ impl Drop for VulkanContext {
                     program.destroy(&device);
                 }
                 if let Some(decoded_frame) = self.decoded_frame.take() {
-                    if decoded_frame.view != vk::ImageView::null() {
-                        device.destroy_image_view(decoded_frame.view, None);
-                    }
-                    device.destroy_image(decoded_frame.image, None);
-                    device.free_memory(decoded_frame.memory, None);
+                    destroy_decoded_frame_handles(&device, &decoded_frame);
                 }
                 if let Some((_, decoded_frame)) = self.live_decoded_frame.take() {
-                    if decoded_frame.view != vk::ImageView::null() {
-                        device.destroy_image_view(decoded_frame.view, None);
-                    }
-                    device.destroy_image(decoded_frame.image, None);
-                    device.free_memory(decoded_frame.memory, None);
+                    destroy_decoded_frame_handles(&device, &decoded_frame);
                 }
                 for retired in &mut self.retired_live_frames {
                     if let Some((_, frame)) = retired.take() {
-                        if frame.view != vk::ImageView::null() {
-                            device.destroy_image_view(frame.view, None);
-                        }
-                        device.destroy_image(frame.image, None);
-                        device.free_memory(frame.memory, None);
+                        destroy_decoded_frame_handles(&device, &frame);
                     }
                 }
                 for pooled in &mut self.converted_output_pool {
                     if let Some(frame) = pooled.take() {
-                        if frame.view != vk::ImageView::null() {
-                            device.destroy_image_view(frame.view, None);
-                        }
-                        device.destroy_image(frame.image, None);
-                        device.free_memory(frame.memory, None);
+                        destroy_decoded_frame_handles(&device, &frame);
                     }
                 }
                 device.destroy_device(None);

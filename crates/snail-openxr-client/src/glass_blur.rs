@@ -3,23 +3,31 @@
 //! When `OverlayFrameOutput::glass_blur_quads` is empty (`Sin blur` default), this
 //! module does zero GPU work (`0 µs`). When non-empty, each frame executes:
 //! 1. Downsample PCVR stereo stream (`glass_blur_down.comp`) OR sample Zen sky cube
-//!    (`glass_blur_sky.comp`) into a `256×256×2` `R16G16B16A16_SFLOAT` buffer (`mip0`).
-//! 2. 4-pass Dual Kawase compute pyramid (`256 -> 128 -> 64 -> 128 -> 256`).
-//! 3. Per-eye rounded-rectangle SDF composition (`glass_blur_apply.{vert,frag}`) into
-//!    a `512×512×2` OpenXR projection swapchain layered directly behind UI quads.
+//!    (`glass_blur_sky.comp`) into a `128×128×2` `R16G16B16A16_SFLOAT` buffer (`mip0`),
+//!    reading the decoder's 1/8 blur seed rather than the full stream.
+//! 2. 2-pass Dual Kawase compute pyramid (`128 -> 64 -> 128`).
+//! 3. Each panel's coplanar blur rects are grouped ([`group_blur_quads`]) and
+//!    drawn into one tile of a shared atlas (`glass_blur_apply.{vert,frag}`):
+//!    every texel projects its point of the panel into both eyes and averages
+//!    the blurred backdrop there. Each tile is submitted as one OpenXR quad
+//!    layer behind its panel, so the compositor only touches the panel's
+//!    pixels instead of a full-view projection layer.
 
 #[cfg(target_os = "android")]
 use crate::overlay::MAX_GLASS_BLUR_QUADS;
 use crate::overlay::{GlassBlurQuad, RigidPose};
 
 #[cfg(target_os = "android")]
-pub(crate) const BLUR_TARGET_EXTENT: u32 = 512;
+// The source pass reads the full stream (e.g. 3200×1792 rgba16f) with
+// scattered taps and is bound by memory traffic: on Quest 3S it took
+// ~0.63 ms at 256² per eye. 128² cuts its reads by 4; the coarsest level
+// stays 64², so the blur keeps about the same width with one Kawase level
+// less.
+pub(crate) const BLUR_MIP0_EXTENT: u32 = 128;
 #[cfg(target_os = "android")]
-pub(crate) const BLUR_MIP0_EXTENT: u32 = 256;
+pub(crate) const BLUR_MIP1_EXTENT: u32 = 64;
 #[cfg(target_os = "android")]
-pub(crate) const BLUR_MIP1_EXTENT: u32 = 128;
-#[cfg(target_os = "android")]
-pub(crate) const BLUR_MIP2_EXTENT: u32 = 64;
+pub(crate) const BLUR_MIP2_EXTENT: u32 = 32;
 
 const SHADER_DOWN: &[u8] = include_bytes!("../shaders/glass_blur_down.comp.spv");
 const SHADER_SKY: &[u8] = include_bytes!("../shaders/glass_blur_sky.comp.spv");
@@ -127,13 +135,171 @@ pub(crate) fn sky_ray_dir(
     rotate_quat(eye_to_sky, local)
 }
 
-#[cfg(any(target_os = "android", test))]
+/// Width and height of the atlas every blur group is drawn into.
+pub(crate) const ATLAS_EXTENT: [u32; 2] = [1024, 1024];
+/// Texel density of a blur group: the backdrop is low-pass, so this only
+/// has to keep the rounded edges clean (~1.6 mm per texel).
+const TEXELS_PER_M: f32 = 640.0;
+/// Longest side of one group in the atlas; larger panels get fewer texels per metre.
+const MAX_TILE: u32 = 512;
+/// Transparent texels around each group so the rounded edge is never clipped.
+const PAD_TEXELS: u32 = 2;
+/// Gap between tiles so the compositor's filter never reaches a neighbour.
+const TILE_GAP: u32 = 2;
+
+/// Coplanar blur rects drawn into one tile of the atlas and submitted as one
+/// OpenXR quad layer (one layer per panel instead of a full-view projection).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlurGroup {
+    /// Centre of the padded bounds, with the panel's orientation.
+    pub pose: RigidPose,
+    /// Padded size in metres, matching `tile` exactly.
+    pub size: [f32; 2],
+    /// `[x, y, width, height]` in atlas texels.
+    pub tile: [u32; 4],
+    /// Range of this group's members in the list [`group_blur_quads`] returns.
+    pub first: usize,
+    pub count: usize,
+    /// Strongest member opacity (members of one panel share it).
+    pub opacity: f32,
+}
+
+/// A blur rect in its group's plane: centre and half size in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlurMember {
+    pub center: [f32; 2],
+    pub half: [f32; 2],
+    pub radius: f32,
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn same_plane(a: &GlassBlurQuad, b: &GlassBlurQuad) -> bool {
+    let qa = a.pose.orientation;
+    let qb = b.pose.orientation;
+    let align = (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]).abs();
+    if align < 1.0 - 1e-5 {
+        return false;
+    }
+    let normal = rotate_quat(qa, [0.0, 0.0, 1.0]);
+    let d = [
+        b.pose.position[0] - a.pose.position[0],
+        b.pose.position[1] - a.pose.position[1],
+        b.pose.position[2] - a.pose.position[2],
+    ];
+    dot3(normal, d).abs() < 2e-3
+}
+
+/// Groups coplanar quads (the rects of one panel), sizes each group's tile
+/// and packs the tiles into the atlas in rows. Groups that do not fit are
+/// left out. Returns the members in group order, and the groups.
+pub(crate) fn group_blur_quads(quads: &[GlassBlurQuad]) -> (Vec<BlurMember>, Vec<BlurGroup>) {
+    let mut sets: Vec<Vec<usize>> = Vec::new();
+    for (index, quad) in quads.iter().enumerate() {
+        match sets.iter_mut().find(|set| same_plane(&quads[set[0]], quad)) {
+            Some(set) => set.push(index),
+            None => sets.push(vec![index]),
+        }
+    }
+
+    let mut members = Vec::with_capacity(quads.len());
+    let mut groups = Vec::with_capacity(sets.len());
+    let (mut cursor_x, mut cursor_y, mut row_h) = (0_u32, 0_u32, 0_u32);
+    for set in sets {
+        let base = quads[set[0]].pose;
+        let right = rotate_quat(base.orientation, [1.0, 0.0, 0.0]);
+        let up = rotate_quat(base.orientation, [0.0, 1.0, 0.0]);
+        let local: Vec<([f32; 2], &GlassBlurQuad)> = set
+            .iter()
+            .map(|&i| {
+                let q = &quads[i];
+                let d = [
+                    q.pose.position[0] - base.position[0],
+                    q.pose.position[1] - base.position[1],
+                    q.pose.position[2] - base.position[2],
+                ];
+                ([dot3(d, right), dot3(d, up)], q)
+            })
+            .collect();
+        let mut lo = [f32::MAX; 2];
+        let mut hi = [f32::MIN; 2];
+        for (c, q) in &local {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(c[axis] - q.size[axis] * 0.5);
+                hi[axis] = hi[axis].max(c[axis] + q.size[axis] * 0.5);
+            }
+        }
+        let content = [hi[0] - lo[0], hi[1] - lo[1]];
+        let longest = content[0].max(content[1]).max(1e-3);
+        let texels_per_m = TEXELS_PER_M.min((MAX_TILE - 2 * PAD_TEXELS) as f32 / longest);
+        let tile_w = ((content[0] * texels_per_m).ceil() as u32).max(1) + 2 * PAD_TEXELS;
+        let tile_h = ((content[1] * texels_per_m).ceil() as u32).max(1) + 2 * PAD_TEXELS;
+        if cursor_x + tile_w > ATLAS_EXTENT[0] {
+            cursor_x = 0;
+            cursor_y += row_h + TILE_GAP;
+            row_h = 0;
+        }
+        if cursor_y + tile_h > ATLAS_EXTENT[1] || tile_w > ATLAS_EXTENT[0] {
+            continue;
+        }
+        let tile = [cursor_x, cursor_y, tile_w, tile_h];
+        cursor_x += tile_w + TILE_GAP;
+        row_h = row_h.max(tile_h);
+
+        let size = [tile_w as f32 / texels_per_m, tile_h as f32 / texels_per_m];
+        let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        let position = [
+            base.position[0] + right[0] * mid[0] + up[0] * mid[1],
+            base.position[1] + right[1] * mid[0] + up[1] * mid[1],
+            base.position[2] + right[2] * mid[0] + up[2] * mid[1],
+        ];
+        let first = members.len();
+        let mut opacity = 0.0_f32;
+        for (c, q) in &local {
+            members.push(BlurMember {
+                center: [c[0] - mid[0], c[1] - mid[1]],
+                half: [q.size[0] * 0.5, q.size[1] * 0.5],
+                radius: q.corner_radius_m,
+            });
+            opacity = opacity.max(q.opacity.clamp(0.0, 1.0));
+        }
+        groups.push(BlurGroup {
+            pose: RigidPose {
+                position,
+                orientation: base.orientation,
+            },
+            size,
+            tile,
+            first,
+            count: members.len() - first,
+            opacity,
+        });
+    }
+    (members, groups)
+}
+
+#[cfg(target_os = "android")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct QuadDataGpu {
-    center_radius: [f32; 4],
+struct GroupGpu {
+    /// xyz world centre, w opacity.
+    center_opacity: [f32; 4],
+    /// xyz world right * half width, w half width.
     right_half: [f32; 4],
+    /// xyz world up * half height, w half height.
     up_half: [f32; 4],
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemberGpu {
+    /// Centre and half size in the group's plane, metres.
+    rect: [f32; 4],
+    /// x corner radius in metres.
+    radius: [f32; 4],
 }
 
 #[cfg(target_os = "android")]
@@ -141,24 +307,8 @@ struct QuadDataGpu {
 #[derive(Clone, Copy)]
 struct ApplyUbo {
     eye_view_proj: [[[f32; 4]; 4]; 2],
-    quads: [QuadDataGpu; MAX_GLASS_BLUR_QUADS],
-}
-
-fn pack_quad_gpu(q: GlassBlurQuad) -> QuadDataGpu {
-    let hw = q.size[0] * 0.5;
-    let hh = q.size[1] * 0.5;
-    let right = rotate_quat(q.pose.orientation, [1.0, 0.0, 0.0]);
-    let up = rotate_quat(q.pose.orientation, [0.0, 1.0, 0.0]);
-    QuadDataGpu {
-        center_radius: [
-            q.pose.position[0],
-            q.pose.position[1],
-            q.pose.position[2],
-            q.corner_radius_m,
-        ],
-        right_half: [right[0] * hw, right[1] * hw, right[2] * hw, hw],
-        up_half: [up[0] * hh, up[1] * hh, up[2] * hh, hh],
-    }
+    groups: [GroupGpu; MAX_GLASS_BLUR_QUADS],
+    members: [MemberGpu; MAX_GLASS_BLUR_QUADS],
 }
 
 #[cfg(target_os = "android")]
@@ -171,6 +321,29 @@ mod android_impl {
 
     const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
     const MIP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+    /// Timestamps per slot: start, after the source barrier, after the
+    /// source dispatch, after the source pass, after pyramid, end.
+    const QUERIES_PER_SLOT: u32 = 6;
+    /// Diagnostic: end of a second, identical source dispatch.
+    const Q_SOURCE_IN: u32 = 1;
+    const Q_SOURCE_DISPATCH: u32 = 2;
+    const Q_SOURCE_END: u32 = 3;
+    const Q_PYRAMID_END: u32 = 4;
+    const Q_END: u32 = 5;
+    /// How often the averaged per-pass GPU timing is logged.
+    const PASS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Per-pass GPU time accumulated between two log lines.
+    #[derive(Default)]
+    struct PassTiming {
+        barrier_in_us: u64,
+        dispatch_us: u64,
+        barrier_out_us: u64,
+        source_us: u64,
+        pyramid_us: u64,
+        apply_us: u64,
+        samples: u32,
+    }
 
     #[repr(C)]
     struct DownPush {
@@ -194,15 +367,19 @@ mod android_impl {
 
     #[repr(C)]
     struct ApplyPush {
-        eye: u32,
+        group: u32,
+        first: u32,
+        count: u32,
         brightness: f32,
     }
 
     pub(crate) enum BlurSourceInput {
         Pcvr {
             revision: u64,
-            image: vk::Image,
+            /// The decoded frame's blur seed (SHADER_READ_ONLY_OPTIMAL): its
+            /// pixels averaged over 8x8 blocks by the conversion pass.
             view: vk::ImageView,
+            /// Extent of the full decoded frame the seed was made from.
             extent: vk::Extent2D,
             eye_x: [(i32, i32); 2],
             foveation: Option<FoveationParams>,
@@ -221,8 +398,8 @@ mod android_impl {
     }
 
     struct Slot {
-        color_views: [vk::ImageView; 2],
-        framebuffers: [vk::Framebuffer; 2],
+        color_views: [vk::ImageView; 1],
+        framebuffers: [vk::Framebuffer; 1],
         command: vk::CommandBuffer,
         fence: vk::Fence,
         down_set: vk::DescriptorSet,
@@ -259,7 +436,11 @@ mod android_impl {
         query_pool: vk::QueryPool,
         timestamp_timing: Option<(f32, u32)>,
         slots: Vec<Slot>,
+        /// Groups drawn by the last successful [`Self::render`].
+        groups: Vec<BlurGroup>,
         last_gpu_us: u32,
+        pass_timing: PassTiming,
+        pass_log_at: std::time::Instant,
     }
 
     unsafe impl Send for GlassBlurLayer {}
@@ -393,8 +574,8 @@ mod android_impl {
             format: vk::Format,
         ) -> Result<Self, BootstrapError> {
             let extent = vk::Extent2D {
-                width: BLUR_TARGET_EXTENT,
-                height: BLUR_TARGET_EXTENT,
+                width: ATLAS_EXTENT[0],
+                height: ATLAS_EXTENT[1],
             };
             let swapchain = session
                 .create_swapchain(&xr::SwapchainCreateInfo {
@@ -405,7 +586,7 @@ mod android_impl {
                     width: extent.width,
                     height: extent.height,
                     face_count: 1,
-                    array_size: 2,
+                    array_size: 1,
                     mip_count: 1,
                 })
                 .map_err(|error| BootstrapError::new("create glass blur swapchain", error))?;
@@ -485,14 +666,17 @@ mod android_impl {
                 query_pool: vk::QueryPool::null(),
                 timestamp_timing,
                 slots: Vec::with_capacity(images.len()),
+                groups: Vec::new(),
                 last_gpu_us: 0,
+                pass_timing: PassTiming::default(),
+                pass_log_at: std::time::Instant::now(),
             };
 
             unsafe {
                 program.init_pipelines_and_slots(&mem_props, format, &images)?;
             }
             log::info!(
-                "glass blur pipeline ready: {}x{}x2 images={} timestamps={}",
+                "glass blur pipeline ready: atlas {}x{} images={} timestamps={}",
                 extent.width,
                 extent.height,
                 images.len(),
@@ -552,7 +736,7 @@ mod android_impl {
                     .binding(1)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             ];
             self.apply_layout = unsafe {
                 device.create_descriptor_set_layout(
@@ -659,7 +843,7 @@ mod android_impl {
             self.sky_pipe = comp_pipes[1];
             self.kawase_pipe = comp_pipes[2];
 
-            // Graphics render pass (per-eye swapchain color attachment, cleared to transparent 0).
+            // Graphics render pass (atlas color attachment, cleared to transparent 0).
             let attachments = [vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -704,21 +888,13 @@ mod android_impl {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: self.extent.width as f32,
-                height: self.extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
-            }];
+            // Viewport and scissor are set per group (its tile of the atlas).
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-                .viewports(&viewport)
-                .scissors(&scissor);
+                .viewport_count(1)
+                .scissor_count(1);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(vk::CullModeFlags::NONE)
@@ -744,6 +920,7 @@ mod android_impl {
                 .rasterization_state(&raster)
                 .multisample_state(&multisample)
                 .color_blend_state(&color_blend)
+                .dynamic_state(&dynamic)
                 .layout(self.apply_pipe_layout)
                 .render_pass(self.render_pass)
                 .subpass(0)];
@@ -780,7 +957,7 @@ mod android_impl {
                     device.create_query_pool(
                         &vk::QueryPoolCreateInfo::default()
                             .query_type(vk::QueryType::TIMESTAMP)
-                            .query_count(slot_count * 2),
+                            .query_count(slot_count * QUERIES_PER_SLOT),
                         None,
                     )
                 }
@@ -895,9 +1072,9 @@ mod android_impl {
                 .map_err(|error| BootstrapError::new("map blur UBO memory", error))?
                 .cast::<ApplyUbo>();
 
-                let mut color_views = [vk::ImageView::null(); 2];
-                let mut framebuffers = [vk::Framebuffer::null(); 2];
-                for eye in 0..2 {
+                let mut color_views = [vk::ImageView::null(); 1];
+                let mut framebuffers = [vk::Framebuffer::null(); 1];
+                for eye in 0..1 {
                     color_views[eye] = unsafe {
                         device.create_image_view(
                             &vk::ImageViewCreateInfo::default()
@@ -914,7 +1091,7 @@ mod android_impl {
                             None,
                         )
                     }
-                    .map_err(|error| BootstrapError::new("create blur eye view", error))?;
+                    .map_err(|error| BootstrapError::new("create blur atlas view", error))?;
                     framebuffers[eye] = unsafe {
                         device.create_framebuffer(
                             &vk::FramebufferCreateInfo::default()
@@ -926,7 +1103,7 @@ mod android_impl {
                             None,
                         )
                     }
-                    .map_err(|error| BootstrapError::new("create blur eye framebuffer", error))?;
+                    .map_err(|error| BootstrapError::new("create blur atlas framebuffer", error))?;
                 }
 
                 // Wire static bindings of apply_set (blurred mip0 + slot UBO) & dst mip0 of down_set.
@@ -985,8 +1162,9 @@ mod android_impl {
             &self.swapchain
         }
 
-        pub(crate) const fn extent(&self) -> vk::Extent2D {
-            self.extent
+        /// The groups the last [`Self::render`] drew, one quad layer each.
+        pub(crate) fn groups(&self) -> &[BlurGroup] {
+            &self.groups
         }
 
         pub(crate) fn poll_completed_sources(&mut self) {
@@ -1008,6 +1186,40 @@ mod android_impl {
             revs
         }
 
+        /// Accumulates one frame's per-pass GPU time and logs the average
+        /// every [`PASS_LOG_INTERVAL`], so the cost split can be read from
+        /// logcat without a profiler.
+        fn record_pass_timing(
+            &mut self,
+            [barrier_in, dispatch, barrier_out, pyramid, apply]: [u32; 5],
+        ) {
+            let t = &mut self.pass_timing;
+            t.barrier_in_us += u64::from(barrier_in);
+            t.dispatch_us += u64::from(dispatch);
+            t.barrier_out_us += u64::from(barrier_out);
+            t.source_us += u64::from(barrier_in + dispatch + barrier_out);
+            t.pyramid_us += u64::from(pyramid);
+            t.apply_us += u64::from(apply);
+            t.samples += 1;
+            if self.pass_log_at.elapsed() < PASS_LOG_INTERVAL {
+                return;
+            }
+            let n = u64::from(t.samples.max(1));
+            log::info!(
+                "glass blur gpu us: source={} (in={} dispatch={} out={}) pyramid={} apply={} total={} frames={}",
+                t.source_us / n,
+                t.barrier_in_us / n,
+                t.dispatch_us / n,
+                t.barrier_out_us / n,
+                t.pyramid_us / n,
+                t.apply_us / n,
+                (t.source_us + t.pyramid_us + t.apply_us) / n,
+                t.samples
+            );
+            self.pass_timing = PassTiming::default();
+            self.pass_log_at = std::time::Instant::now();
+        }
+
         pub(crate) fn render(
             &mut self,
             quads: &[GlassBlurQuad],
@@ -1016,6 +1228,7 @@ mod android_impl {
             brightness: f32,
         ) -> Result<u32, BootstrapError> {
             if quads.is_empty() || located_views.len() < 2 {
+                self.groups.clear();
                 return Ok(self.last_gpu_us);
             }
 
@@ -1050,8 +1263,8 @@ mod android_impl {
                 self.query_pool,
             ) {
                 if pool != vk::QueryPool::null() {
-                    let mut timestamps = [0_u64; 2];
-                    let first_q = (image_index as u32) * 2;
+                    let mut timestamps = [0_u64; QUERIES_PER_SLOT as usize];
+                    let first_q = (image_index as u32) * QUERIES_PER_SLOT;
                     let ok = unsafe {
                         self.device.get_query_pool_results(
                             pool,
@@ -1066,9 +1279,13 @@ mod android_impl {
                         } else {
                             (1_u64 << valid_bits) - 1
                         };
-                        let delta = timestamps[1].wrapping_sub(timestamps[0]) & mask;
-                        let ns = delta as f64 * f64::from(period_ns);
-                        self.last_gpu_us = (ns / 1000.0).round().clamp(0.0, 999_999.0) as u32;
+                        let us = |a: usize, b: usize| {
+                            let delta = timestamps[b].wrapping_sub(timestamps[a]) & mask;
+                            let ns = delta as f64 * f64::from(period_ns);
+                            (ns / 1000.0).round().clamp(0.0, 999_999.0) as u32
+                        };
+                        self.last_gpu_us = us(0, 5);
+                        self.record_pass_timing([us(0, 1), us(1, 2), us(2, 3), us(3, 4), us(4, 5)]);
                     }
                 }
                 self.slots[image_index].timing_pending = false;
@@ -1095,19 +1312,47 @@ mod android_impl {
                 (pose, fov, eye_view_proj_matrix(pose, fov))
             });
 
-            let quad_count = quads.len().min(MAX_GLASS_BLUR_QUADS);
-            let zero_quad = QuadDataGpu {
-                center_radius: [0.0; 4],
+            let quads = &quads[..quads.len().min(MAX_GLASS_BLUR_QUADS)];
+            let (members, groups) = group_blur_quads(quads);
+            let zero_group = GroupGpu {
+                center_opacity: [0.0; 4],
                 right_half: [0.0; 4],
                 up_half: [0.0; 4],
             };
+            let zero_member = MemberGpu {
+                rect: [0.0; 4],
+                radius: [0.0; 4],
+            };
             let mut ubo = ApplyUbo {
                 eye_view_proj: [eye_fovs[0].2, eye_fovs[1].2],
-                quads: [zero_quad; MAX_GLASS_BLUR_QUADS],
+                groups: [zero_group; MAX_GLASS_BLUR_QUADS],
+                members: [zero_member; MAX_GLASS_BLUR_QUADS],
             };
-            for (dst, &q) in ubo.quads.iter_mut().zip(quads.iter().take(quad_count)) {
-                *dst = pack_quad_gpu(q);
+            for (dst, g) in ubo.groups.iter_mut().zip(&groups) {
+                let hw = g.size[0] * 0.5;
+                let hh = g.size[1] * 0.5;
+                let right = rotate_quat(g.pose.orientation, [1.0, 0.0, 0.0]);
+                let up = rotate_quat(g.pose.orientation, [0.0, 1.0, 0.0]);
+                let p = g.pose.position;
+                *dst = GroupGpu {
+                    center_opacity: [p[0], p[1], p[2], g.opacity],
+                    right_half: [right[0] * hw, right[1] * hw, right[2] * hw, hw],
+                    up_half: [up[0] * hh, up[1] * hh, up[2] * hh, hh],
+                };
             }
+            for (dst, m) in ubo.members.iter_mut().zip(&members) {
+                *dst = MemberGpu {
+                    rect: [m.center[0], m.center[1], m.half[0], m.half[1]],
+                    radius: [m.radius, 0.0, 0.0, 0.0],
+                };
+            }
+            // Clear and store only the atlas rows in use.
+            let used_height = groups
+                .iter()
+                .map(|g| g.tile[1] + g.tile[3])
+                .max()
+                .unwrap_or(1)
+                .min(self.extent.height);
             // SAFETY: fence signaled above; ubo_mapped covers size_of::<ApplyUbo>().
             unsafe {
                 std::ptr::write(self.slots[image_index].ubo_mapped, ubo);
@@ -1156,7 +1401,7 @@ mod android_impl {
                     .subresource_range(mip_range(layers))
             };
 
-            let first_q = (image_index as u32) * 2;
+            let first_q = (image_index as u32) * QUERIES_PER_SLOT;
             let has_queries =
                 self.timestamp_timing.is_some() && self.query_pool != vk::QueryPool::null();
 
@@ -1172,8 +1417,12 @@ mod android_impl {
                     })
                     .map(|()| {
                         if has_queries {
-                            self.device
-                                .cmd_reset_query_pool(command, self.query_pool, first_q, 2);
+                            self.device.cmd_reset_query_pool(
+                                command,
+                                self.query_pool,
+                                first_q,
+                                QUERIES_PER_SLOT,
+                            );
                             self.device.cmd_write_timestamp(
                                 command,
                                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1185,16 +1434,19 @@ mod android_impl {
                         // Pass 0: downsample PCVR or sample sky cubemap into mip0 (GENERAL).
                         match &source {
                             BlurSourceInput::Pcvr {
-                                image,
                                 extent: src_ext,
                                 eye_x,
                                 foveation,
                                 ..
                             } => {
-                                let w = (src_ext.width as f32).max(1.0);
-                                let h = (src_ext.height as f32).max(1.0);
+                                // The seed has one texel per 8x8 block of the
+                                // frame, so it spans a multiple of 8 pixels.
+                                let seed_w = src_ext.width.div_ceil(8).max(1);
+                                let seed_h = src_ext.height.div_ceil(8).max(1);
+                                let w = (seed_w * 8) as f32;
+                                let h_cover = src_ext.height.max(1) as f32 / (seed_h * 8) as f32;
                                 let rect = |(x0, x1): (i32, i32)| {
-                                    [x0 as f32 / w, 0.0, (x1 - x0).max(1) as f32 / w, 1.0]
+                                    [x0 as f32 / w, 0.0, (x1 - x0).max(1) as f32 / w, h_cover]
                                 };
                                 let fv = |eye: usize| {
                                     foveation.map_or(LINEAR_FOV, |f| {
@@ -1205,36 +1457,35 @@ mod android_impl {
                                 let push = DownPush {
                                     src_rects: [rect(eye_x[0]), rect(eye_x[1])],
                                     fov_warp: [fv(0), fv(1)],
-                                    texel_size: [1.0 / w, 1.0 / h],
+                                    texel_size: [1.0 / seed_w as f32, 1.0 / seed_h as f32],
                                 };
+                                // The seed was left SHADER_READ_ONLY_OPTIMAL by the
+                                // conversion submit, which completed before the
+                                // frame was installed: no transition here.
                                 self.device.cmd_pipeline_barrier(
                                     command,
-                                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                                        | vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::TOP_OF_PIPE,
                                     vk::PipelineStageFlags::COMPUTE_SHADER,
                                     vk::DependencyFlags::empty(),
                                     &[],
                                     &[],
-                                    &[
-                                        barrier_img(
-                                            *image,
-                                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                            vk::AccessFlags::SHADER_READ
-                                                | vk::AccessFlags::TRANSFER_READ,
-                                            vk::AccessFlags::SHADER_READ,
-                                            1,
-                                        ),
-                                        barrier_img(
-                                            self.mips[0].image,
-                                            vk::ImageLayout::UNDEFINED,
-                                            vk::ImageLayout::GENERAL,
-                                            vk::AccessFlags::empty(),
-                                            vk::AccessFlags::SHADER_WRITE,
-                                            2,
-                                        ),
-                                    ],
+                                    &[barrier_img(
+                                        self.mips[0].image,
+                                        vk::ImageLayout::UNDEFINED,
+                                        vk::ImageLayout::GENERAL,
+                                        vk::AccessFlags::empty(),
+                                        vk::AccessFlags::SHADER_WRITE,
+                                        2,
+                                    )],
                                 );
+                                if has_queries {
+                                    self.device.cmd_write_timestamp(
+                                        command,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                                        self.query_pool,
+                                        first_q + Q_SOURCE_IN,
+                                    );
+                                }
                                 self.device.cmd_bind_pipeline(
                                     command,
                                     vk::PipelineBindPoint::COMPUTE,
@@ -1261,22 +1512,14 @@ mod android_impl {
                                     BLUR_MIP0_EXTENT.div_ceil(8),
                                     2,
                                 );
-                                self.device.cmd_pipeline_barrier(
-                                    command,
-                                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                                    vk::PipelineStageFlags::TRANSFER,
-                                    vk::DependencyFlags::empty(),
-                                    &[],
-                                    &[],
-                                    &[barrier_img(
-                                        *image,
-                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                        vk::AccessFlags::SHADER_READ,
-                                        vk::AccessFlags::TRANSFER_READ,
-                                        1,
-                                    )],
-                                );
+                                if has_queries {
+                                    self.device.cmd_write_timestamp(
+                                        command,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                                        self.query_pool,
+                                        first_q + Q_SOURCE_DISPATCH,
+                                    );
+                                }
                             }
                             BlurSourceInput::Sky {
                                 sky_orientation, ..
@@ -1308,6 +1551,14 @@ mod android_impl {
                                         2,
                                     )],
                                 );
+                                if has_queries {
+                                    self.device.cmd_write_timestamp(
+                                        command,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                                        self.query_pool,
+                                        first_q + Q_SOURCE_IN,
+                                    );
+                                }
                                 self.device.cmd_bind_pipeline(
                                     command,
                                     vk::PipelineBindPoint::COMPUTE,
@@ -1334,7 +1585,24 @@ mod android_impl {
                                     BLUR_MIP0_EXTENT.div_ceil(8),
                                     2,
                                 );
+                                if has_queries {
+                                    self.device.cmd_write_timestamp(
+                                        command,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                                        self.query_pool,
+                                        first_q + Q_SOURCE_DISPATCH,
+                                    );
+                                }
                             }
+                        }
+
+                        if has_queries {
+                            self.device.cmd_write_timestamp(
+                                command,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                self.query_pool,
+                                first_q + Q_SOURCE_END,
+                            );
                         }
 
                         // Passes 1..=4: Dual Kawase pyramid.
@@ -1343,15 +1611,20 @@ mod android_impl {
                             vk::PipelineBindPoint::COMPUTE,
                             self.kawase_pipe,
                         );
+                        // (Kawase set, src mip, dst mip, mode, radius, dst old layout):
+                        // 128 -> 64 -> 128. Sets 1 and 2 (the 32² level) are unused.
                         let steps = [
-                            (0usize, 1usize, 0u32, 1.25_f32, vk::ImageLayout::UNDEFINED),
-                            (1, 2, 0, 1.50, vk::ImageLayout::UNDEFINED),
-                            (2, 1, 1, 1.50, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-                            (1, 0, 1, 1.25, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                            (
+                                0usize,
+                                0usize,
+                                1usize,
+                                0u32,
+                                1.5_f32,
+                                vk::ImageLayout::UNDEFINED,
+                            ),
+                            (3, 1, 0, 1, 1.5, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                         ];
-                        for (pass_idx, (src_m, dst_m, mode, radius, dst_old)) in
-                            steps.into_iter().enumerate()
-                        {
+                        for (pass_idx, src_m, dst_m, mode, radius, dst_old) in steps {
                             self.device.cmd_pipeline_barrier(
                                 command,
                                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1426,38 +1699,79 @@ mod android_impl {
                             )],
                         );
 
-                        // Pass 5: Draw rounded glass blur quads into left/right eye views.
+                        if has_queries {
+                            self.device.cmd_write_timestamp(
+                                command,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                self.query_pool,
+                                first_q + Q_PYRAMID_END,
+                            );
+                        }
+
+                        // Pass 5: draw each group's rounded rects into its atlas tile.
                         let clear = [vk::ClearValue {
                             color: vk::ClearColorValue { float32: [0.0; 4] },
                         }];
-                        for (eye, framebuffer) in framebuffers.into_iter().enumerate() {
-                            self.device.cmd_begin_render_pass(
+                        self.device.cmd_begin_render_pass(
+                            command,
+                            &vk::RenderPassBeginInfo::default()
+                                .render_pass(self.render_pass)
+                                .framebuffer(framebuffers[0])
+                                .render_area(vk::Rect2D {
+                                    offset: vk::Offset2D { x: 0, y: 0 },
+                                    extent: vk::Extent2D {
+                                        width: self.extent.width,
+                                        height: used_height,
+                                    },
+                                })
+                                .clear_values(&clear),
+                            vk::SubpassContents::INLINE,
+                        );
+                        self.device.cmd_bind_pipeline(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.apply_pipe,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.apply_pipe_layout,
+                            0,
+                            &[apply_set],
+                            &[],
+                        );
+                        for (index, g) in groups.iter().enumerate() {
+                            let [x, y, w, h] = g.tile;
+                            self.device.cmd_set_viewport(
                                 command,
-                                &vk::RenderPassBeginInfo::default()
-                                    .render_pass(self.render_pass)
-                                    .framebuffer(framebuffer)
-                                    .render_area(vk::Rect2D {
-                                        offset: vk::Offset2D { x: 0, y: 0 },
-                                        extent: self.extent,
-                                    })
-                                    .clear_values(&clear),
-                                vk::SubpassContents::INLINE,
-                            );
-                            self.device.cmd_bind_pipeline(
-                                command,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.apply_pipe,
-                            );
-                            self.device.cmd_bind_descriptor_sets(
-                                command,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.apply_pipe_layout,
                                 0,
-                                &[apply_set],
-                                &[],
+                                &[vk::Viewport {
+                                    x: x as f32,
+                                    y: y as f32,
+                                    width: w as f32,
+                                    height: h as f32,
+                                    min_depth: 0.0,
+                                    max_depth: 1.0,
+                                }],
+                            );
+                            self.device.cmd_set_scissor(
+                                command,
+                                0,
+                                &[vk::Rect2D {
+                                    offset: vk::Offset2D {
+                                        x: x as i32,
+                                        y: y as i32,
+                                    },
+                                    extent: vk::Extent2D {
+                                        width: w,
+                                        height: h,
+                                    },
+                                }],
                             );
                             let push = ApplyPush {
-                                eye: eye as u32,
+                                group: index as u32,
+                                first: g.first as u32,
+                                count: g.count as u32,
                                 brightness: brightness.clamp(0.0, 1.0),
                             };
                             self.device.cmd_push_constants(
@@ -1467,16 +1781,16 @@ mod android_impl {
                                 0,
                                 as_bytes(&push),
                             );
-                            self.device.cmd_draw(command, 6, quad_count as u32, 0, 0);
-                            self.device.cmd_end_render_pass(command);
+                            self.device.cmd_draw(command, 6, 1, 0, 0);
                         }
+                        self.device.cmd_end_render_pass(command);
 
                         if has_queries {
                             self.device.cmd_write_timestamp(
                                 command,
                                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                                 self.query_pool,
-                                first_q + 1,
+                                first_q + Q_END,
                             );
                         }
                     })
@@ -1499,6 +1813,7 @@ mod android_impl {
             if let BlurSourceInput::Pcvr { revision, .. } = source {
                 self.slots[image_index].source_revision = revision;
             }
+            self.groups = groups;
             self.slots[image_index].timing_pending = has_queries;
             Ok(self.last_gpu_us)
         }
@@ -1647,20 +1962,76 @@ mod tests {
         assert!(top_right[0] > 0.4 && top_right[1] > 0.4 && top_right[2] < 0.0);
     }
 
-    #[test]
-    fn glass_blur_quad_packs_world_axes_and_extents() {
-        let q = GlassBlurQuad {
+    fn quad(position: [f32; 3], size: [f32; 2]) -> GlassBlurQuad {
+        GlassBlurQuad {
             pose: RigidPose {
-                position: [0.0, 1.5, -1.2],
+                position,
                 orientation: [0.0, 0.0, 0.0, 1.0],
             },
-            size: [0.8, 0.4],
-            corner_radius_m: 0.028,
-        };
-        assert!(q.is_submittable());
-        let packed = pack_quad_gpu(q);
-        assert!((packed.center_radius[3] - 0.028).abs() < 1e-6);
-        assert!((packed.right_half[0] - 0.4).abs() < 1e-6);
-        assert!((packed.up_half[1] - 0.2).abs() < 1e-6);
+            size,
+            corner_radius_m: 0.02,
+            opacity: 1.0,
+        }
     }
+
+    #[test]
+    fn coplanar_rects_share_one_group_sized_to_their_bounds() {
+        // Two rects of one panel (tab bar above the window) and the keyboard
+        // in another plane.
+        let quads = [
+            quad([0.0, 1.5, -1.2], [0.8, 0.4]),
+            quad([0.0, 1.8, -1.2], [0.4, 0.1]),
+            quad([0.0, 1.0, -0.6], [0.5, 0.2]),
+        ];
+        let (members, groups) = group_blur_quads(&quads);
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].first, groups[0].count), (0, 2));
+        assert_eq!((groups[1].first, groups[1].count), (2, 1));
+        assert_eq!(members.len(), 3);
+
+        // Bounds y: 1.3..1.85 -> centre 1.575; content 0.8 x 0.55 m.
+        let g = groups[0];
+        assert!((g.pose.position[1] - 1.575).abs() < 1e-4);
+        let texels_per_m = g.tile[2] as f32 / g.size[0];
+        assert!((g.tile[3] as f32 / g.size[1] - texels_per_m).abs() < 1e-3);
+        assert!(g.size[0] > 0.8 && g.size[1] > 0.55);
+        assert!(g.size[0] < 0.82 && g.size[1] < 0.57);
+        // Members are relative to the group centre.
+        assert!((members[0].center[1] - (1.5 - 1.575)).abs() < 1e-4);
+        assert!((members[1].center[1] - (1.8 - 1.575)).abs() < 1e-4);
+        assert!((members[0].half[0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tiles_fit_the_atlas_without_overlap() {
+        let quads: Vec<_> = (0..MAX_GLASS_BLUR_QUADS_TEST)
+            .map(|i| quad([0.0, 0.0, -1.0 - i as f32 * 0.1], [1.2, 0.9]))
+            .collect();
+        let (_, groups) = group_blur_quads(&quads);
+        assert!(!groups.is_empty());
+        for (i, a) in groups.iter().enumerate() {
+            assert!(a.tile[2] <= MAX_TILE && a.tile[3] <= MAX_TILE);
+            assert!(a.tile[0] + a.tile[2] <= ATLAS_EXTENT[0]);
+            assert!(a.tile[1] + a.tile[3] <= ATLAS_EXTENT[1]);
+            for b in &groups[i + 1..] {
+                let apart = a.tile[0] + a.tile[2] <= b.tile[0]
+                    || b.tile[0] + b.tile[2] <= a.tile[0]
+                    || a.tile[1] + a.tile[3] <= b.tile[1]
+                    || b.tile[1] + b.tile[3] <= a.tile[1];
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn group_opacity_follows_its_panel() {
+        let quads = [quad([0.0, 1.5, -1.2], [0.8, 0.4]).with_opacity(0.3)];
+        let (_, groups) = group_blur_quads(&quads);
+        assert!((groups[0].opacity - 0.3).abs() < 1e-6);
+        assert!(!quad([0.0; 3], [0.1, 0.1])
+            .with_opacity(0.0)
+            .is_submittable());
+    }
+
+    const MAX_GLASS_BLUR_QUADS_TEST: usize = 16;
 }

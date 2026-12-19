@@ -521,7 +521,7 @@ impl Scene {
         Self {
             language,
             appearance: model.appearance(),
-            glass_blur: model.glass_blur,
+            glass_blur: model.glass_blur && model.glass_blur_live,
             section,
             page,
             pages: if pages.len() > 1 {

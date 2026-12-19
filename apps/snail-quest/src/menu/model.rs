@@ -510,6 +510,9 @@ pub(crate) struct MenuModel {
     pub glass_blur: bool,
     /// Measured GPU cost of backdrop blur in microseconds (`0` when off/idle).
     pub glass_blur_gpu_us: u32,
+    /// Something is behind the panels to blur. With `glass_blur` on but no
+    /// source, surfaces keep their solid look.
+    pub glass_blur_live: bool,
     /// The controller taps while the menu is used.
     pub haptics: bool,
     /// «Drag space» switch (Quest-local).
@@ -643,6 +646,7 @@ impl Default for MenuModel {
             reduce_motion: false,
             glass_blur: false,
             glass_blur_gpu_us: 0,
+            glass_blur_live: true,
             haptics: true,
             space_drag: false,
             arpa: None,

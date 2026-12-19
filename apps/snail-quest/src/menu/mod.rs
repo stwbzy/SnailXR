@@ -416,7 +416,15 @@ pub(crate) struct MenuOverlay {
     toast_waiting_image: bool,
     share_vrc_sent_until: f64,
     ui_language: snail_ui::Language,
+    /// Glass look in use: the setting, but only while there is something to
+    /// blur behind the panels; otherwise they keep their solid look.
     glass_blur: bool,
+    /// «Desenfoque de cristal» setting.
+    glass_blur_setting: bool,
+    /// Debounced `OverlayFrameInput::glass_blur_source`.
+    glass_source: bool,
+    /// When the raw source flag last disagreed with `glass_source`.
+    glass_source_flip_s: Option<f64>,
     reduce_motion: bool,
     menu_haptics: bool,
     panel_presence: snail_ui::motion::Spring,
@@ -841,9 +849,11 @@ impl MenuOverlay {
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
         keyboard.set_ui_language(ui_language);
-        keyboard.set_glass_blur(glass_blur);
+        // Glass surfaces start solid; `sync_glass_look` switches them once
+        // there is something to blur.
+        keyboard.set_glass_blur(false);
         if let Some(face) = &watch_face {
-            face.set_glass_blur(glass_blur);
+            face.set_glass_blur(false);
         }
         let brightness = setup.settings.brightness;
         let vr_desktop_opacity = setup.settings.vr_desktop_opacity.clamp(25, 100);
@@ -1017,7 +1027,11 @@ impl MenuOverlay {
             toast_waiting_image: false,
             share_vrc_sent_until: f64::NEG_INFINITY,
             ui_language,
-            glass_blur,
+            // Solid until the first frame says there is a source.
+            glass_blur: false,
+            glass_blur_setting: glass_blur,
+            glass_source: false,
+            glass_source_flip_s: None,
             reduce_motion,
             menu_haptics,
             panel_presence: snail_ui::motion::Spring::at_rest(PANEL_OPEN_SPRING, 0.0),
@@ -2670,11 +2684,13 @@ impl MenuOverlay {
         output
             .quads
             .push(OverlayQuad::new(PANEL, panel_pose, panel_size).with_opacity(panel_op));
-        if self.glass_blur && (!input.opacity_available || p > 0.10) {
+        // The blur fades with the panel instead of popping in at a threshold.
+        if self.glass_blur && panel_op > 0.01 {
             Self::push_arpa_blur_quads(
                 panel_pose,
                 panel_size,
                 blur_scale,
+                panel_op,
                 &mut output.glass_blur_quads,
             );
         }
@@ -3739,6 +3755,35 @@ impl MenuOverlay {
         }
     }
 
+    /// Debounces the blur source (on after 0.15 s, off after 0.5 s) so a late
+    /// stream frame does not flash the panels solid, then applies
+    /// setting && source to every glass surface.
+    fn sync_glass_look(&mut self, source: bool, now_s: f64) {
+        if source == self.glass_source {
+            self.glass_source_flip_s = None;
+        } else {
+            let since = *self.glass_source_flip_s.get_or_insert(now_s);
+            let hold = if source { 0.15 } else { 0.5 };
+            if now_s - since >= hold {
+                self.glass_source = source;
+                self.glass_source_flip_s = None;
+            }
+        }
+        let look = self.glass_blur_setting && self.glass_source;
+        if look == self.glass_blur {
+            return;
+        }
+        self.glass_blur = look;
+        if let Some(face) = &self.watch_face {
+            face.set_glass_blur(look);
+        }
+        self.keyboard.set_glass_blur(look);
+        self.renderer.set_glass_blur_live(look);
+        self.last_toolbar_state = None;
+        self.last_toolbar_atlas_state = None;
+        self.toolbar_uniforms = None;
+    }
+
     /// Maps a pixel sub-rectangle inside a world quad to an inset `GlassBlurQuad`.
     fn subrect_blur_quad(
         panel_pose: RigidPose,
@@ -3769,6 +3814,7 @@ impl MenuOverlay {
             },
             size: [w_m, h_m],
             corner_radius_m,
+            opacity: 1.0,
         }
     }
 
@@ -3786,14 +3832,15 @@ impl MenuOverlay {
                 output
                     .quads
                     .push(OverlayQuad::new(KEYBOARD, pose, size).with_opacity(k.opacity));
-                if glass_blur && k.opacity > 0.65 {
+                if glass_blur {
                     let q = Self::subrect_blur_quad(
                         pose,
                         size,
                         (keyboard::KEYBOARD_WIDTH, keyboard::KEYBOARD_HEIGHT),
                         keyboard::WINDOW_RECT,
                         36.0,
-                    );
+                    )
+                    .with_opacity(k.opacity);
                     if output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS {
                         output.glass_blur_quads.push(q);
                     }
@@ -3814,6 +3861,7 @@ impl MenuOverlay {
         panel_pose: RigidPose,
         size: [f32; 2],
         blur_scale: f32,
+        opacity: f32,
         out: &mut Vec<GlassBlurQuad>,
     ) {
         let px = arpa::PANEL_PX;
@@ -3830,13 +3878,10 @@ impl MenuOverlay {
             (grab_rect, grab_rect.h * 0.5),
         ] {
             if out.len() < MAX_GLASS_BLUR_QUADS {
-                out.push(Self::subrect_blur_quad(
-                    panel_pose,
-                    size,
-                    px,
-                    rect,
-                    r * blur_scale,
-                ));
+                out.push(
+                    Self::subrect_blur_quad(panel_pose, size, px, rect, r * blur_scale)
+                        .with_opacity(opacity),
+                );
             }
         }
     }
@@ -5076,14 +5121,7 @@ impl OverlayClient for MenuOverlay {
                     self.toolbar_uniforms = None;
                 }
                 MenuEvent::GlassBlur(on) => {
-                    self.glass_blur = on;
-                    if let Some(face) = &self.watch_face {
-                        face.set_glass_blur(on);
-                    }
-                    self.keyboard.set_glass_blur(on);
-                    self.last_toolbar_state = None;
-                    self.last_toolbar_atlas_state = None;
-                    self.toolbar_uniforms = None;
+                    self.glass_blur_setting = on;
                     if !on {
                         self.last_blur_gpu_us = 0;
                         self.renderer.set_glass_blur_gpu_us(0);
@@ -5092,6 +5130,7 @@ impl OverlayClient for MenuOverlay {
             }
         }
         let blur_now_s = seconds(input);
+        self.sync_glass_look(input.glass_blur_source, blur_now_s);
         let blur_us = if self.glass_blur {
             input.glass_blur_gpu_us
         } else {
@@ -5981,8 +6020,8 @@ impl OverlayClient for MenuOverlay {
                 output
                     .quads
                     .push(OverlayQuad::new(PANEL, pose, size).with_opacity(p));
-                if self.glass_blur && p > 0.12 {
-                    Self::push_arpa_blur_quads(pose, size, sc, &mut output.glass_blur_quads);
+                if self.glass_blur {
+                    Self::push_arpa_blur_quads(pose, size, sc, p, &mut output.glass_blur_quads);
                 }
             }
         }
@@ -6197,6 +6236,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         }
     }
 
@@ -7758,6 +7798,7 @@ mod tests {
                 opacity_available: true,
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
+                glass_blur_source: false,
             }
         };
 
@@ -7889,6 +7930,7 @@ mod tests {
                 opacity_available: true,
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
+                glass_blur_source: false,
             };
             if optical {
                 frame.optical_hands[RIGHT] = Some(snail_core::HandTrackingHand {
@@ -8236,6 +8278,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         let hover = step(&mut menu, &make_frame(10, 0.0));
@@ -8315,6 +8358,7 @@ mod tests {
                 opacity_available: true,
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
+                glass_blur_source: false,
             }
         };
 
@@ -8490,6 +8534,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
         let haptics = step(menu, &frame).haptics.len();
         let mut events = Vec::new();
@@ -8677,6 +8722,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         menu.open_vr_desktop(&make_frame(0, 0.0, 0.0), &mut OverlayFrameOutput::default());
@@ -8767,6 +8813,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         // Start pointing with right hand, then pull left trigger (0.8) to switch hands.
@@ -8876,6 +8923,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         // Latch Ctrl, then click Hide -> Ctrl must be released immediately.
@@ -9008,6 +9056,7 @@ mod tests {
                 opacity_available: true,
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
+                glass_blur_source: false,
             };
 
         // Open VR desktop with a Menu tap, then collapse keyboard to bubble.
@@ -9163,6 +9212,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         // 1. Both hands on keyboard -> [KEYBOARD, BEAM, BEAM_2, CURSOR, CURSOR_2].
@@ -9276,6 +9326,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         // Open VR desktop.
@@ -9377,6 +9428,7 @@ mod tests {
                 opacity_available: true,
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
+                glass_blur_source: false,
             };
             step(&mut menu, &frame);
             if let Some((_, u, _)) = desktop.take_pointer_motion() {
@@ -9499,6 +9551,7 @@ mod tests {
                     opacity_available: true,
                     optical_hands: [None; 2],
                     glass_blur_gpu_us: 0,
+                    glass_blur_source: false,
                 }
             };
 
@@ -9617,6 +9670,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
 
         let away = RigidPose {
@@ -9731,6 +9785,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
         let away = RigidPose {
             position: [0.1, 1.5, -0.3],
@@ -9964,6 +10019,7 @@ mod tests {
             opacity_available: true,
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
+            glass_blur_source: false,
         };
         let away = RigidPose {
             position: [0.1, 1.5, -0.3],
@@ -10511,15 +10567,46 @@ mod tests {
         assert!((q.corner_radius_m - 0.020).abs() < 1e-4);
 
         let mut menu = overlay(3.0);
-        menu.glass_blur = false;
+        menu.glass_blur_setting = false;
         menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
-        let off = step(&mut menu, &input(16, 0, 0.0));
+        let sourced = |ms| OverlayFrameInput {
+            glass_blur_source: true,
+            ..input(ms, 0, 0.0)
+        };
+        let off = step(&mut menu, &sourced(16));
         assert!(off.glass_blur_quads.is_empty());
 
-        menu.glass_blur = true;
-        let on = step(&mut menu, &input(32, 0, 0.0));
+        menu.glass_blur_setting = true;
+        step(&mut menu, &sourced(32));
+        let on = step(&mut menu, &sourced(400));
+        assert!(menu.glass_blur);
         assert!(!on.glass_blur_quads.is_empty());
         assert!(on.glass_blur_quads.len() <= MAX_GLASS_BLUR_QUADS);
+    }
+
+    #[test]
+    fn glass_falls_back_to_solid_without_a_blur_source() {
+        let mut menu = overlay(3.0);
+        menu.glass_blur_setting = true;
+        menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
+        let sourced = |ms, source| OverlayFrameInput {
+            glass_blur_source: source,
+            ..input(ms, 0, 0.0)
+        };
+        // Starts solid and waits a moment for the source to settle.
+        step(&mut menu, &sourced(16, true));
+        assert!(!menu.glass_blur);
+        let on = step(&mut menu, &sourced(400, true));
+        assert!(menu.glass_blur);
+        assert!(!on.glass_blur_quads.is_empty());
+        // A short gap (late stream frame) keeps the glass look.
+        step(&mut menu, &sourced(500, false));
+        step(&mut menu, &sourced(700, false));
+        assert!(menu.glass_blur);
+        // A lasting gap drops to solid and stops asking for blur.
+        let off = step(&mut menu, &sourced(1100, false));
+        assert!(!menu.glass_blur);
+        assert!(off.glass_blur_quads.is_empty());
     }
 
     #[test]

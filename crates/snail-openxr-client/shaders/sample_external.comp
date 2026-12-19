@@ -10,6 +10,13 @@ layout(set = 0, binding = 1, std430) buffer SampleOutput {
 
 layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D converted_image;
 
+// Glass blur seed: one texel per 8x8 workgroup, the average of its pixels.
+// The blur reads this (~1/64 of the frame) instead of the full image, whose
+// reads cost ~0.5 ms a frame on the Quest.
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D blur_seed;
+
+shared vec3 seed_partial[64];
+
 layout(push_constant) uniform SourceExtent {
     uvec2 extent;
     uint srgb_to_linear;
@@ -23,13 +30,7 @@ float srgb_channel_to_linear(float c) {
     return pow((c + 0.055) / 1.055, 2.4);
 }
 
-void main() {
-    uvec2 pixel = gl_GlobalInvocationID.xy;
-    uvec2 output_extent = uvec2(imageSize(converted_image));
-    if (any(greaterThanEqual(pixel, output_extent))) {
-        return;
-    }
-
+vec3 convert_pixel(uvec2 pixel, uvec2 output_extent) {
     vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(source.extent);
     vec4 rgba = texture(decoded_image, uv);
     vec4 out_rgba = rgba;
@@ -42,5 +43,31 @@ void main() {
 
     if (all(equal(pixel, output_extent / 2))) {
         output_sample.rgba_bits = floatBitsToUint(rgba);
+    }
+    return out_rgba.rgb;
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    uvec2 output_extent = uvec2(imageSize(converted_image));
+    uint lane = gl_LocalInvocationIndex;
+    // No early return: every lane must reach the barriers below.
+    if (any(greaterThanEqual(pixel, output_extent))) {
+        seed_partial[lane] = vec3(0.0);
+    } else {
+        seed_partial[lane] = convert_pixel(pixel, output_extent);
+    }
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            seed_partial[lane] += seed_partial[lane + stride];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        uvec2 origin = gl_WorkGroupID.xy * 8u;
+        uvec2 covered = min(output_extent - origin, uvec2(8u));
+        float count = float(covered.x * covered.y);
+        imageStore(blur_seed, ivec2(gl_WorkGroupID.xy), vec4(seed_partial[0] / count, 1.0));
     }
 }

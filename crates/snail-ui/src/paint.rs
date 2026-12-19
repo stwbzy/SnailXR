@@ -121,6 +121,47 @@ impl Gradient {
         self.sample(self.parameter(x, y))
     }
 
+    /// Color of pixel `(x, y)` (integer pixel, centre at `+0.5`), quantized
+    /// to 8 bits with a 4×4 ordered dither. Dark, slow gradients such as
+    /// the glass panels change by about one 8-bit step every few dozen
+    /// pixels and band visibly; the dither spreads each step over its
+    /// neighbours instead. Flat parts (equal stops) stay exact.
+    pub fn color_at_dithered(&self, x: u32, y: u32) -> Color {
+        let c = self.sample_unrounded(self.parameter(x as f32 + 0.5, y as f32 + 0.5));
+        dither(c, x, y)
+    }
+
+    /// Unrounded straight-alpha channels at a point, `0.0..=255.0`.
+    pub fn color_at_unrounded(&self, x: f32, y: f32) -> [f32; 4] {
+        self.sample_unrounded(self.parameter(x, y))
+    }
+
+    /// Like [`Self::sample`] without rounding to 8 bits.
+    pub fn sample_unrounded(&self, t: f32) -> [f32; 4] {
+        let stops = self.stops();
+        let Some(first) = stops.first() else {
+            return [0.0; 4];
+        };
+        let t = t.clamp(0.0, 1.0);
+        if t <= first.offset {
+            return channels(first.color);
+        }
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if t <= b.offset {
+                let span = b.offset - a.offset;
+                let local = if span > 0.0 {
+                    (t - a.offset) / span
+                } else {
+                    1.0
+                };
+                let (ca, cb) = (channels(a.color), channels(b.color));
+                return [0, 1, 2, 3].map(|i| ca[i] + (cb[i] - ca[i]) * local);
+            }
+        }
+        channels(stops[stops.len() - 1].color)
+    }
+
     /// Color at parameter `t` (clamped to `[0, 1]`).
     pub fn sample(&self, t: f32) -> Color {
         let stops = self.stops();
@@ -173,6 +214,21 @@ impl From<Gradient> for Paint {
     fn from(gradient: Gradient) -> Self {
         Self::Gradient(gradient)
     }
+}
+
+fn channels(c: Color) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a].map(f32::from)
+}
+
+/// 4×4 Bayer matrix, thresholds `0..16`.
+const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+/// Quantizes unrounded channels (`0.0..=255.0`) of pixel `(x, y)` to 8 bits
+/// with a 4×4 ordered dither. Integer inputs come back unchanged.
+pub fn dither(c: [f32; 4], x: u32, y: u32) -> Color {
+    let threshold = (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) / 16.0 - 0.5;
+    let q = |v: f32| (v + 0.5 + threshold).floor().clamp(0.0, 255.0) as u8;
+    Color::rgba(q(c[0]), q(c[1]), q(c[2]), q(c[3]))
 }
 
 /// Straight-alpha interpolation, `t` in `[0, 1]`, rounded to nearest.
@@ -260,6 +316,30 @@ mod tests {
             &[],
         );
         assert_eq!(empty.sample(0.5), Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn dither_keeps_integers_and_averages_fractions() {
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(dither([10.0, 0.0, 255.0, 200.0], x, y), Color::rgba(10, 0, 255, 200));
+            }
+        }
+        // 10.25 over one 4×4 tile: a quarter of the pixels round up.
+        let mut sum = 0_u32;
+        for y in 0..4 {
+            for x in 0..4 {
+                sum += u32::from(dither([10.25, 0.0, 0.0, 0.0], x, y).r);
+            }
+        }
+        assert_eq!(sum, 16 * 10 + 4);
+    }
+
+    #[test]
+    fn dithered_gradient_matches_rounded_at_the_stops() {
+        let g = Gradient::linear(Point::new(0.0, 0.0), Point::new(0.0, 100.0), &[RED, BLUE]);
+        assert_eq!(g.color_at_dithered(3, 0), g.color_at(3.5, 0.5));
+        assert_eq!(g.sample_unrounded(1.0), [0.0, 0.0, 255.0, 255.0]);
     }
 
     #[test]

@@ -179,6 +179,8 @@ struct Inbox {
     arpa_grab_hovered: Option<bool>,
     /// Live GPU cost in microseconds of backdrop glass blur.
     glass_blur_gpu_us: Option<u32>,
+    /// Glass look in use (setting && blur source), from the XR thread.
+    glass_blur_live: Option<bool>,
     dirty: bool,
     shutdown: bool,
 }
@@ -480,6 +482,10 @@ impl MenuRenderer {
 
     pub(crate) fn set_glass_blur_gpu_us(&self, us: u32) {
         self.send(|inbox| inbox.glass_blur_gpu_us = Some(us));
+    }
+
+    pub(crate) fn set_glass_blur_live(&self, live: bool) {
+        self.send(|inbox| inbox.glass_blur_live = Some(live));
     }
 
     pub(crate) fn save_vr_desktop_prefs(
@@ -922,6 +928,8 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.set_appearance(shown_appearance(settings));
     model.reduce_motion = settings.reduce_motion;
     model.glass_blur = settings.glass_blur;
+    // Solid until the XR thread reports a blur source.
+    model.glass_blur_live = false;
     model.haptics = settings.menu_haptics;
     model.space_drag = settings.space_drag;
     if settings.menu == settings::MenuKind::Arpa {
@@ -1553,6 +1561,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             sleep_toggle,
             arpa_grab_hovered,
             glass_blur_gpu_us,
+            glass_blur_live,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -1633,6 +1642,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 std::mem::take(&mut inbox.sleep_toggle),
                 inbox.arpa_grab_hovered.take(),
                 inbox.glass_blur_gpu_us.take(),
+                inbox.glass_blur_live.take(),
             )
         };
 
@@ -1716,7 +1726,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             let canvas = super::toast::paint_vision(
                 &mut atlas_fonts,
                 &item,
-                model.glass_blur,
+                model.glass_blur && model.glass_blur_live,
                 model.ui_language(),
             );
             let image = next_image(previous, &canvas, toast_revision);
@@ -1802,6 +1812,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         if let Some(refresh) = display_refresh.filter(|refresh| *refresh != model.display_refresh) {
             model.display_refresh = refresh;
+            model_changed = true;
+        }
+        if let Some(live) = glass_blur_live.filter(|live| *live != model.glass_blur_live) {
+            model.glass_blur_live = live;
             model_changed = true;
         }
         if let Some(us) = glass_blur_gpu_us {

@@ -8,7 +8,7 @@ layout(set = 0, binding = 1, rgba16f) writeonly uniform image2DArray mip0;
 layout(push_constant) uniform DownPush {
     vec4 src_rects[2]; // per eye: (u0, v0, uw, vh)
     vec4 fov_warp[2];  // per eye: (cx, cy, rx, ry)
-    vec2 texel_size;   // 1.0 / textureSize(decoded_src, 0)
+    vec2 texel_size;   // 1.0 / textureSize(decoded_src, 0) (the seed)
 } pc;
 
 float warp_axis(float p, float center, float ratio) {
@@ -43,7 +43,10 @@ void main() {
     vec2 lo = sr.xy + half_t;
     vec2 hi = sr.xy + sr.zw - half_t;
     vec2 center = sr.xy + eye_uv * sr.zw;
-    vec2 off = pc.texel_size * 1.5;
+    // The source is the blur seed (8x8 block averages): ~1.6 seed texels
+    // per output texel at 128² per eye. Four bilinear taps at ±0.75 texel
+    // cover a ~3x3 seed box with no gaps.
+    vec2 off = pc.texel_size * 0.75;
 
     vec3 c0 = texture(decoded_src, clamp(center + vec2(-off.x, -off.y), lo, hi)).rgb;
     vec3 c1 = texture(decoded_src, clamp(center + vec2( off.x, -off.y), lo, hi)).rgb;
