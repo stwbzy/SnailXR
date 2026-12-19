@@ -2349,8 +2349,10 @@ fn run_frame_host_worker(
             d.link.video_settings().bitrate_kbps
         })
         .saturating_mul(1_000);
-    // Native desktop layer (`DESKTOP_LAYER_V1`): its own encoder while the
-    // headset shows the in-VR desktop on a layer of its own.
+    // Native desktop layer (`DESKTOP_LAYER_V1`): its own encoder for the
+    // in-VR desktop. It opens with the VR application and stays open while the
+    // desktop is hidden: opening it on demand left the headset with a flat,
+    // opaque desktop composited into the eyes until the layer was ready.
     let mut layer: Option<LayerEncoder> = None;
     let mut layer_opener = AsyncLayerOpener::default();
     let mut layer_revision = 0_u32;
@@ -2359,6 +2361,10 @@ fn run_frame_host_worker(
     let mut layer_idr = false;
     let mut layer_encode_errors = 0_u32;
     let mut layer_retry_after: Option<Instant> = None;
+    // The last open or run failed: try again only while the desktop is shown.
+    let mut layer_failed = false;
+    let mut layer_seen_gen = 0_u64;
+    let mut layer_openings = 0_u64;
     let mut last_pose_gen: Option<snail_core::ReferenceSpaceGeneration> = None;
     let mut last_pose_session: Option<snail_core::SessionId> = None;
     let mut last_desktop_fail_pose_seq: Option<u32> = None;
@@ -2785,9 +2791,10 @@ fn run_frame_host_worker(
         if let (Some(capture), Some(desktop_config)) = (desktop.as_mut(), config.desktop.as_ref()) {
             let want_desktop = conn.is_none() && desktop_config.link.session_desktop();
             let want_vr_overlay = conn.is_some() && desktop_config.link.overlay_visible();
-            let want_layer = want_vr_overlay
+            let layer_usable = conn.is_some()
                 && matches!(mode, HostMode::Immersive)
-                && desktop_config.link.layer_wanted();
+                && desktop_config.link.layer_usable();
+            let want_layer = layer_usable && want_vr_overlay;
             let want_capture = want_desktop || want_vr_overlay;
             let refresh = desktop_refresh(
                 controller.effective_refresh_millihz(immersive.refresh_millihz),
@@ -2822,6 +2829,7 @@ fn run_frame_host_worker(
                 layer_encode_errors = 0;
                 desktop_config.link.set_layer(None);
                 layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                layer_failed = true;
                 comp_state.dirty = true;
             }
             // Open, resize or close the layer encoder to match what the
@@ -2835,7 +2843,12 @@ fn run_frame_host_worker(
             } else {
                 Some(active_codec)
             };
-            let layer_target = want_layer
+            if layer_seen_gen != current_layer_gen {
+                layer_seen_gen = current_layer_gen;
+                layer_failed = false;
+            }
+            let keep_layer = layer_usable && (want_vr_overlay || !layer_failed);
+            let layer_target = keep_layer
                 .then(|| capture.selected_output())
                 .flatten()
                 .zip(layer_codec)
@@ -2877,6 +2890,7 @@ fn run_frame_host_worker(
                         desktop_config.link.set_layer(Some(encoder.config()));
                         layer = Some(encoder);
                         layer_retry_after = None;
+                        layer_failed = false;
                     }
                     (Err(error), _) => {
                         eprintln!(
@@ -2884,6 +2898,7 @@ fn run_frame_host_worker(
                         );
                         desktop_config.link.set_layer(None);
                         layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                        layer_failed = true;
                         comp_state.dirty = true;
                     }
                     _ => {}
@@ -2960,6 +2975,7 @@ fn run_frame_host_worker(
                                     );
                                     desktop_config.link.set_layer(None);
                                     layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                                    layer_failed = true;
                                     comp_state.dirty = true;
                                 }
                             }
@@ -2981,8 +2997,17 @@ fn run_frame_host_worker(
                 _ => {}
             }
             if !want_capture {
+                // Its buffer was released with the capture, and an old picture
+                // must never come back when the desktop is opened again.
                 last_desktop = None;
                 desktop_dirty = false;
+            }
+            let openings = desktop_config.link.overlay_openings();
+            if !want_vr_overlay || openings != layer_openings {
+                // The headset decodes each opening from a keyframe.
+                layer_openings = openings;
+                layer_dirty = false;
+                layer_idr = layer.is_some();
             }
             let desired_desktop_bitrate_bps = desktop_config
                 .link
@@ -3163,6 +3188,7 @@ fn run_frame_host_worker(
                                     layer_encode_errors = 0;
                                     link.set_layer(None);
                                     layer_retry_after = Some(Instant::now() + LAYER_RETRY_INTERVAL);
+                                    layer_failed = true;
                                     comp_state.dirty = true;
                                 }
                             }
@@ -5302,6 +5328,127 @@ mod tests {
             "capture stops for the game and resumes: {requests:?}"
         );
         assert_eq!(requests.last(), Some(&CaptureRequest::Stop));
+    }
+
+    #[test]
+    fn the_desktop_layer_waits_ready_and_each_opening_starts_from_a_fresh_keyframe() {
+        use snail_local_ipc::CaptureRequest;
+        let render_node = PathBuf::from("/dev/dri/renderD128");
+        if !render_node.exists() || snail_gpu::GpuDevice::create_external().is_err() {
+            return;
+        }
+        let dir = TempDir::new("snailxr_warm_layer", 0o700);
+        let capture_socket = dir.0.join("capture.sock");
+        let helper =
+            fake_capture_helper(snail_local_ipc::CaptureListener::bind(&capture_socket).unwrap());
+        let link = Arc::new(DesktopLink::default());
+        let pose_slot = Arc::new(LatestPoseInputSlot::default());
+        let mailbox = LiveVideoMailbox::default();
+        assert!(mailbox.activate_spatial_revision(1));
+        let ctrl = DynamicStreamController::new_preconfirmed(
+            SessionId::new(1),
+            320,
+            240,
+            90_000,
+            4_000_000,
+        )
+        .unwrap();
+        let frame_socket = dir.0.join("frame.sock");
+        let host = FrameIpcHostService::start(
+            FrameHostConfig {
+                frame_socket: frame_socket.clone(),
+                render_node,
+                initial_eye_width: 320,
+                initial_eye_height: 240,
+                refresh_millihz: 90_000,
+                bitrate_bps: 4_000_000,
+                codec: CodecId::AVC,
+                min_send_lead_ms: 10,
+                standalone_preconfirmed: true,
+                auto_drs: false,
+                resample_quality: ResampleQuality::BilinearCas,
+                auto_drs_min_scale_mille: 700,
+                auto_drs_max_scale_mille: 1_000,
+                desktop: Some(DesktopHostConfig {
+                    capture_socket,
+                    link: Arc::clone(&link),
+                }),
+                streamers: None,
+            },
+            pose_slot.clone(),
+            mailbox.clone(),
+            Arc::clone(&ctrl),
+        )
+        .unwrap();
+        let sequence = std::sync::atomic::AtomicU32::new(1);
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                let next = sequence.fetch_add(1, Ordering::Relaxed);
+                pose_slot.try_publish_head(test_head_pose(next)).ok();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let game = FrameIpcClient::connect_timeout(&frame_socket, Duration::from_secs(1)).unwrap();
+        wait_for("the game", &mut || host.report().connections > 0);
+        link.set_session_desktop(true);
+        link.set_session_layer(true);
+        // Nobody opened the desktop: the encoder gets ready, nothing is shown.
+        wait_for("the layer stream", &mut || link.layer().is_some());
+        let config = link.layer().unwrap();
+        assert!(link.layer_frames().take().is_none());
+
+        let overlay = |visible| crate::desktop::DesktopOverlayState {
+            visible,
+            ..Default::default()
+        };
+        let mut last_id = 0;
+        for opening in 1..=3 {
+            link.set_overlay(overlay(true));
+            let mut first = None;
+            wait_for("a layer frame", &mut || {
+                first = link.layer_frames().take();
+                first.is_some()
+            });
+            let first = first.unwrap();
+            assert!(
+                first.metadata.flags.contains(FrameFlags::KEYFRAME),
+                "opening {opening} starts with a keyframe"
+            );
+            assert_eq!(first.stream_id, config.stream_id);
+            assert!(first.metadata.frame_id.get() > last_id);
+            link.set_overlay(overlay(false));
+            thread::sleep(Duration::from_millis(60));
+            if let Some(late) = link.layer_frames().take() {
+                last_id = late.metadata.frame_id.get();
+            }
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                link.layer_frames().take().is_none(),
+                "a hidden desktop sends nothing"
+            );
+            assert_eq!(link.layer(), Some(config), "the stream outlives {opening}");
+        }
+        drop(game);
+        wait_for("the layer to close with the game", &mut || {
+            link.layer().is_none()
+        });
+
+        link.set_session_desktop(false);
+        host.shutdown().unwrap();
+        let requests = helper.join().unwrap();
+        // The desktop stream that follows the game runs at the monitor's own
+        // rate too, so only the openings are counted: those before the close.
+        let starts = requests
+            .iter()
+            .filter(|request| matches!(request, CaptureRequest::Start { .. }))
+            .count();
+        assert!(
+            (3..=4).contains(&starts),
+            "one capture start per opening, never two: {requests:?}"
+        );
     }
 
     #[test]

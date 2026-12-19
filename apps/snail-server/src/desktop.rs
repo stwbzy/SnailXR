@@ -149,6 +149,9 @@ struct LinkState {
     /// host always notices a new session even if it reconnects before the host
     /// closed the previous session's `LayerEncoder`.
     layer_session_generation: u64,
+    /// Bumped each time the headset opens the in-VR desktop, so the frame host
+    /// also notices a close and reopen that fell between two of its polls.
+    overlay_openings: u64,
     /// Layer stream the frame host runs (`None` = composite into the eyes).
     layer: Option<DesktopLayerConfig>,
     /// `DesktopLayerStream` the control loop still has to send.
@@ -157,6 +160,18 @@ struct LinkState {
     layout: MonitorLayout,
     layout_updated_at: Option<Instant>,
     layout_refreshing: bool,
+}
+
+impl LinkState {
+    fn apply_overlay(&mut self, overlay: DesktopOverlayState) {
+        if self.overlay.visible != overlay.visible {
+            crate::open_trace::visibility(overlay.visible);
+            if overlay.visible {
+                self.overlay_openings = self.overlay_openings.wrapping_add(1);
+            }
+        }
+        self.overlay = overlay;
+    }
 }
 
 /// State shared by the frame host and the control loop.
@@ -218,15 +233,24 @@ impl DesktopLink {
         self.lock().layer_session_generation
     }
 
-    /// The in-VR desktop should travel as its own layer stream: the session
-    /// negotiated `DESKTOP_LAYER_V1`, the headset did not reject it, and the
-    /// headset shows the desktop.
-    pub fn layer_wanted(&self) -> bool {
+    /// The in-VR desktop can travel as its own layer stream: the session
+    /// negotiated `DESKTOP_LAYER_V1` and the headset did not reject it. The
+    /// encoder stays open while the desktop is hidden (nothing is captured or
+    /// encoded), so opening the desktop only waits for a fresh frame.
+    pub fn layer_usable(&self) -> bool {
         let state = self.lock();
-        state.session_desktop
-            && state.session_layer
-            && !state.layer_disabled_by_client
-            && state.overlay.visible
+        state.session_desktop && state.session_layer && !state.layer_disabled_by_client
+    }
+
+    /// [`Self::layer_usable`] while the headset shows the desktop.
+    #[cfg(test)]
+    pub fn layer_wanted(&self) -> bool {
+        self.layer_usable() && self.overlay_visible()
+    }
+
+    /// Times the headset opened the in-VR desktop.
+    pub fn overlay_openings(&self) -> u64 {
+        self.lock().overlay_openings
     }
 
     /// The frame host started (`Some`) or stopped (`None`) the layer stream;
@@ -277,11 +301,7 @@ impl DesktopLink {
 
     /// Updates the in-VR desktop overlay pose and visibility (`DESKTOP_OVERLAY_V1`).
     pub fn set_overlay(&self, overlay: DesktopOverlayState) {
-        let mut state = self.lock();
-        if state.overlay.visible != overlay.visible {
-            crate::open_trace::visibility(overlay.visible);
-        }
-        state.overlay = overlay;
+        self.lock().apply_overlay(overlay);
     }
 
     /// Sequence-checked overlay update shared by TCP and UDP handlers so stale
@@ -296,10 +316,7 @@ impl DesktopLink {
             return false;
         }
         state.last_overlay_sequence = Some(sequence);
-        if state.overlay.visible != overlay.visible {
-            crate::open_trace::visibility(overlay.visible);
-        }
-        state.overlay = overlay;
+        state.apply_overlay(overlay);
         true
     }
 
@@ -1085,6 +1102,30 @@ mod tests {
         link.set_session_desktop(true);
         assert!(link.set_overlay_sequenced(Sequence::new(1), open));
         assert!(link.overlay_visible());
+    }
+
+    #[test]
+    fn the_layer_stays_usable_while_hidden_and_openings_are_counted() {
+        let link = DesktopLink::default();
+        assert!(!link.layer_usable(), "nothing negotiated");
+        link.set_session_desktop(true);
+        link.set_session_layer(true);
+        assert!(link.layer_usable() && !link.layer_wanted());
+        let shown = DesktopOverlayState {
+            visible: true,
+            ..DesktopOverlayState::default()
+        };
+        let before = link.overlay_openings();
+        link.set_overlay(shown);
+        link.set_overlay(shown); // A drag while open is not an opening.
+        assert_eq!(link.overlay_openings(), before + 1);
+        assert!(link.layer_wanted());
+        link.set_overlay(DesktopOverlayState::default());
+        assert!(link.layer_usable() && !link.layer_wanted());
+        link.set_overlay(shown);
+        assert_eq!(link.overlay_openings(), before + 2);
+        link.disable_layer_for_session();
+        assert!(!link.layer_usable());
     }
 
     #[test]

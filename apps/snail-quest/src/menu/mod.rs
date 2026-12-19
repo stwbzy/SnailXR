@@ -3438,15 +3438,18 @@ impl MenuOverlay {
 
     /// Native desktop layer (`DESKTOP_LAYER_V1`): while the PC streams the
     /// in-VR desktop on its own, keep a surface of its size and show it at
-    /// the screen pose once the decoder rendered a frame into it.
+    /// the screen pose once the decoder rendered a frame into it. The surface
+    /// stays while the screen is closed, so the next opening only waits for a
+    /// fresh frame instead of creating the surface and its decoder again.
     fn request_desktop_layer(&self, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
         let Some(desktop) = &self.desktop else {
             return;
         };
-        if !self.vr_desktop_open || input.desktop_shape.is_some() {
+        let layer = desktop.layer();
+        layer.set_open(self.vr_desktop_open);
+        if input.desktop_shape.is_some() {
             return;
         }
-        let layer = desktop.layer();
         if let Some((width, height)) = layer.wanted_surface() {
             // Only once the native layer really shows the screen: otherwise
             // hiding VRChat would leave nothing to look at.
@@ -9483,6 +9486,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             }));
+        desktop.layer().set_open(true);
         desktop.layer().rendered(1);
         assert!(matches!(
             menu.vr_desktop_shape(),

@@ -12,6 +12,11 @@
 //! - the menu (XR thread) asks for the surface, hands over its window and
 //!   shows the quad once a frame was rendered;
 //! - the decoder thread (`snailxr-layer-dec`) feeds the codec.
+//!
+//! The stream, the surface and the codec outlive one opening of the desktop:
+//! while it is closed they idle, every frame is refused, and the next opening
+//! shows nothing until a frame received after it was rendered. An old picture
+//! is never shown again.
 
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
@@ -77,6 +82,11 @@ struct State {
     /// Window generation currently held by an open `AMediaCodec` in the
     /// decoder thread (`None` once the codec has stopped and been deleted).
     active_window_generation: Option<u64>,
+    /// When the in-VR desktop was opened (`None` while it is closed).
+    open_since: Option<Instant>,
+    /// Bumped when the desktop closes: what the decoder still holds from
+    /// before belongs to a past opening.
+    epoch: u64,
     /// The decoder needs a keyframe the network worker has not asked for yet.
     keyframe_wanted: bool,
     /// Revision whose frames reached the surface, if any.
@@ -171,6 +181,10 @@ impl DesktopLayerLink {
     /// was dropped (stale revision, or the queue overflowed).
     pub(crate) fn push_frame(&self, frame: LayerFrame) -> bool {
         let mut state = self.lock();
+        if state.open_since.is_none() {
+            // Late frames of a desktop that was just closed.
+            return false;
+        }
         let current = state
             .stream
             .is_some_and(|stream| stream.config_revision == frame.config_revision);
@@ -207,6 +221,23 @@ impl DesktopLayerLink {
     }
 
     // XR thread (menu) ----------------------------------------------------
+
+    /// The in-VR desktop opened or closed. Closing hides the layer at once and
+    /// forgets every frame; the stream, surface and decoder stay ready.
+    pub(crate) fn set_open(&self, open: bool) {
+        let mut state = self.lock();
+        if state.open_since.is_some() == open {
+            return;
+        }
+        state.open_since = open.then(Instant::now);
+        state.frames.clear();
+        state.keyframe_wanted = false;
+        state.rendered_revision = None;
+        if !open {
+            state.epoch = state.epoch.wrapping_add(1);
+        }
+        self.changed(state);
+    }
 
     /// Size of the surface the layer stream needs, while one runs.
     pub(crate) fn wanted_surface(&self) -> Option<(u32, u32)> {
@@ -287,12 +318,22 @@ impl DesktopLayerLink {
         target_of(&state)
     }
 
-    /// Waits up to `timeout` for a frame of `revision`. `None` when the
-    /// target changed or the link is stopping.
+    /// How long the desktop has been open, if it is.
+    pub(crate) fn open_for(&self) -> Option<Duration> {
+        self.lock().open_since.map(|since| since.elapsed())
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
+    /// Waits up to `timeout` for a frame of `revision`. `epoch` is the one the
+    /// decoder works for: [`NextFrame::Closed`] when the desktop closed since.
     pub(crate) fn next_frame(
         &self,
         revision: u32,
         window_generation: u64,
+        epoch: u64,
         timeout: Duration,
     ) -> NextFrame {
         let mut state = self.lock();
@@ -306,6 +347,9 @@ impl DesktopLayerLink {
             });
             if !same {
                 return NextFrame::Retarget;
+            }
+            if state.epoch != epoch {
+                return NextFrame::Closed(state.epoch);
             }
             if let Some(frame) = state.frames.pop_front() {
                 return NextFrame::Frame(frame);
@@ -354,13 +398,17 @@ impl DesktopLayerLink {
             return;
         }
         state.frames.clear();
-        state.keyframe_wanted = true;
+        state.keyframe_wanted = state.open_since.is_some();
         self.changed(state);
     }
 
-    /// The decoder needs a keyframe (new codec, or it lost one).
+    /// The decoder needs a keyframe (new codec, or it lost one). Ignored while
+    /// the desktop is closed: the PC starts each opening with one.
     pub(crate) fn want_keyframe(&self) {
         let mut state = self.lock();
+        if state.open_since.is_none() {
+            return;
+        }
         state.keyframe_wanted = true;
         state.frames.retain(|frame| frame.keyframe);
         self.changed(state);
@@ -387,17 +435,20 @@ impl DesktopLayerLink {
         }
     }
 
-    /// The decoder rendered `count` frames of `revision`.
-    pub(crate) fn rendered_batch(&self, revision: u32, count: u64) {
+    /// The decoder rendered `count` frames of `revision`, received during
+    /// `epoch`. Frames of a past opening do not show the layer.
+    pub(crate) fn rendered_batch(&self, revision: u32, epoch: u64, count: u64) {
         if count == 0 {
             return;
         }
         let mut state = self.lock();
         state.report.frames_rendered = state.report.frames_rendered.saturating_add(count);
         state.report.frames_decoded = state.report.frames_decoded.saturating_add(count);
-        if state
-            .stream
-            .is_some_and(|stream| stream.config_revision == revision)
+        if state.open_since.is_some()
+            && state.epoch == epoch
+            && state
+                .stream
+                .is_some_and(|stream| stream.config_revision == revision)
         {
             state.rendered_revision = Some(revision);
         }
@@ -406,7 +457,7 @@ impl DesktopLayerLink {
     /// The decoder rendered a frame of `revision`.
     #[cfg(test)]
     pub(crate) fn rendered(&self, revision: u32) {
-        self.rendered_batch(revision, 1);
+        self.rendered_batch(revision, self.epoch(), 1);
     }
 
     pub(crate) fn count(&self, apply: impl FnOnce(&mut LayerReport)) {
@@ -444,6 +495,8 @@ pub(crate) enum NextFrame {
     Frame(LayerFrame),
     /// Nothing arrived in time.
     Idle,
+    /// The desktop closed: drop what the codec holds and work for this epoch.
+    Closed(u64),
     /// The stream or the surface changed: reconfigure.
     Retarget,
     Stop,
@@ -452,6 +505,12 @@ pub(crate) enum NextFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opened_link() -> DesktopLayerLink {
+        let link = DesktopLayerLink::default();
+        link.set_open(true);
+        link
+    }
 
     fn stream(revision: u32) -> LayerStream {
         LayerStream {
@@ -474,7 +533,7 @@ mod tests {
 
     #[test]
     fn frames_of_other_revisions_are_dropped() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.begin_session(true);
         assert!(!link.push_frame(frame(1, 1, true)), "no stream yet");
         link.set_stream(Some(stream(2)));
@@ -486,7 +545,7 @@ mod tests {
 
     #[test]
     fn overflow_drops_the_queue_and_asks_for_a_keyframe() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.set_stream(Some(stream(1)));
         for id in 0..MAX_QUEUED_LAYER_FRAMES as u64 {
             assert!(link.push_frame(frame(1, id, id == 0)));
@@ -503,7 +562,7 @@ mod tests {
 
     #[test]
     fn decoder_target_needs_a_surface_of_the_stream_size() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.set_stream(Some(stream(1)));
         assert_eq!(link.wanted_surface(), Some((1920, 1080)));
         assert!(link.target().is_none(), "no surface yet");
@@ -512,7 +571,7 @@ mod tests {
 
     #[test]
     fn showing_follows_the_rendered_revision() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.set_stream(Some(stream(1)));
         link.rendered(1);
         assert!(link.showing());
@@ -525,7 +584,7 @@ mod tests {
 
     #[test]
     fn want_keyframe_keeps_only_queued_keyframes() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.set_stream(Some(stream(1)));
         link.push_frame(frame(1, 1, false));
         link.push_frame(frame(1, 2, true));
@@ -539,7 +598,7 @@ mod tests {
 
     #[test]
     fn stop_wakes_the_decoder() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         let waiter = link.clone();
         let thread = std::thread::spawn(move || waiter.wait_for_target(Duration::from_secs(5)));
         std::thread::sleep(Duration::from_millis(20));
@@ -550,7 +609,7 @@ mod tests {
 
     #[test]
     fn prepare_for_decoder_start_keeps_queued_idr_and_following_p_frames() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.set_stream(Some(stream(1)));
         link.push_frame(frame(1, 1, false));
         link.push_frame(frame(1, 2, true));
@@ -561,7 +620,7 @@ mod tests {
         assert_eq!(ids, vec![2, 3]);
 
         // Without any queued keyframe, stale P-frames are cleared and an IDR is requested.
-        let link2 = DesktopLayerLink::default();
+        let link2 = opened_link();
         link2.set_stream(Some(stream(1)));
         link2.push_frame(frame(1, 1, false));
         link2.prepare_for_decoder_start();
@@ -571,7 +630,7 @@ mod tests {
 
     #[test]
     fn clear_window_and_wait_waits_for_decoder_release() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.mark_decoder_active(Some(1));
         let decoder = link.clone();
         let handle = std::thread::spawn(move || {
@@ -584,7 +643,7 @@ mod tests {
 
     #[test]
     fn mark_unavailable_hides_layer_and_emits_fallback_report_once() {
-        let link = DesktopLayerLink::default();
+        let link = opened_link();
         link.begin_session(true);
         link.set_stream(Some(stream(1)));
         link.rendered(1);
@@ -598,5 +657,43 @@ mod tests {
         assert_eq!(link.take_fallback_report(), None);
         link.begin_session(true);
         assert!(!link.is_unavailable());
+    }
+
+    #[test]
+    fn reopening_never_shows_a_frame_from_before() {
+        let link = opened_link();
+        link.set_stream(Some(stream(1)));
+        let first = link.epoch();
+        link.push_frame(frame(1, 1, true));
+        link.rendered_batch(1, first, 1);
+        assert!(link.showing());
+
+        link.set_open(false);
+        assert!(!link.showing(), "hidden at once");
+        assert_eq!(link.wanted_surface(), Some((1920, 1080)), "surface kept");
+        assert!(!link.push_frame(frame(1, 2, true)), "late frame refused");
+        link.want_keyframe();
+        link.prepare_for_decoder_start();
+        assert!(!link.take_keyframe_request(), "no requests while closed");
+
+        link.set_open(true);
+        assert!(!link.showing(), "waits for a fresh frame");
+        link.rendered_batch(1, first, 1);
+        assert!(!link.showing(), "the codec was late with an old frame");
+        assert!(link.push_frame(frame(1, 3, true)));
+        link.rendered_batch(1, link.epoch(), 1);
+        assert!(link.showing());
+    }
+
+    #[test]
+    fn a_quick_close_and_reopen_still_starts_a_new_epoch() {
+        let link = opened_link();
+        let epoch = link.epoch();
+        link.set_open(true);
+        assert_eq!(link.epoch(), epoch, "already open");
+        link.set_open(false);
+        link.set_open(true);
+        assert_ne!(link.epoch(), epoch, "the decoder must drop what it holds");
+        assert!(link.open_for().is_some());
     }
 }

@@ -46,7 +46,10 @@ const KEYFRAME_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const ERROR_BACKOFF: Duration = Duration::from_millis(250);
 /// Consecutive open/decode failures before declaring the native layer unavailable.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
-/// Max time to wait for a freshly opened layer decoder to output its first frame.
+/// The PC starts each opening of the desktop with a keyframe: how long to wait
+/// for it before asking for another.
+const OPENING_KEYFRAME_WAIT: Duration = Duration::from_millis(300);
+/// Max time an open desktop waits for the first frame of a decoder.
 const FIRST_FRAME_WATCHDOG: Duration = Duration::from_millis(3500);
 
 /// The running decoder thread.
@@ -161,12 +164,17 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
     let mut awaiting_keyframe = true;
     let mut in_flight = 0_u64;
     let opened_at = Instant::now();
+    let mut epoch = link.epoch();
     let mut rendered_any = false;
     let mut last_input_at = Instant::now();
     let mut last_kf_req_at = Instant::now();
     let mut last_log = Instant::now();
     loop {
-        if !rendered_any && opened_at.elapsed() >= FIRST_FRAME_WATCHDOG {
+        // The codec may be ready long before the desktop is opened: only the
+        // time with both counts.
+        let open_for = link.open_for();
+        let waited = open_for.map(|open_for| open_for.min(opened_at.elapsed()));
+        if !rendered_any && waited.is_some_and(|waited| waited >= FIRST_FRAME_WATCHDOG) {
             log::warn!(
                 "SnailXR desktop layer rendered no frame within {} ms; falling back to PC compositing",
                 FIRST_FRAME_WATCHDOG.as_millis()
@@ -179,10 +187,26 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
         } else {
             QUIET_IDLE_WAIT
         };
-        match link.next_frame(revision, target.window_generation, wait) {
+        match link.next_frame(revision, target.window_generation, epoch, wait) {
             NextFrame::Stop | NextFrame::Retarget => return false,
+            NextFrame::Closed(next_epoch) => {
+                // Drop the past opening now, so the next one costs nothing.
+                epoch = next_epoch;
+                awaiting_keyframe = true;
+                rendered_any = false;
+                in_flight = 0;
+                if let Err(error) = codec.flush() {
+                    link.count(|report| report.decoder_errors += 1);
+                    log::error!("SnailXR desktop layer flush failed: {error}");
+                    return true;
+                }
+                continue;
+            }
             NextFrame::Idle => {
-                if awaiting_keyframe && last_kf_req_at.elapsed() >= KEYFRAME_RETRY_INTERVAL {
+                if awaiting_keyframe
+                    && waited.is_some_and(|waited| waited >= OPENING_KEYFRAME_WAIT)
+                    && last_kf_req_at.elapsed() >= KEYFRAME_RETRY_INTERVAL
+                {
                     link.want_keyframe();
                     last_kf_req_at = Instant::now();
                 }
@@ -228,7 +252,7 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
                 if rendered > 0 {
                     rendered_any = true;
                     in_flight = in_flight.saturating_sub(rendered);
-                    link.rendered_batch(revision, rendered);
+                    link.rendered_batch(revision, epoch, rendered);
                 }
             }
             Err(error) => {
