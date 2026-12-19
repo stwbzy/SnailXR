@@ -278,6 +278,9 @@ impl DesktopLink {
     /// Updates the in-VR desktop overlay pose and visibility (`DESKTOP_OVERLAY_V1`).
     pub fn set_overlay(&self, overlay: DesktopOverlayState) {
         let mut state = self.lock();
+        if state.overlay.visible != overlay.visible {
+            crate::open_trace::visibility(overlay.visible);
+        }
         state.overlay = overlay;
     }
 
@@ -293,6 +296,9 @@ impl DesktopLink {
             return false;
         }
         state.last_overlay_sequence = Some(sequence);
+        if state.overlay.visible != overlay.visible {
+            crate::open_trace::visibility(overlay.visible);
+        }
         state.overlay = overlay;
         true
     }
@@ -639,6 +645,7 @@ impl DesktopCapture {
                 self.release_all(session);
                 self.latest = None;
                 self.capturing = Some((crtc_id, max_fps));
+                crate::open_trace::mark("start", 4);
                 self.request(CaptureRequest::Start { crtc_id, max_fps })
             }
             Some(_) => Ok(()),
@@ -820,6 +827,7 @@ impl DesktopCapture {
                 frame.hidden_overlays
             );
         }
+        crate::open_trace::mark("captured", 6);
         self.latest = Some(DesktopFrame {
             compose: DesktopCompose {
                 image_id: desktop.image_id,

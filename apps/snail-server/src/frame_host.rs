@@ -2863,6 +2863,7 @@ fn run_frame_host_worker(
                             encoder.config().codec,
                             bitrate_kbps / 1_000
                         );
+                        crate::open_trace::mark("encoder_ready", 2);
                         // The helper registers every buffer again, now into both encoders.
                         capture.restart(&mut CaptureTargets {
                             main: &mut session,
@@ -2943,6 +2944,7 @@ fn run_frame_host_worker(
                                 })
                             }) {
                                 Ok(layer_config) => {
+                                    crate::open_trace::mark("encoder_open", 2);
                                     layer_opener.start(
                                         spec,
                                         gpu.clone(),
@@ -3133,8 +3135,10 @@ fn run_frame_host_worker(
                     if let (true, Some(frame), Some(pose)) =
                         (layer_dirty || layer_idr, last_desktop, pose)
                     {
+                        crate::open_trace::mark("layer_encode", 3);
                         match encoder.encode(&frame, &pose, layer_idr) {
                             Ok(layer_frame) => {
+                                crate::open_trace::mark("layer_encoded", 3);
                                 link.layer_frames().publish(layer_frame);
                                 layer_dirty = false;
                                 layer_idr = false;
@@ -3546,6 +3550,14 @@ fn run_frame_host_worker(
                         if !published {
                             dropped_late_frames = dropped_late_frames.saturating_add(1);
                         }
+                        crate::open_trace::mark(
+                            if active_vr_desktop_quad.is_some() {
+                                "eyes_flat"
+                            } else {
+                                "eyes"
+                            },
+                            12,
+                        );
                         // Streamers: the stable view of this frame, before the
                         // game is told it may reuse the eye images.
                         if let Some(spectator) = spectator.as_mut() {

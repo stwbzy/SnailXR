@@ -2459,6 +2459,7 @@ impl M7SyntheticServer {
                                 {
                                     layer_keyframe_requests =
                                         layer_keyframe_requests.saturating_add(1);
+                                    crate::open_trace::mark("keyframe_request", 4);
                                     if let Some(desktop) = &self.desktop {
                                         desktop.layer_frames().request_idr();
                                     }
@@ -3216,6 +3217,7 @@ impl M7SyntheticServer {
                                 if outcome.abandoned + outcome.expired + outcome.revoked > 0 {
                                     desktop.layer_frames().request_idr();
                                 } else {
+                                    crate::open_trace::mark("layer_sent", 3);
                                     layer_frames_sent = layer_frames_sent.saturating_add(1);
                                 }
                             }

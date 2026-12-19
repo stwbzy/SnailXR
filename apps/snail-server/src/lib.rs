@@ -26,6 +26,7 @@ mod metrics;
 pub mod monitor_layout;
 mod nack_ring;
 pub mod notifications;
+mod open_trace;
 pub mod osc_chatbox;
 mod pairing_gate;
 mod pose_fixture;
