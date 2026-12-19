@@ -582,9 +582,9 @@ impl Canvas {
         });
         for y in y0..y1 {
             let py = y as f32 + 0.5;
-            let row_color = solid_color.map(|c| [c.r, c.g, c.b, c.a].map(f32::from)).or_else(|| {
-                vertical.map(|g| g.color_at_unrounded(0.0, py))
-            });
+            let row_color = solid_color
+                .map(|c| [c.r, c.g, c.b, c.a].map(f32::from))
+                .or_else(|| vertical.map(|g| g.color_at_unrounded(0.0, py)));
             if row_color.is_some_and(|c| c[3] <= 0.0) {
                 continue;
             }

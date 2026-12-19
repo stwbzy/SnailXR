@@ -111,7 +111,11 @@ impl Gradient {
             GradientKind::Angular { center, start } => {
                 let turns = math::turns_clockwise_from_top(x - center.x, y - center.y) - start;
                 let wrapped = turns - turns.floor();
-                if wrapped >= 1.0 { 0.0 } else { wrapped }
+                if wrapped >= 1.0 {
+                    0.0
+                } else {
+                    wrapped
+                }
             }
         }
     }
@@ -322,7 +326,10 @@ mod tests {
     fn dither_keeps_integers_and_averages_fractions() {
         for y in 0..4 {
             for x in 0..4 {
-                assert_eq!(dither([10.0, 0.0, 255.0, 200.0], x, y), Color::rgba(10, 0, 255, 200));
+                assert_eq!(
+                    dither([10.0, 0.0, 255.0, 200.0], x, y),
+                    Color::rgba(10, 0, 255, 200)
+                );
             }
         }
         // 10.25 over one 4×4 tile: a quarter of the pixels round up.
