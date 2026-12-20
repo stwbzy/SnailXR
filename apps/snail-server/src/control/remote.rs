@@ -849,7 +849,12 @@ mod tests {
         drop(open);
         host.serve(&mut applier, &mut stream);
         assert_eq!(applier.settings(), &ServerSettings::default());
-        assert_eq!(stream.0, ["scale 300", "scale 1000"]);
+        let calls: Vec<&str> = stream.0.iter().map(String::as_str).collect();
+        let [small, _, usual, "scale 1000"] = calls[..] else {
+            panic!("{calls:?}");
+        };
+        assert!(small.starts_with("restart ") && usual.starts_with("restart "));
+        assert_ne!(small, usual);
         // It comes back still asleep and asks again, in the same turn.
         let _open = link.open();
         link.submit(session(2), sleep(applier.revision())).unwrap();

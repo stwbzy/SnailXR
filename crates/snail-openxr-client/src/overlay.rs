@@ -921,6 +921,12 @@ pub trait OverlayClient {
         false
     }
 
+    /// The hands are not needed for now, so the headset may stop looking for
+    /// them (it takes cameras and a fast loop of its own).
+    fn hands_resting(&self) -> bool {
+        false
+    }
+
     /// Called whenever OpenXR reports initial or changed physical headset
     /// optics (IPD and per-eye FOV).
     fn on_headset_optics(&mut self, _optics: snail_core::HeadsetOptics) {}
@@ -1058,6 +1064,10 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
 
     fn resting(&self) -> bool {
         self.as_ref().is_some_and(T::resting)
+    }
+
+    fn hands_resting(&self) -> bool {
+        self.as_ref().is_some_and(T::hands_resting)
     }
 
     fn hand_tracking_streaming(&self) -> bool {

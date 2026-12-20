@@ -47,6 +47,10 @@ pub trait StreamControl {
         let _ = fps;
         Ok(())
     }
+    /// The wearer sleeps (or woke up): the desktop video slows down.
+    fn set_resting(&mut self, resting: bool) {
+        let _ = resting;
+    }
     /// Bidirectional audio and microphone configuration (settings 18..=21).
     fn set_audio(
         &mut self,
@@ -160,6 +164,9 @@ impl ApplyReport {
 pub struct ControlApplier {
     settings: ServerSettings,
     revision: u32,
+    /// The stream runs at [`ServerSettings::sleep_eye`] instead of the
+    /// user's eye size.
+    small_stream: bool,
 }
 
 impl ControlApplier {
@@ -168,6 +175,7 @@ impl ControlApplier {
         Self {
             settings,
             revision: 1,
+            small_stream: false,
         }
     }
 
@@ -350,6 +358,7 @@ impl ControlApplier {
             SettingKey::EyeHeight,
             SettingKey::RefreshHz,
             SettingKey::Codec,
+            SettingKey::FoveatedEncoding,
             SettingKey::DrsMinPercent,
             SettingKey::DrsMaxPercent,
             SettingKey::RenderScalePercent,
@@ -359,6 +368,8 @@ impl ControlApplier {
         .any(|&key| accepted(key, &outcomes).is_some());
 
         let mut current = self.settings;
+        let mut small = self.small_stream;
+        let mut sleep_error = None;
         if accepted(SettingKey::FoveatedEncoding, &outcomes).is_some() {
             if let Err(error) = stream.set_foveation(proposed.foveated_encoding) {
                 finish(
@@ -381,14 +392,9 @@ impl ControlApplier {
             .any(|&key| accepted(key, &outcomes).is_some())
         {
             let mut restarted = false;
-            let result = stream
-                .restart_stream(
-                    proposed.eye_width,
-                    proposed.eye_height,
-                    proposed.refresh_millihz(),
-                    proposed.bitrate_bps(),
-                    proposed.codec,
-                )
+            let asleep = proposed.sleep_scale_percent != 0;
+            let result = restart(stream, &proposed, asleep)
+                .inspect(|_| small = asleep)
                 .map(|did_restart| {
                     restarted = did_restart;
                     if did_restart {
@@ -416,8 +422,13 @@ impl ControlApplier {
         }
         if accepted(SettingKey::BitrateKbps, &outcomes).is_some() {
             let mut applied_kbps = None;
-            let result = stream.set_bitrate(proposed.bitrate_bps()).map(|applied| {
-                applied_kbps = Some(applied / 1_000);
+            let wanted_bps = if small {
+                proposed.sleep_bitrate_bps()
+            } else {
+                proposed.bitrate_bps()
+            };
+            let result = stream.set_bitrate(wanted_bps).map(|applied| {
+                applied_kbps = (!small).then_some(applied / 1_000);
                 SettingOutcome::Applied
             });
             finish(
@@ -480,16 +491,36 @@ impl ControlApplier {
         if sleep_changes || (scale_moves && current.sleep_scale_percent != 0) {
             let mut wanted = current;
             wanted.sleep_scale_percent = proposed.sleep_scale_percent;
-            let result = match wanted.sleep_scale_mille() {
-                Some(mille) => stream.set_manual_scale(mille),
-                // Back to what the user had, Auto-DRS included.
-                None => stream
-                    .set_manual_scale(wanted.render_scale_mille())
+            let asleep = wanted.sleep_scale_percent != 0;
+            // The headset decodes and draws what it is sent, whatever the
+            // game renders: asleep it is sent a smaller picture.
+            let resized = if asleep != small && wanted.sleep_eye() != wanted.eye() {
+                restart(stream, &wanted, asleep).map(|_| small = asleep)
+            } else {
+                Ok(())
+            };
+            let result = match (wanted.sleep_scale_mille(), resized) {
+                (Some(mille), resized) => {
+                    // The scale alone still rests the PC.
+                    sleep_error = resized.err();
+                    stream.set_manual_scale(if small {
+                        wanted.scale_of_sleep_eye(mille)
+                    } else {
+                        mille
+                    })
+                }
+                // Back to what the user had, Auto-DRS included. Refused, the
+                // headset asks again.
+                (None, resized) => resized
+                    .and_then(|()| stream.set_manual_scale(wanted.render_scale_mille()))
                     .and_then(|()| match wanted.auto_drs {
                         true => stream.set_auto_drs(true),
                         false => Ok(()),
                     }),
             };
+            if sleep_changes && result.is_ok() {
+                stream.set_resting(asleep);
+            }
             finish(
                 &[SettingKey::SleepScalePercent],
                 result.map(|()| SettingOutcome::Applied),
@@ -650,11 +681,14 @@ impl ControlApplier {
         }
         let before = self.settings;
         self.settings = current;
+        self.small_stream = small;
         let mut messages: Vec<String> = results
             .iter()
             .map(|result| self.describe(*result, &before))
             .collect();
         messages.extend(errors.into_iter().map(|error| format!("  failed: {error}")));
+        messages
+            .extend(sleep_error.map(|error| format!("  asleep at the usual stream size: {error}")));
         ApplyReport {
             revision: self.revision,
             results,
@@ -682,6 +716,26 @@ impl ControlApplier {
             }
         }
     }
+}
+
+/// A stream of the size the user chose or, asleep, of the sleeping one.
+fn restart(
+    stream: &mut impl StreamControl,
+    settings: &ServerSettings,
+    asleep: bool,
+) -> Result<bool, String> {
+    let ((width, height), bitrate_bps) = if asleep {
+        (settings.sleep_eye(), settings.sleep_bitrate_bps())
+    } else {
+        (settings.eye(), settings.bitrate_bps())
+    };
+    stream.restart_stream(
+        width,
+        height,
+        settings.refresh_millihz(),
+        bitrate_bps,
+        settings.codec,
+    )
 }
 
 fn range_text(key: SettingKey, min: u32, max: u32) -> String {
@@ -767,6 +821,9 @@ mod tests {
         }
         fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
             self.call("cap", fps.map_or("off".to_owned(), |fps| fps.to_string()))
+        }
+        fn set_resting(&mut self, resting: bool) {
+            self.calls.push(format!("resting {resting}"));
         }
         fn set_audio(
             &mut self,
@@ -1219,7 +1276,22 @@ mod tests {
             ],
             &mut stream,
         );
-        assert_eq!(stream.calls, ["scale 300", "cap 30"]);
+        // The stream shrinks to half the side: 60 % of it is 30 % of the eye.
+        let restarts = |settings: &ServerSettings| {
+            let call = |(w, h): (u32, u32), bps| {
+                let (mhz, codec) = (settings.refresh_millihz(), settings.codec.name());
+                format!("restart {w}x{h}@{mhz} {bps} {codec}")
+            };
+            (
+                call(settings.sleep_eye(), settings.sleep_bitrate_bps()),
+                call(settings.eye(), settings.bitrate_bps()),
+            )
+        };
+        let (small, usual) = restarts(applier.settings());
+        let asleep = applier.settings().scale_of_sleep_eye(300);
+        assert!((590..=600).contains(&asleep), "{asleep}");
+        let asleep = format!("scale {asleep}");
+        assert_eq!(stream.calls, [&small, &asleep, "resting true", "cap 30"]);
         assert_eq!(applier.settings().render_scale_percent, 120);
         // Another scale meanwhile is kept for later, not shown.
         stream.calls.clear();
@@ -1227,10 +1299,13 @@ mod tests {
             &[u32_change(SettingKey::RenderScalePercent, 90)],
             &mut stream,
         );
-        assert_eq!(stream.calls, ["scale 900", "scale 300"]);
+        assert_eq!(stream.calls, ["scale 900", &asleep]);
         stream.calls.clear();
         assert_eq!(applier.end_sleep(&mut stream).len(), 2);
-        assert_eq!(stream.calls, ["scale 900", "cap off"]);
+        assert_eq!(
+            stream.calls,
+            [&usual, "scale 900", "resting false", "cap off"]
+        );
         assert!(applier.end_sleep(&mut stream).is_empty());
 
         // With Auto-DRS the automatic scale comes back.
@@ -1245,7 +1320,85 @@ mod tests {
         );
         assert!(applier.settings().auto_drs);
         applier.apply(&[u32_change(SettingKey::SleepScalePercent, 0)], &mut stream);
-        assert_eq!(stream.calls, ["scale 200", "scale 1000", "drs true"]);
+        let calls: Vec<&str> = stream.calls.iter().map(String::as_str).collect();
+        let [first, scale, "resting true", second, "scale 1000", "drs true", "resting false"] =
+            calls[..]
+        else {
+            panic!("{calls:?}");
+        };
+        let (small, usual) = restarts(applier.settings());
+        assert_eq!((first, second), (small.as_str(), usual.as_str()));
+        assert!(
+            scale.starts_with("scale 3") || scale == "scale 400",
+            "{scale}"
+        );
+    }
+
+    #[test]
+    fn what_changes_while_asleep_waits_for_the_morning() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let mut stream = Recorder::default();
+        let sleep = |percent| u32_change(SettingKey::SleepScalePercent, percent);
+        applier.apply(&[sleep(50)], &mut stream);
+        stream.calls.clear();
+        applier.apply(
+            &[
+                u32_change(SettingKey::EyeWidth, 1_600),
+                u32_change(SettingKey::EyeHeight, 1_600),
+                u32_change(SettingKey::BitrateKbps, 80_000),
+            ],
+            &mut stream,
+        );
+        assert!(
+            stream.calls[0].starts_with("restart 800x800@"),
+            "{:?}",
+            stream.calls
+        );
+        assert!(stream.calls[0].contains(" 20000000 "), "{:?}", stream.calls);
+        assert_eq!(stream.calls[1..], ["scale 1000"]);
+        stream.calls.clear();
+        // A new bitrate is the one of the morning, not of the small stream.
+        applier.apply(&[u32_change(SettingKey::BitrateKbps, 60_000)], &mut stream);
+        assert_eq!(stream.calls, ["bitrate 15000000"]);
+        assert_eq!(applier.settings().bitrate_kbps, 60_000);
+        stream.calls.clear();
+        applier.apply(&[sleep(0)], &mut stream);
+        assert!(
+            stream.calls[0].starts_with("restart 1600x1600@"),
+            "{:?}",
+            stream.calls
+        );
+        assert!(stream.calls[0].contains(" 60000000 "), "{:?}", stream.calls);
+    }
+
+    #[test]
+    fn a_stream_that_does_not_shrink_still_sleeps_and_one_that_does_not_grow_is_asked_again() {
+        let mut applier = ControlApplier::new(ServerSettings::default());
+        let sleep = |percent| u32_change(SettingKey::SleepScalePercent, percent);
+        let mut stuck = Recorder {
+            fail: vec!["restart"],
+            ..Recorder::default()
+        };
+        let report = applier.apply(&[sleep(30)], &mut stuck);
+        assert_eq!(
+            report.outcome(SettingKey::SleepScalePercent),
+            Some(SettingOutcome::Applied)
+        );
+        assert_eq!(stuck.calls[1..], ["scale 300", "resting true"]);
+        // It never shrank, so there is nothing to grow back.
+        stuck.calls.clear();
+        applier.apply(&[sleep(0)], &mut stuck);
+        assert!(!stuck.calls.iter().any(|call| call.starts_with("restart")));
+
+        let mut stream = Recorder::default();
+        applier.apply(&[sleep(30)], &mut stream);
+        stuck.calls.clear();
+        applier.apply(&[sleep(0)], &mut stuck);
+        assert_eq!(applier.settings().sleep_scale_percent, 30);
+        stream.calls.clear();
+        applier.apply(&[sleep(0)], &mut stream);
+        assert!(stream.calls[0].starts_with("restart "));
+        assert_eq!(applier.settings().sleep_scale_percent, 0);
     }
 
     #[test]
@@ -1259,7 +1412,12 @@ mod tests {
             &[u32_change(SettingKey::SleepScalePercent, 50)],
             &mut stream,
         );
-        assert_eq!(stream.calls, ["scale 250"]);
+        let mille = applier.settings().scale_of_sleep_eye(250);
+        assert!((490..=500).contains(&mille), "{mille}");
+        assert_eq!(
+            stream.calls[1..],
+            [format!("scale {mille}"), "resting true".into()]
+        );
         for (key, value) in [
             (SettingKey::SleepScalePercent, 19),
             (SettingKey::SleepScalePercent, 101),

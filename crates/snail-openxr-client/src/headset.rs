@@ -94,6 +94,26 @@ pub(crate) fn performance_level(
     }
 }
 
+/// What a projection swapchain image shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectionPicture {
+    /// Revision of the PC's frame; `None` is the plain backdrop.
+    pub revision: Option<u64>,
+    pub dither: bool,
+}
+
+/// Whether the image released last can be shown again instead of drawing
+/// `wanted`. Only while resting: the compositor turns it with the head, and a
+/// game held at a few frames per second repeats most of them. `None` is a
+/// picture that is different in every frame.
+pub(crate) fn projection_reusable(
+    resting: bool,
+    released: Option<ProjectionPicture>,
+    wanted: Option<ProjectionPicture>,
+) -> bool {
+    resting && wanted.is_some() && released == wanted
+}
+
 /// Eye size that keeps the densest part of a foveated eye: its centre holds
 /// `2 − edge_ratio` times the pixels of a linear image of the same size.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -135,6 +155,25 @@ pub(crate) fn projection_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resting_headset_draws_each_picture_once() {
+        let picture = |revision| {
+            Some(ProjectionPicture {
+                revision,
+                dither: false,
+            })
+        };
+        let seven = picture(Some(7));
+        assert!(projection_reusable(true, seven, seven));
+        assert!(!projection_reusable(false, seven, seven), "awake");
+        assert!(!projection_reusable(true, seven, picture(Some(8))));
+        assert!(!projection_reusable(true, None, seven), "a new swapchain");
+        assert!(!projection_reusable(true, None, None), "always different");
+        assert!(projection_reusable(true, picture(None), picture(None)));
+        let dithered = seven.map(|it| ProjectionPicture { dither: true, ..it });
+        assert!(!projection_reusable(true, seven, dithered));
+    }
 
     #[test]
     fn a_foveated_eye_needs_the_density_of_its_centre() {

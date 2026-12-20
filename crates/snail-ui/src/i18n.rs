@@ -800,7 +800,7 @@ texts! {
     ArpaSleepDimming => "Dimming", "Bajando el brillo";
     ArpaSleepAsleep => "Asleep", "Durmiendo";
     ArpaSleepWaking => "Waking up", "Despertando";
-    ArpaSleepHelp => "First lowers brightness, then reduces game load. Wake here or with an alarm.", "Primero baja el brillo y luego reduce el rendimiento del juego. Despierta aquí o con una alarma.";
+    ArpaSleepHelp => "Dims, then slows the game and rests hand tracking. No controllers? Change the volume and your hands return.", "Baja el brillo, frena el juego y apaga las manos. ¿Sin mandos? Cambia el volumen y tus manos vuelven.";
     ArpaSleepBrightness => "Sleep brightness", "Brillo al dormir";
     ArpaSleepBrightnessSub => "VR, screen and keyboard", "VR, pantalla y teclado";
     ArpaSleepFps => "VR games", "Juegos VR";

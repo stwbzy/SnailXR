@@ -588,6 +588,8 @@ pub const REFRESH_HZ_MAX: u32 = 120;
 /// scale and the Auto-DRS bounds both range over all of it.
 pub const SCALE_PERCENT_MIN: u16 = 20;
 pub const SCALE_PERCENT_MAX: u16 = 150;
+/// Least bitrate of the stream while the headset sleeps.
+const SLEEP_BITRATE_KBPS_MIN: u32 = 4_000;
 /// Highest scale sleep mode may ask for: it only lowers the render.
 pub const SLEEP_SCALE_PERCENT_MAX: u16 = 100;
 /// Frame caps sleep mode may ask for, besides 0 (off).
@@ -741,6 +743,39 @@ impl ServerSettings {
 
     pub const fn render_scale_mille(&self) -> u16 {
         self.render_scale_percent.saturating_mul(10)
+    }
+
+    /// Size of each eye of the stream.
+    pub const fn eye(&self) -> (u32, u32) {
+        (self.eye_width, self.eye_height)
+    }
+
+    /// The same while the headset sleeps: half, so it decodes and draws a
+    /// quarter of the pixels. Not less, so the resampling of the PC still
+    /// hides how little the game renders.
+    pub fn sleep_eye(&self) -> (u32, u32) {
+        let half = |side: u32| {
+            (side / 2)
+                .next_multiple_of(16)
+                .max(EYE_EXTENT_MIN)
+                .min(side)
+        };
+        (half(self.eye_width), half(self.eye_height))
+    }
+
+    /// Bitrate for a stream of [`Self::sleep_eye`].
+    pub fn sleep_bitrate_bps(&self) -> u32 {
+        (self.bitrate_kbps / 4)
+            .max(SLEEP_BITRATE_KBPS_MIN)
+            .min(self.bitrate_kbps)
+            .saturating_mul(1_000)
+    }
+
+    /// `mille` of the user's eye as a scale of [`Self::sleep_eye`].
+    pub fn scale_of_sleep_eye(&self, mille: u16) -> u16 {
+        let (width, _) = self.sleep_eye();
+        let scale = u32::from(mille) * self.eye_width / width.max(1);
+        scale.clamp(u32::from(mille), 1_000) as u16
     }
 
     /// Scale to render at while the headset sleeps; `None` when it does not.

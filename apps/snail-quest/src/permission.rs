@@ -1,4 +1,5 @@
-//! Permissions asked for the first time they are needed, never at startup.
+//! Permissions asked for the first time they are needed, never at startup, and
+//! the volume buttons: both are questions for the Java activity.
 
 /// What the app may ask the wearer for.
 #[derive(Clone, Copy, Debug)]
@@ -9,12 +10,18 @@ pub(crate) enum Permission {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use device::{granted, install};
+pub(crate) use device::{granted, install, volume_pressed};
 
 /// Host builds have no permission to ask for.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn granted(_permission: Permission, _wanted: bool) -> bool {
     true
+}
+
+/// Host builds have no volume buttons.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn volume_pressed() -> bool {
+    false
 }
 
 #[cfg(target_os = "android")]
@@ -97,6 +104,26 @@ mod device {
             }
         }
         state.granted[at]
+    }
+
+    /// Whether the volume of the headset changed since the last call. An app
+    /// is not told of the buttons themselves.
+    pub(crate) fn volume_pressed() -> bool {
+        let Ok(guard) = STATE.try_lock() else {
+            return false;
+        };
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        // SAFETY: `env` belongs to this thread and `activity` is a global
+        // reference to the activity.
+        let pressed = state
+            .env()
+            .and_then(|env| unsafe { call(env, state.activity, c"takeVolumeChanged", c"()Z") });
+        pressed.unwrap_or_else(|error| {
+            log::warn!("volume check failed: {error}");
+            false
+        })
     }
 
     impl State {

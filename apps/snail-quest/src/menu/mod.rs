@@ -351,6 +351,7 @@ pub(crate) struct MenuOverlay {
     /// What sleep mode does to it.
     sleep_dim: SleepDim,
     sleep_phase: snail_sleep::SleepPhase,
+    sleep_hands: crate::sleep::SleepHands,
     alarm: AlarmShown,
     connected_host_name: Option<String>,
     live_latency_ms: Option<u16>,
@@ -994,6 +995,7 @@ impl MenuOverlay {
             brightness,
             sleep_dim: SleepDim::default(),
             sleep_phase: snail_sleep::SleepPhase::Awake,
+            sleep_hands: crate::sleep::SleepHands::default(),
             alarm: AlarmShown::default(),
             connected_host_name: None,
             live_latency_ms: None,
@@ -5121,6 +5123,10 @@ impl OverlayClient for MenuOverlay {
         self.sleep_dim.target.is_some()
     }
 
+    fn hands_resting(&self) -> bool {
+        self.sleep_hands.resting()
+    }
+
     fn on_headset_optics(&mut self, optics: snail_core::HeadsetOptics) {
         if let Some(video) = &self.video {
             video.set_headset_optics(optics);
@@ -5295,6 +5301,9 @@ impl OverlayClient for MenuOverlay {
             .last_time_ns
             .map_or(0.0, |last| now.saturating_sub(last) as f32 * 1e-9);
         self.last_time_ns = Some(now);
+        let in_use = self.open || self.watch.is_expanded();
+        self.sleep_hands
+            .step(now, self.sleep_phase, in_use, permission::volume_pressed);
         // Bare left hand, palm to the face, thumb and index: the monitor.
         let pinch = self.monitor_pinch.update(
             now,

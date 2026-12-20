@@ -2,8 +2,10 @@ package io.github.stwbzy.snailxr;
 
 import android.Manifest;
 import android.app.NativeActivity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.media.MediaCodecInfo;
@@ -18,6 +20,7 @@ import android.util.Log;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** NativeActivity host plus low-latency Wi-Fi lock and bounded M8 runtime capability inventory. */
 public final class SnailActivity extends NativeActivity {
@@ -38,7 +41,17 @@ public final class SnailActivity extends NativeActivity {
         "horizonos.permission.USE_SCENE",
     };
     private static final String LAB_STOP_EXTRA = "snailxr_lab_stop";
+    /** Sent by the system; the constant is hidden in AudioManager. */
+    private static final String VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private WifiManager.WifiLock wifiLock;
+    private final AtomicBoolean volumeChanged = new AtomicBoolean();
+    private final BroadcastReceiver volumeReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            volumeChanged.set(true);
+        }
+    };
+    private boolean volumeReceiverRegistered;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,6 +59,7 @@ public final class SnailActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         if (!finishDebugLabRun(getIntent())) {
             acquireLowLatencyWifiLock();
+            listenToVolume();
             ensureRecordAudioPermission();
             reportAvcDecoder();
         }
@@ -64,6 +78,25 @@ public final class SnailActivity extends NativeActivity {
         }
     }
 
+    /** The volume buttons bring the hands back in sleep mode. */
+    private void listenToVolume() {
+        try {
+            IntentFilter filter = new IntentFilter(VOLUME_CHANGED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(volumeReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(volumeReceiver, filter);
+            }
+            volumeReceiverRegistered = true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to listen to the volume: " + error.getMessage());
+        }
+    }
+
+    /** Called from native code (any thread): the volume changed since the last call. */
+    public boolean takeVolumeChanged() {
+        return volumeChanged.getAndSet(false);
+    }
     private void ensureRecordAudioPermission() {
         try {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -165,6 +198,10 @@ public final class SnailActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (volumeReceiverRegistered) {
+            volumeReceiverRegistered = false;
+            unregisterReceiver(volumeReceiver);
+        }
         releaseLowLatencyWifiLock();
         super.onDestroy();
     }

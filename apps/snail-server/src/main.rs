@@ -466,6 +466,12 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_resting(&mut self, resting: bool) {
+        if let Some(desktop) = self.desktop {
+            desktop.set_resting(resting);
+        }
+    }
+
     fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
         self.frame_host.set_vr_fps_cap(fps);
         Ok(())

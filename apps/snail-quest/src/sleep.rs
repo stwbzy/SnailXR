@@ -208,6 +208,57 @@ impl SleepView {
     }
 }
 
+/// Hand tracking while sleep mode runs. It is expensive, so it stops once
+/// asleep; but someone without controllers only has hands to wake up with, and
+/// the volume buttons of the headset bring them back for a while.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SleepHands {
+    asleep: bool,
+    awake_until_ns: u64,
+    next_look_ns: u64,
+    resting: bool,
+}
+
+impl SleepHands {
+    /// How long the hands stay after a press, or after the menu closes.
+    const STAY_NS: u64 = 60 * snail_sleep::SECOND_NS;
+    /// How often the volume buttons are looked at.
+    const LOOK_NS: u64 = snail_sleep::SECOND_NS / 4;
+
+    /// `in_use`: the menu or the watch is open. `volume_pressed` says whether
+    /// the volume changed since it was last asked.
+    pub(crate) fn step(
+        &mut self,
+        now_ns: u64,
+        phase: SleepPhase,
+        in_use: bool,
+        volume_pressed: impl FnOnce() -> bool,
+    ) {
+        let asleep = phase == SleepPhase::Asleep;
+        let fell_asleep = asleep && !self.asleep;
+        self.asleep = asleep;
+        if !asleep {
+            self.awake_until_ns = 0;
+            self.resting = false;
+            return;
+        }
+        let mut wanted = in_use;
+        if fell_asleep || now_ns >= self.next_look_ns {
+            self.next_look_ns = now_ns + Self::LOOK_NS;
+            // What was pressed while awake does not count.
+            wanted |= volume_pressed() && !fell_asleep;
+        }
+        if wanted {
+            self.awake_until_ns = now_ns + Self::STAY_NS;
+        }
+        self.resting = now_ns >= self.awake_until_ns;
+    }
+
+    pub(crate) fn resting(&self) -> bool {
+        self.resting
+    }
+}
+
 /// What has to be true outside after a [`Sleeper::tick`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SleepOrders {
@@ -372,6 +423,35 @@ impl Sleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_buttons_bring_the_hands_back_while_asleep() {
+        const S: u64 = snail_sleep::SECOND_NS;
+        use SleepPhase::{Asleep, Awake, FadingIn, Ringing};
+        let mut hands = SleepHands::default();
+        let mut at = |second: u64, phase, in_use, pressed| {
+            hands.step(second * S, phase, in_use, || pressed);
+            hands.resting()
+        };
+        assert!(!at(1, Awake, false, false));
+        assert!(
+            !at(2, FadingIn, false, false),
+            "still there to change one's mind"
+        );
+        assert!(at(3, Asleep, false, true), "pressed before sleeping");
+        assert!(at(100, Asleep, false, false));
+        assert!(!at(101, Asleep, false, true));
+        assert!(!at(160, Asleep, false, false));
+        assert!(at(161, Asleep, false, false), "back to rest");
+        // The menu keeps them, and a minute more.
+        assert!(!at(170, Asleep, false, true));
+        assert!(!at(225, Asleep, true, false));
+        assert!(!at(284, Asleep, false, false));
+        assert!(at(285, Asleep, false, false));
+        // The alarm is stopped by hand.
+        assert!(!at(286, Ringing, false, false));
+        assert!(at(287, Asleep, false, false), "snoozed");
+    }
 
     const FRIDAY: u32 = 20_791; // 2026-12-04
 

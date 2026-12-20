@@ -238,6 +238,9 @@ impl Default for DesktopVideoSettings {
     }
 }
 
+/// Most pictures of the monitor per second while the wearer sleeps.
+const RESTING_FPS: u16 = 24;
+
 #[derive(Debug, Default)]
 struct LinkState {
     listing: SourceListing,
@@ -266,6 +269,8 @@ struct LinkState {
     /// `DesktopLayerStream` the control loop still has to send.
     unsent_layer: Option<Option<DesktopLayerConfig>>,
     video: DesktopVideoSettings,
+    /// The wearer sleeps.
+    resting: bool,
     layout: MonitorLayout,
     layout_updated_at: Option<Instant>,
     layout_refreshing: bool,
@@ -413,6 +418,20 @@ impl DesktopLink {
 
     pub fn set_video_settings(&self, video: DesktopVideoSettings) {
         self.lock().video = video;
+    }
+
+    pub fn set_resting(&self, resting: bool) {
+        self.lock().resting = resting;
+    }
+
+    /// `fps` for the capture of the monitor, less while the wearer sleeps:
+    /// enough to follow a film, and fewer pictures to decode.
+    pub fn capture_fps(&self, fps: u16) -> u16 {
+        if self.lock().resting {
+            fps.min(RESTING_FPS)
+        } else {
+            fps
+        }
     }
 
     pub fn session_desktop(&self) -> bool {

@@ -30,7 +30,10 @@ mod room_layer;
 mod sky_layer;
 mod surface_layer;
 
-use crate::headset::{performance_level, projection_size, PerformanceLevel, RefreshRequest};
+use crate::headset::{
+    performance_level, projection_reusable, projection_size, PerformanceLevel, ProjectionPicture,
+    RefreshRequest,
+};
 use crate::{
     synthetic::{
         FrameSelectionTime, PatternColor, PatternRect, SyntheticFrame, SyntheticFrameInput,
@@ -2395,23 +2398,10 @@ where
         .map_err(|error| BootstrapError::new("create OpenXR view space", error))?;
     let mut action_probe = ActionProbe::create(&instance, &session, &mut report)?;
     let mut tracking_observer = TrackingObserver::new();
-    let hand_trackers: [Option<xr::HandTracker>; 2] = if available.ext_hand_tracking
-        && instance.supports_hand_tracking(system).unwrap_or(false)
-    {
-        let left = session
-            .create_hand_tracker(xr::Hand::LEFT)
-            .map_err(|e| log::warn!("XR_EXT_hand_tracking left tracker unavailable: {e}"))
-            .ok();
-        let right = session
-            .create_hand_tracker(xr::Hand::RIGHT)
-            .map_err(|e| log::warn!("XR_EXT_hand_tracking right tracker unavailable: {e}"))
-            .ok();
-        log::info!(
-            "XR_EXT_hand_tracking initialized: left={} right={}",
-            left.is_some(),
-            right.is_some()
-        );
-        [left, right]
+    let hands_available =
+        available.ext_hand_tracking && instance.supports_hand_tracking(system).unwrap_or(false);
+    let mut hand_trackers: [Option<xr::HandTracker>; 2] = if hands_available {
+        create_hand_trackers(&session)
     } else {
         log::info!(
             "XR_EXT_hand_tracking unavailable (ext={})",
@@ -2419,6 +2409,7 @@ where
         );
         [None, None]
     };
+    let mut hands_resting = false;
     let mut had_tracked_hands = false;
     // Created only while the app asks for Meta body tracking.
     let mut meta_body_control = crate::body_meta::MetaBodyControl::default();
@@ -2552,6 +2543,8 @@ where
     };
     let mut refresh_request = RefreshRequest::default();
     let mut performance: Option<PerformanceLevel> = None;
+    // What the projection image released last shows.
+    let mut released_picture: Option<ProjectionPicture> = None;
 
     let mut lifecycle = SessionLifecycle::new();
     let mut sequence = FrameSequencer::new();
@@ -2720,6 +2713,16 @@ where
                 set_performance_level(&instance, &session, level);
                 // Not asked again after a refusal until the wanted level changes.
                 performance = wanted;
+            }
+            if hands_available && hands_resting != overlay.hands_resting() {
+                hands_resting = !hands_resting;
+                // Without a tracker the runtime has no one to look for hands for.
+                hand_trackers = if hands_resting {
+                    log::info!("hand trackers destroyed: the wearer sleeps");
+                    [None, None]
+                } else {
+                    create_hand_trackers(&session)
+                };
             }
             if let Some(rate) = refresh_request.retry(Instant::now()) {
                 send_display_refresh(&session, rate);
@@ -3006,7 +3009,9 @@ where
                             }
                             TrackingPublication::Disabled => {}
                         }
-                        if hand_trackers.iter().any(Option::is_some) {
+                        // One empty report after the trackers go, so the PC
+                        // does not keep the last hands.
+                        if had_tracked_hands || hand_trackers.iter().any(Option::is_some) {
                             let mut sent = hands;
                             for (index, hand) in sent.iter_mut().enumerate() {
                                 if let Some(hand) = hand.as_mut().filter(|_| optical[index]) {
@@ -3839,6 +3844,7 @@ where
                         // swapchain's images.
                         renderer = new_renderer;
                         swapchain = new_swapchain;
+                        released_picture = None;
                         projection_refused = None;
                     }
                     Err(error) => {
@@ -3852,8 +3858,19 @@ where
                 }
             }
 
+            // A synthetic pattern and a warped frame change with every refresh.
+            let picture = (ssw_warp.is_none()
+                && (decoded.is_some() || last_remote_synthetic.is_none()))
+            .then(|| ProjectionPicture {
+                revision: decoded.map(|(_, revision)| revision),
+                dither: compositor.dither,
+            });
+            let reuse_projection = !skip_projection
+                && projection_reusable(overlay.resting(), released_picture, picture);
             let (image_index, decoded_presented) = if skip_projection {
                 (0u32, false)
+            } else if reuse_projection {
+                (0u32, decoded.is_some())
             } else {
                 let image_index = swapchain.acquire_image().map_err(|error| {
                     BootstrapError::new("acquire OpenXR swapchain image", error)
@@ -3896,6 +3913,7 @@ where
                     BootstrapError::new("release OpenXR swapchain image", error)
                 })?;
                 sequence.release_image()?;
+                released_picture = picture;
                 (image_index, decoded_presented)
             };
 
@@ -4285,7 +4303,7 @@ where
             frame_stream
                 .end(frame.predicted_display_time, blend_mode, &layers)
                 .map_err(|error| BootstrapError::new("end OpenXR frame", error))?;
-            if skip_projection {
+            if skip_projection || reuse_projection {
                 sequence.end_frame_without_image()?;
             } else {
                 sequence.end_frame()?;
@@ -5724,6 +5742,22 @@ fn send_display_refresh(session: &xr::Session<xr::Vulkan>, rate: f32) {
         Ok(()) => log::info!("OpenXR display refresh rate requested: {rate} Hz"),
         Err(error) => log::warn!("OpenXR display refresh rate {rate} Hz refused: {error}"),
     }
+}
+
+/// The trackers of both hands (`XR_EXT_hand_tracking`), where they work.
+fn create_hand_trackers(session: &xr::Session<xr::Vulkan>) -> [Option<xr::HandTracker>; 2] {
+    let trackers = [xr::Hand::LEFT, xr::Hand::RIGHT].map(|hand| {
+        session
+            .create_hand_tracker(hand)
+            .map_err(|e| log::warn!("XR_EXT_hand_tracking {hand:?} tracker unavailable: {e}"))
+            .ok()
+    });
+    log::info!(
+        "XR_EXT_hand_tracking initialized: left={} right={}",
+        trackers[0].is_some(),
+        trackers[1].is_some()
+    );
+    trackers
 }
 
 /// `XR_EXT_performance_settings`; does nothing where it is not enabled.

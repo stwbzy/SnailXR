@@ -2915,7 +2915,7 @@ fn run_frame_host_worker(
                     main: &mut session,
                     layer: layer.as_mut().map(LayerEncoder::session_mut),
                 },
-                want_capture.then_some(max_fps),
+                want_capture.then(|| desktop_config.link.capture_fps(max_fps)),
             );
             if let Some(error) = capture.take_layer_import_failed() {
                 eprintln!(
