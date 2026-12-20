@@ -12,9 +12,12 @@ import android.media.MediaFormat;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import java.util.Arrays;
+import java.util.Locale;
 
 /** NativeActivity host plus low-latency Wi-Fi lock and bounded M8 runtime capability inventory. */
 public final class SnailActivity extends NativeActivity {
@@ -39,11 +42,25 @@ public final class SnailActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        exportSystemLocale();
         super.onCreate(savedInstanceState);
         if (!finishDebugLabRun(getIntent())) {
             acquireLowLatencyWifiLock();
             ensureRecordAudioPermission();
             reportAvcDecoder();
+        }
+    }
+
+    /** Export the headset's system language before NativeActivity spawns android_main. */
+    private static void exportSystemLocale() {
+        try {
+            Locale locale = Locale.getDefault();
+            String language = locale != null ? locale.getLanguage() : null;
+            if (language != null && !language.isEmpty()) {
+                Os.setenv("SNAILXR_LOCALE", language, true);
+            }
+        } catch (ErrnoException | RuntimeException error) {
+            Log.w(TAG, "Unable to export system locale: " + error.getMessage());
         }
     }
 

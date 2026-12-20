@@ -790,17 +790,12 @@ pub(crate) fn dashboard_hit_test(
 }
 
 pub(super) fn quick_action_label(action: WatchDashboardAction, lang: Language) -> &'static str {
-    match (action, lang) {
-        (WatchDashboardAction::ToggleDesktop, Language::English) => "Screen",
-        (WatchDashboardAction::ToggleDesktop, Language::Spanish) => "Pantalla",
-        (WatchDashboardAction::ToggleKeyboard, Language::English) => "Keys",
-        (WatchDashboardAction::ToggleKeyboard, Language::Spanish) => "Teclas",
-        (WatchDashboardAction::ToggleMenu, Language::English) => "Menu",
-        (WatchDashboardAction::ToggleMenu, Language::Spanish) => "Menú",
-        (WatchDashboardAction::OpenInbox, Language::English) => "Notifications",
-        (WatchDashboardAction::OpenInbox, Language::Spanish) => "Notificaciones",
-        (WatchDashboardAction::CloseDashboard, Language::English) => "Close",
-        (WatchDashboardAction::CloseDashboard, Language::Spanish) => "Cerrar",
+    match action {
+        WatchDashboardAction::ToggleDesktop => TextId::ToolbarScreen.text(lang),
+        WatchDashboardAction::ToggleKeyboard => TextId::WatchKeysShort.text(lang),
+        WatchDashboardAction::ToggleMenu => TextId::ArpaPageMenu.text(lang),
+        WatchDashboardAction::OpenInbox => TextId::NotificationsTitle.text(lang),
+        WatchDashboardAction::CloseDashboard => TextId::Close.text(lang),
         _ => "",
     }
 }

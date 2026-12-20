@@ -834,6 +834,32 @@ texts! {
     ArpaGlassBlurOff => "Off", "Desactivado";
     ArpaGlassBlurOn => "On", "Activado";
     ArpaGlassBlurHelp => "Real-time GPU backdrop blur behind glass panels, with live GPU frame time.", "Aplica desenfoque en tiempo real detrás de los paneles y muestra su coste en GPU.";
+    ArpaGlassBlurSubOff => "No blur · 0.00 ms GPU", "Sin desenfoque · 0.00 ms GPU";
+    ArpaGlassBlurSubSolid => "Nothing behind · solid backdrop", "Sin imagen detrás · fondo sólido";
+    ArpaGlassBlurSubLive => "Live GPU blur", "Desenfoque en vivo";
+    ArpaGlassBlurSubActive => "Blur active · 0.00 ms GPU", "Desenfoque activo · 0.00 ms GPU";
+    ArpaPcUnitPlural => "PC", "PCs";
+    ArpaSectionPcSub => "PCs, live link, and latency", "PCs, conexión en vivo y latencia";
+    ArpaSectionImageSub => "Quality, streaming, and room mix", "Calidad, transmisión y mezcla del entorno";
+    ArpaSectionDesktopSub => "Virtual monitor, distance, and curve", "Monitor virtual, distancia y pantalla curva";
+    ArpaSectionAudioSub => "Headset volume and microphone", "Volumen en el visor y micrófono";
+    ArpaSectionTrackingSub => "Body tracking, proportions, and SlimeVR", "Seguimiento corporal, proporciones y SlimeVR";
+    ArpaSectionSettingsSub => "Interface, watch, sleep mode, and system", "Interfaz, reloj, modo sueño y sistema";
+    ArpaAudioControlsCaption => "AUDIO CONTROLS", "CONTROLES DE AUDIO";
+    ArpaOptionsCaption => "SETTINGS", "OPCIONES";
+    ArpaPresetCustomSub => "Custom", "Personalizado";
+    WatchMicShort => "Mic", "Micro";
+    WatchTelemetry => "Telemetry", "Rendimiento";
+    WatchScreenOn => "On", "Activa";
+    WatchScreenOff => "Off", "Apagada";
+    WatchKeysShown => "Shown", "Visible";
+    WatchKeysHidden => "Hidden", "Oculto";
+    WatchMicMuted => "Muted", "Silenciado";
+    WatchStateActive => "On", "Activo";
+    WatchKeysShort => "Keys", "Teclas";
+    KeyboardFullLayout => "Full (F1–F12)", "F1–F12";
+    KeyboardSpace => "Space", "Espacio";
+    NotificationFallbackTitle => "Notification", "Notificación";
     NoMediaPlayingSub => "Play media on your PC", "Abre música en tu PC";
 }
 

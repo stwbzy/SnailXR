@@ -76,20 +76,15 @@ fn fitted(
 }
 
 fn section_subtitle(section: Section, language: Language) -> &'static str {
-    match (section, language) {
-        (Section::Pc, Language::Spanish) => "PCs, conexión en vivo y latencia",
-        (Section::Pc, Language::English) => "PCs, live link, and latency",
-        (Section::Image, Language::Spanish) => "Calidad, transmisión y mezcla del entorno",
-        (Section::Image, Language::English) => "Quality, streaming, and room mix",
-        (Section::Desktop, Language::Spanish) => "Monitor virtual, distancia y pantalla curva",
-        (Section::Desktop, Language::English) => "Virtual monitor, distance, and curve",
-        (Section::Audio, Language::Spanish) => "Volumen en el visor y micrófono",
-        (Section::Audio, Language::English) => "Headset volume and microphone",
-        (Section::Tracking, Language::Spanish) => "Seguimiento corporal, proporciones y SlimeVR",
-        (Section::Tracking, Language::English) => "Body tracking, proportions, and SlimeVR",
-        (Section::Settings, Language::Spanish) => "Interfaz, reloj, modo sueño y sistema",
-        (Section::Settings, Language::English) => "Interface, watch, sleep mode, and system",
+    match section {
+        Section::Pc => TextId::ArpaSectionPcSub,
+        Section::Image => TextId::ArpaSectionImageSub,
+        Section::Desktop => TextId::ArpaSectionDesktopSub,
+        Section::Audio => TextId::ArpaSectionAudioSub,
+        Section::Tracking => TextId::ArpaSectionTrackingSub,
+        Section::Settings => TextId::ArpaSectionSettingsSub,
     }
+    .text(language)
 }
 
 /// Neutral dark skin passed to `pages::draw` and `alarm::draw` so takeover
@@ -402,12 +397,11 @@ fn draw_header(ui: &mut Ui<'_>, scene: &Scene) {
                 canvas.set_clip(prev_clip);
             }
         } else {
-            let caption = match (scene.section, scene.language) {
-                (Section::Audio, Language::Spanish) => "CONTROLES DE AUDIO",
-                (Section::Audio, Language::English) => "AUDIO CONTROLS",
-                (_, Language::Spanish) => "OPCIONES",
-                (_, Language::English) => "SETTINGS",
-            };
+            let caption = match scene.section {
+                Section::Audio => TextId::ArpaAudioControlsCaption,
+                _ => TextId::ArpaOptionsCaption,
+            }
+            .text(scene.language);
             fonts.draw_in(
                 canvas,
                 bold(13.5, vision::INK_3).tracked(0.08),
@@ -475,10 +469,8 @@ fn draw_quality_cards(
         let sub_col = if usable { vision::INK_2 } else { vision::INK_3 };
         let sub = if let Some(preset) = PRESETS.get(option) {
             format!("{} × {}", preset.eye_width, preset.eye_height)
-        } else if language == Language::Spanish {
-            "Personalizado".to_owned()
         } else {
-            "Custom".to_owned()
+            TextId::ArpaPresetCustomSub.text(language).to_owned()
         };
         fitted(
             canvas,
@@ -522,10 +514,8 @@ fn draw_quality_cards(
             }
             let sub = if let Some(preset) = PRESETS.get(option) {
                 format!("{} × {}", preset.eye_width, preset.eye_height)
-            } else if language == Language::Spanish {
-                "Personalizado".to_owned()
             } else {
-                "Custom".to_owned()
+                TextId::ArpaPresetCustomSub.text(language).to_owned()
             };
             fitted(
                 canvas,

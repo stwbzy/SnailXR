@@ -1,152 +1,94 @@
-# Tracking: FBT estimado y trackers físicos (SlimeVR) desde el visor
+# Tracking: estimated FBT and physical trackers (SlimeVR) from the headset
 
-Guía de uso de **Tracking** en el menú del visor (plan `docs/plans/TRACKING_BUBBLE_PLAN.md`, protocolo v0.17
-`TRACKING_V1`). Por defecto no hay trackers de cuerpo: los activas tú.
+*[Español](TRACKING.es.md)*
 
-## Abrirlo
+Guide to **Tracking** in the headset menu (protocol v0.17, `TRACKING_V1`). Body trackers are off by default until you enable them.
 
-Abre el menú (mantén el joystick derecho) y pulsa **Tracking** en la columna. Las páginas de arriba cambian con la
-fuente: Fuente, Ajustar (o Resets con SlimeVR) y las medidas del cuerpo.
+## Opening it
 
-Si el PC tiene un `snail-server` anterior a v0.17, las filas salen apagadas y lo dicen.
+Open the menu (hold the right thumbstick) and select **Tracking** in the sidebar. The pages at the top adapt to the active source: Source, Set up (or Resets with SlimeVR), and the body proportions pages.
 
-## Fuente de los trackers
+If the PC runs a `snail-server` older than v0.17, these rows appear disabled and explain why.
 
-En la primera fila eliges **quién da los trackers al juego**:
+## Tracker source
 
-- **Apagado:** el juego no recibe trackers de cuerpo.
-- **Estimado:** SnailXR calcula cadera, pies, rodillas, pecho y codos con el casco y los mandos
-  (ver «FBT estimado»).
-- **SlimeVR:** los trackers físicos que SlimeVR ya conectó a SnailXR (PR #109).
+The first row selects **which source provides trackers to the game**:
 
-Solo la fuente elegida escribe los trackers, así que el estimado y SlimeVR no se pisan. Al
-cambiar de fuente, el juego pierde los trackers anteriores un instante y recibe los nuevos sin
-reiniciarse.
+- **Off:** the game receives no body trackers.
+- **Estimated:** SnailXR estimates hip, feet, knees, chest, and elbows from the headset and controllers (see "Estimated FBT").
+- **SlimeVR:** physical trackers that SlimeVR has already connected to SnailXR.
 
-**Pasar a SlimeVR** (activado por defecto): si aparecen trackers físicos y la
-fuente es Apagado o Estimado, cambia sola a **SlimeVR** y lo avisa. Nunca activa el estimado por
-su cuenta: si los trackers físicos se apagan, se queda en SlimeVR sin trackers. Si eliges otra
-fuente a mano con los trackers puestos, se respeta hasta que se desconecten y vuelvan.
+Only the selected source writes tracker poses, so estimated tracking and SlimeVR never overwrite each other. When you switch sources, the game briefly loses the previous trackers and picks up the new ones without restarting.
 
-**Ya no hace falta `--fbt`.** Lo que cambias aquí se guarda solo, 2 s después, en
-`~/.config/snailxr/tracking.conf` (junto a `server.conf`) y se carga al arrancar. `--fbt 3|6|8`
-sigue funcionando y tiene prioridad sobre el archivo.
+**Switch to SlimeVR** (enabled by default): when physical trackers appear while the source is Off or Estimated, SnailXR switches automatically to **SlimeVR** and shows a notice. It never turns estimated tracking on by itself: if the physical trackers turn off, it stays on SlimeVR with no trackers. If you manually choose another source while physical trackers are active, your choice is kept until they disconnect and reconnect.
 
-## FBT estimado
+**`--fbt` is no longer required.** Changes made here are saved automatically after 2 s to `~/.config/snailxr/tracking.conf` (next to `server.conf`) and loaded at startup. `--fbt 3|6|8` still works and takes precedence over the file.
 
-- **Trackers:** 3 (cadera y pies), 6 (más rodillas y pecho) u 8 (más codos).
-- **Calibrar:** cuenta atrás de 3 s para ponerte recto, mirar al frente y dejar caer los brazos.
-  También vale el gesto de mantener los dos gatillos y los dos grips 3 s.
-- **Fijar suelo:** con un mando apoyado en el suelo.
-- **Recolocar pies:** vuelve a poner los pies bajo el cuerpo.
-- **Altura** (auto = la de la calibración), **Suavizado**, **Longitud de paso** y **Sentado**
-  (auto, siempre, nunca).
+## Estimated FBT
 
-### Calibrar el avatar en VRChat (T-pose automática)
+- **Trackers:** 3 (hip and feet), 6 (plus knees and chest), or 8 (plus elbows).
+- **Calibrate:** 3-second countdown so you can stand straight, look ahead, and let your arms hang. You can also hold both triggers and both grips for 3 s.
+- **Set floor:** rest a controller on the floor.
+- **Reset feet:** places the feet back under your body.
+- **Height** (auto = measured during calibration), **Smoothing**, **Step length**, and **Sitting** (auto, always, never).
 
-Con la fuente en **Estimado**, pulsa **Calibrate FBT** en VRChat y mira al frente. No hace falta
-ponerse en T ni apretar los gatillos (pensado para que valga también sentado; falta probarlo en
-el visor):
+### Calibrating the avatar in VRChat (automatic T-pose)
 
-1. El servidor ve en el log de VRChat que el avatar está esperando la calibración (vibración corta).
-2. Durante 1–2 s los trackers hacen una T-pose genérica, con tus proporciones, colgada del casco,
-   igual que el avatar. El casco y la posición de los mandos no se tocan.
-3. El servidor aprieta los dos gatillos por ti. Cuando VRChat confirma, los trackers vuelven al
-   estimado (dos vibraciones).
+With the source set to **Estimated**, press **Calibrate FBT** in VRChat and look straight ahead. You do not need to hold a T-pose or pull the triggers (designed to work seated as well; headset testing pending):
 
-Si VRChat no responde a tres intentos hay una vibración larga: los gatillos vuelven a ser tuyos y
-puedes calibrar a mano como siempre. Con **SlimeVR** o **Apagado** no hace nada, ni lee el log.
+1. The server detects in VRChat's log that the avatar is waiting for calibration (short haptic pulse).
+2. For 1–2 s the trackers hold a generic T-pose with your proportions, anchored under the headset to match the avatar. Headset and controller positions are left untouched.
+3. The server presses both triggers for you. Once VRChat confirms calibration, the trackers switch back to estimated tracking (two haptic pulses).
 
-- VRChat debe escribir su log (lo hace salvo que se desactive en sus ajustes). No hacen falta ni
-  OSC, ni «IK Debug Logging», ni «One Handed Calibration».
-- Si cambiaste en SteamVR el botón que confirma la calibración, confírmala a mano.
-- `SNAILXR_VRC_AUTO_TPOSE=0` lo desactiva. `SNAILXR_VRC_LOG_DIR` indica la carpeta de
-  `output_log_*.txt` si VRChat no está en una biblioteca de Steam normal.
-- Esto calibra el **avatar**. Tu altura y el suelo siguen siendo los de «Calibrar» de la burbuja.
+If VRChat does not confirm after three attempts, you feel a long haptic pulse: trigger control returns to you and you can calibrate manually as usual. With **SlimeVR** or **Off**, this feature does nothing and does not read the log.
 
-**Por qué el log y no OSC.** Standable activa dos ajustes de VRChat, «IK Debug Logging» y «One
-Handed Calibration» (según el port a WiVRn, por OSC), y lee el log. El OSC público de VRChat no
-avisa de la calibración, y `TrackingType` no cambia durante ella (lo midió VR Motion Recorder). Aquí sobran los dos ajustes: las
-líneas que usamos salen siempre, y SnailXR controla los dos gatillos. La detección (mismo avatar
-recargado, IK de cuerpo completo y sin medida inmediata) está explicada en
-`apps/snail-server/src/vrchat_log.rs`; con cinco logs reales encontró las 9 calibraciones de 27
-cargas de avatar con cuerpo completo, sin falsos positivos.
+- VRChat must write its log file (enabled unless turned off in VRChat's settings). Neither OSC, nor "IK Debug Logging", nor "One Handed Calibration" are required.
+- If you rebound the SteamVR button that confirms calibration, confirm it manually.
+- `SNAILXR_VRC_AUTO_TPOSE=0` disables it. `SNAILXR_VRC_LOG_DIR` overrides the directory containing `output_log_*.txt` if VRChat is outside a standard Steam library.
+- This calibrates the **avatar**. Your height and floor level still come from **Calibrate** in the menu.
+
+**Why the log instead of OSC.** Standable enables two VRChat settings ("IK Debug Logging" and "One Handed Calibration", per the WiVRn port over OSC) and reads the log. VRChat's public OSC does not announce calibration, and `TrackingType` does not change during it (measured by VR Motion Recorder). Neither setting is needed here: the log lines we match are always written, and SnailXR controls both triggers. The detection logic (same avatar reloaded, full-body IK, and no immediate measurement) is documented in `apps/snail-server/src/vrchat_log.rs`; across five real logs it matched all 9 calibrations out of 27 full-body avatar loads with zero false positives.
 
 ## SlimeVR
 
-SnailXR habla con SlimeVR por dos vías:
+SnailXR communicates with SlimeVR over two channels:
 
-1. **Poses** (socket `SlimeVRDriver`, PR #109): casco y mandos van a SlimeVR y sus trackers
-   vuelven al juego. Basta con tener SlimeVR Server en marcha.
-2. **Control** (puerto de la interfaz de SlimeVR, `ws://127.0.0.1:21110`, protocolo SolarXR):
-   lista de trackers, resets, pausa y proporciones. Necesita la ventana/servidor de SlimeVR
-   abierto.
+1. **Poses** (`SlimeVRDriver` socket): headset and controller poses go to SlimeVR, and its trackers come back to the game. Running SlimeVR Server is enough.
+2. **Control** (SlimeVR UI port, `ws://127.0.0.1:21110`, SolarXR protocol): tracker list, resets, pause, and proportions. Requires the SlimeVR window/server to be open.
 
-La fila **Trackers** dice el estado: «Los trackers funcionan. Los resets necesitan la
-ventana de SlimeVR abierta» (solo poses), «No se encuentra SlimeVR Server» o «desactivado en este
-PC».
+The **Trackers** row reports the link state: "Trackers work. Resets need SlimeVR's window open." (poses only), "SlimeVR Server not found on the PC.", or "SlimeVR is switched off on this PC."
 
-- **Trackers:** cuántos ve SlimeVR. Al apuntar a la fila, el pie del menú enseña dónde está cada uno
-  y su batería, con un `!` en los que han perdido la señal.
-- **Resets:** **Yaw** (rápido, solo orientación), **Completo** (recto, mirando al frente) y
-  **Montaje** (postura de esquí, aprende cómo están atados). **Retardo** de 0, 3 o 5 s para tener
-  tiempo de ponerte en postura.
-- **Pausar tracking:** congela el esqueleto de SlimeVR.
+- **Trackers:** how many trackers SlimeVR sees. Pointing at the row shows each tracker's placement and battery in the menu footer, with a `!` on trackers that lost signal.
+- **Resets:** **Yaw** (quick, orientation only), **Full** (stand straight, look ahead), and **Mounting** (skiing stance, learns strap orientation). **Delay** of 0, 3, or 5 s gives you time to get into pose.
+- **Pause tracking:** freezes the SlimeVR skeleton.
 
-Variables de entorno en el PC: `SNAILXR_SLIMEVR=0` apaga el puente de poses,
-`SNAILXR_SOLARXR=0` apaga solo el control y `SNAILXR_SOLARXR_PORT` cambia el puerto.
+PC environment variables: `SNAILXR_SLIMEVR=0` disables the pose bridge, `SNAILXR_SOLARXR=0` disables only the control channel, and `SNAILXR_SOLARXR_PORT` overrides the port.
 
-## Standable (v3.1+ en Linux)
+## Standable (v3.1+ on Linux)
 
-Con la rama `open-beta` de Standable en Steam (que incluye `bin/linux64/driver_standable.so`),
-al elegir **Standable** como fuente (`tracking standable`), `snail-server` lanza bajo demanda el
-host nativo `snail-standable-host` para cargar el driver de Standable sin SteamVR, alimentarle
-casco y mandos y recoger sus hasta 8 trackers virtuales hacia `snail-vrclient`.
+With Standable's `open-beta` branch on Steam (which ships `bin/linux64/driver_standable.so`), selecting **Standable** as the source (`tracking standable`) makes `snail-server` spawn the native `snail-standable-host` on demand to load the Standable driver without SteamVR, feed it headset and controller poses, and forward up to 8 virtual trackers to `snail-vrclient`.
 
-- **UI de Standable:** abre Standable normal con Steam; se conecta por TCP local (`127.0.0.1`) al
-  driver cargado por `snail-standable-host`. Además `openvr/bin/vrpathreg.sh` responde al registro de
-  drivers (`standable_setup`) y `snail-vrclient` expone `IVRChaperoneSetup_006/007`.
-- **Puertos:** el driver usa el puerto TCP fijo `39741` y la ventana de Standable el `39742`. Caen en
-  el rango efímero de Linux, así que otro programa (p. ej. Steam) puede quedarse con uno al azar. Si
-  el `39741` está ocupado, `snail-server` dice en el log quién lo tiene y espera a que se libere.
-  `install.sh --with-standable-ports` los reserva para que no ocurra; `snailxr-doctor` lo comprueba.
-- **Variables de entorno:** `SNAILXR_STANDABLE=0` desactiva el puente, `SNAILXR_STANDABLE_DIR`
-  fuerza la carpeta de instalación de Standable y `SNAILXR_STANDABLE_HOST` apunta a un binario
-  `snail-standable-host` concreto.
+- **Standable UI:** launch Standable normally from Steam; it connects over local TCP (`127.0.0.1`) to the driver hosted by `snail-standable-host`. `openvr/bin/vrpathreg.sh` handles driver registration (`standable_setup`), and `snail-vrclient` exposes `IVRChaperoneSetup_006/007`.
+- **Ports:** the driver uses fixed TCP port `39741` and the Standable UI uses `39742`. Both fall inside Linux's ephemeral port range, so another program (such as Steam) may grab one at random. If `39741` is already taken, `snail-server` logs which process holds it and waits until it becomes free. `install.sh --with-standable-ports` reserves them to prevent conflicts; `snailxr-doctor` checks this setting.
+- **Environment variables:** `SNAILXR_STANDABLE=0` disables the bridge, `SNAILXR_STANDABLE_DIR` overrides Standable's install directory, and `SNAILXR_STANDABLE_HOST` points to a specific `snail-standable-host` binary.
 
-## Proporciones
+## Proportions
 
-Páginas **Torso**, **Piernas** y **Brazos** y, en SlimeVR, **Offsets** y **Manos**. Cada medida se
-arrastra o sube y baja 0,5 cm con `−` y `+`; mantener pulsado repite. Se envía al soltar.
-**Todas las medidas · Restablecer** vuelve a los valores por defecto.
+Pages: **Torso**, **Legs**, and **Arms**, plus **Offsets** and **Hands** with SlimeVR. Each measurement can be dragged or nudged by 0.5 cm with `−` and `+`; holding repeats. Values are sent on release. **Body proportions · Reset all** restores defaults.
 
-- **Estimado:** las medidas salen de la altura; las que cambias a mano dejan de marcar «auto». La
-  cabeza (altura de los ojos) y el suelo fijan la cadena vertical: las piernas dan la altura de la
-  cadera y la **columna** toma lo que queda, por eso no se edita. Si una combinación no cabe en tu
-  altura (piernas demasiado largas), el PC la rechaza. Se guardan en `tracking.conf`
-  (`body_proportions=upper_leg:470,...`).
-- **SlimeVR:** las guarda **SlimeVR**. El visor las lee y las cambia, y la ventana de SlimeVR
-  muestra lo mismo. Si las cambias en la ventana, el visor se actualiza solo.
+- **Estimated:** measurements are derived from height; any value you edit manually stops showing "auto". Head (eye height) and floor define the vertical chain: the legs determine hip height and the **spine** takes the remainder, which is why it is read-only. If a combination cannot fit within your height (for example, legs that are too long), the PC rejects it. Values are stored in `tracking.conf` (`body_proportions=upper_leg:470,...`).
+- **SlimeVR:** stored by **SlimeVR**. The headset reads and updates them, and the SlimeVR window shows the same values. Changes made in the SlimeVR window sync back to the headset automatically.
 
-## Consola del servidor
+## Server console
 
 - `tracking off|estimated|slimevr|standable`
-- `fbt off|3|6|8` (el ajuste antiguo: un número activa el estimado)
+- `fbt off|3|6|8` (legacy setting: a number enables estimated tracking)
 - `set body_auto_real off`
 - `body calibrate|floor|reset|status`
-- `save` escribe `server.conf` y `tracking.conf`
+- `save` writes `server.conf` and `tracking.conf`
 
-## Compatibilidad
+## Compatibility
 
-- Visor v0.16 (solo `BODY_V1`) con este PC: la pestaña **Ajustes › Cuerpo** sigue funcionando y
-  activa o apaga el estimado con el ajuste 24.
-- Visor v0.17 con un PC anterior: no aparece la gota Tracking.
-- SolarXR: implementado sin dependencias nuevas (WebSocket y FlatBuffers mínimos). Los índices de
-  campos se verificaron contra el código generado de `SlimeVR/SolarXR-Protocol` (rev `00c38a6`):
-  su verificador acepta nuestros mensajes y leemos bien los suyos. Si una versión de SlimeVR no
-  responde a algo, el panel dice «Esta versión de SlimeVR no lo permite» en lugar de colgarse.
-  La versión de SlimeVR con la que se probó en hardware se anotará aquí.
-
-## Pruebas en hardware pendientes
-
-Lista en `docs/plans/TRACKING_BUBBLE_PLAN.md`, sección «Checklist en hardware (TRK-8)».
+- v0.16 headset (`BODY_V1` only) with this PC: **Settings › Body** still works and toggles estimated tracking via setting 24.
+- v0.17 headset with an older PC: the Tracking section does not appear.
+- SolarXR: implemented with no extra dependencies (minimal WebSocket and FlatBuffers). Field indices were verified against the generated code in `SlimeVR/SolarXR-Protocol` (rev `00c38a6`): its verifier accepts our messages and we parse its responses cleanly. If a SlimeVR version does not answer a request, the panel shows "This SlimeVR version does not support that." instead of hanging.

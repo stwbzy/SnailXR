@@ -92,11 +92,15 @@ pub fn android_main(app: AndroidApp) {
     }));
 
     let settings_directory = app.internal_data_path();
+    let system_locale = std::env::var("SNAILXR_LOCALE").ok();
+    let fallback_language = system_locale
+        .as_deref()
+        .map_or_else(settings::Language::default, settings::language_from_locale);
     // Pairings live with the settings, even when those are not saved back.
     let pairing = pairing::PairingHandle::new(settings_directory.clone());
     let loaded = settings_directory
         .as_deref()
-        .map(settings::load_settings)
+        .map(|dir| settings::load_settings_with_locale(dir, system_locale.as_deref()))
         .transpose();
     // The menu saves preferences only over a clean settings file of a version
     // we understand, and not over a legacy lab override (where saving would
@@ -125,8 +129,20 @@ pub fn android_main(app: AndroidApp) {
             );
             (loaded.parsed.settings, None)
         }
-        Ok(None) => (settings::QuestSettings::default(), None),
-        Err(error) => (settings::QuestSettings::default(), Some(error.to_string())),
+        Ok(None) => (
+            settings::QuestSettings {
+                language: fallback_language,
+                ..settings::QuestSettings::default()
+            },
+            None,
+        ),
+        Err(error) => (
+            settings::QuestSettings {
+                language: fallback_language,
+                ..settings::QuestSettings::default()
+            },
+            Some(error.to_string()),
+        ),
     };
     if let Some(error) = &settings_rejected {
         log::error!(

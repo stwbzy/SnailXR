@@ -7,7 +7,7 @@
 
 use snail_ui::vision::{self, KeyVisual};
 use snail_ui::{
-    draw_icon, Align, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
+    draw_icon, Align, Canvas, Color, Fonts, Icon, Point, Rect, TextId, TextStyle, Weight,
 };
 
 use super::keyboard::{
@@ -116,12 +116,12 @@ pub(crate) fn paint_top_button(
             KeyboardLayout::Es => "ES",
             KeyboardLayout::Latam => "LATAM",
         },
-        KeyboardTopAction::ToggleCompact => match (state.language, state.full_layout) {
-            (Language::Spanish, false) => "F1–F12",
-            (Language::Spanish, true) => "Compacto",
-            (Language::English, false) => "Full (F1–F12)",
-            (Language::English, true) => "Compact",
-        },
+        KeyboardTopAction::ToggleCompact => if state.full_layout {
+            TextId::WatchLayoutCompact
+        } else {
+            TextId::KeyboardFullLayout
+        }
+        .text(state.language),
         KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
         KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
         KeyboardTopAction::Hide => unreachable!(),
@@ -252,10 +252,7 @@ pub(crate) fn paint_key(
 
     let is_fn_key = matches!(spec.kind, KeyKind::Normal(c) if (KEY_F1..=KEY_F12).contains(&c));
     let label = match spec.kind {
-        KeyKind::Normal(KEY_SPACE) => match state.language {
-            Language::Spanish => "Espacio",
-            Language::English => "Space",
-        },
+        KeyKind::Normal(KEY_SPACE) => TextId::KeyboardSpace.text(state.language),
         _ => {
             let raw = localized_labels(spec, state.layout, shift_active, letters_upper, altgr);
             match raw {

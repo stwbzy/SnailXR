@@ -1042,11 +1042,11 @@ impl RowId {
             Self::MorePcs => {
                 view.control = action(tr(T::ArpaMorePcs));
                 let mut texts = name(T::OtherPcs, T::ArpaSearchingSub, T::ArpaMorePcsHelp);
-                let unit = match language {
-                    Language::Spanish => " PCs",
-                    Language::English => " PC",
-                };
-                texts.1 = model.connect.servers.len().to_string() + unit;
+                texts.1 = format!(
+                    "{} {}",
+                    model.connect.servers.len(),
+                    tr(T::ArpaPcUnitPlural)
+                );
                 texts
             }
             Self::Session => {
@@ -2008,23 +2008,11 @@ impl RowId {
                     allowed: 0b11,
                 };
                 let ms = model.glass_blur_gpu_us as f32 / 1000.0;
-                let sub = match (model.glass_blur, model.glass_blur_gpu_us > 0, language) {
-                    (false, _, Language::Spanish) => "Sin desenfoque · 0.00 ms GPU".to_owned(),
-                    (false, _, Language::English) => "No blur · 0.00 ms GPU".to_owned(),
-                    (true, false, Language::Spanish) if !model.glass_blur_live => {
-                        "Sin imagen detrás · fondo sólido".to_owned()
-                    }
-                    (true, false, Language::English) if !model.glass_blur_live => {
-                        "Nothing behind · solid backdrop".to_owned()
-                    }
-                    (true, true, Language::Spanish) => {
-                        format!("Desenfoque en vivo · {ms:.2} ms GPU")
-                    }
-                    (true, true, Language::English) => format!("Live GPU blur · {ms:.2} ms GPU"),
-                    (true, false, Language::Spanish) => {
-                        "Desenfoque activo · 0.00 ms GPU".to_owned()
-                    }
-                    (true, false, Language::English) => "Blur active · 0.00 ms GPU".to_owned(),
+                let sub = match (model.glass_blur, model.glass_blur_gpu_us > 0) {
+                    (false, _) => tr(T::ArpaGlassBlurSubOff),
+                    (true, false) if !model.glass_blur_live => tr(T::ArpaGlassBlurSubSolid),
+                    (true, true) => format!("{} · {ms:.2} ms GPU", tr(T::ArpaGlassBlurSubLive)),
+                    (true, false) => tr(T::ArpaGlassBlurSubActive),
                 };
                 (tr(T::ArpaGlassBlur), sub, tr(T::ArpaGlassBlurHelp))
             }
