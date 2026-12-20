@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Protocol: `v0.25`.
+## [0.2.0] - 2026-12-20
+
+Protocol: `v0.25` (up from `v0.22` in `0.1.1`) · Android: `versionCode 45` (up from `44`, `io.github.stwbzy.snailxr`).
+
+### Highlights vs. 0.1.1
+
+- **Video & streaming (`v0.22 → v0.25`)**: NVENC hardware AV1 encoding alongside VA-API, optional 10-bit P010 HEVC/AV1 Main10 pipeline (`SNAILXR_10BIT=1` with automatic 8-bit NV12 fallback), simultaneous HSAA + Foveated Encoding, AV1 for the in-VR desktop layer, and elimination of the flat-opaque flash when opening the in-VR screen.
+- **UI & telemetry**: visionOS dark spatial redesign across Quest and SnailXR Server, 1/8-seed glass blur optimization, Virtual-Desktop-style per-stage latency overlay (render/encode/network/decode + battery), dark-visible depth-sensor wireframe room view, and a single system-tray Control panel (with native Plasma and Hyprland placement).
+- **Tracking & runtimes**: Meta XR FBT-E full-body tracking (`META_BODY_V1`) with supervisor recovery and Arpa UI, plus the initial native OpenXR runtime vertical slice (`RFC-0011`).
+- **Linux desktop & packaging**: automatic PipeWire / `xdg-desktop-portal` capture fallback (no `CAP_SYS_ADMIN` required), hybrid-GPU DRM render-node auto-discovery, pure-shell `vrpathreg.sh` (no Python), one-click USB connect in SnailXR Hub, Zink OpenGL launch helper, AppImage differential updates (`.zsync`), and SLSA build provenance attestations.
 
 ### Added
 
@@ -16,40 +25,30 @@ Protocol: `v0.25`.
 - **PipeWire / `xdg-desktop-portal` desktop capture fallback**: automatically falls back to portal ScreenCast + PipeWire (DMA-BUF/SHM via runtime `dlopen`, zero new crate dependencies) when `snail-capture` lacks `CAP_SYS_ADMIN` or `capture.sock` is unavailable, adds `--group` hardening to `tools/install_capture_helper.sh`, and surfaces `capture_method` in `ctl status --json` and SnailXR Hub.
 - **Native OpenXR runtime vertical slice** (`RFC-0011`): implements session, swapchain, actions, spaces, and frame IPC bridge in `crates/snail-openxr-provider` with `tools/build_openxr_runtime.sh` and socket e2e tests.
 - **HSAA + Foveated Encoding and Desktop Layer AV1**: maps HSAA linear motion seeds into foveated space in `ssw_motion.comp` so HSAA and foveated encoding run simultaneously, and enables AV1 across `DesktopLayerStream`, `LayerEncoder`, and Quest `layer_decoder` (preferring `c2.qti.av1.decoder.low_latency`).
-- **GitHub Pages website and technical deep-dives**: adds static `site/` (landing, compatibility matrix, guide, 3 technical articles) and `.github/workflows/pages.yml`.
-- **OpenGL/Zink diagnostics, AppImage `.zsync` / AppStream, Vulkan Video RFC & dev↔public sync**: adds Zink launch wrapper (`tools/dist/snailxr-zink`) and `docs/OPENGL_ZINK.md`, AppStream metainfo and `.zsync` update metadata in `appimage.sh` and `release.yml`, `docs/rfcs/RFC-0012-vulkan-video-encode.md`, `docs/DEV_PUBLIC_SYNC.md`, and Meta Body Height UI parity.
-- **Supply-chain & CI hardening**: adds `.github/dependabot.yml`, `deny.toml` (`cargo-deny` job), OBS plugin CI build + glibc check, `test_packaging.sh`, Android `lintDebug`, GitHub release build provenance attestations (`environment: release`), expanded `check-notices.sh`, and nightly Mesa Lavapipe GPU compute smoke workflow (`.github/workflows/gpu-lavapipe.yml`).
-
-### Changed
-
-- **Installer & doctor hygiene**: replaces Python dependency in `vrpathreg.sh` with pure shell, adds systemd/runtime conflict detection, `ldd`/glibc verification on helper binaries, `setcap` pre-checks, Standable port deduplication, and a one-click USB connect button in SnailXR Hub.
-- **Modularization & `unsafe_code` scoping**: splits `frame_host/policy.rs`, `dmabuf/padding.rs`, and host-testable `android_math.rs`, removes production `.unwrap()` calls in `snail-server`, and tightens `unsafe_code = "deny"` at crate level across 7 crates (`snail-audio`, `snail-transport`, `snail-local-ipc`, `snail-spout-obs`, `snail-openxr-client`, `snail-gpu`, `snail-quest`) with `#[allow(unsafe_code)]` scoped strictly to FFI modules.
-
-## [0.2.0] - 2026-12-20
-
-Protocol: `v0.23` · Android: `versionCode 45` (`io.github.stwbzy.snailxr`).
-
-### Added
-
 - **Meta XR FBT-E body tracking** (`META_BODY_V1`, protocol `v0.23`): integrates `XR_FB_body_tracking`, `XR_META_body_tracking_full_body`, `XR_META_body_tracking_fidelity`, and `XR_META_body_tracking_calibration`, with a per-tracker supervisor (`snail-body::supervisor`) featuring pose hold, smooth recovery, and skeleton/floor validation, head-anchored system-menu fallback (`anchor`/`guess`), calm hold, configurable leg lock (setting 47), and Quest Arpa Tracking UI (`160abbe`).
 - **Dark-visible wireframe room view** from the Quest depth sensor: renders straight edges along walls, floor, ceiling, and foreground outlines over see-through black cells with adjustable strength and near-only range. All depth data stays on the headset, and the sensor permission is requested the first time the mode is enabled (`c7fe563`).
-- **System tray icon and Control panel** for SnailXR Server: lives in the system tray and opens a single solid light/dark panel beside the Plasma panel, replacing the separate Rocío, Perla, and Vision windows and bringing the existing panel forward when relaunched (`f07584f`).
+- **System tray icon and Control panel** for SnailXR Server: lives in the system tray and opens a single solid light/dark panel beside the Plasma panel or under the Hyprland bar, replacing the separate Rocío, Perla, and Vision windows and bringing the existing panel forward when relaunched (`f07584f`).
 - **Standable TCP port handling**: checks port `39741` before starting Standable's host, adds `--with-standable-ports` to `install.sh` to reserve ports `39741–39742`, and reports conflicts or missing reservations in `snailxr-doctor` (`16096a4`).
 - **Optional `SNAILXR_OPEN_TRACE` timeline** in `snail-server` for diagnosing in-VR desktop screen opening latency (`63009ea`).
 - **Hybrid-GPU DRM render-node discovery**: automatically maps the selected Vulkan GPU to its `/dev/dri/renderD*` device on multi-GPU Linux laptops, with a `--render-node` override and `snailxr-doctor` reporting.
 - **Firewalld and UFW diagnostics**: adds `firewalld` active-zone and rich-rule detection and hardens UFW rule parsing in `snail-hub-core` and `snailxr-doctor`.
 - **Unified EN/ES localization**: provides English `docs/TRACKING.md` and `docs/STREAMERS.md` alongside Spanish `.es.md` editions, migrates remaining inline Quest UI strings to `TextId`, detects the Android locale on Quest first launch, and localizes the OBS plugin via `obs_get_locale()`.
-- **CI and packaging automation**: adds Rust CI caching, path-based change detection, a Standable C++ compile check, automated Markdown link checking, and changelog-based release notes.
+- **GitHub Pages website and technical deep-dives**: adds static `site/` with product-page layout (headset scroll, highlights gallery, detail tiles, compatibility matrix, guide, and 3 technical articles) and `.github/workflows/pages.yml` (`df8d087`, `3c12f16`, `d2543fe`).
+- **OpenGL/Zink diagnostics, AppImage `.zsync` / AppStream, Vulkan Video RFC & dev↔public sync**: adds Zink launch wrapper (`tools/dist/snailxr-zink`) and `docs/OPENGL_ZINK.md`, AppStream metainfo and `.zsync` update metadata in `appimage.sh` and `release.yml`, `docs/rfcs/RFC-0012-vulkan-video-encode.md`, `docs/DEV_PUBLIC_SYNC.md`, and Meta Body Height UI parity.
+- **Supply-chain, CI & packaging hardening**: adds Rust CI caching, path-based change detection, Standable C++ compile check, Markdown link checking, changelog-based release notes, `.github/dependabot.yml`, `deny.toml` (`cargo-deny` job), OBS plugin CI build + glibc check, `test_packaging.sh`, Android `lintDebug`, GitHub release build provenance attestations (`environment: release`), expanded `check-notices.sh`, and nightly Mesa Lavapipe GPU compute smoke workflow (`.github/workflows/gpu-lavapipe.yml`).
 
 ### Changed
 
 - **visionOS dark spatial UI redesign** across the Quest headset menu and SnailXR Server (`160abbe`).
 - **Glass blur optimization** on Quest and `snail-ui`: uses 1/8 seed downsampling, quad atlas batching, a solid fallback, and dithered gradients to reduce GPU cost (`16a8faf`).
-- **Documentation and packaging sync**: updates `README.md`, `apps/snailxr-hub/README.md`, `apps/snail-server/README.md`, and protocol `v0.23` documentation; sanitizes internal references; repairs broken Markdown links; and updates AUR `PKGBUILD` and `.SRCINFO`.
+- **Installer & doctor hygiene**: replaces Python dependency in `vrpathreg.sh` with pure shell, adds systemd/runtime conflict detection, `ldd`/glibc verification on helper binaries, `setcap` pre-checks, Standable port deduplication, and a one-click USB connect button in SnailXR Hub.
+- **Modularization & `unsafe_code` scoping**: splits `frame_host/policy.rs`, `dmabuf/padding.rs`, and host-testable `android_math.rs`, removes production `.unwrap()` calls in `snail-server`, and tightens `unsafe_code = "deny"` at crate level across 7 crates (`snail-audio`, `snail-transport`, `snail-local-ipc`, `snail-spout-obs`, `snail-openxr-client`, `snail-gpu`, `snail-quest`) with `#[allow(unsafe_code)]` scoped strictly to FFI modules.
+- **Documentation and packaging sync**: updates `README.md`, `apps/snailxr-hub/README.md`, `apps/snail-server/README.md`, and protocol documentation; sanitizes internal references; repairs broken Markdown links; and updates AUR `PKGBUILD` and `.SRCINFO`.
 - **Dependencies and notices**: adds `ksni`, `zbus`, and `wayland-protocols-plasma` for the tray icon and Control panel, and updates `THIRD_PARTY_NOTICES.md` with new crates, Unicode License v3, and Inter font notices (`f07584f`).
 
 ### Fixed
 
+- **Hyprland Control panel border and placement**: removes the transparent window frame on Hyprland (preventing Hyprland from blurring the entire rectangle as a frosted block in the center) and positions the panel at the top right directly under the bar using `hyprctl monitors` reserved areas (`51364ab`).
 - **In-VR desktop opening flash**: keeps the desktop layer encoder, surface, and decoder ready while hidden (capturing, encoding, and sending nothing) so opening the screen no longer flashes a flat opaque desktop before switching to the native layer, displaying only frames captured after opening (`a6fe77f`).
 - **Standable port `39741` conflict**: reports once which program holds TCP port `39741` when unavailable and starts Standable's host automatically when the port is free (`16096a4`).
 - **False preflight warnings in SnailXR Server**: counts NVENC in the encoder check, gives a starting server 6 s before flagging a missing socket, and stops reporting ports used by SnailXR's own server as conflicts (`f07584f`).
