@@ -1968,6 +1968,12 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         } else {
             effects.ask_pc_for_the_night(&mut model, &mut night, Instant::now());
         }
+        // Here and after the actions: a closed menu does not get that far, and
+        // the night goes on with it closed.
+        if model.night.phase != last_sleep_phase {
+            last_sleep_phase = model.night.phase;
+            let _ = events.send(MenuEvent::SleepPhase(last_sleep_phase));
+        }
         model_changed |= effects.flush_edits(&mut model, last_pointer.primary);
         effects.save_brightness(&mut model, last_pointer.primary);
         if let Some(rocio) = layout_rocio.filter(|rocio| *rocio != model.rocio) {
@@ -2615,6 +2621,32 @@ mod tests {
         renderer.set_visible(true);
         click(arpa::action_of_row(0));
         wait_for(|| brightness().is_none().then_some(()));
+    }
+
+    /// The XR loop rests the hands by the phase, with the menu closed.
+    #[test]
+    fn the_sleep_phase_is_told_with_the_menu_closed() {
+        use snail_sleep::SleepPhase;
+        let renderer = MenuRenderer::spawn(RendererSetup {
+            settings: QuestSettings::default(),
+            settings_dir: None,
+            links: None,
+            open_at_start: false,
+            battery: None,
+        })
+        .unwrap();
+        wait_for(|| renderer.panel_image());
+        let phase = |wanted: SleepPhase| {
+            wait_for(|| match renderer.try_event() {
+                Some(MenuEvent::SleepPhase(phase)) if phase == wanted => Some(()),
+                _ => None,
+            })
+        };
+        renderer.toggle_sleep();
+        phase(SleepPhase::FadingIn);
+        renderer.toggle_sleep();
+        phase(SleepPhase::Waking);
+        phase(SleepPhase::Awake);
     }
 
     #[test]

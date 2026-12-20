@@ -215,6 +215,8 @@ impl SleepView {
 pub(crate) struct SleepHands {
     asleep: bool,
     awake_until_ns: u64,
+    /// The end of what an open menu may add.
+    in_use_until_ns: u64,
     next_look_ns: u64,
     resting: bool,
 }
@@ -222,6 +224,9 @@ pub(crate) struct SleepHands {
 impl SleepHands {
     /// How long the hands stay after a press, or after the menu closes.
     const STAY_NS: u64 = 60 * snail_sleep::SECOND_NS;
+    /// An open menu keeps them no longer than this after falling asleep or a
+    /// press: one left open is not being used.
+    const IN_USE_NS: u64 = 300 * snail_sleep::SECOND_NS;
     /// How often the volume buttons are looked at.
     const LOOK_NS: u64 = snail_sleep::SECOND_NS / 4;
 
@@ -242,13 +247,16 @@ impl SleepHands {
             self.resting = false;
             return;
         }
-        let mut wanted = in_use;
+        let mut pressed = false;
         if fell_asleep || now_ns >= self.next_look_ns {
             self.next_look_ns = now_ns + Self::LOOK_NS;
             // What was pressed while awake does not count.
-            wanted |= volume_pressed() && !fell_asleep;
+            pressed = volume_pressed() && !fell_asleep;
         }
-        if wanted {
+        if fell_asleep || pressed {
+            self.in_use_until_ns = now_ns + Self::IN_USE_NS;
+        }
+        if pressed || (in_use && now_ns < self.in_use_until_ns) {
             self.awake_until_ns = now_ns + Self::STAY_NS;
         }
         self.resting = now_ns >= self.awake_until_ns;
@@ -448,9 +456,14 @@ mod tests {
         assert!(!at(225, Asleep, true, false));
         assert!(!at(284, Asleep, false, false));
         assert!(at(285, Asleep, false, false));
+        // One left open does not keep them all night.
+        assert!(!at(290, Asleep, false, true));
+        assert!(!at(589, Asleep, true, false));
+        assert!(!at(600, Asleep, true, false));
+        assert!(at(650, Asleep, true, false));
         // The alarm is stopped by hand.
-        assert!(!at(286, Ringing, false, false));
-        assert!(at(287, Asleep, false, false), "snoozed");
+        assert!(!at(660, Ringing, false, false));
+        assert!(at(661, Asleep, false, false), "snoozed");
     }
 
     const FRIDAY: u32 = 20_791; // 2026-12-04
