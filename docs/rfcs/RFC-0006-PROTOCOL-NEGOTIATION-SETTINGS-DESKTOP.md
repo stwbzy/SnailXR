@@ -1,7 +1,7 @@
 # RFC-0006: negociación de versión (v0.6) y mensajes de ajustes, escritorio y puntero (v0.7)
 
 Estado: propuesto, 2026-11-18. Implementación: v0.6 en UX-1; mensajes v0.7 en UX-4; su uso en UX-5 en adelante.
-Plan: [UX_MENU_DESKTOP_PLAN.md](../plans/UX_MENU_DESKTOP_PLAN.md).
+Plan interno de diseño: `UX_MENU_DESKTOP_PLAN.md` (no incluido en este repositorio).
 Emparejamiento rediseñado el 2026-11-26; base compartida en `crates/snail-pairing`.
 
 ## Motivación
@@ -265,7 +265,7 @@ Nada más:
 
 - **Hacer de v0.5 «la intercalada»** sin subir el minor: los APKs anteriores a `df79507`
   seguirían corrompiendo frames sin avisar.
-- **Desactivar el FEC por completo** hasta el próximo major: se pierde la mejora de #11
+- **Desactivar el FEC por completo** hasta el próximo major: se pierde la mejora de FEC intercalado
   aunque ambos lados la entiendan.
 - **Ajustes por JSON en un canal aparte**: añade un parser al camino de control y
   rompe la regla de mensajes binarios acotados.

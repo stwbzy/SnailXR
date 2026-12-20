@@ -1,4 +1,4 @@
-# SnailXR SSW — Análisis de Prueba de Estrés a 64 W (VRChat) y Especificación de Correcciones para Claude
+# SnailXR SSW — Análisis de prueba de estrés a 64 W (VRChat)
 
 > **Contexto de la prueba:** Captura en **VRChat** (`taktie's Gun Dynamics 【FULL RELEASE】`, clip de 10 s) forzando el límite de potencia de la GPU del PC a **64 W** para provocar un cuello de botella extremo, observar hasta dónde llega **Synchronous SpaceWarp (SSW)** activado y documentar exactamente cómo y por qué se rompe.
 
@@ -16,7 +16,7 @@
 
 ---
 
-## 2. Causas raíz exactas en el código actual (`SnailXR_PCVRbuild01`)
+## 2. Causas raíz exactas en el código actual
 
 ### 2.1. Corte duro de extrapolación en `r > 1.02` (`Repeat` en lugar de degradación suave)
 - **Archivo:** `crates/snail-ssw/src/decision.rs` (líneas 129–184)
@@ -65,7 +65,7 @@
 
 ---
 
-## 3. Plan de trabajo para Claude (Priorizado)
+## 3. Plan de trabajo (Priorizado)
 
 ### P0 — Crítico: Estabilidad bajo FPS muy bajos y tirones (64 W)
 
@@ -99,7 +99,7 @@
 
 ---
 
-## 4. Criterios de verificación para Claude
+## 4. Criterios de verificación
 
 1. **Tests unitarios y de integración:**
    - `cargo test -p snail-ssw` (nuevos tests de `extrapolation_ratio` > 1.02, `PacingController` bajo tirones de 40–100 ms, coherencia de bloques finos sobre fondo estático).

@@ -3,7 +3,7 @@
 - Estado: aceptado por el dueño, 2026-11-18.
 - Alcance: modo escritorio de `snail-server serve`, captura de monitor y de ventana, y
   control del ratón con el láser del mando.
-- Plan: [UX_MENU_DESKTOP_PLAN.md](../plans/UX_MENU_DESKTOP_PLAN.md), PRs UX-10 a UX-13.
+- Plan interno: `UX_MENU_DESKTOP_PLAN.md`, PRs UX-10 a UX-13.
 
 ## Contexto
 

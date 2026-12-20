@@ -1468,9 +1468,7 @@ recovery behavior
 
 ---
 
-# 60. Reglas para Codex
-
-Agregar a `AGENTS.md`:
+# 60. Reglas de protocolo
 
 ```markdown
 ## Protocol rules

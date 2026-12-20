@@ -1,6 +1,6 @@
 # hsaa-lab
 
-Banco fuera de línea de HSAA ([plan](../../docs/plans/HSAA_PLAN.md), etapas HSAA-0 y HSAA-2).
+Banco fuera de línea de HSAA (plan interno: `HSAA_PLAN.md`, etapas HSAA-0 y HSAA-2).
 Renderiza una escena sintética como lo haría el juego (a la escala reducida y, para HSAA,
 con nuestro jitter), la reescala con cada método y la puntúa contra un render
 supermuestreado a la resolución de salida.

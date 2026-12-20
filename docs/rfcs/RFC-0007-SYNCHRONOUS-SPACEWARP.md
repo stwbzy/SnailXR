@@ -2,7 +2,7 @@
 
 Estado: propuesto, 2026-11-19. Implementación: tipos y codec en PR-1 (`snail-ssw`),
 mensajes v0.8 en PR-2, uso en PR-6 en adelante.
-Plan: [SSW_SYNCHRONOUS_SPACEWARP_PLAN.md](../plans/SSW_SYNCHRONOUS_SPACEWARP_PLAN.md).
+Plan interno: `SSW_SYNCHRONOUS_SPACEWARP_PLAN.md`.
 Decisión de arquitectura: [ADR-0011](../decisions/ADR-0011-SSW-PC-ESTIMATION-HEADSET-SYNTHESIS.md).
 
 ## Motivación

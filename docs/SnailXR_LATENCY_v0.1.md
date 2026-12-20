@@ -1938,9 +1938,7 @@ documentation
 
 ---
 
-# 116. Reglas para Codex
-
-Agregar a `AGENTS.md`:
+# 116. Reglas de latencia y rendimiento
 
 ```markdown
 ## Latency and performance rules

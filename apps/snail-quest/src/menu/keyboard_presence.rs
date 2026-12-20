@@ -1,6 +1,5 @@
 //! Presence state machine for the virtual keyboard and its collapsed bubble
-//! (PR #67, `KEYBOARD_BUBBLE_PLAN.md`; motion redone in
-//! `KEYBOARD_FIXES_PLAN.md`).
+//! (liquid drop/pill transition and motion).
 //!
 //! Pure logic running on the XR thread, sampled every display frame:
 //!

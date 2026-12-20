@@ -12,8 +12,8 @@ format mismatches are retained. Build 39 diagnosed the exact keys; Build 40
 corrects the fixture's explicit color VUI without relaxing Vulkan validation.
 Its first remote SBS projection and ADB PC-scene capture passed, but only six
 frames sent complete in the finite run. Continuous streaming, physical
-approval and general-game/provider qualification remain open. See
-[dated Quest follow-up](../plans/CAL5_QUEST_STEREO_RESULTS.md). The 2026-09-30
+approval and general-game/provider qualification remain open (internal dated
+Quest follow-up note: `CAL5_QUEST_STEREO_RESULTS.md`). The 2026-09-30
 PC-only/mono-client status remains historical evidence.
 
 ## Scope and ownership

@@ -5,9 +5,8 @@
   interception and cross-process resource handoff remain proposed/unqualified.
 - Date: updated 2026-09-30
 - Scope: first Linux OpenXR Vulkan stereo application; projection images only.
-- Related: [ADR-0007](../decisions/ADR-0007-M9-OPENXR-API-LAYER.md),
-  [host prototype](../plans/PCVR_HOST_PROTOTYPE.md),
-  [build plan](../plans/SNAILXR_PCVR_BUILD_PLAN.md).
+- Related: [ADR-0007](../decisions/ADR-0007-M9-OPENXR-API-LAYER.md)
+  (internal notes: `PCVR_HOST_PROTOTYPE.md`, `SNAILXR_PCVR_BUILD_PLAN.md`).
 
 ## Implemented preparatory boundary
 
@@ -48,7 +47,8 @@ drop, twelve balanced copy jobs and six decodable real IDRs. This is copied
 in-process laboratory output, not zero-copy, a live frame-resource channel,
 foreign-runtime capture or complete stream pose/FOV metadata.
 
-See [the implemented scope, bounds and evidence](../plans/PCVR_PROVIDER_GPU_PLAN.md).
+Implemented scope, bounds and evidence were recorded in internal note
+`PCVR_PROVIDER_GPU_PLAN.md`.
 The following A/B foreign-runtime design is **still proposed**. C's cross-
 process resource/generation/sync/metadata channel is also still open.
 

@@ -51,8 +51,7 @@ supports cancellation between requests; blocking calls never belong in an XR
 callback. Native unsafe code is restricted to POSIX clock/connect/peer APIs.
 
 `pose-ipc-lab` tests slow-consumer replacement; `pcvr-lab` tests the actual
-layer callbacks against a separate synthetic publisher process. See the
-[host prototype](../../docs/plans/PCVR_HOST_PROTOTYPE.md).
+layer callbacks against a separate synthetic publisher process (internal host prototype note: `PCVR_HOST_PROTOTYPE.md`).
 
 ## Explicit calibrated-provider profile
 
@@ -79,4 +78,4 @@ I/O and scheduling; there is no instantaneous cross-process revocation claim.
 
 `cargo test -p snail-local-ipc` covers both profiles (18 tests). The own-provider
 separate-process proof is `cargo run -p pcvr-lab -- calibration-ipc-check`.
-See [CAL-4 evidence and limits](../../docs/plans/CAL4_LOCAL_HANDOFF_RESULTS.md).
+(Internal CAL-4 evidence and limits note: `CAL4_LOCAL_HANDOFF_RESULTS.md`.)

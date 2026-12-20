@@ -3,7 +3,7 @@
 - Estado: aceptado por el dueño, 2026-11-18.
 - Alcance: menú de SnailXR en el visor (pantallas Connect, Stream, Display, Desktop,
   Stats, Connection y General), teclado numérico, anillo de progreso y HUD de estadísticas.
-- Plan: [UX_MENU_DESKTOP_PLAN.md](../plans/UX_MENU_DESKTOP_PLAN.md), PRs UX-7, UX-8 y UX-9.
+- Plan interno: `UX_MENU_DESKTOP_PLAN.md`, PRs UX-7, UX-8 y UX-9.
 
 ## Decisión
 

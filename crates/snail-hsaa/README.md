@@ -1,7 +1,7 @@
 # snail-hsaa
 
 **HSAA — Helix Snail Anti-Aliasing**: el reescalador temporal propio de SnailXR
-([plan](../../docs/plans/HSAA_PLAN.md)). Corre en el PC, antes del codificador, y no necesita
+(plan interno: `HSAA_PLAN.md`). Corre en el PC, antes del codificador, y no necesita
 nada del juego: ni profundidad ni vectores de movimiento del motor.
 
 Escrito desde cero en Rust (decisión 3 del plan): no contiene ni traduce código de FSR,

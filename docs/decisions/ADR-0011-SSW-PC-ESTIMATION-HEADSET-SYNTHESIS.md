@@ -3,7 +3,7 @@
 - Estado: aceptado por el dueño, 2026-11-19.
 - Alcance: síntesis de frames cuando falta un frame real (juego lento, frame tardío o
   perdido), en cualquier visor OpenXR + Vulkan.
-- Plan: [SSW_SYNCHRONOUS_SPACEWARP_PLAN.md](../plans/SSW_SYNCHRONOUS_SPACEWARP_PLAN.md).
+- Plan: `SSW_SYNCHRONOUS_SPACEWARP_PLAN.md` (documento interno de diseño no incluido en este repositorio).
   Formato: [RFC-0007](../rfcs/RFC-0007-SYNCHRONOUS-SPACEWARP.md).
 
 ## Contexto
@@ -58,5 +58,6 @@ Opciones consideradas:
   de cabeza asume que sí (pendiente de la verificación de la fase P1 de VRChat).
 - Sin depth (hasta PR-10), los pliegues se ordenan con una heurística (−|mv|) y la
   traslación de cabeza se extrapola linealmente, igual que en ASW 1.0.
-- Como este Chromebook no tiene Vulkan, todo lo de GPU tiene una referencia en CPU en
-  `snail-ssw` que se prueba aquí. Los shaders se comparan con ella en el PC del dueño.
+- Para entornos de CI y máquinas de desarrollo sin Vulkan, todo lo de GPU tiene una
+  referencia en CPU en `snail-ssw` que se prueba directamente. Los shaders se comparan
+  con ella en hardware con Vulkan.

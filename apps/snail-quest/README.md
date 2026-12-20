@@ -59,8 +59,7 @@ exact keys. Build 40 selects a fully declared BT709 startup fixture, preserves
 strict driver-key validation and presented the first controlled remote SBS
 scene; an ADB screenshot corroborates it. Only six frames were sent completely
 in that finite run and many expired. Physical alignment, continuous streaming
-and general PCVR are not approved. See
-[CAL-5 Quest results](../../docs/plans/CAL5_QUEST_STEREO_RESULTS.md).
+and general PCVR are not approved (historical internal record: `CAL5_QUEST_STEREO_RESULTS.md`).
 
 Build 38 changes only the explicit PCVR profile's positive receive wait to
 250 µs (more CPU wakeups), keeping mono at 1 ms, clock probes at 4 Hz and all
@@ -83,7 +82,7 @@ succeed before AVC is advertised; only Mono 320x180@30 Hz is accepted. Start the
 PC source with `snail-server m8-avc-fixture <tcp-bind> <udp-bind> 8 60 none`.
 There are two 64 KiB assembly slots, one latest-complete slot and four pending
 decoder correlations, with observable immediate drops instead of a retry queue.
-See [M8_RESULTS.md](M8_RESULTS.md) for device evidence and remaining gates.
+Device evidence and remaining gates were recorded in internal note `M8_RESULTS.md` (not included in this repository).
 
 Build 23 adds `video=avc-native-sink`: output indices render to a bounded
 PRIVATE `AImageReader`, exact image PTS is correlated with the original frame,
@@ -145,7 +144,7 @@ adb logcat -s SnailXR
 M5 hardware acceptance passed on a Quest 3S: the Oculus runtime reached a
 focused session, presented clear-color stereo frames, survived a power
 suspend/resume, and exited without a SnailXR OpenXR/Vulkan error. The exact
-bounded report and reproduction notes are in [`RESULTS.md`](RESULTS.md). A host
+bounded report and reproduction notes were recorded in internal note `RESULTS.md` (not included in this repository). A host
 or ordinary Android phone cannot reproduce that hardware evidence.
 
 M6 records only transitions, selected first samples, and final counters. It
@@ -154,10 +153,9 @@ Meta Touch Plus, retains Oculus Touch plus KHR simple-controller fallbacks, and
 locates active controller spaces together with VIEW relative to LOCAL. The
 OpenXR thread publishes through a one-slot nonblocking handoff; the worker
 performs protocol encoding and a single best-effort UDP admission after
-handshake. M6 evidence is recorded separately in
-[`M6_RESULTS.md`](M6_RESULTS.md).
+handshake. M6 evidence was recorded separately in internal note `M6_RESULTS.md` (not included in this repository).
 
-M7 evidence is recorded in [`M7_RESULTS.md`](M7_RESULTS.md). M7-0 drives the
+M7 evidence was recorded in internal note `M7_RESULTS.md` (not included in this repository). M7-0 drives the
 real Vulkan/OpenXR projection layer from a fixed-size local pattern. M7-1 adds
 the PC source and M7-2 adds stream readiness, two-slot bounded assembly, and a
 single nonblocking newest-complete handoff in the existing worker. M7-3 selects
@@ -525,8 +523,7 @@ after renderer fences retire the prior revision. A 32-frame Quest replay used
 two allocations and 30 reuses, with 32/32 native image returns. The finite
 `avc-qualification` loss/reorder run and a two-session server restart also
 passed their bounded resource/lifecycle checks; the first frame after restart
-missed its presentation deadline. See [M8_RESULTS.md](M8_RESULTS.md) for exact
-counts. The AHB import and synchronization objects remain per-frame, and the
+missed its presentation deadline (exact counts recorded in internal note `M8_RESULTS.md`). The AHB import and synchronization objects remain per-frame, and the
 observed images still had no acquire fence.
 
 With the same Build 31 APK, a later AVC-lab sender admission guard waited for
@@ -541,8 +538,7 @@ PC→Termux competing flow. Decoder leases were balanced in all four runs; the
 competing run still lost frames at the bounded assembly/handoff boundaries.
 An active-video suspend attempt retained the Android process and stopped the
 OpenXR session, but post-wake video was not observed before source expiry.
-See [M8_RESULTS.md](M8_RESULTS.md); that lifecycle gate and the ten-minute
-M8-6 qualification remain open.
+That lifecycle gate and the ten-minute M8-6 qualification remain open (see internal note `M8_RESULTS.md`).
 
 Build 32 adds a separate IDR/P finite AVC source and a Quest-side reference
 loss gate: after a detected lost reference, complete P frames are suppressed
@@ -559,8 +555,7 @@ presentation through frame 900, after fixing a raw-color probe that had
 disabled live conversion on ordinary YCbCr gamut overshoot. A later 3,600-frame
 single-server-session Quest run retained the app process through sleep/wake
 and installed video again after resume. Real encoder, acquire-fence producer,
-recovery churn and long-soak behavior remain open. See
-[M8_RESULTS.md](M8_RESULTS.md).
+recovery churn and long-soak behavior remain open (recorded in internal note `M8_RESULTS.md`).
 
 The next diagnostic build retains the 8 ms sender admission default and the
 Quest's 2 ms assembly cutoff. Fixed deadline histograms replace the need for

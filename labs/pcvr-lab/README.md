@@ -40,7 +40,7 @@ independent clock revisions, stale rejection, recenter revocation/rebind,
 target destruction, new session epoch and absence of synthetic fallback.
 It opens no Quest, graphics device or system runtime. Passing is not physical
 Quest alignment, real tracking transport, headset optics or M10 qualification.
-See [the calibration runbook](../../docs/plans/QUEST_PC_CALIBRATION_PLAN.md).
+(Internal calibration runbook note: `QUEST_PC_CALIBRATION_PLAN.md`; contract in [RFC-0003](../../docs/rfcs/RFC-0003-QUEST-PC-CALIBRATION.md).)
 
 `calibration-ipc-check` starts a separate declared publisher process using
 `snail-server`'s real private Unix-socket calibration service. The own-provider
@@ -55,7 +55,7 @@ The integration test repeats this command ten times in fresh processes.
 The internal `calibration-ipc-fixture <private-dir/socket>` command is test-only:
 its synthetic source, finite stdin controls and declared anchor pair are not
 operator calibration or a real headset. No Quest, loader/runtime or graphics
-device is opened for this check. See [CAL-4 results and remaining gates](../../docs/plans/CAL4_LOCAL_HANDOFF_RESULTS.md).
+device is opened for this check. (Internal CAL-4 results note: `CAL4_LOCAL_HANDOFF_RESULTS.md`.)
 
 ```sh
 cargo run -p pcvr-lab -- gpu-check /dev/dri/renderD128
@@ -66,7 +66,7 @@ provider-owned images, verifies GPU copies/readback, overload drops/fence balanc
 hardware IDR output/frame identity and decoded pixels. No Quest or external
 fixture is contacted. This copied, CPU-NV12, finite batch is not zero-copy or
 live streaming. Default `cargo test` excludes native GPU/loader commands.
-See [scope/evidence and next gates](../../docs/plans/PCVR_PROVIDER_GPU_PLAN.md).
+(Internal scope/evidence note: `PCVR_PROVIDER_GPU_PLAN.md`.)
 
 ## Controlled live PC slice
 
@@ -116,6 +116,5 @@ unchanged. A tighter 500 µs RTT filter was tested and withdrawn after mapping
 starvation; it is not the active profile.
 
 PC loopback checks do not establish physical alignment, sustained 30 Hz,
-motion-to-photon latency or general-game support. See
-[historical PC results](../../docs/plans/CAL5_PC_LIVE_RESULTS.md) and
-[real Quest follow-up and failed experiments](../../docs/plans/CAL5_QUEST_STEREO_RESULTS.md).
+motion-to-photon latency or general-game support (historical internal notes:
+`CAL5_PC_LIVE_RESULTS.md` and `CAL5_QUEST_STEREO_RESULTS.md`).

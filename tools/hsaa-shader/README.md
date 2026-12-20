@@ -1,6 +1,6 @@
 # hsaa-shader
 
-The HSAA GPU kernel ([plan](../../docs/plans/HSAA_PLAN.md), stage HSAA-3), in Rust,
+The HSAA GPU kernel (internal plan: `HSAA_PLAN.md`, stage HSAA-3), in Rust,
 compiled to SPIR-V with [rust-gpu](https://github.com/Rust-GPU/rust-gpu) 0.11.
 
 - `shader/`: the compute entry point `hsaa_cs`. It only binds resources to

@@ -1,7 +1,7 @@
 # snail-ssw
 
 Núcleo **sin dependencias** del Spacewarp síncrono de SnailXR (SSW, PR-1 del
-[plan SSW](../../docs/plans/SSW_SYNCHRONOUS_SPACEWARP_PLAN.md)). Formato y reglas en
+plan interno `SSW_SYNCHRONOUS_SPACEWARP_PLAN.md`). Formato y reglas en
 [RFC-0007](../../docs/rfcs/RFC-0007-SYNCHRONOUS-SPACEWARP.md); arquitectura en
 [ADR-0011](../../docs/decisions/ADR-0011-SSW-PC-ESTIMATION-HEADSET-SYNTHESIS.md).
 

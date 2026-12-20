@@ -1,8 +1,7 @@
 # snail-sleep
 
 Lógica del **modo sueño** de SnailXR. Es solo código de lógica, **sin dependencias** y sin E/S.
-La usa el visor (`apps/snail-quest/src/sleep.rs`), y `FpsCap` también el servidor. Plan e
-integración: [`docs/plans/SLEEP_MODE_PLAN.md`](../../docs/plans/SLEEP_MODE_PLAN.md).
+La usa el visor (`apps/snail-quest/src/sleep.rs`), y `FpsCap` también el servidor. (Plan interno: `SLEEP_MODE_PLAN.md`.)
 
 El modo sueño es un perfil que, al activarse, **atenúa el visor, frena el juego y baja la
 resolución** de forma gradual, y que **despierta al usuario con alarmas** a la hora que haya

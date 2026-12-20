@@ -2094,9 +2094,7 @@ benchmark if hot path
 
 ---
 
-# 121. Reglas para Codex
-
-Agregar a `AGENTS.md`:
+# 121. Reglas de red
 
 ```markdown
 ## Networking rules

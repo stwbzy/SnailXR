@@ -75,8 +75,8 @@ calibration, optics, controller actions, a loader/game integration or PCVR video
 These initial host checks passed, including ten fresh-process repetitions of
 `pcvr-lab calibration-ipc-check`, all 268 workspace tests and warnings-denied
 workspace/all-targets/all-features Clippy. The direct command also passed with
-real private Unix sockets. [The CAL-4 results](../plans/CAL4_LOCAL_HANDOFF_RESULTS.md)
-record the commands, boundaries and remaining gates. The bounded-I/O tests
+real private Unix sockets. The internal `CAL4_LOCAL_HANDOFF_RESULTS.md` note
+recorded the commands, boundaries and remaining gates. The bounded-I/O tests
 use scheduling tolerance; these are not measured latency guarantees.
 
 `m9-calibration-ipc` publishes raw receiver-validated input only. A composition

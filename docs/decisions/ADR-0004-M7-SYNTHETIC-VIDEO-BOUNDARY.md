@@ -58,5 +58,5 @@ renumbered on Quest.
 ## Validation
 
 The complete validation order, failure injection, queue inventory, timing
-claims, and stop conditions are defined in
-[`M7_SYNTHETIC_VIDEO_PLAN.md`](../plans/M7_SYNTHETIC_VIDEO_PLAN.md).
+claims, and stop conditions were defined in the internal
+`M7_SYNTHETIC_VIDEO_PLAN.md` note.
