@@ -1979,6 +1979,8 @@ impl M7SyntheticServer {
         let mut fec_policy = crate::fec_policy::FecPolicy::new();
         let mut last_telemetry_at = Instant::now();
         let mut last_telemetry_frames = 0_u64;
+        let mut video_bytes_sent = 0_u64;
+        let mut last_telemetry_bytes = 0_u64;
         let lazy_osc = std::cell::OnceCell::new();
 
         // The frame host may switch to the desktop once the first stream
@@ -2562,16 +2564,47 @@ impl M7SyntheticServer {
                 if overlay_ex_session && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
                     let elapsed_secs = last_telemetry_at.elapsed().as_secs_f64().max(0.05);
                     let delta_frames = frames_sent_complete.saturating_sub(last_telemetry_frames);
+                    let delta_bytes = video_bytes_sent.saturating_sub(last_telemetry_bytes);
                     let host_fps_tenths = ((delta_frames as f64 / elapsed_secs) * 10.0)
                         .round()
                         .clamp(0.0, f64::from(u16::MAX))
                         as u16;
                     last_telemetry_at = Instant::now();
                     last_telemetry_frames = frames_sent_complete;
+                    last_telemetry_bytes = video_bytes_sent;
                     let snap = self
                         .host_telemetry
                         .as_ref()
                         .map_or_else(Default::default, |h| h.snapshot());
+                    let (render_ms_tenths, encode_ms_tenths, effective_bitrate_kbps) =
+                        if version.minor >= snail_protocol::PERF_TELEMETRY_MINOR {
+                            let ms_to_tenths = |ms: Option<f32>| {
+                                ms.filter(|v| v.is_finite() && *v >= 0.0).map(|v| {
+                                    (v * 10.0).round().clamp(0.0, f32::from(u16::MAX - 1)) as u16
+                                })
+                            };
+                            let stages = live
+                                .as_ref()
+                                .and_then(|run| run.latency.as_ref())
+                                .and_then(|lat| {
+                                    lat.try_lock()
+                                        .ok()
+                                        .map(|g| g.snapshot().stage_latencies_ms())
+                                });
+                            let kbps = (delta_bytes > 0).then(|| {
+                                ((delta_bytes as f64 * 8.0 / elapsed_secs) / 1000.0)
+                                    .round()
+                                    .clamp(0.0, (u32::MAX - 1) as f64)
+                                    as u32
+                            });
+                            (
+                                stages.and_then(|s| ms_to_tenths(s.render_ms)),
+                                stages.and_then(|s| ms_to_tenths(s.encode_ms)),
+                                kbps,
+                            )
+                        } else {
+                            (None, None, None)
+                        };
                     next_control_sequence = next_control_sequence.saturating_add(1);
                     if send_control(
                         &mut session.control,
@@ -2591,6 +2624,9 @@ impl M7SyntheticServer {
                                 media_title: &snap.media_title,
                                 media_artist: &snap.media_artist,
                                 media_app: &snap.media_app,
+                                render_ms_tenths,
+                                encode_ms_tenths,
+                                effective_bitrate_kbps,
                             }),
                         },
                         self.config.handshake_timeout,
@@ -2816,6 +2852,10 @@ impl M7SyntheticServer {
                                             (tel.clock_uncertainty_ns > 0)
                                                 .then_some(tel.clock_uncertainty_ns),
                                             Some(tel.presentation_late_drops),
+                                        );
+                                        lat.update_remote_headset_battery(
+                                            tel.battery_percent,
+                                            tel.battery_percent.map(|_| tel.battery_charging),
                                         );
                                     }
                                 }
@@ -3142,6 +3182,8 @@ impl M7SyntheticServer {
                                             && outcome.revoked == 0
                                         {
                                             frames_sent_complete += 1;
+                                            video_bytes_sent = video_bytes_sent
+                                                .saturating_add(frame.bytes.len() as u64);
                                             first_frame_id
                                                 .get_or_insert(frame.metadata.frame_id.get());
                                             last_frame_id = Some(frame.metadata.frame_id.get());
@@ -3312,6 +3354,11 @@ impl M7SyntheticServer {
 
         if let Some(run) = live.as_ref() {
             run.mailbox.set_ssw_peer(false);
+            if let Some(ref lat_hooks) = run.latency {
+                if let Ok(mut lat) = lat_hooks.try_lock() {
+                    lat.clear_remote_quest_telemetry();
+                }
+            }
         }
         eprintln!("snail-server: session ended: {end_reason:?}");
 

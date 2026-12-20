@@ -2404,6 +2404,9 @@ where
                             media_title: tel.media_title.to_owned(),
                             media_artist: tel.media_artist.to_owned(),
                             media_app: tel.media_app.to_owned(),
+                            render_ms_tenths: tel.render_ms_tenths,
+                            encode_ms_tenths: tel.encode_ms_tenths,
+                            effective_bitrate_kbps: tel.effective_bitrate_kbps,
                         });
                     } else {
                         report.invalid_control_frames =
@@ -2869,6 +2872,14 @@ where
                 let (lat_snap, present_late_drops) = video_handoff.telemetry_snapshot();
                 let est = clock_estimator.estimate();
                 let tel_seq = active.next_telemetry_sequence;
+                let (battery_percent, battery_charging) =
+                    if session.version.minor >= snail_protocol::PERF_TELEMETRY_MINOR {
+                        overlay_ex
+                            .headset_battery()
+                            .map_or((None, false), |(pct, chg)| (Some(pct.min(100)), chg))
+                    } else {
+                        (None, false)
+                    };
                 let tel = ClientTelemetry {
                     sequence: tel_seq,
                     stream_id: active.start.stream_id,
@@ -2884,6 +2895,8 @@ where
                         lat_snap.source_mapped_to_present,
                     ),
                     lan_source_to_receive: quantiles_from_summary(lat_snap.lan_source_to_receive),
+                    battery_percent,
+                    battery_charging,
                 };
                 if let Ok(SendOutcome::Sent { .. }) = send_realtime(
                     session,

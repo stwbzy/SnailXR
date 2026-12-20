@@ -424,6 +424,36 @@ pub(crate) struct StatsView {
     /// Frames that arrived too late to be shown, since the last sample.
     pub late_frames: u64,
     pub round_trip_ms: Option<f32>,
+    /// PC render + Vulkan compose p50 in ms (from `HostTelemetry` v0.24).
+    pub render_ms: Option<f32>,
+    /// PC hardware encode p50 in ms (from `HostTelemetry` v0.24).
+    pub encode_ms: Option<f32>,
+    /// Headset decode + display conversion p50 in ms.
+    pub decode_ms: Option<f32>,
+    /// Live effective video bitrate in Mbps (from `HostTelemetry` v0.24).
+    pub effective_bitrate_mbps: Option<f32>,
+    /// Cumulative late/dropped frames reported for the active stream.
+    pub dropped_frames: u64,
+    /// Headset battery percentage (`0..=100`), when known.
+    pub battery_pct: Option<u8>,
+    /// Whether the headset battery is currently charging.
+    pub battery_charging: bool,
+}
+
+impl StatsView {
+    /// Sum of available pipeline stages (Render + Encode + Wi-Fi + Decode) in ms.
+    pub(crate) fn stage_total_ms(&self) -> Option<f32> {
+        let any = self.render_ms.is_some()
+            || self.encode_ms.is_some()
+            || self.round_trip_ms.is_some()
+            || self.decode_ms.is_some();
+        any.then(|| {
+            self.render_ms.unwrap_or(0.0)
+                + self.encode_ms.unwrap_or(0.0)
+                + self.round_trip_ms.unwrap_or(0.0)
+                + self.decode_ms.unwrap_or(0.0)
+        })
+    }
 }
 
 /// Pulso's wave (HUD-5): the latency p50 of the last 45 s, one sample per

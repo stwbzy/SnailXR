@@ -348,6 +348,7 @@ pub(crate) struct MenuOverlay {
     alarm: AlarmShown,
     connected_host_name: Option<String>,
     live_latency_ms: Option<u16>,
+    live_perf: watch_face::WatchPerfSnapshot,
     last_latency_sample_s: f64,
     mic_enabled: Option<bool>,
     mic_optimistic: Option<(bool, f64)>,
@@ -965,6 +966,7 @@ impl MenuOverlay {
             alarm: AlarmShown::default(),
             connected_host_name: None,
             live_latency_ms: None,
+            live_perf: watch_face::WatchPerfSnapshot::default(),
             last_latency_sample_s: f64::NEG_INFINITY,
             mic_enabled: None,
             mic_optimistic: None,
@@ -1079,11 +1081,50 @@ impl MenuOverlay {
         }
         if now - self.last_latency_sample_s >= 1.0 {
             self.last_latency_sample_s = now;
-            self.live_latency_ms = self.video.as_ref().and_then(|video| {
-                video.negotiated_geometry()?;
-                let summary = video.report().e2e_latency.pose_age_at_present?;
-                Some((summary.p50_ns as f32 / 1e6).round().clamp(0.0, 9999.0) as u16)
-            });
+            if let (Some(face), Some(ex)) = (&self.watch_face, &self.overlay_ex) {
+                let bat = face
+                    .latest_battery()
+                    .map(|b| (b.percent().min(100) as u8, b.charging));
+                ex.set_headset_battery(bat);
+            }
+            let refresh_hz = input.display_refresh.current_hz.round().clamp(0.0, 240.0) as u16;
+            if let Some(video) = self.video.as_ref() {
+                let geom = video.negotiated_geometry();
+                if let Some((w, h)) = geom {
+                    let rep = video.report();
+                    self.live_latency_ms = rep.e2e_latency.pose_age_at_present.map(|summary| {
+                        (summary.p50_ns as f32 / 1e6).round().clamp(0.0, 9999.0) as u16
+                    });
+                    let stages = rep.e2e_latency.stage_latencies_ms();
+                    let ms_to_tenths = |ms: Option<f32>| {
+                        ms.filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(|v| (v * 10.0).round().clamp(0.0, f32::from(u16::MAX - 1)) as u16)
+                    };
+                    self.live_perf = watch_face::WatchPerfSnapshot {
+                        refresh_hz,
+                        wifi_rtt_ms_tenths: ms_to_tenths(stages.network_rtt_ms),
+                        decode_ms_tenths: ms_to_tenths(stages.decode_ms),
+                        dropped_frames: u32::try_from(rep.presentation_late_drops)
+                            .unwrap_or(u32::MAX),
+                        resolution: Some((
+                            u16::try_from(w).unwrap_or(u16::MAX),
+                            u16::try_from(h).unwrap_or(u16::MAX),
+                        )),
+                    };
+                } else {
+                    self.live_latency_ms = None;
+                    self.live_perf = watch_face::WatchPerfSnapshot {
+                        refresh_hz,
+                        ..watch_face::WatchPerfSnapshot::default()
+                    };
+                }
+            } else {
+                self.live_latency_ms = None;
+                self.live_perf = watch_face::WatchPerfSnapshot {
+                    refresh_hz,
+                    ..watch_face::WatchPerfSnapshot::default()
+                };
+            }
         }
         let expanded_inbox = if self.watch.is_expanded() {
             self.overlay_ex
@@ -1187,6 +1228,7 @@ impl MenuOverlay {
                 self.watch.hovered_action(),
                 pressed_action,
             );
+            face.set_perf(self.watch.is_perf_pinned(), self.live_perf);
         }
         let config = self.watch.config();
         // A bare hand wears the watch on its real wrist; a controller on its aim.
@@ -1690,6 +1732,12 @@ impl MenuOverlay {
                         Act::TogglePerf => {
                             let next = !self.watch.is_perf_open();
                             self.watch.set_perf_open(next, now);
+                        }
+                        Act::TogglePerfPin => {
+                            let next = !self.watch.is_perf_pinned();
+                            self.watch.set_perf_pinned(next);
+                            self.watch_uniforms = None;
+                            self.emit_haptic(output, controller, 0.35, 16);
                         }
                         Act::SetBrightness(pct) => {
                             self.watch_bright_dragging = true;
@@ -6021,6 +6069,7 @@ impl OverlayClient for MenuOverlay {
                         expanded,
                         inbox_open,
                         self.watch.is_perf_open(),
+                        self.watch.is_perf_pinned(),
                         self.watch.config().layout,
                         has_media,
                     ) {

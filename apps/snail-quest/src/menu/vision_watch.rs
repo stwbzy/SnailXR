@@ -38,6 +38,8 @@ const MONITOR_BTN_LOCAL: Rect = Rect::new(397.0, 25.0, 66.0, 66.0);
 const NP_PILL_LOCAL: Rect = Rect::new(96.0, 116.0, 296.0, 48.0);
 const NP_PLAY_LOCAL: Rect = Rect::new(350.0, 122.0, 36.0, 36.0);
 const NP_PLAY_HIT_LOCAL: Rect = Rect::new(344.0, 116.0, 48.0, 48.0);
+/// Pinned compact performance card beneath the collapsed capsule (`perf_pinned == true`).
+const PINNED_PERF_LOCAL: Rect = Rect::new(12.0, 114.0, 464.0, 56.0);
 
 // ------------------------------------------------------------------ Dashboard Layout Geometry (DASHBOARD_RECT-local 544 × 536)
 
@@ -50,7 +52,13 @@ const BTN_PERF_RECT: Rect = Rect::new(BENTO_PAD + 312.0, BENTO_PAD + 8.0, 112.0,
 const BTN_SETTINGS_RECT: Rect = Rect::new(BENTO_PAD + 432.0, BENTO_PAD + 8.0, 34.0, 34.0);
 const BTN_CLOSE_RECT: Rect = Rect::new(BENTO_PAD + 474.0, BENTO_PAD + 8.0, 34.0, 34.0);
 
-const TELEMETRY_RECT: Rect = Rect::new(BENTO_PAD, BENTO_PAD + 62.0, BENTO_W, 62.0);
+const TELEMETRY_RECT: Rect = Rect::new(BENTO_PAD, BENTO_PAD + 62.0, BENTO_W, 92.0);
+const BTN_PERF_PIN_RECT: Rect = Rect::new(
+    TELEMETRY_RECT.x + TELEMETRY_RECT.w - 78.0,
+    TELEMETRY_RECT.y + 8.0,
+    66.0,
+    24.0,
+);
 
 /// Bento module rectangles computed from whether the top telemetry strip is expanded.
 struct BentoRects {
@@ -73,13 +81,18 @@ fn bento_rects_at(perf_t: f32) -> BentoRects {
     let t = perf_t.clamp(0.0, 1.0);
     let mix = |a: f32, b: f32| a + (b - a) * t;
     let x0 = BENTO_PAD;
-    let y0 = BENTO_PAD + mix(62.0, 136.0);
+    let y0 = BENTO_PAD + mix(62.0, 166.0);
     let left_w = 344.0;
-    let media_h = mix(146.0, 144.0);
+    let media_h = mix(146.0, 118.0);
     let media = Rect::new(x0, y0, left_w, media_h);
-    let vrc = Rect::new(media.x + media.w - 68.0, media.y + 18.0, 52.0, 30.0);
+    let vrc = Rect::new(
+        media.x + media.w - 68.0,
+        media.y + mix(18.0, 12.0),
+        52.0,
+        30.0,
+    );
 
-    let play_y = media.y + media_h - 58.0;
+    let play_y = media.y + media_h - mix(58.0, 50.0);
     let prev_y = play_y + 3.0;
     let ctrl_cx = media.x + left_w * 0.5;
     let prev = Rect::new(ctrl_cx - 74.0, prev_y, 38.0, 38.0);
@@ -87,10 +100,10 @@ fn bento_rects_at(perf_t: f32) -> BentoRects {
     let next = Rect::new(ctrl_cx + 36.0, prev_y, 38.0, 38.0);
 
     let tile_w = 166.0;
-    let tile_h = mix(80.0, 72.0);
+    let tile_h = mix(80.0, 68.0);
     let col_gap = 12.0;
-    let row_gap = mix(12.0, 10.0);
-    let grid_y1 = y0 + media_h + 12.0;
+    let row_gap = mix(12.0, 8.0);
+    let grid_y1 = y0 + media_h + mix(12.0, 10.0);
     let grid_y2 = grid_y1 + tile_h + row_gap;
 
     let screen = Rect::new(x0, grid_y1, tile_w, tile_h);
@@ -98,7 +111,7 @@ fn bento_rects_at(perf_t: f32) -> BentoRects {
     let mic = Rect::new(x0, grid_y2, tile_w, tile_h);
     let sleep = Rect::new(x0 + tile_w + col_gap, grid_y2, tile_w, tile_h);
 
-    let notif_y = grid_y2 + tile_h + 12.0;
+    let notif_y = grid_y2 + tile_h + mix(12.0, 10.0);
     let notif = Rect::new(x0, notif_y, left_w, 54.0);
 
     let right_x = x0 + left_w + 12.0;
@@ -145,6 +158,7 @@ pub(crate) const INBOX_ROW_PITCH: f32 = INBOX_ROW_H + INBOX_ROW_GAP;
 pub(crate) fn collapsed_hit_test(
     face_local: Point,
     has_media: bool,
+    perf_pinned: bool,
     layout: WatchLayout,
     room_available: bool,
 ) -> Option<WatchDrop> {
@@ -174,7 +188,10 @@ pub(crate) fn collapsed_hit_test(
         }
         return Some(WatchDrop::Face);
     }
-    if has_media && NP_PILL_LOCAL.inset(-8.0).contains(face_local) {
+    if perf_pinned && PINNED_PERF_LOCAL.inset(-6.0).contains(face_local) {
+        return Some(WatchDrop::Face);
+    }
+    if !perf_pinned && has_media && NP_PILL_LOCAL.inset(-8.0).contains(face_local) {
         if NP_PLAY_HIT_LOCAL.contains(face_local) {
             return Some(WatchDrop::MediaPlayPause);
         }
@@ -187,9 +204,12 @@ pub(crate) fn dashboard_buttons(
     inbox_open: bool,
     perf_open: bool,
 ) -> Vec<(Rect, WatchDashboardAction)> {
-    let mut out = Vec::with_capacity(15);
+    let mut out = Vec::with_capacity(16);
     if !inbox_open {
         out.push((BTN_PERF_RECT, WatchDashboardAction::TogglePerf));
+        if perf_open {
+            out.push((BTN_PERF_PIN_RECT, WatchDashboardAction::TogglePerfPin));
+        }
     }
     out.push((BTN_SETTINGS_RECT, WatchDashboardAction::ToggleMenu));
     out.push((BTN_CLOSE_RECT, WatchDashboardAction::CloseDashboard));
@@ -298,6 +318,7 @@ pub(crate) fn blur_rects(
     expanded: bool,
     inbox_open: bool,
     perf_open: bool,
+    perf_pinned: bool,
     layout: WatchLayout,
     has_media: bool,
 ) -> Vec<(Rect, f32)> {
@@ -315,17 +336,27 @@ pub(crate) fn blur_rects(
             ));
         } else {
             out.push((COLLAPSED_SHELL, 46.0));
-            if has_media {
-                out.push((
-                    Rect::new(
-                        COLLAPSED_SHELL.x - 12.0 + NP_PILL_LOCAL.x,
-                        COLLAPSED_SHELL.y - 12.0 + NP_PILL_LOCAL.y,
-                        NP_PILL_LOCAL.w,
-                        NP_PILL_LOCAL.h,
-                    ),
-                    24.0,
-                ));
-            }
+        }
+        if perf_pinned {
+            out.push((
+                Rect::new(
+                    COLLAPSED_SHELL.x - 12.0 + PINNED_PERF_LOCAL.x,
+                    COLLAPSED_SHELL.y - 12.0 + PINNED_PERF_LOCAL.y,
+                    PINNED_PERF_LOCAL.w,
+                    PINNED_PERF_LOCAL.h,
+                ),
+                18.0,
+            ));
+        } else if layout != WatchLayout::Compact && has_media {
+            out.push((
+                Rect::new(
+                    COLLAPSED_SHELL.x - 12.0 + NP_PILL_LOCAL.x,
+                    COLLAPSED_SHELL.y - 12.0 + NP_PILL_LOCAL.y,
+                    NP_PILL_LOCAL.w,
+                    NP_PILL_LOCAL.h,
+                ),
+                24.0,
+            ));
         }
         return out;
     }
@@ -739,8 +770,10 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         );
     }
 
-    // Dynamic floating Now-Playing micro pill below the capsule.
-    if content.telemetry.has_media() {
+    // Pinned compact performance card (when pinned) or floating Now-Playing micro pill.
+    if content.perf_pinned {
+        paint_pinned_perf_card(canvas, fonts, content, shift(PINNED_PERF_LOCAL), mode);
+    } else if content.telemetry.has_media() {
         let np = shift(NP_PILL_LOCAL);
         vision::drop_shadow(canvas, np, np.h * 0.5, 6.0);
         vision::glass_ornament_mode(canvas, np, np.h * 0.5, mode);
@@ -832,26 +865,362 @@ fn paint_room_atlas_fallback(canvas: &mut Canvas, _badge: RoomBadge) {
     );
 }
 
-fn paint_telemetry_bar(canvas: &mut Canvas, bar: Rect, pct: Option<u8>, green: bool) {
-    canvas.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 24));
-    let Some(pct) = pct.filter(|&v| v <= 100) else {
-        return;
+/// Extracts `(render, encode, wifi, decode, total, budget_ms)` for the watch performance card.
+fn stage_breakdown(
+    content: &FaceContent,
+) -> (
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    f32,
+) {
+    let render = content.telemetry.render_ms();
+    let encode = content.telemetry.encode_ms();
+    let wifi = content.perf.wifi_rtt_ms_tenths.map(|v| f32::from(v) / 10.0);
+    let decode = content.perf.decode_ms_tenths.map(|v| f32::from(v) / 10.0);
+    let any = render.is_some() || encode.is_some() || wifi.is_some() || decode.is_some();
+    let total = if any {
+        Some(
+            render.unwrap_or(0.0)
+                + encode.unwrap_or(0.0)
+                + wifi.unwrap_or(0.0)
+                + decode.unwrap_or(0.0),
+        )
+    } else {
+        content.latency_ms.map(f32::from)
     };
-    if pct == 0 {
-        return;
+    let hz = if content.perf.refresh_hz >= 60 {
+        f32::from(content.perf.refresh_hz)
+    } else {
+        90.0
+    };
+    (render, encode, wifi, decode, total, 1_000.0 / hz)
+}
+
+/// Paints a Virtual-Desktop-style segmented latency bar against the `1000 / Hz` budget tick.
+fn paint_stage_budget_bar(
+    canvas: &mut Canvas,
+    bar: Rect,
+    stages: [(Option<f32>, Color); 4],
+    budget_ms: f32,
+) {
+    canvas.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 24));
+    let sum: f32 = stages.iter().filter_map(|(ms, _)| *ms).sum();
+    let scale = (budget_ms.max(1.0) * 1.25).max(sum * 1.05).max(16.0);
+    let mut cursor = bar.x;
+    for (ms, color) in stages {
+        let Some(ms) = ms.filter(|&v| v > 0.05) else {
+            continue;
+        };
+        let remaining = (bar.right() - cursor).max(0.0);
+        if remaining <= 1.0 {
+            break;
+        }
+        let seg_w = ((ms / scale) * bar.w).min(remaining).max(3.0);
+        canvas.fill_rounded_rect(
+            Rect::new(cursor, bar.y, (seg_w - 1.5).max(2.0), bar.h),
+            bar.h * 0.45,
+            color,
+        );
+        cursor += seg_w;
     }
-    let fill_w = (bar.w * (f32::from(pct) / 100.0)).max(bar.h);
-    let color = if green {
-        vision::GREEN
-    } else if pct >= 85 {
+    if budget_ms > 0.0 {
+        let mark_x =
+            (bar.x + ((budget_ms / scale).min(1.0)) * bar.w - 0.75).clamp(bar.x, bar.right() - 1.5);
+        canvas.fill_rounded_rect(
+            Rect::new(mark_x, bar.y - 2.0, 1.5, bar.h + 4.0),
+            0.75,
+            Color::rgba(255, 255, 255, 210),
+        );
+    }
+}
+
+/// Paints the expanded Bento per-stage performance card (hardware vitals + latency budget + Pin).
+fn paint_expanded_perf_card(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    tele: Rect,
+    pin_rect: Rect,
+) {
+    let lang = content.language;
+    let (render, encode, wifi, decode, total, budget) = stage_breakdown(content);
+
+    // Band 1: compact PC vitals on left + total/budget readout + Pin toggle on right.
+    let mut vitals = Vec::with_capacity(4);
+    if content.telemetry.cpu_percent <= 100 {
+        vitals.push(format!("CPU {}%", content.telemetry.cpu_percent));
+    }
+    if content.telemetry.gpu_percent <= 100 {
+        vitals.push(format!("GPU {}%", content.telemetry.gpu_percent));
+    }
+    if content.telemetry.vram_total_mb > 0 {
+        vitals.push(format!(
+            "{} {:.1}G",
+            TextId::VramLabel.text(lang),
+            f32::from(content.telemetry.vram_used_mb) / 1024.0
+        ));
+    }
+    if let Some(bat) = content.battery {
+        vitals.push(format!("{}%", bat.percent().min(100)));
+    }
+    let vitals_txt = if vitals.is_empty() {
+        TextId::WatchTelemetry.text(lang).to_owned()
+    } else {
+        vitals.join(" · ")
+    };
+
+    let total_txt = match total {
+        Some(ms) => format!("{ms:.1} / {budget:.1} ms"),
+        None => format!("- / {budget:.1} ms"),
+    };
+    let total_col = match total {
+        Some(ms) if ms > budget => vision::ORANGE,
+        Some(_) => vision::GREEN,
+        None => vision::INK_2,
+    };
+    let total_style = TextStyle::new(12.0, Weight::Bold, total_col).tabular();
+    let total_w = fonts.measure(total_style, &total_txt) + 6.0;
+    let total_x = (pin_rect.x - total_w - 8.0).max(tele.x + 14.0);
+    let vitals_w = (total_x - (tele.x + 14.0) - 8.0).max(60.0);
+    let vitals_style = TextStyle::new(11.5, Weight::Medium, vision::INK_2).tabular();
+    let vitals_fit = fonts.ellipsize(vitals_style, &vitals_txt, vitals_w);
+    fonts.draw_in(
+        canvas,
+        vitals_style,
+        Rect::new(tele.x + 14.0, tele.y + 8.0, vitals_w, 24.0),
+        Align::Start,
+        &vitals_fit,
+    );
+    fonts.draw_in(
+        canvas,
+        total_style,
+        Rect::new(total_x, tele.y + 8.0, total_w, 24.0),
+        Align::End,
+        &total_txt,
+    );
+
+    // Pin / Unpin pill button for keeping the compact perf card visible when watch is collapsed.
+    {
+        let hovered = content.hovered_action == Some(WatchDashboardAction::TogglePerfPin);
+        let pressed = content.pressed_action == Some(WatchDashboardAction::TogglePerfPin);
+        let r = vision::press_inset(pin_rect, pressed);
+        let fg = if content.perf_pinned {
+            vision::accent_pill(canvas, r, vision::BLUE, hovered || pressed)
+        } else {
+            let c = vision::pill(canvas, r, false, hovered || pressed);
+            if hovered || pressed {
+                c
+            } else {
+                vision::INK_1
+            }
+        };
+        let label = if content.perf_pinned {
+            TextId::PerfPinned.text(lang)
+        } else {
+            TextId::PerfPin.text(lang)
+        };
+        let style = TextStyle::new(11.0, Weight::Bold, fg);
+        let fit = fonts.ellipsize(style, label, r.w - 8.0);
+        fonts.draw_in(canvas, style, r, Align::Center, &fit);
+    }
+
+    // Band 2: Segmented latency budget bar (Render / Encode / Wi-Fi / Decode vs 1000/Hz).
+    let bar = Rect::new(tele.x + 14.0, tele.y + 39.0, tele.w - 28.0, 9.0);
+    paint_stage_budget_bar(
+        canvas,
+        bar,
+        [
+            (render, vision::BLUE),
+            (encode, vision::GREEN),
+            (wifi, vision::ORANGE),
+            (decode, vision::INK_2),
+        ],
+        budget,
+    );
+
+    // Band 3: Per-stage ms readouts on left + live bitrate / drops on right.
+    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"));
+    let stage_cols = [
+        (TextId::PerfRender.text(lang), fmt_opt(render), vision::BLUE),
+        (
+            TextId::PerfEncode.text(lang),
+            fmt_opt(encode),
+            vision::GREEN,
+        ),
+        (TextId::PerfWifi.text(lang), fmt_opt(wifi), vision::ORANGE),
+        (
+            TextId::PerfDecode.text(lang),
+            fmt_opt(decode),
+            vision::INK_2,
+        ),
+    ];
+    let mut sx = tele.x + 14.0;
+    let row_y = tele.y + 56.0;
+    for (name, val, col) in stage_cols {
+        canvas.fill_circle(Point::new(sx + 3.5, row_y + 13.0), 3.0, col);
+        let text = format!("{name} {val}");
+        let st = TextStyle::new(11.5, Weight::Medium, vision::INK_1).tabular();
+        let w = fonts.measure(st, &text).min(86.0);
+        let fit = fonts.ellipsize(st, &text, w);
+        fonts.draw_in(
+            canvas,
+            st,
+            Rect::new(sx + 10.0, row_y, w + 2.0, 26.0),
+            Align::Start,
+            &fit,
+        );
+        sx += 10.0 + w + 10.0;
+    }
+
+    let mut right_parts = Vec::with_capacity(2);
+    if let Some(mbps) = content
+        .telemetry
+        .effective_bitrate_mbps()
+        .filter(|&v| v > 0.05)
+    {
+        right_parts.push(format!("{mbps:.1} Mbps"));
+    } else if let Some((w, h)) = content.perf.resolution {
+        right_parts.push(format!("{w}×{h}"));
+    }
+    if content.perf.dropped_frames > 0 {
+        right_parts.push(format!(
+            "{} {}",
+            content.perf.dropped_frames,
+            TextId::PerfDropped.text(lang)
+        ));
+    }
+    if !right_parts.is_empty() {
+        let right_txt = right_parts.join(" · ");
+        let r_col = if content.perf.dropped_frames > 0 {
+            vision::ORANGE
+        } else {
+            vision::INK_2
+        };
+        let r_style = TextStyle::new(11.5, Weight::Bold, r_col).tabular();
+        let avail = (tele.right() - 14.0 - sx).max(40.0);
+        let fit = fonts.ellipsize(r_style, &right_txt, avail);
+        fonts.draw_in(
+            canvas,
+            r_style,
+            Rect::new(sx, row_y, avail, 26.0),
+            Align::End,
+            &fit,
+        );
+    }
+}
+
+/// Paints the pinned compact performance card below the collapsed watch capsule.
+fn paint_pinned_perf_card(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    card: Rect,
+    mode: vision::GlassMode,
+) {
+    let lang = content.language;
+    vision::drop_shadow(canvas, card, 18.0, 5.0);
+    vision::glass_ornament_mode(canvas, card, 18.0, mode);
+
+    let (render, encode, wifi, decode, total, budget) = stage_breakdown(content);
+    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"));
+
+    // Row 1: R / E / W / D breakdown on left, total / budget ms on right.
+    let stages_txt = format!(
+        "R {} · E {} · W {} · D {}",
+        fmt_opt(render),
+        fmt_opt(encode),
+        fmt_opt(wifi),
+        fmt_opt(decode)
+    );
+    let total_txt = match total {
+        Some(ms) => format!("{ms:.1}/{budget:.1} ms"),
+        None => format!("-/{budget:.1} ms"),
+    };
+    let total_col = match total {
+        Some(ms) if ms > budget => vision::ORANGE,
+        Some(_) => vision::GREEN,
+        None => vision::INK_2,
+    };
+    let total_style = TextStyle::new(11.5, Weight::Bold, total_col).tabular();
+    let total_w = fonts.measure(total_style, &total_txt) + 4.0;
+    let left_w = (card.w - 28.0 - total_w - 8.0).max(80.0);
+    let stages_style = TextStyle::new(11.5, Weight::Medium, vision::INK_1).tabular();
+    let stages_fit = fonts.ellipsize(stages_style, &stages_txt, left_w);
+    fonts.draw_in(
+        canvas,
+        stages_style,
+        Rect::new(card.x + 14.0, card.y + 5.0, left_w, 17.0),
+        Align::Start,
+        &stages_fit,
+    );
+    fonts.draw_in(
+        canvas,
+        total_style,
+        Rect::new(card.right() - 14.0 - total_w, card.y + 5.0, total_w, 17.0),
+        Align::End,
+        &total_txt,
+    );
+
+    // Row 2: Segmented budget bar.
+    let bar = Rect::new(card.x + 14.0, card.y + 26.0, card.w - 28.0, 7.0);
+    paint_stage_budget_bar(
+        canvas,
+        bar,
+        [
+            (render, vision::BLUE),
+            (encode, vision::GREEN),
+            (wifi, vision::ORANGE),
+            (decode, vision::INK_2),
+        ],
+        budget,
+    );
+
+    // Row 3: Live bitrate / resolution on left, drops on right.
+    let mut left_meta = Vec::with_capacity(2);
+    if let Some(mbps) = content
+        .telemetry
+        .effective_bitrate_mbps()
+        .filter(|&v| v > 0.05)
+    {
+        left_meta.push(format!("{mbps:.1} Mbps"));
+    }
+    if let Some((w, h)) = content.perf.resolution {
+        left_meta.push(format!("{w}×{h}"));
+    }
+    let meta_str = left_meta.join(" · ");
+    let drop_str = format!(
+        "{}: {}",
+        TextId::PerfDropped.text(lang),
+        content.perf.dropped_frames
+    );
+    let drop_col = if content.perf.dropped_frames > 0 {
         vision::ORANGE
     } else {
-        Color::rgba(255, 255, 255, 218)
+        vision::INK_2
     };
-    canvas.fill_rounded_rect(
-        Rect::new(bar.x, bar.y, fill_w.min(bar.w), bar.h),
-        bar.h * 0.5,
-        color,
+    let drop_style = TextStyle::new(10.5, Weight::Medium, drop_col).tabular();
+    let drop_w = fonts.measure(drop_style, &drop_str) + 4.0;
+    let meta_w = (card.w - 28.0 - drop_w - 8.0).max(60.0);
+    let meta_style = TextStyle::new(10.5, Weight::Medium, vision::INK_2).tabular();
+    if !meta_str.is_empty() {
+        let meta_fit = fonts.ellipsize(meta_style, &meta_str, meta_w);
+        fonts.draw_in(
+            canvas,
+            meta_style,
+            Rect::new(card.x + 14.0, card.y + 37.0, meta_w, 15.0),
+            Align::Start,
+            &meta_fit,
+        );
+    }
+    fonts.draw_in(
+        canvas,
+        drop_style,
+        Rect::new(card.right() - 14.0 - drop_w, card.y + 37.0, drop_w, 15.0),
+        Align::End,
+        &drop_str,
     );
 }
 
@@ -1041,66 +1410,14 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         let tele = Rect::new(full_tele.x, full_tele.y + slide_y, full_tele.w, full_tele.h);
         vision::drop_shadow(canvas, tele, 22.0, 5.0 * perf_t);
         vision::glass_window_mode(canvas, tele, 22.0, mode);
-        let cpu_pct =
-            (content.telemetry.cpu_percent <= 100).then_some(content.telemetry.cpu_percent);
-        let gpu_pct =
-            (content.telemetry.gpu_percent <= 100).then_some(content.telemetry.gpu_percent);
-        let vram_pct = if content.telemetry.vram_total_mb > 0 {
-            let ratio = (f32::from(content.telemetry.vram_used_mb)
-                / f32::from(content.telemetry.vram_total_mb))
-            .clamp(0.0, 1.0);
-            Some((ratio * 100.0).round() as u8)
-        } else {
-            None
-        };
-        let bat_pct = content.battery.map(|b| b.percent().min(100) as u8);
 
-        let cpu_s = cpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
-        let gpu_s = gpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
-        let vram_s = if content.telemetry.vram_total_mb > 0 {
-            format!("{:.1}G", f32::from(content.telemetry.vram_used_mb) / 1024.0)
-        } else {
-            "--".to_owned()
-        };
-        let visor_s = bat_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
-        let visor_lbl = TextId::WatchHeadset.text(content.language);
-
-        let cols = [
-            ("CPU", cpu_s, cpu_pct, false),
-            ("GPU", gpu_s, gpu_pct, false),
-            (
-                TextId::VramLabel.text(content.language),
-                vram_s,
-                vram_pct,
-                false,
-            ),
-            (visor_lbl, visor_s, bat_pct, true),
-        ];
-        let cell_w = 113.0_f32;
-        let gap = 12.0_f32;
-        for (i, (key, val, pct, is_green)) in cols.into_iter().enumerate() {
-            let sx = tele.x + 16.0 + i as f32 * (cell_w + gap);
-            fonts.draw_in(
-                canvas,
-                TextStyle::new(11.0, Weight::Bold, vision::INK_2),
-                Rect::new(sx, tele.y + 8.0, cell_w, 15.0),
-                Align::Start,
-                key,
-            );
-            fonts.draw_in(
-                canvas,
-                TextStyle::new(14.0, Weight::Bold, vision::INK_1).tabular(),
-                Rect::new(sx, tele.y + 24.0, cell_w, 18.0),
-                Align::Start,
-                &val,
-            );
-            paint_telemetry_bar(
-                canvas,
-                Rect::new(sx, tele.y + 47.0, cell_w, 4.0),
-                pct,
-                is_green,
-            );
-        }
+        let pin_r = Rect::new(
+            shift(BTN_PERF_PIN_RECT).x,
+            shift(BTN_PERF_PIN_RECT).y + slide_y,
+            BTN_PERF_PIN_RECT.w,
+            BTN_PERF_PIN_RECT.h,
+        );
+        paint_expanded_perf_card(canvas, fonts, content, tele, pin_r);
         canvas.set_clip(prev_clip);
     }
 
@@ -1111,7 +1428,8 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
     vision::drop_shadow(canvas, media_card, 26.0, 6.0);
     vision::glass_window_mode(canvas, media_card, 26.0, mode);
     {
-        let art_rect = Rect::new(media_card.x + 16.0, media_card.y + 16.0, 42.0, 42.0);
+        let art_y = media_card.y + 16.0 - 4.0 * perf_t;
+        let art_rect = Rect::new(media_card.x + 16.0, art_y, 42.0, 42.0);
         vision::glass_card(canvas, art_rect, 11.0);
         draw_icon(canvas, Icon::Music, art_rect.center(), 20.0, vision::INK_1);
 
@@ -2001,30 +2319,92 @@ mod tests {
 
         // Verify collapsed hit zones match 3 buttons + mini media pill.
         assert_eq!(
-            collapsed_hit_test(MIC_BTN_LOCAL.center(), true, WatchLayout::Standard, true),
+            collapsed_hit_test(
+                MIC_BTN_LOCAL.center(),
+                true,
+                false,
+                WatchLayout::Standard,
+                true
+            ),
             Some(WatchDrop::Mic)
         );
         assert_eq!(
-            collapsed_hit_test(ROOM_BTN_LOCAL.center(), true, WatchLayout::Standard, true),
+            collapsed_hit_test(
+                ROOM_BTN_LOCAL.center(),
+                true,
+                false,
+                WatchLayout::Standard,
+                true
+            ),
             Some(WatchDrop::Room)
         );
         assert_eq!(
             collapsed_hit_test(
                 MONITOR_BTN_LOCAL.center(),
                 true,
+                false,
                 WatchLayout::Standard,
                 true
             ),
             Some(WatchDrop::Monitor)
         );
         assert_eq!(
-            collapsed_hit_test(NP_PLAY_LOCAL.center(), true, WatchLayout::Standard, true),
+            collapsed_hit_test(
+                NP_PLAY_LOCAL.center(),
+                true,
+                false,
+                WatchLayout::Standard,
+                true
+            ),
             Some(WatchDrop::MediaPlayPause)
         );
         assert_eq!(
-            collapsed_hit_test(Point::new(150.0, 140.0), true, WatchLayout::Standard, true),
+            collapsed_hit_test(
+                Point::new(150.0, 140.0),
+                true,
+                false,
+                WatchLayout::Standard,
+                true
+            ),
             Some(WatchDrop::Face)
         );
+        // Verify pinned performance card hit-test, blur rect, and Pin button in expanded mode.
+        assert_eq!(
+            collapsed_hit_test(
+                PINNED_PERF_LOCAL.center(),
+                false,
+                true,
+                WatchLayout::Standard,
+                true
+            ),
+            Some(WatchDrop::Face)
+        );
+        assert!(dashboard_buttons(false, true)
+            .iter()
+            .any(|(r, a)| *a == WatchDashboardAction::TogglePerfPin
+                && r.contains(BTN_PERF_PIN_RECT.center())));
+        assert_eq!(
+            blur_rects(false, false, false, true, WatchLayout::Standard, false).len(),
+            2
+        );
+        let pinned_collapsed = FaceContent {
+            perf_pinned: true,
+            perf: crate::menu::watch_face::WatchPerfSnapshot {
+                refresh_hz: 90,
+                wifi_rtt_ms_tenths: Some(31),
+                decode_ms_tenths: Some(38),
+                dropped_frames: 1,
+                resolution: Some((1600, 1792)),
+            },
+            telemetry: HostTelemetryState {
+                render_ms_tenths: Some(42),
+                encode_ms_tenths: Some(26),
+                effective_bitrate_kbps: Some(61_400),
+                ..collapsed.telemetry.clone()
+            },
+            ..collapsed.clone()
+        };
+        let (_pinned_atlas, _pinned_layout) = paint(&mut fonts, &pinned_collapsed);
 
         if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
             let _ = std::fs::create_dir_all(&dir);

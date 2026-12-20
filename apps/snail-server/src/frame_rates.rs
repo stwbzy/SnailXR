@@ -19,6 +19,7 @@ const STALE: Duration = Duration::from_secs(3);
 #[derive(Debug, Default)]
 pub struct FrameRates {
     game: VecDeque<(Instant, u64)>,
+    bytes: VecDeque<(Instant, u64)>,
     /// Last headset total, when it changed, and the rate since the one before.
     synth: Option<(Instant, u32, f32)>,
 }
@@ -65,6 +66,34 @@ impl FrameRates {
             return 0.0;
         }
         (last - first) as f32 / seconds
+    }
+
+    /// Records the running total of encoded bitstream bytes for live bitrate measurement.
+    pub fn observe_bytes(&mut self, now: Instant, encoded_bytes: u64) {
+        if self
+            .bytes
+            .back()
+            .is_some_and(|&(_, total)| encoded_bytes < total)
+        {
+            self.bytes.clear();
+        }
+        self.bytes.push_back((now, encoded_bytes));
+        while self.bytes.len() > 2 && now.duration_since(self.bytes[1].0) >= WINDOW {
+            self.bytes.pop_front();
+        }
+    }
+
+    /// Measured effective live video bitrate in megabits per second over the recent window.
+    pub fn effective_bitrate_mbps(&self) -> f64 {
+        let (Some((from, first)), Some((to, last))) = (self.bytes.front(), self.bytes.back())
+        else {
+            return 0.0;
+        };
+        let seconds = to.duration_since(*from).as_secs_f64();
+        if seconds < 0.15 {
+            return 0.0;
+        }
+        (last - first) as f64 * 8.0 / (seconds * 1_000_000.0)
     }
 
     /// Frames per second the headset synthesizes.
@@ -132,5 +161,23 @@ mod tests {
         assert_eq!(rates.synth_fps(now + STALE), 0.0);
         rates.observe(now, 75, None);
         assert_eq!(rates.synth_fps(now), 0.0, "the session ended");
+    }
+
+    #[test]
+    fn effective_bitrate_tracks_encoded_bytes_window() {
+        let mut rates = FrameRates::default();
+        let start = Instant::now();
+        // 60 Mbps = 7.5 MB/s = 1.5 MB per 200 ms sample.
+        let mut total = 0_u64;
+        for step in 0..=10 {
+            let now = start + SAMPLE_EVERY * step;
+            rates.observe_bytes(now, total);
+            total += 1_500_000;
+        }
+        assert!(
+            (rates.effective_bitrate_mbps() - 60.0).abs() < 0.5,
+            "{}",
+            rates.effective_bitrate_mbps()
+        );
     }
 }

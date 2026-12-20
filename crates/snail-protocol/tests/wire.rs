@@ -234,6 +234,8 @@ fn messages() -> [Message<'static>; 17] {
             pose_age_at_present: TelemetryQuantiles::default(),
             source_mapped_to_present: TelemetryQuantiles::default(),
             lan_source_to_receive: TelemetryQuantiles::default(),
+            battery_percent: Some(82),
+            battery_charging: true,
         }),
         Message::VideoShard(VideoShardPacket {
             sequence: Sequence::new(15),

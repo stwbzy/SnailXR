@@ -25,7 +25,7 @@ use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
     Disconnect, Envelope, HapticFeedback, Heartbeat, KeyframeRequest, Message, ServerHello,
     StreamReady, StreamStart, StreamStop, TelemetryQuantiles, TrackingPacket, VideoFeedback,
-    VideoPacket, VideoShardPacket,
+    VideoPacket, VideoShardPacket, BATTERY_FLAG_CHARGING,
 };
 use crate::types::{
     CapabilityFlags, CodecId, CodecSet, ControllerState, DisconnectReason, EndpointCapabilities,
@@ -36,8 +36,9 @@ use crate::wire::{
     MessageType, FLAG_REQUIRES_NEWER_MINOR, FOVEATION_MINOR, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, KNOWN_HEADER_FLAGS, MAX_CLIENT_NAME_BYTES, MAX_ENCODED_FRAME_BYTES,
     MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_SHARDS_PER_FRAME,
-    MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, USER_PRESENCE_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
+    MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAGIC,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, USER_PRESENCE_MINOR,
+    VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
 
 const CAPABILITIES_LEN: usize = 36;
@@ -56,6 +57,8 @@ const HAPTIC_FEEDBACK_PAYLOAD_LEN: usize = 4 + 2 + 8 + 4 + 4;
 const TELEMETRY_QUANTILES_LEN: usize = 8 + 2 + 8 + 8 + 8 + 8;
 const CLIENT_TELEMETRY_PAYLOAD_LEN: usize =
     4 + 4 + TIMESTAMP_LEN + 8 + 8 + 8 + 6 * TELEMETRY_QUANTILES_LEN;
+const CLIENT_TELEMETRY_BATTERY_SUFFIX_LEN: usize = 2;
+const UNKNOWN_BATTERY_PERCENT: u8 = 255;
 const ORIENTATION_TOLERANCE: f32 = 0.01;
 const TRACKING_GENERATION_MINOR: u16 = 4;
 
@@ -483,8 +486,13 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
             (MessageType::HapticFeedback, HAPTIC_FEEDBACK_PAYLOAD_LEN)
         }
         Message::ClientTelemetry(message) => {
-            validate_client_telemetry(*message)?;
-            (MessageType::ClientTelemetry, CLIENT_TELEMETRY_PAYLOAD_LEN)
+            validate_client_telemetry(*message, envelope.version)?;
+            let suffix = usize::from(envelope.version.minor >= PERF_TELEMETRY_MINOR)
+                * CLIENT_TELEMETRY_BATTERY_SUFFIX_LEN;
+            (
+                MessageType::ClientTelemetry,
+                CLIENT_TELEMETRY_PAYLOAD_LEN + suffix,
+            )
         }
         Message::VideoShard(message) => {
             validate_video_shard(message, envelope.version)?;
@@ -538,7 +546,7 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         | Message::ChatboxText(_)
         | Message::DesktopLayerStatus(_) => (
             MessageType::of(&envelope.message),
-            codec_v15::payload_len(&envelope.message)?,
+            codec_v15::payload_len(&envelope.message, envelope.version)?,
         ),
         Message::BodyCommand(_) | Message::BodyStatus(_) => (
             MessageType::of(&envelope.message),
@@ -936,7 +944,10 @@ fn validate_telemetry_quantiles(q: TelemetryQuantiles) -> Result<(), EncodeError
     Ok(())
 }
 
-fn validate_client_telemetry(message: ClientTelemetry) -> Result<(), EncodeError> {
+fn validate_client_telemetry(
+    message: ClientTelemetry,
+    version: ProtocolVersion,
+) -> Result<(), EncodeError> {
     validate_timestamp(
         message.observed_time,
         Some(ClockDomain::Headset),
@@ -951,6 +962,13 @@ fn validate_client_telemetry(message: ClientTelemetry) -> Result<(), EncodeError
         message.lan_source_to_receive,
     ] {
         validate_telemetry_quantiles(q)?;
+    }
+    if version.minor < PERF_TELEMETRY_MINOR {
+        if message.battery_percent.is_some() || message.battery_charging {
+            return Err(EncodeError::InvalidField("client_telemetry.battery"));
+        }
+    } else if message.battery_percent.is_some_and(|pct| pct > 100) {
+        return Err(EncodeError::InvalidField("client_telemetry.battery"));
     }
     Ok(())
 }
@@ -1094,6 +1112,14 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
             ] {
                 write_telemetry_quantiles(writer, q);
             }
+            if version.minor >= PERF_TELEMETRY_MINOR {
+                writer.write_u8(value.battery_percent.unwrap_or(UNKNOWN_BATTERY_PERCENT));
+                writer.write_u8(if value.battery_charging {
+                    BATTERY_FLAG_CHARGING
+                } else {
+                    0
+                });
+            }
         }
         Message::VideoShard(value) => write_video_shard(writer, value),
         Message::SettingsQuery(_)
@@ -1122,7 +1148,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         | Message::MediaCommand(_)
         | Message::VrNotification(_)
         | Message::ChatboxText(_)
-        | Message::DesktopLayerStatus(_) => codec_v15::write(writer, message),
+        | Message::DesktopLayerStatus(_) => codec_v15::write(writer, message, version),
         Message::BodyCommand(_) | Message::BodyStatus(_) => codec_v16::write(writer, message),
         Message::TrackingCommand(_) | Message::TrackingStatus(_) | Message::BodyProportions(_) => {
             codec_v17::write(writer, message)
@@ -1514,6 +1540,23 @@ fn read_message<'a>(
             let pose_age_at_present = read_telemetry_quantiles(reader)?;
             let source_mapped_to_present = read_telemetry_quantiles(reader)?;
             let lan_source_to_receive = read_telemetry_quantiles(reader)?;
+            let (battery_percent, battery_charging) =
+                if envelope_version.minor >= PERF_TELEMETRY_MINOR {
+                    let raw_pct = reader.read_u8()?;
+                    let flags = reader.read_u8()?;
+                    if raw_pct > 100 && raw_pct != UNKNOWN_BATTERY_PERCENT {
+                        return Err(DecodeError::InvalidField("client_telemetry.battery"));
+                    }
+                    if flags & !BATTERY_FLAG_CHARGING != 0 {
+                        return Err(DecodeError::InvalidField("client_telemetry.battery_flags"));
+                    }
+                    (
+                        (raw_pct != UNKNOWN_BATTERY_PERCENT).then_some(raw_pct),
+                        flags & BATTERY_FLAG_CHARGING != 0,
+                    )
+                } else {
+                    (None, false)
+                };
             Ok(Message::ClientTelemetry(ClientTelemetry {
                 sequence,
                 stream_id,
@@ -1527,6 +1570,8 @@ fn read_message<'a>(
                 pose_age_at_present,
                 source_mapped_to_present,
                 lan_source_to_receive,
+                battery_percent,
+                battery_charging,
             }))
         }
         MessageType::VideoShard => Ok(Message::VideoShard(read_video_shard(
@@ -1561,7 +1606,9 @@ fn read_message<'a>(
         | MessageType::MediaCommand
         | MessageType::VrNotification
         | MessageType::ChatboxText
-        | MessageType::DesktopLayerStatus => codec_v15::read(reader, message_type),
+        | MessageType::DesktopLayerStatus => {
+            codec_v15::read(reader, message_type, envelope_version)
+        }
         MessageType::BodyCommand | MessageType::BodyStatus => codec_v16::read(reader, message_type),
         MessageType::TrackingCommand
         | MessageType::TrackingStatus

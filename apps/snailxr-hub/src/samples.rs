@@ -57,13 +57,24 @@ pub fn waiting() -> DaemonStatus {
 fn video(game: bool, game_fps: f64, ssw_fps: f64) -> VideoInfo {
     VideoInfo {
         codec: "hevc".into(),
+        eye_width: 1600,
+        eye_height: 1792,
         hz: 72,
         bitrate_mbps: 65.0,
+        effective_bitrate_mbps: game.then_some(61.4),
         game,
         game_fps,
         ssw_fps,
         ssw_active: ssw_fps > 0.0,
         uptime_s: 42 * 60 + 8,
+        render_ms: game.then_some(4.2),
+        encode_ms: game.then_some(2.6),
+        network_rtt_ms: game.then_some(3.1),
+        decode_ms: game.then_some(3.6),
+        total_ms: game.then_some(13.5),
+        dropped_frames: 0,
+        battery_pct: game.then_some(84),
+        battery_charging: game.then_some(true),
     }
 }
 

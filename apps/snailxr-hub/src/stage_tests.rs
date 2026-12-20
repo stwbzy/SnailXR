@@ -759,6 +759,41 @@ fn usb_ready_offers_one_click_connect_button() {
     assert!(desk.stage.place("usb-connect").is_none());
 }
 
+#[test]
+fn performance_details_disclosure_expands_cleanly_in_both_languages() {
+    for language in [Language::English, Language::Spanish] {
+        let mut desk = Desk::new(Page::Home, samples::playing(70.0, 2.0));
+        desk.model.language = language;
+        let collapsed = desk.look();
+        check_texts(&mut desk.stage, &collapsed, "perf-collapsed");
+        assert!(!desk.model.show_perf_details);
+
+        desk.click("perf-details");
+        assert!(desk.model.show_perf_details);
+        let expanded = desk.look();
+        check_texts(&mut desk.stage, &expanded, "perf-expanded");
+
+        let joined = expanded
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::scene::Item::Text(t) => t.run.words(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("Vulkan"), "{joined}");
+        assert!(joined.contains("Wi-Fi"), "{joined}");
+        assert!(joined.contains("Quest"), "{joined}");
+        assert!(joined.contains("61.4 / 65 Mbps"), "{joined}");
+        assert!(joined.contains("1600 × 1792"), "{joined}");
+        assert!(joined.contains("84%"), "{joined}");
+
+        desk.click("perf-details");
+        assert!(!desk.model.show_perf_details);
+    }
+}
+
 fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
     use crate::scene::Item;
     let mut seen: Vec<(String, Rect)> = Vec::new();

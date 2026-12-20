@@ -200,13 +200,15 @@ fn json_opt(text: Option<&str>) -> String {
 }
 
 /// The stream the server is sending, for `status --json`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamStatus {
     pub codec: String,
     pub eye_width: u32,
     pub eye_height: u32,
     pub fps: u32,
     pub bitrate_mbps: f64,
+    /// Measured live effective bitrate over the recent window, in Mbps.
+    pub effective_bitrate_mbps: f64,
     pub abr: bool,
     pub settings_revision: u64,
     /// A VR application is connected (otherwise the desktop is what is sent).
@@ -219,6 +221,18 @@ pub struct StreamStatus {
     pub ssw_mode: &'static str,
     /// The connected headset can synthesize and is being sent motion fields.
     pub ssw_active: bool,
+    /// Per-stage latency p50 in milliseconds (`None` when not yet measured).
+    pub render_ms: Option<f32>,
+    pub encode_ms: Option<f32>,
+    pub network_rtt_ms: Option<f32>,
+    pub decode_ms: Option<f32>,
+    pub total_ms: Option<f32>,
+    /// Cumulative dropped frames (PC admission + link + headset late drops).
+    pub dropped_frames: u64,
+    /// Headset battery percentage (`0..=100`), if reported.
+    pub battery_pct: Option<u8>,
+    /// Headset battery charging state, if reported.
+    pub battery_charging: Option<bool>,
 }
 
 /// What a reader that arrives late has to be told.
@@ -389,8 +403,16 @@ impl Events {
             |name| format!("{{\"name\":{}}}", json_str(name)),
         );
         let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        let opt_ms = |value: Option<f32>| match value {
+            Some(v) if v.is_finite() && v >= 0.0 => format!("{v:.1}"),
+            _ => "null".to_owned(),
+        };
+        let opt_u8 =
+            |value: Option<u8>| value.map_or_else(|| "null".to_owned(), |v| v.min(100).to_string());
+        let opt_bool =
+            |value: Option<bool>| value.map_or_else(|| "null".to_owned(), |b| b.to_string());
         format!(
-            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{}}}}}",
+            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{}}}}}",
             std::process::id(),
             self.inner.started.elapsed().as_secs(),
             object(&state.sticky.ready),
@@ -400,6 +422,7 @@ impl Events {
             stream.eye_height,
             stream.fps,
             finite(stream.bitrate_mbps),
+            finite(stream.effective_bitrate_mbps),
             stream.abr,
             stream.settings_revision,
             stream.game,
@@ -407,6 +430,14 @@ impl Events {
             finite(f64::from(stream.ssw_fps)),
             json_str(stream.ssw_mode),
             stream.ssw_active,
+            opt_ms(stream.render_ms),
+            opt_ms(stream.encode_ms),
+            opt_ms(stream.network_rtt_ms),
+            opt_ms(stream.decode_ms),
+            opt_ms(stream.total_ms),
+            stream.dropped_frames,
+            opt_u8(stream.battery_pct),
+            opt_bool(stream.battery_charging),
         )
     }
 
@@ -786,6 +817,7 @@ mod tests {
             eye_height: 1792,
             fps: 90,
             bitrate_mbps: 70.0,
+            effective_bitrate_mbps: 64.2,
             abr: false,
             settings_revision: 3,
             game: true,
@@ -793,6 +825,14 @@ mod tests {
             ssw_fps: f32::NAN,
             ssw_mode: "auto",
             ssw_active: true,
+            render_ms: Some(4.2),
+            encode_ms: Some(2.6),
+            network_rtt_ms: Some(3.1),
+            decode_ms: Some(3.8),
+            total_ms: Some(13.7),
+            dropped_frames: 2,
+            battery_pct: Some(84),
+            battery_charging: Some(true),
         };
         let empty = events.status_line(&stream);
         assert!(
@@ -815,7 +855,7 @@ mod tests {
             "{line}"
         );
         assert!(line.contains(r#""headset":{"name":"Quest"}"#), "{line}");
-        assert!(line.contains(r#""stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true}"#), "{line}");
+        assert!(line.contains(r#""stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":64.2,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":2,"battery_pct":84,"battery_charging":true}"#), "{line}");
         assert!(!line.contains("9876") && !line.contains('\n'), "{line}");
     }
 

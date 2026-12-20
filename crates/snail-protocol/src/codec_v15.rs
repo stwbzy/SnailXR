@@ -7,11 +7,11 @@ use crate::messages::{
     CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA,
     MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
 };
-use crate::types::Sequence;
+use crate::types::{ProtocolVersion, Sequence};
 use crate::wire::{
     MessageType, DESKTOP_LAYER_STATUS_LEN, MAX_CHATBOX_BYTES, MAX_MEDIA_APP_BYTES,
     MAX_MEDIA_ARTIST_BYTES, MAX_MEDIA_TITLE_BYTES, MAX_NOTIFY_APP_BYTES, MAX_NOTIFY_BODY_BYTES,
-    MAX_NOTIFY_TITLE_BYTES, MEDIA_COMMAND_LEN,
+    MAX_NOTIFY_TITLE_BYTES, MEDIA_COMMAND_LEN, PERF_TELEMETRY_MINOR,
 };
 
 const KNOWN_MEDIA_FLAGS: u8 =
@@ -22,6 +22,9 @@ const KNOWN_CHATBOX_FLAGS: u8 = CHATBOX_FLAG_SEND_IMMEDIATELY
     | CHATBOX_FLAG_TYPING_OFF;
 
 const HOST_TELEMETRY_FIXED_LEN: usize = 4 + 1 + 1 + 2 + 2 + 2 + 1 + 1 + 1 + 3;
+const HOST_TELEMETRY_PERF_SUFFIX_LEN: usize = 2 + 2 + 4;
+const UNKNOWN_MS_TENTHS: u16 = u16::MAX;
+const UNKNOWN_BITRATE_KBPS: u32 = u32::MAX;
 const VR_NOTIFICATION_FIXED_LEN: usize = 4 + 4 + 2 + 1 + 3;
 const CHATBOX_FIXED_LEN: usize = 4 + 1 + 1;
 
@@ -30,7 +33,10 @@ fn valid_pct(v: u8) -> bool {
 }
 
 /// Validates a v0.15 message and returns its payload length.
-pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
+pub(crate) fn payload_len(
+    message: &Message<'_>,
+    version: ProtocolVersion,
+) -> Result<usize, EncodeError> {
     match message {
         Message::HostTelemetry(t) => {
             if !valid_pct(t.cpu_percent) {
@@ -54,10 +60,32 @@ pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
             if t.media_app.len() > MAX_MEDIA_APP_BYTES {
                 return Err(EncodeError::InvalidField("host_telemetry.media_app"));
             }
+            let has_perf = version.minor >= PERF_TELEMETRY_MINOR;
+            if !has_perf {
+                if t.render_ms_tenths.is_some()
+                    || t.encode_ms_tenths.is_some()
+                    || t.effective_bitrate_kbps.is_some()
+                {
+                    return Err(EncodeError::InvalidField("host_telemetry.perf"));
+                }
+            } else {
+                if t.render_ms_tenths == Some(UNKNOWN_MS_TENTHS) {
+                    return Err(EncodeError::InvalidField("host_telemetry.render_ms_tenths"));
+                }
+                if t.encode_ms_tenths == Some(UNKNOWN_MS_TENTHS) {
+                    return Err(EncodeError::InvalidField("host_telemetry.encode_ms_tenths"));
+                }
+                if t.effective_bitrate_kbps == Some(UNKNOWN_BITRATE_KBPS) {
+                    return Err(EncodeError::InvalidField(
+                        "host_telemetry.effective_bitrate_kbps",
+                    ));
+                }
+            }
             Ok(HOST_TELEMETRY_FIXED_LEN
                 + t.media_title.len()
                 + t.media_artist.len()
-                + t.media_app.len())
+                + t.media_app.len()
+                + usize::from(has_perf) * HOST_TELEMETRY_PERF_SUFFIX_LEN)
         }
         Message::MediaCommand(_) => Ok(MEDIA_COMMAND_LEN),
         Message::VrNotification(n) => {
@@ -90,7 +118,7 @@ pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
 }
 
 /// Writes the payload of a v0.15 message already checked by [`payload_len`].
-pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>) {
+pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>, version: ProtocolVersion) {
     match message {
         Message::HostTelemetry(t) => {
             writer.write_u32(t.sequence.get());
@@ -105,6 +133,11 @@ pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>) {
             write_str_u8(writer, t.media_title);
             write_str_u8(writer, t.media_artist);
             write_str_u8(writer, t.media_app);
+            if version.minor >= PERF_TELEMETRY_MINOR {
+                writer.write_u16(t.render_ms_tenths.unwrap_or(UNKNOWN_MS_TENTHS));
+                writer.write_u16(t.encode_ms_tenths.unwrap_or(UNKNOWN_MS_TENTHS));
+                writer.write_u32(t.effective_bitrate_kbps.unwrap_or(UNKNOWN_BITRATE_KBPS));
+            }
         }
         Message::MediaCommand(cmd) => {
             writer.write_u32(cmd.sequence.get());
@@ -138,9 +171,12 @@ pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>) {
 pub(crate) fn read<'a>(
     reader: &mut Reader<'a>,
     message_type: MessageType,
+    version: ProtocolVersion,
 ) -> Result<Message<'a>, DecodeError> {
     match message_type {
-        MessageType::HostTelemetry => Ok(Message::HostTelemetry(read_host_telemetry(reader)?)),
+        MessageType::HostTelemetry => Ok(Message::HostTelemetry(read_host_telemetry(
+            reader, version,
+        )?)),
         MessageType::MediaCommand => Ok(Message::MediaCommand(read_media_command(reader)?)),
         MessageType::VrNotification => Ok(Message::VrNotification(read_vr_notification(reader)?)),
         MessageType::ChatboxText => Ok(Message::ChatboxText(read_chatbox_text(reader)?)),
@@ -169,7 +205,10 @@ fn read_str_u8<'a>(
     std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)
 }
 
-fn read_host_telemetry<'a>(reader: &mut Reader<'a>) -> Result<HostTelemetry<'a>, DecodeError> {
+fn read_host_telemetry<'a>(
+    reader: &mut Reader<'a>,
+    version: ProtocolVersion,
+) -> Result<HostTelemetry<'a>, DecodeError> {
     let sequence = Sequence::new(reader.read_u32()?);
     let cpu_percent = reader.read_u8()?;
     let gpu_percent = reader.read_u8()?;
@@ -198,6 +237,19 @@ fn read_host_telemetry<'a>(reader: &mut Reader<'a>) -> Result<HostTelemetry<'a>,
         "host_telemetry.media_artist",
     )?;
     let media_app = read_str_u8(reader, MAX_MEDIA_APP_BYTES, "host_telemetry.media_app")?;
+    let (render_ms_tenths, encode_ms_tenths, effective_bitrate_kbps) =
+        if version.minor >= PERF_TELEMETRY_MINOR {
+            let r = reader.read_u16()?;
+            let e = reader.read_u16()?;
+            let b = reader.read_u32()?;
+            (
+                (r != UNKNOWN_MS_TENTHS).then_some(r),
+                (e != UNKNOWN_MS_TENTHS).then_some(e),
+                (b != UNKNOWN_BITRATE_KBPS).then_some(b),
+            )
+        } else {
+            (None, None, None)
+        };
     Ok(HostTelemetry {
         sequence,
         cpu_percent,
@@ -211,6 +263,9 @@ fn read_host_telemetry<'a>(reader: &mut Reader<'a>) -> Result<HostTelemetry<'a>,
         media_title,
         media_artist,
         media_app,
+        render_ms_tenths,
+        encode_ms_tenths,
+        effective_bitrate_kbps,
     })
 }
 
@@ -328,6 +383,9 @@ mod tests {
                 media_title: "Midnight City",
                 media_artist: "M83",
                 media_app: "Spotify",
+                render_ms_tenths: None,
+                encode_ms_tenths: None,
+                effective_bitrate_kbps: None,
             }),
             &mut buf,
         );

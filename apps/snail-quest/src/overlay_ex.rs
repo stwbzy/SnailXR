@@ -25,6 +25,12 @@ pub(crate) struct HostTelemetryState {
     pub media_title: String,
     pub media_artist: String,
     pub media_app: String,
+    /// PC render + Vulkan compose p50 in 0.1 ms (`v0.24`).
+    pub render_ms_tenths: Option<u16>,
+    /// PC hardware encode p50 in 0.1 ms (`v0.24`).
+    pub encode_ms_tenths: Option<u16>,
+    /// Measured effective live video bitrate in kbps (`v0.24`).
+    pub effective_bitrate_kbps: Option<u32>,
 }
 
 impl Default for HostTelemetryState {
@@ -41,6 +47,9 @@ impl Default for HostTelemetryState {
             media_title: String::new(),
             media_artist: String::new(),
             media_app: String::new(),
+            render_ms_tenths: None,
+            encode_ms_tenths: None,
+            effective_bitrate_kbps: None,
         }
     }
 }
@@ -56,6 +65,18 @@ impl HostTelemetryState {
 
     pub(crate) fn is_muted(&self) -> bool {
         self.media_flags & snail_protocol::MEDIA_FLAG_MUTED != 0
+    }
+
+    pub(crate) fn render_ms(&self) -> Option<f32> {
+        self.render_ms_tenths.map(|v| f32::from(v) / 10.0)
+    }
+
+    pub(crate) fn encode_ms(&self) -> Option<f32> {
+        self.encode_ms_tenths.map(|v| f32::from(v) / 10.0)
+    }
+
+    pub(crate) fn effective_bitrate_mbps(&self) -> Option<f32> {
+        self.effective_bitrate_kbps.map(|v| v as f32 / 1_000.0)
     }
 }
 
@@ -84,6 +105,7 @@ struct State {
     revision: u64,
     next_local_id: u32,
     telemetry: HostTelemetryState,
+    headset_battery: Option<(u8, bool)>,
     inbox: VecDeque<VrNotificationItem>,
     unread: usize,
     toast_queue: VecDeque<VrNotificationItem>,
@@ -166,6 +188,18 @@ impl OverlayExHandle {
 
     pub(crate) fn telemetry(&self) -> HostTelemetryState {
         self.lock().telemetry.clone()
+    }
+
+    pub(crate) fn set_headset_battery(&self, battery: Option<(u8, bool)>) {
+        let clamped = battery.map(|(pct, chg)| (pct.min(100), chg));
+        let mut s = self.lock();
+        if s.headset_battery != clamped {
+            s.headset_battery = clamped;
+        }
+    }
+
+    pub(crate) fn headset_battery(&self) -> Option<(u8, bool)> {
+        self.lock().headset_battery
     }
 
     pub(crate) fn inbox(&self) -> Vec<VrNotificationItem> {

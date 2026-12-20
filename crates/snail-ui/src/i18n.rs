@@ -865,6 +865,16 @@ texts! {
     KeyboardSpace => "Space", "Espacio";
     NotificationFallbackTitle => "Notification", "Notificación";
     NoMediaPlayingSub => "Play media on your PC", "Abre música en tu PC";
+    PerfRender => "Render", "Render";
+    PerfEncode => "Encode", "Codif.";
+    PerfWifi => "Wi-Fi", "Wi-Fi";
+    PerfDecode => "Decode", "Decod.";
+    PerfBudget => "Budget", "Límite";
+    PerfDropped => "Dropped", "Perdidos";
+    PerfPin => "Pin", "Fijar";
+    PerfPinned => "Pinned", "Fijo";
+    PerfBattery => "Battery", "Batería";
+    PerfCharging => "charging", "cargando";
 }
 
 #[cfg(test)]

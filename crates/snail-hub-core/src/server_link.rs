@@ -42,10 +42,16 @@ pub fn ask(control_socket: &Path, line: &str) -> Result<String, String> {
 pub struct VideoInfo {
     /// `hevc` or `avc`, as the server names it.
     pub codec: String,
+    /// Per-eye horizontal resolution in pixels (`0` when unknown).
+    pub eye_width: u32,
+    /// Per-eye vertical resolution in pixels (`0` when unknown).
+    pub eye_height: u32,
     /// Refresh rate of the stream.
     pub hz: u32,
     /// Encoder target.
     pub bitrate_mbps: f64,
+    /// Measured effective live video bitrate (`None` on older servers).
+    pub effective_bitrate_mbps: Option<f64>,
     /// A VR application is connected; otherwise the desktop is sent.
     pub game: bool,
     /// Frames per second the application delivers.
@@ -56,6 +62,22 @@ pub struct VideoInfo {
     pub ssw_active: bool,
     /// Seconds since the server started.
     pub uptime_s: u64,
+    /// Render/Vulkan stage p50 latency in milliseconds (`None` when unknown or older server).
+    pub render_ms: Option<f64>,
+    /// Hardware video encode stage p50 latency in milliseconds (`None` when unknown or older server).
+    pub encode_ms: Option<f64>,
+    /// Network round-trip time in milliseconds (`None` when unknown or older server).
+    pub network_rtt_ms: Option<f64>,
+    /// Headset decode + display conversion stage p50 latency in milliseconds (`None` when unknown).
+    pub decode_ms: Option<f64>,
+    /// Total end-to-end latency p50 in milliseconds (`None` when unknown or older server).
+    pub total_ms: Option<f64>,
+    /// Cumulative dropped frames (`0` on older servers).
+    pub dropped_frames: u64,
+    /// Headset battery percentage (`0..=100`, `None` when unknown or older server).
+    pub battery_pct: Option<u8>,
+    /// Whether the headset battery is currently charging (`None` when unknown).
+    pub battery_charging: Option<bool>,
 }
 
 /// The frames of one second, split by origin: they always add up to the refresh rate.
@@ -74,34 +96,124 @@ impl VideoInfo {
     pub fn from_status(value: &Value) -> Option<Self> {
         let stream = value.get("stream")?;
         let number = |key: &str| stream.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let opt_number = |key: &str| {
+            stream
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
         let flag = |key: &str| stream.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let u32_of = |key: &str| {
+            stream
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let eye_width = u32_of("eye_width").or_else(|| u32_of("width")).unwrap_or(0);
+        let eye_height = u32_of("eye_height")
+            .or_else(|| u32_of("height"))
+            .unwrap_or(0);
+        let battery_pct = stream
+            .get("battery_pct")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v <= 100);
+        let battery_charging =
+            battery_pct.and_then(|_| stream.get("battery_charging").and_then(Value::as_bool));
         Some(Self {
             codec: stream.str_at("codec").unwrap_or_default().to_owned(),
+            eye_width,
+            eye_height,
             hz: whole(number("fps")),
             bitrate_mbps: number("bitrate_mbps"),
+            effective_bitrate_mbps: opt_number("effective_bitrate_mbps"),
             game: flag("game"),
             game_fps: number("game_fps"),
             ssw_fps: number("ssw_fps"),
             ssw_active: flag("ssw_active"),
             uptime_s: value.get("uptime_s").and_then(Value::as_u64).unwrap_or(0),
+            render_ms: opt_number("render_ms"),
+            encode_ms: opt_number("encode_ms"),
+            network_rtt_ms: opt_number("network_rtt_ms"),
+            decode_ms: opt_number("decode_ms"),
+            total_ms: opt_number("total_ms"),
+            dropped_frames: stream
+                .get("dropped_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            battery_pct,
+            battery_charging,
         })
     }
 
     /// The JSON object the daemon passes on.
     pub fn to_json(&self) -> String {
         let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        let opt_f64 = |value: Option<f64>| match value {
+            Some(v) if v.is_finite() && v >= 0.0 => format!("{v:.1}"),
+            _ => "null".to_owned(),
+        };
+        let opt_u8 =
+            |value: Option<u8>| value.map_or_else(|| "null".to_owned(), |v| v.min(100).to_string());
+        let opt_bool =
+            |value: Option<bool>| value.map_or_else(|| "null".to_owned(), |b| b.to_string());
         format!(
-            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\
-             \"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{}}}}}",
+            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{}}}}}",
             self.uptime_s,
             quote(&self.codec),
+            self.eye_width,
+            self.eye_height,
             self.hz,
             finite(self.bitrate_mbps),
+            opt_f64(self.effective_bitrate_mbps),
             self.game,
             finite(self.game_fps),
             finite(self.ssw_fps),
-            self.ssw_active
+            self.ssw_active,
+            opt_f64(self.render_ms),
+            opt_f64(self.encode_ms),
+            opt_f64(self.network_rtt_ms),
+            opt_f64(self.decode_ms),
+            opt_f64(self.total_ms),
+            self.dropped_frames,
+            opt_u8(self.battery_pct),
+            opt_bool(self.battery_charging),
         )
+    }
+
+    /// Active per-eye resolution, if reported.
+    pub const fn resolution(&self) -> Option<(u32, u32)> {
+        if self.eye_width > 0 && self.eye_height > 0 {
+            Some((self.eye_width, self.eye_height))
+        } else {
+            None
+        }
+    }
+
+    /// Frame budget in milliseconds (`1000 / hz`), or `0.0` if `hz == 0`.
+    pub fn frame_budget_ms(&self) -> f64 {
+        if self.hz > 0 {
+            1_000.0 / f64::from(self.hz)
+        } else {
+            0.0
+        }
+    }
+
+    /// Best-effort total latency in ms (explicit `total_ms`, or sum of reported stages).
+    pub fn stage_total_ms(&self) -> Option<f64> {
+        if let Some(total) = self.total_ms {
+            return Some(total);
+        }
+        let any = self.render_ms.is_some()
+            || self.encode_ms.is_some()
+            || self.network_rtt_ms.is_some()
+            || self.decode_ms.is_some();
+        any.then(|| {
+            self.render_ms.unwrap_or(0.0)
+                + self.encode_ms.unwrap_or(0.0)
+                + self.network_rtt_ms.unwrap_or(0.0)
+                + self.decode_ms.unwrap_or(0.0)
+        })
     }
 
     /// Who delivers each of the `hz` refreshes of a second. The two counters are measured apart
@@ -238,11 +350,41 @@ mod tests {
     fn the_video_numbers_survive_both_hops() {
         let video = VideoInfo::from_status(&Value::parse(STATUS).unwrap()).unwrap();
         assert_eq!((video.codec.as_str(), video.hz), ("hevc", 72));
+        assert_eq!(video.resolution(), Some((1600, 1792)));
         assert_eq!(video.uptime_s, 2520);
         assert!(video.game && video.ssw_active);
+        // Older servers omit per-stage latency, live bitrate, drops, and battery.
+        assert_eq!(video.effective_bitrate_mbps, None);
+        assert_eq!(video.render_ms, None);
+        assert_eq!(video.encode_ms, None);
+        assert_eq!(video.network_rtt_ms, None);
+        assert_eq!(video.decode_ms, None);
+        assert_eq!(video.total_ms, None);
+        assert_eq!(video.dropped_frames, 0);
+        assert_eq!(video.battery_pct, None);
+        assert_eq!(video.battery_charging, None);
         let again = VideoInfo::from_status(&Value::parse(&video.to_json()).unwrap()).unwrap();
         assert_eq!(again, video);
         assert!(VideoInfo::from_status(&Value::parse("{}").unwrap()).is_none());
+    }
+
+    #[test]
+    fn per_stage_perf_telemetry_survives_both_hops() {
+        let full = r#"{"event":"status","protocol":1,"pid":9,"uptime_s":900,"stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":62.4,"game":true,"game_fps":89.5,"ssw_fps":0.5,"ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":3,"battery_pct":84,"battery_charging":true}}"#;
+        let video = VideoInfo::from_status(&Value::parse(full).unwrap()).unwrap();
+        assert_eq!(video.resolution(), Some((1600, 1792)));
+        assert_eq!(video.effective_bitrate_mbps, Some(62.4));
+        assert_eq!(video.render_ms, Some(4.2));
+        assert_eq!(video.encode_ms, Some(2.6));
+        assert_eq!(video.network_rtt_ms, Some(3.1));
+        assert_eq!(video.decode_ms, Some(3.8));
+        assert_eq!(video.total_ms, Some(13.7));
+        assert_eq!(video.dropped_frames, 3);
+        assert_eq!(video.battery_pct, Some(84));
+        assert_eq!(video.battery_charging, Some(true));
+        assert!((video.frame_budget_ms() - 11.111).abs() < 0.01);
+        let again = VideoInfo::from_status(&Value::parse(&video.to_json()).unwrap()).unwrap();
+        assert_eq!(again, video);
     }
 
     #[test]

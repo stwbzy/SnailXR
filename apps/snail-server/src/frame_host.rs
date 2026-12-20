@@ -1100,6 +1100,8 @@ pub struct FrameHostReport {
     /// Stale complete `(L, R)` eye pairs dropped during latest-frame IPC drain (`FX-3`).
     pub stale_eye_pairs_dropped: u64,
     pub encoded_frames: u64,
+    /// Total encoded bitstream bytes produced across game, idle, and desktop frames.
+    pub encoded_bytes: u64,
     pub published_frames: u64,
     pub dropped_pre_ready: u64,
     pub dropped_no_pose: u64,
@@ -3590,6 +3592,8 @@ fn run_frame_host_worker(
                         );
                         if let Ok(mut guard) = report.lock() {
                             guard.encoded_frames = guard.encoded_frames.saturating_add(1);
+                            guard.encoded_bytes =
+                                guard.encoded_bytes.saturating_add(au.bytes.len() as u64);
                             guard.drs = Some(drs.telemetry.snapshot());
                             guard.sampling = session.sampling_stats();
                         }
@@ -3804,6 +3808,8 @@ fn run_frame_host_worker(
                                 );
                                 if let Ok(mut guard) = report.lock() {
                                     guard.encoded_frames = guard.encoded_frames.saturating_add(1);
+                                    guard.encoded_bytes =
+                                        guard.encoded_bytes.saturating_add(au.bytes.len() as u64);
                                     guard.sampling = session.sampling_stats();
                                 }
                                 let publish_codec = session_video_codec(&session);
@@ -4294,6 +4300,7 @@ fn encode_desktop_frame(
             observe_encode_timings(latency, timings, elapsed, None, source_time);
             if let Ok(mut guard) = report.lock() {
                 guard.encoded_frames = guard.encoded_frames.saturating_add(1);
+                guard.encoded_bytes = guard.encoded_bytes.saturating_add(au.bytes.len() as u64);
                 guard.desktop_frames = guard.desktop_frames.saturating_add(1);
                 guard.sampling = session.sampling_stats();
             }

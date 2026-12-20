@@ -587,6 +587,47 @@ impl<'a> Kit<'a> {
         response.clicked
     }
 
+    /// A compact disclosure row that opens or closes extra details. True when pressed.
+    pub fn disclosure(
+        &mut self,
+        name: &str,
+        rect: Rect,
+        label: &str,
+        summary: &str,
+        open: bool,
+    ) -> bool {
+        let id = id(name);
+        let response = self.touch(id, rect, false);
+        let hot = self.hot(id, response);
+        let i = self.inks;
+        let radius = 10.0;
+        let fill_alpha = if open { 0.55 + 0.45 * hot } else { 0.85 * hot };
+        let label_ink = if open || response.hovered {
+            i.ink
+        } else {
+            i.dim
+        };
+        self.springy(id, rect, response, |kit| {
+            if fill_alpha > 0.01 {
+                kit.plate(rect, radius, Finish::Fill(i.quiet), fill_alpha);
+            }
+            let inner = rect.inset_xy(8.0, 0.0);
+            let sum_w = if summary.is_empty() {
+                0.0
+            } else {
+                kit.width(summary, SMALL.tabular()) + 10.0
+            };
+            let left = Rect::new(inner.x, inner.y, (inner.w - sum_w).max(0.0), inner.h);
+            kit.line(left, 0.0, label, SMALL.bold(), label_ink);
+            if !summary.is_empty() {
+                let right = Rect::new(inner.right() - sum_w, inner.y, sum_w, inner.h);
+                kit.line(right, 1.0, summary, SMALL.tabular(), i.dim);
+            }
+            kit.ring(rect, radius, response);
+        });
+        response.clicked
+    }
+
     /// Width of a button that says `label`.
     pub fn button_width(&mut self, label: &str) -> f32 {
         (self.width(label, BODY.bold()) + 36.0).ceil()

@@ -796,6 +796,13 @@ impl Live {
         self.previous_sample = Some(sample);
         let resolution = video.negotiated_geometry();
         let milliseconds = |nanoseconds: i64| nanoseconds as f32 / 1e6;
+        let host_telem = self.links.overlay_ex.as_ref().map(|ex| ex.telemetry());
+        let battery = self
+            .links
+            .overlay_ex
+            .as_ref()
+            .and_then(|ex| ex.headset_battery());
+        let stages = report.e2e_latency.stage_latencies_ms();
         let stats = StatsView {
             resolution,
             codec: resolution
@@ -812,6 +819,13 @@ impl Live {
                 .map(|summary| (milliseconds(summary.p50_ns), milliseconds(summary.p95_ns))),
             late_frames,
             round_trip_ms: report.e2e_latency.rtt_ns.map(|ns| ns as f32 / 1e6),
+            render_ms: host_telem.as_ref().and_then(|t| t.render_ms()),
+            encode_ms: host_telem.as_ref().and_then(|t| t.encode_ms()),
+            decode_ms: stages.decode_ms,
+            effective_bitrate_mbps: host_telem.as_ref().and_then(|t| t.effective_bitrate_mbps()),
+            dropped_frames: report.presentation_late_drops,
+            battery_pct: battery.map(|(pct, _)| pct),
+            battery_charging: battery.is_some_and(|(_, chg)| chg),
         };
         if !force {
             let p50 = stats.latency_ms.map(|(p50, _)| p50);

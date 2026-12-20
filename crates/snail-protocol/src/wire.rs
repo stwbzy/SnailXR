@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 23;
+pub const PROTOCOL_MINOR: u16 = 24;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -89,6 +89,11 @@ pub const WIRED_TCP_MINOR: u16 = 22;
 /// `BodySkeleton`, value 4 of setting 38, settings 45 and 46,
 /// `BodyRequest::ResetCalibration` and `TrackerHealth::Held`.
 pub const META_BODY_MINOR: u16 = 23;
+
+/// First minor with extended performance telemetry suffixes on
+/// `ClientTelemetry` (headset battery % / charging) and `HostTelemetry`
+/// (PC render/encode ms and measured live bitrate).
+pub const PERF_TELEMETRY_MINOR: u16 = 24;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
