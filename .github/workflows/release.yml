@@ -95,11 +95,16 @@ jobs:
       - name: AppImage
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends squashfs-tools
+          sudo apt-get install -y --no-install-recommends squashfs-tools zsync appstream
           bash tools/dist/appimage.sh \
-            --tarball "$RUNNER_TEMP/dist/snailxr-$VERSION-linux-x86_64.tar.gz" --out "$RUNNER_TEMP/dist"
+            --tarball "$RUNNER_TEMP/dist/snailxr-$VERSION-linux-x86_64.tar.gz" \
+            --out "$RUNNER_TEMP/dist" \
+            --require-zsync
           cd "$RUNNER_TEMP/dist"
           sha256sum -c "SnailXR_Server-$VERSION-x86_64.AppImage.sha256"
+          sha256sum -c "SnailXR_Server-$VERSION-x86_64.AppImage.zsync.sha256"
+          test -s "SnailXR_Server-$VERSION-x86_64.AppImage.zsync"
+          readelf -p .upd_info "SnailXR_Server-$VERSION-x86_64.AppImage" | grep -q 'gh-releases-zsync|stwbzy|SnailXR|latest|'
           # Los runners no tienen FUSE ni pantalla: se extrae y se comprueba que arranca.
           "./SnailXR_Server-$VERSION-x86_64.AppImage" --appimage-extract-and-run --help
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -108,6 +113,8 @@ jobs:
           path: |
             ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage
             ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage.sha256
+            ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage.zsync
+            ${{ runner.temp }}/dist/SnailXR_Server-*-x86_64.AppImage.zsync.sha256
             ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz
             ${{ runner.temp }}/dist/snailxr-*-linux-x86_64.tar.gz.sha256
           if-no-files-found: error
@@ -224,6 +231,7 @@ jobs:
         with:
           subject-path: |
             dist/SnailXR_Server-*-x86_64.AppImage
+            dist/SnailXR_Server-*-x86_64.AppImage.zsync
             dist/snailxr-*-linux-x86_64.tar.gz
             dist/snailxr-*-quest.apk
       - name: Crear el borrador
@@ -246,7 +254,8 @@ jobs:
             fi
             cat <<NOTES
           - \`SnailXR_Server-$VERSION-x86_64.AppImage\`: Linux host, with a window. Make it
-            executable, open it and follow its three steps.
+            executable, open it and follow its three steps. Supports differential updates
+            via \`AppImageUpdate\` / \`appimageupdatetool\` (\`.zsync\` included).
           - \`snailxr-$VERSION-linux-x86_64.tar.gz\`: the same for the terminal or a package.
             See \`INSTALL.md\` inside.
           - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.

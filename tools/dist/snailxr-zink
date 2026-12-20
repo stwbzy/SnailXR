@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Launches a legacy native Linux OpenGL VR application through Mesa Zink
+# (OpenGL-on-Vulkan) with SnailXR's OpenVR runtime override configured.
+#
+# Usage:
+#   snailxr-zink [--check] [--print-env] [--] <command> [args...]
+#   Steam launch options: snailxr-zink %command%
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+    cat <<'EOF'
+Usage: snailxr-zink [--check] [--print-env] [--] <command> [args...]
+
+Runs a native Linux OpenGL application with Mesa Zink enabled
+(MESA_LOADER_DRIVER_OVERRIDE=zink, GALLIUM_DRIVER=zink) and VR_OVERRIDE
+pointing to SnailXR's OpenVR runtime when installed.
+
+Options:
+  --check      Inspect Mesa Zink, Vulkan, and SnailXR OpenVR runtime status
+  --print-env  Print the environment variables that would be exported and exit
+  -h, --help   Show this help message
+
+Steam launch options example:
+  snailxr-zink %command%
+
+Note: snail-vrclient currently requires TextureType_Vulkan for zero-copy
+DMA-BUF capture. Prefer native Vulkan (-force-vulkan), Proton/DXVK, or
+SnailXR's native OpenXR runtime whenever available. See docs/OPENGL_ZINK.md.
+EOF
+}
+
+resolve_openvr_dir() {
+    if [ -n "${VR_OVERRIDE:-}" ]; then
+        printf '%s\n' "$VR_OVERRIDE"
+        return 0
+    fi
+    if [ -n "${SNAILXR_OPENVR_DIR:-}" ] && [ -d "$SNAILXR_OPENVR_DIR" ]; then
+        printf '%s\n' "$SNAILXR_OPENVR_DIR"
+        return 0
+    fi
+    local candidate
+    for candidate in \
+        "$SCRIPT_DIR/openvr" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/snailxr/current/openvr"; do
+        if [ -f "$candidate/bin/linux64/vrclient.so" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 0
+}
+
+run_check() {
+    local openvr_dir renderer=""
+    openvr_dir=$(resolve_openvr_dir)
+
+    echo "snailxr-zink environment check:"
+    if [ -n "$openvr_dir" ] && [ -f "$openvr_dir/bin/linux64/vrclient.so" ]; then
+        echo "  [OK]   SnailXR OpenVR runtime: $openvr_dir"
+    else
+        echo "  [WARN] SnailXR OpenVR runtime not found (set VR_OVERRIDE or install SnailXR)"
+    fi
+
+    if command -v vulkaninfo >/dev/null 2>&1; then
+        echo "  [OK]   vulkaninfo available"
+    else
+        echo "  [INFO] vulkaninfo not installed (install vulkan-tools for detailed GPU checks)"
+    fi
+
+    if command -v glxinfo >/dev/null 2>&1; then
+        renderer=$(MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glxinfo -B 2>/dev/null |
+            sed -n 's/^[[:space:]]*OpenGL renderer string:[[:space:]]*//p' | head -n 1 || true)
+        if [ -n "$renderer" ]; then
+            echo "  [INFO] Zink GLX renderer: $renderer"
+        else
+            echo "  [INFO] glxinfo did not report a Zink renderer (headless session or NVIDIA GLVND)"
+        fi
+    else
+        echo "  [INFO] glxinfo not installed (install mesa-utils to probe Zink GLX renderer)"
+    fi
+
+    if [ -e /proc/driver/nvidia/version ]; then
+        echo "  [WARN] NVIDIA proprietary driver detected: Mesa Zink requires Mesa's GLVND vendor"
+        echo "         (__GLX_VENDOR_LIBRARY_NAME=mesa) and is not recommended over Proton/DXVK"
+        echo "         or native Vulkan."
+    fi
+
+    echo "  [INFO] Reminder: apps submitting TextureType_OpenGL directly to IVRCompositor::Submit"
+    echo "         still require a Vulkan OpenVR/OpenXR renderer for zero-copy capture."
+    echo "         See docs/OPENGL_ZINK.md."
+}
+
+MODE="exec"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --check)
+            MODE="check"
+            shift
+            ;;
+        --print-env)
+            MODE="print-env"
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "snailxr-zink: unknown option '$1' (use -- before command flags)" >&2
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$MODE" = "check" ]; then
+    run_check
+    exit 0
+fi
+
+OPENVR_DIR=$(resolve_openvr_dir)
+export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
+export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
+if [ -n "$OPENVR_DIR" ] && [ -z "${VR_OVERRIDE:-}" ]; then
+    export VR_OVERRIDE="$OPENVR_DIR"
+fi
+
+if [ "$MODE" = "print-env" ]; then
+    printf 'MESA_LOADER_DRIVER_OVERRIDE=%s\n' "$MESA_LOADER_DRIVER_OVERRIDE"
+    printf 'GALLIUM_DRIVER=%s\n' "$GALLIUM_DRIVER"
+    if [ -n "${VR_OVERRIDE:-}" ]; then
+        printf 'VR_OVERRIDE=%s\n' "$VR_OVERRIDE"
+    fi
+    exit 0
+fi
+
+if [ "$#" -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+exec "$@"

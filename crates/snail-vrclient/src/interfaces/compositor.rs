@@ -3,7 +3,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::abi::*;
 use crate::interfaces::{write_c_str_out, CxxObject};
@@ -430,6 +430,100 @@ vr_methods! {
     }
 }
 
+/// Whether Mesa Zink is active in the current process environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ZinkMode {
+    Inactive,
+    Active { env_var: &'static str },
+}
+
+static OPENGL_DIAGNOSTIC_LOGGED: AtomicBool = AtomicBool::new(false);
+static OTHER_TEX_DIAGNOSTIC_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn detect_zink_mode_from(mut get_env: impl FnMut(&str) -> Option<String>) -> ZinkMode {
+    for var in ["MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER"] {
+        if let Some(val) = get_env(var) {
+            if val.trim().eq_ignore_ascii_case("zink") {
+                return ZinkMode::Active { env_var: var };
+            }
+        }
+    }
+    ZinkMode::Inactive
+}
+
+fn detect_zink_mode() -> ZinkMode {
+    detect_zink_mode_from(|key| std::env::var(key).ok())
+}
+
+fn texture_type_name(texture_type: ETextureType) -> &'static str {
+    match texture_type {
+        TextureType_DirectX => "DirectX",
+        TextureType_OpenGL => "OpenGL",
+        TextureType_Vulkan => "Vulkan",
+        TextureType_SharedTextureHandle => "SharedTextureHandle",
+        TextureType_Invalid => "Invalid",
+        _ => "Unknown",
+    }
+}
+
+fn format_unsupported_texture_diagnostic(texture_type: ETextureType, zink: ZinkMode) -> String {
+    match (texture_type, zink) {
+        (TextureType_OpenGL, ZinkMode::Inactive) => concat!(
+            "[snail-vrclient] TextureType_OpenGL (eType=1) is not directly supported: ",
+            "snail-vrclient captures frames zero-copy over Vulkan DMA-BUF (TextureType_Vulkan).\n",
+            "[snail-vrclient] Try switching the game to Vulkan (e.g. '-force-vulkan', Proton/DXVK, ",
+            "or native OpenXR).\n",
+            "[snail-vrclient] For legacy native Linux OpenGL VR apps, launch with Mesa Zink:\n",
+            "[snail-vrclient]   Steam launch options: MESA_LOADER_DRIVER_OVERRIDE=zink %command%\n",
+            "[snail-vrclient]   Or helper wrapper:    snailxr-zink %command%\n",
+            "[snail-vrclient] See docs/OPENGL_ZINK.md for compatibility notes and known quirks."
+        )
+        .to_owned(),
+        (TextureType_OpenGL, ZinkMode::Active { env_var }) => format!(
+            concat!(
+                "[snail-vrclient] Mesa Zink is active ({}=zink), but this application still ",
+                "submitted TextureType_OpenGL (eType=1) to IVRCompositor::Submit.\n",
+                "[snail-vrclient] Zink translates OpenGL rendering onto Vulkan internally, ",
+                "however snail-vrclient currently requires TextureType_Vulkan (VRVulkanTextureData_t) ",
+                "for zero-copy DMA-BUF export.\n",
+                "[snail-vrclient] Switch the game to a Vulkan renderer (e.g. '-force-vulkan'), ",
+                "run the Windows build under Proton/DXVK, or use SnailXR's native OpenXR runtime. ",
+                "See docs/OPENGL_ZINK.md."
+            ),
+            env_var
+        ),
+        _ => format!(
+            "[snail-vrclient] unsupported Submit texture eType={} ({}); TextureType_Vulkan (2) is required",
+            texture_type,
+            texture_type_name(texture_type)
+        ),
+    }
+}
+
+fn log_unsupported_texture_once(
+    texture_type: ETextureType,
+    zink: ZinkMode,
+    opengl_logged: &AtomicBool,
+    other_logged: &AtomicBool,
+    mut emit: impl FnMut(&str),
+) -> bool {
+    if texture_type == TextureType_OpenGL {
+        if !opengl_logged.swap(true, Ordering::AcqRel) {
+            let msg = format_unsupported_texture_diagnostic(texture_type, zink);
+            emit(&msg);
+            return true;
+        }
+        return false;
+    }
+    let verbose = std::env::var_os("SNAILXR_LOG").is_some_and(|v| v != "0");
+    if verbose && !other_logged.swap(true, Ordering::AcqRel) {
+        let msg = format_unsupported_texture_diagnostic(texture_type, zink);
+        emit(&msg);
+        return true;
+    }
+    false
+}
+
 fn submit_texture_common(
     state: &VrClientState,
     eEye: EVREye,
@@ -447,12 +541,14 @@ fn submit_texture_common(
     // SAFETY: `pTexture` checked non-null; OpenVR app guarantees valid `Texture_t`.
     let tex = unsafe { &*pTexture };
     if tex.eType != TextureType_Vulkan {
-        if std::env::var_os("SNAILXR_LOG").is_some_and(|v| v != "0") {
-            eprintln!(
-                "[snail-vrclient] unsupported Submit texture eType={}",
-                tex.eType
-            );
-        }
+        let zink = detect_zink_mode();
+        log_unsupported_texture_once(
+            tex.eType,
+            zink,
+            &OPENGL_DIAGNOSTIC_LOGGED,
+            &OTHER_TEX_DIAGNOSTIC_LOGGED,
+            |msg| eprintln!("{msg}"),
+        );
         return VRCompositorError_TextureUsesUnsupportedFormat;
     }
     if tex.handle.is_null() {
@@ -798,6 +894,105 @@ mod tests {
             0,
         );
         assert_eq!(err, VRCompositorError_IsNotSceneApplication);
+        state.shutdown();
+    }
+
+    #[test]
+    fn zink_detection_reads_mesa_and_gallium_env_vars() {
+        assert_eq!(detect_zink_mode_from(|_| None), ZinkMode::Inactive);
+        assert_eq!(
+            detect_zink_mode_from(|k| match k {
+                "MESA_LOADER_DRIVER_OVERRIDE" => Some("iris".into()),
+                "GALLIUM_DRIVER" => Some("radeonsi".into()),
+                _ => None,
+            }),
+            ZinkMode::Inactive
+        );
+        assert_eq!(
+            detect_zink_mode_from(|k| match k {
+                "MESA_LOADER_DRIVER_OVERRIDE" => Some("  ZINK ".into()),
+                _ => None,
+            }),
+            ZinkMode::Active {
+                env_var: "MESA_LOADER_DRIVER_OVERRIDE",
+            }
+        );
+        assert_eq!(
+            detect_zink_mode_from(|k| match k {
+                "GALLIUM_DRIVER" => Some("zink".into()),
+                _ => None,
+            }),
+            ZinkMode::Active {
+                env_var: "GALLIUM_DRIVER",
+            }
+        );
+    }
+
+    #[test]
+    fn opengl_diagnostic_suggests_zink_when_inactive() {
+        let msg = format_unsupported_texture_diagnostic(TextureType_OpenGL, ZinkMode::Inactive);
+        assert!(msg.contains("TextureType_OpenGL"), "{msg}");
+        assert!(
+            msg.contains("MESA_LOADER_DRIVER_OVERRIDE=zink %command%"),
+            "{msg}"
+        );
+        assert!(msg.contains("snailxr-zink %command%"), "{msg}");
+        assert!(msg.contains("docs/OPENGL_ZINK.md"), "{msg}");
+    }
+
+    #[test]
+    fn opengl_diagnostic_explains_boundary_when_zink_is_active() {
+        let msg = format_unsupported_texture_diagnostic(
+            TextureType_OpenGL,
+            ZinkMode::Active {
+                env_var: "MESA_LOADER_DRIVER_OVERRIDE",
+            },
+        );
+        assert!(msg.contains("MESA_LOADER_DRIVER_OVERRIDE=zink"), "{msg}");
+        assert!(msg.contains("TextureType_OpenGL"), "{msg}");
+        assert!(msg.contains("TextureType_Vulkan"), "{msg}");
+        assert!(msg.contains("docs/OPENGL_ZINK.md"), "{msg}");
+    }
+
+    #[test]
+    fn unsupported_directx_texture_diagnostic_names_type() {
+        let msg = format_unsupported_texture_diagnostic(TextureType_DirectX, ZinkMode::Inactive);
+        assert!(msg.contains("eType=0"), "{msg}");
+        assert!(msg.contains("DirectX"), "{msg}");
+        assert!(msg.contains("TextureType_Vulkan"), "{msg}");
+    }
+
+    #[test]
+    fn opengl_diagnostic_logs_once_and_submit_returns_unsupported_cleanly() {
+        let opengl_logged = AtomicBool::new(false);
+        let other_logged = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        assert!(log_unsupported_texture_once(
+            TextureType_OpenGL,
+            ZinkMode::Inactive,
+            &opengl_logged,
+            &other_logged,
+            |m| emitted.push(m.to_owned()),
+        ));
+        assert!(!log_unsupported_texture_once(
+            TextureType_OpenGL,
+            ZinkMode::Inactive,
+            &opengl_logged,
+            &other_logged,
+            |m| emitted.push(m.to_owned()),
+        ));
+        assert_eq!(emitted.len(), 1);
+
+        let state = VrClientState::new_with_sockets(VRApplication_Scene, None, None);
+        let tex = Texture_t {
+            handle: 42usize as *mut c_void,
+            eType: TextureType_OpenGL,
+            eColorSpace: ColorSpace_Auto,
+        };
+        let err1 = submit_texture_common(&state, Eye_Left, &tex, None, std::ptr::null(), 0);
+        let err2 = submit_texture_common(&state, Eye_Right, &tex, None, std::ptr::null(), 0);
+        assert_eq!(err1, VRCompositorError_TextureUsesUnsupportedFormat);
+        assert_eq!(err2, VRCompositorError_TextureUsesUnsupportedFormat);
         state.shutdown();
     }
 }

@@ -719,6 +719,8 @@ texts! {
     ArpaDelayHelp => "Time to get into position after pressing.", "Tiempo para colocarte después de pulsar.";
     ArpaHeightSub => "«Auto» measures when calibrating", "«Auto» la mide al calibrar";
     ArpaHeightHelp => "Your height without shoes; proportions derive from it.", "Tu altura sin zapatos; de ella salen las proporciones.";
+    ArpaHeightHeadsetSub => "«Auto»: the headset measures you", "«Auto»: te mide el visor";
+    ArpaHeightHeadsetHelp => "Suggested to the headset's body tracking. «Auto» returns to its own estimate.", "Se sugiere al seguimiento corporal del visor. «Auto» devuelve la medida del visor.";
     ArpaFromHeight => "From your height", "Según tu altura";
     ArpaByHand => "Manual", "Ajuste manual";
     ArpaPartHelp => "Only adjust if proportions do not match.", "Cámbiala solo si no coincide con tu cuerpo.";

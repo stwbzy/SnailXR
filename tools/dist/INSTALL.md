@@ -81,7 +81,7 @@ Do **not** use `sudo`. The installer works only inside your home directory:
 | What | Where |
 | --- | --- |
 | Programs and OpenVR runtime | `~/.local/share/snailxr/` |
-| Commands `snail-server`, `snailxr-doctor`, `snailxr-uninstall` | `~/.local/bin/` |
+| Commands `snail-server`, `snailxr-doctor`, `snailxr-zink`, `snailxr-uninstall` | `~/.local/bin/` |
 | SnailXR Server in the applications menu | `~/.local/share/applications/`, `~/.local/share/icons/` |
 | Service | `~/.config/systemd/user/snailxr.service` |
 | OpenVR registration | `~/.config/openvr/openvrpaths.vrpath` (the previous file is saved) |
@@ -214,6 +214,7 @@ Start the server, connect the headset, and launch an OpenVR game from Steam (wit
 | --- | --- |
 | Get a runtime log to report a problem | `SNAILXR_LOG=1 %command%` |
 | SteamVR keeps taking the OpenVR registration back | `VR_OVERRIDE="$HOME/.local/share/snailxr/current/openvr" %command%` |
+| Legacy native Linux OpenGL VR game (Mesa Zink wrapper / diagnostics) | `snailxr-zink %command%` (or `MESA_LOADER_DRIVER_OVERRIDE=zink %command%`; prefer `-force-vulkan` or Proton/DXVK when available — see `docs/OPENGL_ZINK.md`) |
 
 SteamVR registers itself again when it starts. To give the registration back to SnailXR:
 

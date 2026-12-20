@@ -925,8 +925,18 @@ fn the_meta_source_has_its_own_page_and_older_pcs_do_not_offer_it() {
     assert_eq!(pages[0].rows.len(), 4);
     assert_eq!(
         pages[1].rows,
-        [RowId::LegLock, RowId::MetaSupervisor, RowId::MetaReset]
+        [
+            RowId::LegLock,
+            RowId::MetaSupervisor,
+            RowId::Height,
+            RowId::MetaReset
+        ]
     );
+    let height_es = menu.view(RowId::Height);
+    assert!(height_es.sub.contains("visor"), "{}", height_es.sub);
+    let height_en = RowId::Height.view(&menu.model, menu.state(), Language::English);
+    assert!(height_en.sub.contains("headset"), "{}", height_en.sub);
+    assert!(height_en.help.contains("headset"), "{}", height_en.help);
     let Control::Options {
         names, selected, ..
     } = menu.view(RowId::LegLock).control
