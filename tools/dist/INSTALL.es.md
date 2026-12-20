@@ -20,15 +20,15 @@ Se agradecen informes de otras configuraciones; incluye la salida de `snailxr-do
 
 ## Requisitos
 
-- Linux x86_64 con glibc (el instalador comprueba la versión mínima).
+- Linux x86_64 con glibc (el instalador comprueba la versión mínima de todos los binarios incluidos).
+- Herramientas estándar POSIX/GNU: `bash`, `awk`, `diffutils` (`cmp`) y coreutils. **No necesita Python ni `jq`** (tampoco para el registro de drivers/runtime OpenVR con `vrpathreg.sh`).
 - Una GPU con codificación de vídeo por hardware y controlador Vulkan.
   - Intel/AMD: `libva` y el controlador VA-API (`intel-media-driver`, o el VA-API de Mesa).
   - NVIDIA: el controlador propietario, una compilación que incluya NVENC y `libva` (`snail-server` enlaza dinámicamente `libva.so.2` y `libva-drm.so.2`).
 - PipeWire con `pipewire-pulse`, o PulseAudio, y `pactl` (audio y micrófono).
-- Steam con Proton, para juegos OpenVR. SteamVR no se usa.
-- PC y visor en la misma red local. Muy recomendable: PC por cable y wifi de 5 o 6 GHz.
-- Opcional: `notify-send` (muestra el código de emparejamiento como notificación), `ffmpeg` (clips en
-  `.mp4`), `libva-utils` (permite al doctor comprobar el codificador).
+- Steam con Proton, para juegos OpenVR. SteamVR no se usa (tanto `install.sh` como `snailxr-doctor` detectan runtimes competidores como SteamVR, ALVR, WiVRn y Envision).
+- PC y visor en la misma red local (muy recomendable: PC por cable y wifi de 5 o 6 GHz), o un cable USB-C de datos con `adb`.
+- Opcional: `libcap` / `libcap2-bin` (`setcap`/`getcap` para `--with-capture`), `procps` (`sysctl` para `--with-standable-ports`), `android-tools` / `adb` (instalar el APK y conexión por cable USB en un clic), `libva-utils` (`vainfo` para comprobar el codificador en `snailxr-doctor`), `vulkan-tools` (`vulkaninfo` para detectar varias GPU), `notify-send` (muestra el código de emparejamiento como notificación), `ffmpeg` (clips en `.mp4`).
 
 ## 1. Instalar el lado PC
 
@@ -86,10 +86,12 @@ cd snailxr-<versión>
 | Servicio | `~/.config/systemd/user/snailxr.service` |
 | Registro OpenVR | `~/.config/openvr/openvrpaths.vrpath` (se guarda el fichero anterior) |
 
-`--enable` arranca el servidor ahora y en cada inicio de sesión. Sin esa opción, arráncalo cuando
-quieras jugar con `systemctl --user start snailxr`, o ejecuta `snail-server serve` en una terminal
-(escribe `quit` o pulsa Ctrl+C para pararlo). `./install.sh --help` muestra las demás opciones (los
-programas hablan inglés).
+`--enable` arranca el servidor ahora y en cada inicio de sesión. Si el autoarranque de la app de
+escritorio (`snailxr-hub.service` o `snailxr-hub.desktop`) ya está activado, `./install.sh --enable`
+avisa y evita activar `snailxr.service` a la vez para que dos servidores no peleen por los puertos
+`39450-39452`. Sin `--enable`, arráncalo cuando quieras jugar con `systemctl --user start snailxr`,
+o ejecuta `snail-server serve` en una terminal (escribe `quit` o pulsa Ctrl+C para pararlo).
+`./install.sh --help` muestra las demás opciones (los programas hablan inglés).
 
 Mientras hay un visor conectado, el servidor pone sus dispositivos virtuales como salida de audio y
 micrófono por defecto, y después restaura los anteriores.
@@ -147,7 +149,9 @@ conectarse.
 
 1. Arranca el servidor en el PC (SnailXR Server lo arranca al abrirse).
 2. En el visor, el menú de SnailXR se abre solo cuando no hay ningún PC conectado (después: mantén
-   **B** del mando derecho 3 segundos). Elige tu PC en *PCs en tu red*, o usa *IP manual*.
+   **B** del mando derecho 3 segundos). Elige tu PC en *PCs en tu red*, usa *IP manual*, o conecta
+   un cable USB-C de datos (con `adb` instalado y depuración USB permitida) y pulsa **Conectar por
+   cable USB** en SnailXR Server (o elige *Cable USB* en el visor).
 3. El visor muestra *Emparejar con este PC* y el **PC muestra un código de 4 dígitos**: en
    la ventana de SnailXR Server, como notificación de escritorio, en la terminal donde corre `snail-server serve` o, con el servicio, en
    el registro:

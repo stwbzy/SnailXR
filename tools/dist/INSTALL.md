@@ -20,16 +20,15 @@ Reports from other setups are welcome; include the output of `snailxr-doctor`.
 
 ## Requirements
 
-- x86_64 Linux with glibc (the minimum version is checked by the installer).
+- x86_64 Linux with glibc (the minimum version is checked by the installer for every bundled binary).
+- Standard POSIX/GNU userland tools: `bash`, `awk`, `diffutils` (`cmp`), and coreutils. **No Python or `jq` is required** (including for OpenVR driver/runtime registration via `vrpathreg.sh`).
 - A GPU with hardware video encoding and a Vulkan driver.
   - Intel/AMD: `libva` plus the VA-API driver (`intel-media-driver`, or the Mesa VA-API driver).
   - NVIDIA: the proprietary driver, a build that includes NVENC, and `libva` (`snail-server` dynamically links `libva.so.2` and `libva-drm.so.2`).
 - PipeWire with `pipewire-pulse`, or PulseAudio, and `pactl` (for audio and microphone).
-- Steam with Proton, for OpenVR games. SteamVR is not used.
-- PC and headset on the same local network. A wired PC and a 5 GHz or 6 GHz Wi-Fi are strongly
-  recommended.
-- Optional: `notify-send` (shows the pairing code as a notification), `ffmpeg` (clips as `.mp4`),
-  `libva-utils` (lets the doctor check the encoder).
+- Steam with Proton, for OpenVR games. SteamVR is not used (competing runtimes such as SteamVR, ALVR, WiVRn, and Envision are detected by `install.sh` and `snailxr-doctor`).
+- PC and headset on the same local network (a wired PC and a 5 GHz or 6 GHz Wi-Fi are strongly recommended), or a USB-C data cable with `adb`.
+- Optional: `libcap` / `libcap2-bin` (`setcap`/`getcap` for `--with-capture`), `procps` (`sysctl` for `--with-standable-ports`), `android-tools` / `adb` (APK install and 1-click USB cable connection), `libva-utils` (`vainfo` for encoder checks in `snailxr-doctor`), `vulkan-tools` (`vulkaninfo` for multi-GPU discovery), `notify-send` (shows the pairing code as a notification), `ffmpeg` (clips as `.mp4`).
 
 ## 1. Install the PC side
 
@@ -87,9 +86,12 @@ Do **not** use `sudo`. The installer works only inside your home directory:
 | Service | `~/.config/systemd/user/snailxr.service` |
 | OpenVR registration | `~/.config/openvr/openvrpaths.vrpath` (the previous file is saved) |
 
-`--enable` starts the server now and at every login. Without it, start it when you want to play with
-`systemctl --user start snailxr`, or run `snail-server serve` in a terminal (type `quit` or press
-Ctrl+C to stop). `./install.sh --help` lists the other options.
+`--enable` starts the server now and at every login. If SnailXR Server's desktop autostart
+(`snailxr-hub.service` or `snailxr-hub.desktop`) is already enabled, `./install.sh --enable` warns
+and skips enabling `snailxr.service` so two servers do not fight over ports `39450-39452`. Without
+`--enable`, start it when you want to play with `systemctl --user start snailxr`, or run
+`snail-server serve` in a terminal (type `quit` or press Ctrl+C to stop). `./install.sh --help`
+lists the other options.
 
 While a headset is connected, the server makes its virtual devices the default audio output and
 microphone, and restores your previous ones afterwards.
@@ -146,7 +148,9 @@ from connecting.
 
 1. Start the server on the PC (SnailXR Server does when it opens).
 2. In the headset, the SnailXR menu opens by itself when no PC is connected (later: hold **B** on the
-   right controller for 3 seconds). Choose your PC under *PCs on your network*, or use *Manual IP*.
+   right controller for 3 seconds). Choose your PC under *PCs on your network*, use *Manual IP*, or
+   plug in a USB-C data cable (with `adb` installed and USB debugging allowed) and click **Connect
+   via USB cable** in SnailXR Server (or pick *USB cable* in the headset).
 3. The headset shows *Pair with this PC* and the **PC shows a 4-digit code**: in the
    window of SnailXR Server, as a desktop
    notification, in the terminal where `snail-server serve` runs, or, with the service, in the log:

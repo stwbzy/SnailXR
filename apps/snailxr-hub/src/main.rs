@@ -355,6 +355,10 @@ impl App {
                     self.model.obs_busy = true;
                     self.send(Command::ObsPlugin(on));
                 }
+                Action::ConnectUsb => {
+                    self.model.usb_busy = true;
+                    self.send(Command::ConnectUsb);
+                }
                 Action::CopyAutostart(line) => self.copy(line, Copied::Autostart),
                 Action::PrepareScript => self.send(Command::PrepareScript),
                 Action::Set(name, value) => self.send(Command::Set(name, value)),

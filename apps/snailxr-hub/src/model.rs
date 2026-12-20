@@ -181,6 +181,8 @@ pub struct Model {
     pub obs: Option<snail_hub_core::obs_plugin::Status>,
     /// Installing or removing it was asked and not answered yet.
     pub obs_busy: bool,
+    /// A 1-click USB connect attempt is running.
+    pub usb_busy: bool,
     /// The administrator steps that would fix them.
     pub script: Option<Result<Prepared, String>>,
     /// They were asked for since the last checks.
@@ -221,6 +223,7 @@ impl Model {
             autostart: None,
             obs: None,
             obs_busy: false,
+            usb_busy: false,
             script: None,
             script_asked: false,
             reading_script: false,
@@ -289,7 +292,8 @@ impl Model {
                 // A firewall cannot be read without root, so after the command it still looks
                 // closed. The other two tell that it was run.
                 let missing = selection_for(&report);
-                let has_local_missing = missing.capture || missing.uinput;
+                let has_local_missing =
+                    missing.capture || missing.uinput || missing.standable_ports;
                 self.permits_done |= self.saw_missing_local_permits && !has_local_missing;
                 self.saw_missing_local_permits |= has_local_missing;
                 self.report = Some(*report);
@@ -313,15 +317,21 @@ impl Model {
                 changed
             }
             Update::Lost(error) => {
-                let changed = self.link != Link::Down(error.clone());
+                let changed = self.link != Link::Down(error.clone()) || self.usb_busy;
                 // What it showed is no longer true: do not keep a headset on screen.
                 self.status = None;
+                self.usb_busy = false;
                 self.link = Link::Down(error);
                 changed
             }
             Update::Notice(ok, text) => {
                 self.notice = Some(Notice { ok, text, at: now });
                 true
+            }
+            Update::UsbConnectDone => {
+                let changed = self.usb_busy;
+                self.usb_busy = false;
+                changed
             }
             Update::Gone => {
                 self.gone = true;

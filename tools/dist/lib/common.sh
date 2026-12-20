@@ -61,6 +61,48 @@ sx_init_paths() {
 # Standable's fixed loopback ports: its driver (39741) and its window (39742).
 SX_STANDABLE_PORTS=39741-39742
 
+# Merges, sorts, and deduplicates comma/whitespace-separated port/range specs.
+sx_merge_port_ranges() {
+    printf '%s\n' "$@" | tr ',[:space:]' '\n' | LC_ALL=C awk '
+        /^[0-9]+(-[0-9]+)?$/ {
+            n = split($0, p, "-")
+            a = p[1] + 0
+            b = (n > 1 ? p[2] : p[1]) + 0
+            if (a < 1 || b > 65535 || a > b) next
+            starts[++cnt] = a
+            ends[cnt] = b
+        }
+        END {
+            if (cnt == 0) exit 0
+            for (i = 2; i <= cnt; i++) {
+                ks = starts[i]; ke = ends[i]
+                j = i - 1
+                while (j >= 1 && (starts[j] > ks || (starts[j] == ks && ends[j] > ke))) {
+                    starts[j + 1] = starts[j]
+                    ends[j + 1] = ends[j]
+                    j--
+                }
+                starts[j + 1] = ks
+                ends[j + 1] = ke
+            }
+            ms = starts[1]; me = ends[1]
+            out = ""
+            for (i = 2; i <= cnt; i++) {
+                if (starts[i] <= me + 1) {
+                    if (ends[i] > me) me = ends[i]
+                } else {
+                    seg = (ms == me) ? sprintf("%d", ms) : sprintf("%d-%d", ms, me)
+                    out = (out == "" ? seg : out "," seg)
+                    ms = starts[i]; me = ends[i]
+                }
+            }
+            seg = (ms == me) ? sprintf("%d", ms) : sprintf("%d-%d", ms, me)
+            out = (out == "" ? seg : out "," seg)
+            print out
+        }
+    '
+}
+
 # True when the kernel never hands out Standable's ports as ephemeral ports.
 sx_standable_ports_reserved() {
     [ -r "$SX_RESERVED_PORTS" ] || return 1
@@ -70,6 +112,58 @@ sx_standable_ports_reserved() {
         END { split(wanted, range, "-")
               for (port = range[1] + 0; port <= range[2] + 0; port++)
                   if (!(port in reserved)) exit 1 }'
+}
+
+# True when systemd user unit $1 is enabled (or enabled-runtime).
+sx_systemd_unit_enabled() {
+    local state
+    sx_have systemctl || return 1
+    state=$(systemctl --user is-enabled "$1" 2>/dev/null || true)
+    case "$state" in
+        enabled | enabled-runtime) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when systemd user unit $1 is currently active.
+sx_systemd_unit_active() {
+    sx_have systemctl || return 1
+    systemctl --user is-active --quiet "$1" 2>/dev/null
+}
+
+# True when the Hub XDG autostart .desktop file exists and is not disabled.
+sx_hub_desktop_autostart_enabled() {
+    [ -f "$SX_AUTOSTART_ENTRY" ] || return 1
+    ! LC_ALL=C awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == "[") next
+            eq = index(line, "=")
+            if (!eq) next
+            k = tolower(substr(line, 1, eq - 1))
+            v = tolower(substr(line, eq + 1))
+            sub(/[[:space:]]+$/, "", k)
+            sub(/^[[:space:]]+/, "", v)
+            if ((k == "hidden" && v == "true") || (k == "x-gnome-autostart-enabled" && v == "false")) {
+                disabled = 1
+            }
+        }
+        END { exit (disabled ? 0 : 1) }
+    ' "$SX_AUTOSTART_ENTRY"
+}
+
+# Prints enabled/active Hub autostart sources (one per line).
+sx_hub_autostart_sources() {
+    if { [ -f "$SX_UNIT_DIR/snailxr-hub.service" ] || [ -f "$SX_SYSCONF/systemd/user/snailxr-hub.service" ]; } &&
+        { sx_systemd_unit_enabled snailxr-hub.service || sx_systemd_unit_active snailxr-hub.service; }; then
+        printf 'snailxr-hub.service\n'
+    fi
+    if sx_hub_desktop_autostart_enabled; then
+        printf 'snailxr-hub.desktop\n'
+    fi
 }
 
 # True when Steam from Flathub has been used by this user.
@@ -274,6 +368,30 @@ sx_json_encode() {
     printf '"%s"' "$text"
 }
 
+# Identifies known OpenVR runtimes from their registered path.
+# Prints the runtime name and returns 0 when recognized; returns 1 otherwise.
+sx_vr_runtime_name() {
+    local path=$1 lower entry
+    while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do path=${path%/}; done
+    if [ -n "${SX_RUNTIME_ENTRY:-}" ]; then
+        entry=$SX_RUNTIME_ENTRY
+        while [ "$entry" != "/" ] && [ "${entry%/}" != "$entry" ]; do entry=${entry%/}; done
+        if [ "$path" = "$entry" ]; then
+            printf 'SnailXR'
+            return 0
+        fi
+    fi
+    lower=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        *snailxr-openvr*) printf 'SnailXR (development)' ;;
+        *alvr*) printf 'ALVR' ;;
+        *envision*) printf 'Envision' ;;
+        *wivrn*) printf 'WiVRn' ;;
+        *steamvr*) printf 'SteamVR' ;;
+        *) return 1 ;;
+    esac
+}
+
 # sx_vr_same LITERAL PATH: the literal names PATH.
 sx_vr_same() {
     local a b
@@ -393,16 +511,28 @@ sx_vr_register() {
         fi
     fi
 
+    local idx=0 decoded rt_name
     for literal in "${all[@]}"; do
-        case "$(sx_json_decode "$literal")" in
-            "$entry") ;;
-            *snailxr-openvr*)
-                sx_info "  note: $file also lists a development SnailXR runtime; it stays as a fallback"
-                ;;
-            */SteamVR*)
-                sx_info "  note: $file pointed to SteamVR; SnailXR now goes first (uninstall restores it)"
-                ;;
-        esac
+        decoded=$(sx_json_decode "$literal")
+        if ! sx_vr_same "$literal" "$entry"; then
+            case "$decoded" in
+                *snailxr-openvr*)
+                    sx_info "  note: $file also lists a development SnailXR runtime; it stays as a fallback"
+                    ;;
+                *)
+                    if rt_name=$(sx_vr_runtime_name "$decoded"); then
+                        if [ "$idx" -eq 0 ]; then
+                            sx_info "  note: $file was using competing VR runtime $rt_name ($decoded); SnailXR now goes first (uninstall restores it)"
+                        else
+                            sx_info "  note: $file also lists competing VR runtime $rt_name ($decoded); it stays as a fallback"
+                        fi
+                    elif [ "$idx" -eq 0 ]; then
+                        sx_info "  note: $file pointed to '$decoded'; SnailXR now goes first (uninstall restores it)"
+                    fi
+                    ;;
+            esac
+        fi
+        idx=$((idx + 1))
     done
 
     if [ "${#all[@]}" -gt 0 ] && sx_vr_same "${all[0]}" "$entry" &&

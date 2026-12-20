@@ -25,6 +25,8 @@ pub struct Selection {
     pub capture: bool,
     /// Let the session user create virtual input devices.
     pub uinput: bool,
+    /// Reserve Standable FBE's fixed TCP ports (`39741-39742`) via sysctl.
+    pub standable_ports: bool,
 }
 
 /// What the script is generated from.
@@ -143,17 +145,88 @@ fn capture_piece(out: &mut String, inputs: &Inputs<'_>) -> Result<(), ScriptErro
     section(out, "Desktop capture helper");
     let _ = write!(
         out,
-        "# Installs snail-capture (sha256 {sha}) owned by root and gives it\n\
-         # cap_sys_admin, which the kernel requires to read the monitor (DRM GETFB2).\n\
-         # snail-server itself never gets the capability.\n\
-         mkdir -p {state}\n\
-         printf '%s\\n' {prefix} >{state}/root-capture  # for snailxr-uninstall\n\
-         sudo install -d -o root -g root -m 0755 {prefix}\n\
-         sudo install -o root -g root -m 0755 {staged} {helper}\n\
-         printf '%s  %s\\n' {sha} {helper} | sudo sha256sum -c -\n\
-         sudo setcap cap_sys_admin+ep {helper}\n"
+        concat!(
+            "# Installs snail-capture (sha256 {sha}) owned by root and gives it\n",
+            "# cap_sys_admin, which the kernel requires to read the monitor (DRM GETFB2).\n",
+            "# snail-server itself never gets the capability.\n",
+            "SETCAP=$(command -v setcap || true)\n",
+            "if [ -z \"$SETCAP\" ]; then\n",
+            "    for dir in ${{SNAILXR_SBIN_DIRS-/usr/sbin /sbin}}; do\n",
+            "        [ -x \"$dir/setcap\" ] && SETCAP=\"$dir/setcap\" && break\n",
+            "    done\n",
+            "fi\n",
+            "if [ -z \"$SETCAP\" ]; then\n",
+            "    echo \"snailxr-admin: error [missing_setcap]: 'setcap' not found (install libcap / libcap2-bin) before installing snail-capture\" >&2\n",
+            "    exit 1\n",
+            "fi\n",
+            "mkdir -p {state}\n",
+            "printf '%s\\n' {prefix} >{state}/root-capture  # for snailxr-uninstall\n",
+            "sudo install -d -o root -g root -m 0755 {prefix}\n",
+            "sudo install -o root -g root -m 0755 {staged} {helper}\n",
+            "printf '%s  %s\\n' {sha} {helper} | sudo sha256sum -c -\n",
+            "sudo \"$SETCAP\" cap_sys_admin+ep {helper}\n",
+        ),
+        sha = sha,
+        state = state,
+        prefix = prefix,
+        staged = staged,
+        helper = helper,
     );
     Ok(())
+}
+
+fn standable_ports_piece(out: &mut String, paths: &Paths) {
+    let state = sh_quote(&paths.install_state());
+    let ports_conf = sh_quote(&paths.standable_ports_conf());
+    let reserved = sh_quote(&paths.reserved_ports);
+    section(out, "Standable FBE ports (39741-39742)");
+    let _ = write!(
+        out,
+        concat!(
+            "# Reserves Standable FBE's fixed loopback ports out of the ephemeral range,\n",
+            "# merging and deduplicating with any existing kernel reservations.\n",
+            "SYSCTL=$(command -v sysctl || true)\n",
+            "if [ -z \"$SYSCTL\" ]; then\n",
+            "    for dir in ${{SNAILXR_SBIN_DIRS-/usr/sbin /sbin}}; do\n",
+            "        [ -x \"$dir/sysctl\" ] && SYSCTL=\"$dir/sysctl\" && break\n",
+            "    done\n",
+            "fi\n",
+            "if [ -z \"$SYSCTL\" ]; then\n",
+            "    echo \"snailxr-admin: error [missing_sysctl]: 'sysctl' not found (install procps) before reserving Standable ports\" >&2\n",
+            "    exit 1\n",
+            "fi\n",
+            "RESERVED=$(printf '%s\\n39741-39742\\n' \"$(cat {reserved} 2>/dev/null || true)\" | tr ',[:space:]' '\\n' | LC_ALL=C awk '\n",
+            "    /^[0-9]+(-[0-9]+)?$/ {{\n",
+            "        n = split($0, p, \"-\")\n",
+            "        a = p[1] + 0; b = (n > 1 ? p[2] : p[1]) + 0\n",
+            "        if (a < 1 || b > 65535 || a > b) next\n",
+            "        s[++c] = a; e[c] = b\n",
+            "    }}\n",
+            "    END {{\n",
+            "        for (i = 2; i <= c; i++) {{\n",
+            "            ks = s[i]; ke = e[i]; j = i - 1\n",
+            "            while (j >= 1 && (s[j] > ks || (s[j] == ks && e[j] > ke))) {{ s[j + 1] = s[j]; e[j + 1] = e[j]; j-- }}\n",
+            "            s[j + 1] = ks; e[j + 1] = ke\n",
+            "        }}\n",
+            "        ms = s[1]; me = e[1]; out = \"\"\n",
+            "        for (i = 2; i <= c; i++) {{\n",
+            "            if (s[i] <= me + 1) {{ if (e[i] > me) me = e[i] }}\n",
+            "            else {{ seg = (ms == me) ? ms : ms \"-\" me; out = (out == \"\" ? seg : out \",\" seg); ms = s[i]; me = e[i] }}\n",
+            "        }}\n",
+            "        seg = (ms == me) ? ms : ms \"-\" me\n",
+            "        print (out == \"\" ? seg : out \",\" seg)\n",
+            "    }}\n",
+            "')\n",
+            "mkdir -p {state}\n",
+            ": >{state}/root-standable-ports  # for snailxr-uninstall\n",
+            "sudo mkdir -p \"$(dirname {ports_conf})\"\n",
+            "printf '# Installed by SnailXR: keeps Standable FBE'\\''s fixed ports out of the ephemeral range.\\nnet.ipv4.ip_local_reserved_ports = %s\\n' \"$RESERVED\" | sudo tee {ports_conf} >/dev/null\n",
+            "sudo \"$SYSCTL\" -p {ports_conf}\n",
+        ),
+        reserved = reserved,
+        state = state,
+        ports_conf = ports_conf,
+    );
 }
 
 fn uinput_piece(out: &mut String, paths: &Paths) {
@@ -203,6 +276,7 @@ pub fn selection_for(report: &Report) -> Selection {
             Some(Piece::Firewall) => selection.firewall = true,
             Some(Piece::Capture) => selection.capture = true,
             Some(Piece::Uinput) => selection.uinput = true,
+            Some(Piece::StandablePorts) => selection.standable_ports = true,
             Some(Piece::Runtime) | None => {}
         }
     }
@@ -264,6 +338,9 @@ pub fn build(selection: Selection, inputs: &Inputs<'_>) -> Result<AdminScript, S
     }
     if selection.uinput {
         uinput_piece(&mut text, inputs.paths);
+    }
+    if selection.standable_ports {
+        standable_ports_piece(&mut text, inputs.paths);
     }
     text.push_str(
         "\necho 'SnailXR: administrator steps finished. The app notices by itself in a few seconds.'\n",

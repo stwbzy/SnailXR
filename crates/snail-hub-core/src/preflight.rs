@@ -24,6 +24,76 @@ pub enum Status {
     Fail,
 }
 
+/// Standable FBE's fixed loopback TCP ports (driver 39741, window 39742).
+pub const STANDABLE_PORTS: &str = "39741-39742";
+
+/// Merges, sorts and deduplicates comma/whitespace-separated port or `A-B` range entries.
+pub fn merge_port_ranges(existing: &str, extra: &str) -> String {
+    let mut intervals: Vec<(u16, u16)> = Vec::new();
+    for source in [existing, extra] {
+        for raw in source.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let parsed = match token.split_once('-') {
+                Some((a, b)) => a.parse::<u16>().ok().zip(b.parse::<u16>().ok()),
+                None => token.parse::<u16>().ok().map(|p| (p, p)),
+            };
+            if let Some((a, b)) = parsed.filter(|&(a, b)| a >= 1 && a <= b) {
+                intervals.push((a, b));
+            }
+        }
+    }
+    if intervals.is_empty() {
+        return String::new();
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals {
+        if let Some((_, last_b)) = merged.last_mut() {
+            if u32::from(a) <= u32::from(*last_b) + 1 {
+                *last_b = (*last_b).max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
+        .into_iter()
+        .map(|(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}-{b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// True when both Standable FBE fixed ports (`39741` and `39742`) are covered by `text`.
+pub fn standable_ports_reserved(text: &str) -> bool {
+    let mut has_39741 = false;
+    let mut has_39742 = false;
+    for raw in text.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let token = raw.trim();
+        let parsed = match token.split_once('-') {
+            Some((a, b)) => a.parse::<u16>().ok().zip(b.parse::<u16>().ok()),
+            None => token.parse::<u16>().ok().map(|p| (p, p)),
+        };
+        if let Some((a, b)) = parsed.filter(|&(a, b)| a <= b) {
+            if (a..=b).contains(&39741) {
+                has_39741 = true;
+            }
+            if (a..=b).contains(&39742) {
+                has_39742 = true;
+            }
+        }
+    }
+    has_39741 && has_39742
+}
+
 /// The wizard piece that fixes a finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Piece {
@@ -35,6 +105,8 @@ pub enum Piece {
     Capture,
     /// Let the session create virtual input devices.
     Uinput,
+    /// Reserve Standable FBE's fixed loopback ports via sysctl.
+    StandablePorts,
 }
 
 /// One finding.
@@ -553,6 +625,36 @@ fn check_capture(report: &mut Report, system: &dyn System, paths: &Paths) {
     }
 }
 
+fn check_standable(report: &mut Report, system: &dyn System, paths: &Paths) {
+    if !paths
+        .standable_driver_paths()
+        .iter()
+        .any(|p| system.exists(p))
+    {
+        return;
+    }
+    if system
+        .read(&paths.reserved_ports)
+        .as_deref()
+        .is_some_and(standable_ports_reserved)
+    {
+        report.add(
+            "standable_ports",
+            Status::Ok,
+            format!("TCP ports {STANDABLE_PORTS} are reserved for Standable FBE"),
+        );
+    } else {
+        let check = report.add(
+            "standable_ports",
+            Status::Warn,
+            format!(
+                "TCP ports {STANDABLE_PORTS} are not reserved: another program may take Standable's port"
+            ),
+        );
+        check.piece = Some(Piece::StandablePorts);
+    }
+}
+
 fn check_service(report: &mut Report, system: &dyn System) {
     for unit in ["snailxr.service", "snailxr-capture.service"] {
         let active = system
@@ -578,6 +680,7 @@ pub fn run(system: &dyn System, paths: &Paths) -> Report {
     check_encoder(&mut report, system, node.as_deref());
     check_libs_and_audio(&mut report, system);
     check_network(&mut report, system, paths);
+    check_standable(&mut report, system, paths);
     check_uinput(&mut report, system, paths);
     check_capture(&mut report, system, paths);
     check_service(&mut report, system);
@@ -833,5 +936,48 @@ mod tests {
         let check = run(&locked, &paths()).get("gpu").cloned().unwrap();
         assert_eq!(check.status, Status::Fail);
         assert!(check.fix.unwrap().contains("render"));
+    }
+
+    #[test]
+    fn port_range_merging_deduplicates_and_merges_overlaps() {
+        assert_eq!(merge_port_ranges("", "39741-39742"), "39741-39742");
+        assert_eq!(
+            merge_port_ranges("8080,9000-9002", "39741-39742"),
+            "8080,9000-9002,39741-39742"
+        );
+        assert_eq!(
+            merge_port_ranges("8080,39740-39741", "39741-39742"),
+            "8080,39740-39742"
+        );
+        assert_eq!(
+            merge_port_ranges("39742,8080,39741,8080", "39741-39742"),
+            "8080,39741-39742"
+        );
+        assert_eq!(
+            merge_port_ranges("39743,39740", "39741-39742"),
+            "39740-39743"
+        );
+        assert!(!standable_ports_reserved("8080,39740-39741"));
+        assert!(standable_ports_reserved("8080,39741-39742"));
+        assert!(standable_ports_reserved("39742,39741"));
+    }
+
+    #[test]
+    fn standable_ports_check_only_appears_when_standable_is_installed() {
+        let paths = paths();
+        assert!(run(&healthy(), &paths).get("standable_ports").is_none());
+
+        let standable = paths.standable_driver_paths()[0].clone();
+        let with_standable = healthy().file(&standable, "so");
+        let report = run(&with_standable, &paths);
+        let check = report.get("standable_ports").unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.piece, Some(Piece::StandablePorts));
+
+        let reserved = with_standable.file(&paths.reserved_ports, "8080,39741-39742\n");
+        let report = run(&reserved, &paths);
+        let check = report.get("standable_ports").unwrap();
+        assert_eq!(check.status, Status::Ok);
+        assert_eq!(check.piece, None);
     }
 }

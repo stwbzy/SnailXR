@@ -21,6 +21,8 @@ pub struct Paths {
     pub sysconf: PathBuf,
     /// Device root (`SNAILXR_DEV_DIR`, default `/dev`).
     pub dev: PathBuf,
+    /// Reserved ephemeral ports file (`SNAILXR_RESERVED_PORTS_FILE`).
+    pub reserved_ports: PathBuf,
 }
 
 fn absolute(value: Option<String>) -> Option<PathBuf> {
@@ -52,6 +54,8 @@ impl Paths {
                 .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/snailxr")),
             sysconf: absolute(get("SNAILXR_SYSCONF_DIR")).unwrap_or_else(|| PathBuf::from("/etc")),
             dev: absolute(get("SNAILXR_DEV_DIR")).unwrap_or_else(|| PathBuf::from("/dev")),
+            reserved_ports: absolute(get("SNAILXR_RESERVED_PORTS_FILE"))
+                .unwrap_or_else(|| PathBuf::from("/proc/sys/net/ipv4/ip_local_reserved_ports")),
         })
     }
 
@@ -202,6 +206,28 @@ impl Paths {
     /// Rules of ufw, usually readable only by root.
     pub fn ufw_rules(&self) -> PathBuf {
         self.sysconf.join("ufw/user.rules")
+    }
+
+    /// sysctl.d file that reserves Standable FBE's fixed loopback ports.
+    pub fn standable_ports_conf(&self) -> PathBuf {
+        self.sysconf.join("sysctl.d/99-snailxr-standable.conf")
+    }
+
+    /// Candidate locations of Standable FBE's Linux OpenVR driver.
+    pub fn standable_driver_paths(&self) -> Vec<PathBuf> {
+        const REL: &str =
+            "steamapps/common/Standable Full Body Estimation/bin/linux64/driver_standable.so";
+        let home = self.home();
+        let data_home = self
+            .data
+            .parent()
+            .map_or_else(|| home.join(".local/share"), Path::to_path_buf);
+        vec![
+            data_home.join("Steam").join(REL),
+            home.join(".steam/steam").join(REL),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam")
+                .join(REL),
+        ]
     }
 }
 
