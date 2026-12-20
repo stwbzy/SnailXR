@@ -5477,37 +5477,7 @@ impl ActionProbe {
     }
 }
 
-fn quat_normalize_xyzw(q: [f32; 4]) -> Option<[f32; 4]> {
-    if !q.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let norm_sq: f32 = q.iter().map(|v| v * v).sum();
-    if norm_sq < 1e-12 {
-        return None;
-    }
-    let inv = norm_sq.sqrt().recip();
-    Some(q.map(|v| v * inv))
-}
-
-fn quat_mul_xyzw(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    ]
-}
-
-fn quat_rotate_xyzw(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
-    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
-    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
-    [
-        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
-        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
-        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
-    ]
-}
+use crate::android_math::{quat_mul_xyzw, quat_normalize_xyzw, quat_rotate_xyzw};
 
 /// Where the joints of a hand are, `None` without the hand.
 fn locate_joints(

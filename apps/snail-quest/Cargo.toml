@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [lints.rust]
 # Exporting Android's native entry point is an unsafe attribute. The platform
 # integration documents the symbol invariant at its definition.
-unsafe_code = "allow"
+unsafe_code = "deny"
 
 [dependencies]
 snail-audio = { path = "../../crates/snail-audio" }

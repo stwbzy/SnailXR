@@ -2,10 +2,12 @@
 
 pub mod alarm;
 pub mod ambient;
+#[allow(unsafe_code)]
 pub mod android;
 pub mod dsp;
 pub mod jitter;
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 pub mod linux;
 
 pub use alarm::{chime, AlarmPlayer, CHIME_SECONDS};

@@ -44,10 +44,12 @@ fn worker_loop() {
     loop {
         let layout = {
             let mut guard = w.pending.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
+            loop {
+                if let Some(layout) = guard.take() {
+                    break layout;
+                }
                 guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            guard.take().unwrap()
         };
         let name = layout.xkb_name();
         match apply_hyprland(name) {

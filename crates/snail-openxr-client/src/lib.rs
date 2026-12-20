@@ -1,16 +1,22 @@
 #![doc = include_str!("../README.md")]
 
 #[cfg(any(target_os = "android", test))]
+mod android_math;
+#[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod body_meta;
 mod desktop;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod glass_blur;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod goo_pipeline;
 #[cfg(any(target_os = "android", test))]
 mod hands;
 #[cfg(any(target_os = "android", test))]
 mod headset;
+#[allow(unsafe_code)]
 mod overlay;
 mod projection;
 #[cfg(any(target_os = "android", test))]
@@ -19,6 +25,7 @@ mod room_edges;
 mod room_tones;
 mod sequencing;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod ssw_warp;
 pub use desktop::{
     desktop_anchor, desktop_shape, fade_scale, surface_layer_cylinder_shape, DesktopLayout,
@@ -52,6 +59,7 @@ pub use synthetic::{FrameSelectionTime, SswWarp, SyntheticFrame, SyntheticFrameI
 pub(crate) use time_conversion::timespec_parts_to_nanos;
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod android;
 
 #[cfg(target_os = "android")]

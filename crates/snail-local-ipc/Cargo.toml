@@ -14,4 +14,4 @@ snail-runtime = { path = "../snail-runtime" }
 
 [lints.rust]
 # The Linux CLOCK_MONOTONIC FFI is isolated in one small, audited module.
-unsafe_code = "allow"
+unsafe_code = "deny"

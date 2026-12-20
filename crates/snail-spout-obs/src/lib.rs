@@ -18,8 +18,10 @@ pub mod state;
 pub mod texts;
 
 #[cfg(not(test))]
+#[allow(unsafe_code)]
 mod obs;
 #[cfg(not(test))]
+#[allow(unsafe_code)]
 mod source;
 
 /// Registers the source with OBS. Called once from the C `obs_module_load`.

@@ -18,4 +18,4 @@ snail-spout = { path = "../snail-spout" }
 [lints.rust]
 # The hand-written libobs FFI (src/obs.rs) and the OBS callbacks
 # (src/source.rs) need it; src/state.rs and src/texts.rs forbid it.
-unsafe_code = "allow"
+unsafe_code = "deny"

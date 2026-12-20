@@ -13,4 +13,4 @@ snail-protocol = { path = "../snail-protocol" }
 [lints.rust]
 # Pure DSP and jitter modules forbid unsafe_code at module level; Linux libpulse-simple
 # and Android libaaudio dynamic FFI loaders isolate and document every unsafe block.
-unsafe_code = "allow"
+unsafe_code = "deny"

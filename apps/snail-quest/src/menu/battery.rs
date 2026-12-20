@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Headset battery for the watch (plan `BUBBLE_MENU_ROCIO_PLAN.md`, §5.3,
 //! BUB-7).
 //!

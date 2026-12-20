@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Local wall-clock time for the controller watch (plan
 //! `BUBBLE_MENU_ROCIO_PLAN.md`, §5.3, BUB-7).
 //!

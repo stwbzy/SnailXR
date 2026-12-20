@@ -9,7 +9,7 @@ readme = "README.md"
 [lints.rust]
 # Vulkan and dynamic-loader bindings require unsafe calls at this integration
 # boundary. Every unsafe block in this package documents its safety invariant.
-unsafe_code = "allow"
+unsafe_code = "deny"
 
 [dependencies]
 snail-core = { path = "../snail-core" }

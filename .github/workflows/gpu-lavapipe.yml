@@ -1,0 +1,54 @@
+name: GPU Compute Smoke (Lavapipe)
+
+on:
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-lavapipe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lavapipe-smoke:
+    name: Vulkan compute smoke on Mesa Lavapipe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            vulkan-tools \
+            libvulkan-dev \
+            libva-dev \
+            libdrm-dev \
+            libasound2-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Locate Lavapipe ICD
+        id: icd
+        run: |
+          ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          test -n "$ICD"
+          echo "icd=$ICD" >> "$GITHUB_OUTPUT"
+          VK_DRIVER_FILES="$ICD" vulkaninfo --summary
+
+      - name: Run Vulkan compute smoke tests (SPIR-V, HSAA, SSW motion)
+        env:
+          VK_DRIVER_FILES: ${{ steps.icd.outputs.icd }}
+          SNAILXR_GPU_TEST_SOFTWARE: '1'
+          CARGO_BUILD_JOBS: '4'
+        run: |
+          cargo test -p snail-gpu --lib -- lavapipe_smoke --nocapture
+          cargo test -p snail-gpu --lib -- hsaa::gpu_tests::gpu_matches_the_cpu_reference --nocapture
+          cargo test -p snail-gpu --lib -- motion::gpu_tests::zero_motion_on_identical_frames --nocapture

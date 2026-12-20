@@ -19,4 +19,4 @@ snail-timing = { path = "../snail-timing" }
 cc = "1.4"
 
 [lints.rust]
-unsafe_code = "allow"
+unsafe_code = "deny"

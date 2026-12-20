@@ -4,20 +4,37 @@
 compile_error!("snail-gpu currently supports Linux hosts only");
 
 mod bitstream_pool;
+#[allow(unsafe_code)]
 mod capture;
+#[allow(unsafe_code)]
 mod device;
+#[allow(unsafe_code)]
 pub mod dmabuf;
+#[allow(unsafe_code)]
 mod encoder;
+#[allow(unsafe_code)]
 mod eye_readback;
+#[allow(unsafe_code)]
 mod hsaa;
+#[allow(unsafe_code)]
 mod hsaa_motion;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod lavapipe_smoke;
+#[allow(unsafe_code)]
 mod live_encoder;
+#[allow(unsafe_code)]
 mod luma_readback;
+#[allow(unsafe_code)]
 mod motion;
+#[allow(unsafe_code)]
 pub mod nvenc_encoder;
 pub mod sampling;
+#[allow(unsafe_code)]
 mod scene;
+#[allow(unsafe_code)]
 pub mod spectator;
+#[allow(unsafe_code)]
 pub mod vaapi_encoder;
 
 pub use dmabuf::{

@@ -4,14 +4,17 @@
 use android_activity::AndroidApp;
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod android_decoder;
 #[cfg(any(target_os = "android", test))]
 mod avc_fixture;
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod codec_probe;
 #[cfg(any(target_os = "android", test))]
 mod connection;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod decode_sink;
 #[cfg(any(target_os = "android", test))]
 mod desktop;
@@ -26,16 +29,20 @@ mod image_layout;
 #[cfg(all(test, target_os = "linux"))]
 mod interop_tests;
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod layer_decoder;
 #[cfg(any(target_os = "android", test))]
 mod menu;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod meta_body;
 #[cfg(any(target_os = "android", test))]
 mod meta_body_probe;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod native_handoff;
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod native_image_probe;
 #[cfg(any(target_os = "android", test))]
 mod network;
@@ -44,6 +51,7 @@ mod overlay_ex;
 #[cfg(any(target_os = "android", test))]
 mod pairing;
 #[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod permission;
 #[cfg(any(target_os = "android", test))]
 mod remote_settings;
@@ -74,6 +82,7 @@ const PCVR_DISPLAY_HORIZON_EXTENSION_NS: u64 = 105_000_000;
 /// Android NativeActivity entry point. All XR behavior remains in the
 /// `snail-openxr-client` integration crate.
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     // SAFETY: `android-activity` requires exactly one exported Rust-ABI symbol
@@ -584,6 +593,7 @@ struct LiveNativeConversion {
 }
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 impl LiveNativeConversion {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -889,6 +899,7 @@ impl LiveNativeConversion {
 }
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 fn run_local_with_native_probe(
     app: AndroidApp,
     pending_native_images: Option<native_image_probe::PendingNativeImageBatch>,
@@ -907,6 +918,7 @@ fn run_local_with_native_probe(
 }
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 fn query_native_images(
     vulkan: &mut snail_openxr_client::AndroidVulkanProbeContext<'_>,
     pending_native_images: Option<native_image_probe::PendingNativeImageBatch>,
