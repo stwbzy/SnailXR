@@ -2262,6 +2262,25 @@ fn run_frame_host_worker(
             return;
         }
     };
+    if let Some(matched) = gpu.render_node() {
+        if matched != config.render_node.as_path() {
+            eprintln!(
+                "warning: snail-server Vulkan GPU '{}' matched {} but encoding uses {}",
+                gpu.device_name(),
+                matched.display(),
+                config.render_node.display(),
+            );
+        }
+    }
+    eprintln!(
+        "snail-server: Vulkan GPU '{}' (vendor=0x{:04x}, matched_render_node={}) using render_node={}",
+        gpu.device_name(),
+        gpu.vendor_id(),
+        gpu.render_node()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_owned()),
+        config.render_node.display(),
+    );
     let initial_vaapi_codec = match vaapi_codec_for(config.codec) {
         Ok(c) => c,
         Err(err) => {

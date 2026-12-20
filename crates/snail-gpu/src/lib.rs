@@ -39,7 +39,10 @@ mod staging;
 
 pub use bitstream_pool::recycle_bitstream;
 pub use capture::{CapturePool, CaptureReport, CapturedEye, SubmitResult};
-pub use device::{scanout_vk_format, select_hardware, GpuDevice, GpuError, GpuImage};
+pub use device::{
+    discover_render_node, scanout_vk_format, select_hardware, DiscoveredRenderNode, GpuDevice,
+    GpuError, GpuImage, PciBusInfo, DEFAULT_RENDER_NODE,
+};
 pub use encoder::{
     encode_finite_avc, verify_avc_bt709_vui, verify_finite_avc_decode, EncodedAccessUnit,
     EncoderFrame, EncoderReport, HardwareAvcBackend,

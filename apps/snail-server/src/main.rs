@@ -584,7 +584,9 @@ struct ZeroCopyOptions {
     control_socket: Option<PathBuf>,
     /// `serve` only: `spectator.sock` for the OBS mirror (RFC-0010).
     mirror_socket: Option<PathBuf>,
-    render_node: String,
+    /// Explicit `--render-node` / positional override; `None` auto-discovers the
+    /// DRM render node matching the selected Vulkan GPU.
+    render_node: Option<String>,
     /// `None` runs until `quit` (`serve`).
     duration: Option<Duration>,
     min_send_lead_ms: u64,
@@ -627,7 +629,7 @@ impl ZeroCopyOptions {
             frame_socket: String::new(),
             control_socket: None,
             mirror_socket: None,
-            render_node: "/dev/dri/renderD128".to_owned(),
+            render_node: None,
             duration: Some(Duration::from_secs(300)),
             min_send_lead_ms: 4,
             config_path: None,
@@ -762,7 +764,7 @@ fn run_pcvr_zero_copy(
                 .map_err(|e| format!("invalid {what}: {e}"))
         };
         match pos_idx {
-            0 => options.render_node = arg.clone(),
+            0 => options.render_node = Some(arg.clone()),
             1 => options
                 .cli
                 .push(u32_setting(SettingKey::EyeWidth, number("eye width")?)),
@@ -801,7 +803,22 @@ fn run_pcvr_zero_copy(
 /// 39451/39452, keeps the IPC sockets in the private directory `vrclient`
 /// finds by itself, loads and saves `~/.config/snailxr/server.conf`, runs
 /// until `quit`, and announces itself on the LAN.
-fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> Result<(), String> {
+struct ServeCli {
+    discovery_port: Option<u16>,
+    name: Option<String>,
+    ipc_dir: Option<PathBuf>,
+    desktop: bool,
+    allow_unpaired: bool,
+    capture_socket: Option<PathBuf>,
+    events_fd: Option<i32>,
+    events_socket: Option<PathBuf>,
+    options: ZeroCopyOptions,
+}
+
+fn parse_serve_cli(
+    arguments: &mut impl Iterator<Item = String>,
+    executable: &str,
+) -> Result<ServeCli, String> {
     let mut bind_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let mut control_port = SERVE_CONTROL_PORT;
     let mut realtime_port = SERVE_REALTIME_PORT;
@@ -854,7 +871,7 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
             "--realtime-port" => realtime_port = port(value("port")?)?,
             "--discovery-port" => discovery_port = Some(port(value("port")?)?),
             "--no-discovery" => discovery_port = None,
-            "--render-node" => options.render_node = value("path")?,
+            "--render-node" => options.render_node = Some(value("path")?),
             "--ipc-dir" => ipc_dir = Some(PathBuf::from(value("directory")?)),
             "--capture-socket" => capture_socket = Some(PathBuf::from(value("path")?)),
             "--no-desktop" => desktop = false,
@@ -874,6 +891,31 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
     }
     options.control = SocketAddr::new(bind_ip, control_port);
     options.realtime = SocketAddr::new(bind_ip, realtime_port);
+    Ok(ServeCli {
+        discovery_port,
+        name,
+        ipc_dir,
+        desktop,
+        allow_unpaired,
+        capture_socket,
+        events_fd,
+        events_socket,
+        options,
+    })
+}
+
+fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> Result<(), String> {
+    let ServeCli {
+        discovery_port,
+        name,
+        ipc_dir,
+        desktop,
+        allow_unpaired,
+        capture_socket,
+        events_fd,
+        events_socket,
+        mut options,
+    } = parse_serve_cli(arguments, executable)?;
     if options.config_path.is_none() {
         options.config_path = default_server_conf_path();
     }
@@ -1061,6 +1103,93 @@ fn run_ctl(arguments: &mut impl Iterator<Item = String>, executable: &str) -> Re
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderNodeSource {
+    Explicit,
+    AutoDiscovered,
+    DefaultFallback,
+}
+
+impl RenderNodeSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Explicit => "override",
+            Self::AutoDiscovered => "auto-discovered",
+            Self::DefaultFallback => "fallback",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ResolvedRenderNode {
+    path: String,
+    source: RenderNodeSource,
+    gpu_name: Option<String>,
+}
+
+fn resolve_render_node_with<F>(
+    explicit: Option<String>,
+    discover: F,
+) -> (ResolvedRenderNode, Option<String>)
+where
+    F: FnOnce() -> Result<snail_gpu::DiscoveredRenderNode, snail_gpu::GpuError>,
+{
+    if let Some(path) = explicit {
+        let gpu_name = discover().ok().map(|info| info.device_name);
+        return (
+            ResolvedRenderNode {
+                path,
+                source: RenderNodeSource::Explicit,
+                gpu_name,
+            },
+            None,
+        );
+    }
+    match discover() {
+        Ok(info) => {
+            if let Some(node) = info.render_node {
+                (
+                    ResolvedRenderNode {
+                        path: node.to_string_lossy().into_owned(),
+                        source: RenderNodeSource::AutoDiscovered,
+                        gpu_name: Some(info.device_name),
+                    },
+                    None,
+                )
+            } else {
+                let warning = format!(
+                    "warning: could not match Vulkan GPU '{}' (vendor=0x{:04x}) to a /dev/dri/renderD* node; falling back to {}",
+                    info.device_name,
+                    info.vendor_id,
+                    snail_gpu::DEFAULT_RENDER_NODE,
+                );
+                (
+                    ResolvedRenderNode {
+                        path: snail_gpu::DEFAULT_RENDER_NODE.to_owned(),
+                        source: RenderNodeSource::DefaultFallback,
+                        gpu_name: Some(info.device_name),
+                    },
+                    Some(warning),
+                )
+            }
+        }
+        Err(err) => {
+            let warning = format!(
+                "warning: Vulkan GPU render-node auto-discovery failed ({err}); falling back to {}",
+                snail_gpu::DEFAULT_RENDER_NODE,
+            );
+            (
+                ResolvedRenderNode {
+                    path: snail_gpu::DEFAULT_RENDER_NODE.to_owned(),
+                    source: RenderNodeSource::DefaultFallback,
+                    gpu_name: None,
+                },
+                Some(warning),
+            )
+        }
+    }
+}
+
 fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), String> {
     let options_control_socket = options.control_socket.clone();
     let options_mirror_socket = options.mirror_socket.clone();
@@ -1186,6 +1315,18 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let refresh_millihz = settings.refresh_millihz();
     let bitrate_bps = settings.bitrate_bps();
     let auto_drs = settings.auto_drs;
+    let (resolved_gpu, render_node_warning) =
+        resolve_render_node_with(render_node, snail_gpu::discover_render_node);
+    if let Some(warning) = render_node_warning {
+        eprintln!("{warning}");
+    }
+    let render_node = resolved_gpu.path;
+    println!(
+        "GPU selected: vulkan=\"{}\" render_node={} ({})",
+        resolved_gpu.gpu_name.as_deref().unwrap_or("unknown"),
+        render_node,
+        resolved_gpu.source.label(),
+    );
     let hevc_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Hevc);
     let av1_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Av1);
     let mut hardware_codecs = if hevc_hw {
@@ -2669,7 +2810,7 @@ fn run_settings(
 
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]\n  (--render-node defaults to auto-discovery matching the selected Vulkan GPU; falls back to /dev/dri/renderD128)"
     )
 }
 
@@ -2683,6 +2824,67 @@ mod tests {
         let mut out = Vec::new();
         run_pairings(&arguments, path, &mut out, "snail-server")?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn serve_cli_render_node_defaults_to_auto_and_accepts_override() {
+        let mut default_args = Vec::<String>::new().into_iter();
+        let parsed = parse_serve_cli(&mut default_args, "snail-server").unwrap();
+        assert_eq!(parsed.options.render_node, None);
+
+        let mut override_args = ["--render-node", "/dev/dri/renderD129"]
+            .into_iter()
+            .map(str::to_owned);
+        let parsed = parse_serve_cli(&mut override_args, "snail-server").unwrap();
+        assert_eq!(
+            parsed.options.render_node.as_deref(),
+            Some("/dev/dri/renderD129")
+        );
+
+        let mut missing_args = ["--render-node"].into_iter().map(str::to_owned);
+        assert!(parse_serve_cli(&mut missing_args, "snail-server").is_err());
+    }
+
+    #[test]
+    fn resolve_render_node_handles_override_discovery_and_fallback() {
+        let discovered = |node: Option<&str>| {
+            Ok(snail_gpu::DiscoveredRenderNode {
+                device_name: "AMD Radeon RX 7800 XT".to_owned(),
+                vendor_id: 0x1002,
+                drm_render_major: node.map(|_| 226),
+                drm_render_minor: node.map(|_| 129),
+                pci_bus_info: None,
+                render_node: node.map(PathBuf::from),
+            })
+        };
+
+        let (resolved, warn) =
+            resolve_render_node_with(None, || discovered(Some("/dev/dri/renderD129")));
+        assert_eq!(resolved.path, "/dev/dri/renderD129");
+        assert_eq!(resolved.source, RenderNodeSource::AutoDiscovered);
+        assert_eq!(resolved.gpu_name.as_deref(), Some("AMD Radeon RX 7800 XT"));
+        assert!(warn.is_none());
+
+        let (resolved, warn) =
+            resolve_render_node_with(Some("/dev/dri/renderD130".to_owned()), || {
+                discovered(Some("/dev/dri/renderD129"))
+            });
+        assert_eq!(resolved.path, "/dev/dri/renderD130");
+        assert_eq!(resolved.source, RenderNodeSource::Explicit);
+        assert_eq!(resolved.gpu_name.as_deref(), Some("AMD Radeon RX 7800 XT"));
+        assert!(warn.is_none());
+
+        let (resolved, warn) = resolve_render_node_with(None, || discovered(None));
+        assert_eq!(resolved.path, snail_gpu::DEFAULT_RENDER_NODE);
+        assert_eq!(resolved.source, RenderNodeSource::DefaultFallback);
+        assert!(warn.is_some());
+
+        let (resolved, warn) =
+            resolve_render_node_with(None, || Err(snail_gpu::GpuError::Invalid("no vulkan")));
+        assert_eq!(resolved.path, snail_gpu::DEFAULT_RENDER_NODE);
+        assert_eq!(resolved.source, RenderNodeSource::DefaultFallback);
+        assert_eq!(resolved.gpu_name, None);
+        assert!(warn.is_some());
     }
 
     #[test]
