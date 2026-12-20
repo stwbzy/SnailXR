@@ -17,6 +17,7 @@ mod desktop;
 mod gl_context;
 mod glyphs;
 mod gpu;
+mod hyprland;
 mod instance;
 mod kit;
 mod look;
@@ -503,7 +504,15 @@ impl App {
                 let scale = monitor.scale_factor();
                 let at = monitor.position().to_logical::<f32>(scale);
                 let size = monitor.size();
-                let free = monitor.name().and_then(|n| self.desktop.free_area(&n));
+                let free = monitor.name().and_then(|n| {
+                    self.desktop.free_area(&n).or_else(|| {
+                        let whole = (
+                            size.width as f32 / scale as f32,
+                            size.height as f32 / scale as f32,
+                        );
+                        hyprland::free_area(&n, (at.x, at.y), whole)
+                    })
+                });
                 Monitor::new(
                     (at.x, at.y),
                     (size.width as f32, size.height as f32),
@@ -564,7 +573,7 @@ impl App {
         token: Option<String>,
     ) -> Result<bool, String> {
         let spot = monitor
-            .filter(|_| self.tray.is_some())
+            .filter(|_| self.tray.is_some() || hyprland::active())
             .map(|monitor| place::spot(monitor, icon, self.plain));
         let size = spot.map_or_else(
             || {
@@ -601,6 +610,9 @@ impl App {
         let native = Native::new(&window);
         if let (Some(native), Some(spot)) = (&native, &spot) {
             native.place(spot.at.0 as i32, spot.at.1 as i32);
+        }
+        if let (true, Some(spot)) = (hyprland::active(), &spot) {
+            hyprland::place(spot.at.0 as i32, spot.at.1 as i32);
         }
         let screen = Screen::new(&window)
             .map_err(|error| format!("cannot draw into the window: {error}"))?;
@@ -1013,7 +1025,8 @@ fn run_window() -> i32 {
         screen: None,
         native: None,
         window: None,
-        plain: std::env::var("SNAILXR_HUB_RENDERER").is_ok_and(|v| v == "cpu"),
+        plain: std::env::var("SNAILXR_HUB_RENDERER").is_ok_and(|v| v == "cpu")
+            || hyprland::active(),
         clipboard: arboard::Clipboard::new().ok(),
         input: Input::default(),
         modifiers: ModifiersState::empty(),
