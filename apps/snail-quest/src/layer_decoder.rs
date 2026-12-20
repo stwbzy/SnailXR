@@ -292,7 +292,7 @@ impl Codec {
         let mime: &CStr = match target.stream.codec {
             VideoCodec::Avc => c"video/avc",
             VideoCodec::Hevc => c"video/hevc",
-            VideoCodec::Av1 => return Err("desktop layer does not support AV1".into()),
+            VideoCodec::Av1 => c"video/av01",
         };
         let width = i32::try_from(target.stream.width).map_err(|e| e.to_string())?;
         let height = i32::try_from(target.stream.height).map_err(|e| e.to_string())?;
@@ -312,9 +312,56 @@ impl Codec {
                 ndk_sys::AMediaFormat_setInt32(f, KEY_QTI_LOW_LATENCY.as_ptr(), 1);
             }
         }
-        // SAFETY: permanent MIME string; checked for null.
-        let codec =
-            NonNull::new(unsafe { ndk_sys::AMediaCodec_createDecoderByType(mime.as_ptr()) });
+        // For AV1, prefer Qualcomm's low-latency hardware component by name
+        // (`c2.qti.av1.decoder.low_latency`) and reject software decoders.
+        let codec = if target.stream.codec == VideoCodec::Av1 {
+            // SAFETY: permanent C string; a missing component returns null.
+            let named = NonNull::new(unsafe {
+                ndk_sys::AMediaCodec_createCodecByName(c"c2.qti.av1.decoder.low_latency".as_ptr())
+            });
+            if let Some(named) = named {
+                log::info!(
+                    "SnailXR desktop layer AV1 decoder c2.qti.av1.decoder.low_latency selected"
+                );
+                Some(named)
+            } else {
+                // SAFETY: permanent MIME string; checked for null.
+                let fallback = NonNull::new(unsafe {
+                    ndk_sys::AMediaCodec_createDecoderByType(mime.as_ptr())
+                });
+                if let Some(handle) = fallback {
+                    let mut raw_name: *mut std::ffi::c_char = std::ptr::null_mut();
+                    // SAFETY: live codec and valid out pointer.
+                    let st =
+                        unsafe { ndk_sys::AMediaCodec_getName(handle.as_ptr(), &mut raw_name) };
+                    let is_sw = if st == ndk_sys::media_status_t::AMEDIA_OK && !raw_name.is_null() {
+                        // SAFETY: NUL-terminated string valid until releaseName.
+                        let lower = unsafe { CStr::from_ptr(raw_name) }
+                            .to_string_lossy()
+                            .to_ascii_lowercase();
+                        // SAFETY: release string returned by getName.
+                        unsafe { ndk_sys::AMediaCodec_releaseName(handle.as_ptr(), raw_name) };
+                        lower.starts_with("c2.android.")
+                            || lower.starts_with("c2.google.")
+                            || lower.starts_with("omx.google.")
+                    } else {
+                        false
+                    };
+                    if is_sw {
+                        // SAFETY: codec was never configured or shared.
+                        unsafe { ndk_sys::AMediaCodec_delete(handle.as_ptr()) };
+                        None
+                    } else {
+                        Some(handle)
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            // SAFETY: permanent MIME string; checked for null.
+            NonNull::new(unsafe { ndk_sys::AMediaCodec_createDecoderByType(mime.as_ptr()) })
+        };
         let Some(codec) = codec else {
             // SAFETY: the format is owned here.
             unsafe { ndk_sys::AMediaFormat_delete(format.as_ptr()) };

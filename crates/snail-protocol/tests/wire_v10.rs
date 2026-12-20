@@ -142,14 +142,6 @@ fn invalid_layer_streams_are_rejected_both_ways() {
             },
             "desktop_layer_stream.codec",
         ),
-        // Desktop layers stay AVC/HEVC even when the main stream is AV1 (AV1_STREAMING_PLAN D3).
-        (
-            DesktopLayerConfig {
-                codec: CodecId::AV1,
-                ..config
-            },
-            "desktop_layer_stream.codec",
-        ),
         (
             DesktopLayerConfig {
                 width: 1921,
@@ -240,4 +232,23 @@ fn desktop_settings_ranges_are_stable() {
         }
     );
     assert_eq!(DESKTOP_BITRATE_DEFAULT_KBPS, 30_000);
+}
+
+#[test]
+fn desktop_layer_av1_round_trips() {
+    let mut cfg = running().stream.unwrap();
+    cfg.codec = CodecId::AV1;
+    let msg = Message::DesktopLayerStream(DesktopLayerStream {
+        sequence: Sequence::new(11),
+        stream: Some(cfg),
+    });
+    let env = Envelope {
+        version: V10,
+        session_id: SessionId::new(1),
+        message: msg.clone(),
+    };
+    let mut buf = [0_u8; 128];
+    let len = encode_message(&env, &mut buf).unwrap();
+    let decoded = decode_message(&buf[..len]).unwrap();
+    assert_eq!(decoded.message, msg);
 }

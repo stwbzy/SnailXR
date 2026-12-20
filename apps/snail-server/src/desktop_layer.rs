@@ -238,8 +238,9 @@ impl LayerEncoder {
         fps: u32,
         bitrate_kbps: u32,
     ) -> Result<Self, String> {
-        // Desktop layers are AVC or HEVC only (AV1_STREAMING_PLAN D3); no silent default.
-        let codec = if config.codec == CodecId::HEVC {
+        let codec = if config.codec == CodecId::AV1 {
+            VaapiCodec::Av1
+        } else if config.codec == CodecId::HEVC {
             VaapiCodec::Hevc
         } else if config.codec == CodecId::AVC {
             VaapiCodec::H264

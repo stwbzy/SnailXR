@@ -438,17 +438,25 @@ void refine(uint bx, uint by, uint e) {
 }
 
 void seed_hsaa(uint bx, uint by, uint e) {
+    EyeParams ep = params.eye[e];
     float enc_block = float(params.grid.z * pc.coarse);
+    float enc_w = float(params.lw.x * pc.coarse);
+    float enc_h = float(params.lh.x * pc.coarse);
     float enc_x = (float(bx) + 0.5) * enc_block;
     float enc_y = (float(by) + 0.5) * enc_block;
+    float lin_x = unwarp_axis(enc_x / enc_w, ep.fov.x, ep.fov.z) * enc_w;
+    float lin_y = unwarp_axis(enc_y / enc_h, ep.fov.y, ep.fov.w) * enc_h;
     float hsaa_bpx = uintBitsToFloat(pc.src);
-    uint hx = min(uint(floor(enc_x / hsaa_bpx)), pc.level - 1u);
-    uint hy = min(uint(floor(enc_y / hsaa_bpx)), pc.pass_index - 1u);
+    uint hx = min(uint(floor(clamp(lin_x, 0.0, enc_w - 0.001) / hsaa_bpx)), pc.level - 1u);
+    uint hy = min(uint(floor(clamp(lin_y, 0.0, enc_h - 0.001) / hsaa_bpx)), pc.pass_index - 1u);
     vec4 m = (e == 0u) ? hsaa0[hy * pc.level + hx] : hsaa1[hy * pc.level + hx];
     ivec2 v = ivec2(0);
     if (m.z > 0.15 && !isnan(m.x) && !isnan(m.y) && !isinf(m.x) && !isinf(m.y)) {
+        float prev_enc_x = warp_axis((lin_x + m.x) / enc_w, ep.fov.x, ep.fov.z) * enc_w;
+        float prev_enc_y = warp_axis((lin_y + m.y) / enc_h, ep.fov.y, ep.fov.w) * enc_h;
+        vec2 enc_mv = vec2(prev_enc_x - enc_x, prev_enc_y - enc_y);
         float to_qpel = 4.0 / float(pc.coarse);
-        v = clamp(ivec2(round(m.xy * to_qpel)), ivec2(-512), ivec2(512));
+        v = clamp(ivec2(round(enc_mv * to_qpel)), ivec2(-512), ivec2(512));
     }
     vecs[slot_index(pc.dst, e, by * params.grid.x + bx)] = v;
 }

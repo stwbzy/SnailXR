@@ -4099,9 +4099,11 @@ fn handle_desktop_layer_stream(
         desktop.layer().set_stream(None);
         return Ok(());
     };
-    // Desktop layers are AVC or HEVC only (AV1_STREAMING_PLAN D3).
     let codec = match snail_codec::VideoCodec::from_codec_id(config.codec) {
         Ok(codec @ (snail_codec::VideoCodec::Avc | snail_codec::VideoCodec::Hevc)) => codec,
+        Ok(snail_codec::VideoCodec::Av1) if session.negotiated_codecs.contains(CodecId::AV1) => {
+            snail_codec::VideoCodec::Av1
+        }
         _ => {
             report.invalid_control_frames = report.invalid_control_frames.saturating_add(1);
             return Ok(());

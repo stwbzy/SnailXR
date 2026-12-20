@@ -3034,13 +3034,7 @@ fn run_frame_host_worker(
             // headset shows and the desktop settings.
             let current_layer_gen = desktop_config.link.layer_session_generation();
             let active_codec = controller.active_config().codec;
-            let layer_codec = if active_codec == CodecId::AV1 {
-                controller
-                    .resolve_codec_preference(CodecPreference::Auto)
-                    .ok()
-            } else {
-                Some(active_codec)
-            };
+            let layer_codec = Some(active_codec);
             if layer_seen_gen != current_layer_gen {
                 layer_seen_gen = current_layer_gen;
                 layer_failed = false;
@@ -4089,8 +4083,8 @@ impl HostSsw {
         let reset = self.chain.begin(frame);
         let estimator = self.estimator.as_mut()?;
         estimator.set_foveation(foveation);
-        // The HSAA vectors are measured on the linear eyes, not on this luma.
-        let hsaa_seed = hsaa_seed.filter(|_| foveation.is_none());
+        // `seed_hsaa` in `ssw_motion.comp` maps linear HSAA vectors into
+        // encoded (foveated) space via `unwarp_axis` / `warp_axis`.
         if reset {
             estimator.reset();
             self.stats.resets += 1;

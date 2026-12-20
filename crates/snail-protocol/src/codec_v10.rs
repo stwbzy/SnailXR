@@ -21,7 +21,8 @@ fn layer_valid(config: &DesktopLayerConfig) -> Result<(), &'static str> {
     if config.config_revision == 0 {
         return Err("desktop_layer_stream.config_revision");
     }
-    if config.codec != CodecId::AVC && config.codec != CodecId::HEVC {
+    if config.codec != CodecId::AVC && config.codec != CodecId::HEVC && config.codec != CodecId::AV1
+    {
         return Err("desktop_layer_stream.codec");
     }
     if !side_valid(config.width) || !side_valid(config.height) {
