@@ -105,6 +105,9 @@ flag.
   only reads screen buffers and only accepts programs of your own user).
 - `--with-uinput-rule`: control the PC mouse and keyboard from VR. Adds a udev rule so that your
   session can write `/dev/uinput`. Note that any program you run can then inject input too.
+- `--with-standable-ports`: recommended if you use Standable FBE. Its driver needs the fixed TCP port
+  39741, which Linux may hand to any other program (Steam, for example); the trackers then do not
+  start. Reserves 39741-39742 with a file in `/etc/sysctl.d/`.
 
 ### Check the PC
 

@@ -29,6 +29,9 @@ commands are shown first):
                        monitor inside VR)
   --with-uinput-rule   let your user inject mouse and keyboard through
                        /dev/uinput (control the PC from VR)
+  --with-standable-ports
+                       reserve the TCP ports of Standable FBE, so that no other
+                       program is given them by chance
 
   --yes                do not ask before running the root commands
   --skip-checks        install even if the system requirement checks fail
@@ -44,6 +47,7 @@ FLATPAK=1
 REGISTER_ONLY=0
 WITH_CAPTURE=0
 WITH_UINPUT=0
+WITH_STANDABLE_PORTS=0
 ASSUME_YES=0
 SKIP_CHECKS=0
 
@@ -59,6 +63,7 @@ parse_arguments() {
             --register-only) REGISTER_ONLY=1 ;;
             --with-capture) WITH_CAPTURE=1 ;;
             --with-uinput-rule) WITH_UINPUT=1 ;;
+            --with-standable-ports) WITH_STANDABLE_PORTS=1 ;;
             --yes | -y) ASSUME_YES=1 ;;
             --skip-checks) SKIP_CHECKS=1 ;;
             --help | -h)
@@ -468,6 +473,53 @@ EOF
     return "$status"
 }
 
+install_standable_ports() {
+    local temporary reserved sysctl_cmd status=0
+    if sx_standable_ports_reserved; then
+        sx_info "Standable ports $SX_STANDABLE_PORTS are already reserved."
+        return 0
+    fi
+    if ! sx_have sudo; then
+        sx_warn "'sudo' not found; Standable ports not reserved"
+        return 1
+    fi
+    if ! sysctl_cmd=$(sx_find_sbin sysctl); then
+        sx_warn "'sysctl' not found (it comes with procps); Standable ports not reserved"
+        return 1
+    fi
+    # The setting is one list for the whole system: keep what is already there.
+    reserved=$(cat "$SX_RESERVED_PORTS" 2>/dev/null || true)
+    reserved=${reserved:+$reserved,}$SX_STANDABLE_PORTS
+    temporary=$(mktemp -d)
+    cat >"$temporary/ports" <<EOF
+# $SX_MARKER: keeps Standable FBE's fixed ports out of the ephemeral range.
+net.ipv4.ip_local_reserved_ports = $reserved
+EOF
+    chmod 0644 "$temporary/ports"
+    sx_info ""
+    sx_info "Standable ports. Programs that ask for a specific port are not affected. File:"
+    sed 's/^/    /' "$temporary/ports"
+    sx_info "Commands:"
+    run_shown \
+        "sudo install -D -m 0644 <file above> $SX_PORTS_CONF" \
+        "sudo $sysctl_cmd -p $SX_PORTS_CONF"
+    if confirm_root "reserve the Standable ports"; then
+        : >"$SX_STATE/root-standable-ports"
+        if sudo install -D -m 0644 "$temporary/ports" "$SX_PORTS_CONF" &&
+            sudo "$sysctl_cmd" -p "$SX_PORTS_CONF" >/dev/null; then
+            sx_info "Standable ports reserved (a program already using one keeps it until it restarts)"
+        else
+            sx_warn "could not reserve the Standable ports"
+            status=1
+        fi
+    else
+        sx_info "Standable ports skipped."
+        status=1
+    fi
+    rm -rf "$temporary"
+    return "$status"
+}
+
 report_stale_helper() {
     local helper=$SX_CAPTURE_PREFIX/snail-capture
     [ "$WITH_CAPTURE" -eq 0 ] && [ -f "$helper" ] || return 0
@@ -517,6 +569,9 @@ main() {
     fi
     if [ "$WITH_UINPUT" -eq 1 ]; then
         install_uinput_rule || ROOT_FAILED=1
+    fi
+    if [ "$WITH_STANDABLE_PORTS" -eq 1 ]; then
+        install_standable_ports || ROOT_FAILED=1
     fi
     report_stale_helper
 

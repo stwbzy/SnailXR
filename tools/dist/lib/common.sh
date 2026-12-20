@@ -54,6 +54,22 @@ sx_init_paths() {
     SX_DEV=${SNAILXR_DEV_DIR:-/dev}
     SX_UDEV_RULE=$SX_SYSCONF/udev/rules.d/60-snailxr-uinput.rules
     SX_MODULES_CONF=$SX_SYSCONF/modules-load.d/snailxr-uinput.conf
+    SX_PORTS_CONF=$SX_SYSCONF/sysctl.d/99-snailxr-standable.conf
+    SX_RESERVED_PORTS=${SNAILXR_RESERVED_PORTS_FILE:-/proc/sys/net/ipv4/ip_local_reserved_ports}
+}
+
+# Standable's fixed loopback ports: its driver (39741) and its window (39742).
+SX_STANDABLE_PORTS=39741-39742
+
+# True when the kernel never hands out Standable's ports as ephemeral ports.
+sx_standable_ports_reserved() {
+    [ -r "$SX_RESERVED_PORTS" ] || return 1
+    tr ',' '\n' <"$SX_RESERVED_PORTS" | awk -F- -v wanted="$SX_STANDABLE_PORTS" '
+        NF { first = $1 + 0; last = (NF > 1 ? $2 : $1) + 0
+             for (port = first; port <= last; port++) reserved[port] = 1 }
+        END { split(wanted, range, "-")
+              for (port = range[1] + 0; port <= range[2] + 0; port++)
+                  if (!(port in reserved)) exit 1 }'
 }
 
 # True when Steam from Flathub has been used by this user.

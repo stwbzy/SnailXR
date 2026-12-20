@@ -13,7 +13,7 @@ case "${1:-}" in
 Usage: snailxr-doctor
 
 Checks GPU, video encoder, OpenVR registration, network ports and firewall,
-uinput, desktop capture helper, audio and the systemd service. Read-only.
+Standable ports, uinput, desktop capture helper, audio and the systemd service. Read-only.
 Exit status: 0 if nothing failed, 1 otherwise (warnings do not fail).
 EOF
         exit 0
@@ -273,6 +273,35 @@ check_network() {
     fi
 }
 
+check_standable() {
+    local steam found=0 owner
+    for steam in "$SX_XDG_DATA/Steam" "$HOME/.steam/steam" "$SX_FLATPAK_HOME/.local/share/Steam"; do
+        if [ -f "$steam/steamapps/common/Standable Full Body Estimation/bin/linux64/driver_standable.so" ]; then
+            found=1
+        fi
+    done
+    [ "$found" -eq 1 ] || return 0
+    section "Standable FBE"
+    if sx_have ss; then
+        owner=$(ss -H -ltnp 2>/dev/null | grep -E '[:.]39741[[:space:]]' | head -n 1)
+        case "$owner" in
+            "") ;;
+            *snail-standable*) ok "the Standable driver is listening on TCP 39741" ;;
+            *)
+                owner=$(printf '%s\n' "$owner" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p')
+                fail "TCP 39741 is in use by ${owner:-another program}: Standable trackers cannot start"
+                fix "close and reopen that program"
+                ;;
+        esac
+    fi
+    if sx_standable_ports_reserved; then
+        ok "TCP ports $SX_STANDABLE_PORTS are reserved"
+    else
+        warn "TCP ports $SX_STANDABLE_PORTS are not reserved: another program may be given them by chance"
+        fix "$INSTALLER --with-standable-ports"
+    fi
+}
+
 check_uinput() {
     section "Mouse and keyboard from VR (/dev/uinput)"
     if [ ! -e "$SX_DEV/uinput" ]; then
@@ -379,6 +408,7 @@ check_gpu
 check_encoder
 check_openvr
 check_network
+check_standable
 check_uinput
 check_capture
 check_audio

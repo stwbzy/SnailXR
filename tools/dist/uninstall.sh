@@ -14,7 +14,8 @@ Removes the SnailXR installation of the current user and restores the previous
 OpenVR runtime. Settings and paired headsets (~/.config/snailxr) are kept.
 
   --purge       also delete settings, paired headsets and the server identity
-  --keep-root   leave the capture helper and uinput rule installed with sudo
+  --keep-root   leave what was installed with sudo (capture helper, uinput
+                rule, Standable ports)
   --yes         do not ask before running the root commands
 EOF
 }
@@ -162,6 +163,10 @@ remove_root_parts() {
             fi
         done
     fi
+    if [ -f "$SX_STATE/root-standable-ports" ] && [ -f "$SX_PORTS_CONF" ] &&
+        grep -q "$SX_MARKER" "$SX_PORTS_CONF"; then
+        files+=("$SX_PORTS_CONF")
+    fi
     if [ -n "$prefix" ] && [ -e "$prefix/snail-capture" ]; then
         files+=("$prefix/snail-capture")
     fi
@@ -184,7 +189,10 @@ remove_root_parts() {
             sudo udevadm control --reload-rules || true
             sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput || true
         fi
-        rm -f "$SX_STATE/root-capture" "$SX_STATE/root-uinput"
+        if [ -f "$SX_STATE/root-standable-ports" ]; then
+            sx_info "The Standable ports stay reserved until the next reboot."
+        fi
+        rm -f "$SX_STATE/root-capture" "$SX_STATE/root-uinput" "$SX_STATE/root-standable-ports"
         sx_info "Removed."
     else
         ROOT_INCOMPLETE=1

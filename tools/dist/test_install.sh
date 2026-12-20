@@ -96,7 +96,7 @@ case "$command" in
         ;;
     rm) exec /usr/bin/rm "$@" ;;
     rmdir) exec /usr/bin/rmdir "$@" ;;
-    setcap | udevadm | modprobe) exit 0 ;;
+    setcap | udevadm | modprobe | */sysctl) exit 0 ;;
     *) echo "fake sudo: unexpected $command" >&2; exit 98 ;;
 esac
 EOF
@@ -110,6 +110,9 @@ fake udevadm <<'EOF'
 exit 1
 EOF
 fake modprobe <<'EOF'
+exit 1
+EOF
+fake sysctl <<'EOF'
 exit 1
 EOF
 fake flatpak <<'EOF'
@@ -198,7 +201,7 @@ run() { # COMMAND...
     env -i HOME="$H" PATH="$FAKES:/usr/bin:/bin" TMPDIR="$BOX/tmp" LANG=C.UTF-8 \
         XDG_RUNTIME_DIR="$BOX/runtime" FAKE_LOG="$LOG" FAKE_STATE="$BOX/state" \
         SNAILXR_CAPTURE_PREFIX="$ROOT/libexec/snailxr" SNAILXR_SYSCONF_DIR="$ROOT/etc" \
-        SNAILXR_DEV_DIR="$ROOT/dev" "${EXTRA[@]}" "$@" </dev/null
+        SNAILXR_DEV_DIR="$ROOT/dev" SNAILXR_RESERVED_PORTS_FILE="$ROOT/reserved_ports" "${EXTRA[@]}" "$@" </dev/null
 }
 install_p() { run "$1/install.sh" "${@:2}" >"$BOX/install.out" 2>&1; }
 uninstall() { run "$H/.local/bin/snailxr-uninstall" "$@" >"$BOX/uninstall.out" 2>&1; }
@@ -525,6 +528,44 @@ check_not "udev rule removed" test -e "$ROOT/etc/udev/rules.d/60-snailxr-uinput.
 check_not "modules conf removed" test -e "$ROOT/etc/modules-load.d/snailxr-uinput.conf"
 check_not "settings purged" test -e "$H/.config/snailxr"
 check_not "data removed" test -e "$DATA"
+
+scenario "Standable ports"
+new_sandbox standable
+PORTS_CONF=$ROOT/etc/sysctl.d/99-snailxr-standable.conf
+echo 8080,9000-9002 >"$ROOT/reserved_ports"
+check_not "no terminal and no --yes fails" install_p "$P1" --with-standable-ports
+check_not "no sudo without confirmation" grep -q '^sudo' "$LOG"
+check "install with --yes" install_p "$P1" --with-standable-ports --yes
+check "existing reservations kept" grep -qx 'net.ipv4.ip_local_reserved_ports = 8080,9000-9002,39741-39742' "$PORTS_CONF"
+check "applied now" grep -qF "sysctl -p $PORTS_CONF" "$LOG"
+doctor
+check_not "doctor silent without Standable" grep -q 'Standable FBE' "$BOX/doctor.out"
+STANDABLE_LIB="$H/.local/share/Steam/steamapps/common/Standable Full Body Estimation/bin/linux64"
+mkdir -p "$STANDABLE_LIB" "$BOX/bin"
+: >"$STANDABLE_LIB/driver_standable.so"
+cat >"$BOX/bin/ss" <<'EOF'
+#!/bin/sh
+echo "LISTEN 0 512 127.0.0.1:39741 0.0.0.0:* users:((\"$FAKE_OWNER\",pid=1988,fd=116))"
+EOF
+chmod 755 "$BOX/bin/ss"
+EXTRA=(PATH="$BOX/bin:$FAKES:/usr/bin:/bin" FAKE_OWNER=steam)
+doctor
+check "doctor names the program" grep -qF '[FAIL] TCP 39741 is in use by steam (pid 1988)' "$BOX/doctor.out"
+check "doctor suggests the flag" grep -q 'install.sh --with-standable-ports' "$BOX/doctor.out"
+echo 8080,39740-39741 >"$ROOT/reserved_ports"
+doctor
+check "partial reservation is not enough" grep -q 'are not reserved' "$BOX/doctor.out"
+echo 8080,39741-39742 >"$ROOT/reserved_ports"
+EXTRA=(PATH="$BOX/bin:$FAKES:/usr/bin:/bin" FAKE_OWNER=snail-standable)
+doctor
+check "doctor accepts our host" grep -qF '[ OK ] the Standable driver' "$BOX/doctor.out"
+check "doctor accepts the reservation" grep -q '39741-39742 are reserved' "$BOX/doctor.out"
+EXTRA=()
+: >"$LOG"
+check "nothing to do when reserved" install_p "$P1" --with-standable-ports
+check_not "no sudo when reserved" grep -q '^sudo' "$LOG"
+check "uninstall --yes" uninstall --yes
+check_not "ports file removed" test -e "$PORTS_CONF"
 
 scenario "Flatpak Steam"
 new_sandbox flatpak

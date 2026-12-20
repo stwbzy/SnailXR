@@ -6,6 +6,8 @@
 //! framing session loop in [`crate::slimevr`].
 
 use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,6 +30,10 @@ const HOST_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 const STANDABLE_FOLDER: &str = "Standable Full Body Estimation";
 const DRIVER_REL_PATH: &str = "bin/linux64/driver_standable.so";
 const HOST_BIN_NAME: &str = "snail-standable-host";
+/// Loopback TCP port hard-coded in `driver_standable.so`. It falls inside the
+/// default Linux ephemeral range (32768-60999), so any program may be handed it.
+/// The driver aborts the whole host process when it cannot bind it.
+const DRIVER_PORT: u16 = 39741;
 
 /// Whether the native Standable bridge is enabled (`SNAILXR_STANDABLE=0` disables it).
 pub fn standable_enabled() -> bool {
@@ -192,6 +198,65 @@ fn parse_external_drivers_json(json: &str) -> Vec<String> {
     out
 }
 
+/// Whether another program holds `port` on loopback. Other bind errors are left
+/// for the driver itself to report.
+fn loopback_port_in_use(port: u16) -> bool {
+    matches!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse
+    )
+}
+
+/// Socket inodes bound to local `port` in the contents of `/proc/net/tcp`.
+fn tcp_inodes_for_port(table: &str, port: u16) -> Vec<u64> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (_, local_port) = fields.get(1)?.rsplit_once(':')?;
+            if u16::from_str_radix(local_port, 16).ok()? != port {
+                return None;
+            }
+            // Sockets without an owner (TIME_WAIT) report inode 0.
+            fields.get(9)?.parse().ok().filter(|inode| *inode != 0)
+        })
+        .collect()
+}
+
+/// Best-effort `name (pid N)` of the process using local TCP `port`. Only
+/// processes of the same user can be identified.
+fn port_owner(port: u16) -> Option<String> {
+    let table = fs::read_to_string("/proc/net/tcp").ok()?;
+    let targets: Vec<PathBuf> = tcp_inodes_for_port(&table, port)
+        .into_iter()
+        .map(|inode| PathBuf::from(format!("socket:[{inode}]")))
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let owns_port = fds
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|link| targets.contains(&link)));
+        if owns_port {
+            let name = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+            return Some(format!("{} (pid {pid})", name.trim()));
+        }
+    }
+    None
+}
+
 fn standable_socket_path() -> PathBuf {
     let pid = std::process::id();
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -303,11 +368,13 @@ fn run_standable_worker(
 ) {
     let mut next_attempt = Instant::now();
     let mut warned_missing = false;
+    let mut warned_port = false;
     let mut body_revision = 0_u32;
 
     while !stop.load(Ordering::Acquire) {
         if gate.active() != BodySource::Standable {
             warned_missing = false;
+            warned_port = false;
             thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -337,6 +404,25 @@ fn run_standable_worker(
             continue;
         };
         warned_missing = false;
+
+        // Starting the host now would only abort and dump core on every retry.
+        if loopback_port_in_use(DRIVER_PORT) {
+            if !warned_port {
+                let owner = port_owner(DRIVER_PORT).unwrap_or_else(|| "another program".into());
+                eprintln!(
+                    "snail-server: Standable cannot start: TCP port {DRIVER_PORT} is in use by {owner}. \
+                     Restart that program; to keep the port free, run install.sh --with-standable-ports. \
+                     Waiting for the port..."
+                );
+                warned_port = true;
+            }
+            next_attempt = Instant::now() + START_RETRY_BACKOFF;
+            continue;
+        }
+        if warned_port {
+            println!("STANDABLE port {DRIVER_PORT} is free again; starting host");
+            warned_port = false;
+        }
 
         let sock_path = standable_socket_path();
         let _ = fs::remove_file(&sock_path);
@@ -499,6 +585,29 @@ mod tests {
     fn parses_null_external_drivers_as_empty() {
         let json = r#"{"external_drivers": null, "runtime": [], "version": 1}"#;
         assert!(parse_external_drivers_json(json).is_empty());
+    }
+
+    #[test]
+    fn detects_port_in_use_and_its_owner() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(loopback_port_in_use(port));
+        let owner = port_owner(port).unwrap();
+        assert!(owner.ends_with(&format!("(pid {})", std::process::id())));
+    }
+
+    #[test]
+    fn parses_proc_net_tcp_by_local_port() {
+        // 0x9B3D = 39741: a listener, its TIME_WAIT leftover, a client whose
+        // *remote* port matches, and an unrelated listener.
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:9B3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0
+   1: 0100007F:9B3D 0100007F:D6F0 06 00000000:00000000 00:00000000 00000000     0        0 0 3 0
+   2: 0100007F:D6F0 0100007F:9B3D 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0
+   3: 0100007F:9B3E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0
+";
+        assert_eq!(tcp_inodes_for_port(table, DRIVER_PORT), vec![111]);
     }
 
     #[test]

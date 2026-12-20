@@ -106,6 +106,10 @@ casco y mandos y recoger sus hasta 8 trackers virtuales hacia `snail-vrclient`.
 - **UI de Standable:** abre Standable normal con Steam; se conecta por TCP local (`127.0.0.1`) al
   driver cargado por `snail-standable-host`. Además `openvr/bin/vrpathreg.sh` responde al registro de
   drivers (`standable_setup`) y `snail-vrclient` expone `IVRChaperoneSetup_006/007`.
+- **Puertos:** el driver usa el puerto TCP fijo `39741` y la ventana de Standable el `39742`. Caen en
+  el rango efímero de Linux, así que otro programa (p. ej. Steam) puede quedarse con uno al azar. Si
+  el `39741` está ocupado, `snail-server` dice en el log quién lo tiene y espera a que se libere.
+  `install.sh --with-standable-ports` los reserva para que no ocurra; `snailxr-doctor` lo comprueba.
 - **Variables de entorno:** `SNAILXR_STANDABLE=0` desactiva el puente, `SNAILXR_STANDABLE_DIR`
   fuerza la carpeta de instalación de Standable y `SNAILXR_STANDABLE_HOST` apunta a un binario
   `snail-standable-host` concreto.

@@ -106,6 +106,9 @@ ejecutarlas con `sudo`. Puedes añadirlas más tarde ejecutando
 - `--with-uinput-rule`: controlar el ratón y el teclado del PC desde VR. Añade una regla udev para
   que tu sesión pueda escribir en `/dev/uinput`. Ojo: cualquier programa que ejecutes podrá entonces
   inyectar pulsaciones.
+- `--with-standable-ports`: recomendado si usas Standable FBE. Su driver necesita el puerto TCP fijo
+  39741, que Linux puede dar a cualquier otro programa (Steam, por ejemplo); entonces los trackers no
+  arrancan. Reserva 39741-39742 con un fichero en `/etc/sysctl.d/`.
 
 ### Comprobar el PC
 
