@@ -249,6 +249,9 @@ struct LinkState {
     last_overlay_sequence: Option<Sequence>,
     /// The session negotiated `DESKTOP_LAYER_V1`.
     session_layer: bool,
+    /// The session negotiated a protocol minor (`>= DESKTOP_LAYER_AV1_MINOR`)
+    /// whose `DesktopLayerStream` decoder accepts `CodecId::AV1`.
+    session_layer_av1: bool,
     /// The headset reported that `DESKTOP_LAYER_V1` cannot be presented on its runtime.
     layer_disabled_by_client: bool,
     /// Monotonic counter bumped on every `set_session_layer` call so the frame
@@ -303,6 +306,7 @@ impl DesktopLink {
             state.overlay = DesktopOverlayState::default();
             state.last_overlay_sequence = None;
             state.session_layer = false;
+            state.session_layer_av1 = false;
         }
     }
 
@@ -311,12 +315,27 @@ impl DesktopLink {
     pub fn set_session_layer(&self, layer: bool) {
         let mut state = self.lock();
         state.session_layer = layer;
+        state.session_layer_av1 = false;
         state.layer_disabled_by_client = false;
         state.layer_session_generation = state.layer_session_generation.wrapping_add(1);
         state.unsent_layer = None;
         state.layer = None;
         drop(state);
         self.layer_frames.clear();
+    }
+
+    /// Whether the connected headset's protocol minor accepts `CodecId::AV1`
+    /// in `DesktopLayerStream`. Call after [`Self::set_session_layer`].
+    pub fn set_session_layer_av1(&self, allow_av1: bool) {
+        self.lock().session_layer_av1 = allow_av1;
+    }
+
+    /// True when the active layer session accepts `CodecId::AV1` on
+    /// `DesktopLayerStream`. Older clients (`< DESKTOP_LAYER_AV1_MINOR`)
+    /// reject AV1 on the layer stream and must receive HEVC/AVC instead.
+    pub fn layer_av1_allowed(&self) -> bool {
+        let state = self.lock();
+        state.session_layer && state.session_layer_av1
     }
 
     /// Marks the native desktop layer unavailable for the remainder of the
@@ -1692,6 +1711,31 @@ mod tests {
         assert_eq!(link.overlay_openings(), before + 2);
         link.disable_layer_for_session();
         assert!(!link.layer_usable());
+    }
+
+    #[test]
+    fn layer_av1_allowed_requires_session_layer_and_resets_on_reconnect() {
+        let link = DesktopLink::default();
+        assert!(!link.layer_av1_allowed());
+        link.set_session_layer_av1(true);
+        assert!(
+            !link.layer_av1_allowed(),
+            "AV1 layer must not be allowed without an active layer session"
+        );
+        link.set_session_desktop(true);
+        link.set_session_layer(true);
+        assert!(
+            !link.layer_av1_allowed(),
+            "set_session_layer resets AV1 permission until negotiated"
+        );
+        link.set_session_layer_av1(true);
+        assert!(link.layer_av1_allowed());
+        link.set_session_layer(false);
+        assert!(!link.layer_av1_allowed());
+        link.set_session_layer(true);
+        link.set_session_layer_av1(true);
+        link.set_session_desktop(false);
+        assert!(!link.layer_av1_allowed());
     }
 
     #[test]

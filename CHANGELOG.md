@@ -48,6 +48,8 @@ Protocol: `v0.25` (up from `v0.22` in `0.1.1`) · Android: `versionCode 45` (up 
 
 ### Fixed
 
+- **AV1 desktop layer backward-compatibility reconnect loop (`ControlClosed`)**: gates `CodecId::AV1` on `DesktopLayerStream` behind `DESKTOP_LAYER_AV1_MINOR` (`v0.25`, shipped in `0.2.0`), falling back to HEVC/AVC (`CodecPreference::Auto`) for older headsets (`<= v0.24`, e.g. `0.1.1`) instead of sending an AV1 layer config that older clients reject on `decode_message` when switching to immersive VR (e.g. launching VRChat).
+- **Silent `ControlClosed` diagnostics in `snail-server`**: logs the negotiated protocol version and layer capabilities on session start (`session started: protocol=vX.Y layer=... layer_av1=...`), logs the first malformed/mismatched control frames, and logs the exact operation and underlying error for every `SessionEndReason::ControlClosed` termination path.
 - **Hyprland Control panel border and placement**: removes the transparent window frame on Hyprland (preventing Hyprland from blurring the entire rectangle as a frosted block in the center) and positions the panel at the top right directly under the bar using `hyprctl monitors` reserved areas (`51364ab`).
 - **In-VR desktop opening flash**: keeps the desktop layer encoder, surface, and decoder ready while hidden (capturing, encoding, and sending nothing) so opening the screen no longer flashes a flat opaque desktop before switching to the native layer, displaying only frames captured after opening (`a6fe77f`).
 - **Standable port `39741` conflict**: reports once which program holds TCP port `39741` when unavailable and starts Standable's host automatically when the port is free (`16096a4`).

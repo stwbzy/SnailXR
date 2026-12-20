@@ -100,6 +100,12 @@ pub const PERF_TELEMETRY_MINOR: u16 = 24;
 /// `color_depth` suffix on `StreamStart`).
 pub const TEN_BIT_MINOR: u16 = 25;
 
+/// First minor where `DesktopLayerStream` accepts `CodecId::AV1` (shipped in
+/// v0.2.0 alongside `TEN_BIT_MINOR`). Older clients (`<= v0.24`) reject
+/// `CodecId::AV1` in `DesktopLayerStream` with `DecodeError::InvalidField`
+/// and close the control stream.
+pub const DESKTOP_LAYER_AV1_MINOR: u16 = TEN_BIT_MINOR;
+
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
 

@@ -2934,7 +2934,14 @@ fn run_frame_host_worker(
             // headset shows and the desktop settings.
             let current_layer_gen = desktop_config.link.layer_session_generation();
             let active_codec = controller.active_config().codec;
-            let layer_codec = Some(active_codec);
+            let layer_codec =
+                if active_codec == CodecId::AV1 && !desktop_config.link.layer_av1_allowed() {
+                    controller
+                        .resolve_codec_preference(CodecPreference::Auto)
+                        .ok()
+                } else {
+                    Some(active_codec)
+                };
             if layer_seen_gen != current_layer_gen {
                 layer_seen_gen = current_layer_gen;
                 layer_failed = false;

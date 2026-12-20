@@ -1688,6 +1688,12 @@ impl M7SyntheticServer {
                 .receiver
                 .negotiated_features()
                 .contains(CapabilityFlags::COMPACT_VIDEO_FEC);
+        let layer_av1_session =
+            layer_session && version.minor >= snail_protocol::DESKTOP_LAYER_AV1_MINOR;
+        eprintln!(
+            "snail-server: session started: protocol=v{}.{} layer={layer_session} layer_av1={layer_av1_session}",
+            version.major, version.minor
+        );
         let body_session = self.body.is_some()
             && snail_protocol::capability_negotiated(
                 version,
@@ -1996,9 +2002,11 @@ impl M7SyntheticServer {
         if let (Some(desktop), true) = (&self.desktop, stream_ready && desktop_session) {
             desktop.set_session_desktop(true);
             desktop.set_session_layer(layer_session);
+            desktop.set_session_layer_av1(layer_av1_session);
         }
 
         let end_reason = if !stream_ready {
+            eprintln!("snail-server: control closed: headset did not send StreamReady");
             let _ = send_disconnect_with_reason(
                 &mut session.control,
                 version,
@@ -2067,7 +2075,7 @@ impl M7SyntheticServer {
                         if let Some(ref run) = *live {
                             run.mailbox.request_idr();
                         }
-                        if send_control(
+                        if let Err(err) = send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -2085,9 +2093,8 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )
-                        .is_err()
-                        {
+                        ) {
+                            eprintln!("snail-server: control closed sending StreamStart: {err}");
                             break SessionEndReason::ControlClosed;
                         }
                     }
@@ -2097,7 +2104,7 @@ impl M7SyntheticServer {
                     if let Some(stream) = desktop.take_unsent_layer() {
                         next_control_sequence = next_control_sequence.saturating_add(1);
                         next_layer_sequence = Sequence::new(0);
-                        if send_control(
+                        if let Err(err) = send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -2111,50 +2118,46 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )
-                        .is_err()
-                        {
+                        ) {
+                            eprintln!(
+                                "snail-server: control closed sending DesktopLayerStream: {err}"
+                            );
                             break SessionEndReason::ControlClosed;
                         }
                     }
                 }
 
-                if self
-                    .send_settings_replies(
+                if let Err(err) = self.send_settings_replies(
+                    &mut session,
+                    &mut next_control_sequence,
+                    dynamic_ctrl
+                        .as_ref()
+                        .is_some_and(|c| c.supported_codecs().contains(CodecId::AV1)),
+                ) {
+                    eprintln!("snail-server: control closed sending settings reply: {err}");
+                    break SessionEndReason::ControlClosed;
+                }
+                if body_session {
+                    if let Err(err) = self.send_body_updates(&mut session, &mut body_link) {
+                        eprintln!("snail-server: control closed sending body update: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
+                }
+                if tracking_session {
+                    if let Err(err) = self.send_tracking_updates(&mut session, &mut tracking_link) {
+                        eprintln!("snail-server: control closed sending tracking update: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
+                }
+                if desktop_session {
+                    if let Err(err) = self.send_source_list(
                         &mut session,
+                        &mut sent_sources,
                         &mut next_control_sequence,
-                        dynamic_ctrl
-                            .as_ref()
-                            .is_some_and(|c| c.supported_codecs().contains(CodecId::AV1)),
-                    )
-                    .is_err()
-                {
-                    break SessionEndReason::ControlClosed;
-                }
-                if body_session
-                    && self
-                        .send_body_updates(&mut session, &mut body_link)
-                        .is_err()
-                {
-                    break SessionEndReason::ControlClosed;
-                }
-                if tracking_session
-                    && self
-                        .send_tracking_updates(&mut session, &mut tracking_link)
-                        .is_err()
-                {
-                    break SessionEndReason::ControlClosed;
-                }
-                if desktop_session
-                    && self
-                        .send_source_list(
-                            &mut session,
-                            &mut sent_sources,
-                            &mut next_control_sequence,
-                        )
-                        .is_err()
-                {
-                    break SessionEndReason::ControlClosed;
+                    ) {
+                        eprintln!("snail-server: control closed sending SourceList: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
                 }
                 let mut settings_request = None;
                 let mut body_command = None;
@@ -2515,21 +2518,36 @@ impl M7SyntheticServer {
                                 }
                             }
                         }
-                        Ok(_) | Err(_) => {
+                        Ok(envelope) => {
                             invalid_control_frames = invalid_control_frames.saturating_add(1);
+                            if invalid_control_frames <= 5 {
+                                eprintln!(
+                                    "snail-server: ignoring control frame with mismatched version/session (v{}.{}, session={})",
+                                    envelope.version.major,
+                                    envelope.version.minor,
+                                    envelope.session_id.get()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            invalid_control_frames = invalid_control_frames.saturating_add(1);
+                            if invalid_control_frames <= 5 {
+                                eprintln!("snail-server: ignoring malformed control frame: {err}");
+                            }
                         }
                     },
                     Ok(ControlReceiveOutcome::WouldBlock) => {}
                     // A broken or malformed stream ends this session only.
-                    Err(_) => {
+                    Err(err) => {
+                        eprintln!("snail-server: control closed while receiving: {err}");
                         break SessionEndReason::ControlClosed;
                     }
                 }
                 if let Some(request) = settings_request {
-                    if self
-                        .submit_settings(&mut session, request, &mut next_control_sequence)
-                        .is_err()
+                    if let Err(err) =
+                        self.submit_settings(&mut session, request, &mut next_control_sequence)
                     {
+                        eprintln!("snail-server: control closed answering SettingsUpdate: {err}");
                         break SessionEndReason::ControlClosed;
                     }
                 }
@@ -2549,7 +2567,7 @@ impl M7SyntheticServer {
                     }
                     let mut control_failed = false;
                     for status in streamers_replies.drain(..) {
-                        if send_control(
+                        if let Err(err) = send_control(
                             &mut session.control,
                             Envelope {
                                 version,
@@ -2558,9 +2576,10 @@ impl M7SyntheticServer {
                             },
                             self.config.handshake_timeout,
                             self.config.poll_interval,
-                        )
-                        .is_err()
-                        {
+                        ) {
+                            eprintln!(
+                                "snail-server: control closed sending StreamersStatus: {err}"
+                            );
                             control_failed = true;
                             break;
                         }
@@ -2614,7 +2633,7 @@ impl M7SyntheticServer {
                             (None, None, None)
                         };
                     next_control_sequence = next_control_sequence.saturating_add(1);
-                    if send_control(
+                    if let Err(err) = send_control(
                         &mut session.control,
                         Envelope {
                             version,
@@ -2639,9 +2658,8 @@ impl M7SyntheticServer {
                         },
                         self.config.handshake_timeout,
                         self.config.poll_interval,
-                    )
-                    .is_err()
-                    {
+                    ) {
+                        eprintln!("snail-server: control closed sending HostTelemetry: {err}");
                         break SessionEndReason::ControlClosed;
                     }
                 }
@@ -2653,7 +2671,7 @@ impl M7SyntheticServer {
                                 break;
                             };
                             next_control_sequence = next_control_sequence.saturating_add(1);
-                            if send_control(
+                            if let Err(err) = send_control(
                                 &mut session.control,
                                 Envelope {
                                     version,
@@ -2672,9 +2690,10 @@ impl M7SyntheticServer {
                                 },
                                 self.config.handshake_timeout,
                                 self.config.poll_interval,
-                            )
-                            .is_err()
-                            {
+                            ) {
+                                eprintln!(
+                                    "snail-server: control closed sending VrNotification: {err}"
+                                );
                                 control_failed = true;
                                 break;
                             }
@@ -3307,7 +3326,8 @@ impl M7SyntheticServer {
                 if frames_attempted == u64::from(self.config.frame_count)
                     && !stop_sent
                     && terminal_grace_elapsed
-                    && send_stream_stop_once(
+                {
+                    if let Err(err) = send_stream_stop_once(
                         &mut session.control,
                         version,
                         session.session_id,
@@ -3316,10 +3336,10 @@ impl M7SyntheticServer {
                         &mut stop_sent,
                         self.config.handshake_timeout,
                         self.config.poll_interval,
-                    )
-                    .is_err()
-                {
-                    break SessionEndReason::ControlClosed;
+                    ) {
+                        eprintln!("snail-server: control closed sending StreamStop: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
                 }
 
                 if self.wired_session && self.udp.wired_failed() {
