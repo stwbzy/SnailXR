@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Protocol: `v0.25`.
+
+### Added
+
+- **Virtual-Desktop-style per-stage performance overlay** (protocol `v0.24`): adds battery and render/encode/network/decode stage telemetry across `snail-protocol`, `snail-server`, `snailxr-hub` ("Ver detalles" latency breakdown bar), and Quest (`pulse_row` and `vision_watch` pin card).
+- **NVENC AV1 and optional 10-bit P010 pipeline** (protocol `v0.25`): enables hardware AV1 encoding with OBU framing on NVENC alongside VA-API, adds `dynamic_sbs_p010` and `ssw_halve_r16` shaders, wires opt-in 10-bit HEVC Main10 / AV1 Main10 (`SNAILXR_10BIT=1`) with automatic 8-bit NV12 fallback, and probes Quest MediaCodec 10-bit profiles.
+- **PipeWire / `xdg-desktop-portal` desktop capture fallback**: automatically falls back to portal ScreenCast + PipeWire (DMA-BUF/SHM via runtime `dlopen`, zero new crate dependencies) when `snail-capture` lacks `CAP_SYS_ADMIN` or `capture.sock` is unavailable, adds `--group` hardening to `tools/install_capture_helper.sh`, and surfaces `capture_method` in `ctl status --json` and SnailXR Hub.
+- **Native OpenXR runtime vertical slice** (`RFC-0011`): implements session, swapchain, actions, spaces, and frame IPC bridge in `crates/snail-openxr-provider` with `tools/build_openxr_runtime.sh` and socket e2e tests.
+- **HSAA + Foveated Encoding and Desktop Layer AV1**: maps HSAA linear motion seeds into foveated space in `ssw_motion.comp` so HSAA and foveated encoding run simultaneously, and enables AV1 across `DesktopLayerStream`, `LayerEncoder`, and Quest `layer_decoder` (preferring `c2.qti.av1.decoder.low_latency`).
+- **GitHub Pages website and technical deep-dives**: adds static `site/` (landing, compatibility matrix, guide, 3 technical articles) and `.github/workflows/pages.yml`.
+- **OpenGL/Zink diagnostics, AppImage `.zsync` / AppStream, Vulkan Video RFC & dev↔public sync**: adds Zink launch wrapper (`tools/dist/snailxr-zink`) and `docs/OPENGL_ZINK.md`, AppStream metainfo and `.zsync` update metadata in `appimage.sh` and `release.yml`, `docs/rfcs/RFC-0012-vulkan-video-encode.md`, `docs/DEV_PUBLIC_SYNC.md`, and Meta Body Height UI parity.
+- **Supply-chain & CI hardening**: adds `.github/dependabot.yml`, `deny.toml` (`cargo-deny` job), OBS plugin CI build + glibc check, `test_packaging.sh`, Android `lintDebug`, GitHub release build provenance attestations (`environment: release`), expanded `check-notices.sh`, and nightly Mesa Lavapipe GPU compute smoke workflow (`.github/workflows/gpu-lavapipe.yml`).
+
+### Changed
+
+- **Installer & doctor hygiene**: replaces Python dependency in `vrpathreg.sh` with pure shell, adds systemd/runtime conflict detection, `ldd`/glibc verification on helper binaries, `setcap` pre-checks, Standable port deduplication, and a one-click USB connect button in SnailXR Hub.
+- **Modularization & `unsafe_code` scoping**: splits `frame_host/policy.rs`, `dmabuf/padding.rs`, and host-testable `android_math.rs`, removes production `.unwrap()` calls in `snail-server`, and tightens `unsafe_code = "deny"` at crate level across 7 crates (`snail-audio`, `snail-transport`, `snail-local-ipc`, `snail-spout-obs`, `snail-openxr-client`, `snail-gpu`, `snail-quest`) with `#[allow(unsafe_code)]` scoped strictly to FFI modules.
+
 ## [0.2.0] - 2026-12-20
 
 Protocol: `v0.23` · Android: `versionCode 45` (`io.github.stwbzy.snailxr`).
