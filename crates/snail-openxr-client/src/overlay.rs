@@ -629,6 +629,71 @@ pub struct OverlayFrameOutput {
     pub sky: Option<SkyRequest>,
     /// The room seen through the headset's cameras (cleared each frame).
     pub passthrough: Option<PassthroughRequest>,
+    /// The room as measured by the depth sensor (cleared each frame).
+    pub room_tones: Option<RoomTones>,
+}
+
+/// The room around the user as black squares and straight lines, from the
+/// depth sensor
+/// (`XR_META_environment_depth`), also in the dark. Composed over the PC
+/// projection, the sky and [`PassthroughRequest`], under every screen and
+/// panel. The runtime measures only while passthrough runs, so a client asks
+/// for both (the cameras may be at opacity `0.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoomTones {
+    /// Fade in `0.0..=1.0`, the hands included.
+    pub opacity: f32,
+    /// How bright the lines are; `1.0` is the usual.
+    pub strength: f32,
+    /// Cover of the black squares between the lines in `0.0..=1.0`.
+    pub squares: f32,
+    pub color: [f32; 3],
+    /// Show only what is near the head or the hands.
+    pub near_only: bool,
+}
+
+impl RoomTones {
+    /// The fade to apply: within `0.0..=1.0`, and `0.0` when not a number.
+    #[must_use]
+    pub fn opacity(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The cover to apply: within `0.0..=1.0`, and `0.0` when not a number.
+    #[must_use]
+    pub fn squares(&self) -> f32 {
+        if self.squares.is_finite() {
+            self.squares.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The brightness to apply: within `0.0..=4.0`, and `0.0` when not a number.
+    #[must_use]
+    pub fn strength(&self) -> f32 {
+        if self.strength.is_finite() {
+            self.strength.clamp(0.0, 4.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The colour to apply, each channel within `0.0..=1.0`.
+    #[must_use]
+    pub fn color(&self) -> [f32; 3] {
+        self.color.map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
 }
 
 /// The room around the user (`XR_FB_passthrough`), composed by the system
@@ -639,6 +704,12 @@ pub struct OverlayFrameOutput {
 pub struct PassthroughRequest {
     /// Opacity in `0.0..=1.0`: below `1.0` what is underneath shows through.
     pub opacity: f32,
+    /// Colour and alpha of real-time camera edge detection (`XrPassthroughStyleFB::edge_color`).
+    /// Alpha `0.0` disables edge rendering; values in `0.0..=1.0` draw glowing room outlines over the VR view.
+    pub edge_color: [f32; 4],
+    /// Boost passthrough brightness and contrast (`XrPassthroughBrightnessContrastSaturationFB`)
+    /// to improve edge visibility in dim rooms.
+    pub low_light_boost: bool,
     /// Also leave the PC projection out of the frame: the room fills the
     /// view. Honoured only while the room is actually composed.
     pub hide_projection: bool,
@@ -678,6 +749,25 @@ impl PassthroughRequest {
         } else {
             0.0
         }
+    }
+
+    /// The edge colour to apply: each channel clamped to `0.0..=1.0`, and `0.0`
+    /// when not finite.
+    #[must_use]
+    pub fn edge_color(&self) -> [f32; 4] {
+        self.edge_color.map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// True when either the camera image or its detected edges are visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.opacity() > 0.001 || self.edge_color()[3] > 0.001
     }
 }
 
@@ -789,6 +879,10 @@ pub trait OverlayClient {
     /// and also with a [`PassthroughWindow`] (`window`); called
     /// before [`Self::frame`]. A client should not offer it otherwise.
     fn passthrough_available(&mut self, _full: bool, _window: bool) {}
+
+    /// Whether [`OverlayFrameOutput::room_tones`] can be honoured, given the
+    /// permission to measure the room; called before [`Self::frame`].
+    fn room_tones_available(&mut self, _available: bool) {}
 
     /// The wearer is resting (sleep mode), so the headset may slow down.
     fn resting(&self) -> bool {
@@ -921,6 +1015,12 @@ impl<T: OverlayClient> OverlayClient for Option<T> {
     fn passthrough_available(&mut self, full: bool, window: bool) {
         if let Some(overlay) = self {
             overlay.passthrough_available(full, window);
+        }
+    }
+
+    fn room_tones_available(&mut self, available: bool) {
+        if let Some(overlay) = self {
+            overlay.room_tones_available(available);
         }
     }
 
@@ -1226,8 +1326,7 @@ mod tests {
         let opacity = |value: f32| {
             PassthroughRequest {
                 opacity: value,
-                hide_projection: false,
-                window: None,
+                ..PassthroughRequest::default()
             }
             .opacity()
         };
@@ -1235,5 +1334,57 @@ mod tests {
         assert_eq!(opacity(-1.0), 0.0);
         assert_eq!(opacity(2.0), 1.0);
         assert_eq!(opacity(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn room_tones_stay_in_range() {
+        let wild = RoomTones {
+            opacity: f32::NAN,
+            strength: 9.0,
+            squares: 3.0,
+            color: [-1.0, 0.5, f32::INFINITY],
+            near_only: false,
+        };
+        assert_eq!(wild.opacity(), 0.0);
+        assert_eq!(wild.strength(), 4.0);
+        assert_eq!(wild.squares(), 1.0);
+        assert_eq!(wild.color(), [0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn passthrough_edge_color_clamps_and_handles_non_finite() {
+        let clamped = PassthroughRequest {
+            edge_color: [-0.5, 0.25, 1.5, f32::NAN],
+            ..PassthroughRequest::default()
+        }
+        .edge_color();
+        assert_eq!(clamped, [0.0, 0.25, 1.0, 0.0]);
+
+        let inf = PassthroughRequest {
+            edge_color: [f32::INFINITY, f32::NEG_INFINITY, 0.5, 1.0],
+            ..PassthroughRequest::default()
+        }
+        .edge_color();
+        assert_eq!(inf, [0.0, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn passthrough_is_visible_for_pure_wireframe() {
+        let hidden = PassthroughRequest::default();
+        assert!(!hidden.is_visible());
+
+        let wireframe = PassthroughRequest {
+            opacity: 0.0,
+            edge_color: [0.0, 1.0, 0.5, 0.8],
+            ..PassthroughRequest::default()
+        };
+        assert!(wireframe.is_visible());
+
+        let tiny_alpha = PassthroughRequest {
+            opacity: 0.0,
+            edge_color: [0.0, 1.0, 0.5, 0.001],
+            ..PassthroughRequest::default()
+        };
+        assert!(!tiny_alpha.is_visible());
     }
 }

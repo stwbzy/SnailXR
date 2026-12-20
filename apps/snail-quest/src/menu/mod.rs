@@ -65,6 +65,7 @@ use snail_ui::{Appearance, Canvas, Color, Point, PointerInput, Rect};
 use crate::desktop::{DesktopHandle, DesktopOverlayUpdate};
 use crate::network::VideoHandoff;
 use crate::pairing::PairingHandle;
+use crate::permission::{self, Permission};
 
 use aim_filter::DesktopAimFilter;
 use click_hold::{ClickInput, ClickStabilizer, CursorPoint};
@@ -339,6 +340,8 @@ pub(crate) struct MenuOverlay {
     room_mix: room_mix::RoomMix,
     room_available: bool,
     room_windows: bool,
+    /// The headset can measure the room with its depth sensor.
+    room_depth: bool,
     /// What sleep mode does to it.
     sleep_dim: SleepDim,
     sleep_phase: snail_sleep::SleepPhase,
@@ -878,6 +881,7 @@ impl MenuOverlay {
             room_mix: room_mix::RoomMix::default(),
             room_available: false,
             room_windows: false,
+            room_depth: false,
             zen_state: ZenSync {
                 saved_scene: Some(setup.settings.zen.scene),
                 ..ZenSync::default()
@@ -1114,7 +1118,11 @@ impl MenuOverlay {
         if let Some(face) = &self.watch_face {
             face.set_room(room.map(|on| watch_face::RoomBadge {
                 on,
-                mix_percent: self.passthrough.mix_percent,
+                mix_percent: if self.passthrough.mode == crate::settings::RoomMode::Wireframe {
+                    self.passthrough.wireframe_edge_percent
+                } else {
+                    self.passthrough.mix_percent
+                },
                 window: self.room_windows
                     && self.passthrough.mode == crate::settings::RoomMode::Window,
             }));
@@ -3300,6 +3308,7 @@ impl MenuOverlay {
                 opacity,
                 hide_projection,
                 window: None,
+                ..PassthroughRequest::default()
             });
             return;
         }
@@ -4811,6 +4820,11 @@ impl OverlayClient for MenuOverlay {
         self.zen.set_room_available(full);
     }
 
+    fn room_tones_available(&mut self, available: bool) {
+        self.room_depth = available;
+        self.renderer.set_room_depth(available);
+    }
+
     fn resting(&self) -> bool {
         self.sleep_dim.target.is_some()
     }
@@ -5243,19 +5257,41 @@ impl OverlayClient for MenuOverlay {
                 self.room_mix.set_on(false);
             } else {
                 use crate::settings::{PassthroughSettings, RoomMode};
-                let snapped = (((f32::from(pct) / f32::from(PassthroughSettings::MIX_STEP)).round()
-                    * f32::from(PassthroughSettings::MIX_STEP))
-                    as u8)
-                    .clamp(PassthroughSettings::MIN_MIX, PassthroughSettings::MAX_MIX);
                 self.room_mix.set_on(true);
-                if self.passthrough.mode != RoomMode::Mix || self.passthrough.mix_percent != snapped
-                {
-                    self.passthrough.mode = RoomMode::Mix;
-                    self.passthrough.mix_percent = snapped;
+                let changed = if self.passthrough.mode == RoomMode::Wireframe {
+                    let snapped =
+                        (((f32::from(pct) / f32::from(PassthroughSettings::WIREFRAME_STEP)).round()
+                            * f32::from(PassthroughSettings::WIREFRAME_STEP))
+                            as u8)
+                            .clamp(
+                                PassthroughSettings::MIN_WIREFRAME_EDGE,
+                                PassthroughSettings::MAX_WIREFRAME_EDGE,
+                            );
+                    if self.passthrough.wireframe_edge_percent != snapped {
+                        self.passthrough.wireframe_edge_percent = snapped;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let snapped = (((f32::from(pct) / f32::from(PassthroughSettings::MIX_STEP))
+                        .round()
+                        * f32::from(PassthroughSettings::MIX_STEP))
+                        as u8)
+                        .clamp(PassthroughSettings::MIN_MIX, PassthroughSettings::MAX_MIX);
+                    if self.passthrough.mode != RoomMode::Mix
+                        || self.passthrough.mix_percent != snapped
+                    {
+                        self.passthrough.mode = RoomMode::Mix;
+                        self.passthrough.mix_percent = snapped;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed || watch.room_mix_commit {
                     self.renderer
                         .set_passthrough(self.passthrough, watch.room_mix_commit);
-                } else if watch.room_mix_commit {
-                    self.renderer.set_passthrough(self.passthrough, true);
                 }
             }
         } else if watch.room_mix_commit {
@@ -6064,7 +6100,12 @@ impl OverlayClient for MenuOverlay {
             }
         }
         self.frame_zen(dt_clamped, input, output);
+        // The system asks for leave the first time the wireframe is on.
+        let measured = self.room_depth
+            && self.passthrough.mode == crate::settings::RoomMode::Wireframe
+            && permission::granted(Permission::Scene, self.room_mix.is_on());
         let room = room_mix::RoomFrame {
+            depth: measured,
             allowed: self.room_available && self.sleep_dim.target.is_none(),
             windows: self.room_windows,
             head: input.head,

@@ -532,6 +532,8 @@ pub(crate) struct MenuModel {
     pub sleep_unsaved: bool,
     /// How much of the room shows over the game, and whether it is unsaved.
     pub passthrough: PassthroughSettings,
+    /// The depth sensor can draw the wireframe room.
+    pub room_depth: bool,
     pub passthrough_unsaved: bool,
     /// How the night goes.
     pub night: SleepView,
@@ -656,6 +658,7 @@ impl Default for MenuModel {
             sleep: SleepSettings::default(),
             sleep_unsaved: false,
             passthrough: PassthroughSettings::default(),
+            room_depth: false,
             passthrough_unsaved: false,
             night: SleepView::default(),
             pairing: PairingModel::default(),

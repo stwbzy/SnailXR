@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "room_common.glsl"
+// Adds one eye of the depth map to the remembered room.
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+layout(binding = 0) uniform sampler2DArray depth_map;
+layout(binding = 1, rgba16f) uniform image3D room;
+layout(push_constant) uniform Push { vec4 turn; vec4 eye_near; vec4 tans; vec4 origin; vec4 look; } p;
+float inverse_at(vec2 uv) { return (1.0 - textureLod(depth_map, vec3(uv, p.look.x), 0.0).r) / p.eye_near.w; }
+void main() {
+    // Only the part of the room in front of the sensor is gone through.
+    ivec3 at = ivec3(gl_GlobalInvocationID) + ivec3(p.look.yzw);
+    vec3 world = p.origin.xyz + (vec3(at) + 0.5) * VOXEL;
+    vec3 local = turned(vec4(-p.turn.xyz, p.turn.w), world - p.eye_near.xyz);
+    float z = -local.z;
+    if (z < 0.15) return;
+    vec2 uv = (local.xy / z - p.tans.xz) / (p.tans.yw - p.tans.xz);
+    if (any(lessThan(uv, vec2(0.01))) || any(greaterThan(uv, vec2(0.99)))) return;
+    uv = (floor(uv * 320.0) + 0.5) / 320.0;
+    float inv = inverse_at(uv);
+    // No reading there (a black screen, glass): keep what was known.
+    if (inv < 0.16 || inv > 6.0) return;
+    float away = 1.0 / inv - z;
+    if (away < -TRUNC) return;
+    vec4 old = imageLoad(room, at);
+    // Known as air for long, and still air: nothing would change.
+    if (away >= TRUNC && old.x >= 1.0 && old.y >= 50.0) return;
+    // Readings on the rim of a thing waver between it and what is behind.
+    const vec2 s = vec2(2.0 / 320.0, 0.0);
+    float rim = max(max(abs(inverse_at(uv + s.xy) - inv), abs(inverse_at(uv - s.xy) - inv)),
+                    max(abs(inverse_at(uv + s.yx) - inv), abs(inverse_at(uv - s.yx) - inv))) / inv;
+    // They may start something, but hardly change what is known.
+    bool sure = rim < 0.1;
+    float weight = min(1.0, inv * inv) * (sure ? 1.0 : old.y > 5.0 ? 0.02 : 0.1);
+    // The error grows with the square of the distance: a far look may place
+    // something new, but must not spoil what was seen from closer.
+    if (old.y > 20.0) weight *= min(1.0, inv * inv);
+    float slack = TRUNC + 0.04 / (inv * inv);
+    // Seen right through: whatever was here has gone, so forget it soon.
+    if (sure && away > slack && old.x < 0.9) old.y *= mix(0.95, 0.7, min(1.0, inv));
+    // Past the surface, but within the error: says nothing.
+    else if (away > TRUNC && away < slack && old.x < 0.9) return;
+    float total = old.y + weight;
+    old.x = (old.x * old.y + clamp(away / TRUNC, -1.0, 1.0) * weight) / total;
+    // Surfaces settle for longer than empty space, so that new things still show.
+    old.y = min(total, old.x < 0.9 ? 150.0 : 50.0);
+    imageStore(room, at, old);
+}

@@ -26,6 +26,7 @@ mod desktop_layer;
 mod goo_layers;
 mod overlay_layers;
 mod passthrough_layer;
+mod room_layer;
 mod sky_layer;
 mod surface_layer;
 
@@ -2283,6 +2284,7 @@ where
     extensions.fb_color_space = available.fb_color_space;
     extensions.fb_passthrough = available.fb_passthrough;
     extensions.fb_triangle_mesh = available.fb_triangle_mesh;
+    extensions.meta_environment_depth = available.meta_environment_depth;
     extensions.khr_android_surface_swapchain = available.khr_android_surface_swapchain;
     extensions.ext_hand_tracking = available.ext_hand_tracking;
     extensions.ext_user_presence = available.ext_user_presence;
@@ -2516,10 +2518,14 @@ where
         available.fb_passthrough,
         available.fb_triangle_mesh,
     );
+    let mut room_layer = room_layer::RoomLayer::new(
+        available.fb_passthrough && available.meta_environment_depth,
+    );
     log::info!(
-        "passthrough extension={} window={}",
+        "passthrough extension={} window={} room depth={}",
         available.fb_passthrough,
-        available.fb_triangle_mesh
+        available.fb_triangle_mesh,
+        available.meta_environment_depth
     );
     // What the PC showed in the last presented frame, for the overlay.
     let mut pc_content = crate::PcContent::Nothing;
@@ -2803,6 +2809,7 @@ where
             overlay_output.hide_projection = false;
             overlay_output.sky = None;
             overlay_output.passthrough = None;
+            overlay_output.room_tones = None;
             let current_generation =
                 tracking_observer.generation_at(frame.predicted_display_time, &mut report)?;
             if current_generation != last_tracking_generation {
@@ -2857,6 +2864,7 @@ where
                 overlay.pc_content(pc_content);
                 overlay
                     .passthrough_available(passthrough.available(), passthrough.window_available());
+                overlay.room_tones_available(room_layer.available());
                 overlay.frame(&input, &mut overlay_output);
                 let compositor = overlay_output.compositor;
                 if compositor.color_space != applied_color_space
@@ -3444,6 +3452,58 @@ where
             );
             let passthrough_xr = passthrough.composition();
 
+            // The same room as the depth sensor measures it
+            // (`XR_META_environment_depth`).
+            let room_request = overlay_output.room_tones.map(|tones| {
+                let joints = |tracker: &Option<xr::HandTracker>| {
+                    locate_joints(
+                        &local_space,
+                        tracker.as_ref()?,
+                        frame.predicted_display_time,
+                    )
+                };
+                let held = action_probe.physical_controllers();
+                let mut grips = action_probe.locate_grips(
+                    &session,
+                    &local_space,
+                    frame.predicted_display_time,
+                );
+                for (grip, held) in grips.iter_mut().zip(held) {
+                    *grip = grip.filter(|_| held);
+                }
+                let floor = if tracking_space_type == xr::ReferenceSpaceType::STAGE {
+                    0.0
+                } else {
+                    located_views[0].pose.position.y - 1.6
+                };
+                let scene = room_layer::RoomScene {
+                    space: &local_space,
+                    time: frame.predicted_display_time,
+                    views: &located_views,
+                    tracked: view_state.contains(xr::ViewStateFlags::POSITION_TRACKED),
+                    floor,
+                    generation: current_generation,
+                    hands: [joints(&hand_trackers[0]), joints(&hand_trackers[1])],
+                    grips,
+                };
+                (tones, scene)
+            });
+            room_layer.update(
+                &instance,
+                &session,
+                &vulkan,
+                format,
+                dimensions,
+                room_request,
+            );
+            let room_views = room_layer.composition();
+            let room_xr = room_views.as_ref().map(|views| {
+                xr::CompositionLayerProjection::new()
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                    .space(&local_space)
+                    .views(views)
+            });
+
             if presenting_desktop {
                 if let Some((frame, revision)) = decoded.filter(|(frame, _)| frame.desktop) {
                     desktop_layer.present(&session, frame, revision)?;
@@ -3651,6 +3711,7 @@ where
                 }
                 let others = layers.len()
                     + usize::from(passthrough_xr.is_some())
+                    + usize::from(room_xr.is_some())
                     + usize::from(cylinder.is_some() || flat.is_some())
                     + goo_quads.len()
                     + quads.len()
@@ -3667,6 +3728,9 @@ where
                 );
                 if let Some(room) = &passthrough_xr {
                     layers.push(passthrough_layer::base(room));
+                }
+                if let Some(room) = &room_xr {
+                    layers.push(room);
                 }
                 if let Some(layer) = &cylinder {
                     layers.push(layer);
@@ -4169,6 +4233,7 @@ where
             }
             let others = layers.len()
                 + usize::from(passthrough_xr.is_some())
+                + usize::from(room_xr.is_some())
                 + usize::from(surface_cylinder.is_some())
                 + usize::from(surface_quad.is_some())
                 + goo_quads.len()
@@ -4186,6 +4251,9 @@ where
             );
             if let Some(room) = &passthrough_xr {
                 layers.push(passthrough_layer::base(room));
+            }
+            if let Some(room) = &room_xr {
+                layers.push(room);
             }
             if let Some(cyl) = &surface_cylinder {
                 layers.push(cyl);
@@ -5443,6 +5511,23 @@ fn quat_rotate_xyzw(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
         v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
         v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
     ]
+}
+
+/// Where the joints of a hand are, `None` without the hand.
+fn locate_joints(
+    space: &xr::Space,
+    tracker: &xr::HandTracker,
+    time: xr::Time,
+) -> Option<[Option<[f32; 3]>; crate::room_tones::HAND_JOINTS]> {
+    let joints = space.locate_hand_joints(tracker, time).ok()??;
+    Some(joints.map(|joint| {
+        let p = joint.pose.position;
+        (joint
+            .location_flags
+            .contains(xr::SpaceLocationFlags::POSITION_VALID)
+            && [p.x, p.y, p.z].iter().all(|v| v.is_finite()))
+        .then_some([p.x, p.y, p.z])
+    }))
 }
 
 fn locate_hand_tracking_hand(

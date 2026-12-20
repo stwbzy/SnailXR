@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "room_common.glsl"
+// What each eye meets first in the remembered room: one over its distance, and
+// how bright to show it, and the flat surface it is on.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform sampler3D room_smooth;
+layout(binding = 3, rgba16f) writeonly uniform image2DArray seen;
+layout(std430, binding = 5) writeonly buffer Out { vec4 value[2500]; float inv[]; } report;
+LOOK;
+layout(push_constant) uniform Push { vec4 turn[2]; vec4 eye[2]; vec4 tans[2]; vec4 origin; vec4 look; } p;
+const float SIDE = 400.0;
+float field(vec3 world) { return textureLod(room_smooth, cell(world, p.origin.xyz), 0.0).x; }
+vec3 facing(vec3 world) {
+    const vec2 s = vec2(0.09, 0.0);
+    vec3 slope = vec3(field(world + s.xyy) - field(world - s.xyy),
+                      field(world + s.yxy) - field(world - s.yxy),
+                      field(world + s.yyx) - field(world - s.yyx));
+    return slope / max(length(slope), 0.001);
+}
+// Near is bright and far is faint, but never gone. Each wall, the floor and the
+// ceiling have their own share, so corners show.
+float light_at(vec3 n, float inv) {
+    vec3 share = n * n * n * n;
+    vec3 tones = mix(vec3(0.90, 0.65, 0.70), vec3(1.0, 0.95, 0.80), step(0.0, n));
+    float tone = dot(share, tones) / max(share.x + share.y + share.z, 0.001);
+    return tone * (0.35 + 0.55 * min(1.0, inv * 0.8));
+}
+// The flat surface this point belongs to: axis + 1 and place along it, or 0.
+vec2 surface(vec3 at, vec3 n, float far) {
+    vec3 facing = abs(n);
+    float best = 0.08 + 0.02 * far;
+    vec2 found = vec2(0.0);
+    for (int i = 0; i < int(look.show.z); i++) {
+        int axis = int(look.planes[i].x);
+        // Where two meet, the one it faces.
+        float off = abs(at[axis] - look.planes[i].y) + 0.08 * (1.0 - facing[axis]);
+        if (off < best) {
+            best = off;
+            found = vec2(float(axis) + 1.0, look.planes[i].y);
+        }
+    }
+    return found;
+}
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    vec4 tans = p.tans[at.z];
+    vec2 uv = (vec2(at.xy) + 0.5) / SIDE;
+    vec3 way = turned(p.turn[at.z], vec3(mix(tans.x, tans.y, uv.x), mix(tans.z, tans.w, uv.y), -1.0));
+    vec3 eye = p.eye[at.z].xyz;
+    vec3 a = (p.origin.xyz - eye) / way, b = (p.origin.xyz + vec3(VOXELS) * VOXEL - eye) / way;
+    vec3 lo = min(a, b), hi = max(a, b);
+    float t = max(0.15, max(lo.x, max(lo.y, lo.z))), end = min(hi.x, min(hi.y, hi.z));
+    float scale = 1.0 / length(way), before = 0.0, last = t, inv = 0.0, light = 0.0;
+    vec3 n = vec3(0.0);
+    vec2 on = vec2(0.0);
+    for (int i = 0; i < 90 && t < end; i++) {
+        vec3 s = textureLod(room_smooth, cell(eye + way * t, p.origin.xyz), 0.0).xyz;
+        if (s.x < 0.0 && s.y > 1.0 && before > 0.0) {
+            float hit = mix(last, t, before / (before - s.x));
+            inv = 1.0 / hit;
+            n = facing(eye + way * hit);
+            vec3 level = squared(n, p.look.yz);
+            on = surface(squared(eye + way * hit - middle(p.origin.xyz), p.look.yz), level, hit);
+            light = light_at(level, inv) * mix(1.0, nearness(eye + way * hit, eye, look.hands), look.show.x);
+            break;
+        }
+        before = s.x;
+        last = t;
+        t += max(abs(s.x) * TRUNC * 0.8, VOXEL * 0.5) * scale;
+    }
+    imageStore(seen, at, vec4(inv, light, on));
+    // Half of the points: enough to find the straight edges.
+    if (at.z == 0 && at.x % 2 == 0 && at.y % 2 == 0) report.inv[at.y / 2 * 200 + at.x / 2] = inv;
+    if (at.z == 0 && at.x % 8 == 4 && at.y % 8 == 4) {
+        report.value[at.y / 8 * 50 + at.x / 8] = vec4(inv, n);
+    }
+}

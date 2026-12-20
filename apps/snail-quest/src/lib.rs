@@ -44,6 +44,8 @@ mod overlay_ex;
 #[cfg(any(target_os = "android", test))]
 mod pairing;
 #[cfg(any(target_os = "android", test))]
+mod permission;
+#[cfg(any(target_os = "android", test))]
 mod remote_settings;
 #[cfg(any(target_os = "android", test))]
 mod settings;
@@ -210,6 +212,7 @@ pub fn android_main(app: AndroidApp) {
     let (java_vm, activity) = (app.vm_as_ptr(), app.activity_as_ptr());
     // SAFETY: as for the battery below.
     unsafe { meta_body::permission::install(java_vm, activity) };
+    unsafe { permission::install(java_vm, activity) };
     let menu = |links| match menu::MenuOverlay::new(menu::MenuSetup {
         settings,
         settings_dir: menu_settings_directory.clone(),

@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "room_common.glsl"
+// Where `room_tones.frag` has to look around: x = something may stand in front
+// of something else, y = two flat surfaces meet. Most of the picture is neither.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 4) uniform sampler2DArray seen;
+layout(binding = 7, rgba8) writeonly uniform image2DArray marks;
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    ivec2 last = textureSize(seen, 0).xy - 1;
+    vec4 exact = texelFetch(seen, at, 0);
+    vec2 mark = vec2(0.0);
+    if (exact.x > 0.0) {
+        float next[4], near = exact.x;
+        bool known = true;
+        for (int i = 0; i < 4; i++) {
+            next[i] = texelFetch(seen, ivec3(clamp(at.xy + 2 * AROUND[i], ivec2(0), last), at.z), 0).x;
+            known = known && next[i] > 0.0;
+            near = max(near, next[i]);
+        }
+        float jump = max(abs(next[0] + next[1] - 2.0 * exact.x), abs(next[2] + next[3] - 2.0 * exact.x));
+        // A hair below where `outline` starts, so that none is missed.
+        mark.x = known && jump > 0.0499 * near ? 1.0 : 0.0;
+        for (int i = 0; i < 4 && exact.z > 0.0; i++) {
+            vec4 other = texelFetch(seen, ivec3(clamp(at.xy + 3 * AROUND[i], ivec2(0), last), at.z), 0);
+            if (other.z > 0.0 && other.z != exact.z && abs(other.x - exact.x) < 0.101 * exact.x) mark.y = 1.0;
+        }
+    }
+    imageStore(marks, at, vec4(mark, 0.0, 0.0));
+}

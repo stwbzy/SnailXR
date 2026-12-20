@@ -26,6 +26,10 @@
     <uses-feature
         android:name="android.hardware.vr.handtracking"
         android:required="false" />
+    <!-- The depth sensor, for the wireframe room. Asked at runtime the first
+         time it is switched on. Nothing measured leaves the headset. -->
+    <uses-permission android:name="com.oculus.permission.USE_SCENE" />
+    <uses-permission android:name="horizonos.permission.USE_SCENE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

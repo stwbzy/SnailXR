@@ -156,13 +156,20 @@ impl Surface {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AppliedStyle {
+    opacity: f32,
+    edge_color: [f32; 4],
+    low_light_boost: bool,
+}
+
 struct Running {
     // Declared in the order they are destroyed: what is on the layer, the
     // layer, then its feature.
     surface: Option<Surface>,
     layer: xr::PassthroughLayerFB,
     _feature: xr::Passthrough,
-    opacity: f32,
+    style: AppliedStyle,
 }
 
 impl Running {
@@ -190,36 +197,68 @@ impl Running {
             surface,
             layer,
             _feature: feature,
-            opacity: 1.0,
+            style: AppliedStyle {
+                opacity: 1.0,
+                edge_color: [0.0; 4],
+                low_light_boost: false,
+            },
         })
     }
 
-    fn set_opacity(&mut self, instance: &xr::Instance, opacity: f32) {
-        if (opacity - self.opacity).abs() < 1e-3 {
+    fn set_style(
+        &mut self,
+        instance: &xr::Instance,
+        opacity: f32,
+        edge_color: [f32; 4],
+        low_light_boost: bool,
+    ) {
+        if (opacity - self.style.opacity).abs() < 1e-3
+            && edge_color
+                .iter()
+                .zip(self.style.edge_color.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-3)
+            && low_light_boost == self.style.low_light_boost
+        {
             return;
         }
         let Some(functions) = instance.exts().fb_passthrough.as_ref() else {
             return;
         };
+        let bcs = xr::sys::PassthroughBrightnessContrastSaturationFB {
+            ty: xr::sys::PassthroughBrightnessContrastSaturationFB::TYPE,
+            next: std::ptr::null(),
+            brightness: 25.0,
+            contrast: 1.55,
+            saturation: 0.75,
+        };
         let style = xr::sys::PassthroughStyleFB {
             ty: xr::sys::PassthroughStyleFB::TYPE,
-            next: std::ptr::null(),
+            next: if low_light_boost {
+                std::ptr::from_ref(&bcs).cast()
+            } else {
+                std::ptr::null()
+            },
             texture_opacity_factor: opacity,
             edge_color: xr::sys::Color4f {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
+                r: edge_color[0],
+                g: edge_color[1],
+                b: edge_color[2],
+                a: edge_color[3],
             },
         };
-        // SAFETY: the layer handle is live (owned by `self`) and `style` is a
-        // complete structure that outlives the call.
+        // SAFETY: `self.layer` is live (owned by `self`), and `style` (plus
+        // `bcs` when chained via `style.next`) are complete structures on the
+        // stack that outlive the call.
         let result =
             unsafe { (functions.passthrough_layer_set_style)(self.layer.as_raw(), &style) };
         if result.into_raw() >= 0 {
-            self.opacity = opacity;
+            self.style = AppliedStyle {
+                opacity,
+                edge_color,
+                low_light_boost,
+            };
         } else {
-            log::warn!("passthrough opacity was refused: {result}");
+            log::warn!("passthrough style was refused: {result}");
         }
     }
 }
@@ -325,12 +364,13 @@ impl PassthroughLayer {
             }
         }
         let opacity = request.opacity();
+        let edge_color = request.edge_color();
         if let Some(running) = self.running.as_mut() {
             if let (Some(surface), Some(window)) = (running.surface.as_mut(), request.window) {
                 surface.place(instance, space, time, window);
             }
-            running.set_opacity(instance, opacity);
-            self.shown = opacity > 0.001;
+            running.set_style(instance, opacity, edge_color, request.low_light_boost);
+            self.shown = request.is_visible();
         }
     }
 

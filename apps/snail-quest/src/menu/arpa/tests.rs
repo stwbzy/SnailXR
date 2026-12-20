@@ -383,10 +383,21 @@ fn touches(actions: &[ScreenActions]) -> Vec<Touch> {
 
 /// Every theme and page, for each body source.
 fn every_page(mut each: impl FnMut(&mut Menu, Section, usize)) {
-    for source in 0..3 {
-        let mut menu = Menu::new(session(source));
+    // The last two: the wireframe room, with and without the depth sensor.
+    for source in 0..5 {
+        let wireframe = source >= 3;
+        let mut menu = Menu::new(session(if wireframe { 0 } else { source }));
+        if wireframe {
+            menu.model.passthrough.mode = crate::settings::RoomMode::Wireframe;
+            menu.model.room_depth = source == 3;
+        }
         for section in Section::ALL {
-            if source > 0 && section != Section::Tracking {
+            let only = if wireframe {
+                Section::Image
+            } else {
+                Section::Tracking
+            };
+            if source > 0 && section != only {
                 continue;
             }
             let pages = rows::pages(&menu.model, menu.state(), section).len();

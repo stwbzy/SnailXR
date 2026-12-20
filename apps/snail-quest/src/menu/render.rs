@@ -181,6 +181,8 @@ struct Inbox {
     glass_blur_gpu_us: Option<u32>,
     /// Glass look in use (setting && blur source), from the XR thread.
     glass_blur_live: Option<bool>,
+    /// The depth sensor can draw the wireframe room.
+    room_depth: Option<bool>,
     dirty: bool,
     shutdown: bool,
 }
@@ -486,6 +488,10 @@ impl MenuRenderer {
 
     pub(crate) fn set_glass_blur_live(&self, live: bool) {
         self.send(|inbox| inbox.glass_blur_live = Some(live));
+    }
+
+    pub(crate) fn set_room_depth(&self, available: bool) {
+        self.send(|inbox| inbox.room_depth = Some(available));
     }
 
     pub(crate) fn save_vr_desktop_prefs(
@@ -1562,6 +1568,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             arpa_grab_hovered,
             glass_blur_gpu_us,
             glass_blur_live,
+            room_depth,
         ) = {
             let mut inbox = lock(&shared.inbox);
             loop {
@@ -1643,6 +1650,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.arpa_grab_hovered.take(),
                 inbox.glass_blur_gpu_us.take(),
                 inbox.glass_blur_live.take(),
+                inbox.room_depth.take(),
             )
         };
 
@@ -1816,6 +1824,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         if let Some(live) = glass_blur_live.filter(|live| *live != model.glass_blur_live) {
             model.glass_blur_live = live;
+            model_changed = true;
+        }
+        if let Some(available) = room_depth.filter(|available| *available != model.room_depth) {
+            model.room_depth = available;
             model_changed = true;
         }
         if let Some(us) = glass_blur_gpu_us {

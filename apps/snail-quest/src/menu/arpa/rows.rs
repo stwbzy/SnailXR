@@ -22,7 +22,7 @@ use super::super::streamers_face::estimated_ram_mb;
 use super::super::tracking_face::{part_text, place_text, RESET_DELAYS};
 use super::{ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
 use crate::pairing::PairingCommand;
-use crate::settings::{Brightness, MenuHold, PassthroughSettings, RoomMode};
+use crate::settings::{Brightness, MenuHold, PassthroughSettings, RoomMode, WireframeColor};
 use crate::sleep::SleepSettings;
 
 /// Rows of a page.
@@ -111,6 +111,12 @@ pub(crate) enum RowId {
     WindowWidth,
     WindowDistance,
     WindowHeight,
+    WireframeShow,
+    WireframeEdge,
+    WireframeSquares,
+    WireframeColor,
+    WireframeBg,
+    WireframeLowLight,
     StreamSized,
     CompositorFilter,
     ColorSpace,
@@ -373,6 +379,13 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                         RoomMode::Window => {
                             &[R::Quality, R::Brightness, R::Refresh, R::PassthroughMode]
                         }
+                        RoomMode::Wireframe => &[
+                            R::Quality,
+                            R::Brightness,
+                            R::Refresh,
+                            R::PassthroughMode,
+                            R::WireframeEdge,
+                        ],
                     },
                 ),
                 page(
@@ -408,6 +421,27 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                         R::WindowDistance,
                         R::WindowHeight,
                     ],
+                ));
+            } else if model.passthrough.mode == RoomMode::Wireframe {
+                image_pages.push(page(
+                    TextId::ArpaPagePassthrough,
+                    if model.room_depth {
+                        &[
+                            R::WireframeShow,
+                            R::WireframeEdge,
+                            R::WireframeSquares,
+                            R::WireframeColor,
+                            R::WireframeBg,
+                        ]
+                    } else {
+                        // The edges the cameras see: no squares to draw.
+                        &[
+                            R::WireframeEdge,
+                            R::WireframeColor,
+                            R::WireframeBg,
+                            R::WireframeLowLight,
+                        ]
+                    },
                 ));
             }
             image_pages
@@ -1658,11 +1692,15 @@ impl RowId {
             }
             Self::PassthroughMode => {
                 view.control = Control::Options {
-                    names: vec![tr(T::ArpaRoomModeMix), tr(T::ArpaRoomWindow)],
+                    names: vec![
+                        tr(T::ArpaRoomModeMix),
+                        tr(T::ArpaRoomWindow),
+                        tr(T::ArpaRoomModeWireframe),
+                    ],
                     selected: RoomMode::ALL
                         .into_iter()
                         .position(|mode| mode == model.passthrough.mode),
-                    allowed: 0b11,
+                    allowed: 0b111,
                 };
                 name(T::ArpaRoomMode, T::ArpaRoomModeSub, T::ArpaRoomMixHelp)
             }
@@ -1695,6 +1733,105 @@ impl RowId {
                     unit: "%",
                 };
                 name(T::ArpaRoomMix, T::ArpaRoomMixSub, T::ArpaRoomMixHelp)
+            }
+            Self::WireframeShow => {
+                view.control = Control::Options {
+                    names: vec![tr(T::ArpaWireframeAlways), tr(T::ArpaWireframeNear)],
+                    selected: Some(usize::from(model.passthrough.wireframe_near_only)),
+                    allowed: 0b11,
+                };
+                name(
+                    T::ArpaWireframeShow,
+                    T::ArpaWireframeShowSub,
+                    T::ArpaWireframeShowHelp,
+                )
+            }
+            Self::WireframeEdge => {
+                let step = PassthroughSettings::WIREFRAME_STEP;
+                let min = PassthroughSettings::MIN_WIREFRAME_EDGE;
+                let stop = |percent: u8| u32::from(percent.saturating_sub(min) / step);
+                view.control = Control::Range {
+                    stop: stop(model.passthrough.wireframe_edge_percent),
+                    last: stop(PassthroughSettings::MAX_WIREFRAME_EDGE),
+                    usual: Some(stop(PassthroughSettings::default().wireframe_edge_percent)),
+                    nudge: 1,
+                    phase: 0,
+                    value: model.passthrough.wireframe_edge_percent.to_string(),
+                    unit: "%",
+                };
+                name(
+                    T::ArpaWireframeEdge,
+                    T::ArpaWireframeEdgeSub,
+                    T::ArpaWireframeEdgeHelp,
+                )
+            }
+            Self::WireframeSquares => {
+                let stop = |percent: u8| u32::from(percent / PassthroughSettings::WIREFRAME_STEP);
+                view.control = Control::Range {
+                    stop: stop(model.passthrough.wireframe_squares_percent),
+                    last: stop(PassthroughSettings::MAX_WIREFRAME_SQUARES),
+                    usual: Some(stop(
+                        PassthroughSettings::default().wireframe_squares_percent,
+                    )),
+                    nudge: 1,
+                    phase: 0,
+                    value: model.passthrough.wireframe_squares_percent.to_string(),
+                    unit: "%",
+                };
+                name(
+                    T::ArpaWireframeSquares,
+                    T::ArpaWireframeSquaresSub,
+                    T::ArpaWireframeSquaresHelp,
+                )
+            }
+            Self::WireframeColor => {
+                view.control = Control::Options {
+                    names: vec![
+                        tr(T::ArpaWireframeColorCyan),
+                        tr(T::ArpaWireframeColorWhite),
+                        tr(T::ArpaWireframeColorAmber),
+                        tr(T::ArpaWireframeColorGreen),
+                        tr(T::ArpaWireframeColorPink),
+                    ],
+                    selected: WireframeColor::ALL
+                        .into_iter()
+                        .position(|color| color == model.passthrough.wireframe_color),
+                    allowed: 0b1_1111,
+                };
+                name(
+                    T::ArpaWireframeColor,
+                    T::ArpaWireframeColorSub,
+                    T::ArpaWireframeEdgeHelp,
+                )
+            }
+            Self::WireframeBg => {
+                let step = PassthroughSettings::WIREFRAME_STEP;
+                let min = PassthroughSettings::MIN_WIREFRAME_BG;
+                let stop = |percent: u8| u32::from(percent.saturating_sub(min) / step);
+                view.control = Control::Range {
+                    stop: stop(model.passthrough.wireframe_bg_percent),
+                    last: stop(PassthroughSettings::MAX_WIREFRAME_BG),
+                    usual: Some(stop(PassthroughSettings::default().wireframe_bg_percent)),
+                    nudge: 1,
+                    phase: 0,
+                    value: model.passthrough.wireframe_bg_percent.to_string(),
+                    unit: "%",
+                };
+                name(
+                    T::ArpaWireframeBg,
+                    T::ArpaWireframeBgSub,
+                    T::ArpaWireframeBgHelp,
+                )
+            }
+            Self::WireframeLowLight => {
+                view.control = Control::Toggle {
+                    on: model.passthrough.wireframe_low_light,
+                };
+                name(
+                    T::ArpaWireframeLowLight,
+                    T::ArpaWireframeLowLightSub,
+                    T::ArpaWireframeLowLightHelp,
+                )
             }
             Self::MenuHold => {
                 let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
@@ -2426,6 +2563,31 @@ fn set_stop(
                 .min(PassthroughSettings::MAX_MIX);
             actions.passthrough_changed = true;
         }
+        RowId::WireframeEdge => {
+            let offset = u8::try_from(stop)
+                .unwrap_or(u8::MAX)
+                .saturating_mul(PassthroughSettings::WIREFRAME_STEP);
+            model.passthrough.wireframe_edge_percent = PassthroughSettings::MIN_WIREFRAME_EDGE
+                .saturating_add(offset)
+                .min(PassthroughSettings::MAX_WIREFRAME_EDGE);
+            actions.passthrough_changed = true;
+        }
+        RowId::WireframeSquares => {
+            model.passthrough.wireframe_squares_percent = u8::try_from(stop)
+                .unwrap_or(u8::MAX)
+                .saturating_mul(PassthroughSettings::WIREFRAME_STEP)
+                .min(PassthroughSettings::MAX_WIREFRAME_SQUARES);
+            actions.passthrough_changed = true;
+        }
+        RowId::WireframeBg => {
+            let offset = u8::try_from(stop)
+                .unwrap_or(u8::MAX)
+                .saturating_mul(PassthroughSettings::WIREFRAME_STEP);
+            model.passthrough.wireframe_bg_percent = PassthroughSettings::MIN_WIREFRAME_BG
+                .saturating_add(offset)
+                .min(PassthroughSettings::MAX_WIREFRAME_BG);
+            actions.passthrough_changed = true;
+        }
         RowId::MenuHold => {
             let (min, max) = (MenuHold::MIN_SECONDS, MenuHold::MAX_SECONDS);
             model.hold_seconds = stop_value(stop, min, max, 0.5);
@@ -2504,6 +2666,16 @@ fn set_choice(
                 actions.passthrough_changed = true;
             }
         }
+        RowId::WireframeShow => {
+            model.passthrough.wireframe_near_only = choice == 1;
+            actions.passthrough_changed = true;
+        }
+        RowId::WireframeColor => {
+            if let Some(color) = WireframeColor::ALL.get(choice) {
+                model.passthrough.wireframe_color = *color;
+                actions.passthrough_changed = true;
+            }
+        }
         RowId::WatchHand => {
             model.watch_hand = choice;
             actions.watch_changed = true;
@@ -2545,6 +2717,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::Dither => {
             model.compositor.dither = on;
             actions.compositor_changed = true;
+        }
+        RowId::WireframeLowLight => {
+            model.passthrough.wireframe_low_light = on;
+            actions.passthrough_changed = true;
         }
         RowId::PauseTracking => actions.tracking = Some(TrackingRequest::SlimePause(on)),
         RowId::SpaceDrag => {

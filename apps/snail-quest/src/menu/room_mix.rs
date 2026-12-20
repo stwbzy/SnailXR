@@ -2,11 +2,15 @@
 //! window stands, and how it shares the view with zen mode (which has its own
 //! room scene).
 
-use snail_openxr_client::{OverlayFrameOutput, PassthroughRequest, PassthroughWindow, RigidPose};
+use snail_openxr_client::{
+    OverlayFrameOutput, PassthroughRequest, PassthroughWindow, RigidPose, RoomTones,
+};
 
 use crate::settings::{PassthroughSettings, RoomMode};
 
 const FADE_S: f32 = 0.35;
+/// Intensity at which the room looks as its colours are meant to.
+const USUAL_INTENSITY: f32 = 75.0;
 /// Height of the window over its width.
 const WINDOW_ASPECT: f32 = 10.0 / 16.0;
 
@@ -64,6 +68,9 @@ pub(crate) struct RoomFrame {
     pub allowed: bool,
     /// The runtime can show windows; without it every mode is a mix.
     pub windows: bool,
+    /// The depth sensor can measure the room, and may. Without it the
+    /// wireframe is the edges the cameras see, which need light.
+    pub depth: bool,
     pub head: Option<RigidPose>,
     /// The window follows the head: the watch is still open.
     pub placing: bool,
@@ -118,6 +125,45 @@ impl RoomMix {
         } else if self.on && (frame.placing || self.anchor.is_none()) {
             self.anchor = frame.head.map(Anchor::of).or(self.anchor);
         }
+        if settings.mode == RoomMode::Wireframe {
+            if output.passthrough.is_some() {
+                return;
+            }
+            let sky_keep = 1.0 - output.sky.as_ref().map_or(0.0, |sky| sky.opacity);
+            let edge_alpha = level * f32::from(settings.wireframe_edge_percent) / 100.0 * sky_keep;
+            let bg_opacity = level * f32::from(settings.wireframe_bg_percent) / 100.0 * sky_keep;
+            let shown = level * sky_keep;
+            if frame.depth {
+                if shown > 0.0 {
+                    output.room_tones = Some(RoomTones {
+                        opacity: shown,
+                        strength: f32::from(settings.wireframe_edge_percent) / USUAL_INTENSITY,
+                        squares: f32::from(settings.wireframe_squares_percent) / 100.0,
+                        color: settings.wireframe_color.rgb(),
+                        near_only: settings.wireframe_near_only,
+                    });
+                    // The sensor measures only while passthrough runs, also
+                    // when none of its picture shows.
+                    output.passthrough = Some(PassthroughRequest {
+                        opacity: bg_opacity,
+                        low_light_boost: settings.wireframe_low_light,
+                        ..PassthroughRequest::default()
+                    });
+                }
+                return;
+            }
+            if edge_alpha > 0.0 || bg_opacity > 0.0 {
+                let [r, g, b] = settings.wireframe_color.rgb();
+                output.passthrough = Some(PassthroughRequest {
+                    opacity: bg_opacity,
+                    hide_projection: false,
+                    window: None,
+                    edge_color: [r, g, b, edge_alpha],
+                    low_light_boost: settings.wireframe_low_light,
+                });
+            }
+            return;
+        }
         let window = self
             .anchor
             .filter(|_| windowed)
@@ -149,6 +195,7 @@ impl RoomMix {
                 opacity,
                 hide_projection: false,
                 window,
+                ..PassthroughRequest::default()
             });
         }
     }
@@ -167,6 +214,7 @@ mod tests {
         RoomFrame {
             allowed,
             windows: true,
+            depth: false,
             head: Some(AHEAD),
             placing: false,
         }
@@ -226,9 +274,16 @@ mod tests {
         assert!(run(&mut mix, true, 1.0).is_some());
     }
 
+    fn wireframe() -> PassthroughSettings {
+        PassthroughSettings {
+            mode: RoomMode::Wireframe,
+            ..PassthroughSettings::default()
+        }
+    }
+
     #[test]
     fn never_dims_the_zen_room() {
-        for settings in [PassthroughSettings::default(), windowed()] {
+        for settings in [PassthroughSettings::default(), windowed(), wireframe()] {
             let mut mix = RoomMix::default();
             mix.toggle();
             run_with(&mut mix, &settings, frame(true), 1.0);
@@ -236,6 +291,7 @@ mod tests {
                 opacity: 1.0,
                 hide_projection: true,
                 window: None,
+                ..PassthroughRequest::default()
             };
             let mut output = OverlayFrameOutput {
                 passthrough: Some(zen),
@@ -244,6 +300,60 @@ mod tests {
             mix.step(0.016, &settings, frame(true), &mut output);
             assert_eq!(output.passthrough, Some(zen));
         }
+    }
+
+    #[test]
+    fn wireframe_pure_outlines_fade_and_use_settings() {
+        let mut mix = RoomMix::default();
+        let settings = wireframe();
+        assert!(run_with(&mut mix, &settings, frame(true), 1.0).is_none());
+        mix.toggle();
+        let rising = run_with(&mut mix, &settings, frame(true), 0.1).unwrap();
+        let full = run_with(&mut mix, &settings, frame(true), 1.0).unwrap();
+        assert!(rising.edge_color[3] > 0.0 && rising.edge_color[3] < full.edge_color[3]);
+        assert!((full.opacity - 0.0).abs() < 1e-6);
+        assert!((full.edge_color[3] - 0.75).abs() < 1e-4);
+        assert_eq!(&full.edge_color[..3], &settings.wireframe_color.rgb()[..],);
+        assert!(full.low_light_boost);
+        assert!(!full.hide_projection);
+        assert!(full.window.is_none());
+        mix.toggle();
+        assert!(run_with(&mut mix, &settings, frame(true), 1.0).is_none());
+    }
+
+    #[test]
+    fn with_depth_the_wireframe_is_measured_and_keeps_passthrough_running() {
+        let settings = PassthroughSettings {
+            wireframe_near_only: true,
+            ..wireframe()
+        };
+        let depth = RoomFrame {
+            depth: true,
+            ..frame(true)
+        };
+        let mut mix = RoomMix::default();
+        let step = |mix: &mut RoomMix, seconds: f32| {
+            let mut output = OverlayFrameOutput::default();
+            for _ in 0..(seconds * 60.0) as u32 {
+                output = OverlayFrameOutput::default();
+                mix.step(1.0 / 60.0, &settings, depth, &mut output);
+            }
+            output
+        };
+        assert!(step(&mut mix, 1.0).room_tones.is_none());
+        mix.toggle();
+        let rising = step(&mut mix, 0.1).room_tones.unwrap();
+        let full = step(&mut mix, 1.0);
+        let tones = full.room_tones.unwrap();
+        assert!(rising.opacity > 0.0 && rising.opacity < tones.opacity);
+        assert!((tones.opacity - 1.0).abs() < 1e-4 && (tones.strength - 1.0).abs() < 1e-4);
+        assert!((tones.squares - 0.2).abs() < 1e-4);
+        assert!(tones.near_only && tones.color == settings.wireframe_color.rgb());
+        // Asked for, but nothing of the cameras shows.
+        assert!(!full.passthrough.unwrap().is_visible());
+        mix.toggle();
+        let off = step(&mut mix, 1.0);
+        assert!(off.room_tones.is_none() && off.passthrough.is_none());
     }
 
     #[test]

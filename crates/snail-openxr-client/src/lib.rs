@@ -13,6 +13,10 @@ mod hands;
 mod headset;
 mod overlay;
 mod projection;
+#[cfg(any(target_os = "android", test))]
+mod room_edges;
+#[cfg(any(target_os = "android", test))]
+mod room_tones;
 mod sequencing;
 #[cfg(any(target_os = "android", test))]
 mod ssw_warp;
@@ -25,8 +29,8 @@ pub use overlay::{
     quad_should_submit, CompositorFilter, CompositorPrefs, ContentBrightness, DisplayRefresh,
     GlassBlurQuad, GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient,
     OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad,
-    PanelColorSpace, PassthroughRequest, PassthroughWindow, PcContent, RigidPose, SceneryLayer,
-    SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS, MAX_GOO_LAYERS,
+    PanelColorSpace, PassthroughRequest, PassthroughWindow, PcContent, RigidPose, RoomTones,
+    SceneryLayer, SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS, MAX_GOO_LAYERS,
     MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY,
     SKY_FACE_RANGE,
 };

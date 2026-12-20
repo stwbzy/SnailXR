@@ -515,20 +515,68 @@ pub(crate) enum RoomMode {
     Mix,
     /// Only on a rectangle.
     Window,
+    /// The shape of the room over the VR world, also in the dark.
+    Wireframe,
 }
 
 impl RoomMode {
-    pub(crate) const ALL: [Self; 2] = [Self::Mix, Self::Window];
+    pub(crate) const ALL: [Self; 3] = [Self::Mix, Self::Window, Self::Wireframe];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Mix => "mix",
             Self::Window => "window",
+            Self::Wireframe => "wireframe",
         }
     }
 
     fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.name() == value)
+    }
+}
+
+/// Colour preset for the room outlines in [`RoomMode::Wireframe`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WireframeColor {
+    #[default]
+    Cyan,
+    White,
+    Amber,
+    Green,
+    Pink,
+}
+
+impl WireframeColor {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Cyan,
+        Self::White,
+        Self::Amber,
+        Self::Green,
+        Self::Pink,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Cyan => "cyan",
+            Self::White => "white",
+            Self::Amber => "amber",
+            Self::Green => "green",
+            Self::Pink => "pink",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|color| color.name() == value)
+    }
+
+    pub(crate) const fn rgb(self) -> [f32; 3] {
+        match self {
+            Self::Cyan => [0.22, 0.74, 0.97],
+            Self::White => [0.92, 0.96, 1.0],
+            Self::Amber => [0.96, 0.62, 0.04],
+            Self::Green => [0.20, 0.83, 0.60],
+            Self::Pink => [0.96, 0.45, 0.71],
+        }
     }
 }
 
@@ -545,6 +593,18 @@ pub(crate) struct PassthroughSettings {
     pub window_distance_cm: u8,
     /// Angle of the window above (positive) or below the eyes.
     pub window_height_deg: i8,
+    /// In [`RoomMode::Wireframe`], show only what is near.
+    pub wireframe_near_only: bool,
+    /// Brightness of the room in [`RoomMode::Wireframe`].
+    pub wireframe_edge_percent: u8,
+    /// Cover of the black squares between the lines in [`RoomMode::Wireframe`].
+    pub wireframe_squares_percent: u8,
+    /// Camera background opacity behind edges in [`RoomMode::Wireframe`].
+    pub wireframe_bg_percent: u8,
+    /// Tint of the outlines in [`RoomMode::Wireframe`].
+    pub wireframe_color: WireframeColor,
+    /// Boost camera brightness/contrast in dim rooms for [`RoomMode::Wireframe`].
+    pub wireframe_low_light: bool,
 }
 
 impl PassthroughSettings {
@@ -559,6 +619,12 @@ impl PassthroughSettings {
     pub(crate) const MAX_HEIGHT_DEG: i8 = 30;
     /// Step of the three window settings.
     pub(crate) const WINDOW_STEP: u8 = 5;
+    pub(crate) const MIN_WIREFRAME_EDGE: u8 = 15;
+    pub(crate) const MAX_WIREFRAME_EDGE: u8 = 100;
+    pub(crate) const MIN_WIREFRAME_BG: u8 = 0;
+    pub(crate) const MAX_WIREFRAME_BG: u8 = 40;
+    pub(crate) const MAX_WIREFRAME_SQUARES: u8 = 80;
+    pub(crate) const WIREFRAME_STEP: u8 = 5;
 
     fn parse_step(value: &str, min: i16, max: i16, step: u8) -> Option<i16> {
         let step = i16::from(step);
@@ -607,6 +673,36 @@ impl PassthroughSettings {
         )
         .and_then(|value| i8::try_from(value).ok())
     }
+
+    fn parse_wireframe_edge(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            Self::MIN_WIREFRAME_EDGE.into(),
+            Self::MAX_WIREFRAME_EDGE.into(),
+            Self::WIREFRAME_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
+
+    fn parse_wireframe_squares(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            0,
+            Self::MAX_WIREFRAME_SQUARES.into(),
+            Self::WIREFRAME_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
+
+    fn parse_wireframe_bg(value: &str) -> Option<u8> {
+        Self::parse_step(
+            value,
+            Self::MIN_WIREFRAME_BG.into(),
+            Self::MAX_WIREFRAME_BG.into(),
+            Self::WIREFRAME_STEP,
+        )
+        .and_then(|value| u8::try_from(value).ok())
+    }
 }
 
 impl Default for PassthroughSettings {
@@ -617,6 +713,12 @@ impl Default for PassthroughSettings {
             window_width_cm: 60,
             window_distance_cm: 60,
             window_height_deg: -30,
+            wireframe_near_only: false,
+            wireframe_edge_percent: 75,
+            wireframe_squares_percent: 20,
+            wireframe_bg_percent: 0,
+            wireframe_color: WireframeColor::Cyan,
+            wireframe_low_light: true,
         }
     }
 }
@@ -1067,6 +1169,12 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut window_width = None;
     let mut window_distance = None;
     let mut window_height = None;
+    let mut wireframe_show = None;
+    let mut wireframe_edge = None;
+    let mut wireframe_squares = None;
+    let mut wireframe_bg = None;
+    let mut wireframe_color = None;
+    let mut wireframe_low_light = None;
     let mut zen_ambient = None;
     for (index, raw) in input.lines().enumerate() {
         let line_number = index + 1;
@@ -1228,6 +1336,50 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value = PassthroughSettings::parse_height(value)
                     .ok_or_else(|| invalid("passthrough_window_height"))?;
                 set_once(&mut window_height, "passthrough_window_height", value)?;
+            }
+            "passthrough_wireframe_show" => {
+                let value = match value {
+                    "always" => false,
+                    "near" => true,
+                    _ => return Err(invalid("passthrough_wireframe_show")),
+                };
+                set_once(&mut wireframe_show, "passthrough_wireframe_show", value)?;
+            }
+            "passthrough_wireframe_edge" => {
+                let value = PassthroughSettings::parse_wireframe_edge(value)
+                    .ok_or_else(|| invalid("passthrough_wireframe_edge"))?;
+                set_once(&mut wireframe_edge, "passthrough_wireframe_edge", value)?;
+            }
+            "passthrough_wireframe_squares" => {
+                let value = PassthroughSettings::parse_wireframe_squares(value)
+                    .ok_or_else(|| invalid("passthrough_wireframe_squares"))?;
+                set_once(
+                    &mut wireframe_squares,
+                    "passthrough_wireframe_squares",
+                    value,
+                )?;
+            }
+            "passthrough_wireframe_bg" => {
+                let value = PassthroughSettings::parse_wireframe_bg(value)
+                    .ok_or_else(|| invalid("passthrough_wireframe_bg"))?;
+                set_once(&mut wireframe_bg, "passthrough_wireframe_bg", value)?;
+            }
+            "passthrough_wireframe_color" => {
+                let value = WireframeColor::parse(value)
+                    .ok_or_else(|| invalid("passthrough_wireframe_color"))?;
+                set_once(&mut wireframe_color, "passthrough_wireframe_color", value)?;
+            }
+            "passthrough_wireframe_low_light" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("passthrough_wireframe_low_light")),
+                };
+                set_once(
+                    &mut wireframe_low_light,
+                    "passthrough_wireframe_low_light",
+                    value,
+                )?;
             }
             "zen_scene" => {
                 let value = ZenScene::parse(value).ok_or_else(|| invalid("zen_scene"))?;
@@ -1419,6 +1571,13 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 window_width_cm: window_width.unwrap_or(defaults.window_width_cm),
                 window_distance_cm: window_distance.unwrap_or(defaults.window_distance_cm),
                 window_height_deg: window_height.unwrap_or(defaults.window_height_deg),
+                wireframe_near_only: wireframe_show.unwrap_or(defaults.wireframe_near_only),
+                wireframe_edge_percent: wireframe_edge.unwrap_or(defaults.wireframe_edge_percent),
+                wireframe_squares_percent: wireframe_squares
+                    .unwrap_or(defaults.wireframe_squares_percent),
+                wireframe_bg_percent: wireframe_bg.unwrap_or(defaults.wireframe_bg_percent),
+                wireframe_color: wireframe_color.unwrap_or(defaults.wireframe_color),
+                wireframe_low_light: wireframe_low_light.unwrap_or(defaults.wireframe_low_light),
             }
         },
         zen: {
@@ -1581,12 +1740,30 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
         let room = settings.passthrough;
         output.push_str(&format!(
             "passthrough_mode={}\npassthrough_mix={}\npassthrough_window_width={}\n\
-             passthrough_window_distance={}\npassthrough_window_height={}\n",
+             passthrough_window_distance={}\npassthrough_window_height={}\n\
+             passthrough_wireframe_show={}\n\
+             passthrough_wireframe_edge={}\npassthrough_wireframe_squares={}\n\
+             passthrough_wireframe_bg={}\n\
+             passthrough_wireframe_color={}\npassthrough_wireframe_low_light={}\n",
             room.mode.name(),
             room.mix_percent,
             room.window_width_cm,
             room.window_distance_cm,
             room.window_height_deg,
+            if room.wireframe_near_only {
+                "near"
+            } else {
+                "always"
+            },
+            room.wireframe_edge_percent,
+            room.wireframe_squares_percent,
+            room.wireframe_bg_percent,
+            room.wireframe_color.name(),
+            if room.wireframe_low_light {
+                "on"
+            } else {
+                "off"
+            },
         ));
     }
     if settings.zen.scene != ZenScene::default() {
@@ -1999,6 +2176,7 @@ mod tests {
                     window_width_cm: 80,
                     window_distance_cm: 45,
                     window_height_deg: -50,
+                    ..PassthroughSettings::default()
                 },
                 zen: ZenSettings {
                     scene: ZenScene::PaintedSea,
@@ -2010,6 +2188,19 @@ mod tests {
                     color_space: 1,
                     dither: true,
                 },
+            },
+            QuestSettings {
+                passthrough: PassthroughSettings {
+                    mode: RoomMode::Wireframe,
+                    wireframe_near_only: true,
+                    wireframe_edge_percent: 90,
+                    wireframe_squares_percent: 45,
+                    wireframe_bg_percent: 15,
+                    wireframe_color: WireframeColor::Amber,
+                    wireframe_low_light: false,
+                    ..PassthroughSettings::default()
+                },
+                ..QuestSettings::default()
             },
             QuestSettings {
                 watch: WatchSettings {

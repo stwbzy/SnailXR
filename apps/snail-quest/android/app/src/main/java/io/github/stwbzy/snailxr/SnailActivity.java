@@ -28,6 +28,12 @@ public final class SnailActivity extends NativeActivity {
         "com.oculus.permission.BODY_TRACKING",
         "horizonos.permission.BODY_TRACKING",
     };
+    private static final int REQUEST_SCENE = 1003;
+    /** Older and newer names of the permission to measure the room. */
+    private static final String[] SCENE_PERMISSIONS = {
+        "com.oculus.permission.USE_SCENE",
+        "horizonos.permission.USE_SCENE",
+    };
     private static final String LAB_STOP_EXTRA = "snailxr_lab_stop";
     private WifiManager.WifiLock wifiLock;
 
@@ -56,7 +62,16 @@ public final class SnailActivity extends NativeActivity {
 
     /** Called from native code (any thread): Meta body tracking may run. */
     public boolean bodyTrackingPermissionGranted() {
-        for (String permission : BODY_TRACKING_PERMISSIONS) {
+        return anyGranted(BODY_TRACKING_PERMISSIONS);
+    }
+
+    /** Called from native code (any thread): the room may be measured. */
+    public boolean scenePermissionGranted() {
+        return anyGranted(SCENE_PERMISSIONS);
+    }
+
+    private boolean anyGranted(String[] names) {
+        for (String permission : names) {
             try {
                 if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
                     return true;
@@ -73,17 +88,29 @@ public final class SnailActivity extends NativeActivity {
      * Meta body tracking. Returns whether the prompt was scheduled.
      */
     public boolean requestBodyTrackingPermission() {
+        return requestOnUiThread(BODY_TRACKING_PERMISSIONS, REQUEST_BODY_TRACKING);
+    }
+
+    /**
+     * Called from native code (any thread) the first time the wireframe room is
+     * switched on. Returns whether the prompt was scheduled.
+     */
+    public boolean requestScenePermission() {
+        return requestOnUiThread(SCENE_PERMISSIONS, REQUEST_SCENE);
+    }
+
+    private boolean requestOnUiThread(String[] names, int request) {
         try {
             runOnUiThread(() -> {
                 try {
-                    requestPermissions(BODY_TRACKING_PERMISSIONS, REQUEST_BODY_TRACKING);
+                    requestPermissions(names, request);
                 } catch (RuntimeException error) {
-                    Log.w(TAG, "Unable to request body tracking: " + error.getMessage());
+                    Log.w(TAG, "Unable to request " + names[0] + ": " + error.getMessage());
                 }
             });
             return true;
         } catch (RuntimeException error) {
-            Log.w(TAG, "Unable to schedule body tracking request: " + error.getMessage());
+            Log.w(TAG, "Unable to schedule a permission request: " + error.getMessage());
             return false;
         }
     }
@@ -100,6 +127,8 @@ public final class SnailActivity extends NativeActivity {
         } else if (requestCode == REQUEST_BODY_TRACKING) {
             Log.i(TAG, "BODY_TRACKING permission result: granted="
                     + bodyTrackingPermissionGranted());
+        } else if (requestCode == REQUEST_SCENE) {
+            Log.i(TAG, "USE_SCENE permission result: granted=" + scenePermissionGranted());
         }
     }
 
