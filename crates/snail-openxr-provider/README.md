@@ -1,111 +1,119 @@
-# snail-openxr-provider
+# snail-openxr-provider (`libsnailxr_openxr.so`)
 
-Experimental SnailXR-owned OpenXR runtime/provider for a controlled Linux host
-application. Default input is synthetic; explicit calibrated input and a
-bounded host-local consumer now pass own-provider ABI tests. This is not Monado/WiVRn integration,
-a conformant general-purpose runtime, or a connected real Quest device bridge.
-It owns its system/session, finite lifecycle state and Vulkan swapchain resources.
+SnailXR's standalone Linux OpenXR 1.0/1.1 runtime, backed directly by `snail-server`'s existing local Unix IPC contracts — zero SteamVR and zero Monado required.
 
-The profile intentionally omits controller actions, qualified real headset
-input, physical calibration, compositor/overlay behavior and broad game compatibility. Native
-OpenXR types and Vulkan objects remain in this adapter. Unsupported functions
-or layouts fail explicitly; synthetic poses are never advertised as Quest data.
+See [RFC-0011](../../docs/rfcs/RFC-0011-native-openxr-runtime.md) for the architecture decision, trade-off analysis, and roadmap milestones.
 
-The local manifest is opt-in for an explicit process launch only. No installer,
-global runtime switch, active-runtime symlink update, or external runtime copy
-is performed. Host laboratory tests call the provider's own negotiation ABI;
-the explicit `loader-check` also loads its cdylib through Khronos's loader.
+## What Works (Playable Vertical Slice)
 
-Caps: one instance/session, eight spaces, two compatible RGBA8 swapchains,
-three images each, sixteen events, two capture slots for one stereo candidate.
-Runtime ownership after release permits copying its own images in `xrEndFrame`;
-this does not permit reading images released to another runtime. Fences retain
-source owners, admission is stereo-paired and full capacity drops the new frame.
-No CPU readback or encoder is run inside frame callbacks. Native graphics
-initialization/teardown may wait; GPU hang/latency qualification remains open.
+- **Khronos OpenXR Loader Integration**: Exports `xrNegotiateLoaderRuntimeInterface` and loads via standard `libopenxr_loader.so.1` using `XR_RUNTIME_JSON` (`snailxr_openxr.json`).
+- **Direct `snail-server` IPC (Nonblocking)**:
+  - **Canal A (`pose.sock`, v2/v3/v4)**: Live Quest HMD pose, left/right Touch Plus controller poses, buttons, triggers, grips, thumbsticks, and haptic vibration (`xrApplyHapticFeedback` / `xrStopHapticFeedback`).
+  - **Canal B (`frame.sock`, `SOCK_SEQPACKET` + `SCM_RIGHTS`)**: Direct zero-copy Vulkan DMA-BUF swapchain submission (`array_size == 1`), VRAM copy/resolve pool for multiview (`array_size == 2`) / MSAA swapchains, plus live Auto-DRS eye resolution, SSW frame pacing (`pace_divisor`), and Quest IPD / asymmetric FOV (`ServerOpticsMsg`).
+- **OpenXR Extensions**:
+  - `XR_KHR_vulkan_enable`
+  - `XR_KHR_vulkan_enable2` (`xrCreateVulkanInstanceKHR`, `xrCreateVulkanDeviceKHR`, `xrGetVulkanGraphicsDevice2KHR`, `xrGetVulkanGraphicsRequirements2KHR`)
+  - `XR_META_touch_controller_plus`
+  - `XR_KHR_convert_timespec_time`
+  - `XR_MND_headless`
+- **Reference & Action Spaces**: `VIEW`, `LOCAL`, `STAGE` (with `xrGetReferenceSpaceBoundsRect` 2.0 m × 2.0 m standing bounds), rotated offsets, `XrSpaceVelocity`, and controller `grip/pose` + `aim/pose` action spaces.
+- **Interaction Profiles** (priority order):
+  1. `/interaction_profiles/meta/touch_controller_plus`
+  2. `/interaction_profiles/oculus/touch_controller`
+  3. `/interaction_profiles/khr/simple_controller`
+- **Swapchain Formats**: `R8G8B8A8_SRGB`, `B8G8R8A8_SRGB`, `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, `R16G16B16A16_SFLOAT`, `D32_SFLOAT`, `D24_UNORM_S8_UINT`, `D32_SFLOAT_S8_UINT`.
 
-The controlled live profile uses `RemoteInputClaim` on its app owner, applying
-CAL-4 mailbox input outside callbacks rather than concurrently running the
-socket worker against rendering state. `last_view_tracking` keeps the exact
-raw/calibrated sample used by a successful LOCAL query, not a later pose.
-An explicitly owned `CaptureConsumer` detaches bounded readback from callback
-state; the app must join/drop it before destroying the borrowed Vulkan context.
-Callback pool contention is a resource rejection/drop, not a wait. These are
-native same-process lab APIs, not portable/wire GPU handles or loader/game
-qualification. (Internal CAL-5 PC results note: `CAL5_PC_LIVE_RESULTS.md`.)
-The exercised profile uses one XR application thread, LOCAL/VIEW translation
-offsets and full-eye plain stereo projection only, not general OpenXR support.
+---
+
+## Building the OpenXR Runtime Bundle
+
+Build `libsnailxr_openxr.so` and generate `snailxr_openxr.json`:
 
 ```sh
-cargo build -p snail-openxr-provider -p pcvr-lab
-cargo run -p pcvr-lab -- provider-check
-cargo run -p pcvr-lab -- calibration-check
-cargo run -p pcvr-lab -- calibration-ipc-check
-cargo run -p pcvr-lab -- loader-check
+./tools/build_openxr_runtime.sh
 ```
 
-The manifest references `target/debug/libsnail_openxr_provider.so` relative to
-its own directory. Never register it as the global active runtime from these
-lab commands. (Internal scope/evidence note: `PCVR_PROVIDER_GPU_PLAN.md`.)
+This creates:
+- `target/snailxr-openxr/libsnailxr_openxr.so`
+- `target/snailxr-openxr/snailxr_openxr.json`
 
-## Calibrated input boundary
+To activate SnailXR as your default user OpenXR runtime (`~/.config/openxr/1/active_runtime.json`, backing up any existing config):
 
-`app_space_binding` maps live session/LOCAL handles to an adapter-minted random
-session epoch and monotonic logical space ID, not a serialized native handle.
-`install_calibration` requires an explicitly solved portable record bound to
-that exact space. `submit_calibrated_tracking` uses a newest-only portable
-slot and nonblocking state lock. `calibration_status` exposes admission state.
-An owning control worker obtains `calibration_revocation_handle` once before
-starting; its session-scoped signal invalidates input without acquiring XR
-state, so contention cannot lose a disconnect/lost-mapping notification. Old
-handles cannot invalidate a new session. Callbacks drain the atomic revision
-before using poses; revision exhaustion disables input without wrapping.
-`revoke_calibration` is only a try-only convenience call: contention is an
-error, not a successful invalidation. Use the prebound signal for lifecycle
-notifications that must survive contention.
+```sh
+./tools/build_openxr_runtime.sh --activate
+# Restore previous runtime later:
+./tools/build_openxr_runtime.sh --restore
+```
 
-This initial Quest LOCAL → translation-only app LOCAL profile requires a
-gravity/up-preserving calibration (yaw plus translation); it rejects a record
-that tilts the world to cancel head pitch/roll. Generic portable rigid math
-still supports full rotation for explicitly compatible coordinate frames.
+Or keep your system default untouched and pass `XR_RUNTIME_JSON` per game (recommended).
 
-After installing calibrated input, stale/invalid/revoked data returns empty
-XR validity flags; it never silently becomes a synthetic tracked head.
-Valid inferred components stay inferred. LOCAL/VIEW queries compose full head
-rotation, base transforms, translation offsets and the nominal eye separation.
-Destroying the bound space or stopping the session revokes the record. This
-provider has no native LOCAL recenter implementation; Quest generation changes
-revoke input and require explicit fresh rebind. Nominal IPD/FOV remain lab
-values, not measured Quest optics. No sockets or calibration files are accessed
-in XR location callbacks. The Rust input interface is not an exported OpenXR
-extension; the existing API layer stays synthetic-only.
+---
 
-## Explicit local input worker
+## Playing Native OpenXR Games
 
-`CalibrationWorker::start(session, target, config)` selects calibrated remote
-input immediately, negotiates the native target's portable binding over the
-separate `SXCA` profile and rechecks explicit correspondence offers before
-installation. Before a valid offer/sample, view/location flags are empty, not
-synthetic. Socket connect/poll/serialization and stop/join stay on the owning
-control/worker paths, never in XR callbacks. The worker keeps only the newest
-eligible pose and notifies the prebound atomic revocation signal before trying
-the XR state lock after connection/source invalidation.
+Start `snail-server` (or SnailXR Hub) and connect your Quest first so `pose.sock` and `frame.sock` are live in `~/.local/share/snailxr/run/`.
 
-There is one consumer per session. Target destruction terminates it; replacement
-requires an explicit new worker and control. An old worker's stop cannot revoke
-or release a replacement worker's claim. Target checks also run during reconnect
-and busy replies; an unreachable publisher cannot retain a destroyed target's
-claim. Fixed reports count connection/control,
-admission and revocation events; they do not measure physical tracking latency.
+### 1. Godot 4 (Native Linux Vulkan OpenXR)
 
-This is an explicit Rust API for a controlled application sharing this provider's
-state. The manifest does not automatically start a network worker for games;
-a separately loaded cdylib cannot share an independently linked rlib's state.
-The ten-repeat headless IPC proof uses declared host fixtures, not a real Quest,
-loader/game worker activation, physical alignment or PCVR video. Nominal optics
-and unsupported controller actions remain unchanged.
+1. In Godot 4 Project Settings, enable **XR -> OpenXR -> Enabled** and **XR -> Shaders -> Enabled** (Forward+ or Mobile Vulkan renderer).
+2. Configure action map bindings for **Meta Touch Plus**, **Oculus Touch**, or **Simple Controller**.
+3. Launch the editor or exported Linux binary with:
 
-See [the versioned contract](../../docs/rfcs/RFC-0004-CALIBRATED-LOCAL-HANDOFF.md)
-(historical CAL-4 results note: `CAL4_LOCAL_HANDOFF_RESULTS.md`).
+```sh
+XR_RUNTIME_JSON="$PWD/target/snailxr-openxr/snailxr_openxr.json" \
+  ./my-godot-vr-game.x86_64
+```
 
-See [RFC-0003](../../docs/rfcs/RFC-0003-QUEST-PC-CALIBRATION.md) for the calibration contract (internal plan note: `QUEST_PC_CALIBRATION_PLAN.md`).
+### 2. Unity (OpenXR Plugin — Native Linux Vulkan or Proton)
+
+1. In Unity **Project Settings -> XR Plug-in Management**, enable **OpenXR** and add the **Meta Quest Touch Plus** or **Oculus Touch Controller Profile** interaction profile.
+2. Under **Player Settings -> Graphics APIs**, ensure **Vulkan** is selected.
+3. Launch a native Linux Vulkan build with:
+
+```sh
+XR_RUNTIME_JSON="$PWD/target/snailxr-openxr/snailxr_openxr.json" \
+  ./MyUnityVRGame.x86_64 -force-vulkan
+```
+
+### 3. Beat Saber (`-vrmode openxr` via Steam / Proton)
+
+In Steam -> Beat Saber -> **Properties -> Launch Options**:
+
+```sh
+XR_RUNTIME_JSON="/absolute/path/to/SnailXR/target/snailxr-openxr/snailxr_openxr.json" \
+  %command% -vrmode openxr
+```
+
+> **Note on Proton/Wine**: `libsnailxr_openxr.so` automatically detects `PROTON_VR_RUNTIME` / `WINEPREFIX` / `WINELOADERNOEXEC` and trims Linux-only DRM modifier extension names when advertising Vulkan device extensions to `winevulkan.dll`, while discovering sockets in `$HOME/.local/share/snailxr/run/` inside `pressure-vessel`.
+
+---
+
+## Environment Variables & Diagnostics
+
+| Variable | Purpose |
+| --- | --- |
+| `XR_RUNTIME_JSON` | Path to `snailxr_openxr.json` read by Khronos `libopenxr_loader.so.1`. |
+| `SNAILXR_POSE_SOCKET` / `SNAILXR_POSE_V2_SOCKET` | Override Canal A (`pose.sock`) path. |
+| `SNAILXR_FRAME_SOCKET` | Override Canal B (`frame.sock`) path. |
+| `SNAILXR_EYE_WIDTH` / `SNAILXR_EYE_HEIGHT` | Fallback recommended eye size before `ServerFrameFeedbackMsg` arrives (default `1440×1584`). |
+| `SNAILXR_REFRESH_MILLIHZ` | Fallback refresh rate in mHz before feedback arrives (default `90000`). |
+| `SNAILXR_OPENXR_SYNTHETIC=1` | Force offline deterministic synthetic tracking (`[0, 1.6, -0.5]`) without connecting to IPC sockets. |
+| `SNAILXR_OPENXR_VIRTUAL_SWAPCHAIN=1` | Allow headless `memfd` virtual swapchains for automated CI testing without a Vulkan GPU. |
+
+---
+
+## Testing & Verification
+
+Run the full unit and end-to-end Unix socket integration test suite (exercises `xrNegotiateLoaderRuntimeInterface`, `pose.sock`, `frame.sock`, Touch Plus / Oculus Touch / KHR Simple actions, haptics, `STAGE`/`LOCAL`/`VIEW` spaces, swapchains, `XR_KHR_vulkan_enable`/`enable2`, and synthetic fallback):
+
+```sh
+cargo test -p snail-openxr-provider
+cargo test -p snail-openxr-layer
+cargo clippy -p snail-openxr-provider --all-targets -- -D warnings
+```
+
+---
+
+## Calibrated In-Process Lab Input (CAL-4 / RFC-0004)
+
+`CalibrationWorker`, `RemoteInputClaim`, `app_space_binding`, `install_calibration`, `submit_calibrated_tracking`, `calibration_status`, `last_view_tracking`, and `revoke_calibration` remain available for controlled same-process host calibration harnesses (see [RFC-0004](../../docs/rfcs/RFC-0004-CALIBRATED-LOCAL-HANDOFF.md)). Pure `XR_MND_headless` sessions do not auto-connect to `pose.sock`/`frame.sock` unless explicitly configured via `configure_runtime_ipc` or environment variables.

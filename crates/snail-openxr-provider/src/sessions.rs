@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn now() -> Result<TimestampNs, xr::Result> {
+pub(crate) fn now() -> Result<TimestampNs, xr::Result> {
     SystemMonotonicClock
         .now()
         .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
@@ -29,13 +29,16 @@ pub(super) unsafe extern "system" fn create_session(
         return xr::Result::ERROR_LIMIT_REACHED;
     }
     let data = xr_try!(state.instance(instance));
-    let graphics = if info.next.is_null() {
+    let is_graphical = !info.next.is_null();
+    let ipc_cfg = resolve_runtime_ipc(is_graphical);
+
+    let (graphics, vk_export, virtual_swapchains) = if info.next.is_null() {
         if !data.headless {
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
         }
-        None
+        (None, None, ipc_cfg.allow_virtual_swapchain)
     } else {
-        if !data.vulkan {
+        if !data.has_vulkan() {
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
         }
         if !data.graphics_requirements {
@@ -52,13 +55,21 @@ pub(super) unsafe extern "system" fn create_session(
         if !binding.next.is_null() {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
-        if data.physical != Some(binding.physical_device as u64) {
+        if binding.instance.is_null()
+            || binding.physical_device.is_null()
+            || binding.device.is_null()
+        {
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+        }
+        if let Some(expected_pd) = data.physical {
+            if expected_pd != binding.physical_device as u64 {
+                return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+            }
         }
         // SAFETY: OpenXR binding valid usage guarantees compatible live app-owned
         // Vulkan handles and synchronization; they outlive session destruction.
-        Some(xr_try!(unsafe {
-            GpuDevice::borrow_vulkan(
+        let vk_ctx = xr_try!(unsafe {
+            VulkanSwapchainContext::new(
                 vk::Instance::from_raw(binding.instance as u64),
                 vk::PhysicalDevice::from_raw(binding.physical_device as u64),
                 vk::Device::from_raw(binding.device as u64),
@@ -66,8 +77,29 @@ pub(super) unsafe extern "system" fn create_session(
                 binding.queue_index,
             )
         }
-        .map_err(|_| xr::Result::ERROR_GRAPHICS_DEVICE_INVALID)))
+        .map_err(|_| xr::Result::ERROR_GRAPHICS_DEVICE_INVALID));
+
+        // Retain the borrowed `snail_gpu::GpuDevice` fallback when `frame.sock` is
+        // inactive or `vkGetMemoryFdKHR` is absent (for `pcvr-lab` GPU checks).
+        let lab_gpu = if ipc_cfg.frame_socket.is_none() || !vk_ctx.has_dmabuf_ext() {
+            // SAFETY: same borrowed app-owned Vulkan context.
+            unsafe {
+                GpuDevice::borrow_vulkan(
+                    vk::Instance::from_raw(binding.instance as u64),
+                    vk::PhysicalDevice::from_raw(binding.physical_device as u64),
+                    vk::Device::from_raw(binding.device as u64),
+                    binding.queue_family_index,
+                    binding.queue_index,
+                )
+            }
+            .ok()
+        } else {
+            None
+        };
+        (lab_gpu, Some(vk_ctx), false)
     };
+
+    let ipc = IpcBridge::start(ipc_cfg.pose_socket, ipc_cfg.frame_socket);
     let handle = xr_try!(state.handle());
     xr_try!(state.push_events(handle, &[xr::SessionState::IDLE, xr::SessionState::READY]));
     state.session = Some(SessionData {
@@ -80,14 +112,21 @@ pub(super) unsafe extern "system" fn create_session(
         applied_revocation: 0,
         remote_input: false,
         last_view_tracking: None,
+        last_live_pose_seq: 0,
         lifecycle: xr::SessionState::READY,
         running: false,
         phase: FramePhase::Idle,
         last_prediction: 0,
+        frame_begin_ns: 0,
         graphics,
-        spaces: [None; 8],
+        vk_export,
+        virtual_swapchains,
+        spaces: [None; MAX_SPACES],
         swapchains: std::array::from_fn(|_| None),
         capture: None,
+        ipc,
+        actions: SessionActions::default(),
+        next_ipc_image_id: 1,
     });
     state.report.sessions_created = state.report.sessions_created.saturating_add(1);
     // SAFETY: output points to writable caller-owned handle storage.
@@ -101,11 +140,8 @@ pub(super) unsafe extern "system" fn destroy_session(handle: xr::Session) -> xr:
     let mut state = xr_try!(locked());
     xr_try!(state.session(handle));
     state.session = None;
-    for event in &mut state.events {
-        if event.is_some_and(|(session, _, _)| session == handle.into_raw()) {
-            *event = None;
-        }
-    }
+    let raw = handle.into_raw();
+    state.events.retain(|ev| ev.session_id() != raw);
     xr::Result::SUCCESS
 }
 
@@ -129,8 +165,8 @@ pub(super) unsafe extern "system" fn begin_session(
     if session.lifecycle != xr::SessionState::READY {
         return xr::Result::ERROR_SESSION_NOT_READY;
     }
-    // XR_MND_headless ignores primaryViewConfigurationType for headless sessions.
-    if session.graphics.is_some()
+    // XR_MND_headless ignores primaryViewConfigurationType for pure headless sessions.
+    if session.has_render_backing()
         && info.primary_view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO
     {
         return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
@@ -167,8 +203,9 @@ pub(super) unsafe extern "system" fn request_exit(handle: xr::Session) -> xr::Re
             xr::SessionState::STOPPING
         ]
     ));
-    xr_try!(state.session(handle)).lifecycle = xr::SessionState::STOPPING;
-    xr_try!(state.session(handle)).calibration.revoke();
+    let session = xr_try!(state.session(handle));
+    session.lifecycle = xr::SessionState::STOPPING;
+    session.calibration.revoke();
     xr::Result::SUCCESS
 }
 
@@ -203,24 +240,41 @@ pub(super) unsafe extern "system" fn poll_event(
     if unsafe { (*output).ty != xr::EventDataBuffer::TYPE || !(*output).next.is_null() } {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Some(index) = state.events.iter().position(Option::is_some) else {
+    let Some(event) = state.events.pop_front() else {
         return xr::Result::EVENT_UNAVAILABLE;
     };
-    if let Some((session, lifecycle, nanos)) = state.events[index].take() {
-        // SAFETY: EventDataBuffer has size/alignment for every base event. Write
-        // only the supported concrete event; no pointers to provider storage leak.
-        unsafe {
-            output.cast::<xr::EventDataSessionStateChanged>().write(
-                xr::EventDataSessionStateChanged {
-                    ty: xr::EventDataSessionStateChanged::TYPE,
-                    next: ptr::null(),
-                    session: xr::Session::from_raw(session),
-                    state: lifecycle,
-                    time: xr::Time::from_nanos(nanos),
-                },
-            );
+    match event {
+        QueuedEvent::SessionStateChanged {
+            session,
+            state: lifecycle,
+            time: nanos,
+        } => {
+            // SAFETY: EventDataBuffer has size/alignment for every base event. Write
+            // only the supported concrete event; no pointers to provider storage leak.
+            unsafe {
+                output.cast::<xr::EventDataSessionStateChanged>().write(
+                    xr::EventDataSessionStateChanged {
+                        ty: xr::EventDataSessionStateChanged::TYPE,
+                        next: ptr::null(),
+                        session: xr::Session::from_raw(session),
+                        state: lifecycle,
+                        time: xr::Time::from_nanos(nanos),
+                    },
+                );
+            }
         }
-        state.events.rotate_left(1);
+        QueuedEvent::InteractionProfileChanged { session } => {
+            // SAFETY: EventDataBuffer has size/alignment for InteractionProfileChanged.
+            unsafe {
+                output
+                    .cast::<xr::EventDataInteractionProfileChanged>()
+                    .write(xr::EventDataInteractionProfileChanged {
+                        ty: xr::EventDataInteractionProfileChanged::TYPE,
+                        next: ptr::null(),
+                        session: xr::Session::from_raw(session),
+                    });
+            }
+        }
     }
     xr::Result::SUCCESS
 }
