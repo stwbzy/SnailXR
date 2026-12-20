@@ -1,4 +1,5 @@
-//! Explicit in-process adapter input, not an OpenXR extension or pose IPC.
+//! Tracking source selection: live `pose.sock` (Canal A), explicit CAL-4
+//! calibrated in-process input, and deterministic synthetic fallback.
 
 use super::*;
 use snail_core::{Pose, PoseComponentState, PoseSample, PoseValidity, ReferenceSpaceGeneration};
@@ -263,19 +264,31 @@ pub fn revoke_calibration(session: xr::Session) -> Result<(), xr::Result> {
     Ok(())
 }
 
-pub(super) fn head_in_local(
+pub(super) fn head_pose_in_world(
     session: &mut SessionData,
     time: xr::Time,
 ) -> Result<Option<PoseSample>, xr::Result> {
-    Ok(head_with_provenance(session, time)?.map(|(head, _)| head))
+    Ok(head_with_provenance(session, time)?.map(|(head, _, _)| head))
 }
 
+/// Returns `(head_sample, optional_cal4_provenance, live_pose_sequence)`.
+///
+/// - When `session.remote_input` is set (CAL-4): uses calibrated tracking in app LOCAL.
+/// - When `session.ipc.has_pose_source()` is set: reads newest nonblocking Quest HMD
+///   pose in floor-centered STAGE from `pose.sock` (fail-closed if no valid sample yet).
+/// - Otherwise: returns deterministic synthetic head pose `[0.0, 1.6, -0.5]`.
 pub(super) fn head_with_provenance(
     session: &mut SessionData,
     time: xr::Time,
-) -> Result<Option<(PoseSample, Option<CalibratedTracking>)>, xr::Result> {
+) -> Result<Option<(PoseSample, Option<CalibratedTracking>, u32)>, xr::Result> {
     apply_pending_revocation(session);
     if !session.remote_input {
+        if session.ipc.has_pose_source() {
+            return Ok(session
+                .ipc
+                .latest_tracking()
+                .map(|snap| (snap.head, None, snap.sequence)));
+        }
         return Ok(Some((
             PoseSample {
                 pose: Pose {
@@ -291,6 +304,7 @@ pub(super) fn head_with_provenance(
                 predicted: false,
             },
             None,
+            0,
         )));
     }
     if !session.running
@@ -326,7 +340,7 @@ pub(super) fn head_with_provenance(
         .map_err(|_| xr::Result::ERROR_POSE_INVALID)?;
     local_from_app
         .apply_sample(tracking.head_in_app_space)
-        .map(|head| Some((head, Some(tracking))))
+        .map(|head| Some((head, Some(tracking), 0)))
         .map_err(|_| xr::Result::ERROR_POSE_INVALID)
 }
 
