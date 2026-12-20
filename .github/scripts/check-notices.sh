@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Falla si un crate externo que acaba en los binarios publicados no aparece en
-# la tabla de THIRD_PARTY_NOTICES.md. Solo compara nombres, no versiones: tras
+# Falla si un crate externo que acaba en los binarios publicados, o un fichero
+# de terceros en apps/snail-standable-host/vendor, no aparece en
+# THIRD_PARTY_NOTICES.md. Solo compara nombres/rutas, no versiones: tras
 # actualizar dependencias conviene revisar también versiones y copyrights.
 set -euo pipefail
 
@@ -17,10 +18,14 @@ external() {
 
 names="$(
     {
-        external -p snail-server -p snail-capture -p snail-vrclient --target x86_64-unknown-linux-gnu
+        external -p snail-server -p snail-capture -p snail-vrclient \
+            -p snail-spout -p snail-spout-obs -p snail-spout-bridge \
+            --target x86_64-unknown-linux-gnu
         external -p snail-quest --target aarch64-linux-android
         # SnailXR Server vive en su propio workspace (ADR-0014).
         external --manifest-path apps/snailxr-hub/Cargo.toml --target x86_64-unknown-linux-gnu
+        # Helper Windows de la cámara Spout (workspace propio).
+        external --manifest-path apps/snail-spout-helper/Cargo.toml --target x86_64-pc-windows-gnu
     } | sort -u
 )"
 [[ -n "$names" ]] || { echo "cargo tree no devolvió dependencias" >&2; exit 1; }
@@ -32,4 +37,17 @@ while IFS= read -r name; do
         missing=1
     fi
 done <<<"$names"
+
+# Ficheros de terceros copiados en apps/snail-standable-host/vendor/ (incluidos
+# al compilar snail-standable-host).
+vendor_dir="apps/snail-standable-host/vendor"
+if [[ -d "$vendor_dir" ]]; then
+    while IFS= read -r relpath; do
+        if ! grep -Fq "$relpath" "$notices"; then
+            echo "Falta en THIRD_PARTY_NOTICES.md (vendor): $relpath" >&2
+            missing=1
+        fi
+    done < <(find "$vendor_dir" -type f | sort)
+fi
+
 exit "$missing"

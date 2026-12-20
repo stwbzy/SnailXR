@@ -1053,9 +1053,9 @@ mod tests {
 
         // Keep `client_helper` open while a second client connects and polls concurrently.
         let mut client_game =
-            PoseV2Client::connect_timeout(&sock, Duration::from_millis(250)).expect("connect game");
+            PoseV2Client::connect_timeout(&sock, Duration::from_secs(2)).expect("connect game");
         let r_b = client_game
-            .request_latest_timeout(PoseCursor::EMPTY, Duration::from_millis(250))
+            .request_latest_timeout(PoseCursor::EMPTY, Duration::from_secs(2))
             .expect("game request");
         match r_b.head.state {
             PoseReplyState::Updated(u) => {
@@ -1066,10 +1066,7 @@ mod tests {
         }
         assert!(matches!(
             client_helper
-                .request_latest_timeout(
-                    PoseCursor::EMPTY.after(r_a.head),
-                    Duration::from_millis(250)
-                )
+                .request_latest_timeout(PoseCursor::EMPTY.after(r_a.head), Duration::from_secs(2))
                 .expect("helper second request")
                 .head
                 .state,

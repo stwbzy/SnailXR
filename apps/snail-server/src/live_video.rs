@@ -48,9 +48,11 @@ pub struct LiveMailboxReport {
 struct Inner {
     latest: Mutex<Option<LiveEncodedFrame>>,
     notify: Condvar,
+    drained: Condvar,
     stopped: AtomicBool,
     force_idr: AtomicBool,
     published: AtomicU64,
+    taken: AtomicU64,
     replaced: AtomicU64,
     busy_drops: AtomicU64,
     active_spatial_revision: AtomicU64,
@@ -181,6 +183,10 @@ impl LiveVideoMailbox {
     pub fn try_take(&self) -> Option<LiveEncodedFrame> {
         let mut latest = self.0.latest.try_lock().ok()?;
         let frame = latest.take();
+        if frame.is_some() {
+            self.0.taken.fetch_add(1, Ordering::Release);
+            self.0.drained.notify_all();
+        }
         drop(latest);
         frame.filter(|frame| self.can_send(frame))
     }
@@ -197,8 +203,57 @@ impl LiveVideoMailbox {
             guard = next_guard;
         }
         let frame = guard.take();
+        if frame.is_some() {
+            self.0.taken.fetch_add(1, Ordering::Release);
+            self.0.drained.notify_all();
+        }
         drop(guard);
         frame.filter(|frame| self.can_send(frame))
+    }
+
+    /// Blocking publish for deterministic tests: never fails with `busy_drops`
+    /// due to transient lock contention with `wait_for_publish`.
+    #[cfg(test)]
+    pub fn publish_blocking(&self, frame: LiveEncodedFrame) -> bool {
+        if !self.can_send(&frame)
+            || frame.bytes.is_empty()
+            || frame.bytes.len() > MAX_LIVE_FRAME_BYTES
+        {
+            return false;
+        }
+        let Ok(mut latest) = self.0.latest.lock() else {
+            return false;
+        };
+        if !self.can_send(&frame) {
+            return false;
+        }
+        let is_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
+        let replaced_prev = latest.replace(frame).is_some();
+        drop(latest);
+        if replaced_prev {
+            self.0.replaced.fetch_add(1, Ordering::Relaxed);
+            if !is_keyframe {
+                self.request_idr();
+            }
+        }
+        self.0.published.fetch_add(1, Ordering::Relaxed);
+        self.0.notify.notify_one();
+        true
+    }
+
+    /// Waits until at least `min_taken` frames have been removed from the
+    /// mailbox by the consumer (or the mailbox is stopped / `timeout` elapses).
+    #[cfg(test)]
+    pub fn wait_until_taken(&self, min_taken: u64, timeout: Duration) -> bool {
+        let Ok(guard) = self.0.latest.lock() else {
+            return false;
+        };
+        let Ok((_guard, _)) = self.0.drained.wait_timeout_while(guard, timeout, |_| {
+            self.0.taken.load(Ordering::Acquire) < min_taken && !self.is_stopped()
+        }) else {
+            return false;
+        };
+        self.0.taken.load(Ordering::Acquire) >= min_taken
     }
 
     /// Interrupts even if the value lock is contended. A stopped mailbox cannot
@@ -209,6 +264,7 @@ impl LiveVideoMailbox {
             *latest = None;
         }
         self.0.notify.notify_all();
+        self.0.drained.notify_all();
     }
 
     pub fn is_stopped(&self) -> bool {

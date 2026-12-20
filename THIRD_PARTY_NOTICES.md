@@ -6,7 +6,8 @@ from other projects. This file lists that material and its licences.
 
 ## Rust crates linked into the binaries
 
-"Linux" means `snail-server`, `snail-capture` or `vrclient.so`; "Quest" means the APK.
+"Linux" means `snail-server`, `snail-capture`, `vrclient.so`, `snail-spout-bridge` or
+`snailxr-source.so`; "Quest" means the APK.
 Where a crate offers a choice of licences, SnailXR uses it under the MIT licence
 (see [MIT licence](#mit-licence)); `libloading` is under the [ISC licence](#isc-licence).
 Sources are available from <https://crates.io> under the same names and versions.
@@ -246,7 +247,7 @@ from <https://github.com/SnapdragonStudios/snapdragon-gsr>) is compiled into
 Copyright (c) 2023, 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 [BSD 3-Clause licence](#bsd-3-clause-licence).
 
-## OpenVR SDK (Linux host, `vrclient.so`)
+## OpenVR SDK (Linux host, `vrclient.so` and `snail-standable-host`)
 
 `crates/snail-vrclient` declares the OpenVR binary interface as described by the OpenVR
 SDK headers, and `hand_skeleton.rs` is a port of the SDK sample
@@ -256,6 +257,8 @@ and aim transforms from Valve's SteamVR controller render model definitions
 (`oculus_quest2_controller_{left,right}.json` and
 `oculus_quest_plus_controller_{left,right}.json`, verified against OpenXR runtime grip/aim
 poses) for OpenXR↔OpenVR controller alignment.
+`apps/snail-standable-host` is built against the vendored OpenVR driver interface header
+`apps/snail-standable-host/vendor/openvr_driver.h` (SteamVR 2.18.4).
 
 Copyright (c) 2015, Valve Corporation. All rights reserved.
 [BSD 3-Clause licence](#bsd-3-clause-licence).

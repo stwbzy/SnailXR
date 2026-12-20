@@ -21,11 +21,14 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
     cat <<'EOF'
 Usage: tools/dist/appimage.sh --tarball <file> --out <dir> [--runtime <file>]
+       tools/dist/appimage.sh --tarball <file> --stage-only <dir>
 
-  --tarball <file>   snailxr-<version>-linux-x86_64.tar.gz made by package.sh
-  --out <dir>        where the AppImage and its .sha256 are written
-  --runtime <file>   the AppImage runtime, instead of downloading it. Its
-                     checksum must be the one this script expects.
+  --tarball <file>     snailxr-<version>-linux-x86_64.tar.gz made by package.sh
+  --out <dir>          where the AppImage and its .sha256 are written
+  --runtime <file>     the AppImage runtime, instead of downloading it. Its
+                       checksum must be the one this script expects.
+  --stage-only <dir>   stage the AppDir layout into <dir> without downloading
+                       the runtime or running mksquashfs (CI/testing)
 
 Needs mksquashfs (squashfs-tools) with zstd, and curl without --runtime.
 EOF
@@ -39,14 +42,16 @@ die() {
 TARBALL=""
 OUT_DIR=""
 RUNTIME=""
+STAGE_ONLY=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --tarball | --out | --runtime)
+        --tarball | --out | --runtime | --stage-only)
             [ -n "${2:-}" ] || die "$1 needs a value"
             case "$1" in
                 --tarball) TARBALL=$2 ;;
                 --out) OUT_DIR=$2 ;;
                 --runtime) RUNTIME=$2 ;;
+                --stage-only) STAGE_ONLY=$2 ;;
             esac
             shift 2
             ;;
@@ -60,22 +65,33 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-[ -n "$TARBALL" ] && [ -n "$OUT_DIR" ] || {
+[ -n "$TARBALL" ] || {
     usage >&2
     exit 2
 }
+if [ -n "$STAGE_ONLY" ] && [ -n "$OUT_DIR" ]; then
+    die "--stage-only and --out cannot be combined"
+fi
+if [ -z "$STAGE_ONLY" ] && [ -z "$OUT_DIR" ]; then
+    usage >&2
+    exit 2
+fi
 [ -f "$TARBALL" ] || die "$TARBALL not found"
-command -v mksquashfs >/dev/null || die "'mksquashfs' not found (squashfs-tools)"
+if [ -z "$STAGE_ONLY" ]; then
+    command -v mksquashfs >/dev/null || die "'mksquashfs' not found (squashfs-tools)"
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-if [ -z "$RUNTIME" ]; then
-    RUNTIME=$WORK/runtime
-    curl -sSfL --retry 3 -o "$RUNTIME" \
-        "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-x86_64"
+if [ -z "$STAGE_ONLY" ]; then
+    if [ -z "$RUNTIME" ]; then
+        RUNTIME=$WORK/runtime
+        curl -sSfL --retry 3 -o "$RUNTIME" \
+            "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-x86_64"
+    fi
+    echo "$RUNTIME_SHA256  $RUNTIME" | sha256sum -c --status - || die "the AppImage runtime is not the expected one"
 fi
-echo "$RUNTIME_SHA256  $RUNTIME" | sha256sum -c --status - || die "the AppImage runtime is not the expected one"
 
 APPDIR=$WORK/AppDir
 PAYLOAD=$APPDIR/usr/share/snailxr
@@ -103,6 +119,14 @@ ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
 # The same date as the tarball's files: the same tarball gives the same AppImage.
 EPOCH=$(stat -c %Y "$PAYLOAD/VERSION")
 find "$APPDIR" -exec touch -h -d "@$EPOCH" {} +
+
+if [ -n "$STAGE_ONLY" ]; then
+    mkdir -p "$STAGE_ONLY"
+    cp -a "$APPDIR/." "$STAGE_ONLY/"
+    echo "appimage.sh: staged AppDir in $STAGE_ONLY"
+    exit 0
+fi
+
 env -u SOURCE_DATE_EPOCH mksquashfs "$APPDIR" "$WORK/image" -root-owned -noappend -no-progress -quiet \
     -no-xattrs -comp zstd -Xcompression-level 19 -b 256K -mkfs-time "$EPOCH" >/dev/null
 
