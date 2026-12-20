@@ -4,26 +4,35 @@
 # lo instala en su HOME con "snailxr-setup": pressure-vessel (juegos Proton) no
 # ve el /usr del sistema, así que el runtime OpenVR no puede cargarse desde ahí.
 #
-# Antes de publicar: poner la suma real de la release en sha256sums (está en el
-# fichero .sha256 que genera tools/dist/package.sh).
+# Antes de publicar: actualizar _pkgver, sha256sums y .SRCINFO con:
+#   tools/dist/update_aur_pkgbuild.sh --version <v> --sha256-file <tarball.sha256>
 
 pkgname=snailxr-bin
-_pkgver=0.1.0
+_pkgver=0.2.0
 pkgver=${_pkgver//-/}
 pkgrel=1
 pkgdesc="PCVR streaming from Linux to Meta Quest (prebuilt binaries)"
 arch=('x86_64')
 url="https://github.com/stwbzy/SnailXR"
 license=('MIT OR Apache-2.0')
-depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'libva' 'libpulse' 'vulkan-icd-loader')
+# python: required by openvr/bin/vrpathreg.sh (OpenVR driver registration helper).
+depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'python' 'libva' 'libpulse' 'vulkan-icd-loader')
 optdepends=(
     'intel-media-driver: VA-API encoding on Intel GPUs'
     'vulkan-driver: Vulkan driver of your GPU'
-    'libva-utils: let snailxr-doctor check the video encoder'
+    'libva-utils: let snailxr-doctor check the video encoder (vainfo)'
+    'nvidia-utils: NVENC encoding and Vulkan driver on NVIDIA GPUs'
+    'pipewire-pulse: audio and microphone via PipeWire'
+    'pulseaudio: audio and microphone via PulseAudio'
+    'wayland: native Wayland support for SnailXR Server'
+    'libxkbcommon: keyboard handling for SnailXR Server'
+    'obs-studio: OBS Studio mirror plugin and VRChat Spout camera source'
     'libcap: desktop capture helper (snailxr-setup --with-capture)'
+    'procps-ng: reserve Standable FBE ports (snailxr-setup --with-standable-ports)'
     'ffmpeg: save clips as .mp4'
     'libnotify: show the pairing code as a notification'
     'android-tools: install the headset app with adb'
+    'flatpak: Flatpak Steam and OBS Studio integration'
 )
 provides=('snailxr')
 conflicts=('snailxr')
@@ -38,11 +47,15 @@ package() {
 
     install -d "$dest"
     cp -R --no-preserve=ownership bin openvr lib "$dest/"
+    if [ -d obs ]; then
+        cp -R --no-preserve=ownership obs "$dest/"
+    fi
     for file in install.sh uninstall.sh snailxr-doctor; do
         install -m755 "$file" "$dest/$file"
     done
-    for file in snailxr.service snailxr-capture.service VERSION release-info \
-        INSTALL.md INSTALL.es.md; do
+    for file in snailxr.service snailxr-capture.service \
+        snailxr-server.desktop snailxr-server.svg snailxr-server.png \
+        VERSION release-info INSTALL.md INSTALL.es.md; do
         install -m644 "$file" "$dest/$file"
     done
 
@@ -53,6 +66,25 @@ package() {
 exec /usr/lib/snailxr/install.sh "$@"
 EOF
     chmod 755 "$pkgdir/usr/bin/snailxr-setup"
+
+    cat >"$pkgdir/usr/bin/snailxr-hub" <<'EOF'
+#!/bin/sh
+# Runs SnailXR Server from the per-user installation when present, otherwise
+# from /usr/lib/snailxr (which offers to run the per-user setup).
+user_hub="${XDG_DATA_HOME:-$HOME/.local/share}/snailxr/current/bin/snailxr-hub"
+if [ -x "$user_hub" ]; then
+    exec "$user_hub" "$@"
+fi
+exec /usr/lib/snailxr/bin/snailxr-hub "$@"
+EOF
+    chmod 755 "$pkgdir/usr/bin/snailxr-hub"
+
+    install -Dm644 snailxr-server.desktop \
+        "$pkgdir/usr/share/applications/io.github.stwbzy.snailxr.server.desktop"
+    install -Dm644 snailxr-server.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.stwbzy.snailxr.server.svg"
+    install -Dm644 snailxr-server.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.github.stwbzy.snailxr.server.png"
 
     install -Dm644 INSTALL.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.md"
     install -Dm644 INSTALL.es.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.es.md"

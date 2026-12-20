@@ -2,8 +2,10 @@ post_install() {
     cat <<'EOF'
 ==> SnailXR is installed per user. As your normal user (not root) run:
         snailxr-setup --enable
+    Or launch "snailxr-hub" (SnailXR Server) to follow the guided setup.
     Optional: --with-capture (PC monitor inside VR), --with-uinput-rule
-    (control the PC from VR). Guide: /usr/share/doc/snailxr-bin/INSTALL.md
+    (control the PC from VR), --with-standable-ports (Standable FBE ports).
+    Guide: /usr/share/doc/snailxr-bin/INSTALL.md
 EOF
 }
 
