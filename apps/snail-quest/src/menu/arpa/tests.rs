@@ -916,7 +916,10 @@ fn the_meta_source_has_its_own_page_and_older_pcs_do_not_offer_it() {
     let pages = rows::pages(&menu.model, menu.state(), Section::Tracking);
     assert_eq!(pages.len(), 2);
     assert_eq!(pages[0].rows.len(), 4);
-    assert_eq!(pages[1].rows, [RowId::LegLock, RowId::MetaSupervisor]);
+    assert_eq!(
+        pages[1].rows,
+        [RowId::LegLock, RowId::MetaSupervisor, RowId::MetaReset]
+    );
     let Control::Options {
         names, selected, ..
     } = menu.view(RowId::LegLock).control
@@ -929,6 +932,14 @@ fn the_meta_source_has_its_own_page_and_older_pcs_do_not_offer_it() {
         panic!();
     };
     assert_eq!(selected, Some(2));
+    let reset = menu.view(RowId::MetaReset);
+    assert!(reset.enabled);
+    menu.open(Section::Tracking, 1);
+    let reset_actions = menu.click(menu.action(RowId::MetaReset));
+    assert_eq!(
+        reset_actions.iter().filter(|a| a.meta_body_reset).count(),
+        1
+    );
     let trackers = menu.view(RowId::Trackers);
     assert_eq!(trackers.sub, "Trackers que da tu visor");
 

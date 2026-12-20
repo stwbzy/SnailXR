@@ -776,6 +776,8 @@ pub(crate) struct ScreenActions {
     pub body_cancel: bool,
     /// Body request to send now (floor, feet).
     pub body_request: Option<snail_protocol::BodyRequest>,
+    /// Reset Meta body tracking calibration on the headset runtime.
+    pub meta_body_reset: bool,
     /// Toggle the virtual keyboard anchored below the desktop screen (`KEYBOARD_V1`).
     pub toggle_keyboard: bool,
     /// What the user asked of the pairing flow.

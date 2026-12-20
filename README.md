@@ -9,6 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/stwbzy/SnailXR/actions/workflows/ci.yml">
+    <img src="https://github.com/stwbzy/SnailXR/actions/workflows/ci.yml/badge.svg" alt="CI">
+  </a>
   <a href="https://github.com/stwbzy/SnailXR/releases/latest">
     <img src="https://img.shields.io/github/v/release/stwbzy/SnailXR?style=flat-square&label=release&color=0B1418" alt="Latest release">
   </a>
@@ -36,17 +39,19 @@
 
 ---
 
-**SnailXR** is an end-to-end wireless PC VR streaming stack built natively for **Linux** and **Meta Quest** in Rust. Instead of wrapping SteamVR, SnailXR ships its own standalone OpenVR runtime (`vrclient.so`), zero-copy Vulkan DMA-BUF capture and hardware encoding pipeline, and a native OpenXR/Vulkan headset client — giving Linux VR users a clean, self-contained path from Steam/Proton games straight to the headset over Wi-Fi.
+**SnailXR** is an end-to-end wireless PC VR streaming stack built natively for **Linux** and **Meta Quest** in Rust. Instead of wrapping SteamVR, SnailXR ships its own standalone OpenVR runtime (`vrclient.so`), zero-copy Vulkan DMA-BUF capture and hardware encoding pipeline, and a native OpenXR/Vulkan headset client — giving Linux VR users a clean, self-contained path from Steam/Proton games straight to the headset over Wi-Fi (or USB via `adb reverse`).
 
 ## Why SnailXR on Linux?
 
 - **No SteamVR required:** Drop-in standalone OpenVR runtime ([`snail-vrclient`](crates/snail-vrclient/README.md) → `vrclient.so`) implementing `IVRSystem`, `IVRCompositor`, `IVRInput`, `IVROverlay`, and Touch Plus render models, compatible with Steam and Proton (`SteamLinuxRuntime_sniper`).
-- **End-to-end zero-copy GPU pipeline:** Vulkan DMA-BUF capture, Lanczos-2 / CAS / Snapdragon Game Super Resolution 1 (SGSR) / **HSAA** (Helix Snail Anti-Aliasing temporal upscaler) compute resampling, NV12 conversion, and **H.264 / HEVC / AV1** hardware encoding via Linux **VA-API** (Intel Arc / AMD) or **CUDA/NVENC** (NVIDIA).
-- **Smooth wireless pacing & SSW:** Adaptive Bitrate (ABR), closed-loop Auto-DRS, live resolution and 20–150% render scale switching without restarting games, optional video FEC, and **Synchronous SpaceWarp (SSW)** with PC motion-field estimation and Quest mesh-warp frame synthesis.
-- **User-space install & 3-step setup:** The [**SnailXR Server**](apps/snailxr-hub/) desktop app (`AppImage`) or tarball installs inside your home directory (`~/.local`) without `sudo` for core VR streaming, supports optional start-with-PC autostart, pairs via a 4-digit code, and includes `snailxr-doctor` for diagnostics.
-- **Complete in-headset experience («Arpa» UI):** Native Quest OpenXR/Vulkan client (`MediaCodec` → `AImageReader` → `AHardwareBuffer`) featuring the redesigned **Arpa** menu (four themes, live Tracking & Streamers columns, **Sleep Mode** with dimming, FPS cap, and alarms), gaze recentering, optical OpenXR hand tracking (including left-pinch monitor gesture), direct DRM/KMS Linux desktop view, virtual keyboard, remote mouse/keyboard control, and bidirectional PipeWire/PulseAudio ↔ Android `AAudio` sound & mic.
-- **Full-Body Tracking (FBT) & Streamer tools built in:** Dependency-free estimated FBT (3, 6, or 8 trackers with automatic VRChat T-pose calibration) plus native **SlimeVR** pose bridge & **SolarXR** in-headset controls ([`TRACKING.md`](docs/TRACKING.md)); in-RAM replay buffer with stabilized `.mp4`/`.mov` clips (H.264 / HEVC / AV1) and a zero-copy **OBS Studio** mirror plugin ([`STREAMERS.md`](docs/STREAMERS.md)).
-- **Clean open-source Rust architecture:** Dual-licensed MIT / Apache-2.0, workspace-level `#![forbid(unsafe_code)]` outside isolated FFI/system boundaries, and documented wire protocols, RFCs, and ADRs.
+- **End-to-end zero-copy GPU pipeline:** Vulkan DMA-BUF capture, Lanczos-2 / CAS / Snapdragon Game Super Resolution 1 (SGSR) / **HSAA** (Helix Snail Anti-Aliasing temporal upscaler) compute resampling, NV12 conversion, optional foveated encoding, and **H.264 / HEVC / AV1** hardware encoding via Linux **VA-API** (Intel Arc / AMD) or **CUDA/NVENC** (NVIDIA).
+- **Smooth wireless pacing & SSW:** Adaptive Bitrate (ABR), closed-loop Auto-DRS, fast shard NACK recovery, optional interleaved XOR video FEC, live resolution and 20–150% render scale switching without restarting games, and **Synchronous SpaceWarp (SSW)** with PC motion-field estimation and Quest mesh-warp frame synthesis.
+- **Desktop Hub, system tray & 3-step setup:** The [**SnailXR Server**](apps/snailxr-hub/README.md) desktop app (`AppImage`) lives in your system tray with a solid light/dark **Control** panel (Home, Video, Headsets, PC, Log), runs a user-space install in `~/.local` without `sudo` for core VR streaming, pairs via a 4-digit code, supports optional autostart, and ships `snailxr-doctor` for diagnostics.
+- **Complete in-headset experience («Arpa» menu):** Native Quest OpenXR/Vulkan client (`MediaCodec` → `AImageReader` → `AHardwareBuffer`) featuring the **Arpa** spatial dark-glass menu (with live Tracking & Streamers sections, wrist watch, and **Sleep Mode** with dimming, FPS cap, and alarms), gaze recentering, optical OpenXR hand tracking (including left-pinch gestures), direct DRM/KMS Linux desktop view & in-VR desktop overlay/layer, virtual keyboard, remote mouse/keyboard control, and bidirectional PipeWire/PulseAudio ↔ Android `AAudio` sound & mic.
+- **Passthrough, room mix & depth wireframe room:** Configurable **passthrough / room mix** with full-room or resizable floating window modes, plus a **wireframe room** built locally from the Quest depth sensor that traces walls, floor, ceiling, and obstacle outlines with see-through dark tiles — **visible even in complete darkness**. Nothing measured leaves the headset.
+- **4-in-1 Full-Body Tracking (FBT):** Choose seamlessly between **Meta XR FBT-E** (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body` with per-tracker supervisor and leg-lock modes), **SlimeVR** pose bridge & **SolarXR** in-headset controls, **Standable** host integration ([`snail-standable-host`](apps/snail-standable-host/)), and dependency-free **estimated FBT** (3, 6, or 8 trackers with automatic VRChat T-pose calibration). See [Tracking (EN)](docs/TRACKING.md) · [Seguimiento (ES)](docs/TRACKING.es.md).
+- **Built-in Streamer tools & VRChat Spout camera:** In-RAM replay buffer with stabilized `.mp4`/`.mov` clips (H.264 / HEVC / AV1), a zero-copy **OBS Studio** mirror plugin (`spectator.sock`), and **VRChat Spout camera** capture for Linux/Proton via [`snail-spout`](crates/snail-spout/), [`snail-spout-bridge`](apps/snail-spout-bridge/), [`snail-spout-helper`](apps/snail-spout-helper/) (Wine/Direct3D 11), and [`snail-spout-obs`](crates/snail-spout-obs/README.md). See [Streamers (EN)](docs/STREAMERS.md) · [Streamers (ES)](docs/STREAMERS.es.md).
+- **Clean open-source Rust architecture:** Dual-licensed MIT / Apache-2.0, workspace-level `#![forbid(unsafe_code)]` outside isolated FFI/system boundaries, and documented wire protocols (`v0.23`), RFCs, and ADRs.
 
 ---
 
@@ -71,7 +76,7 @@ chmod +x SnailXR_Server-*-x86_64.AppImage
 ./SnailXR_Server-*-x86_64.AppImage
 ```
 
-SnailXR Server walks you through 3 steps: user-local install, an optional copy-paste command for extra permissions, and headset pairing. It adds **SnailXR Server** to your application menu; you can delete the AppImage afterwards.
+SnailXR Server walks you through 3 steps: user-local install, an optional copy-paste command for extra permissions, and headset pairing. It adds **SnailXR Server** to your application menu and tray; you can delete the AppImage afterwards.
 
 **Option B — Terminal & `systemd` user service (tarball, no `sudo`):**
 
@@ -107,14 +112,14 @@ adb install -r snailxr-*-quest.apk
 
 ## Status & compatibility
 
-SnailXR is tested end-to-end on one reference setup; other GPUs, headsets, and Linux compositors are implemented in the codebase and ready for community testing (please include `snailxr-doctor` output when reporting issues).
+SnailXR is tested end-to-end by the author on a reference Intel Arc setup and additionally verified by the community on NVIDIA NVENC + Meta Quest 2. Other GPUs, headsets, and Linux compositors are implemented in the codebase and welcome community feedback (please include `snailxr-doctor` output when reporting issues).
 
-| Component | Tested | Experimental (community feedback welcome) |
-| --- | --- | --- |
-| **Headset** | Meta Quest 3S | Quest 3, Quest Pro, Quest 2, other OpenXR headsets |
-| **GPU** | Intel Arc A750 (VA-API) | Other Intel GPUs, AMD (VA-API), NVIDIA (NVENC) |
-| **Desktop** | Hyprland (Wayland), Arch-based Linux | KDE, GNOME, other Wayland compositors, X11, other distros |
-| **Steam** | Native Steam package | Flatpak Steam, Steam Snap |
+| Component | Author Verified | Community Verified | Experimental (feedback welcome) |
+| --- | --- | --- | --- |
+| **Headset** | Meta Quest 3S | Meta Quest 2 (PR #1: dynamic IPD/FOV optics) | Quest 3, Quest Pro, other OpenXR headsets |
+| **GPU & encoder** | Intel Arc A750 (VA-API) | NVIDIA NVENC (PR #1: HEVC 1440×1616/eye, SSW auto) | Other Intel GPUs, AMD (VA-API) |
+| **Desktop capture** | Hyprland (Wayland, DRM/KMS) | `nvidia-drm` (PR #1: monotonic timer pacing fallback) | KDE, GNOME, other Wayland compositors, X11 |
+| **Distro / Steam** | Arch-based Linux, native Steam | — | Other Linux distros, Flatpak Steam, Steam Snap |
 
 ---
 
@@ -130,44 +135,49 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 
 | Package | Purpose |
 | --- | --- |
-| [snailxr-hub](apps/snailxr-hub/) | **SnailXR Server** desktop app: tray icon and control panel (light & dark, 3-step setup, live FPS/SSW controls) |
+| [snailxr-hub](apps/snailxr-hub/README.md) | **SnailXR Server** desktop app: tray icon and light/dark Control panel (standalone Cargo workspace per ADR-0014) |
 | [snail-server](apps/snail-server/README.md) | Linux PCVR host server (`serve`, ABR, Auto-DRS, SSW pacing, desktop/audio/clip/FBT host) |
-| [snail-quest](apps/snail-quest/README.md) | Android Meta Quest OpenXR/Vulkan client (`io.github.stwbzy.snailxr`) |
+| [snail-quest](apps/snail-quest/README.md) | Android Meta Quest OpenXR/Vulkan client (`io.github.stwbzy.snailxr`, Arpa menu, room mix & depth wireframe room) |
 | [snail-capture](apps/snail-capture/README.md) | Read-only DRM/KMS desktop DMA-BUF capture helper |
+| [snail-spout-bridge](apps/snail-spout-bridge/) | Linux Spout bridge serving `spout.sock` and launching the Wine helper beside Proton games |
+| [snail-spout-helper](apps/snail-spout-helper/) | Windows (`x86_64-pc-windows-gnu`) read-only Spout2 / Direct3D 11 receiver (standalone workspace) |
+| [snail-standable-host](apps/snail-standable-host/) | C++17 host adapter loading Standable's OpenVR driver for 4-in-1 FBT |
 
 ### Core crates
 
 | Package | Purpose |
 | --- | --- |
 | [snail-core](crates/snail-core/README.md) | Runtime-independent shared types and constants |
-| [snail-protocol](crates/snail-protocol/README.md) | Wire protocol, capability negotiation, versioned messages and codec tests |
+| [snail-protocol](crates/snail-protocol/README.md) | Wire protocol (`v0.23`), capability negotiation, versioned messages and codec tests |
 | [snail-pairing](crates/snail-pairing/README.md) | 4-digit pairing state machine, HMAC authentication, and `0600` secret stores |
 | [snail-timing](crates/snail-timing/README.md) | Clock synchronization, mapping, frame timing, and deadline admission |
 | [snail-telemetry](crates/snail-telemetry/README.md) | Latency windows and end-to-end telemetry snapshots |
-| [snail-transport](crates/snail-transport/README.md) | Bounded TCP control and UDP realtime delivery |
+| [snail-transport](crates/snail-transport/README.md) | Bounded TCP control and UDP/wired-TCP realtime delivery |
 | [snail-runtime](crates/snail-runtime/README.md) | Tracking boundaries and rigid Quest↔PC calibration |
 | [snail-local-ipc](crates/snail-local-ipc/README.md) | Linux Unix-socket & shared-memory / DMA-BUF local IPC |
 | [snail-codec](crates/snail-codec/README.md) | Runtime-neutral nonblocking decoder contract & Annex-B framing |
-| [snail-gpu](crates/snail-gpu/README.md) | Vulkan compute resampling, SGSR, HSAA, NV12 staging, VA-API & NVENC encoders |
+| [snail-gpu](crates/snail-gpu/README.md) | Vulkan compute resampling, SGSR, HSAA, foveation, NV12 staging, VA-API & NVENC encoders |
 | [snail-hsaa](crates/snail-hsaa/README.md) | Pure-Rust Helix Snail Anti-Aliasing (HSAA) temporal upscaler & FLIP/PSNR metrics |
-| `snail-hsaa-kernel` | `no_std` per-pixel HSAA kernel shared between CPU reference and GPU shader |
+| [snail-hsaa-kernel](crates/snail-hsaa-kernel/) | `no_std` per-pixel HSAA kernel shared between CPU reference and GPU shader |
 | [snail-sleep](crates/snail-sleep/README.md) | Sleep Mode policy (dimming, VR FPS cap, target resolution, alarms) |
 | [snail-vrclient](crates/snail-vrclient/README.md) | Standalone OpenVR `vrclient.so` runtime for Steam / Proton |
-| [snail-openxr-client](crates/snail-openxr-client/README.md) | Quest-facing OpenXR / Vulkan swapchain & layer integration |
+| [snail-openxr-client](crates/snail-openxr-client/README.md) | Quest-facing OpenXR / Vulkan swapchain, passthrough, depth wireframe room, and layer integration |
 | [snail-openxr-layer](crates/snail-openxr-layer/README.md) | Explicit PC OpenXR API layer |
 | [snail-openxr-provider](crates/snail-openxr-provider/README.md) | Experimental PC OpenXR runtime provider |
 | [snail-ssw](crates/snail-ssw/README.md) | Synchronous SpaceWarp motion field, wire codec, pacing, and mesh warp |
 | [snail-audio](crates/snail-audio/README.md) | Bidirectional audio engine, jitter buffer, Pulse/PipeWire & Android AAudio |
-| [snail-body](crates/snail-body/README.md) | Dependency-free estimated FBT (3/6/8 trackers) and posture/locomotion solver |
+| [snail-body](crates/snail-body/README.md) | Dependency-free estimated FBT (3/6/8 trackers), Meta/SlimeVR/Standable helpers, and posture solver |
 | [snail-clip](crates/snail-clip/README.md) | Replay buffer ring and ISO-BMFF (`.mov`/`.mp4`) clip writer |
-| [snail-ui](crates/snail-ui/README.md) | Dependency-free deterministic CPU/GPU UI toolkit for the «Rocío» menu |
-| [snail-hub-core](crates/snail-hub-core/README.md) | Headless system checks, settings, and supervisor logic for SnailXR Server |
+| [snail-spout](crates/snail-spout/) | Pure-Rust Spout2 layout, helper/bridge channel, and game discovery shared on Linux & Windows |
+| [snail-spout-obs](crates/snail-spout-obs/README.md) | «VRChat camera (SnailXR)» OBS source staticlib reading `spout.sock` |
+| [snail-ui](crates/snail-ui/README.md) | Dependency-free deterministic CPU/GPU UI toolkit for the Quest «Arpa» menu |
+| [snail-hub-core](crates/snail-hub-core/README.md) | Headless system checks, settings, daemon, and supervisor logic for SnailXR Server |
 
 ### Integrations & labs
 
 | Package | Purpose |
 | --- | --- |
-| [obs-snailxr](integrations/obs-snailxr/README.md) | «SnailXR (VR view)» OBS Studio source plugin (`spectator.sock` DMA-BUF/SHM mirror) |
+| [obs-snailxr](integrations/obs-snailxr/README.md) | «SnailXR (VR view)» & Spout camera OBS Studio plugin (`spectator.sock` / `spout.sock`) |
 | [headset-sim](labs/headset-sim/README.md) | Headless simulated headset client (`discover`, Wi-Fi/loss/FEC/SSW) and Linux `mock-vr` |
 | [network-lab](labs/network-lab/README.md) | Isolated network transport, fragmentation, and impairment benchmarks |
 | [pcvr-lab](labs/pcvr-lab/README.md) | Layer/provider ABI checks and opt-in GPU encoder checks |
@@ -176,7 +186,8 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 | [timing-lab](labs/timing-lab/README.md) | Deterministic clock-sync and timing experiments |
 | [body-lab](labs/body-lab/README.md) | Offline estimated FBT evaluation and stability regression lab |
 | [hsaa-lab](labs/hsaa-lab/README.md) | HSAA synthetic and real-capture VA-API AV1 evaluation benchmark |
-| `openvr-abi-lab` | C++ `libopenvr_api` and headless Vulkan DMA-BUF VA-API end-to-end test suite |
+| [spout-lab](labs/spout-lab/README.md) | Spout camera sender/receiver validation lab |
+| [openvr-abi-lab](labs/openvr-abi-lab/) | C++ `libopenvr_api` and headless Vulkan DMA-BUF VA-API end-to-end test suite |
 
 ---
 
@@ -185,9 +196,12 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 Requires a current stable Rust toolchain (`rustfmt`, `clippy`). Android APK builds require the Android SDK/NDK and Gradle; Linux GPU/OpenVR checks use Vulkan and VA-API (or CUDA/NVENC) drivers.
 
 ```sh
-# Check and test all workspace crates on host
+# Check and test all root workspace crates on host
 cargo check --workspace
 cargo test --workspace
+
+# Check and test the standalone SnailXR Server desktop app
+cargo test --manifest-path apps/snailxr-hub/Cargo.toml
 
 # Run headless E2E scenarios without a headset (or --live-gpu for Vulkan/VA-API + mock-vr)
 tools/test_without_headset.sh
@@ -213,8 +227,8 @@ Optional source integrations:
 
 ## Architecture & documentation
 
-- **User guides:** [Installation (EN)](tools/dist/INSTALL.md) · [Instalación (ES)](tools/dist/INSTALL.es.md) · [Tracking & SlimeVR](docs/TRACKING.md) · [Streamers, Clips & OBS](docs/STREAMERS.md)
-- **Protocol & compatibility:** [WIRE_FORMAT.md](crates/snail-protocol/WIRE_FORMAT.md) · [COMPATIBILITY.md](crates/snail-protocol/COMPATIBILITY.md)
+- **User guides:** [Installation (EN)](tools/dist/INSTALL.md) · [Instalación (ES)](tools/dist/INSTALL.es.md) · [Tracking & FBT (EN)](docs/TRACKING.md) · [Seguimiento (ES)](docs/TRACKING.es.md) · [Streamers, Clips & OBS (EN)](docs/STREAMERS.md) · [Streamers (ES)](docs/STREAMERS.es.md)
+- **Protocol & compatibility:** [WIRE_FORMAT.md](crates/snail-protocol/WIRE_FORMAT.md) (`v0.23`) · [COMPATIBILITY.md](crates/snail-protocol/COMPATIBILITY.md)
 - **RFCs:** [docs/rfcs/](docs/rfcs/) (`RFC-0001` through `RFC-0010`)
 - **Architecture Decision Records:** [docs/decisions/](docs/decisions/) (`ADR-0001` through `ADR-0014`)
 - **Foundation specs:** [SnailXR_PROTOCOL_v0.1.md](docs/SnailXR_PROTOCOL_v0.1.md) · [SnailXR_NETWORKING_v0.1.md](docs/SnailXR_NETWORKING_v0.1.md) · [SnailXR_TIMING_v0.1.md](docs/SnailXR_TIMING_v0.1.md) · [SnailXR_LATENCY_v0.1.md](docs/SnailXR_LATENCY_v0.1.md) · [ARCHITECTURE_PROJECT_STRAWBERRY_v0.1.md](docs/ARCHITECTURE_PROJECT_STRAWBERRY_v0.1.md)

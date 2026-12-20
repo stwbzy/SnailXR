@@ -1181,6 +1181,9 @@ impl Effects<'_> {
         if let Some(request) = actions.body_request {
             self.request_body(model, request);
         }
+        if actions.meta_body_reset {
+            self.reset_meta_body();
+        }
         if let Some(request) = actions.tracking {
             self.request_tracking(model, request);
         }
@@ -1300,6 +1303,14 @@ impl Effects<'_> {
         }
         // Show the request as in flight right away.
         model.remote.settings = links.remote.snapshot();
+    }
+
+    /// Tells the headset's Meta body tracker to forget its calibration.
+    fn reset_meta_body(&self) {
+        if let Some(video) = self.links.and_then(|links| links.video.as_ref()) {
+            video.meta_body().request_reset();
+            log::info!("SnailXR menu: Meta body calibration reset");
+        }
     }
 
     /// Asks something of the PC's trackers (protocol v0.17).
@@ -2093,6 +2104,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 || actions.body_calibrate
                 || actions.body_cancel
                 || actions.body_request.is_some()
+                || actions.meta_body_reset
                 || night_changed;
             let follow_up =
                 relabel || actions.appearance_changed || external_change || actions.tab_changed;

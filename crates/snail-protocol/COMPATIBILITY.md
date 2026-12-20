@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 19 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 23 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -107,28 +107,38 @@ top of negotiation (RFC-0006):
 | `1<<20` | `TRACKING_V1` (body source, SlimeVR, proportions) | v0.17 |
 | `1<<21` | `HAND_TRACKING_V1` (`XR_EXT_hand_tracking` joints) | v0.18 |
 | `1<<22` | `USER_PRESENCE_V1` (`PoseFlags::USER_ABSENT` on head poses) | v0.19 |
+| `1<<23` | `FOVEATED_ENCODING_V1` (`StreamStart::foveation`, setting 44) | v0.20 |
+| `1<<24` | `FAST_NACK_V1` (`VideoNack`) | v0.21 |
+| `1<<25` | `WIRED_TCP_V1` (realtime datagrams over TCP via `adb reverse`) | v0.22 |
+| `1<<26` | `META_BODY_V1` (`BodyJoints`, `BodySkeleton`, Meta source, settings 45–47) | v0.23 |
 
 ## Matrix
 
-| Client \ Server | 0.5 (exact, before RFC-0006) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
-| 0.6 | 0.5 after 1 retry | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
-| 0.7 | 0.5 after 2 retries | 0.6 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 |
-| 0.8 | 0.5 after 3 retries | 0.6 | 0.7 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 |
-| 0.9 | 0.5 after 4 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 |
-| 0.10 | 0.5 after 5 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 |
-| 0.11 | 0.5 after 6 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 |
-| 0.12 | 0.5 after 7 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 |
-| 0.13 | 0.5 after 8 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 |
-| 0.14 | 0.5 after 9 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 |
-| 0.15 | 0.5 after 10 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 |
-| 0.16 | 0.5 after 11 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.16 | 0.16 | 0.16 |
-| 0.17 | 0.5 after 12 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.17 | 0.17 |
-| 0.18 | 0.5 after 13 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.18 |
-| 0.19 | 0.5 after 14 retries | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 |
+| Client \ Server | 0.5 (exact) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
+| 0.6 | 0.5 (1r) | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
+| 0.7 | 0.5 (2r) | 0.6 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 | 0.7 |
+| 0.8 | 0.5 (3r) | 0.6 | 0.7 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 |
+| 0.9 | 0.5 (4r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 |
+| 0.10 | 0.5 (5r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 |
+| 0.11 | 0.5 (6r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 | 0.11 |
+| 0.12 | 0.5 (7r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 | 0.12 |
+| 0.13 | 0.5 (8r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 |
+| 0.14 | 0.5 (9r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 | 0.14 |
+| 0.15 | 0.5 (10r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 |
+| 0.16 | 0.5 (11r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 |
+| 0.17 | 0.5 (12r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.17 | 0.17 | 0.17 | 0.17 | 0.17 | 0.17 |
+| 0.18 | 0.5 (13r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 |
+| 0.19 | 0.5 (14r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.19 | 0.19 | 0.19 | 0.19 |
+| 0.20 | 0.5 (15r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.20 | 0.20 | 0.20 |
+| 0.21 | 0.5 (16r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.21 | 0.21 |
+| 0.22 | 0.5 (17r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.22 |
+| 0.23 | 0.5 (18r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
 
-`version::tests::compatibility_matrix_v05_to_v19` checks this table. The
+`Nr` = after `N` retries against a pre-RFC-0006 exact-version `0.5` server.
+`version::tests::compatibility_matrix_v05_to_v23` checks all 361 pairs in this
+table. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
 `apps/snail-quest/src/network.rs` (exact 0.5 server, negotiating 0.6 server,
@@ -156,3 +166,21 @@ Tracking control (v0.17) needs a 0.17 session where both hellos carried
 `TRACKING_V1` (`1<<20`). Otherwise the server hides settings 38–39 and never
 sends `TrackingStatus`/`BodyProportions`; a 0.16 headset still turns the
 estimator on and off with setting 24, and physical trackers keep working.
+
+Foveated encoding (v0.20) needs a 0.20 session where both hellos carried
+`FOVEATED_ENCODING_V1` (`1<<23`). Otherwise `StreamStart` omits the 25-byte
+foveation suffix and the server hides setting 44.
+
+Fast shard NACK (v0.21) needs a 0.21 session where both hellos carried
+`FAST_NACK_V1` (`1<<24`). Otherwise the headset sends no `VideoNack` datagrams
+and relies on FEC / `KeyframeRequest` recovery.
+
+Wired TCP transport (v0.22) needs a 0.22 session where both hellos carried
+`WIRED_TCP_V1` (`1<<25`). Servers offer it only over a loopback control
+connection (e.g. `adb reverse`).
+
+Meta body tracking (v0.23) needs a 0.23 session where both hellos carried
+`META_BODY_V1` (`1<<26`). Otherwise the server omits value 4 (`Meta`) from
+setting 38 (`BODY_SOURCE`), hides settings 45–47, and codecs reject
+`BodyJoints`, `BodySkeleton`, `BodyRequest::ResetCalibration`,
+`TrackingStatus.source == 4`, and `TrackerHealth::Held` on older minors.
