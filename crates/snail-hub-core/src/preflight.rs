@@ -721,9 +721,14 @@ mod tests {
 
     #[test]
     fn firewall_green_and_red() {
-        let ufw_open = healthy()
-            .file("/etc/ufw/ufw.conf", "ENABLED=yes\n")
-            .file("/etc/ufw/user.rules", "39450 39451 39452");
+        let ufw_open = healthy().file("/etc/ufw/ufw.conf", "ENABLED=yes\n").file(
+            "/etc/ufw/user.rules",
+            "\
+-A ufw-user-input -p udp --dport 39450 -j ACCEPT
+-A ufw-user-input -p tcp --dport 39451 -j ACCEPT
+-A ufw-user-input -p udp --dport 39452 -j ACCEPT
+",
+        );
         assert_eq!(
             run(&ufw_open, &paths()).get("firewall").unwrap().status,
             Status::Ok
@@ -737,9 +742,10 @@ mod tests {
             (check.status, check.piece),
             (Status::Warn, Some(Piece::Firewall))
         );
-        let ufw_partial = healthy()
-            .file("/etc/ufw/ufw.conf", "ENABLED=yes\n")
-            .file("/etc/ufw/user.rules", "39450");
+        let ufw_partial = healthy().file("/etc/ufw/ufw.conf", "ENABLED=yes\n").file(
+            "/etc/ufw/user.rules",
+            "-A ufw-user-input -p udp --dport 39450 -j ACCEPT\n",
+        );
         assert!(run(&ufw_partial, &paths())
             .get("firewall")
             .unwrap()

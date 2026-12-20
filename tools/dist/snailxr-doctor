@@ -209,6 +209,503 @@ check_openvr() {
     fi
 }
 
+sx_fw_valid_zone() {
+    [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ ]]
+}
+
+sx_fw_default_iface() {
+    sx_have ip || return 1
+    local out iface=""
+    if out=$(ip -o route show default 2>/dev/null) && [ -n "$out" ]; then
+        iface=$(printf '%s\n' "$out" | awk '
+            $1 == "default" {
+                dev = ""; metric = 0
+                for (i = 2; i < NF; i++) {
+                    if ($i == "dev") dev = $(i + 1)
+                    else if ($i == "metric" && $(i + 1) ~ /^[0-9]+$/) metric = $(i + 1) + 0
+                }
+                if (dev != "" && (!found || metric < best_metric)) {
+                    found = 1; best_metric = metric; best_dev = dev
+                }
+            }
+            END { if (found) print best_dev }
+        ')
+    fi
+    if [ -z "$iface" ] && out=$(ip -4 route 2>/dev/null) && [ -n "$out" ]; then
+        iface=$(printf '%s\n' "$out" | awk '
+            function is_private_cidr(cidr,    parts, o, a, b, p, i) {
+                if (split(cidr, parts, "/") != 2) return 0
+                if (parts[2] !~ /^[0-9]+$/) return 0
+                p = parts[2] + 0
+                if (p < 0 || p > 32) return 0
+                if (split(parts[1], o, ".") != 4) return 0
+                for (i = 1; i <= 4; i++) {
+                    if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) return 0
+                }
+                a = o[1] + 0; b = o[2] + 0
+                if (a == 10 && p >= 8) return 1
+                if (a == 172 && b >= 16 && b <= 31 && p >= 12) return 1
+                if (a == 192 && b == 168 && p >= 16) return 1
+                return 0
+            }
+            $1 == "default" {
+                dev = ""; metric = 0
+                for (i = 2; i < NF; i++) {
+                    if ($i == "dev") dev = $(i + 1)
+                    else if ($i == "metric" && $(i + 1) ~ /^[0-9]+$/) metric = $(i + 1) + 0
+                }
+                if (dev != "" && (!found || metric < best_metric)) {
+                    found = 1; best_metric = metric; best_dev = dev
+                }
+                next
+            }
+            is_private_cidr($1) {
+                dev = ""; is_link = 0
+                for (i = 2; i < NF; i++) {
+                    if ($i == "dev") dev = $(i + 1)
+                    else if ($i == "scope" && $(i + 1) == "link") is_link = 1
+                }
+                if (is_link && dev != "" && fallback == "") fallback = dev
+            }
+            END {
+                if (found) print best_dev
+                else if (fallback != "") print fallback
+            }
+        ')
+    fi
+    [ -n "$iface" ] && printf '%s\n' "$iface"
+}
+
+sx_fw_lan_cidr() {
+    sx_have ip || return 1
+    local out cidr
+    out=$(ip -4 route 2>/dev/null) || return 1
+    cidr=$(printf '%s\n' "$out" | awk '
+        function is_private_cidr(c,    parts, o, a, b, p, i) {
+            if (split(c, parts, "/") != 2) return 0
+            if (parts[2] !~ /^[0-9]+$/) return 0
+            p = parts[2] + 0
+            if (p < 0 || p > 32) return 0
+            if (split(parts[1], o, ".") != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) return 0
+            }
+            a = o[1] + 0; b = o[2] + 0
+            if (a == 10 && p >= 8) return 1
+            if (a == 172 && b >= 16 && b <= 31 && p >= 12) return 1
+            if (a == 192 && b == 168 && p >= 16) return 1
+            return 0
+        }
+        $1 == "default" {
+            dev = ""; metric = 0
+            for (i = 2; i < NF; i++) {
+                if ($i == "dev") dev = $(i + 1)
+                else if ($i == "metric" && $(i + 1) ~ /^[0-9]+$/) metric = $(i + 1) + 0
+            }
+            if (dev != "" && (!has_def || metric < best_metric)) {
+                has_def = 1; best_metric = metric; def_dev = dev
+            }
+            next
+        }
+        is_private_cidr($1) {
+            dev = ""; is_link = 0
+            for (i = 2; i < NF; i++) {
+                if ($i == "dev") dev = $(i + 1)
+                else if ($i == "scope" && $(i + 1) == "link") is_link = 1
+            }
+            if (is_link) {
+                count++
+                net[count] = $1
+                ndev[count] = dev
+            }
+        }
+        END {
+            if (has_def) {
+                for (i = 1; i <= count; i++) {
+                    if (ndev[i] == def_dev) { print net[i]; exit }
+                }
+            }
+            if (count > 0) print net[1]
+        }
+    ')
+    if [[ $cidr =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+        printf '%s\n' "$cidr"
+        return 0
+    fi
+    return 1
+}
+
+sx_fw_firewalld_zone() {
+    local iface active zone=""
+    iface=$(sx_fw_default_iface || true)
+    if [ -n "$iface" ] && active=$(firewall-cmd --get-active-zones 2>/dev/null); then
+        zone=$(printf '%s\n' "$active" | awk -v target="$iface" '
+            {
+                line = $0
+                sub(/\r$/, "", line)
+                if (line ~ /^[[:space:]]*$/) next
+                if (line !~ /^[[:space:]]/) {
+                    split(line, a, /[[:space:]]+/)
+                    cur = a[1]
+                    next
+                }
+                sub(/^[[:space:]]+/, "", line)
+                if (line ~ /^interfaces:/) {
+                    sub(/^interfaces:[[:space:]]*/, "", line)
+                    n = split(line, ifs, /[[:space:]]+/)
+                    for (i = 1; i <= n; i++) {
+                        if (ifs[i] == target && cur != "") {
+                            print cur
+                            exit
+                        }
+                    }
+                }
+            }
+        ')
+        if sx_fw_valid_zone "$zone"; then
+            printf '%s\n' "$zone"
+            return 0
+        fi
+    fi
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null | head -n 1 || true)
+    zone=${zone%$'\r'}
+    zone=${zone#"${zone%%[![:space:]]*}"}
+    zone=${zone%"${zone##*[![:space:]]}"}
+    if sx_fw_valid_zone "$zone"; then
+        printf '%s\n' "$zone"
+        return 0
+    fi
+    return 1
+}
+
+sx_fw_firewalld_missing() {
+    awk '
+        function trim(s) {
+            sub(/\r$/, "", s)
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        function strip_quotes(s) {
+            if (length(s) >= 2) {
+                if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+                    (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+                    return substr(s, 2, length(s) - 2)
+                }
+            }
+            return s
+        }
+        function parse_range(spec, sep, out,    idx, a, b) {
+            idx = index(spec, sep)
+            if (idx > 0) {
+                a = substr(spec, 1, idx - 1)
+                b = substr(spec, idx + 1)
+                if (a !~ /^[0-9]+$/ || b !~ /^[0-9]+$/) return 0
+                out[1] = a + 0; out[2] = b + 0
+            } else {
+                if (spec !~ /^[0-9]+$/) return 0
+                out[1] = spec + 0; out[2] = spec + 0
+            }
+            if (out[1] < 1 || out[2] > 65535 || out[1] > out[2]) return 0
+            return 1
+        }
+        function mark_open(spec, proto,    r, pr, i) {
+            if (!parse_range(spec, "-", r)) return
+            pr = tolower(proto)
+            for (i = 1; i <= 3; i++) {
+                if (pr == req_proto[i] && r[1] <= req_port[i] && req_port[i] <= r[2]) {
+                    open[i] = 1
+                }
+            }
+        }
+        function parse_ports(text,    n, i, tok, p) {
+            n = split(text, tok, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                if (split(tok[i], p, "/") == 2) {
+                    mark_open(p[1], p[2])
+                }
+            }
+        }
+        function tokenize(line, tok,    len, i, ch, q, esc, cur, in_tok, cnt) {
+            len = length(line); q = ""; esc = 0; cur = ""; in_tok = 0; cnt = 0
+            for (i = 1; i <= len; i++) {
+                ch = substr(line, i, 1)
+                if (esc) {
+                    cur = cur ch; esc = 0; in_tok = 1; continue
+                }
+                if (q != "") {
+                    if (ch == "\\" && q == "\"") { esc = 1 }
+                    else if (ch == q) { q = ""; cur = cur ch }
+                    else { cur = cur ch }
+                    in_tok = 1; continue
+                }
+                if (ch == "\"" || ch == "\047") {
+                    q = ch; cur = cur ch; in_tok = 1
+                } else if (ch ~ /[[:space:]]/) {
+                    if (in_tok) { tok[++cnt] = cur; cur = ""; in_tok = 0 }
+                } else {
+                    cur = cur ch; in_tok = 1
+                }
+            }
+            if (in_tok) tok[++cnt] = cur
+            return cnt
+        }
+        function parse_rich(line,    tok, n, i, j, eq, k, v, pv, prv) {
+            n = tokenize(line, tok)
+            if (n < 2 || tok[1] != "rule") return
+            if (tok[n] != "accept") return
+            i = 2
+            while (i <= n) {
+                if (tok[i] == "port") {
+                    pv = ""; prv = ""
+                    j = i + 1
+                    while (j <= n) {
+                        eq = index(tok[j], "=")
+                        if (eq == 0) break
+                        k = substr(tok[j], 1, eq - 1)
+                        v = strip_quotes(substr(tok[j], eq + 1))
+                        if (k == "port") pv = v
+                        else if (k == "protocol") prv = v
+                        j++
+                    }
+                    if (pv != "" && prv != "") mark_open(pv, prv)
+                    i = j
+                    continue
+                }
+                i++
+            }
+        }
+        BEGIN {
+            req_port[1] = 39450; req_proto[1] = "udp"
+            req_port[2] = 39451; req_proto[2] = "tcp"
+            req_port[3] = 39452; req_proto[3] = "udp"
+            section = "none"
+        }
+        {
+            line = trim($0)
+            if (line == "" || substr(line, 1, 1) == "#") next
+            if (line ~ /^ports:/) {
+                section = "ports"
+                sub(/^ports:[[:space:]]*/, "", line)
+                parse_ports(line)
+            } else if (line ~ /^rich rules:/) {
+                section = "rich"
+                sub(/^rich rules:[[:space:]]*/, "", line)
+                if (line != "") parse_rich(line)
+            } else if (line !~ /^rule[[:space:]]/ && line ~ /^[a-z0-9][a-z0-9 -]*:/) {
+                section = "other"
+            } else if (section == "ports") {
+                parse_ports(line)
+            } else if (section == "rich") {
+                parse_rich(line)
+            }
+        }
+        END {
+            miss = ""
+            for (i = 1; i <= 3; i++) {
+                if (!open[i]) {
+                    miss = (miss == "" ? "" : miss " ") req_port[i] "/" req_proto[i]
+                }
+            }
+            if (miss != "") {
+                print miss
+                exit 1
+            }
+        }
+    '
+}
+
+sx_fw_ufw_rules_missing() {
+    awk '
+        function trim(s) {
+            sub(/\r$/, "", s)
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        function tokenize(line, tok,    len, i, ch, q, esc, cur, in_tok, cnt) {
+            len = length(line); q = ""; esc = 0; cur = ""; in_tok = 0; cnt = 0
+            for (i = 1; i <= len; i++) {
+                ch = substr(line, i, 1)
+                if (esc) {
+                    cur = cur ch; esc = 0; in_tok = 1; continue
+                }
+                if (q != "") {
+                    if (ch == "\\" && q == "\"") { esc = 1 }
+                    else if (ch == q) { q = ""; cur = cur ch }
+                    else { cur = cur ch }
+                    in_tok = 1; continue
+                }
+                if (ch == "\"" || ch == "\047") {
+                    q = ch; cur = cur ch; in_tok = 1
+                } else if (ch ~ /[[:space:]]/) {
+                    if (in_tok) { tok[++cnt] = cur; cur = ""; in_tok = 0 }
+                } else {
+                    cur = cur ch; in_tok = 1
+                }
+            }
+            if (in_tok) tok[++cnt] = cur
+            return cnt
+        }
+        function parse_range(spec, sep, out,    idx, a, b) {
+            idx = index(spec, sep)
+            if (idx > 0) {
+                a = substr(spec, 1, idx - 1)
+                b = substr(spec, idx + 1)
+                if (a !~ /^[0-9]+$/ || b !~ /^[0-9]+$/) return 0
+                out[1] = a + 0; out[2] = b + 0
+            } else {
+                if (spec !~ /^[0-9]+$/) return 0
+                out[1] = spec + 0; out[2] = spec + 0
+            }
+            if (out[1] < 1 || out[2] > 65535 || out[1] > out[2]) return 0
+            return 1
+        }
+        function mark_open(spec, proto,    r, pr, i) {
+            if (!parse_range(spec, ":", r)) return
+            pr = tolower(proto)
+            for (i = 1; i <= 3; i++) {
+                if (pr == req_proto[i] && r[1] <= req_port[i] && req_port[i] <= r[2]) {
+                    open[i] = 1
+                }
+            }
+        }
+        BEGIN {
+            req_port[1] = 39450; req_proto[1] = "udp"
+            req_port[2] = 39451; req_proto[2] = "tcp"
+            req_port[3] = 39452; req_proto[3] = "udp"
+        }
+        {
+            line = trim($0)
+            if (line == "" || substr(line, 1, 1) == "#") next
+            n = tokenize(line, tok)
+            if (n < 4 || tok[1] != "-A" || tok[2] != "ufw-user-input") next
+            proto = ""; dports = ""; target = ""; bad_proto = 0; bad_dport = 0; neg = 0
+            i = 3
+            while (i <= n) {
+                t = tok[i]
+                if (t == "!") { neg = 1; i++; continue }
+                if ((t == "-p" || t == "--protocol") && i + 1 <= n) {
+                    if (neg) bad_proto = 1; else proto = tolower(tok[i + 1])
+                    i += 2; neg = 0; continue
+                }
+                if ((t == "--dport" || t == "--destination-port" || t == "--dports" || t == "--destination-ports") && i + 1 <= n) {
+                    if (neg) bad_dport = 1; else dports = tok[i + 1]
+                    i += 2; neg = 0; continue
+                }
+                if ((t == "-j" || t == "--jump") && i + 1 <= n) {
+                    if (!neg) target = tok[i + 1]
+                    i += 2; neg = 0; continue
+                }
+                if (index(t, "--protocol=") == 1) {
+                    if (neg) bad_proto = 1; else proto = tolower(substr(t, 12))
+                } else if (index(t, "--dport=") == 1) {
+                    if (neg) bad_dport = 1; else dports = substr(t, 9)
+                } else if (index(t, "--destination-port=") == 1) {
+                    if (neg) bad_dport = 1; else dports = substr(t, 20)
+                } else if (index(t, "--dports=") == 1) {
+                    if (neg) bad_dport = 1; else dports = substr(t, 10)
+                } else if (index(t, "--destination-ports=") == 1) {
+                    if (neg) bad_dport = 1; else dports = substr(t, 21)
+                } else if (index(t, "--jump=") == 1) {
+                    if (!neg) target = substr(t, 8)
+                }
+                neg = 0; i++
+            }
+            if (bad_proto || bad_dport || target != "ACCEPT" || proto == "" || dports == "") next
+            m = split(dports, list, ",")
+            for (k = 1; k <= m; k++) mark_open(list[k], proto)
+        }
+        END {
+            miss = ""
+            for (i = 1; i <= 3; i++) {
+                if (!open[i]) {
+                    miss = (miss == "" ? "" : miss " ") req_port[i] "/" req_proto[i]
+                }
+            }
+            if (miss != "") {
+                print miss
+                exit 1
+            }
+        }
+    '
+}
+
+sx_fw_ufw_status_missing() {
+    awk '
+        function trim(s) {
+            sub(/\r$/, "", s)
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        function parse_range(spec, sep, out,    idx, a, b) {
+            idx = index(spec, sep)
+            if (idx > 0) {
+                a = substr(spec, 1, idx - 1)
+                b = substr(spec, idx + 1)
+                if (a !~ /^[0-9]+$/ || b !~ /^[0-9]+$/) return 0
+                out[1] = a + 0; out[2] = b + 0
+            } else {
+                if (spec !~ /^[0-9]+$/) return 0
+                out[1] = spec + 0; out[2] = spec + 0
+            }
+            if (out[1] < 1 || out[2] > 65535 || out[1] > out[2]) return 0
+            return 1
+        }
+        function mark_open(spec, proto,    r, pr, i) {
+            if (!parse_range(spec, ":", r)) return
+            pr = tolower(proto)
+            for (i = 1; i <= 3; i++) {
+                if ((pr == "" || pr == req_proto[i]) && r[1] <= req_port[i] && req_port[i] <= r[2]) {
+                    open[i] = 1
+                }
+            }
+        }
+        BEGIN {
+            req_port[1] = 39450; req_proto[1] = "udp"
+            req_port[2] = 39451; req_proto[2] = "tcp"
+            req_port[3] = 39452; req_proto[3] = "udp"
+            in_rules = 0
+        }
+        {
+            line = trim($0)
+            if (line == "" || substr(line, 1, 1) == "#") next
+            if (line ~ /^--[[:space:]]+--/) { in_rules = 1; next }
+            if (!in_rules) next
+            n = split(line, tok, /[[:space:]]+/)
+            if (n < 2) next
+            if (tok[2] == "(v6)") next
+            if (tok[2] != "ALLOW") next
+            if (n >= 3 && (tok[3] == "OUT" || tok[3] == "FWD")) next
+            to = tok[1]
+            slash = index(to, "/")
+            if (slash > 0) {
+                ports = substr(to, 1, slash - 1)
+                proto = tolower(substr(to, slash + 1))
+                if (proto != "udp" && proto != "tcp") next
+            } else {
+                ports = to
+                proto = ""
+            }
+            m = split(ports, list, ",")
+            for (k = 1; k <= m; k++) mark_open(list[k], proto)
+        }
+        END {
+            miss = ""
+            for (i = 1; i <= 3; i++) {
+                if (!open[i]) {
+                    miss = (miss == "" ? "" : miss " ") req_port[i] "/" req_proto[i]
+                }
+            }
+            if (miss != "") {
+                print miss
+                exit 1
+            }
+        }
+    '
+}
+
 check_network() {
     section "Network"
     note "SnailXR uses UDP 39450 (discovery), TCP 39451 (control) and UDP 39452 (video)"
@@ -233,32 +730,70 @@ check_network() {
         fi
     fi
 
-    local firewall=0 ports
+    local firewall=0 lan_cidr lan_hint missing listing zone zone_arg zone_label ufw_out spec port proto
+    lan_cidr=$(sx_fw_lan_cidr || true)
+    lan_hint=${lan_cidr:-"<your LAN, e.g. 192.168.1.0/24>"}
     if [ -r "$SX_SYSCONF/ufw/ufw.conf" ] && grep -qi '^ENABLED=yes' "$SX_SYSCONF/ufw/ufw.conf"; then
         firewall=1
-        if [ -r "$SX_SYSCONF/ufw/user.rules" ] &&
-            grep -q 39450 "$SX_SYSCONF/ufw/user.rules" &&
-            grep -q 39451 "$SX_SYSCONF/ufw/user.rules" &&
-            grep -q 39452 "$SX_SYSCONF/ufw/user.rules"; then
-            ok "ufw is enabled and has rules mentioning the three ports"
+        if [ -r "$SX_SYSCONF/ufw/user.rules" ]; then
+            if missing=$(sx_fw_ufw_rules_missing <"$SX_SYSCONF/ufw/user.rules"); then
+                ok "ufw is enabled and allows the three ports"
+            else
+                warn "ufw is enabled and does not allow: $missing"
+                for spec in $missing; do
+                    port=${spec%/*}
+                    proto=${spec#*/}
+                    fix "sudo ufw allow from $lan_hint to any port $port proto $proto"
+                done
+            fi
+        elif sx_have ufw && ufw_out=$(ufw status 2>/dev/null) &&
+            printf '%s\n' "$ufw_out" | grep -qi '^Status: active'; then
+            if missing=$(printf '%s\n' "$ufw_out" | sx_fw_ufw_status_missing); then
+                ok "ufw is enabled and allows the three ports"
+            else
+                warn "ufw is enabled and does not allow: $missing"
+                for spec in $missing; do
+                    port=${spec%/*}
+                    proto=${spec#*/}
+                    fix "sudo ufw allow from $lan_hint to any port $port proto $proto"
+                done
+            fi
         else
             warn "ufw is enabled; cannot confirm that the ports are open (check: sudo ufw status)"
-            fix "sudo ufw allow from <your LAN, e.g. 192.168.0.0/24> to any port 39450,39452 proto udp"
-            fix "sudo ufw allow from <your LAN> to any port 39451 proto tcp"
+            fix "sudo ufw allow from $lan_hint to any port 39450,39452 proto udp"
+            fix "sudo ufw allow from $lan_hint to any port 39451 proto tcp"
         fi
     fi
     if sx_have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
         firewall=1
-        if ports=$(firewall-cmd --list-ports 2>/dev/null); then
-            if [[ $ports == *39450/udp* && $ports == *39451/tcp* && $ports == *39452/udp* ]]; then
-                ok "firewalld allows the three ports in the default zone"
+        zone=$(sx_fw_firewalld_zone || true)
+        if [ -n "$zone" ]; then
+            zone_arg=" --zone=$zone"
+            zone_label="zone '$zone'"
+            listing=$(firewall-cmd --list-all "--zone=$zone" 2>/dev/null || true)
+        else
+            zone_arg=""
+            zone_label="the default zone"
+            listing=$(firewall-cmd --list-all 2>/dev/null || true)
+        fi
+        if [ -n "$listing" ]; then
+            if missing=$(printf '%s\n' "$listing" | sx_fw_firewalld_missing); then
+                ok "firewalld allows the three ports in $zone_label"
             else
-                warn "firewalld is running and the default zone does not list all three ports"
-                fix "sudo firewall-cmd --permanent --add-port=39450/udp --add-port=39451/tcp --add-port=39452/udp && sudo firewall-cmd --reload"
+                warn "firewalld is running and $zone_label does not allow: $missing"
+                if [ -z "$lan_cidr" ]; then
+                    fix "connect to your LAN (or apply SnailXR Server's LAN-scoped firewall script) and run:"
+                fi
+                for spec in $missing; do
+                    port=${spec%/*}
+                    proto=${spec#*/}
+                    fix "sudo firewall-cmd --permanent${zone_arg} --add-rich-rule='rule family=\"ipv4\" source address=\"$lan_hint\" port port=\"$port\" protocol=\"$proto\" accept'"
+                done
+                fix "sudo firewall-cmd --reload"
             fi
         else
             warn "firewalld is running; its rules cannot be read without privileges"
-            fix "check: sudo firewall-cmd --list-all"
+            fix "check: sudo firewall-cmd --list-all${zone_arg}"
         fi
     fi
     if [ "$firewall" -eq 0 ]; then

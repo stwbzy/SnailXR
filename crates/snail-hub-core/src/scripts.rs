@@ -35,6 +35,8 @@ pub struct Inputs<'a> {
     pub firewalls: Vec<FirewallKind>,
     /// The network the firewall rules are limited to.
     pub lan: Option<Ipv4Cidr>,
+    /// Active firewalld zone to target when generating `firewall-cmd` commands.
+    pub firewalld_zone: Option<String>,
     /// SHA-256 of the staged helper (see [`stage_capture`]).
     pub helper_sha256: Option<String>,
 }
@@ -102,14 +104,23 @@ fn firewall_piece(out: &mut String, inputs: &Inputs<'_>) -> Result<(), ScriptErr
     }
     let lan = inputs.lan.as_ref().ok_or(ScriptError::LanRequired)?;
     for kind in &inputs.firewalls {
+        let zone_label = match kind {
+            FirewallKind::Firewalld => inputs
+                .firewalld_zone
+                .as_deref()
+                .filter(|z| firewall::is_valid_zone_name(z))
+                .map(|z| format!(", zone {z}"))
+                .unwrap_or_default(),
+            FirewallKind::Ufw => String::new(),
+        };
         section(
             out,
             &format!(
-                "Firewall ({}): ports 39450/udp, 39451/tcp, 39452/udp, only from {lan}",
+                "Firewall ({}{zone_label}): ports 39450/udp, 39451/tcp, 39452/udp, only from {lan}",
                 kind.name()
             ),
         );
-        for command in firewall::commands(*kind, lan) {
+        for command in firewall::commands_in_zone(*kind, lan, inputs.firewalld_zone.as_deref()) {
             out.push_str(&command);
             out.push('\n');
         }
@@ -211,10 +222,17 @@ pub fn prepare(
     } else {
         None
     };
+    let firewalls = firewall::detect(system, paths);
+    let firewalld_zone = if firewalls.contains(&FirewallKind::Firewalld) {
+        firewall::active_zone(system)
+    } else {
+        None
+    };
     let inputs = Inputs {
         paths,
-        firewalls: firewall::detect(system, paths),
+        firewalls,
         lan: lan.or_else(|| preflight::detect_lan(system).map(|l| l.network)),
+        firewalld_zone,
         helper_sha256,
     };
     let script = build(selection, &inputs).map_err(|e| e.to_string())?;
