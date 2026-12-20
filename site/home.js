@@ -57,7 +57,7 @@ function measure() {
   vh = view.clientHeight;
   pace = parseFloat(getComputedStyle(stage).getPropertyValue("--pace")) || 1;
   const tall = vh > vw;
-  width = tall ? Math.min(vw * 1.04, vh * 0.72) : Math.min(vw * 0.74, vh * 0.84, 1240);
+  width = tall ? Math.min(vw * 0.98, vh * 0.6) : Math.min(vw * 0.58, vh * 0.66, 1040);
   stage.style.setProperty("--w", `${width}px`);
   // Scale at which the glass, corners and nose included, covers the window.
   full = Math.max(vw / (width * 0.62), vh / (width * ASPECT * 0.4));
@@ -108,7 +108,9 @@ function frame() {
   const worn = off > 0 ? 1 - off : on;
   const grow = smooth(worn);
   const s = calm ? 1 : Math.exp(Math.log(full) * grow);
-  const rest = vh > vw ? 0.3 : 0.37;
+  // Where the glass rests: between the name and the buttons on the first
+  // screen, and above "Good morning" on the last.
+  const rest = off > 0 ? (vh > vw ? 0.34 : 0.38) : vh > vw ? 0.46 : 0.5;
   const cx = vw / 2;
   const cy = vh * mix(rest, 0.5, calm ? 0 : grow);
   const w = width * s;
@@ -363,3 +365,88 @@ stage.classList.add("ready");
 document.fonts?.ready.then(measure);
 setTimeout(wink, 900);
 setTimeout(wink, 2600);
+
+/* ── Highlights gallery ────────────────────────────────────────────────── */
+
+const gallery = document.querySelector("[data-gallery]");
+if (gallery) {
+  const track = gallery.querySelector("[data-track]");
+  const slides = [...track.children];
+  const status = gallery.querySelector("[data-status]");
+  const dotsBox = gallery.querySelector("[data-dots]");
+  const prev = gallery.querySelector('[data-direction="previous"]');
+  const next = gallery.querySelector('[data-direction="next"]');
+  const dots = slides.map((slide, i) => {
+    const dot = document.createElement("button");
+    dot.type = "button";
+    dot.className = "dot";
+    dot.setAttribute("aria-label", slide.dataset.markerName);
+    dot.addEventListener("click", () => go(i));
+    dotsBox.append(dot);
+    return dot;
+  });
+
+  let pending = null;
+  let settled = -1;
+  let shown = -1;
+  let framed = false;
+
+  const centre = (slide) => slide.offsetLeft + slide.offsetWidth / 2 - track.clientWidth / 2;
+  const nearest = () => {
+    let best = 0;
+    slides.forEach((slide, i) => {
+      if (Math.abs(centre(slide) - track.scrollLeft) < Math.abs(centre(slides[best]) - track.scrollLeft)) best = i;
+    });
+    return best;
+  };
+  const mark = (i) => {
+    if (i === shown) return;
+    shown = i;
+    dots.forEach((dot, k) => dot.setAttribute("aria-current", String(k === i)));
+  };
+  function go(i) {
+    const target = Math.max(0, Math.min(slides.length - 1, i));
+    pending = target;
+    mark(target);
+    track.scrollTo({ left: centre(slides[target]), behavior: reduced.matches ? "instant" : "smooth" });
+  }
+  const settle = (quiet) => {
+    pending = null;
+    const i = nearest();
+    mark(i);
+    const atStart = i === 0;
+    const atEnd = i === slides.length - 1;
+    // A disabled button loses focus, so hand it to the other one.
+    if (atStart && document.activeElement === prev) next.focus();
+    if (atEnd && document.activeElement === next) prev.focus();
+    prev.disabled = atStart;
+    next.disabled = atEnd;
+    if (!quiet && i !== settled) status.textContent = `${slides[i].dataset.markerName}, ${i + 1} of ${slides.length}`;
+    settled = i;
+  };
+
+  prev.addEventListener("click", () => go((pending ?? nearest()) - 1));
+  next.addEventListener("click", () => go((pending ?? nearest()) + 1));
+  track.addEventListener(
+    "scroll",
+    () => {
+      if (pending !== null || framed) return;
+      framed = true;
+      requestAnimationFrame(() => {
+        framed = false;
+        mark(nearest());
+      });
+    },
+    { passive: true },
+  );
+  if ("onscrollend" in window) {
+    track.addEventListener("scrollend", () => settle(false));
+  } else {
+    let timer;
+    track.addEventListener("scroll", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => settle(false), 120);
+    }, { passive: true });
+  }
+  settle(true);
+}
