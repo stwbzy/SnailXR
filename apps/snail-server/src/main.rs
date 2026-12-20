@@ -1872,6 +1872,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         .iter()
                         .map(|source| snail_server::printable_name(&source.name))
                         .collect(),
+                    capture_method: link.capture_method().as_str(),
                 });
             }
         }
@@ -2096,10 +2097,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     let dropped_frames = rep
                         .dropped_admission_late
                         .saturating_add(rep.stale_eye_pairs_dropped)
-                        .saturating_add(
-                            rep.link_feedback
-                                .map_or(0, |fb| u64::from(fb.dropped_frames)),
-                        )
+                        .saturating_add(rep.link_feedback.map_or(0, |fb| fb.dropped_frames))
                         .saturating_add(rep.e2e_latency.presentation_late_drops.unwrap_or(0));
                     Ok(events.status_line(&snail_server::StreamStatus {
                         codec: codec_label(active.codec).to_owned(),
@@ -2123,6 +2121,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         dropped_frames,
                         battery_pct: rep.e2e_latency.headset_battery_percent,
                         battery_charging: rep.e2e_latency.headset_battery_charging,
+                        capture_method: desktop_link
+                            .as_deref()
+                            .map_or("none", |link| link.capture_method().as_str()),
                     }))
                 }
                 ControlCommand::Status => {

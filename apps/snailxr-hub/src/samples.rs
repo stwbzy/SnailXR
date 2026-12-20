@@ -5,7 +5,7 @@ use snail_hub_core::daemon::{
 };
 use snail_hub_core::preflight::{Check, Piece, Report, Status};
 use snail_hub_core::scripts::{AdminScript, Prepared};
-use snail_hub_core::server_link::{Apply, Setting, Settings, VideoInfo};
+use snail_hub_core::server_link::{Apply, CaptureMethod, Setting, Settings, VideoInfo};
 
 /// A daemon whose server is in `state`, and nothing else known.
 pub fn status(state: &str) -> DaemonStatus {
@@ -48,6 +48,7 @@ pub fn waiting() -> DaemonStatus {
             active: true,
             output: Some("DP-1".into()),
             outputs: vec!["DP-1".into(), "HDMI-A-1".into()],
+            capture_method: Some(CaptureMethod::Kms),
         }),
         video: Some(video(false, 0.0, 0.0)),
         ..status("running")
@@ -75,6 +76,7 @@ fn video(game: bool, game_fps: f64, ssw_fps: f64) -> VideoInfo {
         dropped_frames: 0,
         battery_pct: game.then_some(84),
         battery_charging: game.then_some(true),
+        capture_method: Some(CaptureMethod::Kms),
     }
 }
 

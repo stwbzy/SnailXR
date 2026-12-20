@@ -67,11 +67,13 @@ pub enum Event {
         attempts_left: Option<u8>,
         retry_after_s: Option<u16>,
     },
-    /// The monitors the capture helper offers and the one being shown.
+    /// The monitors the capture helper (or portal fallback) offers and the one being shown.
     Desktop {
         active: bool,
         output: Option<String>,
         outputs: Vec<String>,
+        /// Active capture backend: `"kms"`, `"portal_pipewire"`, or `"none"`.
+        capture_method: &'static str,
     },
     /// Something the user may want to fix; `code` is stable, `text` is for people.
     Warning { code: &'static str, text: String },
@@ -151,14 +153,20 @@ impl Event {
                 active,
                 output,
                 outputs,
+                capture_method,
             } => format!(
-                "\"active\":{active},\"output\":{},\"outputs\":[{}]",
+                "\"active\":{active},\"output\":{},\"outputs\":[{}],\"capture_method\":{}",
                 json_opt(output.as_deref()),
                 outputs
                     .iter()
                     .map(|name| json_str(name))
                     .collect::<Vec<_>>()
-                    .join(",")
+                    .join(","),
+                json_str(if capture_method.is_empty() {
+                    "none"
+                } else {
+                    capture_method
+                })
             ),
             Self::Warning { code, text } => {
                 format!("\"code\":{},\"text\":{}", json_str(code), json_str(text))
@@ -233,6 +241,8 @@ pub struct StreamStatus {
     pub battery_pct: Option<u8>,
     /// Headset battery charging state, if reported.
     pub battery_charging: Option<bool>,
+    /// Active desktop capture backend (`"kms"`, `"portal_pipewire"`, or `"none"`).
+    pub capture_method: &'static str,
 }
 
 /// What a reader that arrives late has to be told.
@@ -411,8 +421,13 @@ impl Events {
             |value: Option<u8>| value.map_or_else(|| "null".to_owned(), |v| v.min(100).to_string());
         let opt_bool =
             |value: Option<bool>| value.map_or_else(|| "null".to_owned(), |b| b.to_string());
+        let capture_method = if stream.capture_method.is_empty() {
+            "none"
+        } else {
+            stream.capture_method
+        };
         format!(
-            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{}}}}}",
+            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
             std::process::id(),
             self.inner.started.elapsed().as_secs(),
             object(&state.sticky.ready),
@@ -438,6 +453,7 @@ impl Events {
             stream.dropped_frames,
             opt_u8(stream.battery_pct),
             opt_bool(stream.battery_charging),
+            json_str(capture_method),
         )
     }
 
@@ -670,19 +686,31 @@ mod tests {
             Event::Desktop {
                 active: true,
                 output: Some("DP-1".into()),
-                outputs: vec!["DP-1".into(), "HDMI-A-1".into()]
+                outputs: vec!["DP-1".into(), "HDMI-A-1".into()],
+                capture_method: "kms",
             }
             .to_line(),
-            r#"{"event":"desktop","active":true,"output":"DP-1","outputs":["DP-1","HDMI-A-1"]}"#
+            r#"{"event":"desktop","active":true,"output":"DP-1","outputs":["DP-1","HDMI-A-1"],"capture_method":"kms"}"#
         );
         assert_eq!(
             Event::Desktop {
                 active: false,
                 output: None,
-                outputs: vec![]
+                outputs: vec![],
+                capture_method: "none",
             }
             .to_line(),
-            r#"{"event":"desktop","active":false,"output":null,"outputs":[]}"#
+            r#"{"event":"desktop","active":false,"output":null,"outputs":[],"capture_method":"none"}"#
+        );
+        assert_eq!(
+            Event::Desktop {
+                active: true,
+                output: Some("PipeWire-42".into()),
+                outputs: vec!["PipeWire-42".into()],
+                capture_method: "portal_pipewire",
+            }
+            .to_line(),
+            r#"{"event":"desktop","active":true,"output":"PipeWire-42","outputs":["PipeWire-42"],"capture_method":"portal_pipewire"}"#
         );
         assert_eq!(
             Event::Warning {
@@ -710,6 +738,7 @@ mod tests {
             active: true,
             output: Some("DP-1".into()),
             outputs: vec!["DP-1".into()],
+            capture_method: "kms",
         });
         events.emit(Event::Warning {
             code: "x",
@@ -833,6 +862,7 @@ mod tests {
             dropped_frames: 2,
             battery_pct: Some(84),
             battery_charging: Some(true),
+            capture_method: "portal_pipewire",
         };
         let empty = events.status_line(&stream);
         assert!(
@@ -855,8 +885,14 @@ mod tests {
             "{line}"
         );
         assert!(line.contains(r#""headset":{"name":"Quest"}"#), "{line}");
-        assert!(line.contains(r#""stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":64.2,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":2,"battery_pct":84,"battery_charging":true}"#), "{line}");
+        assert!(line.contains(r#""stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":64.2,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":2,"battery_pct":84,"battery_charging":true,"capture_method":"portal_pipewire"}"#), "{line}");
         assert!(!line.contains("9876") && !line.contains('\n'), "{line}");
+        // Default StreamStatus serializes capture_method as "none".
+        let default_line = events.status_line(&StreamStatus::default());
+        assert!(
+            default_line.contains(r#""capture_method":"none""#),
+            "{default_line}"
+        );
     }
 
     #[test]

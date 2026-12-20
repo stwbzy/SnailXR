@@ -42,7 +42,7 @@ use crate::json::{quote, quote_opt, Value};
 use crate::logfile::RotatingLog;
 use crate::paths::Paths;
 use crate::preflight;
-use crate::server_link::{self, Settings, VideoInfo};
+use crate::server_link::{self, CaptureMethod, Settings, VideoInfo};
 use crate::signal;
 use crate::store::HubConfig;
 use crate::supervisor::{
@@ -110,7 +110,7 @@ pub struct PairingOutcome {
     pub retry_after_s: Option<u64>,
 }
 
-/// The monitors the capture helper offers.
+/// The monitors the capture helper (or portal fallback) offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopInfo {
     /// A monitor is being captured.
@@ -119,6 +119,8 @@ pub struct DesktopInfo {
     pub output: Option<String>,
     /// Every monitor on offer.
     pub outputs: Vec<String>,
+    /// Active desktop capture backend (`kms`, `portal_pipewire`, `none`), if reported.
+    pub capture_method: Option<CaptureMethod>,
 }
 
 /// Something the user may want to fix.
@@ -209,6 +211,9 @@ impl Live {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    capture_method: event
+                        .str_at("capture_method")
+                        .and_then(CaptureMethod::from_wire),
                 });
             }
             Some("warning") => {
@@ -325,14 +330,15 @@ impl DaemonStatus {
             || "null".to_owned(),
             |d| {
                 format!(
-                    "{{\"active\":{},\"output\":{},\"outputs\":[{}]}}",
+                    "{{\"active\":{},\"output\":{},\"outputs\":[{}],\"capture_method\":{}}}",
                     d.active,
                     quote_opt(d.output.as_deref()),
                     d.outputs
                         .iter()
                         .map(|o| quote(o))
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(","),
+                    quote_opt(d.capture_method.map(CaptureMethod::as_str)),
                 )
             },
         );
@@ -426,6 +432,9 @@ impl DaemonStatus {
                             .collect()
                     })
                     .unwrap_or_default(),
+                capture_method: d
+                    .str_at("capture_method")
+                    .and_then(CaptureMethod::from_wire),
             }),
             video: object("video").and_then(VideoInfo::from_status),
             usb: object("usb").and_then(UsbInfo::from_json),
@@ -474,8 +483,13 @@ impl DaemonStatus {
             out += &format!("\nusb: {}", usb.summary());
         }
         if let Some(desktop) = &self.desktop {
+            let method = desktop
+                .capture_method
+                .or_else(|| self.video.as_ref().and_then(|v| v.capture_method))
+                .map(|m| format!(" ({})", m.as_str()))
+                .unwrap_or_default();
             out += &format!(
-                "\ndesktop: {} of {}",
+                "\ndesktop: {} of {}{method}",
                 desktop.output.as_deref().unwrap_or("none"),
                 desktop.outputs.join(", ")
             );
@@ -1450,6 +1464,7 @@ mod tests {
                 active: false,
                 output: None,
                 outputs: vec!["DP-1".into()],
+                capture_method: Some(CaptureMethod::Kms),
             }),
             video: Some(VideoInfo {
                 codec: "hevc".into(),
@@ -1471,6 +1486,7 @@ mod tests {
                 dropped_frames: 1,
                 battery_pct: Some(84),
                 battery_charging: Some(true),
+                capture_method: Some(CaptureMethod::Kms),
             }),
             usb: Some(UsbInfo {
                 state: crate::usb::UsbState::Ready,

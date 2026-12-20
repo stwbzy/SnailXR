@@ -102,9 +102,14 @@ Each one is off unless you ask for it. The installer prints the exact commands b
 with `sudo`. You can add them later by running `~/.local/share/snailxr/current/install.sh` with the
 flag.
 
-- `--with-capture`: see your PC monitor inside VR. Installs a small helper in
-  `/usr/local/libexec/snailxr/` with the `cap_sys_admin` capability (a broad capability; the helper
-  only reads screen buffers and only accepts programs of your own user).
+- `--with-capture`: optional zero-overhead DRM/KMS monitor capture in VR. Installs a small helper
+  in `/usr/local/libexec/snailxr/` with the `cap_sys_admin` capability (a broad capability; the
+  helper only reads screen buffers and only accepts programs of your own user). On multi-user
+  machines you can restrict execution to a dedicated group (`0750 root:snailxr`) with
+  `tools/install_capture_helper.sh --group snailxr` and `sudo usermod -aG snailxr "$USER"`.
+  **Without root or `--with-capture`**, `snail-server` automatically falls back to
+  `xdg-desktop-portal` + PipeWire (DMA-BUF, with SHM fallback); set
+  `SNAILXR_CAPTURE_BACKEND=portal` to force it or `kms` to require the helper.
 - `--with-uinput-rule`: control the PC mouse and keyboard from VR. Adds a udev rule so that your
   session can write `/dev/uinput`. Note that any program you run can then inject input too.
 - `--with-standable-ports`: recommended if you use Standable FBE. Its driver needs the fixed TCP port

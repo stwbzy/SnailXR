@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use snail_hub_core::preflight::Status;
 use snail_hub_core::scripts::{selection_for, Selection};
-use snail_hub_core::server_link::{Frames, VideoInfo};
+use snail_hub_core::server_link::{CaptureMethod, Frames, VideoInfo};
 use snail_hub_core::usb::UsbState;
 use snail_ui::{Color, Language, Point, Rect};
 
@@ -446,7 +446,14 @@ fn fluency(
             }
             y = toggle.bottom();
             if model.show_perf_details {
-                y = perf_details(kit, l, &video, model.encoder_label(), inside.from(y + 8.0));
+                y = perf_details(
+                    kit,
+                    l,
+                    &video,
+                    model.encoder_label(),
+                    model.capture_method(),
+                    inside.from(y + 8.0),
+                );
             }
             y + 10.0
         } else {
@@ -461,6 +468,7 @@ fn perf_details(
     l: Language,
     video: &VideoInfo,
     encoder: &'static str,
+    capture_method: Option<CaptureMethod>,
     at: Rect,
 ) -> f32 {
     let i = kit.inks;
@@ -609,12 +617,26 @@ fn perf_details(
             i.dim
         };
 
-    for (label, value, color) in [
+    let mut rows = vec![
         (says::perf_bitrate_label(l), bitrate_val, i.ink),
         (says::perf_resolution_label(l), res_val, i.ink),
         (says::perf_dropped_label(l), drop_val, drop_color),
         (says::perf_battery_label(l), bat_val, bat_color),
-    ] {
+    ];
+    if let Some(method) = capture_method.filter(|&m| m != CaptureMethod::None) {
+        let color = match method {
+            CaptureMethod::Kms => i.good,
+            CaptureMethod::PortalPipeWire => i.blue,
+            CaptureMethod::None => i.dim,
+        };
+        rows.push((
+            says::capture_method_label(l),
+            says::capture_method_value(l, method).to_owned(),
+            color,
+        ));
+    }
+
+    for (label, value, color) in rows {
         let vw = kit.width(&value, SMALL.bold().tabular()) + 6.0;
         kit.line(
             Rect::new(at.x, y, (at.w - vw).max(0.0), SMALL.line),
@@ -1453,8 +1475,14 @@ fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
     let address = ready
         .and_then(|r| r.ip.clone())
         .or_else(|| model.report.as_ref()?.lan.as_ref()?.address.clone());
+    let capture_method = model.capture_method();
     let monitor = status.and_then(|s| {
-        if s.state == "degraded" {
+        if let Some(desktop) = s.desktop.as_ref() {
+            if let Some(output) = desktop.output.as_ref().or(desktop.outputs.first()) {
+                return Some(output.clone());
+            }
+        }
+        if s.state == "degraded" && capture_method != Some(CaptureMethod::PortalPipeWire) {
             let why = if model.capture_denied() {
                 t(l, "No permission", "Sin permiso")
             } else {
@@ -1462,14 +1490,16 @@ fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
             };
             return Some(why.to_owned());
         }
-        let desktop = s.desktop.as_ref()?;
-        let output = desktop.output.as_ref().or(desktop.outputs.first());
-        output.cloned()
+        None
     });
+    let capture_row = capture_method
+        .filter(|&m| m != CaptureMethod::None)
+        .map(|m| says::capture_method_value(l, m).to_owned());
     let rows: Vec<(&str, String)> = [
         (t(l, "Name", "Nombre"), name),
         (t(l, "Address", "Dirección"), address),
         (t(l, "Monitor in VR", "Monitor en VR"), monitor),
+        (says::capture_method_label(l), capture_row),
     ]
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))

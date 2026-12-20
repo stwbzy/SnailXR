@@ -12,6 +12,8 @@ mod clock;
 #[allow(unsafe_code)]
 mod connect;
 mod model;
+#[allow(unsafe_code)]
+pub mod portal_capture;
 mod slot;
 #[allow(unsafe_code)]
 mod uinput_keyboard;

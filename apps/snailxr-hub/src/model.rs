@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use snail_hub_core::daemon::{DaemonStatus, LogEntry, PairedHeadset};
 use snail_hub_core::preflight::{Report, Status};
 use snail_hub_core::scripts::{selection_for, Prepared, Selection};
-use snail_hub_core::server_link::Settings;
+use snail_hub_core::server_link::{CaptureMethod, Settings};
 use snail_ui::Language;
 
 use crate::look::Theme;
@@ -351,6 +351,25 @@ impl Model {
     /// Live video and per-stage performance telemetry from the server, if running.
     pub fn video(&self) -> Option<&snail_hub_core::server_link::VideoInfo> {
         self.daemon().and_then(|status| status.video.as_ref())
+    }
+
+    /// Active desktop capture backend reported by `snail-server`, if known.
+    pub fn capture_method(&self) -> Option<CaptureMethod> {
+        self.video()
+            .and_then(|v| v.capture_method)
+            .filter(|&m| m != CaptureMethod::None)
+            .or_else(|| {
+                self.daemon()
+                    .and_then(|s| s.desktop.as_ref())
+                    .and_then(|d| d.capture_method)
+                    .filter(|&m| m != CaptureMethod::None)
+            })
+            .or_else(|| self.video().and_then(|v| v.capture_method))
+            .or_else(|| {
+                self.daemon()
+                    .and_then(|s| s.desktop.as_ref())
+                    .and_then(|d| d.capture_method)
+            })
     }
 
     /// Hardware video encoder label for telemetry (`NVENC` on NVIDIA, otherwise `VA-API`).

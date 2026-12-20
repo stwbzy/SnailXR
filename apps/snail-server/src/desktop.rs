@@ -1,24 +1,34 @@
 //! Desktop mode (UX-11): the monitor captured by `snail-capture` (Canal C,
-//! UX-10) becomes a mono stream whenever no VR application is connected.
+//! UX-10) or, as an automatic zero-root fallback, `xdg-desktop-portal` +
+//! PipeWire (`P1-09`) becomes a mono stream whenever no VR application is
+//! connected (or when the in-VR desktop overlay/layer is open).
 //!
 //! - [`DesktopLink`] is shared by the frame host and the control loop: the
-//!   sources the headset may pick, which one it asked for, and whether the
-//!   current session understands desktop content (`DESKTOP_V1`).
-//! - [`DesktopCapture`] lives on the frame-host thread. It talks to the
-//!   helper, imports the scanout buffers into the encoder's Vulkan device and
-//!   hands out the newest captured frame.
+//!   sources the headset may pick, which one it asked for, the active
+//!   [`CaptureMethod`], and whether the current session understands desktop
+//!   content (`DESKTOP_V1`).
+//! - [`DesktopCapture`] lives on the frame-host thread. It talks to the KMS
+//!   helper (or falls back automatically to `xdg-desktop-portal` + PipeWire),
+//!   imports the scanout/DMA-BUF (or SHM) buffers into the encoder's Vulkan
+//!   device and hands out the newest captured frame.
 //!
-//! The helper only exports buffers; reading them happens here, in one
+//! The KMS helper only exports buffers; reading them happens here, in one
 //! measured GPU pass that samples the buffer straight into the encoder's
 //! NV12 surface right after the vblank (ADR-0010).
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use snail_gpu::{DesktopCompose, DesktopCursor, GpuDevice, ZeroCopyVideoSession};
+use snail_gpu::{
+    DesktopCompose, DesktopCursor, ExportedDmaBufRgba, GpuDevice, ZeroCopyVideoSession,
+};
+use snail_local_ipc::portal_capture::{
+    PortalCaptureConfig, PortalCaptureEvent, PortalCaptureHandle, PortalShmFrame,
+};
 use snail_local_ipc::{
     BufferInfo, CaptureClient, CaptureEvent, CaptureFrame, CaptureRequest, CaptureStatus,
     OutputInfo, RegisterImageMsg,
@@ -30,15 +40,110 @@ use snail_protocol::{
 use crate::desktop_layer::LayerMailbox;
 use crate::monitor_layout::MonitorLayout;
 
-/// Image IDs of captured buffers in the encoder's image table. VR
+/// Image IDs of captured DMA-BUF buffers in the encoder's image table. VR
 /// applications and overlay uploads use other ranges.
 const DESKTOP_IMAGE_BASE: u64 = 0x4000_0000_0000_0000;
+/// Image IDs of double-buffered SHM fallback upload slots (PipeWire MemFd/MemPtr).
+const DESKTOP_SHM_IMAGE_BASE: u64 = 0x4800_0000_0000_0000;
 /// Widest and tallest desktop stream (the server's advertised limits).
 pub const MAX_DESKTOP_STREAM: (u32, u32) = (4_096, 2_160);
-/// Wait between attempts to reach the helper.
+/// Wait between attempts to reach the KMS helper.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
-/// Canal C events handled per frame-host turn.
+/// Wait between retries after a portal error or user cancellation.
+const PORTAL_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Canal C / Portal events handled per frame-host turn.
 const MAX_EVENTS_PER_POLL: usize = 32;
+/// Environment variable overriding backend selection (`auto` | `kms` | `portal`).
+pub const CAPTURE_BACKEND_ENV: &str = "SNAILXR_CAPTURE_BACKEND";
+
+/// Active desktop capture backend exposed in status/events.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CaptureMethod {
+    #[default]
+    None,
+    Kms,
+    PortalPipeWire,
+}
+
+impl CaptureMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kms => "kms",
+            Self::PortalPipeWire => "portal_pipewire",
+        }
+    }
+}
+
+/// Configured desktop capture backend policy (`SNAILXR_CAPTURE_BACKEND`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CaptureBackendPreference {
+    /// Primary KMS (`snail-capture`), automatic fallback to `xdg-desktop-portal`
+    /// + PipeWire when unavailable or `NotPrivileged`.
+    #[default]
+    Auto,
+    /// Only KMS (`snail-capture`), never invoke the portal.
+    KmsOnly,
+    /// Skip KMS and always use `xdg-desktop-portal` + PipeWire.
+    PortalOnly,
+}
+
+impl CaptureBackendPreference {
+    pub fn from_env() -> Self {
+        let val = std::env::var(CAPTURE_BACKEND_ENV).ok();
+        Self::from_env_value(val.as_deref())
+    }
+
+    pub fn from_env_value(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("portal" | "pipewire" | "portal_pipewire" | "portal-pipewire") => Self::PortalOnly,
+            Some("kms" | "drm") => Self::KmsOnly,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Pure backend selection decision for one capture poll turn (unit-testable).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendDecision {
+    /// Use or try connecting to KMS (`snail-capture`).
+    UseKms,
+    /// Start or keep driving the `xdg-desktop-portal` + PipeWire fallback.
+    UsePortal,
+    /// No backend active right now (idle or waiting for retry backoff).
+    Idle,
+}
+
+/// Decides which capture backend should run on the current poll turn.
+pub const fn decide_capture_backend(
+    preference: CaptureBackendPreference,
+    kms_connected: bool,
+    kms_fallback_active: bool,
+    portal_running: bool,
+    capture_wanted: bool,
+) -> BackendDecision {
+    match preference {
+        CaptureBackendPreference::KmsOnly => BackendDecision::UseKms,
+        CaptureBackendPreference::PortalOnly => {
+            if capture_wanted || portal_running {
+                BackendDecision::UsePortal
+            } else {
+                BackendDecision::Idle
+            }
+        }
+        CaptureBackendPreference::Auto => {
+            if portal_running {
+                BackendDecision::UsePortal
+            } else if kms_connected {
+                BackendDecision::UseKms
+            } else if kms_fallback_active && capture_wanted {
+                BackendDecision::UsePortal
+            } else {
+                BackendDecision::UseKms
+            }
+        }
+    }
+}
 
 /// One monitor the headset may show.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,6 +241,7 @@ impl Default for DesktopVideoSettings {
 #[derive(Debug, Default)]
 struct LinkState {
     listing: SourceListing,
+    capture_method: CaptureMethod,
     requested: Option<u32>,
     session_desktop: bool,
     in_desktop: bool,
@@ -342,6 +448,24 @@ impl DesktopLink {
         self.lock().in_desktop = in_desktop;
     }
 
+    /// Active desktop capture backend (`"kms"`, `"portal_pipewire"`, or `"none"`).
+    pub fn capture_method(&self) -> CaptureMethod {
+        self.lock().capture_method
+    }
+
+    /// Updates the active desktop capture backend. If a source listing has
+    /// already been published (`revision > 0`), bumps the listing revision so
+    /// event listeners immediately receive the updated `Event::Desktop`.
+    pub fn set_capture_method(&self, method: CaptureMethod) {
+        let mut state = self.lock();
+        if state.capture_method != method {
+            state.capture_method = method;
+            if state.listing.revision > 0 {
+                state.listing.revision = state.listing.revision.wrapping_add(1).max(1);
+            }
+        }
+    }
+
     /// Listing newer than `revision`, if any.
     pub fn listing_since(&self, revision: u64) -> Option<SourceListing> {
         let state = self.lock();
@@ -491,6 +615,92 @@ pub enum DesktopIssue {
     Unsupported(String),
     /// The helper stopped talking.
     Disconnected(String),
+    /// The xdg-desktop-portal / PipeWire fallback encountered an error.
+    Portal(String),
+}
+
+/// Double-buffered host-visible Vulkan DMA-BUF pool for PipeWire SHM fallback
+/// frames (`SPA_DATA_MemFd` / `SPA_DATA_MemPtr`).
+struct ShmUploadPool {
+    width: u32,
+    height: u32,
+    drm_format: u32,
+    slots: [ExportedDmaBufRgba; 2],
+    next_slot: usize,
+    registered: bool,
+}
+
+impl ShmUploadPool {
+    fn create(gpu: &GpuDevice, width: u32, height: u32, drm_format: u32) -> Result<Self, String> {
+        let s0 =
+            ExportedDmaBufRgba::create_host_upload_for_drm_format(gpu, width, height, drm_format)
+                .map_err(|e| format!("SHM slot 0 alloc: {e}"))?;
+        let s1 =
+            ExportedDmaBufRgba::create_host_upload_for_drm_format(gpu, width, height, drm_format)
+                .map_err(|e| format!("SHM slot 1 alloc: {e}"))?;
+        Ok(Self {
+            width,
+            height,
+            drm_format,
+            slots: [s0, s1],
+            next_slot: 0,
+            registered: false,
+        })
+    }
+
+    fn matches(&self, width: u32, height: u32, drm_format: u32) -> bool {
+        self.width == width && self.height == height && self.drm_format == drm_format
+    }
+
+    fn slot_image_id(slot: usize) -> u64 {
+        DESKTOP_SHM_IMAGE_BASE + slot as u64
+    }
+
+    fn ensure_registered(
+        &mut self,
+        session: &mut CaptureTargets<'_>,
+    ) -> Result<Option<String>, String> {
+        if self.registered {
+            return Ok(None);
+        }
+        let mut layer_err = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let image_id = Self::slot_image_id(idx);
+            let (msg, fd) = slot
+                .export_dmabuf(image_id)
+                .map_err(|e| format!("SHM export slot {idx}: {e}"))?;
+            if let LayerRegisterOutcome::LayerFailed(err) = session.register(&msg, fd)? {
+                layer_err = Some(err);
+            }
+        }
+        self.registered = true;
+        Ok(layer_err)
+    }
+
+    fn unregister_all(&mut self, session: &mut CaptureTargets<'_>) {
+        if self.registered {
+            session.unregister_batch(&[Self::slot_image_id(0), Self::slot_image_id(1)]);
+            self.registered = false;
+        }
+    }
+
+    fn upload_next(&mut self, pixels: &[u8], stride: usize) -> Result<u64, String> {
+        let slot_idx = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % self.slots.len();
+        self.slots[slot_idx]
+            .write_strided_pixels(pixels, stride)
+            .map_err(|e| format!("SHM upload: {e}"))?;
+        Ok(Self::slot_image_id(slot_idx))
+    }
+}
+
+/// Cached PipeWire DMA-BUF descriptor + fd kept so `DesktopCapture::restart`
+/// can re-register buffers into a newly opened `LayerEncoder` without
+/// re-prompting the portal.
+struct PortalCachedDmaBuf {
+    info: BufferInfo,
+    vk_format: u32,
+    fd: OwnedFd,
 }
 
 /// The newest frame ready to encode.
@@ -549,10 +759,12 @@ impl CaptureTargets<'_> {
     }
 }
 
-/// Frame-host side of Canal C.
+/// Frame-host side of desktop capture (primary KMS Canal C + automatic
+/// `xdg-desktop-portal` / PipeWire fallback).
 pub struct DesktopCapture {
     socket: PathBuf,
     link: std::sync::Arc<DesktopLink>,
+    preference: CaptureBackendPreference,
     client: Option<CaptureClient>,
     next_attempt: Instant,
     outputs: Vec<OutputInfo>,
@@ -568,14 +780,37 @@ pub struct DesktopCapture {
     issue: Option<DesktopIssue>,
     warned_overlays: bool,
     layer_import_failed: Option<String>,
+    /// True once KMS failed (`HelperMissing` or `NotPrivileged`) in `Auto` mode.
+    kms_fallback_active: bool,
+    /// Running `xdg-desktop-portal` + PipeWire fallback worker.
+    portal: Option<PortalCaptureHandle>,
+    /// True after portal reported `Ready` streams.
+    portal_ready: bool,
+    /// Earliest instant to retry opening a portal session after error/cancel.
+    portal_retry_after: Instant,
+    /// In-memory portal restore token so reopening VR desktop skips the picker.
+    portal_restore_token: Option<String>,
+    /// Active PipeWire DMA-BUFs retained for instant `restart()` re-registration.
+    portal_dmabufs: HashMap<u64, PortalCachedDmaBuf>,
+    /// Double-buffered Vulkan SHM upload pool when PipeWire delivers MemFd/MemPtr.
+    shm_pool: Option<ShmUploadPool>,
 }
 
 impl DesktopCapture {
     pub fn new(socket: PathBuf, link: std::sync::Arc<DesktopLink>) -> Self {
+        Self::new_with_preference(socket, link, CaptureBackendPreference::from_env())
+    }
+
+    pub fn new_with_preference(
+        socket: PathBuf,
+        link: std::sync::Arc<DesktopLink>,
+        preference: CaptureBackendPreference,
+    ) -> Self {
         let now = Instant::now();
         Self {
             socket,
             link,
+            preference,
             client: None,
             next_attempt: now,
             outputs: Vec::new(),
@@ -588,7 +823,20 @@ impl DesktopCapture {
             issue: None,
             warned_overlays: false,
             layer_import_failed: None,
+            kms_fallback_active: preference == CaptureBackendPreference::PortalOnly,
+            portal: None,
+            portal_ready: false,
+            portal_retry_after: now,
+            portal_restore_token: None,
+            portal_dmabufs: HashMap::new(),
+            shm_pool: None,
         }
+    }
+
+    /// Currently configured backend policy.
+    #[allow(dead_code)]
+    pub fn preference(&self) -> CaptureBackendPreference {
+        self.preference
     }
 
     /// Returns and clears any deferred layer DMA-BUF import failure so the frame
@@ -597,7 +845,8 @@ impl DesktopCapture {
         self.layer_import_failed.take()
     }
 
-    /// The monitor that desktop mode would stream, once the helper listed it.
+    /// The monitor that desktop mode would stream, once the helper or portal
+    /// listed it.
     pub fn selected_output(&self) -> Option<&OutputInfo> {
         let id = self.selected?;
         self.listing
@@ -610,10 +859,49 @@ impl DesktopCapture {
         self.latest.take()
     }
 
-    /// Talks to the helper. With `capture = Some(max_fps)` the selected
-    /// monitor is captured at most that often; with `None` capture stops and
-    /// every imported buffer is released.
+    /// Talks to the KMS helper, or falls back automatically to
+    /// `xdg-desktop-portal` + PipeWire when `capture.sock` is unavailable or
+    /// unprivileged (or when `SNAILXR_CAPTURE_BACKEND=portal`).
+    /// With `capture = Some(max_fps)` the selected monitor is captured at most
+    /// that often; with `None` capture stops and every imported buffer is
+    /// released.
     pub fn poll(
+        &mut self,
+        gpu: &GpuDevice,
+        session: &mut CaptureTargets<'_>,
+        capture: Option<u16>,
+    ) {
+        let decision = decide_capture_backend(
+            self.preference,
+            self.client.is_some(),
+            self.kms_fallback_active,
+            self.portal.is_some(),
+            capture.is_some(),
+        );
+        match decision {
+            BackendDecision::UsePortal => {
+                self.poll_portal(gpu, session, capture);
+            }
+            BackendDecision::Idle => {
+                self.stop_portal(session);
+            }
+            BackendDecision::UseKms => {
+                self.poll_kms(gpu, session, capture);
+                // If KMS just failed (missing socket or NotPrivileged) while
+                // capture is actively requested in Auto mode, start Portal
+                // immediately on the same turn.
+                if self.preference == CaptureBackendPreference::Auto
+                    && self.client.is_none()
+                    && self.kms_fallback_active
+                    && capture.is_some()
+                {
+                    self.poll_portal(gpu, session, capture);
+                }
+            }
+        }
+    }
+
+    fn poll_kms(
         &mut self,
         gpu: &GpuDevice,
         session: &mut CaptureTargets<'_>,
@@ -633,12 +921,14 @@ impl DesktopCapture {
                         self.socket.display()
                     );
                     self.client = Some(client);
+                    self.kms_fallback_active = false;
                     self.capturing = None;
                     self.start_retry_after = Instant::now();
+                    self.link.set_capture_method(CaptureMethod::Kms);
                     self.set_issue(None);
                 }
                 Err(_) => {
-                    self.set_issue(Some(DesktopIssue::HelperMissing));
+                    self.on_kms_connect_failed();
                     return;
                 }
             }
@@ -685,6 +975,192 @@ impl DesktopCapture {
         }
     }
 
+    fn poll_portal(
+        &mut self,
+        gpu: &GpuDevice,
+        session: &mut CaptureTargets<'_>,
+        capture: Option<u16>,
+    ) {
+        let Some(max_fps) = capture else {
+            self.stop_portal(session);
+            return;
+        };
+        if self.portal.is_none() {
+            if Instant::now() < self.portal_retry_after {
+                return;
+            }
+            let supported_modifiers = gpu.sampled_scanout_modifiers(u32::from_le_bytes(*b"XR24"));
+            eprintln!(
+                "snail-server: starting xdg-desktop-portal + PipeWire desktop capture (no root)"
+            );
+            self.portal = Some(PortalCaptureHandle::start(PortalCaptureConfig {
+                max_fps,
+                restore_token: self.portal_restore_token.clone(),
+                supported_modifiers,
+            }));
+            self.portal_ready = false;
+        }
+        self.drain_portal(gpu, session, max_fps);
+    }
+
+    fn drain_portal(&mut self, gpu: &GpuDevice, session: &mut CaptureTargets<'_>, max_fps: u16) {
+        for _ in 0..MAX_EVENTS_PER_POLL {
+            let Some(event) = self.portal.as_ref().and_then(PortalCaptureHandle::try_recv) else {
+                break;
+            };
+            match event {
+                PortalCaptureEvent::Ready {
+                    outputs,
+                    restore_token,
+                } => {
+                    if let Some(token) = restore_token {
+                        self.portal_restore_token = Some(token);
+                    }
+                    self.listing = outputs;
+                    let still_lit = self.selected_output().is_some();
+                    if !still_lit {
+                        self.selected = self
+                            .listing
+                            .iter()
+                            .find(|output| output.active)
+                            .map(|output| output.crtc_id);
+                    }
+                    if let Some(crtc_id) = self.selected {
+                        self.capturing = Some((crtc_id, max_fps));
+                    }
+                    self.portal_ready = true;
+                    self.link.set_capture_method(CaptureMethod::PortalPipeWire);
+                    self.publish();
+                    self.set_issue(None);
+                }
+                PortalCaptureEvent::RegisterDmaBuf { info, fd } => {
+                    let vk_format =
+                        gpu.scanout_import_format(info.drm_format, info.modifier, info.plane_count);
+                    if let (Some(vk_format), Ok(cached_fd)) = (vk_format, fd.try_clone()) {
+                        self.portal_dmabufs.insert(
+                            info.buffer_id,
+                            PortalCachedDmaBuf {
+                                info,
+                                vk_format,
+                                fd: cached_fd,
+                            },
+                        );
+                    }
+                    self.register(gpu, session, info, fd);
+                }
+                PortalCaptureEvent::UnregisterDmaBuf { buffer_id } => {
+                    self.portal_dmabufs.remove(&buffer_id);
+                    if let Some(imported) = self.imported.remove(&buffer_id) {
+                        session.unregister(imported.image_id);
+                    }
+                }
+                PortalCaptureEvent::DmaBufFrame(frame) => {
+                    self.accept_frame(frame);
+                }
+                PortalCaptureEvent::ShmFrame(shm) => {
+                    self.accept_shm_frame(gpu, session, shm);
+                }
+                PortalCaptureEvent::Error(err) => {
+                    self.set_issue(Some(DesktopIssue::Portal(err)));
+                    self.portal_retry_after = Instant::now() + PORTAL_RETRY_INTERVAL;
+                }
+                PortalCaptureEvent::Closed => {
+                    self.stop_portal(session);
+                    self.portal_retry_after = Instant::now() + PORTAL_RETRY_INTERVAL;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn accept_shm_frame(
+        &mut self,
+        gpu: &GpuDevice,
+        session: &mut CaptureTargets<'_>,
+        shm: PortalShmFrame,
+    ) {
+        let recreate = self
+            .shm_pool
+            .as_ref()
+            .is_none_or(|pool| !pool.matches(shm.width, shm.height, shm.drm_format));
+        if recreate {
+            if let Some(mut old) = self.shm_pool.take() {
+                old.unregister_all(session);
+            }
+            match ShmUploadPool::create(gpu, shm.width, shm.height, shm.drm_format) {
+                Ok(pool) => self.shm_pool = Some(pool),
+                Err(err) => {
+                    self.set_issue(Some(DesktopIssue::Unsupported(err)));
+                    return;
+                }
+            }
+        }
+        let Some(pool) = self.shm_pool.as_mut() else {
+            return;
+        };
+        match pool.ensure_registered(session) {
+            Ok(Some(layer_err)) => self.layer_import_failed = Some(layer_err),
+            Ok(None) => {}
+            Err(err) => {
+                self.set_issue(Some(DesktopIssue::Unsupported(err)));
+                return;
+            }
+        }
+        let image_id = match pool.upload_next(&shm.pixels, shm.stride as usize) {
+            Ok(id) => id,
+            Err(err) => {
+                self.set_issue(Some(DesktopIssue::Unsupported(err)));
+                return;
+            }
+        };
+        let w = shm.width.max(1) as f32;
+        let h = shm.height.max(1) as f32;
+        let [x, y, sw, sh] = shm.crop.map(|v| v as f32);
+        let source_uv = if sw > 0.0 && sh > 0.0 {
+            [x / w, y / h, (x + sw) / w, (y + sh) / h]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        if self.issue.is_some() {
+            self.set_issue(None);
+        }
+        crate::open_trace::mark("captured", 6);
+        self.latest = Some(DesktopFrame {
+            compose: DesktopCompose {
+                image_id,
+                source_uv,
+                cursor: None,
+            },
+        });
+    }
+
+    fn stop_portal(&mut self, session: &mut CaptureTargets<'_>) {
+        let was_active = self.portal.is_some() || self.portal_ready;
+        if let Some(mut handle) = self.portal.take() {
+            handle.stop();
+        }
+        self.portal_ready = false;
+        self.portal_dmabufs.clear();
+        if let Some(mut pool) = self.shm_pool.take() {
+            pool.unregister_all(session);
+        }
+        if was_active {
+            self.capturing = None;
+            self.latest = None;
+            self.release_all(session);
+            self.listing.clear();
+            self.selected = None;
+            self.link.set_capture_method(CaptureMethod::None);
+            self.publish();
+            // Allow probing KMS again when idle in Auto mode in case the user
+            // installs snail-capture later.
+            if self.preference == CaptureBackendPreference::Auto {
+                self.kms_fallback_active = false;
+                self.next_attempt = Instant::now() + RECONNECT_INTERVAL;
+            }
+        }
+    }
+
     fn request(&self, request: CaptureRequest) -> io::Result<()> {
         match &self.client {
             Some(client) => client.request(request),
@@ -692,9 +1168,47 @@ impl DesktopCapture {
         }
     }
 
-    /// Restarts the capture so the helper registers every buffer again:
-    /// needed after another encoder session joined `CaptureTargets`.
+    /// Restarts the capture so the helper (or portal cache) registers every
+    /// buffer again: needed after another encoder session joined `CaptureTargets`.
     pub fn restart(&mut self, session: &mut CaptureTargets<'_>) {
+        if self.portal.is_some() {
+            self.latest = None;
+            self.release_all(session);
+            if let Some(pool) = self.shm_pool.as_mut() {
+                pool.unregister_all(session);
+            }
+            // Re-register cached PipeWire DMA-BUFs immediately into both main
+            // and layer encoders without restarting the portal dialog.
+            let cached: Vec<(BufferInfo, u32, OwnedFd)> = self
+                .portal_dmabufs
+                .values()
+                .filter_map(|entry| {
+                    entry
+                        .fd
+                        .try_clone()
+                        .ok()
+                        .map(|fd| (entry.info, entry.vk_format, fd))
+                })
+                .collect();
+            for (info, vk_format, fd) in cached {
+                let image_id = DESKTOP_IMAGE_BASE | info.buffer_id;
+                let msg = register_message(&info, image_id, vk_format);
+                if let Ok(outcome) = session.register(&msg, fd) {
+                    self.imported.insert(
+                        info.buffer_id,
+                        Imported {
+                            image_id,
+                            width: info.width,
+                            height: info.height,
+                        },
+                    );
+                    if let LayerRegisterOutcome::LayerFailed(err) = outcome {
+                        self.layer_import_failed = Some(err);
+                    }
+                }
+            }
+            return;
+        }
         if self.capturing.take().is_some() {
             let _ = self.request(CaptureRequest::Stop);
         }
@@ -747,6 +1261,16 @@ impl DesktopCapture {
                 }
                 CaptureEvent::Frame(frame) => self.accept_frame(frame),
                 CaptureEvent::Status(CaptureStatus::Stopped) => {}
+                CaptureEvent::Status(CaptureStatus::NotPrivileged)
+                    if self.preference == CaptureBackendPreference::Auto =>
+                {
+                    eprintln!(
+                        "snail-server: snail-capture lacks cap_sys_admin; falling back to xdg-desktop-portal + PipeWire"
+                    );
+                    self.release_all(session);
+                    self.on_kms_not_privileged_fallback();
+                    return Ok(());
+                }
                 CaptureEvent::Status(status) => {
                     // The monitor may have gone dark or changed: list again,
                     // and back off before retrying Start so a persistent error
@@ -865,12 +1389,36 @@ impl DesktopCapture {
         }
     }
 
+    fn on_kms_connect_failed(&mut self) {
+        self.link.set_capture_method(CaptureMethod::None);
+        if self.preference == CaptureBackendPreference::Auto {
+            self.kms_fallback_active = true;
+        }
+        self.set_issue(Some(DesktopIssue::HelperMissing));
+    }
+
+    fn on_kms_not_privileged_fallback(&mut self) {
+        self.client = None;
+        self.capturing = None;
+        self.latest = None;
+        self.listing.clear();
+        self.selected = None;
+        self.kms_fallback_active = true;
+        self.link.set_capture_method(CaptureMethod::None);
+        self.publish();
+        self.set_issue(Some(DesktopIssue::Helper(CaptureStatus::NotPrivileged)));
+    }
+
     fn disconnect(&mut self, session: &mut CaptureTargets<'_>, why: &str) {
         self.client = None;
         self.capturing = None;
         self.latest = None;
         self.release_all(session);
         self.listing.clear();
+        self.link.set_capture_method(CaptureMethod::None);
+        if self.preference == CaptureBackendPreference::Auto {
+            self.kms_fallback_active = true;
+        }
         self.publish();
         self.set_issue(Some(DesktopIssue::Disconnected(why.to_owned())));
     }
@@ -895,12 +1443,21 @@ impl DesktopCapture {
             return;
         }
         match &issue {
-            Some(DesktopIssue::HelperMissing) => eprintln!(
-                "snail-server: desktop mode waits for snail-capture on {} (tools/install_capture_helper.sh, then snail-capture serve)",
-                self.socket.display()
-            ),
+            Some(DesktopIssue::HelperMissing) => {
+                if self.preference == CaptureBackendPreference::Auto {
+                    eprintln!(
+                        "snail-server: snail-capture unavailable on {}; will fall back automatically to xdg-desktop-portal + PipeWire when desktop capture is requested",
+                        self.socket.display()
+                    );
+                } else {
+                    eprintln!(
+                        "snail-server: desktop mode waits for snail-capture on {} (tools/install_capture_helper.sh, then snail-capture serve)",
+                        self.socket.display()
+                    );
+                }
+            }
             Some(DesktopIssue::Helper(CaptureStatus::NotPrivileged)) => eprintln!(
-                "snail-server: snail-capture may not read the screen: install it with tools/install_capture_helper.sh"
+                "snail-server: snail-capture may not read the screen: install it with tools/install_capture_helper.sh (or rely on xdg-desktop-portal + PipeWire fallback)"
             ),
             Some(DesktopIssue::Helper(status)) => {
                 eprintln!("snail-server: desktop capture paused: {status:?}")
@@ -911,7 +1468,13 @@ impl DesktopCapture {
             Some(DesktopIssue::Disconnected(why)) => {
                 eprintln!("snail-server: desktop capture helper disconnected: {why}")
             }
-            None => eprintln!("snail-server: desktop capture running"),
+            Some(DesktopIssue::Portal(why)) => {
+                eprintln!("snail-server: portal/PipeWire desktop capture issue: {why}")
+            }
+            None => eprintln!(
+                "snail-server: desktop capture running ({})",
+                self.link.capture_method().as_str()
+            ),
         }
         self.issue = issue;
     }
@@ -951,7 +1514,10 @@ impl std::fmt::Debug for DesktopCapture {
         formatter
             .debug_struct("DesktopCapture")
             .field("socket", &self.socket)
+            .field("preference", &self.preference)
             .field("connected", &self.client.is_some())
+            .field("portal_running", &self.portal.is_some())
+            .field("capture_method", &self.link.capture_method())
             .field("selected", &self.selected)
             .field("capturing", &self.capturing)
             .field("imported", &self.imported.len())
@@ -1154,5 +1720,203 @@ mod tests {
         assert_ne!(link.layer_session_generation(), g1);
         assert_eq!(link.layer(), None);
         assert_eq!(link.take_unsent_layer(), None);
+    }
+
+    #[test]
+    fn capture_backend_preference_parses_env_overrides() {
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(None),
+            CaptureBackendPreference::Auto
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("")),
+            CaptureBackendPreference::Auto
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("auto")),
+            CaptureBackendPreference::Auto
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("kms")),
+            CaptureBackendPreference::KmsOnly
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("DRM")),
+            CaptureBackendPreference::KmsOnly
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("portal")),
+            CaptureBackendPreference::PortalOnly
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("pipewire")),
+            CaptureBackendPreference::PortalOnly
+        );
+        assert_eq!(
+            CaptureBackendPreference::from_env_value(Some("portal_pipewire")),
+            CaptureBackendPreference::PortalOnly
+        );
+    }
+
+    #[test]
+    fn backend_decision_covers_auto_fallback_kms_only_and_portal_only() {
+        // Auto: tries KMS first when not yet fallen back.
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::Auto, false, false, false, true),
+            BackendDecision::UseKms
+        );
+        // Auto: once KMS is unavailable or NotPrivileged, switches to Portal when capture is wanted.
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::Auto, false, true, false, true),
+            BackendDecision::UsePortal
+        );
+        // Auto: when idle (capture not wanted) and portal isn't running, stays quiet on KMS probe.
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::Auto, false, true, false, false),
+            BackendDecision::UseKms
+        );
+        // Auto: while portal is running, keep driving it (so capture=None tears it down cleanly).
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::Auto, false, true, true, false),
+            BackendDecision::UsePortal
+        );
+        // Auto: connected KMS always wins over fallback.
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::Auto, true, false, false, true),
+            BackendDecision::UseKms
+        );
+        // KmsOnly: never falls back to Portal.
+        assert_eq!(
+            decide_capture_backend(CaptureBackendPreference::KmsOnly, false, true, false, true),
+            BackendDecision::UseKms
+        );
+        // PortalOnly: skips KMS, idle until capture is wanted, then runs Portal.
+        assert_eq!(
+            decide_capture_backend(
+                CaptureBackendPreference::PortalOnly,
+                false,
+                true,
+                false,
+                false
+            ),
+            BackendDecision::Idle
+        );
+        assert_eq!(
+            decide_capture_backend(
+                CaptureBackendPreference::PortalOnly,
+                false,
+                true,
+                false,
+                true
+            ),
+            BackendDecision::UsePortal
+        );
+    }
+
+    #[test]
+    fn desktop_link_tracks_capture_method_and_bumps_listing_revision() {
+        let link = DesktopLink::default();
+        assert_eq!(link.capture_method(), CaptureMethod::None);
+        assert_eq!(link.capture_method().as_str(), "none");
+        assert_eq!(link.listing_since(0), None);
+
+        // Before the first publish(), setting capture_method updates state without
+        // prematurely bumping revision 0 (so waiters for the first source list never race).
+        link.set_capture_method(CaptureMethod::Kms);
+        assert_eq!(link.capture_method(), CaptureMethod::Kms);
+        assert_eq!(link.capture_method().as_str(), "kms");
+        assert_eq!(link.listing_since(0), None);
+
+        link.publish(
+            vec![DesktopSource {
+                id: 1,
+                width: 1920,
+                height: 1080,
+                refresh_millihz: 60_000,
+                name: "DP-1".into(),
+            }],
+            Some(1),
+        );
+        let l1 = link.listing_since(0).unwrap();
+
+        // Setting the same method does not bump revision.
+        link.set_capture_method(CaptureMethod::Kms);
+        assert_eq!(link.listing_since(l1.revision), None);
+
+        // Switching to PortalPipeWire bumps revision once outputs exist.
+        link.set_capture_method(CaptureMethod::PortalPipeWire);
+        assert_eq!(link.capture_method().as_str(), "portal_pipewire");
+        let l2 = link.listing_since(l1.revision).unwrap();
+        assert_ne!(l2.revision, l1.revision);
+    }
+
+    #[test]
+    fn kms_missing_socket_and_not_privileged_trigger_automatic_portal_fallback() {
+        let link = std::sync::Arc::new(DesktopLink::default());
+        let mut cap = DesktopCapture::new_with_preference(
+            PathBuf::from("/nonexistent/snailxr/capture.sock"),
+            std::sync::Arc::clone(&link),
+            CaptureBackendPreference::Auto,
+        );
+        assert_eq!(cap.preference(), CaptureBackendPreference::Auto);
+        assert!(!cap.kms_fallback_active);
+
+        // Missing socket / connection refused activates portal fallback in Auto mode.
+        cap.on_kms_connect_failed();
+        assert!(cap.kms_fallback_active);
+        assert_eq!(link.capture_method(), CaptureMethod::None);
+        assert_eq!(
+            decide_capture_backend(
+                cap.preference,
+                cap.client.is_some(),
+                cap.kms_fallback_active,
+                cap.portal.is_some(),
+                true,
+            ),
+            BackendDecision::UsePortal
+        );
+
+        // NotPrivileged from an attached helper disconnects KMS and switches to Portal fallback.
+        let (_conn, client) = snail_local_ipc::capture_pair().unwrap();
+        cap.client = Some(client);
+        cap.kms_fallback_active = false;
+        link.set_capture_method(CaptureMethod::Kms);
+        cap.on_kms_not_privileged_fallback();
+        assert!(cap.client.is_none());
+        assert!(cap.kms_fallback_active);
+        assert_eq!(link.capture_method(), CaptureMethod::None);
+        assert_eq!(
+            cap.issue,
+            Some(DesktopIssue::Helper(CaptureStatus::NotPrivileged))
+        );
+        assert_eq!(
+            decide_capture_backend(
+                cap.preference,
+                cap.client.is_some(),
+                cap.kms_fallback_active,
+                cap.portal.is_some(),
+                true,
+            ),
+            BackendDecision::UsePortal
+        );
+
+        // KmsOnly refuses fallback even when socket is missing.
+        let mut kms_only = DesktopCapture::new_with_preference(
+            PathBuf::from("/nonexistent/snailxr/capture.sock"),
+            std::sync::Arc::clone(&link),
+            CaptureBackendPreference::KmsOnly,
+        );
+        kms_only.on_kms_connect_failed();
+        assert!(!kms_only.kms_fallback_active);
+        assert_eq!(
+            decide_capture_backend(
+                kms_only.preference,
+                kms_only.client.is_some(),
+                kms_only.kms_fallback_active,
+                kms_only.portal.is_some(),
+                true,
+            ),
+            BackendDecision::UseKms
+        );
     }
 }

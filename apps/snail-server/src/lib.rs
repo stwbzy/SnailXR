@@ -59,8 +59,9 @@ pub use calibration_observer::{
     CalibrationCandidateSummary, CalibrationObservationReport, CalibrationObserver,
 };
 pub use desktop::{
-    desktop_stream_size, DesktopLink, DesktopSource, DesktopVideoSettings, SourceListing,
-    MAX_DESKTOP_STREAM,
+    decide_capture_backend, desktop_stream_size, BackendDecision, CaptureBackendPreference,
+    CaptureMethod, DesktopLink, DesktopSource, DesktopVideoSettings, SourceListing,
+    CAPTURE_BACKEND_ENV, MAX_DESKTOP_STREAM,
 };
 pub use desktop_layer::{layer_stream_size, LayerFrame, LayerMailbox, LayerMailboxReport};
 pub use discovery::{
