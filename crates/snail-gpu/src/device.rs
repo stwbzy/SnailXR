@@ -472,6 +472,54 @@ impl GpuDevice {
             .then_some(format.as_raw() as u32)
     }
 
+    /// DRM modifiers this GPU can import and sample for `drm_format`
+    /// (`SAMPLED_IMAGE` capable), suitable for PipeWire format negotiation.
+    pub fn sampled_scanout_modifiers(&self, drm_format: u32) -> Vec<u64> {
+        let Some(format) = scanout_vk_format(drm_format) else {
+            return Vec::new();
+        };
+        let instance = &self.0.instance;
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: the physical device belongs to this live instance and the
+        // chained struct asks only for the modifier count.
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                self.0.physical,
+                format,
+                &mut properties,
+            );
+        }
+        let count = list.drm_format_modifier_count as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut modifiers);
+        let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: as above; `modifiers` has room for `count` entries.
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                self.0.physical,
+                format,
+                &mut properties,
+            );
+        }
+        let filled = list.drm_format_modifier_count as usize;
+        let mut out = Vec::new();
+        for entry in &modifiers[..filled.min(count)] {
+            if entry
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                && !out.contains(&entry.drm_format_modifier)
+            {
+                out.push(entry.drm_format_modifier);
+            }
+        }
+        out
+    }
+
     /// Memory planes Vulkan expects for `format` with this DRM `modifier`,
     /// when it can import and sample such an image; `None` otherwise.
     ///

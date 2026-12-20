@@ -442,6 +442,83 @@ impl ExportedDmaBufRgba {
         Ok(())
     }
 
+    /// Creates an exportable linear DMA-BUF image matching DRM fourcc
+    /// `drm_format` (`XR24`, `AR24`, `XB24`, `AB24`, `XR30`, `AR30`, `XB30`,
+    /// `AB30`) for uploading CPU/SHM desktop frames (`SPA_DATA_MemFd`/`MemPtr`).
+    pub fn create_host_upload_for_drm_format(
+        gpu: &GpuDevice,
+        width: u32,
+        height: u32,
+        drm_format: u32,
+    ) -> Result<Self, GpuError> {
+        let vk_format = crate::device::scanout_vk_format(drm_format)
+            .ok_or(GpuError::Invalid("unsupported SHM DRM fourcc"))?;
+        let zero_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(GpuError::Invalid("SHM extent overflow"))?;
+        let blank = vec![0_u8; zero_len];
+        let img = Self::create_and_upload_raw(gpu, width, height, vk_format, 4, &blank)?;
+        if !img.host_visible {
+            return Err(GpuError::Invalid("SHM upload image is not host visible"));
+        }
+        Ok(img)
+    }
+
+    /// Overwrites a host-visible linear image from strided 4-byte pixel rows
+    /// (e.g., PipeWire `SPA_DATA_MemFd` / `SPA_DATA_MemPtr` desktop frames).
+    pub fn write_strided_pixels(&self, src: &[u8], src_stride: usize) -> Result<(), GpuError> {
+        if !self.host_visible {
+            return Err(GpuError::Invalid("upload image memory is not host visible"));
+        }
+        let row_bytes = (self.width as usize)
+            .checked_mul(4)
+            .ok_or(GpuError::Invalid("row bytes overflow"))?;
+        if src_stride < row_bytes {
+            return Err(GpuError::Invalid("source stride narrower than row"));
+        }
+        let needed_src = (self.height as usize)
+            .checked_sub(1)
+            .and_then(|h| h.checked_mul(src_stride))
+            .and_then(|base| base.checked_add(row_bytes))
+            .unwrap_or(0);
+        if self.height > 0 && src.len() < needed_src {
+            return Err(GpuError::Invalid("source SHM buffer truncated"));
+        }
+        let span = u64::from(self.offset)
+            .saturating_add(
+                u64::from(self.height.saturating_sub(1)).saturating_mul(u64::from(self.stride)),
+            )
+            .saturating_add(row_bytes as u64);
+        if usize::try_from(self.stride)
+            .ok()
+            .is_none_or(|s| s < row_bytes)
+            || span > self.mem_size
+        {
+            return Err(GpuError::Invalid("upload image stride/size out of bounds"));
+        }
+        // SAFETY: host-visible coherent memory of this image, mapped for the copy only.
+        unsafe {
+            let mapped = self.gpu.0.device.map_memory(
+                self.memory,
+                0,
+                self.mem_size,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            for row in 0..self.height as usize {
+                let dst = self.offset as usize + row * self.stride as usize;
+                let src_off = row * src_stride;
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(src_off),
+                    mapped.cast::<u8>().add(dst),
+                    row_bytes,
+                );
+            }
+            self.gpu.0.device.unmap_memory(self.memory);
+        }
+        Ok(())
+    }
+
     /// Overwrites the pixels of a host-visible linear canvas from tightly packed
     /// RGBA rows. The caller ensures no GPU work reads the image concurrently.
     pub fn write_rgba(&self, rgba: &[u8]) -> Result<(), GpuError> {

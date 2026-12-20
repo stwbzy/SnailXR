@@ -102,9 +102,14 @@ Todas están desactivadas salvo que las pidas. El instalador muestra las órdene
 ejecutarlas con `sudo`. Puedes añadirlas más tarde ejecutando
 `~/.local/share/snailxr/current/install.sh` con la opción.
 
-- `--with-capture`: ver el monitor del PC dentro de VR. Instala un pequeño programa auxiliar en
-  `/usr/local/libexec/snailxr/` con la capacidad `cap_sys_admin` (es una capacidad amplia; el
-  programa solo lee los búferes de pantalla y solo admite procesos de tu propio usuario).
+- `--with-capture`: captura DRM/KMS opcional sin sobrecarga para ver el monitor del PC en VR.
+  Instala un pequeño programa auxiliar en `/usr/local/libexec/snailxr/` con la capacidad
+  `cap_sys_admin` (es una capacidad amplia; el programa solo lee los búferes de pantalla y solo
+  admite procesos de tu propio usuario). En equipos multiusuario puedes restringir su ejecución a un
+  grupo dedicado (`0750 root:snailxr`) con `tools/install_capture_helper.sh --group snailxr` y
+  `sudo usermod -aG snailxr "$USER"`. **Sin root ni `--with-capture`**, `snail-server` usa
+  automáticamente `xdg-desktop-portal` + PipeWire (DMA-BUF, con fallback a SHM); puedes forzarlo
+  con `SNAILXR_CAPTURE_BACKEND=portal` o exigir el auxiliar con `kms`.
 - `--with-uinput-rule`: controlar el ratón y el teclado del PC desde VR. Añade una regla udev para
   que tu sesión pueda escribir en `/dev/uinput`. Ojo: cualquier programa que ejecutes podrá entonces
   inyectar pulsaciones.

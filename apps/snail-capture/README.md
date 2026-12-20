@@ -42,6 +42,28 @@ What the helper does with it, and nothing else:
 A user who can connect could already see this screen; the helper gives no
 access to other users' sessions or to other devices.
 
+### Dedicated-group hardening (optional)
+
+On multi-user machines, you can restrict who may execute `snail-capture` by
+installing it `0750 root:snailxr`:
+
+```bash
+tools/install_capture_helper.sh --group snailxr
+sudo usermod -aG snailxr "$USER"
+```
+
+(Or set `SNAILXR_CAPTURE_GROUP=snailxr`.) Log out and back in (or run
+`newgrp snailxr`) for the group membership to take effect.
+
+### No-root fallback (`xdg-desktop-portal` + PipeWire)
+
+`snail-capture` (DRM/KMS) is the primary zero-overhead capture path. If
+`snail-capture` is not installed, `capture.sock` is unavailable, or the helper
+reports `NotPrivileged`, `snail-server` automatically falls back to
+`org.freedesktop.portal.ScreenCast` + PipeWire (DMA-BUF preferred, with
+automatic SHM fallback), requiring no root privileges or capabilities. You can
+override backend selection with `SNAILXR_CAPTURE_BACKEND=auto|kms|portal`.
+
 ## Capture loop
 
 1. `DRM_IOCTL_WAIT_VBLANK` on the CRTC: frames follow the monitor's refresh.

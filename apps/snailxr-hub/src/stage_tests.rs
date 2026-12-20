@@ -794,6 +794,79 @@ fn performance_details_disclosure_expands_cleanly_in_both_languages() {
     }
 }
 
+#[test]
+fn capture_method_indicators_render_cleanly_for_kms_and_portal_in_both_languages() {
+    use snail_hub_core::daemon::DesktopInfo;
+    use snail_hub_core::server_link::CaptureMethod;
+
+    let cases = [
+        (
+            CaptureMethod::Kms,
+            Language::English,
+            "KMS (zero-overhead)",
+            "Capture",
+        ),
+        (
+            CaptureMethod::Kms,
+            Language::Spanish,
+            "KMS (sin sobrecarga)",
+            "Captura",
+        ),
+        (
+            CaptureMethod::PortalPipeWire,
+            Language::English,
+            "Portal PipeWire (no root)",
+            "Capture",
+        ),
+        (
+            CaptureMethod::PortalPipeWire,
+            Language::Spanish,
+            "Portal PipeWire (sin root)",
+            "Captura",
+        ),
+    ];
+
+    for (method, language, expected_val, expected_label) in cases {
+        let mut status = samples::playing(70.0, 2.0);
+        status.desktop = Some(DesktopInfo {
+            active: true,
+            output: Some(if method == CaptureMethod::PortalPipeWire {
+                "PipeWire-42".into()
+            } else {
+                "DP-1".into()
+            }),
+            outputs: vec!["DP-1".into()],
+            capture_method: Some(method),
+        });
+        if let Some(video) = status.video.as_mut() {
+            video.capture_method = Some(method);
+        }
+
+        // Verify on Home page inside expanded telemetry details.
+        let mut home = Desk::new(Page::Home, status.clone());
+        home.model.language = language;
+        home.click("perf-details");
+        let expanded = home.look();
+        check_texts(&mut home.stage, &expanded, "capture-home");
+        let home_words = expanded.words().join(" ");
+        assert!(
+            home_words.contains(expected_label) && home_words.contains(expected_val),
+            "Home ({language:?}, {method:?}) missing indicator: {home_words}"
+        );
+
+        // Verify on This PC page inside facts card.
+        let mut pc = Desk::new(Page::Pc, status);
+        pc.model.language = language;
+        let pc_scene = pc.look();
+        check_texts(&mut pc.stage, &pc_scene, "capture-pc");
+        let pc_words = pc_scene.words().join(" ");
+        assert!(
+            pc_words.contains(expected_label) && pc_words.contains(expected_val),
+            "Pc ({language:?}, {method:?}) missing indicator: {pc_words}"
+        );
+    }
+}
+
 fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
     use crate::scene::Item;
     let mut seen: Vec<(String, Rect)> = Vec::new();

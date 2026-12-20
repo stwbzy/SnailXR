@@ -37,6 +37,39 @@ pub fn ask(control_socket: &Path, line: &str) -> Result<String, String> {
     }
 }
 
+/// Active desktop capture backend reported by `snail-server`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CaptureMethod {
+    /// Desktop capture is inactive or unavailable.
+    #[default]
+    None,
+    /// Zero-overhead DRM/KMS scanout via `snail-capture`.
+    Kms,
+    /// Rootless `xdg-desktop-portal` + PipeWire fallback.
+    PortalPipeWire,
+}
+
+impl CaptureMethod {
+    /// Parses the wire value emitted by `snail-server`.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "kms" => Some(Self::Kms),
+            "portal_pipewire" => Some(Self::PortalPipeWire),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Stable JSON wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kms => "kms",
+            Self::PortalPipeWire => "portal_pipewire",
+        }
+    }
+}
+
 /// What the server is sending right now (`ctl status --json`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoInfo {
@@ -78,6 +111,8 @@ pub struct VideoInfo {
     pub battery_pct: Option<u8>,
     /// Whether the headset battery is currently charging (`None` when unknown).
     pub battery_charging: Option<bool>,
+    /// Active desktop capture backend (`None` on older servers that omit it).
+    pub capture_method: Option<CaptureMethod>,
 }
 
 /// The frames of one second, split by origin: they always add up to the refresh rate.
@@ -120,6 +155,14 @@ impl VideoInfo {
             .filter(|&v| v <= 100);
         let battery_charging =
             battery_pct.and_then(|_| stream.get("battery_charging").and_then(Value::as_bool));
+        let capture_method = stream
+            .str_at("capture_method")
+            .or_else(|| {
+                value
+                    .get("desktop")
+                    .and_then(|desktop| desktop.str_at("capture_method"))
+            })
+            .and_then(CaptureMethod::from_wire);
         Some(Self {
             codec: stream.str_at("codec").unwrap_or_default().to_owned(),
             eye_width,
@@ -143,6 +186,7 @@ impl VideoInfo {
                 .unwrap_or(0),
             battery_pct,
             battery_charging,
+            capture_method,
         })
     }
 
@@ -157,8 +201,11 @@ impl VideoInfo {
             |value: Option<u8>| value.map_or_else(|| "null".to_owned(), |v| v.min(100).to_string());
         let opt_bool =
             |value: Option<bool>| value.map_or_else(|| "null".to_owned(), |b| b.to_string());
+        let opt_capture = self
+            .capture_method
+            .map_or_else(|| "null".to_owned(), |m| quote(m.as_str()));
         format!(
-            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{}}}}}",
+            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
             self.uptime_s,
             quote(&self.codec),
             self.eye_width,
@@ -178,6 +225,7 @@ impl VideoInfo {
             self.dropped_frames,
             opt_u8(self.battery_pct),
             opt_bool(self.battery_charging),
+            opt_capture,
         )
     }
 
@@ -363,6 +411,7 @@ mod tests {
         assert_eq!(video.dropped_frames, 0);
         assert_eq!(video.battery_pct, None);
         assert_eq!(video.battery_charging, None);
+        assert_eq!(video.capture_method, None);
         let again = VideoInfo::from_status(&Value::parse(&video.to_json()).unwrap()).unwrap();
         assert_eq!(again, video);
         assert!(VideoInfo::from_status(&Value::parse("{}").unwrap()).is_none());
@@ -370,7 +419,7 @@ mod tests {
 
     #[test]
     fn per_stage_perf_telemetry_survives_both_hops() {
-        let full = r#"{"event":"status","protocol":1,"pid":9,"uptime_s":900,"stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":62.4,"game":true,"game_fps":89.5,"ssw_fps":0.5,"ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":3,"battery_pct":84,"battery_charging":true}}"#;
+        let full = r#"{"event":"status","protocol":1,"pid":9,"uptime_s":900,"stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":62.4,"game":true,"game_fps":89.5,"ssw_fps":0.5,"ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":3,"battery_pct":84,"battery_charging":true,"capture_method":"portal_pipewire"}}"#;
         let video = VideoInfo::from_status(&Value::parse(full).unwrap()).unwrap();
         assert_eq!(video.resolution(), Some((1600, 1792)));
         assert_eq!(video.effective_bitrate_mbps, Some(62.4));
@@ -382,9 +431,32 @@ mod tests {
         assert_eq!(video.dropped_frames, 3);
         assert_eq!(video.battery_pct, Some(84));
         assert_eq!(video.battery_charging, Some(true));
+        assert_eq!(video.capture_method, Some(CaptureMethod::PortalPipeWire));
         assert!((video.frame_budget_ms() - 11.111).abs() < 0.01);
         let again = VideoInfo::from_status(&Value::parse(&video.to_json()).unwrap()).unwrap();
         assert_eq!(again, video);
+    }
+
+    #[test]
+    fn capture_method_parses_stream_desktop_and_legacy_json() {
+        for (raw, expected) in [
+            ("kms", Some(CaptureMethod::Kms)),
+            ("portal_pipewire", Some(CaptureMethod::PortalPipeWire)),
+            ("none", Some(CaptureMethod::None)),
+            ("future_backend", None),
+        ] {
+            let line = format!(
+                r#"{{"uptime_s":10,"stream":{{"codec":"hevc","fps":72,"bitrate_mbps":50.0,"capture_method":"{raw}"}}}}"#
+            );
+            let parsed = VideoInfo::from_status(&Value::parse(&line).unwrap()).unwrap();
+            assert_eq!(parsed.capture_method, expected, "{raw}");
+            let round = VideoInfo::from_status(&Value::parse(&parsed.to_json()).unwrap()).unwrap();
+            assert_eq!(round.capture_method, expected, "{raw}");
+        }
+        // Fallback to desktop.capture_method when stream omits it.
+        let desktop_only = r#"{"uptime_s":10,"desktop":{"active":true,"output":"DP-1","outputs":["DP-1"],"capture_method":"kms"},"stream":{"codec":"hevc","fps":72,"bitrate_mbps":50.0}}"#;
+        let parsed = VideoInfo::from_status(&Value::parse(desktop_only).unwrap()).unwrap();
+        assert_eq!(parsed.capture_method, Some(CaptureMethod::Kms));
     }
 
     #[test]

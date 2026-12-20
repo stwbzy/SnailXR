@@ -7,7 +7,7 @@ use std::time::Instant;
 use snail_hub_core::daemon::{DaemonStatus, PairingOutcome};
 use snail_hub_core::preflight::{Check, Status};
 use snail_hub_core::scripts::Selection;
-use snail_hub_core::server_link::Frames;
+use snail_hub_core::server_link::{CaptureMethod, Frames};
 use snail_hub_core::usb::{UsbInfo, UsbState};
 use snail_hub_core::CONTROL_PORT;
 use snail_ui::Language;
@@ -74,6 +74,24 @@ pub fn perf_resolution_label(language: Language) -> &'static str {
 /// Label for the dropped frames row.
 pub fn perf_dropped_label(language: Language) -> &'static str {
     t(language, "Dropped frames", "Fotogramas perdidos")
+}
+
+/// Label for the active desktop capture method row.
+pub fn capture_method_label(language: Language) -> &'static str {
+    t(language, "Capture", "Captura")
+}
+
+/// Concise human-readable indicator for the active desktop capture backend.
+pub fn capture_method_value(language: Language, method: CaptureMethod) -> &'static str {
+    match method {
+        CaptureMethod::Kms => t(language, "KMS (zero-overhead)", "KMS (sin sobrecarga)"),
+        CaptureMethod::PortalPipeWire => t(
+            language,
+            "Portal PipeWire (no root)",
+            "Portal PipeWire (sin root)",
+        ),
+        CaptureMethod::None => t(language, "Inactive", "Inactiva"),
+    }
 }
 
 /// Label for the headset battery row.
