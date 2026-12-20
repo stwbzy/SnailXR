@@ -9,7 +9,7 @@ readme = "README.md"
 [dependencies]
 libc = "0.2"
 snail-core = { path = "../snail-core" }
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 [lints.rust]
 # Unix poll(2) call is isolated in one small module.
