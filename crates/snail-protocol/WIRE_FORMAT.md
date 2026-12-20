@@ -1,4 +1,4 @@
-# SnailXR wire format v0.10
+# SnailXR wire format v0.23
 
 This document fixes the M2 binary representation. Integers and IEEE-754 `f32`
 bit patterns are little-endian. Offsets below are relative to their enclosing
@@ -10,7 +10,7 @@ structure. No Rust struct memory layout is placed directly on the wire.
 | ---: | ---: | --- |
 | 0 | 4 | literal bytes `53 4e 58 52` (`SNXR`) |
 | 4 | 2 | protocol major (`0`) |
-| 6 | 2 | protocol minor (`1`–`9`, or current `10`); the session minor selected by negotiation |
+| 6 | 2 | protocol minor (`1`–`22`, or current `23`); the session minor selected by negotiation |
 | 8 | 1 | message type |
 | 9 | 1 | flags; bit 0 means appended fields require this newer minor |
 | 10 | 2 | reserved, must be zero |
@@ -38,7 +38,17 @@ motion field" below. v0.9 adds `AudioPacket=31`
 ([RFC-0008](../../docs/rfcs/RFC-0008-BIDIRECTIONAL-AUDIO-AND-VIRTUAL-DRIVERS.md))
 and `DesktopOverlay=32`; see "v0.9 bidirectional audio" and "v0.9 in-VR desktop
 overlay" below. v0.9 changes the interpretation of no existing byte. v0.10 adds
-`DesktopLayerStream=33`; see "v0.10 native desktop layer" below.
+`DesktopLayerStream=33`; see "v0.10 native desktop layer" below. v0.11 adds
+`KeyEvent=34`; v0.12 adds `ClipCommand=37` and `StreamersStatus=38`; v0.13 adds
+no message tag (synthetic space drag button bits); v0.14 adds
+`HeadsetOptics=40`; v0.15 adds `HostTelemetry=41`, `MediaCommand=42`,
+`VrNotification=43`, `ChatboxText=44`, and `DesktopLayerStatus=45`; v0.16 adds
+`BodyCommand=35` and `BodyStatus=36`; v0.17 adds `TrackingCommand=46`,
+`TrackingStatus=47`, and `BodyProportions=48`; v0.18 adds `HandTracking=49`;
+v0.19 adds no message tag (`PoseFlags::USER_ABSENT`); v0.20 adds no message tag
+(`StreamStart` foveation suffix); v0.21 adds `VideoNack=50`; v0.22 adds no
+message tag (`WIRED_TCP_V1`); v0.23 adds `BodyJoints=51` and
+`BodySkeleton=52`.
 
 ## Shared layouts
 
@@ -107,7 +117,15 @@ v0.5 assigns `1<<3`: compact `VideoShard` datagrams (`COMPACT_VIDEO_FEC`).
 v0.6 assigns `1<<4`: interleaved XOR parity (`INTERLEAVED_VIDEO_FEC`); see
 "v0.6 version negotiation" below. v0.7 assigns `1<<5` `SETTINGS_V1`, `1<<6`
 `DESKTOP_V1`, `1<<7` `POINTER_V1` and `1<<8` `PAIRING_V1`. v0.8 assigns
-`1<<9` `SSW_V1`.
+`1<<9` `SSW_V1`. v0.9 assigns `1<<10` `AUDIO_V1`, `1<<11` `MIC_V1` and
+`1<<12` `DESKTOP_OVERLAY_V1`. v0.10 assigns `1<<13` `DESKTOP_LAYER_V1`.
+v0.11 assigns `1<<14` `KEYBOARD_V1`. v0.12 assigns `1<<16` `STREAMERS_V1`.
+v0.13 assigns `1<<17` `SPACE_DRAG_V1`. v0.14 assigns `1<<18` `OPTICS_V1`.
+v0.15 assigns `1<<19` `OVERLAY_EX_V1`. v0.16 assigns `1<<15` `BODY_V1`.
+v0.17 assigns `1<<20` `TRACKING_V1`. v0.18 assigns `1<<21`
+`HAND_TRACKING_V1`. v0.19 assigns `1<<22` `USER_PRESENCE_V1`. v0.20 assigns
+`1<<23` `FOVEATED_ENCODING_V1`. v0.21 assigns `1<<24` `FAST_NACK_V1`. v0.22
+assigns `1<<25` `WIRED_TCP_V1`. v0.23 assigns `1<<26` `META_BODY_V1`.
 
 Features are negotiated by intersection. Head/controller pose features are not
 advertised by an M6 publisher when it lacks the required native monotonic-time
@@ -142,7 +160,8 @@ distance of exactly `2^31` is ambiguous and is not considered newer.
 | Tracking v0.4 | complete legacy tracking body, then reference-space generation `u32` | 90/166/242 |
 | Disconnect | control sequence, reason `u8` | 5 |
 | StreamStart v0.1-v0.6 | control sequence, stream ID `u32`, config revision `u32`, initial frame ID `u64`, stream configuration | 42 |
-| StreamStart v0.7 | complete legacy body, then content `u8`, source ID `u32` | 47 |
+| StreamStart v0.7–v0.19 | complete legacy body, then content `u8`, source ID `u32` | 47 |
+| StreamStart v0.20+ | complete v0.7 body, then foveation curve `u8` and six `f32` parameters | 72 |
 | StreamReady | control sequence, stream ID, config revision | 12 |
 | Video | video sequence, stream ID, frame metadata, packet index/count `u16`, fragment offset `u32`, complete frame length `u32`, fragment length `u16`, borrowed fragment bytes | 120–1,319 |
 | KeyframeRequest | control sequence, stream ID, reason `u8`, last good frame ID | 17 |
@@ -408,7 +427,7 @@ bytes (no length field; the header fixes it):
 | 0 | 8 | `frame_id u64` | `FrameId` of the video frame it accompanies |
 | 8 | 8 | `prev_frame_id u64` | `< frame_id` |
 | 16 | 4 | `config_revision u32` | nonzero, equal to the frame's `FrameMetadata` |
-| 20 | 4 | `source_interval_ns u32` | `1,000,000..=100,000,000` |
+| 20 | 4 | `source_interval_ns u32` | `1,000,000..=250,000,000` |
 | 24 | 1 | `eyes u8` | `2` (side by side); `1` reserved and rejected |
 | 25 | 1 | `grid_w u8` | `1..=160` |
 | 26 | 1 | `grid_h u8` | `1..=160` |
@@ -512,7 +531,7 @@ Fixed 30-byte payload (`DESKTOP_LAYER_STREAM_LEN`):
 
 Without a stream every byte after `sequence` is zero. Settings 22
 (`DESKTOP_RESOLUTION`, enum: native, 900p, 720p, 540p) and 23
-(`DESKTOP_BITRATE_KBPS`, 2,000–50,000 step 1,000) size the desktop video of both
+(`DESKTOP_BITRATE_KBPS`, 2,000–50,000 step 1,000, default 30,000) size the desktop video of both
 desktop mode and the layer; servers list them only to `DESKTOP_LAYER_V1` peers.
 
 ## v0.11 virtual keyboard
@@ -540,7 +559,7 @@ key is released when desktop input stops or the session ends.
 
 With `TRACKING_V1 = 1<<20` negotiated, the headset's «Tracking» bubble picks
 who feeds the game's body trackers (setting 38 `BODY_SOURCE`: `0` off, `1`
-estimated, `2` SlimeVR, `3` Standable; setting 39 `BODY_AUTO_REAL`: switch to
+estimated, `2` SlimeVR, `3` Standable, `4` Meta [`v0.23`, `META_BODY_V1`]; setting 39 `BODY_AUTO_REAL`: switch to
 SlimeVR when physical trackers appear, never back to the estimator), drives
 SlimeVR and
 edits body proportions. Servers list settings 38–39 only to `TRACKING_V1`
@@ -582,7 +601,7 @@ chest, `5` waist, `6` hip, `7`/`8` left/right upper leg, `9`/`10` lower leg,
 `11`/`12` foot, `13`/`14` upper arm, `15`/`16` lower arm, `17`/`18` hand,
 `19`/`20` shoulder),
 `health u8` (`0` disconnected, `1` ok, `2` busy, `3` error, `4` occluded,
-`5` timed out), `battery u8` (`0..=100`, `255` unknown), reserved `u8`,
+`5` timed out, `6` held [`v0.23` Meta source only]), `battery u8` (`0..=100`, `255` unknown), reserved `u8`,
 `tps u16`.
 
 `BodyProportions` (`MessageType = 48`, PC → headset): a 12-byte header
@@ -611,7 +630,7 @@ Servers list settings 24–28 only to `BODY_V1` peers.
 | Offset | Size | Field | Rule |
 | ---: | ---: | --- | --- |
 | 0 | 4 | `sequence u32` | nonzero; echoed by the answering `BodyStatus` |
-| 4 | 1 | `request u8` | `1` calibrate, `2` recenter floor, `3` reset feet, `4` status |
+| 4 | 1 | `request u8` | `1` calibrate, `2` recenter floor, `3` reset feet, `4` status, `5` reset Meta calibration (`v0.23`, `META_BODY_V1`) |
 | 5 | 3 | reserved | `0` |
 
 `BodyStatus` (`MessageType = 36`, PC → headset), fixed 12-byte payload
@@ -713,6 +732,139 @@ them back to 0 when the session ends or another begins, so the headset asks
 again after a reconnection. 41 only lowers the user's own scale (settings 2 and
 8 keep their values and come back with 0). 42 paces the game in whole display
 refreshes, so 30 fps at 72 Hz is 24; the desktop is never capped.
+
+Setting 40 (`SHARPNESS_PERCENT`, `U32`, 0–100 step 5, default 0, `Live`) needs
+no capability bit and controls explicit Contrast Adaptive Sharpening (CAS).
+
+## v0.14 live headset optics
+
+With `OPTICS_V1 = 1<<18`, the headset reports its measured OpenXR IPD and
+per-eye FOV over TCP via `HeadsetOptics` (`MessageType = 40`, fixed 40-byte
+payload `HEADSET_OPTICS_LEN`): `sequence u32`, `ipd_meters f32`,
+`left_fov_rad [f32; 4]`, `right_fov_rad [f32; 4]`.
+
+## v0.15 extended overlay telemetry
+
+With `OVERLAY_EX_V1 = 1<<19`, both peers may exchange five reliable messages:
+
+| Message | Tag | Ordered payload fields | Size |
+| --- | ---: | --- | ---: |
+| HostTelemetry | 41 | `sequence u32`, `cpu_percent u8`, `gpu_percent u8`, `vram_used_mb u16`, `vram_total_mb u16`, `host_fps_tenths u16`, `media_flags u8`, `media_volume_pct u8`, `tracker_count u8`, `u8`-prefixed `media_title` (≤80), `media_artist` (≤64), `media_app` (≤32) | 18–194 |
+| MediaCommand | 42 | `sequence u32`, `action u8`, `value u8` | 6 |
+| VrNotification | 43 | `sequence u32`, `id u32`, `timeout_ms u16`, `urgency u8` (0–2), `u8`-prefixed `app_name` (≤32), `title` (≤96), `body` (≤220) | 14–362 |
+| ChatboxText | 44 | `sequence u32`, `flags u8`, `u8`-prefixed `text` (≤144) | 6–150 |
+| DesktopLayerStatus | 45 | `sequence u32`, `stream_id u32`, `state u8` | 9 |
+
+Percentages accept `0..=100` or `255` (unknown). `media_flags` uses bits 0–3
+(`HAS_MEDIA`, `PLAYING`, `MUTED`, `CAN_CONTROL`); `chatbox_text.flags` uses bits
+0–3 (`SEND_IMMEDIATELY`, `PLAY_SFX`, `TYPING_ON`, `TYPING_OFF`).
+
+## v0.18 optical hand tracking
+
+With `HAND_TRACKING_V1 = 1<<21`, the headset sends `HandTracking`
+(`MessageType = 49`, UDP, latest wins) with an 18-byte header
+(`HAND_TRACKING_HEADER_LEN`: `sequence u32`, `pose_time Timestamp` in Headset
+domain, `reference_space_generation u32` nonzero, `hand_mask u8` bit 0 left /
+bit 1 right) followed by 0–2 serialized `HandTrackingHand` records
+(`HAND_STATE_WIRE_LEN = 401` bytes each: `flags u8`, `pinch_strength [u8; 4]`,
+`wrist_position [f32; 3]`, `wrist_orientation [f32; 4]`,
+`valid_joint_mask u32`, and 26 `CompactHandJoint` entries of `i16[3]` relative
+position in tenths of a millimetre + `i16[4]` Q15 local orientation). Maximum
+payload: 820 bytes (`MAX_HAND_TRACKING_PAYLOAD_BYTES`).
+
+Setting 43 (`HAND_TRACKING`, `Bool`, default on, `Live`) is listed only to
+`HAND_TRACKING_V1` peers.
+
+## v0.19 user presence
+
+`USER_PRESENCE_V1 = 1<<22`. No new messages. Assigns `PoseFlags::USER_ABSENT =
+1<<8` on the head pose only (invalid below v0.19 and on controllers) when the
+headset proximity sensor detects the user is not wearing the HMD.
+
+## v0.20 foveated encoding
+
+`FOVEATED_ENCODING_V1 = 1<<23`. No new messages. From v0.20 `StreamStart`
+appends a 25-byte suffix (`STREAM_FOVEATION_LEN = 1 + 6 * 4`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 1 | `curve u8` | `0` none (all parameters must be zero bits), `1` `FOVEATION_CURVE_V1` |
+| 1 | 8 | `center_left [f32; 2]` | left-eye fovea center |
+| 9 | 8 | `center_right [f32; 2]` | right-eye fovea center |
+| 17 | 8 | `edge_ratio [f32; 2]` | edge compression ratio |
+
+Desktop `StreamStart` messages must set `curve = 0`. Setting 44
+(`FOVEATED_ENCODING`, `Enum`: `0` off, `1` subtle, `2` balanced, `3`
+aggressive) is listed only to `FOVEATED_ENCODING_V1` peers.
+
+## v0.21 fast shard NACK
+
+`FAST_NACK_V1 = 1<<24`. Adds `VideoNack` (`MessageType = 50`, headset → PC,
+UDP, best effort), with a 17-byte header (`VIDEO_NACK_HEADER_LEN`) followed by
+`count` (`1..=4`, `MAX_NACK_SHARDS`) strictly ascending `u16` shard indices
+(19–25 bytes total):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | request sequence |
+| 4 | 4 | `stream_id u32` | nonzero stream generation |
+| 8 | 8 | `frame_id u64` | incomplete frame |
+| 16 | 1 | `count u8` | `1..=4` |
+| 17 | `2*count` | `shard_indices [u16]` | strictly ascending `VideoShard` indices |
+
+## v0.22 wired TCP realtime transport
+
+`WIRED_TCP_V1 = 1<<25`. No new messages. Permits realtime datagrams to ride
+over TCP for headsets tethered with `adb reverse`. Servers offer this bit only
+over a loopback control connection.
+
+## v0.23 Meta body tracking
+
+`META_BODY_V1 = 1<<26` (`XR_FB_body_tracking` +
+`XR_META_body_tracking_full_body`). Adds two headset → PC messages carrying the
+17-joint Meta body set (`META_BODY_JOINT_COUNT = 17`), extends setting 38
+(`BODY_SOURCE`) with value `4` (`Meta`), adds settings 45–47, adds
+`BodyRequest::ResetCalibration = 5`, and adds `TrackerHealth::Held = 6`.
+
+Unit quaternions use `PackedQuat` (4 bytes, "smallest three": top 2 bits select
+largest component index, remaining 3 components packed as 10-bit values in
+`0..=1022` with center `511`, covering `±1/√2`, error < 0.25°).
+
+`BodyJoints` (`MessageType = 51`, UDP, latest wins), exact 314-byte payload
+(`BODY_JOINTS_LEN = 25 + 17 * 17`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | datagram sequence |
+| 4 | 9 | `pose_time Timestamp` | Headset clock domain |
+| 13 | 4 | `reference_space_generation u32` | nonzero |
+| 17 | 1 | `flags u8` | bit 0 `ACTIVE`, bit 1 `PAUSED` (never both set); other bits 0 |
+| 18 | 1 | `confidence u8` | `0..=100` |
+| 19 | 4 | `skeleton_changed_count u32` | increments when a new `BodySkeleton` follows |
+| 23 | 1 | `fidelity u8` | `0` unknown, `1` low, `2` high (IOBT) |
+| 24 | 1 | `calibration u8` | `0` unknown, `1` valid, `2` calibrating, `3` invalid |
+| 25 | 289 | `joints [BodyJoint; 17]` | each 17 B: `position [f32; 3]`, `orientation PackedQuat (u32)`, `flags u8` (`BODY_JOINT_*` bits 0–3) |
+
+`BodySkeleton` (`MessageType = 52`, TCP reliable), exact 280-byte payload
+(`BODY_SKELETON_LEN = 8 + 17 * 16`):
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | nonzero reliable control sequence |
+| 4 | 4 | `skeleton_changed_count u32` | matching `BodyJoints.skeleton_changed_count` |
+| 8 | 272 | `joints [BodySkeletonJoint; 17]` | each 16 B: `position [f32; 3]`, `orientation PackedQuat (u32)` |
+
+Settings listed only to `META_BODY_V1` peers (all `Live`):
+
+| ID | Name | Kind | Options / default |
+| ---: | --- | --- | --- |
+| 45 | `BODY_META_FIDELITY` | Bool | **on** (camera IOBT high fidelity) |
+| 46 | `BODY_META_SUPERVISOR` | Enum | `0` off, `1` stable, `2` **balanced**, `3` responsive |
+| 47 | `BODY_META_LEG_LOCK` | Enum | `0` **off**, `1` lying, `2` always |
+
+Note: `BodyCommand` with `BodyRequest::ResetCalibration = 5`, `TrackingStatus`
+with `source = 4`, and `TrackerHealth::Held = 6` are rejected when encoding or
+decoding sessions with `minor < 23`.
 
 ## LAN discovery (UX-6)
 

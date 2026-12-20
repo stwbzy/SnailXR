@@ -111,7 +111,6 @@ impl MetaBodyLink {
     }
 
     /// «Reiniciar calibración»: the runtime forgets its body calibration.
-    #[cfg_attr(not(test), allow(dead_code))] // The menu row arrives in MF-5.
     pub(crate) fn request_reset(&self) {
         self.shared.reset_serial.fetch_add(1, Ordering::AcqRel);
     }

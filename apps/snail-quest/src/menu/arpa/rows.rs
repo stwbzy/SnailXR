@@ -151,6 +151,7 @@ pub(crate) enum RowId {
     Trackers,
     MetaSupervisor,
     LegLock,
+    MetaReset,
     PauseTracking,
     Calibrate,
     Floor,
@@ -646,7 +647,10 @@ fn tracking_pages(source: u8) -> Vec<Page> {
                 TextId::ArpaPageSource,
                 &[R::Source, R::AutoReal, R::TrackerSet, R::Trackers],
             ),
-            page(TextId::ArpaPageStability, &[R::LegLock, R::MetaSupervisor]),
+            page(
+                TextId::ArpaPageStability,
+                &[R::LegLock, R::MetaSupervisor, R::MetaReset],
+            ),
         ],
         _ => vec![page(TextId::ArpaPageSource, &[R::Source, R::AutoReal])],
     }
@@ -1378,6 +1382,24 @@ impl RowId {
                 T::ArpaMetaSupervisorSub,
                 T::ArpaMetaSupervisorHelp,
             ),
+            Self::MetaReset => {
+                let (label, title, sub, help) = match language {
+                    Language::Spanish => (
+                        "Reiniciar",
+                        "Reiniciar calibración",
+                        "Borra la calibración corporal de Meta",
+                        "Olvida la calibración actual del cuerpo en el visor para medirlo de nuevo.",
+                    ),
+                    Language::English => (
+                        "Reset",
+                        "Reset calibration",
+                        "Clears Meta body calibration",
+                        "Forgets the headset runtime's current body calibration so it measures again.",
+                    ),
+                };
+                view.control = action(label.to_owned());
+                (title.to_owned(), sub.to_owned(), help.to_owned())
+            }
             Self::Trackers if body_source(model) == 4 => {
                 let status = remote.settings.tracking.status;
                 let entries = status.as_ref().map_or(&[][..], |status| status.entries());
@@ -2797,6 +2819,7 @@ fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActio
         RowId::Calibrate => actions.body_calibrate = true,
         RowId::Floor => actions.body_request = Some(BodyRequest::RecenterFloor),
         RowId::Feet => actions.body_request = Some(BodyRequest::ResetFeet),
+        RowId::MetaReset => actions.meta_body_reset = true,
         RowId::SlimeReset(kind) => {
             let delay = usize::from(state.reset_delay).min(RESET_DELAYS.len() - 1);
             actions.tracking = Some(TrackingRequest::SlimeReset {
