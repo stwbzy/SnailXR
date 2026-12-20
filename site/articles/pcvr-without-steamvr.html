@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Streaming PC VR on Linux without SteamVR or Monado — SnailXR</title>
+  <meta name="description" content="How SnailXR implements OpenVR ABI directly in vrclient.so over pose.sock and frame.sock with zero-copy Vulkan DMA-BUF import, plus zero-launch-options VRChat Spout capture for OBS.">
+  <meta property="og:title" content="Streaming PC VR on Linux without SteamVR or Monado">
+  <meta property="og:description" content="Direct OpenVR vrclient.so, Vulkan DMA-BUF over SCM_RIGHTS, Proton winevulkan adaptation, and rootless nsenter Spout capture.">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="../assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../index.html">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="../compatibility.html">Compatibility</a>
+        <a class="nav-link" href="../guide.html">Setup Guide</a>
+        <a class="nav-link" href="./index.html" aria-current="page">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="page-head">
+      <div class="container">
+        <div class="breadcrumb">
+          <a href="../index.html">Home</a>
+          <span aria-hidden="true">/</span>
+          <a href="./index.html">Technical Articles</a>
+          <span aria-hidden="true">/</span>
+          <span>PC VR without SteamVR</span>
+        </div>
+        <h1 class="page-title">Streaming PC VR on Linux without SteamVR or Monado</h1>
+        <p class="page-lead">
+          How SnailXR implements the Linux OpenVR ABI directly in <code class="inline-code">vrclient.so</code>,
+          passes Vulkan eye textures across processes with zero CPU copies, closes the Auto-DRS loop live,
+          and bridges VRChat&rsquo;s Spout2 camera into OBS without a single Steam launch option.
+        </p>
+        <div class="article-head-meta">
+          <span>8 min read</span>
+          <span class="mono">crates/snail-vrclient</span>
+          <span class="mono">crates/snail-local-ipc</span>
+          <span class="mono">apps/snail-spout-bridge</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="container article-layout">
+      <aside class="toc" aria-label="Article sections">
+        <div class="toc-heading">Contents</div>
+        <ol class="toc-list">
+          <li><a href="#why-skip-steamvr">Why skip SteamVR?</a></li>
+          <li><a href="#vrclient-abi">The vrclient.so ABI</a></li>
+          <li><a href="#dual-ipc">Canal A &amp; Canal B IPC</a></li>
+          <li><a href="#vulkan-dmabuf">Zero-copy DMA-BUF &amp; Proton</a></li>
+          <li><a href="#closed-loop">Live Auto-DRS, SSW &amp; jitter</a></li>
+          <li><a href="#spout-bridge">Zero-launch-options OBS Spout</a></li>
+        </ol>
+      </aside>
+
+      <article class="prose article-body">
+        <h2 id="why-skip-steamvr">Why skip SteamVR?</h2>
+        <p>
+          Most wireless PC VR streamers on Linux sit behind either SteamVR (as an OpenVR driver) or Monado/WiVRn
+          (translating OpenVR through OpenComposite or xrizer). Both work, but both place a third-party compositor
+          between the game and the hardware video encoder. Every frame crosses an extra process boundary, inherits
+          another runtime&rsquo;s frame pacing heuristics, and makes features like closed-loop dynamic render scale,
+          per-frame sub-pixel jitter, or custom SSW pacing difficult to control cleanly.
+        </p>
+        <p>
+          SnailXR takes a different route defined early in its foundational architecture: treat SteamVR as
+          completely unnecessary and speak the Linux OpenVR runtime interface directly from Rust. When Steam launches
+          an OpenVR title under Proton (<code class="inline-code">SteamLinuxRuntime_sniper</code>), the OpenVR loader reads
+          <code class="inline-code">~/.config/openvr/openvrpaths.vrpath</code> and dynamically loads
+          <code class="inline-code">openvr/bin/linux64/vrclient.so</code> straight into the game process.
+          If SnailXR provides that shared library, the game talks directly to <code class="inline-code">snail-server</code>
+          with zero intermediate runtime.
+        </p>
+
+        <figure class="figure-box">
+          <svg viewBox="0 0 760 256" role="img" aria-label="Architecture diagram showing Steam Proton game loading vrclient.so communicating over pose.sock and frame.sock with snail-server, and snail-spout-bridge streaming to OBS">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--ink-3)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+              <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--accent-fill)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+              <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--ok-dot)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+            </defs>
+
+            <!-- Game container -->
+            <rect x="12" y="18" width="218" height="128" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="28" y="43" fill="var(--ink)" font-family="Sora, sans-serif" font-size="13.5" font-weight="600">Steam / Proton game</text>
+            <text x="28" y="61" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11.5">SteamLinuxRuntime_sniper</text>
+
+            <rect x="26" y="76" width="190" height="56" rx="10" fill="var(--surface)" stroke="var(--accent-fill)" stroke-width="1.4"/>
+            <text x="40" y="99" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">vrclient.so</text>
+            <text x="40" y="117" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="10.5">IVR* vtables + VulkanExportBridge</text>
+
+            <!-- IPC arrows -->
+            <line x1="230" y1="84" x2="366" y2="84" stroke="var(--accent-fill)" stroke-width="1.6" marker-end="url(#arr-accent)" marker-start="url(#arr-accent)"/>
+            <text x="298" y="73" text-anchor="middle" fill="var(--accent-ink)" font-family="JetBrains Mono, monospace" font-size="10">pose.sock (Canal A)</text>
+
+            <line x1="230" y1="118" x2="366" y2="118" stroke="var(--ok-dot)" stroke-width="1.6" marker-end="url(#arr-ok)"/>
+            <text x="298" y="135" text-anchor="middle" fill="var(--ok-ink)" font-family="JetBrains Mono, monospace" font-size="10">frame.sock (DMA-BUF)</text>
+
+            <!-- snail-server -->
+            <rect x="372" y="18" width="220" height="128" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="388" y="43" fill="var(--ink)" font-family="Sora, sans-serif" font-size="13.5" font-weight="600">snail-server</text>
+            <text x="388" y="61" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11.5">Vulkan compute + VA-API / NVENC</text>
+            <rect x="386" y="76" width="192" height="25" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+            <text x="396" y="93" fill="var(--ink-2)" font-family="JetBrains Mono, monospace" font-size="10">HSAA / SGSR / Lanczos &rarr; NV12</text>
+            <rect x="386" y="108" width="192" height="25" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+            <text x="396" y="125" fill="var(--ink-2)" font-family="JetBrains Mono, monospace" font-size="10">ABR &middot; Auto-DRS &middot; SSW pacing</text>
+
+            <!-- Network to Quest -->
+            <line x1="592" y1="82" x2="630" y2="82" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#arr)"/>
+            <rect x="636" y="36" width="112" height="92" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="692" y="70" text-anchor="middle" fill="var(--ink)" font-family="Sora, sans-serif" font-size="13" font-weight="600">Quest</text>
+            <text x="692" y="88" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10.5">MediaCodec</text>
+            <text x="692" y="104" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10.5">OpenXR + SSW</text>
+
+            <!-- Spout bridge bottom row -->
+            <rect x="12" y="176" width="218" height="60" rx="12" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="28" y="201" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">snail-spout-helper.exe</text>
+            <text x="28" y="219" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11">nsenter -U -m into game container</text>
+
+            <line x1="230" y1="206" x2="366" y2="206" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#arr)"/>
+            <text x="298" y="196" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">unlinked /dev/shm</text>
+            <text x="298" y="222" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">frame ring</text>
+
+            <rect x="372" y="176" width="220" height="60" rx="12" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="388" y="201" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">snail-spout-bridge</text>
+            <text x="388" y="219" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11">systemd socket-activated (60 s idle)</text>
+
+            <line x1="592" y1="206" x2="630" y2="206" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#arr)"/>
+            <rect x="636" y="176" width="112" height="60" rx="12" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="692" y="201" text-anchor="middle" fill="var(--ink)" font-family="Sora, sans-serif" font-size="12.5" font-weight="600">OBS Studio</text>
+            <text x="692" y="219" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10.5">spout.sock</text>
+          </svg>
+          <figcaption class="figure-caption">
+            End-to-end local process layout: <code class="inline-code">vrclient.so</code> runs inside the game process with zero intermediate VR runtime;
+            <code class="inline-code">snail-spout-bridge</code> attaches beside the same container only while OBS displays the Spout camera source.
+          </figcaption>
+        </figure>
+
+        <h2 id="vrclient-abi">Implementing the vrclient.so ABI in Rust</h2>
+        <p>
+          OpenVR&rsquo;s runtime entry point is remarkably compact: <code class="inline-code">dlsym</code> looks up
+          <code class="inline-code">VRClientCoreFactory</code> (plus the legacy alias <code class="inline-code">HmdSystemFactory</code>),
+          passes an interface version string such as <code class="inline-code">IVRClientCore_003</code>,
+          <code class="inline-code">IVRSystem_022</code>, or <code class="inline-code">FnTable:IVRCompositor_029</code>,
+          and expects a pointer back.
+        </p>
+        <p>
+          In <code class="inline-code">crates/snail-vrclient/src/interfaces/</code>, every interface is exposed in
+          <strong>both</strong> calling conventions simultaneously:
+        </p>
+        <ul>
+          <li>
+            <strong>C++ Itanium ABI vtables (<code class="inline-code">IVR*</code>):</strong> a <code class="inline-code">#[repr(C)]</code>
+            <code class="inline-code">CxxObject&lt;V&gt;</code> holding a pointer to a static function-pointer table whose first argument is
+            <code class="inline-code">_this</code>.
+          </li>
+          <li>
+            <strong>Flat C tables (<code class="inline-code">FnTable:IVR*</code>):</strong> the identical table without the
+            <code class="inline-code">_this</code> parameter, used by C bindings and many Unity/OpenVR loaders.
+          </li>
+        </ul>
+        <p>
+          A paired Rust macro (<code class="inline-code">vr_methods!</code> / <code class="inline-code">def_dual_vtables!</code>)
+          generates both <code class="inline-code">cxx::*</code> and <code class="inline-code">fntbl::*</code> wrappers from one Rust
+          function body, covering <code class="inline-code">IVRClientCore</code>, <code class="inline-code">IVRSystem</code>,
+          <code class="inline-code">IVRCompositor</code> (<span class="mono num">022</span>&ndash;<span class="mono num">029</span>),
+          <code class="inline-code">IVRInput</code> (with JSON action manifest parsing and Touch Plus profiles),
+          <code class="inline-code">IVROverlay</code>, and <code class="inline-code">IVRRenderModels</code> (shipping MIT-licensed Touch Plus controller meshes).
+        </p>
+
+        <h2 id="dual-ipc">Nonblocking local IPC: Canal A &amp; Canal B</h2>
+        <p>
+          Game callbacks like <code class="inline-code">WaitGetPoses</code> and <code class="inline-code">Submit</code> sit on the game&rsquo;s
+          render thread and must never stall on socket I/O. <code class="inline-code">crates/snail-vrclient/src/worker.rs</code> isolates all
+          socket operations on dedicated background threads inside a private <code class="inline-code">0700</code> directory
+          verified with <code class="inline-code">SO_PEERCRED</code> (same UID only). Callbacks read lock-free atomics or
+          <code class="inline-code">try_lock</code> caches and enqueue bounded work via <code class="inline-code">try_send</code>.
+        </p>
+
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Channel</th>
+                <th scope="col">Socket</th>
+                <th scope="col">Payload &amp; wire bounds</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Canal A</strong></td>
+                <td class="mono">pose.sock</td>
+                <td>Latest-state HMD pose, Touch Plus controller poses &amp; inputs, optical hand skeleton joints, 4-in-1 FBT body trackers (v3/v4 negotiation with graceful fallback to v2), and bounded haptics (<span class="mono num">MAX_HAPTIC_QUEUE = 16</span>).</td>
+              </tr>
+              <tr>
+                <td><strong>Canal B</strong></td>
+                <td class="mono">frame.sock</td>
+                <td><code class="inline-code">SOCK_SEQPACKET</code> + <code class="inline-code">SCM_RIGHTS</code> (<code class="inline-code">MAGIC = "SXFI"</code>). Fixed <span class="mono num">96</span>-byte client messages (<code class="inline-code">RegisterImage</code>, <code class="inline-code">UnregisterImage</code>, <code class="inline-code">SubmitEye</code>, overlays, fade visuals) and <span class="mono num">48</span>-byte <code class="inline-code">ServerFrameFeedbackMsg</code> replies. Up to <span class="mono num">32</span> registered DMA-BUF images.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="vulkan-dmabuf">Zero-copy Vulkan DMA-BUF export across Proton</h2>
+        <p>
+          When a Vulkan or DXVK/Proton game calls <code class="inline-code">IVRCompositor::Submit</code>, it hands over a
+          <code class="inline-code">VRVulkanTextureData_t</code> containing its live <code class="inline-code">VkInstance</code>,
+          <code class="inline-code">VkPhysicalDevice</code>, <code class="inline-code">VkDevice</code>, <code class="inline-code">VkQueue</code>,
+          and eye <code class="inline-code">VkImage</code>. <code class="inline-code">VulkanExportBridge</code>
+          (<code class="inline-code">crates/snail-vrclient/src/vk_export.rs</code>) borrows those handles without taking ownership,
+          copies/resolves the submitted eye into an exportable VRAM pool (<span class="mono num">MAX_EXPORT_SLOTS = 8</span>, plus
+          <span class="mono num">8</span> auxiliary slots for overlays and skyboxes), and exports a Linux
+          <code class="inline-code">DMA-BUF</code> file descriptor alongside an optional <code class="inline-code">sync_fd</code> semaphore.
+        </p>
+        <p>
+          Each exported slot is registered once via <code class="inline-code">RegisterImageMsg</code> + <code class="inline-code">SCM_RIGHTS</code>
+          (carrying dimensions, Vulkan format, DRM format modifier, plane offsets, and strides). Subsequent frames only transmit
+          a <span class="mono num">96</span>-byte <code class="inline-code">SubmitEyeMsg</code> referencing <code class="inline-code">image_id</code>
+          plus its completion <code class="inline-code">sync_fd</code>. Zero pixels ever touch CPU RAM.
+        </p>
+        <p>
+          One subtle Proton pitfall nearly breaks Vulkan startup if handled naively: OpenVR games query
+          <code class="inline-code">GetVulkanDeviceExtensionsRequired</code> before calling <code class="inline-code">vkCreateDevice</code>.
+          On native Linux apps, SnailXR advertises <code class="inline-code">VK_KHR_external_memory_fd</code>,
+          <code class="inline-code">VK_EXT_external_memory_dma_buf</code>, <code class="inline-code">VK_EXT_image_drm_format_modifier</code>,
+          and <code class="inline-code">VK_KHR_external_semaphore_fd</code>. Under Proton, however, Wine&rsquo;s translation layer
+          only maps <code class="inline-code">VK_KHR_external_*_fd</code> &rarr; <code class="inline-code">_win32</code>; passing Linux-only
+          DMA-BUF/DRM extension names causes <code class="inline-code">winevulkan.dll::vkCreateDevice</code> to fail with
+          <code class="inline-code">VK_ERROR_EXTENSION_NOT_PRESENT</code>.
+          <code class="inline-code">required_device_extensions()</code> detects Proton/Wine environment markers
+          (<code class="inline-code">PROTON_VR_RUNTIME</code>, <code class="inline-code">WINELOADERNOEXEC</code>, <code class="inline-code">WINEPREFIX</code>)
+          and trims the advertised string to the exact pair <code class="inline-code">winevulkan</code> understands, while probing
+          the underlying Linux driver capabilities directly on the borrowed <code class="inline-code">VkDevice</code>.
+        </p>
+
+        <h2 id="closed-loop">Closing the loop: live Auto-DRS, SSW pacing &amp; jitter</h2>
+        <p>
+          Owning both ends of Canal B turns <code class="inline-code">ServerFrameFeedbackMsg</code> (<span class="mono num">48</span> bytes)
+          into a direct control plane back into the running game without restarting it:
+        </p>
+        <ul>
+          <li>
+            <strong>Live resolution &amp; Auto-DRS (<span class="num">20&ndash;150%</span>):</strong> updates atomic
+            <code class="inline-code">eye_width</code> / <code class="inline-code">eye_height</code> returned by
+            <code class="inline-code">GetRecommendedRenderTargetSize</code> and emits
+            <code class="inline-code">VREvent_SteamVRSectionSettingChanged</code> (<span class="mono num">857</span>) into the game&rsquo;s event queue.
+          </li>
+          <li>
+            <strong>SSW &amp; Sleep pacing (<code class="inline-code">pace_divisor</code>):</strong> instructs
+            <code class="inline-code">WaitGetPoses</code> to pace at full refresh (<span class="mono num">1</span>), half refresh for
+            <code class="inline-code">locked_half</code> SSW (<span class="mono num">2</span>), or deeper divisors while Sleep Mode is active.
+          </li>
+          <li>
+            <strong>Sub-pixel jitter (<code class="inline-code">JitterMode</code>):</strong> activates per-frame Halton(2,3) projection or
+            micro-rotation jitter inside <code class="inline-code">vrclient.so</code> so HSAA can reconstruct temporal super-sampled frames
+            without asking the game engine for depth or motion vectors.
+          </li>
+        </ul>
+
+        <h2 id="spout-bridge">Zero-launch-options VRChat Spout camera in OBS</h2>
+        <p>
+          Streamers on Windows capture VRChat&rsquo;s virtual camera in OBS via Spout2. On Linux, existing workarounds
+          often ask users to add brittle Steam launch options, run extra background daemons, or fight Flatpak sandboxes.
+          SnailXR solves this cleanly in <code class="inline-code">apps/snail-spout-bridge</code> +
+          <code class="inline-code">apps/snail-spout-helper</code> (cross-compiled to <code class="inline-code">x86_64-pc-windows-gnu</code>) +
+          <code class="inline-code">crates/snail-spout-obs</code>.
+        </p>
+        <p>
+          Nothing runs in the background until OBS actually shows the <strong>VRChat camera (SnailXR)</strong> source:
+        </p>
+        <ol>
+          <li>
+            <strong>Socket activation:</strong> <code class="inline-code">systemd</code> listens on
+            <code class="inline-code">~/.local/share/snailxr/run/spout.sock</code> (<code class="inline-code">snail-spout.socket</code>) and spawns
+            <code class="inline-code">snail-spout-bridge</code> on demand. When OBS hides the source, the receiver exits after <span class="num">3</span> s
+            and the bridge exits itself after <span class="num">60</span> s idle (<code class="inline-code">ACTIVATED_IDLE_EXIT = 60</code>).
+          </li>
+          <li>
+            <strong>Read-only process discovery:</strong> the bridge scans our own user&rsquo;s <code class="inline-code">/proc/&lt;pid&gt;/cmdline</code>
+            and <code class="inline-code">/proc/&lt;pid&gt;/environ</code> to find VRChat and its <code class="inline-code">STEAM_COMPAT_TOOL_PATHS</code>
+            Wine binary. It never attaches <code class="inline-code">ptrace</code>, injects DLLs, or reads game memory.
+          </li>
+          <li>
+            <strong>Rootless namespace entry:</strong> using <code class="inline-code">nsenter --preserve-credentials -U -m -t &lt;pid&gt;</code>,
+            the bridge launches the read-only D3D11 Spout2 receiver <code class="inline-code">snail-spout-helper.exe</code> inside the exact
+            Steam Runtime container alongside the game, stripping overlay/preload variables from its environment.
+          </li>
+          <li>
+            <strong>Native &amp; Flatpak Steam parity via <code class="inline-code">/proc/&lt;pid&gt;/root</code>:</strong>
+            Flatpak Steam isolates both <code class="inline-code">$HOME</code> and <code class="inline-code">/dev/shm</code>
+            (<code class="inline-code">per-app-dev-shm</code>). <code class="inline-code">GameView::of(pid)</code> resolves container paths through
+            <code class="inline-code">/proc/&lt;pid&gt;/root</code>: if the container cannot see the host binary, it atomically stages a copy in
+            <code class="inline-code">~/.cache/snailxr/spout/</code> and allocates <code class="inline-code">O_EXCL</code> <code class="inline-code">0600</code>
+            shared-memory frame slots inside the game&rsquo;s <code class="inline-code">/dev/shm</code>, unlinking the filenames immediately after mapping
+            so nothing lingers on exit.
+          </li>
+        </ol>
+
+        <div class="callout callout-info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <div>
+            <strong>Explore the source:</strong>
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/crates/snail-vrclient" rel="noopener">crates/snail-vrclient</a>,
+            <a href="https://github.com/stwbzy/SnailXR/blob/main/crates/snail-local-ipc/src/frame_ipc.rs" rel="noopener">frame_ipc.rs</a>, and
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/apps/snail-spout-bridge" rel="noopener">apps/snail-spout-bridge</a>.
+          </div>
+        </div>
+
+        <nav class="article-nav" aria-label="Article navigation">
+          <a class="article-nav-link" href="./index.html">
+            <span class="article-nav-dir">&larr; All articles</span>
+            <span class="article-nav-title">Technical deep-dives index</span>
+          </a>
+          <a class="article-nav-link article-nav-next" href="./wireframe-room-in-the-dark.html">
+            <span class="article-nav-dir">Next article &rarr;</span>
+            <span class="article-nav-title">Wireframe room visible in complete darkness</span>
+          </a>
+        </nav>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="../guide.html">Setup Guide</a>
+        <a href="../compatibility.html">Compatibility</a>
+        <a href="./index.html">Technical Articles</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Setup Guide — SnailXR</title>
+  <meta name="description" content="Step-by-step installation guide for SnailXR on Linux and Meta Quest: prerequisites, AppImage or tarball install, LAN firewall rules, APK sideloading, pairing, and snailxr-doctor troubleshooting.">
+  <meta property="og:title" content="SnailXR Setup Guide">
+  <meta property="og:description" content="Install SnailXR on Linux and Meta Quest in five steps with zero SteamVR required.">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./index.html">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="./compatibility.html">Compatibility</a>
+        <a class="nav-link" href="./guide.html" aria-current="page">Setup Guide</a>
+        <a class="nav-link" href="./articles/index.html">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="page-head">
+      <div class="container">
+        <div class="breadcrumb">
+          <a href="./index.html">Home</a>
+          <span aria-hidden="true">/</span>
+          <span>Setup Guide</span>
+        </div>
+        <h1 class="page-title">Step-by-step setup guide</h1>
+        <p class="page-lead">
+          Everything you need to go from a fresh Linux desktop to streaming Steam/Proton PC VR games onto your Meta Quest.
+          Neither Rust nor the source tree is needed: download prebuilt binaries from the
+          <a href="https://github.com/stwbzy/SnailXR/releases/latest" rel="noopener">latest GitHub release</a>.
+        </p>
+      </div>
+    </section>
+
+    <div class="container guide-layout">
+      <aside class="toc" aria-label="On this page">
+        <div class="toc-heading">Steps</div>
+        <ol class="toc-list">
+          <li><a href="#step-prereqs">Prerequisites</a></li>
+          <li><a href="#step-pc">1. Install on Linux PC</a></li>
+          <li><a href="#step-firewall">2. LAN firewall ports</a></li>
+          <li><a href="#step-quest">3. Sideload Quest APK</a></li>
+          <li><a href="#step-pair">4. Pair &amp; play</a></li>
+          <li><a href="#step-doctor">5. Verify with doctor</a></li>
+        </ol>
+      </aside>
+
+      <div class="prose">
+        <section id="step-prereqs" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">0</span>
+            <h2>System prerequisites</h2>
+          </div>
+          <p>
+            You need an <strong>x86_64 Linux</strong> PC with Vulkan and hardware video encoding
+            (<code class="inline-code">libva</code> + <code class="inline-code">intel-media-driver</code> or Mesa VA-API on Intel/AMD;
+            proprietary driver with NVENC + <code class="inline-code">libva</code> on NVIDIA),
+            PipeWire (<code class="inline-code">pipewire-pulse</code>) or PulseAudio, and Steam with Proton.
+            Wire your PC over Ethernet and place the Quest on 5 GHz or 6 GHz Wi-Fi on the same subnet (or connect via USB-C).
+          </p>
+
+          <div class="tab-group" data-tabs>
+            <div class="seg" role="tablist" aria-label="Linux distribution packages">
+              <button class="seg-btn" type="button" role="tab" id="tab-d-arch" aria-controls="panel-d-arch" aria-selected="true" tabindex="0">Arch Linux</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-fedora" aria-controls="panel-d-fedora" aria-selected="false" tabindex="-1">Fedora</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-ubuntu" aria-controls="panel-d-ubuntu" aria-selected="false" tabindex="-1">Ubuntu / Debian</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-immutable" aria-controls="panel-d-immutable" aria-selected="false" tabindex="-1">SteamOS / Bazzite</button>
+            </div>
+
+            <div role="tabpanel" id="panel-d-arch" aria-labelledby="tab-d-arch">
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Arch Linux baseline packages (Intel Arc example; swap intel-media-driver for nvidia-utils or mesa on NVIDIA/AMD)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-arch">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-arch">sudo pacman -S --needed libva libva-utils intel-media-driver \
+  pipewire-pulse android-tools ffmpeg</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-d-fedora" aria-labelledby="tab-d-fedora" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Fedora baseline packages</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-fedora">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-fedora">sudo dnf install libva libva-utils pipewire-pulseaudio android-tools</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-d-ubuntu" aria-labelledby="tab-d-ubuntu" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Ubuntu / Debian baseline packages</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-ubuntu">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-ubuntu">sudo apt update
+sudo apt install libva2 vainfo pipewire-pulse adb ffmpeg</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-d-immutable" aria-labelledby="tab-d-immutable" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">SteamOS / Bazzite (no root required for core VR streaming)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-immutable">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-immutable"># Vulkan, libva, and PipeWire ship with the base image.
+# Use the AppImage with --appimage-extract-and-run if FUSE3 is unavailable:
+chmod +x SnailXR_Server-*-x86_64.AppImage
+./SnailXR_Server-*-x86_64.AppImage</code></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="step-pc" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">1</span>
+            <h2>Install SnailXR on your Linux PC</h2>
+          </div>
+          <p>
+            Choose either the <strong>SnailXR Server AppImage</strong> (system tray + light/dark Control panel, recommended)
+            or the <strong>release tarball</strong> with a <code class="inline-code">systemd --user</code> service.
+            Do <strong>not</strong> run <code class="inline-code">install.sh</code> with <code class="inline-code">sudo</code>.
+            Binaries and OpenVR registration live inside <code class="inline-code">~/.local/share/snailxr/</code> and
+            <code class="inline-code">~/.config/openvr/openvrpaths.vrpath</code>.
+          </p>
+
+          <div class="tab-group" data-tabs>
+            <div class="seg" role="tablist" aria-label="PC installation method">
+              <button class="seg-btn" type="button" role="tab" id="tab-pc-appimage" aria-controls="panel-pc-appimage" aria-selected="true" tabindex="0">AppImage</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-pc-tarball" aria-controls="panel-pc-tarball" aria-selected="false" tabindex="-1">Tarball</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-pc-root" aria-controls="panel-pc-root" aria-selected="false" tabindex="-1">Optional privileges</button>
+            </div>
+
+            <div role="tabpanel" id="panel-pc-appimage" aria-labelledby="tab-pc-appimage">
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Launch the 3-step SnailXR Server installer</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-pc-appimage">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-pc-appimage">chmod +x SnailXR_Server-*-x86_64.AppImage
+./SnailXR_Server-*-x86_64.AppImage</code></pre>
+              </div>
+              <p>
+                The app walks through user-local install, an optional inspectable permissions command, and Quest pairing,
+                then registers <strong>SnailXR Server</strong> in your application menu and tray. You can delete the AppImage afterwards.
+              </p>
+            </div>
+
+            <div role="tabpanel" id="panel-pc-tarball" aria-labelledby="tab-pc-tarball" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Verify checksum and install user service</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-pc-tarball">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-pc-tarball">sha256sum -c snailxr-*-linux-x86_64.tar.gz.sha256
+tar -xzf snailxr-*-linux-x86_64.tar.gz
+cd snailxr-*
+./install.sh --enable</code></pre>
+              </div>
+              <p>
+                Avoid running both <code class="inline-code">snailxr.service</code> and SnailXR Server at the same time, because two servers cannot bind the same ports.
+              </p>
+            </div>
+
+            <div role="tabpanel" id="panel-pc-root" aria-labelledby="tab-pc-root" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Opt-in features (all off by default; commands printed before sudo)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-pc-root">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-pc-root">~/.local/share/snailxr/current/install.sh \
+  --with-capture \
+  --with-uinput-rule \
+  --with-standable-ports</code></pre>
+              </div>
+              <ul>
+                <li><code class="inline-code">--with-capture</code> installs <code class="inline-code">snail-capture</code> with <code class="inline-code">cap_sys_admin</code> so you can view your Linux monitor inside VR.</li>
+                <li><code class="inline-code">--with-uinput-rule</code> adds a udev rule for <code class="inline-code">/dev/uinput</code> to control the PC mouse and keyboard from VR.</li>
+                <li><code class="inline-code">--with-standable-ports</code> reserves TCP ports <span class="mono num">39741&ndash;39742</span> in <code class="inline-code">/etc/sysctl.d/</code> for Standable FBE.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section id="step-firewall" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">2</span>
+            <h2>Allow LAN firewall ports</h2>
+          </div>
+          <p>
+            SnailXR never modifies your firewall automatically. If you run a firewall on your Linux PC, allow these three ports
+            <strong>strictly from your local subnet</strong> (check yours with <code class="inline-code">ip -4 route</code>):
+          </p>
+
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Port</th>
+                  <th scope="col">Protocol</th>
+                  <th scope="col">Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono num">39450</td><td>UDP</td><td>LAN discovery probes &amp; beacons (<code class="inline-code">SNXD</code>)</td></tr>
+                <tr><td class="mono num">39451</td><td>TCP</td><td>Control channel, pairing handshake, and wired USB/TCP stream</td></tr>
+                <tr><td class="mono num">39452</td><td>UDP</td><td>Realtime video, audio, SSW motion fields, and tracking</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="tab-group" data-tabs>
+            <div class="seg" role="tablist" aria-label="Firewall tool">
+              <button class="seg-btn" type="button" role="tab" id="tab-fw-ufw" aria-controls="panel-fw-ufw" aria-selected="true" tabindex="0">UFW (Ubuntu / Arch)</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-fw-firewalld" aria-controls="panel-fw-firewalld" aria-selected="false" tabindex="-1">firewalld (Fedora)</button>
+            </div>
+
+            <div role="tabpanel" id="panel-fw-ufw" aria-labelledby="tab-fw-ufw">
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Replace 192.168.0.0/24 with your LAN subnet</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-fw-ufw">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-fw-ufw">sudo ufw allow from 192.168.0.0/24 to any port 39450 proto udp
+sudo ufw allow from 192.168.0.0/24 to any port 39451 proto tcp
+sudo ufw allow from 192.168.0.0/24 to any port 39452 proto udp</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-fw-firewalld" aria-labelledby="tab-fw-firewalld" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Use the active zone assigned to your home LAN interface</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-fw-firewalld">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-fw-firewalld">sudo firewall-cmd --permanent --zone=home \
+  --add-port=39450/udp --add-port=39451/tcp --add-port=39452/udp
+sudo firewall-cmd --reload</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout callout-warn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+              <line x1="12" y1="9" x2="12" y2="13"/>
+              <line x1="12" y1="17" x2="12.01" y2="17"/>
+            </svg>
+            <div>
+              <strong>Trusted LAN only:</strong> 4-digit pairing prevents unauthorized devices from connecting,
+              but it does <em>not</em> encrypt the video or audio stream. Never expose ports <span class="mono num">39450&ndash;39452</span> to the public internet.
+            </div>
+          </div>
+        </section>
+
+        <section id="step-quest" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">3</span>
+            <h2>Sideload the Meta Quest APK</h2>
+          </div>
+          <p>
+            Enable <strong>Developer Mode</strong> once in the Meta Horizon phone app, connect your Quest over USB-C,
+            accept <em>Allow USB debugging</em> inside the headset, and install <code class="inline-code">snailxr-&lt;version&gt;-quest.apk</code>
+            from the <strong>same release</strong> via <code class="inline-code">adb</code> (or drag the APK into SideQuest):
+          </p>
+
+          <div class="cmd-block">
+            <div class="cmd-header">
+              <span class="cmd-label">Verify and install the Quest client</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-quest">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre><code id="cmd-quest">sha256sum -c snailxr-*-quest.apk.sha256
+adb devices
+adb install -r snailxr-*-quest.apk</code></pre>
+          </div>
+        </section>
+
+        <section id="step-pair" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">4</span>
+            <h2>Pair &amp; launch your first game</h2>
+          </div>
+          <ol>
+            <li>Start <strong>SnailXR Server</strong> on Linux (or run <code class="inline-code">systemctl --user start snailxr</code>).</li>
+            <li>On Quest, open <strong>SnailXR</strong> under <em>Unknown sources</em> and pick your PC from the local network list (or enter its IP manually).</li>
+            <li>Enter the <strong>4-digit pairing code</strong> shown on your PC (valid for <span class="num">120</span> seconds; afterwards your headset reconnects automatically).</li>
+            <li>Launch any OpenVR game from Steam with Proton. <strong>No launch options are needed.</strong></li>
+          </ol>
+
+          <div class="callout callout-info">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="12" y1="16" x2="12" y2="12"/>
+              <line x1="12" y1="8" x2="12.01" y2="8"/>
+            </svg>
+            <div>
+              <strong>In-headset menu &amp; wired USB:</strong> Hold the <strong>right thumbstick click</strong> for <span class="num">1</span> second
+              to open or close the Arpa menu (configurable <span class="num">0.5&ndash;3.0 s</span>). A quick right-thumbstick click toggles
+              Desktop mode while marking your avatar away. For wired USB streaming over <code class="inline-code">WIRED_TCP_V1</code>, connect via USB-C and select USB in SnailXR Server.
+            </div>
+          </div>
+        </section>
+
+        <section id="step-doctor" class="guide-step">
+          <div class="step-header">
+            <span class="step-num num">5</span>
+            <h2>Verify &amp; troubleshoot with snailxr-doctor</h2>
+          </div>
+          <p>
+            Run <code class="inline-code">snailxr-doctor</code> at any time to check Vulkan, VA-API/NVENC, DRM render nodes,
+            PipeWire/PulseAudio, OpenVR runtime registration, firewall ports, and Standable port <span class="mono num">39741</span>.
+            Every <code class="inline-code">FAIL</code> or <code class="inline-code">WARN</code> line prints the exact recovery command.
+          </p>
+
+          <div class="cmd-block">
+            <div class="cmd-header">
+              <span class="cmd-label">Run diagnostics &amp; restore OpenVR registration if SteamVR overwrote it</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-doctor">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre><code id="cmd-doctor">snailxr-doctor
+
+# If SteamVR launched and took over openvrpaths.vrpath:
+~/.local/share/snailxr/current/install.sh --register-only</code></pre>
+          </div>
+
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Symptom</th>
+                  <th scope="col">Fix</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Headset does not list PC</td>
+                  <td>Confirm same subnet, open LAN ports <span class="mono num">39450&ndash;39452</span>, disable router AP/client isolation, or use <em>Manual IP</em>.</td>
+                </tr>
+                <tr>
+                  <td>Game opens on monitor, not in VR</td>
+                  <td>Check the OpenVR section of <code class="inline-code">snailxr-doctor</code> and run <code class="inline-code">install.sh --register-only</code>, then restart the game.</td>
+                </tr>
+                <tr>
+                  <td>UDP send buffer warning</td>
+                  <td>Run <code class="inline-code">sudo sysctl -w net.core.wmem_max=8388608</code>.</td>
+                </tr>
+                <tr>
+                  <td>Multi-GPU laptop picks wrong encoder</td>
+                  <td>Set <code class="inline-code">SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129</code> in <code class="inline-code">~/.config/snailxr/service.env</code>.</td>
+                </tr>
+                <tr>
+                  <td>No desktop screen inside VR</td>
+                  <td>Run <code class="inline-code">~/.local/share/snailxr/current/install.sh --with-capture</code> and restart the server.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="./guide.html">Setup Guide</a>
+        <a href="./compatibility.html">Compatibility</a>
+        <a href="./articles/index.html">Technical Articles</a>
+        <a href="https://github.com/stwbzy/SnailXR/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
