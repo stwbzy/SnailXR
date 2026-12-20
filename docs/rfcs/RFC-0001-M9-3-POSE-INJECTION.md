@@ -6,10 +6,9 @@
   and P2-E real-source/provider/calibration gates remain open.
 - Date: 2026-09-28; implementation update 2026-09-29
 - Scope: one Linux OpenXR Vulkan application; head pose only
-- Related: [M9 plan](../plans/M9_RUNTIME_INTEGRATION_PLAN.md),
-  [PCVR build plan](../plans/SNAILXR_PCVR_BUILD_PLAN.md),
-  [runtime responsibilities](../research/PCVR_RUNTIME_RESPONSIBILITIES.md),
-  [ADR-0007](../decisions/ADR-0007-M9-OPENXR-API-LAYER.md)
+- Related: [ADR-0007](../decisions/ADR-0007-M9-OPENXR-API-LAYER.md)
+  (internal notes: `M9_RUNTIME_INTEGRATION_PLAN.md`, `SNAILXR_PCVR_BUILD_PLAN.md`,
+  `PCVR_RUNTIME_RESPONSIBILITIES.md`)
 
 ## Summary
 
@@ -137,7 +136,7 @@ cached sample. Connect/complete-exchange deadlines bound even trickled bytes;
 same-UID credentials and private directories constrain local access. Frame
 callbacks perform no socket operations, allocation, logging or lock waits.
 Native conversion/runtime execution time still requires later live measurement.
-The [prototype runbook](../plans/PCVR_HOST_PROTOTYPE.md) records exact configuration,
+The internal prototype runbook (`PCVR_HOST_PROTOTYPE.md`) recorded exact configuration,
 implemented bounds, reproducible host checks and unclosed device gates.
 
 ## Local IPC and backpressure

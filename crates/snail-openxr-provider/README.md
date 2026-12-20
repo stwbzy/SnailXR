@@ -32,7 +32,7 @@ An explicitly owned `CaptureConsumer` detaches bounded readback from callback
 state; the app must join/drop it before destroying the borrowed Vulkan context.
 Callback pool contention is a resource rejection/drop, not a wait. These are
 native same-process lab APIs, not portable/wire GPU handles or loader/game
-qualification. See [CAL-5 PC results](../../docs/plans/CAL5_PC_LIVE_RESULTS.md).
+qualification. (Internal CAL-5 PC results note: `CAL5_PC_LIVE_RESULTS.md`.)
 The exercised profile uses one XR application thread, LOCAL/VIEW translation
 offsets and full-eye plain stereo projection only, not general OpenXR support.
 
@@ -46,7 +46,7 @@ cargo run -p pcvr-lab -- loader-check
 
 The manifest references `target/debug/libsnail_openxr_provider.so` relative to
 its own directory. Never register it as the global active runtime from these
-lab commands. See [the exact scope/evidence](../../docs/plans/PCVR_PROVIDER_GPU_PLAN.md).
+lab commands. (Internal scope/evidence note: `PCVR_PROVIDER_GPU_PLAN.md`.)
 
 ## Calibrated input boundary
 
@@ -105,7 +105,7 @@ The ten-repeat headless IPC proof uses declared host fixtures, not a real Quest,
 loader/game worker activation, physical alignment or PCVR video. Nominal optics
 and unsupported controller actions remain unchanged.
 
-See [CAL-4 results](../../docs/plans/CAL4_LOCAL_HANDOFF_RESULTS.md) and
-[the versioned contract](../../docs/rfcs/RFC-0004-CALIBRATED-LOCAL-HANDOFF.md).
+See [the versioned contract](../../docs/rfcs/RFC-0004-CALIBRATED-LOCAL-HANDOFF.md)
+(historical CAL-4 results note: `CAL4_LOCAL_HANDOFF_RESULTS.md`).
 
-See [calibration scope/gates](../../docs/plans/QUEST_PC_CALIBRATION_PLAN.md).
+See [RFC-0003](../../docs/rfcs/RFC-0003-QUEST-PC-CALIBRATION.md) for the calibration contract (internal plan note: `QUEST_PC_CALIBRATION_PLAN.md`).

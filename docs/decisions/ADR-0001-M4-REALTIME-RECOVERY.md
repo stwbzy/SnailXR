@@ -88,6 +88,6 @@ deadline.
 
 ## Evidence
 
-- [`labs/network-lab/RESULTS.md`](../../labs/network-lab/RESULTS.md)
+- `labs/network-lab/RESULTS.md` (historical internal results note)
 - [`labs/network-lab/README.md`](../../labs/network-lab/README.md)
-- [`ROADMAP.md`](../../ROADMAP.md)
+- `ROADMAP.md` (historical internal roadmap note)

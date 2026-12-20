@@ -1858,9 +1858,7 @@ ser benchmarkeada si está en hot path
 
 ---
 
-# 111. Reglas para Codex
-
-Agregar a `AGENTS.md`:
+# 111. Reglas de temporización
 
 ```markdown
 ## Timing rules

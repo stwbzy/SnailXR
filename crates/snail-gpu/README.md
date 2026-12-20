@@ -43,9 +43,9 @@ calibration or device tests belong here.
 cargo run -p pcvr-lab -- gpu-check /dev/dri/renderD128
 ```
 
-This is opt-in native hardware access, excluded from default Cargo tests. See
-[the provider/GPU plan](../../docs/plans/PCVR_PROVIDER_GPU_PLAN.md) for fixed
-resource/byte caps, actual evidence and the pending live server/resource channel.
+This is opt-in native hardware access, excluded from default Cargo tests. Fixed
+resource/byte caps, actual evidence and pending live server/resource channel notes
+were tracked in the internal `PCVR_PROVIDER_GPU_PLAN.md` doc.
 
 `StreamingAvcEncoder` adds one persistent explicit hardware process with one
 input credit, bounded nonblocking pipes/diagnostics and a whole-credit deadline.
@@ -56,8 +56,8 @@ and retains input FrameId/PC time. Busy submission drops, rather than queues.
 `CalibrationScene` owns one reusable compute pipeline/storage image/command/
 fence and renders a 3D stereo marker scene from supplied poses/FOV. It runs in
 the controlled application, not runtime callbacks. Checked-in SPIR-V avoids a
-new build dependency; its GLSL source and compiler/validation commands are in
-[CAL-5 PC results](../../docs/plans/CAL5_PC_LIVE_RESULTS.md). CPU NV12/readback
+new build dependency; its GLSL source and compiler/validation commands were
+recorded in the internal `CAL5_PC_LIVE_RESULTS.md` note. CPU NV12/readback
 and hardware upload remain copies. Persistent encoding is tested only with
 VAAPI here; Vulkan Video and hard GPU-hang latency remain unqualified.
 

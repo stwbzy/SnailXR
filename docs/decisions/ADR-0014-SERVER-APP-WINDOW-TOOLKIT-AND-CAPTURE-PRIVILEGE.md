@@ -2,7 +2,7 @@
 
 - Estado: aceptado por el dueño, 2026-12-02.
 - Alcance: `apps/snailxr-hub` (nuevo), `tools/dist/`, `docs/plans/SERVER_APP_HUB_PLAN.md`.
-- Plan: [SERVER_APP_HUB_PLAN](../plans/SERVER_APP_HUB_PLAN.md).
+- Plan interno: `SERVER_APP_HUB_PLAN.md`.
 
 ## Contexto
 

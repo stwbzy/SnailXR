@@ -231,7 +231,7 @@ The report includes min/p50/p95/p99/max clock-probe RTT, maximum adjacent
 jitter, sync estimator state, tracking convergence, video and assembly
 metrics, duplicates/reordering, and transport counters. The short polling
 pause is part of the observed lab RTT; these numbers are baselines, not
-production latency claims. Recorded runs are in [RESULTS.md](RESULTS.md).
+production latency claims. Recorded runs were kept in internal note `RESULTS.md`.
 
 The scripted baseline has passed both localhost and a PC-server to
 Android/Termux-client run over 5 GHz Wi-Fi. The sustained mode also passed

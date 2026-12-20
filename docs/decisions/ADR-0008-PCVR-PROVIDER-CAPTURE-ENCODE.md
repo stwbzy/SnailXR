@@ -55,8 +55,8 @@ still need a separate resource channel and qualification.
 
 ## References
 
-Implementation and host/GPU evidence are recorded in
-[the provider/GPU plan](../plans/PCVR_PROVIDER_GPU_PLAN.md). These are the
+Implementation and host/GPU evidence were recorded in the internal
+`PCVR_PROVIDER_GPU_PLAN.md` note. These are the
 three initial host slices only; Quest→PC calibration is the next pending task.
 
 - [OpenXR loader/runtime boundary](https://registry.khronos.org/OpenXR/specs/1.1/loader.html)

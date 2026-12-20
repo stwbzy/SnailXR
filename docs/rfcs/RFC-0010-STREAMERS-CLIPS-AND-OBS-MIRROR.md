@@ -3,7 +3,7 @@
 - **Estado**: protocolo implementado (STR-1); servidor, plugin OBS y visor en STR-2…STR-9.
 - **Protocolo**: `v0.12` (`CapabilityFlags::STREAMERS_V1 = 1 << 16`,
   `MessageType::ClipCommand = 37`, `MessageType::StreamersStatus = 38`, ajustes 29–36).
-- **Plan**: [STREAMERS_CLIPS_MIRROR_PLAN.md](../plans/STREAMERS_CLIPS_MIRROR_PLAN.md).
+- **Plan interno**: `STREAMERS_CLIPS_MIRROR_PLAN.md`.
 - **Decisión de transporte del espejo**: [ADR-0013](../decisions/ADR-0013-OBS-MIRROR-OWN-SOCKET.md).
 
 ## 1. Objetivo

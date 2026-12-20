@@ -1,6 +1,6 @@
 # spout-lab (SPT-0)
 
-Spike de [`docs/plans/SPOUT_CAMERA_OBS_PLAN.md`](../../docs/plans/SPOUT_CAMERA_OBS_PLAN.md): comprobar
+Spike del plan interno `SPOUT_CAMERA_OBS_PLAN.md`: comprobar
 si se puede leer la salida Spout de un juego que ya corre en Proton **sin opciones de lanzamiento**
 ni PipeWire, y cuánto cuesta copiarla a la CPU. Responde a las puertas G1, G2, G3 y G6 del plan.
 

@@ -3,8 +3,7 @@
 Estimación de cuerpo completo (FBT estimado) **sin dependencias**: a partir del
 casco y los dos mandos calcula trackers virtuales (cadera, pies, rodillas,
 pecho, codos) que `snail-server` publica y `snail-vrclient` expone a los
-juegos como `GenericTracker`. Plan:
-[`FBT_ESTIMATED_BODY_PLAN.md`](../../docs/plans/FBT_ESTIMATED_BODY_PLAN.md).
+juegos como `GenericTracker`. (Plan interno: `FBT_ESTIMATED_BODY_PLAN.md`.)
 
 Principio: **estabilidad antes que predicción**. Todo es determinista (misma
 entrada → misma salida), sin hilos ni E/S, y cada decisión discreta tiene
@@ -23,7 +22,7 @@ histéresis y tiempo mínimo.
 | `locomotion` | Pies plantados en el mundo bajo el punto de apoyo del torso y pasos completos en arco: nunca los dos en el aire, nunca cruzados; pasos de reajuste solo de pie y con el torso quieto; pies anclados en cuclillas profundas; poses de sentado/tumbado mezcladas por los pesos de postura |
 | `ik` | IK analítica de dos huesos con *soft IK* cerca de la extensión completa (sin saltos de rodilla al estirar la pierna) |
 | `estimator` | `BodyEstimator`: orquesta todo, calibración en marcha, `BodyFrame` con los trackers del conjunto configurado; pie plantado con velocidad 0; pérdida de casco: mantiene 1 s con confianza decreciente y luego desconecta (si vuelve cerca antes, sigue sin recolocar); mando perdido: codo congelado respecto al pecho |
-| `meta` | `MetaBody`: trackers a partir de las articulaciones del body tracking de Meta; los ejes salen del esqueleto en reposo. Plan: [`FBT_META_XR_PLAN.md`](../../docs/plans/FBT_META_XR_PLAN.md) |
+| `meta` | `MetaBody`: trackers a partir de las articulaciones del body tracking de Meta; los ejes salen del esqueleto en reposo. (Plan interno: `FBT_META_XR_PLAN.md`.) |
 | `supervisor` | `Supervisor` por tracker (port de FBT-E): detecta poses anómalas y publica en su lugar la última correcta; vuelta sin salto, perfiles Estable/Equilibrado/Rápido |
 | `recording` | Formato de texto de grabaciones (`time;head;left;right`), ida y vuelta bit a bit; líneas `#!` con los eventos (ajustes, calibración, suelo, pies) que `RecordingEvent::apply` reproduce |
 

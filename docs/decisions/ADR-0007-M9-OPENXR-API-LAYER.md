@@ -80,18 +80,17 @@ streaming have not been demonstrated. The PCVR current-path inventory and depend
 review are now documented. They record that no independent Linux Quest device
 provider is selected and that this blocks an M10 product claim. The next M9
 work is real-source spatial calibration/device coexistence and GPU resource
-ownership before live pose/capture claims. See the
-[PCVR build plan](../plans/SNAILXR_PCVR_BUILD_PLAN.md) and the
-[runtime responsibility map](../research/PCVR_RUNTIME_RESPONSIBILITIES.md).
+ownership before live pose/capture claims (internal notes:
+`SNAILXR_PCVR_BUILD_PLAN.md` and `PCVR_RUNTIME_RESPONSIBILITIES.md`).
 The M9-3 contract is implemented for the user-authorized host prototype in
 [RFC-0001](../rfcs/RFC-0001-M9-3-POSE-INJECTION.md). The preparatory observer and
 proposed GPU capture boundary are in
 [RFC-0002](../rfcs/RFC-0002-M9-4-PROJECTION-CAPTURE.md). Neither selects a Quest
-device provider or qualifies full streaming; see
-[the exact host prototype scope](../plans/PCVR_HOST_PROTOTYPE.md).
+device provider or qualifies full streaming (internal host prototype scope
+note: `PCVR_HOST_PROTOTYPE.md`).
 The owner's subsequent three initial provider/capture/encode slices are now
-implemented with host/loader/GPU evidence in
-[the provider/GPU plan](../plans/PCVR_PROVIDER_GPU_PLAN.md). Quest→PC calibration
+implemented with host/loader/GPU evidence (internal provider/GPU plan note:
+`PCVR_PROVIDER_GPU_PLAN.md`). Quest→PC calibration
 is next but remains pending; production resource handoff/encoding and real
 Quest-backed device qualification remain open.
 
@@ -99,4 +98,4 @@ Quest-backed device qualification remain open.
 
 - [OpenXR loader and API-layer design](https://registry.khronos.org/OpenXR/specs/1.1/loader.html)
 - [OpenXR API-layer specification](https://registry.khronos.org/OpenXR/specs/1.1/html/xrspec.html#api-layers)
-- [M9 runtime integration plan](../plans/M9_RUNTIME_INTEGRATION_PLAN.md)
+- `M9_RUNTIME_INTEGRATION_PLAN.md` (internal planning note)

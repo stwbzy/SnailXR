@@ -37,7 +37,7 @@ Default guards are 50 ms sample age, 2 ms mapping uncertainty, 2 ms future
 observation, 30 ms display skew/future evaluation horizon and 20 ms anchor correspondence skew. These
 are admission limits, not measured latency guarantees. No pose extrapolation,
 persistence or calibration wire format is included.
-See [the calibration runbook](../../docs/plans/QUEST_PC_CALIBRATION_PLAN.md).
+See [RFC-0003](../../docs/rfcs/RFC-0003-QUEST-PC-CALIBRATION.md) for calibration design (internal runbook note: `QUEST_PC_CALIBRATION_PLAN.md`).
 
 ## Dynamic render-target contract (`drs`)
 

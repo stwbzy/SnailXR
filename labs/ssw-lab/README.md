@@ -1,7 +1,7 @@
 # ssw-lab
 
-Laboratorio offline del Spacewarp síncrono (PR-3 del
-[plan SSW](../../docs/plans/SSW_SYNCHRONOUS_SPACEWARP_PLAN.md)). Toma una secuencia a
+Laboratorio offline del Spacewarp síncrono (PR-3 del plan SSW, documento interno de
+diseño). Toma una secuencia a
 frecuencia **completa**, tira los frames que el juego no habría producido, los
 reconstruye como lo haría el visor y los compara con los reales. Todo corre en CPU con
 las referencias de [`snail-ssw`](../../crates/snail-ssw/README.md); no necesita GPU ni
@@ -101,7 +101,7 @@ Lo que dicen:
 - **Halos:** el error que queda está en los bordes de los objetos, donde la malla por
   bloque estira el fondo. PR-10 (profundidad) y PR-11 (bordes) van a por eso.
 - **Coste:** los campos ocupan 130–400 B, siempre un solo chunk. El estimador de
-  referencia en CPU tarda ~60 ms por ojo en este Chromebook. Solo es referencia: en el PC
+  referencia en CPU tarda ~60 ms por ojo en un portátil de desarrollo sin GPU. Solo es referencia: en el PC
   lo hará la GPU (PR-5).
 
 **Hallazgo ya corregido:** la escena `cut` mostró que el umbral absoluto de corte

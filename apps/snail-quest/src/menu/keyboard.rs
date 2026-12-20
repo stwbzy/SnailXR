@@ -1,6 +1,5 @@
 //! Full QWERTY (US, Spain, Latin America) virtual keyboard (`KEYBOARD_V1`, RFC-0009), supporting
-//! simultaneous two-handed typing (PR #68) and a collapsed liquid bubble
-//! painter (PR #67).
+//! simultaneous two-handed typing and a collapsed liquid bubble painter.
 //!
 //! Renders to a 1440×544 `snail_ui::Canvas` (and 448×160 centered orb→pill bubble
 //! canvas) on the menu background thread and hit-tests laser rays on the XR

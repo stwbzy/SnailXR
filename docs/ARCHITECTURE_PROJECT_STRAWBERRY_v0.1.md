@@ -1,8 +1,12 @@
 # PROJECT STRAWBERRY
 ## Arquitectura técnica v0.1
-### Nombre comercial pendiente de definir
 
-> **Nota de identidad:** “Project Strawberry” es un nombre provisional de desarrollo.  
+> **Documento histórico fundacional:** *Project Strawberry* fue el nombre en clave
+> inicial del proyecto, hoy conocido como **SnailXR**. El encabezado original decía
+> «Nombre comercial pendiente de definir»; se conserva este documento como referencia
+> histórica de la arquitectura base.
+
+> **Nota de identidad original:** “Project Strawberry” es un nombre provisional de desarrollo.  
 > El nombre comercial definitivo todavía no está decidido y **no debe quedar acoplado a la arquitectura interna**.
 >
 > Para evitar cambios masivos cuando se elija la marca final, los crates y módulos base usarán nombres técnicos neutrales siempre que sea posible.
@@ -1502,8 +1506,6 @@ Solo si existe una justificación técnica fuerte.
 ---
 
 # 48. Regla de independencia de SteamVR
-
-Agregar a `AGENTS.md`:
 
 ```markdown
 ## Runtime independence

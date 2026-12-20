@@ -33,7 +33,7 @@ user-selected runtime/device provider.
 The separate [experimental own provider](../snail-openxr-provider/README.md)
 now implements capture of its **own** Vulkan images and a finite hardware lab;
 this API layer has not gained permission to read images released to a foreign
-runtime. See [the exact provider/GPU scope](../../docs/plans/PCVR_PROVIDER_GPU_PLAN.md).
+runtime. (Internal provider/GPU scope note: `PCVR_PROVIDER_GPU_PLAN.md`.)
 
 Build and enable for one application launched from the workspace root:
 
@@ -52,8 +52,7 @@ of the host-only validation. It does not change the selected OpenXR runtime.
 For synthetic injection, additionally set `SNAILXR_POSE_SOCKET` to the private
 publisher socket and `SNAILXR_POSE_PROFILE=synthetic-v1`. The logical app-space
 ID defaults to 1 (first successfully registered `LOCAL` space). Guard thresholds
-and their experimental status are documented in the
-[host prototype runbook](../../docs/plans/PCVR_HOST_PROTOTYPE.md).
+and their experimental status were documented in the internal host prototype runbook (`PCVR_HOST_PROTOTYPE.md`).
 
 The device-free callback harness is:
 
