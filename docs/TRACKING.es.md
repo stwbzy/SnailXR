@@ -19,6 +19,8 @@ En la primera fila eliges **quién da los trackers al juego**:
 - **Estimado:** SnailXR calcula cadera, pies, rodillas, pecho y codos con el casco y los mandos
   (ver «FBT estimado»).
 - **SlimeVR:** los trackers físicos que SlimeVR ya conectó a SnailXR.
+- **Standable:** trackers virtuales de Standable v3.1+ alojados de forma nativa en Linux mediante `snail-standable-host`.
+- **Meta XR FBT-E** (protocolo v0.23, `META_BODY_V1`): seguimiento corporal completo desde el propio visor Meta Quest (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`), con supervisor de estabilidad, bloqueo de piernas y reinicio de calibración en el visor (**Reiniciar calibración**).
 
 Solo la fuente elegida escribe los trackers, así que el estimado y SlimeVR no se pisan. Al
 cambiar de fuente, el juego pierde los trackers anteriores un instante y recibe los nuevos sin

@@ -214,6 +214,11 @@ def extract_links_with_lines(text: str) -> list[tuple[int, str]]:
             results.append((lineno, target))
         for dest in extract_inline_targets(line):
             results.append((lineno, dest))
+        # Also check relative HTML <img src="..."> and <a href="..."> targets.
+        for html_match in re.finditer(
+            r"""<(?:img|a)\b[^>]*(?:src|href)=["']([^"']+)["']""", line, re.IGNORECASE
+        ):
+            results.append((lineno, html_match.group(1)))
 
     return results
 

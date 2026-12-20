@@ -1136,12 +1136,11 @@ where
     F: FnOnce() -> Result<snail_gpu::DiscoveredRenderNode, snail_gpu::GpuError>,
 {
     if let Some(path) = explicit {
-        let gpu_name = discover().ok().map(|info| info.device_name);
         return (
             ResolvedRenderNode {
                 path,
                 source: RenderNodeSource::Explicit,
-                gpu_name,
+                gpu_name: None,
             },
             None,
         );
@@ -1322,12 +1321,17 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         eprintln!("{warning}");
     }
     let render_node = resolved_gpu.path;
-    println!(
-        "GPU selected: vulkan=\"{}\" render_node={} ({})",
-        resolved_gpu.gpu_name.as_deref().unwrap_or("unknown"),
-        render_node,
-        resolved_gpu.source.label(),
-    );
+    if let Some(gpu_name) = resolved_gpu.gpu_name.as_deref() {
+        println!(
+            "GPU selected: vulkan=\"{gpu_name}\" render_node={render_node} ({})",
+            resolved_gpu.source.label(),
+        );
+    } else {
+        println!(
+            "GPU selected: render_node={render_node} ({})",
+            resolved_gpu.source.label(),
+        );
+    }
     let hevc_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Hevc);
     let av1_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Av1);
     let hevc_10bit_hw = supports_zero_copy_codec_with_format(
@@ -2914,11 +2918,11 @@ mod tests {
 
         let (resolved, warn) =
             resolve_render_node_with(Some("/dev/dri/renderD130".to_owned()), || {
-                discovered(Some("/dev/dri/renderD129"))
+                panic!("explicit --render-node must not probe Vulkan")
             });
         assert_eq!(resolved.path, "/dev/dri/renderD130");
         assert_eq!(resolved.source, RenderNodeSource::Explicit);
-        assert_eq!(resolved.gpu_name.as_deref(), Some("AMD Radeon RX 7800 XT"));
+        assert_eq!(resolved.gpu_name, None);
         assert!(warn.is_none());
 
         let (resolved, warn) = resolve_render_node_with(None, || discovered(None));

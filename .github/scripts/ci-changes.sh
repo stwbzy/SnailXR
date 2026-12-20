@@ -38,7 +38,7 @@ if match "$ci"; then all true; exit 0; fi
 
 emit docs true
 flag rust '\.rs$'
-# Todo lo que no sea documentación pura (incluye apps/snail-standable-host/).
-if grep -Evq '^(docs/|[^/]*\.md$|.*/[^/]*\.md$|LICENSE|NOTICE)' <<<"$files"; then emit host true; else emit host false; fi
+# Todo lo que no sea documentación pura (incluye apps/snail-standable-host/ y THIRD_PARTY_NOTICES.md).
+if match '^THIRD_PARTY_NOTICES\.md$' || grep -Evq '^(docs/|[^/]*\.md$|.*/[^/]*\.md$|LICENSE|NOTICE)' <<<"$files"; then emit host true; else emit host false; fi
 flag android '^(apps/snail-quest/|crates/|Cargo\.(toml|lock)$|rust-toolchain)'
 flag spout '^apps/snail-spout-helper/'

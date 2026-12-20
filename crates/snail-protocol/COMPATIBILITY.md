@@ -59,7 +59,7 @@ advertised window is informative: the session still negotiates as usual.
 ## Required tests for a protocol change
 
 - Fixed byte vectors for every new or changed layout, in every minor that
-  encodes it (`tests/wire.rs`, `tests/wire_v07.rs` … `tests/wire_v12.rs`).
+  encodes it (`tests/wire.rs`, `tests/wire_v07.rs` … `tests/wire_v23.rs`).
 - Handshake coverage: the newest client with a server that only knows the
   previous minor, and the previous client with the newest server
   (`apps/snail-server/src/server.rs`, `apps/snail-quest/src/network.rs`).

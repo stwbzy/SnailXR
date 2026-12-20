@@ -27,6 +27,7 @@ jobs:
     name: Validar etiqueta
     if: github.repository == 'stwbzy/SnailXR'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_code: ${{ steps.version.outputs.version_code }}

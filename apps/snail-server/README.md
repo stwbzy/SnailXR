@@ -15,7 +15,7 @@ cargo run --release -p snail-server -- serve
 - Listens on `0.0.0.0` TCP `39451` / UDP `39452` (`--bind`, `--control-port`, `--realtime-port`).
 - Keeps `pose.sock` and `frame.sock` in `~/.local/share/snailxr/run` (or `$XDG_RUNTIME_DIR/snailxr` without `HOME`), the first place `snail-vrclient` looks, so Steam launch options normally need no socket variables (`--ipc-dir` to override). Proton runs inside `pressure-vessel`, which shares `$HOME` but not `$XDG_RUNTIME_DIR`. A socket left by a killed server is removed; a live one is an error.
 - Loads `~/.config/snailxr/server.conf` (override with `--config <path>`), with CLI flags taking precedence. Type `save` on stdin to persist the active configuration.
-- Selects the DRM render node via `--render-node PATH` (defaults to `/dev/dri/renderD128`).
+- Auto-discovers the DRM render node (`/dev/dri/renderD*`) matched to the selected Vulkan GPU (falling back to `/dev/dri/renderD128` if unavailable); override explicitly with `--render-node PATH`.
 - Announces itself on the LAN via UDP `39450` beacons every second and replies to headset probes (`--name`, `--discovery-port`, `--no-discovery`). The persistent installation ID lives in `~/.config/snailxr/server_id`.
 - Streams the Linux desktop while no VR app is connected by talking to [`snail-capture`](../snail-capture/README.md) on `$XDG_RUNTIME_DIR/snailxr/capture.sock` (`--capture-socket`; `--no-desktop` disables desktop mode). When `vrclient.so` connects to `frame.sock` the stream switches to the game; when it disconnects, back to the desktop.
 - Accepts one headset session after another until `quit` on stdin or a termination signal.

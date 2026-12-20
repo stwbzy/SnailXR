@@ -17,6 +17,8 @@ The first row selects **which source provides trackers to the game**:
 - **Off:** the game receives no body trackers.
 - **Estimated:** SnailXR estimates hip, feet, knees, chest, and elbows from the headset and controllers (see "Estimated FBT").
 - **SlimeVR:** physical trackers that SlimeVR has already connected to SnailXR.
+- **Standable:** Standable v3.1+ virtual trackers hosted natively on Linux via `snail-standable-host`.
+- **Meta XR FBT-E** (protocol v0.23, `META_BODY_V1`): Meta Quest inside-out full-body tracking streamed from the headset (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`), with stability supervisor, leg lock, and headset calibration reset (**Reset calibration**).
 
 Only the selected source writes tracker poses, so estimated tracking and SlimeVR never overwrite each other. When you switch sources, the game briefly loses the previous trackers and picks up the new ones without restarting.
 
@@ -91,4 +93,4 @@ Pages: **Torso**, **Legs**, and **Arms**, plus **Offsets** and **Hands** with Sl
 
 - v0.16 headset (`BODY_V1` only) with this PC: **Settings › Body** still works and toggles estimated tracking via setting 24.
 - v0.17 headset with an older PC: the Tracking section does not appear.
-- SolarXR: implemented with no extra dependencies (minimal WebSocket and FlatBuffers). Field indices were verified against the generated code in `SlimeVR/SolarXR-Protocol` (rev `00c38a6`): its verifier accepts our messages and we parse its responses cleanly. If a SlimeVR version does not answer a request, the panel shows "This SlimeVR version does not support that." instead of hanging.
+- SolarXR: implemented with no extra dependencies (minimal WebSocket and FlatBuffers). Field indices were verified against the generated code in `SlimeVR/SolarXR-Protocol` (rev `00c38a6`): its verifier accepts our messages and we parse its responses cleanly. If a SlimeVR version does not answer a request, the panel shows "This SlimeVR version does not support that." instead of hanging. The SlimeVR version tested on hardware will be noted here.

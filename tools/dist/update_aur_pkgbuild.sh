@@ -128,7 +128,7 @@ fi
 if command -v makepkg >/dev/null 2>&1 && [ "$(id -u)" -ne 0 ]; then
     pkg_dir=$(cd "$(dirname "$PKGBUILD")" && pwd)
     pkg_base=$(basename "$PKGBUILD")
-    (cd "$pkg_dir" && makepkg -p "$pkg_base" --printsrcinfo >"$SRCINFO.tmp")
+    (cd "$pkg_dir" && makepkg -p "$pkg_base" --printsrcinfo) >"$SRCINFO.tmp"
     mv "$SRCINFO.tmp" "$SRCINFO"
 else
     # Fallback for non-Arch CI runners (e.g. Ubuntu) or root containers.

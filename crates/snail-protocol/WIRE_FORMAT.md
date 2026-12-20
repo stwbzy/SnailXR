@@ -303,12 +303,12 @@ Registry (stable, never reused):
 | 3 | eye width | U32 | pixels |
 | 4 | eye height | U32 | pixels |
 | 5 | refresh rate | U32 | Hz |
-| 6 | codec | Enum | 0 auto, 1 AVC, 2 HEVC |
+| 6 | codec | Enum | 0 auto, 1 AVC, 2 HEVC, 3 AV1 (announced when the encoder supports AV1) |
 | 7 | ABR | Bool | — |
 | 8 | Auto-DRS | Bool | — |
 | 9 | DRS minimum | U32 | percent |
 | 10 | DRS maximum | U32 | percent |
-| 11 | resample | Enum | 0 Lanczos, 1 bilinear + CAS, 2 bilinear, 3 SGSR 1 (a server without it announces 3 options) |
+| 11 | resample | Enum | 0 Lanczos, 1 bilinear + CAS, 2 bilinear, 3 SGSR 1, 4 HSAA |
 | 12 | FEC mode | — | reserved |
 | 13 | capture FPS | — | reserved |
 | 14 | desktop source | — | reserved |
