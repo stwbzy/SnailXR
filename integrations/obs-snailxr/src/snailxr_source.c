@@ -25,9 +25,26 @@
 
 OBS_DECLARE_MODULE()
 
+static bool is_spanish_locale(void)
+{
+	const char *locale = obs_get_locale();
+	if (!locale)
+		return false;
+	bool es = (locale[0] == 'e' || locale[0] == 'E') &&
+		  (locale[1] == 's' || locale[1] == 'S');
+	return es && (locale[2] == '\0' || locale[2] == '-' || locale[2] == '_' ||
+		      locale[2] == '.');
+}
+
+static const char *loc(const char *en, const char *es)
+{
+	return is_spanish_locale() ? es : en;
+}
+
 MODULE_EXPORT const char *obs_module_description(void)
 {
-	return "SnailXR VR view: the stable spectator view of a SnailXR headset.";
+	return loc("SnailXR VR view: the stable spectator view of a SnailXR headset.",
+		   "Vista VR de SnailXR: la vista estable de espectador de un visor SnailXR.");
 }
 
 #define RECONNECT_MS 1000
@@ -74,10 +91,7 @@ struct snailxr_source {
 static const char *snailxr_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	const char *locale = obs_get_locale();
-	if (locale && strncmp(locale, "es", 2) == 0)
-		return "SnailXR (vista VR)";
-	return "SnailXR (VR view)";
+	return loc("SnailXR (VR view)", "SnailXR (vista VR)");
 }
 
 static void wake_worker(struct snailxr_source *s)
@@ -624,11 +638,17 @@ static obs_properties_t *snailxr_properties(void *unused)
 {
 	UNUSED_PARAMETER(unused);
 	obs_properties_t *props = obs_properties_create();
-	obs_properties_add_text(props, "socket", "SnailXR socket (spectator.sock)", OBS_TEXT_DEFAULT);
-	obs_properties_add_text(props, "help",
-				"Turn on «OBS mirror» in the SnailXR menu (Streamers bubble). "
-				"The image appears here while a game runs.",
-				OBS_TEXT_INFO);
+	obs_properties_add_text(props, "socket",
+				loc("SnailXR socket (spectator.sock)",
+				    "Socket de SnailXR (spectator.sock)"),
+				OBS_TEXT_DEFAULT);
+	obs_properties_add_text(
+		props, "help",
+		loc("Turn on «OBS mirror» in the SnailXR menu (Streamers bubble). "
+		    "The image appears here while a game runs.",
+		    "Activa «Espejo para OBS» en el menú de SnailXR (burbuja Streamers). "
+		    "La imagen aparece aquí mientras haya un juego abierto."),
+		OBS_TEXT_INFO);
 	return props;
 }
 

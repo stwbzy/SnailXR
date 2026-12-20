@@ -7,7 +7,7 @@
 
 use snail_ui::vision;
 use snail_ui::{
-    draw_icon, Align, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
+    draw_icon, Align, Canvas, Color, Fonts, Icon, Point, Rect, TextId, TextStyle, Weight,
 };
 
 use super::toast::sanitize_latin1;
@@ -654,11 +654,7 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             21.0,
             mic_fg,
         );
-        let mic_lbl = if content.language == Language::Spanish {
-            "Micro"
-        } else {
-            "Mic"
-        };
+        let mic_lbl = TextId::WatchMicShort.text(content.language);
         fonts.draw_in(
             canvas,
             TextStyle::new(10.0, Weight::Medium, mic_fg),
@@ -949,11 +945,7 @@ fn paint_top_status_bar(
         } else {
             vision::INK_1
         };
-        let perf_txt = if content.language == Language::Spanish {
-            "Rendimiento"
-        } else {
-            "Telemetry"
-        };
+        let perf_txt = TextId::WatchTelemetry.text(content.language);
         let label_r = Rect::new(r.x + 10.0, r.y, r.w - 28.0, r.h);
         let p_style = TextStyle::new(12.0, Weight::Bold, fg);
         let fit = fonts.ellipsize(p_style, perf_txt, label_r.w);
@@ -1236,31 +1228,31 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
 
     // Module C: Authentic Apple Control Center Horizontal Icon-Badge Bento Tiles
     let mic_muted = content.mic_enabled == Some(false);
-    let es = content.language == Language::Spanish;
-    let screen_sub = match (es, content.desktop_open) {
-        (true, true) => "Activa",
-        (true, false) => "Apagada",
-        (false, true) => "On",
-        (false, false) => "Off",
-    };
-    let keys_sub = match (es, content.keyboard_open) {
-        (true, true) => "Visible",
-        (true, false) => "Oculto",
-        (false, true) => "Shown",
-        (false, false) => "Hidden",
-    };
-    let mic_sub = match (es, mic_muted) {
-        (true, true) => "Silenciado",
-        (true, false) => "Activo",
-        (false, true) => "Muted",
-        (false, false) => "On",
-    };
-    let sleep_sub = match (es, content.sleep_active) {
-        (true, true) => "Activo",
-        (true, false) => "Apagado",
-        (false, true) => "On",
-        (false, false) => "Off",
-    };
+    let lang = content.language;
+    let screen_sub = if content.desktop_open {
+        TextId::WatchScreenOn
+    } else {
+        TextId::WatchScreenOff
+    }
+    .text(lang);
+    let keys_sub = if content.keyboard_open {
+        TextId::WatchKeysShown
+    } else {
+        TextId::WatchKeysHidden
+    }
+    .text(lang);
+    let mic_sub = if mic_muted {
+        TextId::WatchMicMuted
+    } else {
+        TextId::WatchStateActive
+    }
+    .text(lang);
+    let sleep_sub = if content.sleep_active {
+        TextId::WatchStateActive
+    } else {
+        TextId::ArpaOff
+    }
+    .text(lang);
 
     for (local_r, action, active, danger, accent, icon, title, sub) in [
         (
@@ -1270,7 +1262,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             false,
             vision::BLUE,
             Icon::Monitor,
-            if es { "Pantalla" } else { "Screen" },
+            TextId::ToolbarScreen.text(lang),
             screen_sub,
         ),
         (
@@ -1280,7 +1272,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             false,
             vision::BLUE,
             Icon::Keyboard,
-            if es { "Teclado" } else { "Keyboard" },
+            TextId::ToolbarKeyboard.text(lang),
             keys_sub,
         ),
         (
@@ -1290,7 +1282,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             mic_muted,
             vision::GREEN,
             if mic_muted { Icon::MicOff } else { Icon::Mic },
-            if es { "Micro" } else { "Mic" },
+            TextId::WatchMicShort.text(lang),
             mic_sub,
         ),
         (
@@ -1300,7 +1292,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             false,
             vision::ORANGE,
             Icon::Moon,
-            if es { "Modo sueño" } else { "Sleep mode" },
+            TextId::ArpaSleepMode.text(lang),
             sleep_sub,
         ),
     ] {
@@ -1797,7 +1789,7 @@ mod tests {
     use crate::overlay_ex::HostTelemetryState;
     use crate::settings::{ClockFormat, WatchHand, WatchMode, WatchSettings};
     use snail_openxr_client::RigidPose;
-    use snail_ui::Appearance;
+    use snail_ui::{Appearance, Language};
 
     #[test]
     fn vision_watch_renders_collapsed_bento_and_inbox_cleanly() {

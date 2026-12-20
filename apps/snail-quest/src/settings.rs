@@ -169,6 +169,21 @@ impl Language {
     }
 }
 
+/// Maps a BCP-47 / POSIX locale tag (for example `"es"`, `"es-MX"`, `"es_ES"`,
+/// or `"ES"`) to [`Language`], defaulting to [`Language::English`].
+pub(crate) fn language_from_locale(tag: &str) -> Language {
+    let primary = tag
+        .trim()
+        .split(['-', '_', '.', '@'])
+        .next()
+        .unwrap_or_default();
+    if primary.eq_ignore_ascii_case("es") {
+        Language::Spanish
+    } else {
+        Language::English
+    }
+}
+
 /// How the headset composes the PC's picture (NQ-1a). Everything is off by
 /// default: nothing changes until it is asked for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1046,6 +1061,8 @@ pub(crate) struct ParsedSettings {
     pub settings: QuestSettings,
     /// `version=` found in the file (may be newer than this build).
     pub file_version: u32,
+    /// Whether `language=` was explicitly present in the file.
+    pub language_explicit: bool,
     /// First few unknown keys, for the startup log.
     pub ignored_keys: Vec<String>,
     pub ignored_key_count: usize,
@@ -1504,6 +1521,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         }
     }
     parsed.file_version = version.ok_or(SettingsError::MissingVersion)?;
+    parsed.language_explicit = language.is_some();
     let endpoints = match (server, control, realtime) {
         (None, None, None) => None,
         (Some(control), None, None) => Some(ServerEndpoints {
@@ -1656,6 +1674,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             ..QuestSettings::default()
         },
         file_version: 0,
+        language_explicit: false,
         ignored_keys: Vec::new(),
         ignored_key_count: 0,
         ignored_debug_flags,
@@ -1846,17 +1865,32 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
 /// Priority: legacy endpoints file, then `snailxr_settings.conf`, then defaults.
 /// With the legacy file, menu preferences still come from the settings file
 /// when it is readable.
+#[cfg(test)]
 pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, SettingsError> {
+    load_settings_with_locale(directory, None)
+}
+
+/// Like [`load_settings`], but initializes `language` from `system_locale` when
+/// no explicit `language=` entry is present in the persisted settings file.
+pub(crate) fn load_settings_with_locale(
+    directory: &Path,
+    system_locale: Option<&str>,
+) -> Result<LoadedSettings, SettingsError> {
+    let fallback_language = system_locale.map_or_else(Language::default, language_from_locale);
     let legacy = directory.join(LEGACY_ENDPOINTS_FILE_NAME);
     let path = directory.join(SETTINGS_FILE_NAME);
     if let Some(input) = read_bounded(&legacy, network::MAX_DEBUG_CONFIG_BYTES)? {
         let mut parsed = parse_legacy_endpoints(&input)?;
+        parsed.settings.language = fallback_language;
         let preferences = read_bounded(&path, MAX_SETTINGS_BYTES)
             .ok()
             .flatten()
             .and_then(|input| parse_settings(&input).ok());
         if let Some(preferences) = preferences {
-            parsed.settings.language = preferences.settings.language;
+            if preferences.language_explicit {
+                parsed.settings.language = preferences.settings.language;
+                parsed.language_explicit = true;
+            }
             parsed.settings.menu_hold = preferences.settings.menu_hold;
             parsed.settings.refresh_hz = preferences.settings.refresh_hz;
             parsed.settings.desktop = preferences.settings.desktop;
@@ -1879,14 +1913,22 @@ pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, Settings
         });
     }
     if let Some(input) = read_bounded(&path, MAX_SETTINGS_BYTES)? {
+        let mut parsed = parse_settings(&input)?;
+        if !parsed.language_explicit {
+            parsed.settings.language = fallback_language;
+        }
         return Ok(LoadedSettings {
-            parsed: parse_settings(&input)?,
+            parsed,
             source: SettingsSource::Settings(path),
         });
     }
     Ok(LoadedSettings {
         source: SettingsSource::Defaults,
         parsed: ParsedSettings {
+            settings: QuestSettings {
+                language: fallback_language,
+                ..QuestSettings::default()
+            },
             file_version: SETTINGS_FORMAT_VERSION,
             ..ParsedSettings::default()
         },
@@ -2480,6 +2522,83 @@ mod tests {
         std::fs::write(directory.join(SETTINGS_FILE_NAME), "garbage").unwrap();
         let loaded = load_settings(&directory).unwrap();
         assert_eq!(loaded.parsed.settings.language, Language::English);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn language_from_locale_maps_spanish_variants_and_defaults_to_english() {
+        for tag in ["es", "ES", "es-MX", "es_ES", "es-419", " es_AR.UTF-8 "] {
+            assert_eq!(language_from_locale(tag), Language::Spanish, "{tag:?}");
+        }
+        for tag in ["en", "en-US", "fr", "pt-BR", "ja", "esp", "esperanto", ""] {
+            assert_eq!(language_from_locale(tag), Language::English, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn system_locale_applies_only_when_language_is_not_saved() {
+        let directory = temp_dir("locale");
+
+        // First launch: no settings file yet -> follow system locale.
+        let loaded = load_settings_with_locale(&directory, Some("es-MX")).unwrap();
+        assert_eq!(loaded.source, SettingsSource::Defaults);
+        assert_eq!(loaded.parsed.settings.language, Language::Spanish);
+
+        let loaded = load_settings_with_locale(&directory, Some("fr-FR")).unwrap();
+        assert_eq!(loaded.parsed.settings.language, Language::English);
+
+        // Older settings file without `language=` -> follow system locale.
+        std::fs::write(
+            directory.join(SETTINGS_FILE_NAME),
+            "version=1\nserver=10.0.0.2\n",
+        )
+        .unwrap();
+        let loaded = load_settings_with_locale(&directory, Some("es_ES")).unwrap();
+        assert!(!loaded.parsed.language_explicit);
+        assert_eq!(loaded.parsed.settings.language, Language::Spanish);
+
+        // Explicit `language=` always overrides the system locale.
+        std::fs::write(
+            directory.join(SETTINGS_FILE_NAME),
+            "version=1\nserver=10.0.0.2\nlanguage=en\n",
+        )
+        .unwrap();
+        let loaded = load_settings_with_locale(&directory, Some("es-MX")).unwrap();
+        assert!(loaded.parsed.language_explicit);
+        assert_eq!(loaded.parsed.settings.language, Language::English);
+
+        std::fs::write(
+            directory.join(SETTINGS_FILE_NAME),
+            "version=1\nserver=10.0.0.2\nlanguage=es\n",
+        )
+        .unwrap();
+        let loaded = load_settings_with_locale(&directory, Some("en-US")).unwrap();
+        assert!(loaded.parsed.language_explicit);
+        assert_eq!(loaded.parsed.settings.language, Language::Spanish);
+
+        // Legacy endpoints file with companion settings lacking `language=`.
+        std::fs::write(
+            directory.join(LEGACY_ENDPOINTS_FILE_NAME),
+            "control=127.0.0.1:3000\nrealtime=127.0.0.1:3001\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join(SETTINGS_FILE_NAME),
+            "version=1\nmenu=rocio\n",
+        )
+        .unwrap();
+        let loaded = load_settings_with_locale(&directory, Some("es")).unwrap();
+        assert_eq!(loaded.parsed.settings.language, Language::Spanish);
+
+        // Legacy endpoints file with explicit companion `language=en`.
+        std::fs::write(
+            directory.join(SETTINGS_FILE_NAME),
+            "version=1\nlanguage=en\n",
+        )
+        .unwrap();
+        let loaded = load_settings_with_locale(&directory, Some("es")).unwrap();
+        assert_eq!(loaded.parsed.settings.language, Language::English);
+
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

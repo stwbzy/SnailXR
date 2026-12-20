@@ -3,7 +3,8 @@
 
 use snail_ui::vision;
 use snail_ui::{
-    draw_icon, Align, Appearance, Canvas, Fonts, Icon, Language, Point, Rect, TextStyle, Weight,
+    draw_icon, Align, Appearance, Canvas, Fonts, Icon, Language, Point, Rect, TextId, TextStyle,
+    Weight,
 };
 
 use crate::overlay_ex::{OverlayExHandle, VrNotificationItem};
@@ -174,10 +175,7 @@ pub(crate) fn paint_vision(
         (false, false) => format!("{app} · {title}"),
         (true, false) => title,
         (false, true) => app,
-        (true, true) => match language {
-            Language::Spanish => "Notificación".to_owned(),
-            Language::English => "Notification".to_owned(),
-        },
+        (true, true) => TextId::NotificationFallbackTitle.text(language).to_owned(),
     };
 
     let text_x = card.x + 88.0;
