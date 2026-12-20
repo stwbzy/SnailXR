@@ -46,7 +46,12 @@ const PORT_SPECS: [(u16, &str); 3] = [
 pub fn is_valid_zone_name(zone: &str) -> bool {
     !zone.is_empty()
         && zone.len() <= 64
-        && !zone.starts_with('-')
+        && zone != "."
+        && zone != ".."
+        && zone
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         && zone
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -282,8 +287,30 @@ fn parse_firewalld_rich_rule(open: &mut [bool; 3], line: &str) {
     if tokens.len() < 2 || tokens[0] != "rule" {
         return;
     }
-    // Only rules whose final action is `accept` open traffic. Reject `drop`, `reject`, `mark`, etc.
-    if tokens.last().map(String::as_str) != Some("accept") {
+    // Reject explicit IPv6-only rich rules when checking IPv4 LAN ports.
+    for token in &tokens[1..] {
+        if let Some((key, raw_val)) = token.split_once('=') {
+            if key == "family" && !strip_matching_quotes(raw_val).eq_ignore_ascii_case("ipv4") {
+                return;
+            }
+        }
+    }
+    // Only rules whose action is `accept` (optionally followed by `limit value="..."`)
+    // open traffic. Reject `drop`, `reject`, `mark`, etc.
+    let accept_ok = match tokens
+        .iter()
+        .rposition(|t| matches!(t.as_str(), "accept" | "drop" | "reject" | "mark"))
+    {
+        Some(idx) if tokens[idx] == "accept" => {
+            let tail = &tokens[idx + 1..];
+            tail.is_empty()
+                || (tail[0] == "limit"
+                    && tail.len() >= 2
+                    && tail[1..].iter().all(|t| t.contains('=')))
+        }
+        _ => false,
+    };
+    if !accept_ok {
         return;
     }
     let mut i = 1;
@@ -725,6 +752,9 @@ public
 \trule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"394500\" protocol=\"udp\" accept
 \trule family=\"ipv4\" source address=\"192.168.1.0/24\" source-port port=\"39451\" protocol=\"tcp\" accept
 \trule family=\"ipv4\" source address=\"192.168.1.0/24\" forward-port port=\"39452\" protocol=\"udp\" to-port=\"9999\" accept
+\trule family=\"ipv6\" port port=\"39450\" protocol=\"udp\" accept
+\trule family=\"ipv6\" port port=\"39451\" protocol=\"tcp\" accept
+\trule family=\"ipv6\" port port=\"39452\" protocol=\"udp\" accept
 ";
         let sys = FakeSystem::new().command("firewall-cmd --list-all", true, traps);
         assert_eq!(
@@ -732,13 +762,13 @@ public
             PortState::Missing(vec![39450, 39451, 39452])
         );
 
-        // Rich rule with port range and extra modifiers (log/limit) before accept.
+        // Rich rule with port range and extra modifiers (log before accept, limit after accept).
         let ranged = "\
 public
   ports:
   rich rules:
 \trule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39450-39452\" protocol=\"udp\" log prefix=\"snailxr\" accept
-\trule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39451\" protocol=\"tcp\" limit value=\"30/s\" accept
+\trule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39451\" protocol=\"tcp\" accept limit value=\"30/s\"
 ";
         let sys = FakeSystem::new().command("firewall-cmd --list-all", true, ranged);
         assert_eq!(

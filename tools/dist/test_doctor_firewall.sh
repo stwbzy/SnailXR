@@ -157,7 +157,7 @@ EXTRA=(
   ports:
   rich rules:
 	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39450\" protocol=\"udp\" accept
-	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39451\" protocol=\"tcp\" accept
+	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39451\" protocol=\"tcp\" accept limit value=\"30/s\"
 	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39452\" protocol=\"udp\" accept"
 )
 run_doctor
@@ -185,7 +185,10 @@ EXTRA=(
 	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"394500\" protocol=\"udp\" accept
 	rule family=\"ipv4\" source address=\"192.168.1.0/24\" source-port port=\"39451\" protocol=\"tcp\" accept
 	rule family=\"ipv4\" source address=\"192.168.1.0/24\" forward-port port=\"39452\" protocol=\"udp\" to-port=\"9999\" accept
-	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39450\" protocol=\"udp\" log prefix=\"accept\" reject"
+	rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"39450\" protocol=\"udp\" log prefix=\"accept\" reject
+	rule family=\"ipv6\" port port=\"39450\" protocol=\"udp\" accept
+	rule family=\"ipv6\" port port=\"39451\" protocol=\"tcp\" accept
+	rule family=\"ipv6\" port port=\"39452\" protocol=\"udp\" accept"
 )
 run_doctor
 check "warns all three ports missing" grep -qF "[WARN] firewalld is running and zone 'FedoraWorkstation' does not allow: 39450/udp 39451/tcp 39452/udp" "$BOX/out"
