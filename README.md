@@ -9,6 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://stwbzy.github.io/SnailXR/">
+    <img src="https://img.shields.io/badge/website-stwbzy.github.io%2FSnailXR-0066CC?style=flat-square" alt="SnailXR Website">
+  </a>
   <a href="https://github.com/stwbzy/SnailXR/actions/workflows/ci.yml">
     <img src="https://github.com/stwbzy/SnailXR/actions/workflows/ci.yml/badge.svg" alt="CI">
   </a>
@@ -28,6 +31,7 @@
 </p>
 
 <p align="center">
+  <a href="https://stwbzy.github.io/SnailXR/">Website</a> ·
   <a href="#why-snailxr-on-linux">Why SnailXR</a> ·
   <a href="#install-in-minutes">Install</a> ·
   <a href="#status--compatibility">Compatibility</a> ·

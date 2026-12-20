@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SnailXR — Wireless &amp; USB PC VR from Linux to Meta Quest</title>
+  <meta name="description" content="Open-source Linux to Meta Quest PC VR streaming stack in Rust — standalone vrclient.so OpenVR runtime, zero-copy Vulkan DMA-BUF + VA-API/NVENC encoding, HSAA temporal super-sampling, and dark-visible wireframe room.">
+  <meta property="og:title" content="SnailXR — PC VR from Linux to Meta Quest without SteamVR">
+  <meta property="og:description" content="Standalone OpenVR vrclient.so, zero-copy Vulkan DMA-BUF hardware encoding, rust-gpu HSAA upscaling, and native Meta Quest OpenXR client.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://stwbzy.github.io/SnailXR/">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./index.html">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="./compatibility.html">Compatibility</a>
+        <a class="nav-link" href="./guide.html">Setup Guide</a>
+        <a class="nav-link" href="./articles/index.html">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1 class="hero-title">Wireless &amp; USB PC VR from Linux to Meta Quest — no SteamVR, no Monado.</h1>
+          <p class="hero-lead">
+            SnailXR ships a standalone Rust OpenVR runtime (<code class="inline-code">vrclient.so</code>),
+            a zero-copy Vulkan DMA-BUF hardware encoder for VA-API and NVENC, and a native Quest OpenXR client.
+            Launch Steam and Proton games directly with zero launch options.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="./guide.html">
+              Install &amp; Quickstart
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14M13 6l6 6-6 6"/>
+              </svg>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/stwbzy/SnailXR/releases/latest" rel="noopener">
+              Download v0.2.0
+            </a>
+            <a class="btn btn-subtle" href="https://github.com/stwbzy/SnailXR" rel="noopener">
+              Source on GitHub
+            </a>
+          </div>
+
+          <div class="hero-meta">
+            <span class="meta-item"><span class="chip" data-tone="ok">v0.2.0</span></span>
+            <span class="meta-item num">Protocol v0.23</span>
+            <span class="meta-item">Linux x86_64 &rarr; Meta Quest</span>
+            <span class="meta-item">MIT / Apache-2.0</span>
+          </div>
+        </div>
+
+        <aside class="signal-frame" aria-label="SnailXR zero-copy streaming pipeline">
+          <div class="signal-bar">
+            <div class="signal-bar-left">
+              <span class="win-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span class="signal-title">Zero-copy frame path</span>
+            </div>
+            <span class="chip" data-tone="ok">DMA-BUF active</span>
+          </div>
+
+          <div class="signal-body">
+            <div class="signal-endpoints">
+              <div class="endpoint">
+                <span class="endpoint-name">Linux PC</span>
+                <span class="endpoint-sub">Steam / Proton &middot; <span class="mono">vrclient.so</span></span>
+              </div>
+
+              <div class="lag-badge" aria-label="Lag mascot in connected state">
+                <svg viewBox="0 0 256 256" role="img" aria-hidden="true">
+                  <path fill="currentColor" d="M40.21 100.08H136.85C154.64 100.08 169.06 114.5 169.06 132.3V153.77C169.06 171.56 154.64 185.98 136.85 185.98H40.21C22.42 185.98 8 171.56 8 153.77V132.3C8 114.5 22.42 100.08 40.21 100.08ZM31.28 193.67Q35.56 194.57 40.21 194.57H136.85Q143.25 194.57 148.94 192.86C153.63 198.33 159.98 201.16 167.99 203.16L238.86 217.12C251.74 220.34 250.67 233.23 237.78 233.23H28.4C13.37 233.23 11.22 217.12 20.89 208.53C25.89 204.15 29.07 199.41 31.28 193.67ZM43.43 114.58C31.87 114.58 22.5 123.95 22.5 135.52V150.55C22.5 162.11 31.87 171.49 43.43 171.49H133.63C145.19 171.49 154.57 162.11 154.57 150.55V135.52C154.57 123.95 145.19 114.58 133.63 114.58ZM218.28 91.7Q219.08 94.13 221.36 95.28Q223.64 96.44 226.07 95.64Q228.5 94.84 229.66 92.56Q230.81 90.28 230.01 87.85Q225.99 75.61 217.48 66.54Q209.3 57.83 198.02 53.24Q186.97 48.82 175.63 49.58Q164.2 50.33 154.82 55.48Q145.48 60.42 139.27 68.96Q135.66 73.76 133.51 79.16Q132.05 78.23 130.52 77.37L132.37 67.49C141.98 63.08 148.66 53.37 148.66 42.1C148.66 38.12 147.83 34.34 146.33 30.92C153.81 28.42 161.82 27.07 170.14 27.07C211.65 27.07 245.3 60.72 245.3 102.23C245.3 143.72 211.68 177.36 170.19 177.39Q177.65 167.13 177.65 153.77V136.04Q181.12 135.3 184.4 133.88Q191.61 130.76 196.72 124.84Q201.58 119.39 203.67 112.09Q205.75 105 204.58 98.24Q203.57 91.54 199.75 85.81Q196.29 80.43 190.55 76.89Q184.86 73.52 178.82 72.9Q172.39 72.25 166.98 74.3Q161.22 76.25 157.24 80.2Q153.39 83.87 151.29 89.24Q150.47 91.42 150.06 93.56Q149.29 93.3 148.51 93.08Q146.35 90.13 143.77 87.48Q145.33 81.45 149.25 76.23Q153.78 70 160.76 66.3Q167.74 62.47 176.45 61.9Q184.99 61.33 193.37 64.68Q202.14 68.25 208.48 74.99Q215.12 82.07 218.28 91.7ZM65.59 70.23Q57.91 71.96 51.31 74.96L47.46 61.28C37.93 60.09 30.55 51.96 30.55 42.1C30.55 31.43 39.2 22.77 49.88 22.77C60.55 22.77 69.2 31.43 69.2 42.1C69.2 48.21 66.36 53.67 61.93 57.21ZM122.49 73.58Q115.74 70.93 107.96 69.51L110.07 58.22C104.86 54.76 101.42 48.83 101.42 42.1C101.42 31.43 110.07 22.77 120.74 22.77C131.42 22.77 140.07 31.43 140.07 42.1C140.07 51.37 133.55 59.11 124.85 60.99ZM41.51 91.49C52.59 81.36 69.03 76.46 88.53 76.46C108.03 76.46 124.47 81.36 135.55 91.49ZM176.78 123.53Q174.43 112.17 165.7 103.44Q163.98 101.72 162.16 100.25Q162.05 99.66 162.02 99.06Q162.02 98.94 162.01 98.82Q161.8 96.36 162.79 93.74Q163.9 90.9 165.79 89.1Q165.85 89.05 165.91 88.99Q167.89 87.01 171.01 85.97Q171.15 85.92 171.28 85.87Q174.01 84.82 177.55 85.18Q180.9 85.52 184.08 87.41Q187.43 89.47 189.48 92.66Q191.79 96.12 192.37 100.12Q192.39 100.21 192.4 100.3Q193.1 104.25 191.8 108.69Q190.49 113.28 187.36 116.77Q184.11 120.55 179.5 122.55Q178.17 123.12 176.78 123.53ZM40.94 147.84Q50.01 132.3 60.61 132.3Q71.21 132.3 80.28 147.84Q81.4 149.76 80.84 151.92Q80.27 154.07 78.35 155.19Q76.43 156.31 74.28 155.74Q72.13 155.17 71.01 153.25Q65.05 143.03 60.61 143.03Q56.18 143.03 50.22 153.25Q49.1 155.17 46.95 155.74Q44.8 156.31 42.88 155.19Q40.96 154.07 40.39 151.92Q39.82 149.76 40.94 147.84ZM96.78 147.84Q105.85 132.3 116.45 132.3Q127.05 132.3 136.12 147.84Q137.24 149.76 136.67 151.92Q136.11 154.07 134.19 155.19Q132.27 156.31 130.11 155.74Q127.96 155.17 126.84 153.25Q120.88 143.03 116.45 143.03Q112.02 143.03 106.05 153.25Q104.93 155.17 102.78 155.74Q100.63 156.31 98.71 155.19Q96.79 154.07 96.22 151.92Q95.66 149.76 96.78 147.84Z"/>
+                </svg>
+              </div>
+
+              <div class="endpoint endpoint-right">
+                <span class="endpoint-name">Meta Quest</span>
+                <span class="endpoint-sub">OpenXR / Vulkan &middot; <span class="mono">MediaCodec</span></span>
+              </div>
+            </div>
+
+            <div class="stage-list">
+              <div class="stage-row">
+                <span class="stage-dot stage-dot-vulkan" aria-hidden="true"></span>
+                <span class="stage-name">Vulkan compute <span class="stage-detail">&middot; HSAA / SGSR / Lanczos-2 &rarr; NV12</span></span>
+                <span class="stage-val">~1.46 ms HSAA</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-dot stage-dot-vaapi" aria-hidden="true"></span>
+                <span class="stage-name">Hardware encode <span class="stage-detail">&middot; VA-API or NVENC</span></span>
+                <span class="stage-val">H.264 / HEVC / AV1</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-dot stage-dot-wifi" aria-hidden="true"></span>
+                <span class="stage-name">Realtime transport <span class="stage-detail">&middot; ABR, NACK &amp; XOR FEC</span></span>
+                <span class="stage-val">Wi-Fi / USB TCP</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-dot stage-dot-quest" aria-hidden="true"></span>
+                <span class="stage-name">Quest presentation <span class="stage-detail">&middot; AHardwareBuffer + SSW</span></span>
+                <span class="stage-val">72 / 80 / 90 / 120 Hz</span>
+              </div>
+            </div>
+
+            <div class="budget-wrap">
+              <div class="budget-head">
+                <strong>Pipeline stages &amp; refresh frame intervals</strong>
+                <span class="num">90 Hz = 11.11 ms</span>
+              </div>
+              <div class="budget-bar" aria-hidden="true">
+                <span class="budget-seg budget-seg-vulkan"></span>
+                <span class="budget-seg budget-seg-vaapi"></span>
+                <span class="budget-seg budget-seg-wifi"></span>
+                <span class="budget-seg budget-seg-quest"></span>
+              </div>
+              <div class="budget-foot num">
+                <span>72 Hz: 13.89 ms &middot; 120 Hz: 8.33 ms</span>
+                <span>HSAA measured on Arc A750 (both eyes)</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="why-heading">
+      <div class="container">
+        <div class="band-head">
+          <div>
+            <h2 id="why-heading" class="band-title">Built natively for Linux, from vrclient.so to Quest OpenXR</h2>
+            <p class="band-lead">
+              Every layer of the streaming stack is owned in one Rust workspace so latency, GPU memory,
+              frame pacing, and developer ergonomics never fight an external compositor.
+            </p>
+          </div>
+        </div>
+
+        <div class="ledger">
+          <article class="ledger-row">
+            <h3 class="ledger-title">Standalone OpenVR without SteamVR</h3>
+            <p class="ledger-body">
+              <code class="inline-code">snail-vrclient</code> implements the Linux <code class="inline-code">vrclient.so</code> ABI directly
+              (<code class="inline-code">IVRSystem</code>, <code class="inline-code">IVRCompositor</code>, <code class="inline-code">IVRInput</code>,
+              <code class="inline-code">IVROverlay</code>, Touch Plus models) over nonblocking Unix sockets (<code class="inline-code">pose.sock</code>
+              and <code class="inline-code">frame.sock</code>), driving Steam and Proton games with zero SteamVR or Monado runtime overhead.
+            </p>
+            <span class="ledger-fact">Zero SteamVR &middot; Zero launch args</span>
+          </article>
+
+          <article class="ledger-row">
+            <h3 class="ledger-title">Zero-copy DMA-BUF encoding</h3>
+            <p class="ledger-body">
+              Submitted eye textures stay in VRAM from game submit to hardware encoder via Vulkan
+              <code class="inline-code">DMA-BUF</code> and <code class="inline-code">sync_fd</code> handles over <code class="inline-code">SCM_RIGHTS</code>.
+              Supports H.264, HEVC, and 2&times;2 multi-tile AV1 through Linux VA-API (Intel Arc, AMD) and CUDA/NVENC (NVIDIA),
+              plus optional foveated encoding and live 20&ndash;150% render scale changes.
+            </p>
+            <span class="ledger-fact">VA-API &amp; NVENC &middot; 0 CPU readback</span>
+          </article>
+
+          <article class="ledger-row">
+            <h3 class="ledger-title">HSAA temporal super-sampling in rust-gpu</h3>
+            <p class="ledger-body">
+              Helix Snail Anti-Aliasing runs before video compression to suppress sub-pixel shimmer that drains wireless bitrate.
+              A single <code class="inline-code">no_std</code> kernel (<code class="inline-code">snail-hsaa-kernel</code>) compiles for both
+              CPU verification and Vulkan SPIR-V via <code class="inline-code">rust-gpu</code>, pairing Halton(2,3) sub-pixel jitter with
+              YCoCg variance rectification and no game depth buffer required.
+            </p>
+            <span class="ledger-fact">~1.46 ms on Arc A750 (2 eyes)</span>
+          </article>
+
+          <article class="ledger-row">
+            <h3 class="ledger-title">Wireframe room visible in complete darkness</h3>
+            <p class="ledger-body">
+              On Quest, SnailXR integrates <code class="inline-code">XR_META_environment_depth</code> into a local
+              <span class="num">160&times;80&times;160</span> 4 cm TSDF volume, raymarches stereo views, and renders crisp world-locked
+              <span class="num">25 cm</span> tiles and straight furniture outlines over see-through black cells.
+              Requires zero room lighting, allocates on demand, and never transmits depth data off the headset.
+            </p>
+            <span class="ledger-fact">Local TSDF &middot; 0 lx visibility</span>
+          </article>
+
+          <article class="ledger-row">
+            <h3 class="ledger-title">Zero-launch-options OBS Spout bridge &amp; 4-in-1 FBT</h3>
+            <p class="ledger-body">
+              The OBS plugin ships both a zero-copy VR mirror (<code class="inline-code">spectator.sock</code>) and a socket-activated
+              VRChat Spout2 receiver (<code class="inline-code">snail-spout-bridge</code>) that joins Proton&rsquo;s mount namespace via rootless
+              <code class="inline-code">nsenter</code> without touching game memory or Steam launch arguments. Full-body tracking unifies
+              Meta XR FBT-E, SlimeVR/SolarXR, Standable, and dependency-free estimated FBT.
+            </p>
+            <span class="ledger-fact">Native &amp; Flatpak OBS / Steam</span>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="band-head">
+          <div>
+            <h2 id="install-heading" class="band-title">Install on Linux in minutes</h2>
+            <p class="band-lead">
+              Core VR streaming installs entirely in <code class="inline-code">~/.local</code> with no <code class="inline-code">sudo</code>.
+              Sideload the matching Quest APK from the same release, pair with a 4-digit code, and play.
+            </p>
+          </div>
+          <a class="btn btn-subtle btn-sm" href="./guide.html">Full setup walkthrough</a>
+        </div>
+
+        <div class="install-surface" data-tabs>
+          <div class="install-top">
+            <div class="seg" role="tablist" aria-label="Linux install method">
+              <button class="seg-btn" type="button" role="tab" id="tab-appimage" aria-controls="panel-appimage" aria-selected="true" tabindex="0">AppImage (Recommended)</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-tarball" aria-controls="panel-tarball" aria-selected="false" tabindex="-1">Tarball + systemd</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-aur" aria-controls="panel-aur" aria-selected="false" tabindex="-1">Arch (PKGBUILD / AUR)</button>
+            </div>
+            <span class="chip" data-tone="info">No sudo for core VR</span>
+          </div>
+
+          <div class="install-panel" role="tabpanel" id="panel-appimage" aria-labelledby="tab-appimage">
+            <div class="cmd-block">
+              <div class="cmd-header">
+                <span class="cmd-label">SnailXR Server desktop app &amp; system tray (x86_64)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-appimage">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-appimage">chmod +x SnailXR_Server-*-x86_64.AppImage
+./SnailXR_Server-*-x86_64.AppImage</code></pre>
+            </div>
+          </div>
+
+          <div class="install-panel" role="tabpanel" id="panel-tarball" aria-labelledby="tab-tarball" hidden>
+            <div class="cmd-block">
+              <div class="cmd-header">
+                <span class="cmd-label">Verified release tarball &amp; user service (no root)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-tarball">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-tarball">sha256sum -c snailxr-*-linux-x86_64.tar.gz.sha256
+tar -xzf snailxr-*-linux-x86_64.tar.gz
+cd snailxr-*
+./install.sh --enable
+snailxr-doctor</code></pre>
+            </div>
+          </div>
+
+          <div class="install-panel" role="tabpanel" id="panel-aur" aria-labelledby="tab-aur" hidden>
+            <div class="cmd-block">
+              <div class="cmd-header">
+                <span class="cmd-label">Arch Linux snailxr-bin PKGBUILD (in-repo packaging/aur)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-aur">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-aur"># After installing snailxr-bin (AUR or makepkg -si from packaging/aur/):
+snailxr-setup --enable
+snailxr-doctor</code></pre>
+            </div>
+          </div>
+
+          <div class="install-note">
+            <span>Then sideload <code class="inline-code">snailxr-*-quest.apk</code> from the same release via <code class="inline-code">adb install -r</code> or SideQuest.</span>
+            <a href="https://github.com/stwbzy/SnailXR/releases/latest" rel="noopener">Get release binaries &rarr;</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="explore-heading">
+      <div class="container">
+        <div class="band-head">
+          <div>
+            <h2 id="explore-heading" class="band-title">Documentation &amp; engineering deep-dives</h2>
+            <p class="band-lead">
+              Check real hardware support status, follow the full install walkthrough, or read how the core subsystems work under the hood.
+            </p>
+          </div>
+        </div>
+
+        <div class="explore-grid">
+          <div class="surface-stack">
+            <div class="surface-box">
+              <h3 class="surface-box-title">Compatibility matrix</h3>
+              <p class="surface-box-desc">
+                Filter real support status across GPUs, encoders, Linux distributions, Meta Quest models, OpenVR/OpenXR runtimes, and desktop capture.
+              </p>
+              <div class="stat-strip">
+                <span class="chip" data-tone="ok">10 Supported</span>
+                <span class="chip" data-tone="warn">10 Experimental</span>
+                <span class="chip" data-tone="info">1 Planned</span>
+              </div>
+              <a class="box-action" href="./compatibility.html">
+                Open compatibility matrix
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14M13 6l6 6-6 6"/>
+                </svg>
+              </a>
+            </div>
+
+            <div class="surface-box">
+              <h3 class="surface-box-title">Step-by-step setup guide</h3>
+              <p class="surface-box-desc">
+                Distro prerequisites, LAN firewall rules (<span class="mono num">39450</span>&ndash;<span class="mono num">39452</span>), Quest APK sideloading,
+                4-digit pairing, wired USB mode, and <code class="inline-code">snailxr-doctor</code> troubleshooting.
+              </p>
+              <a class="box-action" href="./guide.html">
+                Read setup guide
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14M13 6l6 6-6 6"/>
+                </svg>
+              </a>
+            </div>
+          </div>
+
+          <div>
+            <div class="article-list">
+              <a class="article-row" href="./articles/pcvr-without-steamvr.html">
+                <div class="article-row-head">
+                  <h3 class="article-row-title">Streaming PC VR on Linux without SteamVR or Monado</h3>
+                  <span class="article-row-time">8 min read</span>
+                </div>
+                <p class="article-row-desc">
+                  How <code class="inline-code">vrclient.so</code> exports OpenVR vtables over <code class="inline-code">pose.sock</code> and
+                  <code class="inline-code">frame.sock</code>, handles Proton Vulkan DMA-BUF import, and captures VRChat Spout in OBS with zero launch options.
+                </p>
+                <div class="article-row-meta">snail-vrclient &middot; snail-local-ipc &middot; snail-spout-bridge</div>
+              </a>
+
+              <a class="article-row" href="./articles/wireframe-room-in-the-dark.html">
+                <div class="article-row-head">
+                  <h3 class="article-row-title">Wireframe room visible in complete darkness using the Quest depth sensor</h3>
+                  <span class="article-row-time">7 min read</span>
+                </div>
+                <p class="article-row-desc">
+                  Turning <code class="inline-code">XR_META_environment_depth</code> into a local <span class="num">160&times;80&times;160</span> TSDF volume,
+                  plane-locked <span class="num">25 cm</span> wireframe tiles, and straight occlusion edges with zero ambient light.
+                </p>
+                <div class="article-row-meta">room_layer.rs &middot; room_integrate.comp &middot; room_cast.comp &middot; room_edge.frag</div>
+              </a>
+
+              <a class="article-row" href="./articles/hsaa-in-rust-gpu.html">
+                <div class="article-row-head">
+                  <h3 class="article-row-title">Temporal super-sampling (HSAA) in rust-gpu for wireless VR</h3>
+                  <span class="article-row-time">9 min read</span>
+                </div>
+                <p class="article-row-desc">
+                  Why pre-encode aliasing breaks wireless VR bitrates, sharing one <code class="inline-code">no_std</code> kernel between CPU and SPIR-V,
+                  and cutting GPU time from ~20 ms to ~1.46 ms on Intel Arc A750.
+                </p>
+                <div class="article-row-meta">snail-hsaa &middot; snail-hsaa-kernel &middot; tools/hsaa-shader</div>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="./guide.html">Setup Guide</a>
+        <a href="./compatibility.html">Compatibility</a>
+        <a href="./articles/index.html">Technical Articles</a>
+        <a href="https://github.com/stwbzy/SnailXR/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

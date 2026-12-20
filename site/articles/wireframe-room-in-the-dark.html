@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wireframe room visible in complete darkness using the Quest depth sensor — SnailXR</title>
+  <meta name="description" content="How SnailXR builds a local 160x80x160 TSDF volume from Quest's XR_META_environment_depth sensor and renders a crisp stereo wireframe room in pitch darkness with zero data leaving the headset.">
+  <meta property="og:title" content="Wireframe room visible in complete darkness using the Quest depth sensor">
+  <meta property="og:description" content="Four Vulkan shaders, a 4 cm local TSDF volume, 4-theta wall alignment, and straight occlusion edges — running entirely on Quest.">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="../assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../index.html">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="../compatibility.html">Compatibility</a>
+        <a class="nav-link" href="../guide.html">Setup Guide</a>
+        <a class="nav-link" href="./index.html" aria-current="page">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="page-head">
+      <div class="container">
+        <div class="breadcrumb">
+          <a href="../index.html">Home</a>
+          <span aria-hidden="true">/</span>
+          <a href="./index.html">Technical Articles</a>
+          <span aria-hidden="true">/</span>
+          <span>Wireframe room in the dark</span>
+        </div>
+        <h1 class="page-title">Wireframe room visible in complete darkness using the Quest depth sensor</h1>
+        <p class="page-lead">
+          RGB camera passthrough collapses into black noise as soon as you turn off the lights.
+          In v0.2.0, SnailXR fuses <code class="inline-code">XR_META_environment_depth</code> into a persistent local
+          3D voxel volume and renders crisp, straight architectural edges and floor tiles — entirely on-device.
+        </p>
+        <div class="article-head-meta">
+          <span>7 min read</span>
+          <span class="mono">room_layer.rs</span>
+          <span class="mono">room_integrate.comp</span>
+          <span class="mono">room_cast.comp</span>
+          <span class="mono">room_tones.frag</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="container article-layout">
+      <aside class="toc" aria-label="Article sections">
+        <div class="toc-heading">Contents</div>
+        <ol class="toc-list">
+          <li><a href="#dark-problem">Seeing a room with zero light</a></li>
+          <li><a href="#privacy-lifecycle">Local-only privacy &amp; lifecycle</a></li>
+          <li><a href="#tsdf-integrate">Stage 1: 4 cm TSDF fusion</a></li>
+          <li><a href="#stereo-cast">Stage 2: Stereo raymarching</a></li>
+          <li><a href="#cpu-geometry">Stage 3: 4&theta; walls, planes &amp; straight edges</a></li>
+          <li><a href="#wireframe-draw">Stage 4: Marks, tiles &amp; crisp lines</a></li>
+        </ol>
+      </aside>
+
+      <article class="prose article-body">
+        <h2 id="dark-problem">Seeing a room when cameras go black</h2>
+        <p>
+          Many VR users play late at night with the lights dim or off — especially in social VR or while using
+          SnailXR&rsquo;s Sleep Mode. Standard RGB passthrough needs visible light, so glancing at where your desk,
+          chair, or doorway sits becomes useless in a dark room.
+        </p>
+        <p>
+          Quest&rsquo;s active environment depth sensor (<code class="inline-code">XR_META_environment_depth</code>) does not depend on
+          visible room lighting, yet raw depth maps are noisy, low-resolution, and jump violently along object edges.
+          Rendering a raw depth map directly in stereo feels wobbly and nauseating. SnailXR&rsquo;s
+          <strong>Wireframe Room</strong> (<code class="inline-code">crates/snail-openxr-client/src/android/room_layer.rs</code>) solves that
+          by remembering the room in a stationary 3D signed-distance volume, extracting stable flat planes and straight
+          3D edges, and drawing crisp world-locked lines over see-through dark cells in its own OpenXR projection layer.
+        </p>
+
+        <figure class="figure-box">
+          <svg viewBox="0 0 740 220" role="img" aria-label="Four-stage Vulkan and CPU pipeline for the SnailXR depth wireframe room">
+            <defs>
+              <marker id="w-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--ink-3)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+              <marker id="w-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--accent-fill)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+            </defs>
+
+            <!-- Stage 1 -->
+            <rect x="14" y="24" width="158" height="82" rx="12" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="26" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">room_integrate.comp</text>
+            <text x="26" y="65" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">160&times;80&times;160 rgba16f TSDF</text>
+            <text x="26" y="81" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">4 cm voxels &middot; 1/3 frames</text>
+            <text x="26" y="96" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">8&times;4&times;4 groups</text>
+
+            <line x1="172" y1="65" x2="196" y2="65" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#w-arr)"/>
+
+            <!-- Stage 2 -->
+            <rect x="202" y="24" width="158" height="82" rx="12" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="214" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">room_cast.comp</text>
+            <text x="214" y="65" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">Stereo raymarch (2 eyes)</text>
+            <text x="214" y="81" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">400&times;400 &middot; max 90 steps</text>
+            <text x="214" y="96" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">outputs seen + report</text>
+
+            <line x1="360" y1="65" x2="384" y2="65" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#w-arr)"/>
+
+            <!-- Stage 3 -->
+            <rect x="390" y="24" width="150" height="82" rx="12" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="402" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">room_marks.comp</text>
+            <text x="402" y="65" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">Pre-flags edge &amp; plane</text>
+            <text x="402" y="81" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">seam cells for fragment</text>
+            <text x="402" y="96" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">rgba8 marks mask</text>
+
+            <line x1="540" y1="65" x2="564" y2="65" stroke="var(--ink-3)" stroke-width="1.5" marker-end="url(#w-arr)"/>
+
+            <!-- Stage 4 -->
+            <rect x="570" y="24" width="156" height="82" rx="12" fill="var(--surface)" stroke="var(--accent-fill)" stroke-width="1.4"/>
+            <text x="582" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">room_tones + edge</text>
+            <text x="582" y="65" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">25 cm plane-locked grid</text>
+            <text x="582" y="81" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11">Straight edges + hands</text>
+            <text x="582" y="96" fill="var(--accent-ink)" font-family="JetBrains Mono, monospace" font-size="10">OpenXR stereo layer</text>
+
+            <!-- CPU feedback loop -->
+            <path d="M 281 106 L 281 166 L 306 166" fill="none" stroke="var(--accent-fill)" stroke-width="1.4" marker-end="url(#w-acc)"/>
+            <rect x="312" y="130" width="298" height="72" rx="12" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="326" y="152" fill="var(--ink)" font-family="Sora, sans-serif" font-size="11.5" font-weight="600">CPU Geometry Stabilizer (every 24 frames)</text>
+            <text x="326" y="170" fill="var(--ink-2)" font-family="JetBrains Mono, monospace" font-size="10">Walls (4&theta; angle) &middot; Planes (max 16)</text>
+            <text x="326" y="186" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">Edges (max 32, 5 cm pieces, 13 cm snap)</text>
+            <path d="M 610 166 L 648 166 L 648 112" fill="none" stroke="var(--accent-fill)" stroke-width="1.4" marker-end="url(#w-acc)"/>
+            <text x="150" y="162" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">50&times;50 normals + 200&times;200 inv depth</text>
+          </svg>
+          <figcaption class="figure-caption">
+            GPU timestamps (<code class="inline-code">STEPS = ["sensor", "rays", "marks", "eyes"]</code>) profile all four Vulkan stages
+            while a host-cached report buffer feeds <code class="inline-code">room_tones.rs</code> and <code class="inline-code">room_edges.rs</code> every 24 frames (~1/3 s).
+          </figcaption>
+        </figure>
+
+        <h2 id="privacy-lifecycle">Zero data leaves the headset</h2>
+        <p>
+          Before touching a single voxel, <code class="inline-code">RoomLayer</code> enforces strict privacy and resource discipline:
+        </p>
+        <ul>
+          <li>
+            <strong>On-demand permission &amp; allocation:</strong> the Android depth sensor permission is requested only the first time the
+            user switches on Wireframe Room. The <code class="inline-code">EnvironmentDepthProviderMETA</code>, swapchains, 3D volume,
+            and composition layer do not exist until requested.
+          </li>
+          <li>
+            <strong>Automatic teardown:</strong> if the overlay stops asking for the room for <span class="mono num">IDLE_FRAMES = 180</span>
+            frames (~2 seconds), <code class="inline-code">RoomLayer::update</code> drops <code class="inline-code">Running</code>, freeing the
+            sensor provider and every Vulkan buffer/image cleanly.
+          </li>
+          <li>
+            <strong>Hand removal:</strong> SnailXR enables <code class="inline-code">set_environment_depth_hand_removal</code> so your own hands
+            don&rsquo;t leave ghostly trails in the TSDF; instead, live 26-joint <code class="inline-code">XR_EXT_hand_tracking</code> skeletons
+            render cleanly in <code class="inline-code">room_hand.frag</code>.
+          </li>
+          <li>
+            <strong>Strict on-device scope:</strong> nothing measured by the depth sensor is serialized over the network or sent to the PC.
+          </li>
+        </ul>
+
+        <h2 id="tsdf-integrate">Stage 1: Fusing depth into a 4 cm TSDF volume</h2>
+        <p>
+          The remembered room is a single <code class="inline-code">rgba16f</code> 3D texture of
+          <span class="mono num">160 &times; 80 &times; 160</span> voxels with <code class="inline-code">VOXEL = 0.04 m</code>
+          (<span class="num">4</span> cm), covering a <span class="num">6.4 m &times; 3.2 m &times; 6.4 m</span> space anchored around
+          the headset. If the wearer walks more than <code class="inline-code">MAX_OFF_CENTRE = 2.0 m</code> from the center,
+          the volume re-centers cleanly. Each voxel stores <code class="inline-code">x = signed distance / TRUNC</code>
+          (<code class="inline-code">TRUNC = 0.12 m</code>) and <code class="inline-code">y = accumulated confidence weight</code>.
+        </p>
+        <p>
+          Running full-volume integration every frame on a mobile GPU would be wasteful, so <code class="inline-code">room_layer.rs</code>
+          integrates <strong>one alternating depth eye every <span class="mono num">INTEGRATE_EVERY = 3</span> frames</strong> and tightly
+          culls the <span class="mono num">8&times;4&times;4</span> compute dispatch to the axis-aligned bounding box of the sensor frustum
+          up to <code class="inline-code">DEPTH_REACH = 6.4 m</code>.
+        </p>
+        <p>
+          Inside <code class="inline-code">room_integrate.comp</code>, three small rules keep the volume rock-steady:
+        </p>
+        <ol>
+          <li>
+            <strong>Inverse-distance-squared weighting:</strong> depth error grows with distance squared, so weights scale with
+            <code class="inline-code">min(1.0, inv * inv)</code> — and apply that factor a second time once a voxel is settled
+            (<code class="inline-code">old.y &gt; 20.0</code>) so noisy far glances never corrupt walls scanned up close.
+          </li>
+          <li>
+            <strong>Silhouette rim rejection:</strong> readings right on an object&rsquo;s silhouette oscillate between foreground and background.
+            The shader checks a 4-neighbor gradient (<code class="inline-code">rim &lt; 0.1</code>) and downweights rim samples to
+            <span class="mono num">0.02</span> on established voxels.
+          </li>
+          <li>
+            <strong>Dynamic carving:</strong> when a confident ray sees clearly <em>past</em> a previously occupied voxel
+            (<code class="inline-code">away &gt; slack &amp;&amp; old.x &lt; 0.9</code>), weight decays rapidly so moved chairs disappear
+            instead of staying frozen in space.
+          </li>
+        </ol>
+
+        <h2 id="stereo-cast">Stage 2: Stereo raymarching at 400&times;400 per eye</h2>
+        <p>
+          Every frame, <code class="inline-code">room_cast.comp</code> dispatches <span class="mono num">50 &times; 50 &times; 2</span>
+          workgroups (<span class="mono num">400 &times; 400</span> per eye) to raymarch through the hardware-trilinear-filtered TSDF
+          (<code class="inline-code">room_smooth</code>) up to <span class="num">90</span> sphere-traced steps. When a ray crosses the
+          zero level set (<code class="inline-code">s.x &lt; 0.0 &amp;&amp; s.y &gt; 1.0 &amp;&amp; before &gt; 0.0</code>), it linearly
+          interpolates the hit distance, computes a central-difference normal (<span class="mono num">0.09 m</span> step), shades each
+          cardinal wall/floor/ceiling distinctly so room corners read immediately, and matches the point against known flat planes.
+        </p>
+        <p>
+          At the same time — with zero extra pass — eye 0 writes two compact subsampled outputs into a host-cached SSBO:
+          a <span class="mono num">50 &times; 50</span> grid of <code class="inline-code">(inv_depth, normal)</code> samples and a
+          <span class="mono num">200 &times; 200</span> inverse-depth map.
+        </p>
+
+        <h2 id="cpu-geometry">Stage 3: 4&theta; wall alignment, flat planes &amp; straight edges</h2>
+        <p>
+          Every <span class="mono num">REPORT_EVERY = 24</span> frames (~3 times per second), the CPU reads that compact report buffer
+          and turns bumpy voxel hits into clean architectural geometry:
+        </p>
+        <ul>
+          <li>
+            <strong>Automatic room orientation (<code class="inline-code">Walls</code>):</strong> horizontal normal components
+            <code class="inline-code">(x, z)</code> are accumulated at <strong>four times their angle</strong>
+            (<code class="inline-code">4.0 * z.atan2(x)</code>). Because orthogonal walls differ by <span class="num">90&deg;</span>,
+            multiplying by 4 maps all four walls to the exact same phase so they reinforce rather than cancel! The room grid only updates
+            <code class="inline-code">steady</code> when the orientation drifts by more than <span class="num">0.5&deg;</span>.
+          </li>
+          <li>
+            <strong>Flat surface locking (<code class="inline-code">Planes</code>):</strong> tracks up to <span class="mono num">16</span>
+            axis-aligned surfaces (walls, floor, ceiling, desk tops) requiring at least <span class="mono num">0.2 m&sup2;</span> area and
+            <span class="mono num">3</span> confirming looks, merging candidates closer than <span class="mono num">13 cm</span> so lines
+            never hop between twin planes.
+          </li>
+          <li>
+            <strong>Straight occlusion edges (<code class="inline-code">Edges</code>):</strong> detects inverse-depth jumps in the
+            <span class="mono num">200 &times; 200</span> map, bundles points along room axes into <span class="mono num">5 cm</span>
+            pieces (<code class="inline-code">MIN_RUN = 7</code> = <span class="num">35 cm</span> minimum edge length), snaps corners within
+            <span class="mono num">13 cm</span>, and forgets edges once rays pass cleanly behind them — storing up to
+            <span class="mono num">32</span> razor-straight 3D segments.
+          </li>
+        </ul>
+
+        <h2 id="wireframe-draw">Stage 4: Marks, plane-locked tiles &amp; dark-room comfort</h2>
+        <p>
+          Full-resolution eye rendering uses a two-step trick to stay fast on Quest&rsquo;s mobile GPU:
+          <code class="inline-code">room_marks.comp</code> scans the <span class="mono num">400 &times; 400</span> <code class="inline-code">seen</code>
+          buffer and writes an <code class="inline-code">rgba8</code> mask marking only pixels near a depth silhouette jump
+          (<code class="inline-code">mark.x</code>) or a junction between two flat planes (<code class="inline-code">mark.y</code>).
+          Most of the frame is neither, letting <code class="inline-code">room_tones.frag</code> skip expensive 9-tap neighborhood outline
+          checks on open walls and floors.
+        </p>
+        <p>
+          Where a pixel belongs to a confirmed flat plane, <code class="inline-code">room_tones.frag</code> intersects the view ray
+          <em>analytically with the mathematical plane</em> rather than the noisy voxel surface, projecting crisp
+          <span class="mono num">0.25 m</span> anti-aliased squares (with screen-space derivative fadeout so distant grazing grids dissolve
+          cleanly instead of shimmering). Non-planar obstacles receive finer <span class="mono num">0.125 m</span> grid subdivisions to
+          reveal their silhouette, while <code class="inline-code">room_edge.frag</code> draws the <span class="mono num">32</span> CPU-stabilized
+          straight lines with depth occlusion against <code class="inline-code">seen</code>.
+        </p>
+        <p>
+          Finally, <code class="inline-code">nearness()</code> lets the user toggle <em>near-only</em> mode so the room only illuminates
+          within <span class="mono num">0.5&ndash;1.2 m</span> of the head or <span class="mono num">0.15&ndash;0.5 m</span> of either hand —
+          keeping distant clutter invisible while warning you immediately before your hand meets a desk or wall in the dark.
+        </p>
+
+        <div class="callout callout-info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <div>
+            <strong>Explore the source:</strong>
+            <a href="https://github.com/stwbzy/SnailXR/blob/main/crates/snail-openxr-client/src/android/room_layer.rs" rel="noopener">room_layer.rs</a>,
+            <a href="https://github.com/stwbzy/SnailXR/blob/main/crates/snail-openxr-client/src/room_tones.rs" rel="noopener">room_tones.rs</a>,
+            <a href="https://github.com/stwbzy/SnailXR/blob/main/crates/snail-openxr-client/src/room_edges.rs" rel="noopener">room_edges.rs</a>, and
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/crates/snail-openxr-client/shaders" rel="noopener">room_* shaders</a>.
+          </div>
+        </div>
+
+        <nav class="article-nav" aria-label="Article navigation">
+          <a class="article-nav-link" href="./pcvr-without-steamvr.html">
+            <span class="article-nav-dir">&larr; Previous article</span>
+            <span class="article-nav-title">Streaming PC VR without SteamVR or Monado</span>
+          </a>
+          <a class="article-nav-link article-nav-next" href="./hsaa-in-rust-gpu.html">
+            <span class="article-nav-dir">Next article &rarr;</span>
+            <span class="article-nav-title">Temporal super-sampling (HSAA) in rust-gpu</span>
+          </a>
+        </nav>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="../guide.html">Setup Guide</a>
+        <a href="../compatibility.html">Compatibility</a>
+        <a href="./index.html">Technical Articles</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

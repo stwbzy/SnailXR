@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Temporal super-sampling (HSAA) in rust-gpu for wireless VR — SnailXR</title>
+  <meta name="description" content="Why pre-encode aliasing ruins wireless VR bitrates, how SnailXR compiles a single no_std HSAA reconstruction kernel to CPU and Vulkan SPIR-V via rust-gpu, and how Arc A750 compute time dropped from ~20 ms to ~1.46 ms.">
+  <meta property="og:title" content="Temporal super-sampling (HSAA) in rust-gpu for wireless VR">
+  <meta property="og:description" content="Shared no_std CPU/GPU Rust shader architecture, Halton(2,3) jitter without game depth buffers, and real Intel Arc A750 optimization measurements.">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="../assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../index.html">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="../compatibility.html">Compatibility</a>
+        <a class="nav-link" href="../guide.html">Setup Guide</a>
+        <a class="nav-link" href="./index.html" aria-current="page">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="page-head">
+      <div class="container">
+        <div class="breadcrumb">
+          <a href="../index.html">Home</a>
+          <span aria-hidden="true">/</span>
+          <a href="./index.html">Technical Articles</a>
+          <span aria-hidden="true">/</span>
+          <span>HSAA in rust-gpu</span>
+        </div>
+        <h1 class="page-title">Temporal super-sampling (HSAA) in rust-gpu for wireless VR</h1>
+        <p class="page-lead">
+          Why pre-encode aliasing destroys wireless VR bitrate efficiency, how SnailXR reconstructs temporally stable
+          eyes without game depth or engine motion vectors, and what it took to optimize a <code class="inline-code">rust-gpu</code>
+          SPIR-V compute kernel from ~20 ms down to ~1.46 ms on Intel Arc A750.
+        </p>
+        <div class="article-head-meta">
+          <span>9 min read</span>
+          <span class="mono">crates/snail-hsaa</span>
+          <span class="mono">crates/snail-hsaa-kernel</span>
+          <span class="mono">tools/hsaa-shader</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="container article-layout">
+      <aside class="toc" aria-label="Article sections">
+        <div class="toc-heading">Contents</div>
+        <ol class="toc-list">
+          <li><a href="#why-aliasing-hurts">Why aliasing ruins wireless bitrates</a></li>
+          <li><a href="#no-engine-data">Zero game hooks: Halton jitter &amp; GPU motion</a></li>
+          <li><a href="#single-kernel">One no_std kernel for CPU and SPIR-V</a></li>
+          <li><a href="#reconstruct-math">Inside reconstruct()</a></li>
+          <li><a href="#arc-optimization">20 ms &rarr; 1.46 ms on Intel Arc A750</a></li>
+          <li><a href="#fused-nv12">Fusing HSAA directly into NV12</a></li>
+        </ol>
+      </aside>
+
+      <article class="prose article-body">
+        <h2 id="why-aliasing-hurts">Why pre-encode aliasing is so expensive over Wi-Fi</h2>
+        <p>
+          On a wired DisplayPort headset, sub-pixel shimmer on thin UI borders, fences, or fine text is visually annoying.
+          Over wireless VR streaming, it is doubly destructive: video encoders (H.264, HEVC, and AV1) rely heavily on
+          inter-frame temporal prediction. When an aliased edge flickers between frames every time your head drifts by a
+          tenth of a degree, the encoder treats that flicker as genuine high-frequency motion, burning precious megabits
+          on noise while smearing real detail across the rest of the frame.
+        </p>
+        <p>
+          Lower render scales (such as <span class="num">20&ndash;50%</span> during GPU overload or Auto-DRS) amplify the problem.
+          Spatial upscalers like Lanczos-2 or sharpening filters like CAS restore crispness on a single frame, yet they
+          cannot recover sub-pixel samples that were never rendered — and sharpening an aliased edge makes temporal
+          shimmer worse for the encoder.
+        </p>
+        <p>
+          <strong>HSAA (Helix Snail Anti-Aliasing)</strong> is SnailXR&rsquo;s clean-room Rust temporal upscaler built
+          specifically to run on the PC right before video encoding, without modifying a single game or reading engine
+          depth buffers or motion vectors.
+        </p>
+
+        <figure class="figure-box">
+          <svg viewBox="0 0 740 236" role="img" aria-label="HSAA architecture showing shared snail-hsaa-kernel crate compiled to CPU reference and rust-gpu SPIR-V hsaa.spv">
+            <defs>
+              <marker id="h-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--ink-3)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+              <marker id="h-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 2 L 8 5 L 1 8" fill="none" stroke="var(--accent-fill)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+            </defs>
+
+            <!-- Top shared crate -->
+            <rect x="160" y="16" width="420" height="66" rx="14" fill="var(--surface)" stroke="var(--accent-fill)" stroke-width="1.5"/>
+            <text x="370" y="42" text-anchor="middle" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600">snail-hsaa-kernel (no_std)</text>
+            <text x="370" y="62" text-anchor="middle" fill="var(--ink-2)" font-family="Albert Sans, sans-serif" font-size="11.5">reconstruct&lt;M: Math, R: Texels, H: History, B: MotionBlocks&gt;</text>
+
+            <!-- Branches down -->
+            <path d="M 290 82 L 290 106 L 178 106 L 178 124" fill="none" stroke="var(--accent-fill)" stroke-width="1.4" marker-end="url(#h-acc)"/>
+            <path d="M 450 82 L 450 106 L 562 106 L 562 124" fill="none" stroke="var(--accent-fill)" stroke-width="1.4" marker-end="url(#h-acc)"/>
+
+            <!-- Left CPU box -->
+            <rect x="18" y="130" width="320" height="90" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="34" y="155" fill="var(--ink)" font-family="Sora, sans-serif" font-size="13.5" font-weight="600">CPU reference &amp; hsaa-lab (stable Rust)</text>
+            <text x="34" y="175" fill="var(--ink-2)" font-family="JetBrains Mono, monospace" font-size="11">snail-hsaa::Hsaa + StdMath + half()</text>
+            <text x="34" y="194" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11.5">Deterministic PSNR &amp; temporal flicker tests, CI parity</text>
+            <text x="34" y="210" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11.5">Rounds outputs to IEEE-754 f16 to match GPU history</text>
+
+            <!-- Right GPU box -->
+            <rect x="402" y="130" width="320" height="90" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2"/>
+            <text x="418" y="155" fill="var(--ink)" font-family="Sora, sans-serif" font-size="13.5" font-weight="600">Vulkan SPIR-V kernel (rust-gpu 0.11)</text>
+            <text x="418" y="175" fill="var(--ink-2)" font-family="JetBrains Mono, monospace" font-size="11">tools/hsaa-shader &rarr; assets/hsaa.spv</text>
+            <text x="418" y="194" fill="var(--ink-3)" font-family="Albert Sans, sans-serif" font-size="11.5">8&times;8 compute &middot; tiled rgba16f ping-pong history</text>
+            <text x="418" y="210" fill="var(--ok-ink)" font-family="JetBrains Mono, monospace" font-size="11">~1.46 ms both eyes on Intel Arc A750</text>
+
+            <!-- Parity arrow -->
+            <line x1="338" y1="175" x2="396" y2="175" stroke="var(--ink-3)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#h-arr)"/>
+            <text x="369" y="167" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">parity</text>
+          </svg>
+          <figcaption class="figure-caption">
+            <code class="inline-code">tools/hsaa-shader</code> lives in an isolated workspace pinned to <code class="inline-code">rust-gpu</code>&rsquo;s nightly
+            toolchain and checks in <code class="inline-code">crates/snail-gpu/assets/hsaa.spv</code>; the main SnailXR workspace stays 100% stable Rust.
+          </figcaption>
+        </figure>
+
+        <h2 id="no-engine-data">Temporal accumulation without game depth or motion vectors</h2>
+        <p>
+          In-engine temporal upscalers (DLSS, FSR 2+, XeSS) rely on the game supplying jittered projections, a depth
+          buffer, and per-pixel motion vectors. A VR streamer cannot demand those hooks from closed-source games like VRChat.
+          SnailXR replaces them with two pieces it already controls:
+        </p>
+        <ol>
+          <li>
+            <strong>Runtime-injected Halton(2, 3) jitter (<code class="inline-code">crates/snail-hsaa/src/jitter.rs</code>):</strong>
+            because SnailXR owns <code class="inline-code">vrclient.so</code>, it perturbs each frame by &le;&nbsp;<span class="mono num">&plusmn;0.5</span>
+            render pixels on an 8-phase (<code class="inline-code">LIVE_PHASES = 8</code>) or 16-phase (<code class="inline-code">DEFAULT_PHASES = 16</code>)
+            Halton(2, 3) sequence — either shifting <code class="inline-code">GetProjectionRaw</code> tangents (<code class="inline-code">jitter_tangents</code>)
+            or applying an imperceptible micro-rotation <code class="inline-code">head * q_jitter</code> (<code class="inline-code">jitter_rotation</code>)
+            whose exact orientation is passed back to HSAA so reprojection undoes it mathematically.
+          </li>
+          <li>
+            <strong>Pre-HSAA GPU scene motion (<code class="inline-code">tools/hsaa-shader/shader/src/motion.rs</code>):</strong>
+            head rotation is compensated analytically by homography between <code class="inline-code">output_view</code> and the previous frame.
+            To handle moving avatars, hands, and world objects without CPU readback (and even when SSW is turned off),
+            a pure-Rust SPIR-V motion estimator runs inside the compositor command buffer at reduced render-scale resolution,
+            adding a <code class="inline-code">ZERO_BIAS = 0.008</code> penalty to non-zero candidates so static regions stay locked at
+            <code class="inline-code">(0, 0)</code> instead of chasing sub-texel noise.
+          </li>
+        </ol>
+
+        <h2 id="single-kernel">One no_std Rust kernel for CPU and GPU</h2>
+        <p>
+          Writing a temporal upscaler twice — once in Rust for unit tests and once in GLSL for Vulkan — guarantees subtle
+          drift in clamping edges, coordinate half-pixel centers, or rounding. Instead, <code class="inline-code">crates/snail-hsaa-kernel</code>
+          contains the <em>only</em> implementation of <code class="inline-code">reconstruct()</code> as a zero-dependency
+          <code class="inline-code">#![no_std]</code> crate generic over four tiny traits:
+          <code class="inline-code">Math</code>, <code class="inline-code">Texels</code>, <code class="inline-code">History</code>,
+          and <code class="inline-code">MotionBlocks</code>.
+        </p>
+        <p>
+          On CPU, <code class="inline-code">snail-hsaa</code> binds <code class="inline-code">std</code> math and software half-float
+          rounding (<code class="inline-code">snail_hsaa_kernel::half</code>). On GPU, <code class="inline-code">tools/hsaa-shader</code>
+          binds <code class="inline-code">spirv_std</code> intrinsics and Vulkan descriptor bindings, compiling to
+          <code class="inline-code">crates/snail-gpu/assets/hsaa.spv</code> via <code class="inline-code">rust-gpu 0.11</code>.
+          Because Intel&rsquo;s hardware <code class="inline-code">rgba16f</code> store does not round to nearest the same way software floats do,
+          explicitly matching IEEE-754 half-precision quantization keeps CPU reference and live GPU frames in lockstep across
+          long accumulation chains (verified frame-by-frame by <code class="inline-code">cargo test -p snail-gpu --lib hsaa</code>).
+        </p>
+
+        <h2 id="reconstruct-math">Inside reconstruct(): five steps per output pixel</h2>
+        <p>
+          Every invocation of <code class="inline-code">hsaa_cs</code> (<span class="mono num">8&times;8</span> workgroup, one thread per output pixel)
+          executes the same five stages in <code class="inline-code">crates/snail-hsaa-kernel/src/pixel.rs</code>:
+        </p>
+        <ol>
+          <li>
+            <strong>Observe:</strong> maps output center <code class="inline-code">(x + 0.5, y + 0.5)</code> into the jittered render texture
+            via <code class="inline-code">to_render</code>. Uses a 3&times;3 fast path (<code class="inline-code">NATIVE_1TO1</code>) when 1:1 unjittered,
+            or clamped Catmull-Rom with optional diagonal <code class="inline-code">EDGE_DIRECTED</code> interpolation, computing sample
+            closeness <code class="inline-code">(1 &minus; d&sup2;/R&sup2;)&sup2;</code>, YCoCg neighborhood mean/variance, and inner 2&times;2 RGB bounds.
+          </li>
+          <li>
+            <strong>Fetch history:</strong> subtracts scene motion from the block grid, projects into last frame&rsquo;s output view,
+            and samples the ping-ponged <code class="inline-code">rgba16f</code> history texture (RGB + accumulated weight in alpha)
+            using 5 hardware bilinear taps.
+          </li>
+          <li>
+            <strong>Rectify in YCoCg:</strong> pulls history along the line toward the neighborhood mean into
+            <code class="inline-code">mean &plusmn; &gamma;&middot;dev</code>. Where the motion grid confirms the scene is static
+            (<code class="inline-code">activity &le; static_motion_px</code>), <code class="inline-code">clip_gamma_static = 6.0</code> preserves
+            reconstructed sub-pixel detail; on moving regions, a tight <code class="inline-code">clip_gamma = 1.25</code> plus optional
+            <code class="inline-code">TIGHT_2X2</code> clamping and perceptual luminance reactivity (<code class="inline-code">luma_reactivity = 6.0</code>)
+            clears disocclusions in a couple of frames without single-frame sparkle.
+          </li>
+          <li>
+            <strong>Blend:</strong> accumulates a weighted running mean capped at <code class="inline-code">max_history_weight</code>
+            (<span class="mono num">12.0</span> jittered / <span class="mono num">6.0</span> unjittered). When <code class="inline-code">LINEAR_INPUT</code>
+            is set, blending runs in the reversible perceptual <code class="inline-code">sqrt</code> domain so dark/bright high-contrast edges
+            don&rsquo;t halo.
+          </li>
+          <li>
+            <strong>Store:</strong> writes <code class="inline-code">(r, g, b, weight)</code> to the eye&rsquo;s output
+            <code class="inline-code">rgba16f</code> image — which immediately serves as both next frame&rsquo;s history and the
+            stream compositor&rsquo;s 1:1 source.
+          </li>
+        </ol>
+
+        <h2 id="arc-optimization">Measured on Intel Arc A750: ~20 ms &rarr; ~1.46 ms</h2>
+        <p>
+          Compiling idiomatic Rust straight to SPIR-V works, yet naive patterns that are free on a CPU can blow up
+          register pressure and spill to scratch memory on a GPU. Profiling <code class="inline-code">hsaa_cs</code> with
+          <code class="inline-code">INTEL_DEBUG=cs MESA_SHADER_CACHE_DISABLE=true</code> on SnailXR&rsquo;s reference Intel Arc A750
+          (<code class="inline-code">tools/hsaa-shader/README.md</code>) surfaced four concrete rules:
+        </p>
+
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Optimization step</th>
+                <th scope="col">Why it mattered in SPIR-V / GPU ISA</th>
+                <th scope="col">Measured cost (both eyes, Arc A750)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Initial direct Rust port</td>
+                <td>Indexed local arrays (<code class="inline-code">[f32; 4]</code> in loops) spilled to scratch memory; <code class="inline-code">clamp()</code>, <code class="inline-code">assert!</code>, and slice indexing emitted panic branches.</td>
+                <td class="mono num">~20 ms</td>
+              </tr>
+              <tr>
+                <td>Scalar/struct fields + panic-free math</td>
+                <td>Replaced indexed local arrays with named struct fields (e.g., <code class="inline-code">CurBlock { c00..c33 }</code>), swapped <code class="inline-code">clamp</code> for <code class="inline-code">max().min()</code>, and used <code class="inline-code">get_unchecked</code> on pre-clamped indices.</td>
+                <td class="mono num">~1.8 ms</td>
+              </tr>
+              <tr>
+                <td>Tiled <code class="inline-code">rgba16f</code> history image</td>
+                <td>Switched history from a linear <code class="inline-code">f32</code> storage buffer to a hardware-tiled <code class="inline-code">rgba16f</code> sampled image (5 bilinear taps). Reducing 25 texels to 16 barely moved the needle — memory tiling dominated.</td>
+                <td class="mono num">~1.46 ms</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          One additional <code class="inline-code">rust-gpu</code> quirk worth remembering: structs holding an image reference
+          are only valid SPIR-V when <code class="inline-code">rust-gpu</code> can scalarize and dismantle the struct. Keeping plain
+          scalar fields (<code class="inline-code">width</code>, <code class="inline-code">height</code>, <code class="inline-code">inv_w</code>,
+          <code class="inline-code">inv_h</code>) beside the <code class="inline-code">&amp;HistorySampledImage</code> reference passes SPIR-V
+          validation cleanly, whereas placing a nested struct beside it failed validation.
+        </p>
+
+        <h2 id="fused-nv12">Fusing reconstruction straight into NV12</h2>
+        <p>
+          In the standard path, <code class="inline-code">hsaa_cs</code> writes an <code class="inline-code">rgba16f</code> eye image and
+          <code class="inline-code">dynamic_sbs_nv12.comp</code> reads it back to pack side-by-side <code class="inline-code">r8</code> luma and
+          <code class="inline-code">rg8</code> chroma planes for VA-API or NVENC. When a frame needs no extra sharpening, fade, overlay,
+          skybox, cursor, or foveated warp, <code class="inline-code">tools/hsaa-shader/shader/src/nv12.rs</code> ships an experimental
+          fused entry point (<code class="inline-code">nv12::hsaa_nv12_cs</code>, enabled via <code class="inline-code">SNAIL_HSAA_NV12=1</code>):
+          each invocation reconstructs one <span class="mono num">2&times;2</span> pixel quad, stores all four pixels into the
+          <code class="inline-code">rgba16f</code> history, and writes the corresponding luma and shared chroma texels straight into the
+          encoder&rsquo;s NV12 planes in the same dispatch — eliminating the extra full-frame readback pass entirely.
+        </p>
+
+        <div class="callout callout-info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <div>
+            <strong>Explore the source:</strong>
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/crates/snail-hsaa" rel="noopener">crates/snail-hsaa</a>,
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/crates/snail-hsaa-kernel" rel="noopener">crates/snail-hsaa-kernel</a>,
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/tools/hsaa-shader" rel="noopener">tools/hsaa-shader</a>, and
+            <a href="https://github.com/stwbzy/SnailXR/tree/main/labs/hsaa-lab" rel="noopener">labs/hsaa-lab</a>.
+          </div>
+        </div>
+
+        <nav class="article-nav" aria-label="Article navigation">
+          <a class="article-nav-link" href="./wireframe-room-in-the-dark.html">
+            <span class="article-nav-dir">&larr; Previous article</span>
+            <span class="article-nav-title">Wireframe room visible in complete darkness</span>
+          </a>
+          <a class="article-nav-link article-nav-next" href="../guide.html">
+            <span class="article-nav-dir">Try SnailXR &rarr;</span>
+            <span class="article-nav-title">Step-by-step setup guide</span>
+          </a>
+        </nav>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="../assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="../guide.html">Setup Guide</a>
+        <a href="../compatibility.html">Compatibility</a>
+        <a href="./index.html">Technical Articles</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

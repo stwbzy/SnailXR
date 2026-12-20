@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compatibility Matrix — SnailXR</title>
+  <meta name="description" content="Filterable compatibility matrix for SnailXR: supported and experimental GPUs, encoders (VA-API, NVENC), Linux distributions, Meta Quest headsets, OpenVR/OpenXR runtimes, and desktop/OBS capture.">
+  <meta property="og:title" content="SnailXR Compatibility Matrix">
+  <meta property="og:description" content="Real hardware, distro, encoder, headset, and runtime support status for SnailXR v0.2.0.">
+  <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <script>
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var s = null;
+    try { s = localStorage.getItem("snailxr-theme"); } catch (_) {}
+    var t = (q === "dark" || q === "light") ? q : (s === "dark" || s === "light") ? s : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./index.html">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="30" height="30"></span>
+        <span class="brand-wordmark">SnailXR</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary" data-site-nav>
+        <a class="nav-link" href="./compatibility.html" aria-current="page">Compatibility</a>
+        <a class="nav-link" href="./guide.html">Setup Guide</a>
+        <a class="nav-link" href="./articles/index.html">Technical Articles</a>
+        <a class="nav-link" href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+          <svg data-icon-moon viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg data-icon-sun viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-toggle-text" data-theme-label>Dark</span>
+        </button>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="page-head">
+      <div class="container">
+        <div class="breadcrumb">
+          <a href="./index.html">Home</a>
+          <span aria-hidden="true">/</span>
+          <span>Compatibility</span>
+        </div>
+        <h1 class="page-title">Hardware &amp; platform compatibility</h1>
+        <p class="page-lead">
+          Current status in SnailXR <span class="num">v0.2.0</span> (protocol <span class="num">v0.23</span>).
+          SnailXR is verified end-to-end by the author on Intel Arc A750 + Meta Quest 3S (Arch Linux / Hyprland)
+          and community-verified on NVIDIA NVENC + Meta Quest 2. Other implemented paths are listed honestly as
+          experimental until verified by community reports with <code class="inline-code">snailxr-doctor</code> output.
+        </p>
+      </div>
+    </section>
+
+    <section class="container" data-compat-matrix>
+      <div class="compat-controls">
+        <div class="compat-row">
+          <div class="filter-pills" role="group" aria-label="Filter by category">
+            <button class="pill-btn" type="button" data-filter-category="all" aria-pressed="true">All</button>
+            <button class="pill-btn" type="button" data-filter-category="gpu" aria-pressed="false">GPU &amp; Encoder</button>
+            <button class="pill-btn" type="button" data-filter-category="distro" aria-pressed="false">Linux Distro</button>
+            <button class="pill-btn" type="button" data-filter-category="headset" aria-pressed="false">Headset</button>
+            <button class="pill-btn" type="button" data-filter-category="runtime" aria-pressed="false">VR Runtime &amp; Games</button>
+            <button class="pill-btn" type="button" data-filter-category="capture" aria-pressed="false">Desktop &amp; OBS</button>
+          </div>
+
+          <label class="search-wrap">
+            <span class="sr-only">Search compatibility entries</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.5-3.5"/>
+            </svg>
+            <input class="search-input" type="search" placeholder="Filter GPU, distro, codec, Quest..." data-compat-search autocomplete="off">
+            <span class="kbd" data-search-kbd aria-hidden="true">/</span>
+            <button class="search-clear" type="button" data-search-clear aria-label="Clear search">&times;</button>
+          </label>
+        </div>
+
+        <div class="compat-row">
+          <div class="seg" role="group" aria-label="Filter by support status">
+            <button class="seg-btn" type="button" data-filter-status="all" aria-pressed="true">All statuses</button>
+            <button class="seg-btn" type="button" data-filter-status="supported" aria-pressed="false">Supported</button>
+            <button class="seg-btn" type="button" data-filter-status="experimental" aria-pressed="false">Experimental</button>
+            <button class="seg-btn" type="button" data-filter-status="planned" aria-pressed="false">Planned</button>
+          </div>
+          <div class="compat-summary">
+            <span class="num" data-compat-count>Showing 21 of 21 components</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="compat-frame">
+        <table class="compat-table">
+          <thead>
+            <tr>
+              <th scope="col">Component</th>
+              <th scope="col">Category</th>
+              <th scope="col">Status</th>
+              <th scope="col">Notes &amp; verification</th>
+            </tr>
+          </thead>
+          <tbody>
+            <!-- GPU & Encoder -->
+            <tr data-compat-row data-category="gpu" data-status="supported">
+              <td>
+                <div class="compat-name">Intel Arc (VA-API)</div>
+                <div class="compat-sub">intel-media-driver &middot; H.264 / HEVC / AV1</div>
+              </td>
+              <td class="compat-cat">GPU &amp; Encoder</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Author reference hardware (Arc A750). Full zero-copy Vulkan DMA-BUF, HSAA (~1.46 ms both eyes), 2&times;2 multi-tile AV1, HEVC, H.264, and SSW motion estimation.</td>
+            </tr>
+            <tr data-compat-row data-category="gpu" data-status="supported">
+              <td>
+                <div class="compat-name">NVIDIA (CUDA / NVENC)</div>
+                <div class="compat-sub">Proprietary driver + libva &middot; H.264 / HEVC / AV1</div>
+              </td>
+              <td class="compat-cat">GPU &amp; Encoder</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Community-verified (PR #1: HEVC 1440&times;1616/eye, SSW auto, monotonic <code class="inline-code">nvidia-drm</code> pacing fallback). Requires <code class="inline-code">libva</code> installed alongside the proprietary driver.</td>
+            </tr>
+            <tr data-compat-row data-category="gpu" data-status="experimental">
+              <td>
+                <div class="compat-name">AMD Radeon (Mesa VA-API)</div>
+                <div class="compat-sub">RADV + Mesa VA-API &middot; H.264 / HEVC / AV1</div>
+              </td>
+              <td class="compat-cat">GPU &amp; Encoder</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Standard Linux VA-API + Vulkan DMA-BUF path implemented; awaits end-to-end community reports with <code class="inline-code">snailxr-doctor</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="gpu" data-status="experimental">
+              <td>
+                <div class="compat-name">Other Intel GPUs &amp; hybrid laptops</div>
+                <div class="compat-sub">intel-media-driver &middot; /dev/dri/renderD*</div>
+              </td>
+              <td class="compat-cat">GPU &amp; Encoder</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">v0.2.0 automatically maps the selected Vulkan GPU to its matching <code class="inline-code">/dev/dri/renderD*</code> node, with <code class="inline-code">--render-node</code> override available.</td>
+            </tr>
+
+            <!-- Headset -->
+            <tr data-compat-row data-category="headset" data-status="supported">
+              <td>
+                <div class="compat-name">Meta Quest 3S</div>
+                <div class="compat-sub">OpenXR / Vulkan &middot; MediaCodec H.264 / HEVC / AV1</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Author reference headset. Verified with Arpa menu, 72/80/90/120 Hz, SSW, optical hand tracking, Meta XR FBT-E, passthrough room mix, and dark-visible depth wireframe room.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="supported">
+              <td>
+                <div class="compat-name">Meta Quest 2</div>
+                <div class="compat-sub">OpenXR / Vulkan &middot; Dynamic IPD &amp; FOV (OPTICS_V1)</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Community-verified (PR #1). Receives live headset IPD and per-eye FOV over protocol <code class="inline-code">OPTICS_V1</code>. Depth wireframe room requires hardware depth sensor support.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Meta Quest 3</div>
+                <div class="compat-sub">OpenXR / Vulkan &middot; XR_META_environment_depth</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Shares the Quest 3S Horizon OS OpenXR/Vulkan stack, AV1 hardware decode, and depth sensor API; community confirmation welcome.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Quest Pro &amp; other OpenXR Android headsets</div>
+                <div class="compat-sub">Portable OpenXR + Vulkan core</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Core streaming, SSW synthesis, and Arpa UI rely on portable OpenXR/Vulkan; Meta-specific depth and body extensions disable cleanly when absent.</td>
+            </tr>
+
+            <!-- Linux Distro -->
+            <tr data-compat-row data-category="distro" data-status="supported">
+              <td>
+                <div class="compat-name">Arch Linux &amp; Arch-based distros</div>
+                <div class="compat-sub">AppImage &middot; Tarball &middot; AUR snailxr-bin PKGBUILD</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Author reference environment with native Steam. User-space install into <code class="inline-code">~/.local</code> requires no root for VR streaming; <code class="inline-code">packaging/aur/PKGBUILD</code> ships in-repo.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Fedora Linux</div>
+                <div class="compat-sub">AppImage / Tarball &middot; firewalld diagnostics</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Release binaries are built inside Steam Runtime 3 <code class="inline-code">sniper</code> (glibc 2.31) for portability. v0.2.0 adds active-zone and rich-rule <code class="inline-code">firewalld</code> detection in <code class="inline-code">snailxr-doctor</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Ubuntu / Debian</div>
+                <div class="compat-sub">AppImage / Tarball &middot; UFW diagnostics</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Compatible with glibc &ge; 2.31 x86_64 releases; includes hardened UFW rule checking in <code class="inline-code">snailxr-doctor</code> and <code class="inline-code">snail-hub-core</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">SteamOS / Bazzite (immutable distros)</div>
+                <div class="compat-sub">AppImage &middot; ~/.local user-space install</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Core streaming installs exclusively inside <code class="inline-code">~/.local</code> without touching read-only <code class="inline-code">/usr</code>. Optional root helpers (<code class="inline-code">--with-capture</code>) need writable <code class="inline-code">/usr/local</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Flatpak Steam</div>
+                <div class="compat-sub">com.valvesoftware.Steam</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes"><code class="inline-code">install.sh</code> registers <code class="inline-code">openvrpaths.vrpath</code> inside <code class="inline-code">~/.var/app/com.valvesoftware.Steam</code> and sets user overrides; Spout bridge handles private <code class="inline-code">/dev/shm</code> via <code class="inline-code">/proc/&lt;pid&gt;/root</code>.</td>
+            </tr>
+
+            <!-- VR Runtime & Games -->
+            <tr data-compat-row data-category="runtime" data-status="supported">
+              <td>
+                <div class="compat-name">OpenVR games via standalone vrclient.so</div>
+                <div class="compat-sub">Steam + Proton (SteamLinuxRuntime_sniper)</div>
+              </td>
+              <td class="compat-cat">VR Runtime &amp; Games</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Drop-in <code class="inline-code">IVRSystem</code> / <code class="inline-code">IVRCompositor</code> / <code class="inline-code">IVRInput</code> / <code class="inline-code">IVROverlay</code> implementation. Verified extensively with VRChat; no SteamVR installation or game launch options needed.</td>
+            </tr>
+            <tr data-compat-row data-category="runtime" data-status="supported">
+              <td>
+                <div class="compat-name">Wi-Fi 5/6 GHz &amp; Wired USB/TCP</div>
+                <div class="compat-sub">UDP 39452 &middot; WIRED_TCP_V1 via adb reverse</div>
+              </td>
+              <td class="compat-cat">VR Runtime &amp; Games</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Supports both LAN wireless streaming (ABR, fast shard NACK, interleaved XOR FEC) and wired USB-C streaming via <code class="inline-code">adb reverse</code> (<code class="inline-code">WIRED_TCP_V1</code>).</td>
+            </tr>
+            <tr data-compat-row data-category="runtime" data-status="supported">
+              <td>
+                <div class="compat-name">4-in-1 Full-Body Tracking (FBT)</div>
+                <div class="compat-sub">Meta XR FBT-E &middot; SlimeVR &middot; Standable &middot; Estimated</div>
+              </td>
+              <td class="compat-cat">VR Runtime &amp; Games</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Includes <code class="inline-code">META_BODY_V1</code> supervisor with leg-lock, native SlimeVR / SolarXR bridge, Standable OpenVR host (port <span class="num">39741</span> check), and 3/6/8-point estimated FBT.</td>
+            </tr>
+            <tr data-compat-row data-category="runtime" data-status="experimental">
+              <td>
+                <div class="compat-name">Native PC OpenXR runtime</div>
+                <div class="compat-sub">snail-openxr-provider (vertical slice)</div>
+              </td>
+              <td class="compat-cat">VR Runtime &amp; Games</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Controlled host-local OpenXR Vulkan vertical slice passing Khronos loader &amp; calibrated pose ABI tests. Not yet a general-purpose runtime for OpenXR games.</td>
+            </tr>
+
+            <!-- Desktop Capture & OBS -->
+            <tr data-compat-row data-category="capture" data-status="supported">
+              <td>
+                <div class="compat-name">DRM/KMS desktop capture (Hyprland / Wayland)</div>
+                <div class="compat-sub">snail-capture &middot; cap_sys_admin &middot; zero-copy DMA-BUF</div>
+              </td>
+              <td class="compat-cat">Desktop &amp; OBS</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Read-only CRTC framebuffer capture via <code class="inline-code">DRM_IOCTL_MODE_GETFB2</code> (UID-restricted socket, no network). Author-verified on Hyprland Wayland; <code class="inline-code">nvidia-drm</code> pacing fallback community-verified.</td>
+            </tr>
+            <tr data-compat-row data-category="capture" data-status="supported">
+              <td>
+                <div class="compat-name">OBS Studio mirror &amp; VRChat Spout camera</div>
+                <div class="compat-sub">obs-snailxr &middot; spectator.sock &amp; spout.sock</div>
+              </td>
+              <td class="compat-cat">Desktop &amp; OBS</td>
+              <td><span class="chip" data-tone="ok">Supported</span></td>
+              <td class="compat-notes">Prebuilt OBS plugin for native and Flatpak OBS. Zero-copy VR mirror plus socket-activated Spout2 camera capture with zero game launch arguments.</td>
+            </tr>
+            <tr data-compat-row data-category="capture" data-status="experimental">
+              <td>
+                <div class="compat-name">KDE Plasma, GNOME &amp; X11 desktop view</div>
+                <div class="compat-sub">snail-capture monitor path</div>
+              </td>
+              <td class="compat-cat">Desktop &amp; OBS</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Full-monitor DRM/KMS capture is compositor-independent; per-window focus &amp; cropping IPC currently targets Hyprland.</td>
+            </tr>
+            <tr data-compat-row data-category="capture" data-status="planned">
+              <td>
+                <div class="compat-name">XDG Desktop Portal + PipeWire capture</div>
+                <div class="compat-sub">Unprivileged Wayland fallback</div>
+              </td>
+              <td class="compat-cat">Desktop &amp; OBS</td>
+              <td><span class="chip" data-tone="info">Planned</span></td>
+              <td class="compat-notes">Currently SnailXR uses direct DRM/KMS per ADR-0010 for reliability and zero portal prompts. An unprivileged PipeWire/Portal fallback is planned for immutable or restricted setups.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="compat-empty" data-compat-empty hidden>
+          <p>No components match the active filters.</p>
+          <button class="btn btn-secondary btn-sm" type="button" data-compat-reset>Reset filters</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark"><img src="./assets/icon.svg" alt="" width="24" height="24"></span>
+        <span>SnailXR &middot; Dual-licensed MIT / Apache-2.0</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/stwbzy/SnailXR" rel="noopener">GitHub</a>
+        <a href="https://github.com/stwbzy/SnailXR/releases" rel="noopener">Releases</a>
+        <a href="./guide.html">Setup Guide</a>
+        <a href="./compatibility.html">Compatibility</a>
+        <a href="./articles/index.html">Technical Articles</a>
+        <a href="https://github.com/stwbzy/SnailXR/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
