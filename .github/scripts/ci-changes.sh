@@ -9,7 +9,7 @@ set -euo pipefail
 
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 emit() { echo "$1=$2" >>"$out"; }
-all() { for k in rust host android spout; do emit "$k" "$1"; done; }
+all() { for k in docs rust host android spout; do emit "$k" "$1"; done; }
 
 # Borrador: no se ejecuta nada. Al pasar a "ready for review" corre completo.
 if [ "${DRAFT:-false}" = "true" ]; then
@@ -36,6 +36,7 @@ flag() { if match "$2"; then emit "$1" true; else emit "$1" false; fi; }
 ci='^\.github/'
 if match "$ci"; then all true; exit 0; fi
 
+emit docs true
 flag rust '\.rs$'
 # Todo lo que no sea documentación pura (incluye apps/snail-standable-host/).
 if grep -Evq '^(docs/|[^/]*\.md$|.*/[^/]*\.md$|LICENSE|NOTICE)' <<<"$files"; then emit host true; else emit host false; fi

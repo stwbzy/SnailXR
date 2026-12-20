@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      docs: ${{ steps.diff.outputs.docs }}
       rust: ${{ steps.diff.outputs.rust }}
       host: ${{ steps.diff.outputs.host }}
       android: ${{ steps.diff.outputs.android }}
@@ -46,6 +47,19 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft }}
           BASE: ${{ github.event.pull_request.base.sha }}
         run: bash .github/scripts/ci-changes.sh
+
+  docs:
+    name: Documentación y scripts
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/check-md-links.py
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
   fmt:
     name: Formato (solo lo nuevo)
@@ -105,6 +119,7 @@ jobs:
           cargo test --locked
           cargo run --release --locked -- --selftest
       - run: bash tools/dist/test_install.sh
+      - run: bash tools/dist/test_doctor_firewall.sh
       # cargo tree necesita también las dependencias del target Android.
       - run: bash .github/scripts/check-notices.sh
 
@@ -173,3 +188,25 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           "$GRADLE_BIN" --no-daemon assembleDebug
+
+  ci:
+    name: CI
+    needs: [changes, docs, fmt, host, spout-helper, android]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Comprobar resultado de CI
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          summary = {k: v.get("result") for k, v in needs.items()}
+          print("CI job results:", json.dumps(summary, sort_keys=True))
+          if summary.get("changes") != "success":
+              sys.exit(1)
+          if any(r not in ("success", "skipped") for r in summary.values()):
+              sys.exit(1)
+          PY

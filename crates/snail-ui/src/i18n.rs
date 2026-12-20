@@ -677,6 +677,10 @@ texts! {
     MetaSupervisorFast => "Fast", "Rápido";
     ArpaMetaSupervisorSub => "Stops odd jumps", "Frena saltos raros";
     ArpaMetaSupervisorHelp => "A tracker that jumps stays at its last good position.", "Si un tracker salta, se queda en su última posición buena.";
+    ArpaMetaReset => "Reset calibration", "Reiniciar calibración";
+    ArpaMetaResetAction => "Reset", "Reiniciar";
+    ArpaMetaResetSub => "Clears Meta body calibration", "Borra la calibración corporal de Meta";
+    ArpaMetaResetHelp => "Forgets the headset runtime's current body calibration so it measures again.", "Olvida la calibración actual del cuerpo en el visor para medirlo de nuevo.";
     LegLock => "Lock legs", "Bloquear piernas";
     LegLockLying => "Lying down", "Al tumbarme";
     LegLockAlways => "Always", "Siempre";

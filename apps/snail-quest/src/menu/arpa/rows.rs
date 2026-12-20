@@ -1383,22 +1383,8 @@ impl RowId {
                 T::ArpaMetaSupervisorHelp,
             ),
             Self::MetaReset => {
-                let (label, title, sub, help) = match language {
-                    Language::Spanish => (
-                        "Reiniciar",
-                        "Reiniciar calibración",
-                        "Borra la calibración corporal de Meta",
-                        "Olvida la calibración actual del cuerpo en el visor para medirlo de nuevo.",
-                    ),
-                    Language::English => (
-                        "Reset",
-                        "Reset calibration",
-                        "Clears Meta body calibration",
-                        "Forgets the headset runtime's current body calibration so it measures again.",
-                    ),
-                };
-                view.control = action(label.to_owned());
-                (title.to_owned(), sub.to_owned(), help.to_owned())
+                view.control = action(tr(T::ArpaMetaResetAction));
+                name(T::ArpaMetaReset, T::ArpaMetaResetSub, T::ArpaMetaResetHelp)
             }
             Self::Trackers if body_source(model) == 4 => {
                 let status = remote.settings.tracking.status;
