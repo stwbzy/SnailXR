@@ -1,0 +1,375 @@
+/* SnailXR home page: the headset stage and the sections below it.
+ * Shared tokens and components live in styles.css. */
+
+/* ── Stage ─────────────────────────────────────────────────────────────── */
+
+.stage {
+  /* How many screens of scroll each stretch below lasts, relative to the
+   * first version. home.js reads it too, so the timing stays in step. */
+  --pace: 0.5;
+  position: relative;
+  margin-top: calc(var(--header) * -1);
+}
+
+.view {
+  position: relative;
+  height: 78svh;
+  overflow: clip;
+}
+
+.headset {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--w, min(100vw, 900px));
+  height: auto;
+  max-width: none;
+  transform-origin: 0 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.glass {
+  position: absolute;
+  inset: 0;
+  background: #101316;
+  overflow: clip;
+}
+
+.scene,
+.scrim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+}
+
+.scene-room {
+  background: #000;
+}
+
+.scrim {
+  background: 
+    linear-gradient(to bottom, rgb(0 0 0 / 0.62), transparent 8.5rem),
+    linear-gradient(to top, rgb(0 0 0 / 0.88), rgb(0 0 0 / 0.62) 24%, transparent 54%);
+}
+
+.panel {
+  position: absolute;
+  top: 43%;
+  left: 50%;
+  height: auto;
+  max-width: none;
+  opacity: 0;
+  translate: -50% -50%;
+}
+
+.panel-menu {
+  width: min(68vw, 96svh, 1120px);
+}
+
+.panel-alarm {
+  width: min(84vw, 60svh, 560px);
+}
+
+.eyes {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc(var(--w, 900px) * 0.86);
+  transform-origin: 0 0;
+  fill: #f3f3f1;
+}
+
+.eyes path {
+  fill: none;
+  stroke: #f3f3f1;
+  stroke-width: 7;
+  stroke-linecap: round;
+}
+
+/* Nothing is drawn until the script has placed the headset. */
+.live .view {
+  opacity: 0;
+}
+.live.ready .view {
+  opacity: 1;
+  transition: opacity 0.5s;
+}
+
+/* Without the script the headset is a still picture and the text follows it. */
+.stage:not(.live) .glass {
+  display: none;
+}
+.stage:not(.live) .headset {
+  position: static;
+  display: block;
+  margin: var(--header) auto 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1000' preserveAspectRatio='none'%3E%3Cpath fill='%23101316' d='M32 565L34 556L38 521L44 492L52 467L64 444L77 426L93 409L111 395L131 382L153 372L177 363L202 356L229 350L257 346L287 342L318 340L350 338L382 337L415 336L449 336L483 336L517 336L550 336L584 336L617 337L650 338L682 340L712 342L742 346L770 350L797 356L823 363L847 372L868 382L888 395L906 409L922 426L936 444L947 467L956 492L962 521L966 556L967 565L967 686L966 702L962 751L956 788L947 817L936 843L922 864L907 884L889 902L869 917L847 931L823 942L798 952L771 960L742 967L712 970L681 971L649 966L616 953L583 934L550 912L516 899L483 899L450 912L416 934L383 953L350 965L318 971L287 970L257 967L229 960L202 952L176 942L153 931L131 917L111 902L93 884L77 864L64 843L52 817L44 788L38 751L34 702L32 686Z'/%3E%3C/svg%3E") 0 0 / 100% 100% no-repeat;
+}
+
+.caption {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 1.25rem clamp(2rem, 6vw, 7rem);
+  width: min(100% - var(--gutter) * 2, var(--wide));
+  margin-inline: auto;
+}
+
+.caption h1,
+.caption h2 {
+  font-size: clamp(2.5rem, 5.1vw, 4.75rem);
+  line-height: 1.03;
+  letter-spacing: -0.04em;
+}
+
+.caption h1 {
+  max-width: 15ch;
+}
+
+.caption h2 {
+  max-width: 12ch;
+}
+
+.caption-side {
+  width: min(100%, 27rem);
+  justify-self: end;
+}
+
+.caption-side p {
+  font-size: clamp(1.0625rem, 1.3vw, 1.25rem);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  margin-top: 1.375rem;
+}
+
+.step {
+  padding-block: 3rem;
+}
+
+.live .view {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100lvh;
+}
+
+.live .steps {
+  position: relative;
+  margin-top: -100vh;
+  margin-top: -100lvh;
+}
+
+/* Each step is a stretch of scroll; its caption stays at the foot of the
+ * window for as long as the stretch lasts. */
+.live .step {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: var(--long);
+  padding: var(--lead, 0) 0 clamp(1.75rem, 6svh, 4.25rem);
+}
+
+.live .caption {
+  position: sticky;
+  bottom: clamp(1.75rem, 6svh, 4.25rem);
+}
+
+.live .step-hero {
+  --long: 100svh;
+}
+.live .step-world {
+  --long: calc(200svh * var(--pace));
+  --lead: calc(80svh * var(--pace));
+}
+.live .step-menu {
+  --long: calc(135svh * var(--pace));
+}
+.live .step-room {
+  --long: calc(160svh * var(--pace));
+}
+.live .step-night {
+  --long: calc(190svh * var(--pace));
+}
+.live .step-off {
+  --long: calc(100svh * var(--pace));
+}
+
+.live .step:not(.step-hero, .step-off) .caption {
+  color: #f3f3f1;
+}
+
+@media (max-width: 760px) {
+  .caption {
+    grid-template-columns: 1fr;
+    gap: 0.875rem;
+  }
+  .caption h1,
+  .caption h2 {
+    font-size: clamp(2.25rem, 10.5vw, 3rem);
+  }
+  .caption-side {
+    justify-self: start;
+  }
+  .panel {
+    top: 36%;
+  }
+  /* The menu keeps a readable size and runs off the right edge. */
+  .panel-menu {
+    left: 4vw;
+    width: 158vw;
+    translate: -11.2% -50%;
+  }
+  .scrim {
+    background: 
+      linear-gradient(to bottom, rgb(0 0 0 / 0.62), transparent 8.5rem),
+      linear-gradient(to top, rgb(0 0 0 / 0.92), rgb(0 0 0 / 0.72) 36%, transparent 64%);
+  }
+}
+
+/* ── Sections below the stage ──────────────────────────────────────────── */
+
+.block {
+  padding-top: clamp(6rem, 13vw, 11rem);
+}
+
+.block-title {
+  font-size: clamp(2.25rem, 4vw, 3.5rem);
+  line-height: 1.05;
+  letter-spacing: -0.04em;
+  margin-bottom: clamp(1.75rem, 3vw, 2.75rem);
+}
+
+.specs {
+  margin: 0;
+}
+
+.specs > div {
+  display: grid;
+  grid-template-columns: minmax(9rem, 1fr) minmax(0, 2fr);
+  gap: 0.25rem 2rem;
+  padding-block: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.specs dt {
+  font-weight: 600;
+}
+
+.specs dd {
+  margin: 0;
+  max-width: 60ch;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.install {
+  list-style: none;
+  counter-reset: step;
+  margin: 0;
+  padding: 0;
+}
+
+.install > li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: minmax(9rem, 1fr) minmax(0, 2fr);
+  gap: 1rem 2rem;
+  min-width: 0;
+  padding-block: 2.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.install h3 {
+  font-family: var(--font-ui);
+  font-size: 1.0625rem;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.install h3::before {
+  content: counter(step) ". ";
+}
+
+.install-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.125rem;
+  min-width: 0;
+}
+
+.install-body > p {
+  max-width: 56ch;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.install-body .seg {
+  justify-self: start;
+}
+
+.pairing {
+  width: min(100%, 600px);
+  height: auto;
+}
+
+.after-install {
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+.reads {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.reads a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding-block: 1.5rem;
+  border-top: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+
+.reads span {
+  font-size: clamp(1.1875rem, 2vw, 1.5rem);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  text-decoration: underline transparent;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition: text-decoration-color 0.2s;
+}
+
+.reads a:hover span {
+  text-decoration-color: currentColor;
+}
+
+.reads small {
+  flex: none;
+  font-size: 0.9375rem;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .specs > div,
+  .install > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

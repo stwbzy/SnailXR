@@ -1,90 +1,6 @@
-/* SnailXR Website — Progressive Enhancement Script
- * Theme persistence, mobile navigation, segmented tabs, clipboard copy,
- * and client-side compatibility matrix filtering.
- */
+/* SnailXR website: tabs, copy buttons and the compatibility filters. */
 (function () {
   "use strict";
-
-  var STORAGE_KEY = "snailxr-theme";
-  var root = document.documentElement;
-
-  /* ── Theme Toggle ──────────────────────────────────────────────────────── */
-
-  function currentTheme() {
-    return root.getAttribute("data-theme") === "dark" ? "dark" : "light";
-  }
-
-  function applyTheme(theme, persist) {
-    root.setAttribute("data-theme", theme);
-    if (persist) {
-      try {
-        localStorage.setItem(STORAGE_KEY, theme);
-      } catch (_) {}
-    }
-    var btn = document.querySelector("[data-theme-toggle]");
-    if (btn) {
-      var next = theme === "dark" ? "light" : "dark";
-      btn.setAttribute("aria-label", "Switch to " + next + " theme");
-      btn.setAttribute("aria-pressed", String(theme === "dark"));
-      var label = btn.querySelector("[data-theme-label]");
-      if (label) {
-        label.textContent = theme === "dark" ? "Light" : "Dark";
-      }
-      var sun = btn.querySelector("[data-icon-sun]");
-      var moon = btn.querySelector("[data-icon-moon]");
-      if (sun && moon) {
-        sun.style.display = theme === "dark" ? "block" : "none";
-        moon.style.display = theme === "dark" ? "none" : "block";
-      }
-    }
-  }
-
-  var themeBtn = document.querySelector("[data-theme-toggle]");
-  if (themeBtn) {
-    applyTheme(currentTheme(), false);
-    themeBtn.addEventListener("click", function () {
-      applyTheme(currentTheme() === "dark" ? "light" : "dark", true);
-    });
-  }
-
-  /* ── Mobile Navigation ─────────────────────────────────────────────────── */
-
-  var menuBtn = document.querySelector("[data-menu-toggle]");
-  var nav = document.querySelector("[data-site-nav]");
-  if (menuBtn && nav) {
-    menuBtn.addEventListener("click", function () {
-      var open = nav.classList.toggle("open");
-      menuBtn.setAttribute("aria-expanded", String(open));
-    });
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && nav.classList.contains("open")) {
-        nav.classList.remove("open");
-        menuBtn.setAttribute("aria-expanded", "false");
-        menuBtn.focus();
-      }
-    });
-  }
-
-  /* ── Toast Feedback ────────────────────────────────────────────────────── */
-
-  var toastEl = null;
-  var toastTimer = null;
-
-  function showToast(message) {
-    if (!toastEl) {
-      toastEl = document.createElement("div");
-      toastEl.className = "toast";
-      toastEl.setAttribute("role", "status");
-      toastEl.setAttribute("aria-live", "polite");
-      document.body.appendChild(toastEl);
-    }
-    toastEl.textContent = message;
-    toastEl.classList.add("visible");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () {
-      toastEl.classList.remove("visible");
-    }, 2000);
-  }
 
   /* ── Segmented Tabs (Install / Distro / Firewall) ──────────────────────── */
 
@@ -130,51 +46,33 @@
     });
   });
 
-  /* ── Copy Command Buttons ──────────────────────────────────────────────── */
+  /* ── Copy buttons ──────────────────────────────────────────────────────── */
 
   document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+    var label = btn.querySelector("[data-copy-label]");
+    var timer = null;
+    // Named so that a screen reader hears the result.
+    label.setAttribute("aria-live", "polite");
+
+    function say(text) {
+      label.textContent = text;
+      clearTimeout(timer);
+      timer = setTimeout(function () { label.textContent = "Copy"; }, 1800);
+    }
+
     btn.addEventListener("click", function () {
-      var id = btn.getAttribute("data-copy-target");
-      var target = document.getElementById(id);
-      if (!target) return;
-      var text = target.textContent.trim();
-
-      function done() {
-        var label = btn.querySelector("[data-copy-label]");
-        if (label) {
-          var prev = label.textContent;
-          label.textContent = "Copied";
-          setTimeout(function () { label.textContent = prev; }, 1600);
-        }
-        showToast("Command copied to clipboard");
+      var code = document.getElementById(btn.getAttribute("data-copy-target"));
+      function select() {
+        // No clipboard access: leave the text selected, ready for Ctrl+C.
+        getSelection().selectAllChildren(code);
+        say("Ctrl+C");
       }
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done).catch(function () {
-          fallbackCopy(text, done);
-        });
-      } else {
-        fallbackCopy(text, done);
-      }
+      if (!navigator.clipboard) return select();
+      navigator.clipboard.writeText(code.textContent.trim()).then(function () {
+        say("Copied");
+      }, select);
     });
   });
-
-  function fallbackCopy(text, cb) {
-    var area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    try {
-      document.execCommand("copy");
-      cb();
-    } catch (_) {
-      showToast("Select and copy manually");
-    }
-    document.body.removeChild(area);
-  }
 
   /* ── Compatibility Matrix Filtering ────────────────────────────────────── */
 
