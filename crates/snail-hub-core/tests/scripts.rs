@@ -21,6 +21,7 @@ fn inputs(paths: &Paths, firewalls: Vec<FirewallKind>) -> Inputs<'_> {
         paths,
         firewalls,
         lan: Some("192.168.1.77/24".parse::<Ipv4Cidr>().unwrap()),
+        firewalld_zone: None,
         helper_sha256: Some(SHA.to_owned()),
     }
 }
@@ -78,6 +79,31 @@ fn everything_with_ufw() {
 #[test]
 fn everything_with_firewalld() {
     check("all-firewalld.sh", ALL, vec![FirewallKind::Firewalld]);
+}
+
+#[test]
+fn firewalld_script_includes_active_zone_when_known() {
+    let paths = paths();
+    let mut input = inputs(&paths, vec![FirewallKind::Firewalld]);
+    input.firewalld_zone = Some("FedoraWorkstation".to_owned());
+    let script = build(
+        Selection {
+            firewall: true,
+            ..Selection::default()
+        },
+        &input,
+    )
+    .unwrap();
+    bash_accepts(&script.text);
+    assert!(script.text.contains("zone FedoraWorkstation"));
+    assert_eq!(
+        script
+            .text
+            .lines()
+            .filter(|l| l.contains("--permanent --zone=FedoraWorkstation --add-rich-rule="))
+            .count(),
+        3
+    );
 }
 
 #[test]
