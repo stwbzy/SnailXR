@@ -44,12 +44,16 @@ sx_init_paths
 CURRENT=$SX_DATA/current
 INSTALLER=$CURRENT/install.sh
 RENDER_NODE=$SX_DEV/dri/renderD128
+RENDER_NODE_EXPLICIT=0
 
 # The render node the service is configured to use, if any.
 if [ -f "$SX_CONFIG/service.env" ]; then
     configured=$(sed -n 's/^SNAILXR_SERVE_ARGS=.*--render-node[ =]\([^ "'\'']*\).*/\1/p' \
         "$SX_CONFIG/service.env" | head -n 1)
-    [ -n "$configured" ] && RENDER_NODE=$configured
+    if [ -n "$configured" ]; then
+        RENDER_NODE=$configured
+        RENDER_NODE_EXPLICIT=1
+    fi
 fi
 
 check_installation() {
@@ -88,8 +92,8 @@ check_installation() {
 }
 
 vendor_name() {
-    local id
-    id=$(cat "/sys/class/drm/${1##*/}/device/vendor" 2>/dev/null || true)
+    local id sys_root=${SNAILXR_SYS_DIR:-/sys}
+    id=$(cat "$sys_root/class/drm/${1##*/}/device/vendor" 2>/dev/null || true)
     case "$id" in
         0x8086) echo Intel ;;
         0x1002) echo AMD ;;
@@ -99,14 +103,121 @@ vendor_name() {
     esac
 }
 
+pci_slot_name() {
+    local sys_root=${SNAILXR_SYS_DIR:-/sys}
+    sed -n 's/^PCI_SLOT_NAME=//p' "$sys_root/class/drm/${1##*/}/device/uevent" 2>/dev/null | head -n 1
+}
+
+render_node_for_dev_pair() {
+    local maj=$1 min=$2 sys_root=${SNAILXR_SYS_DIR:-/sys} devname="" name=""
+    [ -n "$maj" ] && [ -n "$min" ] || return 1
+    local char_dir=$sys_root/dev/char/$maj:$min
+    if [ -r "$char_dir/uevent" ]; then
+        devname=$(sed -n 's/^DEVNAME=//p' "$char_dir/uevent" 2>/dev/null | head -n 1)
+        case "$devname" in
+            dri/renderD[0-9]*) name=${devname#dri/} ;;
+        esac
+    fi
+    if [ -z "$name" ] && [ -L "$char_dir" ]; then
+        local target
+        target=$(readlink "$char_dir" 2>/dev/null || true)
+        case "${target##*/}" in
+            renderD[0-9]*) name=${target##*/} ;;
+        esac
+    fi
+    [ -n "$name" ] && [ -e "$SX_DEV/dri/$name" ] || return 1
+    printf '%s\n' "$SX_DEV/dri/$name"
+}
+
+render_node_for_pci_slot() {
+    local wanted=$1 sys_root=${SNAILXR_SYS_DIR:-/sys} entry slot name
+    [ -n "$wanted" ] || return 1
+    wanted=$(printf '%s' "$wanted" | tr '[:upper:]' '[:lower:]')
+    for entry in "$sys_root"/class/drm/renderD*; do
+        [ -r "$entry/device/uevent" ] || continue
+        slot=$(sed -n 's/^PCI_SLOT_NAME=//p' "$entry/device/uevent" 2>/dev/null | head -n 1)
+        slot=$(printf '%s' "$slot" | tr '[:upper:]' '[:lower:]')
+        name=${entry##*/}
+        if [ "$slot" = "$wanted" ] && [ -e "$SX_DEV/dri/$name" ]; then
+            printf '%s\n' "$SX_DEV/dri/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+vulkan_drm_gpus() {
+    sx_have vulkaninfo || return 1
+    local raw
+    raw=$(vulkaninfo 2>/dev/null) || return 1
+    printf '%s\n' "$raw" | awk '
+        function flush() {
+            if (!have_gpu) return
+            drm = (has_render && rmaj != "" && rmin != "") ? (rmaj ":" rmin) : "-"
+            pci = (pdom != "" && pbus != "" && pdev != "" && pfun != "") \
+                ? sprintf("%04x:%02x:%02x.%x", pdom + 0, pbus + 0, pdev + 0, pfun + 0) : "-"
+            printf "%s|%s|%s|%s|%s\n", gpu_idx, dev_type, dev_name, drm, pci
+        }
+        /^GPU[0-9]+:[[:space:]]*$/ {
+            flush()
+            have_gpu = 1
+            gpu_idx = $1
+            sub(/:$/, "", gpu_idx)
+            dev_type = ""; dev_name = ""
+            section = ""
+            has_render = 0; rmaj = ""; rmin = ""
+            pdom = ""; pbus = ""; pdev = ""; pfun = ""
+            next
+        }
+        !have_gpu { next }
+        /^VkPhysicalDeviceDrmPropertiesEXT:/ { section = "drm"; next }
+        /^VkPhysicalDevicePCIBusInfoPropertiesEXT:/ { section = "pci"; next }
+        /^VkPhysicalDevice/ { section = "other"; next }
+        /^[[:space:]]+deviceType[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v)
+            dev_type = v; next
+        }
+        /^[[:space:]]+deviceName[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v)
+            dev_name = v; next
+        }
+        section == "drm" && /^[[:space:]]+hasRender[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v)
+            has_render = (v ~ /^(true|1)$/); next
+        }
+        section == "drm" && /^[[:space:]]+renderMajor[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); rmaj = v + 0; next
+        }
+        section == "drm" && /^[[:space:]]+renderMinor[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); rmin = v + 0; next
+        }
+        section == "pci" && /^[[:space:]]+pciDomain[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); pdom = v + 0; next
+        }
+        section == "pci" && /^[[:space:]]+pciBus[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); pbus = v + 0; next
+        }
+        section == "pci" && /^[[:space:]]+pciDevice[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); pdev = v + 0; next
+        }
+        section == "pci" && /^[[:space:]]+pciFunction[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); pfun = v + 0; next
+        }
+        END { flush() }
+    '
+}
+
 check_gpu() {
     section "GPU"
-    local node count=0
+    local node slot detail count=0
     for node in "$SX_DEV"/dri/renderD*; do
         [ -e "$node" ] || continue
         count=$((count + 1))
+        slot=$(pci_slot_name "$node")
+        detail=$(vendor_name "$node")
+        [ -n "$slot" ] && detail="$detail, PCI $slot"
         if [ -r "$node" ] && [ -w "$node" ]; then
-            ok "$node ($(vendor_name "$node"))"
+            ok "$node ($detail)"
         else
             fail "$node is not accessible by your user"
             fix "log in on the local graphical session, or add yourself to the 'render' group"
@@ -117,11 +228,48 @@ check_gpu() {
         fix "install your GPU's kernel and Mesa/NVIDIA drivers"
         return
     fi
+
+    local auto_node="" vk_lines idx dev_type dev_name drm_pair pci_slot matched desc
+    if vk_lines=$(vulkan_drm_gpus) && [ -n "$vk_lines" ]; then
+        while IFS='|' read -r idx dev_type dev_name drm_pair pci_slot; do
+            [ "$drm_pair" = "-" ] && drm_pair=""
+            [ "$pci_slot" = "-" ] && pci_slot=""
+            matched=""
+            if [ -n "$drm_pair" ]; then
+                matched=$(render_node_for_dev_pair "${drm_pair%:*}" "${drm_pair#*:}" || true)
+            fi
+            if [ -z "$matched" ] && [ -n "$pci_slot" ]; then
+                matched=$(render_node_for_pci_slot "$pci_slot" || true)
+            fi
+            desc="Vulkan $idx: $dev_name"
+            [ -n "$drm_pair" ] && desc="$desc, DRM $drm_pair"
+            [ -n "$pci_slot" ] && desc="$desc, PCI $pci_slot"
+            if [ -n "$matched" ]; then
+                note "$desc -> $matched"
+            else
+                note "$desc -> (no matched renderD* node)"
+            fi
+            if [ -z "$auto_node" ] && [ -n "$matched" ]; then
+                case "$dev_type" in
+                    *DISCRETE_GPU* | *INTEGRATED_GPU*) auto_node=$matched ;;
+                esac
+            fi
+        done <<<"$vk_lines"
+    fi
+    if [ "$RENDER_NODE_EXPLICIT" -eq 0 ] && [ -n "$auto_node" ]; then
+        RENDER_NODE=$auto_node
+    fi
+
     if [ ! -e "$RENDER_NODE" ]; then
         fail "the server would use $RENDER_NODE, which does not exist"
         fix "set SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderDxxx in $SX_CONFIG/service.env"
+    elif [ "$RENDER_NODE_EXPLICIT" -eq 1 ]; then
+        note "configured render node override: $RENDER_NODE ($(vendor_name "$RENDER_NODE"))"
+    elif [ -n "$auto_node" ]; then
+        note "auto-discovered render node for Vulkan GPU: $RENDER_NODE ($(vendor_name "$RENDER_NODE"))"
+        [ "$count" -gt 1 ] && note "to override: SNAILXR_SERVE_ARGS=--render-node <node> in $SX_CONFIG/service.env"
     elif [ "$count" -gt 1 ]; then
-        note "several GPUs: the server uses $RENDER_NODE ($(vendor_name "$RENDER_NODE"))"
+        note "several GPUs: fallback render node is $RENDER_NODE ($(vendor_name "$RENDER_NODE"))"
         note "to choose another: SNAILXR_SERVE_ARGS=--render-node <node> in $SX_CONFIG/service.env"
     fi
 }

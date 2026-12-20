@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +30,39 @@ impl From<vk::Result> for GpuError {
     }
 }
 
+/// Fallback DRM render node when Vulkan/sysfs auto-discovery finds none.
+pub const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
+
+/// PCI bus address reported by `VK_EXT_pci_bus_info`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciBusInfo {
+    pub domain: u32,
+    pub bus: u32,
+    pub device: u32,
+    pub function: u32,
+}
+
+impl PciBusInfo {
+    /// Formats the address as sysfs `PCI_SLOT_NAME` (`DDDD:BB:DD.F`).
+    pub fn slot_name(self) -> String {
+        format!(
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.domain, self.bus, self.device, self.function
+        )
+    }
+}
+
+/// Vulkan device metadata correlated with a Linux DRM render node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredRenderNode {
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub drm_render_major: Option<i64>,
+    pub drm_render_minor: Option<i64>,
+    pub pci_bus_info: Option<PciBusInfo>,
+    pub render_node: Option<PathBuf>,
+}
+
 pub(crate) struct DeviceInner {
     pub _entry: Entry,
     pub instance: ash::Instance,
@@ -47,6 +81,9 @@ pub(crate) struct DeviceInner {
     /// `VK_KHR_vulkan_memory_model` is enabled: shaders compiled with
     /// rust-gpu (HSAA) declare the Vulkan memory model and need it.
     pub has_vulkan_memory_model: bool,
+    render_node: Option<PathBuf>,
+    drm_render_dev: Option<(i64, i64)>,
+    pci_bus_info: Option<PciBusInfo>,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     owns_device: bool,
@@ -273,7 +310,7 @@ impl GpuDevice {
         has_vulkan_memory_model: bool,
     ) -> Result<Self, GpuError> {
         // SAFETY: callers above created or borrowed compatible live graphics handles.
-        let (properties, device_uuid, memory, families) = unsafe {
+        let (properties, has_props2, device_uuid, memory, families) = unsafe {
             let properties = instance.get_physical_device_properties(physical);
             // Borrowed instances or physical devices may be Vulkan 1.0 where
             // vkGetPhysicalDeviceProperties2 is unavailable; query UUID only
@@ -296,11 +333,20 @@ impl GpuDevice {
             };
             (
                 properties,
+                has_props2,
                 device_uuid,
                 instance.get_physical_device_memory_properties(physical),
                 instance.get_physical_device_queue_family_properties(physical),
             )
         };
+        let (drm_render_dev, pci_bus_info) =
+            query_physical_device_bus_info(&instance, physical, has_props2);
+        let render_node = resolve_render_node_sysfs(
+            Path::new("/sys"),
+            Path::new("/dev"),
+            drm_render_dev,
+            pci_bus_info,
+        );
         let supported = matches!(
             properties.device_type,
             vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
@@ -351,6 +397,9 @@ impl GpuDevice {
             buffer_copy_row_pitch_alignment,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            render_node,
+            drm_render_dev,
+            pci_bus_info,
             memory,
             name,
             owns_device,
@@ -365,6 +414,22 @@ impl GpuDevice {
 
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+    /// Name reported by the selected Vulkan physical device.
+    pub fn device_name(&self) -> &str {
+        &self.0.name
+    }
+    /// Linux DRM render node (`/dev/dri/renderD*`) matched to this Vulkan GPU, if discovered.
+    pub fn render_node(&self) -> Option<&Path> {
+        self.0.render_node.as_deref()
+    }
+    /// DRM render node major/minor pair reported by `VK_EXT_physical_device_drm`, if available.
+    pub fn drm_render_dev(&self) -> Option<(i64, i64)> {
+        self.0.drm_render_dev
+    }
+    /// PCI bus address reported by `VK_EXT_pci_bus_info`, if available.
+    pub fn pci_bus_info(&self) -> Option<PciBusInfo> {
+        self.0.pci_bus_info
     }
     pub fn vendor_id(&self) -> u32 {
         self.0.vendor_id
@@ -924,8 +989,243 @@ pub fn select_hardware(instance: &ash::Instance) -> Result<vk::PhysicalDevice, G
         ))
 }
 
+/// Discovers the DRM render node matched to the hardware Vulkan GPU that
+/// [`select_hardware`] chooses, without creating a logical Vulkan device.
+pub fn discover_render_node() -> Result<DiscoveredRenderNode, GpuError> {
+    // SAFETY: loading the standard Vulkan loader performs no instance call.
+    let entry = unsafe { Entry::load() }.map_err(|error| GpuError::Loader(error.to_string()))?;
+    let name =
+        CString::new("SnailXR DRM discovery").map_err(|_| GpuError::Invalid("application name"))?;
+    let app = vk::ApplicationInfo::default()
+        .application_name(&name)
+        .api_version(vk::API_VERSION_1_1);
+    // SAFETY: initialized instance info has no dangling extension pointers.
+    let instance = unsafe {
+        entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app),
+            None,
+        )
+    }?;
+    let result = (|| {
+        let physical = select_hardware(&instance)?;
+        // SAFETY: physical belongs to this live instance.
+        let properties = unsafe { instance.get_physical_device_properties(physical) };
+        let has_props2 = properties.api_version >= vk::API_VERSION_1_1;
+        // SAFETY: Vulkan's fixed device_name is NUL-terminated by its ABI contract.
+        let device_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let (drm_render_dev, pci_bus_info) =
+            query_physical_device_bus_info(&instance, physical, has_props2);
+        let render_node = resolve_render_node_sysfs(
+            Path::new("/sys"),
+            Path::new("/dev"),
+            drm_render_dev,
+            pci_bus_info,
+        );
+        Ok(DiscoveredRenderNode {
+            device_name,
+            vendor_id: properties.vendor_id,
+            drm_render_major: drm_render_dev.map(|(maj, _)| maj),
+            drm_render_minor: drm_render_dev.map(|(_, min)| min),
+            pci_bus_info,
+            render_node,
+        })
+    })();
+    // SAFETY: no logical device was created; this call owns the instance.
+    unsafe {
+        instance.destroy_instance(None);
+    }
+    result
+}
+
+/// Queries `VK_EXT_physical_device_drm` (preferred) and `VK_EXT_pci_bus_info`
+/// (fallback) on a live physical device when supported.
+fn query_physical_device_bus_info(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    has_props2: bool,
+) -> (Option<(i64, i64)>, Option<PciBusInfo>) {
+    if !has_props2 {
+        return (None, None);
+    }
+    // SAFETY: physical belongs to this live instance.
+    let Ok(available) = (unsafe { instance.enumerate_device_extension_properties(physical) })
+    else {
+        return (None, None);
+    };
+    let has_ext = |wanted: &CStr| {
+        available.iter().any(|prop| {
+            // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
+            unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) == wanted }
+        })
+    };
+    let drm_render = if has_ext(ash::ext::physical_device_drm::NAME) {
+        let mut drm_props = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm_props);
+        // SAFETY: physical belongs to this live instance, has_props2 is true,
+        // and VK_EXT_physical_device_drm is advertised by this physical device.
+        unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+        (drm_props.has_render == vk::TRUE)
+            .then_some((drm_props.render_major, drm_props.render_minor))
+    } else {
+        None
+    };
+    let pci_bus = if has_ext(ash::ext::pci_bus_info::NAME) {
+        let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci_props);
+        // SAFETY: physical belongs to this live instance, has_props2 is true,
+        // and VK_EXT_pci_bus_info is advertised by this physical device.
+        unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+        Some(PciBusInfo {
+            domain: pci_props.pci_domain,
+            bus: pci_props.pci_bus,
+            device: pci_props.pci_device,
+            function: pci_props.pci_function,
+        })
+    } else {
+        None
+    };
+    (drm_render, pci_bus)
+}
+
+fn is_valid_render_node_name(name: &str) -> bool {
+    name.strip_prefix("renderD")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_uevent_value<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    contents.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        if k.trim() == key {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else {
+            None
+        }
+    })
+}
+
+fn validate_devname_render_node(devname: &str) -> Option<&str> {
+    let mut parts = Path::new(devname).components();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Component::Normal(dir)), Some(Component::Normal(node)), None) if dir == "dri" => {
+            let node_str = node.to_str()?;
+            is_valid_render_node_name(node_str).then_some(node_str)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a Linux DRM render node from its char device major/minor pair via
+/// `<sys_root>/dev/char/<major>:<minor>/uevent` (`DEVNAME=dri/renderD...`),
+/// falling back to the symlink basename if `DEVNAME` is absent or unusable.
+pub(crate) fn resolve_render_node_from_dev(
+    sys_root: &Path,
+    dev_root: &Path,
+    major: i64,
+    minor: i64,
+) -> Option<PathBuf> {
+    if major < 0 || minor < 0 {
+        return None;
+    }
+    let char_dir = sys_root.join("dev/char").join(format!("{major}:{minor}"));
+    if let Ok(uevent) = std::fs::read_to_string(char_dir.join("uevent")) {
+        if let Some(devname) = parse_uevent_value(&uevent, "DEVNAME") {
+            if let Some(node_name) = validate_devname_render_node(devname) {
+                let candidate = dev_root.join("dri").join(node_name);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let target = std::fs::read_link(&char_dir).ok()?;
+    let node_name = target.file_name()?.to_str()?;
+    if !is_valid_render_node_name(node_name) {
+        return None;
+    }
+    let candidate = dev_root.join("dri").join(node_name);
+    candidate.exists().then_some(candidate)
+}
+
+/// Resolves a Linux DRM render node by scanning `<sys_root>/class/drm/renderD*/device/uevent`
+/// for a matching `PCI_SLOT_NAME=<domain:bus:device.function>` (case-insensitive).
+pub(crate) fn resolve_render_node_from_pci(
+    sys_root: &Path,
+    dev_root: &Path,
+    pci: PciBusInfo,
+) -> Option<PathBuf> {
+    let wanted_slot = pci.slot_name();
+    let drm_dir = sys_root.join("class/drm");
+    let mut entries: Vec<String> = std::fs::read_dir(&drm_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            is_valid_render_node_name(&name).then_some(name)
+        })
+        .collect();
+    entries.sort();
+    for name in entries {
+        let uevent_path = drm_dir.join(&name).join("device/uevent");
+        let Ok(uevent) = std::fs::read_to_string(&uevent_path) else {
+            continue;
+        };
+        if let Some(slot) = parse_uevent_value(&uevent, "PCI_SLOT_NAME") {
+            if slot.eq_ignore_ascii_case(&wanted_slot) {
+                let candidate = dev_root.join("dri").join(&name);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a DRM render node from DRM major/minor first, falling back to PCI bus info.
+pub(crate) fn resolve_render_node_sysfs(
+    sys_root: &Path,
+    dev_root: &Path,
+    drm_render: Option<(i64, i64)>,
+    pci_bus: Option<PciBusInfo>,
+) -> Option<PathBuf> {
+    if let Some((major, minor)) = drm_render {
+        if let Some(node) = resolve_render_node_from_dev(sys_root, dev_root, major, minor) {
+            return Some(node);
+        }
+    }
+    if let Some(pci) = pci_bus {
+        return resolve_render_node_from_pci(sys_root, dev_root, pci);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn mock_roots(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("snail-gpu-drm-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys = base.join("sys");
+        let dev = base.join("dev");
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        std::fs::create_dir_all(sys.join("class/drm")).unwrap();
+        std::fs::create_dir_all(dev.join("dri")).unwrap();
+        (base, sys, dev)
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+
     #[test]
     fn scanout_formats_map_to_vulkan() {
         use ash::vk;
@@ -950,5 +1250,181 @@ mod tests {
         ] {
             assert!(super::rgba_bytes(w, h, layers).is_err());
         }
+    }
+
+    #[test]
+    fn resolves_render_node_from_char_uevent_devname() {
+        let (base, sys, dev) = mock_roots("uevent");
+        touch(&dev.join("dri/renderD129"));
+        let char_dir = sys.join("dev/char/226:129");
+        std::fs::create_dir_all(&char_dir).unwrap();
+        std::fs::write(
+            char_dir.join("uevent"),
+            "MAJOR=226\nMINOR=129\nDEVNAME=dri/renderD129\nDEVTYPE=drm_minor\n",
+        )
+        .unwrap();
+
+        let got = super::resolve_render_node_from_dev(&sys, &dev, 226, 129);
+        assert_eq!(got, Some(dev.join("dri/renderD129")));
+        // Negative major/minor rejected.
+        assert_eq!(
+            super::resolve_render_node_from_dev(&sys, &dev, -1, 129),
+            None
+        );
+        // Unknown node returns None.
+        assert_eq!(
+            super::resolve_render_node_from_dev(&sys, &dev, 226, 130),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_render_node_from_uevent_rejects_invalid_devname() {
+        let (base, sys, dev) = mock_roots("bad-devname");
+        touch(&dev.join("dri/card0"));
+        touch(&dev.join("dri/renderD128"));
+        let char_dir = sys.join("dev/char/226:0");
+        std::fs::create_dir_all(&char_dir).unwrap();
+        std::fs::write(char_dir.join("uevent"), "DEVNAME=dri/card0\n").unwrap();
+        assert_eq!(
+            super::resolve_render_node_from_dev(&sys, &dev, 226, 0),
+            None
+        );
+
+        let traversal = sys.join("dev/char/226:128");
+        std::fs::create_dir_all(&traversal).unwrap();
+        std::fs::write(traversal.join("uevent"), "DEVNAME=../dri/renderD128\n").unwrap();
+        assert_eq!(
+            super::resolve_render_node_from_dev(&sys, &dev, 226, 128),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_render_node_from_char_symlink_fallback() {
+        let (base, sys, dev) = mock_roots("symlink");
+        touch(&dev.join("dri/renderD129"));
+        let real_target = base.join("sys/devices/pci0000:00/0000:03:00.0/drm/renderD129");
+        std::fs::create_dir_all(&real_target).unwrap();
+        // No uevent file inside real_target: must fall back to symlink basename.
+        std::os::unix::fs::symlink(&real_target, sys.join("dev/char/226:129")).unwrap();
+
+        let got = super::resolve_render_node_from_dev(&sys, &dev, 226, 129);
+        assert_eq!(got, Some(dev.join("dri/renderD129")));
+        // Symlink to a non-render node (card1) is ignored.
+        let card_target = base.join("sys/devices/pci0000:00/0000:03:00.0/drm/card1");
+        std::fs::create_dir_all(&card_target).unwrap();
+        touch(&dev.join("dri/card1"));
+        std::os::unix::fs::symlink(&card_target, sys.join("dev/char/226:1")).unwrap();
+        assert_eq!(
+            super::resolve_render_node_from_dev(&sys, &dev, 226, 1),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_render_node_from_pci_bus_info_in_hybrid_gpu_sysfs() {
+        let (base, sys, dev) = mock_roots("hybrid-pci");
+        touch(&dev.join("dri/renderD128"));
+        touch(&dev.join("dri/renderD129"));
+        // iGPU on renderD128
+        let igpu = sys.join("class/drm/renderD128/device");
+        std::fs::create_dir_all(&igpu).unwrap();
+        std::fs::write(
+            igpu.join("uevent"),
+            "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n",
+        )
+        .unwrap();
+        // dGPU on renderD129 (uppercase hex to test case-insensitive matching)
+        let dgpu = sys.join("class/drm/renderD129/device");
+        std::fs::create_dir_all(&dgpu).unwrap();
+        std::fs::write(
+            dgpu.join("uevent"),
+            "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:0A:00.1\n",
+        )
+        .unwrap();
+        // Non-render entry ignored
+        let card = sys.join("class/drm/card0/device");
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join("uevent"), "PCI_SLOT_NAME=0000:0a:00.1\n").unwrap();
+
+        let dgpu_pci = super::PciBusInfo {
+            domain: 0,
+            bus: 0x0a,
+            device: 0,
+            function: 1,
+        };
+        assert_eq!(dgpu_pci.slot_name(), "0000:0a:00.1");
+        assert_eq!(
+            super::resolve_render_node_from_pci(&sys, &dev, dgpu_pci),
+            Some(dev.join("dri/renderD129"))
+        );
+
+        let igpu_pci = super::PciBusInfo {
+            domain: 0,
+            bus: 0,
+            device: 2,
+            function: 0,
+        };
+        assert_eq!(
+            super::resolve_render_node_from_pci(&sys, &dev, igpu_pci),
+            Some(dev.join("dri/renderD128"))
+        );
+
+        let missing_pci = super::PciBusInfo {
+            domain: 0,
+            bus: 0xff,
+            device: 0,
+            function: 0,
+        };
+        assert_eq!(
+            super::resolve_render_node_from_pci(&sys, &dev, missing_pci),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_sysfs_prefers_drm_major_minor_and_falls_back_to_pci() {
+        let (base, sys, dev) = mock_roots("fallback");
+        touch(&dev.join("dri/renderD128"));
+        touch(&dev.join("dri/renderD129"));
+        let char_dir = sys.join("dev/char/226:128");
+        std::fs::create_dir_all(&char_dir).unwrap();
+        std::fs::write(char_dir.join("uevent"), "DEVNAME=dri/renderD128\n").unwrap();
+        let dgpu = sys.join("class/drm/renderD129/device");
+        std::fs::create_dir_all(&dgpu).unwrap();
+        std::fs::write(dgpu.join("uevent"), "PCI_SLOT_NAME=0000:03:00.0\n").unwrap();
+
+        let pci_129 = super::PciBusInfo {
+            domain: 0,
+            bus: 3,
+            device: 0,
+            function: 0,
+        };
+        // DRM major/minor wins when present and valid.
+        assert_eq!(
+            super::resolve_render_node_sysfs(&sys, &dev, Some((226, 128)), Some(pci_129)),
+            Some(dev.join("dri/renderD128"))
+        );
+        // Falls back to PCI when DRM major/minor is missing or unresolved.
+        assert_eq!(
+            super::resolve_render_node_sysfs(&sys, &dev, None, Some(pci_129)),
+            Some(dev.join("dri/renderD129"))
+        );
+        assert_eq!(
+            super::resolve_render_node_sysfs(&sys, &dev, Some((226, 199)), Some(pci_129)),
+            Some(dev.join("dri/renderD129"))
+        );
+        // Returns None when /dev/dri/renderD* node is absent even if sysfs has metadata.
+        std::fs::remove_file(dev.join("dri/renderD129")).unwrap();
+        assert_eq!(
+            super::resolve_render_node_sysfs(&sys, &dev, None, Some(pci_129)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
