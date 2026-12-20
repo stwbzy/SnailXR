@@ -85,8 +85,9 @@ else
 fi
 
 cat >"$WORK/vrclient_stub.c" <<'EOF'
-void *VRClientCoreFactory(const char *name, int *code) { (void)name; if (code) *code = 0; return 0; }
-void *HmdSystemFactory(const char *name, int *code) { (void)name; if (code) *code = 0; return 0; }
+#include <string.h>
+void *VRClientCoreFactory(const char *name, int *code) { if (code) *code = name ? (int)strlen(name) : 0; return 0; }
+void *HmdSystemFactory(const char *name, int *code) { if (code) *code = name ? (int)strlen(name) : 0; return 0; }
 EOF
 "$cc" -std=gnu11 -O2 -fPIC -shared "$WORK/vrclient_stub.c" -o "$BIN_DIR/libsnail_vrclient.so"
 
@@ -94,7 +95,7 @@ if [ -n "$OBS_PLUGIN_SRC" ]; then
     [ -f "$OBS_PLUGIN_SRC" ] || die "missing --obs-plugin file: $OBS_PLUGIN_SRC"
     cp "$OBS_PLUGIN_SRC" "$BIN_DIR/snailxr-source.so"
 else
-    printf 'int obs_module_load(void) { return 1; }\n' >"$WORK/obs_stub.c"
+    printf '#include <string.h>\nint obs_module_load(const char *s) { return s ? (int)strlen(s) : 1; }\n' >"$WORK/obs_stub.c"
     "$cc" -std=gnu11 -O2 -fPIC -shared "$WORK/obs_stub.c" -o "$BIN_DIR/snailxr-source.so"
 fi
 
