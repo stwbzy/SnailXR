@@ -28,16 +28,16 @@ use crate::messages::{
     VideoPacket, VideoShardPacket, BATTERY_FLAG_CHARGING,
 };
 use crate::types::{
-    CapabilityFlags, CodecId, CodecSet, ControllerState, DisconnectReason, EndpointCapabilities,
-    FrameFlags, FrameMetadata, KeyframeReason, PoseFlags, ProtocolVersion, Sequence, StreamId,
-    StreamProtocolConfiguration, StreamStopReason, TrackedPose, ViewLayout,
+    CapabilityFlags, CodecId, CodecSet, ColorDepth, ControllerState, DisconnectReason,
+    EndpointCapabilities, FrameFlags, FrameMetadata, KeyframeReason, PoseFlags, ProtocolVersion,
+    Sequence, StreamId, StreamProtocolConfiguration, StreamStopReason, TrackedPose, ViewLayout,
 };
 use crate::wire::{
     MessageType, FLAG_REQUIRES_NEWER_MINOR, FOVEATION_MINOR, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, KNOWN_HEADER_FLAGS, MAX_CLIENT_NAME_BYTES, MAX_ENCODED_FRAME_BYTES,
     MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_SHARDS_PER_FRAME,
     MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAGIC,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, USER_PRESENCE_MINOR,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, TEN_BIT_MINOR, USER_PRESENCE_MINOR,
     VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
 
@@ -51,6 +51,8 @@ const STREAM_START_LEGACY_LEN: usize = 20 + STREAM_CONFIGURATION_LEN;
 const STREAM_CONTENT_LEN: usize = 1 + 4;
 /// Curve identifier plus both centres and the two ratios (`v0.20`).
 const STREAM_FOVEATION_LEN: usize = 1 + 6 * 4;
+/// Coded color depth in bits (`8` or `10`, `v0.25`).
+const STREAM_COLOR_DEPTH_LEN: usize = 1;
 const VIDEO_FIXED_PAYLOAD_LEN: usize = 4 + 4 + FRAME_METADATA_LEN + 2 + 2 + 4 + 4 + 2;
 const VIDEO_FEEDBACK_PAYLOAD_LEN: usize = 4 + 4 + TIMESTAMP_LEN + 8 + 8 + 8 + 4 + 4 + 8 + 8 + 4;
 const HAPTIC_FEEDBACK_PAYLOAD_LEN: usize = 4 + 2 + 8 + 4 + 4;
@@ -455,11 +457,21 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
                     return Err(EncodeError::InvalidField("stream_start.foveation"));
                 }
             }
+            let has_color_depth = envelope.version.minor >= TEN_BIT_MINOR;
+            if message.color_depth.is_ten_bit()
+                && (!has_color_depth
+                    || !message
+                        .color_depth
+                        .valid_for_codec(message.configuration.codec))
+            {
+                return Err(EncodeError::InvalidField("stream_start.color_depth"));
+            }
             (
                 MessageType::StreamStart,
                 STREAM_START_LEGACY_LEN
                     + usize::from(has_content) * STREAM_CONTENT_LEN
-                    + usize::from(has_foveation) * STREAM_FOVEATION_LEN,
+                    + usize::from(has_foveation) * STREAM_FOVEATION_LEN
+                    + usize::from(has_color_depth) * STREAM_COLOR_DEPTH_LEN,
             )
         }
         Message::StreamReady(message) => {
@@ -1057,6 +1069,9 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
             if version.minor >= FOVEATION_MINOR {
                 write_foveation(writer, value.foveation);
             }
+            if version.minor >= TEN_BIT_MINOR {
+                writer.write_u8(value.color_depth.bits());
+            }
         }
         Message::StreamReady(value) => {
             writer.write_u32(value.sequence.get());
@@ -1447,6 +1462,16 @@ fn read_message<'a>(
             if foveation.is_some() && content != StreamContent::Immersive {
                 return Err(DecodeError::InvalidField("stream_start.foveation"));
             }
+            let color_depth = if envelope_version.minor >= TEN_BIT_MINOR {
+                let depth = ColorDepth::from_wire(reader.read_u8()?)
+                    .ok_or(DecodeError::InvalidField("stream_start.color_depth"))?;
+                if !depth.valid_for_codec(configuration.codec) {
+                    return Err(DecodeError::InvalidField("stream_start.color_depth"));
+                }
+                depth
+            } else {
+                ColorDepth::Bit8
+            };
             Ok(Message::StreamStart(StreamStart {
                 sequence,
                 stream_id,
@@ -1455,6 +1480,7 @@ fn read_message<'a>(
                 configuration,
                 content,
                 foveation,
+                color_depth,
             }))
         }
         MessageType::StreamReady => {

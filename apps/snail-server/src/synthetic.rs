@@ -1581,7 +1581,8 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::OVERLAY_EX_V1)
             .union(CapabilityFlags::HAND_TRACKING_V1)
             .union(CapabilityFlags::USER_PRESENCE_V1)
-            .union(CapabilityFlags::FOVEATED_ENCODING_V1);
+            .union(CapabilityFlags::FOVEATED_ENCODING_V1)
+            .union(ctrl.advertised_ten_bit_features());
         if fast_nack_enabled() {
             features = features.union(CapabilityFlags::FAST_NACK_V1);
         }
@@ -1766,6 +1767,7 @@ impl M7SyntheticServer {
             initial_content,
             initial_config,
             initial_foveation,
+            initial_color_depth,
         ) = if let Some(ctrl) = &dynamic_ctrl {
             let _ = ctrl.take_pending_stream_start();
             // Only a headset that can unwarp gets warped frames.
@@ -1774,6 +1776,7 @@ impl M7SyntheticServer {
                 session.receiver.negotiated_features(),
                 CapabilityFlags::FOVEATED_ENCODING_V1,
             ));
+            ctrl.set_session_ten_bit_caps(version, session.receiver.negotiated_features());
             let active = ctrl.active_config();
             let content = if desktop_session {
                 active.content
@@ -1784,12 +1787,14 @@ impl M7SyntheticServer {
                 .protocol_configuration()
                 .map_err(|_| ServerError::InvalidConfiguration("dynamic initial configuration"))?;
             let foveation = active.foveation;
+            let color_depth = active.color_depth;
             (
                 active.stream_id,
                 active.config_revision,
                 content,
                 config,
                 foveation,
+                color_depth,
             )
         } else {
             (
@@ -1798,6 +1803,7 @@ impl M7SyntheticServer {
                 snail_protocol::StreamContent::Immersive,
                 self.config.source.configuration(),
                 None,
+                snail_protocol::ColorDepth::Bit8,
             )
         };
         let mut active_codec = initial_config.codec;
@@ -1833,6 +1839,7 @@ impl M7SyntheticServer {
                     configuration: initial_config,
                     content: initial_content,
                     foveation: initial_foveation,
+                    color_depth: initial_color_depth,
                 }),
             },
             self.config.handshake_timeout,
@@ -2073,6 +2080,7 @@ impl M7SyntheticServer {
                                     configuration: proto,
                                     content: pending_cfg.content,
                                     foveation: pending_cfg.foveation,
+                                    color_depth: pending_cfg.color_depth,
                                 }),
                             },
                             self.config.handshake_timeout,

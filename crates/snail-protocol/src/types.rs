@@ -274,6 +274,12 @@ impl CapabilityFlags {
     /// The headset sets it only when its runtime supports
     /// `XR_FB_body_tracking` and `XR_META_body_tracking_full_body`.
     pub const META_BODY_V1: Self = Self(1 << 26);
+    /// Endpoint can encode (server) or hardware-decode (headset) 10-bit HEVC
+    /// Main10 (`v0.25`).
+    pub const COLOR_DEPTH_10BIT_HEVC_V1: Self = Self(1 << 27);
+    /// Endpoint can encode (server) or hardware-decode (headset) 10-bit AV1
+    /// Main (`v0.25`).
+    pub const COLOR_DEPTH_10BIT_AV1_V1: Self = Self(1 << 28);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
@@ -319,6 +325,49 @@ impl EndpointCapabilities {
     /// state remain responsibilities of the session coordinator.
     pub const fn supports(self, configuration: StreamProtocolConfiguration) -> bool {
         self.codecs.contains(configuration.codec) && self.limits.supports(configuration.stream)
+    }
+}
+
+/// Coded luma/chroma bit depth of a video stream (`v0.25`).
+///
+/// Sessions below `v0.25` always carry 8-bit (`Bit8`). `Bit10` is only valid
+/// with HEVC Main10 or AV1 Main 10-bit (never H.264/AVC).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum ColorDepth {
+    /// Standard 8-bit 4:2:0 (`NV12`).
+    #[default]
+    Bit8 = 8,
+    /// 10-bit 4:2:0 (`P010` / HEVC Main10 / AV1 10-bit).
+    Bit10 = 10,
+}
+
+impl ColorDepth {
+    /// Decodes a wire color-depth value (`8` or `10`).
+    pub const fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            8 => Some(Self::Bit8),
+            10 => Some(Self::Bit10),
+            _ => None,
+        }
+    }
+
+    /// Returns the bit depth per component (`8` or `10`).
+    pub const fn bits(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns whether this stream uses 10-bit coding.
+    pub const fn is_ten_bit(self) -> bool {
+        matches!(self, Self::Bit10)
+    }
+
+    /// Returns whether `codec` supports this color depth on the wire.
+    pub const fn valid_for_codec(self, codec: CodecId) -> bool {
+        match self {
+            Self::Bit8 => true,
+            Self::Bit10 => codec.get() == CodecId::HEVC.get() || codec.get() == CodecId::AV1.get(),
+        }
     }
 }
 

@@ -100,13 +100,14 @@ pub use tracking::{
     MAX_PROPORTION_MM, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES,
 };
 pub use types::{
-    CapabilityFlags, CodecId, CodecSet, ControllerState, DisconnectReason, EndpointCapabilities,
-    FrameFlags, FrameMetadata, KeyframeReason, PoseFlags, ProtocolVersion, Sequence, StreamId,
-    StreamProtocolConfiguration, StreamStopReason, TrackedPose, ViewLayout,
+    CapabilityFlags, CodecId, CodecSet, ColorDepth, ControllerState, DisconnectReason,
+    EndpointCapabilities, FrameFlags, FrameMetadata, KeyframeReason, PoseFlags, ProtocolVersion,
+    Sequence, StreamId, StreamProtocolConfiguration, StreamStopReason, TrackedPose, ViewLayout,
 };
 pub use version::{
     accepts_negotiated_version, capability_negotiated, current_version, interleaved_fec_negotiated,
     message_permitted, negotiate_version, negotiate_version_within, next_older_proposal,
+    ten_bit_negotiated_for_codec,
 };
 pub use wire::FAST_NACK_MINOR;
 pub use wire::WIRED_TCP_MINOR;
@@ -125,7 +126,7 @@ pub use wire::{
 pub use wire::{BODY_COMMAND_LEN, BODY_MINOR, BODY_STATUS_LEN};
 pub use wire::{
     BODY_JOINTS_HEADER_LEN, BODY_JOINTS_LEN, BODY_JOINT_WIRE_LEN, BODY_SKELETON_LEN,
-    META_BODY_MINOR, PERF_TELEMETRY_MINOR,
+    META_BODY_MINOR, PERF_TELEMETRY_MINOR, TEN_BIT_MINOR,
 };
 pub use wire::{
     BODY_PROPORTIONS_HEADER_LEN, FOVEATION_MINOR, HAND_JOINT_COUNT, HAND_STATE_WIRE_LEN,

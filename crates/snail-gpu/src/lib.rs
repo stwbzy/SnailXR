@@ -21,18 +21,23 @@ pub mod spectator;
 pub mod vaapi_encoder;
 
 pub use dmabuf::{
-    import_dmabuf_image, supports_zero_copy_codec, CompositedEncodeTimings, CompositorRenderParams,
-    DesktopCompose, DesktopCursor, DynamicSbsNv12Pipeline, EncodeBackendKind, ExportedDmaBufRgba,
-    ExternalDmaBufPlaneDesc, ImportedDmaBufImage, NvencNv12Target, OverlayRenderQuad,
-    VaapiNv12Target, ZeroCopyVaapiSession, ZeroCopyVideoSession,
+    import_dmabuf_image, supports_zero_copy_codec, supports_zero_copy_codec_with_format,
+    CompositedEncodeTimings, CompositorRenderParams, DesktopCompose, DesktopCursor,
+    DynamicSbsNv12Pipeline, EncodeBackendKind, ExportedDmaBufRgba, ExternalDmaBufPlaneDesc,
+    ImportedDmaBufImage, NvencNv12Target, OverlayRenderQuad, VaapiNv12Target, ZeroCopyVaapiSession,
+    ZeroCopyVideoSession,
 };
-pub use nvenc_encoder::{supports_any_nvenc_codec, supports_nvenc_codec, NvencCudaEncoder};
+pub use nvenc_encoder::{
+    normalize_nvenc_av1_au, supports_any_nvenc_codec, supports_any_nvenc_codec_with_format,
+    supports_nvenc_codec, supports_nvenc_codec_with_format, NvencCudaEncoder,
+};
 pub use sampling::{
     luma_edge_contrast_score, I420Frame, I420Geometry, I420Resampler, ResampleQuality,
     SamplingError, SamplingStats,
 };
 pub use vaapi_encoder::{
-    supports_vaapi_codec, VaapiCodec, VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning,
+    supports_vaapi_codec, supports_vaapi_codec_with_format, PixelFormat, VaapiCodec,
+    VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning,
 };
 
 mod staging;

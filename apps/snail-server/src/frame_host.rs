@@ -15,7 +15,8 @@ use snail_core::{
 };
 use snail_gpu::{
     CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, ImportedDmaBufImage,
-    OverlayRenderQuad, ResampleQuality, SamplingStats, VaapiCodec, ZeroCopyVideoSession,
+    OverlayRenderQuad, PixelFormat, ResampleQuality, SamplingStats, VaapiCodec,
+    ZeroCopyVideoSession,
 };
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn, JitterMode,
@@ -26,8 +27,9 @@ use snail_local_ipc::{
     OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 use snail_protocol::{
-    CodecId, CodecSet, FrameFlags, FrameMetadata, Sequence, StreamContent, StreamId,
-    StreamProtocolConfiguration, StreamReady, StreamStart, VideoFeedback, ViewLayout,
+    ten_bit_negotiated_for_codec, CapabilityFlags, CodecId, CodecSet, ColorDepth, FrameFlags,
+    FrameMetadata, ProtocolVersion, Sequence, StreamContent, StreamId, StreamProtocolConfiguration,
+    StreamReady, StreamStart, VideoFeedback, ViewLayout,
 };
 use snail_runtime::{
     DynamicRenderTargetSink, NoopRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback,
@@ -296,6 +298,9 @@ pub struct DynamicStreamConfig {
     /// Foveated encoding of this revision (`v0.20`, setting 44); `None` is a
     /// linear image and the only value for desktop content.
     pub foveation: Option<FoveationParams>,
+    /// Coded color bit depth of this revision (`v0.25`, opt-in via `SNAILXR_10BIT=1`).
+    /// Never `Bit10` for AVC/H.264.
+    pub color_depth: ColorDepth,
 }
 
 impl DynamicStreamConfig {
@@ -377,6 +382,12 @@ struct ControllerState {
     /// The connected headset negotiated `FOVEATED_ENCODING_V1`.
     foveation_peer: bool,
     supported_codecs: CodecSet,
+    /// Hardware codecs that support 10-bit P010 zero-copy encoding on this GPU.
+    hardware_10bit_codecs: CodecSet,
+    /// Opt-in 10-bit request (`SNAILXR_10BIT=1`).
+    ten_bit_requested: bool,
+    /// Codecs for which the active session negotiated 10-bit decode (`v0.25`).
+    session_ten_bit_codecs: CodecSet,
     headset_codecs: Option<CodecSet>,
     codec_preference: CodecPreference,
     render_override: RenderTargetOverride,
@@ -405,6 +416,40 @@ impl ControllerState {
         }
         let optics = self.headset_optics.map(|(_, o)| o).unwrap_or_default();
         FoveationParams::from_optics(self.foveation_preset, &optics)
+    }
+
+    /// Resolves the coded color depth for `codec`: 10-bit only when explicitly
+    /// requested (`SNAILXR_10BIT=1`), allowed by `codec` (HEVC/AV1, never AVC),
+    /// supported by the PC GPU encoder, and negotiated with the connected headset.
+    fn color_depth_for(&self, codec: CodecId) -> ColorDepth {
+        if self.ten_bit_requested
+            && ColorDepth::Bit10.valid_for_codec(codec)
+            && self.hardware_10bit_codecs.contains(codec)
+            && self.session_ten_bit_codecs.contains(codec)
+        {
+            ColorDepth::Bit10
+        } else {
+            ColorDepth::Bit8
+        }
+    }
+}
+
+/// Reads whether the optional 10-bit pipeline is requested via `SNAILXR_10BIT`.
+pub fn ten_bit_requested_from_env() -> bool {
+    parse_ten_bit_env(std::env::var("SNAILXR_10BIT").ok().as_deref())
+}
+
+fn parse_ten_bit_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on" | "10" | "p010")
+    )
+}
+
+const fn pixel_format_for_depth(depth: ColorDepth) -> PixelFormat {
+    match depth {
+        ColorDepth::Bit8 => PixelFormat::Nv12,
+        ColorDepth::Bit10 => PixelFormat::P010,
     }
 }
 
@@ -510,6 +555,7 @@ impl DynamicStreamController {
             codec,
             content: StreamContent::Immersive,
             foveation: None,
+            color_depth: ColorDepth::Bit8,
         };
         let _ = active.protocol_configuration()?;
         Ok(Arc::new(Self {
@@ -524,6 +570,9 @@ impl DynamicStreamController {
                 foveation_preset: FoveationPreset::Off,
                 foveation_peer: false,
                 supported_codecs,
+                hardware_10bit_codecs: CodecSet::EMPTY,
+                ten_bit_requested: false,
+                session_ten_bit_codecs: CodecSet::EMPTY,
                 headset_codecs: None,
                 codec_preference: CodecPreference::Auto,
                 render_override: RenderTargetOverride {
@@ -785,6 +834,95 @@ impl DynamicStreamController {
         }
     }
 
+    /// Records which hardware codecs support P010 10-bit zero-copy encoding.
+    pub fn set_hardware_10bit_codecs(&self, codecs: CodecSet) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        let mut sanitized = CodecSet::EMPTY;
+        if codecs.contains(CodecId::HEVC) {
+            sanitized = sanitized.with(CodecId::HEVC);
+        }
+        if codecs.contains(CodecId::AV1) {
+            sanitized = sanitized.with(CodecId::AV1);
+        }
+        guard.hardware_10bit_codecs = sanitized;
+        guard.active.color_depth = guard.color_depth_for(guard.active.codec);
+    }
+
+    /// Enables or disables the opt-in 10-bit pipeline (`SNAILXR_10BIT=1`).
+    pub fn set_ten_bit_requested(&self, requested: bool) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        guard.ten_bit_requested = requested;
+        guard.active.color_depth = guard.color_depth_for(guard.active.codec);
+    }
+
+    /// Capability bits to advertise in `ServerHello` for 10-bit hardware codecs.
+    pub fn advertised_ten_bit_features(&self) -> CapabilityFlags {
+        let guard = self.inner.lock().expect("controller lock");
+        let mut flags = CapabilityFlags::NONE;
+        if guard.hardware_10bit_codecs.contains(CodecId::HEVC) {
+            flags = flags.union(CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1);
+        }
+        if guard.hardware_10bit_codecs.contains(CodecId::AV1) {
+            flags = flags.union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1);
+        }
+        flags
+    }
+
+    /// Records the negotiated 10-bit capabilities for the connected headset.
+    pub fn set_session_ten_bit_caps(
+        &self,
+        version: ProtocolVersion,
+        negotiated_features: CapabilityFlags,
+    ) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        let mut codecs = CodecSet::EMPTY;
+        if ten_bit_negotiated_for_codec(version, negotiated_features, CodecId::HEVC) {
+            codecs = codecs.with(CodecId::HEVC);
+        }
+        if ten_bit_negotiated_for_codec(version, negotiated_features, CodecId::AV1) {
+            codecs = codecs.with(CodecId::AV1);
+        }
+        guard.session_ten_bit_codecs = codecs;
+        let depth = guard.color_depth_for(guard.active.codec);
+        guard.active.color_depth = depth;
+        let revision = guard.active.config_revision;
+        if let Some(pending) = &mut guard.pending_start {
+            if pending.config_revision == revision {
+                pending.color_depth = depth;
+            }
+        }
+        if let Some((unsent, _)) = &mut guard.unsent_start {
+            if unsent.config_revision == revision {
+                unsent.color_depth = depth;
+            }
+        }
+    }
+
+    /// Returns the resolved color depth for `codec` under current policy and caps.
+    pub fn color_depth_for(&self, codec: CodecId) -> ColorDepth {
+        self.inner
+            .lock()
+            .expect("controller lock")
+            .color_depth_for(codec)
+    }
+
+    /// Disables 10-bit for `codec` after a runtime P010 encoder failure so the
+    /// session cleanly falls back to 8-bit NV12 without retrying broken P010.
+    pub fn force_eight_bit_fallback(&self, codec: CodecId) {
+        let mut guard = self.inner.lock().expect("controller lock");
+        let mut remaining = CodecSet::EMPTY;
+        if codec != CodecId::HEVC && guard.hardware_10bit_codecs.contains(CodecId::HEVC) {
+            remaining = remaining.with(CodecId::HEVC);
+        }
+        if codec != CodecId::AV1 && guard.hardware_10bit_codecs.contains(CodecId::AV1) {
+            remaining = remaining.with(CodecId::AV1);
+        }
+        guard.hardware_10bit_codecs = remaining;
+        if guard.active.codec == codec {
+            guard.active.color_depth = ColorDepth::Bit8;
+        }
+    }
+
     /// Stores setting 44. Returns whether the active revision has to be
     /// replaced for the change to reach the headset.
     pub fn set_foveation_preset(&self, preset: FoveationPreset) {
@@ -944,6 +1082,7 @@ impl DynamicStreamController {
             codec,
             content,
             foveation: guard.foveation_for(content),
+            color_depth: guard.color_depth_for(codec),
         };
         let proto = cfg.protocol_configuration()?;
         guard.next_stream_id_raw = guard.next_stream_id_raw.saturating_add(1);
@@ -975,6 +1114,7 @@ impl DynamicStreamController {
             configuration: proto,
             content,
             foveation: cfg.foveation,
+            color_depth: cfg.color_depth,
         };
         let mut feedback = cfg.to_feedback(0, 0);
         feedback.pace_divisor = self.paced_at(cfg.refresh_millihz);
@@ -2750,9 +2890,12 @@ fn run_frame_host_worker(
         if !controller.has_pending_reconfigure() {
             let desired_cfg = controller.active_config();
             if let Ok(target_codec) = vaapi_codec_for(desired_cfg.codec) {
+                let desired_fmt = pixel_format_for_depth(desired_cfg.color_depth);
                 let codec_changed = target_codec != session.codec();
+                let fmt_changed = desired_fmt != session.pixel_format();
                 let refresh_changed = desired_cfg.refresh_millihz != synced_refresh_millihz;
                 if !codec_changed
+                    && !fmt_changed
                     && !refresh_changed
                     && desired_cfg.bitrate_bps != session.bitrate_bps()
                 {
@@ -2767,16 +2910,35 @@ fn run_frame_host_worker(
                         }
                     }
                 }
-                if codec_changed || refresh_changed {
+                if codec_changed || fmt_changed || refresh_changed {
                     let sbs_w = desired_cfg.eye_width.saturating_mul(2);
                     let fps = desired_cfg.fps_num();
-                    if let Err(err) = session.reconfigure_with_codec(
+                    let reconf_res = match session.reconfigure_with_codec_and_format(
                         target_codec,
+                        desired_fmt,
                         sbs_w,
                         desired_cfg.eye_height,
                         fps,
                         desired_cfg.bitrate_bps,
                     ) {
+                        Ok(()) => Ok(()),
+                        Err(err) if desired_fmt == PixelFormat::P010 => {
+                            eprintln!(
+                                "snail-server: 10-bit P010 sync failed ({err}); falling back to 8-bit NV12"
+                            );
+                            controller.force_eight_bit_fallback(desired_cfg.codec);
+                            session.reconfigure_with_codec_and_format(
+                                target_codec,
+                                PixelFormat::Nv12,
+                                sbs_w,
+                                desired_cfg.eye_height,
+                                fps,
+                                desired_cfg.bitrate_bps,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = reconf_res {
                         eprintln!("snail-server: encoder codec/refresh sync failed: {err}");
                     } else {
                         synced_refresh_millihz = desired_cfg.refresh_millihz;
@@ -4190,6 +4352,8 @@ fn apply_reconfigure(
     let effective_refresh = controller.effective_refresh_millihz(refresh_millihz);
     let fps = (effective_refresh / 1_000).max(30);
     let target_codec = vaapi_codec_for(codec)?;
+    let desired_depth = controller.color_depth_for(codec);
+    let desired_fmt = pixel_format_for_depth(desired_depth);
     // Validate wire configuration before touching the GPU encoder.
     let _ = DynamicStreamConfig {
         stream_id: StreamId::new(1).ok_or_else(|| "invalid StreamId".to_string())?,
@@ -4201,10 +4365,35 @@ fn apply_reconfigure(
         codec,
         content,
         foveation: None,
+        color_depth: desired_depth,
     }
     .protocol_configuration()?;
     let effective_bitrate = controller.clamp_bitrate_bps(bitrate_bps);
-    session.reconfigure_with_codec(target_codec, sbs_w, eye_height, fps, effective_bitrate)?;
+    if let Err(err) = session.reconfigure_with_codec_and_format(
+        target_codec,
+        desired_fmt,
+        sbs_w,
+        eye_height,
+        fps,
+        effective_bitrate,
+    ) {
+        if desired_fmt == PixelFormat::P010 {
+            eprintln!(
+                "snail-server: 10-bit P010 reconfigure failed ({err}); falling back to 8-bit NV12"
+            );
+            controller.force_eight_bit_fallback(codec);
+            session.reconfigure_with_codec_and_format(
+                target_codec,
+                PixelFormat::Nv12,
+                sbs_w,
+                eye_height,
+                fps,
+                effective_bitrate,
+            )?;
+        } else {
+            return Err(err);
+        }
+    }
     eprintln!(
         "snail-server: encoder {:?} reconfigured {}x{}@{}fps bitrate={}Mbps (profile={})",
         session.codec(),
@@ -6034,5 +6223,76 @@ mod tests {
             effective_jitter_mode(JitterMode::Off, ResampleQuality::Hsaa, 320, 358, 1600, 1792,),
             JitterMode::Off
         );
+    }
+
+    #[test]
+    fn ten_bit_policy_gates_hevc_and_av1_never_avc_and_supports_fallback() {
+        assert!(!parse_ten_bit_env(None));
+        assert!(!parse_ten_bit_env(Some("0")));
+        assert!(!parse_ten_bit_env(Some("false")));
+        assert!(parse_ten_bit_env(Some("1")));
+        assert!(parse_ten_bit_env(Some("true")));
+        assert!(parse_ten_bit_env(Some("P010")));
+
+        let codecs = CodecSet::EMPTY
+            .with(CodecId::AVC)
+            .with(CodecId::HEVC)
+            .with(CodecId::AV1);
+        let ctrl = DynamicStreamController::new_with_codec(
+            SessionId::new(1),
+            1600,
+            1792,
+            90_000,
+            100_000_000,
+            CodecId::HEVC,
+            codecs,
+        )
+        .unwrap();
+        // Hardware claims all three, but AVC is always sanitized out.
+        ctrl.set_hardware_10bit_codecs(codecs);
+        assert_eq!(
+            ctrl.advertised_ten_bit_features(),
+            CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1
+                .union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1)
+        );
+        // Peer negotiates v0.25 10-bit for HEVC + AV1.
+        let v25 = ProtocolVersion::new(
+            snail_protocol::PROTOCOL_MAJOR,
+            snail_protocol::TEN_BIT_MINOR,
+        );
+        ctrl.set_session_ten_bit_caps(
+            v25,
+            CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1
+                .union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1),
+        );
+        // Default (SNAILXR_10BIT unset): stays 8-bit.
+        assert_eq!(ctrl.color_depth_for(CodecId::HEVC), ColorDepth::Bit8);
+        assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit8);
+        assert_eq!(ctrl.color_depth_for(CodecId::AVC), ColorDepth::Bit8);
+
+        // Opt-in enabled: HEVC and AV1 promote to 10-bit; AVC stays 8-bit.
+        ctrl.set_ten_bit_requested(true);
+        assert_eq!(ctrl.color_depth_for(CodecId::HEVC), ColorDepth::Bit10);
+        assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit10);
+        assert_eq!(ctrl.color_depth_for(CodecId::AVC), ColorDepth::Bit8);
+        assert_eq!(ctrl.active_config().color_depth, ColorDepth::Bit10);
+
+        // Runtime fallback disables only the failing codec.
+        ctrl.force_eight_bit_fallback(CodecId::HEVC);
+        assert_eq!(ctrl.color_depth_for(CodecId::HEVC), ColorDepth::Bit8);
+        assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit10);
+        assert_eq!(ctrl.active_config().color_depth, ColorDepth::Bit8);
+
+        // Older v0.24 peers never negotiate 10-bit even if bits were set.
+        let v24 = ProtocolVersion::new(
+            snail_protocol::PROTOCOL_MAJOR,
+            snail_protocol::PERF_TELEMETRY_MINOR,
+        );
+        ctrl.set_session_ten_bit_caps(
+            v24,
+            CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1
+                .union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1),
+        );
+        assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit8);
     }
 }

@@ -71,8 +71,9 @@ pub use discovery::{
 pub use events::{Event, Events, EventsSocketGuard, StreamStatus, EVENTS_SOCKET_NAME};
 pub use fec_policy::FecPolicy;
 pub use frame_host::{
-    DesktopHostConfig, DynamicStreamConfig, DynamicStreamController, FrameHostConfig,
-    FrameHostReport, FrameIpcHostService, HsaaRecordAction, JitterAction, SswRecordAction,
+    ten_bit_requested_from_env, DesktopHostConfig, DynamicStreamConfig, DynamicStreamController,
+    FrameHostConfig, FrameHostReport, FrameIpcHostService, HsaaRecordAction, JitterAction,
+    SswRecordAction,
 };
 pub use frame_rates::FrameRates;
 pub use hsaa_record::{
@@ -104,8 +105,8 @@ pub use server::{
 };
 pub use snail_gpu::{
     luma_edge_contrast_score, supports_any_nvenc_codec, supports_vaapi_codec,
-    supports_zero_copy_codec, I420Frame, I420Geometry, I420Resampler, ResampleQuality,
-    SamplingStats, VaapiCodec,
+    supports_zero_copy_codec, supports_zero_copy_codec_with_format, I420Frame, I420Geometry,
+    I420Resampler, PixelFormat, ResampleQuality, SamplingStats, VaapiCodec,
 };
 pub use snail_telemetry::{DrsTelemetrySnapshot, E2eLatencySnapshot, LatencySummary};
 pub use ssw_record::{

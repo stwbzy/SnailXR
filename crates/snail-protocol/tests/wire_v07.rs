@@ -193,6 +193,7 @@ fn stream_start(content: StreamContent) -> StreamStart {
         },
         content,
         foveation: None,
+        color_depth: snail_protocol::ColorDepth::Bit8,
     }
 }
 

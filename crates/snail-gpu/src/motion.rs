@@ -31,6 +31,7 @@ use crate::hsaa::HsaaMotionSeed;
 
 const MOTION_SPV: &[u8] = include_bytes!("../assets/ssw_motion.spv");
 const HALVE_SPV: &[u8] = include_bytes!("../assets/ssw_halve.spv");
+const HALVE_R16_SPV: &[u8] = include_bytes!("../assets/ssw_halve_r16.spv");
 
 const MODE_PREWARP: u32 = 0;
 const MODE_DOWNSAMPLE: u32 = 1;
@@ -494,6 +495,7 @@ pub struct GpuMotionEstimator {
     halve_set_layout: vk::DescriptorSetLayout,
     halve_pipeline_layout: vk::PipelineLayout,
     halve_pipeline: vk::Pipeline,
+    halve_r16_pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     halve_set: vk::DescriptorSet,
@@ -557,6 +559,7 @@ impl GpuMotionEstimator {
             halve_set_layout: vk::DescriptorSetLayout::null(),
             halve_pipeline_layout: vk::PipelineLayout::null(),
             halve_pipeline: vk::Pipeline::null(),
+            halve_r16_pipeline: vk::Pipeline::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
             halve_set: vk::DescriptorSet::null(),
@@ -654,6 +657,8 @@ impl GpuMotionEstimator {
             )?;
             self.pipeline = compute_pipeline(&gpu, MOTION_SPV, self.pipeline_layout)?;
             self.halve_pipeline = compute_pipeline(&gpu, HALVE_SPV, self.halve_pipeline_layout)?;
+            self.halve_r16_pipeline =
+                compute_pipeline(&gpu, HALVE_R16_SPV, self.halve_pipeline_layout)?;
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -818,18 +823,21 @@ impl GpuMotionEstimator {
         luma: &ImportedDmaBufImage,
         orientation: Quat,
     ) -> Result<(), GpuError> {
-        Self::check_r8(luma)?;
-        self.push_sbs_view(luma.view, luma.width, luma.height, orientation)
+        let is_r16 = Self::check_luma_format(luma)?;
+        self.push_sbs_view_format(luma.view, luma.width, luma.height, is_r16, orientation)
     }
 
-    fn check_r8(luma: &ImportedDmaBufImage) -> Result<(), GpuError> {
-        if luma.format == vk::Format::R8_UNORM {
-            Ok(())
-        } else {
-            Err(GpuError::Invalid("SSW estimator: SBS luma must be R8"))
+    fn check_luma_format(luma: &ImportedDmaBufImage) -> Result<bool, GpuError> {
+        match luma.format {
+            vk::Format::R8_UNORM => Ok(false),
+            vk::Format::R16_UNORM => Ok(true),
+            _ => Err(GpuError::Invalid(
+                "SSW estimator: SBS luma must be R8 or R16",
+            )),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push_sbs_view(
         &mut self,
         view: vk::ImageView,
@@ -837,8 +845,19 @@ impl GpuMotionEstimator {
         height: u32,
         orientation: Quat,
     ) -> Result<(), GpuError> {
+        self.push_sbs_view_format(view, width, height, false, orientation)
+    }
+
+    fn push_sbs_view_format(
+        &mut self,
+        view: vk::ImageView,
+        width: u32,
+        height: u32,
+        is_r16: bool,
+        orientation: Quat,
+    ) -> Result<(), GpuError> {
         self.wait_pending()?;
-        let halve = self.prepare_halve(view, width, height)?;
+        let halve = self.prepare_halve(view, width, height, is_r16)?;
         let dev = &self.gpu.0.device;
         self.submit(|cmd| {
             // SAFETY: recording into this estimator's command buffer.
@@ -872,11 +891,12 @@ impl GpuMotionEstimator {
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<bool, GpuError> {
-        Self::check_r8(luma)?;
-        self.submit_sbs_view_seeded(
+        let is_r16 = Self::check_luma_format(luma)?;
+        self.submit_sbs_view_seeded_format(
             luma.view,
             luma.width,
             luma.height,
+            is_r16,
             orientation,
             temporal,
             hsaa_seed,
@@ -895,6 +915,7 @@ impl GpuMotionEstimator {
         self.submit_sbs_view_seeded(view, width, height, orientation, temporal, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_sbs_view_seeded(
         &mut self,
         view: vk::ImageView,
@@ -904,8 +925,30 @@ impl GpuMotionEstimator {
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<bool, GpuError> {
+        self.submit_sbs_view_seeded_format(
+            view,
+            width,
+            height,
+            false,
+            orientation,
+            temporal,
+            hsaa_seed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_sbs_view_seeded_format(
+        &mut self,
+        view: vk::ImageView,
+        width: u32,
+        height: u32,
+        is_r16: bool,
+        orientation: Quat,
+        temporal: Option<&MotionField>,
+        hsaa_seed: Option<HsaaMotionSeed>,
+    ) -> Result<bool, GpuError> {
         self.wait_pending()?;
-        let halve = self.prepare_halve(view, width, height)?;
+        let halve = self.prepare_halve(view, width, height, is_r16)?;
         let started = Instant::now();
         self.advance(halve.slot, orientation);
         let estimate = match self.prepare_estimate(temporal, hsaa_seed) {
@@ -962,6 +1005,7 @@ impl GpuMotionEstimator {
         view: vk::ImageView,
         width: u32,
         height: u32,
+        is_r16: bool,
     ) -> Result<HalveRecord, GpuError> {
         let l = &self.layout;
         if l.eyes != 2 || width / 4 != l.lw[0] || height / 2 != l.lh[0] {
@@ -981,6 +1025,7 @@ impl GpuMotionEstimator {
                 l.raw[1][slot],
             ],
             groups: [l.lw[0].div_ceil(8), l.lh[0].div_ceil(8), 2],
+            is_r16,
         };
         let image_info = [vk::DescriptorImageInfo::default()
             .image_view(view)
@@ -1004,11 +1049,16 @@ impl GpuMotionEstimator {
     /// `cmd` must be this estimator's command buffer, recording.
     unsafe fn record_halve(&self, dev: &ash::Device, cmd: vk::CommandBuffer, halve: &HalveRecord) {
         let layout = self.halve_pipeline_layout;
+        let pipeline = if halve.is_r16 {
+            self.halve_r16_pipeline
+        } else {
+            self.halve_pipeline
+        };
         // SAFETY: guaranteed by the caller.
         unsafe {
             // The luma was written by the compositor's compute shader.
             memory_barrier(dev, cmd);
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.halve_pipeline);
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             dev.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1469,6 +1519,7 @@ struct HalveRecord {
     slot: usize,
     push: [u32; 6],
     groups: [u32; 3],
+    is_r16: bool,
 }
 
 /// HSAA motion grid metadata needed to seed SSW on GPU.
@@ -1604,6 +1655,7 @@ impl Drop for GpuMotionEstimator {
             dev.destroy_descriptor_pool(self.pool, None);
             dev.destroy_pipeline(self.pipeline, None);
             dev.destroy_pipeline(self.halve_pipeline, None);
+            dev.destroy_pipeline(self.halve_r16_pipeline, None);
             dev.destroy_pipeline_layout(self.pipeline_layout, None);
             dev.destroy_pipeline_layout(self.halve_pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);

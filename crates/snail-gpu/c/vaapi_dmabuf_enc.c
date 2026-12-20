@@ -36,6 +36,7 @@ struct SnailVaEnc {
     int drm_fd;
     VADisplay dpy;
     int codec;
+    int pixfmt;
     VAProfile profile;
     VAEntrypoint entrypoint;
     uint32_t rc_mode;
@@ -390,19 +391,20 @@ static size_t build_h264_slice_bits(
     return pos;
 }
 
-/* ---------------- HEVC (Main Profile) Annex-B headers ---------------- */
+/* ---------------- HEVC (Main / Main 10 Profile) Annex-B headers ---------------- */
 
-static void write_hevc_ptl(BitWriter *bw) {
-    bw_put_bits(bw, 0, 2);          /* general_profile_space */
-    bw_put_bit(bw, 0);              /* general_tier_flag */
-    bw_put_bits(bw, 1, 5);          /* general_profile_idc = 1 (Main) */
-    bw_put_bits(bw, 0x40000000u, 32); /* general_profile_compatibility_flag[1] */
-    bw_put_bits(bw, 0xB0000000u, 32); /* progressive=1, interlaced=0, non_packed=1, frame_only=1 */
-    bw_put_bits(bw, 0, 16);         /* remaining constraint bits */
-    bw_put_bits(bw, 153, 8);        /* general_level_idc = 5.1 * 30 */
+static void write_hevc_ptl(BitWriter *bw, int is_10bit) {
+    bw_put_bits(bw, 0, 2);                      /* general_profile_space */
+    bw_put_bit(bw, 0);                          /* general_tier_flag */
+    bw_put_bits(bw, is_10bit ? 2u : 1u, 5);     /* general_profile_idc: 2=Main10, 1=Main */
+    /* general_profile_compatibility_flag[profile_idc] */
+    bw_put_bits(bw, is_10bit ? 0x20000000u : 0x40000000u, 32);
+    bw_put_bits(bw, 0xB0000000u, 32);           /* progressive=1, interlaced=0, non_packed=1, frame_only=1 */
+    bw_put_bits(bw, 0, 16);                     /* remaining constraint bits */
+    bw_put_bits(bw, 153, 8);                    /* general_level_idc = 5.1 * 30 */
 }
 
-static size_t build_hevc_vps(uint8_t *out, size_t cap) {
+static size_t build_hevc_vps(const SnailVaEnc *enc, uint8_t *out, size_t cap) {
     BitWriter bw;
     bw_init(&bw);
     bw_put_bits(&bw, 0, 4);      /* vps_video_parameter_set_id */
@@ -412,7 +414,7 @@ static size_t build_hevc_vps(uint8_t *out, size_t cap) {
     bw_put_bits(&bw, 0, 3);      /* vps_max_sub_layers_minus1 */
     bw_put_bit(&bw, 1);          /* vps_temporal_id_nesting_flag */
     bw_put_bits(&bw, 0xFFFFu, 16);
-    write_hevc_ptl(&bw);
+    write_hevc_ptl(&bw, enc->pixfmt == SNAIL_VA_PIXFMT_P010);
     bw_put_bit(&bw, 0);          /* vps_sub_layer_ordering_info_present_flag */
     bw_put_ue(&bw, 1);           /* vps_max_dec_pic_buffering_minus1 */
     bw_put_ue(&bw, 0);           /* vps_max_num_reorder_pics = 0 */
@@ -426,12 +428,13 @@ static size_t build_hevc_vps(uint8_t *out, size_t cap) {
 }
 
 static size_t build_hevc_sps_bt709(const SnailVaEnc *enc, uint8_t *out, size_t cap) {
+    int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
     BitWriter bw;
     bw_init(&bw);
     bw_put_bits(&bw, 0, 4); /* sps_video_parameter_set_id */
     bw_put_bits(&bw, 0, 3); /* sps_max_sub_layers_minus1 */
     bw_put_bit(&bw, 1);     /* sps_temporal_id_nesting_flag */
-    write_hevc_ptl(&bw);
+    write_hevc_ptl(&bw, is_10bit);
     bw_put_ue(&bw, 0);      /* sps_seq_parameter_set_id */
     bw_put_ue(&bw, 1);      /* chroma_format_idc = 4:2:0 */
     bw_put_ue(&bw, enc->aligned_w);
@@ -449,8 +452,8 @@ static size_t build_hevc_sps_bt709(const SnailVaEnc *enc, uint8_t *out, size_t c
         bw_put_bit(&bw, 0);
     }
 
-    bw_put_ue(&bw, 0); /* bit_depth_luma_minus8 */
-    bw_put_ue(&bw, 0); /* bit_depth_chroma_minus8 */
+    bw_put_ue(&bw, is_10bit ? 2u : 0u); /* bit_depth_luma_minus8 */
+    bw_put_ue(&bw, is_10bit ? 2u : 0u); /* bit_depth_chroma_minus8 */
     bw_put_ue(&bw, 4); /* log2_max_pic_order_cnt_lsb_minus4 -> MaxPicOrderCntLsb = 256 */
     bw_put_bit(&bw, 0); /* sps_sub_layer_ordering_info_present_flag */
     bw_put_ue(&bw, 1); /* sps_max_dec_pic_buffering_minus1 */
@@ -659,14 +662,23 @@ static void destroy_stream_resources(SnailVaEnc *enc) {
     }
 }
 
-static int select_profile_entrypoint_for_dpy(
+static int select_profile_entrypoint_for_dpy_fmt(
     VADisplay dpy,
     int codec,
+    int pixfmt,
     VAProfile *out_profile,
     VAEntrypoint *out_entrypoint,
     char *err_buf,
     size_t err_cap
 ) {
+    if (pixfmt != SNAIL_VA_PIXFMT_NV12 && pixfmt != SNAIL_VA_PIXFMT_P010) {
+        set_err(err_buf, err_cap, "unsupported VA-API pixel format");
+        return -1;
+    }
+    if (pixfmt == SNAIL_VA_PIXFMT_P010 && codec == SNAIL_VA_CODEC_H264) {
+        set_err(err_buf, err_cap, "10-bit P010 is not supported for H.264");
+        return -1;
+    }
     int num_profiles = vaMaxNumProfiles(dpy);
     int num_entrypoints = vaMaxNumEntrypoints(dpy);
     if (num_profiles <= 0 || num_entrypoints <= 0) {
@@ -698,6 +710,9 @@ static int select_profile_entrypoint_for_dpy(
     const VAProfile hevc_candidates[] = {
         VAProfileHEVCMain,
     };
+    const VAProfile hevc10_candidates[] = {
+        VAProfileHEVCMain10,
+    };
 #if SNAIL_HAVE_VA_AV1
     const VAProfile av1_candidates[] = {
         VAProfileAV1Profile0,
@@ -706,8 +721,13 @@ static int select_profile_entrypoint_for_dpy(
     const VAProfile *candidates = h264_candidates;
     size_t num_candidates = sizeof(h264_candidates) / sizeof(h264_candidates[0]);
     if (codec == SNAIL_VA_CODEC_HEVC) {
-        candidates = hevc_candidates;
-        num_candidates = sizeof(hevc_candidates) / sizeof(hevc_candidates[0]);
+        if (pixfmt == SNAIL_VA_PIXFMT_P010) {
+            candidates = hevc10_candidates;
+            num_candidates = sizeof(hevc10_candidates) / sizeof(hevc10_candidates[0]);
+        } else {
+            candidates = hevc_candidates;
+            num_candidates = sizeof(hevc_candidates) / sizeof(hevc_candidates[0]);
+        }
     } else if (codec == SNAIL_VA_CODEC_AV1) {
 #if SNAIL_HAVE_VA_AV1
         candidates = av1_candidates;
@@ -756,18 +776,26 @@ static int select_profile_entrypoint_for_dpy(
         set_err(
             err_buf,
             err_cap,
-            (codec == SNAIL_VA_CODEC_HEVC)  ? "no VA-API HEVC encode entrypoint available"
-            : (codec == SNAIL_VA_CODEC_AV1) ? "no VA-API AV1 encode entrypoint available"
-                                            : "no VA-API H.264 encode entrypoint available"
+            (codec == SNAIL_VA_CODEC_HEVC && pixfmt == SNAIL_VA_PIXFMT_P010)
+                ? "no VA-API HEVC Main10 encode entrypoint available"
+            : (codec == SNAIL_VA_CODEC_HEVC)  ? "no VA-API HEVC encode entrypoint available"
+            : (codec == SNAIL_VA_CODEC_AV1)   ? "no VA-API AV1 encode entrypoint available"
+                                              : "no VA-API H.264 encode entrypoint available"
         );
         return -1;
     }
     return 0;
 }
 
-int snail_va_enc_supports_codec(const char *render_node, int codec) {
-    if (!render_node || (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC &&
-                         codec != SNAIL_VA_CODEC_AV1)) {
+int snail_va_enc_supports_codec_fmt(const char *render_node, int codec, int pixfmt) {
+    if (!render_node
+        || (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC
+            && codec != SNAIL_VA_CODEC_AV1)
+        || (pixfmt != SNAIL_VA_PIXFMT_NV12 && pixfmt != SNAIL_VA_PIXFMT_P010))
+    {
+        return 0;
+    }
+    if (pixfmt == SNAIL_VA_PIXFMT_P010 && codec == SNAIL_VA_CODEC_H264) {
         return 0;
     }
 #if !SNAIL_HAVE_VA_AV1
@@ -784,16 +812,18 @@ int snail_va_enc_supports_codec(const char *render_node, int codec) {
     }
     int maj = 0, min = 0;
     int ok = 0;
+    uint32_t want_rt =
+        (pixfmt == SNAIL_VA_PIXFMT_P010) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
     if (vaInitialize(dpy, &maj, &min) == VA_STATUS_SUCCESS) {
         VAProfile prof = VAProfileNone;
         VAEntrypoint ep = VAEntrypointVLD;
-        if (select_profile_entrypoint_for_dpy(dpy, codec, &prof, &ep, NULL, 0) == 0) {
+        if (select_profile_entrypoint_for_dpy_fmt(dpy, codec, pixfmt, &prof, &ep, NULL, 0) == 0) {
             VAConfigAttrib query[2] = {
                 {.type = VAConfigAttribRTFormat},
                 {.type = VAConfigAttribEncPackedHeaders},
             };
             if (vaGetConfigAttributes(dpy, prof, ep, query, 2) == VA_STATUS_SUCCESS &&
-                (query[0].value & VA_RT_FORMAT_YUV420) != 0 &&
+                (query[0].value & want_rt) != 0 &&
                 (query[1].value & (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE)) ==
                     (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE)) {
                 ok = 1;
@@ -803,6 +833,10 @@ int snail_va_enc_supports_codec(const char *render_node, int codec) {
     vaTerminate(dpy);
     close(fd);
     return ok;
+}
+
+int snail_va_enc_supports_codec(const char *render_node, int codec) {
+    return snail_va_enc_supports_codec_fmt(render_node, codec, SNAIL_VA_PIXFMT_NV12);
 }
 
 #if SNAIL_HAVE_VA_AV1
@@ -999,10 +1033,16 @@ static int init_stream_resources(
     enc->aligned_h = (height + 15u) & ~15u;
     enc->fps_num = fps_num;
     enc->bitrate_bps = bitrate_bps;
+    int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
+    uint64_t bytes_mul = is_10bit ? 3ull : 3ull;
+    uint64_t bytes_div = is_10bit ? 1ull : 2ull;
     uint64_t min_coded64 =
-        ((uint64_t)enc->aligned_w * (uint64_t)enc->aligned_h * 3ull) / 2ull + 262144ull;
+        ((uint64_t)enc->aligned_w * (uint64_t)enc->aligned_h * bytes_mul) / bytes_div + 262144ull;
     uint32_t min_coded = (min_coded64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)min_coded64;
     enc->coded_buf_size = (min_coded > 1048576u) ? min_coded : 1048576u;
+
+    uint32_t rt_format = is_10bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    int fourcc = is_10bit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
 
     VAConfigAttrib query[5] = {
         {.type = VAConfigAttribRTFormat},
@@ -1017,8 +1057,12 @@ static int init_stream_resources(
         set_err(err_buf, err_cap, "vaGetConfigAttributes failed");
         return -1;
     }
-    if ((query[0].value & VA_RT_FORMAT_YUV420) == 0) {
-        set_err(err_buf, err_cap, "VA_RT_FORMAT_YUV420 unsupported");
+    if ((query[0].value & rt_format) == 0) {
+        set_err(
+            err_buf,
+            err_cap,
+            is_10bit ? "VA_RT_FORMAT_YUV420_10 unsupported" : "VA_RT_FORMAT_YUV420 unsupported"
+        );
         return -1;
     }
     if (bitrate_bps > 0 && enc->tuning.rate_control == SNAIL_VA_RC_CBR &&
@@ -1120,7 +1164,7 @@ static int init_stream_resources(
     }
 
     VAConfigAttrib cfg_attribs[3] = {
-        {.type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420},
+        {.type = VAConfigAttribRTFormat, .value = rt_format},
         {.type = VAConfigAttribRateControl, .value = enc->rc_mode},
         {.type = VAConfigAttribEncPackedHeaders, .value = enc->packed_hdr_mask},
     };
@@ -1135,9 +1179,9 @@ static int init_stream_resources(
     VASurfaceAttrib surf_attrib = {
         .type = VASurfaceAttribPixelFormat,
         .flags = VA_SURFACE_ATTRIB_SETTABLE,
-        .value = {.type = VAGenericValueTypeInteger, .value = {.i = VA_FOURCC_NV12}},
+        .value = {.type = VAGenericValueTypeInteger, .value = {.i = fourcc}},
     };
-    st = vaCreateSurfaces(enc->dpy, VA_RT_FORMAT_YUV420, enc->aligned_w, enc->aligned_h,
+    st = vaCreateSurfaces(enc->dpy, rt_format, enc->aligned_w, enc->aligned_h,
                           enc->input_surfaces, ring_len, &surf_attrib, 1);
     if (st != VA_STATUS_SUCCESS) {
         set_err(err_buf, err_cap, "vaCreateSurfaces (input ring) failed");
@@ -1154,7 +1198,7 @@ static int init_stream_resources(
         enc->use_8x8 = 0u;
     }
 
-    st = vaCreateSurfaces(enc->dpy, VA_RT_FORMAT_YUV420, enc->aligned_w, enc->aligned_h,
+    st = vaCreateSurfaces(enc->dpy, rt_format, enc->aligned_w, enc->aligned_h,
                           enc->recon_surfaces, 2, &surf_attrib, 1);
     if (st != VA_STATUS_SUCCESS) {
         set_err(err_buf, err_cap, "vaCreateSurfaces (recon) failed");
@@ -1193,9 +1237,10 @@ static int init_stream_resources(
     return 0;
 }
 
-int snail_va_enc_open_tuned(
+int snail_va_enc_open_tuned_fmt(
     const char *render_node,
     int codec,
+    int pixfmt,
     uint32_t width,
     uint32_t height,
     uint32_t fps_num,
@@ -1206,9 +1251,16 @@ int snail_va_enc_open_tuned(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!render_node || !out_enc ||
-        (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC && codec != SNAIL_VA_CODEC_AV1)) {
-        set_err(err_buf, err_cap, "invalid arguments to snail_va_enc_open_tuned");
+    if (!render_node || !out_enc
+        || (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC
+            && codec != SNAIL_VA_CODEC_AV1)
+        || (pixfmt != SNAIL_VA_PIXFMT_NV12 && pixfmt != SNAIL_VA_PIXFMT_P010))
+    {
+        set_err(err_buf, err_cap, "invalid arguments to snail_va_enc_open_tuned_fmt");
+        return -1;
+    }
+    if (pixfmt == SNAIL_VA_PIXFMT_P010 && codec == SNAIL_VA_CODEC_H264) {
+        set_err(err_buf, err_cap, "10-bit P010 is not supported for H.264");
         return -1;
     }
     *out_enc = NULL;
@@ -1241,6 +1293,7 @@ int snail_va_enc_open_tuned(
     enc->drm_fd = fd;
     enc->dpy = dpy;
     enc->codec = codec;
+    enc->pixfmt = pixfmt;
     if (tuning) {
         enc->tuning = *tuning;
     }
@@ -1253,14 +1306,47 @@ int snail_va_enc_open_tuned(
         enc->input_surfaces[i] = VA_INVALID_SURFACE;
     }
 
-    if (select_profile_entrypoint_for_dpy(
-            enc->dpy, enc->codec, &enc->profile, &enc->entrypoint, err_buf, err_cap) != 0 ||
-        init_stream_resources(enc, width, height, fps_num, bitrate_bps, ring_len, err_buf, err_cap) != 0) {
+    if (select_profile_entrypoint_for_dpy_fmt(
+            enc->dpy, enc->codec, enc->pixfmt, &enc->profile, &enc->entrypoint, err_buf, err_cap)
+            != 0
+        || init_stream_resources(
+               enc, width, height, fps_num, bitrate_bps, ring_len, err_buf, err_cap)
+               != 0)
+    {
         snail_va_enc_close(enc);
         return -1;
     }
     *out_enc = enc;
     return 0;
+}
+
+int snail_va_enc_open_tuned(
+    const char *render_node,
+    int codec,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t bitrate_bps,
+    uint32_t ring_len,
+    const SnailVaTuning *tuning,
+    SnailVaEnc **out_enc,
+    char *err_buf,
+    size_t err_cap
+) {
+    return snail_va_enc_open_tuned_fmt(
+        render_node,
+        codec,
+        SNAIL_VA_PIXFMT_NV12,
+        width,
+        height,
+        fps_num,
+        bitrate_bps,
+        ring_len,
+        tuning,
+        out_enc,
+        err_buf,
+        err_cap
+    );
 }
 
 int snail_va_enc_open(
@@ -1274,10 +1360,53 @@ int snail_va_enc_open(
     char *err_buf,
     size_t err_cap
 ) {
-    return snail_va_enc_open_tuned(
-        render_node, SNAIL_VA_CODEC_H264, width, height, fps_num, bitrate_bps, ring_len,
-        NULL, out_enc, err_buf, err_cap
+    return snail_va_enc_open_tuned_fmt(
+        render_node, SNAIL_VA_CODEC_H264, SNAIL_VA_PIXFMT_NV12, width, height, fps_num, bitrate_bps,
+        ring_len, NULL, out_enc, err_buf, err_cap
     );
+}
+
+int snail_va_enc_reconfigure_with_codec_fmt(
+    SnailVaEnc *enc,
+    int codec,
+    int pixfmt,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t bitrate_bps,
+    uint32_t ring_len,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc
+        || (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC
+            && codec != SNAIL_VA_CODEC_AV1)
+        || (pixfmt != SNAIL_VA_PIXFMT_NV12 && pixfmt != SNAIL_VA_PIXFMT_P010)
+        || (pixfmt == SNAIL_VA_PIXFMT_P010 && codec == SNAIL_VA_CODEC_H264)
+        || width < 64 || height < 64 || width > 16384u || height > 16384u
+        || (width % 4u) != 0 || (height % 2u) != 0
+        || fps_num == 0 || bitrate_bps == 0
+        || ring_len == 0 || ring_len > SNAIL_MAX_SURFACE_RING)
+    {
+        set_err(err_buf, err_cap, "invalid reconfigure arguments");
+        return -1;
+    }
+    VAProfile new_profile = enc->profile;
+    VAEntrypoint new_ep = enc->entrypoint;
+    if (codec != enc->codec || pixfmt != enc->pixfmt) {
+        if (select_profile_entrypoint_for_dpy_fmt(
+                enc->dpy, codec, pixfmt, &new_profile, &new_ep, err_buf, err_cap)
+            != 0)
+        {
+            return -1;
+        }
+    }
+    destroy_stream_resources(enc);
+    enc->codec = codec;
+    enc->pixfmt = pixfmt;
+    enc->profile = new_profile;
+    enc->entrypoint = new_ep;
+    return init_stream_resources(enc, width, height, fps_num, bitrate_bps, ring_len, err_buf, err_cap);
 }
 
 int snail_va_enc_reconfigure_with_codec(
@@ -1291,28 +1420,14 @@ int snail_va_enc_reconfigure_with_codec(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!enc || (codec != SNAIL_VA_CODEC_H264 && codec != SNAIL_VA_CODEC_HEVC &&
-                 codec != SNAIL_VA_CODEC_AV1)
-        || width < 64 || height < 64 || width > 16384u || height > 16384u
-        || (width % 4u) != 0 || (height % 2u) != 0
-        || fps_num == 0 || bitrate_bps == 0
-        || ring_len == 0 || ring_len > SNAIL_MAX_SURFACE_RING) {
-        set_err(err_buf, err_cap, "invalid reconfigure arguments");
+    if (!enc) {
+        set_err(err_buf, err_cap, "null SnailVaEnc");
         return -1;
     }
-    VAProfile new_profile = enc->profile;
-    VAEntrypoint new_ep = enc->entrypoint;
-    if (codec != enc->codec) {
-        if (select_profile_entrypoint_for_dpy(
-                enc->dpy, codec, &new_profile, &new_ep, err_buf, err_cap) != 0) {
-            return -1;
-        }
-    }
-    destroy_stream_resources(enc);
-    enc->codec = codec;
-    enc->profile = new_profile;
-    enc->entrypoint = new_ep;
-    return init_stream_resources(enc, width, height, fps_num, bitrate_bps, ring_len, err_buf, err_cap);
+    return snail_va_enc_reconfigure_with_codec_fmt(
+        enc, codec, SNAIL_VA_PIXFMT_NV12, width, height, fps_num, bitrate_bps, ring_len, err_buf,
+        err_cap
+    );
 }
 
 int snail_va_enc_reconfigure(
@@ -1329,8 +1444,9 @@ int snail_va_enc_reconfigure(
         set_err(err_buf, err_cap, "null SnailVaEnc");
         return -1;
     }
-    return snail_va_enc_reconfigure_with_codec(
-        enc, enc->codec, width, height, fps_num, bitrate_bps, ring_len, err_buf, err_cap
+    return snail_va_enc_reconfigure_with_codec_fmt(
+        enc, enc->codec, enc->pixfmt, width, height, fps_num, bitrate_bps, ring_len, err_buf,
+        err_cap
     );
 }
 
@@ -1353,6 +1469,10 @@ int snail_va_enc_set_bitrate(
 
 int snail_va_enc_codec(const SnailVaEnc *enc) {
     return enc ? enc->codec : -1;
+}
+
+int snail_va_enc_pixel_format(const SnailVaEnc *enc) {
+    return enc ? enc->pixfmt : -1;
 }
 
 int snail_va_enc_export_surface(
@@ -1398,6 +1518,7 @@ int snail_va_enc_export_surface(
     out_surface->y_pitch = desc.layers[0].pitch[0];
     out_surface->uv_offset = desc.layers[1].offset[0];
     out_surface->uv_pitch = desc.layers[1].pitch[0];
+    out_surface->pixel_format = (uint32_t)enc->pixfmt;
     return 0;
 }
 
@@ -1512,11 +1633,12 @@ static void submit_fps_misc(SnailVaEnc *enc, VABufferID *fps_buf) {
 
 const char *snail_va_enc_profile_name(const SnailVaEnc *enc) {
     if (!enc) return "unknown";
+    int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
     if (enc->codec == SNAIL_VA_CODEC_HEVC) {
-        return "HEVCMain";
+        return is_10bit ? "HEVCMain10" : "HEVCMain";
     }
     if (enc->codec == SNAIL_VA_CODEC_AV1) {
-        return "AV1Main";
+        return is_10bit ? "AV1Main10" : "AV1Main";
     }
     if (enc->profile == VAProfileH264High) {
         return enc->use_cabac ? "H264High+CABAC" : "H264High+CAVLC";
@@ -1747,9 +1869,10 @@ static int encode_hevc_picture(
     VABufferID hrd_buf = VA_INVALID_ID;
 
     if (is_idr) {
+        int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
         VAEncSequenceParameterBufferHEVC seq;
         memset(&seq, 0, sizeof(seq));
-        seq.general_profile_idc = 1;
+        seq.general_profile_idc = is_10bit ? 2 : 1;
         seq.general_level_idc = 153;
         seq.general_tier_flag = 0;
         uint32_t gop_len = allow_p ? gop_length_hint(enc) : 1u;
@@ -1760,6 +1883,8 @@ static int encode_hevc_picture(
         seq.pic_width_in_luma_samples = (uint16_t)enc->aligned_w;
         seq.pic_height_in_luma_samples = (uint16_t)enc->aligned_h;
         seq.seq_fields.bits.chroma_format_idc = 1;
+        seq.seq_fields.bits.bit_depth_luma_minus8 = is_10bit ? 2u : 0u;
+        seq.seq_fields.bits.bit_depth_chroma_minus8 = is_10bit ? 2u : 0u;
         seq.seq_fields.bits.strong_intra_smoothing_enabled_flag = enc->hevc_strong_intra_smoothing;
         seq.seq_fields.bits.amp_enabled_flag = enc->hevc_amp;
         seq.seq_fields.bits.sample_adaptive_offset_enabled_flag = enc->hevc_sao;
@@ -1794,7 +1919,7 @@ static int encode_hevc_picture(
         enc->bitrate_dirty = 0;
 
         uint8_t vps_nal[128];
-        size_t vps_len = build_hevc_vps(vps_nal, sizeof(vps_nal));
+        size_t vps_len = build_hevc_vps(enc, vps_nal, sizeof(vps_nal));
         if (vps_len == 0 || submit_packed_header(enc->dpy, enc->context_id,
                                                  VAEncPackedHeaderSequence,
                                                  vps_nal, (uint32_t)vps_len * 8u) != 0) {
@@ -2061,8 +2186,9 @@ static size_t build_av1_sequence_header(const SnailVaEnc *enc, uint8_t *out, siz
     bw_put_bit(&bw, 0); /* enable_superres */
     bw_put_bit(&bw, 1); /* enable_cdef */
     bw_put_bit(&bw, 0); /* enable_restoration */
-    /* color_config(): 8-bit 4:2:0, BT.709 limited range. */
-    bw_put_bit(&bw, 0);     /* high_bitdepth */
+    /* color_config(): 8-bit or 10-bit 4:2:0, BT.709 limited range.
+     * Note: for seq_profile == 0 (Main), twelve_bit is not coded when high_bitdepth == 1. */
+    bw_put_bit(&bw, (enc->pixfmt == SNAIL_VA_PIXFMT_P010) ? 1u : 0u); /* high_bitdepth */
     bw_put_bit(&bw, 0);     /* mono_chrome */
     bw_put_bit(&bw, 1);     /* color_description_present_flag */
     bw_put_bits(&bw, 1, 8); /* color_primaries: BT.709 */
@@ -2270,7 +2396,7 @@ static int encode_av1_picture(
         seq.order_hint_bits_minus_1 = 7;
         seq.seq_fields.bits.enable_order_hint = 1;
         seq.seq_fields.bits.enable_cdef = 1;
-        seq.seq_fields.bits.bit_depth_minus8 = 0;
+        seq.seq_fields.bits.bit_depth_minus8 = (enc->pixfmt == SNAIL_VA_PIXFMT_P010) ? 2u : 0u;
         if (vaCreateBuffer(enc->dpy, enc->context_id, VAEncSequenceParameterBufferType,
                            sizeof(seq), 1, &seq, &seq_buf) != VA_STATUS_SUCCESS ||
             vaRenderPicture(enc->dpy, enc->context_id, &seq_buf, 1) != VA_STATUS_SUCCESS) {

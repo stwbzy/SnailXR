@@ -8,13 +8,13 @@
 use crate::audio::AudioDirection;
 use crate::desktop::StreamContent;
 use crate::messages::Message;
-use crate::types::{CapabilityFlags, ProtocolVersion};
+use crate::types::{CapabilityFlags, CodecId, ColorDepth, ProtocolVersion};
 use crate::wire::{
     MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR,
     HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, META_BODY_MINOR,
     OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TRACKING_MINOR,
-    USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
+    TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -105,11 +105,39 @@ pub const fn capability_negotiated(
         && negotiated_features.contains(capability)
 }
 
+/// Whether a session negotiated 10-bit coding for `codec` (`v0.25`).
+///
+/// Returns `true` only when the session minor is at least [`TEN_BIT_MINOR`]
+/// and both peers advertised the matching 10-bit capability bit for HEVC
+/// (`COLOR_DEPTH_10BIT_HEVC_V1`) or AV1 (`COLOR_DEPTH_10BIT_AV1_V1`).
+/// Always returns `false` for AVC/H.264 or any other codec.
+pub const fn ten_bit_negotiated_for_codec(
+    version: ProtocolVersion,
+    negotiated_features: CapabilityFlags,
+    codec: CodecId,
+) -> bool {
+    if codec.get() == CodecId::HEVC.get() {
+        capability_negotiated(
+            version,
+            negotiated_features,
+            CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1,
+        )
+    } else if codec.get() == CodecId::AV1.get() {
+        capability_negotiated(
+            version,
+            negotiated_features,
+            CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1,
+        )
+    } else {
+        false
+    }
+}
+
 /// Whether `message` may be sent in a session with this version and these
 /// negotiated features (RFC-0006 rule 3).
 ///
 /// The codec only checks the minor. This also checks the capability of v0.7,
-/// v0.8, and v0.9 messages and of desktop content in `StreamStart`.
+/// v0.8, and v0.9 messages and of desktop content or 10-bit depth in `StreamStart`.
 pub fn message_permitted(
     version: ProtocolVersion,
     negotiated_features: CapabilityFlags,
@@ -118,6 +146,17 @@ pub fn message_permitted(
     let message_type = MessageType::of(message);
     if version.major != PROTOCOL_MAJOR || version.minor < message_type.introduced_minor() {
         return false;
+    }
+    if let Message::StreamStart(start) = message {
+        if start.color_depth == ColorDepth::Bit10
+            && !ten_bit_negotiated_for_codec(
+                version,
+                negotiated_features,
+                start.configuration.codec,
+            )
+        {
+            return false;
+        }
     }
     let required = match message {
         Message::StreamStart(start) if !matches!(start.content, StreamContent::Immersive) => {
@@ -139,7 +178,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 27] = [
+    const KNOWN: [(CapabilityFlags, u16); 29] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -170,6 +209,8 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::FAST_NACK_V1, FAST_NACK_MINOR),
         (CapabilityFlags::WIRED_TCP_V1, WIRED_TCP_MINOR),
         (CapabilityFlags::META_BODY_V1, META_BODY_MINOR),
+        (CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1, TEN_BIT_MINOR),
+        (CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1, TEN_BIT_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -260,13 +301,13 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.24} × server {0.5 exact, 0.6 … 0.24}:
+    /// Client {0.5 … 0.25} × server {0.5 exact, 0.6 … 0.25}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v24() {
+    fn compatibility_matrix_v05_to_v25() {
         assert_eq!(
             PROTOCOL_MINOR,
-            crate::wire::PERF_TELEMETRY_MINOR,
+            crate::wire::TEN_BIT_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -290,6 +331,7 @@ mod tests {
             Server::Negotiating(22),
             Server::Negotiating(23),
             Server::Negotiating(24),
+            Server::Negotiating(25),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -314,7 +356,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 400);
+        assert_eq!(pairs, 441);
     }
 
     #[test]

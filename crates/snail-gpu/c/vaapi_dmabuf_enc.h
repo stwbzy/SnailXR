@@ -12,6 +12,9 @@ extern "C" {
 #define SNAIL_VA_CODEC_HEVC 1
 #define SNAIL_VA_CODEC_AV1 2
 
+#define SNAIL_VA_PIXFMT_NV12 0
+#define SNAIL_VA_PIXFMT_P010 1
+
 #define SNAIL_VA_RC_DEFAULT 0
 #define SNAIL_VA_RC_CBR 1
 
@@ -40,9 +43,11 @@ typedef struct SnailVaSurfaceExport {
     uint32_t y_pitch;
     uint32_t uv_offset;
     uint32_t uv_pitch;
+    uint32_t pixel_format; /* SNAIL_VA_PIXFMT_* */
 } SnailVaSurfaceExport;
 
 int snail_va_enc_supports_codec(const char *render_node, int codec);
+int snail_va_enc_supports_codec_fmt(const char *render_node, int codec, int pixfmt);
 
 int snail_va_enc_open(
     const char *render_node,
@@ -59,6 +64,21 @@ int snail_va_enc_open(
 int snail_va_enc_open_tuned(
     const char *render_node,
     int codec,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t bitrate_bps,
+    uint32_t ring_len,
+    const SnailVaTuning *tuning,
+    SnailVaEnc **out_enc,
+    char *err_buf,
+    size_t err_cap
+);
+
+int snail_va_enc_open_tuned_fmt(
+    const char *render_node,
+    int codec,
+    int pixfmt,
     uint32_t width,
     uint32_t height,
     uint32_t fps_num,
@@ -93,6 +113,19 @@ int snail_va_enc_reconfigure_with_codec(
     size_t err_cap
 );
 
+int snail_va_enc_reconfigure_with_codec_fmt(
+    SnailVaEnc *enc,
+    int codec,
+    int pixfmt,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t bitrate_bps,
+    uint32_t ring_len,
+    char *err_buf,
+    size_t err_cap
+);
+
 int snail_va_enc_set_bitrate(
     SnailVaEnc *enc,
     uint32_t bitrate_bps,
@@ -101,6 +134,7 @@ int snail_va_enc_set_bitrate(
 );
 
 int snail_va_enc_codec(const SnailVaEnc *enc);
+int snail_va_enc_pixel_format(const SnailVaEnc *enc);
 
 const char *snail_va_enc_profile_name(const SnailVaEnc *enc);
 

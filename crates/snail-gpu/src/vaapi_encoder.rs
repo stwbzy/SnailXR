@@ -4,10 +4,79 @@ use std::ffi::CString;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 
+use ash::vk;
 use snail_codec::AccessUnitDependency;
 use snail_core::{ClockDomain, FrameId, TimestampNs};
 
 use crate::EncodedAccessUnit;
+
+/// Encoded YUV 4:2:0 pixel format / color depth for hardware zero-copy pipelines.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(i32)]
+pub enum PixelFormat {
+    /// 8-bit semi-planar YUV 4:2:0 (`NV12`: `R8_UNORM` Y + `R8G8_UNORM` UV).
+    #[default]
+    Nv12 = 0,
+    /// 10-bit MSB-aligned semi-planar YUV 4:2:0 (`P010`: `R16_UNORM` Y + `R16G16_UNORM` UV).
+    /// Valid only for HEVC Main10 and AV1 Main 10-bit (never H.264).
+    P010 = 1,
+}
+
+impl PixelFormat {
+    /// Decodes a raw C pixel-format discriminant (`0 = NV12`, `1 = P010`).
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Nv12),
+            1 => Some(Self::P010),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this format carries 10-bit samples (`P010`).
+    pub const fn is_ten_bit(self) -> bool {
+        matches!(self, Self::P010)
+    }
+
+    /// Returns the bit depth per luma/chroma component (`8` or `10`).
+    pub const fn bit_depth(self) -> u8 {
+        match self {
+            Self::Nv12 => 8,
+            Self::P010 => 10,
+        }
+    }
+
+    /// Bytes occupied by one luma sample in linear memory (`1` for NV12, `2` for P010).
+    pub const fn bytes_per_luma_sample(self) -> u32 {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+
+    /// Returns whether `codec` permits this pixel format (H.264 is always 8-bit NV12).
+    pub const fn supported_by_codec(self, codec: VaapiCodec) -> bool {
+        match self {
+            Self::Nv12 => true,
+            Self::P010 => matches!(codec, VaapiCodec::Hevc | VaapiCodec::Av1),
+        }
+    }
+
+    /// Vulkan storage format for the luma (Y) plane.
+    pub const fn y_vk_format(self) -> vk::Format {
+        match self {
+            Self::Nv12 => vk::Format::R8_UNORM,
+            Self::P010 => vk::Format::R16_UNORM,
+        }
+    }
+
+    /// Vulkan storage format for the interleaved chroma (UV) plane.
+    pub const fn uv_vk_format(self) -> vk::Format {
+        match self {
+            Self::Nv12 => vk::Format::R8G8_UNORM,
+            Self::P010 => vk::Format::R16G16_UNORM,
+        }
+    }
+}
 
 /// Supported hardware VA-API video codec families.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,18 +84,31 @@ use crate::EncodedAccessUnit;
 pub enum VaapiCodec {
     /// ISO/IEC 14496-10 H.264 / AVC (High -> Main -> CBP fallback).
     H264 = 0,
-    /// ISO/IEC 23008-2 H.265 / HEVC Main Profile.
+    /// ISO/IEC 23008-2 H.265 / HEVC Main / Main 10 Profile.
     Hevc = 1,
-    /// AOMedia AV1 Main profile, 8-bit 4:2:0 (Streamers clips, RFC-0010).
+    /// AOMedia AV1 Main profile, 8-bit or 10-bit 4:2:0.
     Av1 = 2,
 }
 
 /// Probes whether `render_node` exposes packed-header hardware VA-API encode
-/// for `codec`.
+/// for `codec` (8-bit NV12).
 pub fn supports_vaapi_codec(render_node: impl AsRef<Path>, codec: VaapiCodec) -> bool {
+    supports_vaapi_codec_with_format(render_node, codec, PixelFormat::Nv12)
+}
+
+/// Probes whether `render_node` exposes packed-header hardware VA-API encode
+/// for `codec` and `pixel_format` (`Nv12` 8-bit or `P010` 10-bit).
+pub fn supports_vaapi_codec_with_format(
+    render_node: impl AsRef<Path>,
+    codec: VaapiCodec,
+    pixel_format: PixelFormat,
+) -> bool {
+    if !pixel_format.supported_by_codec(codec) {
+        return false;
+    }
     #[cfg(not(snail_has_vaapi))]
     {
-        let _ = (render_node, codec);
+        let _ = (render_node, codec, pixel_format);
         false
     }
     #[cfg(snail_has_vaapi)]
@@ -38,7 +120,10 @@ pub fn supports_vaapi_codec(render_node: impl AsRef<Path>, codec: VaapiCodec) ->
             return false;
         };
         // SAFETY: `node_c` is a valid NUL-terminated string.
-        unsafe { ffi::snail_va_enc_supports_codec(node_c.as_ptr(), codec as i32) != 0 }
+        unsafe {
+            ffi::snail_va_enc_supports_codec_fmt(node_c.as_ptr(), codec as i32, pixel_format as i32)
+                != 0
+        }
     }
 }
 
@@ -55,6 +140,7 @@ pub struct VaapiSurfaceDescriptor {
     pub y_pitch: u32,
     pub uv_offset: u32,
     pub uv_pitch: u32,
+    pub pixel_format: PixelFormat,
 }
 
 #[cfg(snail_has_vaapi)]
@@ -80,10 +166,17 @@ mod ffi {
         pub y_pitch: u32,
         pub uv_offset: u32,
         pub uv_pitch: u32,
+        pub pixel_format: u32,
     }
 
     extern "C" {
+        #[allow(dead_code)]
         pub fn snail_va_enc_supports_codec(render_node: *const c_char, codec: c_int) -> c_int;
+        pub fn snail_va_enc_supports_codec_fmt(
+            render_node: *const c_char,
+            codec: c_int,
+            pixfmt: c_int,
+        ) -> c_int;
 
         #[allow(dead_code)]
         pub fn snail_va_enc_open(
@@ -98,9 +191,25 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        #[allow(dead_code)]
         pub fn snail_va_enc_open_tuned(
             render_node: *const c_char,
             codec: c_int,
+            width: u32,
+            height: u32,
+            fps_num: u32,
+            bitrate_bps: u32,
+            ring_len: u32,
+            tuning: *const super::VaapiTuning,
+            out_enc: *mut *mut SnailVaEnc,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+
+        pub fn snail_va_enc_open_tuned_fmt(
+            render_node: *const c_char,
+            codec: c_int,
+            pixfmt: c_int,
             width: u32,
             height: u32,
             fps_num: u32,
@@ -124,9 +233,23 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        #[allow(dead_code)]
         pub fn snail_va_enc_reconfigure_with_codec(
             enc: *mut SnailVaEnc,
             codec: c_int,
+            width: u32,
+            height: u32,
+            fps_num: u32,
+            bitrate_bps: u32,
+            ring_len: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+
+        pub fn snail_va_enc_reconfigure_with_codec_fmt(
+            enc: *mut SnailVaEnc,
+            codec: c_int,
+            pixfmt: c_int,
             width: u32,
             height: u32,
             fps_num: u32,
@@ -240,6 +363,7 @@ pub struct VaapiDmaBufEncoder {
     #[cfg(snail_has_vaapi)]
     raw: *mut ffi::SnailVaEnc,
     codec: VaapiCodec,
+    pixel_format: PixelFormat,
     width: u32,
     height: u32,
     fps_num: u32,
@@ -305,11 +429,43 @@ impl VaapiDmaBufEncoder {
         ring_len: u32,
         tuning: VaapiTuning,
     ) -> Result<Self, String> {
+        Self::open_tuned_with_format(
+            render_node,
+            codec,
+            PixelFormat::Nv12,
+            width,
+            height,
+            fps_num,
+            bitrate_bps,
+            ring_len,
+            tuning,
+        )
+    }
+
+    /// [`Self::open_tuned`] with an explicit [`PixelFormat`] (`Nv12` 8-bit or `P010` 10-bit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tuned_with_format(
+        render_node: impl AsRef<Path>,
+        codec: VaapiCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+        ring_len: u32,
+        tuning: VaapiTuning,
+    ) -> Result<Self, String> {
+        if !pixel_format.supported_by_codec(codec) {
+            return Err(format!(
+                "VA-API pixel format {pixel_format:?} is not supported for {codec:?}"
+            ));
+        }
         #[cfg(not(snail_has_vaapi))]
         {
             let _ = (
                 render_node,
                 codec,
+                pixel_format,
                 width,
                 height,
                 fps_num,
@@ -332,9 +488,10 @@ impl VaapiDmaBufEncoder {
             let mut err = [0 as std::ffi::c_char; 256];
             // SAFETY: node_c, raw, and err are valid stack pointers with explicit capacities.
             let rc = unsafe {
-                ffi::snail_va_enc_open_tuned(
+                ffi::snail_va_enc_open_tuned_fmt(
                     node_c.as_ptr(),
                     codec as i32,
+                    pixel_format as i32,
                     width,
                     height,
                     fps_num,
@@ -352,11 +509,13 @@ impl VaapiDmaBufEncoder {
             let needed_scratch = (width as usize)
                 .saturating_mul(height as usize)
                 .saturating_mul(3)
+                .saturating_mul(pixel_format.bytes_per_luma_sample() as usize)
                 / 2
                 + 262_144;
             Ok(Self {
                 raw,
                 codec,
+                pixel_format,
                 width,
                 height,
                 fps_num,
@@ -369,6 +528,10 @@ impl VaapiDmaBufEncoder {
 
     pub fn codec(&self) -> VaapiCodec {
         self.codec
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
     }
 
     pub fn width(&self) -> u32 {
@@ -421,7 +584,14 @@ impl VaapiDmaBufEncoder {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<(), String> {
-        self.reconfigure_with_codec(self.codec, width, height, fps_num, bitrate_bps)
+        self.reconfigure_with_codec_and_format(
+            self.codec,
+            self.pixel_format,
+            width,
+            height,
+            fps_num,
+            bitrate_bps,
+        )
     }
 
     /// Reallocates VA surfaces and encoder context cleanly when codec, resolution, or fps changes.
@@ -433,9 +603,34 @@ impl VaapiDmaBufEncoder {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<(), String> {
+        self.reconfigure_with_codec_and_format(
+            codec,
+            PixelFormat::Nv12,
+            width,
+            height,
+            fps_num,
+            bitrate_bps,
+        )
+    }
+
+    /// Reallocates VA surfaces and encoder context cleanly when codec, pixel format, resolution, or fps changes.
+    pub fn reconfigure_with_codec_and_format(
+        &mut self,
+        codec: VaapiCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<(), String> {
+        if !pixel_format.supported_by_codec(codec) {
+            return Err(format!(
+                "VA-API pixel format {pixel_format:?} is not supported for {codec:?}"
+            ));
+        }
         #[cfg(not(snail_has_vaapi))]
         {
-            let _ = (codec, width, height, fps_num, bitrate_bps);
+            let _ = (codec, pixel_format, width, height, fps_num, bitrate_bps);
             Err("VA-API support unavailable".into())
         }
         #[cfg(snail_has_vaapi)]
@@ -443,9 +638,10 @@ impl VaapiDmaBufEncoder {
             let mut err = [0 as std::ffi::c_char; 256];
             // SAFETY: self.raw is live; err is writable 256-byte buffer.
             let rc = unsafe {
-                ffi::snail_va_enc_reconfigure_with_codec(
+                ffi::snail_va_enc_reconfigure_with_codec_fmt(
                     self.raw,
                     codec as i32,
+                    pixel_format as i32,
                     width,
                     height,
                     fps_num,
@@ -459,6 +655,7 @@ impl VaapiDmaBufEncoder {
                 return Err(c_err_string(&err));
             }
             self.codec = codec;
+            self.pixel_format = pixel_format;
             self.width = width;
             self.height = height;
             self.fps_num = fps_num;
@@ -466,6 +663,7 @@ impl VaapiDmaBufEncoder {
             let needed = (width as usize)
                 .saturating_mul(height as usize)
                 .saturating_mul(3)
+                .saturating_mul(pixel_format.bytes_per_luma_sample() as usize)
                 / 2
                 + 262_144;
             if needed > self.scratch_au.len() {
@@ -513,6 +711,7 @@ impl VaapiDmaBufEncoder {
                 y_pitch: out.y_pitch,
                 uv_offset: out.uv_offset,
                 uv_pitch: out.uv_pitch,
+                pixel_format: PixelFormat::from_raw(out.pixel_format).unwrap_or(self.pixel_format),
             })
         }
     }
