@@ -245,7 +245,7 @@ fn desktop_layer_av1_round_trips() {
     let env = Envelope {
         version: V10,
         session_id: SessionId::new(1),
-        message: msg.clone(),
+        message: msg,
     };
     let mut buf = [0_u8; 128];
     let len = encode_message(&env, &mut buf).unwrap();
