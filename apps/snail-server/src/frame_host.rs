@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -412,6 +412,7 @@ impl ControllerState {
 /// resolution transitions inside a single live `SessionId` without tearing down tracking.
 pub struct DynamicStreamController {
     inner: Mutex<ControllerState>,
+    confirmed_notify: Condvar,
     /// SSW game pacing sent with every feedback (`1` full rate, `2`
     /// `locked_half`; plan PR-9).
     pace_divisor: AtomicU8,
@@ -537,6 +538,7 @@ impl DynamicStreamController {
                 unsent_start: (!preconfirmed).then_some((active, FrameId::new(1))),
                 next_stream_id_raw: 2,
             }),
+            confirmed_notify: Condvar::new(),
             pace_divisor: AtomicU8::new(1),
             vr_fps_cap: AtomicU16::new(0),
         }))
@@ -867,6 +869,17 @@ impl DynamicStreamController {
         self.inner.lock().expect("controller lock").confirmed
     }
 
+    /// Waits up to `timeout` until `confirmed_stream()` equals `expected`.
+    #[cfg(test)]
+    pub fn wait_confirmed_stream(&self, expected: (StreamId, u32), timeout: Duration) -> bool {
+        let guard = self.inner.lock().expect("controller lock");
+        let (guard, _) = self
+            .confirmed_notify
+            .wait_timeout_while(guard, timeout, |state| state.confirmed != Some(expected))
+            .expect("controller lock");
+        guard.confirmed == Some(expected)
+    }
+
     /// Allocates a new `StreamId` + `config_revision` inside the same `SessionId` and queues
     /// an immersive [`StreamStart`] for the TCP control loop.
     pub fn request_reconfigure(
@@ -949,6 +962,7 @@ impl DynamicStreamController {
             guard.confirmed = Some((cfg.stream_id, cfg.config_revision));
             guard.pending_start = None;
             guard.unsent_start = None;
+            self.confirmed_notify.notify_all();
         } else {
             guard.pending_start = Some(cfg);
             guard.unsent_start = Some((cfg, initial_frame_id));
@@ -1003,6 +1017,7 @@ impl DynamicStreamController {
         {
             guard.pending_start = None;
             guard.confirmed = Some((ready.stream_id, ready.config_revision));
+            self.confirmed_notify.notify_all();
             true
         } else {
             false

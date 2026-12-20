@@ -24,28 +24,11 @@ GPU_TESTS=(
     frame_host_requires_0700_dir
     host_service_renders_idle_fade_skybox
 )
-# Inestables ya conocidas (dependen de tiempos); se ejecutan aparte con
-# reintentos para que sigan contando.
-FLAKY_TESTS=(
-    dynamic_pcvr_reconfigures_stream_live
-    pose_input_ipc::tests::v2_
-)
 
 skip=()
-for name in "${GPU_TESTS[@]}" "${FLAKY_TESTS[@]}"; do
+for name in "${GPU_TESTS[@]}"; do
     skip+=(--skip "$name")
 done
 
-echo "== pruebas estables"
+echo "== pruebas del workspace (sin GPU)"
 cargo test "${WORKSPACE[@]}" --no-fail-fast -- "${skip[@]}"
-
-echo "== pruebas inestables conocidas (hasta 3 intentos)"
-cargo test -p snail-server --locked --lib --no-run
-for attempt in 1 2 3; do
-    if cargo test -p snail-server --locked --lib -- "${FLAKY_TESTS[@]}"; then
-        exit 0
-    fi
-    echo "::warning::pruebas inestables fallidas (intento $attempt de 3)"
-done
-echo "Las pruebas inestables fallaron 3 veces seguidas: revisarlas como fallo real." >&2
-exit 1

@@ -116,6 +116,7 @@ jobs:
     name: APK firmado
     needs: version
     runs-on: ubuntu-24.04
+    environment: release
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -182,8 +183,11 @@ jobs:
     needs: [version, host, apk]
     if: github.repository == 'stwbzy/SnailXR'
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -213,11 +217,19 @@ jobs:
             aur-out/.SRCINFO
             aur-out/snailxr-bin.install
           if-no-files-found: error
+      - name: Verificar sumas SHA-256 de los artefactos
+        run: (cd dist && sha256sum -c ./*.sha256)
+      - name: Generar attestations de procedencia (SLSA / Sigstore)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/SnailXR_Server-*-x86_64.AppImage
+            dist/snailxr-*-linux-x86_64.tar.gz
+            dist/snailxr-*-quest.apk
       - name: Crear el borrador
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum -c ./*.sha256)
           if [[ "$VERSION" == *-* ]]; then
             prerelease_flag=(--prerelease)
             intro="Pre-release of SnailXR (wireless PCVR from Linux to Meta Quest)."
@@ -239,7 +251,7 @@ jobs:
             See \`INSTALL.md\` inside.
           - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.
 
-          Check your downloads with \`sha256sum -c <file>.sha256\`.
+          Check your downloads with \`sha256sum -c <file>.sha256\` or verify build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
           Third-party licences: \`THIRD_PARTY_NOTICES.md\`.
           NOTES
           } > notes.md

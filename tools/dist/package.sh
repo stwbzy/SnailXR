@@ -204,6 +204,12 @@ PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | 
     fi
     printf 'glibc_hub=%s\n' "$(max_glibc "$BIN_DIR/snailxr-hub")"
     printf 'glibc_vrclient=%s\n' "$(max_glibc "$BIN_DIR/libsnail_vrclient.so")"
+    if [ "$OBS_PLUGIN" = yes ]; then
+        printf 'glibc_obs_plugin=%s\n' "$(max_glibc "$BIN_DIR/snailxr-source.so")"
+    fi
+    if [ "$SPOUT_CAMERA" = yes ]; then
+        printf 'glibc_spout_bridge=%s\n' "$(max_glibc "$BIN_DIR/snail-spout-bridge")"
+    fi
     printf 'nvenc=%s\n' "$NVENC"
     printf 'obs_plugin=%s\n' "$OBS_PLUGIN"
     printf 'spout_camera=%s\n' "$SPOUT_CAMERA"

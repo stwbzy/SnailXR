@@ -60,14 +60,7 @@ if [ ! -f "$obs_include/obs-module.h" ]; then
 fi
 obs_out="$(mktemp -d)"
 OBS_INCLUDE_DIR="$obs_include" OBS_PLUGIN_OUT="$obs_out" bash integrations/obs-snailxr/build.sh
-if readelf -d "$obs_out/snailxr-source.so" | grep -q 'NEEDED.*libobs'; then
-    echo "snailxr-source.so no debe depender de libobs" >&2
-    exit 1
-fi
-if ! grep -aq snailxr_vrchat_camera "$obs_out/snailxr-source.so"; then
-    echo "snailxr-source.so salió sin la fuente «Cámara de VRChat (SnailXR)»" >&2
-    exit 1
-fi
+bash .github/scripts/verify-obs-plugin.sh "$obs_out/snailxr-source.so"
 
 install -d "$out"
 install -m 755 "$CARGO_TARGET_DIR/release/snail-server" \

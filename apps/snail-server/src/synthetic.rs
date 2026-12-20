@@ -5685,7 +5685,7 @@ mod tests {
     fn receive_control(control: &mut TcpControlStream) -> Envelope<'static> {
         let started = Instant::now();
         loop {
-            assert!(started.elapsed() < Duration::from_millis(300));
+            assert!(started.elapsed() < Duration::from_secs(2));
             match control.try_receive().expect("control receive succeeds") {
                 ControlReceiveOutcome::Frame(frame) => {
                     let decoded = decode_message(frame).expect("control frame decodes");
@@ -5743,13 +5743,13 @@ mod tests {
         use snail_core::FrameId;
         use snail_protocol::{ClockSyncComplete, ClockSyncRequest, StreamReady};
         use snail_runtime::{RuntimeTracking, TrackingSink, TrackingSubmit};
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Condvar, Mutex};
 
         let mut config =
-            SyntheticServerConfig::m7(localhost(), localhost(), Duration::from_millis(1200), 10);
+            SyntheticServerConfig::m7(localhost(), localhost(), Duration::from_secs(5), 10);
         config.source = super::VideoSourceProfile::PcvrAvcSbs;
-        config.handshake_timeout = Duration::from_millis(400);
-        config.peer_timeout = Duration::from_millis(600);
+        config.handshake_timeout = Duration::from_secs(2);
+        config.peer_timeout = Duration::from_secs(2);
         let server = M7SyntheticServer::bind(config).unwrap();
         let endpoints = server.endpoints();
         let mailbox = crate::LiveVideoMailbox::default();
@@ -5758,16 +5758,32 @@ mod tests {
             crate::DynamicStreamController::new(SessionId::new(1), 640, 360, 90_000, 8_000_000)
                 .unwrap();
 
-        let latest_tracking = Arc::new(Mutex::new(None));
-        struct SharedSink(Arc<Mutex<Option<RuntimeTracking>>>);
+        let latest_tracking = Arc::new((Mutex::new(None::<RuntimeTracking>), Condvar::new()));
+        struct SharedSink(Arc<(Mutex<Option<RuntimeTracking>>, Condvar)>);
         impl TrackingSink for SharedSink {
             fn try_submit_tracking(&mut self, tracking: RuntimeTracking) -> TrackingSubmit {
-                *self.0.lock().unwrap() = Some(tracking);
+                let (lock, cvar) = &*self.0;
+                *lock.lock().unwrap() = Some(tracking);
+                cvar.notify_all();
                 TrackingSubmit::Accepted
             }
             fn clear_tracking(&mut self) {}
         }
         impl crate::LiveTrackingSink for SharedSink {}
+
+        let wait_tracking = |seq: u32| {
+            let (lock, cvar) = &*latest_tracking;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(2), |slot| {
+                    slot.is_none_or(|t| t.sequence != seq)
+                })
+                .unwrap();
+            let track = guard
+                .filter(|t| t.sequence == seq)
+                .unwrap_or_else(|| panic!("timed out waiting for tracking sequence {seq}"));
+            track
+        };
 
         let srv_mailbox = mailbox.clone();
         let srv_ctrl = ctrl.clone();
@@ -5821,8 +5837,7 @@ mod tests {
         );
 
         let udp = UdpSocket::bind(localhost()).unwrap();
-        udp.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
         // Calibrate clock sync so live tracking maps into PC clock domain.
         for seq in 0_u32..4 {
@@ -5866,7 +5881,7 @@ mod tests {
             );
         }
 
-        // Send a fresh tracked sample with 25ms lead.
+        // Send a fresh tracked sample with comfortable lead within live_pcvr_policy (max 200ms).
         let send_track = |seq: u32| {
             let now_ns = snail_local_ipc::SystemMonotonicClock
                 .now()
@@ -5875,7 +5890,7 @@ mod tests {
             let mut pkt = tracking(seq);
             pkt.observed_time = TimestampNs::new(ClockDomain::Headset, now_ns);
             pkt.pose_time = TimestampNs::new(ClockDomain::Headset, now_ns);
-            pkt.target_display_time = TimestampNs::new(ClockDomain::Headset, now_ns + 25_000_000);
+            pkt.target_display_time = TimestampNs::new(ClockDomain::Headset, now_ns + 150_000_000);
             pkt.head.flags = PoseFlags::POSITION_VALID
                 .union(PoseFlags::POSITION_TRACKED)
                 .union(PoseFlags::ORIENTATION_VALID)
@@ -5885,14 +5900,7 @@ mod tests {
         };
         send_track(10);
 
-        let rt = loop {
-            if let Some(t) = *latest_tracking.lock().unwrap() {
-                if t.sequence == 10 {
-                    break t;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
+        let rt = wait_tracking(10);
 
         let make_live_frame = |fid: u64, rev: u32, track: RuntimeTracking| {
             let mut f = crate::live_video::tests::frame(fid);
@@ -5907,7 +5915,7 @@ mod tests {
         };
 
         // Publish phase-1 frame on rev=1 -> Quest receives VideoPacket with stream_id=1.
-        assert!(mailbox.try_publish(make_live_frame(1, 1, rt)));
+        assert!(mailbox.publish_blocking(make_live_frame(1, 1, rt)));
         let mut buf = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
         let pkt1 = loop {
             let (len, _) = udp.recv_from(&mut buf).unwrap();
@@ -5941,32 +5949,22 @@ mod tests {
                 config_revision: start2.config_revision,
             }),
         );
-        while ctrl.confirmed_stream() != Some((start2.stream_id, 2)) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        assert!(
+            ctrl.wait_confirmed_stream((start2.stream_id, 2), Duration::from_secs(2)),
+            "timed out waiting for stream revision 2 confirmation"
+        );
 
         // Refresh tracking sample & verify stale rev=1 frame is dropped while rev=2 succeeds!
         send_track(11);
-        let rt2 = loop {
-            if let Some(t) = *latest_tracking.lock().unwrap() {
-                if t.sequence == 11 {
-                    break t;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert!(mailbox.try_publish(make_live_frame(2, 1, rt2)));
-        std::thread::sleep(Duration::from_millis(15));
+        let rt2 = wait_tracking(11);
+        assert!(mailbox.publish_blocking(make_live_frame(2, 1, rt2)));
+        assert!(
+            mailbox.wait_until_taken(2, Duration::from_secs(2)),
+            "timed out waiting for server to consume stale rev=1 frame"
+        );
         send_track(12);
-        let rt3 = loop {
-            if let Some(t) = *latest_tracking.lock().unwrap() {
-                if t.sequence == 12 {
-                    break t;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert!(mailbox.try_publish(make_live_frame(3, 2, rt3)));
+        let rt3 = wait_tracking(12);
+        assert!(mailbox.publish_blocking(make_live_frame(3, 2, rt3)));
 
         let pkt2 = loop {
             let (len, _) = udp.recv_from(&mut buf).unwrap();
@@ -5988,6 +5986,17 @@ mod tests {
                 reason: DisconnectReason::Requested,
             }),
         );
+        // Wait for the server to process Disconnect and close the control stream
+        // before stopping the mailbox to exit the outer accept loop.
+        let disconnect_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < disconnect_deadline {
+            match control.try_receive() {
+                Ok(ControlReceiveOutcome::WouldBlock) => thread::yield_now(),
+                Ok(ControlReceiveOutcome::Frame(_)) => {}
+                Err(_) => break,
+            }
+        }
+        mailbox.stop();
         let report = server_thread.join().unwrap();
         assert_eq!(report.sessions_established, 1);
         let ses = report.last_session.unwrap();

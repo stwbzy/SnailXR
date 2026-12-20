@@ -6,7 +6,7 @@
 //! `snail-vrclient` (v2) keeps working against a new server, and a new client
 //! falls back to v2 when an old server drops its v3 request.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use crate::slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot};
 use crate::wire::{
     decode_cursor, decode_pose_sample, decode_response_prefix, encode_cursor, encode_pose_floats,
     encode_response_with_version, encode_validity, get_u16, get_u32, get_u64, invalid_data,
-    is_zero, put_u16, put_u32, put_u64, read_fixed, write_fixed, PoseCursor, PoseReply,
+    is_zero, put_u16, put_u32, put_u64, read_fixed, remaining, write_fixed, PoseCursor, PoseReply,
     PoseReplyState, ServerEpoch,
 };
 use crate::RESPONSE_LEN;
@@ -610,6 +610,58 @@ impl PoseV2Client {
     }
 }
 
+fn read_v2_request_until(
+    stream: &mut UnixStream,
+    bytes: &mut [u8; REQUEST_V2_LEN],
+    timeout: Option<Duration>,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
+    let mut offset = 0;
+    let mut frame_started: Option<Instant> = None;
+    while offset < bytes.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let step_timeout = if let Some(started) = frame_started {
+            remaining(started, timeout)?
+        } else {
+            timeout
+        };
+        stream.set_read_timeout(step_timeout)?;
+        match stream.read(&mut bytes[offset..]) {
+            Ok(0) if offset == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated pose IPC frame",
+                ))
+            }
+            Ok(count) => {
+                if offset == 0 {
+                    frame_started = Some(Instant::now());
+                }
+                offset += count;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if offset == 0
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(_) if stop.load(Ordering::Acquire) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(started) = frame_started {
+        remaining(started, timeout)?;
+    }
+    Ok(true)
+}
+
 /// Serves one Canal A connection until client disconnect or stop flag. Each
 /// request is answered in its own version (v2 or v3).
 pub fn serve_v2_connection_until(
@@ -631,14 +683,9 @@ pub fn serve_v2_connection_until(
         }
         let mut req_bytes = [0; REQUEST_V2_LEN];
         let timeout = stream.read_timeout()?;
-        let read_ok = match read_fixed(&mut stream, &mut req_bytes, Instant::now(), timeout, true) {
-            Ok(ok) => ok,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) if stop.load(Ordering::Acquire) => return Ok(report),
-            Err(error) => return Err(error),
-        };
+        let read_ok = read_v2_request_until(&mut stream, &mut req_bytes, timeout, stop);
         let _ = stream.set_read_timeout(timeout);
-        if !read_ok {
+        if !read_ok? {
             return Ok(report);
         }
         report.requests = report.requests.saturating_add(1);
@@ -1539,5 +1586,43 @@ mod tests {
 
         drop(client);
         srv.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn idle_v2_connection_survives_read_timeout_and_stops_cleanly() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(29);
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(15)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_slot = slot.clone();
+        let srv_stop = stop.clone();
+        let srv = std::thread::spawn(move || {
+            serve_v2_connection_until(server_sock, epoch, &srv_slot, &srv_stop)
+        });
+
+        let mut client = PoseV2Client {
+            stream: client_sock,
+        };
+        let r1 = client
+            .request_latest_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(r1.head.state, PoseReplyState::Updated(_)));
+
+        // Stay idle longer than the server's 15ms read_timeout: the connection must remain alive.
+        std::thread::sleep(Duration::from_millis(45));
+        let r2 = client
+            .request_latest_timeout(PoseCursor::EMPTY.after(r1.head), Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(r2.head.state, PoseReplyState::Unchanged(_)));
+
+        // Setting stop must terminate an idle connection cleanly without error.
+        stop.store(true, Ordering::Release);
+        let report = srv.join().unwrap().unwrap();
+        assert_eq!(report.requests, 2);
+        drop(client);
     }
 }
