@@ -1,31 +1,82 @@
-//! One frame of the window, from the model and the user's input to a [`Scene`]. It knows nothing
+//! One frame of the panel, from the model and the user's input to a [`Scene`]. It knows nothing
 //! of windows or painters, so the tests and `--selftest` run exactly what the user sees.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use snail_ui::{Appearance, Point, Rect};
+use snail_ui::{Point, Rect};
 
-use crate::glyphs::Glyphs;
-use crate::kit::{id, Input, Kit, Memory};
-use crate::liquid::{Goal, Layout, Liquid, Pose, Sample, Words};
-use crate::look::{Inks, Look, Matter};
-use crate::model::{Design, Model, Page, Ssw};
+use crate::glyphs::{Glyphs, Icon};
+use crate::kit::{Input, Key, Kit, Memory, TITLE};
+use crate::look::Inks;
+use crate::model::{Model, Page};
 use crate::pages::{self, Action};
-use crate::perla::Perla;
-use crate::perla_pages;
-use crate::rocio::Rocio;
 use crate::says;
-use crate::scene::Scene;
-use crate::spring::MAX_DT;
-use crate::vision::VisionBackdrop;
-use crate::vision_pages;
+use crate::scene::{Finish, Pop, Scene};
+use crate::spring::{Spring, MAX_DT};
 
-/// Seconds a page takes to come in.
-const ENTER: f32 = 0.34;
-/// Seconds one look takes to become another.
-const BLEND: f32 = 0.55;
-/// How long the counts of a game may still be those of the SSW mode it had before.
-const OLD_COUNTS: Duration = Duration::from_secs(3);
+/// Width of the panel.
+pub const WIDTH: f32 = 384.0;
+/// The highest it gets; what does not fit scrolls.
+pub const MOST: f32 = 720.0;
+/// Its corners.
+const RADIUS: f32 = 30.0;
+/// Room around it, inside the window, for its shadow.
+pub const SIDE: f32 = 34.0;
+/// The same, above.
+pub const ABOVE: f32 = 24.0;
+/// The same, below.
+pub const BELOW: f32 = 50.0;
+/// How small it is when it comes out of its icon.
+const SMALLEST: f32 = 0.94;
+/// How far a page comes from.
+const SLIDE: f32 = 30.0;
+
+/// The window the panel is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// Physical pixels.
+    pub width: u32,
+    /// Physical pixels.
+    pub height: u32,
+    /// Physical pixels per logical one, as the desktop says.
+    pub factor: f32,
+    /// The window cannot be see-through: the panel is all of it.
+    pub plain: bool,
+}
+
+impl View {
+    /// Size of the window that holds a panel at most `most` high, in logical pixels.
+    pub fn wanted(plain: bool, most: f32) -> (f32, f32) {
+        let most = most.clamp(320.0, MOST);
+        if plain {
+            (WIDTH, most)
+        } else {
+            (WIDTH + SIDE * 2.0, most + ABOVE + BELOW)
+        }
+    }
+
+    /// Physical pixels per design unit: less than the desktop's only if the window is narrower
+    /// than the panel.
+    pub fn scale(&self) -> f32 {
+        let wide = Self::wanted(self.plain, MOST).0;
+        self.factor.min(self.width as f32 / wide).max(0.1)
+    }
+
+    /// A point of the window in physical pixels, as the pages see it.
+    pub fn to_design(self, x: f64, y: f64) -> Point {
+        let scale = f64::from(self.scale());
+        Point::new((x / scale) as f32, (y / scale) as f32)
+    }
+}
+
+/// Where the panel comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    /// The icon, from the left of the window.
+    pub x: f32,
+    /// The bar is under the panel: it grows upwards.
+    pub under: bool,
+}
 
 /// What a frame leaves for the window to do.
 pub struct Outcome {
@@ -35,322 +86,295 @@ pub struct Outcome {
     pub actions: Vec<Action>,
     /// Something is moving: another frame as soon as possible.
     pub moving: bool,
-    /// The liquid drifts: another frame soon, with less hurry.
-    pub drifting: bool,
     /// Show a hand instead of an arrow.
     pub hand: bool,
+    /// The user is done with the panel.
+    pub hide: bool,
+    /// The panel was grabbed by a place where there is nothing.
+    pub grabbed: bool,
+    /// It has gone back into its icon: nothing is on screen any more.
+    pub gone: bool,
 }
 
-/// What the window remembers between frames.
+/// What the panel remembers between frames.
 pub struct Stage {
     /// Fonts and everything drawn with them.
     pub glyphs: Glyphs,
     memory: Memory,
-    liquid: Option<(Design, Box<dyn Liquid>)>,
-    hot: Option<Page>,
-    /// What the liquid was last asked to show, if it had come to rest on it.
-    rested: Option<Goal>,
-    /// The SSW mode and refresh rate on screen, and when somebody changed them.
-    chosen: (Option<Ssw>, u32, Option<Instant>),
-    /// What is in the lens, to notice when it changes.
-    shown: Option<(Design, Page, bool, u8)>,
-    enter: f32,
-    /// How far the state in small has come in, beside the pages of Perla.
-    small: f32,
-    look: usize,
-    from: (Matter, Inks),
-    blend: f32,
     /// Reduced motion.
     pub calm: bool,
-}
-
-fn ease(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+    /// There is no tray: this is a window like any other, with a name and a way to close it.
+    pub windowed: Option<String>,
+    /// Where the icon is.
+    pub anchor: Anchor,
+    /// 0 = inside its icon, 1 = out.
+    open: Spring,
+    height: Spring,
+    /// 0 = light, 1 = dark.
+    night: Spring,
+    /// The page coming in, and from which side.
+    enter: Spring,
+    from: f32,
+    /// What is on screen, to notice when it changes.
+    page: Option<(Page, bool)>,
+    /// The sentence on screen, and how much of it is there.
+    said: String,
+    saying: Spring,
 }
 
 impl Stage {
-    /// A window that has shown nothing yet, in `appearance`.
-    pub fn new(appearance: usize) -> Result<Self, String> {
-        let look = Look::of(Appearance::CLASSIC[appearance]);
+    /// A panel that has shown nothing yet.
+    pub fn new() -> Result<Self, String> {
+        let still = |x| Spring::new(x, 3.3, 1.0);
         Ok(Self {
             glyphs: Glyphs::new()?,
             memory: Memory::default(),
-            liquid: None,
-            small: 1.0,
-            rested: None,
-            hot: None,
-            chosen: (None, 0, None),
-            shown: None,
-            enter: 1.0,
-            look: appearance,
-            from: (look.matter, look.inks),
-            blend: 1.0,
             calm: false,
+            windowed: None,
+            anchor: Anchor {
+                x: SIDE + WIDTH * 0.5,
+                under: false,
+            },
+            open: still(0.0),
+            height: still(0.0),
+            night: still(0.0),
+            enter: still(1.0),
+            from: 0.0,
+            page: None,
+            said: String::new(),
+            saying: still(1.0),
         })
     }
 
-    /// The liquid and the colors right now, and whose fonts to use.
-    fn colors(&mut self, design: Design, wanted: usize, dt: f32) -> (Look, usize) {
-        if design == Design::Vision {
-            return (Look::vision(), 0);
-        }
-        let to = Look::of(Appearance::CLASSIC[wanted]);
-        if wanted != self.look {
-            let (now, _) = self.colors(design, self.look, 0.0);
-            self.from = (now.matter, now.inks);
-            self.look = wanted;
-            self.blend = if self.calm { 1.0 } else { 0.0 };
-        }
-        self.blend = (self.blend + dt / BLEND).min(1.0);
-        let t = self.blend * self.blend * (3.0 - 2.0 * self.blend);
-        let look = Look {
-            matter: self.from.0.mix(&to.matter, t),
-            inks: self.from.1.mix(&to.inks, t),
-        };
-        (look, wanted)
+    /// Takes the panel out of its icon, from wherever it is now.
+    pub fn show(&mut self) {
+        self.open.target = 1.0;
     }
 
-    /// What Perla's drops show beside the options: the chosen mode at work. With a game, what is
-    /// counted; without one, or until the counts are of this mode, an example.
-    fn sample(&mut self, model: &Model, pose: &Pose, now: Instant) -> Option<Sample> {
-        let (mode, hz) = (model.ssw(), model.hz());
-        let (was, was_hz, mut since) = self.chosen;
-        if (was, was_hz) != (mode, hz) {
-            // The first time they are read, nobody has changed anything.
-            since = was.map(|_| now);
-        }
-        self.chosen = (mode, hz, since);
-        let mode = mode.filter(|_| model.page == Page::Options && !model.leaving)?;
-        let live = match pose {
-            // These have something more urgent to say.
-            Pose::Fallen | Pose::Code(_) => return None,
-            Pose::Playing { frames, .. } => Some(*frames),
-            Pose::Asleep | Pose::Rising | Pose::Waiting { .. } => None,
-        };
-        let old = since.is_some_and(|at| now.duration_since(at) < OLD_COUNTS);
-        let live = live.filter(|f| !old && f.game + f.ssw + f.repeated == hz);
-        Some(Sample {
-            mode,
-            frames: live.unwrap_or_else(|| says::share(mode, hz, says::LATE)),
-            real: live.is_some(),
-        })
+    /// Puts it back.
+    pub fn hide(&mut self) {
+        self.open.target = 0.0;
     }
 
-    /// Builds a frame for a window of `width × height` physical pixels, `dt` seconds after the
-    /// last one. `awake`: someone may be looking, so the liquid drifts.
+    /// It is out, or on its way out.
+    pub fn is_open(&self) -> bool {
+        self.open.target > 0.5
+    }
+
+    /// The next time the panel comes out it starts as if it had never been.
+    pub fn forget(&mut self) {
+        self.page = None;
+        self.memory = Memory::default();
+        self.height = Spring::new(0.0, 3.3, 1.0);
+        self.open = Spring::new(0.0, 3.3, 1.0);
+    }
+
+    /// Builds a frame for `view`, `dt` seconds after the last one.
     pub fn frame(
         &mut self,
         model: &mut Model,
         input: &Input,
-        (width, height): (u32, u32),
+        view: View,
         dt: f32,
-        awake: bool,
         now: Instant,
     ) -> Outcome {
         let dt = dt.clamp(0.0, MAX_DT);
-        let scale = Layout::scale(width, height);
-        let size = (width as f32 / scale, height as f32 / scale);
-        let design = model.design;
-        let layout = Layout::new(design, size);
-        let face = says::face(model, now);
-        let sample = self
-            .sample(model, &face.pose, now)
-            .filter(|_| design == Design::Perla);
-        let goal = Goal {
-            page: model.page,
-            pose: face.pose.clone(),
-            ssw: model.ssw(),
-            sample,
-            hot: self.hot,
-            pointer: input.pointer,
-            calm: self.calm,
-        };
-        let before = self.liquid.as_ref().map(|(design, _)| *design);
-        if before != Some(design) {
-            let mut new: Box<dyn Liquid> = match design {
-                Design::Vision => Box::new(VisionBackdrop),
-                Design::Rocio => Box::new(Rocio::new(layout, goal.clone())),
-                Design::Perla => Box::new(Perla::new(layout, goal.clone())),
-            };
-            if before.is_some() {
-                new.enter();
+        let first = self.page.is_none();
+        let nothing = Input::default();
+        // On its way in it no longer listens.
+        let input = if self.is_open() { input } else { &nothing };
+        let mut hide = false;
+        if input.keys.contains(&Key::Escape) && !self.memory.focused() {
+            if model.reading_script {
+                model.reading_script = false;
+            } else if model.page != Page::Home {
+                model.page = Page::Home;
+            } else {
+                hide = true;
             }
-            self.rested = None;
-            self.liquid = Some((design, new));
         }
-        let Some((_, liquid)) = &mut self.liquid else {
-            unreachable!("made above")
-        };
-        // The count changes every second. With the headset on nobody sees the drops adjust, and
-        // the game needs the GPU: one frame with the new numbers is enough.
-        let counted = self.rested.as_ref().filter(|_| !awake);
-        let counted = counted.is_some_and(|rested| rested.same_but_frames(&goal));
-        liquid.set(layout, goal.clone());
-        if counted {
-            liquid.settle();
-        }
-        let mut moving = liquid.step(dt, awake);
-        self.rested = (!moving && !liquid.drifting()).then_some(goal);
-        let (drifting, time) = (liquid.drifting(), liquid.time());
-        let (mut look, fonts) = self.colors(design, model.appearance, dt);
-        if design == Design::Perla {
-            look.inks = look.inks.over_water();
-        }
-        moving |= design != Design::Vision && self.blend < 1.0;
 
-        // A page (or another face of it) comes in with a short rise.
-        let face_kind = match face.main {
-            says::Main::Start => 0,
-            says::Main::Stop => 1 + u8::from(face.fix) * 4 + pose_kind(&face.pose),
-            says::Main::Wait | says::Main::None => 8,
-            says::Main::Install | says::Main::Retry => 9,
-            says::Main::Continue => 10,
-        };
-        let kind = if model.page == Page::State {
-            face_kind
-        } else {
-            0
-        };
-        let shown = (design, model.page, model.reading_script, kind);
-        if self.shown != Some(shown) {
-            let first = self.shown.is_none();
-            self.shown = Some(shown);
-            self.enter = if first || self.calm { 1.0 } else { 0.0 };
+        // Colors, and how much of the panel there is.
+        self.night.target = f32::from(u8::from(model.theme.is_dark(model.desktop_dark)));
+        if first {
+            self.night.snap();
         }
-        self.enter = (self.enter + dt / ENTER).min(1.0);
-        moving |= self.enter < 1.0;
-        let arrived = ease(self.enter);
-        self.small = if model.page == Page::State {
-            0.0
-        } else if self.calm {
-            1.0
-        } else {
-            (self.small + dt / ENTER).min(1.0)
-        };
-        moving |= model.page != Page::State && self.small < 1.0;
+        let mut moving = self.night.run(dt, self.calm, 0.004);
+        let t = self.night.x.clamp(0.0, 1.0);
+        let inks = Inks::of(false).mix(&Inks::of(true), t);
+        moving |= self.open.run(dt, self.calm, 0.002);
+        let open = self.open.x.clamp(0.0, 1.0);
 
+        // A page comes from the side it is on: the ones behind from the right.
+        let page = (model.page, model.reading_script);
+        if self.page != Some(page) {
+            let depth =
+                |(page, reading): (Page, bool)| u8::from(page != Page::Home) + u8::from(reading);
+            self.enter.x = f32::from(u8::from(first));
+            self.enter.v = 0.0;
+            let deeper = self.page.is_none_or(|was| depth(page) >= depth(was));
+            self.from = if deeper { SLIDE } else { -SLIDE };
+            self.page = Some(page);
+        }
+        moving |= self.enter.run(dt, self.calm, 0.002);
+        let arrived = self.enter.x.clamp(0.0, 1.0);
+
+        let face = says::face(model, now);
+        if self.said != face.title {
+            self.said.clone_from(&face.title);
+            self.saying.x = f32::from(u8::from(first));
+            self.saying.v = 0.0;
+        }
+        moving |= self.saying.run(dt, self.calm, 0.002);
+
+        // Where the panel is.
+        let scale = view.scale();
+        let size = (view.width as f32 / scale, view.height as f32 / scale);
+        let (above, below) = if view.plain {
+            (0.0, 0.0)
+        } else {
+            (ABOVE, BELOW)
+        };
+        let most = if view.plain {
+            size.1
+        } else {
+            (size.1 - above - below).clamp(1.0, MOST)
+        };
+        let h = if view.plain {
+            most
+        } else {
+            self.height.x.min(most)
+        };
+        let y = if self.anchor.under && !view.plain {
+            size.1 - below - h
+        } else {
+            above
+        };
+        // On whole pixels, or every line of the panel would be blurred.
+        let whole = |v: f32| (v * scale).round() / scale;
+        let panel = Rect::new(whole((size.0 - WIDTH) * 0.5), whole(y), WIDTH, whole(h));
+        let at = if self.anchor.under {
+            panel.bottom()
+        } else {
+            panel.y
+        };
+        let pop = Pop {
+            // It is all there well before it stops growing.
+            alpha: (open * 1.5).min(1.0),
+            scale: if self.calm {
+                1.0
+            } else {
+                SMALLEST + (1.0 - SMALLEST) * open
+            },
+            from: Point::new(self.anchor.x.clamp(panel.x, panel.right()), at),
+        };
         let mut scene = Scene {
             size,
             scale,
-            time,
-            matter: look.matter,
-            inks: look.inks,
-            drops: Vec::new(),
-            pool: None,
+            panel,
+            round: if view.plain { 0.0 } else { RADIUS },
+            pop: if open >= 1.0 || view.plain {
+                Pop::OUT
+            } else {
+                pop
+            },
+            inks,
             items: Vec::new(),
         };
-        let Some((_, liquid)) = &mut self.liquid else {
-            unreachable!("made above")
-        };
-        liquid.pour(&mut scene);
 
         let mut actions = Vec::new();
-        let before = model.page;
-        let mut hot = None;
+        let before = page;
         let mut kit = Kit::begin(
             &mut self.memory,
             input,
             &mut self.glyphs,
             &mut scene,
-            fonts,
             dt,
             self.calm,
         );
-        for (page, at, r) in liquid.targets() {
-            let rect = Rect::new(at.x - r, at.y - r, r * 2.0, r * 2.0);
-            let response = kit.touch(id(nav_name(page)), rect, true);
-            kit.ring(rect, r, response);
-            if response.hovered {
-                hot = Some(page);
-            }
-            if response.clicked && !model.leaving {
-                model.page = page;
-            }
-        }
-        if design == Design::Vision {
-            vision_pages::shell(&mut kit, &layout);
-            if let Some(page) = vision_pages::sidebar(&mut kit, model, &face, &layout) {
-                if !model.leaving {
-                    model.page = page;
+        sheet(&mut kit, panel, view.plain);
+        let mut natural = 0.0;
+        kit.within(panel, |kit| {
+            let mut top = panel.y;
+            if let Some(name) = &self.windowed {
+                let bar = Rect::new(panel.x + 14.0, panel.y + 12.0, panel.w - 28.0, 32.0);
+                if page == (Page::Home, false) {
+                    let words = Rect::new(bar.x + 6.0, bar.y, bar.w - 48.0, bar.h);
+                    kit.line(words, 0.0, name, TITLE, kit.inks.ink);
+                    top = bar.bottom();
                 }
+                let close = Rect::new(bar.right() - 32.0, bar.y, 32.0, 32.0);
+                hide |= kit.round("close", close, Icon::Close, Some(false));
             }
-        }
-        if design == Design::Perla {
-            let asked = perla_pages::nav(&mut kit, model, &layout);
-            if let Some(page) = asked.filter(|_| !model.leaving) {
-                model.page = page;
-            }
-            if before != Page::State {
-                kit.entering(ease(self.small), 0.0, |kit| {
-                    perla_pages::aside(kit, model, &face, &layout, &mut actions);
-                    if sample.is_some_and(|s| !s.real) {
-                        perla_pages::example(kit, model, &layout, now);
-                    }
+            let slide = if self.calm { 0.0 } else { self.from };
+            let shift = Point::new(slide * (1.0 - arrived), 0.0);
+            kit.entering(arrived, shift, |kit| {
+                let column = Rect::new(panel.x + 14.0, top, panel.w - 28.0, 0.0);
+                let head = pages::head(kit, model, column, now, &mut actions);
+                // As high as it is going to be: while the panel grows, nothing scrolls.
+                let room = if view.plain {
+                    panel.h
+                } else {
+                    self.height.target.min(most)
+                };
+                let body = Rect::new(panel.x, head, panel.w, (room - (head - panel.y)).max(1.0));
+                let name = scroll_name(page);
+                let stick = page == (Page::Log, false);
+                let total = kit.scroller(name, body, stick, |kit, inside| {
+                    let column = inside.inset_xy(14.0, 0.0);
+                    let asked = &mut actions;
+                    pages::body(kit, model, &face, self.saying.x, column, body, now, asked)
                 });
-            }
-        }
-        let slide = if self.calm {
-            0.0
-        } else if design == Design::Vision {
-            5.0 * (1.0 - arrived)
-        } else {
-            8.0 * (1.0 - arrived)
-        };
-        kit.entering(arrived, slide, |kit| {
-            // The page that was on screen when the frame began: a click changes the next one.
-            let chosen = std::mem::replace(&mut model.page, before);
-            pages::build(kit, model, &face, &layout, now, &mut actions);
-            if chosen != before {
-                model.page = chosen;
-            }
+                natural = head - panel.y + total;
+            });
+            pages::notice(kit, model, panel, now);
         });
-        if let Some(at) = kit.loose() {
-            liquid.poke(at);
-            moving = true;
-        }
+        let loose = kit.loose();
         kit.end();
-        if model.page != before {
-            model.reading_script &= model.page == Page::Pc;
+        let page = (model.page, model.reading_script);
+        if page != before {
             model.forget = None;
-            if model.page == Page::Headsets {
+            if page.0 == Page::Headsets && before.0 != Page::Headsets {
                 actions.push(Action::RefreshPaired);
             }
             moving = true;
         }
-        moving |= self.memory.moving() || hot != self.hot || !actions.is_empty();
-        // Another design starts on the next frame.
-        moving |= model.design != design;
-        self.hot = hot;
-        let l = model.language;
-        liquid.write(
-            &mut scene,
-            &mut self.glyphs,
-            &look,
-            fonts,
-            &Words {
-                pages: Page::ALL.map(|page| says::page(l, page)),
-                game: says::t(l, "from the game", "del juego"),
-                ssw: says::t(l, "from SSW", "de SSW"),
-                repeated: says::t(l, "repeated", "repetidos"),
-            },
-        );
+
+        // Fixed to whole units, or a rounding would keep it moving for ever.
+        self.height.target = natural.ceil().min(most);
+        if first {
+            // Drawn without knowing how high it is: again, now that it is known.
+            self.height.snap();
+            let mut again = self.frame(model, &nothing, view, 0.0, now);
+            actions.append(&mut again.actions);
+            again.actions = actions;
+            return again;
+        }
+        moving |= self.height.run(dt, self.calm, 0.3);
+        moving |= self.memory.moving() || !actions.is_empty();
         Outcome {
             scene,
             actions,
             moving,
-            drifting,
             hand: self.memory.hand(),
+            hide,
+            grabbed: loose.is_some_and(|p| panel.contains(p)),
+            gone: self.open.target == 0.0 && self.open.x <= 0.002,
         }
     }
 
     /// Ends every motion, for a picture.
     pub fn settle(&mut self) {
-        if let Some((_, liquid)) = &mut self.liquid {
-            liquid.settle();
+        for spring in [
+            &mut self.open,
+            &mut self.height,
+            &mut self.night,
+            &mut self.enter,
+            &mut self.saying,
+        ] {
+            spring.snap();
         }
-        self.enter = 1.0;
-        self.small = 1.0;
-        self.blend = 1.0;
+        self.memory.settle();
     }
 
     /// Where a control of the last frame is, for the tests.
@@ -360,27 +384,29 @@ impl Stage {
     }
 }
 
-/// Name of the navigation drop of `page`.
-pub fn nav_name(page: Page) -> &'static str {
+/// The panel itself and its shadow.
+fn sheet(kit: &mut Kit<'_>, panel: Rect, plain: bool) {
+    let i = kit.inks;
+    if plain {
+        let whole = panel.inset(-2.0);
+        kit.plate(whole, 0.0, Finish::Fade(i.panel[0], i.panel[1]), 1.0);
+        return;
+    }
+    let far = panel.inset_xy(12.0, 10.0).translate(0.0, 14.0);
+    kit.plate(far, RADIUS, Finish::Shadow(i.shadow, 40.0), 1.0);
+    let near = panel.translate(0.0, 2.0);
+    kit.plate(near, RADIUS, Finish::Shadow(i.shadow, 8.0), 0.45);
+    kit.plate(panel, RADIUS, Finish::Fade(i.panel[0], i.panel[1]), 1.0);
+    kit.plate(panel, RADIUS, Finish::Edge(i.edge[0], i.edge[1]), 1.0);
+}
+
+fn scroll_name(page: (Page, bool)) -> &'static str {
     match page {
-        Page::State => "nav-state",
-        Page::Options => "nav-options",
-        Page::Headsets => "nav-headsets",
-        Page::Log => "nav-log",
-        Page::Pc => "nav-pc",
+        (_, true) => "script",
+        (Page::Home, _) => "home",
+        (Page::Video, _) => "video",
+        (Page::Headsets, _) => "headsets",
+        (Page::Pc, _) => "pc",
+        (Page::Log, _) => "log",
     }
-}
-
-fn pose_kind(pose: &Pose) -> u8 {
-    match pose {
-        Pose::Playing { .. } => 1,
-        Pose::Code(_) => 2,
-        _ => 0,
-    }
-}
-
-/// A pointer position in physical pixels, as the pages see it.
-pub fn to_design(x: f64, y: f64, width: u32, height: u32) -> Point {
-    let scale = f64::from(Layout::scale(width, height));
-    Point::new((x / scale) as f32, (y / scale) as f32)
 }

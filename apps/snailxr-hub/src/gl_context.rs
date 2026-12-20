@@ -20,7 +20,7 @@ use glutin::surface::{
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
-/// Programs that draw OpenGL with the CPU: the liquid shader would take all of it.
+/// Programs that draw OpenGL with the CPU: `soft` does it better.
 const SOFTWARE: [&str; 3] = ["llvmpipe", "softpipe", "swrast"];
 
 fn software(gl: &glow::Context) -> bool {
@@ -62,9 +62,11 @@ impl WindowGl {
         // SAFETY: the display handle comes from a live window, which outlives the result.
         let display =
             unsafe { Display::new(raw_display, DisplayApiPreference::Egl) }.map_err(text)?;
-        // Do not ask for an 8-bit alpha channel on an opaque window: X11's default 24-bit
-        // TrueColor visual has no alpha and would fail `compatible_with_native_window`.
+        // Around the panel the window is see-through. In X11 the window was made with a visual
+        // that has alpha, or nothing here is compatible with it.
         let template = ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_transparency(true)
             .compatible_with_native_window(raw_window)
             .build();
         // SAFETY: the template's window handle is valid (see above).

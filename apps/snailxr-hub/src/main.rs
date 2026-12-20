@@ -1,28 +1,28 @@
-//! SnailXR Server: the desktop window (ADR-0014, plan F3 and the «Rocío» and «Perla» designs).
+//! SnailXR Server on the desktop (ADR-0014): an icon in the tray and the panel that comes out of
+//! it. Where there is no tray, the same panel in a window of its own.
 //!
 //! One binary, several modes:
 //!
-//! * no arguments: the window. It starts (or finds) the background daemon and shows it.
-//! * `--daemon [flags]`: the daemon itself, the same as `snailxr-hub-cli daemon`. The window
-//!   starts it this way so that closing the window can leave the server running.
+//! * no arguments: the icon and the panel. It starts (or finds) the background daemon.
+//! * `--daemon [flags]`: the daemon itself, the same as `snailxr-hub-cli daemon`. The panel
+//!   starts it this way so that quitting can leave the server running.
 //! * `--selftest [--dir DIR] [--gpu]`: renders every page headless (no display needed), checks
 //!   that something was drawn and, with `--dir`, writes one PPM per page for a human to look at.
 //!   `--gpu` draws them with OpenGL, as the window does, instead of the CPU.
 //!
-//! A frame goes `Model` + `Input` → [`stage::Stage`] (pages, controls, liquid) → `scene::Scene`
+//! A frame goes `Model` + `Input` → [`stage::Stage`] (pages, controls) → `scene::Scene`
 //! → `gpu` or `soft`.
 
+mod desktop;
 mod gl_context;
 mod glyphs;
 mod gpu;
+mod instance;
 mod kit;
-mod liquid;
 mod look;
 mod model;
 mod pages;
-mod perla;
-mod perla_pages;
-mod rocio;
+mod place;
 mod samples;
 mod says;
 mod scene;
@@ -32,8 +32,8 @@ mod spring;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
-mod vision;
-mod vision_pages;
+mod tray;
+mod wayland;
 mod worker;
 
 use std::num::NonZeroU32;
@@ -46,41 +46,46 @@ use snail_hub_core::cli;
 use snail_hub_core::paths::Paths;
 use snail_hub_core::signal;
 use snail_hub_core::store::HubConfig;
-use snail_ui::{Appearance, Canvas, Language};
+use snail_ui::{Canvas, Language};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinKey, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{ActivationToken, CursorIcon, Window, WindowId};
 
+use desktop::Desktop;
 use gl_context::WindowGl;
 use glyphs::Glyphs;
 use kit::{Input, Key};
-use liquid::Layout;
-use model::{ClosePlan, Copied, Design, Model, Notice};
+use look::Theme;
+use model::{ClosePlan, Copied, Model, Notice, Page, Setup};
 use pages::Action;
+use place::Monitor;
+use says::{t, Main, Pose};
 use scene::Scene;
-use stage::Stage;
+use stage::{Anchor, Stage, View, MOST, SIDE, WIDTH};
+use tray::{Dot, Press, Tray};
+use wayland::Native;
 use worker::{Command, Update, Wake};
 
 /// The Wayland app id / X11 class: what the desktop matches to the `.desktop` file and icon.
 const APP_ID: &str = "io.github.stwbzy.snailxr.server";
-/// Smallest size asked for, in logical pixels. Smaller ones (a tiling desktop) are scaled down.
-const MIN_SIZE: (f64, f64) = (825.0, 540.0);
-/// How often the clock-driven parts of the window (pairing countdown, messages) repaint.
+/// How often the clock-driven parts of the panel (pairing countdown, messages) repaint.
 const TICK: Duration = Duration::from_secs(1);
-/// Time between frames while only the liquid drifts.
-const DRIFT: Duration = Duration::from_millis(33);
-/// The liquid stops drifting this long after the last sign of the user. With the headset on,
-/// the window stays focused for hours and must not cost the GPU anything.
-const REST_AFTER: Duration = Duration::from_secs(20);
-/// Frames in a row the GPU may be late before the liquid is drawn smaller.
-const LATE: u32 = 12;
+/// Pressing the icon takes the focus from the panel, which closes it; the press that comes right
+/// after is the one that wanted it closed.
+const SAME_PRESS: Duration = Duration::from_millis(350);
 
 enum UserEvent {
     /// The worker has something to read.
     Updates,
+    /// The user did something with the icon in the tray.
+    Press(Press),
+    /// The app was opened again; this is its token to come to the front.
+    Opened(String),
+    /// The desktop is now dark, or light.
+    Dark(bool),
 }
 
 struct Waker(EventLoopProxy<UserEvent>);
@@ -92,24 +97,7 @@ impl Wake for Waker {
     }
 }
 
-fn appearance_index(config: &HubConfig) -> usize {
-    config
-        .appearance
-        .as_deref()
-        .and_then(Appearance::from_key)
-        .and_then(|a| Appearance::CLASSIC.iter().position(|&x| x == a))
-        .unwrap_or(0)
-}
-
-/// The desktop asked for no animations (GNOME's setting, which others follow too).
-fn reduced_motion() -> bool {
-    std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
-        .is_ok_and(|out| out.stdout.starts_with(b"false"))
-}
-
-/// The language of the desktop, until the user chooses one.
+/// The clipboard, for the desktops where the app cannot reach it itself.
 fn copy_via_command(text: &str) -> bool {
     let run = |program: &str, args: &[&str]| {
         use std::io::Write;
@@ -139,6 +127,7 @@ fn copy_via_command(text: &str) -> bool {
     false
 }
 
+/// The language of the desktop, until the user chooses one.
 fn desktop_language(get: impl Fn(&str) -> Option<String>) -> Language {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
@@ -174,9 +163,6 @@ enum Screen {
         painter: Box<gpu::Painter>,
         window: WindowGl,
         size: (u32, u32),
-        /// Share of the resolution the liquid is drawn at.
-        quality: f32,
-        late: u32,
     },
     /// The CPU.
     Soft { surface: Surface, canvas: Canvas },
@@ -196,8 +182,6 @@ impl Screen {
                 painter: Box::new(painter),
                 window,
                 size: (0, 0),
-                quality: 1.0,
-                late: 0,
             }),
             Err(error) => {
                 eprintln!("snailxr-hub: drawing with the CPU ({error})");
@@ -214,25 +198,10 @@ impl Screen {
 
     /// The GPU has not finished the last frame: drawing another would only add to the queue.
     fn busy(&mut self) -> bool {
-        let Self::Gpu {
-            painter,
-            quality,
-            late,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        if !painter.busy() {
-            *late = late.saturating_sub(1);
-            return false;
+        match self {
+            Self::Gpu { painter, .. } => painter.busy(),
+            Self::Soft { .. } => false,
         }
-        *late += 1;
-        if *late > LATE && *quality > 0.4 {
-            *quality *= 0.75;
-            *late = 0;
-        }
-        true
     }
 
     fn show(&mut self, scene: &Scene, glyphs: &mut Glyphs, w: u32, h: u32) -> Result<(), String> {
@@ -241,14 +210,12 @@ impl Screen {
                 painter,
                 window,
                 size,
-                quality,
-                ..
             } => {
                 if *size != (w, h) {
                     window.resize(w, h);
                     *size = (w, h);
                 }
-                painter.draw(scene, glyphs, w, h, *quality);
+                painter.draw(scene, glyphs, w, h);
                 window.present()
             }
             Self::Soft { surface, canvas } => {
@@ -280,9 +247,14 @@ struct App {
     commands: Sender<Command>,
     updates: Receiver<Update>,
     worker: Option<std::thread::JoinHandle<()>>,
+    desktop: Desktop,
+    tray: Option<Tray>,
     // Dropped in this order: what draws before the window it draws on.
     screen: Option<Screen>,
+    native: Option<Native>,
     window: Option<Rc<Window>>,
+    /// The window cannot be see-through: only the CPU draws here.
+    plain: bool,
     clipboard: Option<arboard::Clipboard>,
     input: Input,
     modifiers: ModifiersState,
@@ -292,12 +264,15 @@ struct App {
     last: Instant,
     /// When the next one is due, if something moves.
     next: Option<Instant>,
-    /// Last sign of the user.
-    touched: Instant,
+    /// The panel has had the focus since it opened.
     focused: bool,
-    hidden: bool,
+    /// When losing it closed the panel.
+    left: Option<Instant>,
+    covered: bool,
     hand: bool,
-    /// The window was asked to close and is waiting for the daemon to end.
+    /// The code the panel came out for, so that it does it once.
+    code: Option<String>,
+    /// The app was asked to end and is waiting for the daemon to do it first.
     closing: bool,
 }
 
@@ -344,8 +319,7 @@ impl App {
 
     fn save_settings(&mut self) {
         self.config.language = self.model.language.code().to_owned();
-        self.config.appearance = Some(Appearance::CLASSIC[self.model.appearance].key().to_owned());
-        self.config.design = Some(self.model.design.key().to_owned());
+        self.config.appearance = Some(self.model.theme.key().to_owned());
         self.config.background_on_close = self.model.background_on_close;
         self.config.wizard_done = self.model.permits_done;
         if let Err(error) = self.config.save(&self.paths.hub_conf()) {
@@ -407,7 +381,17 @@ impl App {
         }
     }
 
-    /// What closing the window does: leave the server running, or stop everything first.
+    /// The user is done with the panel: it goes back into its icon. Without one, the app ends.
+    fn put_away(&mut self, event_loop: &ActiveEventLoop) {
+        if self.tray.is_some() && !self.model.leaving {
+            self.stage.hide();
+            self.redraw_soon();
+        } else {
+            self.close_requested(event_loop);
+        }
+    }
+
+    /// What ending the app does: leave the server running, or stop everything first.
     fn close_requested(&mut self, event_loop: &ActiveEventLoop) {
         if self.closing {
             event_loop.exit();
@@ -423,7 +407,7 @@ impl App {
                 // capture helper) is really gone: closing must not leave orphans.
                 self.closing = true;
                 self.model.leaving = true;
-                self.model.page = model::Page::State;
+                self.model.page = Page::Home;
                 self.send(Command::QuitDaemon);
                 self.redraw_soon();
             }
@@ -449,8 +433,224 @@ impl App {
         if self.model.permits_done != self.config.wizard_done {
             self.save_settings();
         }
-        if changed {
-            self.redraw_soon();
+        if !changed {
+            return;
+        }
+        self.tell_tray();
+        // A headset asks for its code: here it is, without looking for it.
+        let code = match says::face(&self.model, now).pose {
+            Pose::Code(code) => Some(code),
+            _ => None,
+        };
+        if code != self.code {
+            self.code = code;
+            if self.code.is_some() && self.tray.is_some() {
+                self.model.page = Page::Home;
+                self.model.reading_script = false;
+                self.open(event_loop, None, None);
+            }
+        }
+        self.redraw_soon();
+    }
+
+    /// The icon says what the panel would.
+    fn tell_tray(&mut self) {
+        let look = tray_look(&self.model);
+        if let Some(tray) = &mut self.tray {
+            tray.set(look);
+        }
+    }
+
+    fn pressed(&mut self, event_loop: &ActiveEventLoop, press: Press) {
+        match press {
+            Press::Toggle(x, y, token) => {
+                let same = self.left.take().is_some_and(|at| at.elapsed() < SAME_PRESS);
+                if self.window.is_some() && self.stage.is_open() {
+                    self.put_away(event_loop);
+                } else if !same {
+                    self.open(event_loop, Some((x as f32, y as f32)), token);
+                }
+            }
+            Press::Open(token) => self.open(event_loop, None, token),
+            Press::Power => match says::face(&self.model, Instant::now()).main {
+                Main::Start => self.send(Command::Start),
+                Main::Stop => self.send(Command::Stop),
+                _ => {}
+            },
+            Press::Quit => self.close_requested(event_loop),
+        }
+    }
+
+    /// What the user has to finish before anything else keeps the panel out even if they go to
+    /// another window, where the terminal or the headset's instructions are.
+    fn stays(&self) -> bool {
+        self.model.leaving
+            || self.model.reading_script
+            || self.model.setup != Setup::Done
+            || self.model.permits().is_some()
+            || self.code.is_some()
+    }
+
+    fn monitors(&self, event_loop: &ActiveEventLoop) -> Vec<Monitor> {
+        event_loop
+            .available_monitors()
+            .filter(|monitor| monitor.size().width > 0 && monitor.size().height > 0)
+            .map(|monitor| {
+                let scale = monitor.scale_factor();
+                let at = monitor.position().to_logical::<f32>(scale);
+                let size = monitor.size();
+                let free = monitor.name().and_then(|n| self.desktop.free_area(&n));
+                Monitor::new(
+                    (at.x, at.y),
+                    (size.width as f32, size.height as f32),
+                    scale as f32,
+                    free.map(|area| area.map(|v| v as f32)),
+                )
+            })
+            .collect()
+    }
+
+    /// Takes the panel out, beside `icon` if that is where it was asked from.
+    fn open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        icon: Option<(f32, f32)>,
+        token: Option<String>,
+    ) {
+        self.left = None;
+        if let Some(window) = &self.window {
+            // It is here, or on its way in: back from wherever it is.
+            self.stage.show();
+            window.focus_window();
+            window.request_redraw();
+            return;
+        }
+        let monitors = self.monitors(event_loop);
+        let icon = icon.filter(|&icon| place::on_bar(&monitors, icon));
+        let monitor = match icon {
+            Some(icon) => monitors.iter().find(|m| place::holds(m.whole, icon)),
+            None => monitors.iter().find(|m| m.has_bar()).or(monitors.first()),
+        };
+        // Twice at most: whether it can be see-through is only known with a window in hand.
+        for _ in 0..2 {
+            match self.create(event_loop, monitor, icon, token.clone()) {
+                Ok(true) => break,
+                Ok(false) => self.plain = true,
+                Err(error) => {
+                    no_window(&error);
+                    if self.tray.is_none() {
+                        self.send(Command::Detach);
+                        event_loop.exit();
+                    }
+                    return;
+                }
+            }
+        }
+        if self.model.setup == Setup::Done {
+            self.send(Command::RefreshPaired);
+        }
+    }
+
+    /// Makes the window of the panel. `Ok(false)`: it has to be another kind of window.
+    fn create(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        monitor: Option<&Monitor>,
+        icon: Option<(f32, f32)>,
+        token: Option<String>,
+    ) -> Result<bool, String> {
+        let spot = monitor
+            .filter(|_| self.tray.is_some())
+            .map(|monitor| place::spot(monitor, icon, self.plain));
+        let size = spot.map_or_else(
+            || {
+                let most = monitor.map_or(MOST, |m| m.free[3] - 20.0);
+                View::wanted(self.plain, most)
+            },
+            |spot| spot.size,
+        );
+        let mut attributes = Window::default_attributes()
+            .with_title(name())
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_decorations(false)
+            .with_transparent(!self.plain)
+            .with_resizable(false);
+        {
+            use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attributes = WindowAttributesExtWayland::with_name(attributes, APP_ID, "snailxr-hub");
+            attributes = WindowAttributesExtX11::with_name(attributes, APP_ID, "snailxr-hub");
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                attributes = attributes.with_activation_token(ActivationToken::from_raw(token));
+            }
+            if let Some(spot) = &spot {
+                attributes = attributes
+                    .with_position(LogicalPosition::new(spot.at.0, spot.at.1))
+                    .with_x11_window_type(vec![WindowType::Utility]);
+            }
+        }
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|error| format!("cannot open a window: {error}"))?;
+        let window = Rc::new(window);
+        let native = Native::new(&window);
+        if let (Some(native), Some(spot)) = (&native, &spot) {
+            native.place(spot.at.0 as i32, spot.at.1 as i32);
+        }
+        let screen = Screen::new(&window)
+            .map_err(|error| format!("cannot draw into the window: {error}"))?;
+        let soft = matches!(screen, Screen::Soft { .. });
+        if soft && !self.plain {
+            drop((screen, native));
+            return Ok(false);
+        }
+        // The CPU draws a few frames per second: short moves, no slides.
+        self.stage.calm |= soft;
+        self.stage.forget();
+        self.stage.anchor = spot.map_or(
+            Anchor {
+                x: if self.plain { 0.0 } else { SIDE } + WIDTH * 0.5,
+                under: false,
+            },
+            |spot| spot.anchor,
+        );
+        self.stage.show();
+        self.input = Input::default();
+        self.focused = false;
+        self.covered = false;
+        self.hand = false;
+        self.shown = None;
+        self.last = Instant::now();
+        window.request_redraw();
+        self.screen = Some(screen);
+        self.native = native;
+        self.window = Some(window);
+        Ok(true)
+    }
+
+    /// The panel is back in its icon: nothing of it is left on screen.
+    fn gone(&mut self) {
+        self.screen = None;
+        self.native = None;
+        self.window = None;
+        self.shown = None;
+        self.next = None;
+        self.model.page = Page::Home;
+        self.model.reading_script = false;
+        self.model.forget = None;
+    }
+
+    fn view(&self) -> View {
+        let (size, factor) = self.window.as_ref().map_or_else(
+            || (winit::dpi::PhysicalSize::new(1, 1), 1.0),
+            |w| (w.inner_size(), w.scale_factor()),
+        );
+        View {
+            width: size.width,
+            height: size.height,
+            factor: factor as f32,
+            plain: self.plain,
         }
     }
 
@@ -466,12 +666,12 @@ impl App {
         Duration::from_secs_f64(1.0 / hz)
     }
 
-    fn redraw(&mut self) {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             return;
         };
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        let view = self.view();
+        if view.width == 0 || view.height == 0 {
             self.next = None;
             return;
         }
@@ -483,19 +683,14 @@ impl App {
         }
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        let awake = self.focused && !self.hidden && now.duration_since(self.touched) < REST_AFTER;
-        let out = self.stage.frame(
-            &mut self.model,
-            &self.input,
-            (size.width, size.height),
-            dt,
-            awake,
-            now,
-        );
+        let out = self
+            .stage
+            .frame(&mut self.model, &self.input, view, dt, now);
         // The edges were seen; what is held stays.
         self.input.pressed = false;
         self.input.released = false;
         self.input.scroll = 0.0;
+        self.input.wheel = 0.0;
         self.input.keys.clear();
         if out.hand != self.hand {
             self.hand = out.hand;
@@ -505,16 +700,29 @@ impl App {
                 CursorIcon::Default
             });
         }
-        let same = self
-            .shown
-            .as_ref()
-            .is_some_and(|s| s.looks_like(&out.scene));
-        if !same && !self.hidden {
+        if out.gone {
+            self.gone();
+            return;
+        }
+        if let Some(native) = &mut self.native {
+            // The shadow lets the clicks through.
+            let k = view.scale() / view.factor;
+            let [x, y, w, h] = [
+                out.scene.panel.x,
+                out.scene.panel.y,
+                out.scene.panel.w,
+                out.scene.panel.h,
+            ]
+            .map(|v| (v * k).round() as i32);
+            native.touchable([x, y, w, h]);
+        }
+        let same = self.shown.as_ref() == Some(&out.scene);
+        if !same && !self.covered {
             window.pre_present_notify();
             let result = match &mut self.screen {
                 Some(screen) => {
                     let glyphs = &mut self.stage.glyphs;
-                    screen.show(&out.scene, glyphs, size.width, size.height)
+                    screen.show(&out.scene, glyphs, view.width, view.height)
                 }
                 None => Ok(()),
             };
@@ -523,19 +731,19 @@ impl App {
                 Err(error) => eprintln!("snailxr-hub: {error}"),
             }
         }
-        self.next = if self.hidden {
-            None
-        } else if out.moving {
-            Some(now + beat)
-        } else if out.drifting {
-            Some(now + DRIFT)
-        } else {
-            None
-        };
+        self.next = (out.moving && !self.covered).then_some(now + beat);
         if !out.actions.is_empty() {
             self.run(out.actions);
+            self.tell_tray();
             // What an action changed (a notice, a setting) shows on the next frame.
             self.next = Some(now);
+        }
+        if out.hide {
+            self.put_away(event_loop);
+        } else if out.grabbed && self.tray.is_none() {
+            // A window without a title bar is moved by anywhere that is not a control.
+            let _ = window.drag_window();
+            self.input.held = false;
         }
     }
 
@@ -564,48 +772,25 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+        if self.window.is_none() {
+            let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok());
+            self.open(event_loop, None, token);
         }
-        let design = liquid::DESIGN;
-        let mut attributes = Window::default_attributes()
-            .with_title("SnailXR Server")
-            .with_inner_size(LogicalSize::new(design.0, design.1))
-            .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1));
-        {
-            use winit::platform::wayland::WindowAttributesExtWayland;
-            use winit::platform::x11::WindowAttributesExtX11;
-            attributes = WindowAttributesExtWayland::with_name(attributes, APP_ID, "snailxr-hub");
-            attributes = WindowAttributesExtX11::with_name(attributes, APP_ID, "snailxr-hub");
-        }
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
-            Err(error) => {
-                no_window(&format!("cannot open a window: {error}"));
-                self.send(Command::Detach);
-                event_loop.exit();
-                return;
-            }
-        };
-        match Screen::new(&window) {
-            Ok(screen) => {
-                // The CPU draws a few frames per second: short moves, no bounces.
-                self.stage.calm |= matches!(screen, Screen::Soft { .. });
-                self.screen = Some(screen);
-            }
-            Err(error) => {
-                no_window(&format!("cannot draw into the window: {error}"));
-                self.send(Command::Detach);
-                event_loop.exit();
-                return;
-            }
-        }
-        window.request_redraw();
-        self.window = Some(window);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: UserEvent) {
-        self.drain(event_loop);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Updates => self.drain(event_loop),
+            UserEvent::Press(press) => self.pressed(event_loop, press),
+            UserEvent::Opened(token) => self.open(event_loop, None, Some(token)),
+            UserEvent::Dark(dark) => {
+                self.model.desktop_dark = dark;
+                self.tell_tray();
+                self.redraw_soon();
+            }
+        }
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -617,7 +802,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        let tick = (self.model.needs_ticks(now) && !self.hidden).then(|| now + TICK);
+        let seen = self.window.is_some() && !self.covered;
+        let tick = (seen && self.model.needs_ticks(now)).then(|| now + TICK);
         let next = match (self.next, tick) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -625,16 +811,15 @@ impl ApplicationHandler<UserEvent> for App {
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let size = self
-            .window
-            .as_ref()
-            .map_or((1, 1), |w| (w.inner_size().width, w.inner_size().height));
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Of a window that has just gone.
+        if self.window.as_ref().is_none_or(|window| window.id() != id) {
+            return;
+        }
         match event {
-            WindowEvent::CloseRequested => self.close_requested(event_loop),
+            WindowEvent::CloseRequested => self.put_away(event_loop),
             WindowEvent::CursorMoved { position, .. } => {
-                self.input.pointer = Some(stage::to_design(position.x, position.y, size.0, size.1));
-                self.touched = Instant::now();
+                self.input.pointer = Some(self.view().to_design(position.x, position.y));
             }
             WindowEvent::CursorLeft { .. } => self.input.pointer = None,
             WindowEvent::MouseInput {
@@ -646,16 +831,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input.held = down;
                 self.input.pressed |= down;
                 self.input.released |= !down;
-                self.touched = Instant::now();
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let scale = f64::from(Layout::scale(size.0, size.1));
-                self.input.scroll += match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 56.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y / scale) as f32,
-                };
-                self.touched = Instant::now();
-            }
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.input.wheel -= y * 64.0,
+                MouseScrollDelta::PixelDelta(p) => {
+                    self.input.scroll -= (p.y / f64::from(self.view().scale())) as f32;
+                }
+            },
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 return;
@@ -664,24 +846,26 @@ impl ApplicationHandler<UserEvent> for App {
                 if event.state != ElementState::Pressed || !self.key(&event.logical_key) {
                     return;
                 }
-                self.touched = Instant::now();
             }
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if !focused {
-                    self.input.held = false;
+            WindowEvent::Focused(true) => self.focused = true,
+            WindowEvent::Focused(false) => {
+                self.input.held = false;
+                // Like any other panel of the bar, it closes when one goes on with something else.
+                if self.focused && self.tray.is_some() && !self.stays() && self.stage.is_open() {
+                    self.left = Some(Instant::now());
+                    self.stage.hide();
                 }
-                self.touched = Instant::now();
+                self.focused = false;
             }
-            WindowEvent::Occluded(hidden) => {
-                self.hidden = hidden;
+            WindowEvent::Occluded(covered) => {
+                self.covered = covered;
                 self.shown = None;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.shown = None;
             }
             WindowEvent::RedrawRequested => {
-                self.redraw();
+                self.redraw(event_loop);
                 return;
             }
             _ => return,
@@ -697,9 +881,46 @@ impl ApplicationHandler<UserEvent> for App {
             let _ = worker.join();
         }
         // While the display connection is still open.
-        self.screen = None;
-        self.window = None;
+        self.gone();
+        self.tray = None;
+        instance::release(&self.paths.hub_dir(), APP_ID);
     }
+}
+
+/// What the icon in the tray shows.
+fn tray_look(model: &Model) -> tray::Look {
+    let l = model.language;
+    let face = says::face(model, Instant::now());
+    let connected = model.daemon().is_some_and(|s| s.headset.is_some());
+    let dot = match &face.pose {
+        Pose::Fallen => Dot::Failed,
+        Pose::Code(_) => Dot::Wanted,
+        _ if face.fix || matches!(face.main, Main::Install | Main::Retry) => Dot::Wanted,
+        Pose::Asleep => Dot::None,
+        _ if connected => Dot::Connected,
+        _ => Dot::Waiting,
+    };
+    let power = match face.main {
+        Main::Start => t(l, "Start", "Iniciar"),
+        Main::Stop => t(l, "Stop", "Detener"),
+        _ => "",
+    };
+    tray::Look {
+        name: name(),
+        state: face.title,
+        dot,
+        dark: model.desktop_dark,
+        open: t(l, "Open", "Abrir").to_owned(),
+        power: power.to_owned(),
+        quit: t(l, "Quit", "Salir").to_owned(),
+    }
+}
+
+/// The name of the app, which is that of its window.
+fn name() -> String {
+    Window::default_attributes()
+        .with_title("SnailXR Server")
+        .title
 }
 
 fn run_window() -> i32 {
@@ -720,19 +941,27 @@ fn run_window() -> i32 {
     } else {
         desktop_language(|name| std::env::var(name).ok())
     };
-    let mut model = Model::new(
-        language,
-        appearance_index(&config),
-        config.background_on_close,
-    );
-    let design = config.design.as_deref().and_then(Design::from_key);
-    model.design = design.unwrap_or(model.design);
+    // Only now that there is nothing else it could be: the one there is comes out instead.
+    let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+        .unwrap_or_default();
+    let others = match instance::claim(&paths.hub_dir(), APP_ID, &token) {
+        instance::Claim::First(listener) => listener,
+        instance::Claim::Second => return 0,
+    };
+    let theme = Theme::from_key(config.appearance.as_deref().unwrap_or_default());
+    let mut model = Model::new(language, theme, config.background_on_close);
     model.permits_done = config.wizard_done;
-    let mut stage = match Stage::new(model.appearance) {
+    let desktop = Desktop::connect();
+    let taste = desktop.taste();
+    // Where nobody says, bars are dark more often than not.
+    model.desktop_dark = taste.dark.unwrap_or(true);
+    let mut stage = match Stage::new() {
         Ok(stage) => stage,
         Err(error) => return fail(&error),
     };
-    stage.calm = reduced_motion();
+    stage.calm = taste.calm;
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         usual(info);
@@ -752,7 +981,21 @@ fn run_window() -> i32 {
         update_tx,
         Waker(event_loop.create_proxy()),
     );
-    let now = Instant::now();
+    let proxy = event_loop.create_proxy();
+    desktop.watch(move |dark| {
+        let _ = proxy.send_event(UserEvent::Dark(dark));
+    });
+    if let Some(others) = others {
+        let proxy = event_loop.create_proxy();
+        instance::listen(others, move |token| {
+            let _ = proxy.send_event(UserEvent::Opened(token));
+        });
+    }
+    let proxy = event_loop.create_proxy();
+    let tray = Tray::new(APP_ID, tray_look(&model), move |press| {
+        let _ = proxy.send_event(UserEvent::Press(press));
+    });
+    stage.windowed = tray.is_none().then(name);
     let mut app = App {
         paths,
         config,
@@ -761,18 +1004,23 @@ fn run_window() -> i32 {
         commands: command_tx,
         updates: update_rx,
         worker: Some(worker),
+        desktop,
+        tray,
         screen: None,
+        native: None,
         window: None,
+        plain: std::env::var("SNAILXR_HUB_RENDERER").is_ok_and(|v| v == "cpu"),
         clipboard: arboard::Clipboard::new().ok(),
         input: Input::default(),
         modifiers: ModifiersState::empty(),
         shown: None,
-        last: now,
+        last: Instant::now(),
         next: None,
-        touched: now,
-        focused: true,
-        hidden: false,
+        focused: false,
+        left: None,
+        covered: false,
         hand: false,
+        code: None,
         closing: false,
     };
     match event_loop.run_app(&mut app) {
@@ -787,9 +1035,9 @@ fn run_cli(args: Vec<String>) -> i32 {
 }
 
 const HELP: &str = "\
-snailxr-hub: SnailXR Server window
+snailxr-hub: SnailXR Server for the desktop
 
-  snailxr-hub                              open the window
+  snailxr-hub                              open the panel
   snailxr-hub --daemon [flags]             run the background manager
   snailxr-hub doctor | script | ctl | autostart | obs ...
                                            the same without a window (see snailxr-hub ctl --help)

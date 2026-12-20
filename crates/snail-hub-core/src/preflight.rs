@@ -2,7 +2,7 @@
 //! says what is wrong and which piece of the wizard fixes it. Nothing here needs root.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::firewall::{self, PortState};
 use crate::json::Value;
@@ -217,8 +217,24 @@ fn check_gpu(report: &mut Report, system: &dyn System, paths: &Paths) -> Option<
     usable.map(|node| dri.join(node).to_string_lossy().into_owned())
 }
 
+/// NVIDIA's driver with its encoder: the server uses it directly, and its VA-API only decodes.
+fn has_nvenc(system: &dyn System) -> bool {
+    system.exists(Path::new("/proc/driver/nvidia/version"))
+        && system
+            .run("ldconfig", &["-p"])
+            .is_some_and(|out| out.stdout.contains("libnvidia-encode.so.1"))
+}
+
 fn check_encoder(report: &mut Report, system: &dyn System, node: Option<&str>) {
     let Some(node) = node else { return };
+    if has_nvenc(system) {
+        report.add(
+            "encoder",
+            Status::Ok,
+            "NVENC can encode on this NVIDIA card",
+        );
+        return;
+    }
     let Some(out) = system.run("vainfo", &["--display", "drm", "--device", node]) else {
         report
             .add(
@@ -780,6 +796,29 @@ mod tests {
             run(&broken, &paths()).get("encoder").unwrap().status,
             Status::Fail
         );
+    }
+
+    #[test]
+    fn nvidia_encodes_without_va_api() {
+        let decodes = healthy()
+            .command(
+                "vainfo --display drm --device /dev/dri/renderD128",
+                true,
+                "VAProfileHEVCMain : VAEntrypointVLD\n",
+            )
+            .command(
+                "ldconfig -p",
+                true,
+                "libvulkan.so.1 => /usr/lib/libvulkan.so.1\nlibnvidia-encode.so.1 => /usr/lib/libnvidia-encode.so.1\n",
+            );
+        let status = |system| run(&system, &paths()).get("encoder").unwrap().status;
+        assert_eq!(
+            status(decodes.clone()),
+            Status::Fail,
+            "left over, no driver"
+        );
+        let nvidia = decodes.file("/proc/driver/nvidia/version", "NVRM version: 620.85.02\n");
+        assert_eq!(status(nvidia), Status::Ok);
     }
 
     #[test]

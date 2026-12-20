@@ -1,4 +1,6 @@
-# Fuente monoespaciada
+# Recursos de SnailXR Server
+
+## Fuente monoespaciada
 
 `NotoSansMono-Regular-Latin1.ttf` es un subconjunto de Noto Sans Mono 2.014 (The Noto Project Authors), bajo la
 SIL Open Font License 1.1 (`OFL.txt`). Se usa para las órdenes y el registro. Generada con la receta de
@@ -10,3 +12,22 @@ pyftsubset NotoSansMono-Regular.ttf --unicodes="$U" --layout-features='' --no-hi
   --drop-tables+=GPOS,GSUB,GDEF,DSIG,STAT --name-IDs='*' --notdef-outline \
   --output-file=NotoSansMono-Regular-Latin1.ttf
 ```
+
+## Fuentes de la interfaz
+
+Subconjuntos de Inter 4 (The Inter Project Authors), bajo la SIL Open Font License 1.1 (`OFL-Inter.txt`), con
+los mismos caracteres que la monoespaciada. Salen de la fuente variable, fijada en cada peso y tamaño óptico:
+
+| Archivo | Uso |
+| --- | --- |
+| `Inter-Text-Medium-Latin1.ttf` | Texto |
+| `Inter-Text-SemiBold-Latin1.ttf` | Botones, cifras y nombres de módulo |
+| `Inter-Display-SemiBold-Latin1.ttf` | Títulos |
+
+## Imágenes
+
+Píxeles sin cabecera, para no necesitar un decodificador:
+
+- `visor-claro.rgba` y `visor-oscuro.rgba`: el visor de la tarjeta de conexión para cada aspecto, 288 × 214,
+  RGBA de 8 bits con el color multiplicado por el alfa.
+- `lag-128.a8`: la silueta del caracol para la bandeja, 128 × 128, un byte de cobertura por píxel.

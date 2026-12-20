@@ -1,7 +1,7 @@
-//! `snailxr-hub --selftest`: draws every page in both languages and every look, and the state page
+//! `snailxr-hub --selftest`: draws every page in both languages and both looks, and the first page
 //! in every state, without a display. It checks that something was drawn and says how long the
-//! slowest frame took; with `--dir D` it writes the pictures, and `--gpu` draws them with OpenGL
-//! exactly as the window does.
+//! slowest frame took; with `--dir D` it writes the pictures, over a flat desktop, and `--gpu`
+//! draws them with OpenGL exactly as the window does.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,14 +13,26 @@ use snail_ui::{Canvas, Language};
 use crate::gl_context::Headless;
 use crate::gpu::Painter;
 use crate::kit::Input;
-use crate::model::{Design, Model, Page, Setup};
+use crate::look::Theme;
+use crate::model::{Model, Page, Setup};
 use crate::scene::Scene;
-use crate::stage::Stage;
+use crate::stage::{Stage, View, MOST};
 use crate::worker::Update;
 use crate::{samples, soft};
 
-/// Window sizes: the one it opens with, a small one, half a screen and a big one.
-const SIZES: [(u32, u32); 4] = [(1100, 720), (825, 540), (950, 1060), (2200, 1300)];
+/// The desktop behind the pictures of a light and of a dark panel.
+const DESK: [[u8; 3]; 2] = [[0xB9, 0xC4, 0xD6], [0x3A, 0x44, 0x58]];
+
+/// The window at `factor` physical pixels per logical one, with room for `most` of panel.
+pub fn view(factor: f32, most: f32, plain: bool) -> View {
+    let (w, h) = View::wanted(plain, most);
+    View {
+        width: (w * factor) as u32,
+        height: (h * factor) as u32,
+        factor,
+        plain,
+    }
+}
 
 /// Draws scenes of some size and gives back RGBA rows.
 enum Press {
@@ -55,10 +67,10 @@ impl Press {
                     return Err("no OpenGL".into());
                 };
                 // Once to upload the texts, once to time.
-                painter.draw(scene, &mut stage.glyphs, w, h, 1.0);
+                painter.draw(scene, &mut stage.glyphs, w, h);
                 painter.finish();
                 let started = Instant::now();
-                painter.draw(scene, &mut stage.glyphs, w, h, 1.0);
+                painter.draw(scene, &mut stage.glyphs, w, h);
                 painter.finish();
                 let took = started.elapsed();
                 Ok((painter.read(w, h), took))
@@ -68,9 +80,9 @@ impl Press {
 }
 
 /// A model with everything known, in `status`.
-pub fn model(language: Language, appearance: usize, page: Page, status: DaemonStatus) -> Model {
+pub fn model(language: Language, theme: Theme, page: Page, status: DaemonStatus) -> Model {
     let now = Instant::now();
-    let mut model = Model::new(language, appearance, true);
+    let mut model = Model::new(language, theme, true);
     model.page = page;
     let mut settings = samples::settings("auto");
     settings.live = matches!(status.state.as_str(), "running" | "degraded");
@@ -91,158 +103,166 @@ pub fn model(language: Language, appearance: usize, page: Page, status: DaemonSt
 }
 
 /// The frame a person sees at `now`, once everything has stopped moving.
-pub fn still(stage: &mut Stage, model: &mut Model, size: (u32, u32), now: Instant) -> Scene {
+pub fn still(stage: &mut Stage, model: &mut Model, view: View, now: Instant) -> Scene {
     let input = Input::default();
-    // The first lays out, the second knows the heights of what scrolls.
-    stage.frame(model, &input, size, 0.016, false, now);
+    stage.show();
+    for _ in 0..4 {
+        stage.settle();
+        stage.frame(model, &input, view, 0.016, now);
+    }
     stage.settle();
-    stage.frame(model, &input, size, 0.016, false, now);
-    stage.settle();
-    stage.frame(model, &input, size, 0.0, false, now).scene
+    stage.frame(model, &input, view, 0.0, now).scene
 }
 
 struct Shot {
     name: String,
-    size: (u32, u32),
+    view: View,
+    windowed: bool,
     model: Model,
 }
 
-/// Every picture, in `design`.
-fn each(design: Design) -> Vec<Shot> {
+fn shots() -> Vec<Shot> {
     let mut shots = Vec::new();
-    let mut add = |name: String, size, mut model: Model| {
-        model.design = design;
-        shots.push(Shot { name, size, model });
+    let usual = view(1.0, MOST, false);
+    let mut add = |name: String, view, model: Model| {
+        shots.push(Shot {
+            windowed: name.starts_with("window"),
+            name,
+            view,
+            model,
+        });
     };
-    for language in Language::ALL {
-        for page in Page::ALL {
-            let status = samples::playing(70.0, 2.0);
-            add(
-                format!("vision-{page:?}-{}", language.code()),
-                SIZES[0],
-                model(language, 0, page, status),
-            );
-        }
-    }
     let es = Language::Spanish;
-    let states = [
-        ("stopped", samples::status("stopped")),
-        ("starting", samples::status("starting")),
-        ("waiting", samples::waiting()),
-        ("pairing", samples::pairing()),
-        ("half", samples::playing(36.0, 36.0)),
-        ("repeats", samples::playing(64.0, 0.0)),
-        ("mixed", samples::playing(58.0, 10.0)),
-        ("degraded", samples::degraded()),
-        ("failed", samples::failed()),
-        ("foreign", samples::foreign()),
-    ];
-    for (name, status) in &states {
+    let both = [(Theme::Dark, "dark"), (Theme::Light, "light")];
+    for (theme, look) in both {
+        for language in Language::ALL {
+            for page in Page::ALL {
+                let status = samples::playing(70.0, 2.0);
+                let name = format!("{page:?}-{}-{look}", language.code());
+                add(name, usual, model(language, theme, page, status));
+            }
+        }
+        for (name, status) in [
+            ("stopped", samples::status("stopped")),
+            ("starting", samples::status("starting")),
+            ("waiting", samples::waiting()),
+            ("pairing", samples::pairing()),
+            ("half", samples::playing(36.0, 36.0)),
+            ("repeats", samples::playing(64.0, 0.0)),
+            ("mixed", samples::playing(58.0, 10.0)),
+            ("degraded", samples::degraded()),
+            ("failed", samples::failed()),
+            ("foreign", samples::foreign()),
+        ] {
+            let model = model(es, theme, Page::Home, status);
+            add(format!("state-{name}-{look}"), usual, model);
+        }
+        for factor in [1.25, 1.5, 2.0] {
+            let model = model(es, theme, Page::Home, samples::playing(58.0, 10.0));
+            let name = format!("scale-{factor}-{look}");
+            add(name, view(factor, MOST, false), model);
+        }
+        let status = samples::playing(70.0, 2.0);
         add(
-            format!("vision-state-{name}"),
-            SIZES[0],
-            model(es, 0, Page::State, status.clone()),
+            format!("small-{look}"),
+            view(1.0, 420.0, false),
+            model(es, theme, Page::Pc, status.clone()),
+        );
+        for page in [Page::Home, Page::Pc] {
+            let model = model(es, theme, page, status.clone());
+            add(format!("window-{page:?}-{look}"), usual, model);
+        }
+        let name = format!("window-plain-{look}");
+        add(
+            name,
+            view(1.0, MOST, true),
+            model(es, theme, Page::Home, status),
         );
     }
-    for (name, mode, game, made) in [
-        ("off", "off", 61.0, 0.0),
-        ("half", "locked-half", 36.0, 36.0),
-        ("idle", "auto", 72.0, 0.0),
-        ("mixed", "auto", 58.0, 10.0),
-        ("adaptive", "adaptive", 70.0, 2.0),
-    ] {
-        let mut model = model(es, 3, Page::Options, samples::playing(game, made));
-        model.settings = Some(Ok(samples::settings(mode)));
-        add(format!("options-{name}"), SIZES[0], model);
-    }
-    for (look, mode) in ["off", "locked-half", "auto"].into_iter().enumerate() {
-        let mut model = model(es, look, Page::Options, samples::waiting());
-        model.settings = Some(Ok(samples::settings(mode)));
-        add(format!("options-waiting-{mode}"), SIZES[0], model);
-    }
     let stopped = samples::status("stopped");
-    add(
-        "options-stopped".into(),
-        SIZES[0],
-        model(es, 2, Page::Options, stopped.clone()),
-    );
-    let mut broken = model(es, 0, Page::Options, stopped.clone());
+    let mut broken = model(es, Theme::Dark, Page::Home, stopped.clone());
     broken.settings = Some(Err("cannot run snail-server: No such file".into()));
-    add("options-error".into(), SIZES[0], broken);
-    let mut empty = model(es, 1, Page::Headsets, stopped);
+    add("settings-error".into(), usual, broken);
+    let mut empty = model(es, Theme::Light, Page::Headsets, stopped);
     empty.paired = Some(Ok(Vec::new()));
-    add("headsets-empty".into(), SIZES[0], empty);
-    let mut reading = model(es, 0, Page::Pc, samples::degraded());
-    reading.reading_script = true;
-    add("script".into(), SIZES[0], reading);
-    let mut told = model(es, 3, Page::Headsets, samples::playing(72.0, 0.0));
-    told.apply(
-        Update::Notice(true, "Headset forgotten".into()),
+    add("headsets-empty".into(), usual, empty);
+    let mut sure = model(es, Theme::Light, Page::Headsets, samples::waiting());
+    sure.forget = Some((
+        crate::model::Forget::One("0a1b2c3d4e5f6071".into()),
         Instant::now(),
-    );
-    add("notice".into(), SIZES[0], told);
+    ));
+    add("headsets-sure".into(), usual, sure);
+    let mut reading = model(es, Theme::Dark, Page::Home, samples::degraded());
+    reading.reading_script = true;
+    add("script".into(), usual, reading);
+    for (theme, look) in both {
+        let mut told = model(es, theme, Page::Headsets, samples::playing(72.0, 0.0));
+        let note = Update::Notice(true, "Headset forgotten".into());
+        told.apply(note, Instant::now());
+        add(format!("notice-{look}"), usual, told);
+    }
     // The first time.
     let error = "bin/snail-server cannot load: libva.so.2; install libva: Arch 'libva'";
-    for (name, language, setup) in [
-        ("install", es, Setup::Missing),
-        ("install-en", Language::English, Setup::Missing),
-        ("installing", es, Setup::Installing),
-        ("install-failed", es, Setup::Failed(error.into())),
+    for (name, language, theme, setup) in [
+        ("install", es, Theme::Dark, Setup::Missing),
+        (
+            "install-en",
+            Language::English,
+            Theme::Light,
+            Setup::Missing,
+        ),
+        ("installing", es, Theme::Dark, Setup::Installing),
+        (
+            "install-failed",
+            es,
+            Theme::Light,
+            Setup::Failed(error.into()),
+        ),
     ] {
-        let mut model = Model::new(language, 1, true);
+        let mut model = Model::new(language, theme, true);
         model.apply(Update::Setup(setup), Instant::now());
-        add(name.into(), SIZES[0], model);
+        add(name.into(), usual, model);
     }
-    let mut none = Model::new(es, 1, true);
-    none.apply(Update::Setup(Setup::Missing), Instant::now());
-    none.page = Page::Options;
-    add("install-options".into(), SIZES[0], none);
-    for (name, language, size) in [
-        ("permits", es, SIZES[0]),
-        ("permits-en", Language::English, SIZES[0]),
-        ("permits-small", es, SIZES[1]),
-        ("first-headset", es, SIZES[0]),
+    for (name, language, theme) in [
+        ("permits", es, Theme::Dark),
+        ("permits-en", Language::English, Theme::Light),
+        ("first-headset", es, Theme::Dark),
     ] {
-        let mut model = model(language, 1, Page::State, samples::waiting());
+        let mut model = model(language, theme, Page::Home, samples::waiting());
         model.paired = Some(Ok(Vec::new()));
         model.permits_done = name == "first-headset";
-        add(name.into(), size, model);
+        add(name.into(), usual, model);
     }
-    let mut broken = model(es, 1, Page::State, samples::failed());
+    let mut broken = model(es, Theme::Dark, Page::Home, samples::failed());
     let mut line = samples::log()[0].clone();
     line.source = "server".into();
     line.text = "snail-server error: hardware encode open: vaInitialize failed".into();
     broken.apply(Update::Log(vec![line]), Instant::now());
-    add("no-encoder".into(), SIZES[0], broken);
-    let mut taken = model(es, 1, Page::Pc, samples::waiting());
+    add("no-encoder".into(), usual, broken);
+    let mut taken = model(es, Theme::Dark, Page::Pc, samples::waiting());
     let mut report = samples::report();
     for check in report.checks.iter_mut().filter(|c| c.id == "openvr") {
         check.status = Status::Warn;
     }
     taken.report = Some(report);
-    add("taken".into(), SIZES[0], taken);
-    let mut lost = Model::new(es, 1, true);
+    add("taken".into(), usual, taken);
+    let mut lost = Model::new(es, Theme::Dark, true);
     lost.apply(
         Update::Lost("the SnailXR Server daemon is not running (connection refused)".into()),
         Instant::now(),
     );
-    add("lost".into(), SIZES[0], lost);
-    for size in &SIZES[1..] {
-        for page in Page::ALL {
-            let name = format!("{}x{}-{page:?}", size.0, size.1);
-            let look = size.0 as usize / 100 % 4;
-            let model = model(es, look, page, samples::playing(70.0, 2.0));
-            add(name, *size, model);
-        }
-        let name = format!("{}x{}-degraded", size.0, size.1);
-        add(name, *size, model(es, 0, Page::State, samples::degraded()));
-    }
+    add("lost".into(), usual, lost);
     shots
 }
 
-/// Every picture of the pure visionOS dark spatial glass launcher.
-fn shots() -> Vec<Shot> {
-    each(Design::Vision)
+/// Puts a picture over the desktop: what is see-through shows it, as a compositor would do.
+fn over(pixels: &mut [u8], desk: [u8; 3]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let left = 255 - u32::from(pixel[3]);
+        for (c, under) in pixel.iter_mut().zip(desk) {
+            *c = (u32::from(*c) + (u32::from(under) * left + 127) / 255).min(255) as u8;
+        }
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -273,43 +293,64 @@ pub fn run(args: &[String]) -> i32 {
         if only.as_ref().is_some_and(|only| !shot.name.contains(only)) {
             continue;
         }
-        let printed = Stage::new(shot.model.appearance).and_then(|mut stage| {
-            let scene = still(&mut stage, &mut shot.model, shot.size, Instant::now());
-            press.print(&scene, &mut stage, shot.size)
+        let size = (shot.view.width, shot.view.height);
+        let printed = Stage::new().and_then(|mut stage| {
+            stage.windowed = shot.windowed.then(|| "SnailXR Server".to_owned());
+            // The pictures before this one took their time, and these do not last.
+            let now = Instant::now();
+            if let Some(notice) = &mut shot.model.notice {
+                notice.at = now;
+            }
+            if let Some((_, at)) = &mut shot.model.forget {
+                *at = now;
+            }
+            let scene = still(&mut stage, &mut shot.model, shot.view, now);
+            let panel = scene.panel;
+            let (pixels, took) = press.print(&scene, &mut stage, size)?;
+            Ok((pixels, took, panel))
         });
-        let (pixels, took) = match printed {
+        let (mut pixels, took, panel) = match printed {
             Ok(printed) => printed,
             Err(error) => {
                 eprintln!("snailxr-hub --selftest: {}: {error}", shot.name);
                 return 1;
             }
         };
-        let first = &pixels[..3];
+        // Inside the panel, away from its round corners, nothing shows through; at the corner of
+        // the window everything does.
+        let s = shot.view.scale();
+        let solid = panel.inset(12.0);
+        let alpha = |x: u32, y: u32| pixels[((y * size.0 + x) * 4 + 3) as usize];
+        let clear = ((solid.y * s) as u32..(solid.bottom() * s) as u32)
+            .flat_map(|y| ((solid.x * s) as u32..(solid.right() * s) as u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| alpha(x, y) != 255)
+            .count();
+        let corner = alpha(0, 0);
+        let first = pixels[((solid.y * s) as u32 * size.0 + (solid.x * s) as u32) as usize * 4];
         let lit = pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|p| &p[..3] != first)
+            .filter(|p| p[3] == 255 && p[0].abs_diff(first) > 24)
             .count();
-        let clear = pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|p| p[3] != 255)
-            .count();
-        if lit < 20_000 || clear > 0 {
+        let hollow = if shot.view.plain { 255 } else { 0 };
+        if lit < 1_500 || clear > 0 || corner != hollow {
             eprintln!(
-                "snailxr-hub --selftest: {}: {lit} pixels drawn, {clear} see-through",
+                "snailxr-hub --selftest: {}: {lit} pixels drawn, {clear} see-through, corner {corner}",
                 shot.name
             );
             return 1;
         }
+        over(
+            &mut pixels,
+            DESK[usize::from(shot.model.theme == Theme::Dark)],
+        );
         frames += 1;
         if took > slowest.0 {
             slowest = (took, shot.name.clone());
         }
         if let Some(dir) = &dir {
-            write(&dir.join(format!("{}.ppm", shot.name)), &pixels, shot.size);
+            write(&dir.join(format!("{}.ppm", shot.name)), &pixels, size);
         }
     }
     println!(

@@ -46,37 +46,66 @@ Sources are available from <https://crates.io> under the same names and versions
 
 ## Rust crates in SnailXR Server (Linux host)
 
-Linked into `snailxr-hub`, the app with the window. The same choice of licences as above,
+Linked into `snailxr-hub`, the desktop app. The same choice of licences as above,
 and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 [Apache License 2.0](#apache-license-20), `dpi` under that one and the MIT licence,
-`foldhash` under the [zlib licence](#zlib-licence).
+`foldhash` under the [zlib licence](#zlib-licence), `ksni` in the public domain
+([Unlicense](https://unlicense.org)), and the tables of `unicode-ident` under the
+[Unicode licence](#unicode-licence-v3).
 
 | Crate | Version | Licence | Copyright |
 | --- | --- | --- | --- |
 | ahash | 0.8.15 | MIT OR Apache-2.0 | 2018 Tom Kaitchuck |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | 2022 The Arboard contributors |
+| arc-swap | 1.9.5 | MIT OR Apache-2.0 | 2017 arc-swap developers |
 | as-raw-xcb-connection | 1.0.1 | MIT OR Apache-2.0 | 2019 as-raw-xcb-connection Contributers |
+| async-broadcast | 0.7.2 | MIT OR Apache-2.0 | 2020 Yoshua Wuyts |
+| async-channel | 2.5.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| async-executor | 1.14.1 | Apache-2.0 OR MIT | Stjepan Glavina, John Nunley |
+| async-io | 2.7.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| async-lock | 3.5.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| async-process | 2.6.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| async-signal | 0.2.15 | Apache-2.0 OR MIT | John Nunley |
+| async-task | 4.8.0 | Apache-2.0 OR MIT | Stjepan Glavina |
+| atomic-waker | 1.1.2 | Apache-2.0 OR MIT | 2016 Alex Crichton; 2017 The Tokio Authors |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
+| blocking | 1.7.0 | Apache-2.0 OR MIT | Stjepan Glavina |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | 2019 Daniel "Lokathor" Gee |
 | calloop | 0.13.0 | MIT | 2018 Victor Berger |
 | calloop-wayland-source | 0.3.0 | MIT | 2023 Kirill Chibisov |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | 2014 Alex Crichton |
+| concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | Stjepan Glavina, Taiki Endo, John Nunley |
+| crossbeam-queue | 0.3.14 | MIT OR Apache-2.0 | 2019 The Crossbeam Project Developers |
+| crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | 2019 The Crossbeam Project Developers |
 | ctor | 0.10.1 | Apache-2.0 OR MIT | Matt Mastracci |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | 2023 Kirill Chibisov |
 | dlib | 0.5.3 | MIT | 2015 Victor Berger |
 | downcast-rs | 1.2.1 | MIT OR Apache-2.0 | 2020 Ashish Myles and contributors |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | 2018 Jorge Aparicio; 2005-2020 Rich Felker, et al; 1993, 2004 Sun Microsystems |
+| endi | 1.1.1 | MIT | Zeeshan Ali Khan |
+| enumflags2 | 0.7.12 | MIT OR Apache-2.0 | 2017-2023 Maik Klein, Maja Kądziołka |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | 2016-2023 The equivalent authors |
+| errno | 0.3.15 | MIT OR Apache-2.0 | 2014 Chris Wong |
+| event-listener | 5.4.2 | Apache-2.0 OR MIT | Stjepan Glavina, John Nunley |
+| event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | John Nunley |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | Stjepan Glavina |
 | fixedbitset | 0.5.9 | MIT OR Apache-2.0 | 2015-2017 bluss |
 | foldhash | 0.1.5 | Zlib | 2024 Orson Peters |
+| futures-channel | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton; 2017 The Tokio Authors |
+| futures-core | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton; 2017 The Tokio Authors |
+| futures-io | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton; 2017 The Tokio Authors |
+| futures-lite | 2.7.0 | Apache-2.0 OR MIT | 2016 Alex Crichton; 2017 The Tokio Authors |
+| futures-task | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton; 2017 The Tokio Authors |
+| futures-util | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton; 2017 The Tokio Authors |
 | gethostname | 1.1.0 | Apache-2.0 | Sebastian Wiesner |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | 2018-2026 The rust-random Project Developers; 2014 The Rust Project Developers |
 | glow | 0.18.0 | MIT OR Apache-2.0 OR Zlib | Joshua Groves, Dzmitry Malyshau |
 | glutin | 0.32.3 | Apache-2.0 | 2022 Kirill Chibisov |
 | glutin_egl_sys | 0.7.1 | Apache-2.0 | 2022 Kirill Chibisov |
 | hashbrown | 0.15.5, 0.17.2 | MIT OR Apache-2.0 | 2016 Amanieu d'Antras |
+| hex | 0.4.3 | MIT OR Apache-2.0 | 2013-2014 The Rust Project Developers; 2015-2020 The rust-hex Developers |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | 2016-2017 The indexmap authors |
+| ksni | 0.3.9 | Unlicense | iovxw |
 | libc | 0.2.191 | MIT OR Apache-2.0 | The Rust Project Developers |
 | libloading | 0.8.9 | ISC | 2015 Simonas Kazlauskas |
 | linux-raw-sys | 0.12.1, 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Dan Gohman |
@@ -86,27 +115,39 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | 2015 Dan Burkert; 2020 Yevhenii Reizner |
 | nom | 8.0.0 | MIT | 2014-2019 Geoffroy Couprie |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | Aleksey Kladov |
+| ordered-stream | 0.2.0 | MIT OR Apache-2.0 | Daniel De Graaf, Zeeshan Ali Khan |
 | os_pipe | 1.2.3 | MIT | Jack O'Connor |
+| parking | 2.2.1 | Apache-2.0 OR MIT | 2014-2020 The Rust Project Developers |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | 2013-2025 The rust-url developers |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | 2015 bluss, mitchmindtree |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | The pin-project-lite authors |
+| piper | 0.2.5 | MIT OR Apache-2.0 | Stjepan Glavina, John Nunley |
 | polling | 3.11.0 | Apache-2.0 OR MIT | Stjepan Glavina, John Nunley |
+| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | David Tolnay, Alex Crichton |
+| quote | 1.0.47 | MIT OR Apache-2.0 | David Tolnay |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | 2019-2020 Osspial |
 | rustix | 0.38.44, 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Dan Gohman, Jakub Konka |
 | scoped-tls | 1.0.1 | MIT OR Apache-2.0 | 2014 Alex Crichton |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
+| serde | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_core | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 | 2017 tokio-jsonrpc developers |
 | slab | 0.4.12 | MIT | 2019 Carl Lerche |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | 2018 The Servo Project Developers |
 | smithay-client-toolkit | 0.19.2 | MIT | 2018 Victor Berger |
 | smol_str | 0.2.2 | MIT OR Apache-2.0 | Aleksey Kladov |
 | softbuffer | 0.4.8 | MIT OR Apache-2.0 | 2022 Kirill Chibisov |
+| syn | 2.0.119, 3.0.10 | MIT OR Apache-2.0 | David Tolnay |
+| task-local | 0.1.1 | MIT OR Apache-2.0 | 2025 Bugen Zhao |
 | thiserror | 1.0.69, 2.0.21 | MIT OR Apache-2.0 | David Tolnay |
 | tiny-xlib | 0.2.5 | MIT OR Apache-2.0 OR Zlib | 2023 John Nunley |
 | tracing | 0.1.44 | MIT | 2019 Tokio Contributors |
 | tracing-core | 0.1.36 | MIT | 2019 Tokio Contributors |
 | tree_magic_mini | 3.2.2 | MIT | 2017 Aaron Hancock |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1991-2023 Unicode, Inc |
+| uuid | 1.29.3 | Apache-2.0 OR MIT | 2014 The Rust Project Developers; 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon |
 | wayland-backend | 0.3.17 | MIT | 2015 Elinor Berger |
 | wayland-client | 0.31.15 | MIT | 2015 Elinor Berger |
 | wayland-csd-frame | 0.3.0 | MIT | 2023 Kirill Chibisov |
@@ -116,6 +157,7 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | wayland-protocols-wlr | 0.3.12 | MIT | 2015 Elinor Berger |
 | wayland-sys | 0.31.11 | MIT | 2015 Elinor Berger |
 | winit | 0.30.13 | Apache-2.0 | The winit contributors, Pierre Krieger |
+| winnow | 1.0.5 | MIT | The winnow authors |
 | wl-clipboard-rs | 0.9.5 | MIT OR Apache-2.0 | 2019 Ivan Molodetskikh |
 | x11-dl | 2.21.0 | MIT | daggerbot, Erle Pereira, AltF02 |
 | x11rb | 0.13.2 | MIT OR Apache-2.0 | 2019 x11rb Contributers |
@@ -123,7 +165,12 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | xcursor | 0.3.11 | MIT | 2020 Samuele Esposito |
 | xkbcommon-dl | 0.4.2 | MIT | 2023 Kirill Chibisov |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | 2022-2023 John Nunley |
+| zbus | 5.19.0 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zbus_names | 4.3.5 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zcheapstr | 1.4.0 | MIT | 2026 Zeeshan Ali Khan & zcheapstr contributors |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2019-2023 The Fuchsia Authors |
+| zvariant | 5.15.1 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zvariant_utils | 4.2.0 | MIT | Zeeshan Ali Khan, turbocooler |
 
 ## AppImage runtime (AppImage only)
 
@@ -249,6 +296,7 @@ under the [SIL Open Font License 1.1](#sil-open-font-license-11).
 - Baloo 2: Copyright 2019 The Baloo 2 Project Authors (https://github.com/EkType/Baloo2)
 - Fredoka: Copyright 2016 The Fredoka Project Authors
   (https://github.com/hafontia/Fredoka-One)
+- Inter: Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
 - Lexend: Copyright 2018 The Lexend Project Authors
   (https://github.com/googlefonts/lexend), with Reserved Font Name "RevReading Lexend"
 - M PLUS 1: Copyright 2021 The M+ FONTS Project Authors
@@ -393,6 +441,50 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Unicode licence v3
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
 ```
 
 ## SIL Open Font License 1.1

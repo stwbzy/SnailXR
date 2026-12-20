@@ -24,4 +24,13 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 glow = "0.18.0"
+# The icon in the tray (StatusNotifierItem), and what the desktop says over D-Bus: its look, and
+# where its bar is.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# To put the panel beside its icon in Plasma, and to let clicks through where there is no panel.
+# The versions winit uses: it is its connection.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "wayland", "x11"] }

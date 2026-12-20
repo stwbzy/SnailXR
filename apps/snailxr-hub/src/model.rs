@@ -11,6 +11,7 @@ use snail_hub_core::scripts::{selection_for, Prepared, Selection};
 use snail_hub_core::server_link::Settings;
 use snail_ui::Language;
 
+use crate::look::Theme;
 use crate::worker::{Update, LOG_KEEP};
 
 /// How long a result message ("Headset forgotten") stays on screen.
@@ -20,75 +21,24 @@ pub const CONFIRM_FOR: Duration = Duration::from_secs(5);
 /// How long a button says that it copied.
 pub const COPIED_FOR: Duration = Duration::from_secs(2);
 
-/// The pages of the window, in the order of the navigation.
+/// The pages of the panel: what is touched every day, and one step behind it the rest.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Page {
-    /// State and Start/Stop.
-    State,
-    /// Server settings.
-    Options,
+    /// State, Start/Stop and the quick controls.
+    Home,
+    /// Settings of the video.
+    Video,
     /// Paired headsets.
     Headsets,
-    /// What the server says.
-    Log,
     /// PC checks, look and language.
     Pc,
+    /// What the server says.
+    Log,
 }
 
 impl Page {
     /// In order.
-    pub const ALL: [Self; 5] = [
-        Self::State,
-        Self::Options,
-        Self::Headsets,
-        Self::Log,
-        Self::Pc,
-    ];
-}
-
-/// The designs of the window. Vision is the single pure visionOS dark-mode spatial glass design;
-/// Rocio and Perla are retained only for legacy unit tests and hub.conf migration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Design {
-    /// Pure Apple visionOS dark spatial glass with a leading vertical sidebar.
-    Vision,
-    /// Legacy liquid lens design.
-    #[allow(dead_code)]
-    Rocio,
-    /// Legacy water-pool design.
-    #[allow(dead_code)]
-    Perla,
-}
-
-impl Design {
-    /// In the order shown.
-    pub const ALL: [Self; 1] = [Self::Vision];
-
-    /// The value of `design` in `hub.conf`.
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Vision => "vision",
-            Self::Rocio => "rocio",
-            Self::Perla => "perla",
-        }
-    }
-
-    /// Its name, the same in every language.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Vision => "visionOS",
-            Self::Rocio => "Rocío",
-            Self::Perla => "Perla",
-        }
-    }
-
-    /// The design a setting value means. Old config values map cleanly into pure visionOS.
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "vision" | "perla" | "rocio" => Some(Self::Vision),
-            _ => None,
-        }
-    }
+    pub const ALL: [Self; 5] = [Self::Home, Self::Video, Self::Headsets, Self::Pc, Self::Log];
 }
 
 /// The SSW modes the window offers. The server's fourth one, `adaptive`, switches between the
@@ -192,10 +142,10 @@ pub enum Copied {
 pub struct Model {
     /// Language of the window.
     pub language: Language,
-    /// Index into `Appearance::CLASSIC`.
-    pub appearance: usize,
-    /// The design of the window.
-    pub design: Design,
+    /// Light, dark or like the desktop.
+    pub theme: Theme,
+    /// The desktop is dark, as far as it says.
+    pub desktop_dark: bool,
     /// Closing the window leaves a running server alone.
     pub background_on_close: bool,
     /// The page on screen.
@@ -249,13 +199,13 @@ pub struct Model {
 
 impl Model {
     /// An empty model.
-    pub fn new(language: Language, appearance: usize, background_on_close: bool) -> Self {
+    pub fn new(language: Language, theme: Theme, background_on_close: bool) -> Self {
         Self {
             language,
-            appearance,
-            design: Design::Vision,
+            theme,
+            desktop_dark: true,
             background_on_close,
-            page: Page::State,
+            page: Page::Home,
             setup: Setup::Done,
             permits_done: false,
             saw_missing_local_permits: false,
@@ -577,7 +527,7 @@ mod tests {
     }
 
     fn model() -> Model {
-        Model::new(Language::English, 0, true)
+        Model::new(Language::English, Theme::Auto, true)
     }
 
     fn entry(seq: u64, text: &str) -> LogEntry {
@@ -736,14 +686,5 @@ mod tests {
         model.background_on_close = true;
         model.leaving = true;
         assert_eq!(model.close_plan(), ClosePlan::EndDaemon, "Quit and stop");
-    }
-
-    #[test]
-    fn vision_is_the_primary_and_default_design() {
-        assert_eq!(Design::ALL, [Design::Vision]);
-        assert_eq!(model().design, Design::Vision);
-        assert_eq!(Design::from_key("perla"), Some(Design::Vision));
-        assert_eq!(Design::from_key("rocio"), Some(Design::Vision));
-        assert_eq!(Design::from_key("vision"), Some(Design::Vision));
     }
 }

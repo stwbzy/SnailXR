@@ -130,7 +130,7 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 
 | Package | Purpose |
 | --- | --- |
-| [snailxr-hub](apps/snailxr-hub/) | **SnailXR Server** desktop GUI («Perla» & «Rocío» themes, 3-step setup wizard, live FPS/SSW controls) |
+| [snailxr-hub](apps/snailxr-hub/) | **SnailXR Server** desktop app: tray icon and control panel (light & dark, 3-step setup, live FPS/SSW controls) |
 | [snail-server](apps/snail-server/README.md) | Linux PCVR host server (`serve`, ABR, Auto-DRS, SSW pacing, desktop/audio/clip/FBT host) |
 | [snail-quest](apps/snail-quest/README.md) | Android Meta Quest OpenXR/Vulkan client (`io.github.stwbzy.snailxr`) |
 | [snail-capture](apps/snail-capture/README.md) | Read-only DRM/KMS desktop DMA-BUF capture helper |

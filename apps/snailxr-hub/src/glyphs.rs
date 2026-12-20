@@ -4,9 +4,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use snail_ui::{Appearance, Canvas, Color, Fonts, TextStyle, Weight};
+use snail_ui::{Canvas, Color, Fonts, TextStyle, Weight};
 
-/// The window's monospace (commands and the log): `snail-ui` ships none.
+/// The window's own fonts: Inter at the optical size each use has, and a monospace for commands
+/// and the log.
+const TEXT: &[u8] = include_bytes!("../assets/Inter-Text-Medium-Latin1.ttf");
+const BOLD: &[u8] = include_bytes!("../assets/Inter-Text-SemiBold-Latin1.ttf");
+const TITLE: &[u8] = include_bytes!("../assets/Inter-Display-SemiBold-Latin1.ttf");
 const MONO: &[u8] = include_bytes!("../assets/NotoSansMono-Regular-Latin1.ttf");
 /// Small text is drawn this many times bigger and averaged down: `Fonts` puts every letter on a
 /// whole pixel, which at 15 pixels leaves uneven gaps. Above 48 px the rounding error is small and
@@ -26,9 +30,9 @@ const KEPT: usize = 3_000;
 /// Which font.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Face {
-    /// The look's text font.
+    /// Text.
     Text,
-    /// The look's font for titles and numbers.
+    /// Titles and big numbers.
     Title,
     /// Monospace.
     Mono,
@@ -78,23 +82,35 @@ impl Type {
 /// The window's own icons, drawn with one round stroke.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Icon {
-    /// State: a pulse.
-    Pulse,
-    /// Options: two sliders.
-    Sliders,
+    /// Start and stop.
+    Power,
+    /// Sound in the headset.
+    Sound,
+    /// Microphone.
+    Mic,
+    /// Hand tracking.
+    Hand,
+    /// Bars of signal: the adaptive bitrate.
+    Signal,
+    /// Video.
+    Film,
     /// Headsets.
     Headset,
-    /// Log: three lines.
-    Lines,
-    /// This PC: a tower.
+    /// This PC.
     Tower,
+    /// Log.
+    Lines,
+    /// Back.
+    Back,
+    /// Close.
+    Close,
     /// Right.
     Check,
     /// Look at this.
     Alert,
 }
 
-/// What to rasterize: a text in a font of a look, or an icon, at a size in physical pixels.
+/// What to rasterize: a text in a font, or an icon, at a size in physical pixels.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Run {
     /// A text.
@@ -109,8 +125,6 @@ pub enum Run {
         tabular: bool,
         /// Em size in quarters of a pixel.
         size: u32,
-        /// Which look's fonts.
-        look: usize,
     },
     /// An icon, `size` quarters of a pixel wide.
     Icon {
@@ -147,9 +161,11 @@ pub struct Mask {
     pub coverage: Vec<u8>,
 }
 
-/// Fonts of the looks used so far, and everything already rasterized with them.
+/// The fonts, and everything already rasterized with them.
 pub struct Glyphs {
-    looks: [Option<Fonts>; crate::look::COUNT],
+    text: Fonts,
+    bold: Fonts,
+    title: Fonts,
     mono: Fonts,
     masks: HashMap<Run, Rc<Mask>>,
     wraps: HashMap<(Run, u32), Rc<[Rc<str>]>>,
@@ -161,11 +177,14 @@ fn quarters(size: f32) -> u32 {
 }
 
 impl Glyphs {
-    /// Loads the monospace; the looks' fonts come when first used.
+    /// Loads the fonts.
     pub fn new() -> Result<Self, String> {
+        let load = |bytes| Fonts::from_ttf(bytes).map_err(|e| format!("fonts: {e:?}"));
         Ok(Self {
-            looks: [None, None, None, None],
-            mono: Fonts::from_ttf(MONO).map_err(|e| format!("fonts: {e:?}"))?,
+            text: load(TEXT)?,
+            bold: load(BOLD)?,
+            title: load(TITLE)?,
+            mono: load(MONO)?,
             masks: HashMap::new(),
             wraps: HashMap::new(),
             widths: HashMap::new(),
@@ -173,14 +192,13 @@ impl Glyphs {
     }
 
     /// The run that shows `text` in `style`, for a window drawn at `scale`.
-    pub fn run(&self, text: &str, style: Type, look: usize, scale: f32) -> Run {
+    pub fn run(&self, text: &str, style: Type, scale: f32) -> Run {
         Run::Words {
             text: text.into(),
             face: style.face,
-            bold: style.bold && style.face != Face::Mono,
+            bold: style.bold && style.face == Face::Text,
             tabular: style.tabular,
             size: quarters(style.size * scale),
-            look: if style.face == Face::Mono { 0 } else { look },
         }
     }
 
@@ -191,7 +209,6 @@ impl Glyphs {
             bold,
             tabular,
             size,
-            look,
             ..
         } = *run
         else {
@@ -199,24 +216,21 @@ impl Glyphs {
         };
         let size_px = size as f32 / 4.0;
         let fine = fine_for(size_px);
-        let weight = if bold { Weight::Bold } else { Weight::Medium };
-        let mut style = TextStyle::new(size_px * fine as f32, weight, Color::WHITE);
+        let mut style = TextStyle::new(size_px * fine as f32, Weight::Medium, Color::WHITE);
         if tabular {
             style = style.tabular();
         }
-        if face == Face::Title {
-            // The geometric face is loose at big sizes; the round ones already touch.
-            let tracking = [-0.02, -0.01, 0.005, 0.005].get(look).copied();
-            style = style.display().tracked(tracking.unwrap_or(0.0));
-        }
-        if face == Face::Mono {
-            return Some((&mut self.mono, style, fine));
-        }
-        let slot = self.looks.get_mut(look)?;
-        if slot.is_none() {
-            *slot = Fonts::with_set(Appearance::CLASSIC[look].font_category().set()).ok();
-        }
-        slot.as_mut().map(|fonts| (fonts, style, fine))
+        let fonts = match face {
+            Face::Text if bold => &mut self.bold,
+            Face::Text => &mut self.text,
+            Face::Title => {
+                // Letters look further apart the bigger they are.
+                style = style.tracked(if size_px > 24.0 { -0.022 } else { -0.014 });
+                &mut self.title
+            }
+            Face::Mono => &mut self.mono,
+        };
+        Some((fonts, style, fine))
     }
 
     /// Width of a run in physical pixels.
@@ -288,7 +302,6 @@ impl Glyphs {
             bold,
             tabular,
             size,
-            look,
         } = run.clone()
         else {
             return run.clone();
@@ -303,7 +316,6 @@ impl Glyphs {
             bold,
             tabular,
             size,
-            look,
         }
     }
 
@@ -416,87 +428,159 @@ fn words_mask(fonts: &mut Fonts, style: TextStyle, fine: usize, text: &str) -> M
 /// One stroke of an icon: its points, in a 24 × 24 box.
 type Stroke = Vec<(f32, f32)>;
 
-fn arc(x: f32, y: f32, radius: f32, from: f32, to: f32) -> Stroke {
-    (0..=12)
-        .map(|i| {
-            let a = (from + (to - from) * i as f32 / 12.0).to_radians();
-            (x + radius * a.cos(), y + radius * a.sin())
-        })
-        .collect()
-}
-
-fn curve(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> Stroke {
-    (0..=10)
-        .map(|i| {
-            let t = i as f32 / 10.0;
-            let u = 1.0 - t;
-            let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            (
-                p * a.0 + q * b.0 + r * c.0 + s * d.0,
-                p * a.1 + q * b.1 + r * c.1 + s * d.1,
-            )
-        })
-        .collect()
-}
-
-fn strokes(icon: Icon) -> Vec<Stroke> {
+/// The shape of an icon, as the `d` of an SVG path.
+const fn shape(icon: Icon) -> &'static str {
     match icon {
-        Icon::Pulse => vec![vec![
-            (2.0, 12.0),
-            (6.5, 12.0),
-            (8.5, 7.0),
-            (12.5, 17.0),
-            (15.0, 10.0),
-            (16.5, 12.0),
-            (22.0, 12.0),
-        ]],
-        Icon::Sliders => vec![
-            vec![(3.0, 7.0), (12.0, 7.0)],
-            vec![(18.0, 7.0), (21.0, 7.0)],
-            vec![(3.0, 17.0), (6.0, 17.0)],
-            vec![(12.0, 17.0), (21.0, 17.0)],
-            arc(15.0, 7.0, 3.0, 0.0, 360.0),
-            arc(9.0, 17.0, 3.0, 0.0, 360.0),
-        ],
-        Icon::Headset => {
-            // Goggles: a rounded box whose lower edge lifts over the nose.
-            let mut line = vec![(6.0, 7.0), (18.0, 7.0)];
-            line.extend(arc(18.0, 10.5, 3.5, -90.0, 0.0));
-            line.extend(arc(18.0, 13.5, 3.5, 0.0, 90.0));
-            line.extend(curve(
-                (16.5, 17.0),
-                (15.0, 17.0),
-                (14.5, 14.5),
-                (12.0, 14.5),
-            ));
-            line.extend(curve((12.0, 14.5), (9.5, 14.5), (9.0, 17.0), (7.5, 17.0)));
-            line.extend(arc(6.0, 13.5, 3.5, 90.0, 180.0));
-            line.extend(arc(6.0, 10.5, 3.5, 180.0, 270.0));
-            vec![line]
+        Icon::Power => "M12 3.5v8M7 6.5a7.5 7.5 0 1 0 10 0",
+        Icon::Sound => {
+            "M4 10v4h3.5L12 18V6L7.5 10H4ZM15.5 9.2a4 4 0 0 1 0 5.6M18 6.5a8 8 0 0 1 0 11"
         }
-        Icon::Lines => vec![
-            vec![(4.0, 6.0), (20.0, 6.0)],
-            vec![(4.0, 12.0), (20.0, 12.0)],
-            vec![(4.0, 18.0), (14.0, 18.0)],
-        ],
-        Icon::Tower => vec![
-            vec![
-                (7.0, 2.5),
-                (17.0, 2.5),
-                (17.0, 21.5),
-                (7.0, 21.5),
-                (7.0, 2.5),
-            ],
-            vec![(10.0, 7.0), (14.0, 7.0)],
-            vec![(10.0, 10.5), (14.0, 10.5)],
-            vec![(12.0, 17.0), (12.0, 17.1)],
-        ],
-        Icon::Check => vec![vec![(5.0, 12.5), (10.0, 17.5), (19.0, 6.5)]],
-        Icon::Alert => vec![
-            vec![(12.0, 4.0), (12.0, 14.0)],
-            vec![(12.0, 19.5), (12.0, 19.6)],
-        ],
+        Icon::Mic => {
+            "M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0ZM5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"
+        }
+        Icon::Hand => {
+            "M8 12.5V6.3a1.5 1.5 0 0 1 3 0V11m0-.5V4.8a1.5 1.5 0 0 1 3 0V11m0-4a1.5 1.5 0 0 1 3 0v6.5A6.5 6.5 0 0 1 10.5 20c-2.6 0-4-1.3-5.2-3.4L3.6 13.5a1.5 1.5 0 0 1 2.6-1.5L8 14.5"
+        }
+        Icon::Signal => "M4 18V14M9.3 18v-7M14.7 18V8M20 18V5",
+        Icon::Film => {
+            "M6 6h6.5a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM15.5 11l5.5-3v8l-5.5-3"
+        }
+        Icon::Headset => {
+            "M6.5 7h11A3.5 3.5 0 0 1 21 10.5v3A3.5 3.5 0 0 1 17.5 17h-1.8c-1 0-1.7-.6-2.2-1.4a1.8 1.8 0 0 0-3 0C10 16.4 9.3 17 8.3 17H6.5A3.5 3.5 0 0 1 3 13.5v-3A3.5 3.5 0 0 1 6.5 7Z"
+        }
+        Icon::Tower => {
+            "M9 3h6a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 15 21H9a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 9 3ZM10 7h4M10 10.5h4M12 16.5v.1"
+        }
+        Icon::Lines => "M4 7h16M4 12h16M4 17h10",
+        Icon::Back => "M14.5 5.5L8 12l6.5 6.5",
+        Icon::Close => "M6.5 6.5l11 11M17.5 6.5l-11 11",
+        Icon::Check => "M5.5 12.5l4.2 4.2l8.8-9.4",
+        Icon::Alert => "M12 5.5v8M12 18v.1",
     }
+}
+
+/// The numbers of a path, up to the next letter.
+fn numbers(text: &str) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut now = String::new();
+    for c in text.chars() {
+        let ends = match c {
+            '0'..='9' => false,
+            '.' => now.contains('.'),
+            _ => true,
+        };
+        if ends {
+            out.extend(now.parse::<f32>());
+            now.clear();
+        }
+        if !matches!(c, ' ' | ',') {
+            now.push(c);
+        }
+    }
+    out.extend(now.parse::<f32>());
+    out
+}
+
+/// The strokes of a path. It knows the commands the icons use: `M L H V C A Z`, in both cases.
+fn strokes(path: &str) -> Vec<Stroke> {
+    let mut all: Vec<Stroke> = Vec::new();
+    let mut at = (0.0, 0.0);
+    let mut rest = path;
+    while let Some(command) = rest.chars().next() {
+        let tail = &rest[1..];
+        let end = tail
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(tail.len());
+        let n = numbers(&tail[..end]);
+        rest = &tail[end..];
+        let takes = match command.to_ascii_uppercase() {
+            'M' | 'L' => 2,
+            'H' | 'V' => 1,
+            'C' => 6,
+            'A' => 7,
+            _ => {
+                if let Some(stroke) = all.last_mut() {
+                    at = stroke[0];
+                    stroke.push(at);
+                }
+                continue;
+            }
+        };
+        for n in n.chunks_exact(takes) {
+            let from = if command.is_ascii_lowercase() {
+                at
+            } else {
+                (0.0, 0.0)
+            };
+            let p = |i: usize| (from.0 + n[i], from.1 + n[i + 1]);
+            match command.to_ascii_uppercase() {
+                'M' => {
+                    at = p(0);
+                    all.push(vec![at]);
+                    continue;
+                }
+                _ if all.is_empty() => continue,
+                _ => {}
+            }
+            let stroke = all.last_mut().expect("a path begins with M");
+            match command.to_ascii_uppercase() {
+                'L' => stroke.push(p(0)),
+                'H' => stroke.push((from.0 + n[0], at.1)),
+                'V' => stroke.push((at.0, from.1 + n[0])),
+                'C' => curve(stroke, at, p(0), p(2), p(4)),
+                _ => arc(stroke, at, n[0], n[3] > 0.5, n[4] > 0.5, p(5)),
+            }
+            at = *stroke.last().expect("just pushed");
+        }
+    }
+    all
+}
+
+fn curve(stroke: &mut Stroke, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) {
+    stroke.extend((1..=10).map(|i| {
+        let t = i as f32 / 10.0;
+        let u = 1.0 - t;
+        let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        (
+            p * a.0 + q * b.0 + r * c.0 + s * d.0,
+            p * a.1 + q * b.1 + r * c.1 + s * d.1,
+        )
+    }));
+}
+
+/// A round arc, the SVG way: from here to there, the long or the short way round.
+fn arc(
+    stroke: &mut Stroke,
+    from: (f32, f32),
+    radius: f32,
+    large: bool,
+    clockwise: bool,
+    to: (f32, f32),
+) {
+    let half = ((to.0 - from.0) * 0.5, (to.1 - from.1) * 0.5);
+    let reach = half.0.hypot(half.1);
+    let radius = radius.max(reach);
+    if reach <= f32::EPSILON {
+        return;
+    }
+    let off = (radius * radius - reach * reach).max(0.0).sqrt() / reach;
+    let off = if large == clockwise { -off } else { off };
+    let center = (
+        from.0 + half.0 - half.1 * off,
+        from.1 + half.1 + half.0 * off,
+    );
+    let turn = std::f32::consts::TAU;
+    let start = (from.1 - center.1).atan2(from.0 - center.0);
+    let mut sweep = (to.1 - center.1).atan2(to.0 - center.0) - start;
+    if clockwise && sweep < 0.0 {
+        sweep += turn;
+    } else if !clockwise && sweep > 0.0 {
+        sweep -= turn;
+    }
+    stroke.extend((1..=16).map(|i| {
+        let a = start + sweep * i as f32 / 16.0;
+        (center.0 + radius * a.cos(), center.1 + radius * a.sin())
+    }));
 }
 
 /// Coverage from the distance to the strokes: round caps and joints for free.
@@ -504,12 +588,12 @@ fn icon_mask(icon: Icon, size: f32) -> Mask {
     let unit = size / 24.0;
     let half = unit
         * match icon {
-            Icon::Check | Icon::Alert => 1.5,
-            _ => 1.0,
+            Icon::Check | Icon::Alert | Icon::Back => 1.15,
+            _ => 0.85,
         };
     let side = (size + 4.0).ceil() as u32;
     let center = side as f32 * 0.5;
-    let strokes = strokes(icon);
+    let strokes = strokes(shape(icon));
     let mut coverage = Vec::with_capacity((side * side) as usize);
     for y in 0..side {
         for x in 0..side {
@@ -580,40 +664,71 @@ mod tests {
     }
 
     #[test]
-    fn every_look_has_its_fonts_and_the_mask_covers_the_ink() {
+    fn the_mask_of_every_font_and_icon_covers_the_ink() {
         let mut glyphs = Glyphs::new().unwrap();
-        for look in 0..crate::look::COUNT {
-            for face in [Face::Text, Face::Title, Face::Mono] {
-                let run = glyphs.run("Ágil 70", Type::new(face, 20.0, 24.0).bold(), look, 1.5);
+        for face in [Face::Text, Face::Title, Face::Mono] {
+            for style in [
+                Type::new(face, 20.0, 24.0),
+                Type::new(face, 20.0, 24.0).bold(),
+            ] {
+                let run = glyphs.run("Ágil 70", style, 1.5);
                 assert!(glyphs.width(&run) > 60.0);
                 let mask = glyphs.mask(&run);
                 assert!(mask.coverage.iter().any(|&c| c > 200));
-                let (w, h) = (mask.width as usize, mask.height as usize);
-                let edge =
-                    (0..w).any(|x| mask.coverage[x] > 0 || mask.coverage[(h - 1) * w + x] > 0);
-                assert!(!edge, "look {look} {face:?}: the mask cuts the letters");
+                assert!(!touches_its_border(&mask), "{face:?}: cuts the letters");
             }
         }
         for icon in [
-            Icon::Pulse,
-            Icon::Sliders,
+            Icon::Power,
+            Icon::Sound,
+            Icon::Mic,
+            Icon::Hand,
+            Icon::Signal,
+            Icon::Film,
             Icon::Headset,
-            Icon::Lines,
             Icon::Tower,
+            Icon::Lines,
+            Icon::Back,
+            Icon::Close,
             Icon::Check,
             Icon::Alert,
         ] {
-            assert!(glyphs
-                .mask(&icon_run(icon, 32.0, 1.0))
-                .coverage
-                .contains(&255));
+            let mask = glyphs.mask(&icon_run(icon, 32.0, 1.0));
+            assert!(mask.coverage.contains(&255), "{icon:?}");
+            assert!(!touches_its_border(&mask), "{icon:?}");
         }
+    }
+
+    fn touches_its_border(mask: &Mask) -> bool {
+        let (w, h) = (mask.width as usize, mask.height as usize);
+        (0..w).any(|x| mask.coverage[x] > 0 || mask.coverage[(h - 1) * w + x] > 0)
+    }
+
+    #[test]
+    fn paths_are_read_as_svg_writes_them() {
+        assert_eq!(
+            strokes("M4 7h16m-2-.5V5l1 1Z"),
+            [
+                vec![(4.0, 7.0), (20.0, 7.0)],
+                vec![(18.0, 6.5), (18.0, 5.0), (19.0, 6.0), (18.0, 6.5)]
+            ]
+        );
+        // Half a turn over the top, from the left of a circle to its right.
+        let round = &strokes("M0 5a5 5 0 0 1 10 0")[0];
+        assert!(round
+            .iter()
+            .any(|p| (p.0 - 5.0).abs() < 0.01 && p.1.abs() < 0.01));
+        let last = round.last().unwrap();
+        assert!((last.0 - 10.0).abs() < 0.01 && (last.1 - 5.0).abs() < 0.01);
+        // The power sign goes round the long way, under the center.
+        let long = &strokes("M7 6.5a7.5 7.5 0 1 0 10 0")[0];
+        assert!(long.iter().any(|p| p.1 > 18.0) && long.iter().all(|p| p.1 > 6.0));
     }
 
     #[test]
     fn large_hidpi_titles_and_numbers_are_not_dropped() {
         let mut glyphs = Glyphs::new().unwrap();
-        let run = glyphs.run("70 Á", Type::new(Face::Title, 70.0, 72.0).bold(), 0, 3.0);
+        let run = glyphs.run("70 Á", Type::new(Face::Title, 70.0, 72.0), 3.0);
         let mask = glyphs.mask(&run);
         assert!(mask.width > 0 && mask.height > 0);
         assert!(mask.coverage.iter().any(|&c| c > 200));
@@ -623,7 +738,7 @@ mod tests {
     fn a_long_text_is_cut_to_its_width() {
         let mut glyphs = Glyphs::new().unwrap();
         let style = Type::new(Face::Text, 16.0, 24.0);
-        let run = glyphs.run("un nombre de visor larguísimo", style, 0, 1.0);
+        let run = glyphs.run("un nombre de visor larguísimo", style, 1.0);
         let short = glyphs.shorten(&run, 90.0);
         assert!(glyphs.width(&short) <= 90.0);
         assert!(short.words().unwrap().ends_with('…'));

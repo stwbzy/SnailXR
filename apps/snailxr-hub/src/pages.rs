@@ -1,21 +1,21 @@
-//! The five pages, inside the lens of Rocío or beside the drop of Perla. They read the [`Model`],
-//! draw with the [`Kit`] and answer with [`Action`]s; nothing here talks to the daemon.
+//! What is in the panel. The pages read the [`Model`], draw with the [`Kit`] and answer with
+//! [`Action`]s; nothing here talks to the daemon.
 
 use std::time::Instant;
 
 use snail_hub_core::preflight::Status;
 use snail_hub_core::scripts::{selection_for, Selection};
-use snail_ui::{Appearance, Language, Rect};
+use snail_hub_core::server_link::Frames;
+use snail_ui::{Color, Language, Point, Rect};
 
-use crate::glyphs::{Face as Font, Icon, Type};
-use crate::kit::{id, Button, Kit, BODY, CODE, HEADING, SECTION, SMALL};
-use crate::liquid::{Layout, Pose};
-use crate::model::{is_warning, Copied, Design, Forget, Model, Page, Setup, Ssw};
-use crate::perla_pages;
-use crate::rocio::DIGITS_Y;
-use crate::says::{self, t, Face, Main};
+use crate::glyphs::Icon;
+use crate::kit::{
+    id, Button, Kit, BODY, BUTTON, CODE, DIGIT, HEAD, SEGMENTS, SLIDER, SMALL, TITLE,
+};
+use crate::look::Theme;
+use crate::model::{is_warning, Copied, Forget, Model, Page, Setup, Ssw};
+use crate::says::{self, t, Face, Main, Pose};
 use crate::scene::Finish;
-use crate::vision_pages;
 
 /// What the user asked for this frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,36 +76,93 @@ const CODECS: [(&str, &str); 4] = [
 /// Keys of `foveated_encoding`, weakest first.
 const FOVEATION: [&str; 4] = ["off", "subtle", "balanced", "aggressive"];
 
-/// Draws the page on screen.
-pub fn build(
+/// Between two modules.
+const GAP: f32 = 10.0;
+
+/// Draws what stays on top of the page while it scrolls, from the top of `at`. Returns its bottom.
+pub fn head(
+    kit: &mut Kit<'_>,
+    model: &mut Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    let l = model.language;
+    if model.page == Page::Home && !model.reading_script {
+        return at.y;
+    }
+    let title = if model.reading_script {
+        t(l, "What the command does", "Lo que hace la orden")
+    } else {
+        says::page(l, model.page)
+    };
+    let bar = Rect::new(at.x - 4.0, at.y + 10.0, at.w - 44.0, 38.0);
+    if kit.back(bar, title) {
+        if model.reading_script {
+            model.reading_script = false;
+        } else {
+            model.page = Page::Home;
+        }
+    }
+    let y = bar.bottom();
+    if model.page == Page::Log && !model.reading_script {
+        return log_bar(
+            kit,
+            model,
+            Rect::new(at.x, y + 8.0, at.w, 0.0),
+            now,
+            actions,
+        ) + 4.0;
+    }
+    y
+}
+
+/// Draws the page from the top of `at`, which moves as it scrolls inside `seen`. Returns its
+/// bottom. `saying` is how much of a new sentence has come in.
+#[allow(clippy::too_many_arguments)]
+pub fn body(
     kit: &mut Kit<'_>,
     model: &mut Model,
     face: &Face,
-    layout: &Layout,
+    saying: f32,
+    at: Rect,
+    seen: Rect,
     now: Instant,
     actions: &mut Vec<Action>,
-) {
+) -> f32 {
     let installed = model.setup == Setup::Done;
     let wanted = installed && (face.fix || model.page == Page::Pc);
     if wanted && !model.script_asked && model.report.is_some() {
         model.script_asked = true;
         actions.push(Action::PrepareScript);
     }
-    match model.page {
-        Page::State if layout.design == Design::Vision => {
-            vision_pages::state_page(kit, model, face, layout, now, actions);
-        }
-        Page::State if layout.design == Design::Perla => {
-            perla_pages::state(kit, model, face, layout, now, actions);
-        }
-        Page::State => state(kit, model, face, layout.body, now, actions),
-        Page::Options => options(kit, model, layout, actions),
-        Page::Headsets => headsets(kit, model, layout.narrow(), now, actions),
-        Page::Log => log(kit, model, layout.body, now, actions),
-        Page::Pc if model.reading_script => script(kit, model, layout.body, now, actions),
-        Page::Pc => pc(kit, model, layout.body, now, actions),
+    let y = match model.page {
+        _ if model.reading_script => script(kit, model, at.down(8.0), now, actions),
+        Page::Home => home(kit, model, face, saying, at.down(14.0), now, actions),
+        Page::Video => video(kit, model, at.down(8.0), actions),
+        Page::Headsets => headsets(kit, model, at.down(8.0), now, actions),
+        Page::Pc => pc(kit, model, at.down(8.0), now, actions),
+        Page::Log => log(kit, model, at.down(6.0), seen),
+    };
+    y + 14.0
+}
+
+/// A rectangle that only says where a column is: its top moves, its height means nothing.
+trait Column {
+    /// The same column from `by` further down.
+    fn down(self, by: f32) -> Self;
+    /// The same column from `y`.
+    fn from(self, y: f32) -> Self;
+}
+
+impl Column for Rect {
+    fn down(self, by: f32) -> Self {
+        Self::new(self.x, self.y + by, self.w, 0.0)
     }
-    notice(kit, model, layout, now);
+
+    fn from(self, y: f32) -> Self {
+        Self::new(self.x, y, self.w, 0.0)
+    }
 }
 
 fn set(model: &mut Model, name: &str, value: &str, actions: &mut Vec<Action>) {
@@ -113,713 +170,342 @@ fn set(model: &mut Model, name: &str, value: &str, actions: &mut Vec<Action>) {
     actions.push(Action::Set(name.to_owned(), value.to_owned()));
 }
 
-// ------------------------------------------------------------------ state
+// ------------------------------------------------------------------ home
 
-fn state(
+fn home(
     kit: &mut Kit<'_>,
     model: &mut Model,
     face: &Face,
-    body: Rect,
+    saying: f32,
+    at: Rect,
     now: Instant,
     actions: &mut Vec<Action>,
-) {
-    if matches!(face.pose, Pose::Code(_)) {
-        let title = Type::new(Font::Title, 36.0, 44.0).bold();
-        let mut y = body.y + 26.0;
-        y += kit.title(Rect::new(body.x, y, body.w, 0.0), 0.5, &face.title, title);
-        let under = Rect::new(body.x + 30.0, y + 10.0, body.w - 60.0, 0.0);
-        kit.even(under, 0.5, &face.body, BODY, kit.inks.dim);
-        let y = body.y + DIGITS_Y + 88.0;
-        let w = button_size(kit, model, face.main, 54.0);
-        let row = Rect::new(body.x + (body.w - w) * 0.5, y, w, 54.0);
-        main_button(kit, model, face.main, row, y, 54.0, false, actions);
-        fact_table(kit, model, body);
-        return;
-    }
-    let small = face.fix;
-    let (title, lead) = if small {
-        (Type::new(Font::Title, 33.0, 39.0).bold(), BODY)
-    } else {
-        (
-            Type::new(Font::Title, 46.0, 52.0).bold(),
-            Type::new(Font::Text, 17.0, 25.0),
-        )
-    };
-    let w = if small {
-        body.w * 0.66
-    } else {
-        (body.w * 0.52).min(420.0)
-    };
-    // A headset may have any name: smaller letters before breaking a word.
-    let mut title = title;
-    while title.size > 24.0
-        && face
-            .title
-            .split_whitespace()
-            .any(|word| kit.width(word, title) > w)
-    {
-        title = Type::new(Font::Title, title.size - 4.0, title.line - 4.0).bold();
-    }
-    let mut y = body.y + if small { 4.0 } else { 14.0 };
-    if let Some(step) = face.step {
-        let at = Rect::new(body.x, y - 4.0, w, SMALL.line);
-        let text = says::step(model.language, step);
-        kit.line(at, 0.0, &text, SMALL.bold(), kit.inks.accent_ink);
-        y += SMALL.line;
-    }
-    y += kit.title(Rect::new(body.x, y, w, 0.0), 0.0, &face.title, title);
-    y += 12.0;
-    y += kit.words(
-        Rect::new(body.x, y, w, 0.0),
-        0.0,
-        &face.body,
-        lead,
-        kit.inks.dim,
-    );
-    if face.fix {
-        y = command(kit, model, Rect::new(body.x, y + 14.0, body.w, 0.0), true);
-        y += 16.0;
-        let x = fix_buttons(kit, model, body.x, y, 54.0, now, actions);
-        let rest = Rect::new(x, body.y, body.right() - x, body.h);
-        main_button(kit, model, face.main, rest, y, 54.0, false, actions);
-    } else {
-        main_button(kit, model, face.main, body, y + 24.0, 54.0, false, actions);
-        fact_table(kit, model, body);
-    }
-}
-
-/// Label, looks and effect of the main button, if there is one.
-fn main_parts(model: &Model, main: Main) -> Option<(&'static str, Button, Option<Action>)> {
-    let l = model.language;
-    match main {
-        Main::Start => Some((t(l, "Start", "Iniciar"), Button::Go, Some(Action::Start))),
-        Main::Stop => Some((t(l, "Stop", "Detener"), Button::Quiet, Some(Action::Stop))),
-        Main::Install | Main::Retry => {
-            let label = if main == Main::Install {
-                t(l, "Install", "Instalar")
-            } else {
-                t(l, "Try again", "Volver a intentarlo")
-            };
-            Some((label, Button::Go, Some(Action::Install)))
+) -> f32 {
+    let mut y = connection(kit, model, face, saying, at, now, actions) + GAP;
+    // While there is something to do first, only that.
+    let steady = model.setup == Setup::Done && !face.fix && !model.leaving;
+    if steady {
+        y = toggles(kit, model, at.from(y + 2.0), actions) + GAP + 2.0;
+        if let Some(Err(error)) = &model.settings {
+            let text = says::sentence(&says::reason(model.language, error));
+            y = kit.group(at.from(y), |kit, inside| {
+                let at = inside.down(14.0);
+                at.y + kit.words(at, 0.0, &text, SMALL, kit.inks.dim) + 14.0
+            }) + GAP;
+        } else {
+            y = fluency(kit, model, face, at.from(y), actions) + GAP;
+            y = bitrate(kit, model, at.from(y), actions) + GAP;
         }
-        Main::Continue => Some((
-            t(l, "Continue", "Continuar"),
-            Button::Quiet,
-            Some(Action::SkipPermits),
-        )),
-        Main::Wait => Some((t(l, "One moment", "Un momento"), Button::Quiet, None)),
-        Main::None => None,
     }
+    links(kit, model, at.from(y))
 }
 
-/// Width of the main button when it is `h` high, or 0.
-fn button_size(kit: &mut Kit<'_>, model: &Model, main: Main, h: f32) -> f32 {
-    main_parts(model, main).map_or(0.0, |(label, ..)| {
-        let least = if h > 48.0 { 150.0 } else { 0.0 };
-        kit.button_width(label, h).max(least)
+/// The picture of the headset, the state in a sentence and the button that changes it; under
+/// them, what the state needs: the code, the command or the first button.
+#[allow(clippy::too_many_arguments)]
+fn connection(
+    kit: &mut Kit<'_>,
+    model: &mut Model,
+    face: &Face,
+    saying: f32,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    let l = model.language;
+    let power = match face.main {
+        Main::Start => Some((Some(false), Some(Action::Start))),
+        Main::Stop => Some((Some(true), Some(Action::Stop))),
+        Main::Wait => Some((None, None)),
+        _ => None,
+    };
+    let awake = kit.shown("awake", !matches!(face.pose, Pose::Asleep | Pose::Fallen));
+    kit.group(at, |kit, inside| {
+        let card = Rect::new(at.x, at.y, at.w, 0.0);
+        let x = card.x + 114.0;
+        let right = inside.right() - if power.is_some() { 58.0 } else { 0.0 };
+        let column = Rect::new(x, card.y + 14.0, right - x, 0.0);
+        let step = face.step.map(|step| says::step(l, step));
+        let step_h = if step.is_some() { SMALL.line } else { 0.0 };
+        let title_h = kit.height(&face.title, TITLE, column.w);
+        let beside = kit.height(&face.body, SMALL, column.w);
+        // A long explanation goes under the picture, across the card.
+        let long = beside > SMALL.line * 4.0;
+        let words = step_h + title_h + if long { 0.0 } else { 3.0 + beside };
+        let tall = words.max(66.0);
+        let middle = card.y + 14.0 + tall * 0.5;
+
+        let picture = Rect::new(card.x + 11.0, middle - 35.0, 92.0, 68.4);
+        kit.visor(picture, 0.45 + 0.55 * awake);
+        if let Some((on, action)) = power {
+            let button = Rect::new(inside.right() - 46.0, middle - 23.0, 46.0, 46.0);
+            if kit.round("main", button, Icon::Power, on) {
+                actions.extend(action);
+            }
+        }
+        let mut y = middle - words * 0.5;
+        let mut below = card.y + 14.0 + tall;
+        kit.entering(saying, Point::new(0.0, 0.0), |kit| {
+            if let Some(step) = &step {
+                let line = Rect::new(column.x, y, column.w, SMALL.line);
+                kit.line(line, 0.0, step, SMALL.bold(), kit.inks.blue);
+                y += SMALL.line;
+            }
+            y += kit.words(column.from(y), 0.0, &face.title, TITLE, kit.inks.ink);
+            let dim = kit.inks.dim;
+            if long {
+                let at = inside.from(below + 8.0);
+                below = at.y + kit.words(at, 0.0, &face.body, SMALL, dim);
+            } else {
+                kit.words(column.from(y + 3.0), 0.0, &face.body, SMALL, dim);
+            }
+            if let Pose::Code(code) = &face.pose {
+                below = digits(kit, code, inside.from(below + 12.0));
+            }
+        });
+        let wide = |y: f32| Rect::new(inside.x, y, inside.w, BUTTON);
+        match face.main {
+            Main::Install | Main::Retry => {
+                let label = if face.main == Main::Install {
+                    t(l, "Install", "Instalar")
+                } else {
+                    t(l, "Try again", "Volver a intentarlo")
+                };
+                if kit.button("main", wide(below + 14.0), label, Button::Go, true) {
+                    actions.push(Action::Install);
+                }
+                below += 14.0 + BUTTON;
+            }
+            Main::Continue => {
+                below = command(kit, model, inside.from(below + 12.0));
+                let mut row = wide(below + GAP);
+                if matches!(model.script, Some(Ok(_))) {
+                    copy_command(kit, model, row, now, actions);
+                    row = wide(row.bottom() + 8.0);
+                    let half = row.take_left((row.w - 8.0) * 0.5);
+                    row.take_left(8.0);
+                    let read = t(l, "Read it", "Leerla");
+                    if kit.button("read-script", half, read, Button::Quiet, true) {
+                        model.reading_script = true;
+                    }
+                }
+                let label = t(l, "Continue", "Continuar");
+                if kit.button("main", row, label, Button::Quiet, true) {
+                    actions.push(Action::SkipPermits);
+                }
+                below = row.bottom();
+            }
+            _ => {}
+        }
+        below + 14.0
     })
 }
 
-/// Start or Stop, at the left of `within` or at its right. Returns its width.
-#[allow(clippy::too_many_arguments)]
-pub fn main_button(
-    kit: &mut Kit<'_>,
-    model: &Model,
-    main: Main,
-    within: Rect,
-    y: f32,
-    h: f32,
-    right: bool,
-    actions: &mut Vec<Action>,
-) -> f32 {
-    let w = button_size(kit, model, main, h);
-    let Some((label, kind, action)) = main_parts(model, main) else {
-        return 0.0;
-    };
-    let x = if right { within.right() - w } else { within.x };
-    let rect = Rect::new(x, y, w, h);
-    if kit.button("main", rect, label, kind, action.is_some()) {
-        actions.extend(action);
+/// The pairing code, a tile per digit.
+fn digits(kit: &mut Kit<'_>, code: &str, at: Rect) -> f32 {
+    let count = code.chars().count().max(1) as f32;
+    let w = (at.w - 8.0 * (count - 1.0)) / count;
+    for (i, digit) in code.chars().enumerate() {
+        let tile = Rect::new(at.x + (w + 8.0) * i as f32, at.y, w, 64.0);
+        kit.plate(tile, 18.0, Finish::Fill(kit.inks.quiet), 1.0);
+        kit.line(tile, 0.5, &digit.to_string(), DIGIT, kit.inks.ink);
     }
-    w
+    at.y + 64.0
 }
 
-/// What is going on, in short. `None` is what nobody knows or does not apply.
-pub struct Facts {
-    /// Codec and bitrate of the video being sent.
-    pub video: Option<String>,
-    /// Refresh rate.
-    pub hz: Option<String>,
-    /// SSW mode.
-    pub ssw: Option<String>,
-    /// Name this PC announces.
-    pub pc: Option<String>,
-    /// Its address.
-    pub address: Option<String>,
-}
-
-/// Collects them.
-pub fn facts(model: &Model) -> Facts {
+/// What is turned on and off every day.
+fn toggles(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     let l = model.language;
-    let status = model.daemon();
-    let running = model.server_active();
-    let video = status.and_then(|s| s.video.as_ref()).filter(|_| running);
-    let desktop = status
-        .and_then(|s| s.desktop.as_ref())
-        .is_some_and(|d| d.active);
-    let sent =
-        status.is_some_and(|s| s.headset.is_some()) && video.is_some_and(|v| v.game || desktop);
-    let ready = status.and_then(|s| s.ready.as_ref());
-    Facts {
-        video: video
-            .filter(|_| sent)
-            .map(|v| format!("{}, {:.0} Mbps", codec_name(&v.codec), v.bitrate_mbps)),
-        hz: video
-            .map(|v| v.hz.to_string())
-            .or_else(|| model.setting("refresh_hz").map(str::to_owned))
-            .map(|hz| format!("{hz} Hz")),
-        ssw: match (model.ssw(), model.setting("ssw_mode")) {
-            (Some(mode), _) => Some(says::ssw(l, mode).to_owned()),
-            (None, Some("adaptive")) => Some(t(l, "Adaptive", "Adaptativo").to_owned()),
-            _ => None,
-        },
-        pc: ready.and_then(|r| r.name.clone()),
-        address: ready
-            .and_then(|r| r.ip.clone())
-            .or_else(|| model.report.as_ref()?.lan.as_ref()?.address.clone()),
-    }
-}
-
-/// Two columns of facts at the foot of the page.
-pub fn fact_table(kit: &mut Kit<'_>, model: &Model, body: Rect) {
-    if model.setup != Setup::Done {
-        return;
-    }
-    let l = model.language;
-    let status = model.daemon();
-    let running = model.server_active();
-    let dash = || t(l, "Unknown", "Sin datos").to_owned();
-    let known = facts(model);
-    let monitor = match status.and_then(|s| s.desktop.as_ref()) {
-        _ if status.is_some_and(|s| s.state == "degraded") => if model.capture_denied() {
-            t(l, "No permission", "Sin permiso")
-        } else {
-            t(l, "Not available", "No disponible")
-        }
-        .to_owned(),
-        Some(desktop) => desktop
-            .output
-            .clone()
-            .or_else(|| desktop.outputs.first().cloned())
-            .unwrap_or_else(|| t(l, "None", "Ninguno").to_owned()),
-        None if running => dash(),
-        None => t(l, "Stopped", "Parado").to_owned(),
-    };
-    let left = [
+    let all = [
+        ("audio", Icon::Sound, t(l, "Sound", "Sonido")),
+        ("mic", Icon::Mic, t(l, "Microphone", "Micrófono")),
+        ("hand_tracking", Icon::Hand, t(l, "Hands", "Manos")),
         (
-            t(l, "Video", "Vídeo"),
-            known
-                .video
-                .unwrap_or_else(|| t(l, "Not sending", "No se envía").to_owned()),
+            "abr",
+            Icon::Signal,
+            t(l, "Adaptive bitrate", "Bitrate adaptable"),
         ),
-        (
-            t(l, "Refresh rate", "Frecuencia"),
-            known.hz.unwrap_or_else(dash),
-        ),
-        ("SSW", known.ssw.unwrap_or_else(dash)),
     ];
-    let right = [
-        (
-            t(l, "This PC", "Este PC"),
-            known.pc.unwrap_or_else(|| {
-                if running {
-                    dash()
-                } else {
-                    t(l, "Not visible", "No visible").to_owned()
-                }
-            }),
-        ),
-        (
-            t(l, "Address", "Dirección"),
-            known.address.unwrap_or_else(dash),
-        ),
-        (t(l, "Monitor in VR", "Monitor en VR"), monitor),
-    ];
-    const ROW: f32 = 42.0;
-    let gap = 34.0;
-    let w = (body.w - gap) * 0.5;
-    for (column, list) in [left, right].iter().enumerate() {
-        let x = body.x + (w + gap) * column as f32;
-        for (i, (name, value)) in list.iter().enumerate() {
-            let y = body.bottom() - ROW * (list.len() - i) as f32;
-            kit.rule(x, y, w);
-            let mut row = Rect::new(x, y + 1.0, w, ROW - 1.0);
-            let used = kit.line(row, 0.0, name, BODY, kit.inks.dim);
-            row.take_left(used + 14.0);
-            kit.line(row, 1.0, value, BODY.bold().tabular(), kit.inks.ink);
+    let column = at.w / all.len() as f32;
+    let mut tall = 0.0_f32;
+    for (i, (name, icon, label)) in all.into_iter().enumerate() {
+        let cell = Rect::new(at.x + column * i as f32, at.y, column, 0.0);
+        let on = model.server().map(|_| is_on(model, name));
+        let button = Rect::new(cell.x + (column - 56.0) * 0.5, at.y, 56.0, 56.0);
+        if kit.round(name, button, icon, on) {
+            flip(model, name, actions);
         }
+        let words = Rect::new(cell.x + 2.0, at.y + 63.0, column - 4.0, 0.0);
+        tall = tall.max(kit.words(words, 0.5, label, NAME, kit.inks.dim));
+    }
+    at.y + 63.0 + tall
+}
+
+/// Names under the round buttons, on two lines if need be.
+const NAME: crate::glyphs::Type = crate::glyphs::Type::new(crate::glyphs::Face::Text, 13.0, 16.0);
+
+fn is_on(model: &Model, name: &str) -> bool {
+    match name {
+        // Servers from before this setting always track the hands.
+        "hand_tracking" => model.setting(name) != Some("off"),
+        _ => model.setting(name) == Some("on"),
     }
 }
 
-fn codec_name(codec: &str) -> &str {
-    let lower = codec.to_ascii_lowercase();
-    if lower.contains("hevc") || lower.contains("265") {
-        "HEVC"
-    } else if lower.contains("avc") || lower.contains("264") {
-        "H.264"
-    } else if lower.contains("av1") || lower.contains("av01") {
-        "AV1"
-    } else {
-        codec
-    }
+fn flip(model: &mut Model, name: &str, actions: &mut Vec<Action>) {
+    let value = if is_on(model, name) { "off" } else { "on" };
+    set(model, name, value, actions);
 }
 
-// ------------------------------------------------------------------ the administrator steps
-
-/// The line to paste in a terminal, or why there is none. Returns its bottom; without `draw`, it
-/// is only measured.
-pub fn command(kit: &mut Kit<'_>, model: &Model, at: Rect, draw: bool) -> f32 {
-    let l = model.language;
-    let (text, style) = match &model.script {
-        Some(Ok(script)) => (script.one_liner.clone(), CODE),
-        Some(Err(error)) => (says::reason(l, error), SMALL),
-        None => (
-            t(l, "Preparing the command…", "Preparando la orden…").to_owned(),
-            SMALL,
-        ),
-    };
-    let h = kit.height(&text, style, at.w - 36.0) + 24.0;
-    let card = Rect::new(at.x, at.y, at.w, h);
-    if !draw {
-        return card.bottom();
-    }
-    kit.card(card, 18.0);
-    let inside = Rect::new(at.x + 18.0, at.y + 12.0, at.w - 36.0, h);
-    kit.words(inside, 0.0, &text, style, kit.inks.ink);
-    card.bottom()
-}
-
-/// "Copy the command" and "Read the script". Returns the end of the row.
-pub fn fix_buttons(
+/// SSW: the mode, and what a second is made of while a game runs.
+fn fluency(
     kit: &mut Kit<'_>,
     model: &mut Model,
-    x: f32,
-    y: f32,
-    h: f32,
-    now: Instant,
+    face: &Face,
+    at: Rect,
     actions: &mut Vec<Action>,
 ) -> f32 {
     let l = model.language;
-    if !matches!(model.script, Some(Ok(_))) {
-        return x;
-    }
-    let mut x = x;
-    let label = if model.just_copied(Copied::Command, now) {
-        t(l, "Copied", "Copiada")
-    } else {
-        t(l, "Copy the command", "Copiar la orden")
-    };
-    let w = kit
-        .button_width(t(l, "Copy the command", "Copiar la orden"), h)
-        .max(150.0);
-    if kit.button(
-        "copy-command",
-        Rect::new(x, y, w, h),
-        label,
-        Button::Go,
-        true,
-    ) {
-        actions.push(Action::CopyCommand);
-    }
-    x += w + 12.0;
-    if !model.reading_script {
-        let label = t(l, "Read it", "Leerla");
-        let w = kit.button_width(label, h);
-        if kit.button(
-            "read-script",
-            Rect::new(x, y, w, h),
-            label,
-            Button::Quiet,
-            true,
-        ) {
-            model.page = Page::Pc;
-            model.reading_script = true;
+    kit.group(at, |kit, inside| {
+        let mut y = inside.y + 14.0;
+        let line = Rect::new(inside.x, y, inside.w, HEAD.line);
+        kit.line(line, 0.0, t(l, "Smoothness", "Fluidez"), HEAD, kit.inks.ink);
+        kit.line(line, 1.0, "SSW", HEAD, kit.inks.dim);
+        y = line.bottom() + 10.0;
+        let index = model
+            .ssw()
+            .and_then(|mode| Ssw::ALL.iter().position(|&m| m == mode));
+        let names = Ssw::ALL.map(|mode| says::ssw(l, mode));
+        let place = Rect::new(inside.x, y, inside.w, SEGMENTS);
+        if model.server().is_none() {
+            kit.entering(0.45, Point::new(0.0, 0.0), |kit| {
+                kit.within(place, |kit| kit.select("ssw-none", place, &names, None));
+            });
+        } else if let Some(i) = kit.select("ssw", place, &names, index) {
+            set(model, "ssw_mode", Ssw::ALL[i].key(), actions);
         }
-        x += w + 12.0;
-    }
-    x
-}
-
-fn script(
-    kit: &mut Kit<'_>,
-    model: &mut Model,
-    body: Rect,
-    now: Instant,
-    actions: &mut Vec<Action>,
-) {
-    let l = model.language;
-    let mut area = body;
-    let mut bar = area.take_top(44.0);
-    let label = t(l, "Back", "Volver");
-    let w = kit.button_width(label, 42.0);
-    if kit.button("back", bar.take_right(w), label, Button::Quiet, true) {
-        model.reading_script = false;
-    }
-    kit.line(
-        bar,
-        0.0,
-        t(l, "What the command does", "Lo que hace la orden"),
-        HEADING,
-        kit.inks.ink,
-    );
-    let Some(Ok(prepared)) = model.script.clone() else {
-        return;
-    };
-    area.take_top(6.0);
-    let text = t(
-        l,
-        "This app never asks for your password nor runs anything as administrator. The command runs this script, and only if nobody has changed it since you read it here.",
-        "Esta app nunca te pide la contraseña ni ejecuta nada como administrador. La orden lanza este guion, y solo si nadie lo ha cambiado desde que lo lees aquí.",
-    );
-    let h = kit.words(area, 0.0, text, BODY, kit.inks.dim);
-    area.take_top(h + 12.0);
-    let buttons = area.take_bottom(54.0);
-    area.take_bottom(14.0);
-    let lines = kit.height(&prepared.one_liner, CODE, area.w - 36.0) + 24.0;
-    let card = area.take_bottom(lines);
-    area.take_bottom(12.0);
-    kit.card(area, 18.0);
-    kit.scroller("script", area.inset_xy(0.0, 10.0), false, |kit, inside| {
-        let column = Rect::new(inside.x + 18.0, inside.y, inside.w - 22.0, 0.0);
-        inside.y + kit.words(column, 0.0, &prepared.script.text, CODE, kit.inks.ink)
-    });
-    command(kit, model, card, true);
-    fix_buttons(kit, model, buttons.x, buttons.y, 54.0, now, actions);
-}
-
-// ------------------------------------------------------------------ options
-
-/// On the pages that need a server to ask.
-fn not_yet(l: Language) -> String {
-    t(
-        l,
-        "Install SnailXR first, in Status.",
-        "Instala antes SnailXR, en Estado.",
-    )
-    .to_owned()
-}
-
-/// A row of the options: its name and a note on the left, the place for its control on the right.
-fn row(kit: &mut Kit<'_>, page: Rect, y: f32, h: f32, name: &str, note: &str) {
-    kit.rule(page.x, y, page.w);
-    let y = y + (h - ROW) * 0.5;
-    let column = Rect::new(page.x, y + 11.0, 176.0, 24.0);
-    kit.line(column, 0.0, name, BODY.bold(), kit.inks.ink);
-    let under = Rect::new(page.x, y + 34.0, 176.0, 20.0);
-    kit.line(under, 0.0, note, SMALL.tabular(), kit.inks.dim);
-}
-
-/// Height of a row of the options inside the lens; over the water there is more room.
-const ROW: f32 = 66.0;
-const WIDE_ROW: f32 = 74.0;
-
-fn options(kit: &mut Kit<'_>, model: &mut Model, layout: &Layout, actions: &mut Vec<Action>) {
-    let l = model.language;
-    let mut page = layout.narrow();
-    let vision = layout.design == Design::Vision;
-    let perla = layout.design == Design::Perla;
-    // With the row of the foveated video the four rows sit closer.
-    let foveated = matches!(&model.settings, Some(Ok(s))
-        if s.list.iter().any(|setting| setting.name == "foveated_encoding"));
-    let h = match (perla, foveated) {
-        (true, false) => WIDE_ROW,
-        (false, false) => ROW,
-        (true, true) => WIDE_ROW - 14.0,
-        (false, true) => ROW - 12.0,
-    };
-    if perla {
-        // Shorter than the place it has: in the middle, beside the drop.
-        page.y = (layout.frame.h * 0.53 - 252.0).max(page.y);
-    }
-    if vision {
-        let ssw_h = if matches!(model.settings, Some(Ok(_))) {
-            138.0
-        } else {
-            154.0
-        };
-        kit.glass_card(
-            Rect::new(page.x - 16.0, page.y - 10.0, page.w + 32.0, ssw_h),
-            18.0,
-        );
-    }
-    let mut head = Rect::new(page.x, page.y, page.w, 32.0);
-    let title = t(
-        l,
-        "SSW, when a frame is missing",
-        "SSW, cuando falta un frame",
-    );
-    let used = kit.line(head, 0.0, title, HEADING, kit.inks.ink);
-    let closing = t(l, "Keep running when closed", "Mantener activo al cerrar");
-    let Some(Ok(settings)) = model.settings.clone() else {
-        let text = match &model.settings {
-            Some(Err(error)) => says::reason(l, error),
-            _ if model.setup != Setup::Done => not_yet(l),
-            _ => t(l, "Reading the settings…", "Leyendo los ajustes…").to_owned(),
-        };
-        let (down, align) = if perla || vision {
-            (48.0, 0.0)
-        } else {
-            (196.0, 0.5)
-        };
-        let at = Rect::new(page.x, page.y + down, page.w, 0.0);
-        let h = kit.words(at, align, &text, BODY, kit.inks.dim);
-        let y = at.y + h.max(48.0) + 34.0;
-        kit.rule(page.x, y, page.w);
-        let row = Rect::new(page.x, y + 8.0, (page.w - 34.0) * 0.5, 42.0);
-        if kit.switch("background", row, closing, model.background_on_close) {
-            model.background_on_close = !model.background_on_close;
-            actions.push(Action::SaveSettings);
+        y = place.bottom() + 12.0;
+        match &face.pose {
+            Pose::Playing(frames) => second(kit, l, *frames, inside.from(y + 2.0)) + 14.0,
+            _ => {
+                let why = says::why(l, model.setting("ssw_mode"), model.hz());
+                y + kit.words(inside.from(y - 2.0), 0.0, &why, SMALL, kit.inks.dim) + 12.0
+            }
         }
-        return;
-    };
-    if !settings.live {
-        head.take_left(used + 16.0);
-        let note = t(l, "Applied on start", "Se aplica al iniciar");
-        kit.line(head, 1.0, note, SMALL, kit.inks.dim);
-    }
-    let hz = model.hz();
+    })
+}
 
-    let mut y = if vision {
-        ssw_select(kit, model, page, hz, actions) - 24.0
-    } else if perla {
-        ssw_select(kit, model, page, hz, actions)
-    } else {
-        ssw_drops(kit, model, page, hz, actions)
-    };
-    if vision {
-        let card_top = y;
-        let switch_h = if foveated { 132.0 } else { 148.0 };
-        let total_h = (if foveated { 4.0 } else { 3.0 }) * h + switch_h + 20.0;
-        kit.glass_card(
-            Rect::new(page.x - 16.0, card_top - 10.0, page.w + 32.0, total_h),
-            18.0,
+/// Who made the frame `i` of a second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Maker {
+    Game,
+    Ssw,
+    Nobody,
+}
+
+/// The frames of a second, one by one, with those that are not of the game spread among them.
+fn makers(frames: Frames) -> Vec<Maker> {
+    let total = frames.game + frames.ssw + frames.repeated;
+    let (mut ssw, mut repeated) = (0, 0);
+    (1..=total)
+        .map(|i| {
+            // How many there should be by now, rounded: the surplus falls on this one.
+            let due = |count: u32| (2 * count * i + total) / (2 * total);
+            if due(frames.repeated) > repeated {
+                repeated += 1;
+                Maker::Nobody
+            } else if due(frames.ssw + frames.repeated) > ssw + repeated {
+                ssw += 1;
+                Maker::Ssw
+            } else {
+                Maker::Game
+            }
+        })
+        .collect()
+}
+
+/// A second of the game: a bar per frame, and how many of each kind.
+fn second(kit: &mut Kit<'_>, l: Language, frames: Frames, at: Rect) -> f32 {
+    let i = kit.inks;
+    let bars = makers(frames);
+    let pitch = at.w / bars.len().max(1) as f32;
+    let game = i.ink.with_alpha(92);
+    for (n, maker) in bars.into_iter().enumerate() {
+        let (color, h) = match maker {
+            Maker::Game => (game, 18.0),
+            Maker::Ssw => (i.blue, 18.0),
+            Maker::Nobody => (i.orange, 11.0),
+        };
+        let x = at.x + pitch * n as f32;
+        let bar = Rect::new(x, at.y + (18.0 - h) * 0.5, (pitch - 1.4).max(1.0), h);
+        kit.plate(bar, 1.2, Finish::Fill(color), 1.0);
+    }
+    let y = at.y + 18.0 + 9.0;
+    let mut x = at.x;
+    let mut line = y;
+    for (count, what, color) in [
+        (frames.game, t(l, "from the game", "del juego"), game),
+        (frames.ssw, t(l, "made by SSW", "de SSW"), i.blue),
+        (frames.repeated, t(l, "repeated", "repetidos"), i.orange),
+    ] {
+        if count == 0 && color != game {
+            continue;
+        }
+        let number = count.to_string();
+        let w = kit.width(&number, SMALL.bold().tabular());
+        let w = (w, kit.width(what, SMALL));
+        if x + 9.0 + w.0 + 4.0 + w.1 > at.right() + 1.0 {
+            x = at.x;
+            line += SMALL.line + 2.0;
+        }
+        kit.plate(
+            Rect::new(x, line + 3.0, 3.0, 12.0),
+            1.5,
+            Finish::Fill(color),
+            1.0,
         );
+        let row = |x: f32, w: f32| Rect::new(x, line, w + 2.0, SMALL.line);
+        kit.line(
+            row(x + 9.0, w.0),
+            0.0,
+            &number,
+            SMALL.bold().tabular(),
+            i.ink,
+        );
+        kit.line(row(x + 13.0 + w.0, w.1), 0.0, what, SMALL, i.dim);
+        x += 13.0 + w.0 + w.1 + 14.0;
     }
+    line + SMALL.line
+}
 
-    // The stream.
-    let cut = t(l, "Restarts the video", "Reinicia el vídeo");
-    let note = if settings.live {
-        cut
-    } else {
-        t(l, "Hertz of the headset", "Hercios del visor")
-    };
-    row(kit, page, y, h, t(l, "Refresh rate", "Frecuencia"), note);
-    let place = Rect::new(page.x + 180.0, y, page.w - 180.0, h);
-    let lower = (h - ROW) * 0.5;
-    let mut rates = RATES.to_vec();
-    if !rates.contains(&hz) {
-        rates.push(hz);
-        rates.sort_unstable();
-    }
-    let names: Vec<String> = rates.iter().map(u32::to_string).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let index = rates.iter().position(|&r| r == hz);
-    let place = Rect::new(place.x, y + 6.0 + lower, place.w, 56.0);
-    if let Some(i) = kit.stops("hz", place, &names, index) {
-        set(model, "refresh_hz", names[i], actions);
-    }
-    y += h;
+fn bitrate(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    kit.group(at, |kit, inside| {
+        bitrate_row(kit, model, inside, actions) + 16.0
+    })
+}
 
-    let mbps: f32 = model
+/// The highest bitrate, with its value over the slider.
+fn bitrate_row(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    let l = model.language;
+    let known = model.server().is_some();
+    let mbps = model
         .setting("bitrate_mbps")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50.0);
-    let place = Rect::new(page.x + 180.0, y + 6.0 + lower, page.w - 180.0, 56.0);
-    let marks = [1.0, 50.0, 100.0, 150.0, 200.0, 250.0];
-    let (shown, keep) = kit.ruler("bitrate", place, mbps, (1.0, MOST_MBPS), &marks);
+        .and_then(|v| v.parse::<f32>().ok());
+    let line = Rect::new(at.x, at.y + 14.0, at.w, HEAD.line);
     let name = t(l, "Highest bitrate", "Bitrate máximo");
-    row(
-        kit,
-        page,
-        y,
-        h,
-        name,
-        &format!("{} Mbps", round_mbps(shown)),
-    );
+    kit.line(line, 0.0, name, HEAD, kit.inks.ink);
+    let slider = Rect::new(at.x, line.bottom() + 10.0, at.w, SLIDER);
+    if !known {
+        kit.plate(slider, SLIDER * 0.5, Finish::Fill(kit.inks.off), 0.45);
+        return slider.bottom();
+    }
+    let (shown, keep) = kit.slider("bitrate", slider, mbps.unwrap_or(50.0), (1.0, MOST_MBPS));
+    let value = format!("{} Mbps", round_mbps(shown));
+    kit.line(line, 1.0, &value, HEAD.tabular(), kit.inks.dim);
     if let Some(value) = keep {
         set(model, "bitrate_mbps", &round_mbps(value), actions);
     }
-    y += h;
-
-    let note = if settings.live {
-        cut
-    } else {
-        t(l, "Video format", "Formato del vídeo")
-    };
-    row(kit, page, y, h, t(l, "Codec", "Códec"), note);
-    let names = CODECS.map(|(_, name)| name);
-    let codec = model.setting("codec").unwrap_or("auto");
-    let index = CODECS.iter().position(|(key, _)| *key == codec);
-    let place = Rect::new(page.x + 180.0, y + 10.0 + lower, page.w - 180.0, 46.0);
-    if let Some(i) = kit.select("codec", place, &names, index) {
-        set(model, "codec", CODECS[i].0, actions);
-    }
-    y += h;
-
-    if let Some(preset) = model.setting("foveated_encoding").map(str::to_owned) {
-        let name = t(l, "Foveated video", "Vídeo foveado");
-        let note = if settings.live {
-            cut
-        } else {
-            t(l, "Smaller edges", "Bordes más pequeños")
-        };
-        row(kit, page, y, h, name, note);
-        let names = [
-            t(l, "Off", "No"),
-            t(l, "Light", "Suave"),
-            t(l, "Medium", "Media"),
-            t(l, "Strong", "Fuerte"),
-        ];
-        let index = FOVEATION.iter().position(|key| *key == preset);
-        let place = Rect::new(page.x + 180.0, y + 10.0 + lower, page.w - 180.0, 46.0);
-        if let Some(i) = kit.select("foveated_encoding", place, &names, index) {
-            set(model, "foveated_encoding", FOVEATION[i], actions);
-        }
-        y += h;
-    }
-
-    // Switches, in two columns.
-    kit.rule(page.x, y, page.w);
-    let w = (page.w - 34.0) * 0.5;
-    let pitch = if foveated { 36.0 } else { 42.0 };
-    let cell = |column: usize, line: usize| {
-        Rect::new(
-            page.x + (w + 34.0) * column as f32,
-            y + 8.0 + pitch * line as f32,
-            w,
-            pitch,
-        )
-    };
-    let flips = [
-        (
-            "abr",
-            cell(0, 0),
-            t(l, "Adaptive bitrate", "Bitrate adaptable"),
-        ),
-        (
-            "audio",
-            cell(1, 0),
-            t(l, "Sound in the headset", "Sonido en el visor"),
-        ),
-        (
-            "mic",
-            cell(1, 1),
-            t(l, "Microphone in the PC", "Micrófono en el PC"),
-        ),
-    ];
-    for (name, at, label) in flips {
-        let on = model.setting(name) == Some("on");
-        if kit.switch(name, at, label, on) {
-            set(model, name, if on { "off" } else { "on" }, actions);
-        }
-    }
-    if kit.switch("background", cell(0, 1), closing, model.background_on_close) {
-        model.background_on_close = !model.background_on_close;
-        actions.push(Action::SaveSettings);
-    }
-    let hands_on = model.setting("hand_tracking") != Some("off");
-    if kit.switch(
-        "hand_tracking",
-        cell(0, 2),
-        t(l, "Hand tracking", "Seguimiento de manos"),
-        hands_on,
-    ) {
-        set(
-            model,
-            "hand_tracking",
-            if hands_on { "off" } else { "on" },
-            actions,
-        );
-    }
-}
-
-/// The three modes under the drops that `Rocio` pours: their names and the touch. Returns where
-/// the rest goes.
-fn ssw_drops(
-    kit: &mut Kit<'_>,
-    model: &mut Model,
-    page: Rect,
-    hz: u32,
-    actions: &mut Vec<Action>,
-) -> f32 {
-    let l = model.language;
-    let video = model.daemon().and_then(|s| s.video.as_ref());
-    let live = video.filter(|v| v.game && v.hz == hz).map(|v| v.frames());
-    let chosen = model.ssw();
-    let index = chosen.and_then(|c| Ssw::ALL.iter().position(|&m| m == c));
-    let block = Rect::new(page.x, page.y + 38.0, page.w, 172.0);
-    let (response, over, asked) = kit.columns("ssw", block, Ssw::ALL.len(), index);
-    let column = page.w / 3.0;
-    if let Some(index) = index {
-        let at = kit.follow(id("ssw-pill"), index as f32, 2.1, 0.62);
-        let pill = Rect::new(
-            page.x + column * (at + 0.5) - 62.0,
-            page.y + 149.0,
-            124.0,
-            32.0,
-        );
-        kit.plate(pill, 16.0, Finish::Liquid, 1.0);
-        kit.ring(pill, 16.0, response);
-    } else {
-        kit.ring(block, 18.0, response);
-    }
-    for (i, mode) in Ssw::ALL.into_iter().enumerate() {
-        let cell = Rect::new(page.x + column * i as f32, page.y + 149.0, column, 32.0);
-        let ink = if chosen == Some(mode) {
-            kit.inks.liquid_ink
-        } else if over == Some(i) {
-            kit.inks.ink
-        } else {
-            kit.inks.dim
-        };
-        let name = Type::new(Font::Text, 17.0, 23.0).bold();
-        kit.line(cell, 0.5, says::ssw(l, mode), name, ink);
-        let split = says::split(l, mode, hz, live);
-        let cell = Rect::new(cell.x, page.y + 184.0, column, 20.0);
-        kit.line(cell, 0.5, &split, SMALL.tabular(), kit.inks.dim);
-    }
-    if let Some(asked) = asked {
-        set(model, "ssw_mode", Ssw::ALL[asked].key(), actions);
-    }
-    let why = says::why(l, model.setting("ssw_mode"), hz);
-    let h = kit.height(&why, BODY, page.w - 20.0);
-    let at = Rect::new(page.x + 10.0, page.y + 240.0 - h * 0.5, page.w - 20.0, 0.0);
-    kit.even(at, 0.5, &why, BODY, kit.inks.dim);
-    page.y + 274.0
-}
-
-/// The three modes in a row: beside them the big drop already shows what they do. Returns where
-/// the rest goes.
-fn ssw_select(
-    kit: &mut Kit<'_>,
-    model: &mut Model,
-    page: Rect,
-    hz: u32,
-    actions: &mut Vec<Action>,
-) -> f32 {
-    let l = model.language;
-    let index = model
-        .ssw()
-        .and_then(|c| Ssw::ALL.iter().position(|&m| m == c));
-    let names = Ssw::ALL.map(|mode| says::ssw(l, mode));
-    let place = Rect::new(page.x, page.y + 46.0, page.w, 46.0);
-    if let Some(i) = kit.select("ssw", place, &names, index) {
-        set(model, "ssw_mode", Ssw::ALL[i].key(), actions);
-    }
-    let why = says::why(l, model.setting("ssw_mode"), hz);
-    let at = Rect::new(page.x, page.y + 104.0, page.w, 0.0);
-    kit.words(at, 0.0, &why, BODY, kit.inks.dim);
-    page.y + 166.0
+    slider.bottom()
 }
 
 /// `65`, or `37.5` when the file says so.
@@ -831,59 +517,283 @@ fn round_mbps(value: f32) -> String {
     }
 }
 
+/// The other pages.
+fn links(kit: &mut Kit<'_>, model: &mut Model, at: Rect) -> f32 {
+    let l = model.language;
+    let pages = [
+        (Page::Video, Icon::Film),
+        (Page::Headsets, Icon::Headset),
+        (Page::Pc, Icon::Tower),
+        (Page::Log, Icon::Lines),
+    ];
+    let w = (at.w - GAP * 3.0) / 4.0;
+    for (i, (page, icon)) in pages.into_iter().enumerate() {
+        let tile = Rect::new(at.x + (w + GAP) * i as f32, at.y, w, 66.0);
+        let dot = page == Page::Pc && needs_a_look(model);
+        let label = says::page(l, page);
+        if kit.tile(tile_name(page), tile, icon, label, dot) && !model.leaving {
+            model.page = page;
+        }
+    }
+    at.y + 66.0
+}
+
+/// Name of the tile that opens `page`.
+pub fn tile_name(page: Page) -> &'static str {
+    match page {
+        Page::Home => "back",
+        Page::Video => "open-video",
+        Page::Headsets => "open-headsets",
+        Page::Pc => "open-pc",
+        Page::Log => "open-log",
+    }
+}
+
+/// Something in This PC is not right.
+fn needs_a_look(model: &Model) -> bool {
+    model.setup == Setup::Done
+        && model.report.as_ref().is_some_and(|report| {
+            report
+                .checks
+                .iter()
+                .filter(|c| says::worth_showing(model, c))
+                .any(|c| matches!(c.status, Status::Warn | Status::Fail))
+        })
+}
+
+// ------------------------------------------------------------------ the administrator steps
+
+/// The line to paste in a terminal, or why there is none. Returns its bottom.
+fn command(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
+    let l = model.language;
+    let (text, style) = match &model.script {
+        Some(Ok(script)) => (script.one_liner.clone(), CODE),
+        Some(Err(error)) => (says::sentence(&says::reason(l, error)), SMALL),
+        None => (
+            t(l, "Preparing the command…", "Preparando la orden…").to_owned(),
+            SMALL,
+        ),
+    };
+    let inside = at.down(10.0).inset_xy(12.0, 0.0);
+    let h = kit.height(&text, style, inside.w);
+    let track = Finish::Fill(kit.inks.track);
+    kit.plate(Rect::new(at.x, at.y, at.w, h + 20.0), 14.0, track, 1.0);
+    kit.words(inside, 0.0, &text, style, kit.inks.ink);
+    at.y + h + 20.0
+}
+
+fn copy_command(
+    kit: &mut Kit<'_>,
+    model: &Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) {
+    let l = model.language;
+    let label = if model.just_copied(Copied::Command, now) {
+        t(l, "Copied", "Copiada")
+    } else {
+        t(l, "Copy the command", "Copiar la orden")
+    };
+    if kit.button("copy-command", at, label, Button::Go, true) {
+        actions.push(Action::CopyCommand);
+    }
+}
+
+fn script(
+    kit: &mut Kit<'_>,
+    model: &Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    let l = model.language;
+    let Some(Ok(prepared)) = model.script.clone() else {
+        let text = t(l, "Preparing the command…", "Preparando la orden…");
+        return at.y + kit.words(at, 0.0, text, SMALL, kit.inks.dim);
+    };
+    let text = t(
+        l,
+        "This app never asks for your password nor runs anything as administrator. The command runs this script, and only if nobody has changed it since you read it here.",
+        "Esta app nunca te pide la contraseña ni ejecuta nada como administrador. La orden lanza este guion, y solo si nadie lo ha cambiado desde que lo lees aquí.",
+    );
+    let words = at.inset_xy(4.0, 0.0);
+    let mut y = at.y + kit.words(words, 0.0, text, SMALL, kit.inks.dim) + 12.0;
+    y = kit.group(at.from(y), |kit, inside| {
+        let at = inside.down(12.0);
+        at.y + kit.words(at, 0.0, &prepared.script.text, CODE, kit.inks.ink) + 12.0
+    });
+    y = command(kit, model, at.from(y + GAP)) + GAP;
+    let button = Rect::new(at.x, y, at.w, BUTTON);
+    copy_command(kit, model, button, now, actions);
+    button.bottom()
+}
+
+// ------------------------------------------------------------------ video
+
+/// On the pages that need a server to ask.
+fn not_yet(l: Language) -> &'static str {
+    t(l, "Install SnailXR first.", "Instala antes SnailXR.")
+}
+
+/// A card with nothing but a sentence.
+fn only(kit: &mut Kit<'_>, at: Rect, text: &str) -> f32 {
+    kit.group(at, |kit, inside| {
+        let at = inside.down(15.0);
+        at.y + kit.words(at, 0.0, text, BODY, kit.inks.dim) + 15.0
+    })
+}
+
+/// The name of a setting and a note at its right. Returns where its control goes.
+fn named(kit: &mut Kit<'_>, at: Rect, name: &str, note: &str) -> f32 {
+    let line = Rect::new(at.x, at.y + 12.0, at.w, BODY.line);
+    let used = kit.line(line, 0.0, name, BODY, kit.inks.ink);
+    let rest = Rect::new(at.x + used + 10.0, line.y, at.w - used - 10.0, line.h);
+    kit.line(rest, 1.0, note, SMALL, kit.inks.dim);
+    line.bottom() + 9.0
+}
+
+fn video(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    let l = model.language;
+    let Some(Ok(settings)) = model.settings.clone() else {
+        let text = match &model.settings {
+            Some(Err(error)) => says::sentence(&says::reason(l, error)),
+            _ if model.setup != Setup::Done => not_yet(l).to_owned(),
+            _ => t(l, "Reading the settings…", "Leyendo los ajustes…").to_owned(),
+        };
+        return only(kit, at, &text);
+    };
+    let note = if settings.live {
+        t(l, "Restarts the video", "Reinicia el vídeo")
+    } else {
+        t(l, "Applied on start", "Se aplica al iniciar")
+    };
+    let control = |inside: Rect, y: f32| Rect::new(inside.x, y, inside.w, SEGMENTS);
+    let mut y = kit.group(at, |kit, inside| {
+        let hz = model.hz();
+        let mut rates = RATES.to_vec();
+        // The file or the headset may ask for another one.
+        if !rates.contains(&hz) {
+            rates.push(hz);
+            rates.sort_unstable();
+        }
+        let names: Vec<String> = rates.iter().map(u32::to_string).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let index = rates.iter().position(|&r| r == hz);
+        let name = t(l, "Refresh rate, in hertz", "Frecuencia, en hercios");
+        let place = control(inside, named(kit, inside, name, note));
+        if let Some(i) = kit.select("hz", place, &names, index) {
+            set(model, "refresh_hz", names[i], actions);
+        }
+        let y = place.bottom() + 14.0;
+
+        kit.hair(inside.x, y, inside.w);
+        let names = CODECS.map(|(_, name)| name);
+        let codec = model.setting("codec").unwrap_or("auto");
+        let index = CODECS.iter().position(|(key, _)| *key == codec);
+        let name = t(l, "Codec", "Códec");
+        let place = control(inside, named(kit, inside.from(y), name, note));
+        if let Some(i) = kit.select("codec", place, &names, index) {
+            set(model, "codec", CODECS[i].0, actions);
+        }
+        let mut y = place.bottom() + 14.0;
+
+        if let Some(preset) = model.setting("foveated_encoding").map(str::to_owned) {
+            kit.hair(inside.x, y, inside.w);
+            let names = [
+                t(l, "Off", "No"),
+                t(l, "Light", "Suave"),
+                t(l, "Medium", "Media"),
+                t(l, "Strong", "Fuerte"),
+            ];
+            let index = FOVEATION.iter().position(|key| *key == preset);
+            let name = t(l, "Foveated video", "Vídeo foveado");
+            let place = control(inside, named(kit, inside.from(y), name, note));
+            if let Some(i) = kit.select("foveated_encoding", place, &names, index) {
+                set(model, "foveated_encoding", FOVEATION[i], actions);
+            }
+            let why = t(
+                l,
+                "Sends the edges of the view with less detail: lighter on the network.",
+                "Envía los bordes de la vista con menos detalle: pesa menos en la red.",
+            );
+            let words = inside.from(place.bottom() + 8.0);
+            y = words.y + kit.words(words, 0.0, why, SMALL, kit.inks.dim) + 14.0;
+        }
+        y
+    }) + GAP;
+    y = kit.group(at.from(y), |kit, inside| {
+        let y = bitrate_row(kit, model, inside, actions) + 16.0;
+        kit.hair(inside.x, y, inside.w);
+        let name = t(l, "Adaptive bitrate", "Bitrate adaptable");
+        let why = t(
+            l,
+            "Goes down by itself when the network is short.",
+            "Baja solo cuando la red va justa.",
+        );
+        let on = is_on(model, "abr");
+        let (clicked, y) = flips(kit, "abr", inside.from(y), name, why, on);
+        if clicked {
+            flip(model, "abr", actions);
+        }
+        y
+    });
+    y
+}
+
+/// A row with a switch: its name and what it does. Returns whether it was flipped, and its bottom.
+fn flips(
+    kit: &mut Kit<'_>,
+    name: &str,
+    at: Rect,
+    label: &str,
+    note: &str,
+    on: bool,
+) -> (bool, f32) {
+    let w = at.w - 60.0;
+    let words = BODY.line + kit.height(note, SMALL, w);
+    let h = (words + 22.0).max(54.0);
+    let y = at.y + (h - words) * 0.5;
+    let line = Rect::new(at.x, y, w, BODY.line);
+    kit.line(line, 0.0, label, BODY, kit.inks.ink);
+    let under = Rect::new(at.x, line.bottom(), w, 0.0);
+    kit.words(under, 0.0, note, SMALL, kit.inks.dim);
+    let row = Rect::new(at.x, at.y, at.w, h);
+    (kit.switch(name, row, on), at.y + h)
+}
+
 // ------------------------------------------------------------------ headsets
 
 fn headsets(
     kit: &mut Kit<'_>,
     model: &mut Model,
-    body: Rect,
+    at: Rect,
     now: Instant,
     actions: &mut Vec<Action>,
-) {
+) -> f32 {
     let l = model.language;
-    let mut area = body;
-    let mut bar = area.take_top(44.0);
     let list = model.paired.clone();
-    if list
-        .as_ref()
-        .is_some_and(|p| p.as_ref().is_ok_and(|p| p.len() > 1))
-    {
-        let sure = model.armed(&Forget::All, now);
-        let label = if sure {
-            t(l, "Yes, forget all", "Sí, olvidar todos")
-        } else {
-            t(l, "Forget all", "Olvidar todos")
-        };
-        let w = kit.button_width(label, 42.0);
-        let kind = if sure { Button::Sure } else { Button::Quiet };
-        if kit.button("forget-all", bar.take_right(w), label, kind, true) {
-            ask(model, Forget::All, sure, Action::ForgetAll, now, actions);
+    let mut y = match &list {
+        None if model.setup != Setup::Done => only(kit, at, not_yet(l)),
+        None => only(kit, at, t(l, "Reading…", "Leyendo…")),
+        Some(Err(error)) => only(kit, at, &says::sentence(&says::reason(l, error))),
+        Some(Ok(list)) if list.is_empty() => {
+            let text = t(
+                l,
+                "No headset is paired yet. The first one to connect will appear here.",
+                "Aún no hay ningún visor emparejado. El primero que se conecte aparecerá aquí.",
+            );
+            only(kit, at, text)
         }
-    }
-    let title = t(l, "Paired headsets", "Visores emparejados");
-    kit.line(bar, 0.0, title, HEADING, kit.inks.ink);
-    area.take_top(8.0);
-    let foot = area.take_bottom(112.0);
-    let text = match &list {
-        None if model.setup != Setup::Done => not_yet(l),
-        None => t(l, "Reading…", "Leyendo…").to_owned(),
-        Some(Err(error)) => says::reason(l, error),
-        Some(Ok(list)) if list.is_empty() => t(
-            l,
-            "No headset is paired yet.",
-            "Aún no hay ningún visor emparejado.",
-        )
-        .to_owned(),
-        Some(Ok(_)) => String::new(),
-    };
-    if text.is_empty() {
-        let list = list.and_then(Result::ok).unwrap_or_default();
-        let here = model.daemon().and_then(|s| s.headset.clone());
-        kit.scroller("headsets", area, false, |kit, inside| {
+        Some(Ok(list)) => kit.group(at, |kit, inside| {
+            let here = model.daemon().and_then(|s| s.headset.clone());
             let mut y = inside.y;
-            for headset in &list {
-                kit.rule(inside.x, y + 1.0, inside.w);
-                let mut row = Rect::new(inside.x, y + 2.0, inside.w, 68.0);
+            for (i, headset) in list.iter().enumerate() {
+                if i > 0 {
+                    kit.hair(inside.x, y, inside.w);
+                }
+                let mut row = Rect::new(inside.x, y, inside.w, 62.0);
+                y = row.bottom();
                 let what = Forget::One(headset.id.clone());
                 let sure = model.armed(&what, now);
                 let label = if sure {
@@ -891,53 +801,37 @@ fn headsets(
                 } else {
                     t(l, "Forget", "Olvidar")
                 };
-                let w = kit.button_width(label, 42.0);
+                let w = kit.button_width(label);
                 let place = row.take_right(w);
-                let place = Rect::new(place.x, row.y + 13.0, w, 42.0);
+                let place = Rect::new(place.x, row.y + 12.0, w, BUTTON);
                 let kind = if sure { Button::Sure } else { Button::Quiet };
                 if kit.button(&format!("forget-{}", headset.id), place, label, kind, true) {
                     let action = Action::Forget(headset.id.clone());
                     ask(model, what, sure, action, now, actions);
                 }
-                row.take_right(16.0);
+                row.take_right(12.0);
                 let name = if headset.name.is_empty() {
                     t(l, "Headset without a name", "Visor sin nombre")
                 } else {
                     &headset.name
                 };
-                let line = Rect::new(row.x, row.y + 10.0, row.w, 24.0);
-                kit.line(line, 0.0, name, BODY.bold(), kit.inks.ink);
-                let connected = here.as_deref() == Some(headset.name.as_str());
-                let note = if connected {
-                    t(l, "Connected now", "Conectado ahora")
+                let line = Rect::new(row.x, row.y + 11.0, row.w, BODY.line);
+                kit.line(line, 0.0, name, BODY, kit.inks.ink);
+                let (note, ink) = if here.as_deref() == Some(headset.name.as_str()) {
+                    (t(l, "Connected now", "Conectado ahora"), kit.inks.blue)
                 } else {
-                    t(l, "Connects without a code", "Se conecta sin código")
+                    (
+                        t(l, "Connects without a code", "Se conecta sin código"),
+                        kit.inks.dim,
+                    )
                 };
-                let ink = if connected {
-                    kit.inks.accent_ink
-                } else {
-                    kit.inks.dim
-                };
-                let line = Rect::new(row.x, row.y + 34.0, row.w, 20.0);
+                let line = Rect::new(row.x, line.bottom(), row.w, SMALL.line);
                 kit.line(line, 0.0, note, SMALL, ink);
-                y += 70.0;
             }
             y
-        });
-    } else {
-        kit.rule(area.x, area.y + 1.0, area.w);
-        let at = Rect::new(area.x, area.y + 24.0, area.w, 0.0);
-        kit.words(at, 0.0, &text, BODY, kit.inks.dim);
-    }
-    kit.rule(foot.x, foot.y, foot.w);
-    let head = Rect::new(foot.x, foot.y + 14.0, foot.w, 24.0);
-    kit.line(
-        head,
-        0.0,
-        t(l, "Add another", "Añadir otro"),
-        SECTION,
-        kit.inks.ink,
-    );
+        }),
+    };
+    y += GAP;
     let pc = model
         .daemon()
         .and_then(|s| s.ready.as_ref())
@@ -947,8 +841,30 @@ fn headsets(
         Language::English => format!("Put it on, open SnailXR and choose {pc}. A four-digit code will appear here to type there."),
         Language::Spanish => format!("Póntelo, abre SnailXR y elige {pc}. Aquí aparecerá un código de cuatro cifras para escribirlo allí."),
     };
-    let at = Rect::new(foot.x, foot.y + 44.0, foot.w, 0.0);
-    kit.words(at, 0.0, &text, BODY, kit.inks.dim);
+    y = kit.group(at.from(y), |kit, inside| {
+        let line = Rect::new(inside.x, inside.y + 12.0, inside.w, BODY.line);
+        let name = t(l, "Add another", "Añadir otro");
+        kit.line(line, 0.0, name, BODY, kit.inks.ink);
+        let under = inside.from(line.bottom() + 2.0);
+        under.y + kit.words(under, 0.0, &text, SMALL, kit.inks.dim) + 13.0
+    });
+    if matches!(&list, Some(Ok(list)) if list.len() > 1) {
+        let sure = model.armed(&Forget::All, now);
+        let (label, kind) = if sure {
+            (
+                t(l, "Yes, forget them all", "Sí, olvidar todos"),
+                Button::Sure,
+            )
+        } else {
+            (t(l, "Forget them all", "Olvidar todos"), Button::Quiet)
+        };
+        let button = Rect::new(at.x, y + GAP, at.w, BUTTON);
+        if kit.button("forget-all", button, label, kind, true) {
+            ask(model, Forget::All, sure, Action::ForgetAll, now, actions);
+        }
+        y = button.bottom();
+    }
+    y
 }
 
 /// The first click asks, the second does it.
@@ -970,167 +886,114 @@ fn ask(
 
 // ------------------------------------------------------------------ log
 
-fn log(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &mut Vec<Action>) {
+fn log_bar(
+    kit: &mut Kit<'_>,
+    model: &mut Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
     let l = model.language;
-    let mut area = body;
-    let mut bar = area.take_top(46.0);
     let label = if model.just_copied(Copied::Log, now) {
         t(l, "Copied", "Copiado")
     } else {
         t(l, "Copy", "Copiar")
     };
-    let w = kit.button_width(t(l, "Copied", "Copiado"), 42.0);
-    let place = bar.take_right(w);
-    let place = Rect::new(place.x, place.y + 2.0, w, 42.0);
-    if kit.button("copy-log", place, label, Button::Quiet, true) {
+    let w = kit.button_width(t(l, "Copied", "Copiado"));
+    let button = Rect::new(at.right() - w, at.y, w, SEGMENTS);
+    if kit.button("copy-log", button, label, Button::Quiet, true) {
         actions.push(Action::CopyLog);
     }
-    bar.take_right(14.0);
     let names = [t(l, "All", "Todo"), t(l, "Warnings", "Avisos")];
     let index = usize::from(model.only_warnings);
-    if let Some(i) = kit.select("log-filter", bar.take_right(210.0), &names, Some(index)) {
+    let place = Rect::new(at.x, at.y, at.w - w - GAP, SEGMENTS);
+    if let Some(i) = kit.select("log-filter", place, &names, Some(index)) {
         model.only_warnings = i == 1;
         kit.rewind("log");
     }
-    kit.line(bar, 0.0, t(l, "Log", "Registro"), HEADING, kit.inks.ink);
-    area.take_top(12.0);
-    kit.rule(area.x, area.y, area.w);
-    area.take_top(1.0);
-    let only = model.only_warnings;
-    let lines: Vec<_> = model
-        .log
-        .iter()
-        .filter(|line| !only || is_warning(line))
-        .collect();
-    if lines.is_empty() {
-        let text = if only {
+    place.bottom()
+}
+
+fn log(kit: &mut Kit<'_>, model: &Model, at: Rect, seen: Rect) -> f32 {
+    let l = model.language;
+    let only_warnings = model.only_warnings;
+    let mut y = at.y + 4.0;
+    let mut empty = true;
+    for line in model.log.iter() {
+        let loud = is_warning(line);
+        if only_warnings && !loud {
+            continue;
+        }
+        empty = false;
+        let column = Rect::new(at.x + 72.0, y, at.w - 74.0, 0.0);
+        let h = kit.height(&line.text, CODE, column.w) + 8.0;
+        if y + h >= seen.y && y <= seen.bottom() {
+            let i = kit.inks;
+            let time = Rect::new(at.x + 4.0, y, 64.0, CODE.line);
+            kit.line(time, 0.0, &line.time, CODE, i.dim);
+            let ink = if loud { i.warn } else { i.ink };
+            kit.words(column, 0.0, &line.text, CODE, ink);
+        }
+        y += h;
+    }
+    if empty {
+        let text = if only_warnings {
             t(l, "No warnings.", "Ningún aviso.")
         } else {
             t(l, "Nothing yet.", "Aún no hay nada.")
         };
-        let at = Rect::new(area.x, area.y + 24.0, area.w, 0.0);
-        kit.words(at, 0.0, text, BODY, kit.inks.dim);
-        return;
+        return only(kit, at, text);
     }
-    kit.scroller("log", area, true, |kit, inside| {
-        let mut y = inside.y;
-        let text_x = 152.0;
-        for line in &lines {
-            let w = inside.w - text_x;
-            let h = kit.height(&line.text, CODE, w) + 12.0;
-            if y + h >= area.y && y <= area.bottom() {
-                let at = |x: f32, w: f32| Rect::new(inside.x + x, y + 6.0, w, CODE.line);
-                kit.line(at(0.0, 70.0), 0.0, &line.time, CODE, kit.inks.dim);
-                let who = says::source(l, &line.source);
-                kit.line(at(76.0, 72.0), 0.0, who, CODE, kit.inks.dim);
-                let ink = if is_warning(line) {
-                    kit.inks.warn
-                } else {
-                    kit.inks.ink
-                };
-                kit.words(at(text_x, w), 0.0, &line.text, CODE, ink);
-                let color = kit.inks.ink.with_alpha(24);
-                let hair = Rect::new(inside.x, y + h - 1.0, inside.w, 1.0);
-                kit.plate(hair, 0.0, Finish::Flat(color), 1.0);
-            }
-            y += h;
-        }
-        y
-    });
+    y
 }
 
 // ------------------------------------------------------------------ this PC
 
-/// A card that says what is wrong and has the button that fixes it, at `(x, *y)` with width `w`.
-/// It grows with its text and advances `*y`.
-#[allow(clippy::too_many_arguments)]
+/// A card that says what is wrong and has the button that fixes it. Returns whether it was
+/// pressed, and its bottom.
 fn offer(
     kit: &mut Kit<'_>,
-    x: f32,
-    w: f32,
-    y: &mut f32,
+    at: Rect,
     name: &str,
     text: &str,
     label: &str,
-    width_label: &str,
     enabled: bool,
-) -> bool {
-    let bw = kit.button_width(width_label, 42.0).max(130.0);
-    let h = kit.height(text, BODY, w - 36.0 - bw - 16.0);
-    let card_h = (h + 28.0).max(66.0);
-    let card = Rect::new(x, *y, w, card_h);
-    *y += card_h + 10.0;
-    kit.card(card, 20.0);
-    let mut inner = card.inset_xy(18.0, 12.0);
-    let button = inner.take_right(bw);
-    let button = Rect::new(button.x, inner.y + (inner.h - 42.0) * 0.5, button.w, 42.0);
-    let clicked = kit.button(name, button, label, Button::Go, enabled);
-    inner.take_right(16.0);
-    let at = Rect::new(inner.x, inner.y + (inner.h - h) * 0.5, inner.w, 0.0);
-    kit.words(at, 0.0, text, BODY, kit.inks.ink);
-    clicked
+) -> (bool, f32) {
+    let mut clicked = false;
+    let y = kit.group(at, |kit, inside| {
+        let words = inside.down(13.0);
+        let y = words.y + kit.words(words, 0.0, text, SMALL, kit.inks.ink) + 12.0;
+        let button = Rect::new(inside.x, y, inside.w, BUTTON);
+        clicked = kit.button(name, button, label, Button::Go, enabled);
+        button.bottom() + 14.0
+    });
+    (clicked, y)
+}
+
+/// A row with a name and a longer note, and nothing to press.
+fn told(kit: &mut Kit<'_>, at: Rect, name: &str, note: &str) -> f32 {
+    let line = Rect::new(at.x, at.y + 11.0, at.w, BODY.line);
+    kit.line(line, 0.0, name, BODY, kit.inks.ink);
+    let under = at.from(line.bottom());
+    under.y + kit.words(under, 0.0, note, SMALL, kit.inks.dim) + 11.0
 }
 
 /// "Start with the PC": the switch, how it is done here, and what stands in the way.
-fn autostart(
-    kit: &mut Kit<'_>,
-    model: &mut Model,
-    x: f32,
-    w: f32,
-    y: &mut f32,
-    now: Instant,
-    actions: &mut Vec<Action>,
-) {
+fn autostart(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     use snail_hub_core::autostart::Method;
     let l = model.language;
     let Some(status) = model.autostart.clone() else {
-        return;
+        return at.y;
     };
     let name = t(l, "Start with the PC", "Iniciar con el PC");
-    let row = Rect::new(x, *y, w, 42.0);
-    *y += 42.0;
     if status.method == Method::Manual {
-        // Nothing the app can set up: the line to add, with its place.
-        kit.line(row, 0.0, name, BODY, kit.inks.ink);
-        *y += 6.0;
-        let mut text = t(
+        // Nothing the app can set up: the line to add is in its own card, below.
+        let note = t(
             l,
-            "This desktop starts nothing by itself. Add to your configuration:",
-            "Este escritorio no inicia nada por sí solo. Añade a tu configuración:",
-        )
-        .to_owned();
-        for line in &status.manual {
-            let place = line.file.as_deref().unwrap_or_else(|| {
-                t(
-                    l,
-                    "your session's startup script",
-                    "el script de inicio de tu sesión",
-                )
-            });
-            text += &format!("\n{place}\n{}", line.line);
-        }
-        let width_label = t(l, "Copy the line", "Copiar la línea");
-        let label = if model.just_copied(Copied::Autostart, now) {
-            t(l, "Copied", "Copiada")
-        } else {
-            width_label
-        };
-        if offer(
-            kit,
-            x,
-            w,
-            y,
-            "copy-autostart",
-            &text,
-            label,
-            width_label,
-            true,
-        ) {
-            if let Some(first) = status.manual.first() {
-                actions.push(Action::CopyAutostart(first.line.clone()));
-            }
-        }
-        return;
+            "This desktop starts nothing by itself.",
+            "Este escritorio no inicia nada por sí solo.",
+        );
+        return told(kit, at, name, note);
     }
     let note = if !status.installed {
         t(
@@ -1148,126 +1011,139 @@ fn autostart(
         match status.method {
             Method::Systemd => t(
                 l,
-                "Starts when you log in, as a user service.",
-                "Se inicia al entrar, como servicio de usuario.",
+                "When you log in, as a user service.",
+                "Al entrar, como servicio de usuario.",
             ),
-            Method::Xdg => t(
-                l,
-                "Starts when you log in, with your desktop.",
-                "Se inicia al entrar, con tu escritorio.",
-            ),
-            Method::Manual => "",
+            _ => t(l, "When you log in.", "Al entrar en tu sesión."),
         }
     };
-    if status.installed && !status.foreign {
-        if kit.switch("autostart", row, name, status.enabled) {
-            if let Some(shown) = model.autostart.as_mut() {
-                shown.enabled = !status.enabled;
-            }
-            actions.push(Action::Autostart(!status.enabled));
-        }
-    } else {
-        kit.line(row, 0.0, name, BODY, kit.inks.dim);
+    if !status.installed || status.foreign {
+        return told(kit, at, name, note);
     }
-    let under = Rect::new(x, *y - 2.0, w - 70.0, 0.0);
-    let h = kit.words(under, 0.0, note, SMALL, kit.inks.dim);
-    *y += h + 12.0;
-    if !status.conflicts.is_empty() {
-        let text = t(
+    let (clicked, y) = flips(kit, "autostart", at, name, note, status.enabled);
+    if clicked {
+        if let Some(shown) = model.autostart.as_mut() {
+            shown.enabled = !status.enabled;
+        }
+        actions.push(Action::Autostart(!status.enabled));
+    }
+    y
+}
+
+/// What to do about starting with the PC, when the switch is not enough.
+fn autostart_help(
+    kit: &mut Kit<'_>,
+    model: &Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    use snail_hub_core::autostart::Method;
+    let l = model.language;
+    let Some(status) = &model.autostart else {
+        return at.y;
+    };
+    if status.method == Method::Manual {
+        let mut text = t(
             l,
-            "The older install also starts a server at login: two would fight for the same port.",
-            "La instalación anterior también inicia un servidor al entrar: dos pelearían por el mismo puerto.",
-        );
-        let label = t(l, "Turn it off", "Desactivarla");
-        if offer(kit, x, w, y, "autostart-fix", text, label, label, true) {
-            actions.push(Action::AutostartFix);
+            "To start with the PC, add to your configuration:",
+            "Para iniciar con el PC, añade a tu configuración:",
+        )
+        .to_owned();
+        for line in &status.manual {
+            let place = line.file.as_deref().unwrap_or_else(|| {
+                t(
+                    l,
+                    "your session's startup script",
+                    "el script de inicio de tu sesión",
+                )
+            });
+            text += &format!("\n{place}\n{}", line.line);
         }
+        let label = if model.just_copied(Copied::Autostart, now) {
+            t(l, "Copied", "Copiada")
+        } else {
+            t(l, "Copy the line", "Copiar la línea")
+        };
+        let (clicked, y) = offer(kit, at, "copy-autostart", &text, label, true);
+        if let Some(first) = status.manual.first().filter(|_| clicked) {
+            actions.push(Action::CopyAutostart(first.line.clone()));
+        }
+        return y + GAP;
     }
+    if status.conflicts.is_empty() {
+        return at.y;
+    }
+    let text = t(
+        l,
+        "The older install also starts a server at login: two would fight for the same port.",
+        "La instalación anterior también inicia un servidor al entrar: dos pelearían por el mismo puerto.",
+    );
+    let label = t(l, "Turn it off", "Desactivarla");
+    let (clicked, y) = offer(kit, at, "autostart-fix", text, label, true);
+    if clicked {
+        actions.push(Action::AutostartFix);
+    }
+    y + GAP
 }
 
 /// The OBS source: what OBS this PC has, and the button that installs the plugin in it.
-fn obs_plugin(
-    kit: &mut Kit<'_>,
-    model: &Model,
-    x: f32,
-    w: f32,
-    y: &mut f32,
-    actions: &mut Vec<Action>,
-) {
+fn obs_plugin(kit: &mut Kit<'_>, model: &Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     let l = model.language;
     let Some(status) = model.obs.as_ref() else {
-        return;
+        return at.y;
     };
     let busy = model.obs_busy;
     let name = t(l, "OBS plugin", "Plugin de OBS");
-    let note = |kit: &mut Kit<'_>, y: &mut f32, text: &str| {
-        let row = Rect::new(x, *y, w, 42.0);
-        kit.line(row, 0.0, name, BODY, kit.inks.dim);
-        let under = Rect::new(x, *y + 40.0, w - 70.0, 0.0);
-        let h = kit.words(under, 0.0, text, SMALL, kit.inks.dim);
-        *y += 40.0 + h + 12.0;
-    };
-    if !status.obs_found() {
-        let text = t(
+    let missing = if !status.obs_found() {
+        Some(t(
             l,
             "OBS Studio is not installed. Install it to stream the headset's view.",
             "OBS Studio no está instalado. Instálalo para transmitir la vista del visor.",
-        );
-        note(kit, y, text);
-        return;
-    }
-    if status.source.is_none() {
-        let text = t(
+        ))
+    } else if status.source.is_none() {
+        Some(t(
             l,
             "This build of SnailXR does not carry the OBS plugin.",
             "Esta versión de SnailXR no trae el plugin de OBS.",
-        );
-        note(kit, y, text);
-        return;
+        ))
+    } else {
+        None
+    };
+    if let Some(text) = missing {
+        return kit.group(at, |kit, inside| told(kit, inside, name, text)) + GAP;
     }
     if !status.installed() || status.stale() {
-        let text = if status.installed() {
-            t(
-                l,
-                "The OBS plugin is older than this SnailXR, or missing in one of your OBS.",
-                "El plugin de OBS es más antiguo que este SnailXR, o falta en uno de tus OBS.",
+        let (text, label) = if status.installed() {
+            (
+                t(
+                    l,
+                    "The OBS plugin is older than this SnailXR, or missing in one of your OBS.",
+                    "El plugin de OBS es más antiguo que este SnailXR, o falta en uno de tus OBS.",
+                ),
+                t(l, "Update", "Actualizar"),
             )
         } else {
-            t(
-                l,
-                "Shows the headset's steady view in OBS as the source «SnailXR (VR view)», and VRChat's Spout camera as «VRChat camera (SnailXR)», with no launch options.",
-                "Muestra en OBS la vista estable del visor como la fuente «SnailXR (vista VR)» y la cámara Spout de VRChat como «Cámara de VRChat (SnailXR)», sin parámetros de lanzamiento.",
+            (
+                t(
+                    l,
+                    "Shows the headset's steady view in OBS as the source «SnailXR (VR view)», and VRChat's Spout camera as «VRChat camera (SnailXR)», with no launch options.",
+                    "Muestra en OBS la vista estable del visor como la fuente «SnailXR (vista VR)» y la cámara Spout de VRChat como «Cámara de VRChat (SnailXR)», sin parámetros de lanzamiento.",
+                ),
+                t(l, "Install OBS plugin", "Instalar plugin de OBS"),
             )
-        };
-        let (label, width_label) = if status.installed() {
-            (t(l, "Update", "Actualizar"), t(l, "Update", "Actualizar"))
-        } else {
-            let wide = t(l, "Install OBS plugin", "Instalar plugin de OBS");
-            (wide, wide)
         };
         let label = if busy {
             t(l, "Installing…", "Instalando…")
         } else {
             label
         };
-        if offer(kit, x, w, y, "obs-install", text, label, width_label, !busy) {
+        let (clicked, y) = offer(kit, at, "obs-install", text, label, !busy);
+        if clicked {
             actions.push(Action::ObsPlugin(true));
         }
-        return;
+        return y + GAP;
     }
-    let mut row = Rect::new(x, *y, w, 42.0);
-    let label = t(l, "Remove", "Quitar");
-    let bw = kit.button_width(label, 42.0);
-    if kit.button(
-        "obs-remove",
-        row.take_right(bw),
-        label,
-        Button::Quiet,
-        !busy,
-    ) {
-        actions.push(Action::ObsPlugin(false));
-    }
-    kit.line(row, 0.0, name, BODY, kit.inks.ink);
     let place = match (status.native.installed, status.flatpak.installed) {
         (true, true) => t(
             l,
@@ -1313,193 +1189,304 @@ fn obs_plugin(
             " Para «Cámara de VRChat (SnailXR)», activa Spout en la cámara de VRChat.",
         ),
     };
-    let under = Rect::new(x, *y + 40.0, w - 70.0, 0.0);
-    let h = kit.words(
-        under,
-        0.0,
-        &format!("{place}{then}{camera}"),
-        SMALL,
-        kit.inks.dim,
-    );
-    *y += 40.0 + h + 12.0;
+    let text = format!("{place}{then}{camera}");
+    kit.group(at, |kit, inside| {
+        let label = t(l, "Remove", "Quitar");
+        let w = kit.button_width(label);
+        let button = Rect::new(inside.right() - w, inside.y + 12.0, w, BUTTON);
+        if kit.button("obs-remove", button, label, Button::Quiet, !busy) {
+            actions.push(Action::ObsPlugin(false));
+        }
+        let line = Rect::new(inside.x, button.y, inside.w - w - 12.0, BUTTON);
+        kit.line(line, 0.0, name, BODY, kit.inks.ink);
+        let under = inside.from(button.bottom() + 4.0);
+        under.y + kit.words(under, 0.0, &text, SMALL, kit.inks.dim) + 13.0
+    }) + GAP
 }
 
-fn pc(kit: &mut Kit<'_>, model: &mut Model, body: Rect, now: Instant, actions: &mut Vec<Action>) {
+/// Name, address and monitor: what one needs to find this PC from the headset.
+fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
     let l = model.language;
-    let mut area = body;
-    let mut bar = area.take_top(44.0);
+    let status = model.daemon();
+    let ready = status.and_then(|s| s.ready.as_ref());
+    let name = ready.and_then(|r| r.name.clone());
+    let address = ready
+        .and_then(|r| r.ip.clone())
+        .or_else(|| model.report.as_ref()?.lan.as_ref()?.address.clone());
+    let monitor = status.and_then(|s| {
+        if s.state == "degraded" {
+            let why = if model.capture_denied() {
+                t(l, "No permission", "Sin permiso")
+            } else {
+                t(l, "Not available", "No disponible")
+            };
+            return Some(why.to_owned());
+        }
+        let desktop = s.desktop.as_ref()?;
+        let output = desktop.output.as_ref().or(desktop.outputs.first());
+        output.cloned()
+    });
+    let rows: Vec<(&str, String)> = [
+        (t(l, "Name", "Nombre"), name),
+        (t(l, "Address", "Dirección"), address),
+        (t(l, "Monitor in VR", "Monitor en VR"), monitor),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect();
+    if rows.is_empty() {
+        return at.y;
+    }
+    kit.group(at, |kit, inside| {
+        let mut y = inside.y;
+        for (i, (name, value)) in rows.iter().enumerate() {
+            if i > 0 {
+                kit.hair(inside.x, y, inside.w);
+            }
+            let row = Rect::new(inside.x, y, inside.w, 44.0);
+            let used = kit.line(row, 0.0, name, BODY, kit.inks.ink);
+            let rest = Rect::new(row.x + used + 14.0, y, row.w - used - 14.0, row.h);
+            kit.line(rest, 1.0, value, BODY.tabular(), kit.inks.dim);
+            y = row.bottom();
+        }
+        y
+    }) + GAP
+}
+
+fn pc(
+    kit: &mut Kit<'_>,
+    model: &mut Model,
+    at: Rect,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    let l = model.language;
+    // The app itself.
+    let mut y = kit.group(at, |kit, inside| {
+        let y = autostart(kit, model, inside, actions);
+        if y > inside.y {
+            kit.hair(inside.x, y, inside.w);
+        }
+        let name = t(l, "Keep running when closed", "Mantener activo al cerrar");
+        let note = t(
+            l,
+            "Quitting the app leaves the server on.",
+            "Al salir de la app, el servidor sigue.",
+        );
+        let on = model.background_on_close;
+        let (clicked, y) = flips(kit, "background", inside.from(y), name, note, on);
+        if clicked {
+            model.background_on_close = !on;
+            actions.push(Action::SaveSettings);
+        }
+        y
+    }) + GAP;
+    y = autostart_help(kit, model, at.from(y), now, actions);
+    y = kit.group(at.from(y), |kit, inside| {
+        let place = |y: f32| Rect::new(inside.x, y, inside.w, SEGMENTS);
+        let names = [
+            t(l, "Automatic", "Automático"),
+            t(l, "Light", "Claro"),
+            t(l, "Dark", "Oscuro"),
+        ];
+        let index = Theme::ALL.iter().position(|&theme| theme == model.theme);
+        let row = place(named(kit, inside, t(l, "Appearance", "Apariencia"), ""));
+        if let Some(i) = kit.select("theme", row, &names, index) {
+            model.theme = Theme::ALL[i];
+            actions.push(Action::SaveSettings);
+        }
+        let y = row.bottom() + 14.0;
+        kit.hair(inside.x, y, inside.w);
+        let index = Language::ALL.iter().position(|&one| one == l);
+        let row = place(named(kit, inside.from(y), t(l, "Language", "Idioma"), ""));
+        if let Some(i) = kit.select("language", row, &["English", "Español"], index) {
+            model.language = Language::ALL[i];
+            actions.push(Action::SaveSettings);
+        }
+        row.bottom() + 14.0
+    }) + GAP;
+
+    // This PC: what needs attention first.
+    if model.taken() {
+        let text = t(
+            l,
+            "Steam VR games open with another program.",
+            "Los juegos de VR de Steam se abren con otro programa.",
+        );
+        let label = t(l, "Use SnailXR", "Usar SnailXR");
+        let (clicked, bottom) = offer(kit, at.from(y), "register", text, label, true);
+        if clicked {
+            actions.push(Action::Register);
+        }
+        y = bottom + GAP;
+    }
+    let report = model.report.clone();
+    let fixable = report
+        .as_ref()
+        .is_some_and(|r| selection_for(r) != Selection::default());
+    if model.setup == Setup::Done && fixable {
+        let text = match &model.script {
+            Some(Err(error)) => says::sentence(&says::reason(l, error)),
+            _ => t(
+                l,
+                "One command, run once, gives the missing permissions.",
+                "Una sola orden, una sola vez, da los permisos que faltan.",
+            )
+            .to_owned(),
+        };
+        let label = t(l, "See the command", "Ver la orden");
+        let ready = matches!(model.script, Some(Ok(_)));
+        let (clicked, bottom) = offer(kit, at.from(y), "see-script", &text, label, ready);
+        model.reading_script |= clicked;
+        y = bottom + GAP;
+    }
+    y = checks(kit, model, at.from(y)) + GAP;
+    y = facts(kit, model, at.from(y));
+    y = obs_plugin(kit, model, at.from(y), actions);
+
+    let mut row = Rect::new(at.x, y, at.w, BUTTON);
+    let half = row.take_left((row.w - 8.0) * 0.5);
+    row.take_left(8.0);
+    let label = t(l, "Check again", "Comprobar");
+    if kit.button("recheck", half, label, Button::Quiet, true) {
+        model.report = None;
+        actions.push(Action::Recheck);
+    }
     let label = if model.just_copied(Copied::Report, now) {
         t(l, "Copied", "Copiado")
     } else {
         t(l, "Copy report", "Copiar informe")
     };
-    let w = kit.button_width(t(l, "Copy report", "Copiar informe"), 42.0);
-    if kit.button("copy-report", bar.take_right(w), label, Button::Quiet, true) {
+    if kit.button("copy-report", row, label, Button::Quiet, true) {
         actions.push(Action::CopyReport);
     }
-    bar.take_right(10.0);
-    let label = t(l, "Check again", "Comprobar otra vez");
-    let w = kit.button_width(label, 42.0);
-    if kit.button("recheck", bar.take_right(w), label, Button::Quiet, true) {
-        model.report = None;
-        actions.push(Action::Recheck);
-    }
-    kit.line(bar, 0.0, t(l, "This PC", "Este PC"), HEADING, kit.inks.ink);
-    area.take_top(10.0);
-
-    // The window itself, at the foot.
-    let vision = model.design == Design::Vision;
-    let mut foot = area.take_bottom(if vision { 74.0 } else { 156.0 });
-    area.take_bottom(12.0);
-    kit.rule(foot.x, foot.y, foot.w);
-    foot.take_top(14.0);
-    if !vision {
-        let names = Appearance::CLASSIC.map(Appearance::name);
-        if let Some(look) = kit.looks(foot.take_top(84.0), &names, model.appearance) {
-            model.appearance = look;
-            actions.push(Action::SaveSettings);
-        }
-    }
-    let mut row = foot.take_bottom(46.0);
-    let label = t(l, "Quit and stop", "Salir y detener");
-    let w = kit.button_width(label, 46.0);
-    if kit.button(
-        "quit",
-        row.take_right(w),
-        label,
-        Button::Quiet,
-        !model.leaving,
-    ) {
-        // The state page says what is going on until the window closes.
+    let quit = Rect::new(at.x, row.bottom() + 8.0, at.w, BUTTON);
+    let label = t(l, "Quit and stop the server", "Salir y detener el servidor");
+    if kit.button("quit", quit, label, Button::Sure, !model.leaving) {
+        // The first page says what is going on until the panel goes.
         model.leaving = true;
-        model.page = Page::State;
+        model.page = Page::Home;
         actions.push(Action::QuitAndStop);
     }
-    row.take_right(14.0);
-    if vision {
-        let index = usize::from(l == Language::Spanish);
-        if let Some(i) = kit.select(
-            "language",
-            row.take_left(220.0),
-            &["English", "Español"],
-            Some(index),
-        ) {
-            model.language = Language::ALL[i];
-            actions.push(Action::SaveSettings);
-        }
-    } else {
-        let mut left = row.take_left((row.w - 14.0) * 0.5);
-        row.take_left(14.0);
-        let names = Design::ALL.map(Design::name);
-        let index = Design::ALL.iter().position(|&d| d == model.design);
-        if let Some(i) = kit.select("design", left.take_top(46.0), &names, index) {
-            model.design = Design::ALL[i];
-            actions.push(Action::SaveSettings);
-        }
-        let index = usize::from(l == Language::Spanish);
-        if let Some(i) = kit.select("language", row, &["English", "Español"], Some(index)) {
-            model.language = Language::ALL[i];
-            actions.push(Action::SaveSettings);
-        }
-    }
+    quit.bottom()
+}
 
-    kit.scroller("checks", area, false, |kit, inside| {
-        let (x, w) = (inside.x, inside.w);
+fn checks(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
+    let l = model.language;
+    let Some(report) = &model.report else {
+        return only(kit, at, t(l, "Checking…", "Comprobando…"));
+    };
+    let mut checks: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|c| says::worth_showing(model, c))
+        .collect();
+    checks.sort_by_key(|c| match c.status {
+        Status::Fail => 0,
+        Status::Warn => 1,
+        Status::Note | Status::Ok => 2,
+    });
+    kit.group(at, |kit, inside| {
         let mut y = inside.y;
-        autostart(kit, model, x, w, &mut y, now, actions);
-        obs_plugin(kit, model, x, w, &mut y, actions);
-
-        // The checks, what needs attention first.
-        let Some(report) = model.report.clone() else {
-            kit.rule(x, y, w);
-            let at = Rect::new(x, y + 24.0, w, 0.0);
-            let ch = kit.words(
-                at,
-                0.0,
-                t(l, "Checking…", "Comprobando…"),
-                BODY,
-                kit.inks.dim,
-            );
-            return y + 24.0 + ch;
-        };
-        if model.taken() {
-            let text = t(
-                l,
-                "Steam VR games open with another program.",
-                "Los juegos de VR de Steam se abren con otro programa.",
-            );
-            let label = t(l, "Use SnailXR", "Usar SnailXR");
-            if offer(kit, x, w, &mut y, "register", text, label, label, true) {
-                actions.push(Action::Register);
+        for (i, check) in checks.into_iter().enumerate() {
+            if i > 0 {
+                kit.hair(inside.x + 36.0, y, inside.w - 36.0);
             }
-        }
-        let installed = model.setup == Setup::Done;
-        if installed && selection_for(&report) != Selection::default() {
-            let text = match &model.script {
-                Some(Err(error)) => says::reason(l, error),
-                _ => t(
-                    l,
-                    "One command, run once, gives the missing permissions.",
-                    "Una sola orden, una sola vez, da los permisos que faltan.",
-                )
-                .to_owned(),
-            };
-            let label = t(l, "See the command", "Ver la orden");
-            let ready = matches!(model.script, Some(Ok(_)));
-            if offer(kit, x, w, &mut y, "see-script", &text, label, label, ready) {
-                model.reading_script = true;
-            }
-        }
-        let mut checks: Vec<_> = report
-            .checks
-            .iter()
-            .filter(|c| says::worth_showing(c))
-            .collect();
-        checks.sort_by_key(|c| match c.status {
-            Status::Fail => 0,
-            Status::Warn => 1,
-            Status::Note | Status::Ok => 2,
-        });
-        for check in checks {
-            let (name, text) = says::check(l, check);
-            let column = Rect::new(x + 40.0, 0.0, w - 40.0, 0.0);
-            let h = 26.0 + kit.height(&text, SMALL, column.w) + 14.0;
-            kit.rule(x, y + 1.0, w);
-            let (icon, ink) = match check.status {
-                Status::Ok | Status::Note => (Icon::Check, kit.inks.accent_ink),
-                Status::Warn => (Icon::Alert, kit.inks.warn),
+            let (icon, back) = match check.status {
+                Status::Ok | Status::Note => (Icon::Check, kit.inks.good),
+                Status::Warn => (Icon::Alert, kit.inks.orange),
                 Status::Fail => (Icon::Alert, kit.inks.bad),
             };
-            kit.icon(icon, 22.0, x + 13.0, y + h * 0.5 + 1.0, ink);
-            let line = Rect::new(column.x, y + 8.0, column.w, 24.0);
-            kit.line(line, 0.0, &name, BODY.bold(), kit.inks.ink);
-            let under = Rect::new(column.x, y + 32.0, column.w, 0.0);
-            kit.words(under, 0.0, &text, SMALL, kit.inks.dim);
-            y += h;
+            let (name, text) = says::check(l, check);
+            let column = Rect::new(inside.x + 36.0, y, inside.w - 36.0, 0.0);
+            let bottom = told(kit, column, &name, &text);
+            let mark = Rect::new(
+                inside.x,
+                (y + (bottom - y) * 0.5 - 12.0).round(),
+                24.0,
+                24.0,
+            );
+            kit.plate(mark, 12.0, Finish::Fill(back), 1.0);
+            kit.icon(icon, 16.0, mark.center(), Color::WHITE);
+            y = bottom;
         }
         y
-    });
+    })
 }
 
 // ------------------------------------------------------------------ messages
 
-/// What the last action did, for a few seconds at the foot of the page.
-fn notice(kit: &mut Kit<'_>, model: &Model, layout: &Layout, now: Instant) {
-    let Some(notice) = model.current_notice(now) else {
+/// What the last action did, for a few seconds at the foot of the panel.
+pub fn notice(kit: &mut Kit<'_>, model: &Model, panel: Rect, now: Instant) {
+    let shown = kit.follow(
+        id("notice"),
+        f32::from(u8::from(model.current_notice(now).is_some())),
+        3.3,
+        1.0,
+    );
+    let Some(notice) = model.notice.as_ref().filter(|_| shown > 0.004) else {
         return;
     };
     let text = says::reason(model.language, &notice.text);
     let style = SMALL.bold();
-    let (foot, most) = layout.foot(model.page);
-    let w = (kit.width(&text, style) + 44.0).min(most);
-    let h = kit.height(&text, style, w - 44.0) + 20.0;
-    let card = Rect::new(foot.x - w * 0.5, foot.y - h, w, h);
+    let w = (kit.width(&text, style) + 36.0).min(panel.w - 28.0);
+    let h = kit.height(&text, style, w - 36.0) + 18.0;
+    let x = panel.x + (panel.w - w) * 0.5;
+    let card = Rect::new(x, panel.bottom() - 14.0 - h, w, h);
+    let i = kit.inks;
     let (back, ink) = if notice.ok {
-        (kit.inks.ink, kit.inks.plate)
+        (i.ink, i.panel[0])
     } else {
-        (kit.inks.bad, kit.inks.on_bad)
+        (i.bad, i.on_bad)
     };
-    kit.plate(card, 20.0_f32.min(h * 0.5), Finish::Flat(back), 1.0);
-    let at = Rect::new(card.x + 22.0, card.y + 10.0, w - 44.0, 0.0);
-    kit.words(at, 0.5, &text, style, ink);
+    // It comes from the edge it is at, and goes back there.
+    kit.entering(shown, Point::new(0.0, (1.0 - shown) * 14.0), |kit| {
+        let radius = 18.0_f32.min(h * 0.5);
+        let under = card.translate(0.0, 3.0);
+        kit.plate(under, radius, Finish::Shadow(i.shadow, 12.0), 1.0);
+        kit.plate(card, radius, Finish::Fill(back), 1.0);
+        let at = Rect::new(card.x + 18.0, card.y + 9.0, w - 36.0, 0.0);
+        kit.words(at, 0.5, &text, style, ink);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_has_every_frame_once_and_the_made_ones_spread_out() {
+        for (game, ssw, repeated) in [(70, 2, 0), (36, 36, 0), (58, 10, 4), (0, 0, 72), (0, 0, 0)] {
+            let all = makers(Frames {
+                game,
+                ssw,
+                repeated,
+            });
+            let count = |maker| all.iter().filter(|&&m| m == maker).count() as u32;
+            assert_eq!(
+                (count(Maker::Game), count(Maker::Ssw), count(Maker::Nobody)),
+                (game, ssw, repeated)
+            );
+        }
+        for rest in 0..=72 {
+            for repeated in 0..=rest {
+                let frames = Frames {
+                    game: 72 - rest,
+                    ssw: rest - repeated,
+                    repeated,
+                };
+                let ssw = makers(frames).iter().filter(|&&m| m == Maker::Ssw).count();
+                assert_eq!(ssw as u32, frames.ssw, "{frames:?}");
+            }
+        }
+        let half = makers(Frames {
+            game: 36,
+            ssw: 36,
+            repeated: 0,
+        });
+        assert!(
+            half.windows(2).all(|pair| pair[0] != pair[1]),
+            "one and one"
+        );
+    }
 }

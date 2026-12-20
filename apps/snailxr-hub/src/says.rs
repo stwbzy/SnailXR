@@ -12,7 +12,6 @@ use snail_hub_core::usb::{UsbInfo, UsbState};
 use snail_hub_core::CONTROL_PORT;
 use snail_ui::Language;
 
-use crate::liquid::Pose;
 use crate::model::{Link, Model, Page, Setup, Ssw};
 use crate::worker::{OBS_INSTALLED, OBS_REMOVED, REGISTERED, UPDATED, UPDATED_LATER};
 
@@ -27,11 +26,11 @@ pub fn t<'a>(language: Language, en: &'a str, es: &'a str) -> &'a str {
 /// Name of a page.
 pub fn page(language: Language, page: Page) -> &'static str {
     let (en, es) = match page {
-        Page::State => ("Status", "Estado"),
-        Page::Options => ("Options", "Opciones"),
+        Page::Home => ("SnailXR", "SnailXR"),
+        Page::Video => ("Video", "Vídeo"),
         Page::Headsets => ("Headsets", "Visores"),
-        Page::Log => ("Log", "Registro"),
         Page::Pc => ("This PC", "Este PC"),
+        Page::Log => ("Log", "Registro"),
     };
     t(language, en, es)
 }
@@ -46,7 +45,24 @@ pub fn ssw(language: Language, mode: Ssw) -> &'static str {
     t(language, en, es)
 }
 
-/// The main button of the state page.
+/// What the server is doing, for the picture of the headset and the icon in the tray.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pose {
+    /// Nothing runs.
+    Asleep,
+    /// On its way up.
+    Rising,
+    /// Something failed.
+    Fallen,
+    /// Running and waiting (for the headset, or for a game).
+    Waiting,
+    /// A game is being sent: who makes the frames of a second.
+    Playing(Frames),
+    /// The pairing code to type in the headset.
+    Code(String),
+}
+
+/// The main button.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Main {
     /// Start the server.
@@ -72,7 +88,7 @@ pub struct Face {
     pub title: String,
     /// What it means or what to do.
     pub body: String,
-    /// What the liquid does.
+    /// What it is doing.
     pub pose: Pose,
     /// The button.
     pub main: Main,
@@ -323,14 +339,14 @@ fn permits(l: Language, missing: Selection) -> Face {
         ..Face::new(
             t(l, "Some permissions are missing", "Faltan unos permisos"),
             &body,
-            Pose::Waiting { aside: true },
+            Pose::Waiting,
             Main::Continue,
         )
     }
 }
 
 /// "a, b y c".
-pub fn join(language: Language, parts: &[&str]) -> String {
+fn join(language: Language, parts: &[&str]) -> String {
     let and = t(language, " and ", " y ");
     match parts {
         [] => String::new(),
@@ -410,12 +426,9 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
             Main::Stop,
         );
     }
-    let pose = |aside: bool| match &status.video {
-        Some(video) if status.headset.is_some() && video.game => Pose::Playing {
-            frames: video.frames(),
-            aside,
-        },
-        _ => Pose::Waiting { aside },
+    let pose = match &status.video {
+        Some(video) if status.headset.is_some() && video.game => Pose::Playing(video.frames()),
+        _ => Pose::Waiting,
     };
     if let Some(missing) = model.permits().filter(|_| status.headset.is_none()) {
         return permits(l, missing);
@@ -435,7 +448,7 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
                 "Los juegos sí funcionan. Falta un permiso que se da una sola vez: copia la orden y pégala en una terminal.",
             )
             .to_owned(),
-            pose: pose(true),
+            pose,
             main: Main::Continue,
             fix: true,
             step: None,
@@ -474,7 +487,7 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
             ..Face::new(
                 t(l, "Waiting for the headset", "Esperando al visor"),
                 &body,
-                Pose::Waiting { aside: false },
+                Pose::Waiting,
                 Main::Stop,
             )
         };
@@ -500,7 +513,7 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
         .to_owned(),
     };
     let body = format!("{body}{blind}");
-    Face::new(&title, &body, pose(false), Main::Stop)
+    Face::new(&title, &body, pose, Main::Stop)
 }
 
 /// The server's uptime in words.
@@ -595,42 +608,8 @@ pub fn why(language: Language, mode: Option<&str>, hz: u32) -> String {
     }
 }
 
-/// Without a game to measure, two late frames make the difference between the modes clear.
-pub const LATE: u32 = 2;
-
-/// What `mode` does with a second in which `late` frames do not arrive in time.
-pub fn share(mode: Ssw, hz: u32, late: u32) -> Frames {
-    let late = if mode == Ssw::Half {
-        hz - hz / 2
-    } else {
-        late.min(hz)
-    };
-    let off = mode == Ssw::Off;
-    Frames {
-        game: hz.saturating_sub(late),
-        ssw: if off { 0 } else { late },
-        repeated: if off { late } else { 0 },
-    }
-}
-
-/// Under each SSW drop: the frames of a second, real if a game is running.
-pub fn split(language: Language, mode: Ssw, hz: u32, live: Option<Frames>) -> String {
-    let late = live.map_or(LATE, |f| f.ssw + f.repeated);
-    let max_late = (hz / 2 + 2).min(hz);
-    let frames = share(mode, hz, late.clamp(LATE.min(max_late), max_late));
-    let (game, rest) = (frames.game, frames.ssw + frames.repeated);
-    let what = match (language, mode) {
-        (Language::English, Ssw::Off) => "repeated",
-        (Language::Spanish, Ssw::Off) => "repetidos",
-        (Language::English, _) => "made",
-        (Language::Spanish, _) => "generados",
-    };
-    let and = t(language, "and", "y");
-    format!("{game} {and} {rest} {what}")
-}
-
 /// First letter up, full stop at the end.
-fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
     let text = text.trim();
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
@@ -770,6 +749,7 @@ pub fn check(language: Language, check: &Check) -> (String, String) {
         ("gpu", false) => {
             "Tu usuario no puede usarla. Añádelo al grupo «render» y vuelve a entrar."
         }
+        ("encoder", true) if check.message.starts_with("NVENC") => "Codifica con NVENC de NVIDIA.",
         ("encoder", true) => "Puede codificar HEVC.",
         ("encoder", false) if check.message.contains("not HEVC") => {
             "Solo codifica H.264. Funciona, con algo menos de calidad."
@@ -829,30 +809,27 @@ pub fn check(language: Language, check: &Check) -> (String, String) {
 }
 
 /// Checks worth a row: what is fine and says nothing new is left out.
-pub fn worth_showing(check: &Check) -> bool {
-    !matches!(check.id, "capture_running") && !(check.id == "vulkan" && check.status == Status::Ok)
-}
-
-/// Who wrote a log line.
-pub fn source(language: Language, source: &str) -> &str {
-    match source {
-        "server" => t(language, "server", "servidor"),
-        "capture" => t(language, "capture", "captura"),
-        "hub" => "app",
-        other => other,
+/// The ports are in use while our own server runs, as they should.
+pub fn worth_showing(model: &Model, check: &Check) -> bool {
+    match check.id {
+        "capture_running" => false,
+        "vulkan" => check.status != Status::Ok,
+        "server_running" => model.daemon().is_none_or(|s| s.server_pid.is_none()),
+        _ => true,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::Theme;
     use crate::samples;
     use crate::worker::Update;
     use snail_hub_core::daemon::LogEntry;
     use std::time::Duration;
 
     fn model(status: DaemonStatus) -> Model {
-        let mut model = Model::new(Language::Spanish, 0, true);
+        let mut model = Model::new(Language::Spanish, Theme::Auto, true);
         let now = Instant::now();
         model.apply(Update::Status(Box::new(status), now), now);
         model
@@ -903,18 +880,9 @@ mod tests {
         );
         assert!(see(samples::waiting()).body.contains("estudio-pc"));
         assert_eq!(
-            face(&Model::new(Language::English, 0, true), now).title,
+            face(&Model::new(Language::English, Theme::Auto, true), now).title,
             "Starting"
         );
-    }
-
-    #[test]
-    fn the_parts_of_a_second_are_listed_as_a_person_would() {
-        let parts = ["58 del juego", "10 de SSW", "4 repetidos"];
-        let say = |n: usize| join(Language::Spanish, &parts[..n]);
-        assert_eq!(say(1), "58 del juego");
-        assert_eq!(say(2), "58 del juego y 10 de SSW");
-        assert_eq!(say(3), "58 del juego, 10 de SSW y 4 repetidos");
     }
 
     #[test]
@@ -949,7 +917,7 @@ mod tests {
     #[test]
     fn the_first_time_goes_by_three_steps() {
         let now = Instant::now();
-        let mut model = Model::new(Language::Spanish, 0, true);
+        let mut model = Model::new(Language::Spanish, Theme::Auto, true);
         let see = |model: &Model| {
             let face = face(model, now);
             assert!(face.body.ends_with('.'), "{}", face.body);
@@ -1010,7 +978,7 @@ mod tests {
         assert_eq!(seen.pose, Pose::Code("4821".into()));
         assert!(seen.body.contains("Caduca en 1:"), "{}", seen.body);
         let later = face(&model, now + Duration::from_secs(600));
-        assert_eq!(later.pose, Pose::Waiting { aside: false });
+        assert_eq!(later.pose, Pose::Waiting);
     }
 
     #[test]
@@ -1046,21 +1014,16 @@ mod tests {
     }
 
     #[test]
-    fn the_example_under_each_mode_adds_up_to_the_refresh_rate() {
-        let es = Language::Spanish;
-        assert_eq!(split(es, Ssw::Auto, 72, None), "70 y 2 generados");
-        assert_eq!(split(es, Ssw::Off, 72, None), "70 y 2 repetidos");
-        assert_eq!(split(es, Ssw::Half, 90, None), "45 y 45 generados");
-        let live = Frames {
-            game: 60,
-            ssw: 12,
-            repeated: 0,
-        };
-        assert_eq!(split(es, Ssw::Auto, 72, Some(live)), "60 y 12 generados");
+    fn our_own_server_on_its_ports_is_nothing_to_look_at() {
+        let mut ports = samples::report().get("server_running").unwrap().clone();
+        ports.status = Status::Warn;
+        assert!(!worth_showing(&model(samples::waiting()), &ports));
+        assert!(worth_showing(&model(samples::status("stopped")), &ports));
     }
 
     #[test]
     fn every_check_of_the_core_has_a_name_in_spanish() {
+        let stopped = model(samples::status("stopped"));
         let source = include_str!("../../../crates/snail-hub-core/src/preflight.rs");
         let checks = source.split("#[cfg(test)]").next().unwrap();
         // `report.add("id", …)`, on one line or several.
@@ -1076,7 +1039,7 @@ mod tests {
                 fix: None,
                 piece: None,
             };
-            if worth_showing(&sample) {
+            if worth_showing(&stopped, &sample) {
                 assert_ne!(check(Language::Spanish, &sample).0, id, "no name for {id}");
             }
         }

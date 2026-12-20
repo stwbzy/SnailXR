@@ -27,6 +27,9 @@ const POLL: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often the settings of a running server are read again: the headset changes them too.
 const SETTINGS_EVERY: Duration = Duration::from_secs(3);
+/// A server that has just started says it is there a moment before it takes questions: until this
+/// long has passed without an answer, nothing is wrong.
+const SETTINGS_PATIENCE: Duration = Duration::from_secs(6);
 /// How long a fresh daemon may take to answer.
 const BOOT_WAIT: Duration = Duration::from_secs(8);
 /// A daemon that went away is only brought back this often.
@@ -129,8 +132,15 @@ struct Worker<W: Wake> {
     settings_of: (Option<u32>, Instant),
     /// Whether the last settings read succeeded.
     settings_ok: bool,
+    /// Since when they cannot be read.
+    settings_failing: Option<Instant>,
     /// What the last checks say is missing.
     missing: Selection,
+}
+
+/// What fails since `since` may still be a server on its way up.
+fn young(since: Instant) -> bool {
+    since.elapsed() < SETTINGS_PATIENCE
 }
 
 impl<W: Wake> Worker<W> {
@@ -266,6 +276,7 @@ impl<W: Wake> Worker<W> {
         }
         self.headset = headset;
         if daemon_changed {
+            self.settings_failing = None;
             self.settings_ok = false;
         }
         let end = status.log_end;
@@ -274,6 +285,7 @@ impl<W: Wake> Worker<W> {
         let (of, at) = self.settings_of;
         if server != of
             || daemon_changed
+            || self.settings_failing.is_some_and(young)
             || ((server.is_some() || !self.settings_ok) && at.elapsed() >= SETTINGS_EVERY)
         {
             self.refresh_settings(server);
@@ -301,6 +313,11 @@ impl<W: Wake> Worker<W> {
         self.settings_of = (server, Instant::now());
         let settings = self.client.settings();
         self.settings_ok = settings.is_ok();
+        if self.settings_ok {
+            self.settings_failing = None;
+        } else if young(*self.settings_failing.get_or_insert_with(Instant::now)) {
+            return;
+        }
         self.send(Update::Settings(settings));
     }
 
@@ -504,6 +521,7 @@ pub fn spawn<W: Wake>(
             last_daemon_pid: None,
             settings_of: (None, Instant::now()),
             settings_ok: false,
+            settings_failing: None,
             missing: Selection::default(),
         };
         let mut respawned = Instant::now() - RESPAWN_EVERY;

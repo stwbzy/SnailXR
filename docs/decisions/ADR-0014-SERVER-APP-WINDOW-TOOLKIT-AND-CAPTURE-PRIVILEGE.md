@@ -86,3 +86,20 @@ anidado `apps/snailxr-hub`:
 
 Con el visor puesto la ventana puede quedarse horas enfocada detrás del juego, así que el líquido deja de
 flotar a los 20 s sin ratón ni teclado y no se pinta ningún fotograma que sea igual al anterior.
+
+## Enmienda (2026-12-19): panel «Control» en la bandeja
+
+El dueño eligió la propuesta «Control»: el servidor vive en un icono de la bandeja y todo lo de cada día cabe
+en un panel que sale de él. Sustituye a los diseños «Rocío», «Perla» y «Vision», que se retiran con su
+líquido y sus shaders. Claro u oscuro (o como el escritorio), siempre sólido, sin desenfoque.
+
+1. **`ksni`** (StatusNotifierItem) pone el icono, y **`zbus`**, que ya trae `ksni`, lee el aspecto del
+   escritorio (portal `Settings`) y el hueco que dejan las barras de Plasma. Sin bandeja, el mismo panel es
+   una ventana normal.
+2. **`wayland-client`** y **`wayland-protocols-plasma`**, que ya usaba `winit`, colocan el panel junto a su
+   icono con `org_kde_plasma_shell`. Wayland no deja hacerlo de otra forma a un programa corriente: en otros
+   escritorios Wayland decide el compositor. En X11 se pide la posición a la ventana.
+3. **Un solo panel por usuario.** Abrir la app otra vez enseña el que ya hay (socket `panel-<id>.sock` en el
+   directorio privado). Cerrar el panel no cierra la app; «Salir», en el menú del icono, sí.
+4. `glutin`, `glow` y `softbuffer` siguen: los mismos planos y textos se pintan con un shader pequeño o, sin
+   OpenGL, con la CPU. Nada se redibuja si el fotograma sería igual al anterior.

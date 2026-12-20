@@ -1,5 +1,5 @@
-//! Clicks and keys on the real window, page by page and in both designs: what they change and what
-//! they ask of the worker. No display and no pixels: the controls are found where they were laid
+//! Clicks and keys on the real panel, page by page: what they change and what they ask of the
+//! worker. No display and no pixels: the controls are found where they were laid
 //! out.
 
 use std::time::{Duration, Instant};
@@ -9,44 +9,58 @@ use snail_hub_core::preflight::Status;
 use snail_ui::{Language, Point, Rect};
 
 use crate::kit::{Input, Key};
-use crate::model::{Design, Model, Page, Setup, Ssw};
-use crate::pages::Action;
+use crate::look::Theme;
+use crate::model::{Model, Page, Setup, Ssw};
+use crate::pages::{tile_name, Action};
 use crate::samples;
 use crate::scene::Scene;
-use crate::selftest::{model as full, still};
-use crate::stage::{nav_name, Stage};
+use crate::selftest::{model as full, still, view};
+use crate::stage::{Outcome, Stage, View, MOST};
 
 struct Desk {
     stage: Stage,
     model: Model,
-    size: (u32, u32),
+    view: View,
     /// How much later it is when looking.
     later: Duration,
 }
 
 impl Desk {
-    fn new(design: Design, page: Page, status: DaemonStatus) -> Self {
+    fn new(page: Page, status: DaemonStatus) -> Self {
         let mut desk = Self {
-            stage: Stage::new(0).unwrap(),
-            model: full(Language::Spanish, 0, page, status),
-            size: (1100, 720),
+            stage: Stage::new().unwrap(),
+            model: full(Language::Spanish, Theme::Auto, page, status),
+            view: view(1.0, MOST, false),
             later: Duration::ZERO,
         };
-        desk.model.design = design;
         desk.look();
         desk
     }
 
     fn look(&mut self) -> Scene {
         let now = Instant::now() + self.later;
-        still(&mut self.stage, &mut self.model, self.size, now)
+        still(&mut self.stage, &mut self.model, self.view, now)
+    }
+
+    fn out(&mut self, input: &Input) -> Outcome {
+        let now = Instant::now();
+        self.stage
+            .frame(&mut self.model, input, self.view, 0.016, now)
     }
 
     fn frame(&mut self, input: &Input) -> Vec<Action> {
-        let now = Instant::now();
-        self.stage
-            .frame(&mut self.model, input, self.size, 0.016, false, now)
-            .actions
+        self.out(input).actions
+    }
+
+    /// Opens a page as a person does.
+    fn go(&mut self, page: Page) -> Vec<Action> {
+        if self.model.page != Page::Home {
+            self.click("back");
+        }
+        if page == Page::Home {
+            return Vec::new();
+        }
+        self.click(tile_name(page))
     }
 
     fn place(&self, name: &str) -> Rect {
@@ -55,8 +69,36 @@ impl Desk {
             .unwrap_or_else(|| panic!("{name} is not on this page"))
     }
 
+    /// Turns the wheel until the control is well inside the panel.
+    fn reach(&mut self, name: &str) {
+        let mut last = None;
+        for _ in 0..80 {
+            let panel = self.look().panel;
+            let y = self.place(name).center().y;
+            if last.replace(y) == Some(y) {
+                // The page ends here.
+                assert!((panel.y..panel.bottom()).contains(&y), "{name} at {y}");
+                return;
+            }
+            let by = if y > panel.bottom() - 60.0 {
+                48.0
+            } else if y < panel.y + 24.0 {
+                -48.0
+            } else {
+                return;
+            };
+            self.frame(&Input {
+                pointer: Some(panel.center()),
+                wheel: by,
+                ..Input::default()
+            });
+        }
+        panic!("{name} cannot be reached");
+    }
+
     /// Presses and releases at `fraction` of the control's width.
     fn click_at(&mut self, name: &str, fraction: f32) -> Vec<Action> {
+        self.reach(name);
         let rect = self.place(name);
         let at = Some(Point::new(rect.x + rect.w * fraction, rect.center().y));
         let mut asked = Vec::new();
@@ -93,46 +135,42 @@ fn set(name: &str, value: &str) -> Vec<Action> {
 
 #[test]
 fn the_main_button_starts_or_stops_what_there_is() {
-    for design in Design::ALL {
-        let press = |status| Desk::new(design, Page::State, status).click("main");
-        assert_eq!(press(samples::status("stopped")), [Action::Start]);
-        assert_eq!(press(samples::failed()), [Action::Start]);
-        for status in [
-            samples::status("starting"),
-            samples::waiting(),
-            samples::playing(70.0, 2.0),
-            samples::degraded(),
-            samples::pairing(),
-        ] {
-            assert_eq!(press(status), [Action::Stop]);
-        }
-        assert!(press(samples::status("stopping")).is_empty(), "it waits");
-        let desk = Desk::new(design, Page::State, samples::foreign());
-        assert!(desk.stage.place("main").is_none(), "not ours to stop");
+    let press = |status| Desk::new(Page::Home, status).click("main");
+    assert_eq!(press(samples::status("stopped")), [Action::Start]);
+    assert_eq!(press(samples::failed()), [Action::Start]);
+    for status in [
+        samples::status("starting"),
+        samples::waiting(),
+        samples::playing(70.0, 2.0),
+        samples::degraded(),
+        samples::pairing(),
+    ] {
+        assert_eq!(press(status), [Action::Stop]);
     }
+    assert!(press(samples::status("stopping")).is_empty(), "it waits");
+    let desk = Desk::new(Page::Home, samples::foreign());
+    assert!(desk.stage.place("main").is_none(), "not ours to stop");
 }
 
 #[test]
 fn the_first_steps_are_one_button_each() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, samples::waiting());
-        desk.model.setup = Setup::Missing;
-        for setup in [Setup::Missing, Setup::Failed("no disk".into())] {
-            desk.model.setup = setup;
-            desk.look();
-            assert_eq!(desk.click("main"), [Action::Install]);
-        }
-        desk.model.setup = Setup::Done;
-        desk.model.paired = Some(Ok(Vec::new()));
+    let mut desk = Desk::new(Page::Home, samples::waiting());
+    desk.model.setup = Setup::Missing;
+    for setup in [Setup::Missing, Setup::Failed("no disk".into())] {
+        desk.model.setup = setup;
         desk.look();
-        assert_eq!(desk.click("copy-command"), [Action::CopyCommand]);
-        assert_eq!(desk.click("main"), [Action::SkipPermits]);
+        assert_eq!(desk.click("main"), [Action::Install]);
     }
+    desk.model.setup = Setup::Done;
+    desk.model.paired = Some(Ok(Vec::new()));
+    desk.look();
+    assert_eq!(desk.click("copy-command"), [Action::CopyCommand]);
+    assert_eq!(desk.click("main"), [Action::SkipPermits]);
 }
 
 #[test]
 fn steam_games_come_back_with_a_button() {
-    let mut desk = Desk::new(Design::Vision, Page::Pc, samples::waiting());
+    let mut desk = Desk::new(Page::Pc, samples::waiting());
     assert!(desk.stage.place("register").is_none());
     let report = desk.model.report.as_mut().unwrap();
     for check in report.checks.iter_mut().filter(|c| c.id == "openvr") {
@@ -143,31 +181,118 @@ fn steam_games_come_back_with_a_button() {
 }
 
 #[test]
-fn every_drop_opens_its_page_with_the_mouse_and_the_keyboard() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, samples::playing(70.0, 2.0));
-        for page in [
-            Page::Options,
-            Page::Headsets,
-            Page::Log,
-            Page::Pc,
-            Page::State,
-        ] {
-            let asked = desk.click(nav_name(page));
-            assert_eq!(desk.model.page, page);
-            let refresh = page == Page::Headsets;
-            assert_eq!(asked, vec![Action::RefreshPaired; usize::from(refresh)]);
-        }
-        desk.key(Key::Tab);
-        desk.key(Key::Tab);
-        desk.key(Key::Enter);
-        assert_eq!(desk.model.page, Page::Options);
+fn every_tile_opens_its_page_with_the_mouse_and_the_keyboard() {
+    let mut desk = Desk::new(Page::Home, samples::playing(70.0, 2.0));
+    for page in [Page::Video, Page::Headsets, Page::Pc, Page::Log, Page::Home] {
+        let asked = desk.go(page);
+        assert_eq!(desk.model.page, page);
+        let refresh = page == Page::Headsets;
+        assert_eq!(asked, vec![Action::RefreshPaired; usize::from(refresh)]);
+    }
+    desk.key(Key::BackTab);
+    desk.key(Key::Enter);
+    assert_eq!(desk.model.page, Page::Log, "the last one");
+    desk.key(Key::Escape);
+    assert_eq!(desk.model.page, Page::Home);
+}
+
+#[test]
+fn escape_goes_one_step_back_and_then_puts_the_panel_away() {
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    desk.model.reading_script = true;
+    let escape = Input {
+        keys: vec![Key::Escape],
+        ..Input::default()
+    };
+    assert!(!desk.out(&escape).hide && !desk.model.reading_script);
+    assert_eq!(desk.model.page, Page::Pc);
+    assert!(!desk.out(&escape).hide && desk.model.page == Page::Home);
+    assert!(desk.out(&escape).hide);
+}
+
+#[test]
+fn it_goes_back_into_its_icon_and_can_be_stopped_on_the_way() {
+    let mut desk = Desk::new(Page::Home, samples::playing(70.0, 2.0));
+    let still = Input::default();
+    desk.stage.hide();
+    let sizes = |desk: &mut Desk, n: usize| -> Vec<f32> {
+        (0..n).map(|_| desk.out(&still).scene.pop.scale).collect()
+    };
+    let down = sizes(&mut desk, 5);
+    assert!(
+        down.windows(2).all(|w| w[1] <= w[0]) && down[4] < 1.0,
+        "{down:?}"
+    );
+    desk.stage.show();
+    let up = sizes(&mut desk, 60);
+    assert!(
+        (up[0] - down[4]).abs() < 0.02,
+        "from where it was: {down:?} {up:?}"
+    );
+    assert!((up[59] - 1.0).abs() < 1e-3);
+    desk.stage.hide();
+    let gone = (0..120).any(|_| desk.out(&still).gone);
+    assert!(gone, "and it ends");
+}
+
+#[test]
+fn a_panel_on_its_way_in_does_not_listen() {
+    let mut desk = Desk::new(Page::Home, samples::waiting());
+    let at = desk.place("main").center();
+    desk.stage.hide();
+    for (pressed, released) in [(true, false), (false, true)] {
+        let asked = desk.frame(&Input {
+            pointer: Some(at),
+            pressed,
+            held: pressed,
+            released,
+            ..Input::default()
+        });
+        assert!(asked.is_empty());
     }
 }
 
 #[test]
+fn the_panel_grows_from_the_side_of_the_bar() {
+    let mut desk = Desk::new(Page::Headsets, samples::waiting());
+    let top = desk.look().panel.y;
+    desk.model.page = Page::Pc;
+    assert_eq!(desk.look().panel.y, top);
+    desk.stage.anchor.under = true;
+    let bottom = desk.look().panel.bottom();
+    desk.model.page = Page::Headsets;
+    let panel = desk.look().panel;
+    assert_eq!(panel.bottom(), bottom);
+    assert!(panel.y > top + 100.0);
+}
+
+#[test]
+fn without_a_tray_it_is_a_window_that_closes_and_moves() {
+    let mut desk = Desk::new(Page::Home, samples::waiting());
+    assert!(desk.stage.place("close").is_none());
+    desk.stage.windowed = Some("SnailXR".into());
+    let words = desk.look().words();
+    assert!(words.contains(&"SnailXR".to_owned()), "{words:?}");
+    let press = |at: Point, pressed| Input {
+        pointer: Some(at),
+        pressed,
+        held: pressed,
+        released: !pressed,
+        ..Input::default()
+    };
+    let close = desk.place("close").center();
+    desk.frame(&press(close, true));
+    assert!(desk.out(&press(close, false)).hide);
+    let name = Point::new(close.x - 100.0, close.y);
+    assert!(desk.out(&press(name, true)).grabbed);
+    let main = desk.place("main").center();
+    desk.frame(&press(name, false));
+    assert!(!desk.out(&press(main, true)).grabbed, "a control is not");
+}
+
+#[test]
 fn the_three_ssw_modes_are_chosen_and_shown() {
-    let mut desk = Desk::new(Design::Vision, Page::Options, samples::playing(70.0, 2.0));
+    let mut desk = Desk::new(Page::Home, samples::waiting());
     assert_eq!(desk.model.ssw(), Some(Ssw::Auto));
     assert_eq!(desk.click_at("ssw", 0.5), set("ssw_mode", "locked-half"));
     assert_eq!(desk.model.ssw(), Some(Ssw::Half), "shown at once");
@@ -180,210 +305,223 @@ fn the_three_ssw_modes_are_chosen_and_shown() {
 
 #[test]
 fn every_option_asks_the_server_for_its_value() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Options, samples::playing(70.0, 2.0));
-        assert_eq!(desk.click_at("hz", 0.6), set("refresh_hz", "90"));
-        assert_eq!(desk.click_at("codec", 0.375), set("codec", "hevc"));
-        assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
-        assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
-        assert_eq!(
-            desk.click_at("foveated_encoding", 0.625),
-            set("foveated_encoding", "balanced")
-        );
+    let mut desk = Desk::new(Page::Video, samples::playing(70.0, 2.0));
+    assert_eq!(desk.click_at("hz", 0.6), set("refresh_hz", "90"));
+    assert_eq!(desk.click_at("codec", 0.375), set("codec", "hevc"));
+    assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
+    assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
+    assert_eq!(
+        desk.click_at("foveated_encoding", 0.625),
+        set("foveated_encoding", "balanced")
+    );
+    for page in [Page::Video, Page::Home] {
+        desk.go(page);
         assert_eq!(desk.click("abr"), set("abr", "off"));
         assert_eq!(desk.click("abr"), set("abr", "on"));
-        assert_eq!(desk.click("audio"), set("audio", "off"));
-        assert_eq!(desk.click("mic"), set("mic", "on"));
-        assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "off"));
-        assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "on"));
-        assert_eq!(desk.click("background"), [Action::SaveSettings]);
-        assert!(!desk.model.background_on_close);
-        let asked = desk.click_at("bitrate", 0.99);
-        assert_eq!(asked, set("bitrate_mbps", "250"));
+        assert_eq!(desk.click_at("bitrate", 0.99), set("bitrate_mbps", "250"));
         let words = desk.look().words();
         assert!(words.contains(&"250 Mbps".to_owned()), "{words:?}");
+        desk.click_at("bitrate", 0.3);
     }
+    assert_eq!(desk.click("audio"), set("audio", "off"));
+    assert_eq!(desk.click("mic"), set("mic", "on"));
+    assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "off"));
+    assert_eq!(desk.click("hand_tracking"), set("hand_tracking", "on"));
+    desk.go(Page::Pc);
+    assert_eq!(desk.click("background"), [Action::SaveSettings]);
+    assert!(!desk.model.background_on_close);
+}
+
+#[test]
+fn until_the_settings_are_known_nothing_can_be_changed() {
+    let mut desk = Desk::new(Page::Home, samples::playing(70.0, 2.0));
+    desk.model.settings = None;
+    desk.look();
+    for name in ["audio", "mic", "hand_tracking", "abr"] {
+        assert!(desk.click(name).is_empty(), "{name}");
+    }
+    assert!(desk.stage.place("ssw").is_none() && desk.stage.place("bitrate").is_none());
+}
+
+#[test]
+fn the_look_is_chosen_and_follows_the_desktop_when_it_is_automatic() {
+    let mut desk = Desk::new(Page::Pc, samples::waiting());
+    desk.model.desktop_dark = false;
+    let light = desk.look().inks;
+    desk.model.desktop_dark = true;
+    let dark = desk.look().inks;
+    assert_ne!(light, dark);
+    assert_eq!(desk.click_at("theme", 0.5), [Action::SaveSettings]);
+    assert_eq!((desk.model.theme, desk.look().inks), (Theme::Light, light));
+    desk.click_at("theme", 0.9);
+    desk.model.desktop_dark = false;
+    assert_eq!((desk.model.theme, desk.look().inks), (Theme::Dark, dark));
 }
 
 #[test]
 fn a_rate_chosen_elsewhere_is_shown_too() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Options, samples::playing(70.0, 2.0));
-        desk.model.change("refresh_hz", "60");
-        let words = desk.look().words();
-        assert!(words.contains(&"60".to_owned()) && words.contains(&"120".to_owned()));
-    }
+    let mut desk = Desk::new(Page::Video, samples::playing(70.0, 2.0));
+    desk.model.change("refresh_hz", "60");
+    let words = desk.look().words();
+    assert!(words.contains(&"60".to_owned()) && words.contains(&"120".to_owned()));
 }
 
 #[test]
 fn without_settings_the_page_says_why_and_offers_nothing_else() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Options, samples::status("stopped"));
-        desk.model.settings = Some(Err("unknown request".into()));
-        let words = desk.look().words().join(" ");
-        assert!(words.contains("versión anterior"), "{words}");
-        assert!(desk.stage.place("ssw").is_none());
-        assert_eq!(desk.click("background"), [Action::SaveSettings]);
-    }
+    let mut desk = Desk::new(Page::Video, samples::status("stopped"));
+    desk.model.settings = Some(Err("unknown request".into()));
+    let words = desk.look().words().join(" ");
+    assert!(words.contains("versión anterior"), "{words}");
+    assert!(desk.stage.place("hz").is_none());
+    desk.go(Page::Home);
+    let words = desk.look().words().join(" ");
+    assert!(words.contains("versión anterior"), "{words}");
+    assert!(desk.stage.place("ssw").is_none());
 }
 
 #[test]
 fn the_switch_for_starting_with_the_pc_asks_and_shows_the_answer() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        assert_eq!(desk.click("autostart"), [Action::Autostart(true)]);
-        // It shows the new position at once; the worker confirms in a moment.
-        assert!(desk.model.autostart.as_ref().unwrap().enabled);
-        assert_eq!(desk.click("autostart"), [Action::Autostart(false)]);
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    assert_eq!(desk.click("autostart"), [Action::Autostart(true)]);
+    // It shows the new position at once; the worker confirms in a moment.
+    assert!(desk.model.autostart.as_ref().unwrap().enabled);
+    assert_eq!(desk.click("autostart"), [Action::Autostart(false)]);
 }
 
 #[test]
 fn starting_with_the_pc_is_not_offered_before_the_setup_or_over_a_foreign_file() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        let mut status = samples::autostart(false);
-        status.installed = false;
-        desk.model.autostart = Some(status.clone());
-        desk.look();
-        assert!(desk.stage.place("autostart").is_none());
-        status.installed = true;
-        status.foreign = true;
-        desk.model.autostart = Some(status);
-        desk.look();
-        assert!(desk.stage.place("autostart").is_none());
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    let mut status = samples::autostart(false);
+    status.installed = false;
+    desk.model.autostart = Some(status.clone());
+    desk.look();
+    assert!(desk.stage.place("autostart").is_none());
+    status.installed = true;
+    status.foreign = true;
+    desk.model.autostart = Some(status);
+    desk.look();
+    assert!(desk.stage.place("autostart").is_none());
 }
 
 #[test]
 fn an_older_install_that_would_start_a_second_server_can_be_turned_off() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        let mut status = samples::autostart(true);
-        status.conflicts = vec!["snailxr.service".into()];
-        desk.model.autostart = Some(status);
-        desk.look();
-        assert_eq!(desk.click("autostart-fix"), [Action::AutostartFix]);
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    let mut status = samples::autostart(true);
+    status.conflicts = vec!["snailxr.service".into()];
+    desk.model.autostart = Some(status);
+    desk.look();
+    assert_eq!(desk.click("autostart-fix"), [Action::AutostartFix]);
 }
 
 #[test]
 fn a_desktop_with_no_autostart_gets_the_line_to_copy() {
     use snail_hub_core::autostart::{ManualLine, Method};
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        let mut status = samples::autostart(false);
-        status.method = Method::Manual;
-        status.manual = vec![ManualLine {
-            file: Some("~/.config/sway/config".into()),
-            line: "exec snailxr-hub --daemon --idle-exit 0".into(),
-        }];
-        desk.model.autostart = Some(status);
-        let words = desk.look().words().join(" ");
-        assert!(words.contains("~/.config/sway/config"), "{words}");
-        assert_eq!(
-            desk.click("copy-autostart"),
-            [Action::CopyAutostart(
-                "exec snailxr-hub --daemon --idle-exit 0".into()
-            )]
-        );
-        assert!(desk.stage.place("autostart").is_none());
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    let mut status = samples::autostart(false);
+    status.method = Method::Manual;
+    status.manual = vec![ManualLine {
+        file: Some("~/.config/sway/config".into()),
+        line: "exec snailxr-hub --daemon --idle-exit 0".into(),
+    }];
+    desk.model.autostart = Some(status);
+    let words = desk.look().words().join(" ");
+    assert!(words.contains("~/.config/sway/config"), "{words}");
+    assert_eq!(
+        desk.click("copy-autostart"),
+        [Action::CopyAutostart(
+            "exec snailxr-hub --daemon --idle-exit 0".into()
+        )]
+    );
+    assert!(desk.stage.place("autostart").is_none());
 }
 
 #[test]
 fn pc_page_with_stacked_cards_never_overflows_or_overlaps() {
     use snail_hub_core::autostart::{manual_lines, Compositor, Method};
     use snail_hub_core::preflight::Status;
-    for design in Design::ALL {
-        for language in Language::ALL {
-            for manual_hyprland in [true, false] {
-                let mut model = full(language, 0, Page::Pc, samples::playing(70.0, 2.0));
-                model.design = design;
-                let mut report = model.report.take().unwrap();
-                if let Some(openvr) = report.checks.iter_mut().find(|c| c.id == "openvr") {
-                    openvr.status = Status::Warn;
-                    openvr.message = "another runtime is active".into();
-                }
-                model.report = Some(report);
-                let mut status = samples::autostart(true);
-                if manual_hyprland {
-                    status.method = Method::Manual;
-                    status.enabled = false;
-                    status.manual = manual_lines(
-                        Some(Compositor::Hyprland),
-                        std::path::Path::new(
-                            "/home/test/.local/share/snailxr/current/bin/snailxr-hub",
-                        ),
-                    );
-                } else {
-                    status.conflicts = vec!["snailxr.service".into()];
-                }
-                model.autostart = Some(status);
-                let mut stage = Stage::new(0).unwrap();
-                let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
-                let what = format!("pc-stacked {design:?} {language:?} manual={manual_hyprland}");
-                check_texts(&mut stage, &scene, &what);
+    for language in Language::ALL {
+        for manual_hyprland in [true, false] {
+            let mut model = full(language, Theme::Auto, Page::Pc, samples::playing(70.0, 2.0));
+            let mut report = model.report.take().unwrap();
+            if let Some(openvr) = report.checks.iter_mut().find(|c| c.id == "openvr") {
+                openvr.status = Status::Warn;
+                openvr.message = "another runtime is active".into();
             }
+            model.report = Some(report);
+            let mut status = samples::autostart(true);
+            if manual_hyprland {
+                status.method = Method::Manual;
+                status.enabled = false;
+                status.manual = manual_lines(
+                    Some(Compositor::Hyprland),
+                    std::path::Path::new("/home/test/.local/share/snailxr/current/bin/snailxr-hub"),
+                );
+            } else {
+                status.conflicts = vec!["snailxr.service".into()];
+            }
+            model.autostart = Some(status);
+            let mut stage = Stage::new().unwrap();
+            let scene = still(
+                &mut stage,
+                &mut model,
+                view(1.0, MOST, false),
+                Instant::now(),
+            );
+            let what = format!("pc-stacked {language:?} manual={manual_hyprland}");
+            check_texts(&mut stage, &scene, &what);
         }
     }
 }
 
 #[test]
 fn forgetting_takes_two_clicks_on_the_same_button() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Headsets, samples::playing(70.0, 2.0));
-        let (quest, other) = ("forget-0a1b2c3d4e5f6071", "forget-4e5f6a7b8c9d0e1f");
-        assert!(desk.click(quest).is_empty());
-        assert!(desk.click(other).is_empty(), "another one: asks again");
-        assert_eq!(
-            desk.click(other),
-            [Action::Forget("4e5f6a7b8c9d0e1f".into())]
-        );
-        assert!(desk.click("forget-all").is_empty());
-        assert_eq!(desk.click("forget-all"), [Action::ForgetAll]);
-        // Leaving the page forgets the question.
-        desk.click(quest);
-        desk.click("nav-log");
-        desk.click("nav-headsets");
-        assert!(desk.click(quest).is_empty());
-    }
+    let mut desk = Desk::new(Page::Headsets, samples::playing(70.0, 2.0));
+    let (quest, other) = ("forget-0a1b2c3d4e5f6071", "forget-4e5f6a7b8c9d0e1f");
+    assert!(desk.click(quest).is_empty());
+    assert!(desk.click(other).is_empty(), "another one: asks again");
+    assert_eq!(
+        desk.click(other),
+        [Action::Forget("4e5f6a7b8c9d0e1f".into())]
+    );
+    assert!(desk.click("forget-all").is_empty());
+    assert_eq!(desk.click("forget-all"), [Action::ForgetAll]);
+    // Leaving the page forgets the question.
+    desk.click(quest);
+    desk.go(Page::Log);
+    desk.go(Page::Headsets);
+    assert!(desk.click(quest).is_empty());
 }
 
 #[test]
 fn the_log_is_filtered_and_copied() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Log, samples::playing(70.0, 2.0));
-        let words = desk.look().words().join(" ");
-        assert!(
-            words.contains("22:18:04") && words.contains("captura"),
-            "{words}"
-        );
-        desk.click_at("log-filter", 0.9);
-        assert!(desk.model.only_warnings);
-        let words = desk.look().words().join(" ");
-        assert!(
-            words.contains("SO_SNDBUF") && !words.contains("22:18:04"),
-            "{words}"
-        );
-        assert_eq!(desk.click("copy-log"), [Action::CopyLog]);
-    }
+    let mut desk = Desk::new(Page::Log, samples::playing(70.0, 2.0));
+    let words = desk.look().words().join(" ");
+    assert!(
+        words.contains("22:18:04") && words.contains("snail-capture"),
+        "{words}"
+    );
+    desk.click_at("log-filter", 0.9);
+    assert!(desk.model.only_warnings);
+    let words = desk.look().words().join(" ");
+    assert!(
+        words.contains("SO_SNDBUF") && !words.contains("22:18:04"),
+        "{words}"
+    );
+    assert_eq!(desk.click("copy-log"), [Action::CopyLog]);
 }
 
 #[test]
 fn the_pc_page_changes_the_language_and_closes() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        assert_eq!(desk.click_at("language", 0.2), [Action::SaveSettings]);
-        assert_eq!(desk.model.language, Language::English);
-        assert!(desk.look().words().contains(&"This PC".to_owned()));
-        assert_eq!(desk.click("copy-report"), [Action::CopyReport]);
-        let asked = desk.click("recheck");
-        assert!(asked.contains(&Action::Recheck), "{asked:?}");
-        assert_eq!(desk.click("quit"), [Action::QuitAndStop]);
-        assert!(desk.model.leaving);
-        assert!(desk.look().words().contains(&"Closing".to_owned()));
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    assert_eq!(desk.click_at("language", 0.2), [Action::SaveSettings]);
+    assert_eq!(desk.model.language, Language::English);
+    assert!(desk.look().words().contains(&"This PC".to_owned()));
+    assert_eq!(desk.click("copy-report"), [Action::CopyReport]);
+    let asked = desk.click("recheck");
+    assert!(asked.contains(&Action::Recheck), "{asked:?}");
+    assert_eq!(desk.click("quit"), [Action::QuitAndStop]);
+    assert!(desk.model.leaving);
+    assert!(desk.look().words().contains(&"Closing".to_owned()));
 }
 
 #[test]
@@ -392,109 +530,114 @@ fn the_missing_permission_offers_the_command_and_the_script_to_read() {
         headset: None,
         ..samples::degraded()
     };
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, missing.clone());
-        let words = desk.look().words().join(" ");
-        assert!(
-            words.contains("sha256sum") && words.contains("bash"),
-            "{words}"
-        );
-        assert_eq!(desk.click("copy-command"), [Action::CopyCommand]);
-        desk.click("read-script");
-        assert_eq!(
-            (desk.model.page, desk.model.reading_script),
-            (Page::Pc, true)
-        );
-        let words = desk.look().words().join(" ");
-        assert!(
-            words.contains("sudo setcap") || words.contains("set -euo"),
-            "{words}"
-        );
-        desk.click("back");
-        assert!(!desk.model.reading_script);
-        // Asked for once per set of checks.
-        desk.model.script_asked = false;
-        assert_eq!(desk.frame(&Input::default()), [Action::PrepareScript]);
-        assert!(desk.frame(&Input::default()).is_empty());
+    let mut desk = Desk::new(Page::Home, missing.clone());
+    let words = desk.look().words().join(" ");
+    assert!(
+        words.contains("sha256sum") && words.contains("bash"),
+        "{words}"
+    );
+    assert_eq!(desk.click("copy-command"), [Action::CopyCommand]);
+    desk.click("read-script");
+    assert_eq!(
+        (desk.model.page, desk.model.reading_script),
+        (Page::Home, true)
+    );
+    let words = desk.look().words().join(" ");
+    assert!(
+        words.contains("sudo setcap") || words.contains("set -euo"),
+        "{words}"
+    );
+    desk.click("back");
+    assert!(!desk.model.reading_script);
+    // Asked for once per set of checks.
+    desk.model.script_asked = false;
+    assert_eq!(desk.frame(&Input::default()), [Action::PrepareScript]);
+    assert!(desk.frame(&Input::default()).is_empty());
 
-        // Dismissing keeps paired users out of the permission prompt.
-        let mut paired = Desk::new(design, Page::State, samples::degraded());
-        let words = paired.look().words().join(" ");
-        assert!(words.contains("Quest 3"), "{words}");
-    }
+    // Dismissing keeps paired users out of the permission prompt.
+    let mut paired = Desk::new(Page::Home, samples::degraded());
+    let words = paired.look().words().join(" ");
+    assert!(words.contains("Quest 3"), "{words}");
 }
 
 #[test]
-fn the_code_is_four_drops_and_never_a_text_in_the_log() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, samples::pairing());
-        let scene = desk.look();
-        let digits: Vec<String> = scene.words().into_iter().filter(|w| w.len() == 1).collect();
-        assert_eq!(digits.concat(), "4821");
-        assert!(!desk.model.log_text().contains("4821"));
-    }
+fn the_code_is_four_digits_and_never_a_text_in_the_log() {
+    let mut desk = Desk::new(Page::Home, samples::pairing());
+    let scene = desk.look();
+    let digits: Vec<String> = scene.words().into_iter().filter(|w| w.len() == 1).collect();
+    assert_eq!(digits.concat(), "4821");
+    assert!(!desk.model.log_text().contains("4821"));
 }
 
-#[test]
-fn vision_window_stays_readable_and_clean_across_all_sizes_and_states() {
-    for size in [
-        (1100, 720),
-        (825, 540),
-        (950, 1060),
-        (2200, 1300),
-        (2400, 720),
-    ] {
-        for language in Language::ALL {
-            for page in Page::ALL {
-                for status in [
-                    samples::playing(70.0, 2.0),
-                    samples::playing(36.0, 36.0),
-                    samples::playing(58.0, 10.0),
-                    samples::playing(20.0, 0.0),
-                    samples::status("stopped"),
-                    samples::degraded(),
-                    samples::pairing(),
-                    samples::failed(),
-                    samples::foreign(),
-                ] {
-                    let what = format!("{size:?} {language:?} {page:?} {}", status.state);
-                    let mut stage = Stage::new(0).unwrap();
-                    let mut model = full(language, 0, page, status);
-                    model.design = Design::Vision;
-                    let scene = still(&mut stage, &mut model, size, Instant::now());
-                    check_texts(&mut stage, &scene, &what);
-                }
+/// Every text of every page: readable, whole and on nothing else.
+fn pages_are_clean(view: View, windowed: bool) {
+    for language in Language::ALL {
+        for page in Page::ALL {
+            let mut stage = Stage::new().unwrap();
+            stage.windowed = windowed.then(|| "SnailXR Server".to_owned());
+            for status in [
+                samples::playing(70.0, 2.0),
+                samples::playing(36.0, 36.0),
+                samples::playing(58.0, 10.0),
+                samples::playing(20.0, 0.0),
+                samples::status("stopped"),
+                samples::degraded(),
+                samples::pairing(),
+                samples::failed(),
+                samples::foreign(),
+            ] {
+                let what = format!("{view:?} {language:?} {page:?} {}", status.state);
+                let mut model = full(language, Theme::Auto, page, status);
+                let scene = still(&mut stage, &mut model, view, Instant::now());
+                check_texts(&mut stage, &scene, &what);
             }
         }
     }
 }
 
 #[test]
-fn a_still_window_asks_for_no_more_frames() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::State, samples::playing(70.0, 2.0));
-        let now = Instant::now();
-        let input = Input::default();
-        let mut first = None;
-        for i in 0..400 {
-            let out = desk.stage.frame(
-                &mut desk.model,
-                &input,
-                desk.size,
-                0.016,
-                false,
-                now + Duration::from_millis(16 * i),
-            );
-            if !out.moving && !out.drifting {
-                let again = desk
-                    .stage
-                    .frame(&mut desk.model, &input, desk.size, 0.016, false, now);
-                assert!(again.scene.looks_like(&out.scene), "still means equal");
-                first = Some(i);
-                break;
-            }
-        }
-        assert!(first.is_some(), "it never rests");
+fn every_page_is_clean_at_the_usual_size() {
+    pages_are_clean(view(1.0, MOST, false), false);
+}
+
+#[test]
+fn every_page_is_clean_in_a_window_of_its_own() {
+    pages_are_clean(view(1.0, MOST, false), true);
+    pages_are_clean(view(1.0, MOST, true), true);
+}
+
+#[test]
+fn every_page_is_clean_on_dense_and_on_low_monitors() {
+    pages_are_clean(view(1.25, 600.0, false), false);
+    pages_are_clean(view(2.0, 420.0, false), false);
+}
+
+#[test]
+fn every_page_is_clean_in_a_window_the_desktop_chose() {
+    // A tiling desktop gives what it has.
+    for (width, height) in [(330, 500), (1200, 900)] {
+        let view = View {
+            width,
+            height,
+            factor: 1.0,
+            plain: false,
+        };
+        pages_are_clean(view, true);
+    }
+}
+
+#[test]
+fn a_still_panel_asks_for_no_more_frames() {
+    for page in Page::ALL {
+        let mut desk = Desk::new(page, samples::playing(70.0, 2.0));
+        desk.stage.forget();
+        desk.stage.show();
+        let rest = (0..400).find_map(|_| {
+            let out = desk.out(&Input::default());
+            (!out.moving).then_some(out.scene)
+        });
+        let rest = rest.expect("it never rests");
+        assert_eq!(desk.out(&Input::default()).scene, rest, "still means equal");
     }
 }
 
@@ -504,66 +647,68 @@ fn setup_steps_and_idle_degraded_fit_without_overlap() {
         headset: None,
         ..samples::degraded()
     };
-    for design in Design::ALL {
-        for language in Language::ALL {
-            for setup in [
-                crate::model::Setup::Missing,
-                crate::model::Setup::Failed("cannot load: libva.so.2".into()),
-            ] {
-                let mut model = Model::new(language, 0, true);
-                model.design = design;
-                model.setup = setup;
-                let mut stage = Stage::new(0).unwrap();
-                let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
-                check_texts(&mut stage, &scene, "setup");
-            }
-            for status in [samples::waiting(), idle_degraded.clone()] {
-                let mut model = full(language, 0, Page::State, status);
-                model.design = design;
-                model.paired = Some(Ok(Vec::new()));
-                let mut stage = Stage::new(0).unwrap();
-                let scene = still(&mut stage, &mut model, (1100, 720), Instant::now());
-                check_texts(&mut stage, &scene, "permits");
-            }
+    for language in Language::ALL {
+        for setup in [
+            crate::model::Setup::Missing,
+            crate::model::Setup::Failed("cannot load: libva.so.2".into()),
+        ] {
+            let mut model = Model::new(language, Theme::Auto, true);
+            model.setup = setup;
+            let mut stage = Stage::new().unwrap();
+            let scene = still(
+                &mut stage,
+                &mut model,
+                view(1.0, MOST, false),
+                Instant::now(),
+            );
+            check_texts(&mut stage, &scene, "setup");
+        }
+        for status in [samples::waiting(), idle_degraded.clone()] {
+            let mut model = full(language, Theme::Auto, Page::Home, status);
+            model.paired = Some(Ok(Vec::new()));
+            let mut stage = Stage::new().unwrap();
+            let scene = still(
+                &mut stage,
+                &mut model,
+                view(1.0, MOST, false),
+                Instant::now(),
+            );
+            check_texts(&mut stage, &scene, "permits");
         }
     }
 }
 
 #[test]
 fn the_obs_plugin_is_installed_with_one_button_and_removed_with_another() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        desk.model.obs = Some(samples::obs(false));
-        desk.look();
-        assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
-        desk.model.obs = Some(samples::obs(true));
-        desk.look();
-        assert!(desk.stage.place("obs-install").is_none());
-        assert_eq!(desk.click("obs-remove"), [Action::ObsPlugin(false)]);
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    desk.model.obs = Some(samples::obs(false));
+    desk.look();
+    assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
+    desk.model.obs = Some(samples::obs(true));
+    desk.look();
+    assert!(desk.stage.place("obs-install").is_none());
+    assert_eq!(desk.click("obs-remove"), [Action::ObsPlugin(false)]);
 }
 
 #[test]
 fn the_obs_plugin_is_not_offered_without_obs_or_without_a_plugin() {
-    for design in Design::ALL {
-        let mut desk = Desk::new(design, Page::Pc, samples::playing(70.0, 2.0));
-        let mut status = samples::obs(false);
-        status.native.found = false;
-        desk.model.obs = Some(status.clone());
-        desk.look();
-        assert!(desk.stage.place("obs-install").is_none());
-        status.native.found = true;
-        status.source = None;
-        desk.model.obs = Some(status);
-        desk.look();
-        assert!(desk.stage.place("obs-install").is_none());
-        assert!(desk.stage.place("obs-remove").is_none());
-    }
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    let mut status = samples::obs(false);
+    status.native.found = false;
+    desk.model.obs = Some(status.clone());
+    desk.look();
+    assert!(desk.stage.place("obs-install").is_none());
+    status.native.found = true;
+    status.source = None;
+    desk.model.obs = Some(status);
+    desk.look();
+    assert!(desk.stage.place("obs-install").is_none());
+    assert!(desk.stage.place("obs-remove").is_none());
 }
 
 #[test]
 fn an_older_obs_plugin_offers_an_update() {
-    let mut desk = Desk::new(Design::Vision, Page::Pc, samples::playing(70.0, 2.0));
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
     let mut status = samples::obs(true);
     status.native.current = false;
     desk.model.obs = Some(status);
@@ -589,12 +734,10 @@ fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
             !words.ends_with('…') || words.contains("repar"),
             "{what}: {words}"
         );
+        let panel = scene.panel;
         assert!(
-            ink.x >= 16.0
-                && ink.y >= 16.0
-                && ink.right() <= scene.size.0 - 16.0
-                && ink.bottom() <= scene.size.1 - 16.0,
-            "{what}: «{words}» leaves the window: {ink:?}"
+            ink.x >= panel.x + 14.0 && ink.right() <= panel.right() - 14.0,
+            "{what}: «{words}» leaves the panel: {ink:?}"
         );
         for (other, at) in &seen {
             assert!(
