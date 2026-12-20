@@ -1,10 +1,10 @@
 //! Canal B (`FrameIpc`) host service, `ZeroCopyVideoSession` bridge, and live resolution controller.
 
 mod policy;
-pub use policy::{resolve_codec_for_caps, ten_bit_requested_from_env};
 #[cfg(test)]
 use policy::parse_ten_bit_env;
 use policy::{pixel_format_for_depth, session_video_codec, vaapi_codec_for, video_codec_for};
+pub use policy::{resolve_codec_for_caps, ten_bit_requested_from_env};
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
