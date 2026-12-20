@@ -80,6 +80,10 @@ pub(crate) struct NetworkWorkerConfig {
     pub meta_body_supported: bool,
     /// Whether this device has a hardware `video/av01` MediaCodec decoder.
     pub av1_decode_supported: bool,
+    /// Whether this device has a hardware 10-bit HEVC (`HEVCProfileMain10`) decoder.
+    pub hevc_10bit_decode_supported: bool,
+    /// Whether this device has a hardware 10-bit AV1 (`AV1ProfileMain10`) decoder.
+    pub av1_10bit_decode_supported: bool,
     pub control_address: SocketAddr,
     pub realtime_address: SocketAddr,
     pub connect_timeout: Duration,
@@ -104,6 +108,8 @@ impl NetworkWorkerConfig {
             desktop_layer_supported: true,
             meta_body_supported: false,
             av1_decode_supported: false,
+            hevc_10bit_decode_supported: false,
+            av1_10bit_decode_supported: false,
             control_address,
             realtime_address,
             connect_timeout: Duration::from_millis(500),
@@ -366,6 +372,8 @@ struct VideoHandoffShared {
     negotiated_geometry: AtomicU64,
     /// `0` = AVC, `1` = HEVC.
     negotiated_codec: AtomicU8,
+    /// Coded bit depth (`8` or `10`) from the active `StreamStart`.
+    negotiated_color_depth: AtomicU8,
     published: AtomicU64,
     replaced: AtomicU64,
     dependent_dropped_behind_keyframe: AtomicU64,
@@ -442,6 +450,7 @@ impl VideoHandoff {
                 active: AtomicBool::new(false),
                 negotiated_geometry: AtomicU64::new(0),
                 negotiated_codec: AtomicU8::new(0),
+                negotiated_color_depth: AtomicU8::new(snail_protocol::ColorDepth::Bit8.bits()),
                 published: AtomicU64::new(0),
                 replaced: AtomicU64::new(0),
                 dependent_dropped_behind_keyframe: AtomicU64::new(0),
@@ -634,9 +643,26 @@ impl VideoHandoff {
             .store(codec.get(), Ordering::Release);
     }
 
+    pub(crate) fn set_negotiated_color_depth(&self, depth: snail_protocol::ColorDepth) {
+        self.shared
+            .negotiated_color_depth
+            .store(depth.bits(), Ordering::Release);
+    }
+
     fn clear_negotiated_geometry(&self) {
         self.shared.negotiated_geometry.store(0, Ordering::Release);
         self.shared.negotiated_codec.store(0, Ordering::Release);
+        self.shared
+            .negotiated_color_depth
+            .store(snail_protocol::ColorDepth::Bit8.bits(), Ordering::Release);
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn negotiated_color_depth(&self) -> snail_protocol::ColorDepth {
+        snail_protocol::ColorDepth::from_wire(
+            self.shared.negotiated_color_depth.load(Ordering::Acquire),
+        )
+        .unwrap_or(snail_protocol::ColorDepth::Bit8)
     }
 
     #[cfg(any(test, target_os = "android"))]
@@ -3178,6 +3204,7 @@ fn handle_session_control(
             // Set before the new generation so its first frame is presented right.
             video_handoff.set_desktop_source(showing);
             video_handoff.set_foveation(start.foveation);
+            video_handoff.set_negotiated_color_depth(start.color_depth);
             desktop.set_showing(showing);
             let _ = video_handoff.take_decoder_recovery_requests();
             video_handoff.begin_generation();
@@ -4581,6 +4608,12 @@ fn capabilities_for_refresh_with_av1(
         if cfg!(target_os = "android") {
             features = features.union(CapabilityFlags::FOVEATED_ENCODING_V1);
         }
+        if config.hevc_10bit_decode_supported {
+            features = features.union(CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1);
+        }
+        if config.av1_10bit_decode_supported && config.av1_decode_supported {
+            features = features.union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1);
+        }
         features
     } else if config.avc_native_sink {
         quest_capabilities()
@@ -4988,6 +5021,7 @@ mod tests {
             },
             content: snail_protocol::StreamContent::Immersive,
             foveation: None,
+            color_depth: snail_protocol::ColorDepth::Bit8,
         };
         let mut assembler = SyntheticAssembler::new(AssemblerConfig {
             maximum_frame_bytes: crate::video::SYNTHETIC_FRAME_BYTES,
@@ -5799,6 +5833,7 @@ mod tests {
                         configuration,
                         content: snail_protocol::StreamContent::Immersive,
                         foveation: None,
+                        color_depth: snail_protocol::ColorDepth::Bit8,
                     }),
                 },
             );
@@ -6584,6 +6619,7 @@ mod tests {
             },
             content: snail_protocol::StreamContent::Immersive,
             foveation: None,
+            color_depth: snail_protocol::ColorDepth::Bit8,
         };
 
         handle_session_control(
@@ -7161,6 +7197,7 @@ mod tests {
                     },
                     content: snail_protocol::StreamContent::Immersive,
                     foveation: None,
+                    color_depth: snail_protocol::ColorDepth::Bit8,
                 }),
             },
         );
@@ -7397,6 +7434,7 @@ mod tests {
                     },
                     content: snail_protocol::StreamContent::Immersive,
                     foveation: None,
+                    color_depth: snail_protocol::ColorDepth::Bit8,
                 }),
             },
         );
@@ -7696,6 +7734,7 @@ mod tests {
                     },
                     content: snail_protocol::StreamContent::Immersive,
                     foveation: None,
+                    color_depth: snail_protocol::ColorDepth::Bit8,
                 }),
             },
         );
@@ -7836,6 +7875,7 @@ mod tests {
                     },
                     content: snail_protocol::StreamContent::Immersive,
                     foveation: None,
+                    color_depth: snail_protocol::ColorDepth::Bit8,
                 }),
             },
         );

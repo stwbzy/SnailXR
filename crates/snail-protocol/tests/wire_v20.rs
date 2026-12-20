@@ -27,6 +27,7 @@ fn start(content: StreamContent, foveation: Option<FoveationParams>) -> Message<
         },
         content,
         foveation,
+        color_depth: snail_protocol::ColorDepth::Bit8,
     })
 }
 

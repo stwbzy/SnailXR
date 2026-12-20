@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 24;
+pub const PROTOCOL_MINOR: u16 = 25;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -94,6 +94,11 @@ pub const META_BODY_MINOR: u16 = 23;
 /// `ClientTelemetry` (headset battery % / charging) and `HostTelemetry`
 /// (PC render/encode ms and measured live bitrate).
 pub const PERF_TELEMETRY_MINOR: u16 = 24;
+
+/// First minor with optional 10-bit video encoding/decoding negotiation
+/// (`COLOR_DEPTH_10BIT_HEVC_V1`, `COLOR_DEPTH_10BIT_AV1_V1`, and the
+/// `color_depth` suffix on `StreamStart`).
+pub const TEN_BIT_MINOR: u16 = 25;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;

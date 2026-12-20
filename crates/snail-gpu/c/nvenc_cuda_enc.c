@@ -15,8 +15,13 @@
      || (NVENCAPI_MAJOR_VERSION == (maj) && NVENCAPI_MINOR_VERSION >= (min)))
 
 #define SNAIL_NVENC_MAX_SLOTS 4
-#define SNAIL_NVENC_CODEC_H264 0
-#define SNAIL_NVENC_CODEC_HEVC 1
+#if SNAIL_NVENC_AT_LEAST(12, 0)
+#define SNAIL_HAVE_NVENC_AV1 1
+#else
+#define SNAIL_HAVE_NVENC_AV1 0
+#endif
+
+_Static_assert(sizeof(SnailNvGuid) == sizeof(GUID), "SnailNvGuid size must match NVENC GUID");
 
 /* Minimal CUDA Driver API subset loaded dynamically from libcuda.so.1 so
  * building snail-gpu only needs ffnvcodec-headers (no 3 GB CUDA SDK). */
@@ -119,11 +124,14 @@ struct SnailNvEnc {
     SnailNvSlot slots[SNAIL_NVENC_MAX_SLOTS];
     uint32_t ring_len;
     int codec;
+    int pixfmt;
     uint32_t width;
     uint32_t height;
     uint32_t fps_num;
     uint32_t bitrate_bps;
     uint8_t has_ref;
+    uint8_t av1_seq_hdr[SNAIL_NVENC_MAX_AV1_SEQ_HDR];
+    size_t av1_seq_hdr_len;
 };
 
 static void set_err(char *err_buf, size_t err_cap, const char *msg) {
@@ -300,8 +308,22 @@ static int find_cuda_device(
     return -1;
 }
 
-static GUID codec_guid(int codec) {
-    return (codec == SNAIL_NVENC_CODEC_HEVC) ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+static int codec_to_guid(int codec, GUID *out_guid) {
+    if (codec == SNAIL_NVENC_CODEC_H264) {
+        *out_guid = NV_ENC_CODEC_H264_GUID;
+        return 0;
+    }
+    if (codec == SNAIL_NVENC_CODEC_HEVC) {
+        *out_guid = NV_ENC_CODEC_HEVC_GUID;
+        return 0;
+    }
+#if SNAIL_HAVE_NVENC_AV1
+    if (codec == SNAIL_NVENC_CODEC_AV1) {
+        *out_guid = NV_ENC_CODEC_AV1_GUID;
+        return 0;
+    }
+#endif
+    return -1;
 }
 
 static int guid_eq(GUID a, GUID b) {
@@ -331,6 +353,99 @@ static int encoder_supports_guid(
         }
     }
     return 0;
+}
+
+static int encoder_supports_profile(
+    const NV_ENCODE_API_FUNCTION_LIST *fn,
+    void *encoder,
+    GUID encode_guid,
+    GUID want_profile
+) {
+    if (!fn->nvEncGetEncodeProfileGUIDCount || !fn->nvEncGetEncodeProfileGUIDs) {
+        return 1;
+    }
+    uint32_t count = 0;
+    if (fn->nvEncGetEncodeProfileGUIDCount(encoder, encode_guid, &count) != NV_ENC_SUCCESS
+        || count == 0)
+    {
+        return 0;
+    }
+    if (count > 32) {
+        count = 32;
+    }
+    GUID guids[32];
+    uint32_t actual = 0;
+    if (fn->nvEncGetEncodeProfileGUIDs(encoder, encode_guid, guids, count, &actual)
+        != NV_ENC_SUCCESS)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < actual && i < count; ++i) {
+        if (guid_eq(guids[i], want_profile)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int encoder_query_cap(
+    const NV_ENCODE_API_FUNCTION_LIST *fn,
+    void *encoder,
+    GUID encode_guid,
+    NV_ENC_CAPS cap
+) {
+    if (!fn->nvEncGetEncodeCaps) {
+        return 0;
+    }
+    NV_ENC_CAPS_PARAM params;
+    memset(&params, 0, sizeof(params));
+    params.version = NV_ENC_CAPS_PARAM_VER;
+    params.capsToQuery = cap;
+    int val = 0;
+    if (fn->nvEncGetEncodeCaps(encoder, encode_guid, &params, &val) != NV_ENC_SUCCESS) {
+        return 0;
+    }
+    return val;
+}
+
+static int encoder_supports_codec_fmt(
+    const NV_ENCODE_API_FUNCTION_LIST *fn,
+    void *encoder,
+    int codec,
+    int pixfmt
+) {
+    if (pixfmt != SNAIL_NVENC_PIXFMT_NV12 && pixfmt != SNAIL_NVENC_PIXFMT_P010) {
+        return 0;
+    }
+    if (pixfmt == SNAIL_NVENC_PIXFMT_P010 && codec == SNAIL_NVENC_CODEC_H264) {
+        return 0;
+    }
+    GUID encode_guid;
+    if (codec_to_guid(codec, &encode_guid) != 0) {
+        return 0;
+    }
+    if (!encoder_supports_guid(fn, encoder, encode_guid)) {
+        return 0;
+    }
+#if SNAIL_HAVE_NVENC_AV1
+    if (codec == SNAIL_NVENC_CODEC_AV1
+        && !encoder_supports_profile(fn, encoder, encode_guid, NV_ENC_AV1_PROFILE_MAIN_GUID))
+    {
+        return 0;
+    }
+#endif
+    if (pixfmt == SNAIL_NVENC_PIXFMT_P010) {
+        if (encoder_query_cap(fn, encoder, encode_guid, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) == 0) {
+            return 0;
+        }
+        if (codec == SNAIL_NVENC_CODEC_HEVC
+            && !encoder_supports_profile(
+                fn, encoder, encode_guid, NV_ENC_HEVC_PROFILE_MAIN10_GUID))
+        {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void fill_vui(NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui) {
@@ -426,6 +541,15 @@ static void apply_tuning(
             hevc->sliceMode = 3;
             hevc->sliceModeData = tuning->slices;
         }
+    } else if (codec == SNAIL_NVENC_CODEC_AV1) {
+#if SNAIL_HAVE_NVENC_AV1
+        NV_ENC_CONFIG_AV1 *av1 = &cfg->encodeCodecConfig.av1Config;
+        if (cycle) {
+            av1->enableIntraRefresh = 1;
+            av1->intraRefreshPeriod = cycle + 1u;
+            av1->intraRefreshCnt = cycle;
+        }
+#endif
     } else {
         NV_ENC_CONFIG_H264 *h264 = &cfg->encodeCodecConfig.h264Config;
         if (cycle) {
@@ -441,10 +565,21 @@ static void apply_tuning(
     }
 }
 
-int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec) {
-    if (codec != SNAIL_NVENC_CODEC_H264 && codec != SNAIL_NVENC_CODEC_HEVC) {
+int snail_nvenc_supports_codec_fmt(const uint8_t *vk_uuid, int codec, int pixfmt) {
+    if ((codec != SNAIL_NVENC_CODEC_H264 && codec != SNAIL_NVENC_CODEC_HEVC
+         && codec != SNAIL_NVENC_CODEC_AV1)
+        || (pixfmt != SNAIL_NVENC_PIXFMT_NV12 && pixfmt != SNAIL_NVENC_PIXFMT_P010))
+    {
         return 0;
     }
+    if (pixfmt == SNAIL_NVENC_PIXFMT_P010 && codec == SNAIL_NVENC_CODEC_H264) {
+        return 0;
+    }
+#if !SNAIL_HAVE_NVENC_AV1
+    if (codec == SNAIL_NVENC_CODEC_AV1) {
+        return 0;
+    }
+#endif
     SnailNvApi api;
     char err[128];
     if (load_api(&api, err, sizeof(err)) != 0) {
@@ -472,7 +607,7 @@ int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec) {
         open_params.apiVersion = NVENCAPI_VERSION;
         void *encoder = NULL;
         if (fn.nvEncOpenEncodeSessionEx(&open_params, &encoder) == NV_ENC_SUCCESS && encoder) {
-            supported = encoder_supports_guid(&fn, encoder, codec_guid(codec));
+            supported = encoder_supports_codec_fmt(&fn, encoder, codec, pixfmt);
             fn.nvEncDestroyEncoder(encoder);
         }
     }
@@ -481,6 +616,10 @@ int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec) {
     api.cuCtxPopCurrent(&popped);
     api.cuCtxDestroy(ctx);
     return supported;
+}
+
+int snail_nvenc_supports_codec(const uint8_t *vk_uuid, int codec) {
+    return snail_nvenc_supports_codec_fmt(vk_uuid, codec, SNAIL_NVENC_PIXFMT_NV12);
 }
 
 int snail_nvenc_open(
@@ -496,14 +635,51 @@ int snail_nvenc_open(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!out_enc || (codec != SNAIL_NVENC_CODEC_H264 && codec != SNAIL_NVENC_CODEC_HEVC)
-        || width == 0 || height == 0 || (width & 1u) || (height & 1u)
-        || fps_num == 0 || bitrate_bps == 0 || ring_len == 0 || ring_len > SNAIL_NVENC_MAX_SLOTS)
+    return snail_nvenc_open_fmt(
+        vk_uuid,
+        codec,
+        SNAIL_NVENC_PIXFMT_NV12,
+        width,
+        height,
+        fps_num,
+        bitrate_bps,
+        ring_len,
+        tuning,
+        out_enc,
+        err_buf,
+        err_cap
+    );
+}
+
+int snail_nvenc_open_fmt(
+    const uint8_t *vk_uuid,
+    int codec,
+    int pixfmt,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps_num,
+    uint32_t bitrate_bps,
+    uint32_t ring_len,
+    const SnailNvTuning *tuning,
+    SnailNvEnc **out_enc,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!out_enc
+        || snail_nvenc_validate_open_params(
+               codec, pixfmt, width, height, fps_num, bitrate_bps, ring_len, SNAIL_NVENC_MAX_SLOTS)
+               != 0)
     {
         set_err(err_buf, err_cap, "invalid NVENC open parameters");
         return -1;
     }
     *out_enc = NULL;
+#if !SNAIL_HAVE_NVENC_AV1
+    if (codec == SNAIL_NVENC_CODEC_AV1) {
+        set_err(err_buf, err_cap, "NVENC AV1 requires ffnvcodec-headers >= 12.0");
+        return -1;
+    }
+#endif
 
     SnailNvEnc *enc = (SnailNvEnc *)calloc(1, sizeof(SnailNvEnc));
     if (!enc) {
@@ -511,6 +687,7 @@ int snail_nvenc_open(
         return -1;
     }
     enc->codec = codec;
+    enc->pixfmt = pixfmt;
     enc->width = width;
     enc->height = height;
     enc->fps_num = fps_num;
@@ -551,9 +728,17 @@ int snail_nvenc_open(
         goto fail;
     }
 
-    GUID encode_guid = codec_guid(codec);
-    if (!encoder_supports_guid(&enc->fn, enc->encoder, encode_guid)) {
-        set_err(err_buf, err_cap, "requested codec not supported by NVENC device");
+    GUID encode_guid;
+    if (codec_to_guid(codec, &encode_guid) != 0
+        || !encoder_supports_codec_fmt(&enc->fn, enc->encoder, codec, pixfmt))
+    {
+        set_err(
+            err_buf,
+            err_cap,
+            (pixfmt == SNAIL_NVENC_PIXFMT_P010)
+                ? "requested 10-bit codec profile not supported by NVENC device"
+                : "requested codec not supported by NVENC device"
+        );
         goto fail;
     }
 
@@ -585,8 +770,10 @@ int snail_nvenc_open(
     enc->enc_cfg.frameIntervalP = 1; /* IPP only, zero B-frames */
     apply_rate_control(&enc->enc_cfg.rcParams, fps_num, bitrate_bps);
 
+    int is_10bit = (pixfmt == SNAIL_NVENC_PIXFMT_P010);
     if (codec == SNAIL_NVENC_CODEC_HEVC) {
-        enc->enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        enc->enc_cfg.profileGUID =
+            is_10bit ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         NV_ENC_CONFIG_HEVC *hevc = &enc->enc_cfg.encodeCodecConfig.hevcConfig;
         hevc->idrPeriod = NVENC_INFINITE_GOPLENGTH;
         hevc->outputAUD = 1;
@@ -595,12 +782,49 @@ int snail_nvenc_open(
         hevc->chromaFormatIDC = 1;
         hevc->maxNumRefFramesInDPB = 1;
 #if SNAIL_NVENC_AT_LEAST(12, 2)
-        hevc->inputBitDepth = NV_ENC_BIT_DEPTH_8;
-        hevc->outputBitDepth = NV_ENC_BIT_DEPTH_8;
+        hevc->inputBitDepth = is_10bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        hevc->outputBitDepth = is_10bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
 #else
-        hevc->pixelBitDepthMinus8 = 0;
+        hevc->pixelBitDepthMinus8 = is_10bit ? 2u : 0u;
 #endif
         fill_vui(&hevc->hevcVUIParameters);
+    } else if (codec == SNAIL_NVENC_CODEC_AV1) {
+#if SNAIL_HAVE_NVENC_AV1
+        enc->enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+        NV_ENC_CONFIG_AV1 *av1 = &enc->enc_cfg.encodeCodecConfig.av1Config;
+        av1->level = NV_ENC_AV1_LEVEL_AUTOSELECT;
+        av1->tier = NV_ENC_AV1_TIER_0;
+        av1->minPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
+        av1->maxPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
+        av1->outputAnnexBFormat = 0; /* Low-overhead OBU stream matching VA-API AV1 */
+        av1->enableTimingInfo = 0;
+        av1->enableDecoderModelInfo = 0;
+        av1->enableFrameIdNumbers = 0;
+        av1->disableSeqHdr = 0;
+        av1->repeatSeqHdr = 1;
+        av1->chromaFormatIDC = 1;
+        av1->idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        av1->maxNumRefFramesInDPB = 1;
+        av1->numFwdRefs = NV_ENC_NUM_REF_FRAMES_1;
+#if SNAIL_NVENC_AT_LEAST(12, 2)
+        av1->inputBitDepth = is_10bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        av1->outputBitDepth = is_10bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+#else
+        av1->inputPixelBitDepthMinus8 = is_10bit ? 2u : 0u;
+        av1->pixelBitDepthMinus8 = is_10bit ? 2u : 0u;
+#endif
+#if SNAIL_NVENC_AT_LEAST(12, 1)
+        av1->colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        av1->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        av1->matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+#else
+        /* ITU-T H.273 / ISO/IEC 23091-4: 1 = BT.709 */
+        av1->colorPrimaries = 1u;
+        av1->transferCharacteristics = 1u;
+        av1->matrixCoefficients = 1u;
+#endif
+        av1->colorRange = 0u; /* studio / limited range */
+#endif
     } else {
         enc->enc_cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
         NV_ENC_CONFIG_H264 *h264 = &enc->enc_cfg.encodeCodecConfig.h264Config;
@@ -697,8 +921,9 @@ int snail_nvenc_register_slot(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!enc || index >= enc->ring_len || opaque_fd < 0 || pitch < enc->width || (pitch & 3u)
-        || buffer_bytes < (uint64_t)pitch * (uint64_t)(enc->height + enc->height / 2u))
+    uint32_t min_pitch = enc ? snail_nvenc_min_pitch(enc->width, enc->pixfmt) : 0u;
+    if (!enc || index >= enc->ring_len || opaque_fd < 0 || min_pitch == 0u || pitch < min_pitch
+        || (pitch & 3u) || buffer_bytes < snail_nvenc_min_buffer_bytes(pitch, enc->height))
     {
         if (opaque_fd >= 0) {
             close(opaque_fd);
@@ -765,7 +990,9 @@ int snail_nvenc_register_slot(
     reg.height = enc->height;
     reg.pitch = pitch;
     reg.resourceToRegister = (void *)(uintptr_t)dev_ptr;
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferFormat = (enc->pixfmt == SNAIL_NVENC_PIXFMT_P010)
+                           ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+                           : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
 
     NVENCSTATUS st = enc->fn.nvEncRegisterResource(enc->encoder, &reg);
@@ -948,7 +1175,30 @@ int snail_nvenc_encode_slot_gop(
     }
 
     int rc = 0;
-    if ((size_t)lock.bitstreamSizeInBytes > out_cap) {
+    if (enc->codec == SNAIL_NVENC_CODEC_AV1) {
+        size_t norm_len = 0u;
+        int av1_is_key = 0;
+        if (snail_nvenc_normalize_av1_au(
+                (const uint8_t *)lock.bitstreamBufferPtr,
+                (size_t)lock.bitstreamSizeInBytes,
+                emit_idr,
+                enc->av1_seq_hdr,
+                &enc->av1_seq_hdr_len,
+                sizeof(enc->av1_seq_hdr),
+                out_buf,
+                out_cap,
+                &norm_len,
+                &av1_is_key
+            ) != 0)
+        {
+            set_err(err_buf, err_cap, "NVENC AV1 OBU normalization failed or exceeded scratch capacity");
+            rc = -1;
+        } else {
+            *out_len = norm_len;
+            *out_is_idr = av1_is_key;
+            enc->has_ref = 1;
+        }
+    } else if ((size_t)lock.bitstreamSizeInBytes > out_cap) {
         set_err(err_buf, err_cap, "NVENC encoded AU exceeds scratch capacity");
         rc = -1;
     } else {
@@ -969,26 +1219,39 @@ int snail_nvenc_encode_slot_gop(
     return rc;
 }
 
-int snail_nvenc_session_supports_codec(const SnailNvEnc *enc, int codec) {
-    if (!enc || !enc->encoder || !enc->cu_ctx
-        || (codec != SNAIL_NVENC_CODEC_H264 && codec != SNAIL_NVENC_CODEC_HEVC))
-    {
+int snail_nvenc_session_supports_codec_fmt(const SnailNvEnc *enc, int codec, int pixfmt) {
+    if (!enc || !enc->encoder || !enc->cu_ctx) {
         return 0;
     }
     if (enc->api.cuCtxPushCurrent(enc->cu_ctx) != SNAIL_CUDA_SUCCESS) {
         return 0;
     }
-    int supported = encoder_supports_guid(&enc->fn, enc->encoder, codec_guid(codec));
+    int supported = encoder_supports_codec_fmt(&enc->fn, enc->encoder, codec, pixfmt);
     CUcontext popped = NULL;
     enc->api.cuCtxPopCurrent(&popped);
     return supported;
+}
+
+int snail_nvenc_session_supports_codec(const SnailNvEnc *enc, int codec) {
+    return snail_nvenc_session_supports_codec_fmt(enc, codec, SNAIL_NVENC_PIXFMT_NV12);
+}
+
+int snail_nvenc_pixel_format(const SnailNvEnc *enc) {
+    return enc ? enc->pixfmt : -1;
 }
 
 const char *snail_nvenc_profile_name(const SnailNvEnc *enc) {
     if (!enc) {
         return "nvenc-unknown";
     }
-    return (enc->codec == SNAIL_NVENC_CODEC_HEVC) ? "nvenc-hevc-main" : "nvenc-h264-high";
+    int is_10bit = (enc->pixfmt == SNAIL_NVENC_PIXFMT_P010);
+    if (enc->codec == SNAIL_NVENC_CODEC_AV1) {
+        return is_10bit ? "nvenc-av1-main10" : "nvenc-av1-main";
+    }
+    if (enc->codec == SNAIL_NVENC_CODEC_HEVC) {
+        return is_10bit ? "nvenc-hevc-main10" : "nvenc-hevc-main";
+    }
+    return "nvenc-h264-high";
 }
 
 void snail_nvenc_close(SnailNvEnc *enc) {

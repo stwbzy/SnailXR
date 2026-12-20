@@ -438,6 +438,7 @@ mod android {
         let mut flush_epoch = handoff.decoder_flush_epoch();
         let mut chain = ChainRecoveryState::new();
         let mut codec = VideoCodec::Avc;
+        let mut color_depth = snail_protocol::ColorDepth::Bit8;
         // Rc reader and AImage remain on this thread until unique tokens return.
         type Retained = [Option<(
             crate::native_handoff::Identity,
@@ -507,7 +508,11 @@ mod android {
                 if let (Some((target_w, target_h)), Some(target_codec)) =
                     (handoff.negotiated_geometry(), handoff.negotiated_codec())
                 {
-                    if (target_w, target_h) != dimensions || target_codec != codec {
+                    let target_depth = handoff.negotiated_color_depth();
+                    if (target_w, target_h) != dimensions
+                        || target_codec != codec
+                        || target_depth != color_depth
+                    {
                         native_handoff.invalidate();
                         drain_returns(&mut retained, report);
                         if retained.iter().any(Option::is_some) {
@@ -531,6 +536,7 @@ mod android {
                             target_h,
                             max_au_bytes,
                         )
+                        .and_then(|cfg| cfg.with_color_depth(target_depth))
                         .map_err(|e| e.to_string())?;
                         let configure_result = if native {
                             decoder.configure_native_output(config)
@@ -552,6 +558,7 @@ mod android {
                         }
                         dimensions = (target_w, target_h);
                         codec = target_codec;
+                        color_depth = target_depth;
                         generation = handoff.decoder_generation().0;
                         flush_epoch = handoff.decoder_flush_epoch();
                         chain.on_generation_reset();

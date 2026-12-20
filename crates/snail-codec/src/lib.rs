@@ -3,7 +3,7 @@
 use core::fmt::Debug;
 
 use snail_core::{FrameId, TimestampNs};
-use snail_protocol::CodecId;
+use snail_protocol::{CodecId, ColorDepth};
 
 mod avc;
 mod obu;
@@ -83,10 +83,11 @@ pub struct DecoderConfiguration {
     coded_width: u32,
     coded_height: u32,
     maximum_access_unit_bytes: usize,
+    color_depth: ColorDepth,
 }
 
 impl DecoderConfiguration {
-    /// Creates a nonzero configuration.
+    /// Creates a nonzero 8-bit configuration.
     pub const fn new(
         codec: VideoCodec,
         coded_width: u32,
@@ -107,7 +108,20 @@ impl DecoderConfiguration {
             coded_width,
             coded_height,
             maximum_access_unit_bytes,
+            color_depth: ColorDepth::Bit8,
         })
+    }
+
+    /// Sets the coded color bit depth (`Bit8` for all codecs, `Bit10` for HEVC / AV1 only).
+    pub const fn with_color_depth(
+        mut self,
+        color_depth: ColorDepth,
+    ) -> Result<Self, ConfigurationError> {
+        if color_depth.is_ten_bit() && matches!(self.codec, VideoCodec::Avc) {
+            return Err(ConfigurationError::UnsupportedBitDepth);
+        }
+        self.color_depth = color_depth;
+        Ok(self)
     }
 
     /// Selected codec family.
@@ -129,6 +143,16 @@ impl DecoderConfiguration {
     pub const fn maximum_access_unit_bytes(self) -> usize {
         self.maximum_access_unit_bytes
     }
+
+    /// Coded luma/chroma color bit depth (`8` or `10`).
+    pub const fn color_depth(self) -> ColorDepth {
+        self.color_depth
+    }
+
+    /// Whether this decoder generation uses 10-bit coding.
+    pub const fn is_ten_bit(self) -> bool {
+        self.color_depth.is_ten_bit()
+    }
 }
 
 /// Invalid portable decoder configuration.
@@ -140,6 +164,8 @@ pub enum ConfigurationError {
     ZeroHeight,
     /// Access-unit byte limit was zero.
     ZeroAccessUnitLimit,
+    /// Requested color bit depth is not supported for the selected codec (e.g. 10-bit AVC).
+    UnsupportedBitDepth,
 }
 
 impl core::fmt::Display for ConfigurationError {
@@ -148,6 +174,7 @@ impl core::fmt::Display for ConfigurationError {
             Self::ZeroWidth => "decoder coded width must be nonzero",
             Self::ZeroHeight => "decoder coded height must be nonzero",
             Self::ZeroAccessUnitLimit => "decoder access-unit limit must be nonzero",
+            Self::UnsupportedBitDepth => "decoder bit depth is unsupported for this codec",
         })
     }
 }

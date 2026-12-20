@@ -11,6 +11,7 @@ use snail_codec::{
     VideoDecoderBackend,
 };
 use snail_core::{ClockDomain, FrameId, TimestampNs};
+use snail_protocol::ColorDepth;
 
 use crate::avc_fixture::{access_units, ACCESS_UNIT_COUNT, BYTES};
 
@@ -34,6 +35,20 @@ const AV1_LOW_LATENCY_DECODER: &CStr = c"c2.qti.av1.decoder.low_latency";
 const KEY_WIDTH: &CStr = c"width";
 const KEY_HEIGHT: &CStr = c"height";
 const KEY_MAX_INPUT_SIZE: &CStr = c"max-input-size";
+const KEY_PROFILE: &CStr = c"profile";
+const KEY_COLOR_STANDARD: &CStr = c"color-standard";
+const KEY_COLOR_RANGE: &CStr = c"color-range";
+const KEY_COLOR_TRANSFER: &CStr = c"color-transfer";
+/// `MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10`.
+const HEVC_PROFILE_MAIN10: i32 = 2;
+/// `MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10`.
+const AV1_PROFILE_MAIN10: i32 = 2;
+/// `MediaFormat.COLOR_STANDARD_BT709`.
+const COLOR_STANDARD_BT709: i32 = 1;
+/// `MediaFormat.COLOR_RANGE_LIMITED`.
+const COLOR_RANGE_LIMITED: i32 = 2;
+/// `MediaFormat.COLOR_TRANSFER_SDR_VIDEO`.
+const COLOR_TRANSFER_SDR_VIDEO: i32 = 3;
 /// `MediaFormat.KEY_LOW_LATENCY` (API 30+): decoder emits each access unit as
 /// soon as it is decoded instead of filling its internal pipeline first.
 const KEY_LOW_LATENCY: &CStr = c"low-latency";
@@ -209,6 +224,38 @@ pub(crate) fn probe_hardware_av1_decoder() -> bool {
     })
 }
 
+/// Probes once per process whether a hardware 10-bit decoder (`HEVCProfileMain10`
+/// or `AV1ProfileMain10`) can be configured on this device.
+pub(crate) fn probe_hardware_10bit_decoder(codec: VideoCodec) -> bool {
+    static HEVC_10BIT: OnceLock<bool> = OnceLock::new();
+    static AV1_10BIT: OnceLock<bool> = OnceLock::new();
+    let slot = match codec {
+        VideoCodec::Hevc => &HEVC_10BIT,
+        VideoCodec::Av1 => &AV1_10BIT,
+        VideoCodec::Avc => return false,
+    };
+    *slot.get_or_init(|| {
+        let Ok(cfg) = DecoderConfiguration::new(codec, 640, 360, 256 * 1024)
+            .and_then(|c| c.with_color_depth(ColorDepth::Bit10))
+        else {
+            return false;
+        };
+        match create_configured_codec(cfg, false, std::ptr::null_mut()) {
+            Ok(handle) => {
+                let name = codec_name(handle).unwrap_or_else(|| "<unknown>".to_owned());
+                // SAFETY: the probe codec was never started or shared.
+                unsafe { ndk_sys::AMediaCodec_delete(handle.as_ptr()) };
+                log::info!("MediaCodec hardware 10-bit {codec:?} decoder available: {name}");
+                true
+            }
+            Err(error) => {
+                log::info!("MediaCodec hardware 10-bit {codec:?} decoder unavailable: {error}");
+                false
+            }
+        }
+    })
+}
+
 /// Creates one hardware decoder for `configuration.codec()` and configures it;
 /// the codec is deleted on failure so any fallback starts from a clean handle.
 fn create_configured_codec(
@@ -273,6 +320,35 @@ impl Format {
                 KEY_MAX_INPUT_SIZE.as_ptr(),
                 maximum_input,
             );
+            if configuration.is_ten_bit() {
+                let profile = match configuration.codec() {
+                    VideoCodec::Hevc => Some(HEVC_PROFILE_MAIN10),
+                    VideoCodec::Av1 => Some(AV1_PROFILE_MAIN10),
+                    VideoCodec::Avc => None,
+                };
+                if let Some(profile) = profile {
+                    ndk_sys::AMediaFormat_setInt32(
+                        format.0.as_ptr(),
+                        KEY_PROFILE.as_ptr(),
+                        profile,
+                    );
+                }
+                ndk_sys::AMediaFormat_setInt32(
+                    format.0.as_ptr(),
+                    KEY_COLOR_STANDARD.as_ptr(),
+                    COLOR_STANDARD_BT709,
+                );
+                ndk_sys::AMediaFormat_setInt32(
+                    format.0.as_ptr(),
+                    KEY_COLOR_RANGE.as_ptr(),
+                    COLOR_RANGE_LIMITED,
+                );
+                ndk_sys::AMediaFormat_setInt32(
+                    format.0.as_ptr(),
+                    KEY_COLOR_TRANSFER.as_ptr(),
+                    COLOR_TRANSFER_SDR_VIDEO,
+                );
+            }
             if low_latency_hints {
                 ndk_sys::AMediaFormat_setInt32(format.0.as_ptr(), KEY_LOW_LATENCY.as_ptr(), 1);
                 ndk_sys::AMediaFormat_setInt32(format.0.as_ptr(), KEY_QTI_LOW_LATENCY.as_ptr(), 1);

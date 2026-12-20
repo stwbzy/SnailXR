@@ -285,8 +285,13 @@ pub fn android_main(app: AndroidApp) {
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
             config.meta_body_supported = snail_openxr_client::meta_body_tracking_supported();
-            config.av1_decode_supported = (config.pcvr_avc_sbs || config.avc_native_sink)
-                && android_decoder::probe_hardware_av1_decoder();
+            let hw_video_sink = config.pcvr_avc_sbs || config.avc_native_sink;
+            config.av1_decode_supported =
+                hw_video_sink && android_decoder::probe_hardware_av1_decoder();
+            config.hevc_10bit_decode_supported = hw_video_sink
+                && android_decoder::probe_hardware_10bit_decoder(snail_codec::VideoCodec::Hevc);
+            config.av1_10bit_decode_supported = config.av1_decode_supported
+                && android_decoder::probe_hardware_10bit_decoder(snail_codec::VideoCodec::Av1);
             let spawn_layer_decoder = config.desktop_layer_supported;
             match network::spawn_network_worker_with_pairing(
                 config,

@@ -23,14 +23,15 @@ use snail_server::{
     clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
     default_server_name, format_bind_io_error, format_operator_error, format_server_id, lan_ipv4,
     load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
-    supports_zero_copy_codec, AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl,
-    CalibrationIpcService, CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig,
-    DynamicStreamController, FrameHostConfig, FrameIpcHostService, FrameRates, HsaaRecordAction,
-    HsaaRecordRequest, I420Frame, I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox,
-    M6Server, M7SyntheticServer, PairingGate, PoseInputIpcService, PoseInputTrackingSink,
-    PoseIpcService, PoseSourceBinding, ReceiverConfig, ResampleQuality, ServerConfig, SswMode,
-    SswRecordAction, SswRecordRequest, SswSendStats, SyntheticImpairment, SyntheticServerConfig,
-    VaapiCodec, VideoSourceProfile, DEFAULT_HSAA_RECORD_SECONDS, DEFAULT_SSW_RECORD_SECONDS,
+    supports_zero_copy_codec, supports_zero_copy_codec_with_format, ten_bit_requested_from_env,
+    AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl, CalibrationIpcService,
+    CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig, DynamicStreamController,
+    FrameHostConfig, FrameIpcHostService, FrameRates, HsaaRecordAction, HsaaRecordRequest,
+    I420Frame, I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server,
+    M7SyntheticServer, PairingGate, PoseInputIpcService, PoseInputTrackingSink, PoseIpcService,
+    PoseSourceBinding, ReceiverConfig, ResampleQuality, ServerConfig, SswMode, SswRecordAction,
+    SswRecordRequest, SswSendStats, SyntheticImpairment, SyntheticServerConfig, VaapiCodec,
+    VideoSourceProfile, DEFAULT_HSAA_RECORD_SECONDS, DEFAULT_SSW_RECORD_SECONDS,
     SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
 };
 use snail_timing::{
@@ -1329,6 +1330,24 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     );
     let hevc_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Hevc);
     let av1_hw = supports_zero_copy_codec(&render_node, VaapiCodec::Av1);
+    let hevc_10bit_hw = supports_zero_copy_codec_with_format(
+        &render_node,
+        VaapiCodec::Hevc,
+        snail_server::PixelFormat::P010,
+    );
+    let av1_10bit_hw = supports_zero_copy_codec_with_format(
+        &render_node,
+        VaapiCodec::Av1,
+        snail_server::PixelFormat::P010,
+    );
+    let mut hardware_10bit_codecs = CodecSet::EMPTY;
+    if hevc_10bit_hw {
+        hardware_10bit_codecs = hardware_10bit_codecs.with(CodecId::HEVC);
+    }
+    if av1_10bit_hw {
+        hardware_10bit_codecs = hardware_10bit_codecs.with(CodecId::AV1);
+    }
+    let ten_bit_requested = ten_bit_requested_from_env();
     let mut hardware_codecs = if hevc_hw {
         CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC)
     } else {
@@ -1359,7 +1378,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 CodecId::AV1
             } else {
                 eprintln!(
-                    "warning: Hardware AV1 (VA-API on {render_node}) is not supported; falling back to Auto"
+                    "warning: Hardware AV1 (VA-API on {render_node} or NVENC) is not supported; falling back to Auto"
                 );
                 settings.codec = CodecPreference::Auto;
                 if hevc_hw {
@@ -1393,6 +1412,13 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         preferred_codec,
         hardware_codecs,
     )?;
+    controller.set_hardware_10bit_codecs(hardware_10bit_codecs);
+    controller.set_ten_bit_requested(ten_bit_requested);
+    if ten_bit_requested {
+        eprintln!(
+            "snail-server: 10-bit pipeline requested (SNAILXR_10BIT=1; hw_hevc_10bit={hevc_10bit_hw}, hw_av1_10bit={av1_10bit_hw})"
+        );
+    }
     controller.set_codec_preference(settings.codec);
     let body_control = Arc::new(BodyControl::new(settings.body_config()));
     body_control.set_meta_config(settings.meta_body_config());

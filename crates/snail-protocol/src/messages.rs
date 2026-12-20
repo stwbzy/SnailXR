@@ -8,9 +8,9 @@ use crate::list::WireList;
 use crate::settings::{SettingDescriptor, SettingEntry, SettingResult};
 use crate::ssw::{motion_field_decoded_len, MotionFieldEncoding, MotionFieldFlags};
 use crate::types::{
-    CodecId, ControllerState, DisconnectReason, EndpointCapabilities, FrameFlags, FrameMetadata,
-    KeyframeReason, ProtocolVersion, Sequence, StreamId, StreamProtocolConfiguration,
-    StreamStopReason, TrackedPose,
+    CodecId, ColorDepth, ControllerState, DisconnectReason, EndpointCapabilities, FrameFlags,
+    FrameMetadata, KeyframeReason, ProtocolVersion, Sequence, StreamId,
+    StreamProtocolConfiguration, StreamStopReason, TrackedPose,
 };
 
 /// First handshake message, sent before a session ID has been assigned.
@@ -177,6 +177,10 @@ pub struct StreamStart {
     /// image. Sent from v0.20 and only `Some` for sessions that negotiated
     /// `FOVEATED_ENCODING_V1`, never for desktop content.
     pub foveation: Option<FoveationParams>,
+    /// Coded color bit depth of every frame of this revision (`v0.25`).
+    /// Sessions below v0.25 decode this as [`ColorDepth::Bit8`] and reject
+    /// [`ColorDepth::Bit10`]. Never [`ColorDepth::Bit10`] for AVC/H.264.
+    pub color_depth: ColorDepth,
 }
 
 /// Reliable acknowledgement that a stream configuration is ready.

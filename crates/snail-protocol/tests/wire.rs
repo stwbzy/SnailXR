@@ -167,6 +167,7 @@ fn messages() -> [Message<'static>; 17] {
             configuration: stream_configuration(),
             content: snail_protocol::StreamContent::Immersive,
             foveation: None,
+            color_depth: snail_protocol::ColorDepth::Bit8,
         }),
         Message::StreamReady(StreamReady {
             sequence: Sequence::new(8),
@@ -293,6 +294,7 @@ fn av1_stream_start_and_hello_round_trip() {
         },
         content: snail_protocol::StreamContent::Immersive,
         foveation: None,
+        color_depth: snail_protocol::ColorDepth::Bit8,
     });
     let original = envelope(start);
     let written = encode_message(&original, &mut buffer).expect("AV1 stream start must encode");

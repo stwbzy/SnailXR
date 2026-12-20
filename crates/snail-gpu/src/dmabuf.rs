@@ -15,13 +15,14 @@ use crate::nvenc_encoder::NvencCudaEncoder;
 use crate::sampling::{
     resolve_effective_shader_sampling, resolve_hsaa_post_sampling, ResampleQuality, SamplingStats,
 };
-use crate::vaapi_encoder::{VaapiDmaBufEncoder, VaapiSurfaceDescriptor};
+use crate::vaapi_encoder::{PixelFormat, VaapiDmaBufEncoder, VaapiSurfaceDescriptor};
 use crate::{EncodedAccessUnit, GpuDevice};
 use snail_timing::SamplingFilter;
 
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
 const DYNAMIC_SBS_NV12_SPV: &[u8] = include_bytes!("../assets/dynamic_sbs_nv12.spv");
+const DYNAMIC_SBS_P010_SPV: &[u8] = include_bytes!("../assets/dynamic_sbs_p010.spv");
 
 /// Parameters describing one external DMA-BUF plane layout for Vulkan import.
 #[derive(Clone, Copy, Debug)]
@@ -818,10 +819,14 @@ impl VaapiNv12Target {
             .map_err(|_| GpuError::Invalid("dup VA-API DMA-BUF fd failed"))?;
         let aligned_width = va.aligned_width.max(va.width);
         let aligned_height = va.aligned_height.max(va.height);
+        let (y_vk_format, uv_vk_format) = match va.pixel_format {
+            PixelFormat::Nv12 => (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM),
+            PixelFormat::P010 => (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM),
+        };
         let y_desc = ExternalDmaBufPlaneDesc {
             width: aligned_width,
             height: aligned_height,
-            vk_format: vk::Format::R8_UNORM,
+            vk_format: y_vk_format,
             sample_count: vk::SampleCountFlags::TYPE_1,
             drm_modifier: va.drm_modifier,
             plane_count: 1,
@@ -832,7 +837,7 @@ impl VaapiNv12Target {
         let uv_desc = ExternalDmaBufPlaneDesc {
             width: aligned_width / 2,
             height: aligned_height / 2,
-            vk_format: vk::Format::R8G8_UNORM,
+            vk_format: uv_vk_format,
             sample_count: vk::SampleCountFlags::TYPE_1,
             drm_modifier: va.drm_modifier,
             plane_count: 1,
@@ -970,15 +975,19 @@ impl NvencNv12Target {
     ) -> Result<Self, String> {
         let width = encoder.width();
         let height = encoder.height();
+        let pixel_format = encoder.pixel_format();
+        let (y_bpe, y_vk_format, uv_vk_format) = match pixel_format {
+            PixelFormat::Nv12 => (1_u32, vk::Format::R8_UNORM, vk::Format::R8G8_UNORM),
+            PixelFormat::P010 => (2_u32, vk::Format::R16_UNORM, vk::Format::R16G16_UNORM),
+        };
         let align = u32::try_from(gpu.0.buffer_copy_row_pitch_alignment.max(256)).unwrap_or(256);
-        let pitch = width.div_ceil(align) * align;
+        let pitch = (width * y_bpe).div_ceil(align) * align;
         let buffer_bytes = u64::from(pitch) * u64::from(height + height / 2);
 
-        let y_plane = create_device_local_nv12_plane(gpu, width, height, vk::Format::R8_UNORM)
+        let y_plane = create_device_local_nv12_plane(gpu, width, height, y_vk_format)
             .map_err(|e| e.to_string())?;
-        let uv_plane =
-            create_device_local_nv12_plane(gpu, width / 2, height / 2, vk::Format::R8G8_UNORM)
-                .map_err(|e| e.to_string())?;
+        let uv_plane = create_device_local_nv12_plane(gpu, width / 2, height / 2, uv_vk_format)
+            .map_err(|e| e.to_string())?;
 
         let dev = &gpu.0.device;
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
@@ -1391,6 +1400,7 @@ pub struct DynamicSbsNv12Pipeline {
     descriptor_set: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    pipeline_p010: vk::Pipeline,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -1465,6 +1475,7 @@ impl Drop for DynamicSbsNv12Pipeline {
             self.gpu.0.device.destroy_fence(self.fence, None);
             self.gpu.0.device.destroy_command_pool(self.cmd_pool, None);
             self.gpu.0.device.destroy_pipeline(self.pipeline, None);
+            self.gpu.0.device.destroy_pipeline(self.pipeline_p010, None);
             self.gpu
                 .0
                 .device
@@ -1603,30 +1614,36 @@ impl DynamicSbsNv12Pipeline {
             )
         }?;
 
-        let words: Vec<u32> = DYNAMIC_SBS_NV12_SPV
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        // SAFETY: embedded SPIR-V verified at compile time; aligned u32 slice.
-        let shader = unsafe {
-            dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-        }?;
-        let entry = c"main";
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader)
-            .name(entry);
-        let cp_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
-        // SAFETY: shader, layout, and entry live during compute pipeline creation.
-        let pipeline =
-            unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) }
-                .map_err(|(_, e)| GpuError::Vulkan(e))?[0];
-        // SAFETY: shader module is no longer needed once compute pipeline is compiled.
-        unsafe { dev.destroy_shader_module(shader, None) };
+        let compile_spv = |spv: &[u8]| -> Result<vk::Pipeline, GpuError> {
+            let words: Vec<u32> = spv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            // SAFETY: embedded SPIR-V verified at compile time; aligned u32 slice.
+            let shader = unsafe {
+                dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            }?;
+            let entry = c"main";
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader)
+                .name(entry);
+            let cp_info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(pipeline_layout);
+            // SAFETY: shader, layout, and entry live during compute pipeline creation.
+            let built = unsafe {
+                dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
+            }
+            .map_err(|(_, e)| GpuError::Vulkan(e))?[0];
+            // SAFETY: shader module is no longer needed once compute pipeline is compiled.
+            unsafe { dev.destroy_shader_module(shader, None) };
+            Ok(built)
+        };
+        let pipeline = compile_spv(DYNAMIC_SBS_NV12_SPV)?;
+        let pipeline_p010 = compile_spv(DYNAMIC_SBS_P010_SPV)?;
 
         // SAFETY: create resettable command pool, 1 primary command buffer, and 1 fence.
         let cmd_pool = unsafe {
@@ -1673,6 +1690,7 @@ impl DynamicSbsNv12Pipeline {
             descriptor_set,
             pipeline_layout,
             pipeline,
+            pipeline_p010,
             cmd_pool,
             cmd,
             fence,
@@ -2433,9 +2451,11 @@ impl DynamicSbsNv12Pipeline {
             fov_center_r: foveation.center_right,
             fov_ratio: foveation.edge_ratio,
         };
+        let is_p010 = y_plane.format == vk::Format::R16_UNORM;
         // Plan NQ-8a: with nothing but the 1:1 reconstruction to show, HSAA
         // writes the planes itself and the compositor pass is skipped.
-        let fused = (self.hsaa_nv12
+        let fused = (!is_p010
+            && self.hsaa_nv12
             && hsaa_active
             && filter_mode == 0
             && eye_out_w.is_multiple_of(2)
@@ -2685,7 +2705,16 @@ impl DynamicSbsNv12Pipeline {
                     hsaa.record(self.cmd, fused);
                 }
                 if fused.is_none() {
-                    dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                    let active_pipeline = if is_p010 {
+                        self.pipeline_p010
+                    } else {
+                        self.pipeline
+                    };
+                    dev.cmd_bind_pipeline(
+                        self.cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        active_pipeline,
+                    );
                     dev.cmd_bind_descriptor_sets(
                         self.cmd,
                         vk::PipelineBindPoint::COMPUTE,
@@ -2738,9 +2767,11 @@ impl DynamicSbsNv12Pipeline {
                         base_array_layer: 0,
                         layer_count: 1,
                     };
+                    let y_row_len = if is_p010 { pitch / 2 } else { pitch };
+                    let uv_row_len = if is_p010 { pitch / 4 } else { pitch / 2 };
                     let y_copy = [vk::BufferImageCopy {
                         buffer_offset: 0,
-                        buffer_row_length: pitch,
+                        buffer_row_length: y_row_len,
                         buffer_image_height: h,
                         image_subresource: layer,
                         image_offset: vk::Offset3D::default(),
@@ -2759,7 +2790,7 @@ impl DynamicSbsNv12Pipeline {
                     );
                     let uv_copy = [vk::BufferImageCopy {
                         buffer_offset: u64::from(pitch) * u64::from(h),
-                        buffer_row_length: pitch / 2,
+                        buffer_row_length: uv_row_len,
                         buffer_image_height: h / 2,
                         image_subresource: layer,
                         image_offset: vk::Offset3D::default(),
@@ -2995,21 +3026,35 @@ impl DynamicSbsNv12Pipeline {
 /// `codec`, following the same Vulkan GPU + backend selection order as
 /// [`ZeroCopyVideoSession::open_with_codec`].
 pub fn supports_zero_copy_codec(render_node: impl AsRef<Path>, codec: crate::VaapiCodec) -> bool {
+    supports_zero_copy_codec_with_format(render_node, codec, PixelFormat::Nv12)
+}
+
+/// Checks whether the active zero-copy encode backend supports `codec` with
+/// `pixel_format` (e.g. `PixelFormat::P010` for HEVC Main10 or AV1 10-bit).
+pub fn supports_zero_copy_codec_with_format(
+    render_node: impl AsRef<Path>,
+    codec: crate::VaapiCodec,
+    pixel_format: PixelFormat,
+) -> bool {
+    if !pixel_format.supported_by_codec(codec) {
+        return false;
+    }
     let render_ref = render_node.as_ref();
     #[cfg(not(snail_has_nvenc))]
     {
-        crate::supports_vaapi_codec(render_ref, codec)
+        crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format)
     }
     #[cfg(snail_has_nvenc)]
     {
         if let Ok(gpu) = GpuDevice::create_external() {
             if gpu.is_nvidia() {
-                return crate::supports_nvenc_codec(&gpu, codec);
+                return crate::supports_nvenc_codec_with_format(&gpu, codec, pixel_format);
             }
-            return crate::supports_vaapi_codec(render_ref, codec)
-                || crate::supports_nvenc_codec(&gpu, codec);
+            return crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format)
+                || crate::supports_nvenc_codec_with_format(&gpu, codec, pixel_format);
         }
-        crate::supports_vaapi_codec(render_ref, codec) || crate::supports_any_nvenc_codec(codec)
+        crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format)
+            || crate::supports_any_nvenc_codec_with_format(codec, pixel_format)
     }
 }
 
@@ -3035,6 +3080,7 @@ enum VideoEncodeBackend {
 struct SessionMeta {
     backend_kind: EncodeBackendKind,
     codec: crate::VaapiCodec,
+    pixel_format: PixelFormat,
     extent: (u32, u32),
     fps_num: u32,
     bitrate_bps: u32,
@@ -3082,42 +3128,69 @@ impl ZeroCopyVideoSession {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<Self, String> {
+        Self::open_with_codec_and_format(
+            gpu,
+            render_node,
+            codec,
+            PixelFormat::Nv12,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_codec_and_format(
+        gpu: &GpuDevice,
+        render_node: impl AsRef<Path>,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, String> {
         let render_ref = render_node.as_ref();
-        if gpu.is_nvidia() && crate::supports_nvenc_codec(gpu, codec) {
-            return Self::open_nvenc(
+        if gpu.is_nvidia() && crate::supports_nvenc_codec_with_format(gpu, codec, pixel_format) {
+            return Self::open_nvenc_with_format(
                 gpu,
                 codec,
+                pixel_format,
                 stream_width,
                 stream_height,
                 fps_num,
                 bitrate_bps,
             );
         }
-        if crate::supports_vaapi_codec(render_ref, codec) {
-            return Self::open_vaapi(
+        if crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format) {
+            return Self::open_vaapi_with_format(
                 gpu,
                 render_ref,
                 codec,
+                pixel_format,
                 stream_width,
                 stream_height,
                 fps_num,
                 bitrate_bps,
             );
         }
-        if crate::supports_nvenc_codec(gpu, codec) {
-            return Self::open_nvenc(
+        if crate::supports_nvenc_codec_with_format(gpu, codec, pixel_format) {
+            return Self::open_nvenc_with_format(
                 gpu,
                 codec,
+                pixel_format,
                 stream_width,
                 stream_height,
                 fps_num,
                 bitrate_bps,
             );
         }
-        Self::open_vaapi(
+        Self::open_vaapi_with_format(
             gpu,
             render_ref,
             codec,
+            pixel_format,
             stream_width,
             stream_height,
             fps_num,
@@ -3134,10 +3207,34 @@ impl ZeroCopyVideoSession {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<Self, String> {
-        Self::open_vaapi_tuned(
+        Self::open_vaapi_with_format(
             gpu,
             render_node,
             codec,
+            PixelFormat::Nv12,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_vaapi_with_format(
+        gpu: &GpuDevice,
+        render_node: impl AsRef<Path>,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, String> {
+        Self::open_vaapi_tuned_with_format(
+            gpu,
+            render_node,
+            codec,
+            pixel_format,
             stream_width,
             stream_height,
             fps_num,
@@ -3147,6 +3244,7 @@ impl ZeroCopyVideoSession {
     }
 
     /// [`Self::open_vaapi`] with explicit encoder tuning.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_vaapi_tuned(
         gpu: &GpuDevice,
@@ -3158,10 +3256,36 @@ impl ZeroCopyVideoSession {
         bitrate_bps: u32,
         tuning: crate::VaapiTuning,
     ) -> Result<Self, String> {
-        let pipeline = DynamicSbsNv12Pipeline::new(gpu).map_err(|e| e.to_string())?;
-        let encoder = VaapiDmaBufEncoder::open_tuned(
+        Self::open_vaapi_tuned_with_format(
+            gpu,
             render_node,
             codec,
+            PixelFormat::Nv12,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+            tuning,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_vaapi_tuned_with_format(
+        gpu: &GpuDevice,
+        render_node: impl AsRef<Path>,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+        tuning: crate::VaapiTuning,
+    ) -> Result<Self, String> {
+        let pipeline = DynamicSbsNv12Pipeline::new(gpu).map_err(|e| e.to_string())?;
+        let encoder = VaapiDmaBufEncoder::open_tuned_with_format(
+            render_node,
+            codec,
+            pixel_format,
             stream_width,
             stream_height,
             fps_num,
@@ -3173,6 +3297,7 @@ impl ZeroCopyVideoSession {
         let meta = SessionMeta {
             backend_kind: EncodeBackendKind::Vaapi,
             codec: encoder.codec(),
+            pixel_format: encoder.pixel_format(),
             extent: (encoder.width(), encoder.height()),
             fps_num: encoder.fps_num(),
             bitrate_bps: encoder.bitrate_bps(),
@@ -3196,10 +3321,32 @@ impl ZeroCopyVideoSession {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<Self, String> {
+        Self::open_nvenc_with_format(
+            gpu,
+            codec,
+            PixelFormat::Nv12,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_nvenc_with_format(
+        gpu: &GpuDevice,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, String> {
         let pipeline = DynamicSbsNv12Pipeline::new(gpu).map_err(|e| e.to_string())?;
         let (encoder, targets) = Self::build_nvenc_backend(
             gpu,
             codec,
+            pixel_format,
             stream_width,
             stream_height,
             fps_num,
@@ -3208,6 +3355,7 @@ impl ZeroCopyVideoSession {
         let meta = SessionMeta {
             backend_kind: EncodeBackendKind::Nvenc,
             codec: encoder.codec(),
+            pixel_format: encoder.pixel_format(),
             extent: (encoder.width(), encoder.height()),
             fps_num: encoder.fps_num(),
             bitrate_bps: encoder.bitrate_bps(),
@@ -3223,18 +3371,21 @@ impl ZeroCopyVideoSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_nvenc_backend(
         gpu: &GpuDevice,
         codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
         stream_width: u32,
         stream_height: u32,
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<(NvencCudaEncoder, Vec<NvencNv12Target>), String> {
         let ring_len = 2_u32;
-        let mut encoder = NvencCudaEncoder::open_with_codec(
+        let mut encoder = NvencCudaEncoder::open_with_codec_and_format(
             gpu,
             codec,
+            pixel_format,
             stream_width,
             stream_height,
             fps_num,
@@ -3288,6 +3439,10 @@ impl ZeroCopyVideoSession {
 
     pub fn codec(&self) -> crate::VaapiCodec {
         self.meta.codec
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.meta.pixel_format
     }
 
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), String> {
@@ -3414,17 +3569,23 @@ impl ZeroCopyVideoSession {
                     .map(|t| &t.y_plane)
                     .ok_or_else(|| "encode backend target slot unavailable".to_string())?,
             };
-            (plane.width, plane.height)
+            (plane.width, plane.height, plane.format)
         };
+        let (extent, plane_format) = ((extent.0, extent.1), extent.2);
         if self
             .luma_readback
             .as_ref()
-            .is_none_or(|readback| readback.extent() != extent)
+            .is_none_or(|readback| readback.extent() != extent || readback.format() != plane_format)
         {
             self.luma_readback = None;
             self.luma_readback = Some(
-                crate::luma_readback::LumaReadback::new(self.pipeline.gpu(), extent.0, extent.1)
-                    .map_err(|e| e.to_string())?,
+                crate::luma_readback::LumaReadback::with_format(
+                    self.pipeline.gpu(),
+                    extent.0,
+                    extent.1,
+                    plane_format,
+                )
+                .map_err(|e| e.to_string())?,
             );
         }
         let readback = self.luma_readback.as_mut().expect("created above");
@@ -3451,7 +3612,7 @@ impl ZeroCopyVideoSession {
             self.pipeline.gpu(),
             plane.width,
             plane.height,
-            vk::Format::R8G8_UNORM,
+            plane.format,
         )
         .and_then(|mut readback| readback.read(plane, out))
         .map_err(|e| e.to_string())
@@ -3483,7 +3644,7 @@ impl ZeroCopyVideoSession {
         self.reconfigure_with_codec(codec, stream_width, stream_height, fps_num, bitrate_bps)
     }
 
-    /// Reallocates the NV12 target ring & encoder context in place for a target codec.
+    /// Reallocates the NV12/P010 target ring & encoder context in place for a target codec.
     pub fn reconfigure_with_codec(
         &mut self,
         codec: crate::VaapiCodec,
@@ -3492,6 +3653,37 @@ impl ZeroCopyVideoSession {
         fps_num: u32,
         bitrate_bps: u32,
     ) -> Result<(), String> {
+        let format = if self.meta.pixel_format.supported_by_codec(codec) {
+            self.meta.pixel_format
+        } else {
+            PixelFormat::Nv12
+        };
+        self.reconfigure_with_codec_and_format(
+            codec,
+            format,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )
+    }
+
+    /// Reallocates the NV12/P010 target ring & encoder context in place for a
+    /// target codec and pixel format.
+    pub fn reconfigure_with_codec_and_format(
+        &mut self,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<(), String> {
+        if !pixel_format.supported_by_codec(codec) {
+            return Err(format!(
+                "pixel format {pixel_format:?} is not supported for {codec:?}"
+            ));
+        }
         if stream_width < 64
             || stream_height < 64
             || stream_width > 16_384
@@ -3512,6 +3704,7 @@ impl ZeroCopyVideoSession {
                 let (encoder, targets) = Self::build_nvenc_backend(
                     &gpu,
                     codec,
+                    pixel_format,
                     stream_width,
                     stream_height,
                     fps_num,
@@ -3520,6 +3713,7 @@ impl ZeroCopyVideoSession {
                 self.meta = SessionMeta {
                     backend_kind: EncodeBackendKind::Nvenc,
                     codec: encoder.codec(),
+                    pixel_format: encoder.pixel_format(),
                     extent: (encoder.width(), encoder.height()),
                     fps_num: encoder.fps_num(),
                     bitrate_bps: encoder.bitrate_bps(),
@@ -3538,6 +3732,7 @@ impl ZeroCopyVideoSession {
                 }
                 let prev = (
                     encoder.codec(),
+                    encoder.pixel_format(),
                     encoder.width(),
                     encoder.height(),
                     encoder.fps_num(),
@@ -3545,8 +3740,9 @@ impl ZeroCopyVideoSession {
                 );
                 targets.clear();
                 let reconf_result = encoder
-                    .reconfigure_with_codec(
+                    .reconfigure_with_codec_and_format(
                         codec,
+                        pixel_format,
                         stream_width,
                         stream_height,
                         fps_num,
@@ -3561,6 +3757,7 @@ impl ZeroCopyVideoSession {
                         self.meta = SessionMeta {
                             backend_kind: EncodeBackendKind::Vaapi,
                             codec: encoder.codec(),
+                            pixel_format: encoder.pixel_format(),
                             extent: (encoder.width(), encoder.height()),
                             fps_num: encoder.fps_num(),
                             bitrate_bps: encoder.bitrate_bps(),
@@ -3569,7 +3766,9 @@ impl ZeroCopyVideoSession {
                     }
                     Err(err) => {
                         let restore = encoder
-                            .reconfigure_with_codec(prev.0, prev.1, prev.2, prev.3, prev.4)
+                            .reconfigure_with_codec_and_format(
+                                prev.0, prev.1, prev.2, prev.3, prev.4, prev.5,
+                            )
                             .and_then(|()| {
                                 Self::import_vaapi_targets(&gpu, encoder).map_err(|e| e.to_string())
                             });
@@ -3589,11 +3788,12 @@ impl ZeroCopyVideoSession {
                 }
             }
             VideoEncodeBackend::Nvenc { encoder, .. } => {
-                if !encoder.supports_codec(codec) {
-                    return Err("requested codec is not supported by NVENC".into());
+                if !encoder.supports_codec_with_format(codec, pixel_format) {
+                    return Err("requested codec/format is not supported by NVENC".into());
                 }
                 let prev = (
                     encoder.codec(),
+                    encoder.pixel_format(),
                     encoder.width(),
                     encoder.height(),
                     encoder.fps_num(),
@@ -3611,6 +3811,7 @@ impl ZeroCopyVideoSession {
                 match Self::build_nvenc_backend(
                     &gpu,
                     codec,
+                    pixel_format,
                     stream_width,
                     stream_height,
                     fps_num,
@@ -3620,6 +3821,7 @@ impl ZeroCopyVideoSession {
                         self.meta = SessionMeta {
                             backend_kind: EncodeBackendKind::Nvenc,
                             codec: encoder.codec(),
+                            pixel_format: encoder.pixel_format(),
                             extent: (encoder.width(), encoder.height()),
                             fps_num: encoder.fps_num(),
                             bitrate_bps: encoder.bitrate_bps(),
@@ -3629,7 +3831,7 @@ impl ZeroCopyVideoSession {
                     }
                     Err(err) => {
                         match Self::build_nvenc_backend(
-                            &gpu, prev.0, prev.1, prev.2, prev.3, prev.4,
+                            &gpu, prev.0, prev.1, prev.2, prev.3, prev.4, prev.5,
                         ) {
                             Ok((encoder, targets)) => {
                                 self.backend = Some(VideoEncodeBackend::Nvenc { encoder, targets });

@@ -26,6 +26,7 @@ pub(crate) struct LumaReadback {
 }
 
 impl LumaReadback {
+    #[allow(dead_code)]
     pub(crate) fn new(gpu: &GpuDevice, width: u32, height: u32) -> Result<Self, GpuError> {
         Self::with_format(gpu, width, height, vk::Format::R8_UNORM)
     }
@@ -40,10 +41,11 @@ impl LumaReadback {
         if width == 0 || height == 0 {
             return Err(GpuError::Invalid("luma readback extent must be nonzero"));
         }
-        let texel = if format == vk::Format::R8G8_UNORM {
-            2
-        } else {
-            1
+        let texel = match format {
+            vk::Format::R8_UNORM => 1,
+            vk::Format::R8G8_UNORM | vk::Format::R16_UNORM => 2,
+            vk::Format::R16G16_UNORM => 4,
+            _ => return Err(GpuError::Invalid("unsupported luma readback format")),
         };
         let bytes = u64::from(width) * u64::from(height) * texel;
         let dev = &gpu.0.device;
@@ -105,6 +107,10 @@ impl LumaReadback {
 
     pub(crate) const fn extent(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    pub(crate) const fn format(&self) -> vk::Format {
+        self.format
     }
 
     /// Copies `plane` (an R8 image in `GENERAL` layout, last written by a
