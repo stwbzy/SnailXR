@@ -46,6 +46,7 @@ pub(crate) enum DesktopAnchorMode {
 }
 
 impl DesktopAnchorMode {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 3] = [Self::World, Self::Head, Self::Hand];
 
     pub(crate) const fn icon(self) -> Icon {

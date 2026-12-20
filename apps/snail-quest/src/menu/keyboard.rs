@@ -258,6 +258,7 @@ const fn modifier(width_units: f32, label: &'static str, code: u16, mask: u8) ->
 }
 
 /// Builds the active virtual keyboard layout (`false` = compact 5-row default, `true` = full F1–F12 + nav).
+#[cfg(test)]
 pub(crate) fn build_layout() -> Vec<KeySpec> {
     build_layout_for(false)
 }
@@ -874,6 +875,7 @@ impl KeyboardState {
         self.glass_blur = glass_blur;
     }
 
+    #[cfg(test)]
     pub(crate) fn mode(&self) -> KeyboardMode {
         self.mode
     }

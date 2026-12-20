@@ -365,6 +365,7 @@ impl TrackingUi {
     }
 
     /// Whether the countdown is running (the panel repaints each second).
+    #[cfg(test)]
     pub(crate) fn counting(&self) -> bool {
         self.countdown_until.is_some()
     }

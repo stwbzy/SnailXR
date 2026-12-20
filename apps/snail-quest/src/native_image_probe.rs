@@ -18,7 +18,7 @@ const KEY_HEIGHT: &CStr = c"height";
 /// decode latency with a depth of exactly 3).
 const MAX_IMAGES: i32 = 6;
 const _: () = assert!(MAX_IMAGES as usize >= crate::native_handoff::CAPACITY + 3);
-const _: () = assert!(MAX_IMAGES as usize + 1 <= ACCESS_UNIT_COUNT);
+const _: () = assert!((MAX_IMAGES as usize) < ACCESS_UNIT_COUNT);
 const TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_PAUSE: Duration = Duration::from_micros(100);
 

@@ -81,8 +81,10 @@ const ROOM_DIAMETER: f32 = 72.0;
 const ROOM_FILL_SPRING: SpringParams = SpringParams::new(2.30, 0.55);
 
 /// Center of Watch v2's integrated Monitor button on the watch plane (metres).
+#[cfg(test)]
 pub(crate) const MONITOR_CENTER: Point = Point::new(186.0 / WATCH_PX_PER_M, 0.0);
 /// Clip drop (RFC-0010 R8), to the left of Watch, only while clips are on.
+#[cfg(test)]
 pub(crate) const CLIP_CENTER: Point = Point::new((64.0 - 360.0) / WATCH_PX_PER_M, 0.0);
 const CLIP_RADIUS: f32 = 30.0 / WATCH_PX_PER_M;
 

@@ -41,8 +41,10 @@ while IFS=$'\t' read -r status first second; do
 done < <(git -c core.quotePath=false diff --name-status -M --diff-filter=AMR "$base" HEAD)
 
 if [ "${#failed[@]}" -gt 0 ]; then
+    echo "ficheros sin formatear (rustfmt --edition 2021):" >&2
     for file in "${failed[@]}"; do
-        echo "::error file=$file::sin formatear (rustfmt --edition 2021)"
+        echo "  $file" >&2
+        echo "::error file=$file::sin formatear (rustfmt --edition 2021): $file"
     done
     exit 1
 fi

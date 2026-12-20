@@ -127,6 +127,7 @@ impl ToastController {
     }
 
     /// Smooth fade-in / hold / fade-out opacity in `0.0..=1.0`.
+    #[cfg(test)]
     pub(crate) fn opacity(&self, now_s: f64) -> f32 {
         self.motion(now_s, false).map_or(0.0, |m| m.opacity)
     }

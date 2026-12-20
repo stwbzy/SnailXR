@@ -225,6 +225,7 @@ impl Brightness {
 
     /// Linear colour scale for the compositor, so each 5 % step looks
     /// about the same: `(percent / 100)^2.2`, exactly `1.0` at 100 %.
+    #[cfg(test)]
     pub(crate) fn color_scale(self) -> f32 {
         Self::scale_of(self.percent())
     }

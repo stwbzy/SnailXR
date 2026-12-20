@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Ejecuta en local lo mismo que el CI antes de subir, para llegar al push ya en
+# verde y no gastar minutos de Actions en fallos evitables.
+# Se activa con: bash tools/install_git_hooks.sh
+# Saltarlo una vez: SKIP_PREPUSH=1 git push   (o git push --no-verify)
+set -euo pipefail
+
+[ "${SKIP_PREPUSH:-0}" = "1" ] && exit 0
+cd "$(git rev-parse --show-toplevel)"
+
+base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD public/main 2>/dev/null || true)"
+[ -n "$base" ] || { echo "pre-push: sin origin/main ni public/main, no se comprueba"; exit 0; }
+files="$(git diff --name-only "$base" HEAD)"
+
+if ! grep -Eq '\.rs$' <<<"$files"; then
+    echo "pre-push: sin cambios en Rust, nada que comprobar"
+    exit 0
+fi
+
+echo "pre-push: formato (solo lo nuevo)"
+bash .github/scripts/fmt-ratchet.sh "$base"
+
+echo "pre-push: clippy del workspace"
+cargo clippy --workspace --all-targets --exclude openvr-abi-lab --locked -- -D warnings
+
+echo "pre-push: pruebas del host"
+bash .github/scripts/host-tests.sh
+
+if grep -q '^apps/snailxr-hub/' <<<"$files"; then
+    echo "pre-push: SnailXR Server"
+    (cd apps/snailxr-hub && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+fi
+echo "pre-push: todo en verde"

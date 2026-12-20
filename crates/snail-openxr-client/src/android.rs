@@ -2518,9 +2518,8 @@ where
         available.fb_passthrough,
         available.fb_triangle_mesh,
     );
-    let mut room_layer = room_layer::RoomLayer::new(
-        available.fb_passthrough && available.meta_environment_depth,
-    );
+    let mut room_layer =
+        room_layer::RoomLayer::new(available.fb_passthrough && available.meta_environment_depth);
     log::info!(
         "passthrough extension={} window={} room depth={}",
         available.fb_passthrough,
@@ -3463,11 +3462,8 @@ where
                     )
                 };
                 let held = action_probe.physical_controllers();
-                let mut grips = action_probe.locate_grips(
-                    &session,
-                    &local_space,
-                    frame.predicted_display_time,
-                );
+                let mut grips =
+                    action_probe.locate_grips(&session, &local_space, frame.predicted_display_time);
                 for (grip, held) in grips.iter_mut().zip(held) {
                     *grip = grip.filter(|_| held);
                 }
