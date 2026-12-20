@@ -61,15 +61,26 @@ fake() {
 }
 fake systemctl <<'EOF'
 echo "systemctl $*" >>"$FAKE_LOG"
+unit="${@: -1}"
 case "$*" in
     *is-active*)
         state=inactive
-        [ -e "$FAKE_STATE/active" ] && state=active
+        if [ -e "$FAKE_STATE/active.$unit" ] ||
+            { [ "$unit" = "snailxr.service" ] && [ -e "$FAKE_STATE/active" ]; }; then
+            state=active
+        fi
         case "$*" in *--quiet*) ;; *) echo "$state" ;; esac
         [ "$state" = active ]
         exit
         ;;
-    *is-enabled*) echo disabled; exit 1 ;;
+    *is-enabled*)
+        if [ -e "$FAKE_STATE/enabled.$unit" ]; then
+            echo enabled
+            exit 0
+        fi
+        echo disabled
+        exit 1
+        ;;
 esac
 exit 0
 EOF
@@ -132,7 +143,9 @@ echo "glibc ${FAKE_GLIBC:-2.99}"
 EOF
 fake ldd <<'EOF'
 if [ -n "${FAKE_LDD_MISSING:-}" ]; then
-    printf '\t%s => not found\n' "$FAKE_LDD_MISSING"
+    if [ -z "${FAKE_LDD_TARGET:-}" ] || [[ "$1" == *"$FAKE_LDD_TARGET" ]]; then
+        printf '\t%s => not found\n' "$FAKE_LDD_MISSING"
+    fi
 fi
 EOF
 fake pactl <<'EOF'
@@ -159,7 +172,8 @@ make_payload() { # DIR VERSION
         "$DIST/snailxr-capture.service" "$DIST/INSTALL.md" "$DIST/INSTALL.es.md" \
         "$DIST"/snailxr-server.{desktop,svg,png} "$dir/"
     cp "$DIST/lib/common.sh" "$dir/lib/"
-    for binary in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so; do
+    for binary in bin/snail-server bin/snail-capture bin/snail-standable-host \
+        bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
         printf '#!/bin/sh\necho "fake %s %s"\n' "${binary##*/}" "$2" >"$dir/$binary"
         chmod 755 "$dir/$binary"
     done
@@ -175,7 +189,7 @@ EOF
     chmod 755 "$dir/bin/snailxr-hub"
     : >"$dir/openvr/bin/version.txt"
     echo "$2" >"$dir/VERSION"
-    printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_vrclient=2.31\nnvenc=no\n' "$2" \
+    printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_hub=2.38\nglibc_standable_host=2.39\nglibc_spout_bridge=2.40\nglibc_vrclient=2.31\nnvenc=no\n' "$2" \
         >"$dir/release-info"
 }
 P1=$T/payload1/snailxr-0.1.0-alpha.1
@@ -566,6 +580,11 @@ check "nothing to do when reserved" install_p "$P1" --with-standable-ports
 check_not "no sudo when reserved" grep -q '^sudo' "$LOG"
 check "uninstall --yes" uninstall --yes
 check_not "ports file removed" test -e "$PORTS_CONF"
+# Deduplicates and merges overlapping / unsorted / duplicate port ranges cleanly.
+echo "39740-39741, 8080, 8080, 9000-9002" >"$ROOT/reserved_ports"
+check "dedup install with --yes" install_p "$P1" --with-standable-ports --yes
+check "deduplicated merged ranges" grep -qx 'net.ipv4.ip_local_reserved_ports = 8080,9000-9002,39740-39742' "$PORTS_CONF"
+check "uninstall dedup --yes" uninstall --yes
 
 scenario "Flatpak Steam"
 new_sandbox flatpak
@@ -644,6 +663,124 @@ check_not "missing getcap does not fail cap_sys_admin" grep -q 'lacks cap_sys_ad
 EXTRA=(PATH="$BOX/no-getcap" SNAILXR_SBIN_DIRS="$BOX/sbin-only")
 doctor
 check "getcap in sbin passes cap_sys_admin" grep -q 'has cap_sys_admin' "$BOX/doctor.out"
+EXTRA=()
+
+scenario "vrpathreg.sh without python3 or jq"
+new_sandbox vrpathreg
+NOPY_BIN=$BOX/nopy-bin
+mkdir -p "$NOPY_BIN"
+for tool in bash awk cat chmod cp dirname mkdir mktemp mv rm readlink realpath basename; do
+    src=$(command -v "$tool" 2>/dev/null || true)
+    [ -n "$src" ] && ln -sf "$src" "$NOPY_BIN/$tool"
+done
+vrp() {
+    env -i HOME="$H" PATH="$NOPY_BIN" TMPDIR="$BOX/tmp" LANG=C.UTF-8 \
+        "$DIST/vrpathreg.sh" "$@"
+}
+check_not "restricted PATH has no python3" env -i PATH="$NOPY_BIN" bash -c 'command -v python3'
+check_not "restricted PATH has no jq" env -i PATH="$NOPY_BIN" bash -c 'command -v jq'
+out=$(vrp show)
+check "show reports <none> on fresh system" test "$(printf '%s\n' "$out" | head -n 1)" = "Runtime path: <none>"
+check_not "show does not create vrpath file" test -e "$VRPATH"
+check "addruntime SteamVR" vrp addruntime /opt/SteamVR
+check "addruntime SnailXR with spaces" vrp addruntime "$H/my snailxr/openvr"
+check "vrpath is valid JSON" json_ok "$VRPATH"
+check "SnailXR first, SteamVR fallback" runtime_is "$VRPATH" "$H/my snailxr/openvr" /opt/SteamVR
+cp "$VRPATH" "$BOX/before-idem"
+check "addruntime with trailing slash is idempotent" vrp addruntime "$H/my snailxr/openvr/"
+check "idempotent addruntime did not alter file" cmp "$VRPATH" "$BOX/before-idem"
+check "setruntime replaces list" vrp setruntime /opt/ALVR/runtime
+check "only ALVR listed" runtime_is "$VRPATH" /opt/ALVR/runtime
+check "removeruntime empties list" vrp removeruntime /opt/ALVR/runtime
+check "runtime list empty" runtime_is "$VRPATH"
+DRV="$H/drivers/standable dir"
+mkdir -p "$DRV"
+printf '{\n   "name" : "standable"\n}\n' >"$DRV/driver.vrdrivermanifest"
+check "adddriver works without python3" vrp adddriver "$DRV"
+check "finddriver by manifest name" test "$(vrp finddriver standable)" = "$DRV"
+check "removedriver resets external_drivers to null" vrp removedriver "$DRV"
+check "external_drivers is null" json_key_is "$VRPATH" external_drivers null
+check_not "finddriver fails after removal" vrp finddriver standable
+# Symlinked openvrpaths.vrpath preserves symlink and edits target.
+mv "$VRPATH" "$BOX/real.vrpath"
+ln -s "$BOX/real.vrpath" "$VRPATH"
+check "addruntime follows symlink" vrp addruntime /opt/WiVRn
+check "symlink preserved" test -L "$VRPATH"
+check "symlink target updated" runtime_is "$BOX/real.vrpath" /opt/WiVRn
+# Corrupt JSON is rejected and untouched.
+printf '{broken json\n' >"$BOX/real.vrpath"
+cp "$BOX/real.vrpath" "$BOX/broken.orig"
+check_not "corrupt JSON rejected" vrp addruntime /opt/SnailXR
+check "corrupt JSON untouched" cmp "$BOX/real.vrpath" "$BOX/broken.orig"
+
+scenario "systemd service vs Hub autostart conflict"
+new_sandbox svc_conflict
+mkdir -p "$H/.config/autostart"
+cat >"$H/.config/autostart/snailxr-hub.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=SnailXR Server
+Exec=snailxr-hub
+EOF
+check "install --enable succeeds with warning" install_p "$P1" --enable
+check "install warns about port conflict" grep -q '39450-39452' "$BOX/install.out"
+check "install skips enabling snailxr.service" grep -q "skipping 'systemctl --user enable --now snailxr.service'" "$BOX/install.out"
+check_not "systemctl enable not invoked on conflict" grep -q 'enable --now snailxr.service' "$LOG"
+# Doctor detects conflict when both snailxr.service and Hub desktop autostart are active/enabled.
+: >"$BOX/state/enabled.snailxr.service"
+doctor
+check "doctor warns on service vs desktop conflict" grep -q 'conflict: snailxr.service and SnailXR Server autostart (snailxr-hub.desktop)' "$BOX/doctor.out"
+check "doctor mentions ports 39450-39452" grep -q '39450-39452' "$BOX/doctor.out"
+# Doctor detects dual Hub autostart (snailxr-hub.service + snailxr-hub.desktop).
+mkdir -p "$H/.config/systemd/user"
+: >"$H/.config/systemd/user/snailxr-hub.service"
+: >"$BOX/state/enabled.snailxr-hub.service"
+doctor
+check "doctor warns on dual Hub autostart" grep -q 'both snailxr-hub.service and snailxr-hub.desktop are enabled' "$BOX/doctor.out"
+# Hidden=true disables XDG desktop autostart so install --enable proceeds when hub service is also off.
+rm -f "$BOX/state/enabled.snailxr-hub.service" "$BOX/state/enabled.snailxr.service"
+printf 'Hidden=true\n' >>"$H/.config/autostart/snailxr-hub.desktop"
+: >"$LOG"
+check "install --enable proceeds when desktop autostart is Hidden" install_p "$P1" --enable
+check "systemctl enable runs without conflict" grep -q 'enable --now snailxr.service' "$LOG"
+
+scenario "competing VR runtimes detection (ALVR, WiVRn, Envision, SteamVR)"
+new_sandbox competing_vr
+for pair in "ALVR:/opt/alvr/runtime" "WiVRn:/usr/share/wivrn/openvr" "Envision:/opt/envision/runtime" "SteamVR:/opt/SteamVR"; do
+    rt_name=${pair%%:*}
+    rt_path=${pair#*:}
+    rm -rf "$DATA" "$H/.config/openvr"
+    steamvr_file "$VRPATH" "$rt_path"
+    check "install over $rt_name succeeds" install_p "$P1"
+    check "install notes competing $rt_name" grep -q "competing VR runtime $rt_name" "$BOX/install.out"
+    doctor
+    check "doctor notes $rt_name fallback" grep -q "competing VR runtime $rt_name is also listed as fallback" "$BOX/doctor.out"
+    # Simulate competing runtime reclaiming first spot.
+    steamvr_file "$VRPATH" "$rt_path"
+    doctor
+    check "doctor fails when $rt_name is active" grep -q "competing VR runtime $rt_name is active" "$BOX/doctor.out"
+done
+
+scenario "ldd and glibc checks for hub, standable-host, and spout-bridge"
+new_sandbox bin_checks
+for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge; do
+    EXTRA=(FAKE_LDD_TARGET="$bin" FAKE_LDD_MISSING="libmissing_test.so.1")
+    check_not "install rejects missing lib in $bin" install_p "$P1"
+    check "install names $bin on missing lib" grep -q "$bin cannot load: libmissing_test.so.1" "$BOX/install.out"
+done
+EXTRA=()
+check "install healthy payload for doctor bin checks" install_p "$P1"
+for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge; do
+    EXTRA=(FAKE_LDD_TARGET="$bin" FAKE_LDD_MISSING="libmissing_test.so.1")
+    doctor
+    check "doctor fails on missing lib in $bin" grep -q "$bin cannot load: libmissing_test.so.1" "$BOX/doctor.out"
+done
+# glibc checks for hub (2.38), standable_host (2.39), spout_bridge (2.40).
+EXTRA=(FAKE_GLIBC=2.37)
+doctor
+check "doctor flags hub glibc" grep -q 'hub needs glibc 2.38' "$BOX/doctor.out"
+check "doctor flags standable_host glibc" grep -q 'standable_host needs glibc 2.39' "$BOX/doctor.out"
+check "doctor flags spout_bridge glibc" grep -q 'spout_bridge needs glibc 2.40' "$BOX/doctor.out"
 EXTRA=()
 
 # --- real tarball -------------------------------------------------------------

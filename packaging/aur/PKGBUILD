@@ -15,8 +15,8 @@ pkgdesc="PCVR streaming from Linux to Meta Quest (prebuilt binaries)"
 arch=('x86_64')
 url="https://github.com/stwbzy/SnailXR"
 license=('MIT OR Apache-2.0')
-# python: required by openvr/bin/vrpathreg.sh (OpenVR driver registration helper).
-depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'python' 'libva' 'libpulse' 'vulkan-icd-loader')
+# openvr/bin/vrpathreg.sh uses pure bash + awk (no python or jq dependency).
+depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'libva' 'libpulse' 'vulkan-icd-loader')
 optdepends=(
     'intel-media-driver: VA-API encoding on Intel GPUs'
     'vulkan-driver: Vulkan driver of your GPU'

@@ -12,12 +12,22 @@ sudo ufw allow from 192.168.1.0/24 to any port 39452 proto udp
 # Installs snail-capture (sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef) owned by root and gives it
 # cap_sys_admin, which the kernel requires to read the monitor (DRM GETFB2).
 # snail-server itself never gets the capability.
+SETCAP=$(command -v setcap || true)
+if [ -z "$SETCAP" ]; then
+    for dir in ${SNAILXR_SBIN_DIRS-/usr/sbin /sbin}; do
+        [ -x "$dir/setcap" ] && SETCAP="$dir/setcap" && break
+    done
+fi
+if [ -z "$SETCAP" ]; then
+    echo "snailxr-admin: error [missing_setcap]: 'setcap' not found (install libcap / libcap2-bin) before installing snail-capture" >&2
+    exit 1
+fi
 mkdir -p '/home/ana/.local/share/snailxr/state'
 printf '%s\n' '/usr/local/libexec/snailxr' >'/home/ana/.local/share/snailxr/state'/root-capture  # for snailxr-uninstall
 sudo install -d -o root -g root -m 0755 '/usr/local/libexec/snailxr'
 sudo install -o root -g root -m 0755 '/home/ana/.local/share/snailxr/staging/snail-capture' '/usr/local/libexec/snailxr/snail-capture'
 printf '%s  %s\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef '/usr/local/libexec/snailxr/snail-capture' | sudo sha256sum -c -
-sudo setcap cap_sys_admin+ep '/usr/local/libexec/snailxr/snail-capture'
+sudo "$SETCAP" cap_sys_admin+ep '/usr/local/libexec/snailxr/snail-capture'
 
 # --- Mouse and keyboard from VR (/dev/uinput) ---
 # After this, ANY program of the logged-in user can inject keyboard and mouse input.

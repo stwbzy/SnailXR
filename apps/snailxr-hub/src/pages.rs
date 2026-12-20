@@ -6,6 +6,7 @@ use std::time::Instant;
 use snail_hub_core::preflight::Status;
 use snail_hub_core::scripts::{selection_for, Selection};
 use snail_hub_core::server_link::Frames;
+use snail_hub_core::usb::UsbState;
 use snail_ui::{Color, Language, Point, Rect};
 
 use crate::glyphs::Icon;
@@ -44,6 +45,8 @@ pub enum Action {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Prepare the USB cable and open SnailXR on the headset.
+    ConnectUsb,
     /// Put the line for the window manager's configuration on the clipboard.
     CopyAutostart(String),
     /// Prepare the administrator steps.
@@ -295,7 +298,36 @@ fn connection(
                 }
                 below = row.bottom();
             }
-            _ => {}
+            _ => {
+                let usb_ready = model.setup == Setup::Done
+                    && !face.fix
+                    && !model.leaving
+                    && !matches!(face.pose, Pose::Code(_))
+                    && model.daemon().is_some_and(|status| {
+                        status.headset.is_none()
+                            && status
+                                .usb
+                                .as_ref()
+                                .is_some_and(|usb| usb.state == UsbState::Ready)
+                    });
+                if usb_ready {
+                    let label = if model.usb_busy {
+                        t(l, "Connecting via USB cable…", "Conectando por cable USB…")
+                    } else {
+                        t(l, "Connect via USB cable", "Conectar por cable USB")
+                    };
+                    if kit.button(
+                        "usb-connect",
+                        wide(below + 12.0),
+                        label,
+                        Button::Go,
+                        !model.usb_busy,
+                    ) {
+                        actions.push(Action::ConnectUsb);
+                    }
+                    below += 12.0 + BUTTON;
+                }
+            }
         }
         below + 14.0
     })

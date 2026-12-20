@@ -67,14 +67,16 @@ check_installation() {
 
     local glibc needed key binary missing
     glibc=$(sx_host_glibc)
-    for key in glibc_server glibc_vrclient; do
+    for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient; do
         needed=$(sx_release_value "$CURRENT/release-info" "$key")
         if [ -n "$needed" ] && [ -n "$glibc" ] && ! sx_version_ge "$glibc" "$needed"; then
             fail "${key#glibc_} needs glibc $needed, this system has $glibc"
             fix "update your distribution or build SnailXR from source"
         fi
     done
-    for binary in bin/snail-server openvr/bin/linux64/vrclient.so; do
+    for binary in bin/snail-server bin/snail-capture bin/snailxr-hub \
+        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
+        [ -e "$CURRENT/$binary" ] || continue
         missing=$(sx_missing_libs "$CURRENT/$binary")
         if [ -n "$missing" ]; then
             fail "$binary cannot load: $(printf '%s' "$missing" | tr '\n' ' ')"
@@ -318,7 +320,7 @@ check_encoder() {
 
 # check_vrpath FILE LABEL
 check_vrpath() {
-    local file=$1 label=$2 listing first
+    local file=$1 label=$2 listing first active active_name line decoded other_name
     if [ ! -f "$file" ]; then
         fail "$label: $file does not exist, games cannot find SnailXR"
         fix "$INSTALLER --register-only"
@@ -332,9 +334,30 @@ check_vrpath() {
     first=$(printf '%s\n' "$listing" | head -n 1)
     if [ -n "$first" ] && sx_vr_same "$first" "$SX_RUNTIME_ENTRY"; then
         ok "$label: SnailXR is the OpenVR runtime"
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            decoded=$(sx_json_decode "$line")
+            if other_name=$(sx_vr_runtime_name "$decoded"); then
+                case "$other_name" in
+                    SnailXR | "SnailXR (development)") ;;
+                    *)
+                        note "$label: competing VR runtime $other_name is also listed as fallback ('$decoded'); starting it may reclaim OpenVR"
+                        ;;
+                esac
+            fi
+        done < <(printf '%s\n' "$listing" | tail -n +2)
+    elif [ -z "$first" ]; then
+        fail "$label: no OpenVR runtime is registered (runtime list is empty), not SnailXR"
+        fix "$INSTALLER --register-only"
     else
-        fail "$label: the OpenVR runtime is '$(sx_json_decode "$first")', not SnailXR"
-        fix "$INSTALLER --register-only   (SteamVR takes it back when it starts)"
+        active=$(sx_json_decode "$first")
+        if active_name=$(sx_vr_runtime_name "$active"); then
+            fail "$label: competing VR runtime $active_name is active ('$active'), not SnailXR"
+            fix "$INSTALLER --register-only   ($active_name reclaims OpenVR when it starts)"
+        else
+            fail "$label: the OpenVR runtime is '$active', not SnailXR"
+            fix "$INSTALLER --register-only   (SteamVR/ALVR/WiVRn/Envision reclaim it when started)"
+        fi
     fi
 }
 
@@ -1059,30 +1082,100 @@ check_audio() {
 
 check_service() {
     section "Service"
-    if [ ! -f "$SX_UNIT_DIR/snailxr.service" ] &&
-        ! { sx_have systemctl && systemctl --user cat snailxr.service >/dev/null 2>&1; }; then
-        note "no snailxr.service; start the server by hand: $CURRENT/bin/snail-server serve"
+    local has_srv=0 has_hub_unit=0 has_hub_desktop=0
+    local srv_active="" srv_enabled="" hub_active="" hub_enabled=""
+    local srv_on=0 hub_unit_on=0 hub_desktop_on=0
+    local -a hub_list=()
+
+    if [ -f "$SX_UNIT_DIR/snailxr.service" ] ||
+        { sx_have systemctl && systemctl --user cat snailxr.service >/dev/null 2>&1; }; then
+        has_srv=1
+    fi
+    if [ -f "$SX_UNIT_DIR/snailxr-hub.service" ] || [ -f "$SX_SYSCONF/systemd/user/snailxr-hub.service" ]; then
+        has_hub_unit=1
+    fi
+    if sx_hub_desktop_autostart_enabled; then
+        has_hub_desktop=1
+        hub_desktop_on=1
+        hub_list+=("snailxr-hub.desktop")
+    fi
+
+    if [ "$has_srv" -eq 0 ] && [ "$has_hub_unit" -eq 0 ] && [ "$has_hub_desktop" -eq 0 ]; then
+        note "no snailxr.service or Hub autostart; start the server via SnailXR Server or: $CURRENT/bin/snail-server serve"
         return
     fi
-    if ! sx_have systemctl; then
+
+    if sx_have systemctl; then
+        if [ "$has_srv" -eq 1 ]; then
+            srv_active=$(systemctl --user is-active snailxr.service 2>/dev/null || true)
+            srv_enabled=$(systemctl --user is-enabled snailxr.service 2>/dev/null || true)
+            if [ "$srv_active" = active ] || [ "$srv_enabled" = enabled ] || [ "$srv_enabled" = enabled-runtime ]; then
+                srv_on=1
+            fi
+        fi
+        if [ "$has_hub_unit" -eq 1 ]; then
+            hub_active=$(systemctl --user is-active snailxr-hub.service 2>/dev/null || true)
+            hub_enabled=$(systemctl --user is-enabled snailxr-hub.service 2>/dev/null || true)
+            if [ "$hub_active" = active ] || [ "$hub_enabled" = enabled ] || [ "$hub_enabled" = enabled-runtime ]; then
+                hub_unit_on=1
+                hub_list=("snailxr-hub.service" ${hub_list[@]+"${hub_list[@]}"})
+            fi
+        fi
+    elif [ "$has_srv" -eq 1 ] || [ "$has_hub_unit" -eq 1 ]; then
         warn "systemctl not found"
-        return
     fi
-    local active enabled
-    active=$(systemctl --user is-active snailxr.service 2>/dev/null)
-    enabled=$(systemctl --user is-enabled snailxr.service 2>/dev/null)
-    case "$active" in
-        active) ok "snailxr.service is running (enabled: ${enabled:-no})" ;;
-        failed)
-            fail "snailxr.service failed"
-            fix "journalctl --user -u snailxr -n 50"
-            ;;
-        *)
-            warn "snailxr.service is not running (state: ${active:-unknown})"
-            fix "systemctl --user start snailxr"
-            ;;
-    esac
-    note "pairing code and logs: journalctl --user -u snailxr -f"
+
+    if [ "$srv_on" -eq 1 ] && [ "${#hub_list[@]}" -gt 0 ]; then
+        local joined
+        joined=$(printf '%s\n' "${hub_list[@]}" | awk '{ out = (out == "" ? $0 : out ", " $0) } END { print out }')
+        warn "conflict: snailxr.service and SnailXR Server autostart ($joined) are both enabled/active and will fight over UDP/TCP ports 39450-39452"
+        fix "for the desktop app: systemctl --user disable --now snailxr.service   (or: $CURRENT/bin/snailxr-hub autostart fix-conflicts)"
+        fix "for headless service: $CURRENT/bin/snailxr-hub autostart disable"
+    fi
+    if [ "$hub_unit_on" -eq 1 ] && [ "$hub_desktop_on" -eq 1 ]; then
+        warn "both snailxr-hub.service and snailxr-hub.desktop are enabled; keep only one autostart method"
+        fix "$CURRENT/bin/snailxr-hub autostart enable"
+    fi
+
+    if [ "$has_srv" -eq 1 ] && sx_have systemctl; then
+        case "$srv_active" in
+            active) ok "snailxr.service is running (enabled: ${srv_enabled:-no})" ;;
+            failed)
+                fail "snailxr.service failed"
+                fix "journalctl --user -u snailxr -n 50"
+                ;;
+            *)
+                if [ "$hub_unit_on" -eq 1 ] || [ "$hub_desktop_on" -eq 1 ]; then
+                    note "snailxr.service is installed but inactive (SnailXR Server autostart is used instead)"
+                else
+                    warn "snailxr.service is not running (state: ${srv_active:-unknown})"
+                    fix "systemctl --user start snailxr"
+                fi
+                ;;
+        esac
+        note "pairing code and logs: journalctl --user -u snailxr -f"
+    fi
+
+    if [ "$has_hub_unit" -eq 1 ] && sx_have systemctl; then
+        case "$hub_active" in
+            active) ok "snailxr-hub.service is running (enabled: ${hub_enabled:-no})" ;;
+            failed)
+                fail "snailxr-hub.service failed"
+                fix "journalctl --user -u snailxr-hub -n 50"
+                ;;
+            *)
+                if [ "$hub_unit_on" -eq 1 ]; then
+                    note "snailxr-hub.service is enabled (state: ${hub_active:-inactive})"
+                else
+                    note "snailxr-hub.service is installed but not running (state: ${hub_active:-unknown})"
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "$has_hub_desktop" -eq 1 ]; then
+        ok "XDG autostart enabled: $SX_AUTOSTART_ENTRY"
+    fi
 }
 
 printf 'SnailXR doctor\n'

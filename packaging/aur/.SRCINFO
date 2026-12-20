@@ -10,7 +10,6 @@ pkgbase = snailxr-bin
 	depends = gcc-libs
 	depends = bash
 	depends = diffutils
-	depends = python
 	depends = libva
 	depends = libpulse
 	depends = vulkan-icd-loader

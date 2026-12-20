@@ -25,7 +25,7 @@ snailxr-hub-cli: SnailXR Server without a window
 USAGE:
   snailxr-hub-cli doctor                      check this PC (exit 1 when something blocks SnailXR)
   snailxr-hub-cli stage [--from FILE]         copy the capture helper to the staging directory
-  snailxr-hub-cli script [--firewall] [--capture] [--uinput] [--lan CIDR]
+  snailxr-hub-cli script [--firewall] [--capture] [--uinput] [--standable-ports] [--lan CIDR]
                                               print the administrator script and the line to run it
                                               (no piece flag: everything `doctor` says is missing)
   snailxr-hub-cli run [--no-capture] [--force] [--server-bin FILE] [--capture-bin FILE] [-- SERVER_ARGS...]
@@ -44,9 +44,9 @@ USAGE:
                                               the «SnailXR (VR view)» source in native OBS and/or the
                                               OBS Flatpak (no root; restart OBS afterwards)
 
-  snailxr-hub-cli usb                         a Quest on a USB cable: forward the server ports with
-                                              `adb reverse` and say what the cable negotiated (the
-                                              daemon does this by itself while the server runs)
+  snailxr-hub-cli usb [connect]               a Quest on a USB cable: forward the server ports with
+                                              `adb reverse` and say what the cable negotiated (`connect`
+                                              also opens SnailXR on the headset)
 
 The app never runs sudo: `script` only prints text for you to run.
 ";
@@ -78,13 +78,41 @@ fn finish(args: &[String], out: &mut dyn Write) -> Result<(), String> {
 }
 
 /// `usb`: prepares the cable once; exit code 1 unless the headset can use it.
-fn usb_command(system: &dyn System, out: &mut dyn Write) -> i32 {
-    let Some(info) = usb::check(system) else {
-        let _ = writeln!(out, "no Quest on a USB cable");
-        return 1;
-    };
-    let _ = writeln!(out, "{}", info.summary());
-    i32::from(info.state != usb::UsbState::Ready)
+fn usb_command(system: &dyn System, args: &[String], out: &mut dyn Write) -> Result<i32, String> {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => {
+            let Some(info) = usb::check(system) else {
+                let _ = writeln!(out, "no Quest on a USB cable");
+                return Ok(1);
+            };
+            let _ = writeln!(out, "{}", info.summary());
+            Ok(i32::from(info.state != usb::UsbState::Ready))
+        }
+        ["connect"] => match usb::connect(system) {
+            Ok(outcome) => {
+                let extra = if outcome.launched {
+                    " (SnailXR launched on the headset)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "{}{extra}", outcome.info.summary());
+                Ok(0)
+            }
+            Err(error) => {
+                let _ = writeln!(out, "{error}");
+                Ok(1)
+            }
+        },
+        _ => {
+            let _ = write!(out, "{USAGE}");
+            Err("unknown usb command".into())
+        }
+    }
 }
 
 /// `doctor`: prints the report; exit code 1 when any check fails.
@@ -368,6 +396,8 @@ pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write
                 firewall: take_flag(&mut args, "--firewall"),
                 capture: take_flag(&mut args, "--capture"),
                 uinput: take_flag(&mut args, "--uinput"),
+                standable_ports: take_flag(&mut args, "--standable-ports")
+                    || take_flag(&mut args, "--with-standable-ports"),
             };
             let lan = take_value(&mut args, "--lan")?
                 .map(|text| text.parse::<Ipv4Cidr>().map_err(|e| format!("--lan: {e}")))
@@ -380,10 +410,7 @@ pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write
             finish(&args, out)?;
             run(&paths, &options, Policy::default(), out)
         }
-        "usb" => {
-            finish(&args, out)?;
-            Ok(usb_command(&RealSystem, out))
-        }
+        "usb" => usb_command(&RealSystem, &args, out),
         "daemon" => daemon_command(&paths, std::mem::take(&mut args), out),
         "ctl" => ctl_command(&paths, &args, out),
         "autostart" => autostart_command(&RealSystem, &paths, &Env::from_process(), &args, out),

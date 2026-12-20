@@ -69,6 +69,7 @@ const ALL: Selection = Selection {
     firewall: true,
     capture: true,
     uinput: true,
+    standable_ports: false,
 };
 
 #[test]
@@ -128,6 +129,148 @@ fn uinput_only() {
         },
         Vec::new(),
     );
+}
+
+#[test]
+fn standable_ports_only_is_valid_bash_and_deduplicates_ports() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("hub-standable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin_dir = dir.join("bin");
+    let home = dir.join("home");
+    let etc = dir.join("etc");
+    let reserved = dir.join("reserved_ports");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(&reserved, "39742,8080,39740-39741,8080\n").unwrap();
+
+    // Fake sudo executes mkdir/tee/sysctl locally against temp dir.
+    let sudo = bin_dir.join("sudo");
+    std::fs::write(
+        &sudo,
+        "#!/usr/bin/env bash\n\
+         cmd=$1; shift\n\
+         case \"$cmd\" in\n\
+             mkdir) exec /usr/bin/mkdir \"$@\" ;;\n\
+             tee) exec /usr/bin/tee \"$@\" ;;\n\
+             */sysctl|sysctl) exit 0 ;;\n\
+             *) echo \"unexpected sudo $cmd\" >&2; exit 99 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sysctl = bin_dir.join("sysctl");
+    std::fs::write(&sysctl, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sysctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(home.to_string_lossy().into_owned()),
+        "SNAILXR_SYSCONF_DIR" => Some(etc.to_string_lossy().into_owned()),
+        "SNAILXR_RESERVED_PORTS_FILE" => Some(reserved.to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let script = build(
+        Selection {
+            standable_ports: true,
+            ..Selection::default()
+        },
+        &inputs(&paths, Vec::new()),
+    )
+    .unwrap();
+    bash_accepts(&script.text);
+
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(&script.text)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("SNAILXR_SBIN_DIRS", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let conf = std::fs::read_to_string(paths.standable_ports_conf()).unwrap();
+    assert!(
+        conf.contains("net.ipv4.ip_local_reserved_ports = 8080,39740-39742\n"),
+        "expected deduplicated merged range, got:\n{conf}"
+    );
+    assert!(paths.install_state().join("root-standable-ports").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn capture_script_checks_setcap_before_running_sudo_install() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("hub-nosetcap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin_dir = dir.join("bin");
+    let home = dir.join("home");
+    let prefix = dir.join("libexec/snailxr");
+    let sudo_called = dir.join("sudo-was-called");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Populate a PATH with standard utilities EXCEPT setcap, plus a trap sudo.
+    let sudo = bin_dir.join("sudo");
+    std::fs::write(
+        &sudo,
+        format!(
+            "#!/usr/bin/env bash\n: > '{}'\necho 'sudo must not be called' >&2\nexit 99\n",
+            sudo_called.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(home.to_string_lossy().into_owned()),
+        "SNAILXR_CAPTURE_PREFIX" => Some(prefix.to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let script = build(
+        Selection {
+            capture: true,
+            ..Selection::default()
+        },
+        &inputs(&paths, Vec::new()),
+    )
+    .unwrap();
+    bash_accepts(&script.text);
+
+    // Run with PATH containing ONLY bin_dir (no setcap anywhere) and empty sbin override.
+    let out = Command::new("/usr/bin/bash")
+        .arg("-c")
+        .arg(&script.text)
+        .env("PATH", bin_dir.display().to_string())
+        .env("SNAILXR_SBIN_DIRS", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must fail when setcap is missing");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing_setcap") && stderr.contains("setcap"),
+        "expected structured missing_setcap error, got: {stderr}"
+    );
+    assert!(
+        !sudo_called.exists(),
+        "sudo install must NEVER run before setcap is verified"
+    );
+    assert!(
+        !paths.install_state().join("root-capture").exists(),
+        "root-capture state must not be written before setcap is verified"
+    );
+    assert!(
+        !paths.capture_helper().exists(),
+        "capture helper must not be installed when setcap is missing"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -13,7 +13,9 @@ use snail_hub_core::CONTROL_PORT;
 use snail_ui::Language;
 
 use crate::model::{Link, Model, Page, Setup, Ssw};
-use crate::worker::{OBS_INSTALLED, OBS_REMOVED, REGISTERED, UPDATED, UPDATED_LATER};
+use crate::worker::{
+    OBS_INSTALLED, OBS_REMOVED, REGISTERED, UPDATED, UPDATED_LATER, USB_CONNECTED, USB_READY,
+};
 
 /// English or Spanish.
 pub fn t<'a>(language: Language, en: &'a str, es: &'a str) -> &'a str {
@@ -319,6 +321,14 @@ fn permits(l: Language, missing: Selection) -> Face {
         (
             missing.uinput,
             t(l, "to use the mouse from VR", "para usar el ratón desde VR"),
+        ),
+        (
+            missing.standable_ports,
+            t(
+                l,
+                "to reserve Standable FBE's ports",
+                "para reservar los puertos de Standable FBE",
+            ),
         ),
     ]
     .into_iter()
@@ -633,6 +643,81 @@ pub fn reason(language: Language, text: &str) -> String {
         )
         .to_owned();
     }
+    if text.contains("error [missing_setcap]") {
+        return t(
+            language,
+            "setcap is not installed (install libcap / libcap2-bin) before installing snail-capture",
+            "Falta setcap (instala libcap o libcap2-bin) antes de instalar snail-capture",
+        )
+        .to_owned();
+    }
+    if text.contains("error [missing_sysctl]") {
+        return t(
+            language,
+            "sysctl is not installed (install procps) before reserving Standable ports",
+            "Falta sysctl (instala procps) antes de reservar los puertos de Standable",
+        )
+        .to_owned();
+    }
+    match text {
+        USB_CONNECTED => {
+            return t(
+                language,
+                USB_CONNECTED,
+                "Cable USB listo. Abriendo SnailXR en el visor",
+            )
+            .to_owned();
+        }
+        USB_READY => {
+            return t(
+                language,
+                USB_READY,
+                "Cable USB listo. Abre SnailXR en el visor y elige Cable USB",
+            )
+            .to_owned();
+        }
+        "no Quest on a USB cable" => {
+            return t(
+                language,
+                "No Quest detected on a USB cable",
+                "No se ha detectado ningún Quest por cable USB",
+            )
+            .to_owned();
+        }
+        "adb is not installed (android-tools)" => {
+            return t(
+                language,
+                "adb is not installed (install android-tools)",
+                "Falta adb (instala android-tools)",
+            )
+            .to_owned();
+        }
+        "adb devices failed" => {
+            return t(
+                language,
+                "adb could not list USB devices",
+                "adb no pudo listar los dispositivos USB",
+            )
+            .to_owned();
+        }
+        "allow USB debugging inside the headset" => {
+            return t(
+                language,
+                "Allow USB debugging inside the headset",
+                "Permite la depuración USB dentro del visor",
+            )
+            .to_owned();
+        }
+        _ => {}
+    }
+    if text.starts_with("adb reverse ") && text.ends_with(" failed") {
+        return t(
+            language,
+            "Could not forward the server ports over USB (adb reverse failed)",
+            "No se pudieron reenviar los puertos del servidor por USB (falló adb reverse)",
+        )
+        .to_owned();
+    }
     if language == Language::English {
         return text.to_owned();
     }
@@ -646,6 +731,24 @@ pub fn reason(language: Language, text: &str) -> String {
         }
         OBS_REMOVED => return "Plugin de OBS quitado".to_owned(),
         "no clipboard available" => return "No se puede usar el portapapeles".to_owned(),
+        "Connect this PC to the headset's local network so the firewall rule knows which network to allow" => {
+            return "Conecta este PC a la red local del visor para que el cortafuegos sepa qué red permitir"
+                .to_owned();
+        }
+        "nothing selected" => return "No hay ningún paso seleccionado".to_owned(),
+        "this SnailXR build does not include the OBS plugin" => {
+            return "Esta versión de SnailXR no incluye el plugin de OBS".to_owned();
+        }
+        "the server closed the connection without an answer" => {
+            return "El servidor cerró la conexión sin responder".to_owned();
+        }
+        "not a setting" => return "Ajuste desconocido".to_owned(),
+        "SnailXR Server is already running (its daemon answers)" => {
+            return "SnailXR Server ya está en marcha".to_owned();
+        }
+        "the installer failed and did not say why" => {
+            return "El instalador falló sin indicar el motivo".to_owned();
+        }
         _ => {}
     }
     if let Some(what) = text.strip_suffix(UPDATED) {
@@ -657,9 +760,45 @@ pub fn reason(language: Language, text: &str) -> String {
     if text.contains("cannot load: libva") {
         return "Falta libva. Instálala y vuelve a intentarlo: «libva» en Arch y Fedora, «libva2 libva-drm2» en Debian y Ubuntu".to_owned();
     }
+    if let Some((_, rest)) = text.split_once("cannot load: ") {
+        let libs = rest.split(';').next().unwrap_or(rest).trim();
+        return format!("Faltan bibliotecas del sistema para ejecutar SnailXR ({libs})");
+    }
+    if text.contains("cannot detect glibc") {
+        return "No se detectó glibc (las distribuciones con musl no son compatibles)".to_owned();
+    }
+    if let Some((_, rest)) = text.split_once("needs glibc ") {
+        let needed = rest
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .next()
+            .filter(|v| !v.is_empty());
+        return match needed {
+            Some(ver) => {
+                format!("Este sistema es demasiado antiguo para SnailXR: necesita glibc {ver} o posterior")
+            }
+            None => "Este sistema es demasiado antiguo para SnailXR: necesita una versión más reciente de glibc"
+                .to_owned(),
+        };
+    }
     if text.contains("this build needs glibc") {
         return "Este sistema es demasiado antiguo para SnailXR: necesita glibc 2.31 o posterior"
             .to_owned();
+    }
+    if text.contains("conflict:") && text.contains("39450-39452") {
+        return "Conflicto de autoarranque: snailxr.service y SnailXR Server pelearían por los puertos 39450-39452"
+            .to_owned();
+    }
+    if text.starts_with("the capture helper is not staged yet") {
+        return "El asistente de captura aún no está preparado".to_owned();
+    }
+    if text.contains("OBS Studio is not installed") {
+        return "OBS Studio no está instalado".to_owned();
+    }
+    if text.contains("flatpak override ") {
+        return "No se pudo actualizar el permiso de Flatpak para OBS".to_owned();
+    }
+    if text.starts_with("settings: ") {
+        return "No se pudieron guardar los ajustes".to_owned();
     }
     let missing = text.contains("No such file") || text.contains("os error 2");
     if text.starts_with("cannot start ") && missing {
@@ -737,6 +876,7 @@ pub fn check(language: Language, check: &Check) -> (String, String) {
         "firewall" => ("Firewall", "Cortafuegos"),
         "uinput" => ("Mouse and keyboard from VR", "Ratón y teclado desde VR"),
         "capture" | "capture_probe" | "capture_version" => ("Desktop in VR", "Escritorio en VR"),
+        "standable_ports" => ("Standable FBE ports", "Puertos de Standable FBE"),
         "service" => ("System service", "Servicio del sistema"),
         other => (other, other),
     };
@@ -782,6 +922,10 @@ pub fn check(language: Language, check: &Check) -> (String, String) {
         ("capture_probe", true) => "Se puede leer el monitor.",
         ("capture_probe", false) => "Tiene permiso, pero no consigue leer el monitor.",
         ("capture_version", _) => "El programa de captura instalado es de otra versión.",
+        ("standable_ports", true) => "Los puertos 39741-39742 están reservados.",
+        ("standable_ports", false) => {
+            "Los puertos 39741-39742 no están reservados: otro programa puede ocuparlos antes que Standable."
+        }
         _ => "",
     };
     let message = match (language, check.id) {
@@ -996,6 +1140,58 @@ mod tests {
             "Falta un programa: /home/a/snail-server"
         );
         assert_eq!(reason(es, "Headset forgotten"), "Visor olvidado");
+        assert_eq!(
+            reason(
+                Language::English,
+                "snailxr-admin: error [missing_setcap]: 'setcap' not found"
+            ),
+            "setcap is not installed (install libcap / libcap2-bin) before installing snail-capture"
+        );
+        assert_eq!(
+            reason(
+                es,
+                "snailxr-admin: error [missing_setcap]: 'setcap' not found"
+            ),
+            "Falta setcap (instala libcap o libcap2-bin) antes de instalar snail-capture"
+        );
+        assert_eq!(
+            reason(
+                Language::English,
+                "snailxr-admin: error [missing_sysctl]: 'sysctl' not found"
+            ),
+            "sysctl is not installed (install procps) before reserving Standable ports"
+        );
+        assert_eq!(
+            reason(
+                es,
+                "snailxr-admin: error [missing_sysctl]: 'sysctl' not found"
+            ),
+            "Falta sysctl (instala procps) antes de reservar los puertos de Standable"
+        );
+        assert_eq!(
+            reason(es, USB_CONNECTED),
+            "Cable USB listo. Abriendo SnailXR en el visor"
+        );
+        assert_eq!(
+            reason(es, USB_READY),
+            "Cable USB listo. Abre SnailXR en el visor y elige Cable USB"
+        );
+        assert_eq!(
+            reason(es, "allow USB debugging inside the headset"),
+            "Permite la depuración USB dentro del visor"
+        );
+        assert_eq!(
+            reason(es, "adb reverse tcp:39451 failed"),
+            "No se pudieron reenviar los puertos del servidor por USB (falló adb reverse)"
+        );
+        assert_eq!(
+            reason(es, "hub needs glibc 2.43, this system has 2.35"),
+            "Este sistema es demasiado antiguo para SnailXR: necesita glibc 2.43 o posterior"
+        );
+        assert_eq!(
+            reason(es, "bin/snail-spout-bridge cannot load: libfoo.so.1"),
+            "Faltan bibliotecas del sistema para ejecutar SnailXR (libfoo.so.1)"
+        );
         assert_eq!(reason(es, "something new"), "something new");
         assert_eq!(reason(Language::English, "something new"), "something new");
         assert_eq!(sentence("something new"), "Something new.");

@@ -107,7 +107,7 @@ check_system() {
         sx_warn "cannot detect glibc (musl distributions are not supported)"
         failed=1
     else
-        for key in glibc_server glibc_capture glibc_hub glibc_vrclient; do
+        for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient; do
             needed=$(sx_release_value "$SOURCE_DIR/release-info" "$key")
             [ -n "$needed" ] || continue
             if ! sx_version_ge "$glibc" "$needed"; then
@@ -117,7 +117,9 @@ check_system() {
         done
     fi
 
-    for binary in bin/snail-server bin/snail-capture openvr/bin/linux64/vrclient.so; do
+    for binary in bin/snail-server bin/snail-capture bin/snailxr-hub \
+        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
+        [ -e "$SOURCE_DIR/$binary" ] || continue
         missing=$(sx_missing_libs "$SOURCE_DIR/$binary")
         if [ -n "$missing" ]; then
             sx_warn "$binary cannot load: $(printf '%s' "$missing" | tr '\n' ' ')"
@@ -288,15 +290,27 @@ reload_units() {
 }
 
 install_service() {
+    local hub_sources hub_list
     write_unit snailxr.service "$SX_DATA/current/bin/snail-server" || return 0
     reload_units
     sx_info "Installed the user unit snailxr.service"
+    hub_sources=$(sx_hub_autostart_sources || true)
+    hub_list=$(printf '%s\n' "$hub_sources" | awk 'NF { out = (out == "" ? $0 : out ", " $0) } END { print out }')
     if [ "$ENABLE" -eq 1 ]; then
-        if systemd_user enable --now snailxr.service; then
+        if [ -n "$hub_list" ]; then
+            sx_warn "conflict: SnailXR Server autostart ($hub_list) is already configured and would fight with snailxr.service over UDP/TCP ports 39450-39452"
+            sx_warn "skipping 'systemctl --user enable --now snailxr.service' so both are not enabled at once"
+            sx_info "  for headless snailxr.service: disable Hub autostart ($SX_DATA/current/bin/snailxr-hub autostart disable), then run: systemctl --user enable --now snailxr.service"
+            sx_info "  for desktop SnailXR Server: keep snailxr.service disabled"
+        elif systemd_user enable --now snailxr.service; then
             sx_info "Server enabled and started (logs: journalctl --user -u snailxr -f)"
         else
             sx_warn "could not enable snailxr.service"
         fi
+    elif [ -n "$hub_list" ] && { sx_systemd_unit_enabled snailxr.service || sx_systemd_unit_active snailxr.service; }; then
+        sx_warn "conflict: both snailxr.service and SnailXR Server autostart ($hub_list) are enabled/active and will fight over UDP/TCP ports 39450-39452"
+        sx_info "  for desktop SnailXR Server: systemctl --user disable --now snailxr.service   (or: $SX_DATA/current/bin/snailxr-hub autostart fix-conflicts)"
+        sx_info "  for headless snailxr.service: $SX_DATA/current/bin/snailxr-hub autostart disable"
     fi
     if systemd_user is-active --quiet snailxr.service 2>/dev/null; then
         sx_info "If the server was already running, restart it to use this version: systemctl --user restart snailxr"
@@ -487,9 +501,8 @@ install_standable_ports() {
         sx_warn "'sysctl' not found (it comes with procps); Standable ports not reserved"
         return 1
     fi
-    # The setting is one list for the whole system: keep what is already there.
-    reserved=$(cat "$SX_RESERVED_PORTS" 2>/dev/null || true)
-    reserved=${reserved:+$reserved,}$SX_STANDABLE_PORTS
+    # The setting is one list for the whole system: merge and deduplicate with what is already there.
+    reserved=$(sx_merge_port_ranges "$(cat "$SX_RESERVED_PORTS" 2>/dev/null || true)" "$SX_STANDABLE_PORTS")
     temporary=$(mktemp -d)
     cat >"$temporary/ports" <<EOF
 # $SX_MARKER: keeps Standable FBE's fixed ports out of the ephemeral range.

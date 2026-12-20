@@ -18,6 +18,7 @@ use snail_hub_core::preflight::{self, Report};
 use snail_hub_core::scripts::{self, Prepared, Selection};
 use snail_hub_core::server_link::Settings;
 use snail_hub_core::system::RealSystem;
+use snail_hub_core::usb;
 
 use crate::model::Setup;
 
@@ -66,6 +67,8 @@ pub enum Command {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Prepare the USB cable (forward ports via `adb reverse`) and open SnailXR on the headset.
+    ConnectUsb,
     /// Prepare the administrator steps that would fix what the checks found.
     PrepareScript,
     /// Stop everything, end the daemon and report [`Update::Gone`].
@@ -103,6 +106,8 @@ pub enum Update {
     Lost(String),
     /// Something the user did worked (`true`) or failed, in words.
     Notice(bool, String),
+    /// The 1-click USB connect attempt finished.
+    UsbConnectDone,
     /// The daemon ended (after [`Command::QuitDaemon`]).
     Gone,
 }
@@ -336,7 +341,7 @@ impl<W: Wake> Worker<W> {
         let script = (self.missing != Selection::default()).then(|| {
             match scripts::prepare(&RealSystem, &self.paths, self.missing, None) {
                 Err(err) if err.contains("local network is unknown") => {
-                    if self.missing.capture || self.missing.uinput {
+                    if self.missing.capture || self.missing.uinput || self.missing.standable_ports {
                         let without_fw = Selection {
                             firewall: false,
                             ..self.missing
@@ -415,6 +420,30 @@ impl<W: Wake> Worker<W> {
         self.notice(result.map(drop), "");
     }
 
+    fn connect_usb(&mut self) {
+        if !busy(&self.state) {
+            self.retire();
+            if let Err(error) = self.ensure(false).and_then(|()| self.client.start()) {
+                self.send(Update::UsbConnectDone);
+                self.notice(Err(error), "");
+                return;
+            }
+        }
+        let result = usb::connect(&RealSystem);
+        self.send(Update::UsbConnectDone);
+        match result {
+            Ok(outcome) => {
+                let ok = if outcome.launched {
+                    USB_CONNECTED
+                } else {
+                    USB_READY
+                };
+                self.notice(Ok(()), ok);
+            }
+            Err(error) => self.notice(Err(error), ""),
+        }
+    }
+
     /// Returns false when the thread must end.
     fn handle(&mut self, command: Command) -> bool {
         match command {
@@ -461,6 +490,7 @@ impl<W: Wake> Worker<W> {
             Command::Autostart(on) => self.autostart(Some(on)),
             Command::AutostartFix => self.autostart_fix(),
             Command::ObsPlugin(on) => self.obs_plugin(Some(on)),
+            Command::ConnectUsb => self.connect_usb(),
             Command::PrepareScript => self.prepare_script(),
             Command::QuitDaemon => {
                 let asked = self.client.quit();
@@ -490,6 +520,10 @@ pub const OBS_INSTALLED: &str =
 pub const OBS_REMOVED: &str = "OBS plugin removed";
 /// Said after [`Command::Register`].
 pub const REGISTERED: &str = "Steam games use SnailXR";
+/// Said after [`Command::ConnectUsb`] when SnailXR was opened on the headset.
+pub const USB_CONNECTED: &str = "USB cable ready. Opening SnailXR on the headset";
+/// Said after [`Command::ConnectUsb`] when ports are forwarded but the headset app was not launched.
+pub const USB_READY: &str = "USB cable ready. Open SnailXR on the headset and choose USB cable";
 
 /// The server is up or on its way somewhere.
 fn busy(state: &str) -> bool {

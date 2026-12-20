@@ -19,6 +19,8 @@ const META_VENDOR: &str = "2833";
 const USB_DEVICES: &str = "/sys/bus/usb/devices";
 /// Below this the link is USB 2.0 (480 Mbit/s raw).
 const USB3_MBPS: u32 = 5_000;
+/// Android component launched by the 1-click USB connect action.
+pub const QUEST_ACTIVITY: &str = "io.github.stwbzy.snailxr/.SnailActivity";
 
 /// What the cable is good for right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +192,51 @@ fn forward(system: &dyn System, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Result of the 1-click USB connect flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbConnectOutcome {
+    /// Confirmed USB device state (always [`UsbState::Ready`]).
+    pub info: UsbInfo,
+    /// Whether `adb shell am start` successfully opened SnailXR on the headset.
+    pub launched: bool,
+}
+
+/// Verifies the USB link, ensures `adb reverse` forwards the server ports, and launches
+/// SnailXR on the headset when installed.
+pub fn connect(system: &dyn System) -> Result<UsbConnectOutcome, String> {
+    let device = bus_devices(system)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no Quest on a USB cable".to_owned())?;
+    let listed = system
+        .run("adb", &["devices"])
+        .ok_or_else(|| "adb is not installed (android-tools)".to_owned())?;
+    if !listed.success {
+        return Err("adb devices failed".to_owned());
+    }
+    let devices = adb_devices(&listed.stdout);
+    let serial = devices
+        .iter()
+        .find(|(serial, state)| Some(serial) == device.serial.as_ref() && state == "device")
+        .map(|(serial, _)| serial.as_str())
+        .ok_or_else(|| "allow USB debugging inside the headset".to_owned())?;
+    forward(system, serial)?;
+    let launched = system
+        .run(
+            "adb",
+            &["-s", serial, "shell", "am", "start", "-n", QUEST_ACTIVITY],
+        )
+        .is_some_and(|out| out.success && !out.stdout.contains("Error:"));
+    Ok(UsbConnectOutcome {
+        info: UsbInfo {
+            state: UsbState::Ready,
+            model: device.model,
+            speed_mbps: device.speed_mbps,
+        },
+        launched,
+    })
+}
+
 /// Looks for a headset on the cable and forwards the ports. `None`: no headset plugged in.
 pub fn check(system: &dyn System) -> Option<UsbInfo> {
     let device = bus_devices(system).into_iter().next()?;
@@ -316,5 +363,60 @@ mod tests {
             let value = Value::parse(&info.to_json()).expect("json");
             assert_eq!(UsbInfo::from_json(&value), Some(info));
         }
+    }
+
+    #[test]
+    fn connect_forwards_ports_and_launches_when_available() {
+        let system = plugged("5000\n")
+            .command("adb devices", true, LISTED)
+            .command(
+                "adb -s 1WMHH000 reverse --list",
+                true,
+                "UsbFfs tcp:39451 tcp:39451\n",
+            )
+            .command("adb -s 1WMHH000 reverse tcp:39452 tcp:39452", true, "")
+            .command(
+                &format!("adb -s 1WMHH000 shell am start -n {QUEST_ACTIVITY}"),
+                true,
+                "Starting: Intent { cmp=io.github.stwbzy.snailxr/.SnailActivity }\n",
+            );
+        let outcome = connect(&system).expect("connected");
+        assert_eq!(outcome.info.state, UsbState::Ready);
+        assert!(outcome.launched);
+
+        // If `am start` reports an Android Error (e.g. APK not installed), ports stay forwarded.
+        let no_app = plugged("5000\n")
+            .command("adb devices", true, LISTED)
+            .command(
+                "adb -s 1WMHH000 reverse --list",
+                true,
+                "UsbFfs tcp:39451 tcp:39451\nUsbFfs tcp:39452 tcp:39452\n",
+            )
+            .command(
+                &format!("adb -s 1WMHH000 shell am start -n {QUEST_ACTIVITY}"),
+                true,
+                "Error type 3\nError: Activity class does not exist.\n",
+            );
+        let outcome = connect(&no_app).expect("still ready");
+        assert_eq!(outcome.info.state, UsbState::Ready);
+        assert!(!outcome.launched);
+
+        assert_eq!(
+            connect(&FakeSystem::new()).unwrap_err(),
+            "no Quest on a USB cable"
+        );
+        assert_eq!(
+            connect(&plugged("5000")).unwrap_err(),
+            "adb is not installed (android-tools)"
+        );
+        let unauth = plugged("5000").command(
+            "adb devices",
+            true,
+            "List of devices attached\n1WMHH000\tunauthorized\n",
+        );
+        assert_eq!(
+            connect(&unauth).unwrap_err(),
+            "allow USB debugging inside the headset"
+        );
     }
 }

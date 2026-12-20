@@ -716,6 +716,49 @@ fn an_older_obs_plugin_offers_an_update() {
     assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
 }
 
+#[test]
+fn usb_ready_offers_one_click_connect_button() {
+    use snail_hub_core::usb::{UsbInfo, UsbState};
+
+    let usb_ready = UsbInfo {
+        state: UsbState::Ready,
+        model: Some("Quest 3".into()),
+        speed_mbps: Some(5_000),
+    };
+    let mut waiting = samples::waiting();
+    waiting.usb = Some(usb_ready.clone());
+
+    for language in [Language::Spanish, Language::English] {
+        let mut desk = Desk::new(Page::Home, waiting.clone());
+        desk.model.language = language;
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "usb ready home");
+        assert_eq!(desk.click("usb-connect"), [Action::ConnectUsb]);
+
+        // While connecting, the button stays visible but disabled.
+        desk.model.usb_busy = true;
+        desk.look();
+        assert!(desk.click("usb-connect").is_empty());
+        desk.model.usb_busy = false;
+    }
+
+    // Hidden when USB is not ready (unauthorized, no adb, absent) or headset is already connected.
+    for state in [UsbState::Unauthorized, UsbState::NoAdb] {
+        let mut status = samples::waiting();
+        status.usb = Some(UsbInfo {
+            state,
+            model: Some("Quest 3".into()),
+            speed_mbps: Some(5_000),
+        });
+        let desk = Desk::new(Page::Home, status);
+        assert!(desk.stage.place("usb-connect").is_none());
+    }
+    let mut playing = samples::playing(70.0, 2.0);
+    playing.usb = Some(usb_ready);
+    let desk = Desk::new(Page::Home, playing);
+    assert!(desk.stage.place("usb-connect").is_none());
+}
+
 fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
     use crate::scene::Item;
     let mut seen: Vec<(String, Rect)> = Vec::new();
