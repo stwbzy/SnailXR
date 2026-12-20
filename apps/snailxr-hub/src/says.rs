@@ -45,6 +45,55 @@ pub fn ssw(language: Language, mode: Ssw) -> &'static str {
     t(language, en, es)
 }
 
+/// Disclosure button label for the per-stage performance breakdown.
+pub fn perf_toggle(language: Language, open: bool) -> &'static str {
+    if open {
+        t(language, "Hide details", "Ocultar detalles")
+    } else {
+        t(language, "Show details", "Ver detalles")
+    }
+}
+
+/// Heading for the segmented latency budget bar.
+pub fn perf_latency_title(language: Language) -> &'static str {
+    t(language, "Frame latency", "Latencia por fotograma")
+}
+
+/// Label for the live effective bitrate row.
+pub fn perf_bitrate_label(language: Language) -> &'static str {
+    t(language, "Live bitrate", "Bitrate real")
+}
+
+/// Label for the active resolution row.
+pub fn perf_resolution_label(language: Language) -> &'static str {
+    t(language, "Resolution", "Resolución")
+}
+
+/// Label for the dropped frames row.
+pub fn perf_dropped_label(language: Language) -> &'static str {
+    t(language, "Dropped frames", "Fotogramas perdidos")
+}
+
+/// Label for the headset battery row.
+pub fn perf_battery_label(language: Language) -> &'static str {
+    t(language, "Headset battery", "Batería del visor")
+}
+
+/// Formatted headset battery reading, or `-` when not yet reported.
+pub fn perf_battery_value(
+    language: Language,
+    percent: Option<u8>,
+    charging: Option<bool>,
+) -> String {
+    match (percent, charging) {
+        (Some(pct), Some(true)) => {
+            format!("{pct}% · {}", t(language, "charging", "cargando"))
+        }
+        (Some(pct), _) => format!("{pct}%"),
+        (None, _) => "-".to_owned(),
+    }
+}
+
 /// What the server is doing, for the picture of the headset and the icon in the tray.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pose {

@@ -1891,6 +1891,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 rep.encoded_frames.saturating_sub(rep.desktop_frames),
                 mailbox.ssw_telemetry().map(|t| t.synth_frames),
             );
+            frame_rates.observe_bytes(now, rep.encoded_bytes);
         }
         while let Ok(request) = cmd_rx.try_recv() {
             let command = request.command.clone();
@@ -2090,12 +2091,23 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 }
                 ControlCommand::StatusJson => {
                     let active = controller.active_config();
+                    let rep = frame_host.report();
+                    let stages = rep.e2e_latency.stage_latencies_ms();
+                    let dropped_frames = rep
+                        .dropped_admission_late
+                        .saturating_add(rep.stale_eye_pairs_dropped)
+                        .saturating_add(
+                            rep.link_feedback
+                                .map_or(0, |fb| u64::from(fb.dropped_frames)),
+                        )
+                        .saturating_add(rep.e2e_latency.presentation_late_drops.unwrap_or(0));
                     Ok(events.status_line(&snail_server::StreamStatus {
                         codec: codec_label(active.codec).to_owned(),
                         eye_width: active.eye_width,
                         eye_height: active.eye_height,
                         fps: active.fps_num(),
                         bitrate_mbps: f64::from(active.bitrate_bps) / 1_000_000.0,
+                        effective_bitrate_mbps: frame_rates.effective_bitrate_mbps(),
                         abr: abr.is_enabled(),
                         settings_revision: u64::from(applier.revision()),
                         game: frame_host.has_active_client(),
@@ -2103,6 +2115,14 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         ssw_fps: frame_rates.synth_fps(Instant::now()),
                         ssw_mode: mailbox.ssw_mode().name(),
                         ssw_active: mailbox.ssw_active(),
+                        render_ms: stages.render_ms,
+                        encode_ms: stages.encode_ms,
+                        network_rtt_ms: stages.network_rtt_ms,
+                        decode_ms: stages.decode_ms,
+                        total_ms: stages.total_ms,
+                        dropped_frames,
+                        battery_pct: rep.e2e_latency.headset_battery_percent,
+                        battery_charging: rep.e2e_latency.headset_battery_charging,
                     }))
                 }
                 ControlCommand::Status => {

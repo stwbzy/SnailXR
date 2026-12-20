@@ -187,6 +187,8 @@ pub struct Model {
     pub script_asked: bool,
     /// The script is open for reading.
     pub reading_script: bool,
+    /// The per-stage performance breakdown ("Show details" / "Ver detalles") is open.
+    pub show_perf_details: bool,
     /// The last result message.
     pub notice: Option<Notice>,
     /// The last thing copied, and when.
@@ -224,6 +226,7 @@ impl Model {
             script: None,
             script_asked: false,
             reading_script: false,
+            show_perf_details: false,
             notice: None,
             copied: None,
             leaving: false,
@@ -333,6 +336,25 @@ impl Model {
     /// The daemon's last status.
     pub fn daemon(&self) -> Option<&DaemonStatus> {
         self.status.as_ref().map(|(status, _)| status)
+    }
+
+    /// Live video and per-stage performance telemetry from the server, if running.
+    pub fn video(&self) -> Option<&snail_hub_core::server_link::VideoInfo> {
+        self.daemon().and_then(|status| status.video.as_ref())
+    }
+
+    /// Hardware video encoder label for telemetry (`NVENC` on NVIDIA, otherwise `VA-API`).
+    pub fn encoder_label(&self) -> &'static str {
+        let nvenc = self
+            .report
+            .as_ref()
+            .and_then(|r| r.get("encoder"))
+            .is_some_and(|c| c.message.to_ascii_lowercase().contains("nvenc"));
+        if nvenc {
+            "NVENC"
+        } else {
+            "VA-API"
+        }
     }
 
     /// No headset was ever paired: the user is still setting SnailXR up.

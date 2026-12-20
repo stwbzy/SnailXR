@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 23 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 24 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -137,7 +137,7 @@ top of negotiation (RFC-0006):
 | 0.23 | 0.5 (18r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
 
 `Nr` = after `N` retries against a pre-RFC-0006 exact-version `0.5` server.
-`version::tests::compatibility_matrix_v05_to_v23` checks all 361 pairs in this
+`version::tests::compatibility_matrix_v05_to_v24` checks all 400 pairs in this
 table. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
@@ -184,3 +184,8 @@ Meta body tracking (v0.23) needs a 0.23 session where both hellos carried
 setting 38 (`BODY_SOURCE`), hides settings 45–47, and codecs reject
 `BodyJoints`, `BodySkeleton`, `BodyRequest::ResetCalibration`,
 `TrackingStatus.source == 4`, and `TrackerHealth::Held` on older minors.
+
+Performance telemetry suffixes (v0.24) append 2 bytes to `ClientTelemetry`
+(headset battery percentage + charging flag) and 8 bytes to `HostTelemetry`
+(PC render/encode p50 in 0.1 ms + measured live bitrate in kbps). Older minors
+omit both suffixes and decode the fields as `None` / `false`.

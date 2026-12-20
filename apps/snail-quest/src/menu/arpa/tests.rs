@@ -244,6 +244,13 @@ fn sample(model: &mut MenuModel, t: f32) {
         latency_ms: Some((38.0 + wave * 2.0 + bump * 30.0, 52.0)),
         late_frames: if bump > 0.0 { 2 } else { 0 },
         round_trip_ms: Some(4.4 + wave * 0.6 + bump * 11.0),
+        render_ms: Some(4.2),
+        encode_ms: Some(2.6),
+        decode_ms: Some(3.8),
+        effective_bitrate_mbps: Some(61.4),
+        dropped_frames: if bump > 0.0 { 2 } else { 0 },
+        battery_pct: Some(84),
+        battery_charging: true,
     };
     let p50 = model.stats.latency_ms.map(|(p50, _)| p50);
     model.latency_history.push(p50);
@@ -1733,4 +1740,52 @@ fn takeover_pairing_hides_subtabs_and_fits_inside_window_without_overlap() {
     menu.model.pairing.view.stored = true;
     menu.settle();
     assert!(menu.panel.canvas().pixels().iter().any(|p| p[3] > 0));
+}
+
+#[test]
+fn pulse_rows_show_per_stage_latency_bitrate_drops_and_battery_in_both_languages() {
+    let mut model = session(1);
+    model.stats = StatsView {
+        resolution: Some((1_600, 1_792)),
+        codec: Some("HEVC"),
+        frames_per_second: Some(89.5),
+        latency_ms: Some((13.7, 16.0)),
+        late_frames: 1,
+        round_trip_ms: Some(3.1),
+        render_ms: Some(4.2),
+        encode_ms: Some(2.6),
+        decode_ms: Some(3.8),
+        effective_bitrate_mbps: Some(61.4),
+        dropped_frames: 2,
+        battery_pct: Some(84),
+        battery_charging: true,
+    };
+    let state = ArpaState::default();
+
+    for language in [Language::English, Language::Spanish] {
+        let lat = RowId::Latency.view(&model, &state, language);
+        assert!(lat.sub.contains("R 4.2"), "{}", lat.sub);
+        assert!(lat.sub.contains("E 2.6"), "{}", lat.sub);
+        assert!(lat.sub.contains("W 3.1"), "{}", lat.sub);
+        assert!(lat.sub.contains("D 3.8"), "{}", lat.sub);
+        assert!(lat.sub_warn, "13.7 ms exceeds 11.1 ms budget at 90 Hz");
+        assert!(lat.help.contains("13.7/11.1 ms"), "{}", lat.help);
+
+        let rtt = RowId::RoundTrip.view(&model, &state, language);
+        assert!(rtt.sub.contains("3.8 ms"), "{}", rtt.sub);
+
+        let late = RowId::Late.view(&model, &state, language);
+        assert!(late.sub.contains("2"), "{}", late.sub);
+        assert!(late.sub.contains("84%"), "{}", late.sub);
+        assert!(late.sub_warn);
+
+        let recv = RowId::Received.view(&model, &state, language);
+        let Control::Fact { value, .. } = recv.control else {
+            panic!("expected Control::Fact for Received");
+        };
+        assert!(value.contains("1600 × 1792"), "{value}");
+        assert!(value.contains("HEVC"), "{value}");
+        assert!(value.contains("61.4 Mbps"), "{value}");
+        assert!(recv.sub.contains("84%"), "{}", recv.sub);
+    }
 }

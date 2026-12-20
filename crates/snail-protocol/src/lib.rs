@@ -61,10 +61,10 @@ pub use messages::{
     PointerButton, PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult,
     SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady,
     StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback,
-    VideoNack, VideoPacket, VideoShardPacket, VrNotification, CHATBOX_FLAG_PLAY_SFX,
-    CHATBOX_FLAG_SEND_IMMEDIATELY, CHATBOX_FLAG_TYPING_OFF, CHATBOX_FLAG_TYPING_ON,
-    MAX_NACK_SHARDS, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA, MEDIA_FLAG_MUTED,
-    MEDIA_FLAG_PLAYING,
+    VideoNack, VideoPacket, VideoShardPacket, VrNotification, BATTERY_FLAG_CHARGING,
+    CHATBOX_FLAG_PLAY_SFX, CHATBOX_FLAG_SEND_IMMEDIATELY, CHATBOX_FLAG_TYPING_OFF,
+    CHATBOX_FLAG_TYPING_ON, MAX_NACK_SHARDS, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA,
+    MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
 };
 pub use meta_body::{
     BodyCalibration, BodyFidelity, BodyJoint, BodyJointsPacket, BodySkeleton, BodySkeletonJoint,
@@ -125,7 +125,7 @@ pub use wire::{
 pub use wire::{BODY_COMMAND_LEN, BODY_MINOR, BODY_STATUS_LEN};
 pub use wire::{
     BODY_JOINTS_HEADER_LEN, BODY_JOINTS_LEN, BODY_JOINT_WIRE_LEN, BODY_SKELETON_LEN,
-    META_BODY_MINOR,
+    META_BODY_MINOR, PERF_TELEMETRY_MINOR,
 };
 pub use wire::{
     BODY_PROPORTIONS_HEADER_LEN, FOVEATION_MINOR, HAND_JOINT_COUNT, HAND_STATE_WIRE_LEN,

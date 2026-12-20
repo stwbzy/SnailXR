@@ -260,12 +260,13 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.23} × server {0.5 exact, 0.6 … 0.23}:
+    /// Client {0.5 … 0.24} × server {0.5 exact, 0.6 … 0.24}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v23() {
+    fn compatibility_matrix_v05_to_v24() {
         assert_eq!(
-            PROTOCOL_MINOR, META_BODY_MINOR,
+            PROTOCOL_MINOR,
+            crate::wire::PERF_TELEMETRY_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -288,6 +289,7 @@ mod tests {
             Server::Negotiating(21),
             Server::Negotiating(22),
             Server::Negotiating(23),
+            Server::Negotiating(24),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -312,7 +314,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 361);
+        assert_eq!(pairs, 400);
     }
 
     #[test]

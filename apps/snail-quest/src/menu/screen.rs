@@ -3495,6 +3495,7 @@ mod tests {
             latency_ms: Some((38.0, 52.0)),
             late_frames: 3,
             round_trip_ms: Some(4.2),
+            ..StatsView::default()
         };
         for index in 0..snail_ui::LATENCY_WINDOW {
             let t = index as f32;
@@ -4958,6 +4959,7 @@ mod tests {
             latency_ms: Some((latency, 52.0)),
             late_frames: 0,
             round_trip_ms: Some(4.2),
+            ..StatsView::default()
         }
     }
 

@@ -401,7 +401,10 @@ pub struct TelemetryQuantiles {
     pub maximum_ns: i64,
 }
 
-/// Replaceable periodic headset-to-PC stage latency summary (`v0.5`).
+/// Bitmask constant for the `v0.24` headset battery flags byte in [`ClientTelemetry`].
+pub const BATTERY_FLAG_CHARGING: u8 = 1 << 0;
+
+/// Replaceable periodic headset-to-PC stage latency summary (`v0.5`; battery suffix in `v0.24`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientTelemetry {
     /// Telemetry-stream sequence number.
@@ -428,6 +431,10 @@ pub struct ClientTelemetry {
     pub source_mapped_to_present: TelemetryQuantiles,
     /// Headset `assembled_at - mapped(source_time)`.
     pub lan_source_to_receive: TelemetryQuantiles,
+    /// Headset battery percentage (`0..=100`), `None` when unknown or `< v0.24`.
+    pub battery_percent: Option<u8>,
+    /// Whether the headset battery is currently charging (`false` when unknown or `< v0.24`).
+    pub battery_charging: bool,
 }
 
 /// Request for the peer's current settings (`v0.7`, `SETTINGS_V1`).
@@ -902,6 +909,12 @@ pub struct HostTelemetry<'a> {
     pub media_artist: &'a str,
     /// Playing media player name (`0..=`[`crate::MAX_MEDIA_APP_BYTES`]).
     pub media_app: &'a str,
+    /// PC render + Vulkan compose p50 in tenths of ms (`0.1 ms`), `None` when unknown or `< v0.24`.
+    pub render_ms_tenths: Option<u16>,
+    /// PC hardware encoder p50 in tenths of ms (`0.1 ms`), `None` when unknown or `< v0.24`.
+    pub encode_ms_tenths: Option<u16>,
+    /// Measured live stream bitrate in kbps, `None` when unknown or `< v0.24`.
+    pub effective_bitrate_kbps: Option<u32>,
 }
 
 /// Action requested from the headset watch or keyboard (`v0.15`, `OVERLAY_EX_V1`).

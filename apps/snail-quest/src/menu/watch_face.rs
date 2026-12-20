@@ -91,6 +91,7 @@ pub(crate) enum WatchDashboardAction {
     ToggleSleep,
     ToggleMenu,
     TogglePerf,
+    TogglePerfPin,
     SetBrightness(u8),
     OpenInbox,
     CloseDashboard,
@@ -116,6 +117,21 @@ pub(crate) struct ClipBadge {
     pub saving: bool,
 }
 
+/// Live per-stage latency & stream telemetry for the watch performance card (P1-05).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WatchPerfSnapshot {
+    /// Active stream/display refresh rate in Hz (used for `1000 / Hz` frame budget).
+    pub refresh_hz: u16,
+    /// Network RTT in 0.1 ms.
+    pub wifi_rtt_ms_tenths: Option<u16>,
+    /// Headset decode + display conversion p50 in 0.1 ms.
+    pub decode_ms_tenths: Option<u16>,
+    /// Cumulative dropped/late frames.
+    pub dropped_frames: u32,
+    /// Active per-eye resolution `(width, height)`.
+    pub resolution: Option<(u16, u16)>,
+}
+
 /// What the face shows.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FaceContent {
@@ -136,8 +152,12 @@ pub(crate) struct FaceContent {
     pub keyboard_open: bool,
     pub settings_open: bool,
     pub perf_open: bool,
+    /// Whether the compact performance card stays pinned beneath the collapsed watch pill.
+    pub perf_pinned: bool,
     /// Quantized Telemetry drawer unfold progress (`0..=12`), 0 when settled closed.
     pub perf_progress: u8,
+    /// Live per-stage performance telemetry for the watch card.
+    pub perf: WatchPerfSnapshot,
     pub mic_enabled: Option<bool>,
     pub sleep_active: bool,
     pub host_name: Option<String>,
@@ -174,6 +194,13 @@ impl FaceContent {
                 && self.mic_enabled == other.mic_enabled
                 && self.host_name == other.host_name
                 && self.latency_ms == other.latency_ms
+                && self.perf_pinned == other.perf_pinned
+                && (!self.perf_pinned
+                    || (self.perf == other.perf
+                        && self.telemetry.render_ms_tenths == other.telemetry.render_ms_tenths
+                        && self.telemetry.encode_ms_tenths == other.telemetry.encode_ms_tenths
+                        && self.telemetry.effective_bitrate_kbps
+                            == other.telemetry.effective_bitrate_kbps))
                 && self.hovered_watch_drop == other.hovered_watch_drop
                 && self.pressed_watch_drop == other.pressed_watch_drop
                 && self.telemetry.has_media() == other.telemetry.has_media()
@@ -189,7 +216,9 @@ impl FaceContent {
                 && self.keyboard_open == other.keyboard_open
                 && self.settings_open == other.settings_open
                 && self.perf_open == other.perf_open
+                && self.perf_pinned == other.perf_pinned
                 && self.perf_progress == other.perf_progress
+                && self.perf == other.perf
                 && self.mic_enabled == other.mic_enabled
                 && self.sleep_active == other.sleep_active
                 && self.host_name == other.host_name
@@ -239,7 +268,9 @@ impl FaceContent {
             keyboard_open: false,
             settings_open: false,
             perf_open: false,
+            perf_pinned: false,
             perf_progress: 0,
+            perf: WatchPerfSnapshot::default(),
             mic_enabled: None,
             sleep_active: false,
             host_name: None,
@@ -1369,7 +1400,8 @@ fn paint_dashboard(
             | WatchDashboardAction::RoomBubble
             | WatchDashboardAction::ToggleMic
             | WatchDashboardAction::ToggleSleep
-            | WatchDashboardAction::TogglePerf => {}
+            | WatchDashboardAction::TogglePerf
+            | WatchDashboardAction::TogglePerfPin => {}
         }
     }
 }
@@ -1590,7 +1622,9 @@ struct Style {
     keyboard_open: bool,
     settings_open: bool,
     perf_open: bool,
+    perf_pinned: bool,
     perf_progress: u8,
+    perf: WatchPerfSnapshot,
     mic_enabled: Option<bool>,
     sleep_active: bool,
     host_name: Option<String>,
@@ -1612,6 +1646,7 @@ struct Style {
 
 struct State {
     atlas: Option<WatchAtlas>,
+    latest_battery: Option<HeadsetBattery>,
     style: Style,
     shutdown: bool,
 }
@@ -1644,6 +1679,7 @@ impl WatchFaceThread {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 atlas: None,
+                latest_battery: None,
                 style: Style {
                     appearance,
                     clock,
@@ -1657,7 +1693,9 @@ impl WatchFaceThread {
                     keyboard_open: false,
                     settings_open: false,
                     perf_open: false,
+                    perf_pinned: false,
                     perf_progress: 0,
+                    perf: WatchPerfSnapshot::default(),
                     mic_enabled: None,
                     sleep_active: false,
                     host_name: None,
@@ -1809,6 +1847,23 @@ impl WatchFaceThread {
         }
     }
 
+    /// Updates the watch performance card pin state and per-stage latency snapshot.
+    pub(crate) fn set_perf(&self, perf_pinned: bool, perf: WatchPerfSnapshot) {
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return;
+        };
+        if state.style.perf_pinned != perf_pinned || state.style.perf != perf {
+            state.style.perf_pinned = perf_pinned;
+            state.style.perf = perf;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Most recent headset battery reading polled by the watch thread, if available.
+    pub(crate) fn latest_battery(&self) -> Option<HeadsetBattery> {
+        self.shared.state.try_lock().ok()?.latest_battery
+    }
+
     /// Shows (or hides) the «Clip» drop. Never waits: a busy painter gets
     /// the change on the next frame.
     pub(crate) fn set_clip(&self, clip: Option<ClipBadge>) {
@@ -1884,6 +1939,7 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
                 );
             }
             battery = read;
+            lock(shared).latest_battery = battery;
             next_battery = Instant::now() + BATTERY_POLL;
         }
         let time = LocalTime::now();
@@ -1903,7 +1959,9 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             keyboard_open: style.keyboard_open,
             settings_open: style.settings_open,
             perf_open: style.perf_open,
+            perf_pinned: style.perf_pinned,
             perf_progress: style.perf_progress,
+            perf: style.perf,
             mic_enabled: style.mic_enabled,
             sleep_active: style.sleep_active,
             host_name: style.host_name.clone(),
@@ -2264,6 +2322,7 @@ mod tests {
             media_title: "Resonance".to_owned(),
             media_artist: "HOME".to_owned(),
             media_volume_pct: 75,
+            ..HostTelemetryState::default()
         };
         let inbox_items: Vec<VrNotificationItem> = (1..=6)
             .map(|id| VrNotificationItem {

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use snail_hub_core::preflight::Status;
 use snail_hub_core::scripts::{selection_for, Selection};
-use snail_hub_core::server_link::Frames;
+use snail_hub_core::server_link::{Frames, VideoInfo};
 use snail_ui::{Color, Language, Point, Rect};
 
 use crate::glyphs::Icon;
@@ -385,14 +385,222 @@ fn fluency(
             set(model, "ssw_mode", Ssw::ALL[i].key(), actions);
         }
         y = place.bottom() + 12.0;
-        match &face.pose {
-            Pose::Playing(frames) => second(kit, l, *frames, inside.from(y + 2.0)) + 14.0,
+        y = match &face.pose {
+            Pose::Playing(frames) => second(kit, l, *frames, inside.from(y + 2.0)),
             _ => {
                 let why = says::why(l, model.setting("ssw_mode"), model.hz());
-                y + kit.words(inside.from(y - 2.0), 0.0, &why, SMALL, kit.inks.dim) + 12.0
+                y + kit.words(inside.from(y - 2.0), 0.0, &why, SMALL, kit.inks.dim)
             }
+        };
+        if let Some(video) = model.video().cloned() {
+            y += 10.0;
+            kit.hair(inside.x, y, inside.w);
+            y += 6.0;
+            let budget = video.frame_budget_ms();
+            let summary = match (video.stage_total_ms(), budget > 0.0) {
+                (Some(total), true) => format!("{total:.1} / {budget:.1} ms"),
+                (Some(total), false) => format!("{total:.1} ms"),
+                (None, _) => String::new(),
+            };
+            let toggle = Rect::new(inside.x, y, inside.w, 30.0);
+            if kit.disclosure(
+                "perf-details",
+                toggle,
+                says::perf_toggle(l, model.show_perf_details),
+                &summary,
+                model.show_perf_details,
+            ) {
+                model.show_perf_details = !model.show_perf_details;
+            }
+            y = toggle.bottom();
+            if model.show_perf_details {
+                y = perf_details(kit, l, &video, model.encoder_label(), inside.from(y + 8.0));
+            }
+            y + 10.0
+        } else {
+            y + 14.0
         }
     })
+}
+
+/// Virtual-Desktop-style per-stage latency budget bar and live stream vitals.
+fn perf_details(
+    kit: &mut Kit<'_>,
+    l: Language,
+    video: &VideoInfo,
+    encoder: &'static str,
+    at: Rect,
+) -> f32 {
+    let i = kit.inks;
+    let budget = video.frame_budget_ms();
+    let total = video.stage_total_ms();
+
+    // Header: title on left, total vs 1000/Hz budget on right.
+    let head_row = Rect::new(at.x, at.y, at.w, SMALL.line);
+    let total_text = match (total, budget > 0.0) {
+        (Some(t), true) => format!("{t:.1} / {budget:.1} ms"),
+        (Some(t), false) => format!("{t:.1} ms"),
+        (None, true) => format!("- / {budget:.1} ms"),
+        (None, false) => "-".to_owned(),
+    };
+    let total_color = match (total, budget > 0.0) {
+        (Some(t), true) if t > budget => i.warn,
+        (Some(_), true) => i.good,
+        _ => i.dim,
+    };
+    let val_w = kit.width(&total_text, SMALL.bold().tabular()) + 6.0;
+    kit.line(
+        Rect::new(at.x, at.y, (at.w - val_w).max(0.0), SMALL.line),
+        0.0,
+        says::perf_latency_title(l),
+        SMALL.bold(),
+        i.ink,
+    );
+    kit.line(
+        Rect::new(at.right() - val_w, at.y, val_w, SMALL.line),
+        1.0,
+        &total_text,
+        SMALL.bold().tabular(),
+        total_color,
+    );
+
+    // Segmented latency budget bar (Vulkan / VA-API|NVENC / Wi-Fi / Quest vs 1000/Hz).
+    let bar = Rect::new(at.x, head_row.bottom() + 8.0, at.w, 10.0);
+    kit.plate(bar, 5.0, Finish::Fill(i.track), 1.0);
+    let stages = [
+        ("Vulkan", video.render_ms, i.blue),
+        (encoder, video.encode_ms, i.good),
+        ("Wi-Fi", video.network_rtt_ms, i.orange),
+        ("Quest", video.decode_ms, i.dim),
+    ];
+    let stage_sum: f64 = stages.iter().filter_map(|&(_, ms, _)| ms).sum();
+    let scale = (budget.max(1.0) * 1.25).max(stage_sum * 1.05).max(16.0);
+    let mut cursor = bar.x;
+    for (_, ms, color) in stages {
+        let Some(ms) = ms.filter(|&v| v > 0.05) else {
+            continue;
+        };
+        let remaining = (bar.right() - cursor).max(0.0);
+        if remaining <= 1.0 {
+            break;
+        }
+        let seg_w = (((ms / scale) as f32) * bar.w).min(remaining).max(2.0);
+        let seg = Rect::new(cursor, bar.y, (seg_w - 1.5).max(1.5), bar.h);
+        kit.plate(seg, 3.5, Finish::Fill(color), 1.0);
+        cursor += seg_w;
+    }
+    if budget > 0.0 {
+        let mark_x = (bar.x + ((budget / scale).min(1.0) as f32) * bar.w - 0.75)
+            .clamp(bar.x, bar.right() - 1.5);
+        kit.plate(
+            Rect::new(mark_x, bar.y - 2.0, 1.5, bar.h + 4.0),
+            0.75,
+            Finish::Fill(i.ink.with_alpha(190)),
+            1.0,
+        );
+    }
+
+    // 4-stage wrapping legend with tabular millisecond values.
+    let mut x = at.x;
+    let mut line = bar.bottom() + 9.0;
+    for (name, ms, color) in stages {
+        let val = ms.map_or_else(|| "-".to_owned(), |v| format!("{v:.1} ms"));
+        let name_w = kit.width(name, SMALL);
+        let val_w = kit.width(&val, SMALL.bold().tabular());
+        let item_w = 8.0 + name_w + 5.0 + val_w;
+        if x > at.x && x + item_w > at.right() + 1.0 {
+            x = at.x;
+            line += SMALL.line + 2.0;
+        }
+        kit.plate(
+            Rect::new(x, line + 3.0, 3.0, 12.0),
+            1.5,
+            Finish::Fill(color),
+            1.0,
+        );
+        kit.line(
+            Rect::new(x + 8.0, line, name_w + 2.0, SMALL.line),
+            0.0,
+            name,
+            SMALL,
+            i.dim,
+        );
+        kit.line(
+            Rect::new(x + 8.0 + name_w + 5.0, line, val_w + 2.0, SMALL.line),
+            0.0,
+            &val,
+            SMALL.bold().tabular(),
+            i.ink,
+        );
+        x += item_w + 12.0;
+    }
+    let mut y = line + SMALL.line + 10.0;
+    kit.hair(at.x, y, at.w);
+    y += 8.0;
+
+    // Live vitals rows (bitrate, resolution, dropped frames, headset battery).
+    let bitrate_val = match video.effective_bitrate_mbps {
+        Some(eff) if video.bitrate_mbps > 0.0 => {
+            format!("{eff:.1} / {:.0} Mbps", video.bitrate_mbps)
+        }
+        Some(eff) => format!("{eff:.1} Mbps"),
+        None if video.bitrate_mbps > 0.0 => format!("{:.0} Mbps", video.bitrate_mbps),
+        None => "-".to_owned(),
+    };
+    let codec = match video.codec.as_str() {
+        "hevc" => "HEVC",
+        "avc" => "H.264",
+        "av1" => "AV1",
+        other => other,
+    };
+    let res_val = match (video.resolution(), video.hz > 0, !codec.is_empty()) {
+        (Some((w, h)), true, true) => format!("{w} × {h} · {} Hz · {codec}", video.hz),
+        (Some((w, h)), true, false) => format!("{w} × {h} · {} Hz", video.hz),
+        (Some((w, h)), false, _) => format!("{w} × {h}"),
+        (None, true, true) => format!("{} Hz · {codec}", video.hz),
+        (None, true, false) => format!("{} Hz", video.hz),
+        (None, false, _) => "-".to_owned(),
+    };
+    let drop_val = video.dropped_frames.to_string();
+    let drop_color = if video.dropped_frames > 0 {
+        i.warn
+    } else {
+        i.ink
+    };
+    let bat_val = says::perf_battery_value(l, video.battery_pct, video.battery_charging);
+    let bat_color =
+        if video.battery_pct.is_some_and(|p| p <= 20) && video.battery_charging != Some(true) {
+            i.warn
+        } else if video.battery_pct.is_some() {
+            i.ink
+        } else {
+            i.dim
+        };
+
+    for (label, value, color) in [
+        (says::perf_bitrate_label(l), bitrate_val, i.ink),
+        (says::perf_resolution_label(l), res_val, i.ink),
+        (says::perf_dropped_label(l), drop_val, drop_color),
+        (says::perf_battery_label(l), bat_val, bat_color),
+    ] {
+        let vw = kit.width(&value, SMALL.bold().tabular()) + 6.0;
+        kit.line(
+            Rect::new(at.x, y, (at.w - vw).max(0.0), SMALL.line),
+            0.0,
+            label,
+            SMALL,
+            i.dim,
+        );
+        kit.line(
+            Rect::new(at.right() - vw, y, vw, SMALL.line),
+            1.0,
+            &value,
+            SMALL.bold().tabular(),
+            color,
+        );
+        y += SMALL.line + 4.0;
+    }
+    y
 }
 
 /// Who made the frame `i` of a second.

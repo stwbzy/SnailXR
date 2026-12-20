@@ -126,6 +126,23 @@ pub struct E2eLatencyHooks {
     remote_rtt_ns: Option<u64>,
     remote_clock_uncertainty_ns: Option<u64>,
     remote_presentation_late_drops: Option<u64>,
+    remote_battery_percent: Option<u8>,
+    remote_battery_charging: Option<bool>,
+}
+
+/// Four-stage per-frame latency breakdown in milliseconds (`Render / Encode / Network / Decode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageLatenciesMs {
+    /// PC render work + Vulkan compose p50 in ms.
+    pub render_ms: Option<f32>,
+    /// PC hardware encoder (VA-API/NVENC) p50 in ms.
+    pub encode_ms: Option<f32>,
+    /// Network round-trip latency in ms (fallback: one-way LAN).
+    pub network_rtt_ms: Option<f32>,
+    /// Headset decode + Vulkan AHB blit p50 in ms.
+    pub decode_ms: Option<f32>,
+    /// Combined stage latency total in ms (sum of present stages, fallback: pose age).
+    pub total_ms: Option<f32>,
 }
 
 /// Snapshot of all PCVR latency windows.
@@ -146,9 +163,61 @@ pub struct E2eLatencySnapshot {
     pub rtt_ns: Option<u64>,
     pub clock_uncertainty_ns: Option<u64>,
     pub presentation_late_drops: Option<u64>,
+    pub headset_battery_percent: Option<u8>,
+    pub headset_battery_charging: Option<bool>,
 }
 
 impl E2eLatencySnapshot {
+    /// Computes the Virtual-Desktop-style four-stage latency breakdown in milliseconds.
+    pub fn stage_latencies_ms(&self) -> StageLatenciesMs {
+        let p50_ms = |s: LatencySummary| (s.p50_ns.max(0) as f64 / 1_000_000.0) as f32;
+        let render_ms = match (self.vrclient_render_work, self.gpu_vk_compose) {
+            (Some(game), Some(vk)) => {
+                Some(((game.p50_ns.max(0) + vk.p50_ns.max(0)) as f64 / 1_000_000.0) as f32)
+            }
+            (Some(game), None) => Some(p50_ms(game)),
+            (None, Some(vk)) => Some(p50_ms(vk)),
+            (None, None) => None,
+        };
+        let encode_ms = self.vaapi_encode.or(self.capture_encode).map(p50_ms);
+        let network_rtt_ms = self
+            .rtt_ns
+            .filter(|&ns| ns > 0)
+            .map(|ns| (ns as f64 / 1_000_000.0) as f32)
+            .or_else(|| self.lan_source_to_receive.map(p50_ms));
+        let decode_ms = match (self.quest_decode, self.quest_ahb_convert) {
+            (Some(dec), Some(ahb)) => {
+                Some(((dec.p50_ns.max(0) + ahb.p50_ns.max(0)) as f64 / 1_000_000.0) as f32)
+            }
+            (Some(dec), None) => Some(p50_ms(dec)),
+            (None, Some(ahb)) => Some(p50_ms(ahb)),
+            (None, None) => None,
+        };
+        let any_stage = render_ms.is_some()
+            || encode_ms.is_some()
+            || network_rtt_ms.is_some()
+            || decode_ms.is_some();
+        let total_ms = if any_stage {
+            Some(
+                render_ms.unwrap_or(0.0)
+                    + encode_ms.unwrap_or(0.0)
+                    + network_rtt_ms.unwrap_or(0.0)
+                    + decode_ms.unwrap_or(0.0),
+            )
+        } else {
+            self.pose_age_at_present
+                .or(self.source_mapped_to_present)
+                .map(p50_ms)
+        };
+        StageLatenciesMs {
+            render_ms,
+            encode_ms,
+            network_rtt_ms,
+            decode_ms,
+            total_ms,
+        }
+    }
+
     /// Formats one concise multi-stage `ms` breakdown (`p50/p95/max`) for operator logs.
     pub fn format_stage_summary(&self) -> String {
         fn fmt_opt(label: &str, s: Option<LatencySummary>) -> String {
@@ -254,6 +323,27 @@ impl E2eLatencyHooks {
         self.remote_rtt_ns = rtt_ns;
         self.remote_clock_uncertainty_ns = clock_uncertainty_ns;
         self.remote_presentation_late_drops = presentation_late_drops;
+    }
+
+    /// Records the latest headset battery percentage (`0..=100`) and charging state.
+    pub fn update_remote_headset_battery(&mut self, percent: Option<u8>, charging: Option<bool>) {
+        self.remote_battery_percent = percent.filter(|&p| p <= 100);
+        self.remote_battery_charging = self.remote_battery_percent.and(charging);
+    }
+
+    /// Clears headset-reported telemetry when a session ends.
+    pub fn clear_remote_quest_telemetry(&mut self) {
+        self.remote_quest_reassembly = None;
+        self.remote_quest_decode = None;
+        self.remote_quest_ahb_convert = None;
+        self.remote_pose_age_at_present = None;
+        self.remote_source_mapped_to_present = None;
+        self.remote_lan_source_to_receive = None;
+        self.remote_rtt_ns = None;
+        self.remote_clock_uncertainty_ns = None;
+        self.remote_presentation_late_drops = None;
+        self.remote_battery_percent = None;
+        self.remote_battery_charging = None;
     }
 
     /// Records pose age at presentation (`present_now - render_pose_time`).
@@ -363,6 +453,8 @@ impl E2eLatencyHooks {
             rtt_ns: self.remote_rtt_ns,
             clock_uncertainty_ns: self.remote_clock_uncertainty_ns,
             presentation_late_drops: self.remote_presentation_late_drops,
+            headset_battery_percent: self.remote_battery_percent,
+            headset_battery_charging: self.remote_battery_charging,
         }
     }
 }
@@ -576,5 +668,23 @@ mod tests {
         assert!(formatted.contains("vk=1.20/1.20/1.20ms"));
         assert!(formatted.contains("dec=2.50/3.20/3.50ms"));
         assert!(formatted.contains("rtt=3.00ms"));
+
+        hooks.update_remote_headset_battery(Some(84), Some(true));
+        let snap = hooks.snapshot();
+        assert_eq!(snap.headset_battery_percent, Some(84));
+        assert_eq!(snap.headset_battery_charging, Some(true));
+        let stages = snap.stage_latencies_ms();
+        assert!((stages.render_ms.unwrap() - 5.2).abs() < 0.01);
+        assert!((stages.encode_ms.unwrap() - 3.1).abs() < 0.01);
+        assert!((stages.network_rtt_ms.unwrap() - 3.0).abs() < 0.01);
+        assert!((stages.decode_ms.unwrap() - 2.5).abs() < 0.01);
+        assert!((stages.total_ms.unwrap() - 13.8).abs() < 0.02);
+
+        hooks.clear_remote_quest_telemetry();
+        let cleared = hooks.snapshot();
+        assert_eq!(cleared.headset_battery_percent, None);
+        assert_eq!(cleared.headset_battery_charging, None);
+        assert_eq!(cleared.rtt_ns, None);
+        assert_eq!(cleared.quest_decode, None);
     }
 }

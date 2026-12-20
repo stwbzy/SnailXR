@@ -2269,14 +2269,47 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
             .collect::<Vec<_>>()
     };
     let hz = model.display_refresh.current_hz.max(60.0);
+    let budget_ms = 1_000.0 / hz;
+    let stage_opt =
+        |value: Option<f32>| value.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"));
+    let battery_text = stats.battery_pct.map(|pct| {
+        if stats.battery_charging {
+            format!("{} {pct}% · {}", tr(T::PerfBattery), tr(T::PerfCharging))
+        } else {
+            format!("{} {pct}%", tr(T::PerfBattery))
+        }
+    });
     view.control = match view.id {
         RowId::Latency => {
             set(view, T::Latency, T::ArpaLatencySub, T::ArpaLatencyHelp);
             let value = stats.latency_ms.map(|(p50, _)| p50);
+            let stage_total = stats.stage_total_ms();
+            if streaming && stage_total.is_some() {
+                let total = stage_total.unwrap_or(0.0);
+                view.sub = format!(
+                    "R {} · E {} · W {} · D {}",
+                    stage_opt(stats.render_ms),
+                    stage_opt(stats.encode_ms),
+                    stage_opt(stats.round_trip_ms),
+                    stage_opt(stats.decode_ms),
+                );
+                view.help = format!(
+                    "{} {} · {} {} · {} {} · {} {} · {total:.1}/{budget_ms:.1} ms",
+                    tr(T::PerfRender),
+                    stage_opt(stats.render_ms),
+                    tr(T::PerfEncode),
+                    stage_opt(stats.encode_ms),
+                    tr(T::PerfWifi),
+                    stage_opt(stats.round_trip_ms),
+                    tr(T::PerfDecode),
+                    stage_opt(stats.decode_ms),
+                );
+                view.sub_warn = total > budget_ms;
+            }
             Control::Read {
-                value: figure(value, 0),
+                value: figure(value.or(stage_total), 0),
                 unit: "ms",
-                bad: streaming && value.is_some_and(|ms| ms > BAD_LATENCY_MS),
+                bad: streaming && value.or(stage_total).is_some_and(|ms| ms > BAD_LATENCY_MS),
                 samples: scaled(model.latency_history.samples(), BAD_LATENCY_MS * 1.5),
                 limit: Some(1.0 / 1.5),
                 below: true,
@@ -2301,6 +2334,11 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
                 T::ArpaRoundTripSub,
                 T::ArpaRoundTripHelp,
             );
+            if streaming {
+                if let Some(dec) = stats.decode_ms {
+                    view.sub = format!("{} {dec:.1} ms", tr(T::PerfDecode));
+                }
+            }
             Control::Read {
                 value: figure(stats.round_trip_ms, 1),
                 unit: "ms",
@@ -2314,6 +2352,15 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
             set(view, T::ArpaLate, T::ArpaLateSub, T::ArpaLateHelp);
             let samples = state.history.late.samples();
             let total: f32 = samples.iter().flatten().sum();
+            if streaming && (stats.dropped_frames > 0 || battery_text.is_some()) {
+                view.sub = match &battery_text {
+                    Some(bat) => {
+                        format!("{}: {} · {bat}", tr(T::PerfDropped), stats.dropped_frames)
+                    }
+                    None => format!("{}: {}", tr(T::PerfDropped), stats.dropped_frames),
+                };
+                view.sub_warn = stats.dropped_frames > 0;
+            }
             Control::Read {
                 value: figure(Some(total), 0),
                 unit: "",
@@ -2330,14 +2377,23 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
                 T::ArpaReceivedSub,
                 T::ArpaReceivedHelp,
             );
+            if let Some(bat) = battery_text {
+                view.sub = bat;
+            }
             let size = stats
                 .resolution
                 .map_or_else(|| "-".to_owned(), |(w, h)| format!("{w} × {h}"));
+            let mut parts = vec![size];
+            if streaming {
+                if let Some(codec) = stats.codec {
+                    parts.push(codec.to_owned());
+                }
+                if let Some(mbps) = stats.effective_bitrate_mbps.filter(|&v| v > 0.05) {
+                    parts.push(format!("{mbps:.1} Mbps"));
+                }
+            }
             Control::Fact {
-                value: match stats.codec.filter(|_| streaming) {
-                    Some(codec) => format!("{size} · {codec}"),
-                    None => size,
-                },
+                value: parts.join(" · "),
                 warn: false,
             }
         }

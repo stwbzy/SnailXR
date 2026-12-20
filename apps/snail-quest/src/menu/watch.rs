@@ -336,6 +336,7 @@ pub(crate) struct Watch {
     room_hover: Spring,
     inbox_open: bool,
     perf_open: bool,
+    perf_pinned: bool,
     perf_anim: Spring,
     inbox_anim: Spring,
     appear_fade: (f32, f32, f64),
@@ -366,6 +367,7 @@ impl Watch {
             room_hover: Spring::at_rest(WATCH_HOVER_SPRING, 1.0),
             inbox_open: false,
             perf_open: false,
+            perf_pinned: false,
             perf_anim: Spring::at_rest(PERF_OPEN_SPRING, 0.0),
             inbox_anim: Spring::at_rest(INBOX_OPEN_SPRING, 0.0),
             appear_fade: (0.0, 0.0, f64::NEG_INFINITY),
@@ -413,6 +415,14 @@ impl Watch {
 
     pub(crate) fn is_perf_open(&self) -> bool {
         self.perf_open
+    }
+
+    pub(crate) fn is_perf_pinned(&self) -> bool {
+        self.perf_pinned
+    }
+
+    pub(crate) fn set_perf_pinned(&mut self, perf_pinned: bool) {
+        self.perf_pinned = perf_pinned;
     }
 
     pub(crate) fn set_perf_open(&mut self, perf_open: bool, now: f64) {
@@ -1111,6 +1121,7 @@ impl Watch {
             return super::vision_watch::collapsed_hit_test(
                 face_local,
                 has_media,
+                self.perf_pinned,
                 self.config.layout,
                 self.room.is_some(),
             );
