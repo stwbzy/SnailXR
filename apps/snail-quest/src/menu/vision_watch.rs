@@ -865,17 +865,17 @@ fn paint_room_atlas_fallback(canvas: &mut Canvas, _badge: RoomBadge) {
     );
 }
 
-/// Extracts `(render, encode, wifi, decode, total, budget_ms)` for the watch performance card.
-fn stage_breakdown(
-    content: &FaceContent,
-) -> (
+type StageBreakdownTuple = (
     Option<f32>,
     Option<f32>,
     Option<f32>,
     Option<f32>,
     Option<f32>,
     f32,
-) {
+);
+
+/// Extracts `(render, encode, wifi, decode, total, budget_ms)` for the watch performance card.
+fn stage_breakdown(content: &FaceContent) -> StageBreakdownTuple {
     let render = content.telemetry.render_ms();
     let encode = content.telemetry.encode_ms();
     let wifi = content.perf.wifi_rtt_ms_tenths.map(|v| f32::from(v) / 10.0);

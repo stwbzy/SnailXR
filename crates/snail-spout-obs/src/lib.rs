@@ -26,6 +26,7 @@ mod source;
 
 /// Registers the source with OBS. Called once from the C `obs_module_load`.
 #[cfg(not(test))]
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn snail_spout_register() {
     source::register();
