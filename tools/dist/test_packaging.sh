@@ -47,6 +47,7 @@ for script in \
     "$SCRIPT_DIR/install.sh" \
     "$SCRIPT_DIR/uninstall.sh" \
     "$SCRIPT_DIR/snailxr-doctor" \
+    "$SCRIPT_DIR/snailxr-zink" \
     "$SCRIPT_DIR/vrpathreg.sh" \
     "$SCRIPT_DIR/update_aur_pkgbuild.sh" \
     "$SCRIPT_DIR/lib/common.sh" \
@@ -126,6 +127,7 @@ for entry in \
     install.sh \
     uninstall.sh \
     snailxr-doctor \
+    snailxr-zink \
     lib/common.sh \
     snailxr.service \
     snailxr-capture.service \
@@ -206,6 +208,62 @@ SVG="$APPDIR/usr/share/snailxr/snailxr-server.svg"
 
 LGPL="$APPDIR/usr/share/licenses/snailxr/LGPL-2.1.txt"
 [ -s "$LGPL" ] || die "falta $LGPL"
+
+METAINFO="$APPDIR/usr/share/metainfo/$APP_ID.metainfo.xml"
+[ -s "$METAINFO" ] || die "falta AppStream metainfo en $METAINFO"
+python3 - "$METAINFO" "$APP_ID" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path, expected_id = sys.argv[1], sys.argv[2]
+root = ET.parse(path).getroot()
+if root.tag != "component" or root.attrib.get("type") != "desktop-application":
+    sys.exit(f"{path}: unexpected root {root.tag} {root.attrib}")
+comp_id = (root.findtext("id") or "").strip()
+if comp_id != expected_id:
+    sys.exit(f"{path}: expected <id>{expected_id}</id>, got {comp_id!r}")
+launchable = root.find("launchable")
+if launchable is None or launchable.text != f"{expected_id}.desktop":
+    sys.exit(f"{path}: missing or mismatched <launchable>")
+proj_lic = (root.findtext("project_license") or "").strip()
+if proj_lic != "MIT OR Apache-2.0":
+    sys.exit(f"{path}: unexpected project_license {proj_lic!r}")
+for tag in ("metadata_license", "releases", "provides", "content_rating"):
+    if root.find(tag) is None:
+        sys.exit(f"{path}: missing required <{tag}>")
+PY
+if command -v appstreamcli >/dev/null 2>&1; then
+    appstreamcli validate --no-net "$METAINFO" || die "appstreamcli validate falló en $METAINFO"
+fi
+
+echo "== validar AppImage update-info (.zsync) y parcheo de .upd_info"
+DEFAULT_UPD_INFO=$(bash "$SCRIPT_DIR/appimage.sh" --print-update-info)
+case "$DEFAULT_UPD_INFO" in
+    "gh-releases-zsync|stwbzy|SnailXR|latest|SnailXR_Server-*-x86_64.AppImage.zsync") ;;
+    *) die "update-info por defecto inesperado: '$DEFAULT_UPD_INFO'" ;;
+esac
+CUSTOM_UPD_INFO=$(SNAILXR_APPIMAGE_UPDATE_INFO="zsync|https://example.invalid/SnailXR.AppImage.zsync" \
+    bash "$SCRIPT_DIR/appimage.sh" --print-update-info)
+[ "$CUSTOM_UPD_INFO" = "zsync|https://example.invalid/SnailXR.AppImage.zsync" ] \
+    || die "SNAILXR_APPIMAGE_UPDATE_INFO override falló: '$CUSTOM_UPD_INFO'"
+
+cat >"$WORK/upd_runtime_stub.c" <<'EOF'
+__attribute__((section(".upd_info"), used)) char upd_info[1024] = {0};
+int main(void) { return upd_info[0]; }
+EOF
+"$cc" -std=gnu11 -O2 "$WORK/upd_runtime_stub.c" -o "$WORK/upd_runtime_in"
+bash "$SCRIPT_DIR/appimage.sh" --embed-update-info "$WORK/upd_runtime_in" "$WORK/upd_runtime_out"
+readelf -p .upd_info "$WORK/upd_runtime_out" | grep -qF "$DEFAULT_UPD_INFO" \
+    || die "appimage.sh --embed-update-info no incrustó el string en .upd_info"
+
+echo "== validar helper snailxr-zink"
+bash "$SCRIPT_DIR/snailxr-zink" --help >/dev/null
+ZINK_ENV=$(SNAILXR_OPENVR_DIR="$APPDIR/usr/share/snailxr/openvr" \
+    bash "$SCRIPT_DIR/snailxr-zink" --print-env)
+grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=zink' <<<"$ZINK_ENV" || die "snailxr-zink no exporta MESA_LOADER_DRIVER_OVERRIDE=zink"
+grep -qx 'GALLIUM_DRIVER=zink' <<<"$ZINK_ENV" || die "snailxr-zink no exporta GALLIUM_DRIVER=zink"
+grep -qx "VR_OVERRIDE=$APPDIR/usr/share/snailxr/openvr" <<<"$ZINK_ENV" || die "snailxr-zink no exporta VR_OVERRIDE"
+bash "$SCRIPT_DIR/snailxr-zink" --check >/dev/null
 
 [ -x "$APPDIR/usr/share/snailxr/obs/snailxr-source.so" ] \
     || die "falta obs/snailxr-source.so ejecutable en AppDir"

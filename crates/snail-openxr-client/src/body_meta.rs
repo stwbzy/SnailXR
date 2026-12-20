@@ -393,6 +393,7 @@ pub(crate) mod device {
 
         pub(crate) fn suggest_height(&self, height_cm: u16) {
             let Some(calibration) = self.calibration else {
+                log::warn!("Meta body calibration unavailable on this headset");
                 return;
             };
             let info = sys::BodyTrackingCalibrationInfoMETA {
@@ -409,6 +410,7 @@ pub(crate) mod device {
 
         pub(crate) fn reset_calibration(&self) {
             let Some(calibration) = self.calibration else {
+                log::warn!("Meta body calibration unavailable on this headset");
                 return;
             };
             // SAFETY: live tracker.

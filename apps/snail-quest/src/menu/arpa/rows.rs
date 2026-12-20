@@ -649,7 +649,7 @@ fn tracking_pages(source: u8) -> Vec<Page> {
             ),
             page(
                 TextId::ArpaPageStability,
-                &[R::LegLock, R::MetaSupervisor, R::MetaReset],
+                &[R::LegLock, R::MetaSupervisor, R::Height, R::MetaReset],
             ),
         ],
         _ => vec![page(TextId::ArpaPageSource, &[R::Source, R::AutoReal])],
@@ -1528,7 +1528,12 @@ impl RowId {
                     },
                     unit: if height == 0 { "" } else { "cm" },
                 };
-                name(T::BodyHeight, T::ArpaHeightSub, T::ArpaHeightHelp)
+                let (sub, help) = if body_source(model) == 4 {
+                    (T::ArpaHeightHeadsetSub, T::ArpaHeightHeadsetHelp)
+                } else {
+                    (T::ArpaHeightSub, T::ArpaHeightHelp)
+                };
+                name(T::BodyHeight, sub, help)
             }
             Self::Part(part) => {
                 let known = proportion(model, state, part);

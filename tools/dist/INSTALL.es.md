@@ -81,7 +81,7 @@ cd snailxr-<versión>
 | Qué | Dónde |
 | --- | --- |
 | Programas y runtime OpenVR | `~/.local/share/snailxr/` |
-| Órdenes `snail-server`, `snailxr-doctor`, `snailxr-uninstall` | `~/.local/bin/` |
+| Órdenes `snail-server`, `snailxr-doctor`, `snailxr-zink`, `snailxr-uninstall` | `~/.local/bin/` |
 | SnailXR Server en el menú de aplicaciones | `~/.local/share/applications/`, `~/.local/share/icons/` |
 | Servicio | `~/.config/systemd/user/snailxr.service` |
 | Registro OpenVR | `~/.config/openvr/openvrpaths.vrpath` (se guarda el fichero anterior) |
@@ -215,6 +215,7 @@ Arranca el servidor, conecta el visor y lanza un juego OpenVR desde Steam (con P
 | --- | --- |
 | Sacar un registro del runtime para informar de un fallo | `SNAILXR_LOG=1 %command%` |
 | SteamVR se queda una y otra vez con el registro OpenVR | `VR_OVERRIDE="$HOME/.local/share/snailxr/current/openvr" %command%` |
+| Juego VR nativo antiguo en OpenGL en Linux (Mesa Zink / diagnóstico) | `snailxr-zink %command%` (o `MESA_LOADER_DRIVER_OVERRIDE=zink %command%`; mejor usar `-force-vulkan` o Proton/DXVK si está disponible — ver `docs/OPENGL_ZINK.md`) |
 
 SteamVR vuelve a registrarse cuando arranca. Para devolver el registro a SnailXR:
 

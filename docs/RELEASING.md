@@ -93,7 +93,9 @@ git push origin main
 
 El script exporta el contenido de la referencia indicada, aplica el filtro de privacidad
 y **borra** del clon público lo que no esté en la exportación: los cambios hechos
-directamente en el repo público se pierden si no se llevan antes al privado.
+directamente en el repo público se pierden si no se llevan antes al privado. Antes de
+sincronizar, sigue la lista de comprobación bidireccional y la auditoría de ramas en
+[DEV_PUBLIC_SYNC.md](DEV_PUBLIC_SYNC.md).
 
 Espera a que el workflow CI del repo público esté en verde.
 

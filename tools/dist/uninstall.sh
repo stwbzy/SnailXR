@@ -202,7 +202,7 @@ remove_root_parts() {
 
 remove_commands() {
     local name link
-    for name in snail-server snailxr-doctor snailxr-uninstall; do
+    for name in snail-server snailxr-doctor snailxr-zink snailxr-uninstall; do
         if [ "$name" = "snailxr-uninstall" ] && { [ "$INCOMPLETE" -ne 0 ] || [ "$ROOT_INCOMPLETE" -ne 0 ]; }; then
             continue
         fi

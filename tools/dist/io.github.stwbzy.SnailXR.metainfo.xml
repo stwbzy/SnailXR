@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.stwbzy.snailxr.server</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>SnailXR Server</name>
+  <summary>Play Linux PCVR games on a Meta Quest without SteamVR</summary>
+  <summary xml:lang="es">Juega en un Meta Quest a los juegos PCVR de tu PC Linux sin SteamVR</summary>
+  <developer id="io.github.stwbzy">
+    <name>stwbzy</name>
+  </developer>
+  <description>
+    <p>
+      SnailXR streams PCVR games from a Linux PC to a Meta Quest over Wi-Fi or USB-C
+      without SteamVR or Monado. It uses zero-copy Vulkan DMA-BUF frame capture,
+      hardware VA-API and NVENC encoding (H.264, HEVC, AV1), and Synchronous SpaceWarp
+      on the headset.
+    </p>
+    <p xml:lang="es">
+      SnailXR transmite juegos PCVR desde un PC Linux a una Meta Quest por Wi-Fi o USB-C
+      sin SteamVR ni Monado. Utiliza captura Vulkan DMA-BUF sin copias, codificación por
+      hardware VA-API y NVENC (H.264, HEVC, AV1) y Synchronous SpaceWarp en el visor.
+    </p>
+    <ul>
+      <li>Standalone OpenVR runtime compatible with Steam and Proton games</li>
+      <li>Hardware-accelerated H.264, HEVC, and AV1 streaming with Auto-DRS and ABR</li>
+      <li>Bidirectional PipeWire/PulseAudio sound, virtual desktop, and full-body tracking</li>
+      <li>Built-in OBS Studio mirror plugin and in-RAM instant replay clips</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.stwbzy.snailxr.server.desktop</launchable>
+  <url type="homepage">https://stwbzy.github.io/SnailXR/</url>
+  <url type="vcs-browser">https://github.com/stwbzy/SnailXR</url>
+  <url type="bugtracker">https://github.com/stwbzy/SnailXR/issues</url>
+  <url type="help">https://github.com/stwbzy/SnailXR/blob/main/tools/dist/INSTALL.md</url>
+  <provides>
+    <binary>snailxr-hub</binary>
+    <binary>snail-server</binary>
+    <binary>snailxr-doctor</binary>
+    <binary>snailxr-zink</binary>
+  </provides>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <keywords>
+    <keyword>VR</keyword>
+    <keyword>PCVR</keyword>
+    <keyword>Quest</keyword>
+    <keyword>OpenVR</keyword>
+    <keyword>OpenXR</keyword>
+    <keyword>SteamVR</keyword>
+  </keywords>
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.2.0" date="2026-12-20">
+      <description>
+        <p>Meta XR full-body tracking, dark-visible wireframe room view, system tray Control panel, hybrid-GPU DRM render-node auto-discovery, and unified EN/ES localization.</p>
+      </description>
+    </release>
+    <release version="0.1.1" date="2026-12-13">
+      <description>
+        <p>Wired USB/TCP streaming, fast video retransmission, foveated encoding, Spout2 camera bridge, and Standable host integration.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-07">
+      <description>
+        <p>Arpa in-headset UI, end-to-end AV1 hardware streaming, HSAA temporal upscaling, optical hand tracking, and automatic VRChat T-pose calibration.</p>
+      </description>
+    </release>
+  </releases>
+</component>

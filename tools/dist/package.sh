@@ -177,6 +177,7 @@ fi
 put 0755 "$SCRIPT_DIR/install.sh" install.sh
 put 0755 "$SCRIPT_DIR/uninstall.sh" uninstall.sh
 put 0755 "$SCRIPT_DIR/snailxr-doctor" snailxr-doctor
+put 0755 "$SCRIPT_DIR/snailxr-zink" snailxr-zink
 put 0644 "$SCRIPT_DIR/lib/common.sh" lib/common.sh
 put 0644 "$SCRIPT_DIR/snailxr.service" snailxr.service
 put 0644 "$SCRIPT_DIR/snailxr-capture.service" snailxr-capture.service
@@ -199,9 +200,6 @@ PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | 
     printf 'glibc_server=%s\n' "$(max_glibc "$BIN_DIR/snail-server")"
     printf 'glibc_capture=%s\n' "$(max_glibc "$BIN_DIR/snail-capture")"
     printf 'glibc_standable_host=%s\n' "$(max_glibc "$BIN_DIR/snail-standable-host")"
-    if [ "$SPOUT_CAMERA" = yes ]; then
-        printf 'glibc_spout_bridge=%s\n' "$(max_glibc "$BIN_DIR/snail-spout-bridge")"
-    fi
     printf 'glibc_hub=%s\n' "$(max_glibc "$BIN_DIR/snailxr-hub")"
     printf 'glibc_vrclient=%s\n' "$(max_glibc "$BIN_DIR/libsnail_vrclient.so")"
     if [ "$OBS_PLUGIN" = yes ]; then

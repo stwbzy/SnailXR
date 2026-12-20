@@ -153,7 +153,7 @@ install_version() {
     mkdir -p "$versions" "$SX_STATE"
     rm -rf "$stage"
     mkdir -p "$stage"
-    for item in bin openvr lib obs install.sh uninstall.sh snailxr-doctor snailxr.service \
+    for item in bin openvr lib obs install.sh uninstall.sh snailxr-doctor snailxr-zink snailxr.service \
         snailxr-capture.service snailxr-server.desktop snailxr-server.svg snailxr-server.png \
         VERSION release-info LICENSE-MIT LICENSE-APACHE \
         THIRD_PARTY_NOTICES.md INSTALL.md INSTALL.es.md; do
@@ -165,6 +165,7 @@ install_version() {
         "$stage/openvr/bin/linux64/vrclient.so" "$stage/install.sh" "$stage/uninstall.sh" \
         "$stage/snailxr-doctor"
     # Releases before the app did not have it.
+    [ ! -e "$stage/snailxr-zink" ] || chmod 0755 "$stage/snailxr-zink"
     [ ! -e "$stage/bin/snailxr-hub" ] || chmod 0755 "$stage/bin/snailxr-hub"
     [ ! -e "$stage/bin/snail-standable-host" ] || chmod 0755 "$stage/bin/snail-standable-host"
     [ ! -e "$stage/openvr/bin/vrpathreg.sh" ] || chmod 0755 "$stage/openvr/bin/vrpathreg.sh"
@@ -206,6 +207,9 @@ install_commands() {
     mkdir -p "$SX_BIN"
     link_command snail-server "$SX_DATA/current/bin/snail-server"
     link_command snailxr-doctor "$SX_DATA/current/snailxr-doctor"
+    if [ -x "$SX_DATA/current/snailxr-zink" ]; then
+        link_command snailxr-zink "$SX_DATA/current/snailxr-zink"
+    fi
     link_command snailxr-uninstall "$SX_DATA/current/uninstall.sh"
     case ":${PATH}:" in
         *":$SX_BIN:"*) ;;
