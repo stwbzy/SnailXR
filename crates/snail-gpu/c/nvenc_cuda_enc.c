@@ -792,8 +792,8 @@ int snail_nvenc_open_fmt(
 #if SNAIL_HAVE_NVENC_AV1
         enc->enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
         NV_ENC_CONFIG_AV1 *av1 = &enc->enc_cfg.encodeCodecConfig.av1Config;
-        av1->level = NV_ENC_AV1_LEVEL_AUTOSELECT;
-        av1->tier = NV_ENC_AV1_TIER_0;
+        av1->level = NV_ENC_LEVEL_AV1_AUTOSELECT;
+        av1->tier = NV_ENC_TIER_AV1_0;
         av1->minPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
         av1->maxPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
         av1->outputAnnexBFormat = 0; /* Low-overhead OBU stream matching VA-API AV1 */
