@@ -39,4 +39,4 @@ android-activity = { version = "0.6.1", default-features = false, features = ["n
 android_logger = "0.15"
 ndk-sys = { version = "0.6", features = ["media"] }
 # Same crate ndk-sys builds on; typed JNI calls for the headset battery.
-jni-sys = "0.3"
+jni-sys = "0.4"

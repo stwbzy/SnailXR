@@ -688,7 +688,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
- "jni-sys 0.3.1",
+ "jni-sys 0.4.1",
  "log",
  "ndk-sys",
  "snail-audio",
