@@ -19,7 +19,7 @@ uso:
 Overrides para ajustar parámetros sobre grabaciones reales:
   --smoothing <0..100>     --step-length <50..150>
   --sit-mode <auto|sitting|standing>   --height <auto|120..220>
-  --gait <original|dynamic|dynamic-in-place>
+  --gait <original|dynamic|dynamic-in-place|hybrid>
 
 Una grabación del servidor (`body record` por stdin) trae sus eventos
 (ajustes, calibración, suelo, pies); los overrides sustituyen los ajustes grabados.

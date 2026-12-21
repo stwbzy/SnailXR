@@ -10,11 +10,21 @@ See the [root README](../../README.md) for quick-start instructions, [`WIRE_FORM
 cargo run --release -p snail-server -- serve
 ```
 
-For **Estimated** body tracking, set `SNAILXR_GAIT=dynamic` before launching
-the server to try step timing from head motion, arm swing and calibrated leg
-length. Use `dynamic-in-place` to also lift the feet during rhythmic stepping
-without translation. Both modes are experimental. Unset the variable or use
-`original` to restore the default. The selection lasts until server restart.
+For **Estimated** body tracking, set `SNAILXR_GAIT` before launching the
+server. For example, run `SNAILXR_GAIT=hybrid snail-server serve`. The server
+logs the selected gait when Estimated starts. Restart the server to change it.
+
+| Value | Effect |
+| --- | --- |
+| `original` (default) | Use the original estimator. Unsetting the variable also restores this mode. |
+| `dynamic` | Estimate step timing from head motion, arm swing and calibrated leg length. |
+| `dynamic-in-place` | Also lift the feet when stepping rhythmically in place. |
+| `hybrid` | Predict each ankle and its next ground contact with a small recurrent model. Combine predictions with measured cadence, tracked hands, available headset velocity and planted-foot constraints. |
+
+The three optional modes are experimental. The current `.rec` format stores
+poses without velocity or tracking quality, so a hybrid replay can differ from
+the live session.
+
 Use your physical height and proportions for calibration. Avatar scaling
 remains in the game.
 

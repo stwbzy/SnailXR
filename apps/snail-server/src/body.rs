@@ -32,7 +32,8 @@ use snail_body::recording::RecordingEvent;
 use snail_body::skeleton::BodyProportions;
 use snail_body::{
     BodyConfig, BodyEstimator, BodyFrame, BodyInput, Calibration, CalibrationStatus, GaitMode,
-    MetaSkeleton, Posture, Quat, SupervisedTracker, TrackerPose, TrackerRole, Transform, Vec3,
+    MetaSkeleton, MotionHints, Posture, Quat, SupervisedTracker, TrackerPose, TrackerRole,
+    Transform, Vec3,
 };
 use snail_core::{PoseSample, ReferenceSpaceGeneration, SessionId};
 use snail_local_ipc::{
@@ -769,7 +770,11 @@ impl BodyService {
             });
             return;
         };
-        let update = est.update(&input);
+        let update = if est.gait_mode() == GaitMode::Hybrid {
+            est.update_with_motion(&input, motion_hints(&tracking.source.head, controllers))
+        } else {
+            est.update(&input)
+        };
         let mut calibrating = None;
         let mut finished = None;
         match update.calibration {
@@ -1155,6 +1160,25 @@ fn meta_head(tracking: &RuntimeTracking) -> MetaHead {
     }
 }
 
+/// OpenXR can supply valid poses while inferring a lost component. Keep
+/// that distinction for hybrid step timing without changing the IK input.
+fn motion_hints(head: &PoseSample, controllers: &[TouchPlusControllerState; 2]) -> MotionHints {
+    let tracked = |sample: &PoseSample| {
+        sample.validity.position.is_tracked() && sample.validity.orientation.is_tracked()
+    };
+    let [x, y, z] = head.pose.linear_velocity;
+    let velocity = Vec3::new(x, y, z);
+    MotionHints {
+        head_velocity: (tracked(head)
+            && head.validity.linear_velocity_valid
+            && velocity.is_finite())
+        .then_some(velocity),
+        tracked_hands: controllers
+            .each_ref()
+            .map(|c| c.connected && tracked(&c.sample)),
+    }
+}
+
 /// Tracked pose as an estimator transform; `None` unless position and
 /// orientation are both valid.
 fn transform(sample: &PoseSample) -> Option<Transform> {
@@ -1440,25 +1464,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hybrid_uses_only_tracked_motion_and_valid_finite_velocity() {
+        let mut head = tracked([0.0, 1.6, 0.0]);
+        head.pose.linear_velocity = [0.1, 0.2, -0.8];
+        let mut controllers = hands(0.0, 0.0);
+        let hints = motion_hints(&head, &controllers);
+        assert_eq!(hints.head_velocity, None);
+        assert_eq!(hints.tracked_hands, [true, true]);
+
+        head.validity.linear_velocity_valid = true;
+        controllers[0].sample.validity.position = PoseComponentState::Valid;
+        let hints = motion_hints(&head, &controllers);
+        assert_eq!(hints.head_velocity, Some(Vec3::new(0.1, 0.2, -0.8)));
+        assert_eq!(hints.tracked_hands, [false, true]);
+        assert!(transform(&controllers[0].sample).is_some());
+
+        head.validity.position = PoseComponentState::Valid;
+        controllers[0].connected = false;
+        controllers[0].sample.validity.position = PoseComponentState::Tracked;
+        controllers[1].sample.validity.orientation = PoseComponentState::Valid;
+        let hints = motion_hints(&head, &controllers);
+        assert_eq!(hints.head_velocity, None);
+        assert_eq!(hints.tracked_hands, [false, false]);
+
+        head.validity.position = PoseComponentState::Tracked;
+        head.pose.linear_velocity[0] = f32::NAN;
+        assert_eq!(motion_hints(&head, &controllers).head_velocity, None);
+    }
+
+    #[test]
     fn gait_selection_is_private_to_the_estimated_source_and_survives_off() {
-        let control = Arc::new(
-            BodyControl::new(Some(BodyConfig::default())).with_gait_mode(GaitMode::Dynamic),
-        );
-        let mut service = BodyService::new(Arc::clone(&control));
-        service.sync_control();
-        assert_eq!(
-            service.estimator.as_ref().unwrap().gait_mode(),
-            GaitMode::Dynamic
-        );
-        control.set_config(None);
-        service.sync_control();
-        assert!(service.estimator.is_none());
-        control.set_config(Some(BodyConfig::default()));
-        service.sync_control();
-        assert_eq!(
-            service.estimator.as_ref().unwrap().gait_mode(),
-            GaitMode::Dynamic
-        );
+        for gait in [GaitMode::Dynamic, GaitMode::Hybrid] {
+            let control =
+                Arc::new(BodyControl::new(Some(BodyConfig::default())).with_gait_mode(gait));
+            let mut service = BodyService::new(Arc::clone(&control));
+            service.sync_control();
+            assert_eq!(service.estimator.as_ref().unwrap().gait_mode(), gait);
+            control.set_config(None);
+            service.sync_control();
+            assert!(service.estimator.is_none());
+            control.set_config(Some(BodyConfig::default()));
+            service.sync_control();
+            assert_eq!(service.estimator.as_ref().unwrap().gait_mode(), gait);
+        }
         assert_eq!(BodyControl::new(None).gait, GaitMode::Original);
     }
 

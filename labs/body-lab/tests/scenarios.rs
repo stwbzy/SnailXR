@@ -16,6 +16,7 @@ fn every_gated_scenario_is_stable_and_behaves() {
         GaitMode::Original,
         GaitMode::Dynamic,
         GaitMode::DynamicInPlace,
+        GaitMode::Hybrid,
     ] {
         check_gates(mode);
     }
