@@ -6012,12 +6012,19 @@ fn prepare_overlay_quads<'a>(
                     xr::SwapchainSubImage::new()
                         .swapchain(overlay_layers.swapchain(quad.layer))
                         .image_array_index(0)
-                        .image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: 0, y: 0 },
-                            extent: xr::Extent2Di {
-                                width: overlay_specs[quad.layer].width as i32,
-                                height: overlay_specs[quad.layer].height as i32,
-                            },
+                        .image_rect({
+                            let spec = &overlay_specs[quad.layer];
+                            let (x, y, width, height) = quad.crop_pixels(spec.width, spec.height);
+                            xr::Rect2Di {
+                                offset: xr::Offset2Di {
+                                    x: x as i32,
+                                    y: y as i32,
+                                },
+                                extent: xr::Extent2Di {
+                                    width: width as i32,
+                                    height: height as i32,
+                                },
+                            }
                         }),
                 )
                 .pose(xr_pose(quad.pose))

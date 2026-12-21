@@ -7,9 +7,12 @@
 //! they sit in the dock's pixel space, the reveal spring and the dwell. The
 //! renderer places the dock quad from [`DockFrame::reveal`].
 
+use snail_openxr_client::{DesktopShape, RigidPose};
 use snail_ui::motion::{Spring, SpringParams};
-use snail_ui::Rect;
+use snail_ui::vision;
+use snail_ui::{Align, Canvas, Fonts, Point, Rect, TextStyle, Weight};
 
+use super::geometry::{self, Vec3};
 use crate::desktop::DesktopWorkspace;
 
 /// Dock texture size in pixels; the quad keeps this aspect.
@@ -104,6 +107,197 @@ pub(crate) fn in_reveal_zone(local: [f32; 2], screen_size: [f32; 2]) -> bool {
         && local[1].abs() <= DOCK_HEIGHT_M.min(screen_size[1]) * 0.5
 }
 
+/// Gap between the screen's right edge and the dock, in metres.
+const EDGE_GAP_M: f32 = 0.012;
+/// The dock sits this far behind the screen plane, so anything in front of
+/// the screen (toolbar, keyboard) wins the laser.
+const BEHIND_M: f32 = 0.004;
+
+/// Where the dock hangs: the screen's right edge, facing like the screen
+/// does there (a curved screen turns toward the viewer at its edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DockPlacement {
+    /// Mid-point of the right edge; +X runs away from the screen.
+    edge: RigidPose,
+    /// Screen width (arc length when curved) and height, metres.
+    screen_size: [f32; 2],
+}
+
+impl DockPlacement {
+    pub(crate) fn beside(shape: DesktopShape) -> Self {
+        match shape {
+            DesktopShape::Quad { pose, size } => Self {
+                edge: RigidPose {
+                    position: geometry::add(
+                        pose.position,
+                        geometry::rotate(pose.orientation, [size[0] * 0.5, 0.0, 0.0]),
+                    ),
+                    orientation: pose.orientation,
+                },
+                screen_size: size,
+            },
+            DesktopShape::Cylinder {
+                pose,
+                radius,
+                central_angle,
+                aspect_ratio,
+            } => {
+                let half = central_angle * 0.5;
+                let arc = radius * central_angle;
+                let local = [radius * half.sin(), 0.0, -radius * half.cos()];
+                Self {
+                    edge: RigidPose {
+                        position: geometry::add(
+                            pose.position,
+                            geometry::rotate(pose.orientation, local),
+                        ),
+                        orientation: geometry::normalize_quat(geometry::mul_quat(
+                            pose.orientation,
+                            geometry::yaw_rotation(-half),
+                        )),
+                    },
+                    screen_size: [arc, arc / aspect_ratio.max(1e-3)],
+                }
+            }
+        }
+    }
+
+    /// Orientation of the dock's face.
+    pub(crate) fn orientation(&self) -> geometry::Quat {
+        self.edge.orientation
+    }
+
+    /// A laser hit on the screen at `uv` (top-left origin) is in the strip
+    /// that opens the dock.
+    pub(crate) fn wakes(&self, uv: [f32; 2]) -> bool {
+        let [w, h] = self.screen_size;
+        in_reveal_zone([(uv[0] - 0.5) * w, (0.5 - uv[1]) * h], self.screen_size)
+    }
+
+    /// Point `x` metres out from the screen edge along the dock's plane.
+    fn along(&self, x: f32) -> Vec3 {
+        geometry::add(
+            self.edge.position,
+            geometry::rotate(self.edge.orientation, [x, 0.0, -BEHIND_M]),
+        )
+    }
+
+    /// How far out the dock's content is: the shown width (metres from
+    /// the cut) and the extra slide past full reveal (the spring's overshoot).
+    fn extent(reveal: f32) -> (f32, f32) {
+        let shown = reveal.clamp(0.0, 1.0) * DOCK_WIDTH_M;
+        let past = (reveal - 1.0).max(0.0) * DOCK_WIDTH_M;
+        (shown, past)
+    }
+
+    /// The quad to draw at `reveal`: the part of the dock already out from
+    /// behind the screen, cropped from the right side of its picture.
+    /// `None` while nothing shows.
+    pub(crate) fn quad(&self, reveal: f32) -> Option<(RigidPose, [f32; 2], [f32; 4])> {
+        let (shown, past) = Self::extent(reveal);
+        if shown < 0.002 {
+            return None;
+        }
+        let centre = EDGE_GAP_M + past + shown * 0.5;
+        let pose = RigidPose {
+            position: self.along(centre),
+            orientation: self.edge.orientation,
+        };
+        let crop = [1.0 - shown / DOCK_WIDTH_M, 0.0, 1.0, 1.0];
+        Some((pose, [shown, DOCK_HEIGHT_M], crop))
+    }
+
+    /// Where a ray meets the shown dock at `reveal`: the hit and the dock
+    /// picture pixel under it.
+    pub(crate) fn hit(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        reveal: f32,
+    ) -> Option<(geometry::QuadHit, [f32; 2])> {
+        let (pose, size, crop) = self.quad(reveal)?;
+        let hit = geometry::ray_hit_quad(origin, direction, pose, size).filter(|hit| hit.inside)?;
+        let u = crop[0] + (hit.local[0] / size[0] + 0.5) * (crop[2] - crop[0]);
+        let v = 0.5 - hit.local[1] / size[1];
+        Some((hit, [u * DOCK_WIDTH as f32, v * DOCK_HEIGHT as f32]))
+    }
+}
+
+/// What the dock picture shows. Repainted only when it changes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DockPaint {
+    pub cards: Vec<DockCard>,
+    pub hovered: Option<u16>,
+    /// Dwell progress in eighths.
+    pub dwell_step: u8,
+}
+
+impl DockPaint {
+    pub(crate) fn new(cards: Vec<DockCard>, frame: &DockFrame) -> Self {
+        Self {
+            cards,
+            hovered: frame.hovered,
+            dwell_step: (frame.dwell.clamp(0.0, 1.0) * 8.0).round() as u8,
+        }
+    }
+}
+
+/// Paints the dock: one glass card per workspace with its number, a dot
+/// per window (up to five) and a filling bar while the laser dwells.
+/// Provisional look until the dock has its own design.
+pub(crate) fn paint(fonts: &mut Fonts, state: &DockPaint) -> Canvas {
+    let mut canvas = Canvas::new(DOCK_WIDTH, DOCK_HEIGHT);
+    for card in &state.cards {
+        let rect = card.rect;
+        let radius = 20.0;
+        let workspace = card.workspace;
+        let hovered = state.hovered == Some(workspace.id);
+        vision::drop_shadow(&mut canvas, rect, radius, 4.0);
+        vision::glass_ornament(&mut canvas, rect, radius);
+        let ink = if workspace.focused {
+            canvas.fill_rounded_rect(rect, radius, vision::PILL_SELECTED);
+            vision::INK_DARK
+        } else {
+            if hovered {
+                canvas.fill_rounded_rect(rect, radius, vision::CARD_HOVER);
+            }
+            if workspace.visible {
+                canvas.stroke_rounded_rect(rect, radius, 2.0, vision::INK_3);
+            }
+            vision::INK_1
+        };
+        let label = TextStyle::new(30.0, Weight::Bold, ink);
+        fonts.draw_in(
+            &mut canvas,
+            label,
+            Rect::new(rect.x, rect.y + 6.0, rect.w, rect.h - 26.0),
+            Align::Center,
+            &workspace.id.to_string(),
+        );
+        let dots = usize::from(workspace.windows.min(5));
+        let pitch = 11.0;
+        let first = rect.center().x - (dots as f32 - 1.0) * pitch * 0.5;
+        for i in 0..dots {
+            canvas.fill_circle(
+                Point::new(first + i as f32 * pitch, rect.y + rect.h - 15.0),
+                3.0,
+                ink.with_alpha(150),
+            );
+        }
+        if hovered && state.dwell_step > 0 {
+            let full = rect.w - 2.0 * radius;
+            let bar = Rect::new(
+                rect.x + radius,
+                rect.y + rect.h - 5.0,
+                full * f32::from(state.dwell_step.min(8)) / 8.0,
+                3.0,
+            );
+            canvas.fill_rounded_rect(bar, 1.5, vision::INK_1);
+        }
+    }
+    canvas
+}
+
 /// What the dock gets each frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DockInput {
@@ -193,10 +387,6 @@ impl DockPresence {
             reduce_motion: self.reduce_motion,
             ..Self::new()
         };
-    }
-
-    pub(crate) fn animating(&self, now: f64) -> bool {
-        !self.reduce_motion && !self.reveal.is_settled(now, SETTLED)
     }
 
     fn retarget(&mut self, open: bool, now: f64) {
@@ -386,6 +576,57 @@ mod tests {
         );
     }
 
+    fn flat() -> DesktopShape {
+        DesktopShape::Quad {
+            pose: RigidPose::IDENTITY,
+            size: [1.6, 0.9],
+        }
+    }
+
+    #[test]
+    fn the_dock_comes_out_of_the_right_edge_cropped_from_its_right_side() {
+        let place = DockPlacement::beside(flat());
+        assert!(place.quad(0.0).is_none());
+        let (pose, size, crop) = place.quad(0.5).unwrap();
+        assert!((size[0] - DOCK_WIDTH_M * 0.5).abs() < 1e-5);
+        assert!((crop[0] - 0.5).abs() < 1e-5);
+        let left_edge = pose.position[0] - size[0] * 0.5;
+        assert!((left_edge - (0.8 + EDGE_GAP_M)).abs() < 1e-5);
+        assert!(pose.position[2] < 0.0, "behind the screen plane");
+        // Overshoot slides the whole dock a little further out.
+        let (over, over_size, over_crop) = place.quad(1.04).unwrap();
+        assert_eq!(over_crop, [0.0, 0.0, 1.0, 1.0]);
+        assert!(over.position[0] - over_size[0] * 0.5 > 0.8 + EDGE_GAP_M);
+    }
+
+    #[test]
+    fn a_ray_on_the_half_open_dock_hits_the_right_half_of_its_picture() {
+        let place = DockPlacement::beside(flat());
+        let (pose, _, _) = place.quad(0.5).unwrap();
+        let origin = [pose.position[0], 0.0, 1.0];
+        let (_, px) = place.hit(origin, [0.0, 0.0, -1.0], 0.5).unwrap();
+        assert!((px[0] - DOCK_WIDTH as f32 * 0.75).abs() < 0.5, "{px:?}");
+        assert!((px[1] - DOCK_HEIGHT as f32 * 0.5).abs() < 0.5);
+        assert!(place.hit([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 0.5).is_none());
+    }
+
+    #[test]
+    fn a_curved_screen_puts_the_dock_on_its_arc_end_turned_inward() {
+        let place = DockPlacement::beside(DesktopShape::Cylinder {
+            pose: RigidPose::IDENTITY,
+            radius: 1.0,
+            central_angle: 1.0,
+            aspect_ratio: 16.0 / 9.0,
+        });
+        assert!((place.screen_size[0] - 1.0).abs() < 1e-5);
+        let (pose, _, _) = place.quad(1.0).unwrap();
+        // Past the arc's end (x = sin 0.5), bending toward the viewer (+Z).
+        assert!(pose.position[0] > 0.5_f32.sin());
+        assert!(pose.position[2] > -0.5_f32.cos());
+        assert!(place.wakes([0.99, 0.5]));
+        assert!(!place.wakes([0.5, 0.5]));
+    }
+
     #[test]
     fn opens_fast_and_closes_shortly_after_the_laser_leaves() {
         let mut dock = DockPresence::new();
@@ -400,7 +641,6 @@ mod tests {
         let frames = run(&mut dock, idle, None, 1.2, &mut now);
         assert!(frames[0].accepts_input, "no flicker as the laser leaves");
         assert_eq!(frames.last().unwrap().reveal, 0.0);
-        assert!(!dock.animating(now));
     }
 
     #[test]

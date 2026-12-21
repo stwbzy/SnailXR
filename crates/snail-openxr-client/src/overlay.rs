@@ -26,8 +26,9 @@ pub use snail_ui::GooUniforms;
 /// Most quad layers an application may declare. Quest composes 16 layers per
 /// frame including the projection; with the [`MAX_GOO_LAYERS`] and the desktop
 /// layer this still keeps a margin: they are never all shown at once (the
-/// menu hides the keyboard, the toolbar and the second laser).
-pub const MAX_OVERLAY_LAYERS: usize = 14;
+/// menu hides the keyboard, the toolbar, the workspace dock and the second
+/// laser).
+pub const MAX_OVERLAY_LAYERS: usize = 15;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.
@@ -138,6 +139,9 @@ pub struct OverlayQuad {
     /// the layer without making it transparent, e.g. the keyboard following
     /// [`OverlayFrameOutput::brightness`]. Ignored without the extension.
     pub brightness: f32,
+    /// Part of the layer image shown, as `[u0, v0, u1, v1]` with a top-left
+    /// origin (`[0, 0, 1, 1]` = all of it). `size` is the shown part's size.
+    pub crop: [f32; 4],
 }
 
 impl OverlayQuad {
@@ -149,7 +153,35 @@ impl OverlayQuad {
             size,
             opacity: 1.0,
             brightness: 1.0,
+            crop: [0.0, 0.0, 1.0, 1.0],
         }
+    }
+
+    /// Returns this quad showing only `crop` (`[u0, v0, u1, v1]`) of its image.
+    pub const fn with_crop(mut self, crop: [f32; 4]) -> Self {
+        self.crop = crop;
+        self
+    }
+
+    /// Pixel rectangle `(x, y, width, height)` of [`Self::crop`] in an image
+    /// of `width`×`height`: at least one pixel, never outside the image.
+    pub fn crop_pixels(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        let span = |from: f32, to: f32, total: u32| {
+            let total_f = total as f32;
+            let clamp = |value: f32| {
+                if value.is_finite() {
+                    (value.clamp(0.0, 1.0) * total_f).round() as u32
+                } else {
+                    0
+                }
+            };
+            let start = clamp(from).min(total.saturating_sub(1));
+            let end = clamp(to).max(start + 1).min(total.max(1));
+            (start, end.saturating_sub(start).max(1))
+        };
+        let (x, w) = span(self.crop[0], self.crop[2], width);
+        let (y, h) = span(self.crop[1], self.crop[3], height);
+        (x, y, w, h)
     }
 
     /// Returns this quad with its layer opacity set to `opacity`.
@@ -1117,6 +1149,17 @@ mod tests {
 
     fn quad(layer: usize) -> OverlayQuad {
         OverlayQuad::new(layer, RigidPose::IDENTITY, [1.0, 0.5])
+    }
+
+    #[test]
+    fn crop_maps_to_a_pixel_rectangle_inside_the_image() {
+        assert_eq!(quad(0).crop_pixels(160, 720), (0, 0, 160, 720));
+        let right_half = quad(0).with_crop([0.5, 0.0, 1.0, 1.0]);
+        assert_eq!(right_half.crop_pixels(160, 720), (80, 0, 80, 720));
+        let sliver = quad(0).with_crop([1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(sliver.crop_pixels(160, 720), (159, 0, 1, 720));
+        let wild = quad(0).with_crop([f32::NAN, -1.0, 9.0, 0.5]);
+        assert_eq!(wild.crop_pixels(160, 720), (0, 0, 160, 360));
     }
 
     /// Records what reaches it through the `Option` wrapper the app uses.

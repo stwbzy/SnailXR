@@ -49,8 +49,6 @@ mod vision_toolbar;
 mod vision_watch;
 mod watch;
 mod watch_face;
-// Drawn and wired into the laser routing in WS-2.
-#[allow(dead_code)]
 mod workspace_dock;
 mod zen;
 mod zen_art;
@@ -120,8 +118,10 @@ const TOOLBAR: usize = 8;
 const TOAST: usize = 9;
 /// The zen-mode bubble beside the desktop screen (desktop mode only).
 const ZEN_BUBBLE: usize = 10;
+/// The workspace dock beside the desktop screen (`WORKSPACES_V1`).
+const DOCK: usize = 11;
 /// The strokes behind the «Arpa» menu, in the order of `snail_ui::Stroke::ALL`.
-const STROKES: usize = 11;
+const STROKES: usize = 12;
 /// Volume of the zen ambient sound; it stays under a game's voices.
 const ZEN_AMBIENT_VOLUME_PERCENT: u8 = 35;
 
@@ -419,6 +419,15 @@ pub(crate) struct MenuOverlay {
     last_toolbar_state: Option<desktop_toolbar::ToolbarState>,
     toolbar_hovered: [Option<desktop_toolbar::ToolbarHover>; 2],
     toolbar_pressed: [Option<desktop_toolbar::ToolbarAction>; 2],
+    /// Workspace dock beside the screen (`WORKSPACES_V1`).
+    dock: workspace_dock::DockPresence,
+    dock_frame: workspace_dock::DockFrame,
+    /// Where the dock hangs this frame; `None` without a desktop screen.
+    dock_placement: Option<workspace_dock::DockPlacement>,
+    /// Card under each hand's laser last frame (for the sticky hit test).
+    dock_hovered: [Option<u16>; 2],
+    dock_painted: Option<workspace_dock::DockPaint>,
+    dock_stepped_at: f64,
     toolbar_dragging_opacity: [bool; 2],
     toolbar_opacity_last_pct: [Option<u8>; 2],
     toast_ctrl: toast::ToastController,
@@ -724,6 +733,11 @@ enum DesktopTarget {
         hit: geometry::QuadHit,
         pixel: [f32; 2],
     },
+    /// The workspace dock beside the screen.
+    Dock {
+        hit: geometry::QuadHit,
+        pixel: [f32; 2],
+    },
     Screen(geometry::DesktopHit),
     /// The zen-mode bubble beside the screen.
     Zen(geometry::QuadHit),
@@ -734,7 +748,11 @@ impl DesktopTarget {
     fn is_keyboard_or_bubble(self) -> bool {
         matches!(
             self,
-            Self::Bubble(_) | Self::Zen(_) | Self::Keyboard { .. } | Self::Toolbar { .. }
+            Self::Bubble(_)
+                | Self::Zen(_)
+                | Self::Keyboard { .. }
+                | Self::Toolbar { .. }
+                | Self::Dock { .. }
         )
     }
 
@@ -746,7 +764,7 @@ impl DesktopTarget {
         match self {
             Self::Bubble(h) | Self::Keyboard { hit: h, .. } => Some((h.distance, h.point)),
             Self::Screen(h) => Some((h.distance, h.point)),
-            Self::Toolbar { .. } | Self::Zen(_) | Self::Nothing => None,
+            Self::Toolbar { .. } | Self::Dock { .. } | Self::Zen(_) | Self::Nothing => None,
         }
     }
 }
@@ -871,6 +889,8 @@ impl MenuOverlay {
         let vr_desktop_locked = setup.settings.vr_desktop_locked;
         let mut toolbar_presence = desktop_toolbar::ToolbarPresence::new();
         toolbar_presence.set_reduce_motion(setup.settings.reduce_motion);
+        let mut dock = workspace_dock::DockPresence::new();
+        dock.set_reduce_motion(setup.settings.reduce_motion);
         let mut watch = Watch::new(watch_settings);
         watch.set_reduce_motion(setup.settings.reduce_motion);
         let mut menu_theme = ThemeWave::new(appearance);
@@ -1015,6 +1035,12 @@ impl MenuOverlay {
             vr_desktop_curved,
             vr_desktop_opacity,
             vr_desktop_locked,
+            dock,
+            dock_frame: workspace_dock::DockFrame::HIDDEN,
+            dock_placement: None,
+            dock_hovered: [None; 2],
+            dock_painted: None,
+            dock_stepped_at: 0.0,
             toolbar_presence,
             toolbar_frame: desktop_toolbar::ToolbarPresenceFrame {
                 reveal: 1.0,
@@ -3568,6 +3594,151 @@ impl MenuOverlay {
         );
     }
 
+    /// Hangs the workspace dock beside `shape` for this frame and returns
+    /// what the laser can hit: the dock and how far out it is.
+    fn place_dock(&mut self, shape: DesktopShape) -> Option<(workspace_dock::DockPlacement, f32)> {
+        let placement = workspace_dock::DockPlacement::beside(shape);
+        self.dock_placement = Some(placement);
+        self.dock_frame
+            .accepts_input
+            .then_some((placement, self.dock_frame.reveal))
+    }
+
+    /// Workspace dock: wakes on the screen's right edge, follows the lasers
+    /// on its cards, switches the PC's workspace and draws itself.
+    #[allow(clippy::too_many_arguments)]
+    fn step_dock(
+        &mut self,
+        input: &OverlayFrameInput,
+        targets: [DesktopTarget; 2],
+        trigger_state: [(bool, bool); 2],
+        beams: &mut [Option<OverlayQuad>; 2],
+        cursors: &mut [Option<OverlayQuad>; 2],
+        dt: f32,
+        now_s: f64,
+        output: &mut OverlayFrameOutput,
+    ) {
+        let Some(placement) = self.dock_placement.take() else {
+            return;
+        };
+        // Not stepped for a while (menu open, screen closed): start hidden
+        // instead of resuming an old animation.
+        if now_s - self.dock_stepped_at > 0.25 {
+            self.dock.reset();
+            self.dock_frame = workspace_dock::DockFrame::HIDDEN;
+            self.dock_hovered = [None; 2];
+        }
+        self.dock_stepped_at = now_s;
+        let view = self.desktop.as_ref().map(|desktop| desktop.view());
+        let workspaces = view
+            .as_ref()
+            .filter(|view| view.workspaces_available)
+            .map(|view| view.workspaces.as_slice())
+            .unwrap_or_default();
+        let cards = workspace_dock::layout(workspaces);
+        let focused = workspaces.iter().find(|w| w.focused).map(|w| w.id);
+        let eye = input.head.map_or([0.0; 3], |head| head.position);
+
+        let mut wake = false;
+        let mut hovered = [None; 2];
+        for hand in [LEFT, RIGHT] {
+            match targets[hand] {
+                DesktopTarget::Dock { hit, pixel } => {
+                    wake = true;
+                    hovered[hand] =
+                        workspace_dock::hit_test(&cards, pixel, self.dock_hovered[hand]);
+                    if let Some(aim) = input.aim[hand] {
+                        if let Some((pose, length)) =
+                            geometry::beam_pose(aim.position, hit.point, eye)
+                        {
+                            beams[hand] = Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+                        }
+                        let orientation = placement.orientation();
+                        let normal = geometry::rotate(orientation, [0.0, 0.0, 1.0]);
+                        cursors[hand] = Some(OverlayQuad::new(
+                            CURSOR,
+                            RigidPose {
+                                position: geometry::add(
+                                    hit.point,
+                                    geometry::scale(normal, CURSOR_LIFT),
+                                ),
+                                orientation,
+                            },
+                            [CURSOR_SIZE; 2],
+                        ));
+                    }
+                }
+                DesktopTarget::Screen(hit) => wake |= placement.wakes(hit.uv),
+                _ => {}
+            }
+            if hovered[hand].is_some() && hovered[hand] != self.dock_hovered[hand] {
+                let controller = if hand == LEFT {
+                    ControllerId::LEFT
+                } else {
+                    ControllerId::RIGHT
+                };
+                self.emit_haptic(output, controller, 0.10, 5);
+            }
+        }
+        self.dock_hovered = hovered;
+
+        let mouse_held = self.desktop_left
+            || self.desktop_right
+            || self.desktop_middle
+            || self.click.is_engaged();
+        let frame = self.dock.step(
+            workspace_dock::DockInput {
+                available: !cards.is_empty() && !self.zen.is_active(),
+                suppressed: mouse_held || self.vr_desktop_grab.is_some(),
+                wake,
+                hovered,
+                trigger_rising: [trigger_state[LEFT].1, trigger_state[RIGHT].1],
+            },
+            focused,
+            dt,
+            now_s,
+        );
+        self.dock_frame = frame;
+        if let Some(id) = frame.switch_to {
+            if self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| desktop.select_workspace(id))
+            {
+                let hand = if hovered[RIGHT] == Some(id) {
+                    RIGHT
+                } else {
+                    LEFT
+                };
+                let controller = if hand == LEFT {
+                    ControllerId::LEFT
+                } else {
+                    ControllerId::RIGHT
+                };
+                self.emit_haptic(output, controller, 0.35, 18);
+            }
+        }
+        if !frame.visible {
+            return;
+        }
+        // Re-read: a switch just moved the focus mark.
+        let cards = self
+            .desktop
+            .as_ref()
+            .map(|desktop| workspace_dock::layout(&desktop.view().workspaces))
+            .unwrap_or(cards);
+        let paint = workspace_dock::DockPaint::new(cards, &frame);
+        if self.dock_painted.as_ref() != Some(&paint) {
+            self.renderer.set_workspace_dock(paint.clone());
+            self.dock_painted = Some(paint);
+        }
+        if let Some((pose, size, crop)) = placement.quad(frame.reveal) {
+            output
+                .quads
+                .push(OverlayQuad::new(DOCK, pose, size).with_crop(crop));
+        }
+    }
+
     fn vr_desktop_shape(&self) -> DesktopShape {
         let native_layer_showing = self
             .desktop
@@ -4310,6 +4481,18 @@ impl MenuOverlay {
             self.toolbar_opacity_last_pct = [None; 2];
         }
 
+        // 3c. Workspace dock beside the screen (`WORKSPACES_V1`).
+        self.step_dock(
+            input,
+            targets,
+            trigger_state,
+            &mut beams,
+            &mut cursors,
+            dt,
+            now_s,
+            output,
+        );
+
         // 4. Single-cursor desktop mouse routing: a hand aiming at the keyboard
         //    or bubble never steals the mouse from the other hand, and an active
         //    click/drag locks mouse hand ownership until released.
@@ -4809,6 +4992,7 @@ fn classify_desktop_targets(
         &desktop_toolbar::ToolbarState,
         desktop_toolbar::ToolbarPresenceFrame,
     )>,
+    dock: Option<(workspace_dock::DockPlacement, f32)>,
 ) -> [DesktopTarget; 2] {
     if !input.focused {
         return [DesktopTarget::Nothing; 2];
@@ -4866,6 +5050,14 @@ fn classify_desktop_targets(
                     [keyboard::KEYBOARD_WIDTH, keyboard::KEYBOARD_HEIGHT],
                 );
                 return DesktopTarget::Keyboard { hit, pixel };
+            }
+        }
+        if let Some((placement, reveal)) = dock {
+            if let Some((hit, pixel)) = placement
+                .hit(aim.position, dir, reveal)
+                .filter(|(hit, _)| screen_hit.is_none_or(|s| hit.distance <= s.distance + 0.005))
+            {
+                return DesktopTarget::Dock { hit, pixel };
             }
         }
         if let Some(hit) = screen_hit {
@@ -4993,6 +5185,7 @@ impl OverlayClient for MenuOverlay {
             ),
             spec(toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
             spec(zen_art::BUBBLE_PX, zen_art::BUBBLE_PX),
+            spec(workspace_dock::DOCK_WIDTH, workspace_dock::DOCK_HEIGHT),
         ];
         if self.arpa.is_some() {
             debug_assert_eq!(specs.len(), STROKES);
@@ -5179,6 +5372,7 @@ impl OverlayClient for MenuOverlay {
                     self.streamers.uniforms = None;
                     self.keyboard_presence.set_reduce_motion(on);
                     self.toolbar_presence.set_reduce_motion(on);
+                    self.dock.set_reduce_motion(on);
                     self.toolbar_uniforms = None;
                     self.goo_uniforms = None;
                 }
@@ -5625,7 +5819,9 @@ impl OverlayClient for MenuOverlay {
                         (pose, hit_size)
                     })
                 });
-            let targets = classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None, None);
+            let dock = self.place_dock(shape);
+            let targets =
+                classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None, None, dock);
             self.point_desktop(input, anchor, presence, targets, dt, now_s, output, false);
         } else if self.vr_desktop_open {
             // Every desktop laser (mouse, keyboard, bubble, screen grab) uses the
@@ -5763,6 +5959,7 @@ impl OverlayClient for MenuOverlay {
                 &current_tb_snapshot,
                 tb_frame,
             ));
+            let dock = self.place_dock(initial_shape);
             let targets = classify_desktop_targets(
                 input,
                 initial_shape,
@@ -5770,6 +5967,7 @@ impl OverlayClient for MenuOverlay {
                 initial_bubble_hit,
                 zen_hit,
                 initial_toolbar_hit,
+                dock,
             );
 
             self.zen_hovered = targets
@@ -6266,6 +6464,7 @@ impl OverlayClient for MenuOverlay {
             TOOLBAR => self.renderer.toolbar_image().and_then(newer),
             TOAST => self.renderer.toast_image().and_then(newer),
             ZEN_BUBBLE => self.renderer.zen_bubble_image().and_then(newer),
+            DOCK => self.renderer.workspace_dock_image().and_then(newer),
             _ => {
                 let images = self.arpa.as_ref()?.strokes.images()?;
                 let image = images.get(layer.checked_sub(STROKES)?)?;
@@ -10349,6 +10548,7 @@ mod tests {
             None,
             None,
             Some((tb_pose, tb_size, &tb_state, tb_frame)),
+            None,
         );
         assert!(
             matches!(targets[RIGHT], DesktopTarget::Screen(_)),

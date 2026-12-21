@@ -361,8 +361,6 @@ impl DesktopHandle {
     /// Asks the PC to show workspace `id`. The list marks it focused right
     /// away so the dock answers before the PC confirms; false when `id` is
     /// not listed.
-    // Called by the dock once it is drawn (WS-2).
-    #[allow(dead_code)]
     pub(crate) fn select_workspace(&self, id: u16) -> bool {
         let Some(code) = snail_protocol::workspace_select_code(id) else {
             return false;

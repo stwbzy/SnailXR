@@ -169,6 +169,8 @@ struct Inbox {
     /// The scene whose sky the zen layer shows (`None`: free the cube).
     zen_scene: Option<Option<crate::settings::ZenScene>>,
     zen_bubble: Option<super::zen_art::BubbleState>,
+    /// The workspace dock's picture (`WORKSPACES_V1`).
+    workspace_dock: Option<super::workspace_dock::DockPaint>,
     /// The scene the user picked, to keep for the next session.
     zen_saved_scene: Option<crate::settings::ZenScene>,
     /// Buttons pressed while the «Arpa» menu is open.
@@ -195,6 +197,7 @@ struct Outbox {
     toolbar_atlas: Option<ToolbarAtlas>,
     toast: Option<Arc<OverlayImage>>,
     zen_bubble: Option<Arc<OverlayImage>>,
+    workspace_dock: Option<Arc<OverlayImage>>,
     atlas: Option<RocioAtlas>,
 }
 
@@ -402,6 +405,10 @@ impl MenuRenderer {
         self.send(|inbox| inbox.zen_bubble = Some(state));
     }
 
+    pub(crate) fn set_workspace_dock(&self, state: super::workspace_dock::DockPaint) {
+        self.send(|inbox| inbox.workspace_dock = Some(state));
+    }
+
     /// Shows the screen of `bubble` in the lens.
     pub(crate) fn select_bubble(&self, bubble: Bubble) {
         self.send(|inbox| inbox.bubble = Some(bubble));
@@ -534,6 +541,10 @@ impl MenuRenderer {
     /// the previous scene or appearance while the new one is painted).
     pub(crate) fn zen_scenery(&self) -> Option<Arc<super::zen_art::ZenScenery>> {
         self.shared.zen_scenery.try_lock().ok()?.scenery.clone()
+    }
+
+    pub(crate) fn workspace_dock_image(&self) -> Option<Arc<OverlayImage>> {
+        self.shared.outbox.try_lock().ok()?.workspace_dock.clone()
     }
 
     pub(crate) fn toast_image(&self) -> Option<Arc<OverlayImage>> {
@@ -1494,6 +1505,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut zen_bubble_wanted = super::zen_art::BubbleState::default();
     let mut painted_zen_bubble: Option<(super::zen_art::BubbleState, Appearance)> = None;
     let mut zen_bubble_revision = 0_u64;
+    let mut workspace_dock_revision = 0_u64;
     let mut zen_scene_wanted: Option<crate::settings::ZenScene> = None;
     let mut painted_zen_sky: Option<(crate::settings::ZenScene, Appearance)> = None;
     let mut zen_sky_revision = 0_u64;
@@ -1581,6 +1593,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             zen_rest,
             zen_scene,
             zen_bubble_state,
+            workspace_dock_state,
             zen_saved_scene,
             commands,
             sleep_toggle,
@@ -1662,6 +1675,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.zen_rest.take(),
                 inbox.zen_scene.take(),
                 inbox.zen_bubble.take(),
+                inbox.workspace_dock.take(),
                 inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
                 std::mem::take(&mut inbox.sleep_toggle),
@@ -1743,6 +1757,14 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 enqueue_zen_paint(shared.zen_scenery.clone(), scene, appearance, revision);
             }
             painted_zen_sky = sky_key;
+        }
+
+        if let Some(state) = workspace_dock_state {
+            let previous = lock(&shared.outbox).workspace_dock.take();
+            workspace_dock_revision += 1;
+            let canvas = super::workspace_dock::paint(&mut atlas_fonts, &state);
+            let image = next_image(previous, &canvas, workspace_dock_revision);
+            lock(&shared.outbox).workspace_dock = Some(Arc::new(image));
         }
 
         if let Some(item) = toast_item {
