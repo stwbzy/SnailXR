@@ -167,6 +167,14 @@ const VR_DESKTOP_DEFAULT_DROP: f32 = 0.08;
 const VR_DESKTOP_MIN_DIST: f32 = 0.5;
 const VR_DESKTOP_MAX_DIST: f32 = 3.5;
 const VR_DESKTOP_MIN_HEAD_DIST: f32 = 0.35;
+/// Widest a screen may be per metre from the head (about 100° of view). A big screen brought
+/// close wraps around the head and its layer, toolbar and keyboard flicker in and out.
+const VR_DESKTOP_MAX_WIDTH_PER_M: f32 = 2.4;
+
+/// The nearest the head may be to a screen `width` metres wide.
+fn vr_desktop_min_head_dist(width: f32) -> f32 {
+    (width / VR_DESKTOP_MAX_WIDTH_PER_M).max(VR_DESKTOP_MIN_HEAD_DIST)
+}
 /// Grip hysteresis for grabbing and moving the in-VR desktop screen.
 const GRAB_PRESS: f32 = 0.65;
 const GRAB_RELEASE: f32 = 0.45;
@@ -5777,9 +5785,18 @@ impl OverlayClient for MenuOverlay {
                             {
                                 let old_w = self.vr_desktop_size[0];
                                 let aspect = old_w / self.vr_desktop_size[1];
+                                // Growing is capped by how close the screen is to the head.
+                                let head_pos = input.head.map_or([0.0; 3], |h| h.position);
+                                let near = geometry::length(geometry::sub(
+                                    self.vr_desktop_pose.position,
+                                    head_pos,
+                                ));
+                                let widest = (near * VR_DESKTOP_MAX_WIDTH_PER_M)
+                                    .clamp(VR_DESKTOP_MIN_WIDTH, VR_DESKTOP_MAX_WIDTH)
+                                    .max(old_w.min(VR_DESKTOP_MAX_WIDTH));
                                 let new_w = (old_w
                                     + stick_x.signum() * defl_x * GRAB_RESIZE_SPEED * dt_clamped)
-                                    .clamp(VR_DESKTOP_MIN_WIDTH, VR_DESKTOP_MAX_WIDTH);
+                                    .clamp(VR_DESKTOP_MIN_WIDTH, widest);
                                 let scale = new_w / old_w;
                                 self.vr_desktop_size = [new_w, new_w / aspect];
                                 for component in &mut grab.local_offset {
@@ -5806,7 +5823,8 @@ impl OverlayClient for MenuOverlay {
                     // Prevent dragging the screen directly through the viewer's head.
                     let from_head = geometry::sub(new_pos, head.position);
                     let head_dist = geometry::length(from_head);
-                    if head_dist < VR_DESKTOP_MIN_HEAD_DIST {
+                    let min_head_dist = vr_desktop_min_head_dist(self.vr_desktop_size[0]);
+                    if head_dist < min_head_dist {
                         let push_dir = geometry::normalize(from_head)
                             .or_else(|| {
                                 geometry::normalize(geometry::sub(
@@ -5817,7 +5835,7 @@ impl OverlayClient for MenuOverlay {
                             .unwrap_or([0.0, 0.0, -1.0]);
                         new_pos = geometry::add(
                             head.position,
-                            geometry::scale(push_dir, VR_DESKTOP_MIN_HEAD_DIST),
+                            geometry::scale(push_dir, min_head_dist),
                         );
                     }
                     let new_orient = if grab.free_rotate {
