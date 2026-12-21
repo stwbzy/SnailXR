@@ -579,17 +579,20 @@ mod aaudio_backend {
         let ch = usize::from(DOWNLINK_CHANNELS);
 
         while !shared.stop.load(Ordering::Acquire) {
-            if stream.is_none() {
-                stream = api.open_configured_stream(
-                    AAUDIO_DIRECTION_OUTPUT,
-                    c_int::from(DOWNLINK_CHANNELS),
-                );
-                if stream.is_none() {
-                    sleep_interruptible(&shared, Duration::from_millis(250));
-                    continue;
+            let raw_stream = match stream {
+                Some(s) => s,
+                None => {
+                    let Some(opened) = api.open_configured_stream(
+                        AAUDIO_DIRECTION_OUTPUT,
+                        c_int::from(DOWNLINK_CHANNELS),
+                    ) else {
+                        sleep_interruptible(&shared, Duration::from_millis(250));
+                        continue;
+                    };
+                    stream = Some(opened);
+                    opened
                 }
-            }
-            let raw_stream = stream.unwrap();
+            };
             let count = if shared.audio_enabled.load(Ordering::Acquire) {
                 let n = shared
                     .downlink_jitter
@@ -664,21 +667,23 @@ mod aaudio_backend {
                 continue;
             }
 
-            if stream.is_none() {
-                stream = api.open_configured_stream(
-                    AAUDIO_DIRECTION_INPUT,
-                    c_int::from(UPLINK_MIC_CHANNELS),
-                );
-                if stream.is_none() {
-                    // RECORD_AUDIO runtime permission may still be pending user approval.
-                    sleep_interruptible(&shared, Duration::from_millis(open_backoff_ms));
-                    open_backoff_ms = (open_backoff_ms * 2).min(2000);
-                    continue;
+            let raw_stream = match stream {
+                Some(s) => s,
+                None => {
+                    let Some(opened) = api.open_configured_stream(
+                        AAUDIO_DIRECTION_INPUT,
+                        c_int::from(UPLINK_MIC_CHANNELS),
+                    ) else {
+                        // RECORD_AUDIO runtime permission may still be pending user approval.
+                        sleep_interruptible(&shared, Duration::from_millis(open_backoff_ms));
+                        open_backoff_ms = (open_backoff_ms * 2).min(2000);
+                        continue;
+                    };
+                    open_backoff_ms = 200;
+                    stream = Some(opened);
+                    opened
                 }
-                open_backoff_ms = 200;
-            }
-
-            let raw_stream = stream.unwrap();
+            };
             let target_frames = UPLINK_MIC_FRAME_SAMPLES_TOTAL as i32;
             let mut acc_frames: i32 = 0;
             let mut failed = false;

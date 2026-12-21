@@ -141,6 +141,7 @@ jobs:
             "$RUNNER_TEMP/obs-out/snailxr-source.so"
       # openvr-abi-lab necesita libopenvr_api y una GPU.
       - run: cargo clippy --workspace --all-targets --exclude openvr-abi-lab --locked -- -D warnings
+      - run: cargo clippy --workspace --lib --bins --exclude openvr-abi-lab --locked -- -D warnings -D clippy::unwrap_used
       - run: bash .github/scripts/host-tests.sh
       # SnailXR Server vive en su propio workspace (ADR-0014). Sin pantalla: las pruebas
       # pulsan los controles y --selftest dibuja cada página con la CPU.
@@ -148,6 +149,7 @@ jobs:
         working-directory: apps/snailxr-hub
         run: |
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --bins --locked -- -D warnings -D clippy::unwrap_used
           cargo test --locked
           cargo run --release --locked -- --selftest
       - run: bash tools/dist/test_install.sh
@@ -187,7 +189,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: |
-          cargo clippy --release --target x86_64-pc-windows-gnu --locked -- -D warnings
+          cargo clippy --release --target x86_64-pc-windows-gnu --locked -- -D warnings -D clippy::unwrap_used
           cargo build --release --target x86_64-pc-windows-gnu --locked
 
   android:
@@ -217,7 +219,7 @@ jobs:
           export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android29-clang"
-          cargo clippy -p snail-quest --target aarch64-linux-android --locked -- -D warnings
+          cargo clippy -p snail-quest --target aarch64-linux-android --locked -- -D warnings -D clippy::unwrap_used
       - run: bash .github/scripts/install-gradle.sh
       - name: APK de depuración y lint Android (Java, manifiesto y empaquetado)
         working-directory: apps/snail-quest/android

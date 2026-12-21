@@ -280,10 +280,12 @@ fn zen_painter_loop() {
     loop {
         let job = {
             let mut guard = lock(&worker.pending);
-            while guard.is_none() {
+            loop {
+                if let Some(job) = guard.take() {
+                    break job;
+                }
                 guard = worker.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            guard.take().unwrap()
         };
         // Skip work that was already superseded before starting.
         if lock(&job.mailbox).wanted != job.revision {

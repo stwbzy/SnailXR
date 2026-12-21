@@ -1057,8 +1057,9 @@ impl LinuxAudioRuntime {
         let mut stream = Some(stream);
         let mut frame = [0_u8; DOWNLINK_FRAME_BYTES];
         while !shared.stop.load(Ordering::Acquire) {
-            if stream.is_none() {
-                match PulseSimpleStream::open_record(
+            let active_stream = match stream.as_mut() {
+                Some(s) => s,
+                None => match PulseSimpleStream::open_record(
                     Arc::clone(&api),
                     "SnailXR Server",
                     "snailXR Downlink Capture",
@@ -1066,14 +1067,14 @@ impl LinuxAudioRuntime {
                     DOWNLINK_CHANNELS,
                     DOWNLINK_FRAME_BYTES as u32,
                 ) {
-                    Ok(reopened) => stream = Some(reopened),
+                    Ok(reopened) => stream.insert(reopened),
                     Err(_) => {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                }
-            }
-            if stream.as_mut().unwrap().read_exact(&mut frame).is_err() {
+                },
+            };
+            if active_stream.read_exact(&mut frame).is_err() {
                 stream = None;
                 if !shared.stop.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(50));
@@ -1155,9 +1156,7 @@ impl LinuxAudioRuntime {
             // audio clock so variable 239/240/241-sample drift adjustments take effect.
             if stream
                 .as_mut()
-                .unwrap()
-                .write_all(&pcm_bytes[..n_bytes])
-                .is_err()
+                .is_none_or(|s| s.write_all(&pcm_bytes[..n_bytes]).is_err())
             {
                 stream = None;
                 if !shared.stop.load(Ordering::Acquire) {

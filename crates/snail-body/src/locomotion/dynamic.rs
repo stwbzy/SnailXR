@@ -202,7 +202,9 @@ impl Locomotion {
         self.dynamic.period = plan.period;
         self.dynamic.limited = limited;
         self.diagnostics.reason = plan.reason;
-        self.feet.as_mut().unwrap()[plan.side].step = Some(step);
+        if let Some(feet) = self.feet.as_mut() {
+            feet[plan.side].step = Some(step);
+        }
         self.still_for = 0.0;
     }
 
@@ -263,9 +265,11 @@ impl Locomotion {
             narrow, braking, ..
         } = motion;
         let feet = self.feet.as_mut().expect("feet initialised in update");
-        let moving = feet.iter().position(|foot| foot.step.is_some());
-        if let Some(i) = moving {
-            let mut step = feet[i].step.unwrap();
+        let moving = feet
+            .iter()
+            .enumerate()
+            .find_map(|(i, foot)| foot.step.map(|step| (i, step)));
+        if let Some((i, mut step)) = moving {
             let reason = self.diagnostics.reason;
             let progress = step.progress();
             if matches!(
@@ -427,8 +431,8 @@ impl Locomotion {
                 } else {
                     lead
                 }
-            } else if continued {
-                1 - self.last_side.unwrap()
+            } else if let (true, Some(last)) = (continued, self.last_side) {
+                1 - last
             } else if let Some(right) = self.dynamic.arm_phase(self.velocity, leg, self.vertical) {
                 usize::from(right)
             } else if cue.side_confidence >= 0.45 {
@@ -618,7 +622,7 @@ impl Proposal {
                 break;
             }
         }
-        let (_, step, limited) = best.unwrap();
+        let (_, step, limited) = best.expect("fixed 4-candidate search always produces a step");
         (step, limited)
     }
 }
