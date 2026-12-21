@@ -41,6 +41,10 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps-android)"
+    # AGP 9.x requires Gradle 9.6+, while CI pins Gradle 8.13 in install-gradle.sh.
+    ignore:
+      - dependency-name: "com.android.application"
+        update-types: ["version-update:semver-major"]
     groups:
       android-gradle:
         patterns:
