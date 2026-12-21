@@ -143,8 +143,9 @@ pub(crate) fn paint_pencil(canvas: &mut Canvas, rect: Rect, ink: Color) {
     use snail_ui::Point;
     let c = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     // Axis from tip (down-left) to eraser (up-right), unit length.
-    let (ax, ay) = (0.7071_f32, -0.7071_f32);
-    let (nx, ny) = (0.7071_f32, 0.7071_f32);
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let (ax, ay) = (k, -k);
+    let (nx, ny) = (k, k);
     let at = |along: f32, across: f32| {
         Point::new(
             c.x + ax * along + nx * across,
