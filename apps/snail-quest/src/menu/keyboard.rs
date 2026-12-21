@@ -625,10 +625,10 @@ struct DwellState {
 }
 
 /// Seconds the laser must rest on a letter, digit or symbol to type it.
-pub(crate) const DWELL_DELAY_S: f32 = 0.18;
+pub(crate) const DWELL_DELAY_S: f32 = 0.22;
 /// Longer rest for keys that are costly to hit by accident: Enter, Backspace
 /// held-off modifiers, Hide and every top-bar button.
-pub(crate) const DWELL_CAREFUL_DELAY_S: f32 = 0.5;
+pub(crate) const DWELL_CAREFUL_DELAY_S: f32 = 0.6;
 /// How far (keyboard pixels) the laser may drift while still counting as rest.
 const DWELL_REST_RADIUS: f32 = 14.0;
 /// How long a dwell press stays down before its synthetic release.
@@ -1169,11 +1169,17 @@ impl KeyboardState {
             let needed = target.map_or(self.dwell_delay_s, |t| self.dwell_needed(t));
             let d = &mut self.hands[hand].dwell;
             let moved = (p[0] - d.anchor[0]).hypot(p[1] - d.anchor[1]) > DWELL_REST_RADIUS;
-            if d.target != target || moved {
+            if d.target != target {
                 d.target = target;
                 d.anchor = p;
                 d.elapsed = 0.0;
                 d.fired = false;
+            } else if moved && !d.fired {
+                // Still on the same key but not at rest: wait again. Once the
+                // key has typed, wobbling inside it never types it a second
+                // time: leave the key and come back for that.
+                d.anchor = p;
+                d.elapsed = 0.0;
             } else if target.is_some() && !d.fired {
                 d.elapsed += dt;
                 if d.elapsed >= needed {
@@ -2742,7 +2748,7 @@ mod tests {
     #[test]
     fn dwell_delay_setting_scales_and_clamps() {
         let mut kb = KeyboardState::new();
-        assert_eq!(kb.dwell_delay_ms(), 180);
+        assert_eq!(kb.dwell_delay_ms(), 220);
         kb.set_dwell_delay_ms(300);
         assert_eq!(kb.dwell_delay_ms(), 300);
         kb.set_dwell_delay_ms(5);
@@ -2765,7 +2771,7 @@ mod tests {
         let mut kb = dwell_kb();
         let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
         assert_eq!(kb.visual_state().dwell_key, [None, None]);
-        dwell_for(&mut kb, 1, a, 0.09);
+        dwell_for(&mut kb, 1, a, 0.11);
         let half = kb.visual_state().dwell_key[1].expect("ring while resting");
         assert!((7..=9).contains(&half.1), "about half: {half:?}");
         let ev = dwell_for(&mut kb, 1, a, 0.2);
@@ -2871,8 +2877,27 @@ mod tests {
         let s = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_S)));
         assert!(dwell_for(&mut kb, 1, a, 0.15).is_empty());
         assert!(dwell_for(&mut kb, 1, s, 0.15).is_empty(), "timer restarted");
-        let ev = dwell_for(&mut kb, 1, s, 0.1);
+        let ev = dwell_for(&mut kb, 1, s, 0.15);
         assert_eq!(ev, vec![(KEY_S, true), (KEY_S, false)]);
+    }
+
+    #[test]
+    fn dwell_does_not_retype_when_the_laser_wobbles_inside_the_key() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let ev = dwell_for(&mut kb, 1, a, 0.3);
+        assert_eq!(ev, vec![(KEY_A, true), (KEY_A, false)]);
+        // Move well past the rest radius but stay on the same key.
+        let near = [a[0] + 2.0 * DWELL_REST_RADIUS.min(8.0), a[1]];
+        assert_eq!(kb.hit_test_hover(near), kb.hit_test_hover(a), "same key");
+        for _ in 0..3 {
+            assert!(dwell_for(&mut kb, 1, near, 0.5).is_empty());
+            assert!(dwell_for(&mut kb, 1, a, 0.5).is_empty());
+        }
+        // Leaving the key and coming back types it again.
+        let s = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_S)));
+        dwell_for(&mut kb, 1, s, 0.02);
+        assert!(!dwell_for(&mut kb, 1, a, 0.3).is_empty());
     }
 
     #[test]
@@ -2880,7 +2905,7 @@ mod tests {
         let mut kb = dwell_kb();
         let enter = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_ENTER)));
         assert!(dwell_for(&mut kb, 1, enter, 0.3).is_empty());
-        let ev = dwell_for(&mut kb, 1, enter, 0.3);
+        let ev = dwell_for(&mut kb, 1, enter, 0.4);
         assert_eq!(ev, vec![(KEY_ENTER, true), (KEY_ENTER, false)]);
     }
 
@@ -2897,9 +2922,9 @@ mod tests {
             )
         });
         let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
-        let ev = dwell_for(&mut kb, 1, shift, 0.6);
+        let ev = dwell_for(&mut kb, 1, shift, 0.7);
         assert_eq!(ev, vec![(KEY_LEFTSHIFT, true)]);
-        let ev = dwell_for(&mut kb, 1, a, 0.25);
+        let ev = dwell_for(&mut kb, 1, a, 0.3);
         assert_eq!(
             ev,
             vec![(KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]

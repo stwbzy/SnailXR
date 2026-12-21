@@ -484,7 +484,7 @@ impl WatchLayout {
 /// Dwell delay bounds for the virtual keyboard, in milliseconds.
 pub const KEYBOARD_DWELL_MS_RANGE: std::ops::RangeInclusive<u16> = 100..=400;
 /// Default dwell delay (`keyboard_dwell_ms=`).
-pub const KEYBOARD_DWELL_MS_DEFAULT: u16 = 180;
+pub const KEYBOARD_DWELL_MS_DEFAULT: u16 = 220;
 
 /// Active keycap layout on the virtual keyboard (`keyboard_layout=`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
