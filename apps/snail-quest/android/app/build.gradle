@@ -87,8 +87,8 @@ android {
 
 dependencies {
     // Dynamic loading keeps native OpenXR symbols out of portable Rust crates.
-    // 1.1.62 is a Khronos loader newer than Meta's minimum supported 1.0.34.
-    implementation "org.khronos.openxr:openxr_loader_for_android:1.1.62"
+    // 1.1.65 is a Khronos loader newer than Meta's minimum supported 1.0.34.
+    implementation "org.khronos.openxr:openxr_loader_for_android:1.1.65"
 }
 
 def repositoryRoot = rootProject.layout.projectDirectory.dir("../../..").asFile

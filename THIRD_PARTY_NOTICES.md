@@ -15,10 +15,10 @@ Sources are available from <https://crates.io> under the same names and versions
 | Crate | Version | Licence | Linux | Quest | Copyright |
 | --- | --- | --- | --- | --- | --- |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | - | yes | 2015 Andrew Gallant |
-| android-activity | 0.6.1 | MIT OR Apache-2.0 | - | yes | The android-activity authors |
-| android-properties | 0.2.2 | MIT | - | yes | 2020 Mikhail Lappo |
+| android-activity | 0.6.2 | MIT OR Apache-2.0 | - | yes | The android-activity authors |
 | android_log-sys | 0.3.2 | MIT OR Apache-2.0 | - | yes | 2016 The android_log_sys Developers |
 | android_logger | 0.15.1 | MIT OR Apache-2.0 | - | yes | 2016 The android_logger Developers |
+| android_system_properties | 0.1.7 | MIT OR Apache-2.0 | - | yes | 2020 The android_system_properties Developers |
 | ash | 0.38.0 | MIT OR Apache-2.0 | yes | yes | 2016 Maik Klein; 2016 ASH |
 | bitflags | 2.13.1 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | bytes | 1.12.1 | MIT | - | yes | 2018 Carl Lerche |
@@ -27,9 +27,9 @@ Sources are available from <https://crates.io> under the same names and versions
 | env_filter | 0.1.4 | MIT OR Apache-2.0 | - | yes | Individual contributors |
 | jni | 0.22.4 | MIT OR Apache-2.0 | - | yes | The jni-rs authors |
 | jni-sys | 0.3.1, 0.4.1 | MIT OR Apache-2.0 | - | yes | 2015 The rust-jni-sys Developers |
-| libc | 0.2.189 | MIT OR Apache-2.0 | yes | yes | The Rust Project Developers |
+| libc | 0.2.191 | MIT OR Apache-2.0 | yes | yes | The Rust Project Developers |
 | libloading | 0.8.9, 0.9.0 | ISC | yes | yes | 2015 Simonas Kazlauskas |
-| log | 0.4.34 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
+| log | 0.4.35 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | memchr | 2.8.3 | Unlicense OR MIT | - | yes | 2015 Andrew Gallant |
 | ndk | 0.9.0 | MIT OR Apache-2.0 | - | yes | The rust-mobile/ndk authors |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | - | yes | The android-ndk-rs authors |
