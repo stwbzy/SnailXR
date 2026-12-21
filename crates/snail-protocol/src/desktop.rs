@@ -171,6 +171,47 @@ pub const fn workspace_from_select_code(code: u16) -> Option<u16> {
     }
 }
 
+/// Most workspaces one [`WorkspaceList`] carries; ids are `1..=MAX_WORKSPACES`.
+pub const MAX_WORKSPACES: usize = MAX_WORKSPACE_SELECT as usize;
+
+/// [`WorkspaceEntry::flags`]: shown on some monitor.
+pub const WORKSPACE_FLAG_VISIBLE: u8 = 1 << 0;
+/// [`WorkspaceEntry::flags`]: shown on the focused monitor (at most one entry).
+pub const WORKSPACE_FLAG_FOCUSED: u8 = 1 << 1;
+
+/// One PC workspace in a [`WorkspaceList`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct WorkspaceEntry {
+    /// Workspace number, `1..=MAX_WORKSPACES`.
+    pub id: u8,
+    /// Open windows, saturated at 255.
+    pub windows: u8,
+    /// [`WORKSPACE_FLAG_VISIBLE`] and [`WORKSPACE_FLAG_FOCUSED`].
+    pub flags: u8,
+}
+
+/// The PC's numbered workspaces that hold windows or are shown
+/// (`v0.23`, `WORKSPACES_V1`).
+///
+/// Sent when the list changes. The headset switches with
+/// [`workspace_select_code`]. An empty list means the PC cannot switch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceList {
+    /// Reliable-control sequence number.
+    pub sequence: crate::Sequence,
+    /// Used entries of `entries`, `0..=MAX_WORKSPACES`.
+    pub count: u8,
+    /// Strictly ascending ids; unused slots are zero.
+    pub entries: [WorkspaceEntry; MAX_WORKSPACES],
+}
+
+impl WorkspaceList {
+    /// The listed workspaces.
+    pub fn workspaces(&self) -> &[WorkspaceEntry] {
+        &self.entries[..usize::from(self.count).min(MAX_WORKSPACES)]
+    }
+}
+
 #[cfg(test)]
 mod keyboard_tests {
     use super::{

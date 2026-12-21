@@ -16,6 +16,7 @@ mod codec_v17;
 mod codec_v18;
 mod codec_v21;
 mod codec_v23;
+mod codec_v26;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -44,7 +45,8 @@ pub use codec::{
 pub use codec_v10::{MAX_DESKTOP_LAYER_SIDE, MIN_DESKTOP_LAYER_SIDE};
 pub use desktop::{
     keyboard_v1_key_allowed, workspace_from_select_code, workspace_select_code, HostKeyboardLayout,
-    PointerButtonId, Source, SourceKind, StreamContent, MAX_WORKSPACE_SELECT,
+    PointerButtonId, Source, SourceKind, StreamContent, WorkspaceEntry, WorkspaceList,
+    MAX_WORKSPACES, MAX_WORKSPACE_SELECT, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
 };
 pub use discovery::{
     decode_discovery, encode_discovery, truncate_server_name, valid_server_name, DiscoveryError,
@@ -112,6 +114,7 @@ pub use version::{
 };
 pub use wire::FAST_NACK_MINOR;
 pub use wire::WIRED_TCP_MINOR;
+pub use wire::WORKSPACES_MINOR;
 pub use wire::{
     MessageType, AUDIO_MINOR, AUDIO_PACKET_HEADER_LEN, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, LAN_DATAGRAM_BYTES, MAX_AUDIO_PACKET_PAYLOAD_BYTES,

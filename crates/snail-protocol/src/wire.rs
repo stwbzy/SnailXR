@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 25;
+pub const PROTOCOL_MINOR: u16 = 26;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -105,6 +105,9 @@ pub const TEN_BIT_MINOR: u16 = 25;
 /// `CodecId::AV1` in `DesktopLayerStream` with `DecodeError::InvalidField`
 /// and close the control stream.
 pub const DESKTOP_LAYER_AV1_MINOR: u16 = TEN_BIT_MINOR;
+
+/// First minor with `WorkspaceList` (`WORKSPACES_V1`).
+pub const WORKSPACES_MINOR: u16 = 26;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -432,6 +435,8 @@ pub enum MessageType {
     BodyJoints = 51,
     /// [`crate::BodySkeleton`]
     BodySkeleton = 52,
+    /// [`crate::WorkspaceList`]
+    WorkspaceList = 53,
 }
 
 impl MessageType {
@@ -490,6 +495,7 @@ impl MessageType {
             Message::VideoNack(_) => Self::VideoNack,
             Message::BodyJoints(_) => Self::BodyJoints,
             Message::BodySkeleton(_) => Self::BodySkeleton,
+            Message::WorkspaceList(_) => Self::WorkspaceList,
         }
     }
 
@@ -547,6 +553,7 @@ impl MessageType {
             50 => Some(Self::VideoNack),
             51 => Some(Self::BodyJoints),
             52 => Some(Self::BodySkeleton),
+            53 => Some(Self::WorkspaceList),
             _ => None,
         }
     }
@@ -592,6 +599,7 @@ impl MessageType {
             Self::HandTracking => HAND_TRACKING_MINOR,
             Self::VideoNack => FAST_NACK_MINOR,
             Self::BodyJoints | Self::BodySkeleton => META_BODY_MINOR,
+            Self::WorkspaceList => WORKSPACES_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -630,6 +638,7 @@ impl MessageType {
             Self::HandTracking => CapabilityFlags::HAND_TRACKING_V1,
             Self::VideoNack => CapabilityFlags::FAST_NACK_V1,
             Self::BodyJoints | Self::BodySkeleton => CapabilityFlags::META_BODY_V1,
+            Self::WorkspaceList => CapabilityFlags::WORKSPACES_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

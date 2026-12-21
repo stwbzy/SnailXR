@@ -20,6 +20,7 @@ use crate::codec_v17;
 use crate::codec_v18;
 use crate::codec_v21;
 use crate::codec_v23;
+use crate::codec_v26;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -579,6 +580,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::BodyJoints(_) | Message::BodySkeleton(_) => (
             MessageType::of(&envelope.message),
             codec_v23::payload_len(&envelope.message)?,
+        ),
+        Message::WorkspaceList(_) => (
+            MessageType::of(&envelope.message),
+            codec_v26::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1171,6 +1176,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         Message::HandTracking(_) => codec_v18::write(writer, message),
         Message::VideoNack(_) => codec_v21::write(writer, message),
         Message::BodyJoints(_) | Message::BodySkeleton(_) => codec_v23::write(writer, message),
+        Message::WorkspaceList(_) => codec_v26::write(writer, message),
     }
 }
 
@@ -1644,6 +1650,7 @@ fn read_message<'a>(
         MessageType::BodyJoints | MessageType::BodySkeleton => {
             codec_v23::read(reader, message_type)
         }
+        MessageType::WorkspaceList => codec_v26::read(reader),
     }
 }
 

@@ -1149,6 +1149,8 @@ pub enum Message<'a> {
     BodyJoints(crate::meta_body::BodyJointsPacket),
     /// Meta body skeleton rest pose (`v0.23`, `META_BODY_V1`).
     BodySkeleton(crate::meta_body::BodySkeleton),
+    /// The PC's workspaces (`v0.26`, `WORKSPACES_V1`).
+    WorkspaceList(crate::desktop::WorkspaceList),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

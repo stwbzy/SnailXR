@@ -1595,6 +1595,9 @@ impl M7SyntheticServer {
                 .union(CapabilityFlags::POINTER_V1)
                 .union(CapabilityFlags::DESKTOP_OVERLAY_V1)
                 .union(CapabilityFlags::KEYBOARD_V1);
+            if crate::workspaces::available() {
+                features = features.union(CapabilityFlags::WORKSPACES_V1);
+            }
             if desktop_layer_enabled() {
                 features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
             }
@@ -1731,6 +1734,14 @@ impl M7SyntheticServer {
                 version,
                 session.receiver.negotiated_features(),
                 CapabilityFlags::KEYBOARD_V1,
+            );
+        // The dock switches with reserved `KeyEvent` codes, so it needs a
+        // keyboard session too.
+        let workspaces_session = keyboard_session
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::WORKSPACES_V1,
             );
         let overlay_ex_session = snail_protocol::capability_negotiated(
             version,
@@ -1999,6 +2010,8 @@ impl M7SyntheticServer {
         // The frame host may switch to the desktop once the first stream
         // is ready (then the next StreamStart carries it).
         let mut sent_sources = 0_u64;
+        // `None` until the first list goes out, even an empty one.
+        let mut sent_workspaces: Option<u64> = None;
         if let (Some(desktop), true) = (&self.desktop, stream_ready && desktop_session) {
             desktop.set_session_desktop(true);
             desktop.set_session_layer(layer_session);
@@ -2158,6 +2171,17 @@ impl M7SyntheticServer {
                         eprintln!("snail-server: control closed sending SourceList: {err}");
                         break SessionEndReason::ControlClosed;
                     }
+                }
+                if workspaces_session
+                    && self
+                        .send_workspace_list(
+                            &mut session,
+                            &mut sent_workspaces,
+                            &mut next_control_sequence,
+                        )
+                        .is_err()
+                {
+                    break SessionEndReason::ControlClosed;
                 }
                 let mut settings_request = None;
                 let mut body_command = None;
@@ -3539,6 +3563,41 @@ impl M7SyntheticServer {
             }
         }
         Ok(())
+    }
+
+    /// Sends the PC's workspaces when they changed since `sent_revision`.
+    fn send_workspace_list(
+        &self,
+        session: &mut SyntheticHandshake,
+        sent_revision: &mut Option<u64>,
+        next_control_sequence: &mut u32,
+    ) -> Result<(), ServerError> {
+        let (revision, list) = crate::workspaces::watch().snapshot();
+        if *sent_revision == Some(revision) {
+            return Ok(());
+        }
+        *sent_revision = Some(revision);
+        let version = session.receiver.version();
+        let sequence = Sequence::new(next_control_sequence.saturating_add(1));
+        let message = Message::WorkspaceList(crate::workspaces::wire_list(sequence, &list));
+        if !snail_protocol::message_permitted(
+            version,
+            session.receiver.negotiated_features(),
+            &message,
+        ) {
+            return Ok(());
+        }
+        *next_control_sequence = sequence.get();
+        send_control(
+            &mut session.control,
+            Envelope {
+                version,
+                session_id: session.session_id,
+                message,
+            },
+            self.config.handshake_timeout,
+            self.config.poll_interval,
+        )
     }
 
     /// Sends the desktop source list when it changed since `sent_revision`.

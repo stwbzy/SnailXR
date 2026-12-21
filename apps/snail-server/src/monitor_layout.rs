@@ -498,7 +498,7 @@ fn find_json_field_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-pub(crate) fn json_string_field(obj: &str, key: &str) -> Option<String> {
+fn json_string_field(obj: &str, key: &str) -> Option<String> {
     let val = find_json_field_value(obj, key)?;
     let rest = val.strip_prefix('"')?;
     let mut out = String::new();

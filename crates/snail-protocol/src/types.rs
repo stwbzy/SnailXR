@@ -280,6 +280,9 @@ impl CapabilityFlags {
     /// Endpoint can encode (server) or hardware-decode (headset) 10-bit AV1
     /// Main (`v0.25`).
     pub const COLOR_DEPTH_10BIT_AV1_V1: Self = Self(1 << 28);
+    /// Server lists the PC's workspaces (`WorkspaceList`) and switches to the
+    /// one the headset picks with a reserved `KeyEvent` code (`v0.26`).
+    pub const WORKSPACES_V1: Self = Self(1 << 29);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
