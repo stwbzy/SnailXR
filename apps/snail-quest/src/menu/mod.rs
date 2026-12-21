@@ -879,6 +879,8 @@ impl MenuOverlay {
         let workspace_dock_enabled = setup.settings.workspace_dock;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
+        keyboard.set_dwell_delay_ms(setup.settings.keyboard_dwell_ms);
+        keyboard.set_dwell_enabled(setup.settings.keyboard_dwell);
         keyboard.set_ui_language(ui_language);
         // Glass surfaces start solid; `sync_glass_look` switches them once
         // there is something to blur.
@@ -3250,12 +3252,20 @@ impl MenuOverlay {
                 );
             }
         }
-        if result.top_action == Some(keyboard::KeyboardTopAction::ToggleLayout) {
+        if matches!(
+            result.top_action,
+            Some(
+                keyboard::KeyboardTopAction::ToggleLayout
+                    | keyboard::KeyboardTopAction::ToggleDwell
+            )
+        ) {
             self.renderer.save_vr_desktop_prefs(
                 self.vr_desktop_opacity,
                 self.vr_desktop_curved,
                 self.vr_desktop_locked,
                 self.keyboard.keyboard_layout(),
+                self.keyboard.dwell_enabled(),
+                self.keyboard.dwell_delay_ms(),
             );
         }
         let controller = if result.hand == LEFT {
@@ -3596,6 +3606,8 @@ impl MenuOverlay {
             self.vr_desktop_curved,
             self.vr_desktop_locked,
             self.keyboard.keyboard_layout(),
+            self.keyboard.dwell_enabled(),
+            self.keyboard.dwell_delay_ms(),
         );
     }
 

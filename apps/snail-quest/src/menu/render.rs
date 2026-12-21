@@ -146,6 +146,9 @@ pub(crate) struct RendererSetup {
     pub battery: Option<BatterySource>,
 }
 
+/// Saved in-VR desktop prefs: opacity, curved, locked, layout, dwell on/off, dwell ms.
+type VrDesktopPrefs = (u8, bool, bool, crate::settings::KeyboardLayout, bool, u16);
+
 #[derive(Default)]
 struct Inbox {
     pointer: Vec<PointerInput>,
@@ -158,7 +161,7 @@ struct Inbox {
     toast_item: Option<crate::overlay_ex::VrNotificationItem>,
     brightness_override: Option<(crate::settings::Brightness, bool)>,
     passthrough_override: Option<(crate::settings::PassthroughSettings, bool)>,
-    vr_desktop_prefs: Option<(u8, bool, bool, crate::settings::KeyboardLayout)>,
+    vr_desktop_prefs: Option<VrDesktopPrefs>,
     display_refresh: Option<DisplayRefresh>,
     /// «Rocío» layout on or off (plan B), from the XR thread.
     rocio: Option<bool>,
@@ -503,10 +506,18 @@ impl MenuRenderer {
         curved: bool,
         locked: bool,
         keyboard_layout: crate::settings::KeyboardLayout,
+        dwell: bool,
+        dwell_ms: u16,
     ) {
         self.send(|inbox| {
-            inbox.vr_desktop_prefs =
-                Some((opacity.clamp(25, 100), curved, locked, keyboard_layout));
+            inbox.vr_desktop_prefs = Some((
+                opacity.clamp(25, 100),
+                curved,
+                locked,
+                keyboard_layout,
+                dwell,
+                dwell_ms,
+            ));
         });
     }
 
@@ -1833,17 +1844,22 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 effects.save_brightness(&mut model, false);
             }
         }
-        if let Some((opacity, curved, locked, keyboard_layout)) = vr_desktop_prefs {
+        if let Some((opacity, curved, locked, keyboard_layout, dwell, dwell_ms)) = vr_desktop_prefs
+        {
             let opacity = opacity.clamp(25, 100);
             if effects.settings.vr_desktop_opacity != opacity
                 || effects.settings.vr_desktop_curved != curved
                 || effects.settings.vr_desktop_locked != locked
                 || effects.settings.keyboard_layout != keyboard_layout
+                || effects.settings.keyboard_dwell != dwell
+                || effects.settings.keyboard_dwell_ms != dwell_ms
             {
                 effects.settings.vr_desktop_opacity = opacity;
                 effects.settings.vr_desktop_curved = curved;
                 effects.settings.vr_desktop_locked = locked;
                 effects.settings.keyboard_layout = keyboard_layout;
+                effects.settings.keyboard_dwell = dwell;
+                effects.settings.keyboard_dwell_ms = dwell_ms;
                 effects.save();
             }
         }

@@ -868,6 +868,8 @@ pub(crate) struct KeyboardState {
     chat_dead: Option<&'static str>,
     typing_notified: bool,
     dwell_enabled: bool,
+    /// Rest time before a normal key fires; careful keys take ~2.8x as long.
+    dwell_delay_s: f32,
 }
 
 impl Default for KeyboardState {
@@ -894,7 +896,15 @@ impl KeyboardState {
             chat_dead: None,
             typing_notified: false,
             dwell_enabled: false,
+            dwell_delay_s: DWELL_DELAY_S,
         }
+    }
+
+    /// Sets the dwell delay from the saved setting (clamped to its range).
+    pub(crate) fn set_dwell_delay_ms(&mut self, ms: u16) {
+        let range = crate::settings::KEYBOARD_DWELL_MS_RANGE;
+        let ms = ms.clamp(*range.start(), *range.end());
+        self.dwell_delay_s = f32::from(ms) / 1000.0;
     }
 
     pub(crate) fn set_dwell_enabled(&mut self, enabled: bool) {
@@ -912,6 +922,14 @@ impl KeyboardState {
 
     pub(crate) fn keyboard_layout(&self) -> KeyboardLayout {
         self.layout_lang
+    }
+
+    pub(crate) fn dwell_enabled(&self) -> bool {
+        self.dwell_enabled
+    }
+
+    pub(crate) fn dwell_delay_ms(&self) -> u16 {
+        (self.dwell_delay_s * 1000.0).round() as u16
     }
 
     pub(crate) fn set_ui_language(&mut self, language: Language) {
@@ -1082,9 +1100,9 @@ impl KeyboardState {
                 None => false,
             };
             let needed = if careful {
-                DWELL_CAREFUL_DELAY_S
+                self.dwell_delay_s * (DWELL_CAREFUL_DELAY_S / DWELL_DELAY_S)
             } else {
-                DWELL_DELAY_S
+                self.dwell_delay_s
             };
             let d = &mut self.hands[hand].dwell;
             let moved = (p[0] - d.anchor[0]).hypot(p[1] - d.anchor[1]) > DWELL_REST_RADIUS;
@@ -2646,6 +2664,27 @@ mod tests {
             !exit.key_hovered_haptic,
             "leaving keyboard must not fire hover haptic"
         );
+    }
+
+    #[test]
+    fn dwell_delay_setting_scales_and_clamps() {
+        let mut kb = KeyboardState::new();
+        assert_eq!(kb.dwell_delay_ms(), 180);
+        kb.set_dwell_delay_ms(300);
+        assert_eq!(kb.dwell_delay_ms(), 300);
+        kb.set_dwell_delay_ms(5);
+        assert_eq!(kb.dwell_delay_ms(), 100);
+        kb.set_dwell_delay_ms(9000);
+        assert_eq!(kb.dwell_delay_ms(), 400);
+    }
+
+    #[test]
+    fn slower_dwell_delay_waits_longer() {
+        let mut kb = dwell_kb();
+        kb.set_dwell_delay_ms(400);
+        let pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        assert!(dwell_for(&mut kb, 0, pt, 0.3).is_empty());
+        assert!(!dwell_for(&mut kb, 0, pt, 0.2).is_empty());
     }
 
     fn dwell_kb() -> KeyboardState {

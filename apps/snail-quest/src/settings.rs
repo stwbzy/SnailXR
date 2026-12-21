@@ -481,6 +481,11 @@ impl WatchLayout {
     }
 }
 
+/// Dwell delay bounds for the virtual keyboard, in milliseconds.
+pub const KEYBOARD_DWELL_MS_RANGE: std::ops::RangeInclusive<u16> = 100..=400;
+/// Default dwell delay (`keyboard_dwell_ms=`).
+pub const KEYBOARD_DWELL_MS_DEFAULT: u16 = 180;
+
 /// Active keycap layout on the virtual keyboard (`keyboard_layout=`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum KeyboardLayout {
@@ -970,6 +975,10 @@ pub(crate) struct QuestSettings {
     pub vr_desktop_locked: bool,
     /// Virtual keyboard layout (`en` | `es`).
     pub keyboard_layout: KeyboardLayout,
+    /// Dwell typing: rest the laser on a key to press it (`false` default).
+    pub keyboard_dwell: bool,
+    /// Dwell delay in milliseconds (`KEYBOARD_DWELL_MS_RANGE`, 180 default).
+    pub keyboard_dwell_ms: u16,
     /// Zen mode: scene and ambient sound.
     pub zen: ZenSettings,
     /// The room over the game.
@@ -1016,6 +1025,8 @@ impl Default for QuestSettings {
             vr_desktop_curved: false,
             vr_desktop_locked: false,
             keyboard_layout: KeyboardLayout::default(),
+            keyboard_dwell: false,
+            keyboard_dwell_ms: KEYBOARD_DWELL_MS_DEFAULT,
             zen: ZenSettings::default(),
             passthrough: PassthroughSettings::default(),
         }
@@ -1187,6 +1198,8 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut vr_desktop_curved = None;
     let mut vr_desktop_locked = None;
     let mut keyboard_layout = None;
+    let mut keyboard_dwell = None;
+    let mut keyboard_dwell_ms = None;
     let mut zen_scene = None;
     let mut passthrough_mix = None;
     let mut room_mode = None;
@@ -1336,6 +1349,22 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value =
                     KeyboardLayout::parse(value).ok_or_else(|| invalid("keyboard_layout"))?;
                 set_once(&mut keyboard_layout, "keyboard_layout", value)?;
+            }
+            "keyboard_dwell" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("keyboard_dwell")),
+                };
+                set_once(&mut keyboard_dwell, "keyboard_dwell", value)?;
+            }
+            "keyboard_dwell_ms" => {
+                let value = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|v| KEYBOARD_DWELL_MS_RANGE.contains(v))
+                    .ok_or_else(|| invalid("keyboard_dwell_ms"))?;
+                set_once(&mut keyboard_dwell_ms, "keyboard_dwell_ms", value)?;
             }
             "passthrough_mix" => {
                 let value = PassthroughSettings::parse_mix(value)
@@ -1597,6 +1626,8 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         vr_desktop_curved: vr_desktop_curved.unwrap_or(false),
         vr_desktop_locked: vr_desktop_locked.unwrap_or(false),
         keyboard_layout: keyboard_layout.unwrap_or_default(),
+        keyboard_dwell: keyboard_dwell.unwrap_or(false),
+        keyboard_dwell_ms: keyboard_dwell_ms.unwrap_or(KEYBOARD_DWELL_MS_DEFAULT),
         passthrough: {
             let defaults = PassthroughSettings::default();
             PassthroughSettings {
@@ -1770,6 +1801,18 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
         output.push_str(&format!(
             "keyboard_layout={}\n",
             settings.keyboard_layout.name()
+        ));
+    }
+    if settings.keyboard_dwell {
+        output.push_str("keyboard_dwell=on\n");
+    }
+    if settings.keyboard_dwell_ms != KEYBOARD_DWELL_MS_DEFAULT {
+        output.push_str(&format!(
+            "keyboard_dwell_ms={}\n",
+            settings.keyboard_dwell_ms.clamp(
+                *KEYBOARD_DWELL_MS_RANGE.start(),
+                *KEYBOARD_DWELL_MS_RANGE.end()
+            )
         ));
     }
     if settings.passthrough != PassthroughSettings::default() {
@@ -2253,6 +2296,8 @@ mod tests {
                 vr_desktop_curved: true,
                 vr_desktop_locked: true,
                 keyboard_layout: KeyboardLayout::Es,
+                keyboard_dwell: true,
+                keyboard_dwell_ms: 250,
                 passthrough: PassthroughSettings {
                     mode: RoomMode::Window,
                     mix_percent: 60,
@@ -2433,6 +2478,9 @@ mod tests {
             "vr_desktop_curved=maybe",
             "vr_desktop_locked=maybe",
             "keyboard_layout=fr",
+            "keyboard_dwell=maybe",
+            "keyboard_dwell_ms=50",
+            "keyboard_dwell_ms=900",
             "zen_scene=mirador",
             "zen_ambient=maybe",
             "brightness=abc",
