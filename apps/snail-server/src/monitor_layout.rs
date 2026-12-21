@@ -158,7 +158,7 @@ fn detect_hyprland() -> Option<MonitorLayout> {
     Some(parse_hyprland_monitors_json(text))
 }
 
-fn hyprland_socket_path() -> Option<PathBuf> {
+pub(crate) fn hyprland_socket_path() -> Option<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
     let hypr_dir = runtime_dir.join("hypr");
     if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") {
@@ -400,7 +400,7 @@ fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
-fn split_top_level_json_objects(array_str: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_json_objects(array_str: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut in_string = false;
@@ -498,7 +498,7 @@ fn find_json_field_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn json_string_field(obj: &str, key: &str) -> Option<String> {
+pub(crate) fn json_string_field(obj: &str, key: &str) -> Option<String> {
     let val = find_json_field_value(obj, key)?;
     let rest = val.strip_prefix('"')?;
     let mut out = String::new();
@@ -526,7 +526,7 @@ fn json_number_token<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     (end > 0).then_some(&val[..end])
 }
 
-fn json_i64_field(obj: &str, key: &str) -> Option<i64> {
+pub(crate) fn json_i64_field(obj: &str, key: &str) -> Option<i64> {
     json_number_token(obj, key)?.parse::<i64>().ok()
 }
 

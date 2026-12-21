@@ -146,9 +146,52 @@ impl HostKeyboardLayout {
     }
 }
 
+/// Highest workspace a headset can ask the PC to switch to.
+pub const MAX_WORKSPACE_SELECT: u16 = 16;
+
+const WORKSPACE_SELECT_BASE: u16 = 0x2d0;
+
+/// Reserved `KeyEvent` code asking the PC to switch to workspace `id`
+/// (`1..=MAX_WORKSPACE_SELECT`), like [`HostKeyboardLayout::select_code`]: a
+/// server that predates it drops the code with its key allow-list.
+pub const fn workspace_select_code(id: u16) -> Option<u16> {
+    if id >= 1 && id <= MAX_WORKSPACE_SELECT {
+        Some(WORKSPACE_SELECT_BASE + id - 1)
+    } else {
+        None
+    }
+}
+
+/// The workspace selected by `code`, if it is one of the reserved codes.
+pub const fn workspace_from_select_code(code: u16) -> Option<u16> {
+    if code >= WORKSPACE_SELECT_BASE && code < WORKSPACE_SELECT_BASE + MAX_WORKSPACE_SELECT {
+        Some(code - WORKSPACE_SELECT_BASE + 1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod keyboard_tests {
-    use super::{keyboard_v1_key_allowed, HostKeyboardLayout};
+    use super::{
+        keyboard_v1_key_allowed, workspace_from_select_code, workspace_select_code,
+        HostKeyboardLayout, MAX_WORKSPACE_SELECT,
+    };
+
+    #[test]
+    fn workspace_select_codes_round_trip_and_never_collide() {
+        for id in 1..=MAX_WORKSPACE_SELECT {
+            let code = workspace_select_code(id).unwrap();
+            assert_eq!(workspace_from_select_code(code), Some(id));
+            assert!(code <= crate::MAX_KEY_CODE);
+            assert!(!keyboard_v1_key_allowed(code));
+            assert!(HostKeyboardLayout::from_select_code(code).is_none());
+        }
+        assert_eq!(workspace_select_code(0), None);
+        assert_eq!(workspace_select_code(MAX_WORKSPACE_SELECT + 1), None);
+        assert_eq!(workspace_from_select_code(30), None);
+        assert_eq!(workspace_from_select_code(0x2f0), None);
+    }
 
     #[test]
     fn layout_select_codes_round_trip_and_are_never_typed() {

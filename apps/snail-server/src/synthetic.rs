@@ -2405,7 +2405,14 @@ impl M7SyntheticServer {
                                         .desktop
                                         .as_ref()
                                         .is_some_and(|desktop| desktop.pointer_active());
-                                    if keyboard_session {
+                                    if let Some(workspace) =
+                                        snail_protocol::workspace_from_select_code(event.key)
+                                    {
+                                        // The headset's workspace dock; needs no keyboard.
+                                        if event.pressed && input_active {
+                                            crate::workspaces::switch_to(workspace);
+                                        }
+                                    } else if keyboard_session {
                                         if let Some(layout) =
                                             snail_protocol::HostKeyboardLayout::from_select_code(
                                                 event.key,

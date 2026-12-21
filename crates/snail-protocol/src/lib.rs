@@ -43,7 +43,8 @@ pub use codec::{
 };
 pub use codec_v10::{MAX_DESKTOP_LAYER_SIDE, MIN_DESKTOP_LAYER_SIDE};
 pub use desktop::{
-    keyboard_v1_key_allowed, HostKeyboardLayout, PointerButtonId, Source, SourceKind, StreamContent,
+    keyboard_v1_key_allowed, workspace_from_select_code, workspace_select_code, HostKeyboardLayout,
+    PointerButtonId, Source, SourceKind, StreamContent, MAX_WORKSPACE_SELECT,
 };
 pub use discovery::{
     decode_discovery, encode_discovery, truncate_server_name, valid_server_name, DiscoveryError,
