@@ -192,6 +192,7 @@ pub(crate) enum RowId {
     GlassBlur,
     Haptics,
     ReduceMotion,
+    WorkspaceDock,
     Version,
 }
 
@@ -465,6 +466,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                     R::DesktopResolution,
                     R::DesktopBitrate,
                     R::Keyboard,
+                    R::WorkspaceDock,
                 ],
             ),
         ],
@@ -2039,6 +2041,17 @@ impl RowId {
                 };
                 name(T::ReduceMotion, T::ArpaMotionSub, T::ArpaMotionHelp)
             }
+            Self::WorkspaceDock => {
+                view.control = Control::Toggle {
+                    on: model.workspace_dock,
+                };
+                let help = if model.desktop.view.workspaces_available {
+                    T::ArpaWorkspaceDockHelp
+                } else {
+                    T::ArpaWorkspaceDockUnavailable
+                };
+                name(T::ArpaWorkspaceDock, T::ArpaWorkspaceDockSub, help)
+            }
             Self::Version => {
                 view.control = Control::Fact {
                     value: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2791,6 +2804,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::ReduceMotion => {
             model.reduce_motion = on;
             actions.motion_changed = true;
+        }
+        RowId::WorkspaceDock => {
+            model.workspace_dock = on;
+            actions.workspace_dock_changed = true;
         }
         _ => {}
     }

@@ -775,6 +775,10 @@ texts! {
     ArpaHaptics => "Haptics", "Respuesta háptica";
     ArpaHapticsSub => "Subtle pulse on hover and press", "Vibración sutil al señalar y pulsar";
     ArpaHapticsHelp => "Emits light tactile pulses on menu controls. In-game haptics stay untouched.", "Emite toques táctiles en los mandos dentro de la interfaz. No afecta a los juegos.";
+    ArpaWorkspaceDock => "Workspace dock", "Dock de workspaces";
+    ArpaWorkspaceDockSub => "Cards on the right edge", "Tarjetas en el borde derecho";
+    ArpaWorkspaceDockHelp => "Point the laser at the screen's right edge and the PC's workspaces come out as cards. Rest on one or pull the trigger to switch.", "Acerca el láser al borde derecho de la pantalla y salen los workspaces del PC como tarjetas. Detente en una o pulsa el gatillo para cambiar.";
+    ArpaWorkspaceDockUnavailable => "Needs a PC running Hyprland with SnailXR 0.23 or newer.", "Necesita un PC con Hyprland y SnailXR 0.23 o posterior.";
     ArpaMotionSub => "Non-vestibular crossfades", "Transiciones sin desplazamiento";
     ArpaMotionHelp => "Replaces sliding and scaling with calm opacity fades.", "Sustituye deslizamientos y zooms por fundidos suaves.";
     ArpaVersionSub => "Installed build", "Versión instalada";

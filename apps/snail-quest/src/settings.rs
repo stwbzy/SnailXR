@@ -10,7 +10,7 @@
 //! same. It additionally accepts the `debug=` line described below. Menu
 //! preferences (`language=`, `stick_hold=`, `refresh=`, `desktop_*=`,
 //! `appearance=`, `watch=`, `watch_hand=`, `clock=`, `reduce_motion=`, `brightness=`,
-//! `space_drag=`, `sleep_*=`, `alarms=`) always come from
+//! `workspace_dock=`, `space_drag=`, `sleep_*=`, `alarms=`) always come from
 //! `snailxr_settings.conf`, which is the file the menu writes.
 //!
 //! ```text
@@ -33,6 +33,8 @@
 //! clock=24h                    # 24h | 12h: hour format of the watch
 //! reduce_motion=on             # on | off: drops stop floating and bouncing (HUD-8)
 //! menu_haptics=on              # on | off: the controller taps while the menu is used
+//! workspace_dock=on            # on | off: laser cards on the screen's right edge switch
+//!                              # the PC's workspaces (WS-3); local, never sent to the PC
 //! menu=arpa                    # arpa | rocio: rocio goes back to the previous menu
 //! space_drag=off               # on | off: hold Menu and move the controller to drag the
 //!                              # VR world (MB-2); local, the PC never sees the switch
@@ -947,6 +949,8 @@ pub(crate) struct QuestSettings {
     pub glass_blur: bool,
     /// The controller taps while the menu is used (the «Arpa» menu).
     pub menu_haptics: bool,
+    /// The workspace dock beside the desktop screen (WS-3).
+    pub workspace_dock: bool,
     /// Which menu opens with B.
     pub menu: MenuKind,
     /// Brightness of the VR world, desktop screen and keyboard.
@@ -1002,6 +1006,7 @@ impl Default for QuestSettings {
             reduce_motion: false,
             glass_blur: false,
             menu_haptics: true,
+            workspace_dock: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
@@ -1166,6 +1171,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut reduce_motion = None;
     let mut glass_blur = None;
     let mut menu_haptics = None;
+    let mut workspace_dock = None;
     let mut menu = None;
     let mut brightness = None;
     let mut stream_sized = None;
@@ -1491,6 +1497,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut menu_haptics, "menu_haptics", value)?;
             }
+            "workspace_dock" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("workspace_dock")),
+                };
+                set_once(&mut workspace_dock, "workspace_dock", value)?;
+            }
             "menu" => {
                 let value = match value {
                     "arpa" => MenuKind::Arpa,
@@ -1560,6 +1574,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         reduce_motion: reduce_motion.unwrap_or(false),
         glass_blur: glass_blur.unwrap_or(false),
         menu_haptics: menu_haptics.unwrap_or(true),
+        workspace_dock: workspace_dock.unwrap_or(true),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
         compositor: CompositorSettings {
@@ -1667,6 +1682,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             reduce_motion: false,
             glass_blur: false,
             menu_haptics: true,
+            workspace_dock: true,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
@@ -1804,6 +1820,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if !settings.menu_haptics {
         output.push_str("menu_haptics=off\n");
     }
+    if !settings.workspace_dock {
+        output.push_str("workspace_dock=off\n");
+    }
     if settings.menu == MenuKind::Rocio {
         output.push_str("menu=rocio\n");
     }
@@ -1900,6 +1919,7 @@ pub(crate) fn load_settings_with_locale(
             parsed.settings.reduce_motion = preferences.settings.reduce_motion;
             parsed.settings.glass_blur = preferences.settings.glass_blur;
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
+            parsed.settings.workspace_dock = preferences.settings.workspace_dock;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
             parsed.settings.compositor = preferences.settings.compositor;
@@ -2142,6 +2162,25 @@ mod tests {
     }
 
     #[test]
+    fn workspace_dock_is_on_by_default_and_only_written_when_off() {
+        let defaults = QuestSettings::default();
+        assert!(defaults.workspace_dock);
+        assert!(!serialize_settings(&defaults).contains("workspace_dock"));
+        for (line, expected) in [("workspace_dock=on", true), ("workspace_dock=off", false)] {
+            let parsed = parse_settings(&format!("version=1\n{line}\n")).unwrap();
+            assert_eq!(parsed.settings.workspace_dock, expected, "{line}");
+        }
+        let off = QuestSettings {
+            workspace_dock: false,
+            ..QuestSettings::default()
+        };
+        let written = serialize_settings(&off);
+        assert!(written.contains("workspace_dock=off\n"));
+        assert!(!parse_settings(&written).unwrap().settings.workspace_dock);
+        assert!(parse_settings("version=1\nworkspace_dock=maybe\n").is_err());
+    }
+
+    #[test]
     fn space_drag_is_off_by_default_and_only_written_when_on() {
         let defaults = QuestSettings::default();
         assert!(!defaults.space_drag);
@@ -2200,6 +2239,7 @@ mod tests {
                 reduce_motion: true,
                 glass_blur: true,
                 menu_haptics: false,
+                workspace_dock: false,
                 menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(35.0).unwrap(),
                 sleep: SleepSettings {

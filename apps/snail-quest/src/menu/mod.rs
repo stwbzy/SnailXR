@@ -446,6 +446,8 @@ pub(crate) struct MenuOverlay {
     glass_source_flip_s: Option<f64>,
     reduce_motion: bool,
     menu_haptics: bool,
+    /// «Dock de workspaces» in Desktop (WS-3).
+    workspace_dock_enabled: bool,
     panel_presence: snail_ui::motion::Spring,
     last_now_s: f64,
     last_blur_gpu_us: u32,
@@ -874,6 +876,7 @@ impl MenuOverlay {
         let glass_blur = setup.settings.glass_blur;
         let reduce_motion = setup.settings.reduce_motion;
         let menu_haptics = setup.settings.menu_haptics;
+        let workspace_dock_enabled = setup.settings.workspace_dock;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
         keyboard.set_ui_language(ui_language);
@@ -1072,6 +1075,7 @@ impl MenuOverlay {
             glass_source_flip_s: None,
             reduce_motion,
             menu_haptics,
+            workspace_dock_enabled,
             panel_presence: snail_ui::motion::Spring::at_rest(PANEL_OPEN_SPRING, 0.0),
             last_now_s: 0.0,
             last_blur_gpu_us: 0,
@@ -3632,7 +3636,7 @@ impl MenuOverlay {
         let view = self.desktop.as_ref().map(|desktop| desktop.view());
         let workspaces = view
             .as_ref()
-            .filter(|view| view.workspaces_available)
+            .filter(|view| self.workspace_dock_enabled && view.workspaces_available)
             .map(|view| view.workspaces.as_slice())
             .unwrap_or_default();
         let cards = workspace_dock::layout(workspaces);
@@ -5378,6 +5382,9 @@ impl OverlayClient for MenuOverlay {
                 }
                 MenuEvent::Haptics(on) => {
                     self.menu_haptics = on;
+                }
+                MenuEvent::WorkspaceDock(on) => {
+                    self.workspace_dock_enabled = on;
                 }
                 MenuEvent::Brightness(brightness) => self.brightness = brightness,
                 MenuEvent::Passthrough(passthrough) => self.passthrough = passthrough,

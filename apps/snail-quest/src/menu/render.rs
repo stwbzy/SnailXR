@@ -89,6 +89,8 @@ pub(crate) enum MenuEvent {
     ReduceMotion(bool),
     /// Interface haptics (`menu_haptics`) toggled in Settings.
     Haptics(bool),
+    /// The workspace dock (`workspace_dock`) toggled in Desktop (WS-3).
+    WorkspaceDock(bool),
     /// Backdrop glass blur (`false` = Sin blur, `true` = Con blur) changed.
     GlassBlur(bool),
     /// The VR brightness slider moved (brightness plan); sent on every step
@@ -956,6 +958,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     // Solid until the XR thread reports a blur source.
     model.glass_blur_live = false;
     model.haptics = settings.menu_haptics;
+    model.workspace_dock = settings.workspace_dock;
     model.space_drag = settings.space_drag;
     if settings.menu == settings::MenuKind::Arpa {
         model.arpa = Some(Box::default());
@@ -1218,6 +1221,13 @@ impl Effects<'_> {
         if actions.haptics_changed {
             self.settings.menu_haptics = model.haptics;
             let _ = self.events.send(MenuEvent::Haptics(model.haptics));
+            save = true;
+        }
+        if actions.workspace_dock_changed {
+            self.settings.workspace_dock = model.workspace_dock;
+            let _ = self
+                .events
+                .send(MenuEvent::WorkspaceDock(model.workspace_dock));
             save = true;
         }
         if actions.space_drag_changed {

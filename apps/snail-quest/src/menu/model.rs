@@ -545,6 +545,8 @@ pub(crate) struct MenuModel {
     pub glass_blur_live: bool,
     /// The controller taps while the menu is used.
     pub haptics: bool,
+    /// The workspace dock beside the desktop screen (WS-3).
+    pub workspace_dock: bool,
     /// «Drag space» switch (Quest-local).
     pub space_drag: bool,
     /// The «Arpa» menu and what it remembers; `None` with the other menus.
@@ -680,6 +682,7 @@ impl Default for MenuModel {
             glass_blur_gpu_us: 0,
             glass_blur_live: true,
             haptics: true,
+            workspace_dock: true,
             space_drag: false,
             arpa: None,
             brightness: Brightness::default().percent(),
@@ -815,6 +818,7 @@ pub(crate) struct ScreenActions {
     /// What the controller answers to this frame's gesture.
     pub touch: Option<super::arpa::Touch>,
     pub haptics_changed: bool,
+    pub workspace_dock_changed: bool,
     pub space_drag_changed: bool,
     /// Save the last moments of play.
     pub save_clip: bool,
