@@ -238,6 +238,13 @@ Optional source integrations:
 - **Foundation specs:** [SnailXR_PROTOCOL_v0.1.md](docs/SnailXR_PROTOCOL_v0.1.md) · [SnailXR_NETWORKING_v0.1.md](docs/SnailXR_NETWORKING_v0.1.md) · [SnailXR_TIMING_v0.1.md](docs/SnailXR_TIMING_v0.1.md) · [SnailXR_LATENCY_v0.1.md](docs/SnailXR_LATENCY_v0.1.md) · [ARCHITECTURE_PROJECT_STRAWBERRY_v0.1.md](docs/ARCHITECTURE_PROJECT_STRAWBERRY_v0.1.md)
 - **Brand assets:** [docs/brand/README.md](docs/brand/README.md)
 
+## Contributors
+
+Thanks to everyone helping build SnailXR:
+
+- **[@Dragnellforce](https://github.com/Dragnellforce)** — Contributor to SnailXR's own **FBT-E** (estimated full-body tracking): opt-in dynamic and hybrid recurrent gait prediction, constrained foot control, and pelvic heading estimation ([`snail-body`](crates/snail-body/README.md), [PR #7](https://github.com/stwbzy/SnailXR/pull/7)).
+- **[@Lok-yo](https://github.com/Lok-yo)** — Dynamic OpenXR IPD/FOV optics (`v0.14`) and NVIDIA KMS monotonic timer pacing fallback ([PR #1](https://github.com/stwbzy/SnailXR/pull/1)).
+
 ## License
 
 SnailXR is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
