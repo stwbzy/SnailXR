@@ -376,8 +376,6 @@ pub(crate) struct ArpaState {
     part_middle: Vec<(BodyPart, i32)>,
     /// Number of the clip save started here.
     pub clip_request: Option<u32>,
-    /// Pointer is hovering over the bottom grab bar of the settings chrome.
-    pub grab_hovered: bool,
     seen: Option<Seen>,
     painted: Option<Scene>,
 }
@@ -412,7 +410,6 @@ impl Default for ArpaState {
             part_unsent: false,
             part_middle: Vec::new(),
             clip_request: None,
-            grab_hovered: false,
             seen: None,
             painted: None,
         }
@@ -479,7 +476,6 @@ pub(super) struct Scene {
     badges: [Option<bool>; 6],
     hover: Option<Spot>,
     down: Option<Spot>,
-    grab_hovered: bool,
     takeover: Option<Takeover>,
     /// What is open over everything else.
     card: Option<Card>,
@@ -537,7 +533,6 @@ impl Scene {
             badges: Section::ALL.map(|section| rows::badge(model, state, section)),
             hover: state.hover,
             down: state.down,
-            grab_hovered: state.grab_hovered,
             takeover,
             card: Card::of(model, state, language),
         }
@@ -651,9 +646,6 @@ impl Scene {
                 old.focus_paint(old.focus),
                 FAN,
             ]);
-        }
-        if self.grab_hovered != old.grab_hovered {
-            out.push(vision_draw::CHROME_RECT);
         }
         if self.hover != old.hover || self.down != old.down {
             for spot in [self.hover, old.hover, self.down, old.down] {

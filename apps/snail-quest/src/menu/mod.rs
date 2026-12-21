@@ -31,6 +31,7 @@ mod keyboard;
 mod keyboard_presence;
 mod menu_button;
 mod model;
+mod panel_drag;
 mod pointer;
 mod render;
 mod rocio;
@@ -191,13 +192,6 @@ const ENTRY_MASK_RIGHT_CLICK: u8 = 0x02;
 const ENTRY_MASK_MIDDLE_CLICK: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug)]
-struct PanelGrab {
-    hand: usize,
-    distance: f32,
-    local_grab: [f32; 2],
-}
-
-#[derive(Clone, Copy, Debug)]
 struct VrDesktopGrab {
     hand: usize,
     distance: f32,
@@ -264,8 +258,9 @@ pub(crate) struct MenuOverlay {
     open: bool,
     panel_pose: RigidPose,
     panel_generation: Option<ReferenceSpaceGeneration>,
-    panel_grab: Option<PanelGrab>,
-    arpa_grab_hovered: bool,
+    panel_grab: Option<panel_drag::PanelGrab>,
+    /// Where a released menu is still easing to.
+    panel_settle: Option<RigidPose>,
     /// In-VR desktop screen overlay toggled by tapping the left Menu button (≡) or the watch.
     vr_desktop_open: bool,
     vr_desktop_pose: RigidPose,
@@ -914,7 +909,7 @@ impl MenuOverlay {
             panel_pose: RigidPose::IDENTITY,
             panel_generation: None,
             panel_grab: None,
-            arpa_grab_hovered: false,
+            panel_settle: None,
             vr_desktop_open: false,
             vr_desktop_pose: RigidPose::IDENTITY,
             vr_desktop_size: [
@@ -2645,16 +2640,13 @@ impl MenuOverlay {
         }
         self.open = false;
         self.panel_grab = None;
+        self.panel_settle = None;
         self.panel_presence.params = if self.reduce_motion {
             PANEL_REDUCE_SPRING
         } else {
             PANEL_CLOSE_SPRING
         };
         self.panel_presence.set_target(0.0, self.last_now_s);
-        if self.arpa_grab_hovered {
-            self.arpa_grab_hovered = false;
-            self.renderer.set_arpa_grab_hovered(false);
-        }
         self.rocio.set_hovered(None, 0.0);
         self.pointer.release();
         // Clears hover/press so the next opening starts clean.
@@ -2674,6 +2666,8 @@ impl MenuOverlay {
         let head = input.head.unwrap_or(RigidPose::IDENTITY);
         // Where the user looks, also lying down (gaze recenter plan §2).
         self.panel_pose = geometry::place_in_gaze(head, PANEL_DISTANCE, PANEL_DROP);
+        self.panel_grab = None;
+        self.panel_settle = None;
         self.panel_generation = Some(input.reference_space_generation);
         if let Some(arpa) = &mut self.arpa {
             arpa.eye = head.position;
@@ -2761,29 +2755,90 @@ impl MenuOverlay {
         self.point(input, dt, output);
     }
 
+    /// A fresh grip while aiming at one of the «Arpa» windows takes hold of
+    /// the panel. A grip already held does not: it may be the game's fist.
+    fn take_panel(&mut self, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
+        if self.arpa.is_none() || !arpa::vision_draw::ENABLED || !input.focused {
+            return;
+        }
+        for hand in [RIGHT, LEFT] {
+            let gripped = input.inputs[hand].is_some_and(|c| c.grip >= GRAB_PRESS);
+            let Some(aim) = input.aim[hand] else {
+                continue;
+            };
+            if !gripped || self.prev_grip_pressed[hand] {
+                continue;
+            }
+            let direction = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+            let size = arpa::stage::PANEL_M;
+            let (width, height) = arpa::PANEL_PX;
+            let Some(hit) = geometry::ray_hit_quad(aim.position, direction, self.panel_pose, size)
+                .filter(|hit| {
+                    let [x, y] = geometry::local_to_pixel(hit.local, size, [width, height]);
+                    let pixel = Point::new(x, y);
+                    arpa::vision_draw::MAIN_WINDOW_RECT.contains(pixel)
+                        || arpa::vision_draw::TAB_BAR_RECT.contains(pixel)
+                })
+            else {
+                continue;
+            };
+            let controller = if hand == LEFT {
+                ControllerId::LEFT
+            } else {
+                ControllerId::RIGHT
+            };
+            self.emit_haptic(output, controller, 0.22, 10);
+            self.panel_settle = None;
+            self.panel_grab = Some(panel_drag::PanelGrab {
+                hand,
+                distance: hit.distance,
+                local_grab: hit.local,
+                target: self.panel_pose,
+            });
+            return;
+        }
+    }
+
     /// Laser, cursor and pointer events while the menu is open.
     fn point(&mut self, input: &OverlayFrameInput, dt: f32, output: &mut OverlayFrameOutput) {
         let available = input.aim.map(|aim| aim.is_some());
         let buttons = self.pointer.update(input.inputs, available, dt);
         let eye = input.head.map_or([0.0; 3], |head| head.position);
 
-        if let Some(grab) = self.panel_grab {
-            if buttons.primary && grab.hand == buttons.hand {
+        // Reduced motion: the panel follows the hand with no ease.
+        let ease_dt = if self.reduce_motion { f32::MAX } else { dt };
+        if self.panel_grab.is_none() {
+            self.take_panel(input, output);
+        }
+        if let Some(mut grab) = self.panel_grab {
+            let holds = input.inputs[grab.hand].is_some_and(|c| c.grip >= GRAB_RELEASE);
+            if holds {
                 if let Some(aim) = input.aim[grab.hand].filter(|_| input.focused) {
                     let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
-                    let grab_world =
-                        geometry::add(aim.position, geometry::scale(dir, grab.distance));
                     let head = input.head.unwrap_or(RigidPose::IDENTITY);
-                    let orient = geometry::screen_facing_head_with_roll(grab_world, head)
-                        .or_else(|| geometry::billboard(grab_world, eye).map(|p| p.orientation))
-                        .unwrap_or(self.panel_pose.orientation);
-                    self.panel_pose.orientation = orient;
-                    self.panel_pose.position = geometry::sub(
-                        grab_world,
-                        geometry::rotate(orient, [grab.local_grab[0], grab.local_grab[1], 0.0]),
+                    grab.target = panel_drag::target(
+                        geometry::add(aim.position, geometry::scale(dir, grab.distance)),
+                        grab.local_grab,
+                        grab.target,
+                        head,
+                        PANEL_DROP,
+                        VR_DESKTOP_MIN_HEAD_DIST,
                     );
-                    if let Some((pose, length)) = geometry::beam_pose(aim.position, grab_world, eye)
-                    {
+                    self.panel_grab = Some(grab);
+                    self.panel_pose = if self.reduce_motion {
+                        grab.target
+                    } else {
+                        panel_drag::ease(self.panel_pose, grab.target, ease_dt)
+                    };
+                    // The laser stays on the bar while the panel catches up.
+                    let held = geometry::add(
+                        self.panel_pose.position,
+                        geometry::rotate(
+                            self.panel_pose.orientation,
+                            [grab.local_grab[0], grab.local_grab[1], 0.0],
+                        ),
+                    );
+                    if let Some((pose, length)) = geometry::beam_pose(aim.position, held, eye) {
                         output
                             .quads
                             .push(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
@@ -2792,10 +2847,7 @@ impl MenuOverlay {
                     output.quads.push(OverlayQuad::new(
                         CURSOR,
                         RigidPose {
-                            position: geometry::add(
-                                grab_world,
-                                geometry::scale(normal, CURSOR_LIFT),
-                            ),
+                            position: geometry::add(held, geometry::scale(normal, CURSOR_LIFT)),
                             orientation: self.panel_pose.orientation,
                         },
                         [CURSOR_SIZE; 2],
@@ -2805,13 +2857,19 @@ impl MenuOverlay {
                 }
             }
             self.panel_grab = None;
+            self.panel_settle = Some(grab.target);
+            // A trigger pulled while carrying does not click on letting go.
+            self.pointer.arm_after_release();
+        }
+        if let Some(target) = self.panel_settle {
+            self.panel_pose = panel_drag::ease(self.panel_pose, target, ease_dt);
+            if self.reduce_motion || panel_drag::arrived(self.panel_pose, target) {
+                self.panel_pose = target;
+                self.panel_settle = None;
+            }
         }
 
         let Some(aim) = input.aim[buttons.hand].filter(|_| input.focused) else {
-            if self.arpa_grab_hovered {
-                self.arpa_grab_hovered = false;
-                self.renderer.set_arpa_grab_hovered(false);
-            }
             self.send_pointer(PointerInput::default());
             return;
         };
@@ -2846,39 +2904,6 @@ impl MenuOverlay {
             let [x, y] = geometry::local_to_pixel(hit.local, size, pixels);
             Point::new(x, y)
         });
-        let grab_hovered = self.arpa.is_some()
-            && arpa::vision_draw::ENABLED
-            && position.is_some_and(|p| arpa::vision_draw::CHROME_GRAB_HIT_RECT.contains(p));
-        if grab_hovered != self.arpa_grab_hovered {
-            if grab_hovered {
-                let hand = if buttons.hand == LEFT {
-                    ControllerId::LEFT
-                } else {
-                    ControllerId::RIGHT
-                };
-                self.emit_haptic(output, hand, 0.10, 5);
-            }
-            self.arpa_grab_hovered = grab_hovered;
-            self.renderer.set_arpa_grab_hovered(grab_hovered);
-        }
-        let fresh_primary = buttons.primary && !self.last_pointer.is_some_and(|p| p.primary);
-        if grab_hovered && fresh_primary {
-            if let Some(hit) = hit {
-                let hand = if buttons.hand == LEFT {
-                    ControllerId::LEFT
-                } else {
-                    ControllerId::RIGHT
-                };
-                self.emit_haptic(output, hand, 0.22, 10);
-                self.panel_grab = Some(PanelGrab {
-                    hand: buttons.hand,
-                    distance: hit.distance,
-                    local_grab: hit.local,
-                });
-                self.send_pointer(PointerInput::default());
-                return;
-            }
-        }
         self.send_pointer(PointerInput {
             position,
             primary: buttons.primary,
@@ -3933,17 +3958,16 @@ impl MenuOverlay {
         out: &mut Vec<GlassBlurQuad>,
     ) {
         let px = arpa::PANEL_PX;
-        let (close_center, _, grab_rect) = snail_ui::vision::window_chrome_geometry(
-            arpa::vision_draw::CHROME_CX,
-            arpa::vision_draw::CHROME_Y,
-            false,
+        let close_rect = Rect::new(
+            arpa::vision_draw::CHROME_CX - 18.0,
+            arpa::vision_draw::CHROME_Y - 18.0,
+            36.0,
+            36.0,
         );
-        let close_rect = Rect::new(close_center.x - 18.0, close_center.y - 18.0, 36.0, 36.0);
         for (rect, r) in [
             (arpa::vision_draw::TAB_BAR_RECT, 34.0),
             (arpa::vision_draw::MAIN_WINDOW_RECT, 36.0),
             (close_rect, 18.0),
-            (grab_rect, grab_rect.h * 0.5),
         ] {
             if out.len() < MAX_GLASS_BLUR_QUADS {
                 out.push(
@@ -6706,6 +6730,73 @@ mod tests {
         // nor does it switch desktop mode.
         step(&mut menu, &input(start + 1_400, 0, 0.0));
         assert!(menu.open && !menu.desktop_mode);
+    }
+
+    #[test]
+    fn the_grip_carries_the_menu_softly_and_it_settles_after_release() {
+        let mut menu = overlay(1.0);
+        for t in (0..=1_200).step_by(10) {
+            step(&mut menu, &input(t, B, 0.0));
+        }
+        assert!(menu.open && menu.arpa.is_some());
+        step(&mut menu, &input(1_300, 0, 0.0));
+        let open = menu.panel_pose;
+
+        // Low on the main window, from panel pixels to the world.
+        let window = arpa::vision_draw::MAIN_WINDOW_RECT;
+        let (width, height) = arpa::PANEL_PX;
+        let local = [
+            ((window.x + window.w * 0.5) / width as f32 - 0.5) * arpa::stage::PANEL_M[0],
+            (0.5 - (window.bottom() - 40.0) / height as f32) * arpa::stage::PANEL_M[1],
+        ];
+        let point = geometry::add(
+            open.position,
+            geometry::rotate(open.orientation, [local[0], local[1], 0.0]),
+        );
+        let aim = aim_at_point(open, point, 0.8);
+        let frame = |ms, aim, grip, trigger| {
+            let mut frame = input(ms, 0, trigger);
+            frame.aim = [None, Some(aim)];
+            if let Some(right) = &mut frame.inputs[1] {
+                right.grip = grip;
+            }
+            frame
+        };
+        // A fist closed away from the menu and swept onto it does not take it.
+        let away = RigidPose {
+            orientation: [0.0, 1.0, 0.0, 0.0],
+            ..aim
+        };
+        step(&mut menu, &frame(1_393, away, 1.0, 0.0));
+        step(&mut menu, &frame(1_396, aim, 1.0, 0.0));
+        assert!(menu.panel_grab.is_none());
+        step(&mut menu, &frame(1_398, aim, 0.0, 0.0));
+        // The trigger alone does not take it.
+        step(&mut menu, &frame(1_400, aim, 0.0, 0.0));
+        step(&mut menu, &frame(1_407, aim, 0.0, 1.0));
+        assert!(menu.panel_grab.is_none());
+        step(&mut menu, &frame(1_410, aim, 0.0, 0.0));
+        step(&mut menu, &frame(1_414, aim, 1.0, 0.0));
+        assert!(menu.panel_grab.is_some());
+        step(&mut menu, &frame(1_428, aim, 1.0, 0.0));
+        let still = geometry::sub(menu.panel_pose.position, open.position);
+        assert!(geometry::length(still) < 1e-3, "no jump: {still:?}");
+
+        let mut moved = aim;
+        moved.position[0] += 0.4;
+        step(&mut menu, &frame(1_442, moved, 1.0, 0.0));
+        let first = menu.panel_pose.position[0] - open.position[0];
+        assert!(first > 0.01 && first < 0.2, "it eases: {first}");
+
+        // Released early, it still gets where the hand left it.
+        step(&mut menu, &frame(1_456, moved, 0.0, 0.0));
+        assert!(menu.panel_grab.is_none());
+        let target = menu.panel_settle.expect("still settling");
+        for ms in (1_470..3_000).step_by(14) {
+            step(&mut menu, &frame(ms, moved, 0.0, 0.0));
+        }
+        assert!(menu.panel_settle.is_none());
+        assert_eq!(menu.panel_pose.position, target.position);
     }
 
     #[test]

@@ -175,8 +175,6 @@ struct Inbox {
     commands: super::arpa::Commands,
     /// Watch/Control Center sleep mode toggle requested from the XR thread.
     sleep_toggle: bool,
-    /// Pointer is hovering over the bottom grab bar of the settings window.
-    arpa_grab_hovered: Option<bool>,
     /// Live GPU cost in microseconds of backdrop glass blur.
     glass_blur_gpu_us: Option<u32>,
     /// Glass look in use (setting && blur source), from the XR thread.
@@ -476,10 +474,6 @@ impl MenuRenderer {
 
     pub(crate) fn toggle_sleep(&self) {
         self.send(|inbox| inbox.sleep_toggle = true);
-    }
-
-    pub(crate) fn set_arpa_grab_hovered(&self, hovered: bool) {
-        self.send(|inbox| inbox.arpa_grab_hovered = Some(hovered));
     }
 
     pub(crate) fn set_glass_blur_gpu_us(&self, us: u32) {
@@ -1590,7 +1584,6 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             zen_saved_scene,
             commands,
             sleep_toggle,
-            arpa_grab_hovered,
             glass_blur_gpu_us,
             glass_blur_live,
             room_depth,
@@ -1672,7 +1665,6 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
                 std::mem::take(&mut inbox.sleep_toggle),
-                inbox.arpa_grab_hovered.take(),
                 inbox.glass_blur_gpu_us.take(),
                 inbox.glass_blur_live.take(),
                 inbox.room_depth.take(),
@@ -1926,12 +1918,6 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         if let Some(arpa) = model.arpa.as_mut() {
             if visible && !was_visible {
                 arpa.opened();
-            }
-            if let Some(hovered) = arpa_grab_hovered {
-                if arpa.grab_hovered != hovered {
-                    arpa.grab_hovered = hovered;
-                    paint_hidden = true;
-                }
             }
             if commands.any() {
                 arpa.commands = commands;

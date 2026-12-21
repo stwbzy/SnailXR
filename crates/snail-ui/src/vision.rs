@@ -700,17 +700,9 @@ pub fn window_chrome_geometry(cx: f32, y: f32, grab_hovered: bool) -> (Point, Re
     (close_center, close_hit_rect, grab_rect)
 }
 
-/// Native visionOS bottom grab bar + close disc centered around `(cx, y)` with backdrop mode.
-pub fn window_chrome_mode(
-    canvas: &mut Canvas,
-    cx: f32,
-    y: f32,
-    close_hovered: bool,
-    grab_hovered: bool,
-    mode: GlassMode,
-) {
+/// The `(×)` disc of the window chrome on its own, centred at `close_center`.
+pub fn close_disc_mode(canvas: &mut Canvas, close_center: Point, hovered: bool, mode: GlassMode) {
     let close_r = 18.0;
-    let (close_center, _, grab_rect) = window_chrome_geometry(cx, y, grab_hovered);
     let close_rect = Rect::new(
         close_center.x - close_r,
         close_center.y - close_r,
@@ -718,11 +710,11 @@ pub fn window_chrome_mode(
         close_r * 2.0,
     );
     glass_ornament_mode(canvas, close_rect, close_r, mode);
-    if close_hovered {
+    if hovered {
         canvas.fill_circle(close_center, close_r - 1.0, CARD_HOVER);
     }
     let x_half = 5.0;
-    let x_col = if close_hovered { INK_1 } else { INK_2 };
+    let x_col = if hovered { INK_1 } else { INK_2 };
     canvas.line(
         Point::new(close_center.x - x_half, close_center.y - x_half),
         Point::new(close_center.x + x_half, close_center.y + x_half),
@@ -735,6 +727,19 @@ pub fn window_chrome_mode(
         2.0,
         x_col,
     );
+}
+
+/// Native visionOS bottom grab bar + close disc centered around `(cx, y)` with backdrop mode.
+pub fn window_chrome_mode(
+    canvas: &mut Canvas,
+    cx: f32,
+    y: f32,
+    close_hovered: bool,
+    grab_hovered: bool,
+    mode: GlassMode,
+) {
+    let (close_center, _, grab_rect) = window_chrome_geometry(cx, y, grab_hovered);
+    close_disc_mode(canvas, close_center, close_hovered, mode);
 
     glass_ornament_mode(canvas, grab_rect, grab_rect.h * 0.5, mode);
     if grab_hovered {

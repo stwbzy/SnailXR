@@ -4,7 +4,7 @@
 //! floating Tab Bar ornament (`TAB_BAR_RECT`), smoked dark glass window with
 //! generous uniform margins (`MAIN_WINDOW_RECT`), featured Quality preset
 //! cards, dynamic-height grouped row cards, right-aligned Apple controls, and
-//! a native bottom visionOS window chrome bar (`CHROME_RECT`).
+//! the close disc (`CHROME_RECT`).
 
 use snail_ui::motion::SpringParams;
 use snail_ui::vision;
@@ -41,15 +41,14 @@ pub(super) const CONTENT_LEFT: f32 = 272.0;
 pub(super) const CONTENT_RIGHT: f32 = 1328.0;
 pub(super) const CONTENT_W: f32 = CONTENT_RIGHT - CONTENT_LEFT;
 
-/// Native bottom visionOS window chrome `(×) ━━━━━━` centered below `MAIN_WINDOW_RECT`.
+/// The `(×)` below `MAIN_WINDOW_RECT`, centred. The panel has no grab bar:
+/// it is taken hold of with the grip, anywhere on its windows.
 pub(crate) const CHROME_CX: f32 = MAIN_WINDOW_RECT.x + MAIN_WINDOW_RECT.w * 0.5;
 pub(crate) const CHROME_Y: f32 = 842.0;
 pub(super) const CHROME_RECT: Rect = Rect::new(676.0, 808.0, 260.0, 72.0);
-/// Grabbable bottom pill hit box in panel pixels (strictly disjoint from `(×)`).
-pub(crate) const CHROME_GRAB_HIT_RECT: Rect = Rect::new(750.0, 814.0, 176.0, 60.0);
 
 pub(super) fn close_hit_rect() -> Rect {
-    vision::window_chrome_geometry(CHROME_CX, CHROME_Y, false).1
+    Rect::new(CHROME_CX - 30.0, CHROME_Y - 28.0, 60.0, 56.0)
 }
 
 fn bold(size: f32, color: Color) -> TextStyle {
@@ -109,15 +108,15 @@ fn vision_skin() -> Skin {
 }
 
 /// Draws the compact Tab Bar ornament, main smoked-glass window, dynamic grouped
-/// settings card, footer divider, and bottom visionOS window chrome.
+/// settings card, footer divider, and the close disc.
 fn draw_backdrop(ui: &mut Ui<'_>, scene: &Scene) {
     let glass = vision::GlassMode::from(scene.glass_blur);
     ui.paint(|canvas, _| {
         canvas.clear(Color::TRANSPARENT);
-        vision::drop_shadow(canvas, TAB_BAR_RECT, 34.0, 8.0);
+        // No drop shadows: their hard steps read as a badly cut picture below
+        // the windows when the panel is seen at an angle.
         vision::glass_ornament_mode(canvas, TAB_BAR_RECT, 34.0, glass);
 
-        vision::drop_shadow(canvas, MAIN_WINDOW_RECT, 36.0, 10.0);
         vision::glass_window_mode(canvas, MAIN_WINDOW_RECT, 36.0, glass);
 
         if scene.takeover.is_none() && !scene.rows.is_empty() {
@@ -136,12 +135,10 @@ fn draw_backdrop(ui: &mut Ui<'_>, scene: &Scene) {
             vision::hairline_h(canvas, CONTENT_LEFT, CONTENT_RIGHT, 716.0);
         }
 
-        vision::window_chrome_mode(
+        vision::close_disc_mode(
             canvas,
-            CHROME_CX,
-            CHROME_Y,
+            Point::new(CHROME_CX, CHROME_Y),
             scene.hover == Some(Spot::Close) || scene.down == Some(Spot::Close),
-            scene.grab_hovered,
             glass,
         );
     });
@@ -1021,7 +1018,6 @@ mod tests {
         assert!(MAIN_WINDOW_RECT.right() - CONTENT_RIGHT >= 28.0);
         const { assert!((ORIGIN.x + END_X) <= CONTENT_RIGHT - 18.0) };
         assert!(close_hit_rect().y >= MAIN_WINDOW_RECT.bottom() + 6.0);
-        assert!(close_hit_rect().intersect(CHROME_GRAB_HIT_RECT).is_empty());
     }
 
     #[test]
