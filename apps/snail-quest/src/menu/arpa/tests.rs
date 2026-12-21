@@ -1799,3 +1799,27 @@ fn pulse_rows_show_per_stage_latency_bitrate_drops_and_battery_in_both_languages
         assert!(recv.sub.contains("84%"), "{}", recv.sub);
     }
 }
+
+#[test]
+fn dwell_typing_has_a_switch_and_a_delay_slider_on_the_keyboard_page() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Desktop, 0);
+    let pages = rows::pages(&menu.model, menu.state(), Section::Desktop);
+    let page = pages
+        .iter()
+        .position(|p| p.rows.contains(&RowId::Dwell))
+        .expect("keyboard page");
+    menu.open(Section::Desktop, page);
+    assert!(!menu.model.keyboard_dwell);
+    let actions = menu.click(menu.switch(RowId::Dwell));
+    assert!(menu.model.keyboard_dwell);
+    assert!(actions.iter().any(|a| a.dwell_changed));
+    // The slider starts at the usual 180 ms and moves in 20 ms stops.
+    let shown = |menu: &Menu| match menu.view(RowId::DwellDelay).control {
+        Control::Range { value, .. } => value,
+        _ => panic!("a slider"),
+    };
+    assert_eq!(shown(&menu), "180");
+    menu.model.keyboard_dwell_ms = 400;
+    assert_eq!(shown(&menu), "400");
+}

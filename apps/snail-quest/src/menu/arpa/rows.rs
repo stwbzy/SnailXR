@@ -191,6 +191,8 @@ pub(crate) enum RowId {
     WatchLayout,
     GlassBlur,
     Haptics,
+    Dwell,
+    DwellDelay,
     ReduceMotion,
     WorkspaceDock,
     Version,
@@ -469,6 +471,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                     R::WorkspaceDock,
                 ],
             ),
+            page(TextId::ArpaPageKeyboard, &[R::Dwell, R::DwellDelay]),
         ],
         Section::Audio => vec![page(
             TextId::TabAudio,
@@ -908,6 +911,8 @@ const SLEEP_SCALE: (u32, u32) = (
 );
 /// Lowest cap, step, and the stop after the highest one: without a cap.
 const SLEEP_FPS: (u32, u32, u32) = (10, 5, 17);
+/// Dwell delay: lowest ms, ms per stop, last stop (100–400 ms).
+const DWELL_MS: (u32, u32, u32) = (100, 20, 15);
 
 fn fps_stop(cap: Option<FpsCap>) -> u32 {
     let (from, step, free) = SLEEP_FPS;
@@ -2035,6 +2040,31 @@ impl RowId {
                 view.control = Control::Toggle { on: model.haptics };
                 name(T::ArpaHaptics, T::ArpaHapticsSub, T::ArpaHapticsHelp)
             }
+            Self::Dwell => {
+                view.control = Control::Toggle {
+                    on: model.keyboard_dwell,
+                };
+                name(T::ArpaDwell, T::ArpaDwellSub, T::ArpaDwellHelp)
+            }
+            Self::DwellDelay => {
+                let (from, step, last) = DWELL_MS;
+                let ms = u32::from(model.keyboard_dwell_ms);
+                let usual = u32::from(crate::settings::KEYBOARD_DWELL_MS_DEFAULT);
+                view.control = Control::Range {
+                    stop: (ms.saturating_sub(from) + step / 2) / step,
+                    last,
+                    usual: Some((usual - from) / step),
+                    nudge: 1,
+                    phase: 0,
+                    value: ms.to_string(),
+                    unit: "ms",
+                };
+                name(
+                    T::ArpaDwellDelay,
+                    T::ArpaDwellDelaySub,
+                    T::ArpaDwellDelayHelp,
+                )
+            }
             Self::ReduceMotion => {
                 view.control = Control::Toggle {
                     on: model.reduce_motion,
@@ -2674,6 +2704,11 @@ fn set_stop(
                 .flatten();
             actions.sleep_changed = true;
         }
+        RowId::DwellDelay => {
+            let (from, step, _) = DWELL_MS;
+            model.keyboard_dwell_ms = (from + stop * step) as u16;
+            actions.dwell_changed = true;
+        }
         RowId::SleepScale => {
             model.sleep.scale_percent = (SLEEP_SCALE.0 + stop * 5) as u16;
             actions.sleep_changed = true;
@@ -2800,6 +2835,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::Haptics => {
             model.haptics = on;
             actions.haptics_changed = true;
+        }
+        RowId::Dwell => {
+            model.keyboard_dwell = on;
+            actions.dwell_changed = true;
         }
         RowId::ReduceMotion => {
             model.reduce_motion = on;

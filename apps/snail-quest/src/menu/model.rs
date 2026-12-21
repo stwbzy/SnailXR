@@ -549,6 +549,10 @@ pub(crate) struct MenuModel {
     pub workspace_dock: bool,
     /// «Drag space» switch (Quest-local).
     pub space_drag: bool,
+    /// Dwell typing on the virtual keyboard.
+    pub keyboard_dwell: bool,
+    /// Dwell rest time in milliseconds.
+    pub keyboard_dwell_ms: u16,
     /// The «Arpa» menu and what it remembers; `None` with the other menus.
     pub arpa: Option<Box<super::arpa::ArpaState>>,
     /// VR brightness in percent, 20–100 (brightness plan).
@@ -684,6 +688,8 @@ impl Default for MenuModel {
             haptics: true,
             workspace_dock: true,
             space_drag: false,
+            keyboard_dwell: false,
+            keyboard_dwell_ms: crate::settings::KEYBOARD_DWELL_MS_DEFAULT,
             arpa: None,
             brightness: Brightness::default().percent(),
             compositor: CompositorSettings::default(),
@@ -819,6 +825,7 @@ pub(crate) struct ScreenActions {
     pub touch: Option<super::arpa::Touch>,
     pub haptics_changed: bool,
     pub workspace_dock_changed: bool,
+    pub dwell_changed: bool,
     pub space_drag_changed: bool,
     /// Save the last moments of play.
     pub save_clip: bool,

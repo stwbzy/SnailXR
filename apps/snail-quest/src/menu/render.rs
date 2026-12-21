@@ -91,6 +91,8 @@ pub(crate) enum MenuEvent {
     Haptics(bool),
     /// The workspace dock (`workspace_dock`) toggled in Desktop (WS-3).
     WorkspaceDock(bool),
+    /// Dwell typing switch and delay (ms) changed in the menu.
+    KeyboardDwell(bool, u16),
     /// Backdrop glass blur (`false` = Sin blur, `true` = Con blur) changed.
     GlassBlur(bool),
     /// The VR brightness slider moved (brightness plan); sent on every step
@@ -971,6 +973,8 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.haptics = settings.menu_haptics;
     model.workspace_dock = settings.workspace_dock;
     model.space_drag = settings.space_drag;
+    model.keyboard_dwell = settings.keyboard_dwell;
+    model.keyboard_dwell_ms = settings.keyboard_dwell_ms;
     if settings.menu == settings::MenuKind::Arpa {
         model.arpa = Some(Box::default());
     }
@@ -1239,6 +1243,15 @@ impl Effects<'_> {
             let _ = self
                 .events
                 .send(MenuEvent::WorkspaceDock(model.workspace_dock));
+            save = true;
+        }
+        if actions.dwell_changed {
+            self.settings.keyboard_dwell = model.keyboard_dwell;
+            self.settings.keyboard_dwell_ms = model.keyboard_dwell_ms;
+            let _ = self.events.send(MenuEvent::KeyboardDwell(
+                model.keyboard_dwell,
+                model.keyboard_dwell_ms,
+            ));
             save = true;
         }
         if actions.space_drag_changed {
@@ -1860,6 +1873,11 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 effects.settings.keyboard_layout = keyboard_layout;
                 effects.settings.keyboard_dwell = dwell;
                 effects.settings.keyboard_dwell_ms = dwell_ms;
+                if model.keyboard_dwell != dwell || model.keyboard_dwell_ms != dwell_ms {
+                    model.keyboard_dwell = dwell;
+                    model.keyboard_dwell_ms = dwell_ms;
+                    model_changed = true;
+                }
                 effects.save();
             }
         }

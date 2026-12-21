@@ -547,6 +547,13 @@ texts! {
     ArpaColorSpaceRaw => "Direct", "Directo";
     ArpaPageScreen => "Screen", "Pantalla";
     ArpaPageVideo => "Video", "Vídeo";
+    ArpaPageKeyboard => "Keyboard", "Teclado";
+    ArpaDwell => "Point to type", "Apuntar para teclear";
+    ArpaDwellSub => "Rest the laser to press", "Láser quieto para pulsar";
+    ArpaDwellHelp => "The pencil next to VRC Chat does the same. Enter, modifiers and the top bar wait about three times longer.", "El lápiz junto a VRC Chat hace lo mismo. Enter, modificadoras y la barra superior esperan unas tres veces más.";
+    ArpaDwellDelay => "Typing delay", "Tiempo para teclear";
+    ArpaDwellDelaySub => "Rest time before a key", "Reposo antes de pulsar";
+    ArpaDwellDelayHelp => "Shorter types faster but misses more. A ring on the key shows the wait.", "Menos tiempo teclea más rápido pero se equivoca más. Un anillo en la tecla muestra la espera.";
     ArpaPageSource => "Source", "Fuente";
     ArpaPageStability => "Stability", "Estabilidad";
     ArpaPageCalibrate => "Set up", "Ajustar";
