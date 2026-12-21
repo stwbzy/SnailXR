@@ -49,6 +49,9 @@ mod vision_toolbar;
 mod vision_watch;
 mod watch;
 mod watch_face;
+// Drawn and wired into the laser routing in WS-2.
+#[allow(dead_code)]
+mod workspace_dock;
 mod zen;
 mod zen_art;
 

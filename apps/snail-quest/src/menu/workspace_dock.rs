@@ -1,0 +1,470 @@
+//! Workspace dock (`WORKSPACES_V1`): cards for the PC's workspaces that slide
+//! out from behind the right edge of the desktop screen when a laser nears it,
+//! and slide back behind it when the laser leaves.
+//!
+//! A card switches the PC to its workspace after a short dwell, or at once on
+//! a trigger press. This module is the logic only: which cards exist, where
+//! they sit in the dock's pixel space, the reveal spring and the dwell. The
+//! renderer places the dock quad from [`DockFrame::reveal`].
+
+use snail_ui::motion::{Spring, SpringParams};
+use snail_ui::Rect;
+
+use crate::desktop::DesktopWorkspace;
+
+/// Dock texture size in pixels; the quad keeps this aspect.
+pub(crate) const DOCK_WIDTH: u32 = 160;
+pub(crate) const DOCK_HEIGHT: u32 = 720;
+/// Dock quad width in metres (height follows the aspect).
+pub(crate) const DOCK_WIDTH_M: f32 = 0.085;
+pub(crate) const DOCK_HEIGHT_M: f32 = DOCK_WIDTH_M * DOCK_HEIGHT as f32 / DOCK_WIDTH as f32;
+/// Strip along the screen's right edge, in metres, whose hover opens the dock.
+pub(crate) const REVEAL_EDGE_M: f32 = 0.045;
+/// Most cards shown at once.
+pub(crate) const MAX_CARDS: usize = 8;
+
+const CARD_W: f32 = 128.0;
+const CARD_H: f32 = 72.0;
+const CARD_GAP: f32 = 12.0;
+/// A hovered card keeps the laser this many pixels past its edge.
+const STICKY_PX: f32 = 8.0;
+
+/// Laser rest on one card before it switches.
+pub(crate) const DWELL_S: f32 = 0.14;
+/// Closes this long after nothing wakes it.
+const IDLE_CLOSE_S: f32 = 0.35;
+/// Stays open this long after a switch, so the new focus mark is seen.
+const AFTER_SWITCH_S: f32 = 0.6;
+/// Takes input once this far out.
+const INPUT_THRESHOLD: f32 = 0.55;
+const SETTLED: f32 = 0.004;
+pub(crate) const REVEAL_STEPS: u8 = 16;
+
+const OPEN_SPRING: SpringParams = SpringParams::new(4.6, 0.86);
+const CLOSE_SPRING: SpringParams = SpringParams::new(5.6, 1.0);
+
+/// One card: its workspace and its rectangle in dock pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DockCard {
+    pub workspace: DesktopWorkspace,
+    pub rect: Rect,
+}
+
+/// The cards for `workspaces` (ordered by id), centred in a column. With more
+/// than [`MAX_CARDS`] the focused one always stays and the rest are the
+/// lowest ids.
+pub(crate) fn layout(workspaces: &[DesktopWorkspace]) -> Vec<DockCard> {
+    let mut shown: Vec<DesktopWorkspace> = workspaces.iter().copied().take(MAX_CARDS).collect();
+    if let Some(focused) = workspaces.iter().skip(MAX_CARDS).find(|w| w.focused) {
+        shown.pop();
+        shown.push(*focused);
+    }
+    let n = shown.len() as f32;
+    let column_h = n * CARD_H + (n - 1.0).max(0.0) * CARD_GAP;
+    let top = (DOCK_HEIGHT as f32 - column_h) * 0.5;
+    let x = (DOCK_WIDTH as f32 - CARD_W) * 0.5;
+    shown
+        .into_iter()
+        .enumerate()
+        .map(|(i, workspace)| DockCard {
+            workspace,
+            rect: Rect::new(x, top + i as f32 * (CARD_H + CARD_GAP), CARD_W, CARD_H),
+        })
+        .collect()
+}
+
+/// The workspace under dock pixel `px`. The card under the laser last frame
+/// (`sticky`) reaches a little further, so a laser trembling on its edge
+/// does not flicker between two cards.
+pub(crate) fn hit_test(cards: &[DockCard], px: [f32; 2], sticky: Option<u16>) -> Option<u16> {
+    let inside = |rect: Rect, margin: f32| {
+        px[0] >= rect.x - margin
+            && px[0] <= rect.x + rect.w + margin
+            && px[1] >= rect.y - margin
+            && px[1] <= rect.y + rect.h + margin
+    };
+    if let Some(card) = cards
+        .iter()
+        .find(|c| Some(c.workspace.id) == sticky && inside(c.rect, STICKY_PX))
+    {
+        return Some(card.workspace.id);
+    }
+    cards
+        .iter()
+        .find(|c| inside(c.rect, 0.0))
+        .map(|c| c.workspace.id)
+}
+
+/// Whether a laser point on the screen, in screen-local metres from its
+/// centre (`x` right, `y` up), is in the strip that opens the dock.
+pub(crate) fn in_reveal_zone(local: [f32; 2], screen_size: [f32; 2]) -> bool {
+    let half_w = screen_size[0] * 0.5;
+    local[0] >= half_w - REVEAL_EDGE_M
+        && local[0] <= half_w + 1e-3
+        && local[1].abs() <= DOCK_HEIGHT_M.min(screen_size[1]) * 0.5
+}
+
+/// What the dock gets each frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DockInput {
+    /// The PC listed workspaces, the setting is on and the screen is up.
+    pub available: bool,
+    /// Something else owns the laser: a mouse button or grab is held.
+    pub suppressed: bool,
+    /// Some laser is in the reveal strip or on the dock.
+    pub wake: bool,
+    /// Workspace under each hand's laser (left, right).
+    pub hovered: [Option<u16>; 2],
+    /// Trigger pressed this frame, per hand.
+    pub trigger_rising: [bool; 2],
+}
+
+/// Per-frame dock output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DockFrame {
+    /// 0 hidden behind the screen, 1 fully out (may overshoot a little).
+    pub reveal: f32,
+    pub reveal_step: u8,
+    pub visible: bool,
+    pub accepts_input: bool,
+    /// Card under a laser, for highlight.
+    pub hovered: Option<u16>,
+    /// Dwell progress on `hovered`, 0..1.
+    pub dwell: f32,
+    /// Switch the PC to this workspace now.
+    pub switch_to: Option<u16>,
+}
+
+impl DockFrame {
+    pub(crate) const HIDDEN: Self = Self {
+        reveal: 0.0,
+        reveal_step: 0,
+        visible: false,
+        accepts_input: false,
+        hovered: None,
+        dwell: 0.0,
+        switch_to: None,
+    };
+}
+
+/// Reveal spring plus dwell timers for both hands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DockPresence {
+    reveal: Spring,
+    want_open: bool,
+    idle_s: f32,
+    hold_open_s: f32,
+    /// Per hand: card under the laser and how long it has been there.
+    dwell: [(Option<u16>, f32); 2],
+    /// Per hand: card already switched to; it must be left to switch again.
+    fired: [Option<u16>; 2],
+    reduce_motion: bool,
+}
+
+impl Default for DockPresence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DockPresence {
+    pub(crate) const fn new() -> Self {
+        Self {
+            reveal: Spring::at_rest(CLOSE_SPRING, 0.0),
+            want_open: false,
+            idle_s: 0.0,
+            hold_open_s: 0.0,
+            dwell: [(None, 0.0); 2],
+            fired: [None; 2],
+            reduce_motion: false,
+        }
+    }
+
+    pub(crate) fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.reveal.snap(if self.want_open { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// Hides at once (screen closed, session over).
+    pub(crate) fn reset(&mut self) {
+        *self = Self {
+            reduce_motion: self.reduce_motion,
+            ..Self::new()
+        };
+    }
+
+    pub(crate) fn animating(&self, now: f64) -> bool {
+        !self.reduce_motion && !self.reveal.is_settled(now, SETTLED)
+    }
+
+    fn retarget(&mut self, open: bool, now: f64) {
+        if self.want_open == open {
+            return;
+        }
+        self.want_open = open;
+        let (target, params) = if open {
+            (1.0, OPEN_SPRING)
+        } else {
+            (0.0, CLOSE_SPRING)
+        };
+        if self.reduce_motion {
+            self.reveal.params = params;
+            self.reveal.snap(target);
+        } else {
+            self.reveal.retarget(target, params, now);
+        }
+    }
+
+    /// Advances one frame. `focused` is the workspace the PC shows now; a
+    /// card for it never switches.
+    pub(crate) fn step(
+        &mut self,
+        input: DockInput,
+        focused: Option<u16>,
+        dt: f32,
+        now: f64,
+    ) -> DockFrame {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        if !input.available {
+            self.reset();
+            return DockFrame::HIDDEN;
+        }
+        self.hold_open_s = (self.hold_open_s - dt).max(0.0);
+        let wake = input.wake && !input.suppressed;
+        if wake || self.hold_open_s > 0.0 {
+            self.idle_s = 0.0;
+            self.retarget(true, now);
+        } else {
+            self.idle_s += dt;
+            if self.idle_s >= IDLE_CLOSE_S {
+                self.retarget(false, now);
+            }
+        }
+
+        let reveal = if self.reduce_motion || self.reveal.is_settled(now, SETTLED) {
+            self.reveal.target()
+        } else {
+            self.reveal.value(now).clamp(0.0, 1.06)
+        };
+        let accepts_input = self.want_open && reveal >= INPUT_THRESHOLD && !input.suppressed;
+
+        let mut switch_to = None;
+        let mut shown_hover = None;
+        let mut shown_dwell = 0.0_f32;
+        for hand in 0..2 {
+            let hovered = input.hovered[hand].filter(|_| accepts_input);
+            let (card, held) = &mut self.dwell[hand];
+            if *card != hovered {
+                *card = hovered;
+                *held = 0.0;
+            } else if hovered.is_some() {
+                *held += dt;
+            }
+            if self.fired[hand] != hovered {
+                self.fired[hand] = None;
+            }
+            let Some(id) = hovered else {
+                continue;
+            };
+            let armed = self.fired[hand].is_none() && Some(id) != focused;
+            let progress = if armed {
+                (*held / DWELL_S).min(1.0)
+            } else {
+                0.0
+            };
+            if shown_hover.is_none() || progress > shown_dwell {
+                shown_hover = Some(id);
+                shown_dwell = progress;
+            }
+            let pressed = input.trigger_rising[hand];
+            if switch_to.is_none() && armed && (pressed || *held >= DWELL_S) {
+                switch_to = Some(id);
+                self.fired[hand] = Some(id);
+                self.hold_open_s = AFTER_SWITCH_S;
+            }
+        }
+        if switch_to.is_some() {
+            shown_dwell = 0.0;
+            // Neither hand fires the same card again until it leaves it.
+            for hand in 0..2 {
+                if self.dwell[hand].0 == switch_to {
+                    self.fired[hand] = switch_to;
+                }
+            }
+        }
+
+        DockFrame {
+            reveal,
+            reveal_step: (reveal.clamp(0.0, 1.0) * f32::from(REVEAL_STEPS)).round() as u8,
+            visible: reveal > 0.001 || self.want_open,
+            accepts_input,
+            hovered: shown_hover,
+            dwell: shown_dwell,
+            switch_to,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(id: u16, focused: bool) -> DesktopWorkspace {
+        DesktopWorkspace {
+            id,
+            windows: 1,
+            visible: focused,
+            focused,
+        }
+    }
+
+    const DT: f32 = 1.0 / 72.0;
+
+    fn run(
+        dock: &mut DockPresence,
+        input: DockInput,
+        focused: Option<u16>,
+        seconds: f32,
+        now: &mut f64,
+    ) -> Vec<DockFrame> {
+        let mut frames = Vec::new();
+        let mut t = 0.0;
+        while t < seconds {
+            *now += f64::from(DT);
+            t += DT;
+            frames.push(dock.step(input, focused, DT, *now));
+        }
+        frames
+    }
+
+    fn open() -> DockInput {
+        DockInput {
+            available: true,
+            wake: true,
+            ..DockInput::default()
+        }
+    }
+
+    #[test]
+    fn cards_are_centred_and_keep_the_focused_one_past_the_limit() {
+        let cards = layout(&[ws(1, false), ws(2, true)]);
+        assert_eq!(cards.len(), 2);
+        let mid = (cards[0].rect.y + cards[1].rect.y + CARD_H) * 0.5;
+        assert!((mid - DOCK_HEIGHT as f32 * 0.5).abs() < 0.01);
+
+        let many: Vec<_> = (1..=12).map(|id| ws(id, id == 11)).collect();
+        let ids: Vec<_> = layout(&many).iter().map(|c| c.workspace.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 11]);
+        let last = layout(&many)[MAX_CARDS - 1].rect;
+        assert!(last.y + last.h <= DOCK_HEIGHT as f32);
+        assert!(layout(&[]).is_empty());
+    }
+
+    #[test]
+    fn hit_test_holds_the_hovered_card_across_the_gap() {
+        let cards = layout(&[ws(1, false), ws(2, false)]);
+        let r0 = cards[0].rect;
+        let x = r0.x + r0.w * 0.5;
+        let in_gap = r0.y + r0.h + CARD_GAP * 0.4;
+        assert_eq!(hit_test(&cards, [x, r0.y + 1.0], None), Some(1));
+        assert_eq!(hit_test(&cards, [x, in_gap], None), None);
+        assert_eq!(hit_test(&cards, [x, in_gap], Some(1)), Some(1));
+        assert_eq!(hit_test(&cards, [1.0, 1.0], Some(1)), None);
+    }
+
+    #[test]
+    fn reveal_zone_is_the_right_edge_strip() {
+        let size = [1.6, 0.9];
+        assert!(in_reveal_zone([0.79, 0.0], size));
+        assert!(!in_reveal_zone([0.70, 0.0], size));
+        assert!(!in_reveal_zone([-0.79, 0.0], size));
+        assert!(
+            !in_reveal_zone([0.79, 0.44], size),
+            "above the dock's height"
+        );
+    }
+
+    #[test]
+    fn opens_fast_and_closes_shortly_after_the_laser_leaves() {
+        let mut dock = DockPresence::new();
+        let mut now = 10.0;
+        let frames = run(&mut dock, open(), None, 0.25, &mut now);
+        let first_input = frames.iter().position(|f| f.accepts_input).unwrap();
+        assert!((first_input as f32) * DT < 0.2, "takes input within 0.2 s");
+        let idle = DockInput {
+            available: true,
+            ..DockInput::default()
+        };
+        let frames = run(&mut dock, idle, None, 1.2, &mut now);
+        assert!(frames[0].accepts_input, "no flicker as the laser leaves");
+        assert_eq!(frames.last().unwrap().reveal, 0.0);
+        assert!(!dock.animating(now));
+    }
+
+    #[test]
+    fn dwell_switches_once_and_never_on_the_focused_card() {
+        let mut dock = DockPresence::new();
+        let mut now = 0.0;
+        run(&mut dock, open(), Some(1), 0.4, &mut now);
+        let on_focused = DockInput {
+            hovered: [None, Some(1)],
+            ..open()
+        };
+        let frames = run(&mut dock, on_focused, Some(1), 0.5, &mut now);
+        assert!(frames
+            .iter()
+            .all(|f| f.switch_to.is_none() && f.dwell == 0.0));
+
+        let on_three = DockInput {
+            hovered: [None, Some(3)],
+            ..open()
+        };
+        let frames = run(&mut dock, on_three, Some(1), 0.6, &mut now);
+        let switches: Vec<_> = frames.iter().filter_map(|f| f.switch_to).collect();
+        assert_eq!(switches, [3]);
+        let at = frames.iter().position(|f| f.switch_to.is_some()).unwrap();
+        let elapsed = (at + 1) as f32 * DT;
+        assert!(
+            (DWELL_S..DWELL_S + 2.0 * DT).contains(&elapsed),
+            "{elapsed}"
+        );
+    }
+
+    #[test]
+    fn trigger_switches_at_once_and_a_held_mouse_blocks_the_dock() {
+        let mut dock = DockPresence::new();
+        let mut now = 0.0;
+        run(&mut dock, open(), Some(1), 0.4, &mut now);
+        let press = DockInput {
+            hovered: [Some(2), None],
+            trigger_rising: [true, false],
+            ..open()
+        };
+        now += f64::from(DT);
+        assert_eq!(dock.step(press, Some(1), DT, now).switch_to, Some(2));
+
+        let mut dock = DockPresence::new();
+        let mut now = 0.0;
+        let dragging = DockInput {
+            suppressed: true,
+            hovered: [Some(2), None],
+            ..open()
+        };
+        let frames = run(&mut dock, dragging, Some(1), 0.5, &mut now);
+        assert!(frames
+            .iter()
+            .all(|f| !f.accepts_input && f.switch_to.is_none()));
+        assert_eq!(frames.last().unwrap().reveal, 0.0);
+    }
+
+    #[test]
+    fn unavailable_hides_at_once() {
+        let mut dock = DockPresence::new();
+        let mut now = 0.0;
+        run(&mut dock, open(), None, 0.4, &mut now);
+        let frame = dock.step(DockInput::default(), None, DT, now + 0.01);
+        assert_eq!(frame, DockFrame::HIDDEN);
+    }
+}

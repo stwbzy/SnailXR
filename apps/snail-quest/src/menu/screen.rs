@@ -3611,6 +3611,7 @@ mod tests {
             showing,
             active_source: showing,
             revision: 3,
+            ..Default::default()
         };
         model
     }

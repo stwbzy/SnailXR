@@ -23,6 +23,17 @@ pub(crate) struct DesktopMonitor {
     pub refresh_millihz: u32,
 }
 
+/// One numbered workspace of the PC desktop (`WORKSPACES_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DesktopWorkspace {
+    pub id: u16,
+    pub windows: u8,
+    /// Shown on some PC monitor.
+    pub visible: bool,
+    /// Shown on the focused PC monitor.
+    pub focused: bool,
+}
+
 /// What the menu shows.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DesktopView {
@@ -32,6 +43,10 @@ pub(crate) struct DesktopView {
     pub overlay_available: bool,
     /// The connected PC supports virtual keyboard events (`KEYBOARD_V1`).
     pub keyboard_available: bool,
+    /// The connected PC lists and switches workspaces (`WORKSPACES_V1`).
+    pub workspaces_available: bool,
+    /// The PC's workspaces, ordered by id; empty when it cannot switch.
+    pub workspaces: Vec<DesktopWorkspace>,
     pub monitors: Vec<DesktopMonitor>,
     /// Monitor on screen right now (`None` in immersive mode).
     pub showing: Option<u32>,
@@ -71,6 +86,8 @@ struct State {
     sent_layout: Option<u16>,
     /// Layout-select code waiting to be sent, ahead of any queued key.
     pending_layout: Option<u16>,
+    /// Workspace-select code waiting to be sent; a newer pick replaces it.
+    pending_workspace: Option<u16>,
 }
 
 /// Shared by the network worker and the menu.
@@ -120,11 +137,14 @@ impl DesktopHandle {
             state.pending_keys.clear();
             state.sent_layout = None;
             state.pending_layout = None;
+            state.pending_workspace = None;
         }
         self.change(|view| {
             view.available = available;
             view.overlay_available = false;
             view.keyboard_available = false;
+            view.workspaces_available = false;
+            view.workspaces.clear();
             view.monitors.clear();
             view.showing = None;
             view.active_source = None;
@@ -315,6 +335,69 @@ impl DesktopHandle {
         self.lock().sent_layout = None;
     }
 
+    /// Marks whether the current session negotiated `WORKSPACES_V1` (with
+    /// `KEYBOARD_V1`, which carries the switch).
+    pub(crate) fn set_workspaces_available(&self, available: bool) {
+        if !available {
+            self.lock().pending_workspace = None;
+        }
+        self.change(|view| {
+            view.workspaces_available = available;
+            if !available {
+                view.workspaces.clear();
+            }
+        });
+    }
+
+    /// The PC's latest `WorkspaceList`.
+    pub(crate) fn set_workspaces(&self, workspaces: Vec<DesktopWorkspace>) {
+        self.change(|view| {
+            if view.workspaces_available {
+                view.workspaces = workspaces;
+            }
+        });
+    }
+
+    /// Asks the PC to show workspace `id`. The list marks it focused right
+    /// away so the dock answers before the PC confirms; false when `id` is
+    /// not listed.
+    // Called by the dock once it is drawn (WS-2).
+    #[allow(dead_code)]
+    pub(crate) fn select_workspace(&self, id: u16) -> bool {
+        let Some(code) = snail_protocol::workspace_select_code(id) else {
+            return false;
+        };
+        let listed = {
+            let state = self.lock();
+            state.view.workspaces_available && state.view.workspaces.iter().any(|w| w.id == id)
+        };
+        if !listed {
+            return false;
+        }
+        self.lock().pending_workspace = Some(code);
+        self.change(|view| {
+            // Shown on another monitor: Hyprland moves focus there and the
+            // old workspace stays on its own monitor. Otherwise it replaces
+            // the old one on the focused monitor.
+            let target_was_visible = view.workspaces.iter().any(|w| w.id == id && w.visible);
+            for workspace in &mut view.workspaces {
+                if workspace.id == id {
+                    workspace.focused = true;
+                    workspace.visible = true;
+                } else if workspace.focused {
+                    workspace.focused = false;
+                    workspace.visible = target_was_visible;
+                }
+            }
+        });
+        true
+    }
+
+    /// Takes the pending workspace-select key code, if any.
+    pub(crate) fn take_workspace_select(&self) -> Option<u16> {
+        self.lock().pending_workspace.take()
+    }
+
     /// Takes the next queued key event, if any.
     pub(crate) fn take_key_event(&self) -> Option<(u16, bool)> {
         self.lock().pending_keys.pop_front()
@@ -393,6 +476,73 @@ mod tests {
             height: 1_080,
             refresh_millihz: 60_000,
         }
+    }
+
+    fn workspace(id: u16, visible: bool, focused: bool) -> DesktopWorkspace {
+        DesktopWorkspace {
+            id,
+            windows: 1,
+            visible,
+            focused,
+        }
+    }
+
+    fn focus_marks(desktop: &DesktopHandle) -> Vec<(u16, bool, bool)> {
+        desktop
+            .view()
+            .workspaces
+            .iter()
+            .map(|w| (w.id, w.visible, w.focused))
+            .collect()
+    }
+
+    #[test]
+    fn workspace_picks_need_the_capability_and_a_listed_workspace() {
+        let desktop = DesktopHandle::default();
+        desktop.begin_session(true);
+        desktop.set_workspaces(vec![workspace(1, true, true)]);
+        assert!(desktop.view().workspaces.is_empty(), "not negotiated");
+        assert!(!desktop.select_workspace(1));
+
+        desktop.set_workspaces_available(true);
+        desktop.set_workspaces(vec![workspace(1, true, true), workspace(3, false, false)]);
+        assert!(!desktop.select_workspace(2), "not listed");
+        assert!(desktop.select_workspace(3));
+        assert!(desktop.select_workspace(1));
+        // Only the last pick goes out.
+        assert_eq!(
+            desktop.take_workspace_select(),
+            snail_protocol::workspace_select_code(1)
+        );
+        assert_eq!(desktop.take_workspace_select(), None);
+
+        desktop.end_session();
+        assert!(desktop.view().workspaces.is_empty());
+        assert!(!desktop.view().workspaces_available);
+    }
+
+    #[test]
+    fn a_pick_moves_the_focus_mark_before_the_pc_answers() {
+        let desktop = DesktopHandle::default();
+        desktop.begin_session(true);
+        desktop.set_workspaces_available(true);
+        // 1 focused on monitor A, 2 shown on monitor B, 3 hidden.
+        desktop.set_workspaces(vec![
+            workspace(1, true, true),
+            workspace(2, true, false),
+            workspace(3, false, false),
+        ]);
+        assert!(desktop.select_workspace(3));
+        assert_eq!(
+            focus_marks(&desktop),
+            [(1, false, false), (2, true, false), (3, true, true)]
+        );
+        // Picking the one on the other monitor keeps 3 shown on its own.
+        assert!(desktop.select_workspace(2));
+        assert_eq!(
+            focus_marks(&desktop),
+            [(1, false, false), (2, true, true), (3, true, false)]
+        );
     }
 
     #[test]

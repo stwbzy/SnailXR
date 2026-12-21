@@ -33,7 +33,7 @@ use snail_timing::{
 use crate::connection::{
     ConnectionIssue, ConnectionPhase, ConnectionStatusHandle, ServerTargetHandle,
 };
-use crate::desktop::{DesktopHandle, DesktopMonitor};
+use crate::desktop::{DesktopHandle, DesktopMonitor, DesktopWorkspace};
 use crate::pairing::{PairingAttempt, PairingGate, PairingHandle, PairingStop};
 use crate::remote_settings::{Outgoing, RemoteSettingsHandle};
 use crate::settings::ServerEndpoints;
@@ -1625,6 +1625,17 @@ where
                     session.negotiated_features,
                     CapabilityFlags::KEYBOARD_V1,
                 ));
+                desktop.set_workspaces_available(
+                    capability_negotiated(
+                        session.version,
+                        session.negotiated_features,
+                        CapabilityFlags::WORKSPACES_V1,
+                    ) && capability_negotiated(
+                        session.version,
+                        session.negotiated_features,
+                        CapabilityFlags::KEYBOARD_V1,
+                    ),
+                );
                 video_handoff.ssw().begin_session(capability_negotiated(
                     session.version,
                     session.negotiated_features,
@@ -2411,6 +2422,30 @@ where
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
                     }
+                } else if let Message::WorkspaceList(list) = &envelope.message {
+                    last_peer_response = Instant::now();
+                    if message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) {
+                        desktop.set_workspaces(
+                            list.workspaces()
+                                .iter()
+                                .map(|entry| DesktopWorkspace {
+                                    id: u16::from(entry.id),
+                                    windows: entry.windows,
+                                    visible: entry.flags & snail_protocol::WORKSPACE_FLAG_VISIBLE
+                                        != 0,
+                                    focused: entry.flags & snail_protocol::WORKSPACE_FLAG_FOCUSED
+                                        != 0,
+                                })
+                                .collect(),
+                        );
+                    } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
                 } else if let Message::HostTelemetry(tel) = &envelope.message {
                     last_peer_response = Instant::now();
                     if message_permitted(
@@ -2534,6 +2569,9 @@ where
             )?;
         }
         if let Some(code) = desktop.take_layout_select() {
+            send_key_event(session, code, true, &mut settings_sequence, config, handoff)?;
+        }
+        if let Some(code) = desktop.take_workspace_select() {
             send_key_event(session, code, true, &mut settings_sequence, config, handoff)?;
         }
         while let Some((key, pressed)) = desktop.take_key_event() {
@@ -4599,7 +4637,8 @@ fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::HAND_TRACKING_V1)
             .union(CapabilityFlags::USER_PRESENCE_V1)
             // The server offers it only with `SNAILXR_FAST_NACK=1`.
-            .union(CapabilityFlags::FAST_NACK_V1);
+            .union(CapabilityFlags::FAST_NACK_V1)
+            .union(CapabilityFlags::WORKSPACES_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }
@@ -7947,6 +7986,7 @@ mod tests {
         assert!(features.contains(CapabilityFlags::TRACKING_V1));
         assert!(features.contains(CapabilityFlags::HAND_TRACKING_V1));
         assert!(features.contains(CapabilityFlags::FAST_NACK_V1));
+        assert!(features.contains(CapabilityFlags::WORKSPACES_V1));
     }
 
     #[test]
