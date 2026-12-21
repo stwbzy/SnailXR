@@ -473,7 +473,9 @@ impl App {
                 if self.window.is_some() && self.stage.is_open() {
                     self.put_away(event_loop);
                 } else if !same {
-                    self.open(event_loop, Some((x as f32, y as f32)), token);
+                    let icon = (x as f32, y as f32);
+                    place::remember(&self.paths.state.join("icon-spot"), icon);
+                    self.open(event_loop, Some(icon), token);
                 }
             }
             Press::Open(token) => self.open(event_loop, None, token),
@@ -539,6 +541,9 @@ impl App {
             return;
         }
         let monitors = self.monitors(event_loop);
+        // Opened from a launcher nobody says where the icon is: where it was last pressed is the
+        // best guess, as long as a bar is still there.
+        let icon = icon.or_else(|| place::recall(&self.paths.state.join("icon-spot")));
         let icon = icon.filter(|&icon| place::on_bar(&monitors, icon));
         let monitor = match icon {
             Some(icon) => monitors.iter().find(|m| place::holds(m.whole, icon)),
