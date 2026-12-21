@@ -52,7 +52,39 @@ pub(crate) fn chrome_dirty_rect() -> Rect {
     Rect::new(CHROME_CX - 140.0, CHROME_Y - 24.0, 280.0, 48.0)
 }
 
+/// Dwell progress ring around a key or button: a clockwise arc that closes
+/// when the rest time is over. `step` is 1..=`DWELL_RING_STEPS`.
+fn paint_dwell_ring(canvas: &mut Canvas, rect: Rect, step: u8) {
+    if step == 0 {
+        return;
+    }
+    let t = f32::from(step) / f32::from(super::keyboard::DWELL_RING_STEPS);
+    let radius = (rect.w.min(rect.h) * 0.5 - 4.0).max(6.0);
+    let center = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    canvas.stroke_arc(center, radius, 3.0, 0.0, 1.0, vision::INK_2.with_alpha(40));
+    canvas.stroke_arc(center, radius, 3.0, 0.0, t, vision::BLUE);
+}
+
 pub(crate) fn paint_top_button(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    state: &KeyboardVisualState,
+    rect: Rect,
+    action: KeyboardTopAction,
+) {
+    paint_top_button_face(canvas, fonts, state, rect, action);
+    let step = state
+        .dwell_top
+        .iter()
+        .flatten()
+        .filter(|(a, _)| *a == action)
+        .map(|(_, s)| *s)
+        .max()
+        .unwrap_or(0);
+    paint_dwell_ring(canvas, rect, step);
+}
+
+fn paint_top_button_face(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
     state: &KeyboardVisualState,
@@ -176,6 +208,25 @@ pub(crate) fn paint_pencil(canvas: &mut Canvas, rect: Rect, ink: Color) {
 }
 
 pub(crate) fn paint_key(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    spec: &KeySpec,
+    idx: usize,
+    state: &KeyboardVisualState,
+) {
+    paint_key_face(canvas, fonts, spec, idx, state);
+    let step = state
+        .dwell_key
+        .iter()
+        .flatten()
+        .filter(|(i, _)| *i == idx)
+        .map(|(_, s)| *s)
+        .max()
+        .unwrap_or(0);
+    paint_dwell_ring(canvas, spec.rect, step);
+}
+
+fn paint_key_face(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
     spec: &KeySpec,

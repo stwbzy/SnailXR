@@ -187,7 +187,14 @@ pub(crate) struct KeyboardVisualState {
     pub hovered_top: [Option<KeyboardTopAction>; 2],
     /// Dwell typing ("point to type") is on.
     pub dwell: bool,
+    /// Dwell progress ring per hand on a main key: `(key index, step 1..=DWELL_RING_STEPS)`.
+    pub dwell_key: [Option<(usize, u8)>; 2],
+    /// Same, when the laser rests on a top-bar button.
+    pub dwell_top: [Option<(KeyboardTopAction, u8)>; 2],
 }
+
+/// Quantized steps of the dwell progress ring (keeps repaints bounded).
+pub(crate) const DWELL_RING_STEPS: u8 = 16;
 
 /// Visual state of the centered bottom keyboard orb/pill passed to the background painter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -575,6 +582,30 @@ struct HandKeys {
     dwell: DwellState,
 }
 
+/// Ring step of `idx` on any hand in `state` (0 = none).
+fn ring_of_key(state: &KeyboardVisualState, idx: usize) -> u8 {
+    state
+        .dwell_key
+        .iter()
+        .flatten()
+        .filter(|(i, _)| *i == idx)
+        .map(|(_, s)| *s)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Ring step of a top-bar `action` on any hand in `state` (0 = none).
+fn ring_of_top(state: &KeyboardVisualState, action: KeyboardTopAction) -> u8 {
+    state
+        .dwell_top
+        .iter()
+        .flatten()
+        .filter(|(a, _)| *a == action)
+        .map(|(_, s)| *s)
+        .max()
+        .unwrap_or(0)
+}
+
 /// What the laser rests on for dwell typing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DwellTarget {
@@ -907,6 +938,48 @@ impl KeyboardState {
         self.dwell_delay_s = f32::from(ms) / 1000.0;
     }
 
+    /// Quantized progress (1..=steps) of the dwell timer on the hand's target.
+    fn dwell_step(&self, hand: usize) -> Option<(DwellTarget, u8)> {
+        let d = &self.hands[hand].dwell;
+        let target = d.target?;
+        if !self.dwell_enabled || d.fired || d.elapsed <= 0.0 {
+            return None;
+        }
+        let needed = self.dwell_needed(target);
+        let t = (d.elapsed / needed).clamp(0.0, 1.0);
+        let step = (t * f32::from(DWELL_RING_STEPS)).ceil() as u8;
+        (step > 0).then_some((target, step.min(DWELL_RING_STEPS)))
+    }
+
+    fn dwell_ring_key(&self, hand: usize) -> Option<(usize, u8)> {
+        match self.dwell_step(hand)? {
+            (DwellTarget::Key(idx), step) => Some((idx, step)),
+            _ => None,
+        }
+    }
+
+    fn dwell_ring_top(&self, hand: usize) -> Option<(KeyboardTopAction, u8)> {
+        match self.dwell_step(hand)? {
+            (DwellTarget::Top(action), step) => Some((action, step)),
+            _ => None,
+        }
+    }
+
+    fn dwell_needed(&self, target: DwellTarget) -> f32 {
+        let careful = match target {
+            DwellTarget::Top(_) => true,
+            DwellTarget::Key(idx) => match self.layout[idx].kind {
+                KeyKind::Hide | KeyKind::StickyModifier { .. } | KeyKind::CapsLock => true,
+                KeyKind::Normal(code) => code == KEY_ENTER,
+            },
+        };
+        if careful {
+            self.dwell_delay_s * (DWELL_CAREFUL_DELAY_S / DWELL_DELAY_S)
+        } else {
+            self.dwell_delay_s
+        }
+    }
+
     pub(crate) fn set_dwell_enabled(&mut self, enabled: bool) {
         self.dwell_enabled = enabled;
         if !enabled {
@@ -971,6 +1044,8 @@ impl KeyboardState {
             chat_buffer: self.chat_buffer.clone(),
             hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
             dwell: self.dwell_enabled,
+            dwell_key: [self.dwell_ring_key(0), self.dwell_ring_key(1)],
+            dwell_top: [self.dwell_ring_top(0), self.dwell_ring_top(1)],
         }
     }
 
@@ -1091,19 +1166,7 @@ impl KeyboardState {
             d.elapsed = 0.0;
             d.fired = true;
         } else {
-            let careful = match target {
-                Some(DwellTarget::Top(_)) => true,
-                Some(DwellTarget::Key(idx)) => match self.layout[idx].kind {
-                    KeyKind::Hide | KeyKind::StickyModifier { .. } | KeyKind::CapsLock => true,
-                    KeyKind::Normal(code) => code == KEY_ENTER,
-                },
-                None => false,
-            };
-            let needed = if careful {
-                self.dwell_delay_s * (DWELL_CAREFUL_DELAY_S / DWELL_DELAY_S)
-            } else {
-                self.dwell_delay_s
-            };
+            let needed = target.map_or(self.dwell_delay_s, |t| self.dwell_needed(t));
             let d = &mut self.hands[hand].dwell;
             let moved = (p[0] - d.anchor[0]).hypot(p[1] - d.anchor[1]) > DWELL_REST_RADIUS;
             if d.target != target || moved {
@@ -1571,12 +1634,14 @@ impl KeyboardPainter {
                         let was_p = prev.pressed.contains(&Some(idx));
                         let now_h = state.hovered.contains(&Some(idx));
                         let now_p = state.pressed.contains(&Some(idx));
-                        if (was_h, was_p) == (now_h, now_p) {
+                        let was_r = ring_of_key(prev, idx);
+                        let now_r = ring_of_key(&state, idx);
+                        if (was_h, was_p, was_r) == (now_h, now_p, now_r) {
                             continue;
                         }
                         let damage = active_layout[idx].rect.inset(-3.0);
                         self.canvas.copy_rect_from(damage, &self.base_pixels);
-                        if now_h || now_p {
+                        if now_h || now_p || now_r > 0 {
                             let old_clip = self.canvas.set_clip(damage);
                             super::vision_keyboard::paint_key(
                                 &mut self.canvas,
@@ -1596,6 +1661,10 @@ impl KeyboardPainter {
                         prev.hovered_top[1],
                         state.hovered_top[0],
                         state.hovered_top[1],
+                        prev.dwell_top[0].map(|(a, _)| a),
+                        prev.dwell_top[1].map(|(a, _)| a),
+                        state.dwell_top[0].map(|(a, _)| a),
+                        state.dwell_top[1].map(|(a, _)| a),
                     ]
                     .into_iter()
                     .flatten()
@@ -1610,7 +1679,9 @@ impl KeyboardPainter {
                         for &action in dirty_top[..dt_len].iter().flatten() {
                             let was_h = prev.hovered_top.contains(&Some(action));
                             let now_h = state.hovered_top.contains(&Some(action));
-                            if was_h == now_h {
+                            let was_r = ring_of_top(prev, action);
+                            let now_r = ring_of_top(&state, action);
+                            if (was_h, was_r) == (now_h, now_r) {
                                 continue;
                             }
                             let Some((rect, _)) = buttons.iter().find(|(_, a)| *a == action) else {
@@ -1622,7 +1693,7 @@ impl KeyboardPainter {
                                 rect.inset(-3.0)
                             };
                             self.canvas.copy_rect_from(damage, &self.base_pixels);
-                            if now_h {
+                            if now_h || now_r > 0 {
                                 let old_clip = self.canvas.set_clip(damage);
                                 super::vision_keyboard::paint_top_button(
                                     &mut self.canvas,
@@ -1645,6 +1716,8 @@ impl KeyboardPainter {
                 hovered: [None, None],
                 pressed: [None, None],
                 hovered_top: [None, None],
+                dwell_key: [None, None],
+                dwell_top: [None, None],
                 ..state.clone()
             };
             super::vision_keyboard::paint_keyboard(
@@ -2685,6 +2758,76 @@ mod tests {
         let pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
         assert!(dwell_for(&mut kb, 0, pt, 0.3).is_empty());
         assert!(!dwell_for(&mut kb, 0, pt, 0.2).is_empty());
+    }
+
+    #[test]
+    fn dwell_ring_grows_then_vanishes_when_the_key_types() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        assert_eq!(kb.visual_state().dwell_key, [None, None]);
+        dwell_for(&mut kb, 1, a, 0.09);
+        let half = kb.visual_state().dwell_key[1].expect("ring while resting");
+        assert!((7..=9).contains(&half.1), "about half: {half:?}");
+        let ev = dwell_for(&mut kb, 1, a, 0.2);
+        assert!(!ev.is_empty());
+        assert_eq!(
+            kb.visual_state().dwell_key[1],
+            None,
+            "ring gone after typing"
+        );
+        // Leaving also clears it.
+        dwell_for(&mut kb, 0, a, 0.05);
+        assert!(kb.visual_state().dwell_key[0].is_some());
+        kb.update_with_dwell(0, None, false, 0.01);
+        assert_eq!(kb.visual_state().dwell_key[0], None);
+    }
+
+    #[test]
+    fn dwell_ring_on_top_button_and_off_when_dwell_is_off() {
+        let mut kb = dwell_kb();
+        let (rect, _) = top_bar_buttons(KeyboardMode::Pc)
+            .into_iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ToggleLayout)
+            .unwrap();
+        let p = [rect.x + rect.w * 0.5, rect.y + rect.h * 0.5];
+        dwell_for(&mut kb, 0, p, 0.1);
+        let ring = kb.visual_state().dwell_top[0];
+        assert!(matches!(ring, Some((KeyboardTopAction::ToggleLayout, s)) if s >= 1));
+        kb.set_dwell_enabled(false);
+        assert_eq!(kb.visual_state().dwell_top, [None, None]);
+    }
+
+    #[test]
+    fn dwell_fire_buzzes_the_controller_like_a_press() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let mut buzzed = false;
+        for _ in 0..30 {
+            buzzed |= kb
+                .update_with_dwell(1, Some(a), false, 0.01)
+                .key_pressed_haptic;
+        }
+        assert!(buzzed);
+    }
+
+    #[test]
+    fn dwell_ring_changes_the_painted_keyboard() {
+        for appearance in Appearance::ALL {
+            let mut painter = KeyboardPainter::new(appearance).unwrap();
+            let base = KeyboardVisualState {
+                dwell: true,
+                hovered: [Some(18), None],
+                ..KeyboardVisualState::default()
+            };
+            let idle = snail_ui::canvas_hash(painter.paint(base.clone()));
+            let ring = snail_ui::canvas_hash(painter.paint(KeyboardVisualState {
+                dwell_key: [Some((18, 8)), None],
+                ..base.clone()
+            }));
+            assert_ne!(idle, ring);
+            let done = snail_ui::canvas_hash(painter.paint(base));
+            assert_eq!(idle, done, "ring leaves no residue");
+        }
     }
 
     fn dwell_kb() -> KeyboardState {
