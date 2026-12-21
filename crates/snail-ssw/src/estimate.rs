@@ -383,9 +383,9 @@ fn estimate_eye(
     };
     let mut cur_pyr = vec![current];
     let mut prev_pyr = vec![warped];
-    for _ in 1..config.levels {
-        let c = Plane::downsample(cur_pyr.last().unwrap().view());
-        let p = Plane::downsample(prev_pyr.last().unwrap().view());
+    for level in 1..usize::from(config.levels) {
+        let c = Plane::downsample(cur_pyr[level - 1].view());
+        let p = Plane::downsample(prev_pyr[level - 1].view());
         cur_pyr.push(c);
         prev_pyr.push(p);
     }

@@ -12,7 +12,14 @@ const WEIGHTS: &[u8; 25344] = include_bytes!("contact.bin");
 fn affine<const N: usize, const M: usize>(data: &mut &[u8], x: &[f32; N]) -> [f32; M] {
     let (matrix, rest) = data.split_at(M * (N + 8));
     *data = rest;
-    let number = |i: usize| f32::from_le_bytes(matrix[i * 4..i * 4 + 4].try_into().unwrap());
+    let number = |i: usize| {
+        f32::from_le_bytes([
+            matrix[i * 4],
+            matrix[i * 4 + 1],
+            matrix[i * 4 + 2],
+            matrix[i * 4 + 3],
+        ])
+    };
     core::array::from_fn(|i| {
         let start = 8 * M + N * i;
         let row = &matrix[start..start + N];

@@ -22,12 +22,13 @@ bash .github/scripts/fmt-ratchet.sh "$base"
 
 echo "pre-push: clippy del workspace"
 cargo clippy --workspace --all-targets --exclude openvr-abi-lab --locked -- -D warnings
+cargo clippy --workspace --lib --bins --exclude openvr-abi-lab --locked -- -D warnings -D clippy::unwrap_used
 
 echo "pre-push: pruebas del host"
 bash .github/scripts/host-tests.sh
 
 if grep -q '^apps/snailxr-hub/' <<<"$files"; then
     echo "pre-push: SnailXR Server"
-    (cd apps/snailxr-hub && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+    (cd apps/snailxr-hub && cargo clippy --all-targets --locked -- -D warnings && cargo clippy --bins --locked -- -D warnings -D clippy::unwrap_used && cargo test --locked)
 fi
 echo "pre-push: todo en verde"

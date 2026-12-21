@@ -60,11 +60,11 @@ fn main() {
     if nvenc_hdr.exists() {
         println!("cargo:rerun-if-changed={}", nvenc_hdr.display());
         let major = parse_nvenc_major_version(&nvenc_hdr);
-        if major.is_some_and(|v| v < 11) {
+        if let Some(major) = major.filter(|&v| v < 11) {
             println!(
                 "cargo:warning=snail-gpu: ignoring {} (NVENCAPI_MAJOR_VERSION={} < 11)",
                 nvenc_hdr.display(),
-                major.unwrap()
+                major
             );
         } else {
             cc::Build::new()

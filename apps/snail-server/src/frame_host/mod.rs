@@ -3788,16 +3788,17 @@ fn run_frame_host_worker(
                     .confirmed_stream()
                     .is_some_and(|(_, rev)| rev == active_cfg.config_revision)
                 {
-                    let reuse_eyes = !comp_state.visuals.rendering_suspended
+                    let reusable_eyes = (!comp_state.visuals.rendering_suspended
                         && comp_state.visuals.scene_fade_rgba[3] < 0.99
                         && comp_state
                             .last_eye_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
-                        && comp_state.last_eyes.is_some_and(|(l, r)| {
-                            session.has_image(l.image_id) && session.has_image(r.image_id)
-                        });
-                    let (opt_l, opt_r, pose_for_meta) = if reuse_eyes {
-                        let (l, r) = comp_state.last_eyes.unwrap();
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(200)))
+                    .then_some(comp_state.last_eyes)
+                    .flatten()
+                    .filter(|&(l, r)| {
+                        session.has_image(l.image_id) && session.has_image(r.image_id)
+                    });
+                    let (opt_l, opt_r, pose_for_meta) = if let Some((l, r)) = reusable_eyes {
                         let (matched, used_fallback) =
                             lookup_render_pose(&pose_history, l.pose_sequence, |seq| {
                                 pose_slot.head_pose_by_sequence(seq)

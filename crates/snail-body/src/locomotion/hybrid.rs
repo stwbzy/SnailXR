@@ -357,8 +357,11 @@ impl Locomotion {
             0.0
         };
         state.bob = (state.bob * (-dt / 0.36).exp()).max(self.vertical.abs() / leg);
-        if let Some(i) = feet.iter().position(|f| f.step.is_some()) {
-            let mut step = feet[i].step.unwrap();
+        if let Some((i, mut step)) = feet
+            .iter()
+            .enumerate()
+            .find_map(|(i, f)| f.step.map(|step| (i, step)))
+        {
             if step.sample.is_some() {
                 step.fast = speed > (leg * 1.86).max(1.55);
                 let trailing = (frame.torso.support - feet[1 - i].planted.position).horizontal();
