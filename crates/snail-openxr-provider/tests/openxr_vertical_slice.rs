@@ -140,6 +140,7 @@ struct RecordedFrameMessages {
     registers: Vec<RegisterImageMsg>,
     unregisters: Vec<UnregisterImageMsg>,
     submits: Vec<SubmitEyeMsg>,
+    overlays: Vec<snail_local_ipc::OverlayLayerMsg>,
 }
 
 struct MockSnailServer {
@@ -234,6 +235,9 @@ impl MockSnailServer {
                                 })) => {
                                     drop(acquire_sync_fd);
                                     frames_rec.lock().unwrap().submits.push(msg);
+                                }
+                                Ok(Some(FrameClientMessage::OverlayLayer(msg))) => {
+                                    frames_rec.lock().unwrap().overlays.push(msg);
                                 }
                                 Ok(Some(_)) => {}
                                 Ok(None) => break,
@@ -2298,6 +2302,783 @@ fn synthetic_fallback_works_without_ipc_sockets() {
             load_fn(get_proc, instance, c"xrDestroyInstance");
         assert_eq!(destroy_space(local), xr::Result::SUCCESS);
         assert_eq!(destroy_session(session), xr::Result::SUCCESS);
+        assert_eq!(destroy_instance(instance), xr::Result::SUCCESS);
+    }
+    reset_runtime_ipc_config();
+}
+
+#[test]
+fn phase2_quad_overlay_depth_visibility_mask_and_refresh_rate() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    let feedback = ServerFrameFeedbackMsg {
+        config_revision: 1,
+        recommended_eye_width: 1440,
+        recommended_eye_height: 1584,
+        active_refresh_millihz: 90_000,
+        released_image_id: 0,
+        dropped_late_frames: 0,
+        sharpness_mille: 500,
+        mip_lod_bias_mille: 0,
+        pace_divisor: 1,
+        jitter_mode: snail_local_ipc::JitterMode::Off,
+    };
+    let optics = ServerOpticsMsg {
+        optics: HeadsetOptics::QUEST_3S_DEFAULT,
+    };
+    let server = MockSnailServer::start("oxr_p2_layers", feedback, optics);
+    configure_runtime_ipc(RuntimeIpcConfig {
+        pose_socket: Some(server.pose_path.clone()),
+        frame_socket: Some(server.frame_path.clone()),
+        allow_virtual_swapchain: true,
+        disable_auto_discovery: true,
+    });
+
+    let get_proc = negotiate_get_proc();
+    unsafe {
+        let create_instance: xr::pfn::CreateInstance =
+            load_fn(get_proc, xr::Instance::NULL, c"xrCreateInstance");
+        let exts = [
+            xr::MND_HEADLESS_EXTENSION_NAME.as_ptr().cast::<c_char>(),
+            xr::KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME
+                .as_ptr()
+                .cast::<c_char>(),
+            xr::KHR_VISIBILITY_MASK_EXTENSION_NAME
+                .as_ptr()
+                .cast::<c_char>(),
+            xr::FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME
+                .as_ptr()
+                .cast::<c_char>(),
+        ];
+        let mut instance = xr::Instance::NULL;
+        assert_eq!(
+            create_instance(
+                &xr::InstanceCreateInfo {
+                    ty: xr::InstanceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::InstanceCreateFlags::EMPTY,
+                    application_info: xr::ApplicationInfo {
+                        application_name: copy_fixed_str("Phase2Test"),
+                        application_version: 1,
+                        engine_name: copy_fixed_str("Test"),
+                        engine_version: 1,
+                        api_version: xr::Version::new(1, 0, 34),
+                    },
+                    enabled_api_layer_count: 0,
+                    enabled_api_layer_names: ptr::null(),
+                    enabled_extension_count: exts.len() as u32,
+                    enabled_extension_names: exts.as_ptr(),
+                },
+                &mut instance
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let get_sys: xr::pfn::GetSystem = load_fn(get_proc, instance, c"xrGetSystem");
+        let mut sys = xr::SystemId::NULL;
+        assert_eq!(
+            get_sys(
+                instance,
+                &xr::SystemGetInfo {
+                    ty: xr::SystemGetInfo::TYPE,
+                    next: ptr::null(),
+                    form_factor: xr::FormFactor::HEAD_MOUNTED_DISPLAY,
+                },
+                &mut sys
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let create_session: xr::pfn::CreateSession =
+            load_fn(get_proc, instance, c"xrCreateSession");
+        let mut session = xr::Session::NULL;
+        assert_eq!(
+            create_session(
+                instance,
+                &xr::SessionCreateInfo {
+                    ty: xr::SessionCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::SessionCreateFlags::EMPTY,
+                    system_id: sys,
+                },
+                &mut session
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let begin_session: xr::pfn::BeginSession = load_fn(get_proc, instance, c"xrBeginSession");
+        assert_eq!(
+            begin_session(
+                session,
+                &xr::SessionBeginInfo {
+                    ty: xr::SessionBeginInfo::TYPE,
+                    next: ptr::null(),
+                    primary_view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+
+        // 1. Visibility mask 2-call query (hidden, visible, line loop + size check).
+        let get_mask: xr::pfn::GetVisibilityMaskKHR =
+            load_fn(get_proc, instance, c"xrGetVisibilityMaskKHR");
+        for (kind, min_verts, min_idx) in [
+            (
+                xr::VisibilityMaskTypeKHR::HIDDEN_TRIANGLE_MESH,
+                12_u32,
+                12_u32,
+            ),
+            (xr::VisibilityMaskTypeKHR::VISIBLE_TRIANGLE_MESH, 8, 18),
+            (xr::VisibilityMaskTypeKHR::LINE_LOOP, 8, 8),
+        ] {
+            let mut query = xr::VisibilityMaskKHR {
+                ty: xr::VisibilityMaskKHR::TYPE,
+                next: ptr::null_mut(),
+                vertex_capacity_input: 0,
+                vertex_count_output: 0,
+                vertices: ptr::null_mut(),
+                index_capacity_input: 0,
+                index_count_output: 0,
+                indices: ptr::null_mut(),
+            };
+            assert_eq!(
+                get_mask(
+                    session,
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    0,
+                    kind,
+                    &mut query
+                ),
+                xr::Result::SUCCESS
+            );
+            assert_eq!(query.vertex_count_output, min_verts);
+            assert_eq!(query.index_count_output, min_idx);
+
+            let mut verts =
+                vec![xr::Vector2f { x: 0.0, y: 0.0 }; query.vertex_count_output as usize];
+            let mut indices = vec![0_u32; query.index_count_output as usize];
+            let mut fill = xr::VisibilityMaskKHR {
+                ty: xr::VisibilityMaskKHR::TYPE,
+                next: ptr::null_mut(),
+                vertex_capacity_input: verts.len() as u32,
+                vertex_count_output: 0,
+                vertices: verts.as_mut_ptr(),
+                index_capacity_input: indices.len() as u32,
+                index_count_output: 0,
+                indices: indices.as_mut_ptr(),
+            };
+            assert_eq!(
+                get_mask(
+                    session,
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    1,
+                    kind,
+                    &mut fill
+                ),
+                xr::Result::SUCCESS
+            );
+            assert!(verts.iter().all(|v| v.x.abs() <= 1.0 && v.y.abs() <= 1.0));
+        }
+
+        // 2. Display refresh rate enumeration, query, request & event delivery.
+        let enum_rates: xr::pfn::EnumerateDisplayRefreshRatesFB =
+            load_fn(get_proc, instance, c"xrEnumerateDisplayRefreshRatesFB");
+        let get_rate: xr::pfn::GetDisplayRefreshRateFB =
+            load_fn(get_proc, instance, c"xrGetDisplayRefreshRateFB");
+        let req_rate: xr::pfn::RequestDisplayRefreshRateFB =
+            load_fn(get_proc, instance, c"xrRequestDisplayRefreshRateFB");
+        let poll_event: xr::pfn::PollEvent = load_fn(get_proc, instance, c"xrPollEvent");
+
+        // Drain initial session state events.
+        let mut ev = xr::EventDataBuffer {
+            ty: xr::EventDataBuffer::TYPE,
+            next: ptr::null(),
+            varying: [0; 4000],
+        };
+        loop {
+            ev.ty = xr::EventDataBuffer::TYPE;
+            ev.next = ptr::null();
+            if poll_event(instance, &mut ev) != xr::Result::SUCCESS {
+                break;
+            }
+        }
+
+        let mut rate_count = 0_u32;
+        assert_eq!(
+            enum_rates(session, 0, &mut rate_count, ptr::null_mut()),
+            xr::Result::SUCCESS
+        );
+        assert!(rate_count >= 4);
+        let mut rates = vec![0.0_f32; rate_count as usize];
+        assert_eq!(
+            enum_rates(session, rate_count, &mut rate_count, rates.as_mut_ptr()),
+            xr::Result::SUCCESS
+        );
+        assert!(rates.contains(&90.0) && rates.contains(&120.0));
+
+        let mut current_hz = 0.0_f32;
+        assert_eq!(get_rate(session, &mut current_hz), xr::Result::SUCCESS);
+        assert!((current_hz - 90.0).abs() < 0.5);
+
+        assert_eq!(
+            req_rate(session, 144.0),
+            xr::Result::ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB
+        );
+        assert_eq!(req_rate(session, 120.0), xr::Result::SUCCESS);
+        assert_eq!(get_rate(session, &mut current_hz), xr::Result::SUCCESS);
+        assert!((current_hz - 120.0).abs() < 0.5);
+
+        ev.ty = xr::EventDataBuffer::TYPE;
+        assert_eq!(poll_event(instance, &mut ev), xr::Result::SUCCESS);
+        let changed = &*(&ev as *const xr::EventDataBuffer)
+            .cast::<xr::EventDataDisplayRefreshRateChangedFB>();
+        assert_eq!(changed.ty, xr::EventDataDisplayRefreshRateChangedFB::TYPE);
+        assert!((changed.from_display_refresh_rate - 90.0).abs() < 0.5);
+        assert!((changed.to_display_refresh_rate - 120.0).abs() < 0.5);
+
+        // 3. Projection + Depth + Quad overlay submission and clear on next frame.
+        let create_space: xr::pfn::CreateReferenceSpace =
+            load_fn(get_proc, instance, c"xrCreateReferenceSpace");
+        let mut stage = xr::Space::NULL;
+        assert_eq!(
+            create_space(
+                session,
+                &xr::ReferenceSpaceCreateInfo {
+                    ty: xr::ReferenceSpaceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    reference_space_type: xr::ReferenceSpaceType::STAGE,
+                    pose_in_reference_space: identity_xr_pose(),
+                },
+                &mut stage
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let create_sc: xr::pfn::CreateSwapchain = load_fn(get_proc, instance, c"xrCreateSwapchain");
+        let acquire: xr::pfn::AcquireSwapchainImage =
+            load_fn(get_proc, instance, c"xrAcquireSwapchainImage");
+        let wait_img: xr::pfn::WaitSwapchainImage =
+            load_fn(get_proc, instance, c"xrWaitSwapchainImage");
+        let release_img: xr::pfn::ReleaseSwapchainImage =
+            load_fn(get_proc, instance, c"xrReleaseSwapchainImage");
+        let wait_frame: xr::pfn::WaitFrame = load_fn(get_proc, instance, c"xrWaitFrame");
+        let begin_frame: xr::pfn::BeginFrame = load_fn(get_proc, instance, c"xrBeginFrame");
+        let end_frame: xr::pfn::EndFrame = load_fn(get_proc, instance, c"xrEndFrame");
+
+        let make_sc = |format: i64, width: u32, height: u32, usage: xr::SwapchainUsageFlags| {
+            let mut sc = xr::Swapchain::NULL;
+            assert_eq!(
+                create_sc(
+                    session,
+                    &xr::SwapchainCreateInfo {
+                        ty: xr::SwapchainCreateInfo::TYPE,
+                        next: ptr::null(),
+                        create_flags: xr::SwapchainCreateFlags::EMPTY,
+                        usage_flags: usage,
+                        format,
+                        sample_count: 1,
+                        width,
+                        height,
+                        face_count: 1,
+                        array_size: 1,
+                        mip_count: 1,
+                    },
+                    &mut sc
+                ),
+                xr::Result::SUCCESS
+            );
+            sc
+        };
+        let cycle_sc = |sc: xr::Swapchain| {
+            let mut idx = 0_u32;
+            assert_eq!(acquire(sc, ptr::null(), &mut idx), xr::Result::SUCCESS);
+            assert_eq!(
+                wait_img(
+                    sc,
+                    &xr::SwapchainImageWaitInfo {
+                        ty: xr::SwapchainImageWaitInfo::TYPE,
+                        next: ptr::null(),
+                        timeout: xr::Duration::INFINITE,
+                    }
+                ),
+                xr::Result::SUCCESS
+            );
+            assert_eq!(release_img(sc, ptr::null()), xr::Result::SUCCESS);
+        };
+
+        let left_sc = make_sc(
+            ash::vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+            1440,
+            1584,
+            xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+        );
+        let right_sc = make_sc(
+            ash::vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+            1440,
+            1584,
+            xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+        );
+        let depth_sc = make_sc(
+            ash::vk::Format::D32_SFLOAT.as_raw() as i64,
+            1440,
+            1584,
+            xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let quad_sc = make_sc(
+            ash::vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+            512,
+            256,
+            xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+        );
+
+        cycle_sc(left_sc);
+        cycle_sc(right_sc);
+        cycle_sc(depth_sc);
+        cycle_sc(quad_sc);
+
+        let mut frame_state = xr::FrameState {
+            ty: xr::FrameState::TYPE,
+            next: ptr::null_mut(),
+            predicted_display_time: xr::Time::from_nanos(0),
+            predicted_display_period: xr::Duration::from_nanos(0),
+            should_render: xr::FALSE,
+        };
+        assert_eq!(
+            wait_frame(session, ptr::null(), &mut frame_state),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(begin_frame(session, ptr::null()), xr::Result::SUCCESS);
+
+        let depth_info = xr::CompositionLayerDepthInfoKHR {
+            ty: xr::CompositionLayerDepthInfoKHR::TYPE,
+            next: ptr::null(),
+            sub_image: xr::SwapchainSubImage {
+                swapchain: depth_sc,
+                image_rect: xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: 1440,
+                        height: 1584,
+                    },
+                },
+                image_array_index: 0,
+            },
+            min_depth: 0.0,
+            max_depth: 1.0,
+            near_z: 0.05,
+            far_z: 100.0,
+        };
+        let proj_views = [
+            xr::CompositionLayerProjectionView {
+                ty: xr::CompositionLayerProjectionView::TYPE,
+                next: (&depth_info as *const xr::CompositionLayerDepthInfoKHR).cast(),
+                pose: identity_xr_pose(),
+                fov: xr::Fovf {
+                    angle_left: -0.7,
+                    angle_right: 0.7,
+                    angle_up: 0.7,
+                    angle_down: -0.7,
+                },
+                sub_image: xr::SwapchainSubImage {
+                    swapchain: left_sc,
+                    image_rect: xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: 1440,
+                            height: 1584,
+                        },
+                    },
+                    image_array_index: 0,
+                },
+            },
+            xr::CompositionLayerProjectionView {
+                ty: xr::CompositionLayerProjectionView::TYPE,
+                next: (&depth_info as *const xr::CompositionLayerDepthInfoKHR).cast(),
+                pose: identity_xr_pose(),
+                fov: xr::Fovf {
+                    angle_left: -0.7,
+                    angle_right: 0.7,
+                    angle_up: 0.7,
+                    angle_down: -0.7,
+                },
+                sub_image: xr::SwapchainSubImage {
+                    swapchain: right_sc,
+                    image_rect: xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: 1440,
+                            height: 1584,
+                        },
+                    },
+                    image_array_index: 0,
+                },
+            },
+        ];
+        let proj_layer = xr::CompositionLayerProjection {
+            ty: xr::CompositionLayerProjection::TYPE,
+            next: ptr::null(),
+            layer_flags: xr::CompositionLayerFlags::EMPTY,
+            space: stage,
+            view_count: 2,
+            views: proj_views.as_ptr(),
+        };
+        let quad_layer = xr::CompositionLayerQuad {
+            ty: xr::CompositionLayerQuad::TYPE,
+            next: ptr::null(),
+            layer_flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
+            space: stage,
+            eye_visibility: xr::EyeVisibility::BOTH,
+            sub_image: xr::SwapchainSubImage {
+                swapchain: quad_sc,
+                image_rect: xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: 512,
+                        height: 256,
+                    },
+                },
+                image_array_index: 0,
+            },
+            pose: xr::Posef {
+                orientation: xr::Quaternionf {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+                position: xr::Vector3f {
+                    x: 0.0,
+                    y: 1.5,
+                    z: -2.0,
+                },
+            },
+            size: xr::Extent2Df {
+                width: 1.6,
+                height: 0.8,
+            },
+        };
+        let layers = [
+            (&proj_layer as *const xr::CompositionLayerProjection)
+                .cast::<xr::CompositionLayerBaseHeader>(),
+            (&quad_layer as *const xr::CompositionLayerQuad)
+                .cast::<xr::CompositionLayerBaseHeader>(),
+        ];
+        assert_eq!(
+            end_frame(
+                session,
+                &xr::FrameEndInfo {
+                    ty: xr::FrameEndInfo::TYPE,
+                    next: ptr::null(),
+                    display_time: frame_state.predicted_display_time,
+                    environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
+                    layer_count: layers.len() as u32,
+                    layers: layers.as_ptr(),
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let rep = snail_openxr_provider::report().unwrap();
+        assert_eq!(rep.depth_layers_submitted, 2);
+        assert_eq!(rep.quad_layers_submitted, 1);
+
+        // Wait for overlay message to arrive on mock frame.sock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !server.frames.lock().unwrap().overlays.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let overlays = &server.frames.lock().unwrap().overlays;
+            assert!(!overlays.is_empty(), "expected quad OverlayLayerMsg");
+            let ov = overlays[0];
+            assert_eq!(ov.slot, 0);
+            assert!(ov.visible);
+            assert_eq!(
+                ov.transform_mode,
+                snail_local_ipc::OVERLAY_TRANSFORM_ABSOLUTE_STANDING
+            );
+            assert!((ov.width_meters - 1.6).abs() < 1e-4);
+            assert!((ov.texel_aspect - 0.5).abs() < 1e-4);
+            assert!((ov.position[1] - 1.5).abs() < 1e-4);
+            assert!((ov.position[2] - (-2.0)).abs() < 1e-4);
+        }
+
+        // Frame 2 without quad layer must emit visible=false to clear slot 0.
+        cycle_sc(left_sc);
+        cycle_sc(right_sc);
+        assert_eq!(
+            wait_frame(session, ptr::null(), &mut frame_state),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(begin_frame(session, ptr::null()), xr::Result::SUCCESS);
+        let proj_only = [(&proj_layer as *const xr::CompositionLayerProjection)
+            .cast::<xr::CompositionLayerBaseHeader>()];
+        assert_eq!(
+            end_frame(
+                session,
+                &xr::FrameEndInfo {
+                    ty: xr::FrameEndInfo::TYPE,
+                    next: ptr::null(),
+                    display_time: frame_state.predicted_display_time,
+                    environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
+                    layer_count: 1,
+                    layers: proj_only.as_ptr(),
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if server
+                .frames
+                .lock()
+                .unwrap()
+                .overlays
+                .iter()
+                .any(|o| o.slot == 0 && !o.visible)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server
+                .frames
+                .lock()
+                .unwrap()
+                .overlays
+                .iter()
+                .any(|o| o.slot == 0 && !o.visible),
+            "expected slot 0 clear OverlayLayerMsg"
+        );
+
+        let destroy_instance: xr::pfn::DestroyInstance =
+            load_fn(get_proc, instance, c"xrDestroyInstance");
+        assert_eq!(destroy_instance(instance), xr::Result::SUCCESS);
+    }
+    reset_runtime_ipc_config();
+}
+
+#[test]
+fn phase2_opengl_enable_session_and_swapchains() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    let feedback = ServerFrameFeedbackMsg {
+        config_revision: 1,
+        recommended_eye_width: 1280,
+        recommended_eye_height: 1280,
+        active_refresh_millihz: 90_000,
+        released_image_id: 0,
+        dropped_late_frames: 0,
+        sharpness_mille: 500,
+        mip_lod_bias_mille: 0,
+        pace_divisor: 1,
+        jitter_mode: snail_local_ipc::JitterMode::Off,
+    };
+    let optics = ServerOpticsMsg {
+        optics: HeadsetOptics::QUEST_3S_DEFAULT,
+    };
+    let server = MockSnailServer::start("oxr_p2_gl", feedback, optics);
+    configure_runtime_ipc(RuntimeIpcConfig {
+        pose_socket: Some(server.pose_path.clone()),
+        frame_socket: Some(server.frame_path.clone()),
+        allow_virtual_swapchain: false,
+        disable_auto_discovery: true,
+    });
+
+    let get_proc = negotiate_get_proc();
+    unsafe {
+        let create_instance: xr::pfn::CreateInstance =
+            load_fn(get_proc, xr::Instance::NULL, c"xrCreateInstance");
+        let ext = xr::KHR_OPENGL_ENABLE_EXTENSION_NAME
+            .as_ptr()
+            .cast::<c_char>();
+        let mut instance = xr::Instance::NULL;
+        assert_eq!(
+            create_instance(
+                &xr::InstanceCreateInfo {
+                    ty: xr::InstanceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::InstanceCreateFlags::EMPTY,
+                    application_info: xr::ApplicationInfo {
+                        application_name: copy_fixed_str("OpenGLTest"),
+                        application_version: 1,
+                        engine_name: copy_fixed_str("Test"),
+                        engine_version: 1,
+                        api_version: xr::Version::new(1, 0, 34),
+                    },
+                    enabled_api_layer_count: 0,
+                    enabled_api_layer_names: ptr::null(),
+                    enabled_extension_count: 1,
+                    enabled_extension_names: &ext,
+                },
+                &mut instance
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let get_sys: xr::pfn::GetSystem = load_fn(get_proc, instance, c"xrGetSystem");
+        let mut sys = xr::SystemId::NULL;
+        assert_eq!(
+            get_sys(
+                instance,
+                &xr::SystemGetInfo {
+                    ty: xr::SystemGetInfo::TYPE,
+                    next: ptr::null(),
+                    form_factor: xr::FormFactor::HEAD_MOUNTED_DISPLAY,
+                },
+                &mut sys
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let create_session: xr::pfn::CreateSession =
+            load_fn(get_proc, instance, c"xrCreateSession");
+        let mut dummy_display = 1_usize;
+        let mut dummy_ctx = 2_usize;
+        let gl_binding = xr::GraphicsBindingOpenGLXlibKHR {
+            ty: xr::GraphicsBindingOpenGLXlibKHR::TYPE,
+            next: ptr::null(),
+            x_display: (&mut dummy_display as *mut usize).cast(),
+            visualid: 1,
+            glx_fb_config: ptr::null_mut(),
+            glx_drawable: 1,
+            glx_context: (&mut dummy_ctx as *mut usize).cast(),
+        };
+
+        // Must fail before xrGetOpenGLGraphicsRequirementsKHR is called.
+        let mut session = xr::Session::NULL;
+        assert_eq!(
+            create_session(
+                instance,
+                &xr::SessionCreateInfo {
+                    ty: xr::SessionCreateInfo::TYPE,
+                    next: (&gl_binding as *const xr::GraphicsBindingOpenGLXlibKHR).cast(),
+                    create_flags: xr::SessionCreateFlags::EMPTY,
+                    system_id: sys,
+                },
+                &mut session
+            ),
+            xr::Result::ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING
+        );
+
+        let gl_req: xr::pfn::GetOpenGLGraphicsRequirementsKHR =
+            load_fn(get_proc, instance, c"xrGetOpenGLGraphicsRequirementsKHR");
+        let mut reqs = xr::GraphicsRequirementsOpenGLKHR {
+            ty: xr::GraphicsRequirementsOpenGLKHR::TYPE,
+            next: ptr::null_mut(),
+            min_api_version_supported: xr::Version::new(0, 0, 0),
+            max_api_version_supported: xr::Version::new(0, 0, 0),
+        };
+        assert_eq!(gl_req(instance, sys, &mut reqs), xr::Result::SUCCESS);
+        assert_eq!(reqs.min_api_version_supported, xr::Version::new(4, 3, 0));
+
+        assert_eq!(
+            create_session(
+                instance,
+                &xr::SessionCreateInfo {
+                    ty: xr::SessionCreateInfo::TYPE,
+                    next: (&gl_binding as *const xr::GraphicsBindingOpenGLXlibKHR).cast(),
+                    create_flags: xr::SessionCreateFlags::EMPTY,
+                    system_id: sys,
+                },
+                &mut session
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let enum_fmts: xr::pfn::EnumerateSwapchainFormats =
+            load_fn(get_proc, instance, c"xrEnumerateSwapchainFormats");
+        let mut fmt_count = 0_u32;
+        assert_eq!(
+            enum_fmts(session, 0, &mut fmt_count, ptr::null_mut()),
+            xr::Result::SUCCESS
+        );
+        let mut fmts = vec![0_i64; fmt_count as usize];
+        assert_eq!(
+            enum_fmts(session, fmt_count, &mut fmt_count, fmts.as_mut_ptr()),
+            xr::Result::SUCCESS
+        );
+        assert!(fmts.contains(&0x8C43)); // GL_SRGB8_ALPHA8
+
+        let create_sc: xr::pfn::CreateSwapchain = load_fn(get_proc, instance, c"xrCreateSwapchain");
+        let enum_imgs: xr::pfn::EnumerateSwapchainImages =
+            load_fn(get_proc, instance, c"xrEnumerateSwapchainImages");
+        let mut sc = xr::Swapchain::NULL;
+        assert_eq!(
+            create_sc(
+                session,
+                &xr::SwapchainCreateInfo {
+                    ty: xr::SwapchainCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::SwapchainCreateFlags::EMPTY,
+                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+                    format: 0x8C43,
+                    sample_count: 1,
+                    width: 1280,
+                    height: 1280,
+                    face_count: 1,
+                    array_size: 1,
+                    mip_count: 1,
+                },
+                &mut sc
+            ),
+            xr::Result::SUCCESS
+        );
+        let mut img_count = 0_u32;
+        assert_eq!(
+            enum_imgs(sc, 0, &mut img_count, ptr::null_mut()),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(img_count, 3);
+        let mut imgs = [xr::SwapchainImageOpenGLKHR {
+            ty: xr::SwapchainImageOpenGLKHR::TYPE,
+            next: ptr::null_mut(),
+            image: 0,
+        }; 3];
+        assert_eq!(
+            enum_imgs(
+                sc,
+                3,
+                &mut img_count,
+                imgs.as_mut_ptr().cast::<xr::SwapchainImageBaseHeader>()
+            ),
+            xr::Result::SUCCESS
+        );
+        assert!(imgs.iter().all(|i| i.image != 0));
+
+        // Verify Auto-DRS dynamic swapchain destroy + recreate at new resolution.
+        let destroy_sc: xr::pfn::DestroySwapchain =
+            load_fn(get_proc, instance, c"xrDestroySwapchain");
+        assert_eq!(destroy_sc(sc), xr::Result::SUCCESS);
+        let mut sc_resized = xr::Swapchain::NULL;
+        assert_eq!(
+            create_sc(
+                session,
+                &xr::SwapchainCreateInfo {
+                    ty: xr::SwapchainCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::SwapchainCreateFlags::EMPTY,
+                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+                    format: 0x8C43,
+                    sample_count: 1,
+                    width: 1024,
+                    height: 1024,
+                    face_count: 1,
+                    array_size: 1,
+                    mip_count: 1,
+                },
+                &mut sc_resized
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let destroy_instance: xr::pfn::DestroyInstance =
+            load_fn(get_proc, instance, c"xrDestroyInstance");
         assert_eq!(destroy_instance(instance), xr::Result::SUCCESS);
     }
     reset_runtime_ipc_config();

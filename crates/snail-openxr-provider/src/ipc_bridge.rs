@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use snail_core::{HeadsetOptics, PoseSample};
 use snail_local_ipc::{
     create_raw_rgba_memfd, BodySnapshot, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
-    HapticPulseCmd, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply, PoseV3Reply,
-    PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg, SubmitEyeMsg,
-    TouchPlusControllerState, UnregisterImageMsg,
+    HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply,
+    PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
+    SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
 };
 
 const MAX_HAPTIC_QUEUE: usize = 16;
@@ -278,6 +278,16 @@ impl LiveOpticsAndFeedback {
         i64::try_from(period).unwrap_or(11_111_111)
     }
 
+    pub(crate) fn active_refresh_hz(&self) -> f32 {
+        self.refresh_millihz.load(Ordering::Acquire) as f32 / 1000.0
+    }
+
+    pub(crate) fn set_local_refresh_hz(&self, hz: f32) {
+        let mhz = (hz * 1000.0).round() as u32;
+        self.refresh_millihz
+            .store(mhz.clamp(30_000, 144_000), Ordering::Release);
+    }
+
     pub(crate) fn ipd_meters(&self) -> f32 {
         self.ipd_milli_tenths.load(Ordering::Acquire) as f32 * 0.0001
     }
@@ -322,6 +332,7 @@ pub(crate) enum FrameWorkItem {
         msg: SubmitEyeMsg,
         acquire_sync_fd: Option<OwnedFd>,
     },
+    OverlayLayer(OverlayLayerMsg),
 }
 
 #[derive(Default)]
@@ -332,12 +343,16 @@ struct FrameQueue {
     /// Active image registrations retained so a reconnect to `frame.sock`
     /// transparently replays all live swapchain DMA-BUF descriptors.
     replay: HashMap<u64, (RegisterImageMsg, OwnedFd)>,
+    /// Active compositor quad overlays retained for reconnect replay.
+    overlays: HashMap<u8, OverlayLayerMsg>,
 }
 
 fn is_control(item: &FrameWorkItem) -> bool {
     matches!(
         item,
-        FrameWorkItem::RegisterImage { .. } | FrameWorkItem::UnregisterImage(_)
+        FrameWorkItem::RegisterImage { .. }
+            | FrameWorkItem::UnregisterImage(_)
+            | FrameWorkItem::OverlayLayer(_)
     )
 }
 
@@ -354,12 +369,28 @@ impl FrameQueue {
             }
             FrameWorkItem::UnregisterImage(unreg) => {
                 self.replay.remove(&unreg.image_id);
+                self.overlays.retain(|_, ov| ov.image_id != unreg.image_id);
+            }
+            FrameWorkItem::OverlayLayer(msg) => {
+                if msg.visible {
+                    self.overlays.insert(msg.slot, *msg);
+                } else {
+                    self.overlays.remove(&msg.slot);
+                }
             }
             FrameWorkItem::SubmitEye { .. } => {}
         }
         match item {
             FrameWorkItem::RegisterImage { .. } => {
                 self.items.push_back(item);
+                true
+            }
+            FrameWorkItem::OverlayLayer(msg) => {
+                // Coalesce pending updates for the same overlay slot.
+                self.items.retain(|existing| {
+                    !matches!(existing, FrameWorkItem::OverlayLayer(prev) if prev.slot == msg.slot)
+                });
+                self.items.push_back(FrameWorkItem::OverlayLayer(msg));
                 true
             }
             FrameWorkItem::UnregisterImage(unreg) => {
@@ -373,6 +404,9 @@ impl FrameQueue {
                     self.items.retain(|existing| match existing {
                         FrameWorkItem::RegisterImage { msg, .. } => msg.image_id != unreg.image_id,
                         FrameWorkItem::SubmitEye { msg, .. } => msg.image_id != unreg.image_id,
+                        FrameWorkItem::OverlayLayer(msg) => {
+                            !msg.visible || msg.image_id != unreg.image_id
+                        }
                         FrameWorkItem::UnregisterImage(_) => true,
                     });
                     self.droppable_len = self.items.iter().filter(|i| !is_control(i)).count();
@@ -425,6 +459,15 @@ impl FrameQueue {
                 FrameWorkItem::SubmitEye { msg, .. } if self.replay.contains_key(&msg.image_id)
             )
         }));
+        let mut overlay_slots: Vec<u8> = self.overlays.keys().copied().collect();
+        overlay_slots.sort_unstable();
+        for slot in overlay_slots {
+            if let Some(&ov) = self.overlays.get(&slot) {
+                if !ov.visible || self.replay.contains_key(&ov.image_id) {
+                    self.items.push_back(FrameWorkItem::OverlayLayer(ov));
+                }
+            }
+        }
         self.droppable_len = self.items.iter().filter(|i| !is_control(i)).count();
     }
 }
@@ -761,6 +804,10 @@ fn send_frame_item(client: &FrameIpcClient, item: FrameWorkItem) -> io::Result<b
         } => {
             client.submit_eye(msg, acquire_sync_fd.as_ref().map(AsRawFd::as_raw_fd), false)?;
             Ok(true)
+        }
+        FrameWorkItem::OverlayLayer(msg) => {
+            client.update_overlay_layer(msg, false)?;
+            Ok(false)
         }
     }
 }
