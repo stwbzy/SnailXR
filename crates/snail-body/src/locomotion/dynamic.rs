@@ -82,6 +82,11 @@ impl Locomotion {
     ) {
         let p = &cal.proportions;
         let leg = p.leg_length().max(0.1);
+        if self.dynamic.mode == GaitMode::Hybrid {
+            if let Some(state) = &self.hybrid {
+                state.align_pelvis(torso);
+            }
+        }
         if self.dynamic.mode != GaitMode::Original {
             let mut drop = 0.0f32;
             if !self.dynamic.locked {
