@@ -356,6 +356,7 @@ pub(crate) struct MenuOverlay {
     /// What sleep mode does to it.
     sleep_dim: SleepDim,
     sleep_phase: snail_sleep::SleepPhase,
+    sleep_optimistic: Option<(bool, f64)>,
     sleep_hands: crate::sleep::SleepHands,
     alarm: AlarmShown,
     connected_host_name: Option<String>,
@@ -437,6 +438,8 @@ pub(crate) struct MenuOverlay {
     toolbar_dragging_opacity: [bool; 2],
     toolbar_opacity_last_pct: [Option<u8>; 2],
     toast_ctrl: toast::ToastController,
+    toast_pose: Option<RigidPose>,
+    toast_generation: Option<ReferenceSpaceGeneration>,
     last_toast_rev: u64,
     toast_waiting_image: bool,
     share_vrc_sent_until: f64,
@@ -629,7 +632,7 @@ impl StreamersUi {
             primary: false,
             dragging: None,
             shown: false,
-            space_drag: false,
+            space_drag: true,
             space_drag_session: false,
             space_drag_changed: None,
         }
@@ -885,6 +888,7 @@ impl MenuOverlay {
         let workspace_dock_enabled = setup.settings.workspace_dock;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
+        keyboard.set_full_layout(setup.settings.keyboard_full);
         keyboard.set_dwell_delay_ms(setup.settings.keyboard_dwell_ms);
         keyboard.set_dwell_enabled(setup.settings.keyboard_dwell);
         keyboard.set_ui_language(ui_language);
@@ -1000,6 +1004,7 @@ impl MenuOverlay {
             brightness,
             sleep_dim: SleepDim::default(),
             sleep_phase: snail_sleep::SleepPhase::Awake,
+            sleep_optimistic: None,
             sleep_hands: crate::sleep::SleepHands::default(),
             alarm: AlarmShown::default(),
             connected_host_name: None,
@@ -1073,6 +1078,8 @@ impl MenuOverlay {
             toolbar_dragging_opacity: [false; 2],
             toolbar_opacity_last_pct: [None; 2],
             toast_ctrl: toast::ToastController::default(),
+            toast_pose: None,
+            toast_generation: None,
             last_toast_rev: 0,
             toast_waiting_image: false,
             share_vrc_sent_until: f64::NEG_INFINITY,
@@ -1233,12 +1240,7 @@ impl MenuOverlay {
                 .filter(|(_, until)| now < *until)
                 .map(|(v, _)| v)
                 .or(self.mic_enabled);
-            let sleep_active = matches!(
-                self.sleep_phase,
-                snail_sleep::SleepPhase::FadingIn
-                    | snail_sleep::SleepPhase::Asleep
-                    | snail_sleep::SleepPhase::Ringing
-            );
+            let sleep_active = self.sleep_active_effective(now);
             let pressed_watch_drop = self.watch_primary.then(|| self.watch.hovered()).flatten();
             let pressed_action = self
                 .watch_primary
@@ -1772,7 +1774,11 @@ impl MenuOverlay {
                         Act::ToggleDesktop => outcome.monitor = true,
                         Act::ToggleKeyboard => outcome.keyboard = true,
                         Act::ToggleMic => outcome.mic_toggle = true,
-                        Act::ToggleSleep => self.renderer.toggle_sleep(),
+                        Act::ToggleSleep => {
+                            let next = !self.sleep_active_effective(now);
+                            self.sleep_optimistic = Some((next, now + 1.5));
+                            self.renderer.toggle_sleep();
+                        }
                         Act::ToggleMenu => outcome.menu = true,
                         Act::TogglePerf => {
                             let next = !self.watch.is_perf_open();
@@ -3263,17 +3269,11 @@ impl MenuOverlay {
             result.top_action,
             Some(
                 keyboard::KeyboardTopAction::ToggleLayout
+                    | keyboard::KeyboardTopAction::ToggleCompact
                     | keyboard::KeyboardTopAction::ToggleDwell
             )
         ) {
-            self.renderer.save_vr_desktop_prefs(
-                self.vr_desktop_opacity,
-                self.vr_desktop_curved,
-                self.vr_desktop_locked,
-                self.keyboard.keyboard_layout(),
-                self.keyboard.dwell_enabled(),
-                self.keyboard.dwell_delay_ms(),
-            );
+            self.persist_vr_desktop_prefs();
         }
         let controller = if result.hand == LEFT {
             ControllerId::LEFT
@@ -3607,15 +3607,31 @@ impl MenuOverlay {
         }
     }
 
+    fn sleep_phase_active(phase: snail_sleep::SleepPhase) -> bool {
+        matches!(
+            phase,
+            snail_sleep::SleepPhase::FadingIn
+                | snail_sleep::SleepPhase::Asleep
+                | snail_sleep::SleepPhase::Ringing
+        )
+    }
+
+    fn sleep_active_effective(&self, now: f64) -> bool {
+        self.sleep_optimistic
+            .filter(|(_, until)| now < *until)
+            .map_or_else(|| Self::sleep_phase_active(self.sleep_phase), |(on, _)| on)
+    }
+
     fn persist_vr_desktop_prefs(&self) {
-        self.renderer.save_vr_desktop_prefs(
-            self.vr_desktop_opacity,
-            self.vr_desktop_curved,
-            self.vr_desktop_locked,
-            self.keyboard.keyboard_layout(),
-            self.keyboard.dwell_enabled(),
-            self.keyboard.dwell_delay_ms(),
-        );
+        self.renderer.save_vr_desktop_prefs(render::VrDesktopPrefs {
+            opacity: self.vr_desktop_opacity,
+            curved: self.vr_desktop_curved,
+            locked: self.vr_desktop_locked,
+            keyboard_layout: self.keyboard.keyboard_layout(),
+            keyboard_full: self.keyboard.full_layout(),
+            dwell: self.keyboard.dwell_enabled(),
+            dwell_ms: self.keyboard.dwell_delay_ms(),
+        });
     }
 
     /// Hangs the workspace dock beside `shape` for this frame and returns

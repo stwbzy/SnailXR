@@ -687,7 +687,7 @@ impl Default for MenuModel {
             glass_blur_live: true,
             haptics: true,
             workspace_dock: true,
-            space_drag: false,
+            space_drag: true,
             keyboard_dwell: false,
             keyboard_dwell_ms: crate::settings::KEYBOARD_DWELL_MS_DEFAULT,
             arpa: None,

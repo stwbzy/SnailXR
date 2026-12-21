@@ -1596,7 +1596,10 @@ mod tests {
 
     #[test]
     fn the_hands_at_rest_or_unwatched_do_not_show_the_watch() {
-        let watch = Watch::new(WatchSettings::default());
+        let watch = Watch::new(WatchSettings {
+            hand: WatchHand::Right,
+            ..WatchSettings::default()
+        });
         let facing = grip(true);
         let frame = watch.place(facing, HEAD).unwrap();
         let watched = looking_at(frame.plane.position);
@@ -1628,7 +1631,10 @@ mod tests {
             position: [1.5, 2.2, 0.8],
             orientation: geometry::yaw_rotation(1.0),
         };
-        let right = Watch::new(WatchSettings::default());
+        let right = Watch::new(WatchSettings {
+            hand: WatchHand::Right,
+            ..WatchSettings::default()
+        });
         let frame_r = right.place(anchor, HEAD).unwrap();
         // Head position must NOT rotate or move the rigid wrist-worn watch!
         assert_eq!(right.place(anchor, other_head).unwrap(), frame_r);
@@ -1779,6 +1785,7 @@ mod tests {
     fn laser_targets_follow_watch_b_monitor_and_clip_and_menu_b_volume() {
         let mut watch = Watch::new(WatchSettings {
             mode: WatchMode::Always,
+            hand: WatchHand::Right,
             ..WatchSettings::default()
         });
         assert_eq!(

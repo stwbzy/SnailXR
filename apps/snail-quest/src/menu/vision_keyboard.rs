@@ -2,8 +2,8 @@
 //! keyboard (`KEYBOARD_V1`) and its floating launcher capsule, matching Prototype v2 1:1.
 //!
 //! Renders the 5-row Compact layout by default and switches smoothly to 6-row Full
-//! (`F1–F12` + navigation), while preserving `Icon::Snail` on `KEY_LEFTMETA` and a
-//! native bottom visionOS window chrome `(×) ━━━━━━`.
+//! (`F1–F14` + navigation), while preserving `Icon::Snail` on `KEY_LEFTMETA` and an
+//! inline close (`×`) keycap at the bottom-right corner.
 
 use snail_ui::vision::{self, KeyVisual};
 use snail_ui::{
@@ -12,12 +12,12 @@ use snail_ui::{
 
 use super::keyboard::{
     is_typing_island, localized_labels, top_bar_buttons, KeyKind, KeySpec,
-    KeyboardBubbleVisualState, KeyboardMode, KeyboardTopAction, KeyboardVisualState, CHROME_CX,
-    CHROME_Y, KEYBOARD_BUBBLE_HEIGHT, KEYBOARD_BUBBLE_MORPH_STEPS, KEYBOARD_BUBBLE_ORB_PX,
+    KeyboardBubbleVisualState, KeyboardMode, KeyboardTopAction, KeyboardVisualState,
+    KEYBOARD_BUBBLE_HEIGHT, KEYBOARD_BUBBLE_MORPH_STEPS, KEYBOARD_BUBBLE_ORB_PX,
     KEYBOARD_BUBBLE_PILL_H_PX, KEYBOARD_BUBBLE_PILL_W_PX, KEYBOARD_BUBBLE_WIDTH, KEY_102ND,
-    KEY_BACKSPACE, KEY_DOWN, KEY_F1, KEY_F12, KEY_LEFT, KEY_LEFTALT, KEY_LEFTMETA, KEY_RIGHT,
-    KEY_RIGHTALT, KEY_SPACE, KEY_UP, MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_META, MOD_SHIFT,
-    TOP_BAR_HEIGHT, WINDOW_RECT,
+    KEY_BACKSPACE, KEY_DOWN, KEY_F1, KEY_F12, KEY_F13, KEY_F14, KEY_LEFT, KEY_LEFTALT,
+    KEY_LEFTMETA, KEY_RIGHT, KEY_RIGHTALT, KEY_SPACE, KEY_UP, MOD_ALT, MOD_ALTGR, MOD_CTRL,
+    MOD_META, MOD_SHIFT, TOP_BAR_HEIGHT, WINDOW_RECT,
 };
 use super::toast::sanitize_latin1;
 use crate::settings::KeyboardLayout;
@@ -45,11 +45,6 @@ fn modifier_summary(state: &KeyboardVisualState) -> String {
         parts.push("CAPS");
     }
     parts.join(" + ")
-}
-
-/// Bounds of the bottom window chrome `(×) ━━━━━━` for dirty-rect restores.
-pub(crate) fn chrome_dirty_rect() -> Rect {
-    Rect::new(CHROME_CX - 140.0, CHROME_Y - 24.0, 280.0, 48.0)
 }
 
 /// Dwell progress ring around a key or button: a clockwise arc that closes
@@ -91,19 +86,6 @@ fn paint_top_button_face(
     rect: Rect,
     action: KeyboardTopAction,
 ) {
-    if action == KeyboardTopAction::Hide {
-        let glass_mode = vision::GlassMode::from(state.glass_blur);
-        let close_hovered = state.hovered_top.contains(&Some(KeyboardTopAction::Hide));
-        vision::window_chrome_mode(
-            canvas,
-            CHROME_CX,
-            CHROME_Y,
-            close_hovered,
-            false,
-            glass_mode,
-        );
-        return;
-    }
     let active = matches!(
         (action, state.mode),
         (KeyboardTopAction::ModePc, KeyboardMode::Pc)
@@ -140,7 +122,6 @@ fn paint_top_button_face(
                 vision::pill(canvas, rect, false, hovered)
             }
         }
-        KeyboardTopAction::Hide => unreachable!(),
     };
 
     let text = match action {
@@ -163,7 +144,6 @@ fn paint_top_button_face(
             paint_pencil(canvas, rect, fg);
             return;
         }
-        KeyboardTopAction::Hide => unreachable!(),
     };
     let style = TextStyle::new(16.5, Weight::Bold, fg);
     let fit = fonts.ellipsize(style, text, rect.w - 16.0);
@@ -293,6 +273,11 @@ fn paint_key_face(
         return;
     }
 
+    if spec.kind == KeyKind::Hide {
+        draw_icon(canvas, Icon::Close, key_rect.center(), 24.0, text_color);
+        return;
+    }
+
     if spec.kind == KeyKind::Normal(KEY_BACKSPACE) {
         draw_icon(canvas, Icon::Backspace, key_rect.center(), 30.0, text_color);
         return;
@@ -345,7 +330,10 @@ fn paint_key_face(
         return;
     }
 
-    let is_fn_key = matches!(spec.kind, KeyKind::Normal(c) if (KEY_F1..=KEY_F12).contains(&c));
+    let is_fn_key = matches!(
+        spec.kind,
+        KeyKind::Normal(c) if (KEY_F1..=KEY_F12).contains(&c) || matches!(c, KEY_F13 | KEY_F14)
+    );
     let label = match spec.kind {
         KeyKind::Normal(KEY_SPACE) => TextId::KeyboardSpace.text(state.language),
         _ => {
@@ -413,9 +401,6 @@ pub(crate) fn paint_keyboard(
     );
 
     for (rect, action) in top_bar_buttons(state.mode) {
-        if action == KeyboardTopAction::Hide {
-            continue;
-        }
         paint_top_button(canvas, fonts, state, rect, action);
     }
 
@@ -486,17 +471,6 @@ pub(crate) fn paint_keyboard(
     for (idx, spec) in layout.iter().enumerate() {
         paint_key(canvas, fonts, spec, idx, state);
     }
-
-    // Native bottom visionOS window chrome: (×) + drag pill bar.
-    let close_hovered = state.hovered_top.contains(&Some(KeyboardTopAction::Hide));
-    vision::window_chrome_mode(
-        canvas,
-        CHROME_CX,
-        CHROME_Y,
-        close_hovered,
-        false,
-        glass_mode,
-    );
 }
 
 /// Paints the floating keyboard orb/pill launcher in pure visionOS dark glass.
@@ -614,7 +588,7 @@ mod tests {
         let vrc_hash = snail_ui::canvas_hash(vrc_canvas);
         assert_ne!(compact_hash, vrc_hash);
 
-        // Verify SnailXR key icon and bottom window chrome pixels are painted.
+        // Verify SnailXR key icon and inline Hide keycap pixels are painted.
         let win_key = build_layout_for(false)
             .into_iter()
             .find(|k| {
@@ -633,7 +607,16 @@ mod tests {
                 win_key.rect.center().y as u32
             )[3] > 0
         );
-        assert!(vrc_canvas.pixel(CHROME_CX as u32, CHROME_Y as u32)[3] > 0);
+        let hide_key = build_layout_for(false)
+            .into_iter()
+            .find(|k| k.kind == KeyKind::Hide)
+            .unwrap();
+        assert!(
+            vrc_canvas.pixel(
+                hide_key.rect.center().x as u32,
+                hide_key.rect.center().y as u32
+            )[3] > 0
+        );
 
         if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_DIR") {
             let _ = std::fs::create_dir_all(&dir);
@@ -650,6 +633,14 @@ mod tests {
                 format!("{dir}/kb_compact.ppm"),
                 encode_ppm(compact, dark_bg),
             );
+            let full = painter.paint(KeyboardVisualState {
+                modifiers: MOD_CTRL,
+                language: Language::Spanish,
+                layout: KeyboardLayout::Es,
+                full_layout: true,
+                ..KeyboardVisualState::default()
+            });
+            let _ = std::fs::write(format!("{dir}/kb_full.ppm"), encode_ppm(full, dark_bg));
 
             let vrc_fresh = painter.paint(KeyboardVisualState {
                 mode: KeyboardMode::VrcChat,

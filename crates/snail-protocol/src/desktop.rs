@@ -97,6 +97,8 @@ pub const fn keyboard_v1_key_allowed(code: u16) -> bool {
         | 102..=111
         // LEFTMETA, RIGHTMETA.
         | 125 | 126
+        // F13, F14.
+        | 183 | 184
     )
 }
 
@@ -248,8 +250,8 @@ mod keyboard_tests {
 
     #[test]
     fn keyboard_allow_list_has_typing_keys_but_no_system_keys() {
-        // KEY_A, KEY_ENTER, KEY_LEFTSHIFT, KEY_F12, KEY_DELETE, KEY_LEFTMETA.
-        for key in [30, 28, 42, 88, 111, 125] {
+        // KEY_A, KEY_ENTER, KEY_LEFTSHIFT, KEY_F12, KEY_DELETE, KEY_LEFTMETA, KEY_F13, KEY_F14.
+        for key in [30, 28, 42, 88, 111, 125, 183, 184] {
             assert!(keyboard_v1_key_allowed(key), "{key}");
         }
         // 0, KEY_KPASTERISK, KEY_NUMLOCK, KEY_MUTE, KEY_POWER, KEY_SLEEP, KEY_MAX.

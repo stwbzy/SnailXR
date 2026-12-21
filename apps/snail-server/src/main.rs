@@ -15,9 +15,9 @@ use snail_protocol::{valid_server_name, CodecId, CodecSet, DISCOVERY_PORT, MAX_S
 use snail_runtime::{CalibrationPolicy, MockRuntime};
 use snail_server::control::{
     default_server_conf_path, load_server_conf, parse_command, parse_resample, parse_value,
-    resolve_startup_settings, save_server_conf, save_setting, settings_json, settings_link,
-    BodyAction, BodyRecordAction, CodecPreference, ControlApplier, ControlCommand, SettingChange,
-    SettingKey, SettingValue, SswEstimator, StreamControl, COMMAND_HELP,
+    resolve_startup_settings, save_server_conf, save_setting, save_settings, settings_json,
+    settings_link, BodyAction, BodyRecordAction, CodecPreference, ControlApplier, ControlCommand,
+    SettingChange, SettingKey, SettingValue, SswEstimator, StreamControl, COMMAND_HELP,
 };
 use snail_server::{
     clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
@@ -1890,6 +1890,23 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let mut real_fbt = snail_server::body_source::RealFbtDetector::default();
     let mut saved_tracking = snail_server::control::tracking_values(applier.settings());
     let mut tracking_dirty_since: Option<Instant> = None;
+    let mut dirty_server_keys: Vec<SettingKey> = Vec::new();
+    let mut server_dirty_since: Option<Instant> = None;
+    let record_server_changes = |before: &snail_server::control::ServerSettings,
+                                 after: &snail_server::control::ServerSettings,
+                                 dirty: &mut Vec<SettingKey>,
+                                 since: &mut Option<Instant>,
+                                 at: Instant| {
+        for key in SettingKey::ALL {
+            if key.session_only() || snail_server::control::TRACKING_KEYS.contains(&key) {
+                continue;
+            }
+            if after.value(key) != before.value(key) && !dirty.contains(&key) {
+                dirty.push(key);
+                since.get_or_insert(at);
+            }
+        }
+    };
     let abr_link_fb = frame_host.shared_link_feedback();
     let mut next_telemetry_log = Instant::now() + Duration::from_secs(2);
     let mut frame_rates = FrameRates::default();
@@ -1958,7 +1975,15 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         controller_safeguards: &controller_safeguards,
                         hand_tracking: &hand_tracking,
                     };
+                    let before_settings = *applier.settings();
                     let report = applier.apply(&changes, &mut stream);
+                    record_server_changes(
+                        &before_settings,
+                        applier.settings(),
+                        &mut dirty_server_keys,
+                        &mut server_dirty_since,
+                        Instant::now(),
+                    );
                     let mut first_err: Option<String> = None;
                     for message in &report.messages {
                         if message.starts_with("SET") {
@@ -1989,10 +2014,20 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         snail_server::control::save_tracking_conf(&tracking, applier.settings())
                     }) {
                         Ok(()) if config_path.is_some() => {
+                            dirty_server_keys.clear();
+                            server_dirty_since = None;
+                            saved_tracking =
+                                snail_server::control::tracking_values(applier.settings());
+                            tracking_dirty_since = None;
                             println!("SAVED {}", path.display());
                             Ok(path.display().to_string())
                         }
                         Ok(()) => {
+                            dirty_server_keys.clear();
+                            server_dirty_since = None;
+                            saved_tracking =
+                                snail_server::control::tracking_values(applier.settings());
+                            tracking_dirty_since = None;
                             println!(
                                 "SAVED {} (start with --config {} to use it)",
                                 path.display(),
@@ -2341,11 +2376,39 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             controller_safeguards: &controller_safeguards,
             hand_tracking: &hand_tracking,
         };
+        let before_settings = *applier.settings();
         for message in settings_host.serve(&mut applier, &mut stream) {
             if message.contains("REJECTED") || message.contains("failed") {
                 eprintln!("{message}");
             } else {
                 println!("{message}");
+            }
+        }
+        record_server_changes(
+            &before_settings,
+            applier.settings(),
+            &mut dirty_server_keys,
+            &mut server_dirty_since,
+            now,
+        );
+        if let Some(since) = server_dirty_since {
+            if now.saturating_duration_since(since) >= SETTINGS_AUTOSAVE_DELAY
+                && !dirty_server_keys.is_empty()
+            {
+                let keys = std::mem::take(&mut dirty_server_keys);
+                server_dirty_since = None;
+                if let Some(path) = &config_path {
+                    let changes: Vec<SettingChange> = keys
+                        .into_iter()
+                        .map(|key| SettingChange::new(key, applier.settings().value(key)))
+                        .collect();
+                    match save_settings(path, &changes) {
+                        Ok(()) => println!("SETTINGS saved {}", path.display()),
+                        Err(error) => {
+                            eprintln!("settings save failed ({}): {error}", path.display())
+                        }
+                    }
+                }
             }
         }
         let latest_fb = abr_link_fb.try_lock().ok().and_then(|g| *g);
@@ -2419,6 +2482,28 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             }
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Flush any debounced settings/tracking edits before shutting down.
+    if !dirty_server_keys.is_empty() {
+        if let Some(path) = &config_path {
+            let changes: Vec<SettingChange> = dirty_server_keys
+                .drain(..)
+                .map(|key| SettingChange::new(key, applier.settings().value(key)))
+                .collect();
+            match save_settings(path, &changes) {
+                Ok(()) => println!("SETTINGS saved {}", path.display()),
+                Err(error) => eprintln!("settings save failed ({}): {error}", path.display()),
+            }
+        }
+    }
+    if snail_server::control::tracking_values(applier.settings()) != saved_tracking {
+        if let Some(path) = &tracking_path {
+            match snail_server::control::save_tracking_conf(path, applier.settings()) {
+                Ok(()) => println!("TRACKING saved {}", path.display()),
+                Err(error) => eprintln!("tracking save failed ({}): {error}", path.display()),
+            }
+        }
     }
 
     let server_report = server_handle
@@ -2720,6 +2805,8 @@ fn serve_tracking_request(
 
 /// Quiet time before tracking settings changed from the headset are saved.
 const TRACKING_AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+/// Quiet time before server settings changed from the headset or panel are saved.
+const SETTINGS_AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
 
 fn u32_setting(key: SettingKey, value: u32) -> SettingChange {
     SettingChange::new(key, SettingValue::U32(value))

@@ -1114,15 +1114,18 @@ mod tests {
     }
 
     #[test]
-    fn foveated_encoding_is_off_by_default_and_restarts_the_stream() {
+    fn foveated_encoding_is_balanced_by_default_and_restarts_the_stream() {
         let mut applier = ControlApplier::new(ServerSettings::default());
         let mut stream = Recorder::default();
-        assert_eq!(applier.settings().foveated_encoding, FoveationPreset::Off);
+        assert_eq!(
+            applier.settings().foveated_encoding,
+            FoveationPreset::Balanced
+        );
 
         let report = applier.apply(
             &[change(
                 SettingKey::FoveatedEncoding,
-                SettingValue::Choice(2),
+                SettingValue::Choice(3),
             )],
             &mut stream,
         );
@@ -1131,11 +1134,11 @@ mod tests {
             report.outcome(SettingKey::FoveatedEncoding),
             Some(SettingOutcome::RestartsStream)
         );
-        assert_eq!(stream.calls[0], "foveation balanced");
+        assert_eq!(stream.calls[0], "foveation aggressive");
         assert!(stream.calls[1].starts_with("restart"));
         assert_eq!(
             applier.settings().foveated_encoding,
-            FoveationPreset::Balanced
+            FoveationPreset::Aggressive
         );
     }
 

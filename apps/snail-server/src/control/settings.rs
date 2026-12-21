@@ -727,7 +727,7 @@ impl Default for ServerSettings {
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
             hand_tracking: true,
-            foveated_encoding: FoveationPreset::Off,
+            foveated_encoding: FoveationPreset::Balanced,
         }
     }
 }

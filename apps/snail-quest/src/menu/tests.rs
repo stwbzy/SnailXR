@@ -613,9 +613,22 @@ fn on_menu(menu: &MenuOverlay, point: Point) -> [f32; 3] {
     offset_pose(menu.panel_pose, local[0], -local[1]).position
 }
 
+fn overlay_right_watch(hold_seconds: f32) -> MenuOverlay {
+    overlay_with(
+        hold_seconds,
+        QuestSettings {
+            watch: crate::settings::WatchSettings {
+                hand: crate::settings::WatchHand::Right,
+                ..crate::settings::WatchSettings::default()
+            },
+            ..QuestSettings::default()
+        },
+    )
+}
+
 #[test]
 fn watch_shows_on_a_look_and_its_trigger_stays_out_of_the_game() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     // Right controller forearm held across chest, back of wrist angled toward eyes.
     let position = [0.05, 1.32, -0.25];
     let eye = [0.0, 1.6, 0.0];
@@ -716,7 +729,7 @@ fn watch_shows_on_a_look_and_its_trigger_stays_out_of_the_game() {
 /// finger presses it by touching it, with no laser and no pinch.
 #[test]
 fn a_bare_finger_presses_the_watch_on_a_bare_wrist() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     let eye = [0.0, 1.6, 0.0];
     // Right forearm across the chest, back of the hand turned to the eyes.
     let wrist_position = [0.05, 1.32, -0.25];
@@ -1959,11 +1972,11 @@ fn space_drag_toggle_row_flips_the_local_setting_and_needs_the_capability() {
     };
     let mut changes = Vec::new();
     streamers_press(&mut ui, LEFT, hit, values, 0.0, &mut changes);
-    assert!(ui.space_drag);
-    assert_eq!(ui.space_drag_changed, Some(true));
-    streamers_press(&mut ui, LEFT, hit, values, 0.1, &mut changes);
     assert!(!ui.space_drag);
     assert_eq!(ui.space_drag_changed, Some(false));
+    streamers_press(&mut ui, LEFT, hit, values, 0.1, &mut changes);
+    assert!(ui.space_drag);
+    assert_eq!(ui.space_drag_changed, Some(true));
     // Quest-local: nothing is asked of the PC.
     assert!(changes.is_empty());
 }
@@ -2762,11 +2775,11 @@ fn keyboard_hide_fades_releases_mods_shows_bubble_and_tap_restores() {
         .unwrap()
         .rect
         .center();
-    let hide_c = keyboard::top_bar_buttons(keyboard::KeyboardMode::Pc)
+    let hide_c = keyboard::build_layout()
         .into_iter()
-        .find(|(_, a)| *a == keyboard::KeyboardTopAction::Hide)
+        .find(|k| k.kind == keyboard::KeyKind::Hide)
         .unwrap()
-        .0
+        .rect
         .center();
 
     let aim_ctrl = aim_at_point(
@@ -3751,7 +3764,7 @@ fn retractable_toolbar_glides_on_top_zone_and_drawers_remain_hover_only() {
 
 #[test]
 fn watch_b_expands_to_menu_b_and_drags_brightness_slider() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     let position = [0.05, 1.32, -0.25];
     let eye = [0.0, 1.6, 0.0];
     let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
@@ -4036,7 +4049,7 @@ fn curved_desktop_toolbar_offsets_in_front_of_sagitta_and_never_steals_screen_hi
 
 #[test]
 fn watch_notifications_toggle_scroll_and_swipe_to_dismiss() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     let ex = crate::overlay_ex::OverlayExHandle::default();
     for id in 1..=6_u32 {
         ex.push_notification(crate::overlay_ex::VrNotificationItem {
@@ -4234,7 +4247,7 @@ fn watch_notifications_toggle_scroll_and_swipe_to_dismiss() {
 
 #[test]
 fn watch_expanded_menu_b_auto_closes_after_three_seconds_without_laser() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     let position = [0.05, 1.32, -0.25];
     let eye = [0.0, 1.6, 0.0];
     let to_eye = geometry::normalize(geometry::sub(eye, position)).unwrap();
@@ -4540,7 +4553,7 @@ fn settings_panel_materializes_and_fades_out_interruptibly_when_opacity_supporte
 
 #[test]
 fn control_center_passthrough_horizontal_slider_toggles_and_drags_mix() {
-    let mut menu = overlay(3.0);
+    let mut menu = overlay_right_watch(3.0);
     menu.passthrough_available(true, false);
 
     let wrist_aim = RigidPose {
@@ -4691,4 +4704,178 @@ fn menu_haptics_off_mutes_ui_haptics() {
     menu_on.emit_haptic(&mut out, ControllerId::LEFT, 0.09, 5);
     assert_eq!(out.haptics.len(), 1);
     assert_eq!(out.haptics[0].controller_id, ControllerId::LEFT);
+}
+
+#[test]
+fn watch_sleep_toggle_updates_immediately_before_phase_event() {
+    let mut menu = MenuOverlay::new(MenuSetup {
+        settings: QuestSettings::default(),
+        settings_dir: None,
+        links: None,
+        open_at_start: false,
+        battery: None,
+    })
+    .unwrap();
+    assert!(!menu.sleep_active_effective(1.0));
+    // Simulate clicking ToggleSleep: optimistic state flips immediately to active.
+    let next = !menu.sleep_active_effective(1.0);
+    menu.sleep_optimistic = Some((next, 1.0 + 1.5));
+    assert!(menu.sleep_active_effective(1.05));
+    assert_eq!(menu.sleep_phase, snail_sleep::SleepPhase::Awake);
+    // Once FadingIn arrives, it confirms the optimistic active state and clears override.
+    menu.sleep_phase = snail_sleep::SleepPhase::FadingIn;
+    if menu
+        .sleep_optimistic
+        .is_some_and(|(opt, _)| opt == MenuOverlay::sleep_phase_active(menu.sleep_phase))
+    {
+        menu.sleep_optimistic = None;
+    }
+    assert!(menu.sleep_optimistic.is_none());
+    assert!(menu.sleep_active_effective(1.1));
+    // Deactivating flips to false immediately even while still Asleep.
+    menu.sleep_phase = snail_sleep::SleepPhase::Asleep;
+    let next_off = !menu.sleep_active_effective(2.0);
+    menu.sleep_optimistic = Some((next_off, 2.0 + 1.5));
+    assert!(!menu.sleep_active_effective(2.05));
+    // Awake clears the override.
+    menu.sleep_phase = snail_sleep::SleepPhase::Awake;
+    if menu
+        .sleep_optimistic
+        .is_some_and(|(opt, _)| opt == MenuOverlay::sleep_phase_active(menu.sleep_phase))
+    {
+        menu.sleep_optimistic = None;
+    }
+    assert!(menu.sleep_optimistic.is_none());
+    assert!(!menu.sleep_active_effective(2.1));
+}
+
+#[test]
+fn toast_notification_stays_anchored_in_world_space_when_head_tilts() {
+    let mut menu = overlay(3.0);
+    let overlay_ex = crate::overlay_ex::OverlayExHandle::default();
+    menu.overlay_ex = Some(overlay_ex.clone());
+    let make_frame = |ms: u64, head_ori: [f32; 4]| {
+        let mut f = input(ms, 0, 0.0);
+        f.head = Some(RigidPose {
+            position: [0.0, 1.6, 0.0],
+            orientation: head_ori,
+        });
+        f
+    };
+
+    overlay_ex.push_notification(crate::overlay_ex::VrNotificationItem {
+        id: 1,
+        app_name: "Discord".to_owned(),
+        title: "Test".to_owned(),
+        body: "Anchored".to_owned(),
+        timeout_ms: 4000,
+        urgency: 1,
+        received_at: std::time::Instant::now(),
+    });
+    // First frame starts toast fade-in (opacity = 0.0); advance past start so it is visible.
+    let _ = step(&mut menu, &make_frame(500, [0.0, 0.0, 0.0, 1.0]));
+    let out1 = step(&mut menu, &make_frame(620, [0.0, 0.0, 0.0, 1.0]));
+    let q1 = out1
+        .foreground_quads
+        .iter()
+        .find(|q| q.layer == TOAST)
+        .expect("toast quad visible");
+
+    // Roll head ~30 degrees right and turn yaw ~45 degrees; toast must stay fixed in world space.
+    let tilted = geometry::normalize_quat(geometry::mul_quat(
+        geometry::yaw_rotation(-0.78),
+        geometry::roll_rotation(-0.52),
+    ));
+    let out2 = step(&mut menu, &make_frame(900, tilted));
+    let q2 = out2
+        .foreground_quads
+        .iter()
+        .find(|q| q.layer == TOAST)
+        .expect("toast quad still visible");
+    for i in 0..4 {
+        assert!(
+            (q1.pose.orientation[i] - q2.pose.orientation[i]).abs() < 1e-5,
+            "toast orientation must stay fixed when head tilts: {:?} vs {:?}",
+            q1.pose.orientation,
+            q2.pose.orientation
+        );
+    }
+    assert!(
+        (q1.pose.position[0] - q2.pose.position[0]).abs() < 1e-5
+            && (q1.pose.position[2] - q2.pose.position[2]).abs() < 1e-5,
+        "toast XZ position must stay fixed when head tilts: {:?} vs {:?}",
+        q1.pose.position,
+        q2.pose.position
+    );
+}
+
+#[test]
+fn keyboard_compact_and_full_layouts_match_redesign() {
+    let compact = keyboard::build_layout_for(false);
+    // Compact has inline Hide (X) instead of Esc at bottom-right.
+    assert!(compact.iter().any(|k| k.kind == keyboard::KeyKind::Hide));
+    assert!(!compact
+        .iter()
+        .any(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_ESC)));
+    // No bottom chrome hide button remains in top_bar_buttons.
+    assert!(keyboard::top_bar_buttons(keyboard::KeyboardMode::Pc).len() == 5);
+
+    let full = keyboard::build_layout_for(true);
+    let count_code = |code: u16| {
+        full.iter()
+            .filter(|k| k.kind == keyboard::KeyKind::Normal(code))
+            .count()
+    };
+    assert_eq!(count_code(keyboard::KEY_DELETE), 1, "no duplicate Del");
+    assert_eq!(count_code(keyboard::KEY_F13), 1);
+    assert_eq!(count_code(keyboard::KEY_F14), 1);
+    assert_eq!(count_code(keyboard::KEY_SYSRQ), 1);
+    assert_eq!(count_code(keyboard::KEY_INSERT), 1);
+    assert_eq!(
+        full.iter()
+            .filter(|k| k.kind == keyboard::KeyKind::Hide)
+            .count(),
+        1
+    );
+
+    let f13 = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_F13))
+        .unwrap();
+    let f14 = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_F14))
+        .unwrap();
+    let prt = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_SYSRQ))
+        .unwrap();
+    assert!((f13.rect.y - f14.rect.y).abs() < 1.0 && (f14.rect.y - prt.rect.y).abs() < 1.0);
+    assert!(f13.rect.x < f14.rect.x && f14.rect.x < prt.rect.x);
+
+    let ins = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_INSERT))
+        .unwrap();
+    let end = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_END))
+        .unwrap();
+    let pgdn = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_PAGEDOWN))
+        .unwrap();
+    assert!((ins.rect.y - end.rect.y).abs() < 1.0 && (end.rect.y - pgdn.rect.y).abs() < 1.0);
+    assert!(ins.rect.x < end.rect.x && end.rect.x < pgdn.rect.x);
+
+    let iso = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_102ND))
+        .unwrap();
+    let hide = full
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Hide)
+        .unwrap();
+    assert!((iso.rect.y - hide.rect.y).abs() < 1.0);
+    assert!(iso.rect.x < hide.rect.x);
 }

@@ -16,14 +16,12 @@ use super::rocio::{paint_liquid, paint_pool};
 use super::toast::sanitize_latin1;
 use crate::settings::KeyboardLayout;
 
-/// Keyboard quad texture dimensions (`1408×540` window + bottom `window_chrome` bar).
+/// Keyboard quad texture dimensions (`1408×540` window with symmetric 12 px vertical padding).
 pub(crate) const KEYBOARD_WIDTH: u32 = 1440;
-pub(crate) const KEYBOARD_HEIGHT: u32 = 624;
+pub(crate) const KEYBOARD_HEIGHT: u32 = 564;
 pub(crate) const KEYBOARD_ASPECT: f32 = KEYBOARD_WIDTH as f32 / KEYBOARD_HEIGHT as f32;
 pub(super) const WINDOW_RECT: Rect = Rect::new(16.0, 12.0, 1408.0, 540.0);
 pub(crate) const TOP_BAR_HEIGHT: f32 = 88.0;
-pub(super) const CHROME_CX: f32 = 720.0;
-pub(super) const CHROME_Y: f32 = 588.0;
 /// Centered bottom keyboard orb → pill texture dimensions (`448 × 160` px).
 pub(crate) const KEYBOARD_BUBBLE_WIDTH: u32 = 448;
 pub(crate) const KEYBOARD_BUBBLE_HEIGHT: u32 = 160;
@@ -54,7 +52,6 @@ pub(crate) enum KeyboardTopAction {
     ToggleDwell,
     ChatClear,
     ChatSend,
-    Hide,
 }
 
 // Linux evdev key codes (<linux/input-event-codes.h>).
@@ -142,6 +139,8 @@ pub(crate) const KEY_PAGEDOWN: u16 = 109;
 pub(crate) const KEY_INSERT: u16 = 110;
 pub(crate) const KEY_DELETE: u16 = 111;
 pub(crate) const KEY_LEFTMETA: u16 = 125;
+pub(crate) const KEY_F13: u16 = 183;
+pub(crate) const KEY_F14: u16 = 184;
 
 pub(crate) const MOD_SHIFT: u8 = 1 << 0;
 pub(crate) const MOD_CTRL: u8 = 1 << 1;
@@ -267,6 +266,16 @@ const fn modifier(width_units: f32, label: &'static str, code: u16, mask: u8) ->
     }
 }
 
+const fn hide_key(width_units: f32) -> RowEntry {
+    RowEntry {
+        width_units,
+        label: "X",
+        shifted: "X",
+        is_letter: false,
+        kind: Some(KeyKind::Hide),
+    }
+}
+
 /// Builds the active virtual keyboard layout (`false` = compact 5-row default, `true` = full F1–F12 + nav).
 #[cfg(test)]
 pub(crate) fn build_layout() -> Vec<KeySpec> {
@@ -348,7 +357,7 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
                 key(1.0, "/", "?", KEY_SLASH),
                 modifier(2.75, "Shift", KEY_RIGHTSHIFT, MOD_SHIFT),
             ],
-            // Row 4: Modifiers + Space + < > + Esc (15.0u)
+            // Row 4: Modifiers + Space + < > + Hide (15.0u)
             &[
                 modifier(1.25, "Ctrl", KEY_LEFTCTRL, MOD_CTRL),
                 modifier(1.25, "Win", KEY_LEFTMETA, MOD_META),
@@ -357,7 +366,7 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
                 modifier(1.25, "Alt", KEY_RIGHTALT, MOD_ALT),
                 modifier(1.25, "Ctrl", KEY_RIGHTCTRL, MOD_CTRL),
                 key(1.25, "<", ">", KEY_102ND),
-                key(1.25, "Esc", "Esc", KEY_ESC),
+                hide_key(1.25),
             ],
         ];
 
@@ -398,7 +407,7 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
     }
 
     let rows: [&[RowEntry]; 6] = [
-        // Row 0: Function keys + Prt / Ins / Del (total 18.5u)
+        // Row 0: Function keys + F13 / F14 / Prt (total 18.5u)
         &[
             key(1.5, "Esc", "Esc", KEY_ESC),
             gap(0.5),
@@ -417,9 +426,9 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
             key(1.0, "F11", "F11", KEY_F11),
             key(1.0, "F12", "F12", KEY_F12),
             gap(0.5),
+            key(1.0, "F13", "F13", KEY_F13),
+            key(1.0, "F14", "F14", KEY_F14),
             key(1.0, "Prt", "Prt", KEY_SYSRQ),
-            key(1.0, "Ins", "Ins", KEY_INSERT),
-            key(1.0, "Del", "Del", KEY_DELETE),
         ],
         // Row 1: Number row + Del / Home / PgUp (total 18.5u)
         &[
@@ -442,7 +451,7 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
             key(1.0, "Home", "Home", KEY_HOME),
             key(1.0, "PgUp", "PgUp", KEY_PAGEUP),
         ],
-        // Row 2: QWERTY + End / PgDn (total 18.5u)
+        // Row 2: QWERTY + Ins / End / PgDn (total 18.5u)
         &[
             key(1.5, "Tab", "Tab", KEY_TAB),
             letter("q", "Q", KEY_Q),
@@ -459,7 +468,7 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
             key(1.0, "]", "}", KEY_RIGHTBRACE),
             key(1.5, "\\", "|", KEY_BACKSLASH),
             gap(0.5),
-            gap(1.0),
+            key(1.0, "Ins", "Ins", KEY_INSERT),
             key(1.0, "End", "End", KEY_END),
             key(1.0, "PgDn", "PgDn", KEY_PAGEDOWN),
         ],
@@ -512,9 +521,8 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
             key(6.25, "Space", "Space", KEY_SPACE),
             modifier(1.25, "Alt", KEY_RIGHTALT, MOD_ALT),
             modifier(1.25, "Ctrl", KEY_RIGHTCTRL, MOD_CTRL),
-            gap(0.25),
             key(1.25, "<", ">", KEY_102ND),
-            gap(1.0),
+            hide_key(1.25),
             gap(0.5),
             key(1.0, "<", "<", KEY_LEFT),
             key(1.0, "v", "v", KEY_DOWN),
@@ -635,9 +643,6 @@ const DWELL_REST_RADIUS: f32 = 14.0;
 const DWELL_PRESS_S: f32 = 0.035;
 
 pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopAction)> {
-    let close_rect = snail_ui::vision::window_chrome_geometry(CHROME_CX, CHROME_Y, false)
-        .1
-        .inset(-8.0);
     let mut out = vec![
         (
             Rect::new(38.0, 30.0, 142.0, 40.0),
@@ -659,7 +664,6 @@ pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopActio
             Rect::new(1240.0, 29.0, 166.0, 42.0),
             KeyboardTopAction::ToggleCompact,
         ),
-        (close_rect, KeyboardTopAction::Hide),
     ];
     if mode == KeyboardMode::VrcChat {
         out.push((
@@ -997,6 +1001,19 @@ impl KeyboardState {
         self.layout_lang
     }
 
+    pub(crate) fn set_full_layout(&mut self, full: bool) {
+        if self.full_layout != full {
+            self.full_layout = full;
+            self.layout = build_layout_for(full);
+            self.hands[0].hovered = None;
+            self.hands[1].hovered = None;
+        }
+    }
+
+    pub(crate) fn full_layout(&self) -> bool {
+        self.full_layout
+    }
+
     pub(crate) fn dwell_enabled(&self) -> bool {
         self.dwell_enabled
     }
@@ -1280,9 +1297,6 @@ impl KeyboardState {
                         self.layout = build_layout_for(self.full_layout);
                         self.hands[0].hovered = None;
                         self.hands[1].hovered = None;
-                    }
-                    KeyboardTopAction::Hide => {
-                        out.hide_requested = true;
                     }
                     KeyboardTopAction::ChatClear => {
                         self.chat_dead = None;
@@ -1694,11 +1708,7 @@ impl KeyboardPainter {
                             let Some((rect, _)) = buttons.iter().find(|(_, a)| *a == action) else {
                                 continue;
                             };
-                            let damage = if action == KeyboardTopAction::Hide {
-                                super::vision_keyboard::chrome_dirty_rect()
-                            } else {
-                                rect.inset(-3.0)
-                            };
+                            let damage = rect.inset(-3.0);
                             self.canvas.copy_rect_from(damage, &self.base_pixels);
                             if now_h || now_r > 0 {
                                 let old_clip = self.canvas.set_clip(damage);
@@ -1775,11 +1785,7 @@ impl KeyboardPainter {
                 }
                 painted_top[i] = Some(action);
                 if let Some((rect, _)) = buttons.iter().find(|(_, a)| *a == action) {
-                    let damage = if action == KeyboardTopAction::Hide {
-                        super::vision_keyboard::chrome_dirty_rect()
-                    } else {
-                        rect.inset(-3.0)
-                    };
+                    let damage = rect.inset(-3.0);
                     let old_clip = self.canvas.set_clip(damage);
                     super::vision_keyboard::paint_top_button(
                         &mut self.canvas,
@@ -1852,8 +1858,7 @@ impl KeyboardPainter {
                 KeyboardTopAction::ToggleLayout
                 | KeyboardTopAction::ToggleCompact
                 | KeyboardTopAction::ToggleDwell
-                | KeyboardTopAction::ChatClear
-                | KeyboardTopAction::Hide => {
+                | KeyboardTopAction::ChatClear => {
                     paint_pool(&mut self.canvas, &self.theme, rect, 16.0);
                     if hovered {
                         self.canvas
@@ -1899,7 +1904,7 @@ impl KeyboardPainter {
                     KeyboardLayout::Latam => "LATAM",
                 },
                 KeyboardTopAction::ToggleCompact => "F1-F12",
-                KeyboardTopAction::Hide | KeyboardTopAction::ToggleDwell => "",
+                KeyboardTopAction::ToggleDwell => "",
                 KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
                 KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
             };
@@ -2035,6 +2040,17 @@ impl KeyboardPainter {
                     .fill_rounded_rect(spec.rect, radius, self.theme.text.with_alpha(20));
                 self.theme.text.with_alpha(215)
             };
+
+            if spec.kind == KeyKind::Hide {
+                draw_icon(
+                    &mut self.canvas,
+                    Icon::Close,
+                    spec.rect.center(),
+                    24.0,
+                    text_color,
+                );
+                continue;
+            }
 
             if matches!(
                 spec.kind,
@@ -2310,13 +2326,8 @@ mod tests {
         });
         let a_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
         let b_pt = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_B)));
-        let hide_c = top_bar_buttons(KeyboardMode::Pc)
-            .into_iter()
-            .find(|(_, a)| *a == KeyboardTopAction::Hide)
-            .unwrap()
-            .0
-            .center();
-        let hide_pt = [hide_c.x, hide_c.y];
+        let hide_c = key_center(&kb, |k| k.kind == KeyKind::Hide);
+        let hide_pt = hide_c;
 
         kb.update(1, Some(ctrl_pt), true);
         kb.update(1, Some(ctrl_pt), false);

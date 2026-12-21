@@ -175,8 +175,28 @@ pub fn save_server_conf(path: &Path, settings: &ServerSettings) -> io::Result<()
 /// the desktop app does not freeze the defaults of all the others. The value must already be
 /// valid ([`ServerSettings::check`]).
 pub fn save_setting(path: &Path, change: SettingChange) -> io::Result<()> {
-    let previous = read_previous(path)?;
-    replace_file(path, &with_setting(previous.as_deref(), change))
+    save_settings(path, &[change])
+}
+
+/// Applies `changes` to `path` in a single atomic write while leaving comments,
+/// unknown keys, and untouched defaults intact. Session-only keys are ignored.
+pub fn save_settings(path: &Path, changes: &[SettingChange]) -> io::Result<()> {
+    let persisted: Vec<SettingChange> = changes
+        .iter()
+        .copied()
+        .filter(|change| !change.key.session_only())
+        .collect();
+    if persisted.is_empty() {
+        return Ok(());
+    }
+    let mut text = read_previous(path)?;
+    for change in persisted {
+        text = Some(with_setting(text.as_deref(), change));
+    }
+    if let Some(updated) = text {
+        replace_file(path, &updated)?;
+    }
+    Ok(())
 }
 
 fn format_change_value(change: SettingChange) -> String {
@@ -482,6 +502,42 @@ mod tests {
         let (resolved, warnings) = resolve_startup_settings(&conf.changes, &[]).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(resolved, settings);
+    }
+
+    #[test]
+    fn save_settings_updates_multiple_keys_preserves_unknowns_and_skips_session_only() {
+        let dir =
+            std::env::temp_dir().join(format!("snail-server-save-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.conf");
+        fs::write(
+            &path,
+            "# keep comment\nversion=1\nbitrate_mbps=50\nfuture_opt=42\n",
+        )
+        .unwrap();
+        save_settings(
+            &path,
+            &[
+                u32_setting(SettingKey::BitrateKbps, 80_000),
+                SettingChange::new(SettingKey::FoveatedEncoding, SettingValue::Choice(3)),
+                u32_setting(SettingKey::SleepScalePercent, 30),
+                u32_setting(SettingKey::SleepFpsCap, 30),
+            ],
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep comment\n"), "{text}");
+        assert!(text.contains("future_opt=42\n"), "{text}");
+        assert!(text.contains("bitrate_mbps=80\n"), "{text}");
+        assert!(text.contains("foveated_encoding=aggressive\n"), "{text}");
+        assert!(!text.contains("sleep_scale"), "{text}");
+        assert!(!text.contains("sleep_fps"), "{text}");
+        assert!(
+            !text.contains("audio_volume"),
+            "untouched defaults stay unfrozen: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

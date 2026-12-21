@@ -317,7 +317,13 @@ impl OverlayClient for MenuOverlay {
                     self.sleep_dim.target = percent.map(f32::from);
                 }
                 MenuEvent::AlarmRinging(ringing) => self.alarm_rings(ringing, output),
-                MenuEvent::SleepPhase(phase) => self.sleep_phase = phase,
+                MenuEvent::SleepPhase(phase) => {
+                    self.sleep_phase = phase;
+                    let active = Self::sleep_phase_active(phase);
+                    if self.sleep_optimistic.is_some_and(|(opt, _)| opt == active) {
+                        self.sleep_optimistic = None;
+                    }
+                }
                 MenuEvent::HostName(name) => self.connected_host_name = name,
                 MenuEvent::Touch(touch) => {
                     if self.open {
@@ -508,6 +514,8 @@ impl OverlayClient for MenuOverlay {
         }
         if let Some(ex) = &self.overlay_ex {
             if self.toast_ctrl.update(ex, now_s).is_some() {
+                self.toast_pose = None;
+                self.toast_generation = None;
                 if let Some(item) = self.toast_ctrl.active() {
                     self.toast_waiting_image = true;
                     self.renderer.request_toast(item.clone());
@@ -1289,38 +1297,52 @@ impl OverlayClient for MenuOverlay {
         }
         if let Some(motion) = self.toast_ctrl.motion(now_s, self.reduce_motion) {
             if motion.opacity > 0.01 {
-                if let Some(head) = raw.head {
-                    let offset =
-                        geometry::rotate(head.orientation, [0.0, 0.25 + motion.slide_y_m, -1.05]);
-                    let pos = geometry::add(head.position, offset);
-                    if let Some(pose) = geometry::billboard(pos, head.position) {
-                        let size = [
-                            toast::TOAST_SIZE_M[0] * motion.scale,
-                            toast::TOAST_SIZE_M[1] * motion.scale,
-                        ];
-                        output
-                            .foreground_quads
-                            .push(OverlayQuad::new(TOAST, pose, size).with_opacity(motion.opacity));
-                        if self.glass_blur
-                            && motion.opacity > 0.25
-                            && output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS
-                        {
-                            output.glass_blur_quads.push(Self::subrect_blur_quad(
-                                pose,
-                                size,
-                                (toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
-                                Rect::new(
-                                    10.0,
-                                    10.0,
-                                    toast::TOAST_WIDTH as f32 - 20.0,
-                                    toast::TOAST_HEIGHT as f32 - 20.0,
-                                ),
-                                28.0,
-                            ));
-                        }
+                if self.toast_pose.is_none()
+                    || self.toast_generation != Some(raw.reference_space_generation)
+                {
+                    if let Some(head) = raw.head {
+                        self.toast_pose = Some(geometry::place_in_gaze(head, 1.05, -0.25));
+                        self.toast_generation = Some(raw.reference_space_generation);
+                    }
+                }
+                if let Some(base) = self.toast_pose {
+                    let up = geometry::rotate(base.orientation, [0.0, 1.0, 0.0]);
+                    let pose = RigidPose {
+                        position: geometry::add(
+                            base.position,
+                            geometry::scale(up, motion.slide_y_m),
+                        ),
+                        orientation: base.orientation,
+                    };
+                    let size = [
+                        toast::TOAST_SIZE_M[0] * motion.scale,
+                        toast::TOAST_SIZE_M[1] * motion.scale,
+                    ];
+                    output
+                        .foreground_quads
+                        .push(OverlayQuad::new(TOAST, pose, size).with_opacity(motion.opacity));
+                    if self.glass_blur
+                        && motion.opacity > 0.25
+                        && output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS
+                    {
+                        output.glass_blur_quads.push(Self::subrect_blur_quad(
+                            pose,
+                            size,
+                            (toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
+                            Rect::new(
+                                10.0,
+                                10.0,
+                                toast::TOAST_WIDTH as f32 - 20.0,
+                                toast::TOAST_HEIGHT as f32 - 20.0,
+                            ),
+                            28.0,
+                        ));
                     }
                 }
             }
+        } else {
+            self.toast_pose = None;
+            self.toast_generation = None;
         }
         self.frame_zen(dt_clamped, input, output);
         // The system asks for leave the first time the wireframe is on.

@@ -29,14 +29,14 @@
 //! same_frame_ahb=on            # on | off: bounded 2 ms fence wait for same-frame AHB conversion
 //! appearance=nacar             # nacar | frutiger_aereo | cream_bubbles | pink_bubblegum (BUB-8)
 //! watch=gaze                   # gaze | always | off: when the controller watch shows (BUB-7)
-//! watch_hand=right             # right | left: controller wearing the watch
+//! watch_hand=left              # left | right: controller wearing the watch
 //! clock=24h                    # 24h | 12h: hour format of the watch
 //! reduce_motion=on             # on | off: drops stop floating and bouncing (HUD-8)
 //! menu_haptics=on              # on | off: the controller taps while the menu is used
 //! workspace_dock=on            # on | off: laser cards on the screen's right edge switch
 //!                              # the PC's workspaces (WS-3); local, never sent to the PC
 //! menu=arpa                    # arpa | rocio: rocio goes back to the previous menu
-//! space_drag=off               # on | off: hold Menu and move the controller to drag the
+//! space_drag=on                # on | off: hold Menu and move the controller to drag the
 //!                              # VR world (MB-2); local, the PC never sees the switch
 //! brightness=60                # 20-100 in steps of 5: % of the VR world, desktop screen
 //!                              # and keyboard (the menu and the watch never dim)
@@ -391,8 +391,8 @@ impl WatchMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WatchHand {
     #[default]
-    Right,
     Left,
+    Right,
 }
 
 impl WatchHand {
@@ -975,6 +975,8 @@ pub(crate) struct QuestSettings {
     pub vr_desktop_locked: bool,
     /// Virtual keyboard layout (`en` | `es`).
     pub keyboard_layout: KeyboardLayout,
+    /// Full virtual keyboard layout with F1–F14 and nav cluster (`false` default).
+    pub keyboard_full: bool,
     /// Dwell typing: rest the laser on a key to press it (`false` default).
     pub keyboard_dwell: bool,
     /// Dwell delay in milliseconds (`KEYBOARD_DWELL_MS_RANGE`, 180 default).
@@ -1020,11 +1022,12 @@ impl Default for QuestSettings {
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
             sleep: SleepSettings::default(),
-            space_drag: false,
+            space_drag: true,
             vr_desktop_opacity: 100,
             vr_desktop_curved: false,
             vr_desktop_locked: false,
             keyboard_layout: KeyboardLayout::default(),
+            keyboard_full: false,
             keyboard_dwell: false,
             keyboard_dwell_ms: KEYBOARD_DWELL_MS_DEFAULT,
             zen: ZenSettings::default(),
@@ -1198,6 +1201,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut vr_desktop_curved = None;
     let mut vr_desktop_locked = None;
     let mut keyboard_layout = None;
+    let mut keyboard_full = None;
     let mut keyboard_dwell = None;
     let mut keyboard_dwell_ms = None;
     let mut zen_scene = None;
@@ -1349,6 +1353,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 let value =
                     KeyboardLayout::parse(value).ok_or_else(|| invalid("keyboard_layout"))?;
                 set_once(&mut keyboard_layout, "keyboard_layout", value)?;
+            }
+            "keyboard_full" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("keyboard_full")),
+                };
+                set_once(&mut keyboard_full, "keyboard_full", value)?;
             }
             "keyboard_dwell" => {
                 let value = match value {
@@ -1621,11 +1633,12 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 alarms: alarms.unwrap_or(defaults.alarms),
             }
         },
-        space_drag: space_drag.unwrap_or(false),
+        space_drag: space_drag.unwrap_or(true),
         vr_desktop_opacity: vr_desktop_opacity.unwrap_or(100),
         vr_desktop_curved: vr_desktop_curved.unwrap_or(false),
         vr_desktop_locked: vr_desktop_locked.unwrap_or(false),
         keyboard_layout: keyboard_layout.unwrap_or_default(),
+        keyboard_full: keyboard_full.unwrap_or(false),
         keyboard_dwell: keyboard_dwell.unwrap_or(false),
         keyboard_dwell_ms: keyboard_dwell_ms.unwrap_or(KEYBOARD_DWELL_MS_DEFAULT),
         passthrough: {
@@ -1717,7 +1730,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             menu: MenuKind::default(),
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
-            space_drag: false,
+            space_drag: true,
             ..QuestSettings::default()
         },
         file_version: 0,
@@ -1802,6 +1815,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
             "keyboard_layout={}\n",
             settings.keyboard_layout.name()
         ));
+    }
+    if settings.keyboard_full {
+        output.push_str("keyboard_full=on\n");
     }
     if settings.keyboard_dwell {
         output.push_str("keyboard_dwell=on\n");
@@ -1905,8 +1921,8 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if sleep.alarms().next().is_some() {
         output.push_str(&format!("alarms={}\n", sleep.alarms_text()));
     }
-    if settings.space_drag {
-        output.push_str("space_drag=on\n");
+    if !settings.space_drag {
+        output.push_str("space_drag=off\n");
     }
     let debug: Vec<&str> = [
         ("probes", settings.debug.probes),
@@ -1969,6 +1985,14 @@ pub(crate) fn load_settings_with_locale(
             parsed.settings.passthrough = preferences.settings.passthrough;
             parsed.settings.sleep = preferences.settings.sleep;
             parsed.settings.space_drag = preferences.settings.space_drag;
+            parsed.settings.vr_desktop_opacity = preferences.settings.vr_desktop_opacity;
+            parsed.settings.vr_desktop_curved = preferences.settings.vr_desktop_curved;
+            parsed.settings.vr_desktop_locked = preferences.settings.vr_desktop_locked;
+            parsed.settings.keyboard_layout = preferences.settings.keyboard_layout;
+            parsed.settings.keyboard_full = preferences.settings.keyboard_full;
+            parsed.settings.keyboard_dwell = preferences.settings.keyboard_dwell;
+            parsed.settings.keyboard_dwell_ms = preferences.settings.keyboard_dwell_ms;
+            parsed.settings.zen = preferences.settings.zen;
         }
         return Ok(LoadedSettings {
             parsed,
@@ -2224,19 +2248,19 @@ mod tests {
     }
 
     #[test]
-    fn space_drag_is_off_by_default_and_only_written_when_on() {
+    fn space_drag_is_on_by_default_and_only_written_when_off() {
         let defaults = QuestSettings::default();
-        assert!(!defaults.space_drag);
+        assert!(defaults.space_drag);
         assert!(!serialize_settings(&defaults).contains("space_drag"));
         for (line, expected) in [("space_drag=on", true), ("space_drag=off", false)] {
             let parsed = parse_settings(&format!("version=1\n{line}\n")).unwrap();
             assert_eq!(parsed.settings.space_drag, expected, "{line}");
         }
-        let on = QuestSettings {
-            space_drag: true,
+        let off = QuestSettings {
+            space_drag: false,
             ..QuestSettings::default()
         };
-        assert!(serialize_settings(&on).contains("space_drag=on\n"));
+        assert!(serialize_settings(&off).contains("space_drag=off\n"));
     }
 
     #[test]
@@ -2296,6 +2320,7 @@ mod tests {
                 vr_desktop_curved: true,
                 vr_desktop_locked: true,
                 keyboard_layout: KeyboardLayout::Es,
+                keyboard_full: true,
                 keyboard_dwell: true,
                 keyboard_dwell_ms: 250,
                 passthrough: PassthroughSettings {
@@ -2395,7 +2420,7 @@ mod tests {
             .unwrap()
             .settings;
         assert_eq!(enabled_same_frame.same_frame_ahb, SameFrameAhb::On);
-        // The watch (BUB-7): right hand, look gesture and 24 h by default.
+        // The watch (BUB-7): left hand, look gesture and 24 h by default.
         assert_eq!(defaults.watch, WatchSettings::default());
         assert_eq!(
             (
@@ -2403,15 +2428,15 @@ mod tests {
                 defaults.watch.hand,
                 defaults.watch.clock
             ),
-            (WatchMode::Gaze, WatchHand::Right, ClockFormat::H24)
+            (WatchMode::Gaze, WatchHand::Left, ClockFormat::H24)
         );
-        let watch = parse_settings("version=1\nwatch=always\nwatch_hand=left\nclock=12h\n")
+        let watch = parse_settings("version=1\nwatch=always\nwatch_hand=right\nclock=12h\n")
             .unwrap()
             .settings
             .watch;
         assert_eq!(
             (watch.mode, watch.hand, watch.clock),
-            (WatchMode::Always, WatchHand::Left, ClockFormat::H12)
+            (WatchMode::Always, WatchHand::Right, ClockFormat::H12)
         );
         assert!(!serialize_settings(&defaults).contains("watch"));
         assert_eq!(defaults.appearance, Appearance::Nacar);
@@ -2586,7 +2611,8 @@ mod tests {
                 menu_haptics: false,
                 menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(40.0).unwrap(),
-                space_drag: true,
+                space_drag: false,
+                keyboard_full: true,
                 ..QuestSettings::default()
             },
         )
@@ -2597,7 +2623,8 @@ mod tests {
         assert!(!loaded.parsed.settings.menu_haptics);
         assert_eq!(loaded.parsed.settings.menu, MenuKind::Rocio);
         assert_eq!(loaded.parsed.settings.brightness.percent(), 40.0);
-        assert!(loaded.parsed.settings.space_drag);
+        assert!(!loaded.parsed.settings.space_drag);
+        assert!(loaded.parsed.settings.keyboard_full);
         assert_eq!(
             loaded.parsed.settings.server.unwrap().control,
             "127.0.0.1:3000".parse().unwrap()

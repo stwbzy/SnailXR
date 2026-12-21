@@ -25,7 +25,7 @@ pub use command::{
 };
 pub use config_file::{
     default_server_conf_path, load_server_conf, parse_server_conf, render_server_conf,
-    render_tracking_conf, resolve_startup_settings, save_server_conf, save_setting,
+    render_tracking_conf, resolve_startup_settings, save_server_conf, save_setting, save_settings,
     save_tracking_conf, tracking_conf_path, tracking_proportions, tracking_values, ServerConf,
     TrackingValues, SERVER_CONF_VERSION, TRACKING_KEYS, TRACKING_PROPORTIONS_KEY,
 };

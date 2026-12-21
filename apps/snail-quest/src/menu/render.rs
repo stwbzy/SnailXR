@@ -148,8 +148,17 @@ pub(crate) struct RendererSetup {
     pub battery: Option<BatterySource>,
 }
 
-/// Saved in-VR desktop prefs: opacity, curved, locked, layout, dwell on/off, dwell ms.
-type VrDesktopPrefs = (u8, bool, bool, crate::settings::KeyboardLayout, bool, u16);
+/// Saved in-VR desktop and virtual keyboard preferences.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VrDesktopPrefs {
+    pub opacity: u8,
+    pub curved: bool,
+    pub locked: bool,
+    pub keyboard_layout: crate::settings::KeyboardLayout,
+    pub keyboard_full: bool,
+    pub dwell: bool,
+    pub dwell_ms: u16,
+}
 
 #[derive(Default)]
 struct Inbox {
@@ -504,24 +513,12 @@ impl MenuRenderer {
         self.send(|inbox| inbox.room_depth = Some(available));
     }
 
-    pub(crate) fn save_vr_desktop_prefs(
-        &self,
-        opacity: u8,
-        curved: bool,
-        locked: bool,
-        keyboard_layout: crate::settings::KeyboardLayout,
-        dwell: bool,
-        dwell_ms: u16,
-    ) {
+    pub(crate) fn save_vr_desktop_prefs(&self, prefs: VrDesktopPrefs) {
         self.send(|inbox| {
-            inbox.vr_desktop_prefs = Some((
-                opacity.clamp(25, 100),
-                curved,
-                locked,
-                keyboard_layout,
-                dwell,
-                dwell_ms,
-            ));
+            inbox.vr_desktop_prefs = Some(VrDesktopPrefs {
+                opacity: prefs.opacity.clamp(25, 100),
+                ..prefs
+            });
         });
     }
 
@@ -1838,34 +1835,53 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         let mut model_changed = false;
         if let Some((brightness, commit)) = brightness_override {
             let pct = brightness.percent();
+            let changed =
+                (model.brightness - pct).abs() > 0.1 || effects.settings.brightness != brightness;
             if (model.brightness - pct).abs() > 0.1 {
                 model.brightness = pct;
                 model_changed = true;
             }
             effects.settings.brightness = brightness;
+            if changed {
+                model.brightness_unsaved = true;
+            }
             if commit {
                 model.brightness_unsaved = true;
                 effects.save_brightness(&mut model, false);
             }
         }
         if let Some((passthrough, commit)) = passthrough_override {
+            let changed =
+                model.passthrough != passthrough || effects.settings.passthrough != passthrough;
             if model.passthrough != passthrough {
                 model.passthrough = passthrough;
                 model_changed = true;
             }
             effects.settings.passthrough = passthrough;
+            if changed {
+                model.passthrough_unsaved = true;
+            }
             if commit {
                 model.passthrough_unsaved = true;
                 effects.save_brightness(&mut model, false);
             }
         }
-        if let Some((opacity, curved, locked, keyboard_layout, dwell, dwell_ms)) = vr_desktop_prefs
+        if let Some(VrDesktopPrefs {
+            opacity,
+            curved,
+            locked,
+            keyboard_layout,
+            keyboard_full,
+            dwell,
+            dwell_ms,
+        }) = vr_desktop_prefs
         {
             let opacity = opacity.clamp(25, 100);
             if effects.settings.vr_desktop_opacity != opacity
                 || effects.settings.vr_desktop_curved != curved
                 || effects.settings.vr_desktop_locked != locked
                 || effects.settings.keyboard_layout != keyboard_layout
+                || effects.settings.keyboard_full != keyboard_full
                 || effects.settings.keyboard_dwell != dwell
                 || effects.settings.keyboard_dwell_ms != dwell_ms
             {
@@ -1873,6 +1889,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 effects.settings.vr_desktop_curved = curved;
                 effects.settings.vr_desktop_locked = locked;
                 effects.settings.keyboard_layout = keyboard_layout;
+                effects.settings.keyboard_full = keyboard_full;
                 effects.settings.keyboard_dwell = dwell;
                 effects.settings.keyboard_dwell_ms = dwell_ms;
                 if model.keyboard_dwell != dwell || model.keyboard_dwell_ms != dwell_ms {
