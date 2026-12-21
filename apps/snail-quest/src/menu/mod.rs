@@ -399,6 +399,8 @@ pub(crate) struct MenuOverlay {
     hand_triggers: [TriggerLatch; 2],
     /// Tracks transitions out of standalone desktop mode into VR apps.
     was_standalone_desktop: bool,
+    /// Where the head was in the last frame: the in-VR screen's cylinder is centred on it.
+    last_head_position: Option<[f32; 3]>,
     /// Light smoothing of both lasers while a desktop screen is shown (plan
     /// `LASER_MOUSE_SMOOTHING_PLAN.md`).
     aim_filter: DesktopAimFilter,
@@ -1008,6 +1010,7 @@ impl MenuOverlay {
             bubble_hovered_hand: [false; 2],
             hand_triggers: [TriggerLatch::default(); 2],
             was_standalone_desktop: false,
+            last_head_position: None,
             aim_filter: DesktopAimFilter::default(),
             streamers,
             overlay_ex,
@@ -3546,15 +3549,27 @@ impl MenuOverlay {
             .as_ref()
             .is_some_and(|desktop| desktop.layer().showing());
         if self.vr_desktop_curved && native_layer_showing {
-            snail_openxr_client::surface_layer_cylinder_shape(
-                self.vr_desktop_pose,
-                self.vr_desktop_size,
-            )
+            self.vr_desktop_cylinder()
         } else {
             DesktopShape::Quad {
                 pose: self.vr_desktop_pose,
                 size: self.vr_desktop_size,
             }
+        }
+    }
+
+    /// The curved screen, centred on the head when it is known.
+    fn vr_desktop_cylinder(&self) -> DesktopShape {
+        match self.last_head_position {
+            Some(eye) => snail_openxr_client::surface_layer_cylinder_around(
+                self.vr_desktop_pose,
+                self.vr_desktop_size,
+                eye,
+            ),
+            None => snail_openxr_client::surface_layer_cylinder_shape(
+                self.vr_desktop_pose,
+                self.vr_desktop_size,
+            ),
         }
     }
 
@@ -3566,10 +3581,8 @@ impl MenuOverlay {
             radius,
             central_angle,
             ..
-        } = snail_openxr_client::surface_layer_cylinder_shape(
-            self.vr_desktop_pose,
-            self.vr_desktop_size,
-        ) {
+        } = self.vr_desktop_cylinder()
+        {
             let half_w = (width * 0.5).min(radius * (central_angle * 0.5).sin());
             let sagitta = radius - (radius * radius - half_w * half_w).max(0.0).sqrt();
             sagitta + 0.015
@@ -5058,6 +5071,9 @@ impl OverlayClient for MenuOverlay {
             .last_time_ns
             .map_or(0.0, |last| now.saturating_sub(last) as f32 * 1e-9);
         self.last_time_ns = Some(now);
+        if let Some(head) = input.head {
+            self.last_head_position = Some(head.position);
+        }
         // Bare left hand, palm to the face, thumb and index: the monitor.
         let pinch = self.monitor_pinch.update(
             now,
@@ -5833,10 +5849,8 @@ impl OverlayClient for MenuOverlay {
                                 ))
                             })
                             .unwrap_or([0.0, 0.0, -1.0]);
-                        new_pos = geometry::add(
-                            head.position,
-                            geometry::scale(push_dir, min_head_dist),
-                        );
+                        new_pos =
+                            geometry::add(head.position, geometry::scale(push_dir, min_head_dist));
                     }
                     let new_orient = if grab.free_rotate {
                         orient_est

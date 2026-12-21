@@ -145,9 +145,34 @@ pub fn fade_scale(elapsed: Duration) -> f32 {
 /// floating panel centred at `pose` with size `[width_m, height_m]` and a
 /// comfortable wrap radius proportional to screen width.
 pub fn surface_layer_cylinder_shape(pose: RigidPose, size: [f32; 2]) -> DesktopShape {
+    let radius = (size[0].max(0.05) * 0.85).clamp(0.75, 1.45);
+    cylinder_with_radius(pose, size, radius)
+}
+
+/// Like [`surface_layer_cylinder_shape`], but the cylinder is centred on the `eye` (its radius is
+/// the distance to the panel), so the viewer is always inside it, wherever the panel is: a
+/// panel above or behind the head would otherwise be seen from outside the cylinder and be
+/// culled in pieces.
+pub fn surface_layer_cylinder_around(
+    pose: RigidPose,
+    size: [f32; 2],
+    eye: [f32; 3],
+) -> DesktopShape {
+    let d = [
+        pose.position[0] - eye[0],
+        pose.position[1] - eye[1],
+        pose.position[2] - eye[2],
+    ];
+    let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !distance.is_finite() {
+        return surface_layer_cylinder_shape(pose, size);
+    }
+    cylinder_with_radius(pose, size, distance.clamp(0.3, 4.0))
+}
+
+fn cylinder_with_radius(pose: RigidPose, size: [f32; 2], radius: f32) -> DesktopShape {
     let w = size[0].max(0.05);
     let h = size[1].max(0.05);
-    let radius = (w * 0.85).clamp(0.75, 1.45);
     let central_angle = (w / radius).clamp(0.25, MAX_CENTRAL_ANGLE);
     let offset = rotate(pose.orientation, [0.0, 0.0, radius]);
     DesktopShape::Cylinder {
