@@ -7,7 +7,7 @@
 
 use snail_ui::vision::{self, KeyVisual};
 use snail_ui::{
-    draw_icon, Align, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
+    draw_icon, Align, Canvas, Color, Fonts, Icon, Point, Rect, TextId, TextStyle, Weight,
 };
 
 use super::keyboard::{
