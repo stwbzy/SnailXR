@@ -334,10 +334,19 @@ impl LayerEncoder {
             }
         };
         self.encoded_frames = self.encoded_frames.saturating_add(1);
+        // The newest pose freezes while the headset sends no tracking (desktop
+        // or zen mode: "user away"), so a deadline taken straight from it goes
+        // stale and the headset drops every later frame as late. Map the
+        // current PC time into the headset domain with the pose's own
+        // headset/PC offset instead, never earlier than the pose target.
+        let pose_target = pose.target_display_time_headset.as_nanos();
+        let offset = i128::from(pose_target) - i128::from(pose.target_display_time_pc.as_nanos());
+        let now_headset = (i128::from(source_time.as_nanos()) + offset).max(0);
+        let live_target = u64::try_from(now_headset).unwrap_or(pose_target);
         let target_display_time = TimestampNs::new(
             pose.target_display_time_headset.domain(),
-            pose.target_display_time_headset
-                .as_nanos()
+            pose_target
+                .max(live_target)
                 .saturating_add(LAYER_DISPLAY_SLACK_NS),
         );
         Ok(LayerFrame {
