@@ -44,6 +44,18 @@ fn infer(state: &mut [f32; HIDDEN], input: &[f32; 22]) -> [f32; 16] {
     out
 }
 
+/// Reuse the recurrent states to estimate the pelvis relative to the
+/// head. Regress a direction to avoid discontinuities at the yaw wrap.
+fn pelvis(state: &[f32; HIDDEN], input: &[f32; 22]) -> [f32; 2] {
+    const PELVIS: &[u8; 3088] = include_bytes!("pelvis.bin");
+    let mut data = PELVIS.as_slice();
+    let mut x = [0.0; HIDDEN + 22];
+    x[..HIDDEN].copy_from_slice(state);
+    x[HIDDEN..].copy_from_slice(input);
+    let hidden: [f32; 32] = affine(&mut data, &x);
+    affine(&mut data, &hidden.map(f32::tanh))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Sample {
     neck: Vec3,
@@ -115,6 +127,7 @@ pub(super) struct Predictor {
     last: Sample,
     remaining: f32,
     pub age: f32,
+    pub pelvis_yaw: Option<f32>,
     pub feet: [Estimate; 2],
 }
 
@@ -127,6 +140,7 @@ impl Predictor {
             last: Sample::default(),
             remaining: 0.0,
             age: 0.0,
+            pelvis_yaw: None,
             feet: [Estimate::default(); 2],
         }
     }
@@ -171,6 +185,10 @@ impl Predictor {
                 mirror[k] = -mirror[k];
             }
             let reflected = infer(&mut self.mirrored, &mirror);
+            let [s, c] = pelvis(&self.state, &features);
+            let [ms, mc] = pelvis(&self.mirrored, &mirror);
+            let (s, c) = ((s - ms) * 0.5, (c + mc) * 0.5);
+            self.pelvis_yaw = (s * s + c * c > 0.49).then(|| sample.yaw + s.atan2(c));
             for (j, v) in y.iter_mut().enumerate() {
                 let sign = if matches!(j % 8, 0 | 3) { -1.0 } else { 1.0 };
                 *v = (*v + sign * reflected[j ^ 8]) * 0.5;
@@ -215,6 +233,15 @@ mod tests {
         };
         assert!(angle_diff(start.between(end, 0.5).yaw, PI).abs() < 1e-5);
         assert!(angle_diff(start.between(end, 1.0).yaw, end.yaw).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pelvis_direction_matches_quantized_export() {
+        let h = core::array::from_fn(|i| i as f32 / 50.0 - 0.8);
+        let x = core::array::from_fn(|i| (i + HIDDEN) as f32 / 50.0 - 0.8);
+        let [s, c] = pelvis(&h, &x);
+        assert!((s + 0.397552).abs() < 0.0001);
+        assert!((c - 0.070477).abs() < 0.0001);
     }
 
     #[test]

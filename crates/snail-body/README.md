@@ -38,13 +38,22 @@ predeterminado sigue siendo `Original`.
 El predictor remuestrea a 30 Hz el movimiento del cuello, el giro del visor
 y los mandos respecto al cuerpo. Usa la estatura física para normalizar las
 distancias. Una GRU de 64 unidades procesa la secuencia y su reflejo y
-estima ambos tobillos, el apoyo actual y el contacto a 100 ms. El controlador
-actualiza la trayectoria a la frecuencia del visor. Durante el apoyo conserva
-la posición del pie en el mundo. Las manos sin seguimiento fiable se pueden
-excluir con `update_with_motion`.
+estima ambos tobillos, el apoyo actual y el contacto a 100 ms. Una segunda
+salida reutiliza la memoria de la GRU y las 22 entradas para estimar la
+orientación de la pelvis respecto al visor. La corrección se aplica de
+forma gradual y respeta la separación de los pies durante el doble apoyo.
 
-Los pesos cuantizados de `src/locomotion/contact.bin` se integran en el
-ejecutable. Se entrenaron fuera del proyecto con 265 secuencias de 25 sujetos
+El controlador actualiza la trayectoria a la frecuencia del visor y mantiene
+fijo el pie de apoyo. Al desplazarse de lado, combina la velocidad de dos
+transferencias de peso sucesivas para estimar la distancia recorrida. Para
+iniciar la marcha en el sitio usa el balanceo y la inversión del movimiento
+de los brazos. Cuando faltan los mandos puede omitir el primer paso hasta
+identificar el ritmo. Las manos sin seguimiento fiable se pueden excluir
+con `update_with_motion`.
+
+Los pesos cuantizados de `src/locomotion/contact.bin` y
+`src/locomotion/pelvis.bin` se integran en el ejecutable. Se entrenaron
+fuera del proyecto con 265 secuencias de 25 sujetos
 de la [base de movimiento de Carnegie Mellon University en formato BVH](https://github.com/una-dinosauria/cmu-mocap/tree/09a07f54f3bbb58797325f009282d0b2048a2871),
 convertidas por Bruce Hahne. Los contactos de referencia se dedujeron del
 movimiento de los tobillos. La predicción es aproximada, especialmente en

@@ -9,9 +9,15 @@ pub(super) struct Controller {
     predictor: Predictor,
     since: [f32; 2],
     turn_time: f32,
+    yaw_offset: f32,
     quiet: f32,
     traverse: f32,
+    /// Signed speed at lift-off of the preceding rhythmic side step.
+    last_lateral: f32,
     bob: f32,
+    pitch: f32,
+    nod: f32,
+    loading: f32,
     filtered: [Vec3; 2],
 }
 
@@ -21,9 +27,14 @@ impl Controller {
             predictor: Predictor::new(),
             since: [1.0; 2],
             turn_time: 0.0,
+            yaw_offset: 0.0,
             quiet: 0.0,
             traverse: 0.0,
+            last_lateral: 0.0,
             bob: 0.0,
+            pitch: 0.0,
+            nod: 0.0,
+            loading: 0.0,
             filtered: [Vec3::ZERO; 2],
         }
     }
@@ -40,13 +51,18 @@ impl Controller {
             self.predictor = Predictor::new();
             self.turn_time = 0.0;
             self.bob = 0.0;
+            self.loading = 0.0;
             self.traverse = 0.0;
+            self.last_lateral = 0.0;
         } else {
             self.predictor.observe(frame, yaw, measured, dt);
         }
         for (i, p) in self.predictor.feet.iter().enumerate() {
             self.since[i] += dt;
-            let prediction = p.now.lerp(p.ahead, 0.46);
+            let mut prediction = p.now.lerp(p.ahead, 0.46);
+            // The forecast contains a landing position on the floor,
+            // not a second measurement of current ankle height.
+            prediction.y = p.now.y;
             self.filtered[i] = if self.predictor.age <= dt {
                 prediction
             } else {
@@ -55,8 +71,90 @@ impl Controller {
         }
     }
 
+    /// Blend only after the history warms up. Use the same heading for
+    /// swing clearance and for the actual hip joints used by knee IK.
+    fn track_pelvis(&mut self, frame: &Frame, across: Vec3, planted: bool, speed: f32, dt: f32) {
+        let leg = frame.cal.proportions.leg_length();
+        let pelvis_yaw = frame.torso.pelvis.rotation.robust_yaw();
+        let offset = self.predictor.pelvis_yaw.map_or(0.0, |yaw| {
+            let delta = angle_diff(pelvis_yaw, yaw);
+            let weight =
+                smoothstep((speed / leg - 0.10) / 0.45) * smoothstep(self.predictor.age / 0.25);
+            weight * delta.clamp(-0.78, 0.78)
+        });
+        // With two supports the pelvis cannot follow a glance so far
+        // that it rotates through the line between the ankles.
+        // When tracking pauses, decay the last correction at the same
+        // bounded rate instead of snapping the waist back to the torso.
+        let offset = if self.predictor.age > 0.0 && planted && across.length() > leg * 0.07 {
+            let axis = (-across.z).atan2(across.x);
+            let twist = angle_diff(axis, pelvis_yaw + offset);
+            let bound = (0.045 * leg / across.length()).acos();
+            (offset + twist.clamp(-bound, bound) - twist).clamp(-0.78, 0.78)
+        } else {
+            offset
+        };
+        let change = (offset - self.yaw_offset) * (1.0 - (-dt / 0.08).exp());
+        self.yaw_offset += change.clamp(-dt * 2.40, dt * 2.40);
+    }
+
+    pub(super) fn align_pelvis(&self, torso: &mut Torso) {
+        torso.pelvis.rotation = Quat::from_yaw(self.yaw_offset) * torso.pelvis.rotation;
+        torso.yaw = angle_diff(0.0, torso.yaw + self.yaw_offset);
+    }
+
+    fn in_place(
+        &mut self,
+        transfer: f32,
+        [lateral, vertical]: [f32; 2],
+        arm_swing: Option<f32>,
+        cue: RhythmSample,
+        since_landing: f32,
+        dt: f32,
+    ) -> Option<(usize, f32)> {
+        // Arm reversal corroborates the very first transfer, before the
+        // rhythm observer can see a complete rise and fall. Track the signed
+        // time loading the stance side. A hand loss cancels this hint.
+        let sign = transfer.signum();
+        let arms = arm_swing.unwrap_or(0.0);
+        self.loading = if transfer.abs() < 0.01 || arm_swing.is_none() {
+            0.0
+        } else if self.loading * sign > 0.0 || (arms * sign > 0.07 && lateral * sign > 0.0) {
+            sign * ((sign * self.loading).max(0.0) + dt)
+        } else {
+            0.0
+        };
+        let first = since_landing > 0.85
+            && cue.rhythm_confidence < 0.45
+            && (0.12..0.45).contains(&self.loading.abs())
+            && sign * arms < -0.06
+            && sign * lateral < 0.0
+            && vertical < -0.025;
+        // Only accept a provisional beat when the measured weight shift
+        // agrees with its predicted side. Returning to neutral is not a step.
+        let early = (0.30..0.45).contains(&cue.rhythm_confidence);
+        let timed = (transfer < 0.0) == cue.next_right
+            && (early || (cue.in_place && cue.rhythm_confidence >= 0.60))
+            && cue.side_confidence >= 0.45
+            && cue.until_contact > 0.14
+            && cue.until_contact < 0.55;
+        if self.nod < 1.4 && transfer.abs() > 0.015 && (first || timed) {
+            let i = usize::from(transfer < 0.0);
+            if self.since[i] > 0.55 {
+                let duration = if timed {
+                    cue.until_contact
+                } else {
+                    // The filtered lateral velocity reverses after the peak.
+                    (self.loading.abs() - 0.5 * VELOCITY_TAU_S).clamp(0.14, 0.32)
+                };
+                return Some((i, duration));
+            }
+        }
+        None
+    }
+
     fn lateral_step(
-        &self,
+        &mut self,
         frame: &Frame,
         feet: &[Foot; 2],
         velocity: Vec3,
@@ -66,46 +164,97 @@ impl Controller {
         let lateral = velocity.dot(frame.right());
         let leg = frame.cal.proportions.leg_length();
         let lead = usize::from(lateral > 0.0);
+        // The neck speeds up and slows down over the two weight transfers.
+        // Averaging opposite phases avoids shortening every second step.
+        let paired = since_landing < 0.24 && self.last_lateral * lateral > 0.0;
+        let rhythmic = paired
+            || ((self.bob > 0.045 || cue.rhythm_confidence > 0.30) && lateral.abs() > 0.38 * leg);
+        let travel = if paired {
+            0.5 * (self.last_lateral + lateral)
+        } else {
+            lateral
+        };
+        self.last_lateral = if rhythmic { lateral } else { 0.0 };
         let width = (feet[1].planted.position - feet[0].planted.position).dot(frame.right());
         let i = if width > 2.0 * frame.half_width() + 0.03 * leg {
             1 - lead
         } else {
             lead
         };
-        let period = if cue.rhythm_confidence > 0.28 && cue.cadence_hz > 0.0 {
+        let beat = if cue.rhythm_confidence > 0.28 && cue.cadence_hz > 0.0 {
             (1.0 / cue.cadence_hz).clamp(0.35, 0.8)
         } else {
             0.56
         };
         // Reserve double support even when the measured beat would
         // require more than one comfortable leg opening per stride.
-        let stride = if self.bob < 0.10 && cue.rhythm_confidence < 0.30 {
+        let stride = if rhythmic {
+            0.52
+        } else if self.bob < 0.10 && cue.rhythm_confidence < 0.30 {
             0.22
         } else {
             0.405
         };
-        let period = period.min(stride * leg / lateral.abs()).max(0.15);
-        let until = if since_landing > 0.24 {
-            (period * 0.50).max(0.145)
-        } else if cue.rhythm_confidence > 0.28
-            && cue.until_contact > period * 0.48
-            && cue.until_contact < period * 1.08
-        {
-            cue.until_contact
-        } else {
-            period - since_landing
-        };
+        let period = beat.min(stride * leg / travel.abs()).max(0.15);
+        let until =
+            if cue.rhythm_confidence >= 0.34 && cue.cadence_hz > 0.0 && beat <= period * 1.20 {
+                // Lock to the closest observed beat when cadence first settles.
+                // If that beat is already too near, the next one may be a better
+                // fit. Bound the change each swing to keep motion continuous.
+                let nominal = (period - since_landing).max(0.0);
+                let error = cue.until_contact - nominal;
+                let phase = if cue.side_confidence > 0.45
+                    && cue.next_right == (i == 1)
+                    && cue.until_contact > 0.15
+                {
+                    error
+                } else {
+                    error - (error / beat).round() * beat
+                };
+                // The support foot is farther behind when opening. Let the gather
+                // absorb positive timing error instead of stretching the stance leg.
+                let extra = if i == lead { 0.035 } else { 0.145 };
+                nominal + phase.clamp(-0.19, extra)
+            } else if since_landing > 0.24 {
+                let delay = (self.traverse.abs() - 0.16).clamp(0.0, 0.10);
+                (period * if rhythmic { 0.425 } else { 0.50 } - delay).max(0.145)
+            } else if cue.rhythm_confidence > 0.28
+                && cue.until_contact > period * 0.48
+                && cue.until_contact < period * if rhythmic { 1.24 } else { 1.08 }
+            {
+                cue.until_contact
+            } else {
+                period - since_landing
+            };
+        let until = until.max(0.125);
         let from = feet[i].planted;
         let offset = velocity * (until + period * 0.44) * frame.step_scale;
         let mut to = frame.rest(i, offset);
-        // The leading foot opens space for the whole next weight
-        // transfer. The trailing foot gathers without passing it.
         let outward = frame.right() * SIDES[i];
+        if rhythmic {
+            // At the opening the lead foot must support another full beat
+            // of travel. The gather finishes close to the projected centre.
+            // Compensate for velocity filter lag on the initial opening.
+            let center = frame.torso.c1 + frame.right() * (travel * until);
+            let ahead = if i == lead {
+                (travel.abs() * period * frame.step_scale).min(0.515 * leg)
+            } else {
+                0.0
+            };
+            let desired = 0.055 * leg
+                + ahead
+                + if !paired && i == lead {
+                    0.115 * leg
+                } else {
+                    0.0
+                };
+            to.position += outward * (desired - (to.position - center).dot(outward));
+        }
         let width = (to.position - feet[1 - i].planted.position).dot(outward);
         let min = 0.095 * leg;
-        to.position += outward * (width.clamp(min, 0.93 * leg) - width);
+        let max = if rhythmic { 1.20 } else { 0.93 } * leg;
+        to.position += outward * (width.clamp(min, max) - width);
         let duration = until
-            .max(0.125)
             .max(from.position.distance(to.position) / 3.34)
             .max(from.rotation.angle_to(to.rotation) / 6.0);
 
@@ -149,11 +298,35 @@ impl Locomotion {
             .map_or(speed, |v| v.horizontal().length().min(speed + 0.35 * leg));
         state.observe(frame, yaw, hands, upright, dt);
         let preds = state.predictor.feet;
+        let across = (feet[1].planted.position - feet[0].planted.position).horizontal();
+        state.track_pelvis(
+            frame,
+            across,
+            feet.iter().all(|f| f.step.is_none()),
+            speed,
+            dt,
+        );
+        let mut adjusted = *frame.torso;
+        state.align_pelvis(&mut adjusted);
+        let frame = &Frame {
+            torso: &adjusted,
+            ..*frame
+        };
         if dt == 0.0 {
             self.diagnostics.reason = GaitReason::Reset;
             return;
         }
+        // A vigorous nod can produce a neck dip, even during a weight shift.
+        // Reject recent pitch motion, without penalizing a steady downwards gaze.
+        let pitch = head.rotation.forward().y;
+        state.nod = if state.predictor.age > dt {
+            (state.nod * (-dt / 0.24).exp()).max((pitch - state.pitch).abs() / dt)
+        } else {
+            0.0
+        };
+        state.pitch = pitch;
         self.since_landing += dt;
+
         state.quiet = if moving || motion > 0.24 * leg {
             0.0
         } else {
@@ -175,6 +348,7 @@ impl Locomotion {
         let cross = lateral.abs() > 0.80 * speed;
         state.traverse = if upright && cross && speed > 0.13 * leg {
             if state.traverse * lateral < 0.0 {
+                state.last_lateral = 0.0;
                 0.0
             } else {
                 state.traverse + dt * lateral.signum()
@@ -219,33 +393,44 @@ impl Locomotion {
             }
             return;
         }
+        if self.since_landing > 0.24 {
+            state.last_lateral = 0.0;
+        }
         self.diagnostics.reason = GaitReason::Idle;
         let gap = if speed > leg { 0.014 } else { 0.034 };
         if !upright || state.predictor.age < 0.065 || self.since_landing < gap {
             return;
         }
-        if !moving
-            && cue.in_place
-            && cue.rhythm_confidence > 0.60
-            && cue.side_confidence >= 0.45
-            && cue.until_contact > 0.14
-            && cue.until_contact < 0.55
-        {
-            let i = usize::from(cue.next_right);
-            if state.since[i] > 0.55 {
-                let from = feet[i].planted;
-                feet[i].step = Some(Step {
-                    sample: None,
-                    from,
-                    to: from,
-                    elapsed: 0.0,
-                    duration: cue.until_contact,
-                    lift: 0.08 * leg,
-                    fast: false,
-                });
-                self.diagnostics.reason = GaitReason::InPlace;
-                return;
-            }
+        let mid = (feet[0].planted.position + feet[1].planted.position) * 0.5;
+        let shift = (frame.torso.c1 - mid).horizontal();
+        let drift = shift.length() / leg;
+        let transfer = shift.dot(frame.right()) / leg;
+        let sway = drift < 0.07 && speed < 0.42 * leg && state.traverse.abs() < 0.40;
+        let arm_swing = hands[0]
+            .zip(hands[1])
+            .map(|(l, r)| (l - r).dot(frame.forward()) / leg);
+        if let Some((i, duration)) = state.in_place(
+            if sway { transfer } else { 0.0 },
+            [lateral / leg, self.vertical / leg],
+            arm_swing,
+            cue,
+            self.since_landing,
+            dt,
+        ) {
+            let from = feet[i].planted;
+            state.loading = 0.0;
+            state.last_lateral = 0.0;
+            feet[i].step = Some(Step {
+                sample: None,
+                from,
+                to: from,
+                elapsed: 0.0,
+                duration,
+                lift: 0.08 * leg,
+                fast: false,
+            });
+            self.diagnostics.reason = GaitReason::InPlace;
+            return;
         }
         let velocity = self.velocity;
         let reach = [0, 1].map(|i| {
@@ -262,56 +447,72 @@ impl Locomotion {
             } else {
                 1.0 - frame.torso.weight_right
             };
-            let release = 1.0 - 0.72 * p.contact[1] - 0.28 * p.contact[0];
+            let release = 1.0 - 0.60 * p.contact[1] - 0.40 * p.contact[0];
             release
                 + 0.12 * unloaded
-                + 0.20 * displacement.min(0.6)
+                + 0.32 * displacement.min(0.6)
                 + 0.6 * (reach[i] - 0.44).max(0.0)
         });
         let side = usize::from(score[1] > score[0]);
         let lag = usize::from(reach[1] > reach[0]);
         let fast = speed > leg * 2.0;
         let recovery_gap = if fast { 0.12 } else { 0.27 };
-        let recover = reach[lag] > 0.72 && state.since[lag] > recovery_gap;
-        let mid = (feet[0].planted.position + feet[1].planted.position) * 0.5;
-        let drift = (frame.torso.c1 - mid).horizontal().length() / leg;
-        // A lateral opening and gather share a cadence. With little net
-        // travel the head can reverse briefly on each weight transfer.
+        // If the support centre also lags, a release on the wrong side
+        // would leave both feet behind the torso for a full swing.
+        let recover = (reach[lag] > 0.72 || (drift > 0.32 && reach[lag] > 0.58))
+            && state.since[lag] > recovery_gap;
+        // A single sideways velocity sample during a turn is ambiguous.
+        // Require alignment with the hips or a sustained traverse.
+        let aligned = lateral.abs() > speed * 0.985 && state.yaw_offset.abs() < 0.18;
         let sideways = state.traverse.abs() > 0.13
+            && (aligned || state.traverse.abs() > 0.42)
             && ((speed < 0.90 * leg && (state.bob > 0.13 || cue.rhythm_confidence > 0.45))
+                || (speed > 0.55 * leg && lateral.abs() > 0.94 * speed && state.bob > 0.045)
+                || (state.last_lateral * lateral > 0.0
+                    && self.since_landing < 0.24
+                    && cue.rhythm_confidence > 0.28)
                 || (state.traverse.abs() > 0.14
                     && lateral.abs() > speed * 0.95
                     && (speed > 0.68 * leg || (state.traverse.abs() > 0.40 && drift > 0.32))));
-        if sideways && (self.since_landing < 0.2 || drift > 0.05) {
+        // Don't predict another full opening at the end of a traverse.
+        let stopping = self.since_landing < 0.24 && state.last_lateral.abs() > 2.8 * lateral.abs();
+        if !stopping && !sway && sideways && (self.since_landing < 0.2 || drift > 0.05) {
             let (i, step) = state.lateral_step(frame, feet, velocity, self.since_landing, cue);
             self.diagnostics.reason = GaitReason::Lateral;
             feet[i].step = Some(step);
             return;
         }
         let translate = moving
-            && (speed.max(motion) > 0.68 * leg
-                || drift > 0.32
-                || self.since_landing < 0.26
+            && (speed.max(motion) > 0.48 * leg
+                || (score[side] > 0.85 && drift > 0.09)
+                || drift > 0.25
+                || (!sway && self.since_landing < 0.26)
                 || (drift > 0.07 && state.bob > 0.125));
 
+        let narrow = across.dot(frame.torso.pelvis.rotation.right()) < leg * 0.055;
+        let pivot_needed = (narrow && turning[turn] > 0.78)
+            || (state.turn_time > 0.26
+                && (preds[turn].contact[1] < 0.55 || drift > 0.32 || turning[turn] > 2.05));
         let (i, reason) = if (translate || (state.quiet > 0.24 && drift > 0.28)) && recover {
             (lag, GaitReason::Recovery)
-        } else if translate && score[side] > 0.68 && state.since[side] > 0.34 {
+        } else if translate && score[side] > 0.71 && state.since[side] > 0.30 {
             (
                 side,
-                if velocity.dot(frame.right()).abs() > speed * 0.72 {
+                if lateral.abs() > speed * 0.72 {
                     GaitReason::Lateral
                 } else {
                     GaitReason::Walk
                 },
             )
-        } else if state.turn_time > 0.18 && state.quiet > 0.10 {
+        } else if state.quiet > 0.075 && pivot_needed {
             (turn, GaitReason::Turn)
         } else {
             return;
         };
         let from = feet[i].planted;
         let mut to = frame.rest(i, Vec3::ZERO);
+        state.last_lateral = 0.0;
+        state.loading = 0.0;
         let pivot = reason == GaitReason::Turn;
         if pivot {
             to = frame.keep_apart(i, to, feet[1 - i].planted.position);
@@ -353,7 +554,7 @@ impl Step {
             self.duration = self.duration.min(self.elapsed + cue.until_contact);
         }
         if self.elapsed > 0.12 && (q[1] >= 0.56 || q[2] > 0.48) {
-            let mut eta = 0.072;
+            let mut eta = if self.fast { 0.038 } else { 0.066 };
             if steady {
                 eta += 0.84 * (cue.until_contact - eta);
             }
@@ -437,6 +638,38 @@ impl Step {
         } else {
             self.sample = Some(Transform::new(position, rotation));
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_weight_transfer_needs_arm_reversal_without_nodding() {
+        for sign in [-1.0, 1.0] {
+            let mut state = Controller::new();
+            let mut transfer = |arms: Option<f32>, nod: f32, direction: f32| {
+                state.nod = nod;
+                state.in_place(
+                    sign * 0.03,
+                    [sign * direction * 0.12, -0.08],
+                    arms.map(|a| a * sign),
+                    RhythmSample::default(),
+                    1.0,
+                    0.01,
+                )
+            };
+            for _ in 0..20 {
+                assert!(transfer(Some(0.2), 0.0, 1.0).is_none());
+            }
+            assert!(transfer(Some(0.2), 0.0, -1.0).is_none());
+            assert!(transfer(Some(-0.2), 2.0, -1.0).is_none());
+            let (swinging, _) = transfer(Some(-0.2), 0.0, -1.0).unwrap();
+            assert_eq!(SIDES[swinging], -sign);
+            assert!(transfer(None, 0.0, -1.0).is_none());
+            assert!(transfer(Some(-0.2), 0.0, -1.0).is_none());
         }
     }
 }
