@@ -6,6 +6,7 @@ use snail_pairing::{HostEvent, HostReply, PairingCode, PairingHost, SystemRandom
 use snail_protocol::{ClockSyncResponse, ServerHello};
 use std::path::PathBuf;
 
+use super::profiles::{capabilities_for_refresh, quest_capabilities};
 use super::*;
 use crate::pairing::tests::TempDir;
 use crate::pairing::{PairingCommand, PairingError, PairingPhase};

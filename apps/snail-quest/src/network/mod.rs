@@ -55,8 +55,7 @@ mod tests;
 
 pub(crate) use error::NetworkWorkerError;
 use profiles::{
-    capabilities_for, capabilities_for_refresh, capabilities_for_refresh_with_av1, duration_ns,
-    elapsed_ns, quest_capabilities, read_clock,
+    capabilities_for, capabilities_for_refresh_with_av1, duration_ns, elapsed_ns, read_clock,
 };
 pub(crate) use profiles::{endpoint_profile, parse_debug_endpoints, product_profile};
 
