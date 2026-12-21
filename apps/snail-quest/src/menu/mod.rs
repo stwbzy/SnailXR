@@ -167,9 +167,9 @@ const VR_DESKTOP_DEFAULT_DROP: f32 = 0.08;
 const VR_DESKTOP_MIN_DIST: f32 = 0.5;
 const VR_DESKTOP_MAX_DIST: f32 = 3.5;
 const VR_DESKTOP_MIN_HEAD_DIST: f32 = 0.35;
-/// Widest a screen may be per metre from the head (about 100° of view). A big screen brought
+/// Widest a screen may be per metre from the head (about 77° of view). A big screen brought
 /// close wraps around the head and its layer, toolbar and keyboard flicker in and out.
-const VR_DESKTOP_MAX_WIDTH_PER_M: f32 = 2.4;
+const VR_DESKTOP_MAX_WIDTH_PER_M: f32 = 1.6;
 
 /// The nearest the head may be to a screen `width` metres wide.
 fn vr_desktop_min_head_dist(width: f32) -> f32 {
