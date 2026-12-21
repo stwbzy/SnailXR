@@ -18,6 +18,10 @@ pub const DESKTOP_DISTANCE_RANGE: (f32, f32) = (0.8, 4.0);
 pub const DESKTOP_WIDTH_RANGE: (f32, f32) = (0.8, 5.0);
 /// A cylinder never wraps further than this around the user.
 const MAX_CENTRAL_ANGLE: f32 = std::f32::consts::PI;
+/// The screen never takes more than this of the user's view (120°). Past it, a big screen
+/// brought close wraps around the head and the keyboard, toolbar and pointer end up inside
+/// it, popping in and out of sight.
+const MAX_VIEW_ANGLE: f32 = std::f32::consts::TAU / 3.0;
 
 /// Size and shape the user chose for the desktop screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,9 +56,18 @@ impl DesktopLayout {
             }
         };
         let defaults = Self::default();
+        let distance_m = clamp(self.distance_m, DESKTOP_DISTANCE_RANGE, defaults.distance_m);
+        // The widest the screen can be at this distance without passing MAX_VIEW_ANGLE: the arc
+        // of a cylinder, or the chord of a flat quad.
+        let widest = if self.curved {
+            distance_m * MAX_VIEW_ANGLE
+        } else {
+            2.0 * distance_m * (MAX_VIEW_ANGLE * 0.5).tan()
+        };
+        let width_m = clamp(self.width_m, DESKTOP_WIDTH_RANGE, defaults.width_m);
         Self {
-            distance_m: clamp(self.distance_m, DESKTOP_DISTANCE_RANGE, defaults.distance_m),
-            width_m: clamp(self.width_m, DESKTOP_WIDTH_RANGE, defaults.width_m),
+            distance_m,
+            width_m: width_m.min(widest),
             curved: self.curved,
         }
     }
@@ -192,6 +205,26 @@ mod tests {
     }
 
     #[test]
+    fn a_big_screen_brought_close_never_wraps_past_the_view_limit() {
+        for curved in [true, false] {
+            let layout = DesktopLayout {
+                distance_m: DESKTOP_DISTANCE_RANGE.0,
+                width_m: DESKTOP_WIDTH_RANGE.1,
+                curved,
+            }
+            .clamped();
+            assert!(layout.width_m < DESKTOP_WIDTH_RANGE.1, "{layout:?}");
+            assert!(layout.width_m >= DESKTOP_WIDTH_RANGE.0, "{layout:?}");
+        }
+        let far = DesktopLayout {
+            distance_m: 4.0,
+            width_m: 5.0,
+            curved: true,
+        };
+        assert_eq!(far.clamped(), far, "far away it is still allowed");
+    }
+
+    #[test]
     fn the_anchor_keeps_heading_and_drops_pitch_and_roll() {
         // Looking 90° to the left (+Y yaw), tilted down 30°.
         let yaw = yaw_rotation(std::f32::consts::FRAC_PI_2);
@@ -232,7 +265,7 @@ mod tests {
         assert!(close(radius, 1.5));
         assert!(close(central_angle, 1.2), "1.8 m of arc at 1.5 m");
         assert!(close(aspect_ratio, 16.0 / 9.0));
-        // Very wide screens stop at half a turn.
+        // Very wide screens stop at a third of a turn.
         let wide = DesktopLayout {
             distance_m: 0.8,
             width_m: 5.0,
@@ -243,7 +276,7 @@ mod tests {
         else {
             panic!("curved");
         };
-        assert!(close(central_angle, std::f32::consts::PI));
+        assert!(close(central_angle, MAX_VIEW_ANGLE));
     }
 
     #[test]

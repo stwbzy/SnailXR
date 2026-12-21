@@ -867,7 +867,15 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(false) => {
                 self.input.held = false;
                 // Like any other panel of the bar, it closes when one goes on with something else.
-                if self.focused && self.tray.is_some() && !self.stays() && self.stage.is_open() {
+                // Not on Hyprland: with focus following the mouse the panel loses the focus as
+                // soon as the pointer leaves it, which closed it while it was being used. There
+                // it closes with its button, Escape or the icon.
+                if self.focused
+                    && self.tray.is_some()
+                    && !hyprland::active()
+                    && !self.stays()
+                    && self.stage.is_open()
+                {
                     self.left = Some(Instant::now());
                     self.stage.hide();
                 }
