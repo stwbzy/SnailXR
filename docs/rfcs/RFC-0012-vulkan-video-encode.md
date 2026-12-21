@@ -1,6 +1,6 @@
 # RFC-0012: Vulkan Video (`VK_KHR_video_encode_*`) Evaluation for Unified Multi-Vendor Encoding
 
-- **Status**: Technical Evaluation / Deferred Replacement — Opt-In Prototype Approved (P3-03)
+- **Status**: Opt-In Prototype Implemented (`SNAILXR_ENCODER=vkvideo`, Phase 0 + Phase 1) — Deferred Default Replacement
 - **Date**: 2026-12-20
 - **Scope**: Evaluating `VK_KHR_video_encode_queue`, `VK_KHR_video_encode_h264`, `VK_KHR_video_encode_h265`, and `VK_KHR_video_encode_av1` (plus `VK_KHR_video_encode_intra_refresh` and `VK_KHR_video_encode_quantization_map`) in `crates/snail-gpu` as a medium-term unified multi-vendor hardware encoder backend to retire SnailXR's vendor-specific C FFI backends (`vaapi_dmabuf_enc.c` and `nvenc_cuda_enc.c`).
 - **Related**:
@@ -129,8 +129,8 @@ The decisive question for SnailXR is **real-world Linux driver maturity** across
 
 | Phase | Target Deliverable | Scope |
 | --- | --- | --- |
-| **Phase 0: Encoder Trait Boundary** | Refactor `crates/snail-gpu` around a backend-agnostic `VideoEncodeBackend` trait (slot registration/acquisition, `encode_slot_gop`, `set_bitrate`, `reconfigure`, `supports_codec`). | Decouples `dmabuf.rs` from VA-API/NVENC concrete types without changing behavior. |
-| **Phase 1: Opt-In Prototype (`SNAILXR_ENCODER=vkvideo`)** | Pure-Rust `crates/snail-gpu/src/vk_video_encoder.rs` using `ash::khr::video_encode_{queue,h264,h265}`. Supports IPP zero-B-frame, 1-slot DPB, live CBR/VBR bitrate updates, BT.709 VUI, and direct `VkImage` handoff (with VRAM-local `vkCmdCopyImage` fallback when `STORAGE + VIDEO_ENCODE_SRC` is unsupported). | Targeted first at AMD RADV (Mesa 25.0+) and NVIDIA (565+). Benchmarked side-by-side against VA-API/NVENC in `snail-server`. |
+| **Phase 0: Encoder Selection & Queue Boundary (Implemented)** | Added `EncodeBackendKind::VkVideo`, `EncoderPreference` (`SNAILXR_ENCODER=vkvideo\|vaapi\|nvenc\|auto`), and optional `VK_QUEUE_VIDEO_ENCODE_BIT_KHR` + `VK_KHR_synchronization2` + `VK_KHR_video_encode_*` discovery in `GpuDevice`. | Decouples `ZeroCopyVideoSession` selection without changing default VA-API/NVENC behavior. |
+| **Phase 1: Opt-In Prototype (`SNAILXR_ENCODER=vkvideo` — Implemented)** | Pure-Rust `crates/snail-gpu/src/vk_video_encoder.rs` using `ash::khr::video_{queue,encode_queue,encode_h264,encode_h265}`. Supports IPP zero-B-frame, 2-slot DPB ping-pong, live CBR/VBR bitrate updates, BT.709 VUI, driver-serialized SPS/PPS/VPS via `vkGetEncodedVideoSessionParametersKHR`, and VRAM-local `vkCmdCopyImage` NV12 plane handoff. | Opt-in via `SNAILXR_ENCODER=vkvideo` (and `ANV_DEBUG=video-encode` on Intel Mesa ANV); smoke-tested with real H.264/HEVC IDR + P-frame + live bitrate updates. |
 | **Phase 2: AV1, P010, Intra-Refresh & Quantization Maps** | Add `VK_KHR_video_encode_av1` (unlocking hardware AV1 on NVIDIA RTX 4000+ without touching `nvenc_cuda_enc.c`!), 10-bit P010 (`HEVC Main 10` / `AV1 10-bit`), `VK_KHR_video_encode_intra_refresh`, and optional `VK_KHR_video_encode_quantization_map` for foveated QP maps. | Closes feature parity with VA-API/NVENC and surpasses them on NVIDIA AV1 + foveated QP. |
 | **Phase 3: Per-Vendor Default Promotion & FFI Retirement** | Enable `vkvideo` by default per GPU vendor once that vendor passes all Go/No-Go criteria on stable distro packages; keep VA-API/NVENC as fallback for one release cycle before retiring the 3,648 LOC C FFI bridges. | Retires `vaapi_dmabuf_enc.c`, `nvenc_cuda_enc.c`, `libva` linkage on NVIDIA, and `ffnvcodec` build headers. |
 

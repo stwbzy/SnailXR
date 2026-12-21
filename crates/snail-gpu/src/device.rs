@@ -81,10 +81,18 @@ pub(crate) struct DeviceInner {
     /// `VK_KHR_vulkan_memory_model` is enabled: shaders compiled with
     /// rust-gpu (HSAA) declare the Vulkan memory model and need it.
     pub has_vulkan_memory_model: bool,
+    /// Dedicated `VK_QUEUE_VIDEO_ENCODE_BIT_KHR` queue & extensions (RFC-0012).
+    pub(crate) video_encode_queue: Option<vk::Queue>,
+    pub(crate) video_encode_queue_family: Option<u32>,
+    pub(crate) video_encode_queue_lock: Mutex<()>,
+    pub has_video_encode_queue: bool,
+    pub has_video_encode_h264: bool,
+    pub has_video_encode_h265: bool,
+    pub has_video_maintenance1: bool,
     render_node: Option<PathBuf>,
     drm_render_dev: Option<(i64, i64)>,
     pci_bus_info: Option<PciBusInfo>,
-    memory: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     owns_device: bool,
 }
@@ -184,27 +192,23 @@ impl GpuDevice {
                 .ok_or(GpuError::Invalid("no hardware graphics queue"))?
                 as u32;
             let priorities = [1.0];
-            let queues = [vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(family)
-                .queue_priorities(&priorities)];
+            // SAFETY: physical belongs to this live instance.
+            let available_exts =
+                unsafe { instance.enumerate_device_extension_properties(physical) }
+                    .unwrap_or_default();
+            let has_ext = |target: &CStr| -> bool {
+                available_exts.iter().any(|prop| {
+                    // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
+                    let name = unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) };
+                    name == target
+                })
+            };
+
             let mut enabled_exts = device_extensions.to_vec();
             let mut has_queue_family_foreign = false;
-            if !device_extensions.is_empty() {
-                // SAFETY: physical belongs to this live instance.
-                if let Ok(available) =
-                    unsafe { instance.enumerate_device_extension_properties(physical) }
-                {
-                    let foreign_name = ash::ext::queue_family_foreign::NAME;
-                    let supported = available.iter().any(|prop| {
-                        // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
-                        let name = unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) };
-                        name == foreign_name
-                    });
-                    if supported {
-                        enabled_exts.push(foreign_name.as_ptr());
-                        has_queue_family_foreign = true;
-                    }
-                }
+            if !device_extensions.is_empty() && has_ext(ash::ext::queue_family_foreign::NAME) {
+                enabled_exts.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+                has_queue_family_foreign = true;
             }
             // Enabled whenever supported (an extra feature changes nothing
             // for the GLSL shaders): rust-gpu kernels need it.
@@ -212,15 +216,73 @@ impl GpuDevice {
             if has_vulkan_memory_model {
                 enabled_exts.push(ash::khr::vulkan_memory_model::NAME.as_ptr());
             }
+
+            // Optional Vulkan Video encode queue & extensions (RFC-0012).
+            let video_encode_family = families
+                .iter()
+                .position(|f| {
+                    f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::VIDEO_ENCODE_KHR)
+                })
+                .map(|i| i as u32);
+            let can_sync2 = has_ext(ash::khr::synchronization2::NAME);
+            let can_video_h264 = has_ext(ash::khr::video_encode_h264::NAME);
+            let can_video_h265 = has_ext(ash::khr::video_encode_h265::NAME);
+            let enable_vk_video = video_encode_family.is_some()
+                && can_sync2
+                && has_ext(ash::khr::video_queue::NAME)
+                && has_ext(ash::khr::video_encode_queue::NAME)
+                && (can_video_h264 || can_video_h265);
+            let mut has_video_encode_h264 = false;
+            let mut has_video_encode_h265 = false;
+            let mut has_video_maintenance1 = false;
+            let active_video_family = if enable_vk_video {
+                enabled_exts.push(ash::khr::synchronization2::NAME.as_ptr());
+                enabled_exts.push(ash::khr::video_queue::NAME.as_ptr());
+                enabled_exts.push(ash::khr::video_encode_queue::NAME.as_ptr());
+                if can_video_h264 {
+                    enabled_exts.push(ash::khr::video_encode_h264::NAME.as_ptr());
+                    has_video_encode_h264 = true;
+                }
+                if can_video_h265 {
+                    enabled_exts.push(ash::khr::video_encode_h265::NAME.as_ptr());
+                    has_video_encode_h265 = true;
+                }
+                if has_ext(ash::khr::video_maintenance1::NAME) {
+                    enabled_exts.push(ash::khr::video_maintenance1::NAME.as_ptr());
+                    has_video_maintenance1 = true;
+                }
+                video_encode_family
+            } else {
+                None
+            };
+
+            let mut queues = vec![vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities)];
+            if let Some(vf) = active_video_family {
+                if vf != family {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(vf)
+                            .queue_priorities(&priorities),
+                    );
+                }
+            }
+
             let mut memory_model =
                 vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+            let mut sync2_features =
+                vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
             let mut create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&enabled_exts);
             if has_vulkan_memory_model {
                 create_info = create_info.push_next(&mut memory_model);
             }
-            // SAFETY: selected family exposes queue zero; priorities & extensions live during creation.
+            if enable_vk_video {
+                create_info = create_info.push_next(&mut sync2_features);
+            }
+            // SAFETY: selected families expose queue zero; priorities & extensions live during creation.
             let device = unsafe { instance.create_device(physical, &create_info, None) }?;
             Ok((
                 physical,
@@ -228,19 +290,32 @@ impl GpuDevice {
                 device,
                 has_queue_family_foreign,
                 has_vulkan_memory_model,
+                active_video_family,
+                has_video_encode_h264,
+                has_video_encode_h265,
+                has_video_maintenance1,
             ))
         })();
-        let (physical, family, device, has_queue_family_foreign, has_vulkan_memory_model) =
-            match result {
-                Ok(value) => value,
-                Err(error) => {
-                    // SAFETY: no device was created successfully; this call owns the instance.
-                    unsafe {
-                        instance.destroy_instance(None);
-                    }
-                    return Err(error);
+        let (
+            physical,
+            family,
+            device,
+            has_queue_family_foreign,
+            has_vulkan_memory_model,
+            video_encode_family,
+            has_video_encode_h264,
+            has_video_encode_h265,
+            has_video_maintenance1,
+        ) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                // SAFETY: no device was created successfully; this call owns the instance.
+                unsafe {
+                    instance.destroy_instance(None);
                 }
-            };
+                return Err(error);
+            }
+        };
         Self::assemble(
             entry,
             instance,
@@ -252,6 +327,10 @@ impl GpuDevice {
             allow_software,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            video_encode_family,
+            has_video_encode_h264,
+            has_video_encode_h265,
+            has_video_maintenance1,
         )
     }
 
@@ -293,6 +372,10 @@ impl GpuDevice {
             false,
             false,
             false,
+            None,
+            false,
+            false,
+            false,
         )
     }
 
@@ -308,6 +391,10 @@ impl GpuDevice {
         allow_software: bool,
         has_queue_family_foreign: bool,
         has_vulkan_memory_model: bool,
+        video_encode_queue_family: Option<u32>,
+        has_video_encode_h264: bool,
+        has_video_encode_h265: bool,
+        has_video_maintenance1: bool,
     ) -> Result<Self, GpuError> {
         // SAFETY: callers above created or borrowed compatible live graphics handles.
         let (properties, has_props2, device_uuid, memory, families) = unsafe {
@@ -374,6 +461,11 @@ impl GpuDevice {
             .into_owned();
         // SAFETY: queue index was checked and caller guarantees it was created.
         let queue = unsafe { device.get_device_queue(family, index) };
+        let video_encode_queue = video_encode_queue_family.map(|vf| {
+            // SAFETY: `vf` was requested in `DeviceCreateInfo` with queue index 0.
+            unsafe { device.get_device_queue(vf, 0) }
+        });
+        let has_video_encode_queue = video_encode_queue.is_some();
         let timestamp_valid_bits = families
             .get(family as usize)
             .map_or(0, |f| f.timestamp_valid_bits);
@@ -397,6 +489,13 @@ impl GpuDevice {
             buffer_copy_row_pitch_alignment,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            video_encode_queue,
+            video_encode_queue_family,
+            video_encode_queue_lock: Mutex::new(()),
+            has_video_encode_queue,
+            has_video_encode_h264,
+            has_video_encode_h265,
+            has_video_maintenance1,
             render_node,
             drm_render_dev,
             pci_bus_info,
@@ -410,6 +509,38 @@ impl GpuDevice {
     /// run on this device.
     pub fn has_vulkan_memory_model(&self) -> bool {
         self.0.has_vulkan_memory_model
+    }
+
+    /// Whether `VK_KHR_video_encode_queue` + a dedicated video encode queue
+    /// family were enabled on this device.
+    pub fn has_vk_video_encode(&self) -> bool {
+        self.0.has_video_encode_queue
+    }
+
+    /// Whether `VK_KHR_video_encode_h264` is enabled on this device.
+    pub fn has_vk_video_h264(&self) -> bool {
+        self.0.has_video_encode_queue && self.0.has_video_encode_h264
+    }
+
+    /// Whether `VK_KHR_video_encode_h265` is enabled on this device.
+    pub fn has_vk_video_h265(&self) -> bool {
+        self.0.has_video_encode_queue && self.0.has_video_encode_h265
+    }
+
+    /// Whether `VK_KHR_video_maintenance1` is enabled on this device.
+    pub fn has_vk_video_maintenance1(&self) -> bool {
+        self.0.has_video_encode_queue && self.0.has_video_maintenance1
+    }
+
+    pub(crate) fn entry(&self) -> &Entry {
+        &self.0._entry
+    }
+
+    pub(crate) fn video_encode_queue(&self) -> Option<(u32, vk::Queue)> {
+        Some((
+            self.0.video_encode_queue_family?,
+            self.0.video_encode_queue?,
+        ))
     }
 
     pub fn name(&self) -> &str {

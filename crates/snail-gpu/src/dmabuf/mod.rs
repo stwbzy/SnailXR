@@ -21,7 +21,10 @@ use snail_timing::SamplingFilter;
 
 mod padding;
 use padding::nv12_plane_padding_copies;
-pub use padding::{CompositedEncodeTimings, EncodeBackendKind, ExternalDmaBufPlaneDesc};
+pub use padding::{
+    configured_encoder_preference, parse_encoder_preference, CompositedEncodeTimings,
+    EncodeBackendKind, EncoderPreference, ExternalDmaBufPlaneDesc,
+};
 
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
@@ -927,6 +930,24 @@ impl VaapiNv12Target {
             aligned_width,
             aligned_height,
         })
+    }
+}
+
+/// Pair of device-local `R8_UNORM` + `R8G8_UNORM` images copied in VRAM into
+/// `VkVideoEncoder`'s `G8_B8R8_2PLANE_420_UNORM` source ring (RFC-0012).
+pub struct VkVideoNv12Target {
+    pub y_plane: ImportedDmaBufImage,
+    pub uv_plane: ImportedDmaBufImage,
+}
+
+impl VkVideoNv12Target {
+    fn create(gpu: &GpuDevice, width: u32, height: u32) -> Result<Self, String> {
+        let y_plane = create_device_local_nv12_plane(gpu, width, height, vk::Format::R8_UNORM)
+            .map_err(|e| e.to_string())?;
+        let uv_plane =
+            create_device_local_nv12_plane(gpu, width / 2, height / 2, vk::Format::R8G8_UNORM)
+                .map_err(|e| e.to_string())?;
+        Ok(Self { y_plane, uv_plane })
     }
 }
 
@@ -3007,12 +3028,29 @@ pub fn supports_zero_copy_codec_with_format(
         return false;
     }
     let render_ref = render_node.as_ref();
+    let pref = configured_encoder_preference();
+    if pref == EncoderPreference::VkVideo {
+        if let Ok(gpu) = GpuDevice::create_external() {
+            if crate::supports_vk_video_codec_with_format(&gpu, codec, pixel_format) {
+                return true;
+            }
+        }
+    }
+    if pref == EncoderPreference::Vaapi {
+        return crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format);
+    }
     #[cfg(not(snail_has_nvenc))]
     {
         crate::supports_vaapi_codec_with_format(render_ref, codec, pixel_format)
     }
     #[cfg(snail_has_nvenc)]
     {
+        if pref == EncoderPreference::Nvenc {
+            if let Ok(gpu) = GpuDevice::create_external() {
+                return crate::supports_nvenc_codec_with_format(&gpu, codec, pixel_format);
+            }
+            return crate::supports_any_nvenc_codec_with_format(codec, pixel_format);
+        }
         if let Ok(gpu) = GpuDevice::create_external() {
             if gpu.is_nvidia() {
                 return crate::supports_nvenc_codec_with_format(&gpu, codec, pixel_format);
@@ -3033,6 +3071,10 @@ enum VideoEncodeBackend {
     Nvenc {
         encoder: NvencCudaEncoder,
         targets: Vec<NvencNv12Target>,
+    },
+    VkVideo {
+        encoder: Box<crate::VkVideoEncoder>,
+        targets: Vec<VkVideoNv12Target>,
     },
 }
 
@@ -3112,6 +3154,45 @@ impl ZeroCopyVideoSession {
         bitrate_bps: u32,
     ) -> Result<Self, String> {
         let render_ref = render_node.as_ref();
+        match configured_encoder_preference() {
+            EncoderPreference::VkVideo => {
+                if crate::supports_vk_video_codec_with_format(gpu, codec, pixel_format) {
+                    return Self::open_vkvideo_with_format(
+                        gpu,
+                        codec,
+                        pixel_format,
+                        stream_width,
+                        stream_height,
+                        fps_num,
+                        bitrate_bps,
+                    );
+                }
+            }
+            EncoderPreference::Vaapi => {
+                return Self::open_vaapi_with_format(
+                    gpu,
+                    render_ref,
+                    codec,
+                    pixel_format,
+                    stream_width,
+                    stream_height,
+                    fps_num,
+                    bitrate_bps,
+                );
+            }
+            EncoderPreference::Nvenc => {
+                return Self::open_nvenc_with_format(
+                    gpu,
+                    codec,
+                    pixel_format,
+                    stream_width,
+                    stream_height,
+                    fps_num,
+                    bitrate_bps,
+                );
+            }
+            EncoderPreference::Auto => {}
+        }
         if gpu.is_nvidia() && crate::supports_nvenc_codec_with_format(gpu, codec, pixel_format) {
             return Self::open_nvenc_with_format(
                 gpu,
@@ -3367,6 +3448,76 @@ impl ZeroCopyVideoSession {
         Ok((encoder, targets))
     }
 
+    /// Opens an explicit opt-in Vulkan Video (`VK_KHR_video_encode_*`) zero-copy
+    /// session (RFC-0012 Phase 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_vkvideo_with_format(
+        gpu: &GpuDevice,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, String> {
+        let pipeline = DynamicSbsNv12Pipeline::new(gpu).map_err(|e| e.to_string())?;
+        let (encoder, targets) = Self::build_vkvideo_backend(
+            gpu,
+            codec,
+            pixel_format,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )?;
+        let meta = SessionMeta {
+            backend_kind: EncodeBackendKind::VkVideo,
+            codec: encoder.codec(),
+            pixel_format: encoder.pixel_format(),
+            extent: (encoder.width(), encoder.height()),
+            fps_num: encoder.fps_num(),
+            bitrate_bps: encoder.bitrate_bps(),
+            profile_name: encoder.profile_name(),
+        };
+        Ok(Self {
+            pipeline,
+            backend: Some(VideoEncodeBackend::VkVideo {
+                encoder: Box::new(encoder),
+                targets,
+            }),
+            meta,
+            next_slot: 0,
+            last_slot: None,
+            luma_readback: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_vkvideo_backend(
+        gpu: &GpuDevice,
+        codec: crate::VaapiCodec,
+        pixel_format: PixelFormat,
+        stream_width: u32,
+        stream_height: u32,
+        fps_num: u32,
+        bitrate_bps: u32,
+    ) -> Result<(crate::VkVideoEncoder, Vec<VkVideoNv12Target>), String> {
+        let encoder = crate::VkVideoEncoder::open(
+            gpu,
+            codec,
+            pixel_format,
+            stream_width,
+            stream_height,
+            fps_num,
+            bitrate_bps,
+        )?;
+        let mut targets = Vec::with_capacity(encoder.slot_count());
+        for _ in 0..encoder.slot_count() {
+            targets.push(VkVideoNv12Target::create(gpu, stream_width, stream_height)?);
+        }
+        Ok((encoder, targets))
+    }
+
     fn import_vaapi_targets(
         gpu: &GpuDevice,
         encoder: &VaapiDmaBufEncoder,
@@ -3412,6 +3563,7 @@ impl ZeroCopyVideoSession {
         let res = match backend {
             VideoEncodeBackend::Vaapi { encoder, .. } => encoder.set_bitrate_bps(bitrate_bps),
             VideoEncodeBackend::Nvenc { encoder, .. } => encoder.set_bitrate_bps(bitrate_bps),
+            VideoEncodeBackend::VkVideo { encoder, .. } => encoder.set_bitrate_bps(bitrate_bps),
         };
         if res.is_ok() {
             self.meta.bitrate_bps = bitrate_bps;
@@ -3528,6 +3680,10 @@ impl ZeroCopyVideoSession {
                     .get(slot)
                     .map(|t| &t.y_plane)
                     .ok_or_else(|| "encode backend target slot unavailable".to_string())?,
+                VideoEncodeBackend::VkVideo { targets, .. } => targets
+                    .get(slot)
+                    .map(|t| &t.y_plane)
+                    .ok_or_else(|| "encode backend target slot unavailable".to_string())?,
             };
             (plane.width, plane.height, plane.format)
         };
@@ -3555,6 +3711,7 @@ impl ZeroCopyVideoSession {
         let plane = match backend {
             VideoEncodeBackend::Vaapi { targets, .. } => &targets[slot].y_plane,
             VideoEncodeBackend::Nvenc { targets, .. } => &targets[slot].y_plane,
+            VideoEncodeBackend::VkVideo { targets, .. } => &targets[slot].y_plane,
         };
         readback.read(plane, out).map_err(|e| e.to_string())?;
         Ok(extent)
@@ -3567,6 +3724,7 @@ impl ZeroCopyVideoSession {
         let plane = match self.backend.as_ref().ok_or("no encode backend")? {
             VideoEncodeBackend::Vaapi { targets, .. } => &targets[slot].uv_plane,
             VideoEncodeBackend::Nvenc { targets, .. } => &targets[slot].uv_plane,
+            VideoEncodeBackend::VkVideo { targets, .. } => &targets[slot].uv_plane,
         };
         crate::luma_readback::LumaReadback::with_format(
             self.pipeline.gpu(),
@@ -3680,6 +3838,32 @@ impl ZeroCopyVideoSession {
                     profile_name: encoder.profile_name(),
                 };
                 self.backend = Some(VideoEncodeBackend::Nvenc { encoder, targets });
+                self.next_slot = 0;
+                return Ok(());
+            }
+            if self.meta.backend_kind == EncodeBackendKind::VkVideo {
+                let (encoder, targets) = Self::build_vkvideo_backend(
+                    &gpu,
+                    codec,
+                    pixel_format,
+                    stream_width,
+                    stream_height,
+                    fps_num,
+                    bitrate_bps,
+                )?;
+                self.meta = SessionMeta {
+                    backend_kind: EncodeBackendKind::VkVideo,
+                    codec: encoder.codec(),
+                    pixel_format: encoder.pixel_format(),
+                    extent: (encoder.width(), encoder.height()),
+                    fps_num: encoder.fps_num(),
+                    bitrate_bps: encoder.bitrate_bps(),
+                    profile_name: encoder.profile_name(),
+                };
+                self.backend = Some(VideoEncodeBackend::VkVideo {
+                    encoder: Box::new(encoder),
+                    targets,
+                });
                 self.next_slot = 0;
                 return Ok(());
             }
@@ -3806,6 +3990,60 @@ impl ZeroCopyVideoSession {
                     }
                 }
             }
+            VideoEncodeBackend::VkVideo { encoder, .. } => {
+                let prev = (
+                    encoder.codec(),
+                    encoder.pixel_format(),
+                    encoder.width(),
+                    encoder.height(),
+                    encoder.fps_num(),
+                    encoder.bitrate_bps(),
+                );
+                drop(self.backend.take());
+                match Self::build_vkvideo_backend(
+                    &gpu,
+                    codec,
+                    pixel_format,
+                    stream_width,
+                    stream_height,
+                    fps_num,
+                    bitrate_bps,
+                ) {
+                    Ok((encoder, targets)) => {
+                        self.meta = SessionMeta {
+                            backend_kind: EncodeBackendKind::VkVideo,
+                            codec: encoder.codec(),
+                            pixel_format: encoder.pixel_format(),
+                            extent: (encoder.width(), encoder.height()),
+                            fps_num: encoder.fps_num(),
+                            bitrate_bps: encoder.bitrate_bps(),
+                            profile_name: encoder.profile_name(),
+                        };
+                        self.backend = Some(VideoEncodeBackend::VkVideo {
+                            encoder: Box::new(encoder),
+                            targets,
+                        });
+                    }
+                    Err(err) => {
+                        match Self::build_vkvideo_backend(
+                            &gpu, prev.0, prev.1, prev.2, prev.3, prev.4, prev.5,
+                        ) {
+                            Ok((encoder, targets)) => {
+                                self.backend = Some(VideoEncodeBackend::VkVideo {
+                                    encoder: Box::new(encoder),
+                                    targets,
+                                });
+                                return Err(err);
+                            }
+                            Err(restore_err) => {
+                                return Err(format!(
+                                    "{err} (and failed to restore previous Vulkan Video session: {restore_err})"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.next_slot = 0;
         Ok(())
@@ -3919,6 +4157,7 @@ impl ZeroCopyVideoSession {
         let ring_len = match backend_ref {
             VideoEncodeBackend::Vaapi { targets, .. } => targets.len(),
             VideoEncodeBackend::Nvenc { targets, .. } => targets.len(),
+            VideoEncodeBackend::VkVideo { targets, .. } => targets.len(),
         };
         if ring_len == 0 {
             return Err("encode backend has no active target surfaces".into());
@@ -3961,6 +4200,22 @@ impl ZeroCopyVideoSession {
                     )
                     .map_err(|e| e.to_string())?;
             }
+            VideoEncodeBackend::VkVideo { targets, .. } => {
+                let target = &targets[slot];
+                self.pipeline
+                    .dispatch_composited_to_planes(
+                        left,
+                        right,
+                        &target.y_plane,
+                        &target.uv_plane,
+                        (target.y_plane.width, target.y_plane.height),
+                        None,
+                        left_sync_fd,
+                        right_sync_fd,
+                        params,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
         }
         self.last_slot = Some(slot);
         let vk_compose_wall_ns = u64::try_from(vk_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3975,6 +4230,9 @@ impl ZeroCopyVideoSession {
                 after_compose(&targets[slot].y_plane, seed)
             }
             VideoEncodeBackend::Nvenc { targets, .. } => {
+                after_compose(&targets[slot].y_plane, seed)
+            }
+            VideoEncodeBackend::VkVideo { targets, .. } => {
                 after_compose(&targets[slot].y_plane, seed)
             }
         }
@@ -3994,6 +4252,15 @@ impl ZeroCopyVideoSession {
             VideoEncodeBackend::Nvenc { encoder, .. } => {
                 encoder.encode_slot_gop(slot as u32, frame_id, source_time, allow_p, force_idr)?
             }
+            VideoEncodeBackend::VkVideo { encoder, targets } => encoder.encode_slot_gop(
+                slot as u32,
+                targets[slot].y_plane.image,
+                targets[slot].uv_plane.image,
+                frame_id,
+                source_time,
+                allow_p,
+                force_idr,
+            )?,
         };
         let vaapi_encode_ns = u64::try_from(enc_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok((
