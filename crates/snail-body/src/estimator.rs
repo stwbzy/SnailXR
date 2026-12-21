@@ -14,6 +14,7 @@
 use crate::calibration::{Calibration, CalibrationStatus, Calibrator};
 use crate::config::{BodyConfig, ConfigError, SitMode, TrackerRole};
 use crate::filter::{OneEuroParams, OneEuroQuat, OneEuroVec3};
+use crate::gait::{GaitDiagnostics, GaitMode};
 use crate::ik::solve_two_bone;
 use crate::input::BodyInput;
 use crate::locomotion::{hip_joint, Feet, Locomotion};
@@ -177,6 +178,7 @@ pub struct BodyEstimator {
     posture: PostureTracker,
     torso: TorsoSolver,
     locomotion: Locomotion,
+    gait_mode: GaitMode,
     /// Squat / kneeling / floor sit inside the crouching posture.
     low: LowPoseTracker,
     /// Legs leaving the floor sit whose foot already steps again.
@@ -230,6 +232,7 @@ impl BodyEstimator {
             posture: PostureTracker::new(),
             torso: TorsoSolver::new(&config),
             locomotion: Locomotion::new(),
+            gait_mode: GaitMode::Original,
             low: LowPoseTracker::new(),
             low_released: [false; 2],
             low_knee_s: [0.0; 2],
@@ -279,6 +282,24 @@ impl BodyEstimator {
     /// Steps completed so far (diagnostics).
     pub fn steps_taken(&self) -> u64 {
         self.locomotion.steps_taken()
+    }
+
+    pub fn gait_mode(&self) -> GaitMode {
+        self.gait_mode
+    }
+
+    /// Select before the first sample. A live change starts a fresh pose.
+    pub fn set_gait_mode(&mut self, mode: GaitMode) {
+        if self.gait_mode != mode {
+            self.gait_mode = mode;
+            if self.last_time.is_some() {
+                self.reset_pose();
+            }
+        }
+    }
+
+    pub fn gait_diagnostics(&self) -> GaitDiagnostics {
+        self.locomotion.diagnostics
     }
 
     /// Applies new settings live. A height change rescales the body at once;
@@ -431,6 +452,18 @@ impl BodyEstimator {
             };
         }
         let input = input.sanitized();
+        let dynamic = self.gait_mode != GaitMode::Original;
+        if dynamic && self.last_time.is_some_and(|t| input.time_s <= t) {
+            // Never differentiate across a clock restart or learn from duplicates.
+            if self.last_time == Some(input.time_s) {
+                return BodyUpdate {
+                    frame: self.last_frame.clone(),
+                    calibration: None,
+                };
+            }
+            self.reset_pose();
+            self.last_time = None;
+        }
         let calibration = self.run_calibration(&input);
 
         let dt = match self.last_time {
@@ -444,6 +477,9 @@ impl BodyEstimator {
         }
 
         let Some(head) = input.head else {
+            if dynamic {
+                self.locomotion.interrupt_gait();
+            }
             return BodyUpdate {
                 frame: self.hold(input.time_s),
                 calibration,
@@ -452,15 +488,27 @@ impl BodyEstimator {
         // A loss or a gap restarts filters (no velocity across it); the body
         // itself only restarts when the head did not come back close by.
         let interrupted = self.lost_since.take().is_some() || gap;
-        if interrupted && !self.resumes_close(&head) {
+        let jumped = dynamic
+            && self.last_head.is_some_and(|last| {
+                head.position.distance(last.position)
+                    > self.calibration.proportions.leg_length().max(0.45) + 5.0 * dt as f32
+            });
+        if jumped || (interrupted && !self.resumes_close(&head)) {
             self.needs_reset = true;
             self.bump_revision();
         }
-        if self.needs_reset {
+        let restart = self.needs_reset;
+        if restart {
             self.reset_solvers(&head);
+        } else if dynamic && interrupted {
+            self.locomotion.interrupt_gait();
         }
         self.last_head = Some(head);
-        let dt = if interrupted { 0.0 } else { dt as f32 };
+        let dt = if interrupted || (dynamic && restart) {
+            0.0
+        } else {
+            dt as f32
+        };
 
         // Kneeling or sitting on the floor, there is no chair: getting up
         // from the floor (head rising while still behind) is not sitting
@@ -475,15 +523,15 @@ impl BodyEstimator {
         let support = self.locomotion.support();
         let crouch_w = posture.weight(Posture::Crouching);
         self.torso.set_support(support);
+        self.torso.dynamic_gait = dynamic;
         let previous_low = self.low.pose();
         self.torso.set_low_pose(
             previous_low.kneel() * crouch_w,
             previous_low.floor_sit() * crouch_w,
         );
-        let torso = self
+        let mut torso = self
             .torso
             .update(&head, hands, &self.calibration, &posture, dt);
-        self.last_hips = Some((torso.pelvis.position, Vec3::from_yaw(torso.stance_yaw)));
         let low = self.update_low_pose(&torso, &posture, support.map(|s| s.feet), dt);
         // Getting up from the floor sit, a foot that was fully in it stands
         // where the stepping foot is: it may step while the pose fades.
@@ -494,6 +542,11 @@ impl BodyEstimator {
         }
         let held = (0..2).any(|i| low.legs[i].weight > 0.0 && !self.low_released[i]);
         self.locomotion.set_hold(held);
+        self.locomotion.prepare_gait(
+            self.gait_mode,
+            hands.map(|hand| hand.map(|h| h.position)),
+            self.calibrator.is_some(),
+        );
         let mut feet = self.locomotion.update(
             &torso,
             &posture,
@@ -502,6 +555,9 @@ impl BodyEstimator {
             dt,
         );
         let knee_targets = self.pose_low_legs(&torso, low, crouch_w, &mut feet, dt);
+        self.locomotion
+            .finish_gait(&mut torso, &feet, &self.calibration, dt);
+        self.last_hips = Some((torso.pelvis.position, Vec3::from_yaw(torso.stance_yaw)));
         let knees = self.solve_knees(&torso, &posture, &feet, knee_targets, dt);
         let elbows = self.solve_elbows(&torso, hands, dt);
         let solved = Solved {
@@ -1362,6 +1418,77 @@ mod tests {
         for (x, y) in a.trackers.iter().zip(&b.trackers) {
             assert!(x.pose.position.distance(y.pose.position) < 1e-6);
         }
+    }
+
+    #[test]
+    fn dynamic_strafe_keeps_up_without_sliding_or_resetting() {
+        for (set, height, sign) in [
+            (TrackerSet::Three, 1.2, -1.0),
+            (TrackerSet::Six, 1.7, 1.0),
+            (TrackerSet::Eight, 2.2, -1.0),
+        ] {
+            let mut e = BodyEstimator::new(BodyConfig {
+                user_height_m: Some(height),
+                trackers: set,
+                ..Default::default()
+            })
+            .unwrap();
+            e.set_gait_mode(GaitMode::Dynamic);
+            let revision = e.revision();
+            let mut prev: Option<[TrackerPose; 2]> = None;
+            for i in 0..900 {
+                let t = i as f64 * DT;
+                let x = (t as f32 - 1.0).clamp(0.0, 8.0) * 0.8 * sign;
+                let head = Transform::new(Vec3::new(x, height * 0.936, 0.0), Quat::IDENTITY);
+                let f = e.update(&BodyInput::head_only(t, head)).frame.unwrap();
+                let feet = [TrackerRole::LeftFoot, TrackerRole::RightFoot]
+                    .map(|role| *f.tracker(role).unwrap());
+                assert_eq!(f.revision, revision);
+                assert!(feet[0].planted || feet[1].planted);
+                assert!(feet[0].pose.position.x < feet[1].pose.position.x);
+                if let Some(last) = prev {
+                    for (a, b) in feet.iter().zip(last) {
+                        assert!(a.pose.position.distance(b.pose.position) < 0.05);
+                        if a.planted && b.planted {
+                            assert_eq!(a.pose, b.pose);
+                        }
+                    }
+                }
+                prev = Some(feet);
+            }
+            assert!(e.steps_taken() > 10);
+            assert!(e.gait_diagnostics().lag < 0.10 * height);
+        }
+    }
+
+    #[test]
+    fn dynamic_reset_and_head_loss_clear_motion_history() {
+        let mut e = est(TrackerSet::Six);
+        let t_pose = e.t_pose();
+        e.set_gait_mode(GaitMode::DynamicInPlace);
+        assert_eq!(e.t_pose(), t_pose);
+        let update = |i: usize, x: f32| {
+            BodyInput::head_only(
+                i as f64 * DT,
+                Transform::new(Vec3::new(x, 1.59, 0.0), Quat::IDENTITY),
+            )
+        };
+        for i in 0..90 {
+            e.update(&update(i, i as f32 * 0.01));
+        }
+        assert!(e.gait_diagnostics().speed > 0.5);
+        let rev = e.revision();
+        let f = e.update(&update(90, 4.0)).frame.unwrap();
+        assert!(f.revision > rev);
+        assert!(f.trackers.iter().all(|t| t.linear_velocity == Vec3::ZERO));
+        assert_eq!(e.gait_diagnostics().speed, 0.0);
+        e.update(&BodyInput {
+            head: None,
+            ..update(91, 4.0)
+        });
+        e.update(&update(92, 4.05));
+        assert_eq!(e.gait_diagnostics().speed, 0.0);
+        assert_eq!(e.gait_mode(), GaitMode::DynamicInPlace);
     }
 
     #[test]

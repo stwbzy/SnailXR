@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use snail_body::recording::RecordingEntry;
 use snail_body::{
-    BodyConfig, BodyEstimator, BodyFrame, BodyInput, Posture, TrackerRole, TrackerSet,
+    BodyConfig, BodyEstimator, BodyFrame, BodyInput, GaitMode, Posture, TrackerRole, TrackerSet,
 };
 
 /// Stability and behaviour metrics of one run.
@@ -62,6 +62,10 @@ pub fn run(inputs: Vec<BodyInput>, config: BodyConfig) -> Run {
 /// Runs a recording with its events (settings, calibration, floor, feet
 /// reset). `config` is in effect until the first settings event.
 pub fn run_entries(entries: Vec<RecordingEntry>, config: BodyConfig) -> Run {
+    run_entries_mode(entries, config, GaitMode::Original)
+}
+
+pub fn run_entries_mode(entries: Vec<RecordingEntry>, config: BodyConfig, mode: GaitMode) -> Run {
     let mut est = Some(BodyEstimator::new(config).expect("valid config"));
     let mut inputs = Vec::with_capacity(entries.len());
     let mut frames = Vec::with_capacity(entries.len());
@@ -79,6 +83,8 @@ pub fn run_entries(entries: Vec<RecordingEntry>, config: BodyConfig) -> Run {
             RecordingEntry::Sample(input) => input,
         };
         let frame = est.as_mut().and_then(|est| {
+            // A recording may disable tracking and later create a new solver.
+            est.set_gait_mode(mode);
             let steps_before = est.steps_taken();
             let started = Instant::now();
             let update = est.update(&input);

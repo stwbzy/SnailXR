@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use body_lab::analysis::{run_entries, to_csv_slice};
+use body_lab::analysis::{run_entries_mode, to_csv_slice};
 use body_lab::render::filmstrip_with_floor;
 use body_lab::scenarios::{find, SCENARIOS};
 use snail_body::recording::{format_sample, parse_entries, RecordingEntry, RecordingEvent, HEADER};
-use snail_body::{BodyConfig, BodyInput, SitMode, TrackerSet};
+use snail_body::{BodyConfig, BodyInput, GaitMode, SitMode, TrackerSet};
 
 const USAGE: &str = "\
 uso:
@@ -19,6 +19,7 @@ uso:
 Overrides para ajustar parámetros sobre grabaciones reales:
   --smoothing <0..100>     --step-length <50..150>
   --sit-mode <auto|sitting|standing>   --height <auto|120..220>
+  --gait <original|dynamic|dynamic-in-place>
 
 Una grabación del servidor (`body record` por stdin) trae sus eventos
 (ajustes, calibración, suelo, pies); los overrides sustituyen los ajustes grabados.
@@ -27,6 +28,7 @@ Con --out escribe <nombre>.csv y <nombre>.ppm (tira de imágenes: vista lateral
 arriba, cenital abajo; pies verdes = plantados, naranjas = en el aire).";
 
 struct Options {
+    gait: GaitMode,
     out: Option<PathBuf>,
     /// `None`: the default (8) for scenarios, the recorded set for replays.
     trackers: Option<TrackerSet>,
@@ -61,6 +63,7 @@ impl Options {
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut o = Options {
+        gait: GaitMode::Original,
         out: None,
         trackers: None,
         every_s: 0.5,
@@ -75,6 +78,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("falta el valor de {a}"));
         match a.as_str() {
+            "--gait" => o.gait = value()?.parse()?,
             "--out" => o.out = Some(PathBuf::from(value()?)),
             "--trackers" => {
                 let v = value()?;
@@ -178,7 +182,7 @@ fn process_entries(
         ..BodyConfig::default()
     };
     o.apply_config(&mut config);
-    let result = run_entries(entries, config);
+    let result = run_entries_mode(entries, config, o.gait);
     print!("{}", result.metrics.summary(name));
     if let Some(dir) = &o.out {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

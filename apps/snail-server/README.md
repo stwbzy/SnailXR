@@ -10,6 +10,14 @@ See the [root README](../../README.md) for quick-start instructions, [`WIRE_FORM
 cargo run --release -p snail-server -- serve
 ```
 
+For **Estimated** body tracking, set `SNAILXR_GAIT=dynamic` before launching
+the server to try step timing from head motion, arm swing and calibrated leg
+length. Use `dynamic-in-place` to also lift the feet during rhythmic stepping
+without translation. Both modes are experimental. Unset the variable or use
+`original` to restore the default. The selection lasts until server restart.
+Use your physical height and proportions for calibration. Avatar scaling
+remains in the game.
+
 `serve` is the product server with defaults tuned for Steam/Proton and the [**SnailXR Server**](../snailxr-hub/README.md) desktop app:
 
 - Listens on `0.0.0.0` TCP `39451` / UDP `39452` (`--bind`, `--control-port`, `--realtime-port`).

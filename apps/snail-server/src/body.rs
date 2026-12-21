@@ -31,8 +31,8 @@ use std::sync::{Mutex, TryLockError};
 use snail_body::recording::RecordingEvent;
 use snail_body::skeleton::BodyProportions;
 use snail_body::{
-    BodyConfig, BodyEstimator, BodyFrame, BodyInput, Calibration, CalibrationStatus, MetaSkeleton,
-    Posture, Quat, SupervisedTracker, TrackerPose, TrackerRole, Transform, Vec3,
+    BodyConfig, BodyEstimator, BodyFrame, BodyInput, Calibration, CalibrationStatus, GaitMode,
+    MetaSkeleton, Posture, Quat, SupervisedTracker, TrackerPose, TrackerRole, Transform, Vec3,
 };
 use snail_core::{PoseSample, ReferenceSpaceGeneration, SessionId};
 use snail_local_ipc::{
@@ -216,12 +216,15 @@ impl ControlInner {
 #[derive(Debug)]
 pub struct BodyControl {
     inner: Mutex<ControlInner>,
+    /// Fixed at server startup. Only the estimated source uses this setting.
+    gait: GaitMode,
 }
 
 impl BodyControl {
     /// `None` starts with body tracking off.
     pub fn new(config: Option<BodyConfig>) -> Self {
         Self {
+            gait: GaitMode::Original,
             inner: Mutex::new(ControlInner {
                 config,
                 meta: None,
@@ -237,6 +240,12 @@ impl BodyControl {
                 },
             }),
         }
+    }
+
+    /// Opt in before sharing this control with the tracking thread.
+    pub fn with_gait_mode(mut self, gait: GaitMode) -> Self {
+        self.gait = gait;
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ControlInner> {
@@ -985,6 +994,8 @@ impl BodyService {
             },
             (Some(config), None) => match BodyEstimator::new(config) {
                 Ok(mut est) => {
+                    est.set_gait_mode(self.control.gait);
+                    println!("BODY estimated gait = {}", self.control.gait.as_str());
                     if let Some(mut cal) = self.saved_calibration {
                         // A configured height wins over the calibrated one.
                         if let Some(height) = config.user_height_m {
@@ -1426,6 +1437,29 @@ pub(crate) mod tests {
         control.set_config(None);
         control.push_vrchat_event(VrchatEvent::CalibrationStarted);
         assert!(!sit(&mut service, 500..700));
+    }
+
+    #[test]
+    fn gait_selection_is_private_to_the_estimated_source_and_survives_off() {
+        let control = Arc::new(
+            BodyControl::new(Some(BodyConfig::default())).with_gait_mode(GaitMode::Dynamic),
+        );
+        let mut service = BodyService::new(Arc::clone(&control));
+        service.sync_control();
+        assert_eq!(
+            service.estimator.as_ref().unwrap().gait_mode(),
+            GaitMode::Dynamic
+        );
+        control.set_config(None);
+        service.sync_control();
+        assert!(service.estimator.is_none());
+        control.set_config(Some(BodyConfig::default()));
+        service.sync_control();
+        assert_eq!(
+            service.estimator.as_ref().unwrap().gait_mode(),
+            GaitMode::Dynamic
+        );
+        assert_eq!(BodyControl::new(None).gait, GaitMode::Original);
     }
 
     #[test]
