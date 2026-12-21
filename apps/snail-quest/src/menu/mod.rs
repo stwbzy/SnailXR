@@ -5809,43 +5809,42 @@ impl OverlayClient for MenuOverlay {
                     let target_hit =
                         geometry::add(aim.position, geometry::scale(dir, grab.distance));
                     let head = input.head.unwrap_or(RigidPose::IDENTITY);
-                    let orient_est = if grab.free_rotate {
-                        geometry::normalize_quat(geometry::mul_quat(
+                    let min_head_dist = vr_desktop_min_head_dist(self.vr_desktop_size[0]);
+                    self.vr_desktop_pose = if grab.free_rotate {
+                        let new_orient = geometry::normalize_quat(geometry::mul_quat(
                             aim.orientation,
                             grab.aim_to_screen_orient,
-                        ))
+                        ));
+                        let offset_world = geometry::rotate(new_orient, grab.local_offset);
+                        let mut new_pos = geometry::sub(target_hit, offset_world);
+                        let from_head = geometry::sub(new_pos, head.position);
+                        let head_dist = geometry::length(from_head);
+                        if head_dist < min_head_dist {
+                            let push_dir = geometry::normalize(from_head)
+                                .or_else(|| {
+                                    geometry::normalize(geometry::sub(
+                                        self.vr_desktop_pose.position,
+                                        head.position,
+                                    ))
+                                })
+                                .unwrap_or([0.0, 0.0, -1.0]);
+                            new_pos = geometry::add(
+                                head.position,
+                                geometry::scale(push_dir, min_head_dist),
+                            );
+                        }
+                        RigidPose {
+                            position: new_pos,
+                            orientation: new_orient,
+                        }
                     } else {
-                        geometry::screen_facing_head_with_roll(self.vr_desktop_pose.position, head)
-                            .unwrap_or(self.vr_desktop_pose.orientation)
-                    };
-                    let offset_world = geometry::rotate(orient_est, grab.local_offset);
-                    let mut new_pos = geometry::sub(target_hit, offset_world);
-                    // Prevent dragging the screen directly through the viewer's head.
-                    let from_head = geometry::sub(new_pos, head.position);
-                    let head_dist = geometry::length(from_head);
-                    let min_head_dist = vr_desktop_min_head_dist(self.vr_desktop_size[0]);
-                    if head_dist < min_head_dist {
-                        let push_dir = geometry::normalize(from_head)
-                            .or_else(|| {
-                                geometry::normalize(geometry::sub(
-                                    self.vr_desktop_pose.position,
-                                    head.position,
-                                ))
-                            })
-                            .unwrap_or([0.0, 0.0, -1.0]);
-                        new_pos = geometry::add(
-                            head.position,
-                            geometry::scale(push_dir, min_head_dist),
-                        );
-                    }
-                    let new_orient = if grab.free_rotate {
-                        orient_est
-                    } else {
-                        geometry::screen_facing_head_with_roll(new_pos, head).unwrap_or(orient_est)
-                    };
-                    self.vr_desktop_pose = RigidPose {
-                        position: new_pos,
-                        orientation: new_orient,
+                        geometry::solve_head_facing_grab(
+                            target_hit,
+                            head,
+                            grab.local_offset,
+                            min_head_dist,
+                            geometry::sub(self.vr_desktop_pose.position, head.position),
+                        )
                     };
                     self.vr_desktop_grab = Some(grab);
                     self.publish_vr_desktop(false);

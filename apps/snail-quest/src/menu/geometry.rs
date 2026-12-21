@@ -612,6 +612,102 @@ pub(crate) fn screen_facing_head_with_roll(screen_pos: Vec3, head: RigidPose) ->
     Some(from_axes(x, y, z))
 }
 
+/// Minimal unit quaternion rotating unit vector `from` to unit vector `to`.
+fn rotation_between(from: Vec3, to: Vec3) -> Quat {
+    let d = dot(from, to).clamp(-1.0, 1.0);
+    if d <= -1.0 + 1e-6 {
+        let orth = if from[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let axis = normalize(cross(from, orth)).unwrap_or([0.0, 1.0, 0.0]);
+        return [axis[0], axis[1], axis[2], 0.0];
+    }
+    let c = cross(from, to);
+    normalize_quat([c[0], c[1], c[2], 1.0 + d])
+}
+
+/// Solves the pose of a head-facing screen grabbed at `local_offset` (in screen-local
+/// metres) when the grabbed point is dragged to `target_hit`, keeping the screen centre
+/// at least `min_head_dist` metres from `head.position`.
+///
+/// Computed directly from `(target_hit, head, local_offset, min_head_dist)` without
+/// feeding the previous frame's pose back into the orientation estimate, so large
+/// offsets (e.g. wide screens or keyboard grabs), close pulls, and overhead drags
+/// cannot enter a frame-to-frame feedback oscillation.
+pub(crate) fn solve_head_facing_grab(
+    target_hit: Vec3,
+    head: RigidPose,
+    local_offset: Vec3,
+    min_head_dist: f32,
+    fallback_dir: Vec3,
+) -> RigidPose {
+    let from_head = sub(target_hit, head.position);
+    let r_h = length(from_head);
+    let h_hat = if r_h > 1e-4 {
+        scale(from_head, 1.0 / r_h)
+    } else {
+        normalize(fallback_dir).unwrap_or([0.0, 0.0, -1.0])
+    };
+
+    // In screen-local coordinates (head at `[0, 0, +d]`, grabbed point at `local_offset`),
+    // the vector from head to grabbed point is `u = [lx, ly, lz - d]`, so
+    // `lx^2 + ly^2 + (d - lz)^2 = r_h^2`.
+    // Keep `d - lz >= 0.15` so the grabbed point always lies strictly in front of the head.
+    let min_d = min_head_dist.max(local_offset[2] + 0.15);
+    let perp_sq = local_offset[0] * local_offset[0] + local_offset[1] * local_offset[1];
+    let depth = (r_h * r_h - perp_sq).max(0.0).sqrt();
+    let d = (local_offset[2] + depth).max(min_d);
+
+    let u = [local_offset[0], local_offset[1], local_offset[2] - d];
+    let u_hat = normalize(u).unwrap_or([0.0, 0.0, -1.0]);
+
+    // Initial estimate: place the screen centre along `R_H * [-u_x, -u_y, u_z]`, which is
+    // exact for pure horizontal or vertical offsets and within a few degrees (spherical
+    // excess) for diagonal corners.
+    let r_h_orient = screen_facing_head_with_roll(add(head.position, h_hat), head)
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let mut center_dir =
+        normalize(rotate(r_h_orient, [-u_hat[0], -u_hat[1], u_hat[2]])).unwrap_or(h_hat);
+
+    // Refine statelessly (up to 6 steps) to remove diagonal spherical-excess error,
+    // accepting a step only if it strictly reduces the chord distance between
+    // `R(center_dir) * u_hat` and `h_hat`.
+    let mut best_orient =
+        screen_facing_head_with_roll(add(head.position, scale(center_dir, d)), head)
+            .unwrap_or(r_h_orient);
+    let mut best_err = length(sub(rotate(best_orient, u_hat), h_hat));
+    for _ in 0..6 {
+        if best_err <= 1e-5 {
+            break;
+        }
+        let actual_h = rotate(best_orient, u_hat);
+        let corr = rotation_between(actual_h, h_hat);
+        let Some(cand_dir) = normalize(rotate(corr, center_dir)) else {
+            break;
+        };
+        let Some(cand_orient) =
+            screen_facing_head_with_roll(add(head.position, scale(cand_dir, d)), head)
+        else {
+            break;
+        };
+        let cand_err = length(sub(rotate(cand_orient, u_hat), h_hat));
+        if cand_err < best_err - 1e-6 {
+            center_dir = cand_dir;
+            best_orient = cand_orient;
+            best_err = cand_err;
+        } else {
+            break;
+        }
+    }
+
+    RigidPose {
+        position: add(head.position, scale(center_dir, d)),
+        orientation: best_orient,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +1210,75 @@ mod tests {
 
         let opposite = [0.0, 0.0, 1.0];
         assert!((angle_between(forward, opposite) - core::f32::consts::PI).abs() < 1e-5);
+    }
+
+    #[test]
+    fn solve_head_facing_grab_preserves_grabbed_point_without_jump() {
+        let head = head_looking(0.0, [0.0, 1.6, 0.0]);
+        let initial_pos = [0.0, 1.6, -1.8];
+        let initial_orient = screen_facing_head_with_roll(initial_pos, head).unwrap();
+        // Horizontal, vertical (keyboard with +Z offset), and diagonal corner grabs.
+        for local_offset in [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.0, 0.25],
+            [0.0, -0.9, 0.35],
+            [1.0, 0.55, 0.2],
+            [-0.95, -0.75, 0.3],
+        ] {
+            let grab_point = add(initial_pos, rotate(initial_orient, local_offset));
+            let solved =
+                solve_head_facing_grab(grab_point, head, local_offset, 0.35, [0.0, 0.0, -1.0]);
+            let solved_point = add(solved.position, rotate(solved.orientation, local_offset));
+            let err = length(sub(solved_point, grab_point));
+            assert!(
+                err < 1e-3,
+                "grab point drifted by {err} m for offset {local_offset:?}"
+            );
+            let pos_err = length(sub(solved.position, initial_pos));
+            assert!(
+                pos_err < 1e-3,
+                "screen jumped by {pos_err} m on grab start for offset {local_offset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn solve_head_facing_grab_never_oscillates_when_pulled_close_or_overhead() {
+        let head = head_looking(0.0, [0.0, 1.6, 0.0]);
+        let cases = [
+            // Large screen grabbed by keyboard and pulled close (previously ping-ponged
+            // between straight ahead and overhead every frame).
+            ([0.0, 0.9, -0.8], [0.0, -0.95, 0.35], 1.625),
+            // Large screen grabbed at outer edge and dragged overhead / behind head.
+            ([0.2, 2.5, 0.3], [1.2, -0.5, 0.3], 1.875),
+            // Target pulled inside the head itself.
+            ([0.0, 1.6, -0.05], [1.0, -0.6, 0.25], 1.5),
+        ];
+        for (target_hit, local_offset, min_head_dist) in cases {
+            let first = solve_head_facing_grab(
+                target_hit,
+                head,
+                local_offset,
+                min_head_dist,
+                [0.0, 0.0, -1.0],
+            );
+            assert!(
+                length(sub(first.position, head.position)) >= min_head_dist - 1e-4,
+                "screen violated min_head_dist"
+            );
+            for _ in 0..30 {
+                let next = solve_head_facing_grab(
+                    target_hit,
+                    head,
+                    local_offset,
+                    min_head_dist,
+                    sub(first.position, head.position),
+                );
+                assert!(
+                    same_pose(first, next),
+                    "pose must stay identical across frames: {first:?} vs {next:?}"
+                );
+            }
+        }
     }
 }
