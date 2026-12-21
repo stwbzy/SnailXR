@@ -36,13 +36,16 @@ mod scene;
 pub mod spectator;
 #[allow(unsafe_code)]
 pub mod vaapi_encoder;
+#[allow(unsafe_code)]
+pub mod vk_video_encoder;
 
 pub use dmabuf::{
-    import_dmabuf_image, supports_zero_copy_codec, supports_zero_copy_codec_with_format,
-    CompositedEncodeTimings, CompositorRenderParams, DesktopCompose, DesktopCursor,
-    DynamicSbsNv12Pipeline, EncodeBackendKind, ExportedDmaBufRgba, ExternalDmaBufPlaneDesc,
-    ImportedDmaBufImage, NvencNv12Target, OverlayRenderQuad, VaapiNv12Target, ZeroCopyVaapiSession,
-    ZeroCopyVideoSession,
+    configured_encoder_preference, import_dmabuf_image, parse_encoder_preference,
+    supports_zero_copy_codec, supports_zero_copy_codec_with_format, CompositedEncodeTimings,
+    CompositorRenderParams, DesktopCompose, DesktopCursor, DynamicSbsNv12Pipeline,
+    EncodeBackendKind, EncoderPreference, ExportedDmaBufRgba, ExternalDmaBufPlaneDesc,
+    ImportedDmaBufImage, NvencNv12Target, OverlayRenderQuad, VaapiNv12Target, VkVideoNv12Target,
+    ZeroCopyVaapiSession, ZeroCopyVideoSession,
 };
 pub use nvenc_encoder::{
     normalize_nvenc_av1_au, supports_any_nvenc_codec, supports_any_nvenc_codec_with_format,
@@ -56,6 +59,7 @@ pub use vaapi_encoder::{
     supports_vaapi_codec, supports_vaapi_codec_with_format, PixelFormat, VaapiCodec,
     VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning,
 };
+pub use vk_video_encoder::{supports_vk_video_codec_with_format, VkVideoEncoder};
 
 mod staging;
 

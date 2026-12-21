@@ -22,6 +22,36 @@ pub struct ExternalDmaBufPlaneDesc {
 pub enum EncodeBackendKind {
     Vaapi,
     Nvenc,
+    /// Opt-in pure-Rust Vulkan Video (`VK_KHR_video_encode_*`) backend (RFC-0012).
+    VkVideo,
+}
+
+/// Explicit encoder backend selection parsed from `SNAILXR_ENCODER`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncoderPreference {
+    Auto,
+    Vaapi,
+    Nvenc,
+    VkVideo,
+}
+
+/// Parses `SNAILXR_ENCODER` (`auto`, `vaapi`, `nvenc`, `vkvideo`/`vulkan`).
+pub fn parse_encoder_preference(raw: Option<&str>) -> EncoderPreference {
+    let Some(val) = raw else {
+        return EncoderPreference::Auto;
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "vkvideo" | "vulkan" | "vulkan-video" | "vk_video" => EncoderPreference::VkVideo,
+        "vaapi" | "va" => EncoderPreference::Vaapi,
+        "nvenc" | "cuda" => EncoderPreference::Nvenc,
+        _ => EncoderPreference::Auto,
+    }
+}
+
+/// Reads the process `SNAILXR_ENCODER` override (defaults to [`EncoderPreference::Auto`]).
+pub fn configured_encoder_preference() -> EncoderPreference {
+    let raw = std::env::var("SNAILXR_ENCODER").ok();
+    parse_encoder_preference(raw.as_deref())
 }
 
 /// Measured per-stage timing breakdown for one zero-copy composited encode.
@@ -122,4 +152,39 @@ pub(super) fn nv12_plane_padding_copies(
         }
     }
     copies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_preference_parses_env_values() {
+        assert_eq!(parse_encoder_preference(None), EncoderPreference::Auto);
+        assert_eq!(parse_encoder_preference(Some("")), EncoderPreference::Auto);
+        assert_eq!(
+            parse_encoder_preference(Some("auto")),
+            EncoderPreference::Auto
+        );
+        assert_eq!(
+            parse_encoder_preference(Some("vkvideo")),
+            EncoderPreference::VkVideo
+        );
+        assert_eq!(
+            parse_encoder_preference(Some(" VKVIDEO ")),
+            EncoderPreference::VkVideo
+        );
+        assert_eq!(
+            parse_encoder_preference(Some("vulkan")),
+            EncoderPreference::VkVideo
+        );
+        assert_eq!(
+            parse_encoder_preference(Some("vaapi")),
+            EncoderPreference::Vaapi
+        );
+        assert_eq!(
+            parse_encoder_preference(Some("nvenc")),
+            EncoderPreference::Nvenc
+        );
+    }
 }
