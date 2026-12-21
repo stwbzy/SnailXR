@@ -3217,13 +3217,14 @@ impl MenuOverlay {
         hand: usize,
         pixel: Option<[f32; 2]>,
         trigger: bool,
+        dt: f32,
         output: &mut OverlayFrameOutput,
     ) -> bool {
         if pixel.is_some() {
             // The laser on the keyboard counts as using it: no idle close.
             self.keyboard_presence.note_activity();
         }
-        let result = self.keyboard.update(hand, pixel, trigger);
+        let result = self.keyboard.update_with_dwell(hand, pixel, trigger, dt);
         if let Some(desktop) = &self.desktop {
             // Before any key, so the PC reads it with the layout on the keycaps.
             desktop.select_keyboard_layout(self.keyboard.keyboard_layout().host());
@@ -4336,7 +4337,7 @@ impl MenuOverlay {
                         }
                         if !hide_triggered {
                             hide_triggered =
-                                self.step_keyboard(hand, Some(pixel), trigger_now, output);
+                                self.step_keyboard(hand, Some(pixel), trigger_now, dt, output);
                         }
                     } else if !hide_triggered {
                         let tracked_trigger = if input.focused && input.aim[hand].is_some() {
@@ -4344,7 +4345,7 @@ impl MenuOverlay {
                         } else {
                             false
                         };
-                        self.step_keyboard(hand, None, tracked_trigger, output);
+                        self.step_keyboard(hand, None, tracked_trigger, dt, output);
                     }
                 }
                 if !hide_triggered {

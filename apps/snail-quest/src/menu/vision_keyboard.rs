@@ -7,7 +7,7 @@
 
 use snail_ui::vision::{self, KeyVisual};
 use snail_ui::{
-    draw_icon, Align, Canvas, Color, Fonts, Icon, Point, Rect, TextId, TextStyle, Weight,
+    draw_icon, Align, Canvas, Color, Fonts, Icon, Language, Point, Rect, TextId, TextStyle, Weight,
 };
 
 use super::keyboard::{
@@ -76,7 +76,8 @@ pub(crate) fn paint_top_button(
         (action, state.mode),
         (KeyboardTopAction::ModePc, KeyboardMode::Pc)
             | (KeyboardTopAction::ModeVrc, KeyboardMode::VrcChat)
-    ) || (action == KeyboardTopAction::ToggleCompact && state.full_layout);
+    ) || (action == KeyboardTopAction::ToggleCompact && state.full_layout)
+        || (action == KeyboardTopAction::ToggleDwell && state.dwell);
     let hovered = state.hovered_top.contains(&Some(action));
     let fg = match action {
         KeyboardTopAction::ModePc | KeyboardTopAction::ModeVrc => {
@@ -97,7 +98,9 @@ pub(crate) fn paint_top_button(
                 vision::INK_1
             }
         }
-        KeyboardTopAction::ToggleCompact => vision::pill(canvas, rect, active, hovered),
+        KeyboardTopAction::ToggleCompact | KeyboardTopAction::ToggleDwell => {
+            vision::pill(canvas, rect, active, hovered)
+        }
         KeyboardTopAction::ChatSend => {
             if !state.chat_buffer.is_empty() {
                 vision::accent_pill(canvas, rect, vision::BLUE, hovered)
@@ -124,11 +127,51 @@ pub(crate) fn paint_top_button(
         .text(state.language),
         KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
         KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
+        KeyboardTopAction::ToggleDwell => {
+            paint_pencil(canvas, rect, fg);
+            return;
+        }
         KeyboardTopAction::Hide => unreachable!(),
     };
     let style = TextStyle::new(16.5, Weight::Bold, fg);
     let fit = fonts.ellipsize(style, text, rect.w - 16.0);
     fonts.draw_in(canvas, style, rect, Align::Center, &fit);
+}
+
+/// Small diagonal pencil icon (tip down-left) centered in `rect`.
+pub(crate) fn paint_pencil(canvas: &mut Canvas, rect: Rect, ink: Color) {
+    use snail_ui::Point;
+    let c = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    // Axis from tip (down-left) to eraser (up-right), unit length.
+    let (ax, ay) = (0.7071_f32, -0.7071_f32);
+    let (nx, ny) = (0.7071_f32, 0.7071_f32);
+    let at = |along: f32, across: f32| {
+        Point::new(
+            c.x + ax * along + nx * across,
+            c.y + ay * along + ny * across,
+        )
+    };
+    let half = 3.2;
+    // Body, tip cone and eraser band.
+    canvas.fill_polygon(
+        &[
+            at(-6.0, -half),
+            at(9.0, -half),
+            at(9.0, half),
+            at(-6.0, half),
+        ],
+        ink,
+    );
+    canvas.fill_polygon(&[at(-6.0, -half), at(-6.0, half), at(-12.0, 0.0)], ink);
+    canvas.fill_polygon(
+        &[
+            at(9.5, -half),
+            at(13.0, -half),
+            at(13.0, half),
+            at(9.5, half),
+        ],
+        ink.with_alpha(150),
+    );
 }
 
 pub(crate) fn paint_key(
@@ -325,7 +368,7 @@ pub(crate) fn paint_keyboard(
     }
 
     if state.mode == KeyboardMode::VrcChat {
-        let box_rect = Rect::new(342.0, 28.0, 568.0, 44.0);
+        let box_rect = Rect::new(392.0, 28.0, 518.0, 44.0);
         canvas.fill_rounded_rect(box_rect, box_rect.h * 0.5, vision::PILL_TRACK);
         canvas.stroke_rounded_rect(
             box_rect,

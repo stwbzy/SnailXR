@@ -50,6 +50,8 @@ pub(crate) enum KeyboardTopAction {
     ModeVrc,
     ToggleLayout,
     ToggleCompact,
+    /// Pencil button: type by dwelling the laser on a key.
+    ToggleDwell,
     ChatClear,
     ChatSend,
     Hide,
@@ -183,6 +185,8 @@ pub(crate) struct KeyboardVisualState {
     pub language: Language,
     pub chat_buffer: String,
     pub hovered_top: [Option<KeyboardTopAction>; 2],
+    /// Dwell typing ("point to type") is on.
+    pub dwell: bool,
 }
 
 /// Visual state of the centered bottom keyboard orb/pill passed to the background painter.
@@ -568,7 +572,36 @@ struct HandKeys {
     held: Option<(usize, u16)>,
     /// Trigger state from previous frame for rising/falling edge detection.
     prev_trigger: bool,
+    dwell: DwellState,
 }
+
+/// What the laser rests on for dwell typing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DwellTarget {
+    Key(usize),
+    Top(KeyboardTopAction),
+}
+
+/// Per-hand dwell timer: the laser resting on one target fires it once.
+#[derive(Clone, Copy, Debug, Default)]
+struct DwellState {
+    target: Option<DwellTarget>,
+    anchor: [f32; 2],
+    elapsed: f32,
+    fired: bool,
+    /// Seconds until the synthetic key-up of a dwell press.
+    release_in: Option<f32>,
+}
+
+/// Seconds the laser must rest on a letter, digit or symbol to type it.
+pub(crate) const DWELL_DELAY_S: f32 = 0.18;
+/// Longer rest for keys that are costly to hit by accident: Enter, Backspace
+/// held-off modifiers, Hide and every top-bar button.
+pub(crate) const DWELL_CAREFUL_DELAY_S: f32 = 0.5;
+/// How far (keyboard pixels) the laser may drift while still counting as rest.
+const DWELL_REST_RADIUS: f32 = 14.0;
+/// How long a dwell press stays down before its synthetic release.
+const DWELL_PRESS_S: f32 = 0.035;
 
 pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopAction)> {
     let close_rect = snail_ui::vision::window_chrome_geometry(CHROME_CX, CHROME_Y, false)
@@ -582,6 +615,10 @@ pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopActio
         (
             Rect::new(184.0, 30.0, 142.0, 40.0),
             KeyboardTopAction::ModeVrc,
+        ),
+        (
+            Rect::new(338.0, 30.0, 44.0, 40.0),
+            KeyboardTopAction::ToggleDwell,
         ),
         (
             Rect::new(1144.0, 29.0, 88.0, 42.0),
@@ -830,6 +867,7 @@ pub(crate) struct KeyboardState {
     /// Accent typed in VRC Chat mode, waiting for its letter.
     chat_dead: Option<&'static str>,
     typing_notified: bool,
+    dwell_enabled: bool,
 }
 
 impl Default for KeyboardState {
@@ -855,6 +893,16 @@ impl KeyboardState {
             chat_buffer: String::new(),
             chat_dead: None,
             typing_notified: false,
+            dwell_enabled: false,
+        }
+    }
+
+    pub(crate) fn set_dwell_enabled(&mut self, enabled: bool) {
+        self.dwell_enabled = enabled;
+        if !enabled {
+            for hand in &mut self.hands {
+                hand.dwell = DwellState::default();
+            }
         }
     }
 
@@ -904,6 +952,7 @@ impl KeyboardState {
             language: self.ui_language,
             chat_buffer: self.chat_buffer.clone(),
             hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
+            dwell: self.dwell_enabled,
         }
     }
 
@@ -973,6 +1022,108 @@ impl KeyboardState {
         pixel: Option<[f32; 2]>,
         trigger: bool,
     ) -> KeyboardFrameOutput {
+        self.step(hand, pixel, trigger, false, false)
+    }
+
+    /// Like [`Self::update`], but with dwell typing: while the pencil toggle is
+    /// on, a laser resting on a key presses it without the trigger. The trigger
+    /// still presses instantly.
+    pub(crate) fn update_with_dwell(
+        &mut self,
+        hand: usize,
+        pixel: Option<[f32; 2]>,
+        trigger: bool,
+        dt: f32,
+    ) -> KeyboardFrameOutput {
+        if hand >= self.hands.len() {
+            return KeyboardFrameOutput {
+                hand,
+                ..KeyboardFrameOutput::default()
+            };
+        }
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let mut release = false;
+        if let Some(left) = self.hands[hand].dwell.release_in {
+            if left - dt <= 0.0 {
+                self.hands[hand].dwell.release_in = None;
+                release = true;
+            } else {
+                self.hands[hand].dwell.release_in = Some(left - dt);
+            }
+        }
+        let (Some(p), true) = (pixel, self.dwell_enabled) else {
+            self.hands[hand].dwell.target = None;
+            self.hands[hand].dwell.elapsed = 0.0;
+            self.hands[hand].dwell.fired = false;
+            return self.step(hand, pixel, trigger, false, release && !trigger);
+        };
+        let target = top_bar_hit_test(p, self.mode)
+            .map(DwellTarget::Top)
+            .or_else(|| self.hit_test_hover(p).map(DwellTarget::Key));
+        let mut fire = false;
+        if trigger {
+            // The trigger is pressing: never also fire by dwell on this target.
+            let d = &mut self.hands[hand].dwell;
+            d.target = target;
+            d.anchor = p;
+            d.elapsed = 0.0;
+            d.fired = true;
+        } else {
+            let careful = match target {
+                Some(DwellTarget::Top(_)) => true,
+                Some(DwellTarget::Key(idx)) => match self.layout[idx].kind {
+                    KeyKind::Hide | KeyKind::StickyModifier { .. } | KeyKind::CapsLock => true,
+                    KeyKind::Normal(code) => code == KEY_ENTER,
+                },
+                None => false,
+            };
+            let needed = if careful {
+                DWELL_CAREFUL_DELAY_S
+            } else {
+                DWELL_DELAY_S
+            };
+            let d = &mut self.hands[hand].dwell;
+            let moved = (p[0] - d.anchor[0]).hypot(p[1] - d.anchor[1]) > DWELL_REST_RADIUS;
+            if d.target != target || moved {
+                d.target = target;
+                d.anchor = p;
+                d.elapsed = 0.0;
+                d.fired = false;
+            } else if target.is_some() && !d.fired {
+                d.elapsed += dt;
+                if d.elapsed >= needed {
+                    d.fired = true;
+                    fire = true;
+                }
+            }
+        }
+        let mut out = self.step(hand, pixel, trigger, false, release && !trigger);
+        if fire {
+            let second = self.step(hand, pixel, false, true, false);
+            self.hands[hand].dwell.release_in = Some(DWELL_PRESS_S);
+            out.events.extend(second.events);
+            out.hide_requested |= second.hide_requested;
+            out.key_pressed_haptic |= second.key_pressed_haptic;
+            out.key_hovered_haptic |= second.key_hovered_haptic;
+            out.top_action = out.top_action.or(second.top_action);
+            out.chatbox_send = out.chatbox_send.or(second.chatbox_send);
+            out.chatbox_typing = second.chatbox_typing.or(out.chatbox_typing);
+        }
+        out
+    }
+
+    fn step(
+        &mut self,
+        hand: usize,
+        pixel: Option<[f32; 2]>,
+        trigger: bool,
+        force_rising: bool,
+        force_falling: bool,
+    ) -> KeyboardFrameOutput {
         let mut out = KeyboardFrameOutput {
             hand,
             ..KeyboardFrameOutput::default()
@@ -989,9 +1140,11 @@ impl KeyboardState {
         out.key_hovered_haptic = (hovered.is_some() && hovered != prev_hovered)
             || (hovered_top.is_some() && hovered_top != prev_hovered_top);
 
-        let rising = trigger && !self.hands[hand].prev_trigger;
-        let falling = !trigger && self.hands[hand].prev_trigger;
-        self.hands[hand].prev_trigger = trigger;
+        let rising = force_rising || (trigger && !self.hands[hand].prev_trigger);
+        let falling = force_falling || (!trigger && self.hands[hand].prev_trigger);
+        if !force_rising && !force_falling {
+            self.hands[hand].prev_trigger = trigger;
+        }
 
         if pixel.is_none() {
             self.release_held_for_hand(hand, &mut out.events);
@@ -1023,6 +1176,10 @@ impl KeyboardState {
                             self.mods_in_use = 0;
                             self.mode = KeyboardMode::VrcChat;
                         }
+                    }
+                    KeyboardTopAction::ToggleDwell => {
+                        let on = !self.dwell_enabled;
+                        self.set_dwell_enabled(on);
                     }
                     KeyboardTopAction::ToggleLayout => {
                         self.chat_dead = None;
@@ -1230,6 +1387,7 @@ impl KeyboardState {
         self.release_held_for_hand(hand, &mut events);
         self.hands[hand].hovered = None;
         self.hands[hand].prev_trigger = false;
+        self.hands[hand].dwell = DwellState::default();
         events
     }
 
@@ -1246,6 +1404,7 @@ impl KeyboardState {
             self.hands[hand].hovered = None;
             self.hands[hand].hovered_top = None;
             self.hands[hand].prev_trigger = false;
+            self.hands[hand].dwell = DwellState::default();
         }
         self.chat_dead = None;
         self.held_count.clear();
@@ -1307,6 +1466,7 @@ struct KeyboardBaseCacheKey {
     glass_blur: bool,
     language: Language,
     chat_buffer: String,
+    dwell: bool,
 }
 
 impl From<&KeyboardVisualState> for KeyboardBaseCacheKey {
@@ -1320,6 +1480,7 @@ impl From<&KeyboardVisualState> for KeyboardBaseCacheKey {
             glass_blur: s.glass_blur,
             language: s.language,
             chat_buffer: s.chat_buffer.clone(),
+            dwell: s.dwell,
         }
     }
 }
@@ -1582,8 +1743,17 @@ impl KeyboardPainter {
                         self.theme.text_dim
                     }
                 }
+                KeyboardTopAction::ToggleDwell if state.dwell => {
+                    paint_liquid(&mut self.canvas, &self.theme, rect, pill_r);
+                    if hovered {
+                        self.canvas
+                            .fill_rounded_rect(rect, pill_r, Color::WHITE.with_alpha(28));
+                    }
+                    self.theme.liquid_ink
+                }
                 KeyboardTopAction::ToggleLayout
                 | KeyboardTopAction::ToggleCompact
+                | KeyboardTopAction::ToggleDwell
                 | KeyboardTopAction::ChatClear
                 | KeyboardTopAction::Hide => {
                     paint_pool(&mut self.canvas, &self.theme, rect, 16.0);
@@ -1631,10 +1801,13 @@ impl KeyboardPainter {
                     KeyboardLayout::Latam => "LATAM",
                 },
                 KeyboardTopAction::ToggleCompact => "F1-F12",
-                KeyboardTopAction::Hide => "",
+                KeyboardTopAction::Hide | KeyboardTopAction::ToggleDwell => "",
                 KeyboardTopAction::ChatClear => TextId::ChatboxClear.text(state.language),
                 KeyboardTopAction::ChatSend => TextId::ChatboxSend.text(state.language),
             };
+            if action == KeyboardTopAction::ToggleDwell {
+                super::vision_keyboard::paint_pencil(&mut self.canvas, rect, fg);
+            }
             self.fonts.draw_in(
                 &mut self.canvas,
                 TextStyle::new(18.0, Weight::Bold, fg),
@@ -2473,5 +2646,151 @@ mod tests {
             !exit.key_hovered_haptic,
             "leaving keyboard must not fire hover haptic"
         );
+    }
+
+    fn dwell_kb() -> KeyboardState {
+        let mut kb = KeyboardState::new();
+        kb.set_dwell_enabled(true);
+        kb
+    }
+
+    fn dwell_for(kb: &mut KeyboardState, hand: usize, pt: [f32; 2], secs: f32) -> Vec<(u16, bool)> {
+        let mut events = Vec::new();
+        let steps = (secs / 0.01).round() as usize;
+        for _ in 0..steps {
+            events.extend(kb.update_with_dwell(hand, Some(pt), false, 0.01).events);
+        }
+        events
+    }
+
+    #[test]
+    fn dwell_types_a_letter_once_after_the_delay_and_releases_it() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        assert!(dwell_for(&mut kb, 1, a, 0.15).is_empty(), "too early");
+        let ev = dwell_for(&mut kb, 1, a, 0.2);
+        assert_eq!(ev, vec![(KEY_A, true), (KEY_A, false)]);
+        // Resting longer does not repeat.
+        assert!(dwell_for(&mut kb, 1, a, 1.0).is_empty());
+    }
+
+    #[test]
+    fn dwell_off_by_default_and_never_types_without_the_toggle() {
+        let mut kb = KeyboardState::new();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        assert!(dwell_for(&mut kb, 1, a, 1.0).is_empty());
+        assert!(!kb.visual_state().dwell);
+    }
+
+    #[test]
+    fn dwell_restarts_on_another_key_and_ignores_sweeps() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let s = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_S)));
+        assert!(dwell_for(&mut kb, 1, a, 0.15).is_empty());
+        assert!(dwell_for(&mut kb, 1, s, 0.15).is_empty(), "timer restarted");
+        let ev = dwell_for(&mut kb, 1, s, 0.1);
+        assert_eq!(ev, vec![(KEY_S, true), (KEY_S, false)]);
+    }
+
+    #[test]
+    fn dwell_needs_a_longer_rest_for_enter_and_modifiers() {
+        let mut kb = dwell_kb();
+        let enter = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_ENTER)));
+        assert!(dwell_for(&mut kb, 1, enter, 0.3).is_empty());
+        let ev = dwell_for(&mut kb, 1, enter, 0.3);
+        assert_eq!(ev, vec![(KEY_ENTER, true), (KEY_ENTER, false)]);
+    }
+
+    #[test]
+    fn dwell_shift_latches_then_the_next_letter_spends_it() {
+        let mut kb = dwell_kb();
+        let shift = key_center(&kb, |k| {
+            matches!(
+                k.kind,
+                KeyKind::StickyModifier {
+                    code: KEY_LEFTSHIFT,
+                    ..
+                }
+            )
+        });
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let ev = dwell_for(&mut kb, 1, shift, 0.6);
+        assert_eq!(ev, vec![(KEY_LEFTSHIFT, true)]);
+        let ev = dwell_for(&mut kb, 1, a, 0.25);
+        assert_eq!(
+            ev,
+            vec![(KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]
+        );
+    }
+
+    #[test]
+    fn dwell_leaving_the_keyboard_cancels_and_trigger_still_types_instantly() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        assert!(dwell_for(&mut kb, 1, a, 0.1).is_empty());
+        kb.update_with_dwell(1, None, false, 0.01);
+        assert!(dwell_for(&mut kb, 1, a, 0.1).is_empty(), "timer was reset");
+        let down = kb.update_with_dwell(1, Some(a), true, 0.01);
+        assert_eq!(down.events, vec![(KEY_A, true)]);
+        // The held trigger never double-fires by dwell.
+        for _ in 0..50 {
+            assert!(kb
+                .update_with_dwell(1, Some(a), true, 0.01)
+                .events
+                .is_empty());
+        }
+        let up = kb.update_with_dwell(1, Some(a), false, 0.01);
+        assert_eq!(up.events, vec![(KEY_A, false)]);
+    }
+
+    #[test]
+    fn dwell_two_hands_type_independently() {
+        let mut kb = dwell_kb();
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let l = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_L)));
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            events.extend(kb.update_with_dwell(0, Some(a), false, 0.01).events);
+            events.extend(kb.update_with_dwell(1, Some(l), false, 0.01).events);
+        }
+        assert!(events.contains(&(KEY_A, true)) && events.contains(&(KEY_L, true)));
+        assert!(events.contains(&(KEY_A, false)) && events.contains(&(KEY_L, false)));
+    }
+
+    #[test]
+    fn pencil_button_toggles_dwell_and_sits_next_to_vrc_chat() {
+        let mut kb = KeyboardState::new();
+        let buttons = top_bar_buttons(KeyboardMode::Pc);
+        let vrc = buttons
+            .iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ModeVrc)
+            .unwrap()
+            .0;
+        let pencil = buttons
+            .iter()
+            .find(|(_, a)| *a == KeyboardTopAction::ToggleDwell)
+            .unwrap()
+            .0;
+        assert!(pencil.x >= vrc.right() && pencil.x - vrc.right() < 24.0);
+        let pt = [pencil.x + pencil.w * 0.5, pencil.y + pencil.h * 0.5];
+        kb.update(1, Some(pt), true);
+        kb.update(1, Some(pt), false);
+        assert!(kb.visual_state().dwell);
+        kb.update(1, Some(pt), true);
+        assert!(!kb.visual_state().dwell);
+    }
+
+    #[test]
+    fn pencil_button_changes_the_painted_keyboard() {
+        for appearance in Appearance::ALL {
+            let mut painter = KeyboardPainter::new(appearance).expect("fonts");
+            let off = snail_ui::canvas_hash(painter.paint(KeyboardVisualState::default()));
+            let on = snail_ui::canvas_hash(painter.paint(KeyboardVisualState {
+                dwell: true,
+                ..KeyboardVisualState::default()
+            }));
+            assert_ne!(off, on);
+        }
     }
 }
