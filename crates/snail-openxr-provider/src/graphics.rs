@@ -88,6 +88,41 @@ pub(crate) struct VirtualSwapchainImage {
     pub image_id: u64,
 }
 
+pub(crate) struct OpenGlSwapchainImage {
+    pub gl_texture: u32,
+    pub image_id: u64,
+}
+
+/// Supported OpenGL internal formats for `XR_KHR_opengl_enable` swapchains.
+const GL_RGBA8: i64 = 0x8058;
+const GL_SRGB8_ALPHA8: i64 = 0x8C43;
+const GL_RGBA16F: i64 = 0x881A;
+const GL_DEPTH_COMPONENT32F: i64 = 0x8CAC;
+const GL_DEPTH24_STENCIL8: i64 = 0x88F0;
+
+const SUPPORTED_OPENGL_SWAPCHAIN_FORMATS: [i64; 5] = [
+    GL_SRGB8_ALPHA8,
+    GL_RGBA8,
+    GL_RGBA16F,
+    GL_DEPTH_COMPONENT32F,
+    GL_DEPTH24_STENCIL8,
+];
+
+fn is_opengl_depth_format(gl_format: i64) -> bool {
+    matches!(gl_format, GL_DEPTH_COMPONENT32F | GL_DEPTH24_STENCIL8)
+}
+
+fn opengl_to_vk_format(gl_format: i64) -> vk::Format {
+    match gl_format {
+        GL_SRGB8_ALPHA8 => vk::Format::R8G8B8A8_SRGB,
+        GL_RGBA8 => vk::Format::R8G8B8A8_UNORM,
+        GL_RGBA16F => vk::Format::R16G16B16A16_SFLOAT,
+        GL_DEPTH_COMPONENT32F => vk::Format::D32_SFLOAT,
+        GL_DEPTH24_STENCIL8 => vk::Format::D24_UNORM_S8_UINT,
+        _ => vk::Format::R8G8B8A8_SRGB,
+    }
+}
+
 pub(crate) enum SwapchainBacking {
     /// Direct DMA-BUF zero-copy Vulkan swapchain (`array_size == 1, sample_count == 1`).
     DirectDmabuf { images: [DmabufSwapchainImage; 3] },
@@ -97,6 +132,8 @@ pub(crate) enum SwapchainBacking {
     },
     /// Borrowed `snail_gpu::GpuImage` swapchain for `CapturePool` lab fallback.
     LabGpu { images: [Arc<GpuImage>; 3] },
+    /// OpenGL swapchain backing for `XR_KHR_opengl_enable` sessions.
+    OpenGl { images: [OpenGlSwapchainImage; 3] },
     /// Headless software virtual swapchain backed by `memfd` for end-to-end IPC testing.
     Virtual { images: [VirtualSwapchainImage; 3] },
 }
@@ -192,11 +229,12 @@ impl VulkanSwapchainContext {
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
 
         let exts = enumerate_device_extensions(&instance, physical);
-        let has_dmabuf_ext = unsafe {
-            instance
-                .get_device_proc_addr(device.handle(), c"vkGetMemoryFdKHR".as_ptr())
-                .is_some()
-        };
+        let has_dmabuf_ext = exts.iter().any(|e| e == "VK_EXT_external_memory_dma_buf")
+            && unsafe {
+                instance
+                    .get_device_proc_addr(device.handle(), c"vkGetMemoryFdKHR".as_ptr())
+                    .is_some()
+            };
         let has_drm_mod_ext = exts.iter().any(|e| e == "VK_EXT_image_drm_format_modifier")
             && unsafe {
                 instance
@@ -985,6 +1023,15 @@ pub(crate) fn release_swapchain_resources(
         SwapchainBacking::LabGpu { images } => {
             drop(images);
         }
+        SwapchainBacking::OpenGl { images } => {
+            for img in images {
+                if img.image_id != 0 {
+                    ipc.enqueue_frame(FrameWorkItem::UnregisterImage(UnregisterImageMsg {
+                        image_id: img.image_id,
+                    }));
+                }
+            }
+        }
         SwapchainBacking::Virtual { images } => {
             for img in images {
                 if img.image_id != 0 {
@@ -1436,7 +1483,9 @@ pub(super) unsafe extern "system" fn swapchain_formats(
 ) -> xr::Result {
     let mut state = xr_try!(locked());
     let session = xr_try!(state.session(handle));
-    let formats: &[i64] = if session.has_render_backing() {
+    let formats: &[i64] = if session.opengl_session {
+        &SUPPORTED_OPENGL_SWAPCHAIN_FORMATS
+    } else if session.has_render_backing() {
         &SUPPORTED_SWAPCHAIN_FORMATS
     } else {
         &[]
@@ -1484,11 +1533,6 @@ pub(super) unsafe extern "system" fn create_swapchain(
     if info.ty != xr::SwapchainCreateInfo::TYPE || !info.next.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    if !SUPPORTED_SWAPCHAIN_FORMATS.contains(&info.format) {
-        return xr::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-    }
-    let vk_format = vk::Format::from_raw(info.format as i32);
-    let is_depth = is_depth_format(vk_format);
     let Some(vk_samples) = vk_sample_count(info.sample_count) else {
         return xr::Result::ERROR_FEATURE_UNSUPPORTED;
     };
@@ -1507,7 +1551,7 @@ pub(super) unsafe extern "system" fn create_swapchain(
     }
 
     let mut state = xr_try!(locked());
-    let index = {
+    let (index, is_opengl) = {
         let session = xr_try!(state.session(handle));
         if !session.has_render_backing() {
             return xr::Result::ERROR_FEATURE_UNSUPPORTED;
@@ -1515,163 +1559,234 @@ pub(super) unsafe extern "system" fn create_swapchain(
         let Some(index) = session.swapchains.iter().position(Option::is_none) else {
             return xr::Result::ERROR_LIMIT_REACHED;
         };
-        index
+        (index, session.opengl_session)
+    };
+
+    let (vk_format, is_depth) = if is_opengl {
+        if !SUPPORTED_OPENGL_SWAPCHAIN_FORMATS.contains(&info.format) {
+            return xr::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+        }
+        (
+            opengl_to_vk_format(info.format),
+            is_opengl_depth_format(info.format),
+        )
+    } else {
+        if !SUPPORTED_SWAPCHAIN_FORMATS.contains(&info.format) {
+            return xr::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+        }
+        let fmt = vk::Format::from_raw(info.format as i32);
+        (fmt, is_depth_format(fmt))
     };
 
     let vk_usage = map_vk_usage(info.usage_flags, is_depth);
 
     // Choose backing strategy:
-    // 1. Virtual software swapchains (headless IPC integration test mode)
-    // 2. Real Vulkan DMA-BUF direct zero-copy (`array_size == 1 && sample_count == 1 && color && frame.sock`)
-    // 3. Real Vulkan standard (`array_size == 2` multiview, MSAA, depth, or non-DMA-BUF)
+    // 1. OpenGL (`XR_KHR_opengl_enable`)
+    // 2. Virtual software swapchains (headless IPC integration test mode)
+    // 3. Real Vulkan DMA-BUF direct zero-copy (`array_size == 1 && sample_count == 1 && color && frame.sock`),
+    //    falling back cleanly to `VulkanStandard` if DMA-BUF allocation is rejected (e.g. Proton `winevulkan`).
     // 4. Borrowed `snail_gpu::GpuDevice` + `CapturePool` (lab `R8G8B8A8_UNORM` fallback without `frame.sock`)
-    let backing = {
-        let session = xr_try!(state.session(handle));
-        if session.virtual_swapchains {
-            let mut imgs = Vec::with_capacity(3);
-            let bpp = bytes_per_pixel(vk_format);
-            for slot_i in 0..3_u64 {
-                let image_id = if !is_depth && session.ipc.has_frame_sink() {
-                    let id = session.alloc_ipc_image_id();
-                    let fd =
-                        xr_try!(create_virtual_image_fd()
+    // 5. Real Vulkan standard (`array_size == 2` multiview, MSAA, depth, or non-DMA-BUF)
+    let backing =
+        {
+            let session = xr_try!(state.session(handle));
+            if session.opengl_session {
+                let mut imgs = Vec::with_capacity(3);
+                let bpp = bytes_per_pixel(vk_format);
+                for slot_i in 0..3_u32 {
+                    let image_id = if !is_depth && session.ipc.has_frame_sink() {
+                        let id = session.alloc_ipc_image_id();
+                        let fd = xr_try!(create_virtual_image_fd()
                             .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
-                    let reg = RegisterImageMsg {
-                        image_id: id,
-                        width: info.width,
-                        height: info.height,
-                        vk_format: vk_format.as_raw() as u32,
-                        sample_count: 1,
-                        drm_modifier: DRM_FORMAT_MOD_LINEAR,
-                        plane_count: 1,
-                        offsets: [0; 4],
-                        strides: [info.width.saturating_mul(bpp), 0, 0, 0],
-                        mem_size: u64::from(info.width)
-                            .saturating_mul(u64::from(info.height))
-                            .saturating_mul(u64::from(bpp)),
+                        let reg = RegisterImageMsg {
+                            image_id: id,
+                            width: info.width,
+                            height: info.height,
+                            vk_format: vk_format.as_raw() as u32,
+                            sample_count: 1,
+                            drm_modifier: DRM_FORMAT_MOD_LINEAR,
+                            plane_count: 1,
+                            offsets: [0; 4],
+                            strides: [info.width.saturating_mul(bpp), 0, 0, 0],
+                            mem_size: u64::from(info.width)
+                                .saturating_mul(u64::from(info.height))
+                                .saturating_mul(u64::from(bpp)),
+                        };
+                        session.ipc.enqueue_frame(FrameWorkItem::RegisterImage {
+                            msg: reg,
+                            dmabuf_fd: fd,
+                        });
+                        id
+                    } else {
+                        0
                     };
-                    session.ipc.enqueue_frame(FrameWorkItem::RegisterImage {
-                        msg: reg,
-                        dmabuf_fd: fd,
+                    imgs.push(OpenGlSwapchainImage {
+                        gl_texture: 0x0001_0000_u32 + (index as u32) * 16 + slot_i + 1,
+                        image_id,
                     });
-                    id
-                } else {
-                    0
+                }
+                let Ok(images) = <[OpenGlSwapchainImage; 3]>::try_from(imgs) else {
+                    return xr::Result::ERROR_RUNTIME_FAILURE;
                 };
-                imgs.push(VirtualSwapchainImage {
-                    handle: 0x1000_0000_u64 + (index as u64) * 16 + slot_i + 1,
-                    image_id,
-                });
-            }
-            let Ok(images) = <[VirtualSwapchainImage; 3]>::try_from(imgs) else {
-                return xr::Result::ERROR_RUNTIME_FAILURE;
-            };
-            SwapchainBacking::Virtual { images }
-        } else if !is_depth
-            && session.ipc.has_frame_sink()
-            && info.array_size == 1
-            && info.sample_count == 1
-            && session
-                .vk_export
-                .as_ref()
-                .is_some_and(VulkanSwapchainContext::has_dmabuf_ext)
-        {
-            let mut created: Vec<DmabufSwapchainImage> = Vec::with_capacity(3);
-            let mut regs: Vec<(RegisterImageMsg, OwnedFd)> = Vec::with_capacity(3);
-            let ids = [
-                session.alloc_ipc_image_id(),
-                session.alloc_ipc_image_id(),
-                session.alloc_ipc_image_id(),
-            ];
-            let vk_ctx = session.vk_export.as_ref().expect("checked above");
-            for id in ids {
-                match vk_ctx.create_dmabuf_swapchain_image(
-                    id,
-                    info.width,
-                    info.height,
-                    vk_format,
-                    vk_usage,
-                ) {
-                    Ok((img, reg, fd)) => {
-                        created.push(img);
-                        regs.push((reg, fd));
-                    }
-                    Err(_) => {
-                        for img in created {
-                            vk_ctx.destroy_dmabuf_image(img);
+                SwapchainBacking::OpenGl { images }
+            } else if session.virtual_swapchains {
+                let mut imgs = Vec::with_capacity(3);
+                let bpp = bytes_per_pixel(vk_format);
+                for slot_i in 0..3_u64 {
+                    let image_id = if !is_depth && session.ipc.has_frame_sink() {
+                        let id = session.alloc_ipc_image_id();
+                        let fd = xr_try!(create_virtual_image_fd()
+                            .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
+                        let reg = RegisterImageMsg {
+                            image_id: id,
+                            width: info.width,
+                            height: info.height,
+                            vk_format: vk_format.as_raw() as u32,
+                            sample_count: 1,
+                            drm_modifier: DRM_FORMAT_MOD_LINEAR,
+                            plane_count: 1,
+                            offsets: [0; 4],
+                            strides: [info.width.saturating_mul(bpp), 0, 0, 0],
+                            mem_size: u64::from(info.width)
+                                .saturating_mul(u64::from(info.height))
+                                .saturating_mul(u64::from(bpp)),
+                        };
+                        session.ipc.enqueue_frame(FrameWorkItem::RegisterImage {
+                            msg: reg,
+                            dmabuf_fd: fd,
+                        });
+                        id
+                    } else {
+                        0
+                    };
+                    imgs.push(VirtualSwapchainImage {
+                        handle: 0x1000_0000_u64 + (index as u64) * 16 + slot_i + 1,
+                        image_id,
+                    });
+                }
+                let Ok(images) = <[VirtualSwapchainImage; 3]>::try_from(imgs) else {
+                    return xr::Result::ERROR_RUNTIME_FAILURE;
+                };
+                SwapchainBacking::Virtual { images }
+            } else {
+                let mut direct_dmabuf: Option<SwapchainBacking> = None;
+                if !is_depth
+                    && session.ipc.has_frame_sink()
+                    && info.array_size == 1
+                    && info.sample_count == 1
+                    && session
+                        .vk_export
+                        .as_ref()
+                        .is_some_and(VulkanSwapchainContext::has_dmabuf_ext)
+                {
+                    let ids = [
+                        session.alloc_ipc_image_id(),
+                        session.alloc_ipc_image_id(),
+                        session.alloc_ipc_image_id(),
+                    ];
+                    if let Some(vk_ctx) = session.vk_export.as_ref() {
+                        let mut created: Vec<DmabufSwapchainImage> = Vec::with_capacity(3);
+                        let mut regs: Vec<(RegisterImageMsg, OwnedFd)> = Vec::with_capacity(3);
+                        let mut all_ok = true;
+                        for id in ids {
+                            match vk_ctx.create_dmabuf_swapchain_image(
+                                id,
+                                info.width,
+                                info.height,
+                                vk_format,
+                                vk_usage,
+                            ) {
+                                Ok((img, reg, fd)) => {
+                                    created.push(img);
+                                    regs.push((reg, fd));
+                                }
+                                Err(_) => {
+                                    for img in created.drain(..) {
+                                        vk_ctx.destroy_dmabuf_image(img);
+                                    }
+                                    regs.clear();
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
                         }
-                        return xr::Result::ERROR_RUNTIME_FAILURE;
-                    }
-                }
-            }
-            for (msg, dmabuf_fd) in regs {
-                session
-                    .ipc
-                    .enqueue_frame(FrameWorkItem::RegisterImage { msg, dmabuf_fd });
-            }
-            let Ok(images) = <[DmabufSwapchainImage; 3]>::try_from(created) else {
-                return xr::Result::ERROR_RUNTIME_FAILURE;
-            };
-            SwapchainBacking::DirectDmabuf { images }
-        } else if !is_depth
-            && !session.ipc.has_frame_sink()
-            && info.format == vk::Format::R8G8B8A8_UNORM.as_raw() as i64
-            && info.sample_count == 1
-            && session.graphics.is_some()
-        {
-            let device = session.graphics.clone().expect("checked above");
-            let images = xr_try!((|| {
-                let images = [
-                    device.create_rgba_image(info.width, info.height, info.array_size)?,
-                    device.create_rgba_image(info.width, info.height, info.array_size)?,
-                    device.create_rgba_image(info.width, info.height, info.array_size)?,
-                ];
-                for image in &images {
-                    device.initialize_source(
-                        image,
-                        &[[0.0, 0.0, 0.0, 1.0]; 2][..info.array_size as usize],
-                    )?;
-                }
-                Ok::<_, snail_gpu::GpuError>(images)
-            })()
-            .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
-            if session.capture.is_none() {
-                session.capture = Some(Arc::new(Mutex::new(xr_try!(CapturePool::new(
-                    &device,
-                    info.width,
-                    info.height
-                )
-                .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)))));
-            }
-            SwapchainBacking::LabGpu { images }
-        } else if let Some(vk_ctx) = session.vk_export.as_ref() {
-            let mut created: Vec<(vk::Image, vk::DeviceMemory)> = Vec::with_capacity(3);
-            for _ in 0..3 {
-                match vk_ctx.create_standard_vk_image(
-                    info.width,
-                    info.height,
-                    info.array_size,
-                    vk_samples,
-                    vk_format,
-                    vk_usage,
-                ) {
-                    Ok(pair) => created.push(pair),
-                    Err(_) => {
-                        for (img, mem) in created {
-                            vk_ctx.destroy_standard_image(img, mem);
+                        if all_ok {
+                            for (msg, dmabuf_fd) in regs {
+                                session
+                                    .ipc
+                                    .enqueue_frame(FrameWorkItem::RegisterImage { msg, dmabuf_fd });
+                            }
+                            if let Ok(images) = <[DmabufSwapchainImage; 3]>::try_from(created) {
+                                direct_dmabuf = Some(SwapchainBacking::DirectDmabuf { images });
+                            }
                         }
-                        return xr::Result::ERROR_RUNTIME_FAILURE;
                     }
                 }
+
+                if let Some(backing) = direct_dmabuf {
+                    backing
+                } else if !is_depth
+                    && !session.ipc.has_frame_sink()
+                    && info.format == vk::Format::R8G8B8A8_UNORM.as_raw() as i64
+                    && info.sample_count == 1
+                    && session.graphics.is_some()
+                {
+                    let Some(device) = session.graphics.clone() else {
+                        return xr::Result::ERROR_RUNTIME_FAILURE;
+                    };
+                    let images = xr_try!((|| {
+                        let images = [
+                            device.create_rgba_image(info.width, info.height, info.array_size)?,
+                            device.create_rgba_image(info.width, info.height, info.array_size)?,
+                            device.create_rgba_image(info.width, info.height, info.array_size)?,
+                        ];
+                        for image in &images {
+                            device.initialize_source(
+                                image,
+                                &[[0.0, 0.0, 0.0, 1.0]; 2][..info.array_size as usize],
+                            )?;
+                        }
+                        Ok::<_, snail_gpu::GpuError>(images)
+                    })()
+                    .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
+                    if session.capture.is_none() {
+                        session.capture = Some(Arc::new(Mutex::new(xr_try!(CapturePool::new(
+                            &device,
+                            info.width,
+                            info.height
+                        )
+                        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)))));
+                    }
+                    SwapchainBacking::LabGpu { images }
+                } else if let Some(vk_ctx) = session.vk_export.as_ref() {
+                    let mut created: Vec<(vk::Image, vk::DeviceMemory)> = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        match vk_ctx.create_standard_vk_image(
+                            info.width,
+                            info.height,
+                            info.array_size,
+                            vk_samples,
+                            vk_format,
+                            vk_usage,
+                        ) {
+                            Ok(pair) => created.push(pair),
+                            Err(_) => {
+                                for (img, mem) in created {
+                                    vk_ctx.destroy_standard_image(img, mem);
+                                }
+                                return xr::Result::ERROR_RUNTIME_FAILURE;
+                            }
+                        }
+                    }
+                    let Ok(images) = <[(vk::Image, vk::DeviceMemory); 3]>::try_from(created) else {
+                        return xr::Result::ERROR_RUNTIME_FAILURE;
+                    };
+                    SwapchainBacking::VulkanStandard { images }
+                } else {
+                    return xr::Result::ERROR_FEATURE_UNSUPPORTED;
+                }
             }
-            let Ok(images) = <[(vk::Image, vk::DeviceMemory); 3]>::try_from(created) else {
-                return xr::Result::ERROR_RUNTIME_FAILURE;
-            };
-            SwapchainBacking::VulkanStandard { images }
-        } else {
-            return xr::Result::ERROR_FEATURE_UNSUPPORTED;
-        }
-    };
+        };
 
     let id = xr_try!(state.handle());
     xr_try!(state.session(handle)).swapchains[index] = Some(SwapchainData {
@@ -1760,6 +1875,17 @@ pub(super) unsafe extern "system" fn swapchain_images(
     if capacity < 3 {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
+    if let SwapchainBacking::OpenGl { images } = &chain.backing {
+        for (index, img) in images.iter().enumerate() {
+            // SAFETY: OpenGL binding requires `XrSwapchainImageOpenGLKHR`.
+            let target = unsafe { &mut *output.cast::<xr::SwapchainImageOpenGLKHR>().add(index) };
+            if target.ty != xr::SwapchainImageOpenGLKHR::TYPE || !target.next.is_null() {
+                return xr::Result::ERROR_VALIDATION_FAILURE;
+            }
+            target.image = img.gl_texture;
+        }
+        return xr::Result::SUCCESS;
+    }
     let raw_handles: [u64; 3] = match &chain.backing {
         SwapchainBacking::DirectDmabuf { images } => {
             std::array::from_fn(|i| images[i].image.as_raw())
@@ -1769,6 +1895,7 @@ pub(super) unsafe extern "system" fn swapchain_images(
         }
         SwapchainBacking::LabGpu { images } => std::array::from_fn(|i| images[i].handle().as_raw()),
         SwapchainBacking::Virtual { images } => std::array::from_fn(|i| images[i].handle),
+        SwapchainBacking::OpenGl { .. } => unreachable!(),
     };
     for (index, raw_image) in raw_handles.into_iter().enumerate() {
         // SAFETY: Vulkan binding requires `XrSwapchainImageVulkanKHR` (alias of `Vulkan2KHR`).
@@ -1830,7 +1957,9 @@ pub(super) unsafe extern "system" fn acquire_image(
                     }
                 }
             }
-            SwapchainBacking::VulkanStandard { .. } | SwapchainBacking::Virtual { .. } => {}
+            SwapchainBacking::VulkanStandard { .. }
+            | SwapchainBacking::OpenGl { .. }
+            | SwapchainBacking::Virtual { .. } => {}
         }
     }
 

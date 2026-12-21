@@ -11,6 +11,7 @@ macro_rules! xr_try {
 
 mod actions;
 mod calibration_worker;
+mod extensions;
 mod frames;
 mod graphics;
 mod ipc_bridge;
@@ -20,6 +21,7 @@ mod spaces;
 mod tracking;
 
 use actions::*;
+use extensions::*;
 use frames::*;
 use graphics::*;
 use ipc_bridge::*;
@@ -57,12 +59,16 @@ const MAX_SPACES: usize = 8;
 const MAX_SWAPCHAINS: usize = 8;
 const MAX_EVENTS: usize = 16;
 
-const EXTENSIONS: [(&[u8], u32); 5] = [
+const EXTENSIONS: [(&[u8], u32); 9] = [
     (xr::MND_HEADLESS_EXTENSION_NAME, 3),
     (xr::KHR_VULKAN_ENABLE_EXTENSION_NAME, 8),
     (xr::KHR_VULKAN_ENABLE2_EXTENSION_NAME, 2),
+    (xr::KHR_OPENGL_ENABLE_EXTENSION_NAME, 10),
     (xr::KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME, 1),
+    (xr::KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, 6),
+    (xr::KHR_VISIBILITY_MASK_EXTENSION_NAME, 2),
     (xr::META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME, 1),
+    (xr::FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, 1),
 ];
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -72,6 +78,8 @@ pub struct ProviderReport {
     pub captured_eyes: u64,
     pub capture_drops: u64,
     pub ipc_frames_submitted: u64,
+    pub quad_layers_submitted: u64,
+    pub depth_layers_submitted: u64,
     pub haptics_sent: u64,
     pub last_frame_id: Option<FrameId>,
 }
@@ -81,9 +89,14 @@ pub(crate) struct InstanceData {
     pub headless: bool,
     pub vulkan: bool,
     pub vulkan2: bool,
+    pub opengl: bool,
     pub timespec: bool,
+    pub depth_layer: bool,
+    pub visibility_mask: bool,
     pub touch_plus: bool,
+    pub display_refresh_rate: bool,
     pub graphics_requirements: bool,
+    pub opengl_requirements: bool,
     pub vk_instance: Option<u64>,
     pub physical: Option<u64>,
     pub actions: ActionRegistry,
@@ -112,7 +125,8 @@ pub(crate) enum FramePhase {
     Begun,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum QueuedEvent {
     SessionStateChanged {
         session: u64,
@@ -122,13 +136,26 @@ pub(crate) enum QueuedEvent {
     InteractionProfileChanged {
         session: u64,
     },
+    DisplayRefreshRateChanged {
+        session: u64,
+        from_hz: f32,
+        to_hz: f32,
+    },
+    #[allow(dead_code)]
+    VisibilityMaskChanged {
+        session: u64,
+        view_configuration_type: xr::ViewConfigurationType,
+        view_index: u32,
+    },
 }
 
 impl QueuedEvent {
     fn session_id(&self) -> u64 {
         match *self {
             Self::SessionStateChanged { session, .. }
-            | Self::InteractionProfileChanged { session } => session,
+            | Self::InteractionProfileChanged { session }
+            | Self::DisplayRefreshRateChanged { session, .. }
+            | Self::VisibilityMaskChanged { session, .. } => session,
         }
     }
 }
@@ -152,6 +179,7 @@ pub(crate) struct SessionData {
     pub frame_begin_ns: i64,
     pub graphics: Option<GpuDevice>,
     pub vk_export: Option<VulkanSwapchainContext>,
+    pub opengl_session: bool,
     pub virtual_swapchains: bool,
     pub spaces: [Option<SpaceData>; MAX_SPACES],
     pub swapchains: [Option<SwapchainData>; MAX_SWAPCHAINS],
@@ -159,11 +187,16 @@ pub(crate) struct SessionData {
     pub ipc: IpcBridge,
     pub actions: SessionActions,
     pub next_ipc_image_id: u64,
+    pub active_overlay_slots: [bool; snail_local_ipc::MAX_COMPOSITOR_OVERLAY_SLOTS],
+    pub last_reported_refresh_hz: f32,
 }
 
 impl SessionData {
     pub(crate) fn has_render_backing(&self) -> bool {
-        self.graphics.is_some() || self.vk_export.is_some() || self.virtual_swapchains
+        self.graphics.is_some()
+            || self.vk_export.is_some()
+            || self.opengl_session
+            || self.virtual_swapchains
     }
 
     pub(crate) fn alloc_ipc_image_id(&mut self) -> u64 {
@@ -262,6 +295,24 @@ impl State {
         }
         self.events
             .push_back(QueuedEvent::InteractionProfileChanged { session });
+        Ok(())
+    }
+
+    pub(crate) fn push_display_refresh_rate_changed(
+        &mut self,
+        session: u64,
+        from_hz: f32,
+        to_hz: f32,
+    ) -> Result<(), xr::Result> {
+        if self.events.len() >= MAX_EVENTS {
+            return Err(xr::Result::ERROR_LIMIT_REACHED);
+        }
+        self.events
+            .push_back(QueuedEvent::DisplayRefreshRateChanged {
+                session,
+                from_hz,
+                to_hz,
+            });
         Ok(())
     }
 }
@@ -416,9 +467,20 @@ unsafe extern "system" fn get_proc(
             name,
             b"xrConvertTimeToTimespecTimeKHR" | b"xrConvertTimespecTimeToTimeKHR"
         );
+        let requires_opengl = matches!(name, b"xrGetOpenGLGraphicsRequirementsKHR");
+        let requires_visibility_mask = matches!(name, b"xrGetVisibilityMaskKHR");
+        let requires_display_refresh_rate = matches!(
+            name,
+            b"xrEnumerateDisplayRefreshRatesFB"
+                | b"xrGetDisplayRefreshRateFB"
+                | b"xrRequestDisplayRefreshRateFB"
+        );
         if (requires_vulkan1 && !data.vulkan)
             || (requires_vulkan2 && !data.vulkan2)
             || (requires_timespec && !data.timespec)
+            || (requires_opengl && !data.opengl)
+            || (requires_visibility_mask && !data.visibility_mask)
+            || (requires_display_refresh_rate && !data.display_refresh_rate)
         {
             return xr::Result::ERROR_FUNCTION_UNSUPPORTED;
         }
@@ -558,6 +620,31 @@ unsafe extern "system" fn get_proc(
         b"xrConvertTimespecTimeToTimeKHR" => {
             command!(timespec_to_time, ConvertTimespecTimeToTimeKHR)
         }
+
+        // XR_KHR_opengl_enable
+        b"xrGetOpenGLGraphicsRequirementsKHR" => {
+            command!(
+                opengl_graphics_requirements,
+                GetOpenGLGraphicsRequirementsKHR
+            )
+        }
+
+        // XR_KHR_visibility_mask
+        b"xrGetVisibilityMaskKHR" => command!(get_visibility_mask, GetVisibilityMaskKHR),
+
+        // XR_FB_display_refresh_rate
+        b"xrEnumerateDisplayRefreshRatesFB" => {
+            command!(
+                enumerate_display_refresh_rates,
+                EnumerateDisplayRefreshRatesFB
+            )
+        }
+        b"xrGetDisplayRefreshRateFB" => {
+            command!(get_display_refresh_rate, GetDisplayRefreshRateFB)
+        }
+        b"xrRequestDisplayRefreshRateFB" => {
+            command!(request_display_refresh_rate, RequestDisplayRefreshRateFB)
+        }
         _ => None,
     };
     // SAFETY: initialized writable function output belongs to this caller.
@@ -655,9 +742,14 @@ unsafe extern "system" fn create_instance(
         headless: false,
         vulkan: false,
         vulkan2: false,
+        opengl: false,
         timespec: false,
+        depth_layer: false,
+        visibility_mask: false,
         touch_plus: false,
+        display_refresh_rate: false,
         graphics_requirements: false,
+        opengl_requirements: false,
         vk_instance: None,
         physical: None,
         actions: ActionRegistry::default(),
@@ -673,8 +765,12 @@ unsafe extern "system" fn create_instance(
             xr::MND_HEADLESS_EXTENSION_NAME => data.headless = true,
             xr::KHR_VULKAN_ENABLE_EXTENSION_NAME => data.vulkan = true,
             xr::KHR_VULKAN_ENABLE2_EXTENSION_NAME => data.vulkan2 = true,
+            xr::KHR_OPENGL_ENABLE_EXTENSION_NAME => data.opengl = true,
             xr::KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME => data.timespec = true,
+            xr::KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME => data.depth_layer = true,
+            xr::KHR_VISIBILITY_MASK_EXTENSION_NAME => data.visibility_mask = true,
             xr::META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME => data.touch_plus = true,
+            xr::FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME => data.display_refresh_rate = true,
             _ => return xr::Result::ERROR_EXTENSION_NOT_PRESENT,
         }
     }
