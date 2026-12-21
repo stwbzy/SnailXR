@@ -26,7 +26,7 @@ pub use anchor::{Glide, HeadAnchor};
 pub use calibration::{Calibration, CalibrationProblem, CalibrationStatus, Calibrator};
 pub use config::{BodyConfig, ConfigError, SitMode, TrackerRole, TrackerSet};
 pub use estimator::{BodyEstimator, BodyFrame, BodyUpdate, TrackerPose};
-pub use gait::{GaitDiagnostics, GaitMode, GaitReason};
+pub use gait::{GaitDiagnostics, GaitMode, GaitReason, MotionHints};
 pub use guess::BodyGuess;
 pub use input::BodyInput;
 pub use leg_lock::{LegLock, LegLockMode};

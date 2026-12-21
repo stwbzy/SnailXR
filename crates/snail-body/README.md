@@ -26,9 +26,34 @@ histéresis y tiempo mínimo.
 | `supervisor` | `Supervisor` por tracker (port de FBT-E): detecta poses anómalas y publica en su lugar la última correcta; vuelta sin salto, perfiles Estable/Equilibrado/Rápido |
 | `recording` | Formato de texto de grabaciones (`time;head;left;right`), ida y vuelta bit a bit; líneas `#!` con los eventos (ajustes, calibración, suelo, pies) que `RecordingEvent::apply` reproduce |
 
-El banco de pruebas está en [`labs/body-lab`](../../labs/body-lab): escenarios
-sintéticos, métricas de estabilidad y tiras de imágenes. Coste medido: ~1 µs
-por update.
+El banco de pruebas de [`labs/body-lab`](../../labs/body-lab) contiene
+escenarios sintéticos, métricas de estabilidad y tiras de imágenes.
+
+## Marcha híbrida experimental
+
+Selecciona `GaitMode::Hybrid` antes de la primera muestra. El servidor lo
+activa para el seguimiento estimado con `SNAILXR_GAIT=hybrid`. El modo
+predeterminado sigue siendo `Original`.
+
+El predictor remuestrea a 30 Hz el movimiento del cuello, el giro del visor
+y los mandos respecto al cuerpo. Usa la estatura física para normalizar las
+distancias. Una GRU de 64 unidades procesa la secuencia y su reflejo y
+estima ambos tobillos, el apoyo actual y el contacto a 100 ms. El controlador
+actualiza la trayectoria a la frecuencia del visor. Durante el apoyo conserva
+la posición del pie en el mundo. Las manos sin seguimiento fiable se pueden
+excluir con `update_with_motion`.
+
+Los pesos cuantizados de `src/locomotion/contact.bin` se integran en el
+ejecutable. Se entrenaron fuera del proyecto con 265 secuencias de 25 sujetos
+de la [base de movimiento de Carnegie Mellon University en formato BVH](https://github.com/una-dinosauria/cmu-mocap/tree/09a07f54f3bbb58797325f009282d0b2048a2871),
+convertidas por Bruce Hahne. Los contactos de referencia se dedujeron del
+movimiento de los tobillos. La predicción es aproximada, especialmente en
+giros rápidos, pasos cortos y gestos independientes de las manos.
+
+Para un visor de avatares que gestione la escala, `BodyFrame::for_avatar`
+proyecta los trackers a una estatura de 0,80 a 2,20 m con el suelo como
+referencia fija. Aplica la misma escala al casco y los mandos. SteamVR
+recibe los datos físicos y el juego se encarga de la escala del avatar.
 
 Coordenadas de SnailXR: +X derecha, +Y arriba, −Z delante, metros, quats
 `[x, y, z, w]`. Yaw `0` mira a −Z y crece en sentido antihorario visto desde

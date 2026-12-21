@@ -8,6 +8,7 @@ use crate::rhythm::{Rhythm, RhythmSample};
 pub(super) struct Planner {
     pub(super) mode: GaitMode,
     hands: [Option<Vec3>; 2],
+    head: Option<(Transform, crate::MotionHints)>,
     calibrating: bool,
     observer: Rhythm,
     moving: f32,
@@ -40,13 +41,21 @@ impl Locomotion {
         mode: GaitMode,
         hands: [Option<Vec3>; 2],
         calibrating: bool,
+        head: Option<(Transform, crate::MotionHints)>,
     ) {
         self.dynamic.mode = mode;
-        self.dynamic.hands = hands;
+        self.dynamic.head = head;
+        // The rhythm observer and the GRU must agree on hand availability.
+        self.dynamic.hands = if let Some((_, hints)) = head {
+            [0, 1].map(|i| hands[i].filter(|_| hints.tracked_hands[i]))
+        } else {
+            hands
+        };
         self.dynamic.calibrating = calibrating;
     }
 
     pub(crate) fn interrupt_gait(&mut self) {
+        self.hybrid = None;
         self.last_neck = None;
         self.last_c1_y = None;
         self.vertical = 0.0;
@@ -122,6 +131,20 @@ impl Locomotion {
             && !self.dynamic.calibrating
             && torso.hinge < 0.1
             && self.since_descent >= DESCENT_LATCH_S;
+
+        // A runner ducking under an obstacle can still be travelling quickly.
+        // Keep the feet moving if the neck has actually left the support area.
+        let travelling = self.dynamic.mode == GaitMode::Hybrid
+            && matches!(posture.current, Posture::Standing | Posture::Crouching)
+            && posture.height_ratio > 0.62
+            && !self.hold
+            && !self.dynamic.calibrating
+            && speed > 0.72 * leg
+            && self.feet.is_some_and(|feet| {
+                let centre = (feet[0].planted.position + feet[1].planted.position) * 0.5;
+                speed > 1.50 * leg || (torso.c1 - centre).horizontal().length() > 0.34 * leg
+            });
+        let upright = upright || travelling;
         self.dynamic.locked = !upright;
         let cue = if upright && dt > 0.0 {
             self.dynamic
@@ -134,6 +157,17 @@ impl Locomotion {
         self.diagnostics.cadence_hz = cue.cadence_hz;
         self.diagnostics.rhythm_confidence = cue.rhythm_confidence;
         self.diagnostics.side_confidence = cue.side_confidence;
+        if self.dynamic.mode == GaitMode::Hybrid {
+            self.advance_hybrid(
+                frame,
+                self.dynamic.head,
+                self.dynamic.hands,
+                cue,
+                upright,
+                dt,
+            );
+            return;
+        }
         if dt == 0.0 {
             self.diagnostics.reason = GaitReason::Reset;
             return;
@@ -540,6 +574,7 @@ impl Proposal {
                     0.045 + 0.049 * (dist / leg).min(1.0)
                 };
             let mut step = Step {
+                sample: None,
                 fast: dist / duration > 2.70 || self.velocity.length() > 1.10,
                 from,
                 to,

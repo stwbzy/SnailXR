@@ -146,6 +146,28 @@ impl BodyFrame {
     pub fn tracker(&self, role: TrackerRole) -> Option<&TrackerPose> {
         self.trackers.iter().find(|t| t.role == role)
     }
+
+    /// Project a solved frame into avatar metres about the fixed calibration
+    /// origin on the floor. Use the same transform for head and controllers.
+    /// The SteamVR driver publishes physical metres and leaves this conversion
+    /// to the game. Never apply both conversions.
+    pub fn for_avatar(&self, cal: &Calibration, height_m: f32) -> Option<Self> {
+        let user = cal.proportions.height;
+        if !(0.80..=2.20).contains(&height_m) || !user.is_finite() || user <= 0.0 {
+            return None;
+        }
+        let origin = cal.head_position.horizontal() + Vec3::UP * cal.floor_y;
+        let scale = height_m / user;
+        if !origin.is_finite() || !scale.is_finite() {
+            return None;
+        }
+        let mut frame = self.clone();
+        for tracker in &mut frame.trackers {
+            tracker.pose.position = origin + (tracker.pose.position - origin) * scale;
+            tracker.linear_velocity = tracker.linear_velocity * scale;
+        }
+        Some(frame)
+    }
 }
 
 /// Result of [`BodyEstimator::update`].
@@ -445,6 +467,21 @@ impl BodyEstimator {
     }
 
     pub fn update(&mut self, input: &BodyInput) -> BodyUpdate {
+        self.update_with_motion(
+            input,
+            crate::MotionHints {
+                head_velocity: None,
+                tracked_hands: [true; 2],
+            },
+        )
+    }
+
+    /// Update with optional device motion measured at the same pose time.
+    pub fn update_with_motion(
+        &mut self,
+        input: &BodyInput,
+        motion: crate::MotionHints,
+    ) -> BodyUpdate {
         if !input.time_s.is_finite() {
             return BodyUpdate {
                 frame: self.last_frame.clone(),
@@ -546,6 +583,7 @@ impl BodyEstimator {
             self.gait_mode,
             hands.map(|hand| hand.map(|h| h.position)),
             self.calibrator.is_some(),
+            (self.gait_mode == GaitMode::Hybrid).then_some((head, motion)),
         );
         let mut feet = self.locomotion.update(
             &torso,
@@ -1489,6 +1527,53 @@ mod tests {
         e.update(&update(92, 4.05));
         assert_eq!(e.gait_diagnostics().speed, 0.0);
         assert_eq!(e.gait_mode(), GaitMode::DynamicInPlace);
+    }
+
+    #[test]
+    fn hybrid_avatar_scale_preserves_contacts_and_floor_origin() {
+        let mut e = est(TrackerSet::Six);
+        let mut cal = Calibration::assumed(1.7, 0.20, 0.0);
+        cal.head_position.x = 2.0;
+        e.set_calibration(cal);
+        e.set_gait_mode(GaitMode::Hybrid);
+        let origin = Vec3::new(2.0, 0.20, 0.0);
+        for i in 0..270 {
+            let mut input = standing(i as f64 * DT, 1.59);
+            input.head.as_mut().unwrap().position += origin + Vec3::FORWARD * (i as f32 * 0.01);
+            input.left_hand = None;
+            input.right_hand = None;
+            let f = e.update(&input).frame.unwrap();
+            for height in [0.80, 1.70, 2.20] {
+                let projected = f.for_avatar(&cal, height).unwrap();
+                for (real, avatar) in f.trackers.iter().zip(projected.trackers) {
+                    let p = (real.pose.position - origin) / 1.70;
+                    assert!(p.distance((avatar.pose.position - origin) / height) < 1e-5);
+                    assert_eq!(real.planted, avatar.planted);
+                    assert_eq!(real.pose.rotation, avatar.pose.rotation);
+                }
+            }
+            assert!(f.for_avatar(&cal, f32::NAN).is_none());
+        }
+        assert!(e.steps_taken() > 2);
+    }
+
+    #[test]
+    fn hybrid_recovers_from_lost_head_during_a_pivot() {
+        let mut e = est(TrackerSet::Six);
+        e.set_gait_mode(GaitMode::Hybrid);
+        let mut interrupted = false;
+        for i in 0..450 {
+            let mut input = standing(i as f64 * DT, 1.59);
+            input.left_hand = None;
+            input.right_hand = None;
+            input.head.as_mut().unwrap().rotation = Quat::from_yaw((i as f32 * 0.015).min(2.8));
+            if !interrupted && e.gait_diagnostics().reason == crate::GaitReason::Turn {
+                input.head = None;
+                interrupted = true;
+            }
+            e.update(&input).frame.unwrap();
+        }
+        assert!(interrupted && e.steps_taken() > 0);
     }
 
     #[test]

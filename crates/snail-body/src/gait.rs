@@ -7,6 +7,8 @@ pub enum GaitMode {
     Original,
     Dynamic,
     DynamicInPlace,
+    /// Recurrent contact and ankle prediction with constrained foot placement.
+    Hybrid,
 }
 
 impl GaitMode {
@@ -15,6 +17,7 @@ impl GaitMode {
             Self::Original => "original",
             Self::Dynamic => "dynamic",
             Self::DynamicInPlace => "dynamic-in-place",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -27,9 +30,20 @@ impl core::str::FromStr for GaitMode {
             "original" => Ok(Self::Original),
             "dynamic" => Ok(Self::Dynamic),
             "dynamic-in-place" => Ok(Self::DynamicInPlace),
-            _ => Err("expected original, dynamic or dynamic-in-place"),
+            "hybrid" => Ok(Self::Hybrid),
+            _ => Err("expected original, dynamic, dynamic-in-place or hybrid"),
         }
     }
+}
+
+/// Optional tracking quality for the current sample. Only Hybrid consumes
+/// these hints. A recording without them can still use `BodyEstimator::update`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionHints {
+    /// Tracked head linear velocity in world metres per second.
+    pub head_velocity: Option<crate::Vec3>,
+    /// Left and right poses are currently tracked rather than inferred.
+    pub tracked_hands: [bool; 2],
 }
 
 /// Reason for the current swing, including its landing frame.

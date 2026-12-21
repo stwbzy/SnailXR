@@ -26,6 +26,8 @@ use crate::pelvis::{SupportFeedback, SwingCue, Torso};
 use crate::posture::{Posture, PostureState};
 
 mod dynamic;
+mod hybrid;
+mod predictor;
 
 const DEG: f32 = PI / 180.0;
 /// Reference height the distances below are tuned for, metres.
@@ -155,6 +157,8 @@ pub type Feet = [FootPose; 2];
 
 #[derive(Clone, Copy, Debug)]
 struct Step {
+    /// Realised pose for a feedback-controlled swing.
+    sample: Option<Transform>,
     from: Transform,
     to: Transform,
     elapsed: f32,
@@ -169,6 +173,24 @@ impl Step {
     }
 
     fn pose(&self) -> Transform {
+        if let Some(pose) = self.sample {
+            // The controller owns yaw. Roll off the toes, then lift the
+            // forefoot for landing. Limit pitch by actual ground clearance.
+            let rise = (pose.position.y - self.from.position.y).max(0.0);
+            let travel = (pose.position - self.from.position).horizontal();
+            let forward = travel.dot(self.from.rotation.forward());
+            let forward_pitch = {
+                let t = smoothstep((self.elapsed - 0.10) / 0.18);
+                (1.0 - t) * STEP_TOE_OFF_PITCH + t * STEP_HEEL_STRIKE_PITCH
+            };
+            let pitch = STEP_BACK_LIFT_PITCH
+                + (forward_pitch - STEP_BACK_LIFT_PITCH) * smoothstep(forward / 0.18);
+            let pitch = (pitch * (travel.length() / 0.19).min(1.0)).clamp(-rise * 3.0, rise * 3.0);
+            return Transform::new(
+                pose.position,
+                pose.rotation * Quat::from_axis_angle(Vec3::RIGHT, pitch),
+            );
+        }
         let s = self.progress();
         let e = if self.fast {
             // Short acceleration and braking ramps with a constant-speed
@@ -244,6 +266,7 @@ struct SeatTurn {
 #[derive(Clone, Debug, Default)]
 pub struct Locomotion {
     dynamic: dynamic::Planner,
+    hybrid: Option<Box<hybrid::Controller>>,
     pub(crate) diagnostics: GaitDiagnostics,
     feet: Option<[Foot; 2]>,
     last_side: Option<usize>,
@@ -771,6 +794,7 @@ impl Locomotion {
         let duration = base_duration.max(dist / 1.85);
         let lift = (0.045 + 0.04 * (dist / 0.4).min(1.0)) * frame.scale;
         feet[i].step = Some(Step {
+            sample: None,
             fast: false,
             from,
             to,
