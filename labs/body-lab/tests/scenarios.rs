@@ -1,8 +1,9 @@
 //! Stability gates over every synthetic scenario.
 
-use body_lab::analysis::run;
+use body_lab::analysis::{run, run_entries_mode};
 use body_lab::scenarios::SCENARIOS;
-use snail_body::{BodyConfig, Posture, TrackerSet};
+use snail_body::recording::RecordingEntry;
+use snail_body::{BodyConfig, GaitMode, Posture, TrackerSet};
 
 /// Largest allowed per-frame movement of any tracker at 90 Hz (4.5 m/s, a
 /// fast foot swing) and rotation (~10°).
@@ -11,14 +12,29 @@ const MAX_TURN_RAD: f32 = 0.17;
 
 #[test]
 fn every_gated_scenario_is_stable_and_behaves() {
+    for mode in [
+        GaitMode::Original,
+        GaitMode::Dynamic,
+        GaitMode::DynamicInPlace,
+    ] {
+        check_gates(mode);
+    }
+}
+
+fn check_gates(mode: GaitMode) {
     let mut failures = Vec::new();
     for s in SCENARIOS.iter().filter(|s| s.gated) {
         let config = BodyConfig {
             trackers: TrackerSet::Eight,
             ..BodyConfig::default()
         };
-        let m = run(s.samples(), config).metrics;
-        let mut fail = |what: String| failures.push(format!("{}: {what}", s.name));
+        let entries = s
+            .samples()
+            .into_iter()
+            .map(RecordingEntry::Sample)
+            .collect();
+        let m = run_entries_mode(entries, config, mode).metrics;
+        let mut fail = |what: String| failures.push(format!("{} {mode:?}: {what}", s.name));
         if m.missing > 0 {
             fail(format!("{} frames without output", m.missing));
         }

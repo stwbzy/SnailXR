@@ -20,9 +20,12 @@
 use core::f32::consts::PI;
 
 use crate::calibration::Calibration;
+use crate::gait::{GaitDiagnostics, GaitMode, GaitReason};
 use crate::math::{angle_diff, smoothstep, Quat, Transform, Vec3};
 use crate::pelvis::{SupportFeedback, SwingCue, Torso};
 use crate::posture::{Posture, PostureState};
+
+mod dynamic;
 
 const DEG: f32 = PI / 180.0;
 /// Reference height the distances below are tuned for, metres.
@@ -157,6 +160,7 @@ struct Step {
     elapsed: f32,
     duration: f32,
     lift: f32,
+    fast: bool,
 }
 
 impl Step {
@@ -166,7 +170,26 @@ impl Step {
 
     fn pose(&self) -> Transform {
         let s = self.progress();
-        let e = smoothstep(s);
+        let e = if self.fast {
+            // Short acceleration and braking ramps with a constant-speed
+            // middle. The peak is 1/(1-ramp) times the mean, versus 1.5
+            // for smoothstep. Both ends are still stationary.
+            let ramp = 0.16;
+            let x = s.min(1.0 - s);
+            let half = if x < ramp {
+                0.5 * x * x / ramp
+            } else {
+                x - 0.5 * ramp
+            };
+            let eased = half / (1.0 - ramp);
+            if s < 0.5 {
+                eased
+            } else {
+                1.0 - eased
+            }
+        } else {
+            smoothstep(s)
+        };
         // Smooth, slightly front-loaded lift arc with bounded derivative at s=0
         // and s=1: crisp takeoff, controlled landing, never exceeds velocity cap.
         let arc_shape = (PI * s).sin() * (1.0 + 0.10 * (1.0 - 2.0 * s));
@@ -220,6 +243,8 @@ struct SeatTurn {
 /// Stepping feet state.
 #[derive(Clone, Debug, Default)]
 pub struct Locomotion {
+    dynamic: dynamic::Planner,
+    pub(crate) diagnostics: GaitDiagnostics,
     feet: Option<[Foot; 2]>,
     last_side: Option<usize>,
     since_landing: f32,
@@ -334,7 +359,9 @@ impl Locomotion {
                 .distance(r.position.horizontal())
                 > SNAP_DISTANCE_M * frame.scale
         });
-        if far {
+        // In dynamic mode only a discontinuity of the measured head can
+        // reset the solver. Accumulated lag must be stepped out of.
+        if far && self.dynamic.mode == GaitMode::Original {
             *feet = [
                 Foot {
                     planted: rest[0],
@@ -348,8 +375,13 @@ impl Locomotion {
         }
 
         let w_loco = posture.weight(Posture::Standing) + posture.weight(Posture::Crouching);
-        if w_loco >= 0.5 {
+        if self.dynamic.mode != GaitMode::Original {
+            self.advance_dynamic(&frame, posture, dt);
+        } else if w_loco >= 0.5 {
             self.advance_steps(&frame, posture, dt);
+            if far || dt == 0.0 {
+                self.diagnostics.reason = GaitReason::Reset;
+            }
         }
         let loco = self.stepping_feet();
         let unsettled = self.update_seat(&frame, posture, dt);
@@ -566,6 +598,12 @@ impl Locomotion {
     }
 
     fn advance_steps(&mut self, frame: &Frame, posture: &PostureState, dt: f32) {
+        if self
+            .feet
+            .is_none_or(|f| f.iter().all(|foot| foot.step.is_none()))
+        {
+            self.diagnostics.reason = GaitReason::Idle;
+        }
         let speed = self.velocity.length();
         let velocity = self.velocity;
         self.since_landing += dt;
@@ -698,6 +736,21 @@ impl Locomotion {
         let Some((i, _)) = best else {
             return;
         };
+        self.diagnostics.reason = if settle {
+            GaitReason::Settle
+        } else if lead_foot.is_some() {
+            GaitReason::Lateral
+        } else if angle_diff(
+            feet[i].planted.rotation.robust_yaw(),
+            targets[i].rotation.robust_yaw(),
+        )
+        .abs()
+            > trigger_yaw
+        {
+            GaitReason::Turn
+        } else {
+            GaitReason::Walk
+        };
         let other = feet[1 - i].planted.position;
         let to = frame.keep_apart(i, frame.target(i, velocity), other);
         let from = feet[i].planted;
@@ -718,6 +771,7 @@ impl Locomotion {
         let duration = base_duration.max(dist / 1.85);
         let lift = (0.045 + 0.04 * (dist / 0.4).min(1.0)) * frame.scale;
         feet[i].step = Some(Step {
+            fast: false,
             from,
             to,
             elapsed: 0.0,

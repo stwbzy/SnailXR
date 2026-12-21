@@ -1424,7 +1424,17 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         );
     }
     controller.set_codec_preference(settings.codec);
-    let body_control = Arc::new(BodyControl::new(settings.body_config()));
+    // Select once, outside the tracking thread. The other sources, including
+    // Meta's internal fallback, keep their own behavior.
+    let gait = std::env::var("SNAILXR_GAIT")
+        .ok()
+        .map_or(snail_body::GaitMode::Original, |value| {
+            value.trim().parse().unwrap_or_else(|_| {
+                eprintln!("warning: unknown SNAILXR_GAIT '{value}', using original");
+                snail_body::GaitMode::Original
+            })
+        });
+    let body_control = Arc::new(BodyControl::new(settings.body_config()).with_gait_mode(gait));
     body_control.set_meta_config(settings.meta_body_config());
     // Only the chosen source writes the body trackers (tracking plan §1).
     let body_gate = Arc::new(snail_server::body_source::BodySourceGate::new(

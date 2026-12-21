@@ -227,7 +227,7 @@ const ONE_ARM_RAISED: (f32, f32) = (0.0, 0.30);
 /// Lying orientation takes over as the spine's share along the lying axis
 /// (sine of its angle from vertical) goes through this range.
 const LYING_FACE_FLAT: (f32, f32) = (0.25, 0.60);
-const FLOOR_HIPS_MAX_SPINE: f32 = 1.12;
+pub(crate) const FLOOR_HIPS_MAX_SPINE: f32 = 1.12;
 /// How fast the floor anchor is let go of (and taken back).
 const FLOOR_HIPS_TAU_S: f32 = 0.15;
 
@@ -704,6 +704,7 @@ fn chase(yaw: f32, diff: f32, gain: f32, min_speed: f32, dt: f32) -> f32 {
 /// Stateful torso solver (yaw + smoothing).
 #[derive(Clone, Debug)]
 pub struct TorsoSolver {
+    pub(crate) dynamic_gait: bool,
     yaw: TorsoYaw,
     hinge: HipHinge,
     /// Horizontal pelvis→head spine direction used while lying on the floor,
@@ -753,6 +754,7 @@ impl TorsoSolver {
         let rot = OneEuroParams::from_smoothing(config.smoothing, ROTATION_BETA);
         Self {
             yaw: TorsoYaw::default(),
+            dynamic_gait: false,
             hinge: HipHinge::default(),
             lying_axis: Vec3::BACK,
             lying_roll: 0.0,
@@ -1085,12 +1087,18 @@ impl TorsoSolver {
         }
         let pelvis = self.hold_floor_hips(pelvis, neck_base, min_y, p.spine_length, posture, dt);
 
-        let pelvis_target = if let (Some(prev), true) = (self.last_pelvis_pos, dt > 0.0) {
-            prev + (pelvis - prev).clamp_length(MAX_PELVIS_SPEED_MPS * dt)
-        } else {
-            pelvis
+        let limit = |target: Vec3| match (self.last_pelvis_pos, dt > 0.0) {
+            (Some(prev), true) => prev + (target - prev).clamp_length(MAX_PELVIS_SPEED_MPS * dt),
+            _ => target,
         };
-        let pelvis = self.pelvis_pos.update(pelvis_target, dt);
+        // Slew-limit the filtered position during dynamic gait. Filtering
+        // an already clipped displacement multiplies the achievable walking
+        // speed by the low-pass coefficient, especially at higher frame rates.
+        let pelvis = if self.dynamic_gait {
+            limit(self.pelvis_pos.update(pelvis, dt))
+        } else {
+            self.pelvis_pos.update(limit(pelvis), dt)
+        };
         // Smoothing and the held floor hips never leave the pelvis further
         // from the neck than the spine stretches (getting up fast).
         let pelvis =
