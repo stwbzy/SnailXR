@@ -1109,6 +1109,7 @@ impl KeyboardState {
     /// released, while `prev_trigger` still tracks `trigger` so drifting back
     /// onto the keyboard with the trigger already held never fires a spurious
     /// keypress.
+    #[cfg(test)]
     pub(crate) fn update(
         &mut self,
         hand: usize,
@@ -1118,9 +1119,9 @@ impl KeyboardState {
         self.step(hand, pixel, trigger, false, false)
     }
 
-    /// Like [`Self::update`], but with dwell typing: while the pencil toggle is
-    /// on, a laser resting on a key presses it without the trigger. The trigger
-    /// still presses instantly.
+    /// Updates hover, trigger press/release, and dwell typing for one hand on
+    /// one frame: while the pencil toggle is on, a laser resting on a key
+    /// presses it without the trigger. The trigger still presses instantly.
     pub(crate) fn update_with_dwell(
         &mut self,
         hand: usize,
