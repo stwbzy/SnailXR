@@ -1224,6 +1224,10 @@ enum HostCommand {
         enabled: bool,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    SetFineChroma {
+        enabled: bool,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
     Jitter {
         action: JitterAction,
         reply: mpsc::SyncSender<Result<String, String>>,
@@ -1510,6 +1514,20 @@ impl FrameIpcHostService {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "timed out waiting for the frame budget".to_string())?
+    }
+
+    /// Turns fine colour (VQ-2) on or off live, to compare both.
+    pub fn set_fine_chroma(&self, enabled: bool) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::SetFineChroma {
+                enabled,
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for the fine colour switch".to_string())?
     }
 
     /// Queries or switches HSAA sub-pixel jitter (`off`, `projection`, or `rotation`).
@@ -2775,6 +2793,10 @@ fn run_frame_host_worker(
                 }
                 HostCommand::SetFrameBudget { enabled, reply } => {
                     budget.set_enabled(enabled);
+                    let _ = reply.send(Ok(()));
+                }
+                HostCommand::SetFineChroma { enabled, reply } => {
+                    session.set_fine_chroma(enabled);
                     let _ = reply.send(Ok(()));
                 }
                 HostCommand::Jitter { action, reply } => {

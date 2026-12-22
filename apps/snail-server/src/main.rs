@@ -2136,6 +2136,17 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         }
                     }
                 }
+                ControlCommand::FineChroma(on) => match frame_host.set_fine_chroma(on) {
+                    Ok(()) => {
+                        let line = format!("CHROMA {}", if on { "fine" } else { "off" });
+                        println!("{line}");
+                        Ok(line)
+                    }
+                    Err(error) => {
+                        eprintln!("chroma: {error}");
+                        Err(error)
+                    }
+                },
                 ControlCommand::Jitter(action) => match frame_host.jitter(action) {
                     Ok(line) => {
                         println!("{line}");

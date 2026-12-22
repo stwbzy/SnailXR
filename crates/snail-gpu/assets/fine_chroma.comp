@@ -1,0 +1,151 @@
+#version 450
+// Second pass of the "fine" chroma mode (VQ-2): turns the exact luminance of
+// every pixel and the mean colour of every 2x2 block, left by
+// dynamic_sbs_nv12.comp built with FINE_CHROMA, into the stream's planes.
+//
+// 4:2:0 keeps one colour per block and the headset interpolates between them,
+// which blurs small coloured lights. Colour is sharpened here to make up for
+// that blur, and luma is solved so that each pixel, with the colour the headset
+// will really add to it, has the luminance it had in the game.
+//
+// tools/compile_compositor_shaders.sh builds it for NV12 and, with P010, 10 bits.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Linear luminance of the 2x2 block: (0,0), (1,0), (0,1), (1,1).
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D in_luminance;
+// Cb and Cr, -0.5 .. 0.5.
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D in_chroma;
+#ifdef P010
+layout(set = 0, binding = 2, r16) uniform writeonly image2D out_y;
+layout(set = 0, binding = 3, rg16) uniform writeonly image2D out_uv;
+const float STEPS_Y = 876.0;
+const float STEPS_UV = 896.0;
+#else
+layout(set = 0, binding = 2, r8) uniform writeonly image2D out_y;
+layout(set = 0, binding = 3, rg8) uniform writeonly image2D out_uv;
+const float STEPS_Y = 219.0;
+const float STEPS_UV = 224.0;
+#endif
+
+layout(push_constant) uniform Params {
+    uvec2 chroma_size;
+    float strength;
+} pc;
+
+const vec3 BT709 = vec3(0.2126, 0.7152, 0.0722);
+
+// Blocks this group needs: its own 8x8, one around it to interpolate and
+// another one to sharpen those.
+const uint WIDE = 12u;
+const uint FINE = 10u;
+shared vec2 wide[WIDE * WIDE];
+shared vec2 fine[FINE * FINE];
+
+float to_linear(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float to_srgb(float c) {
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float store_y(float y, uvec2 at) {
+#ifdef P010
+    // Same dither as dynamic_sbs_p010.comp; exact black and white stay put.
+    float noise = fract(52.9829189 * fract(dot(vec2(at), vec2(0.06711056, 0.00583715)))) - 0.5;
+    float inside = smoothstep(0.0, 1.0 / STEPS_Y, y) * smoothstep(1.0, 1.0 - 1.0 / STEPS_Y, y);
+    float code = clamp(64.0 + STEPS_Y * y + noise * inside, 64.0, 940.0);
+    return floor(code + 0.5) * 64.0 / 65535.0;
+#else
+    return (16.0 + STEPS_Y * y) / 255.0;
+#endif
+}
+
+vec2 store_uv(vec2 chroma) {
+#ifdef P010
+    return floor(512.5 + STEPS_UV * chroma) * 64.0 / 65535.0;
+#else
+    return (128.0 + STEPS_UV * chroma) / 255.0;
+#endif
+}
+
+// Luma that shows `luminance` once `chroma` is added to it. Newton, kept inside
+// the interval known to hold the answer: next to a clipped channel the slope is
+// so small that a free step lands on black.
+float solve_luma(float luminance, vec2 chroma) {
+    vec3 add = vec3(1.5748 * chroma.y,
+                    -0.187324 * chroma.x - 0.468124 * chroma.y,
+                    1.8556 * chroma.x);
+    float y = to_srgb(luminance);
+    float low = 0.0;
+    float high = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        vec3 raw = vec3(y) + add;
+        float seen = 0.0;
+        float slope = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            float s = clamp(raw[c], 0.0, 1.0);
+            seen += BT709[c] * to_linear(s);
+            // A channel clipped at 0 or 1 does not move with the luma.
+            if (raw[c] > 0.0 && raw[c] < 1.0) {
+                slope += BT709[c] * (s <= 0.04045 ? 1.0 / 12.92
+                                                  : 2.4 / 1.055 * pow((s + 0.055) / 1.055, 1.4));
+            }
+        }
+        if (seen > luminance) {
+            high = y;
+        } else {
+            low = y;
+        }
+        float next = y - (seen - luminance) / max(slope, 1.0e-3);
+        y = (next >= low && next <= high) ? next : 0.5 * (low + high);
+    }
+    return y;
+}
+
+vec2 fine_at(uvec2 block, ivec2 step) {
+    uvec2 at = uvec2(ivec2(block) + 1 + step);
+    return fine[at.y * FINE + at.x];
+}
+
+void main() {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy * 8u) - 2;
+    ivec2 last = ivec2(pc.chroma_size) - 1;
+    for (uint i = gl_LocalInvocationIndex; i < WIDE * WIDE; i += 64u) {
+        ivec2 at = clamp(origin + ivec2(i % WIDE, i / WIDE), ivec2(0), last);
+        wide[i] = imageLoad(in_chroma, at).xy;
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < FINE * FINE; i += 64u) {
+        uint c = (i / FINE + 1u) * WIDE + i % FINE + 1u;
+        // What the headset's interpolation leaves of this block's mean colour.
+        vec2 rows[3];
+        for (uint r = 0u; r < 3u; ++r) {
+            uint m = c + r * WIDE - WIDE;
+            rows[r] = 0.125 * (wide[m - 1u] + wide[m + 1u]) + 0.75 * wide[m];
+        }
+        vec2 blurred = 0.125 * (rows[0] + rows[2]) + 0.75 * rows[1];
+        vec2 value = clamp(wide[c] + pc.strength * (wide[c] - blurred), -0.5, 0.5);
+        // Rounded as stored, so the luma below knows the exact colour.
+        fine[i] = floor(value * STEPS_UV + 0.5) / STEPS_UV;
+    }
+    barrier();
+
+    uvec2 block = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(block, pc.chroma_size))) {
+        return;
+    }
+    vec4 luminance = imageLoad(in_luminance, ivec2(block));
+    uvec2 local = gl_LocalInvocationID.xy;
+    vec2 own = fine_at(local, ivec2(0));
+    for (uint i = 0u; i < 4u; ++i) {
+        uvec2 sub = uvec2(i & 1u, i >> 1u);
+        ivec2 side = ivec2(sub) * 2 - 1;
+        vec2 chroma = 0.5625 * own
+            + 0.1875 * (fine_at(local, ivec2(side.x, 0)) + fine_at(local, ivec2(0, side.y)))
+            + 0.0625 * fine_at(local, side);
+        uvec2 at = block * 2u + sub;
+        imageStore(out_y, ivec2(at), vec4(store_y(solve_luma(luminance[i], chroma), at), 0.0, 0.0, 0.0));
+    }
+    imageStore(out_uv, ivec2(block), vec4(store_uv(own), 0.0, 0.0));
+}

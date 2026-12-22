@@ -4,7 +4,7 @@
 //! drives it and scores the result.
 //!
 //! ```text
-//! vq_bench <in.rgb> <width> <height> <clip frames> <out> <av1|hevc|avc>
+//! vq_bench <in.rgb> <width> <height> <clip frames> <out> <av1|hevc|avc>[-10]
 //!          <mbps> <fps> <encoded frames> [frame:rc_mbps,...]
 //! ```
 //!
@@ -17,7 +17,8 @@ use std::path::Path;
 
 use snail_core::{ClockDomain, FrameId, TimestampNs};
 use snail_gpu::{
-    CompositorRenderParams, ExportedDmaBufRgba, GpuDevice, VaapiCodec, ZeroCopyVideoSession,
+    CompositorRenderParams, ExportedDmaBufRgba, GpuDevice, PixelFormat, VaapiCodec,
+    ZeroCopyVideoSession,
 };
 use snail_local_ipc::{ColorSpace, JitterMode, SubmitEyeMsg};
 
@@ -34,7 +35,12 @@ fn main() -> Result<(), Error> {
     if clip < 2 {
         return Err("the clip needs at least two frames".into());
     }
-    let codec = match codec.as_str() {
+    // `av1-10` and `hevc-10` are the 10-bit streams.
+    let (codec, format) = match codec.strip_suffix("-10") {
+        Some(codec) => (codec, PixelFormat::P010),
+        None => (codec.as_str(), PixelFormat::Nv12),
+    };
+    let codec = match codec {
         "av1" => VaapiCodec::Av1,
         "hevc" => VaapiCodec::Hevc,
         "avc" => VaapiCodec::H264,
@@ -56,10 +62,11 @@ fn main() -> Result<(), Error> {
 
     let gpu = GpuDevice::create_external()?;
     let node = Path::new(snail_gpu::DEFAULT_RENDER_NODE);
-    let mut session = ZeroCopyVideoSession::open_with_codec(
+    let mut session = ZeroCopyVideoSession::open_with_codec_and_format(
         &gpu,
         node,
         codec,
+        format,
         width,
         height,
         fps.parse()?,
@@ -72,7 +79,7 @@ fn main() -> Result<(), Error> {
     let mut file = std::fs::File::open(input)?;
     let mut rgb = vec![0_u8; (width * height * 3) as usize];
     let mut stream = Vec::new();
-    println!("frame,source,key,bytes,encode_ms");
+    println!("frame,source,key,bytes,encode_ms,compose_ms");
     for index in 0..frames {
         let period = 2 * (clip - 1);
         let source = clip - 1 - (index % period).abs_diff(clip - 1);
@@ -131,10 +138,11 @@ fn main() -> Result<(), Error> {
             false,
         )?;
         println!(
-            "{index},{source},{},{},{:.3}",
+            "{index},{source},{},{},{:.3},{:.3}",
             u8::from(au.dependency == snail_codec::AccessUnitDependency::Independent),
             au.bytes.len(),
             timings.vaapi_encode_ns as f64 / 1e6,
+            timings.vk_shader_gpu_ns.unwrap_or_default() as f64 / 1e6,
         );
         if codec == VaapiCodec::Av1 {
             // The headset does not need temporal delimiters; ffmpeg does.

@@ -1,6 +1,6 @@
 # Plan: más calidad de vídeo sin más latencia (`VQ-0`…`VQ-5`)
 
-**Estado:** VQ-1 hecho y VQ-0 en parte (rama `feat/vq-frame-budget`), sin probar en el visor. VQ-2 a VQ-5, solo plan. 2026-12-21, sobre `main` @ `f80702b`.
+**Estado:** VQ-1 y VQ-2 hechos y VQ-0 en parte (rama `feat/vq-frame-budget`), sin probar en el visor. VQ-3 a VQ-5, solo plan. 2026-12-21, sobre `main` @ `f80702b`.
 **Problema:** por encima de ~80 Mbps la imagen no mejora y la latencia sube; con nieve y luces de colores se ve «dañada».
 **Datos y scripts:** `~/.local/share/snailxr/checkpoints/2026-12-21_calidad_bitrate/`.
 **Relacionados (repo de desarrollo):** `NATIVE_QUEST_QUALITY_PLAN.md`, `COLOR_10BIT_QUALITY_PLAN.md`.
@@ -75,10 +75,32 @@ Probado y descartado:
 
 **Puerta, pendiente en el visor:** encode p95 ≤ +1 ms con la GPU saturada; decode p95 dentro del objetivo aunque se pidan 200 Mbps.
 
-### VQ-2 · Croma barato (sin cambio de protocolo)
-- A/B en el visor de `SNAILXR_CHROMA=sharp` (ya programado, apagado).
-- Más bits al color: `delta_q` de U/V en AV1 y `pps_cb/cr_qp_offset` en HEVC. Sondear si iHD lo respeta.
-- Mejora limitada: el techo de 4:2:0 sigue ahí.
+### VQ-2 · Color mejor sin cambiar el protocolo — hecho, apagado por defecto
+Solo cambia el servidor. Dos piezas que se encienden juntas con `chroma fine` (en vivo) o `SNAILXR_CHROMA=fine` (al arrancar):
+- **Croma `fine`** (`fine_chroma.comp`, segundo pase del compositor): realza el color para compensar el suavizado con que el Quest lo reconstruye (×1,5) y calcula el brillo de cada píxel sabiendo qué color le va a llegar. Sirve con cualquier encoder, en 8 y 10 bits.
+- **Más bits al color** en VA-API: U y V se cuantizan 8 pasos más finos (`delta_q` en AV1, `pps_cb/cr_qp_offset` en HEVC). iHD lo respeta en los dos. Otro valor: `SNAILXR_ENC_CHROMA_BOOST=1..12`; con 12 ya pierde brillo.
+
+El cambio en vivo produce un keyframe con VA-API. Con `fine` no actúa el núcleo HSAA → NV12 experimental (`SNAIL_HSAA_NV12`).
+
+Banco (3200×1792, 72 fps). ΔL y ΔC son el error de brillo y de color en las luces y su borde, en CIELAB; menos es mejor:
+
+| Caso | kB/frame | PSNR RGB | Luces | ΔL | ΔC |
+|---|---|---|---|---|---|
+| AV1 61 Mbps, antes | 115 | 30,1 | 16,0 | 6,4 | 13,1 |
+| AV1 61 Mbps, **fine** | 126 | 30,6 | **20,0** | 5,2 | **7,3** |
+| AV1 93 Mbps, antes | 196 | 32,0 | 18,3 | 4,8 | 9,0 |
+| AV1 93 Mbps, **fine** | 184 | 32,0 | **22,2** | 3,9 | **5,2** |
+| HEVC 61 Mbps, antes | 106 | 30,0 | 16,5 | 6,7 | 12,3 |
+| HEVC 61 Mbps, **fine** | 106 | 29,9 | **19,6** | 6,3 | **8,2** |
+| AV1 10 bits 61 Mbps, antes | 134 | 31,0 | 17,6 | 5,3 | 10,3 |
+| AV1 10 bits 61 Mbps, **fine** | 134 | 31,3 | **21,6** | 4,3 | **5,8** |
+
+- A 93 Mbps las luces pasan del techo de 21,3 dB de 1.1: ese techo era del promedio 2×2, no del 4:2:0 en sí. Sin códec, el realce ×1 llega a 24,6–24,9 dB; 4:4:4, a 52.
+- Coste: +0,3–0,5 ms de GPU en la A750 (con otro juego abierto); el encode no cambia.
+- `sharp` (lo que ya había) mejora menos: luces +0,7 dB y ΔC −5 % a 61 Mbps.
+- La fila de 10 bits es de una tanda corta (24 frames): solo comparar entre sí.
+
+**Puerta, pendiente en el visor:** A/B con `chroma fine|off` mirando luces, texto de colores y bordes (que el realce no deje halos), y +0,5 ms de GPU aceptables con el juego saturándola. Supone que el Quest interpola el croma (`LINEAR`, `MIDPOINT`), como pide el cliente.
 
 ### VQ-3 · Foveado con lienzo más pequeño
 - El foveado actual conserva los 5,73 Mpx. Nuevo modo: centro 1:1 (800×896 por ojo) y bordes a la mitad → **3,23 Mpx**.
@@ -102,7 +124,7 @@ Probado y descartado:
 - Terminar NQ-1b (YCbCr → swapchain sin `rgba16f` intermedio cuando SSW está apagado). Averiguar el p95 de 13,5 ms.
 
 ## 3. Orden
-VQ-0 → VQ-1 → VQ-2 → VQ-3 → VQ-4. VQ-5 es independiente. Decidir VQ-4 tras probar VQ-3 en el visor.
+VQ-0 → VQ-1 → VQ-2 → VQ-3 → VQ-4. VQ-5 es independiente. Decidir VQ-4 tras probar VQ-2 y VQ-3 en el visor: VQ-2 ya recupera parte de lo que buscaba.
 
 ## 4. Descartado
 - **Subir el máximo de bitrate:** más decode y el mismo techo de color.

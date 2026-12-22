@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Fine colour** (`chroma fine|off`, or `SNAILXR_CHROMA=fine` at start; off by default): colour is prepared for the way the headset interpolates it, and with VA-API it is quantised finer than brightness (AV1 and HEVC). Small coloured lights and coloured edges look closer to the game at the same bitrate, for about 0.5 ms of GPU on an Arc A750. No new APK needed.
+
 ### Changed
 
 - **Per-frame video budget** (VA-API): a game running below the refresh rate now gets the bitrate of the frames it does not send, and no frame grows past what the headset decodes in time, so a very high bitrate no longer adds latency. Compare live with `budget on|off`, or start with `SNAILXR_FRAME_BUDGET=off`. The `TELEM` line reports real Mbps, kB per frame and what limits them.

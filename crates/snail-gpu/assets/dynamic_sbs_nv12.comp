@@ -6,8 +6,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D tex_left;
 layout(set = 0, binding = 1) uniform sampler2D tex_right;
+#ifdef FINE_CHROMA
+// Half-size inputs of fine_chroma.comp: linear luminance of the four pixels of
+// each block, and its mean colour.
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D out_luminance;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D out_chroma;
+#else
 layout(set = 0, binding = 2, r8) uniform writeonly image2D out_y;
 layout(set = 0, binding = 3, rg8) uniform writeonly image2D out_uv;
+#endif
 
 struct GpuOverlayQuad {
     vec4 center;     // xyz world center, w = 1.0 if enabled
@@ -450,6 +457,9 @@ void main() {
 
     vec3 rgb_sum = vec3(0.0);
     vec3 block[4];
+#ifdef FINE_CHROMA
+    vec4 luminance = vec4(0.0);
+#endif
     for (uint dy = 0u; dy < 2u; ++dy) {
         for (uint dx = 0u; dx < 2u; ++dx) {
             uvec2 out_xy = uvec2(chroma.x * 2u + dx, chroma.y * 2u + dy);
@@ -492,6 +502,10 @@ void main() {
                 }
             }
 
+#ifdef FINE_CHROMA
+            rgb_sum += srgb;
+            luminance[dy * 2u + dx] = dot(srgb_to_linear(srgb), BT709);
+#else
             if (pc.chroma_mode == 0u) {
                 rgb_sum += srgb;
                 imageStore(out_y, ivec2(out_xy), vec4(bt709_y(srgb), 0.0, 0.0, 0.0));
@@ -499,10 +513,17 @@ void main() {
                 rgb_sum += srgb_to_linear(srgb);
                 block[dy * 2u + dx] = srgb;
             }
+#endif
         }
     }
 
     vec3 mean = rgb_sum * 0.25;
+#ifdef FINE_CHROMA
+    vec2 mean_chroma = vec2(dot(mean, vec3(-0.114572106, -0.385427894, 0.5)),
+                            dot(mean, vec3(0.5, -0.454152908, -0.045847092)));
+    imageStore(out_luminance, ivec2(chroma), luminance);
+    imageStore(out_chroma, ivec2(chroma), vec4(mean_chroma, 0.0, 0.0));
+#else
     if (pc.chroma_mode != 0u) {
         mean = linear_to_srgb(mean);
     }
@@ -514,4 +535,5 @@ void main() {
         }
     }
     imageStore(out_uv, ivec2(chroma), vec4(uv_val, 0.0, 0.0));
+#endif
 }

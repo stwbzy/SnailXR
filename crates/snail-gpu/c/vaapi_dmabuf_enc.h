@@ -29,6 +29,7 @@ typedef struct SnailVaTuning {
     uint32_t max_frame_percent;    /* P frame cap, percent of bitrate / fps */
     uint32_t quality_level;
     uint32_t slices;               /* horizontal slices per picture */
+    uint32_t chroma_qp_boost;      /* QP steps U and V are finer than Y (AV1, HEVC) */
 } SnailVaTuning;
 
 typedef struct SnailVaSurfaceExport {
@@ -148,6 +149,10 @@ int snail_va_enc_codec(const SnailVaEnc *enc);
 int snail_va_enc_pixel_format(const SnailVaEnc *enc);
 
 const char *snail_va_enc_profile_name(const SnailVaEnc *enc);
+
+/* New SnailVaTuning.chroma_qp_boost. The HEVC picture parameter set carries it,
+ * so a change makes the next picture an IDR. */
+void snail_va_enc_set_chroma_qp_boost(SnailVaEnc *enc, uint32_t steps);
 
 int snail_va_enc_export_surface(
     const SnailVaEnc *enc,

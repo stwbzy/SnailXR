@@ -545,6 +545,7 @@ fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
             max_frame_percent: 200,
             quality_level: 4,
             slices: 3,
+            chroma_qp_boost: 3,
         };
         let mut session =
             ZeroCopyVideoSession::open_vaapi_tuned(&gpu, node, codec, w, h, 72, 8_000_000, tuning)
@@ -1226,6 +1227,222 @@ fn sharp_chroma_keeps_greys_and_restores_the_luminance_of_coloured_edges() {
         "grey column luma {} -> {}",
         plain[101],
         sharp[101]
+    );
+}
+
+#[test]
+fn fine_chroma_switches_live_with_a_keyframe() {
+    let node = Path::new("/dev/dri/renderD128");
+    if !node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    let (w, h) = (640_u32, 360_u32);
+    let pixels: Vec<u8> = (0..w / 2 * h)
+        .flat_map(|i| {
+            [
+                (i % 251) as u8,
+                (i / 97 % 256) as u8,
+                (i % 13 * 19) as u8,
+                255,
+            ]
+        })
+        .collect();
+    for (codec, format) in [
+        (crate::VaapiCodec::H264, PixelFormat::Nv12),
+        (crate::VaapiCodec::Hevc, PixelFormat::Nv12),
+        (crate::VaapiCodec::Hevc, PixelFormat::P010),
+        (crate::VaapiCodec::Av1, PixelFormat::Nv12),
+        (crate::VaapiCodec::Av1, PixelFormat::P010),
+    ] {
+        if !crate::supports_vaapi_codec_with_format(node, codec, format) {
+            continue;
+        }
+        let mut session = ZeroCopyVideoSession::open_vaapi_with_format(
+            &gpu, node, codec, format, w, h, 72, 20_000_000,
+        )
+        .unwrap();
+        let eye = ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &pixels).unwrap();
+        let (register, fd) = eye.export_dmabuf(1).unwrap();
+        session.register_image(&register, fd).unwrap();
+        let mut keyframes = Vec::new();
+        for frame in 1..=9_u64 {
+            match frame {
+                4 => session.set_fine_chroma(true),
+                // Asking again changes nothing.
+                5 => session.set_fine_chroma(true),
+                7 => session.set_fine_chroma(false),
+                _ => {}
+            }
+            let left = SubmitEyeMsg {
+                frame_id: frame,
+                eye: 0,
+                image_id: 1,
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_sequence: 1,
+                submitted_at_pc_ns: 1_000_000,
+                has_acquire_sync_fd: false,
+                render_work_ns: 0,
+                deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
+            };
+            let right = SubmitEyeMsg { eye: 1, ..left };
+            let (au, _) = session
+                .compose_and_encode_composited_gop(
+                    Some(&left),
+                    Some(&right),
+                    None,
+                    None,
+                    FrameId::new(frame),
+                    TimestampNs::new(ClockDomain::Pc, frame * 13_888_888),
+                    &CompositorRenderParams {
+                        has_scene_eyes: true,
+                        ..CompositorRenderParams::default()
+                    },
+                    true,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                session.pipeline.fine_chroma.is_some(),
+                (4..7).contains(&frame),
+                "{codec:?} {format:?} frame {frame}"
+            );
+            if au.dependency == snail_codec::AccessUnitDependency::Independent {
+                keyframes.push(frame);
+            }
+        }
+        assert_eq!(keyframes, [1, 4, 7], "{codec:?} {format:?}");
+    }
+}
+
+/// What the headset shows for a decoded frame: colour interpolated between the
+/// blocks (midpoint siting), added to the luma. sRGB values, 0..1.
+fn shown_by_the_headset(luma: &[u8], uv: &[u8], width: usize, x: usize, y: usize) -> [f32; 3] {
+    let (columns, rows) = (width / 2, uv.len() / width);
+    let block = |column: isize, row: isize, plane: usize| {
+        let column = column.clamp(0, columns as isize - 1) as usize;
+        let row = row.clamp(0, rows as isize - 1) as usize;
+        (f32::from(uv[(row * columns + column) * 2 + plane]) - 128.0) / 224.0
+    };
+    let (column, row) = ((x / 2) as isize, (y / 2) as isize);
+    let (dx, dy) = ((x % 2) as isize * 2 - 1, (y % 2) as isize * 2 - 1);
+    let [cb, cr] = [0, 1].map(|plane| {
+        0.5625 * block(column, row, plane)
+            + 0.1875 * (block(column + dx, row, plane) + block(column, row + dy, plane))
+            + 0.0625 * block(column + dx, row + dy, plane)
+    });
+    let y = (f32::from(luma[y * width + x]) - 16.0) / 219.0;
+    [
+        y + 1.5748 * cr,
+        y - 0.187_324 * cb - 0.468_124 * cr,
+        y + 1.8556 * cb,
+    ]
+    .map(|value| value.clamp(0.0, 1.0))
+}
+
+#[test]
+fn fine_chroma_shows_small_lights_closer_to_the_game() {
+    assert_eq!(chroma_mode(Some(" Fine")), CHROMA_FINE);
+    let render_node = Path::new("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+        && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+    {
+        return;
+    }
+    let mut session =
+        ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+    // Left eye: a dark grey ramp with coloured lights of 3x3 pixels.
+    const LIGHTS: [[u8; 3]; 6] = [
+        [255, 30, 30],
+        [30, 255, 50],
+        [40, 70, 255],
+        [255, 190, 30],
+        [255, 40, 220],
+        [20, 233, 227],
+    ];
+    let source = |x: usize, y: usize| -> [u8; 3] {
+        if x % 13 < 3 && y % 11 < 3 {
+            LIGHTS[(x / 13 + y / 11) % LIGHTS.len()]
+        } else {
+            [(20 + y / 6) as u8; 3]
+        }
+    };
+    let pixels: Vec<u8> = (0..360)
+        .flat_map(|y| (0..640).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            let [r, g, b] = source(x, y);
+            [r, g, b, 255]
+        })
+        .collect();
+    let image = ExportedDmaBufRgba::create_and_upload(&gpu, 640, 360, &pixels).unwrap();
+    let (mut msg, fd) = image.export_dmabuf(1).unwrap();
+    msg.vk_format = vk::Format::R8G8B8A8_UNORM.as_raw() as u32;
+    session.register_image(&msg, fd).unwrap();
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance =
+        |c: [f32; 3]| 0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2]);
+    // RMS error of luminance (as an sRGB grey) and of colour over the eye.
+    let mut errors = |fine: bool, frame| {
+        session.set_fine_chroma(fine);
+        // Both eyes show the left half 1:1.
+        left_eye_luma(
+            &mut session,
+            1,
+            [0.0, 0.0, 0.5, 1.0],
+            ResampleQuality::Bilinear,
+            frame,
+        );
+        let (mut luma, mut uv) = (Vec::new(), Vec::new());
+        session.read_last_luma(&mut luma).unwrap();
+        session.read_last_chroma(&mut uv).unwrap();
+        let grey = |l: f32| l.max(0.0).powf(1.0 / 2.4);
+        let (mut light, mut colour, mut worst) = (0.0, 0.0, 0.0_f32);
+        let mut count = 0.0;
+        for y in 8..352 {
+            for x in 8..312 {
+                let wanted = source(x, y).map(|c| f32::from(c) / 255.0);
+                let seen = shown_by_the_headset(&luma, &uv, 640, x, y);
+                let off = grey(luminance(seen)) - grey(luminance(wanted));
+                light += off * off;
+                worst = worst.max(off.abs());
+                colour += (0..3).map(|c| (seen[c] - wanted[c]).powi(2)).sum::<f32>();
+                count += 1.0;
+            }
+        }
+        let rms = |sum: f32| (sum / count).sqrt();
+        (rms(light), rms(colour), worst, luma)
+    };
+    let plain = errors(false, 1);
+    let fine = errors(true, 2);
+    let again = errors(false, 3);
+    println!(
+        "luminance {:.4} -> {:.4} (worst {:.3} -> {:.3}), colour {:.4} -> {:.4}",
+        plain.0, fine.0, plain.2, fine.2, plain.1, fine.1
+    );
+    assert!(fine.0 < plain.0 * 0.2, "luminance error");
+    // No pixel may be left far off: a solver that runs away paints it black.
+    assert!(fine.2 < 0.06, "worst luminance error");
+    assert!(fine.1 < plain.1 * 0.9, "colour error");
+    assert!(
+        plain.3 == again.3,
+        "going back must restore the plain planes"
     );
 }
 

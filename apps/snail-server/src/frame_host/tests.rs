@@ -1608,6 +1608,15 @@ fn a_slow_game_fills_its_bitrate_through_the_whole_host() {
     let video = play(40).video;
     assert!(!video.active);
     assert_eq!(video.budget_bytes, 4_000_000 / 8 / 72);
+
+    // Fine colour switches live too, and frames keep coming.
+    for fine in [true, false] {
+        let before = host.report().encoded_frames;
+        host.set_fine_chroma(fine).unwrap();
+        let report = play(8);
+        assert_eq!(report.encode_errors, 0);
+        assert!(report.encoded_frames > before, "fine chroma {fine}");
+    }
     drop(client);
     host.shutdown().unwrap();
 }

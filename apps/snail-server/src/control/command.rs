@@ -45,6 +45,8 @@ pub enum ControlCommand {
     HsaaRecord(HsaaRecordAction),
     /// Turn the per-frame byte budget on or off (`None` prints its state).
     FrameBudget(Option<bool>),
+    /// Turn fine colour (VQ-2) on or off.
+    FineChroma(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -89,6 +91,8 @@ commands:
   set foveated_encoding off|subtle|balanced|aggressive
   budget [on|off]           bytes per frame from the game's real fps, capped by the headset's
                             decode time (on by default; not saved)
+  chroma fine|off           small coloured lights and edges closer to the game (off by
+                            default; not saved)
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)
   codec auto|avc|hevc       used the next time the server starts
@@ -243,6 +247,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("budget", [] | ["status"]) => Ok(Some(ControlCommand::FrameBudget(None))),
         ("budget", ["on"]) => Ok(Some(ControlCommand::FrameBudget(Some(true)))),
         ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
+        ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
+        ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
         }
@@ -294,10 +300,10 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             ))))
         }
         (
-            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "jitter" | "codec"
-            | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help" | "quit"
-            | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body" | "clips"
-            | "clip" | "mirror",
+            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
+            | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help"
+            | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
+            | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -806,6 +812,15 @@ mod tests {
             Ok(Some(ControlCommand::FrameBudget(None)))
         );
         assert!(parse_command("budget maybe").is_err());
+        assert_eq!(
+            parse_command("chroma fine"),
+            Ok(Some(ControlCommand::FineChroma(true)))
+        );
+        assert_eq!(
+            parse_command("chroma off"),
+            Ok(Some(ControlCommand::FineChroma(false)))
+        );
+        assert!(parse_command("chroma").is_err());
         assert_eq!(
             parse_command("jitter"),
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))

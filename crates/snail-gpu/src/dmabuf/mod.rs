@@ -19,6 +19,8 @@ use crate::vaapi_encoder::{PixelFormat, VaapiDmaBufEncoder, VaapiSurfaceDescript
 use crate::{EncodedAccessUnit, GpuDevice};
 use snail_timing::SamplingFilter;
 
+mod fine_chroma;
+use fine_chroma::FineChroma;
 mod padding;
 use padding::nv12_plane_padding_copies;
 pub use padding::{
@@ -29,6 +31,8 @@ pub use padding::{
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
 const DYNAMIC_SBS_NV12_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_nv12.spv");
+/// `dynamic_sbs_nv12.comp` with `FINE_CHROMA`: feeds [`FineChroma`].
+const DYNAMIC_SBS_FINE_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_fine.spv");
 const DYNAMIC_SBS_P010_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_p010.spv");
 
 /// Imported DMA-BUF backed `vk::Image` + `vk::ImageView` with deterministic RAII teardown.
@@ -1266,11 +1270,24 @@ impl Default for CompositorRenderParams {
     }
 }
 
-/// `SNAILXR_CHROMA=sharp` asks for chroma averaged in linear light with the
-/// luma corrected to match; anything else keeps the 2x2 mean of sRGB values.
-/// Off by default until it is compared in the headset.
+/// The 2x2 mean of sRGB values.
+const CHROMA_MEAN: u32 = 0;
+/// Averaged in linear light, with the luma corrected to match.
+const CHROMA_SHARP: u32 = 1;
+/// Sharpened for the headset's interpolation in a second pass, [`FineChroma`].
+const CHROMA_FINE: u32 = 2;
+
+/// `SNAILXR_CHROMA=sharp|fine` picks how colour is reduced to 4:2:0; anything
+/// else keeps the plain mean. Off by default until compared in the headset.
 fn chroma_mode(value: Option<&str>) -> u32 {
-    u32::from(value.is_some_and(|value| value.trim().eq_ignore_ascii_case("sharp")))
+    match value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("sharp") => CHROMA_SHARP,
+        Some("fine") => CHROMA_FINE,
+        _ => CHROMA_MEAN,
+    }
 }
 
 #[repr(C)]
@@ -1285,7 +1302,7 @@ struct DynamicSbsPushConstants {
     right_tex_size: [u32; 2],
     filter_mode: u32,
     sharpness: f32,
-    /// 0 = 2x2 mean of sRGB for chroma, 1 = linear-light mean + luma correction.
+    /// [`CHROMA_MEAN`] or [`CHROMA_SHARP`]; the fine pipeline ignores it.
     chroma_mode: u32,
     /// Keeps `cursor_rect` on the 16-byte boundary GLSL gives a `vec4`.
     _pad: u32,
@@ -1400,6 +1417,7 @@ pub struct DynamicSbsNv12Pipeline {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pipeline_p010: vk::Pipeline,
+    pipeline_fine: vk::Pipeline,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -1411,8 +1429,10 @@ pub struct DynamicSbsNv12Pipeline {
     explicit_sharpness_percent: u8,
     foveation: Option<FoveationParams>,
     sampling_stats: SamplingStats,
-    /// `DynamicSbsPushConstants::chroma_mode`, from `SNAILXR_CHROMA` at start.
+    /// `CHROMA_*`, from `SNAILXR_CHROMA` at start.
     chroma_mode: u32,
+    /// Second pass of [`CHROMA_FINE`], created by the first frame that uses it.
+    fine_chroma: Option<FineChroma>,
     /// HSAA state while `resample_quality` is [`ResampleQuality::Hsaa`].
     hsaa: Option<StereoHsaa>,
     hsaa_status: HsaaStatus,
@@ -1453,6 +1473,7 @@ impl Drop for DynamicSbsNv12Pipeline {
     fn drop(&mut self) {
         let _ = self.gpu.quiesce_lifecycle();
         self.eye_readback = None;
+        self.fine_chroma = None;
         self.images.clear();
         self.desktop_images.clear();
         // SAFETY: GPU queue is idle and all descriptors/resources belong to this struct.
@@ -1464,6 +1485,7 @@ impl Drop for DynamicSbsNv12Pipeline {
             self.gpu.0.device.destroy_command_pool(self.cmd_pool, None);
             self.gpu.0.device.destroy_pipeline(self.pipeline, None);
             self.gpu.0.device.destroy_pipeline(self.pipeline_p010, None);
+            self.gpu.0.device.destroy_pipeline(self.pipeline_fine, None);
             self.gpu
                 .0
                 .device
@@ -1632,6 +1654,7 @@ impl DynamicSbsNv12Pipeline {
         };
         let pipeline = compile_spv(DYNAMIC_SBS_NV12_SPV)?;
         let pipeline_p010 = compile_spv(DYNAMIC_SBS_P010_SPV)?;
+        let pipeline_fine = compile_spv(DYNAMIC_SBS_FINE_SPV)?;
 
         // SAFETY: create resettable command pool, 1 primary command buffer, and 1 fence.
         let cmd_pool = unsafe {
@@ -1679,6 +1702,7 @@ impl DynamicSbsNv12Pipeline {
             pipeline_layout,
             pipeline,
             pipeline_p010,
+            pipeline_fine,
             cmd_pool,
             cmd,
             fence,
@@ -1691,6 +1715,7 @@ impl DynamicSbsNv12Pipeline {
             foveation: None,
             sampling_stats: SamplingStats::default(),
             chroma_mode: chroma_mode(std::env::var("SNAILXR_CHROMA").ok().as_deref()),
+            fine_chroma: None,
             hsaa: None,
             hsaa_status: HsaaStatus::Untried,
             hsaa_nv12: std::env::var("SNAIL_HSAA_NV12").is_ok_and(|v| v.trim() == "1"),
@@ -1856,6 +1881,43 @@ impl DynamicSbsNv12Pipeline {
     /// parameters write a linear image.
     pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
         self.foveation = foveation.filter(FoveationParams::is_valid);
+    }
+
+    /// Turns the fine chroma pass on, or goes back to the plain 2x2 mean.
+    pub fn set_fine_chroma(&mut self, on: bool) {
+        self.chroma_mode = if on { CHROMA_FINE } else { CHROMA_MEAN };
+        if !on {
+            self.drop_fine_chroma();
+        }
+    }
+
+    fn drop_fine_chroma(&mut self) {
+        if self.fine_chroma.is_some() {
+            // Every submission is waited for; idle the queue anyway.
+            let _ = self.gpu.quiesce_lifecycle();
+            self.fine_chroma = None;
+        }
+    }
+
+    /// Has the second pass ready for this stream if the mode asks for it. A
+    /// device that cannot run it goes back to the plain mean.
+    fn prepare_fine_chroma(&mut self, extent: (u32, u32), p010: bool) {
+        if self.chroma_mode != CHROMA_FINE
+            || self
+                .fine_chroma
+                .as_ref()
+                .is_some_and(|fine| fine.fits(extent, p010))
+        {
+            return;
+        }
+        self.drop_fine_chroma();
+        match FineChroma::new(&self.gpu, extent, p010) {
+            Ok(fine) => self.fine_chroma = Some(fine),
+            Err(error) => {
+                eprintln!("fine chroma unavailable: {error}");
+                self.chroma_mode = CHROMA_MEAN;
+            }
+        }
     }
 
     /// Lets HSAA write the NV12 planes on frames with nothing to composite
@@ -2430,7 +2492,7 @@ impl DynamicSbsNv12Pipeline {
             right_tex_size,
             filter_mode,
             sharpness,
-            chroma_mode: self.chroma_mode,
+            chroma_mode: self.chroma_mode.min(CHROMA_SHARP),
             _pad: 0,
             cursor_rect,
             cursor_enabled: cursor_slot,
@@ -2440,9 +2502,11 @@ impl DynamicSbsNv12Pipeline {
             fov_ratio: foveation.edge_ratio,
         };
         let is_p010 = y_plane.format == vk::Format::R16_UNORM;
+        self.prepare_fine_chroma((w, h), is_p010);
         // Plan NQ-8a: with nothing but the 1:1 reconstruction to show, HSAA
         // writes the planes itself and the compositor pass is skipped.
         let fused = (!is_p010
+            && self.fine_chroma.is_none()
             && self.hsaa_nv12
             && hsaa_active
             && filter_mode == 0
@@ -2538,11 +2602,17 @@ impl DynamicSbsNv12Pipeline {
                 .sampler(self.sampler)
                 .image_view(right_view)
                 .image_layout(scene_layout)];
+            let fine = self.fine_chroma.as_ref();
+            let [luma_view, chroma_view] =
+                fine.map_or([y_plane.view, uv_plane.view], FineChroma::targets);
+            if let Some(fine) = fine {
+                fine.set_planes(y_plane.view, uv_plane.view);
+            }
             let img_y = [vk::DescriptorImageInfo::default()
-                .image_view(y_plane.view)
+                .image_view(luma_view)
                 .image_layout(vk::ImageLayout::GENERAL)];
             let img_uv = [vk::DescriptorImageInfo::default()
-                .image_view(uv_plane.view)
+                .image_view(chroma_view)
                 .image_layout(vk::ImageLayout::GENERAL)];
             let ubo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(self.uniform_buffer)
@@ -2693,7 +2763,12 @@ impl DynamicSbsNv12Pipeline {
                     hsaa.record(self.cmd, fused);
                 }
                 if fused.is_none() {
-                    let active_pipeline = if is_p010 {
+                    if let Some(fine) = fine {
+                        fine.begin(self.cmd);
+                    }
+                    let active_pipeline = if fine.is_some() {
+                        self.pipeline_fine
+                    } else if is_p010 {
                         self.pipeline_p010
                     } else {
                         self.pipeline
@@ -2721,6 +2796,9 @@ impl DynamicSbsNv12Pipeline {
                     let gx = (w / 2).div_ceil(8);
                     let gy = (h / 2).div_ceil(8);
                     dev.cmd_dispatch(self.cmd, gx, gy, 1);
+                    if let Some(fine) = fine {
+                        fine.record(self.cmd);
+                    }
                 }
 
                 if let Some((copy_buf, pitch)) = nvenc_copy {
@@ -3646,6 +3724,16 @@ impl ZeroCopyVideoSession {
     /// See [`DynamicSbsNv12Pipeline::set_foveation`].
     pub fn set_foveation(&mut self, foveation: Option<FoveationParams>) {
         self.pipeline.set_foveation(foveation);
+    }
+
+    /// Turns fine colour (VQ-2) on or off: chroma prepared for the headset's
+    /// interpolation and, with VA-API, quantised finer than luma. Takes effect
+    /// on the next frame, which is a keyframe with VA-API.
+    pub fn set_fine_chroma(&mut self, on: bool) {
+        self.pipeline.set_fine_chroma(on);
+        if let Some(VideoEncodeBackend::Vaapi { encoder, .. }) = self.backend.as_mut() {
+            encoder.set_chroma_qp_boost(if on { crate::FINE_CHROMA_QP_BOOST } else { 0 });
+        }
     }
 
     /// See [`DynamicSbsNv12Pipeline::set_hsaa_fused_nv12`].
