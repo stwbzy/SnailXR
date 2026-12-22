@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Small canvas** (`canvas small|full`; full by default, not saved): foveated frames are encoded at four fifths of the size each way, 64 % of the pixels, for less encode and decode time. The centre keeps more detail than the full picture and the edges lose some. Foveated encoding is `balanced` unless another preset is set. Needs a headset with foveated encoding (`v0.20`); no new APK.
 
+- **Direct picture** (headset, Advanced page, `single_pass_present=on`; off by default): the decoder's image is drawn straight onto the display image instead of going through a 64-bit copy that is written and read again. Each image is drawn once and given back to the decoder. Frames keep being converted while the glass blur or SSW need the copy.
+
 ### Changed
 
 - **Per-frame video budget** (VA-API): a game running below the refresh rate now gets the bitrate of the frames it does not send, and no frame grows past what the headset decodes in time, so a very high bitrate no longer adds latency. Compare live with `budget on|off`, or start with `SNAILXR_FRAME_BUDGET=off`. The `TELEM` line reports real Mbps, kB per frame and what limits them.

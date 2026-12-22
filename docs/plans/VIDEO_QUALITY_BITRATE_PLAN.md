@@ -1,6 +1,6 @@
 # Plan: más calidad de vídeo sin más latencia (`VQ-0`…`VQ-5`)
 
-**Estado:** VQ-1, VQ-2 y VQ-3 (servidor) hechos y VQ-0 en parte (rama `feat/vq-frame-budget`). En el visor: VQ-1 confirmado (243 Mbps pedidos, 67–88 enviados, ~28 ms); VQ-2 no se notó en una prueba corta; VQ-3 sin probar. VQ-4 y VQ-5, solo plan. 2026-12-21, sobre `main` @ `f80702b`.
+**Estado:** VQ-1, VQ-2 y VQ-3 (servidor) hechos y VQ-0 en parte (rama `feat/vq-frame-budget`). En el visor: VQ-1 confirmado (243 Mbps pedidos, 67–88 enviados, ~28 ms); VQ-2 no se notó en una prueba corta; VQ-3 se vio borroso y se queda apagado. VQ-4, descartado con VQ-3. VQ-5, hecho y sin probar en el visor. 2026-12-21, sobre `main` @ `f80702b`.
 **Problema:** por encima de ~80 Mbps la imagen no mejora y la latencia sube; con nieve y luces de colores se ve «dañada».
 **Datos y scripts:** `~/.local/share/snailxr/checkpoints/2026-12-21_calidad_bitrate/`.
 **Relacionados (repo de desarrollo):** `NATIVE_QUEST_QUALITY_PLAN.md`, `COLOR_10BIT_QUALITY_PLAN.md`.
@@ -102,8 +102,8 @@ Banco (3200×1792, 72 fps). ΔL y ΔC son el error de brillo y de color en las l
 
 **Puerta, pendiente en el visor:** A/B con `chroma fine|off` mirando luces, texto de colores y bordes (que el realce no deje halos), y +0,5 ms de GPU aceptables con el juego saturándola. Supone que el Quest interpola el croma (`LINEAR`, `MIDPOINT`), como pide el cliente.
 
-### VQ-3 · Foveado con lienzo más pequeño — hecho en el servidor, falta el visor
-`canvas small|full` en vivo (apagado de fábrica, no se guarda, reinicia el stream). Sin protocolo ni APK nuevos: el visor ya deshace la curva v1 con cualquier tamaño y ajusta su swapchain a la densidad del centro.
+### VQ-3 · Foveado con lienzo más pequeño — hecho, no pasó en el visor
+`canvas small|full` en vivo (apagado de fábrica, no se guarda, reinicia el stream). Sin protocolo ni APK nuevos: el visor ya deshace la curva v1 con cualquier tamaño y ajusta su swapchain a la densidad del centro, pero solo con `stream_sized_swapchain` encendido.
 - Lienzo de 1280×1440 por ojo en vez de 1600×1792 (`snail_core::small_canvas`, 64 % de los píxeles). El juego sigue dibujando al mismo tamaño.
 - Usa el preset de `foveated_encoding`; si está en `off`, `balanced` (centro a 1,16× de densidad, bordes a 0,44×).
 
@@ -121,9 +121,10 @@ Banco (AV1, rc 77 Mbps, imagen real de VRChat *December Glow* reducida y repetid
 - El centro gana porque el juego dibuja más píxeles de los que caben en 1600×1792. Con un juego a escala 100 o menos la ganancia será menor: en la escena sintética, dibujada justo a 1600×1792, el lienzo mínimo (1104×1232) **perdía** 1,8 dB también en el centro. Por eso se descartó.
 - Descartado también el centro 1:1 con bordes a la mitad del plan original: pedía protocolo nuevo.
 
-**Puerta, pendiente en el visor:** decode más bajo que hoy al mismo bitrate, y que los bordes blandos no molesten al mirar a los lados.
+**Visor, 2026-12-21: no pasa.** El usuario lo ve claramente más borroso (sin precisar si centro o bordes). VRChat a 72 fps, escala 150, 71 Mbps, tramos cortos (10-40 s): e2e p50 27,4 → 24,4 ms, encode 5,3 → 3,8 ms, decode 6,9 → 6,0 ms. Se queda apagado.
+- El usuario ya tenía encendido «Tamaño 1:1» (`stream_sized_swapchain`), así que no se debe al swapchain: es el propio recorte de píxeles. Descartado, y con él VQ-4, que partía de este lienzo (sobre el de hoy serían 8,6 Mpx, +50 %).
 
-### VQ-4 · Color completo en el centro (protocolo nuevo, con capacidad negociada)
+### VQ-4 · Color completo en el centro — descartado (partía del lienzo de VQ-3)
 - El decodificador del Quest no ofrece 4:4:4 según el plan de color (confirmar en VQ-0). Se envían U y V a resolución completa **solo del centro**, empaquetados como luma en el mismo frame: un decodificador, sin sincronizar dos flujos.
 - Con VQ-3: 3,23 + 2,87 = 6,10 Mpx, +6 % sobre hoy.
 
@@ -137,10 +138,19 @@ Banco (AV1, rc 77 Mbps, imagen real de VRChat *December Glow* reducida y repetid
 - Visores antiguos siguen en 4:2:0. **Puerta:** decode p95 ≤ hoy a 61 Mbps + 1 ms y mejora visible en A/B a ciegas.
 
 ### VQ-5 · Conversión en el Quest en un solo pase
-- Terminar NQ-1b (YCbCr → swapchain sin `rgba16f` intermedio cuando SSW está apagado). Averiguar el p95 de 13,5 ms.
+Hecho en el visor (`direct_present.rs`), sin probar en él. «Imagen directa» en Avanzado, o `single_pass_present=on`; apagado de fábrica. APK nuevo, mismo servidor y protocolo.
+- Hoy cada frame se escribe y se vuelve a leer como `rgba16f`: 2 × 46 MB a 3200×1792, unos 6,6 GB/s a 72 Hz (calculado, no medido). Ahora se dibuja la imagen del decodificador en el swapchain.
+- Cada imagen se dibuja **una vez** y se devuelve al decodificador. Si no llega otra, se sigue mostrando la misma imagen del swapchain, sin redibujar.
+- Se convierte como antes con desenfoque de cristal, SSW (5 s desde el último warp), escritorio o la proyección oculta.
+- Si el tamaño del swapchain no es el del stream, el filtrado pasa de luz lineal a sRGB (diferencia mínima; con «Tamaño 1:1» no hay).
+- Prueba en la A750: BT.709 con 0,7 niveles de 255 de error máximo, recorte, foveado y dither.
+- El `ahb` de la telemetría pasa a ser solo la espera al decodificador: no compararlo con el de antes. El tiempo de GPU sale en logcat (`single-pass present: gpu avg`).
+
+**Puerta, pendiente en el visor:** imagen igual, sin parpadeos al abrir el menú, cambiar de bitrate o códec o reconectar, y menos carga de GPU. No se espera menos latencia media: solo menos frames que pierdan su refresco.
+- Sin hacer: averiguar el p95 de 13,5 ms.
 
 ## 3. Orden
-VQ-0 → VQ-1 → VQ-2 → VQ-3 → VQ-4. VQ-5 es independiente. Decidir VQ-4 tras probar VQ-2 y VQ-3 en el visor: VQ-2 ya recupera parte de lo que buscaba.
+VQ-0 → VQ-1 → VQ-2 → VQ-3 → VQ-5. VQ-4 no se hace: partía del lienzo de VQ-3.
 
 ## 4. Descartado
 - **Subir el máximo de bitrate:** más decode y el mismo techo de color.

@@ -571,6 +571,8 @@ struct LiveNativeConversion {
         native_handoff::InFlight,
         Option<snail_protocol::FrameMetadata>,
     )>,
+    /// Images being drawn as they are (VQ-5), by the renderer's token.
+    direct: Vec<(u64, native_handoff::Identity, native_handoff::InFlight)>,
     ready_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ready_frame_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ready_metadata:
@@ -612,6 +614,7 @@ impl LiveNativeConversion {
             handoff,
             video,
             in_flight: None,
+            direct: Vec::new(),
             ready_generation,
             ready_frame_id,
             ready_metadata,
@@ -653,8 +656,12 @@ impl LiveNativeConversion {
         let ahb_gpu_ns = sample.report.gpu_elapsed_ns;
         self.video
             .observe_quest_ahb_convert_ns(i64::try_from(ahb_gpu_ns).unwrap_or(i64::MAX));
-        // SAFETY: poll returned Ready for this exact GPU read.
-        unsafe { gpu.complete_quiesced(release) };
+        if let Some(token) = sample.direct_token {
+            self.direct.push((token, identity, gpu));
+        } else {
+            // SAFETY: poll returned Ready for this exact GPU read.
+            unsafe { gpu.complete_quiesced(release) };
+        }
         if install {
             if let Some(meta) = render_metadata {
                 if let Ok(mut slot) = self.ready_metadata.try_lock() {
@@ -682,12 +689,36 @@ impl LiveNativeConversion {
         self.polls_not_ready = 0;
     }
 
+    /// Returns to the decoder the images the GPU has finished drawing (VQ-5).
+    fn return_finished_direct(
+        &mut self,
+        vulkan: &mut snail_openxr_client::AndroidVulkanProbeContext<'_>,
+    ) {
+        let (generation, active) = self.video.decoder_generation();
+        for (token, identity, _) in &self.direct {
+            if !active || identity.generation != generation {
+                // The decoder is stopping and waits for all its images.
+                vulkan.abandon_undrawn_direct(*token);
+            }
+        }
+        while let Some(token) = vulkan.take_finished_direct() {
+            if let Some(index) = self.direct.iter().position(|(held, _, _)| *held == token) {
+                let (_, _, gpu) = self.direct.swap_remove(index);
+                // SAFETY: the renderer destroyed its import after the fence
+                // of the only submission that read this image.
+                unsafe { gpu.complete_quiesced(None) };
+            }
+        }
+    }
+
     fn on_phase(
         &mut self,
         phase: snail_openxr_client::AndroidVulkanLivePhase,
         vulkan: &mut snail_openxr_client::AndroidVulkanProbeContext<'_>,
     ) {
         if phase == snail_openxr_client::AndroidVulkanLivePhase::Shutdown {
+            vulkan.quiesce_direct();
+            self.return_finished_direct(vulkan);
             let pending_identity = self.in_flight.as_ref().map(|(identity, _, _)| *identity);
             vulkan.cancel_hardware_buffer_sample();
             if let Some((identity, gpu, _)) = self.in_flight.take() {
@@ -718,6 +749,7 @@ impl LiveNativeConversion {
             return;
         }
 
+        self.return_finished_direct(vulkan);
         if let Some((identity, gpu, render_metadata)) = self.in_flight.take() {
             let install = self.video.decoder_generation() == (identity.generation, true);
             let retirement_blocked = install && !vulkan.live_replacement_safe();

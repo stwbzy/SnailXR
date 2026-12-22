@@ -848,6 +848,8 @@ pub struct CompositorPrefs {
     pub color_space: PanelColorSpace,
     /// Dither the decoded picture's last 8-bit write (C3).
     pub dither: bool,
+    /// Draw the decoder's image straight onto the swapchain (VQ-5).
+    pub single_pass: bool,
 }
 
 /// Application side of the overlay layers. Called on the XR thread: every
