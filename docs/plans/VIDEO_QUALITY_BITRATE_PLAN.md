@@ -1,6 +1,6 @@
 # Plan: más calidad de vídeo sin más latencia (`VQ-0`…`VQ-5`)
 
-**Estado:** VQ-1, VQ-2 y VQ-3 (servidor) hechos y VQ-0 en parte (rama `feat/vq-frame-budget`). En el visor: VQ-1 confirmado (243 Mbps pedidos, 67–88 enviados, ~28 ms); VQ-2 no se notó en una prueba corta; VQ-3 se vio borroso y se queda apagado. VQ-4, descartado con VQ-3. VQ-5, hecho y sin probar en el visor. 2026-12-21, sobre `main` @ `f80702b`.
+**Estado:** VQ-1, VQ-2 y VQ-3 (servidor) hechos y VQ-0 en parte (rama `feat/vq-frame-budget`). En el visor: VQ-1 confirmado (243 Mbps pedidos, 67–88 enviados, ~28 ms); VQ-2 no se notó en una prueba corta; VQ-3 se vio borroso y se queda apagado. VQ-4, descartado con VQ-3. VQ-5, probado en el visor el 2026-12-22: no se nota a la vista, pero baja a la mitad la carga de GPU del visor. 2026-12-22, sobre `main` @ `f80702b`.
 **Problema:** por encima de ~80 Mbps la imagen no mejora y la latencia sube; con nieve y luces de colores se ve «dañada».
 **Datos y scripts:** `~/.local/share/snailxr/checkpoints/2026-12-21_calidad_bitrate/`.
 **Relacionados (repo de desarrollo):** `NATIVE_QUEST_QUALITY_PLAN.md`, `COLOR_10BIT_QUALITY_PLAN.md`.
@@ -138,7 +138,7 @@ Banco (AV1, rc 77 Mbps, imagen real de VRChat *December Glow* reducida y repetid
 - Visores antiguos siguen en 4:2:0. **Puerta:** decode p95 ≤ hoy a 61 Mbps + 1 ms y mejora visible en A/B a ciegas.
 
 ### VQ-5 · Conversión en el Quest en un solo pase
-Hecho en el visor (`direct_present.rs`), sin probar en él. «Imagen directa» en Avanzado, o `single_pass_present=on`; apagado de fábrica. APK nuevo, mismo servidor y protocolo.
+Hecho y probado en el visor (`direct_present.rs`). «Imagen directa» en Avanzado, o `single_pass_present=on`; apagado de fábrica. APK nuevo, mismo servidor y protocolo.
 - Hoy cada frame se escribe y se vuelve a leer como `rgba16f`: 2 × 46 MB a 3200×1792, unos 6,6 GB/s a 72 Hz (calculado, no medido). Ahora se dibuja la imagen del decodificador en el swapchain.
 - Cada imagen se dibuja **una vez** y se devuelve al decodificador. Si no llega otra, se sigue mostrando la misma imagen del swapchain, sin redibujar.
 - Se convierte como antes con desenfoque de cristal, SSW (5 s desde el último warp), escritorio o la proyección oculta.
@@ -146,7 +146,17 @@ Hecho en el visor (`direct_present.rs`), sin probar en él. «Imagen directa» e
 - Prueba en la A750: BT.709 con 0,7 niveles de 255 de error máximo, recorte, foveado y dither.
 - El `ahb` de la telemetría pasa a ser solo la espera al decodificador: no compararlo con el de antes. El tiempo de GPU sale en logcat (`single-pass present: gpu avg`).
 
-**Puerta, pendiente en el visor:** imagen igual, sin parpadeos al abrir el menú, cambiar de bitrate o códec o reconectar, y menos carga de GPU. No se espera menos latencia media: solo menos frames que pierdan su refresco.
+**Resultado en el visor (2026-12-22, unos 8 min apagada y 7 encendida, AV1 a 71 Mbps, juego a ~58 fps):** el usuario no nota diferencia.
+
+| VrApi | Apagada | Encendida |
+|---|---|---|
+| Tiempo de GPU de la app (mediana) | 2,93 ms | 1,04 ms |
+| Uso de GPU | 29 % | 15 % |
+| Refrescos perdidos (`Stale`) | 20 | 0 |
+| Temperatura de la batería | 40 °C | 40 °C |
+
+- No es un A/B alternado: los tramos son seguidos y la escena pudo cambiar. La GPU ya iba a su frecuencia mínima (492 MHz).
+- Sin comprobar a propósito: parpadeos al abrir el menú, cambiar de bitrate o códec o reconectar.
 - Sin hacer: averiguar el p95 de 13,5 ms.
 
 ## 3. Orden
