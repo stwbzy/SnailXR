@@ -43,6 +43,8 @@ pub enum ControlCommand {
     SswRecord(SswRecordAction),
     /// Start, stop or report the HSAA raw stereo eye recorder.
     HsaaRecord(HsaaRecordAction),
+    /// Turn the per-frame byte budget on or off (`None` prints its state).
+    FrameBudget(Option<bool>),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -85,6 +87,8 @@ commands:
   drs <min%> <max%>         Auto-DRS bounds, 20..150
   resample lanczos|bilinear-cas|bilinear|sgsr|hsaa
   set foveated_encoding off|subtle|balanced|aggressive
+  budget [on|off]           bytes per frame from the game's real fps, capped by the headset's
+                            decode time (on by default; not saved)
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)
   codec auto|avc|hevc       used the next time the server starts
@@ -236,6 +240,9 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("ssw-record", ["stop"]) => Ok(Some(ControlCommand::SswRecord(SswRecordAction::Stop))),
         ("hsaa-record", []) => Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Status))),
         ("hsaa-record", ["stop"]) => Ok(Some(ControlCommand::HsaaRecord(HsaaRecordAction::Stop))),
+        ("budget", [] | ["status"]) => Ok(Some(ControlCommand::FrameBudget(None))),
+        ("budget", ["on"]) => Ok(Some(ControlCommand::FrameBudget(Some(true)))),
+        ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
         }
@@ -287,10 +294,10 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             ))))
         }
         (
-            "bitrate" | "abr" | "scale" | "drs" | "resample" | "jitter" | "codec" | "ssw" | "audio"
-            | "mic" | "set" | "settings" | "status" | "save" | "help" | "quit" | "exit"
-            | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip"
-            | "mirror",
+            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "jitter" | "codec"
+            | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help" | "quit"
+            | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body" | "clips"
+            | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -790,6 +797,15 @@ mod tests {
         );
         assert_eq!(parse_command("quit"), Ok(Some(ControlCommand::Quit)));
         assert_eq!(parse_command("exit"), Ok(Some(ControlCommand::Quit)));
+        assert_eq!(
+            parse_command("budget off"),
+            Ok(Some(ControlCommand::FrameBudget(Some(false))))
+        );
+        assert_eq!(
+            parse_command("budget"),
+            Ok(Some(ControlCommand::FrameBudget(None)))
+        );
+        assert!(parse_command("budget maybe").is_err());
         assert_eq!(
             parse_command("jitter"),
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))

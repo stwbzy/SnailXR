@@ -1,6 +1,9 @@
 //! Canal B (`FrameIpc`) host service, `ZeroCopyVideoSession` bridge, and live resolution controller.
 
+mod budget;
 mod policy;
+pub use budget::FrameBudgetStats;
+use budget::{FrameBudget, StreamRate};
 #[cfg(test)]
 use policy::parse_ten_bit_env;
 use policy::{pixel_format_for_depth, session_video_codec, vaapi_codec_for, video_codec_for};
@@ -501,6 +504,10 @@ impl DynamicStreamController {
 
     /// Frame cap of VR games (sleep mode), sent with the next feedback. The
     /// desktop is not paced by it: it has no `WaitGetPoses`.
+    fn vr_fps_capped(&self) -> bool {
+        self.vr_fps_cap.load(Ordering::Acquire) != 0
+    }
+
     pub fn set_vr_fps_cap(&self, fps: Option<u16>) {
         self.vr_fps_cap.store(fps.unwrap_or(0), Ordering::Release);
     }
@@ -1103,6 +1110,8 @@ pub struct DesktopHostConfig {
     pub link: Arc<DesktopLink>,
 }
 
+/// How often the frame budget reads the headset's decode time and is reported.
+const BUDGET_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 /// Lowest capture rate while the desktop layer stream runs.
 const LAYER_MIN_FPS: u16 = 30;
 /// Wait before trying to open the layer encoder again after a failure.
@@ -1168,6 +1177,8 @@ pub struct FrameHostReport {
     pub desktop_switches: u64,
     /// SSW motion estimation and field counters (PR-6).
     pub ssw: SswSendStats,
+    /// Bytes per game frame and what limits them (VQ-1).
+    pub video: FrameBudgetStats,
 }
 
 enum HostCommand {
@@ -1208,6 +1219,10 @@ enum HostCommand {
     HsaaRecord {
         action: HsaaRecordAction,
         reply: mpsc::SyncSender<Result<String, String>>,
+    },
+    SetFrameBudget {
+        enabled: bool,
+        reply: mpsc::SyncSender<Result<(), String>>,
     },
     Jitter {
         action: JitterAction,
@@ -1481,6 +1496,20 @@ impl FrameIpcHostService {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "timed out waiting for the SSW recorder".to_string())?
+    }
+
+    /// Turns the per-frame byte budget (VQ-1) on or off live, to compare both.
+    pub fn set_frame_budget(&self, enabled: bool) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.reconfig_tx
+            .send(HostCommand::SetFrameBudget {
+                enabled,
+                reply: reply_tx,
+            })
+            .map_err(|_| "frame host worker has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for the frame budget".to_string())?
     }
 
     /// Queries or switches HSAA sub-pixel jitter (`off`, `projection`, or `rotation`).
@@ -2456,6 +2485,8 @@ fn run_frame_host_worker(
         )
     });
     let mut ssw = HostSsw::default();
+    let mut budget = FrameBudget::new(budget::enabled_from_env());
+    let mut next_budget_report = Instant::now();
     let mut last_hsaa_spatial_rev: Option<u64> = None;
     let mut last_applied_jitter = JitterMode::Off;
     let mut jitter_applied_frames: u64 = 0;
@@ -2742,6 +2773,10 @@ fn run_frame_host_worker(
                     let refresh_hz = controller.active_config().refresh_millihz.div_ceil(1_000);
                     let _ = reply.send(handle_hsaa_record(&mut hsaa_recorder, action, refresh_hz));
                 }
+                HostCommand::SetFrameBudget { enabled, reply } => {
+                    budget.set_enabled(enabled);
+                    let _ = reply.send(Ok(()));
+                }
                 HostCommand::Jitter { action, reply } => {
                     if let JitterAction::Set(mode) = action {
                         drs.requested_jitter = mode;
@@ -2781,6 +2816,10 @@ fn run_frame_host_worker(
             // DRS commands above may have set CAS; the desktop stays 1:1.
             session.set_sampling(SamplingFilter::Bypass, drs.quality, 0);
             session.set_explicit_sharpness(0);
+            // The budget is for game frames.
+            if session.supports_rc_bitrate() && session.rc_bitrate_bps() != session.bitrate_bps() {
+                let _ = session.set_rc_bitrate_bps(session.bitrate_bps());
+            }
         }
 
         // Synchronize encoder codec & negotiated headset refresh rate (`FX-4`)
@@ -3534,6 +3573,7 @@ fn run_frame_host_worker(
             let inter_frame_gap_ns = last_submit_at
                 .replace(Instant::now())
                 .map(|prev| u64::try_from(prev.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            budget.observe_gap(inter_frame_gap_ns);
             let (lookup_res, used_fallback) =
                 lookup_render_pose(&pose_history, l_msg.pose_sequence, |seq| {
                     pose_slot.head_pose_by_sequence(seq)
@@ -3584,6 +3624,19 @@ fn run_frame_host_worker(
                 let mut ssw_submitted = None;
                 let foveation = controller.active_config().foveation;
                 session.set_foveation(foveation);
+                if session.supports_rc_bitrate() {
+                    let rate = StreamRate {
+                        bitrate_bps: session.bitrate_bps(),
+                        fps_num: session.fps_num(),
+                        saving: controller.vr_fps_capped(),
+                    };
+                    let current = session.rc_bitrate_bps();
+                    if let Some(rate) = budget.next_rate(rate, current, encode_started) {
+                        if let Err(error) = session.set_rc_bitrate_bps(rate) {
+                            image_errors.report("frame budget", &error);
+                        }
+                    }
+                }
                 match session.compose_and_encode_composited_gop_with_seed(
                     Some(&l_msg),
                     Some(&r_msg),
@@ -3653,7 +3706,19 @@ fn run_frame_host_worker(
                             Some(active_conn),
                             dropped_late_frames,
                         );
+                        budget.observe_frame(au.bytes.len());
+                        let budget_stats = (encode_started >= next_budget_report).then(|| {
+                            next_budget_report = encode_started + BUDGET_REPORT_INTERVAL;
+                            let decode = latency.lock().ok().and_then(|lat| lat.quest_decode());
+                            if let Some(decode) = decode {
+                                budget.observe_decode(decode);
+                            }
+                            budget.stats()
+                        });
                         if let Ok(mut guard) = report.lock() {
+                            if let Some(stats) = budget_stats {
+                                guard.video = stats;
+                            }
                             guard.encoded_frames = guard.encoded_frames.saturating_add(1);
                             guard.encoded_bytes =
                                 guard.encoded_bytes.saturating_add(au.bytes.len() as u64);

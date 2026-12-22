@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Per-frame video budget** (VA-API): a game running below the refresh rate now gets the bitrate of the frames it does not send, and no frame grows past what the headset decodes in time, so a very high bitrate no longer adds latency. Compare live with `budget on|off`, or start with `SNAILXR_FRAME_BUDGET=off`. The `TELEM` line reports real Mbps, kB per frame and what limits them.
+
 ## [0.2.0] - 2026-12-20
 
 Protocol: `v0.25` (up from `v0.22` in `0.1.1`) · Android: `versionCode 45` (up from `44`, `io.github.stwbzy.snailxr`).

@@ -2120,6 +2120,22 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         Err(error)
                     }
                 },
+                ControlCommand::FrameBudget(change) => {
+                    match change.map_or(Ok(()), |on| frame_host.set_frame_budget(on)) {
+                        Ok(()) => {
+                            let line = match change {
+                                Some(on) => format!("BUDGET {}", if on { "on" } else { "off" }),
+                                None => frame_host.report().video.summary(),
+                            };
+                            println!("{line}");
+                            Ok(line)
+                        }
+                        Err(error) => {
+                            eprintln!("budget: {error}");
+                            Err(error)
+                        }
+                    }
+                }
                 ControlCommand::Jitter(action) => match frame_host.jitter(action) {
                     Ok(line) => {
                         println!("{line}");
@@ -2402,7 +2418,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     },
                 );
                 println!(
-                    "TELEM codec={} bps={:.1}M enc={} pub={} late_drop={} stale={} pose_fb={} {} {}",
+                    "TELEM codec={} bps={:.1}M enc={} pub={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
                     codec_label(active.codec),
                     f64::from(active.bitrate_bps) / 1_000_000.0,
                     rep.encoded_frames,
@@ -2411,7 +2427,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     rep.stale_eye_pairs_dropped,
                     rep.pose_history_fallbacks,
                     fb_str,
-                    rep.e2e_latency.format_stage_summary()
+                    rep.e2e_latency.format_stage_summary(),
+                    frame_rates.effective_bitrate_mbps(),
+                    rep.video.summary(),
                 );
                 if mailbox.ssw_active() {
                     println!("{}", ssw_status_line(&mailbox, &rep.ssw));
