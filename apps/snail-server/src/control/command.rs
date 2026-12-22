@@ -47,6 +47,8 @@ pub enum ControlCommand {
     FrameBudget(Option<bool>),
     /// Turn fine colour (VQ-2) on or off.
     FineChroma(bool),
+    /// Foveated frames on the small canvas (`VQ-3`).
+    SmallCanvas(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -93,6 +95,8 @@ commands:
                             decode time (on by default; not saved)
   chroma fine|off           small coloured lights and edges closer to the game (off by
                             default; not saved)
+  canvas small|full         fewer pixels to send: sharper centre, softer edges (full by
+                            default; not saved; restarts the stream)
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)
   codec auto|avc|hevc       used the next time the server starts
@@ -249,6 +253,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
+        ("canvas", ["small"]) => Ok(Some(ControlCommand::SmallCanvas(true))),
+        ("canvas", ["full" | "off"]) => Ok(Some(ControlCommand::SmallCanvas(false))),
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
         }
@@ -300,9 +306,9 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             ))))
         }
         (
-            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
-            | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help"
-            | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
+            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "canvas"
+            | "jitter" | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save"
+            | "help" | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
             | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
@@ -821,6 +827,15 @@ mod tests {
             Ok(Some(ControlCommand::FineChroma(false)))
         );
         assert!(parse_command("chroma").is_err());
+        assert_eq!(
+            parse_command("canvas small"),
+            Ok(Some(ControlCommand::SmallCanvas(true)))
+        );
+        assert_eq!(
+            parse_command("canvas full"),
+            Ok(Some(ControlCommand::SmallCanvas(false)))
+        );
+        assert!(parse_command("canvas").is_err());
         assert_eq!(
             parse_command("jitter"),
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))

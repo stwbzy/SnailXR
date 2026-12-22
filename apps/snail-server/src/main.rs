@@ -2147,6 +2147,26 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         Err(error)
                     }
                 },
+                ControlCommand::SmallCanvas(small) => match frame_host.set_small_canvas(small) {
+                    Ok(((width, height), ratio)) => {
+                        let line = match ratio {
+                            Some(ratio) => {
+                                format!("CANVAS {width}x{height} per eye, edges at {ratio:.2}")
+                            }
+                            None if small => format!(
+                                "CANVAS {width}x{height} per eye: small once a headset that \
+                                 supports foveated encoding shows a game"
+                            ),
+                            None => format!("CANVAS {width}x{height} per eye"),
+                        };
+                        println!("{line}");
+                        Ok(line)
+                    }
+                    Err(error) => {
+                        eprintln!("canvas: {error}");
+                        Err(error)
+                    }
+                },
                 ControlCommand::Jitter(action) => match frame_host.jitter(action) {
                     Ok(line) => {
                         println!("{line}");

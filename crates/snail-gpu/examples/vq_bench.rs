@@ -10,12 +10,15 @@
 //!
 //! The clip plays forwards and backwards, so there is never a scene cut. The
 //! schedule changes the rate control bitrate before the given frame.
-//! `SNAILXR_ENC_*` tuning applies as in the server.
+//! `SNAILXR_ENC_*` tuning applies as in the server. `VQ_FOVEATE=<edge ratio>`
+//! encodes a foveated picture and `VQ_EYE=<width>x<height>` sets the encoded eye
+//! (that of the clip by default). The header line then ends with the encoded
+//! eye and its optical centres.
 
 use std::io::Read;
 use std::path::Path;
 
-use snail_core::{ClockDomain, FrameId, TimestampNs};
+use snail_core::{ClockDomain, FoveationParams, FoveationPreset, FrameId, TimestampNs};
 use snail_gpu::{
     CompositorRenderParams, ExportedDmaBufRgba, GpuDevice, PixelFormat, VaapiCodec,
     ZeroCopyVideoSession,
@@ -60,6 +63,26 @@ fn main() -> Result<(), Error> {
         .transpose()?
         .unwrap_or_default();
 
+    // Foveated: ratio of the edges, and the canvas it leaves.
+    let foveation = match std::env::var("VQ_FOVEATE") {
+        Ok(ratio) => {
+            let ratio: f32 = ratio.parse()?;
+            let optics = snail_core::HeadsetOptics::default();
+            let mut params = FoveationParams::from_optics(FoveationPreset::Subtle, &optics)
+                .ok_or("no foveation")?;
+            params.edge_ratio = [ratio; 2];
+            Some(params).filter(FoveationParams::is_valid)
+        }
+        Err(_) => None,
+    };
+    let coded = match std::env::var("VQ_EYE") {
+        Ok(size) => {
+            let (w, h) = size.split_once('x').ok_or("VQ_EYE: <width>x<height>")?;
+            (w.parse::<u32>()?, h.parse::<u32>()?)
+        }
+        Err(_) => (width / 2, height),
+    };
+
     let gpu = GpuDevice::create_external()?;
     let node = Path::new(snail_gpu::DEFAULT_RENDER_NODE);
     let mut session = ZeroCopyVideoSession::open_with_codec_and_format(
@@ -67,11 +90,12 @@ fn main() -> Result<(), Error> {
         node,
         codec,
         format,
-        width,
-        height,
+        coded.0 * 2,
+        coded.1,
         fps.parse()?,
         bps(mbps)?,
     )?;
+    session.set_foveation(foveation);
     let params = CompositorRenderParams {
         has_scene_eyes: true,
         ..CompositorRenderParams::default()
@@ -79,7 +103,13 @@ fn main() -> Result<(), Error> {
     let mut file = std::fs::File::open(input)?;
     let mut rgb = vec![0_u8; (width * height * 3) as usize];
     let mut stream = Vec::new();
-    println!("frame,source,key,bytes,encode_ms,compose_ms");
+    print!("frame,source,key,bytes,encode_ms,compose_ms");
+    let (l, r) = foveation.map_or(([0.5; 2], [0.5; 2]), |f| (f.center_left, f.center_right));
+    print!(
+        ",{},{},{},{},{},{}",
+        coded.0, coded.1, l[0], l[1], r[0], r[1]
+    );
+    println!();
     for index in 0..frames {
         let period = 2 * (clip - 1);
         let source = clip - 1 - (index % period).abs_diff(clip - 1);

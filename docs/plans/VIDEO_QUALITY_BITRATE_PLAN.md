@@ -1,6 +1,6 @@
 # Plan: más calidad de vídeo sin más latencia (`VQ-0`…`VQ-5`)
 
-**Estado:** VQ-1 y VQ-2 hechos y VQ-0 en parte (rama `feat/vq-frame-budget`), sin probar en el visor. VQ-3 a VQ-5, solo plan. 2026-12-21, sobre `main` @ `f80702b`.
+**Estado:** VQ-1, VQ-2 y VQ-3 (servidor) hechos y VQ-0 en parte (rama `feat/vq-frame-budget`). En el visor: VQ-1 confirmado (243 Mbps pedidos, 67–88 enviados, ~28 ms); VQ-2 no se notó en una prueba corta; VQ-3 sin probar. VQ-4 y VQ-5, solo plan. 2026-12-21, sobre `main` @ `f80702b`.
 **Problema:** por encima de ~80 Mbps la imagen no mejora y la latencia sube; con nieve y luces de colores se ve «dañada».
 **Datos y scripts:** `~/.local/share/snailxr/checkpoints/2026-12-21_calidad_bitrate/`.
 **Relacionados (repo de desarrollo):** `NATIVE_QUEST_QUALITY_PLAN.md`, `COLOR_10BIT_QUALITY_PLAN.md`.
@@ -102,10 +102,26 @@ Banco (3200×1792, 72 fps). ΔL y ΔC son el error de brillo y de color en las l
 
 **Puerta, pendiente en el visor:** A/B con `chroma fine|off` mirando luces, texto de colores y bordes (que el realce no deje halos), y +0,5 ms de GPU aceptables con el juego saturándola. Supone que el Quest interpola el croma (`LINEAR`, `MIDPOINT`), como pide el cliente.
 
-### VQ-3 · Foveado con lienzo más pequeño
-- El foveado actual conserva los 5,73 Mpx. Nuevo modo: centro 1:1 (800×896 por ojo) y bordes a la mitad → **3,23 Mpx**.
-- Banco a 93 Mbps: centro +1,4 dB con 5 % menos de bytes. La periferia pierde detalle (total 33,2 → 28,5 dB, con un reescalado simple).
-- Requiere validarlo mirando a los lados en el Quest 3S; tamaño del centro ajustable.
+### VQ-3 · Foveado con lienzo más pequeño — hecho en el servidor, falta el visor
+`canvas small|full` en vivo (apagado de fábrica, no se guarda, reinicia el stream). Sin protocolo ni APK nuevos: el visor ya deshace la curva v1 con cualquier tamaño y ajusta su swapchain a la densidad del centro.
+- Lienzo de 1280×1440 por ojo en vez de 1600×1792 (`snail_core::small_canvas`, 64 % de los píxeles). El juego sigue dibujando al mismo tamaño.
+- Usa el preset de `foveated_encoding`; si está en `off`, `balanced` (centro a 1,16× de densidad, bordes a 0,44×).
+
+Banco (AV1, rc 77 Mbps, imagen real de VRChat *December Glow* reducida y repetida en espejo, 2000×2224 por ojo, 24 frames). PSNR RGB contra la imagen del juego:
+
+| Lienzo por ojo | kB | encode p50 | Tercio central | Mitad central | Todo |
+|---|---|---|---|---|---|
+| 1600×1792 (hoy) | 107 | 6,8 ms | 35,3 | 34,6 | 28,3 |
+| 1104×1232, 0,55 | 105 | 3,5 ms | 35,7 | 34,0 | 25,9 |
+| **1280×1440, 0,55** | 110 | 4,3 ms | **36,1** | **34,8** | 26,4 |
+| 1440×1616, 0,55 | 117 | 5,6 ms | 36,5 | 35,4 | 27,0 |
+| 1600×1792, 0,55 | 114 | 5,8 ms | 36,7 | 35,7 | 27,5 |
+| 1280×1440, 0,42 | 107 | 3,9 ms | 36,4 | 35,0 | 26,1 |
+
+- El centro gana porque el juego dibuja más píxeles de los que caben en 1600×1792. Con un juego a escala 100 o menos la ganancia será menor: en la escena sintética, dibujada justo a 1600×1792, el lienzo mínimo (1104×1232) **perdía** 1,8 dB también en el centro. Por eso se descartó.
+- Descartado también el centro 1:1 con bordes a la mitad del plan original: pedía protocolo nuevo.
+
+**Puerta, pendiente en el visor:** decode más bajo que hoy al mismo bitrate, y que los bordes blandos no molesten al mirar a los lados.
 
 ### VQ-4 · Color completo en el centro (protocolo nuevo, con capacidad negociada)
 - El decodificador del Quest no ofrece 4:4:4 según el plan de color (confirmar en VQ-0). Se envían U y V a resolución completa **solo del centro**, empaquetados como luma en el mismo frame: un decodificador, sin sincronizar dos flujos.
