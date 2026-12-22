@@ -133,6 +133,17 @@ int snail_va_enc_set_bitrate(
     size_t err_cap
 );
 
+/* Rate the rate control works to, without touching the stream's nominal bitrate
+ * (nor its AV1 level). The encoder gives every frame rc_bitrate_bps / fps_num, so
+ * the host uses this to spend the bits of the frames a slow game never sends.
+ * snail_va_enc_set_bitrate and a reconfigure go back to the nominal bitrate. */
+int snail_va_enc_set_rc_bitrate(
+    SnailVaEnc *enc,
+    uint32_t rc_bitrate_bps,
+    char *err_buf,
+    size_t err_cap
+);
+
 int snail_va_enc_codec(const SnailVaEnc *enc);
 int snail_va_enc_pixel_format(const SnailVaEnc *enc);
 

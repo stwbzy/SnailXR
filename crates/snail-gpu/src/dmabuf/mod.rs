@@ -3086,6 +3086,8 @@ struct SessionMeta {
     extent: (u32, u32),
     fps_num: u32,
     bitrate_bps: u32,
+    /// See [`ZeroCopyVideoSession::set_rc_bitrate_bps`].
+    rc_bitrate_bps: u32,
     profile_name: &'static str,
 }
 
@@ -3342,6 +3344,7 @@ impl ZeroCopyVideoSession {
             extent: (encoder.width(), encoder.height()),
             fps_num: encoder.fps_num(),
             bitrate_bps: encoder.bitrate_bps(),
+            rc_bitrate_bps: encoder.bitrate_bps(),
             profile_name: encoder.profile_name(),
         };
         Ok(Self {
@@ -3400,6 +3403,7 @@ impl ZeroCopyVideoSession {
             extent: (encoder.width(), encoder.height()),
             fps_num: encoder.fps_num(),
             bitrate_bps: encoder.bitrate_bps(),
+            rc_bitrate_bps: encoder.bitrate_bps(),
             profile_name: encoder.profile_name(),
         };
         Ok(Self {
@@ -3477,6 +3481,7 @@ impl ZeroCopyVideoSession {
             extent: (encoder.width(), encoder.height()),
             fps_num: encoder.fps_num(),
             bitrate_bps: encoder.bitrate_bps(),
+            rc_bitrate_bps: encoder.bitrate_bps(),
             profile_name: encoder.profile_name(),
         };
         Ok(Self {
@@ -3567,8 +3572,31 @@ impl ZeroCopyVideoSession {
         };
         if res.is_ok() {
             self.meta.bitrate_bps = bitrate_bps;
+            self.meta.rc_bitrate_bps = bitrate_bps;
         }
         res
+    }
+
+    /// Whether [`Self::set_rc_bitrate_bps`] works on this backend (VA-API only).
+    pub fn supports_rc_bitrate(&self) -> bool {
+        matches!(self.backend, Some(VideoEncodeBackend::Vaapi { .. }))
+    }
+
+    /// Rate the encoder's rate control works to. Every reconfigure and bitrate
+    /// change sets it back to [`Self::bitrate_bps`].
+    pub fn rc_bitrate_bps(&self) -> u32 {
+        self.meta.rc_bitrate_bps
+    }
+
+    /// Gives each frame `rc_bitrate_bps / fps_num` instead of its share of the
+    /// nominal bitrate, which stays as it is. VA-API only.
+    pub fn set_rc_bitrate_bps(&mut self, rc_bitrate_bps: u32) -> Result<(), String> {
+        let Some(VideoEncodeBackend::Vaapi { encoder, .. }) = self.backend.as_mut() else {
+            return Err("this encoder has no separate rate control bitrate".into());
+        };
+        encoder.set_rc_bitrate_bps(rc_bitrate_bps)?;
+        self.meta.rc_bitrate_bps = rc_bitrate_bps;
+        Ok(())
     }
 
     pub fn profile_name(&self) -> &'static str {
@@ -3835,6 +3863,7 @@ impl ZeroCopyVideoSession {
                     extent: (encoder.width(), encoder.height()),
                     fps_num: encoder.fps_num(),
                     bitrate_bps: encoder.bitrate_bps(),
+                    rc_bitrate_bps: encoder.bitrate_bps(),
                     profile_name: encoder.profile_name(),
                 };
                 self.backend = Some(VideoEncodeBackend::Nvenc { encoder, targets });
@@ -3858,6 +3887,7 @@ impl ZeroCopyVideoSession {
                     extent: (encoder.width(), encoder.height()),
                     fps_num: encoder.fps_num(),
                     bitrate_bps: encoder.bitrate_bps(),
+                    rc_bitrate_bps: encoder.bitrate_bps(),
                     profile_name: encoder.profile_name(),
                 };
                 self.backend = Some(VideoEncodeBackend::VkVideo {
@@ -3905,6 +3935,7 @@ impl ZeroCopyVideoSession {
                             extent: (encoder.width(), encoder.height()),
                             fps_num: encoder.fps_num(),
                             bitrate_bps: encoder.bitrate_bps(),
+                            rc_bitrate_bps: encoder.bitrate_bps(),
                             profile_name: encoder.profile_name(),
                         };
                     }
@@ -3969,6 +4000,7 @@ impl ZeroCopyVideoSession {
                             extent: (encoder.width(), encoder.height()),
                             fps_num: encoder.fps_num(),
                             bitrate_bps: encoder.bitrate_bps(),
+                            rc_bitrate_bps: encoder.bitrate_bps(),
                             profile_name: encoder.profile_name(),
                         };
                         self.backend = Some(VideoEncodeBackend::Nvenc { encoder, targets });
@@ -4017,6 +4049,7 @@ impl ZeroCopyVideoSession {
                             extent: (encoder.width(), encoder.height()),
                             fps_num: encoder.fps_num(),
                             bitrate_bps: encoder.bitrate_bps(),
+                            rc_bitrate_bps: encoder.bitrate_bps(),
                             profile_name: encoder.profile_name(),
                         };
                         self.backend = Some(VideoEncodeBackend::VkVideo {

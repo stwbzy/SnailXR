@@ -266,6 +266,13 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        pub fn snail_va_enc_set_rc_bitrate(
+            enc: *mut SnailVaEnc,
+            rc_bitrate_bps: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+
         pub fn snail_va_enc_export_surface(
             enc: *const SnailVaEnc,
             index: u32,
@@ -572,6 +579,35 @@ impl VaapiDmaBufEncoder {
                 return Err(c_err_string(&err));
             }
             self.bitrate_bps = bitrate_bps;
+            Ok(())
+        }
+    }
+
+    /// Rate the encoder's rate control works to, keeping the stream's nominal
+    /// [`Self::bitrate_bps`] and AV1 level: each frame gets
+    /// `rc_bitrate_bps / fps_num`. [`Self::set_bitrate_bps`] and a reconfigure
+    /// go back to the nominal bitrate.
+    pub fn set_rc_bitrate_bps(&mut self, rc_bitrate_bps: u32) -> Result<(), String> {
+        #[cfg(not(snail_has_vaapi))]
+        {
+            let _ = rc_bitrate_bps;
+            Err("VA-API support unavailable".into())
+        }
+        #[cfg(snail_has_vaapi)]
+        {
+            let mut err = [0 as std::ffi::c_char; 256];
+            // SAFETY: self.raw is live; err is a valid 256-byte buffer.
+            let rc = unsafe {
+                ffi::snail_va_enc_set_rc_bitrate(
+                    self.raw,
+                    rc_bitrate_bps,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(c_err_string(&err));
+            }
             Ok(())
         }
     }

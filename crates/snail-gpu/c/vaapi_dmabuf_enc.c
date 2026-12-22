@@ -93,6 +93,10 @@ struct SnailVaEnc {
     uint32_t aligned_h;
     uint32_t fps_num;
     uint32_t bitrate_bps;
+    /* What the rate control works to; bitrate_bps unless the host gives each
+     * frame a different share (snail_va_enc_set_rc_bitrate). The AV1 level
+     * always follows bitrate_bps, so it never changes mid-stream. */
+    uint32_t rc_bitrate_bps;
     uint32_t coded_buf_size;
 
     /* Requested tuning (survives reconfigure) and what this driver accepted. */
@@ -1033,6 +1037,7 @@ static int init_stream_resources(
     enc->aligned_h = (height + 15u) & ~15u;
     enc->fps_num = fps_num;
     enc->bitrate_bps = bitrate_bps;
+    enc->rc_bitrate_bps = bitrate_bps;
     int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
     uint64_t bytes_mul = is_10bit ? 3ull : 3ull;
     uint64_t bytes_div = is_10bit ? 1ull : 2ull;
@@ -1460,8 +1465,22 @@ int snail_va_enc_set_bitrate(
         set_err(err_buf, err_cap, "invalid bitrate update");
         return -1;
     }
-    if (enc->bitrate_bps != bitrate_bps) {
-        enc->bitrate_bps = bitrate_bps;
+    enc->bitrate_bps = bitrate_bps;
+    return snail_va_enc_set_rc_bitrate(enc, bitrate_bps, err_buf, err_cap);
+}
+
+int snail_va_enc_set_rc_bitrate(
+    SnailVaEnc *enc,
+    uint32_t rc_bitrate_bps,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || rc_bitrate_bps == 0) {
+        set_err(err_buf, err_cap, "invalid rate control update");
+        return -1;
+    }
+    if (enc->rc_bitrate_bps != rc_bitrate_bps) {
+        enc->rc_bitrate_bps = rc_bitrate_bps;
         enc->bitrate_dirty = 1;
     }
     return 0;
@@ -1570,10 +1589,10 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     memset(&rc_msg, 0, sizeof(rc_msg));
     rc_msg.hdr.type = VAEncMiscParameterTypeRateControl;
     if (enc->rc_mode == VA_RC_VBR) {
-        rc_msg.rc.bits_per_second = vbr_peak_bps(enc->bitrate_bps);
+        rc_msg.rc.bits_per_second = vbr_peak_bps(enc->rc_bitrate_bps);
         rc_msg.rc.target_percentage = 80;
     } else {
-        rc_msg.rc.bits_per_second = enc->bitrate_bps;
+        rc_msg.rc.bits_per_second = enc->rc_bitrate_bps;
         rc_msg.rc.target_percentage = 100;
     }
     rc_msg.rc.window_size =
@@ -1601,8 +1620,8 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     /* AV1 VBR: the HRD must agree with the peak the rate control works to. */
     uint32_t buf_bits =
         (enc->codec == SNAIL_VA_CODEC_AV1 && enc->rc_mode == VA_RC_VBR)
-            ? vbr_peak_bps(enc->bitrate_bps)
-            : enc->bitrate_bps;
+            ? vbr_peak_bps(enc->rc_bitrate_bps)
+            : enc->rc_bitrate_bps;
     if (buf_bits < 100000u) buf_bits = 100000u;
     hrd_msg.hrd.initial_buffer_fullness = (buf_bits / 4u) * 3u;
     hrd_msg.hrd.buffer_size = buf_bits;
@@ -1683,7 +1702,7 @@ static int encode_h264_picture(
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->bitrate_bps;
+        seq.bits_per_second = enc->rc_bitrate_bps;
         seq.max_num_ref_frames = 1;
         seq.picture_width_in_mbs = (uint16_t)(enc->aligned_w / 16u);
         seq.picture_height_in_mbs = (uint16_t)(enc->aligned_h / 16u);
@@ -1879,7 +1898,7 @@ static int encode_hevc_picture(
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->bitrate_bps;
+        seq.bits_per_second = enc->rc_bitrate_bps;
         seq.pic_width_in_luma_samples = (uint16_t)enc->aligned_w;
         seq.pic_height_in_luma_samples = (uint16_t)enc->aligned_h;
         seq.seq_fields.bits.chroma_format_idc = 1;
@@ -2392,7 +2411,7 @@ static int encode_av1_picture(
         seq.ip_period = 1;
         /* VBR: peak rate (see vbr_peak_bps); CBR: the bitrate itself. */
         seq.bits_per_second =
-            (enc->rc_mode == VA_RC_VBR) ? vbr_peak_bps(enc->bitrate_bps) : enc->bitrate_bps;
+            (enc->rc_mode == VA_RC_VBR) ? vbr_peak_bps(enc->rc_bitrate_bps) : enc->rc_bitrate_bps;
         seq.order_hint_bits_minus_1 = 7;
         seq.seq_fields.bits.enable_order_hint = 1;
         seq.seq_fields.bits.enable_cdef = 1;
@@ -2584,7 +2603,7 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
         /* The limit is for P frames; an IDR gets room to stay sharp. */
         uint32_t percent = enc->max_frame_percent;
         if (is_idr && percent < 1000u) percent = 1000u;
-        uint64_t bits = (uint64_t)(enc->bitrate_bps / enc->fps_num) * percent / 100u;
+        uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
     }

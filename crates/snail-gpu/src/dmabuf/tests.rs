@@ -626,6 +626,118 @@ fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
     }
 }
 
+/// The rate control bitrate changes the size of the frames live: no keyframe, no new nominal
+/// bitrate, and a bitrate change goes back to it.
+#[test]
+fn rc_bitrate_resizes_frames_live_without_a_keyframe() {
+    let node = Path::new("/dev/dri/renderD128");
+    if !node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if gpu.is_nvidia() {
+        return;
+    }
+    let (w, h) = (640_u32, 360_u32);
+    // Noise that never repeats between neighbours: every frame spends its whole budget.
+    let mut state = 0x2545_f491_u32;
+    let mut noise = || -> Vec<u8> {
+        (0..w / 2 * h)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [r, g, b, _] = state.to_le_bytes();
+                [r / 4 + 96, g / 4 + 96, b / 4 + 96, 255]
+            })
+            .collect()
+    };
+    let textures: Vec<_> = (0..4)
+        .map(|_| ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &noise()).unwrap())
+        .collect();
+    for codec in [
+        crate::VaapiCodec::H264,
+        crate::VaapiCodec::Hevc,
+        crate::VaapiCodec::Av1,
+    ] {
+        if !crate::supports_vaapi_codec(node, codec) {
+            continue;
+        }
+        let mut session =
+            ZeroCopyVideoSession::open_vaapi(&gpu, node, codec, w, h, 72, 20_000_000).unwrap();
+        assert!(session.supports_rc_bitrate());
+        for (id, texture) in (1..).zip(&textures) {
+            let (register, fd) = texture.export_dmabuf(id).unwrap();
+            session.register_image(&register, fd).unwrap();
+        }
+        let params = CompositorRenderParams {
+            has_scene_eyes: true,
+            ..CompositorRenderParams::default()
+        };
+        let mut seq = 0_u64;
+        let mut mean_of_last_30 = |session: &mut ZeroCopyVideoSession| {
+            let mut bytes = 0;
+            for frame in 0..90 {
+                seq += 1;
+                let left = SubmitEyeMsg {
+                    frame_id: seq,
+                    eye: 0,
+                    image_id: seq % 4 + 1,
+                    uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                    pose_sequence: 1,
+                    submitted_at_pc_ns: 1_000_000,
+                    has_acquire_sync_fd: false,
+                    render_work_ns: 0,
+                    deadline_missed: false,
+                    jitter_mode: snail_local_ipc::JitterMode::Off,
+                    jitter_data: [0.0; 4],
+                    color_space: snail_local_ipc::ColorSpace::Auto,
+                };
+                let right = SubmitEyeMsg {
+                    eye: 1,
+                    image_id: (seq + 1) % 4 + 1,
+                    ..left
+                };
+                let (au, _) = session
+                    .compose_and_encode_composited_gop(
+                        Some(&left),
+                        Some(&right),
+                        None,
+                        None,
+                        FrameId::new(seq),
+                        TimestampNs::new(ClockDomain::Pc, seq * 13_888_888),
+                        &params,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                let keyframe = au.dependency == snail_codec::AccessUnitDependency::Independent;
+                // H.264 and HEVC have a periodic keyframe of their own at 240.
+                assert_eq!(keyframe, seq == 1 || seq == 241, "{codec:?} frame {seq}");
+                if frame >= 60 && !keyframe {
+                    bytes += au.bytes.len();
+                }
+            }
+            bytes / 30
+        };
+        let even = mean_of_last_30(&mut session);
+        session.set_rc_bitrate_bps(40_000_000).unwrap();
+        assert_eq!(
+            (session.bitrate_bps(), session.rc_bitrate_bps()),
+            (20_000_000, 40_000_000)
+        );
+        let doubled = mean_of_last_30(&mut session);
+        session.set_bitrate_bps(20_000_000).unwrap();
+        assert_eq!(session.rc_bitrate_bps(), 20_000_000);
+        let back = mean_of_last_30(&mut session);
+        eprintln!("{codec:?}: {even} -> {doubled} -> {back} bytes");
+        assert!(doubled * 10 > even * 14, "{codec:?}: {even} -> {doubled}");
+        assert!(back * 10 < doubled * 8, "{codec:?}: {doubled} -> {back}");
+    }
+}
+
 #[test]
 fn desktop_scanout_buffers_encode_one_to_one_with_the_cursor_on_top() {
     let render_node = Path::new("/dev/dri/renderD128");
