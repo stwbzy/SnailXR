@@ -3914,7 +3914,10 @@ fn run_frame_host_worker(
                                 let keyframe = independent;
                                 ssw.collect(
                                     keyframe,
-                                    mailbox.ssw_budget_kbps(),
+                                    snail_ssw::field_budget_kbps(
+                                        mailbox.ssw_budget_kbps(),
+                                        session.bitrate_bps(),
+                                    ),
                                     prepared.spatial_revision,
                                 )
                             } else {

@@ -21,8 +21,8 @@ use std::time::Instant;
 use ash::vk;
 use snail_core::FoveationParams;
 use snail_ssw::{
-    finish, temporal_qpel, Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape,
-    MotionField, PlaneRef, Quat,
+    calm_penalty, finish, temporal_qpel, BlockEvidence, Estimate, EstimatorConfig, EyeIntrinsics,
+    EyeRaw, FieldShape, MotionField, PlaneRef, Quat,
 };
 
 use crate::device::{GpuDevice, GpuError};
@@ -50,6 +50,8 @@ const SLOT_TEMPORAL: u32 = 1;
 const SLOT_WORK: [u32; 3] = [2, 3, 4];
 const SLOT_OUT: u32 = 5;
 const SLOTS: u32 = 6;
+/// Words per block of the `Blocks` buffer (`BLK` in the shader).
+const BLOCK_WORDS: usize = 8;
 
 /// Bytes of the `Params` storage buffer (std430, see the shader).
 const PARAMS_WORDS: usize = 28 + 2 * 32;
@@ -200,7 +202,12 @@ fn pack_params(
     ]);
     let [t3, t2, t1] = config.confidence_residual;
     w.extend_from_slice(&[f(t3), f(t2), f(t1), 0]);
-    w.extend_from_slice(&[f(config.sharp_detail), f(config.sharp_residual), 0, 0]);
+    w.extend_from_slice(&[
+        f(config.sharp_detail),
+        f(config.sharp_residual),
+        f(config.penalty_length),
+        0,
+    ]);
     for (e, fov) in foveation.iter().enumerate() {
         let k = intrinsics.get(e).copied().unwrap_or(intrinsics[0]);
         w.extend_from_slice(&[f(k.tan_left), f(k.tan_right), f(k.tan_up), f(k.tan_down)]);
@@ -581,11 +588,11 @@ impl GpuMotionEstimator {
         let sizes = [
             u64::from(l.pix_words) * 4,
             l.vec_words() * 4,
-            block_count * 12,
+            block_count * BLOCK_WORDS as u64 * 4,
             u64::from(l.sums_words) * 4,
             PARAMS_WORDS as u64 * 4,
             (level0 * 2).max(block_count * 8),
-            block_count * (8 + 12) + u64::from(l.sums_words) * 4,
+            block_count * (8 + BLOCK_WORDS as u64 * 4) + u64::from(l.sums_words) * 4,
         ];
         this.pix = create_buffer(gpu, sizes[0], storage | transfer, DEVICE)?;
         this.vecs = create_buffer(gpu, sizes[1], storage | transfer, DEVICE)?;
@@ -1177,9 +1184,14 @@ impl GpuMotionEstimator {
             .iter()
             .map(|k| k.scaled_to(layout.lw[0] as usize, layout.lh[0] as usize))
             .collect();
+        let temporal = temporal.filter(|t| t.shape() == layout.shape);
+        let config = EstimatorConfig {
+            penalty_length: calm_penalty(temporal, &self.config),
+            ..self.config
+        };
         let params = pack_params(
             layout,
-            &self.config,
+            &config,
             &intrinsics,
             rotation,
             self.current_slot,
@@ -1191,7 +1203,6 @@ impl GpuMotionEstimator {
             }),
         );
         self.params.write_u32s(&params)?;
-        let temporal = temporal.filter(|t| t.shape() == layout.shape);
         if let Some(t) = temporal {
             let words: Vec<u32> = (0..layout.eyes as usize)
                 .flat_map(|e| temporal_qpel(t, e, &self.config))
@@ -1380,7 +1391,7 @@ impl GpuMotionEstimator {
                 &[],
             );
             let vec_bytes = blocks_eyes * 8;
-            let blk_bytes = blocks_eyes * 12;
+            let blk_bytes = blocks_eyes * BLOCK_WORDS as u64 * 4;
             dev.cmd_copy_buffer(
                 cmd,
                 vecs,
@@ -1551,7 +1562,7 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
     let blocks = layout.blocks as usize;
     let eyes = layout.eyes as usize;
     let vec_words = blocks * eyes * 2;
-    let blk_words = blocks * eyes * 3;
+    let blk_words = blocks * eyes * BLOCK_WORDS;
     let h = layout.lh[0] as usize;
     let pixels = f64::from(layout.lw[0]) * f64::from(layout.lh[0]);
     (0..eyes)
@@ -1562,8 +1573,19 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
                     [words[at] as i32, words[at + 1] as i32]
                 })
                 .collect();
-            let block = |i: usize, k: usize| words[vec_words + (e * blocks + i) * 3 + k];
-            let confidence = (0..blocks).map(|i| block(i, 0) as u8).collect();
+            let block = |i: usize, k: usize| words[vec_words + (e * blocks + i) * BLOCK_WORDS + k];
+            let confidence = (0..blocks).map(|i| (block(i, 0) & 3) as u8).collect();
+            let value = |i, k| f32::from_bits(block(i, k));
+            let evidence = (0..blocks)
+                .map(|i| BlockEvidence {
+                    residual: value(i, 1),
+                    texture: value(i, 2),
+                    zero_cost: value(i, 3),
+                    without_axis: [value(i, 4), value(i, 5)],
+                    gradient: [value(i, 6), value(i, 7)],
+                    still_confidence: (block(i, 0) >> 2 & 3) as u8,
+                })
+                .collect();
             let residual: f64 = (0..blocks)
                 .map(|i| f64::from(f32::from_bits(block(i, 1))))
                 .sum();
@@ -1577,6 +1599,7 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
             EyeRaw {
                 vectors,
                 confidence,
+                evidence,
                 mean_residual: (residual / blocks as f64) as f32,
                 mean_texture: (texture / blocks as f64) as f32,
                 luma_delta: (mean(cur) - mean(warp)).abs(),
@@ -1828,6 +1851,13 @@ mod gpu_tests {
                 q: [Quat::IDENTITY, q1],
             },
             Case {
+                name: "grainy wall with joints",
+                k,
+                previous: vec![wall(0.0, 1)],
+                current: vec![wall(1.5, 2)],
+                q: [Quat::IDENTITY; 2],
+            },
+            Case {
                 name: "cut",
                 k,
                 previous: vec![textured(96, 80, [0.0, 0.0], 3)],
@@ -1835,6 +1865,20 @@ mod gpu_tests {
                 q: [Quat::IDENTITY; 2],
             },
         ]
+    }
+
+    /// A bare wall with image grain and thin joints at `shift` px: what only
+    /// some blocks, and only along one axis, can measure.
+    fn wall(shift: f32, seed: u64) -> Plane {
+        let mut rng = snail_ssw::testscene::Rng::new(seed);
+        Plane::from_fn(96, 80, |x, y| {
+            let line = |at: usize, period: f32| {
+                (1.0 - ((at as f32 - shift).rem_euclid(period) - 2.0).abs()).max(0.0)
+            };
+            let joint = line(x, 37.0).max(line(y, 31.0));
+            (150.0 - 80.0 * joint + 2.0 * (rng.unit() + rng.unit() - 1.0)).round() as u8
+        })
+        .unwrap()
     }
 
     fn views(planes: &[Plane]) -> Vec<PlaneRef<'_>> {

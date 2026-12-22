@@ -1,6 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **Solo plan, sin código.**
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V1 programada (rama `feat/ssw-v2`), sin probar
+en el visor; de V0 faltan las grabaciones.** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -84,6 +85,46 @@ moviendo la cabeza, giro ante marcos y columnas, y stick. A 72 fps, con SSW y Au
 ## Orden
 
 V0 → V1 → prueba en el visor → V2 → prueba → V3 → V4 → V5.
+
+## Resultados de V1 (2026-12-22, laboratorio sintético)
+
+Antes = estimador anterior con 2000 kbps. Ahora = los mismos 2000 kbps, 24 frames.
+
+| Escena | dB sobre ATW | error (px) | flicker (px) | detalle del texto |
+|---|---|---|---|---|
+| `room-still` | −2,35 → 0,00 | 0,42 → 0,00 | 0,53 → 0,00 | 100 % |
+| `room-sway` | +1,54 → +3,18 | 1,78 → 0,72 | 1,21 → 0,48 | 64 → 75 % |
+| `room-bob` | +2,02 → +2,84 | 0,77 → 0,26 | 0,67 → 0,16 | 77 → 88 % |
+| `room-neck-yaw` | +1,36 → +2,03 | 1,35 → 0,62 | 1,25 → 0,50 | 65 → 77 % |
+| `room-hand` | +1,23 → +2,34 | 1,84 → 0,84 | 1,27 → 0,59 | 64 → 76 % |
+| `room-stick` | no sintetizaba → +7,50 | 6,76 → 4,43 | – | 79 % |
+| `room-smooth-turn` | no sintetizaba → +7,07 | 19,98 → 6,26 | – | 82 % |
+
+Las escenas planas quedan a ±0,1 dB de como estaban.
+
+Qué se hizo:
+- **Prueba de movimiento por bloque y eje** (`settle.rs`, en CPU, tras la GPU): un vector debe ganar
+  a quedarse quieto por más que el grano. Una línea horizontal no mide movimiento horizontal. Lo que
+  no prueba nada copia a sus vecinos. ~0,4 ms por ojo en el peor caso medido.
+- **Vector corto en caso de empate** (no estaba en el plan; es lo que más bajó el error): junto a una
+  línea inclinada muchos vectores encajan igual. Se desactiva solo cuando toda la vista va rápida.
+- **Presupuesto**: un octavo del vídeo, con el ajuste 16 como mínimo y tope de 10 Mbps. Si no cabe:
+  32 px y luego menos precisión; el campo ya no se tira.
+- **Catmull-Rom** en los frames sintéticos, solo si la imagen va 1:1 y sin foveación: con escala, el
+  frame real también es bilineal y la nitidez saltaría de uno a otro.
+
+Puertas: `room-still` ✓, stick ✓, ninguna escena pierde > 0,3 dB ✓, **texto > 90 % ✗**. A la
+resolución real del visor (1280×1440 por ojo) el texto al andar pasa de 71 a 86 %.
+
+**Autocomprobación: descartada.** Tres criterios medidos. Dos no cambian nada (tampoco en `pulse`,
+la escena hecha para ella) y el tercero resta 1,1 dB al stick y 1,9 al giro. Un patrón periódico que
+se desliza falla igual en todos los frames, así que no se puede detectar así.
+
+Pendiente de medir: coste en la A750 con la GPU libre (con el juego abierto la diferencia no se
+distingue del ruido) y coste del filtro en el visor (9 lecturas en vez de 1).
+
+Idea abierta: con el stick, los bloques de 32 px rinden mejor que los de 16 (+7,5 frente a +6,3 dB),
+pero empeoran las manos (error 0,91 → 2,01 px).
 
 ## Descartado
 

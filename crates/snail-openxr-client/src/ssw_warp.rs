@@ -30,10 +30,13 @@ const DEPTH_FORMAT: vk::Format = vk::Format::D16_UNORM;
 /// Largest field: two eyes of 160×160 blocks, one word each.
 const MAX_FIELD_WORDS: usize = 2 * MAX_GRID_DIM as usize * MAX_GRID_DIM as usize;
 const FIELD_BYTES: u64 = (MAX_FIELD_WORDS * 4) as u64;
-/// One range for both stages: the mesh block (bytes 0..48), `uint dither`
+/// One range for both stages: the mesh block (bytes 0..48), `uint flags`
 /// (48) and the eye's `vec4 fov` (64).
 const PUSH_BYTES: usize = 80;
-const DITHER_OFFSET: usize = 48;
+const FLAGS_OFFSET: usize = 48;
+/// `flags`: dither the final write, sample with Catmull-Rom.
+const FLAG_DITHER: u32 = 1;
+const FLAG_SHARP: u32 = 2;
 const FOV_OFFSET: usize = 64;
 /// Centre and edge ratios that leave the eye linear.
 const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
@@ -729,6 +732,13 @@ impl SswWarpProgram {
             for eye in 0..2 {
                 let (x0, x1) = source.eye_x[eye];
                 let eye_w = (x1 - x0).max(1) as f32;
+                // Real frames shown 1:1 are exact copies, so a softer
+                // synthesized one in between flickers. Scaled or foveated
+                // real frames are bilinear too: there both must match.
+                let one_to_one = (x1 - x0, source.extent.height)
+                    == (extent.width as i32, extent.height)
+                    && eye_fov(source.foveation, eye)[2..] == LINEAR_FOV[2..];
+                let sharp = if one_to_one { FLAG_SHARP } else { 0 };
                 let push = push_constants(
                     [x0 as f32 / width, 0.0, eye_w / width, 1.0],
                     [eye_w, height],
@@ -740,7 +750,7 @@ impl SswWarpProgram {
                         u32::from(shape.block_px()),
                         eye as u32 * quads,
                     ],
-                    u32::from(self.dither),
+                    sharp | if self.dither { FLAG_DITHER } else { 0 },
                     eye_fov(source.foveation, eye),
                 );
                 device.cmd_begin_render_pass(
@@ -836,7 +846,7 @@ impl SswWarpProgram {
         let timestamp_timing = self.timestamp_timing;
         let device = self.device.clone();
         let sampler = self.sampler;
-        let dither = u32::from(self.dither);
+        let dither = if self.dither { FLAG_DITHER } else { 0 };
         let slot = self
             .slots
             .get_mut(slot_index)
@@ -1076,7 +1086,7 @@ fn push_constants(
     ratio: f32,
     inv_quant: f32,
     ints: [u32; 4],
-    dither: u32,
+    flags: u32,
     fov: [f32; 4],
 ) -> [u8; PUSH_BYTES] {
     let mut bytes = [0_u8; PUSH_BYTES];
@@ -1087,7 +1097,7 @@ fn push_constants(
     for (i, value) in ints.into_iter().enumerate() {
         bytes[32 + i * 4..36 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
-    bytes[DITHER_OFFSET..DITHER_OFFSET + 4].copy_from_slice(&dither.to_le_bytes());
+    bytes[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
     for (i, value) in fov.into_iter().enumerate() {
         bytes[FOV_OFFSET + i * 4..FOV_OFFSET + 4 + i * 4].copy_from_slice(&value.to_le_bytes());
     }

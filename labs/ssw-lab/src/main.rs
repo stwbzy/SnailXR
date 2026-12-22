@@ -27,8 +27,10 @@ options:
                           half = locked_half (r≈0.5); drop:N = last of every N missing (r≈1);
                           every:N = one real frame out of N (long intervals);
                           stall:N = two real frames, then N−2 missing (r = 1, 2, …)
-  --block 8|16|32  --quant 1|2|4  --levels 1-4  --passes N  --radius N
+  --block 8|16|32  --quant 1|2|4  --levels 1-4  --passes N  --radius N  --length F  --calm F  --fast F
   --sharp-detail F  --sharp-residual F   static text tunables
+  --no-settle  --settle-margin F  --settle-grain F  --settle-gradient F  --settle-reach N
+                          proof a block needs before it moves
   --parallel              the GPU form of the recursive passes (what the server runs)
   --budget-kbps N         setting 16 (default 2000)
   --no-temporal           no temporal 3DRS candidate
@@ -107,6 +109,14 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--radius" => est.coarse_search_radius = parse(&arg, it.next())?,
             "--sharp-detail" => est.sharp_detail = parse(&arg, it.next())?,
             "--sharp-residual" => est.sharp_residual = parse(&arg, it.next())?,
+            "--length" => est.penalty_length = parse(&arg, it.next())?,
+            "--calm" => est.calm_px[0] = parse(&arg, it.next())?,
+            "--fast" => est.calm_px[1] = parse(&arg, it.next())?,
+            "--no-settle" => est.settle.enabled = false,
+            "--settle-margin" => est.settle.margin = parse(&arg, it.next())?,
+            "--settle-grain" => est.settle.margin_grain = parse(&arg, it.next())?,
+            "--settle-gradient" => est.settle.gradient_grain = parse(&arg, it.next())?,
+            "--settle-reach" => est.settle.reach = parse(&arg, it.next())?,
             "--parallel" => est.scan = snail_ssw::Scan::Parallel,
             "--budget-kbps" => args.lab.budget_kbps = parse(&arg, it.next())?,
             "--no-temporal" => args.lab.temporal = false,

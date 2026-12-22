@@ -209,7 +209,7 @@ fn raster_triangle(frame: PlaneRef<'_>, out: &mut Plane, zbuf: &mut [f32], tri: 
             zbuf[i] = depth;
             let sx = w0 * tri[0].src[0] + w1 * tri[1].src[0] + w2 * tri[2].src[0];
             let sy = w0 * tri[0].src[1] + w1 * tri[1].src[1] + w2 * tri[2].src[1];
-            *out.at_mut(x, y) = frame.sample(sx, sy).round().clamp(0.0, 255.0) as u8;
+            *out.at_mut(x, y) = frame.sample_sharp(sx, sy).round().clamp(0.0, 255.0) as u8;
         }
     }
 }

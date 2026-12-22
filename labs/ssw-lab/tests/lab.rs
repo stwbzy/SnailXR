@@ -116,7 +116,7 @@ fn scene_cut_falls_back_to_reprojection() {
 }
 
 #[test]
-fn tiny_budget_coarsens_then_drops_the_field() {
+fn tiny_budget_coarsens_the_field_and_never_drops_it() {
     let sequence = scene("crossing", 1);
     let run = |kbps| {
         let config = LabConfig {
@@ -128,11 +128,11 @@ fn tiny_budget_coarsens_then_drops_the_field() {
     let roomy = run(2_000);
     assert_eq!(roomy.coarsened, 0);
     // ~27.8 ms per field: 40 kbps ≈ 138 B, below the block-16 field but
-    // enough at block 32; 4 kbps (14 B) fits nothing.
+    // enough at block 32; 1 kbps (3 B) does not even fit a field of zeros.
     let tight = run(40);
     assert!(tight.coarsened > 0 && tight.synthesized > 0, "{tight:?}");
     assert!(tight.bytes_p95 <= 138);
-    let starved = run(4);
+    let starved = run(1);
     assert_eq!(starved.synthesized, 0);
     assert_eq!(starved.over_budget, starved.frames);
     assert_eq!(starved.ssw, starved.atw);
@@ -240,15 +240,32 @@ fn room_geometry(name: &str) -> [ssw_lab::Geometry; 2] {
     geometry
 }
 
-/// Today's 2D field bends and shakes a static world as soon as the head
-/// translates (`SSW_STATIC_WORLD_PLAN.md` §1). This pins the **defect** so the
-/// lab keeps seeing it; SSW-17…20 must turn the comparison around.
+/// V1 of `SSW_V2_PLAN.md`: image grain alone moves nothing.
+#[test]
+fn a_still_room_stays_still() {
+    let [_, ssw] = room_geometry("room-still");
+    assert!(ssw.error.value() < 0.1, "{:?}", ssw.values());
+    assert!(ssw.flicker.value() < 0.1, "{:?}", ssw.values());
+}
+
+/// The view moves whole: the field must still fit and help.
+#[test]
+fn walking_with_the_stick_is_always_synthesized() {
+    let [atw, ssw] = room_geometry("room-stick");
+    assert!(ssw.error.value() < atw.error.value(), "{:?}", ssw.values());
+}
+
+/// The 2D field still bends a static world a little when the head translates
+/// (`SSW_STATIC_WORLD_PLAN.md` §1). V1 took most of it away, which the upper
+/// bounds keep; the rest needs depth (V2), which must turn the lower ones
+/// around.
 #[test]
 fn known_defect_a_static_world_wobbles_when_the_head_translates() {
-    for name in ["room-sway", "room-neck-yaw"] {
+    for (name, bend, flicker) in [("room-sway", 0.25, 0.3), ("room-neck-yaw", 0.25, 0.4)] {
         let [atw, ssw] = room_geometry(name);
         assert!(atw.bend.value() < 0.05 && atw.flicker.value() < 0.1);
-        assert!(ssw.bend.value() > 5.0 * atw.bend.value(), "{name}");
-        assert!(ssw.flicker.value() > 5.0 * atw.flicker.value(), "{name}");
+        assert!(ssw.bend.value() > 2.0 * atw.bend.value(), "{name}");
+        assert!(ssw.bend.value() < bend, "{name}: {:?}", ssw.values());
+        assert!(ssw.flicker.value() < flicker, "{name}: {:?}", ssw.values());
     }
 }

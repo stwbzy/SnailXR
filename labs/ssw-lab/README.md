@@ -90,6 +90,7 @@ escalan con `--size`.
 | `crossing` | Dos objetos que se cruzan: oclusión y desoclusión |
 | `orbit` | Movimiento circular: error de extrapolar en línea recta |
 | `fast` | Objeto que rebota a 6 px/frame (12 por intervalo a media frecuencia) |
+| `sparks`, `bars`, `pulse` | Luces que saltan, barras que se repiten y luz que late: movimiento que no existe o es ambiguo |
 | `cut` | Corte de escena a mitad: SSW debe caer a ATW |
 
 ### Resultados (192×208, 48 frames, ajustes por defecto)
@@ -145,6 +146,9 @@ juntas en las paredes, suelo de tablones, una columna y un menú a 1,2 m. Por de
 | `room-hand` | Vaivén con una mano y un avatar que se mueven |
 | `room-flat` | Vaivén con paredes lisas |
 
+Las habitaciones tardan más en dibujarse que en puntuarse. Con `SSW_LAB_CACHE=DIR` se guardan y se
+reutilizan entre barridos; vacía el directorio si cambias una escena.
+
 Punto de partida (SSW-14, `--scene rooms --parallel`, media frecuencia; ATW entre paréntesis):
 
 | Escena | error | bend | flicker | stereo | edge | detalle del texto |
@@ -159,6 +163,9 @@ Punto de partida (SSW-14, `--scene rooms --parallel`, media frecuencia; ATW entr
 | `room-smooth-turn` | ídem | | | | | |
 
 Con `--budget-kbps 8000` las dos últimas sí sintetizan: +6,2 y +7,3 dB sobre ATW (12 frames).
+
+Con V1 de `docs/plans/SSW_V2_PLAN.md` todas sintetizan con 2000 kbps y el error baja a la mitad o
+menos; la tabla nueva está en ese plan.
 
 ## Formato de grabación v1
 

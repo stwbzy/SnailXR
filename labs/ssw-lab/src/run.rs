@@ -21,9 +21,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    anchor_mask, budget_bytes_per_field, build_mesh, decode_payload, encode_payload, estimate,
-    extrapolation_ratio, mesh_warp, prewarp_rotation, Encoding, Estimate, EstimatorConfig,
-    EyeInput, EyeIntrinsics, MotionField, Plane, PlaneRef,
+    anchor_mask, budget_bytes_per_field, build_mesh, decode_payload, estimate, extrapolation_ratio,
+    fit_to_budget, mesh_warp, prewarp_rotation, Encoding, Estimate, EstimatorConfig, EyeInput,
+    EyeIntrinsics, MotionField, Plane, PlaneRef,
 };
 
 use crate::metrics::{masked_psnr, masked_ssim, quantile, relative_sharpness};
@@ -31,8 +31,6 @@ use crate::recording::write_pgm;
 use crate::sequence::{FrameMeta, LabError, Sequence};
 use crate::truth::{mesh_motion, Errors, Geometry, Samples};
 
-/// Largest payload the RFC lets a field use (48 chunks of 1 352 bytes).
-pub const MAX_FIELD_PAYLOAD: usize = 48 * 1_352;
 /// Default of setting 16 (SSW motion budget), kbps.
 pub const DEFAULT_BUDGET_KBPS: u32 = 2_000;
 /// Per-frame ΔPSNR (SSW − ATW) below which a frame counts as made worse.
@@ -256,21 +254,6 @@ enum Sent {
     OverBudget,
 }
 
-/// Fits a field into `budget` bytes: encoding 1, then block 32, else nothing.
-pub fn fit_budget(field: &MotionField, budget: usize) -> Option<(MotionField, Vec<u8>, u8)> {
-    let budget = budget.min(MAX_FIELD_PAYLOAD);
-    let mut current = field.clone();
-    let mut halvings = 0;
-    loop {
-        let wire = encode_payload(&current, Encoding::DeltaZeroRun);
-        if wire.len() <= budget {
-            return Some((current, wire, halvings));
-        }
-        current = current.coarsen()?;
-        halvings += 1;
-    }
-}
-
 /// Runs the lab over one sequence.
 pub fn run_sequence(
     sequence: &dyn Sequence,
@@ -424,12 +407,22 @@ pub fn run_sequence(
                 }
             }
         }
+        let mut map_result = Ok(());
         let geometry = Samples::new(sequence, current, index).map(|samples| {
             let received = sent.as_ref().map(|(field, _)| field).zip(ratio);
             let (scores, errors) = score_geometry(&samples, eyes, received, ppe, &last_errors);
             last_errors = Some(errors);
+            if let (true, Some(dir), Some((field, r))) = (dump_this, &config.dump, received) {
+                let mesh = build_mesh(field, 0, eyes[0].width, eyes[0].height, ppe, r);
+                let anchors = anchor_mask(field);
+                let (w, h, map) =
+                    samples.map(|_, at| mesh_motion(&mesh, &anchors, field.shape(), ppe, at));
+                let file = format!("{}-{index:05}-motion.pgm", sequence.name());
+                map_result = write_pgm(&dir.join(file), w, h, &map);
+            }
             scores
         });
+        map_result?;
         if sent.is_some() {
             synthesized += 1;
         }
@@ -558,9 +551,10 @@ fn send(estimate: &Estimate, budget: usize) -> Sent {
     if estimate.scene_cut {
         return Sent::SceneCut;
     }
-    let Some((field, wire, coarsened)) = fit_budget(&estimate.field, budget) else {
+    let Some(fitted) = fit_to_budget(&estimate.field, budget) else {
         return Sent::OverBudget;
     };
+    let (field, wire, coarsened) = (fitted.field, fitted.payload, fitted.coarsened);
     // What the headset decodes, not what the PC holds.
     let received =
         decode_payload(field.shape(), Encoding::DeltaZeroRun, &wire).expect("codec round trip");
@@ -671,7 +665,6 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snail_ssw::{FieldShape, MotionField};
 
     #[test]
     fn cadences_pick_the_real_frames() {
@@ -680,22 +673,5 @@ mod tests {
         assert_eq!(real(Cadence::Drop(4)), [0, 1, 2, 4, 5, 6]);
         assert_eq!(real(Cadence::Every(3)), [0, 3, 6]);
         assert_eq!(real(Cadence::Stall(4)), [0, 1, 4, 5]);
-    }
-
-    #[test]
-    fn budget_fit_coarsens_until_block_32() {
-        let shape = FieldShape::new(1, 20, 20, 8, 2).unwrap();
-        let mut field = MotionField::zeroed(shape);
-        for i in 0..400 {
-            let v = [(i * 37 % 41) as i8 - 20, (i * 11 % 23) as i8 - 11];
-            field.set(0, i % 20, i / 20, v, 3);
-        }
-        let full = encode_payload(&field, Encoding::DeltaZeroRun).len();
-        let (fit, wire, halvings) = fit_budget(&field, full).unwrap();
-        assert_eq!((halvings, wire.len()), (0, full));
-        assert_eq!(fit, field);
-        let (fit, _, halvings) = fit_budget(&field, full / 3).unwrap();
-        assert!(halvings >= 1 && fit.shape().block_px() > 8);
-        assert!(fit_budget(&field, 4).is_none());
     }
 }

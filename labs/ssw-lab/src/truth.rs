@@ -169,6 +169,29 @@ impl Samples {
         })
     }
 
+    /// Eye 0 as four grey maps side by side, one pixel per sample cell: the
+    /// horizontal motion `motion` gives and the true one, then the vertical
+    /// ones. Mid-grey is still, 16 levels are one encoded pixel.
+    pub fn map(&self, motion: impl Fn(usize, [f32; 2]) -> [f32; 2]) -> (usize, usize, Vec<u8>) {
+        let mut out = vec![0u8; 4 * self.columns * self.rows];
+        for (i, sample) in self.list.iter().take(self.columns * self.rows).enumerate() {
+            let Some(s) = sample else { continue };
+            let got = motion(0, s.at);
+            let values = [
+                got[0],
+                s.truth.displacement[0],
+                got[1],
+                s.truth.displacement[1],
+            ];
+            let (x, y) = (i % self.columns, i / self.columns);
+            for (k, v) in values.iter().enumerate() {
+                out[y * 4 * self.columns + k * self.columns + x] =
+                    (128.0 + f64::from(*v) * self.scale * 16.0).clamp(1.0, 255.0) as u8;
+            }
+        }
+        (4 * self.columns, self.rows, out)
+    }
+
     /// Scores `motion(eye, at)`, the displacement in stored pixels a method
     /// gives to a point. `last` are the errors this returned for the
     /// previous synthesized frame.

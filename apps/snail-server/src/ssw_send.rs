@@ -11,7 +11,7 @@
 //! 3. after N's video is published, collects the estimate and turns it into a
 //!    [`LiveMotionField`] with [`SswChain::complete`], which applies the
 //!    RFC-0007 rules: source interval 1–250 ms, no field for keyframes, and
-//!    the bitrate budget (encoding 1 → 32-px blocks → no field).
+//!    the bitrate budget (encoding 1 → 32-px blocks → less precise vectors).
 
 use snail_core::FrameId;
 use snail_protocol::{
@@ -168,7 +168,7 @@ pub enum SswSkip {
     Interval,
     /// N is a keyframe.
     Keyframe,
-    /// Not even 32-px blocks fit the budget.
+    /// No field fits a budget this small, however coarse.
     OverBudget,
 }
 
@@ -484,12 +484,11 @@ mod tests {
         .unwrap();
         assert!(cut.flags.contains(MotionFieldFlags::SCENE_CUT));
         // 100×112 incompressible blocks: ~45 KB. 2 Mbps at 11 ms allows
-        // ~2.7 KB, so it coarsens or gives up; 8 Mbps at 100 ms allows 100 KB.
+        // ~2.7 KB, so it gives up precision but still goes out; 8 Mbps at 100 ms allows 100 KB.
         let big = estimate((100, 112), false);
-        assert_eq!(
-            build_field(&frame(1, 0), &frame(2, 11), &big, 2_000, 1),
-            Err(SswSkip::OverBudget)
-        );
+        let tight = build_field(&frame(1, 0), &frame(2, 11), &big, 2_000, 1).unwrap();
+        assert_eq!((tight.coarsened, tight.block_px), (1, 32));
+        assert!(tight.payload.len() <= budget_bytes_per_field(2_000, 11_000_000));
         let roomy = build_field(&frame(1, 0), &frame(2, 100), &big, 8_000, 1).unwrap();
         assert_eq!(roomy.coarsened, 0);
         let budget = budget_bytes_per_field(8_000, 25_000_000);

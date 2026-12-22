@@ -23,6 +23,48 @@ pub enum Paint {
     Text,
     /// Uniformly bright, such as a laser pointer.
     Bright,
+    /// Small lights that jump to a new place every frame over nothing: snow,
+    /// sparks, twinkling lights.
+    Sparks,
+    /// Vertical bars 7 stored px apart that slide 3 px per frame: half-rate
+    /// frames see them move 6 px one way or 1 px the other.
+    Bars,
+    /// The texture pulsing in brightness, as under a disco light.
+    Pulse,
+}
+
+impl Paint {
+    /// Drawn value of an animated paint at frame `t`, over `under`; `None`
+    /// for the others.
+    fn animated(self, seed: u64, u: f32, v: f32, t: f32, under: u8) -> Option<u8> {
+        match self {
+            Self::Texture | Self::Text | Self::Bright => None,
+            Self::Sparks => {
+                let cell = [(u / 9.0).floor(), (v / 9.0).floor()];
+                let key = seed
+                    ^ (cell[0] as i64 as u64).wrapping_mul(0x9E37_79B9)
+                    ^ (cell[1] as i64 as u64).wrapping_mul(0x85EB_CA87)
+                    ^ (t as u64).wrapping_mul(0xC2B2_AE3D_27D4);
+                let mut rng = Rng::new(key | 1);
+                rng.next_u64();
+                let at = [rng.unit() * 6.0 + 1.5, rng.unit() * 6.0 + 1.5];
+                let d = (u - cell[0] * 9.0 - at[0]).hypot(v - cell[1] * 9.0 - at[1]);
+                Some(if rng.unit() < 0.5 && d < 1.5 {
+                    240
+                } else {
+                    under
+                })
+            }
+            Self::Bars => {
+                let phase = (u - 3.0 * t).rem_euclid(7.0) / 7.0;
+                Some((120.0 + 90.0 * (std::f32::consts::TAU * phase).sin()) as u8)
+            }
+            Self::Pulse => {
+                let light = 1.0 + 0.35 * (t * 1.3).sin();
+                Some((f32::from(under) * light).min(255.0) as u8)
+            }
+        }
+    }
 }
 
 /// Glyph cell of [`Paint::Text`], stored px.
@@ -210,6 +252,36 @@ pub fn catalog(width: usize, frames: usize) -> Vec<SceneSpec> {
             cut_at: None,
         },
         SceneSpec {
+            name: "sparks",
+            about: "lights jumping about over a still world: nothing to extrapolate",
+            sprites: vec![Sprite {
+                paint: Paint::Sparks,
+                ..sprite(31, [0.0, 0.0], v(130.0, 130.0), [0.0, 0.0])
+            }],
+            head_rate_deg: [0.0, 0.0],
+            cut_at: None,
+        },
+        SceneSpec {
+            name: "bars",
+            about: "repeating bars whose motion is ambiguous",
+            sprites: vec![Sprite {
+                paint: Paint::Bars,
+                ..sprite(32, [0.0, 0.0], v(100.0, 100.0), [0.0, 0.0])
+            }],
+            head_rate_deg: [0.0, 0.0],
+            cut_at: None,
+        },
+        SceneSpec {
+            name: "pulse",
+            about: "still texture under a light that pulses",
+            sprites: vec![Sprite {
+                paint: Paint::Pulse,
+                ..sprite(33, [0.0, 0.0], v(130.0, 130.0), [0.0, 0.0])
+            }],
+            head_rate_deg: [0.0, 0.0],
+            cut_at: None,
+        },
+        SceneSpec {
             name: "cut",
             about: "moving object, then a scene cut halfway: SSW must fall back",
             sprites: vec![sprite(99, v(-40.0, -10.0), v(64.0, 56.0), v(2.0, 0.5))],
@@ -379,10 +451,11 @@ impl SyntheticSequence {
             {
                 if u >= rect[0] && u < rect[2] && v >= rect[1] && v < rect[3] {
                     let (u, v) = (u - rect[0], v - rect[1]);
+                    let under = tex[world].at(u, v);
                     return match sprite.paint {
-                        Paint::Texture => tex[world].at(u, v),
                         Paint::Text => text_at(sprite.seed, u, v),
                         Paint::Bright => 235,
+                        paint => paint.animated(sprite.seed, u, v, t, under).unwrap_or(under),
                     };
                 }
             }
