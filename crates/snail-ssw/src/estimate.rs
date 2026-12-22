@@ -530,6 +530,11 @@ fn window(
 
 /// Mean absolute difference between `cur` and `prev` displaced by `-v` (pixels).
 fn cost(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2]) -> f32 {
+    cost_fixed(cur, prev, win, v).unwrap_or_else(|| cost_sampled(cur, prev, win, v))
+}
+
+/// [`cost`] by definition: one clamped bilinear sample per pixel.
+fn cost_sampled(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2]) -> f32 {
     let (x0, y0, x1, y1) = win;
     let cv = cur.view();
     let pv = prev.view();
@@ -541,6 +546,47 @@ fn cost(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2
         }
     }
     sum / ((x1 - x0) * (y1 - y0)) as f32
+}
+
+/// The same value in fixed point, several times faster, when the displaced
+/// window lies inside the plane. Vectors are multiples of 1/32 px at every
+/// level, so nothing is rounded.
+fn cost_fixed(
+    cur: &Plane,
+    prev: &Plane,
+    win: (usize, usize, usize, usize),
+    v: [f32; 2],
+) -> Option<f32> {
+    const ONE: i32 = 32;
+    let (x0, y0, x1, y1) = win;
+    let (width, height) = (cur.width(), cur.height());
+    let k = [-v[0] * ONE as f32, -v[1] * ONE as f32];
+    if k.iter().any(|k| k.fract() != 0.0 || k.abs() > 1e6) {
+        return None;
+    }
+    let k = k.map(|k| k as i32);
+    let (dx, dy) = ((k[0] >> 5) as isize, (k[1] >> 5) as isize);
+    let (tx, ty) = (k[0] & (ONE - 1), k[1] & (ONE - 1));
+    let left = x0.checked_add_signed(dx)?;
+    let top = y0.checked_add_signed(dy)?;
+    let n = x1 - x0;
+    if left + n >= width || top + (y1 - y0) >= height {
+        return None;
+    }
+    let (c, p) = (cur.data(), prev.data());
+    let mut sum = 0u32;
+    for (y, py) in (y0..y1).zip(top..) {
+        let c = &c[y * width + x0..][..n];
+        let a = &p[py * width + left..][..n + 1];
+        let b = &p[(py + 1) * width + left..][..n + 1];
+        for x in 0..n {
+            let upper = i32::from(a[x]) * (ONE - tx) + i32::from(a[x + 1]) * tx;
+            let lower = i32::from(b[x]) * (ONE - tx) + i32::from(b[x + 1]) * tx;
+            let q = upper * (ONE - ty) + lower * ty;
+            sum += (i32::from(c[x]) * ONE * ONE - q).unsigned_abs();
+        }
+    }
+    Some(sum as f32 / (ONE * ONE) as f32 / (n * (y1 - y0)) as f32)
 }
 
 fn stddev(plane: &Plane, win: (usize, usize, usize, usize)) -> f32 {
@@ -901,6 +947,23 @@ mod tests {
         }
         .fitting(2, 1280 / 2, 1440 / 2);
         assert_eq!(from_eight.block_px, 16);
+    }
+
+    #[test]
+    fn the_fast_cost_is_the_sampled_one() {
+        let a = textured(64, 48, [0.0, 0.0], 3);
+        let b = textured(64, 48, [1.3, -0.6], 3);
+        let mut fast = 0;
+        for i in 0..400i32 {
+            let v = [(i * 37 % 257 - 128) as f32 / 32.0, (i * 91 % 193 - 96) as f32 / 32.0];
+            let (x, y) = ((i as usize * 7) % 56, (i as usize * 11) % 40);
+            let win = (x, y, x + 8, y + 8);
+            if let Some(cost) = cost_fixed(&a, &b, win, v) {
+                fast += 1;
+                assert_eq!(cost, cost_sampled(&a, &b, win, v), "{win:?} {v:?}");
+            }
+        }
+        assert!(fast > 200, "{fast}");
     }
 
     #[test]

@@ -433,7 +433,42 @@ impl RoomSequence {
         }
     }
 
+    /// Bytes under `key` from the directory in `SSW_LAB_CACHE`, or `make` them
+    /// (and keep them there). Rooms take far longer to draw than to score, so
+    /// parameter sweeps reuse them; empty the directory after changing a room.
+    fn cached(&self, key: &str, make: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+        let Some(dir) = std::env::var_os("SSW_LAB_CACHE") else {
+            return make();
+        };
+        let k = &self.eyes[0];
+        let file = std::path::Path::new(&dir).join(format!(
+            "{}-{}x{}x{}-{key}",
+            self.spec.name,
+            self.eyes.len(),
+            k.width,
+            k.height
+        ));
+        match std::fs::read(&file) {
+            Ok(bytes) if bytes.len() == k.width * k.height => bytes,
+            _ => {
+                let bytes = make();
+                // Best effort: without the file the next run draws it again.
+                let part = file.with_extension(std::process::id().to_string());
+                if std::fs::write(&part, &bytes).is_ok() {
+                    let _ = std::fs::rename(&part, &file);
+                }
+                bytes
+            }
+        }
+    }
+
     fn render_eye(&self, index: usize, eye: usize) -> Plane {
+        let (width, height) = (self.eyes[eye].width, self.eyes[eye].height);
+        let data = self.cached(&format!("{index}-{eye}"), || self.draw_eye(index, eye));
+        Plane::from_vec(width, height, data).expect("nonempty")
+    }
+
+    fn draw_eye(&self, index: usize, eye: usize) -> Vec<u8> {
         let (width, height) = (self.eyes[eye].width, self.eyes[eye].height);
         let mut data = vec![0u8; width * height];
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -447,7 +482,7 @@ impl RoomSequence {
                 });
             }
         });
-        Plane::from_fn(width, height, |x, y| data[y * width + x]).expect("nonempty")
+        data
     }
 }
 
@@ -537,7 +572,16 @@ impl Sequence for RoomSequence {
                 .collect()
         };
         let eyes = self.eyes.iter().enumerate();
-        Some(eyes.map(|(eye, k)| mask(eye, k)).collect())
+        let bytes = |eye: usize, k| {
+            self.cached(&format!("text-{shown}-{index}-{eye}"), || {
+                let mask: Vec<bool> = mask(eye, k);
+                mask.into_iter().map(u8::from).collect()
+            })
+        };
+        Some(
+            eyes.map(|(eye, k)| bytes(eye, k).into_iter().map(|b| b != 0).collect())
+                .collect(),
+        )
     }
 }
 
