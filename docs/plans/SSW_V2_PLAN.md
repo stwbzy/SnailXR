@@ -100,7 +100,7 @@ Antes = estimador anterior con 2000 kbps. Ahora = los mismos 2000 kbps, 24 frame
 | `room-stick` | no sintetizaba → +7,50 | 6,76 → 4,43 | – | 79 % |
 | `room-smooth-turn` | no sintetizaba → +7,07 | 19,98 → 6,26 | – | 82 % |
 
-Las escenas planas quedan a ±0,1 dB de como estaban.
+Las escenas planas que ya existían quedan a ±0,2 dB de como estaban.
 
 Qué se hizo:
 - **Prueba de movimiento por bloque y eje** (`settle.rs`, en CPU, tras la GPU): un vector debe ganar
