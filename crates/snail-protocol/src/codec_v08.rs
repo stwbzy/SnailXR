@@ -5,6 +5,7 @@ use snail_core::FrameId;
 use crate::codec::{DecodeError, EncodeError, Reader, Writer};
 use crate::messages::{Message, MotionFieldChunk, SswTelemetry};
 use crate::ssw::{motion_field_decoded_len_checked, MotionFieldEncoding, MotionFieldFlags};
+use crate::types::ProtocolVersion;
 use crate::wire::{
     MessageType, MAX_MOTION_CHUNKS, MAX_MOTION_GRID, MAX_MOTION_SOURCE_INTERVAL_NS,
     MIN_MOTION_SOURCE_INTERVAL_NS, MOTION_CHUNK_BYTES, MOTION_FIELD_CHUNK_HEADER_LEN,
@@ -12,10 +13,13 @@ use crate::wire::{
 };
 
 /// Validates a v0.8 message and returns its payload length.
-pub(crate) fn payload_len(message: &Message<'_>) -> Result<usize, EncodeError> {
+pub(crate) fn payload_len(
+    message: &Message<'_>,
+    version: ProtocolVersion,
+) -> Result<usize, EncodeError> {
     match message {
         Message::MotionFieldChunk(chunk) => {
-            let expected = chunk_payload_len(chunk).map_err(EncodeError::InvalidField)?;
+            let expected = chunk_payload_len(chunk, version).map_err(EncodeError::InvalidField)?;
             if chunk.payload.len() != expected {
                 return Err(EncodeError::InvalidField("motion_field.payload"));
             }
@@ -73,9 +77,12 @@ pub(crate) fn write(writer: &mut Writer<'_>, message: &Message<'_>) {
 pub(crate) fn read<'a>(
     reader: &mut Reader<'a>,
     message_type: MessageType,
+    version: ProtocolVersion,
 ) -> Result<Message<'a>, DecodeError> {
     match message_type {
-        MessageType::MotionFieldChunk => Ok(Message::MotionFieldChunk(read_chunk(reader)?)),
+        MessageType::MotionFieldChunk => {
+            Ok(Message::MotionFieldChunk(read_chunk(reader, version)?))
+        }
         MessageType::SswTelemetry => Ok(Message::SswTelemetry(SswTelemetry {
             synth_frames: reader.read_u32()?,
             real_frames: reader.read_u32()?,
@@ -94,7 +101,10 @@ pub(crate) fn read<'a>(
     }
 }
 
-fn read_chunk<'a>(reader: &mut Reader<'a>) -> Result<MotionFieldChunk<'a>, DecodeError> {
+fn read_chunk<'a>(
+    reader: &mut Reader<'a>,
+    version: ProtocolVersion,
+) -> Result<MotionFieldChunk<'a>, DecodeError> {
     let frame_id = FrameId::new(reader.read_u64()?);
     let prev_frame_id = FrameId::new(reader.read_u64()?);
     let config_revision = reader.read_u32()?;
@@ -131,14 +141,17 @@ fn read_chunk<'a>(reader: &mut Reader<'a>) -> Result<MotionFieldChunk<'a>, Decod
         payload_total,
         payload: &[],
     };
-    let expected = chunk_payload_len(&chunk).map_err(DecodeError::InvalidField)?;
+    let expected = chunk_payload_len(&chunk, version).map_err(DecodeError::InvalidField)?;
     chunk.payload = reader.read_bytes(expected)?;
     Ok(chunk)
 }
 
 /// Checks every header field of `chunk` (not its payload) and returns the
 /// exact number of payload bytes the chunk must carry.
-fn chunk_payload_len(chunk: &MotionFieldChunk<'_>) -> Result<usize, &'static str> {
+fn chunk_payload_len(
+    chunk: &MotionFieldChunk<'_>,
+    version: ProtocolVersion,
+) -> Result<usize, &'static str> {
     if chunk.prev_frame_id.get() >= chunk.frame_id.get() {
         return Err("motion_field.prev_frame_id");
     }
@@ -164,13 +177,13 @@ fn chunk_payload_len(chunk: &MotionFieldChunk<'_>) -> Result<usize, &'static str
     if !matches!(chunk.quant, 1 | 2 | 4) {
         return Err("motion_field.quant");
     }
-    if !chunk.flags.is_valid_v1() {
+    if !chunk.flags.is_valid_for(version.minor) {
         return Err("motion_field.flags");
     }
-    let decoded_len = motion_field_decoded_len_checked(chunk.eyes, chunk.grid_w, chunk.grid_h)
+    motion_field_decoded_len_checked(chunk.eyes, chunk.grid_w, chunk.grid_h)
         .ok_or("motion_field.decoded_len")?;
     let total = usize::from(chunk.payload_total);
-    if total == 0 || (chunk.encoding == MotionFieldEncoding::Raw && total != decoded_len) {
+    if total == 0 || (chunk.encoding == MotionFieldEncoding::Raw && total != chunk.decoded_len()) {
         return Err("motion_field.payload_total");
     }
     if chunk.chunk_count == 0

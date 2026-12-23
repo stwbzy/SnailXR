@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod decision;
 pub mod depth;
+pub mod depth_wire;
 pub mod estimate;
 pub mod field;
 pub mod geometry;
@@ -13,7 +14,8 @@ pub mod testscene;
 pub mod warp;
 
 pub use codec::{
-    budget_bytes_per_field, decode_payload, encode_payload, field_budget_kbps, fit_to_budget,
+    budget_bytes_per_field, decode_payload, decode_with_depth, encode_payload, encode_with_depth,
+    field_budget_kbps, fit_to_budget,
     CodecError, Encoding, FittedField, MAX_BUDGET_KBPS, MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS,
     MOTION_CHUNK_BYTES,
 };
@@ -23,8 +25,9 @@ pub use decision::{
 };
 pub use depth::{
     attach_to_head, compensate_head, estimate_depth, eye_translation, reproject, DepthConfig,
-    DepthField, DepthInput,
+    DepthField, DepthInput, EyeLens,
 };
+pub use depth_wire::{WireDepth, WIRE_DEPTH_BLOCK_PX, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE};
 pub use estimate::{
     calm_penalty, estimate, estimate_compensated, finish, parallel_update, temporal_qpel,
     CompensatedEye, Estimate, EstimateError, EstimatorConfig, EyeInput, EyeRaw, Scan, UPDATES,

@@ -23,8 +23,9 @@ use snail_core::{
     StreamConfiguration, TimestampNs, TrackingSnapshot,
 };
 use snail_gpu::{
-    CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, ImportedDmaBufImage,
-    OverlayRenderQuad, PixelFormat, ResampleQuality, SamplingStats, ZeroCopyVideoSession,
+    CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, HeadPose,
+    ImportedDmaBufImage, OverlayRenderQuad, PixelFormat, ResampleQuality, SamplingStats,
+    ZeroCopyVideoSession,
 };
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn, JitterMode,
@@ -44,7 +45,7 @@ use snail_runtime::{
     RuntimeTracking,
 };
 use snail_sleep::FpsCap;
-use snail_ssw::{EstimatorConfig, EyeIntrinsics, Quat, Scan};
+use snail_ssw::{DepthConfig, EstimatorConfig, EyeIntrinsics, Quat, Scan};
 use snail_telemetry::{DrsTelemetry, DrsTelemetrySnapshot, E2eLatencyHooks, E2eLatencySnapshot};
 use snail_timing::{
     AutoDrsConfig, AutoDrsController, DrsAction, DrsBudgetSample, RenderScaleMille, SamplingFilter,
@@ -62,7 +63,7 @@ use crate::live_video::{
 };
 use crate::socket_guard::validate_private_socket_parent;
 use crate::ssw_record::{SswRecordFrame, SswRecordOptics, SswRecordRequest, SswRecorder};
-use crate::ssw_send::{LiveMotionField, SswChain, SswFrame, SswSendStats};
+use crate::ssw_send::{LiveMotionField, SeenDepth, SswChain, SswFrame, SswSendStats};
 use crate::{LiveEncodedFrame, LiveVideoMailbox};
 
 const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
@@ -3752,7 +3753,9 @@ fn run_frame_host_worker(
                 if !mailbox.ssw_active() {
                     ssw.chain.clear();
                 }
-                let ssw_frame = mailbox.ssw_active().then(|| ssw_frame_of(&prepared, fid));
+                let ssw_frame = mailbox
+                    .ssw_active()
+                    .then(|| ssw_frame_of(&prepared, fid, mailbox.ssw_depth_active()));
                 let mut ssw_submitted = None;
                 let foveation = controller.active_config().foveation;
                 session.set_foveation(foveation);
@@ -4133,6 +4136,13 @@ struct HostSsw {
     /// Stream extent at which the estimator failed; it is not retried for
     /// that size (a resize tries again).
     failed_at: Option<(u32, u32)>,
+    /// The eyes as encoded.
+    eyes: Option<[EyeIntrinsics; 2]>,
+    /// Distance between them, when `estimator` finds depth.
+    depth_ipd_m: Option<f32>,
+    /// Depth failed for this estimator; motion goes on without it.
+    depth_failed: bool,
+    foveation: Option<FoveationParams>,
 }
 
 impl HostSsw {
@@ -4175,7 +4185,11 @@ impl HostSsw {
                 ..EstimatorConfig::default()
             }
             .fitting(2, eye_w, eye_h);
-            match GpuMotionEstimator::new(gpu, &[eye(left_fov_tan), eye(right_fov_tan)], config) {
+            let eyes = [eye(left_fov_tan), eye(right_fov_tan)];
+            self.eyes = Some(eyes);
+            self.depth_ipd_m = None;
+            self.depth_failed = false;
+            match GpuMotionEstimator::new(gpu, &eyes, config) {
                 Ok(estimator) => {
                     self.estimator = Some(estimator);
                     self.extent = extent;
@@ -4190,6 +4204,18 @@ impl HostSsw {
         }
         let reset = self.chain.begin(frame);
         let estimator = self.estimator.as_mut()?;
+        // Depth needs the real distance between the eyes.
+        let missing = frame.position.is_some() && self.depth_ipd_m.is_none() && !self.depth_failed;
+        if let (true, Some((_, optics))) = (missing, live_optics) {
+            match estimator.enable_depth(DepthConfig::default(), optics.ipd_meters) {
+                Ok(()) => self.depth_ipd_m = Some(optics.ipd_meters),
+                Err(error) => {
+                    self.depth_failed = true;
+                    eprintln!("SSW: motion without depth: {error}");
+                }
+            }
+        }
+        self.foveation = foveation;
         estimator.set_foveation(foveation);
         // `seed_hsaa` in `ssw_motion.comp` maps linear HSAA vectors into
         // encoded (foveated) space via `unwarp_axis` / `warp_axis`.
@@ -4199,7 +4225,10 @@ impl HostSsw {
         }
         match estimator.submit_sbs_luma_seeded(
             luma,
-            frame.orientation,
+            HeadPose {
+                orientation: frame.orientation,
+                position: frame.position,
+            },
             self.chain.temporal(),
             hsaa_seed,
         ) {
@@ -4238,10 +4267,21 @@ impl HostSsw {
         let estimator = self.estimator.as_mut()?;
         match estimator.collect() {
             Ok(Some((estimate, timing))) => {
-                self.stats.record_timing(timing.gpu_ns, timing.wall_ns);
+                self.stats
+                    .record_timing(timing.gpu_ns, timing.depth_ns, timing.wall_ns);
+                let depth = estimator.take_depth();
+                let depth = match (depth, self.eyes, self.depth_ipd_m) {
+                    (Some(depth), Some(eyes), Some(ipd_m)) => Some(SeenDepth {
+                        depth,
+                        eyes,
+                        ipd_m,
+                        foveation: self.foveation,
+                    }),
+                    _ => None,
+                };
                 let result =
                     self.chain
-                        .complete(&estimate, keyframe, budget_kbps, spatial_revision);
+                        .complete(&estimate, depth, keyframe, budget_kbps, spatial_revision);
                 self.stats.record(&result, estimate.scene_cut);
                 result.ok()
             }
@@ -4266,7 +4306,7 @@ impl HostSsw {
 }
 
 /// The estimator's view of a frame about to be encoded.
-fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId) -> SswFrame {
+fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId, depth: bool) -> SswFrame {
     SswFrame {
         frame_id,
         render_ns: prepared.pose.pose_time_headset.as_nanos(),
@@ -4274,6 +4314,7 @@ fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId) -> SswFrame {
         reference_space_generation: prepared.pose.reference_space_generation.get(),
         keyframe: false,
         orientation: Quat(prepared.pose.head.pose.orientation),
+        position: depth.then_some(prepared.pose.head.pose.position),
     }
 }
 

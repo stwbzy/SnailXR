@@ -1,8 +1,10 @@
 //! Payload codec of RFC-0007 §2.1: the decoded layout plus `encoding = 1`
 //! (horizontal delta + zero-run). The chunk header itself belongs to
 //! `snail-protocol`; this module only turns a [`MotionField`] into the
-//! concatenated payload bytes and back.
+//! concatenated payload bytes and back, alone or with its depth (§2.3).
 
+use crate::depth::DepthField;
+use crate::depth_wire::WireDepth;
 use crate::field::{FieldShape, MotionField, MAX_CONFIDENCE};
 
 /// Payload encoding byte.
@@ -29,25 +31,40 @@ impl Encoding {
 /// Why a payload could not be decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
-    /// Raw payload or decoded result is not exactly `2B + ceil(B/4)` bytes.
+    /// Raw payload or decoded result does not have exactly the decoded size.
     WrongSize,
     /// A literal token runs past the end of the input.
     TruncatedLiteral,
     /// Tokens produce more bytes than the shape allows.
     Overflow,
-    /// Padding bits after the last confidence value are not zero.
+    /// Padding bits after the last confidence or head bit are not zero.
     NonZeroPadding,
+    /// A depth level is above [`crate::WIRE_DEPTH_TOP`].
+    DepthRange,
 }
 
 /// Encodes `field` as payload bytes.
 pub fn encode_payload(field: &MotionField, encoding: Encoding) -> Vec<u8> {
+    encode(field, None, encoding)
+}
+
+/// Encodes `field` followed by its depth, which must have been rounded for the
+/// same shape.
+pub fn encode_with_depth(field: &MotionField, depth: &WireDepth, encoding: Encoding) -> Vec<u8> {
+    encode(field, Some(depth), encoding)
+}
+
+fn encode(field: &MotionField, depth: Option<&WireDepth>, encoding: Encoding) -> Vec<u8> {
     let mut decoded = layout(field);
+    if encoding == Encoding::DeltaZeroRun {
+        delta_forward(field.shape(), &mut decoded);
+    }
+    if let Some(depth) = depth {
+        depth.write(&mut decoded);
+    }
     match encoding {
         Encoding::Raw => decoded,
-        Encoding::DeltaZeroRun => {
-            delta_forward(field.shape(), &mut decoded);
-            zero_run_encode(&decoded)
-        }
+        Encoding::DeltaZeroRun => zero_run_encode(&decoded),
     }
 }
 
@@ -57,35 +74,60 @@ pub fn decode_payload(
     encoding: Encoding,
     payload: &[u8],
 ) -> Result<MotionField, CodecError> {
-    let expected = shape.decoded_len();
-    let mut decoded = match encoding {
-        Encoding::Raw => {
-            if payload.len() != expected {
-                return Err(CodecError::WrongSize);
-            }
-            payload.to_vec()
-        }
-        Encoding::DeltaZeroRun => {
-            let mut out = zero_run_decode(payload, expected)?;
-            delta_inverse(shape, &mut out);
-            std::mem::take(&mut out)
-        }
-    };
+    motion(
+        shape,
+        encoding,
+        expand(encoding, payload, shape.decoded_len())?,
+    )
+}
+
+/// Decodes the payload of a field that carries depth.
+pub fn decode_with_depth(
+    shape: FieldShape,
+    encoding: Encoding,
+    payload: &[u8],
+) -> Result<(MotionField, WireDepth), CodecError> {
+    let motion_len = shape.decoded_len();
+    let total = motion_len + WireDepth::decoded_len(shape);
+    let mut decoded = expand(encoding, payload, total)?;
+    let depth = WireDepth::read(shape, &decoded[motion_len..])?;
+    decoded.truncate(motion_len);
+    Ok((motion(shape, encoding, decoded)?, depth))
+}
+
+fn expand(encoding: Encoding, payload: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
+    match encoding {
+        Encoding::Raw if payload.len() != expected => Err(CodecError::WrongSize),
+        Encoding::Raw => Ok(payload.to_vec()),
+        Encoding::DeltaZeroRun => zero_run_decode(payload, expected),
+    }
+}
+
+/// Field from its section of the decoded payload, still with deltas if
+/// `encoding` has them.
+fn motion(
+    shape: FieldShape,
+    encoding: Encoding,
+    mut decoded: Vec<u8>,
+) -> Result<MotionField, CodecError> {
+    if encoding == Encoding::DeltaZeroRun {
+        delta_inverse(shape, &mut decoded);
+    }
     let blocks = shape.blocks();
-    let mut vectors = Vec::with_capacity(blocks);
-    for i in 0..blocks {
-        vectors.push([decoded[2 * i] as i8, decoded[2 * i + 1] as i8]);
-    }
-    let packed = &decoded[2 * blocks..];
-    let mut confidence = Vec::with_capacity(blocks);
-    for i in 0..blocks {
-        confidence.push((packed[i / 4] >> ((i % 4) * 2)) & MAX_CONFIDENCE);
-    }
+    let (vectors, packed) = decoded.split_at(2 * blocks);
+    let vectors = vectors
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| v.map(|b| b as i8))
+        .collect();
+    let confidence = (0..blocks)
+        .map(|i| (packed[i / 4] >> ((i % 4) * 2)) & MAX_CONFIDENCE)
+        .collect();
     let used_bits = (blocks % 4) * 2;
     if used_bits != 0 && packed[packed.len() - 1] >> used_bits != 0 {
         return Err(CodecError::NonZeroPadding);
     }
-    decoded.clear();
     // `from_parts` cannot fail: lengths come from `shape` and values are masked.
     Ok(MotionField::from_parts(shape, vectors, confidence).expect("shape-derived field"))
 }
@@ -235,6 +277,8 @@ pub const MAX_FIELD_PAYLOAD: usize = MOTION_CHUNK_BYTES * MAX_MOTION_CHUNKS;
 pub struct FittedField {
     /// The field that was encoded (coarser than the input if it was halved).
     pub field: MotionField,
+    /// Its depth, if it carries any.
+    pub depth: Option<WireDepth>,
     /// `encoding = 1` payload.
     pub payload: Vec<u8>,
     /// Times the grid was halved to fit (0 or 1 with 16-px blocks).
@@ -256,23 +300,34 @@ pub fn field_budget_kbps(floor_kbps: u32, video_bps: u32) -> u32 {
 /// still does not fit, give up precision a little at a time: a field that is
 /// off by a pixel is far better than none, which switches SSW off just when
 /// the view moves most. `None` only for budgets no field fits (tens of bytes).
-pub fn fit_to_budget(field: &MotionField, budget: usize) -> Option<FittedField> {
+///
+/// `depth` (as estimated, same grid as `field`) travels in the same payload and
+/// counts against the same budget. It is never dropped to make room: the
+/// vectors are only what it leaves unexplained.
+pub fn fit_to_budget(
+    field: &MotionField,
+    depth: Option<&DepthField>,
+    budget: usize,
+) -> Option<FittedField> {
     let budget = budget.min(MAX_FIELD_PAYLOAD);
-    let fits = |field: MotionField, coarsened| {
-        let payload = encode_payload(&field, Encoding::DeltaZeroRun);
+    let fits = |field: MotionField, depth: Option<WireDepth>, coarsened| {
+        let payload = encode(&field, depth.as_ref(), Encoding::DeltaZeroRun);
         if payload.is_empty() || payload.len() > budget {
             return Err(field);
         }
         Ok(FittedField {
             field,
+            depth,
             payload,
             coarsened,
         })
     };
+    let wire = |shape| depth.map(|d| WireDepth::new(d, shape));
     let mut current = field.clone();
     let mut coarsened = 0;
     loop {
-        match fits(current, coarsened) {
+        let depth = wire(current.shape());
+        match fits(current, depth, coarsened) {
             Ok(fitted) => return Some(fitted),
             Err(field) => current = field,
         }
@@ -282,7 +337,14 @@ pub fn fit_to_budget(field: &MotionField, budget: usize) -> Option<FittedField> 
         current = coarser;
         coarsened += 1;
     }
-    (0..8).find_map(|step| fits(simplified(&current, 1 << step), coarsened).ok())
+    let depth = wire(current.shape());
+    (0..8u8).find_map(|step| {
+        // Depth gives way last, once the vectors are off by several pixels.
+        let depth = depth
+            .clone()
+            .map(|d| d.rounded(1 << step.saturating_sub(3)));
+        fits(simplified(&current, 1 << step), depth, coarsened).ok()
+    })
 }
 
 /// `field` with every vector held along its row while it stays within
@@ -492,7 +554,7 @@ mod tests {
             }
         }
         let error = |budget: usize| {
-            let fitted = fit_to_budget(&field, budget).unwrap();
+            let fitted = fit_to_budget(&field, None, budget).unwrap();
             assert!(fitted.payload.len() <= budget);
             assert_eq!(fitted.field.shape().block_px(), 32);
             let (coarse, sent) = (field.coarsen().unwrap(), fitted.field);
@@ -524,9 +586,9 @@ mod tests {
             }
         }
         let full = encode_payload(&field, Encoding::DeltaZeroRun).len();
-        let fitted = fit_to_budget(&field, full).unwrap();
+        let fitted = fit_to_budget(&field, None, full).unwrap();
         assert_eq!((fitted.coarsened, fitted.payload.len()), (0, full));
-        let fitted = fit_to_budget(&field, full - 1).unwrap();
+        let fitted = fit_to_budget(&field, None, full - 1).unwrap();
         assert_eq!(fitted.coarsened, 1);
         assert_eq!(fitted.field.shape().block_px(), 32);
         assert_eq!(
@@ -538,7 +600,7 @@ mod tests {
             .unwrap(),
             fitted.field
         );
-        assert!(fit_to_budget(&field, 10).is_none());
+        assert!(fit_to_budget(&field, None, 10).is_none());
         assert_eq!(MAX_FIELD_PAYLOAD, 64_896);
     }
 }

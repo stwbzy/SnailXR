@@ -393,7 +393,7 @@ fn header_field_ranges_are_enforced() {
     for flags in [
         MotionFieldFlags::NONE,
         MotionFieldFlags::SCENE_CUT,
-        head().union(MotionFieldFlags::HAS_DISPARITY),
+        head().union(MotionFieldFlags::HAS_DEPTH),
     ] {
         assert_rejected(MotionFieldChunk { flags, ..base }, "motion_field.flags");
     }

@@ -283,6 +283,10 @@ impl CapabilityFlags {
     /// Server lists the PC's workspaces (`WorkspaceList`) and switches to the
     /// one the headset picks with a reserved `KeyEvent` code (`v0.26`).
     pub const WORKSPACES_V1: Self = Self(1 << 29);
+    /// Endpoint sends (server) or draws (headset) motion fields with depth:
+    /// the head's own movement comes from the real pose and the vectors are
+    /// only the rest (`v0.27`, RFC-0007 §2.3). Needs `SSW_V1` too.
+    pub const SSW_DEPTH_V1: Self = Self(1 << 30);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

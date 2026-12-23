@@ -13,8 +13,8 @@ use crate::wire::{
     MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR,
     HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, META_BODY_MINOR,
     OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
-    TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_MINOR, STREAMERS_MINOR,
+    TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -178,7 +178,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 30] = [
+    const KNOWN: [(CapabilityFlags, u16); 31] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -212,6 +212,7 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1, TEN_BIT_MINOR),
         (CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1, TEN_BIT_MINOR),
         (CapabilityFlags::WORKSPACES_V1, WORKSPACES_MINOR),
+        (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -302,12 +303,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.26} × server {0.5 exact, 0.6 … 0.26}:
+    /// Client {0.5 … 0.27} × server {0.5 exact, 0.6 … 0.27}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v26() {
+    fn compatibility_matrix_v05_to_v27() {
         assert_eq!(
-            PROTOCOL_MINOR, WORKSPACES_MINOR,
+            PROTOCOL_MINOR, SSW_DEPTH_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -333,6 +334,7 @@ mod tests {
             Server::Negotiating(24),
             Server::Negotiating(25),
             Server::Negotiating(26),
+            Server::Negotiating(27),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -357,7 +359,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 484);
+        assert_eq!(pairs, 529);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use crate::audio::{AudioCodecId, AudioDirection};
 use crate::desktop::{PointerButtonId, Source, StreamContent};
 use crate::list::WireList;
 use crate::settings::{SettingDescriptor, SettingEntry, SettingResult};
-use crate::ssw::{motion_field_decoded_len, MotionFieldEncoding, MotionFieldFlags};
+use crate::ssw::{
+    motion_field_decoded_len, motion_field_depth_len, MotionFieldEncoding, MotionFieldFlags,
+};
 use crate::types::{
     CodecId, ColorDepth, ControllerState, DisconnectReason, EndpointCapabilities, FrameFlags,
     FrameMetadata, KeyframeReason, ProtocolVersion, Sequence, StreamId,
@@ -676,10 +678,15 @@ pub struct MotionFieldChunk<'a> {
 }
 
 impl MotionFieldChunk<'_> {
-    /// Exact decompressed size of the whole field, `2B + ceil(B / 4)` with
-    /// `B = eyes * grid_w * grid_h`.
+    /// Exact decompressed size of the whole field: `2B + ceil(B / 4)` with
+    /// `B = eyes * grid_w * grid_h`, plus its depth if it carries any.
     pub const fn decoded_len(&self) -> usize {
-        motion_field_decoded_len(self.eyes, self.grid_w, self.grid_h)
+        let motion = motion_field_decoded_len(self.eyes, self.grid_w, self.grid_h);
+        if self.flags.contains(MotionFieldFlags::HAS_DEPTH) {
+            motion + motion_field_depth_len(self.eyes, self.grid_w, self.grid_h, self.block_px)
+        } else {
+            motion
+        }
     }
 
     /// Byte offset of this chunk inside the compressed field.

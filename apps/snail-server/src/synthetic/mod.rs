@@ -1022,6 +1022,7 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::COMPACT_VIDEO_FEC)
             .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
             .union(CapabilityFlags::SSW_V1)
+            .union(CapabilityFlags::SSW_DEPTH_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
@@ -1281,6 +1282,12 @@ impl M7SyntheticServer {
             ..Default::default()
         };
         if let Some(run) = live.as_ref() {
+            run.mailbox
+                .set_ssw_depth_peer(snail_protocol::capability_negotiated(
+                    version,
+                    features,
+                    CapabilityFlags::SSW_DEPTH_V1,
+                ));
             run.mailbox.set_ssw_peer(ssw.negotiated);
         }
         let mut next_motion_sequence = 0_u32;
@@ -2779,7 +2786,9 @@ impl M7SyntheticServer {
                         if !ssw.negotiated {
                             // Unreachable: the frame thread only estimates
                             // for negotiated peers. Drop it anyway.
-                        } else if field.config_revision != active_config_revision {
+                        } else if field.config_revision != active_config_revision
+                            || !field_fits_session(&field, version, features)
+                        {
                             ssw.fields_stale += 1;
                         } else if let Some(peer) = session.receiver.realtime_peer() {
                             self.send_motion_field(
@@ -4086,6 +4095,19 @@ fn send_control(
         outcome = control.poll_flush()?;
     }
     Ok(())
+}
+
+/// Whether this headset understands `field`: one with depth may have been
+/// estimated for the session before.
+fn field_fits_session(
+    field: &crate::ssw_send::LiveMotionField,
+    version: snail_protocol::ProtocolVersion,
+    features: CapabilityFlags,
+) -> bool {
+    !field
+        .flags
+        .contains(snail_protocol::MotionFieldFlags::HAS_DEPTH)
+        || snail_protocol::capability_negotiated(version, features, CapabilityFlags::SSW_DEPTH_V1)
 }
 
 #[allow(clippy::too_many_arguments)]

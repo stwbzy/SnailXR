@@ -47,6 +47,8 @@ pub enum ControlCommand {
     FrameBudget(Option<bool>),
     /// Turn fine colour (VQ-2) on or off.
     FineChroma(bool),
+    /// `ssw-depth on|off`: motion fields with depth (SSW V2).
+    SswDepth(bool),
     /// Foveated frames on the small canvas (`VQ-3`).
     SmallCanvas(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
@@ -105,6 +107,8 @@ commands:
   save                      write the settings to server.conf
   status [--json]           stream state and telemetry (--json: one JSON line for apps)
   ssw off|auto|locked-half|adaptive   synchronous spacewarp mode (fields need an SSW_V1 headset)
+  ssw-depth on|off          fields with depth: walls and furniture follow the real head
+                            (on by default; not saved; needs an SSW_DEPTH_V1 headset)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
   mic on|off|<0..200>       headset -> PC microphone uplink or gain percent (snailXR (Microphone))
   ssw-record <dir> [s] [delay]  record s seconds (default 10) of the stream for ssw-lab,
@@ -252,6 +256,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("budget", ["on"]) => Ok(Some(ControlCommand::FrameBudget(Some(true)))),
         ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
+        ("ssw-depth", ["on"]) => Ok(Some(ControlCommand::SswDepth(true))),
+        ("ssw-depth", ["off"]) => Ok(Some(ControlCommand::SswDepth(false))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
         ("canvas", ["small"]) => Ok(Some(ControlCommand::SmallCanvas(true))),
         ("canvas", ["full" | "off"]) => Ok(Some(ControlCommand::SmallCanvas(false))),
@@ -308,8 +314,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "canvas"
             | "jitter" | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save"
-            | "help" | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
-            | "clips" | "clip" | "mirror",
+            | "help" | "quit" | "exit" | "ssw-record" | "ssw-depth" | "hsaa-record" | "fbt"
+            | "tracking" | "body" | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -650,6 +656,10 @@ mod tests {
             )]))
         );
         assert!(parse_command("ssw sometimes").is_err());
+        for (text, on) in [("ssw-depth on", true), ("ssw-depth off", false)] {
+            assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswDepth(on))));
+        }
+        assert!(parse_command("ssw-depth").is_err());
         let settings = ServerSettings::default();
         for key in [
             SettingKey::SswMode,

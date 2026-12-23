@@ -67,6 +67,10 @@ struct SswShared {
     mode: AtomicU8,
     budget_kbps: AtomicU32,
     peer: AtomicBool,
+    /// The headset draws fields with depth (`SSW_DEPTH_V1`).
+    depth_peer: AtomicBool,
+    /// Console switch `ssw-depth`, on by default and never saved.
+    depth: AtomicBool,
     motion: Mutex<Option<LiveMotionField>>,
     telemetry: Mutex<Option<SswTelemetry>>,
     published: AtomicU64,
@@ -79,6 +83,8 @@ impl Default for SswShared {
             mode: AtomicU8::new(SswMode::Off.index()),
             budget_kbps: AtomicU32::new(SSW_BUDGET_KBPS_DEFAULT),
             peer: AtomicBool::new(false),
+            depth_peer: AtomicBool::new(false),
+            depth: AtomicBool::new(true),
             motion: Mutex::new(None),
             telemetry: Mutex::new(None),
             published: AtomicU64::new(0),
@@ -309,6 +315,25 @@ impl LiveVideoMailbox {
         !self.is_stopped()
             && self.0.ssw.peer.load(Ordering::Acquire)
             && self.ssw_mode().sends_fields()
+    }
+
+    /// Set by the network thread beside [`Self::set_ssw_peer`]: `SSW_DEPTH_V1`
+    /// negotiated on a v0.27 session.
+    pub fn set_ssw_depth_peer(&self, negotiated: bool) {
+        self.0.ssw.depth_peer.store(negotiated, Ordering::Release);
+    }
+
+    /// Switches fields with depth (V2) on or off, live, to compare them with
+    /// the ones without (V1).
+    pub fn set_ssw_depth(&self, on: bool) {
+        self.0.ssw.depth.store(on, Ordering::Release);
+    }
+
+    /// Whether the frame thread should also find depth.
+    pub fn ssw_depth_active(&self) -> bool {
+        self.ssw_active()
+            && self.0.ssw.depth.load(Ordering::Acquire)
+            && self.0.ssw.depth_peer.load(Ordering::Acquire)
     }
 
     /// Hands a field to the network thread, replacing an unsent older one.
@@ -611,6 +636,13 @@ pub(crate) mod tests {
         assert!(!mailbox.try_publish_motion(motion_field(3)));
         mailbox.set_ssw_mode(SswMode::Auto);
         assert!(mailbox.ssw_active());
+        // Depth also needs a headset that draws it, and the console switch.
+        assert!(!mailbox.ssw_depth_active());
+        mailbox.set_ssw_depth_peer(true);
+        assert!(mailbox.ssw_depth_active(), "on by default");
+        mailbox.set_ssw_depth(false);
+        assert!(mailbox.ssw_active() && !mailbox.ssw_depth_active());
+        mailbox.set_ssw_depth(true);
         assert!(
             !mailbox.try_publish_motion(motion_field(2)),
             "stale revision"

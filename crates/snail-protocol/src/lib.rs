@@ -86,7 +86,7 @@ pub use settings::{
     DESKTOP_BITRATE_RANGE, DESKTOP_RESOLUTION_HEIGHTS, DESKTOP_RESOLUTION_RANGE,
 };
 pub use ssw::{
-    motion_field_decoded_len, motion_field_decoded_len_checked, MotionFieldEncoding,
+    motion_field_decoded_len, motion_field_decoded_len_checked, motion_field_depth_len, MotionFieldEncoding,
     MotionFieldFlags, SSW_ESTIMATOR_RANGE, SSW_MODE_RANGE, SSW_MOTION_BUDGET_DEFAULT_KBPS,
     SSW_MOTION_BUDGET_RANGE,
 };
@@ -114,7 +114,7 @@ pub use version::{
 };
 pub use wire::FAST_NACK_MINOR;
 pub use wire::WIRED_TCP_MINOR;
-pub use wire::WORKSPACES_MINOR;
+pub use wire::{SSW_DEPTH_MINOR, WORKSPACES_MINOR};
 pub use wire::{
     MessageType, AUDIO_MINOR, AUDIO_PACKET_HEADER_LEN, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, LAN_DATAGRAM_BYTES, MAX_AUDIO_PACKET_PAYLOAD_BYTES,

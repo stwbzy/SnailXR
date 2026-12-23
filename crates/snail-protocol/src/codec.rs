@@ -531,7 +531,7 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         ),
         Message::MotionFieldChunk(_) | Message::SswTelemetry(_) => (
             MessageType::of(&envelope.message),
-            codec_v08::payload_len(&envelope.message)?,
+            codec_v08::payload_len(&envelope.message, envelope.version)?,
         ),
         Message::AudioPacket(_) | Message::DesktopOverlay(_) => (
             MessageType::of(&envelope.message),
@@ -1623,7 +1623,7 @@ fn read_message<'a>(
         | MessageType::PairingResponse
         | MessageType::PairingResult => codec_v07::read(reader, message_type),
         MessageType::MotionFieldChunk | MessageType::SswTelemetry => {
-            codec_v08::read(reader, message_type)
+            codec_v08::read(reader, message_type, envelope_version)
         }
         MessageType::AudioPacket | MessageType::DesktopOverlay => {
             codec_v09::read(reader, message_type)

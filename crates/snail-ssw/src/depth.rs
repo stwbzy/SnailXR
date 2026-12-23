@@ -124,6 +124,16 @@ impl DepthField {
         }
     }
 
+    /// Field whose lengths the caller took from `shape`.
+    pub(crate) fn with_attached(shape: FieldShape, inverse: Vec<f32>, attached: Vec<bool>) -> Self {
+        debug_assert!(inverse.len() == shape.blocks() && attached.len() == shape.blocks());
+        Self {
+            shape,
+            inverse,
+            attached,
+        }
+    }
+
     /// Grid of the field.
     pub const fn shape(&self) -> FieldShape {
         self.shape
@@ -137,19 +147,6 @@ impl DepthField {
     /// Blocks that go with the head: no parallax moves them.
     pub fn attached(&self) -> &[bool] {
         &self.attached
-    }
-
-    /// The field with values rounded to `bits` bits over `0..=max`, what a
-    /// headset would receive.
-    #[must_use]
-    pub fn quantized(&self, bits: u32, max: f32) -> Self {
-        let top = ((1u32 << bits) - 1) as f32;
-        let round = |w: &f32| (w / max * top).round().min(top) / top * max;
-        Self {
-            shape: self.shape,
-            inverse: self.inverse.iter().map(round).collect(),
-            attached: self.attached.clone(),
-        }
     }
 
     /// Inverse depth at block corner `(cx, cy)`: the mean of the blocks around.
@@ -270,6 +267,16 @@ pub fn compensate_head(
     (out, valid)
 }
 
+/// How a foveated picture is distorted: both ways between eye UV (`0..=1`) as
+/// encoded and as seen, given the eye.
+#[derive(Clone, Copy)]
+pub struct EyeLens<'a> {
+    /// Encoded to linear.
+    pub to_linear: &'a dyn Fn(usize, [f32; 2]) -> [f32; 2],
+    /// Linear to encoded.
+    pub to_encoded: &'a dyn Fn(usize, [f32; 2]) -> [f32; 2],
+}
+
 /// Tells what goes with the head (the player's own body, a HUD) from what stays
 /// in the world. `field` is what the parallax of `depth` leaves unexplained
 /// ([`crate::estimate_compensated`]). A block whose own motion only undoes
@@ -278,6 +285,7 @@ pub fn compensate_head(
 /// because the parallax follows the real pose and the vector is extrapolated.
 ///
 /// `intrinsics` are at the encoded resolution and `moved` is as in [`DepthInput`].
+/// `lens` is how the encoded picture is distorted (foveated encoding), if it is.
 ///
 /// # Panics
 ///
@@ -287,6 +295,7 @@ pub fn attach_to_head(
     depth: &mut DepthField,
     intrinsics: &[EyeIntrinsics; 2],
     moved: &[[f32; 3]; 2],
+    lens: Option<EyeLens<'_>>,
 ) {
     let shape = field.shape();
     assert_eq!(shape, depth.shape());
@@ -295,12 +304,26 @@ pub fn attach_to_head(
     let quant = f32::from(shape.quant());
     for eye in 0..2 {
         let k = intrinsics[eye];
+        // Where a point of the picture, in encoded pixels, was before the head moved.
+        let size = [k.width as f32, k.height as f32];
+        let through = |map: &dyn Fn(usize, [f32; 2]) -> [f32; 2], p: [f32; 2]| {
+            let uv = map(eye, [p[0] / size[0], p[1] / size[1]]);
+            [uv[0] * size[0], uv[1] * size[1]]
+        };
+        let before = |at: [f32; 2], inverse: f32| match lens {
+            None => reproject(&k, &k, at, inverse, moved[eye]),
+            Some(lens) => {
+                let at = through(lens.to_linear, at);
+                let to = reproject(&k, &k, at, inverse, moved[eye])?;
+                Some(through(lens.to_encoded, to))
+            }
+        };
         for i in 0..gw * gh {
             let (bx, by) = (i % gw, i / gw);
             let index = shape.index(eye, bx, by);
             let confidence = field.confidence()[index];
             let at = [bx, by].map(|b| (b as f32 + 0.5) * block);
-            let Some(before) = reproject(&k, &k, at, depth.inverse[index], moved[eye]) else {
+            let Some(before) = before(at, depth.inverse[index]) else {
                 continue;
             };
             let own = field.effective_px(eye, bx, by);
@@ -827,7 +850,8 @@ mod tests {
             let vector = if i % 16 < 8 { undo } else { [0, 0] };
             field.set(eye, i % 16, i / 16, vector, 3);
         }
-        attach_to_head(&mut field, &mut depth, &k, &moved);
+        let (whole, untouched) = (field.clone(), depth.clone());
+        attach_to_head(&mut field, &mut depth, &k, &moved, None);
         for (i, attached) in depth.attached().iter().enumerate() {
             assert_eq!(*attached, i % 16 < 8, "block {i}");
         }
@@ -836,10 +860,23 @@ mod tests {
         assert_eq!(depth.parallax_corner(0, 12, 4), 2.0);
         // It is still near: it stays in front of the world.
         assert_eq!(depth.corner(0, 4, 4), 2.0);
+
+        // A lens that halves the picture halves the vectors that undo it.
+        let half = |v: [i8; 2]| v.map(|c| (f32::from(c) / 2.0).round() as i8);
+        let vectors = whole.vectors().iter().map(|&v| half(v)).collect();
+        let mut field =
+            MotionField::from_parts(shape, vectors, whole.confidence().to_vec()).unwrap();
+        let mut squeezed = untouched;
+        let lens = EyeLens {
+            to_linear: &|_, uv| uv.map(|c| c * 2.0 - 0.5),
+            to_encoded: &|_, uv| uv.map(|c| (c + 0.5) / 2.0),
+        };
+        attach_to_head(&mut field, &mut squeezed, &k, &moved, Some(lens));
+        assert_eq!(squeezed.attached(), depth.attached());
     }
 
     #[test]
-    fn corners_and_rounding() {
+    fn corners_and_bad_parts() {
         let shape = FieldShape::new(2, 2, 2, 16, 2).unwrap();
         let depth =
             DepthField::from_parts(shape, vec![0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0]).unwrap();
@@ -847,8 +884,6 @@ mod tests {
         assert_eq!(depth.corner(0, 1, 1), 1.5);
         assert_eq!(depth.corner(0, 2, 1), 2.0);
         assert_eq!(depth.corner(1, 1, 1), 4.0);
-        let coarse = depth.quantized(2, 3.0);
-        assert_eq!(coarse.inverse(), [0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0]);
         assert!(DepthField::from_parts(shape, vec![0.0; 7]).is_none());
         assert!(DepthField::from_parts(shape, vec![f32::NAN; 8]).is_none());
     }

@@ -21,10 +21,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, draw_mesh, estimate,
-    estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
-    prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
-    EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion, MotionField, Plane, PlaneRef,
+    attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, decode_with_depth,
+    draw_mesh, estimate, estimate_compensated, estimate_depth, extrapolation_ratio,
+    eye_translation, fit_to_budget, prewarp_rotation, CompensatedEye, DepthConfig, DepthField,
+    DepthInput, Encoding, Estimate, EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion,
+    MotionField, Plane, PlaneRef,
 };
 
 use crate::gpu::Gpu;
@@ -35,8 +36,6 @@ use crate::truth::{mesh_motion, Errors, Geometry, Samples};
 
 /// Default of setting 16 (SSW motion budget), kbps.
 pub const DEFAULT_BUDGET_KBPS: u32 = 2_000;
-/// Bits of a depth value on the wire.
-const DEPTH_BITS: u32 = 10;
 /// Per-frame ΔPSNR (SSW − ATW) below which a frame counts as made worse.
 pub const WORSE_DB: f64 = -0.5;
 
@@ -264,13 +263,13 @@ struct Field {
     /// As sent.
     estimate: Estimate,
     estimate_ms: f64,
-    /// As the headset receives it.
+    /// As estimated.
     depth: Option<DepthField>,
     depth_ms: f64,
 }
 
 enum Sent {
-    Field(MotionField, usize, u8),
+    Field(MotionField, Option<DepthField>, usize, u8),
     SceneCut,
     OverBudget,
 }
@@ -359,10 +358,10 @@ pub fn run_sequence(
             (Some(f), None) => (Outcome::Ratio, None, f.estimate_ms),
             (Some(f), Some(_)) => {
                 let budget = budget_bytes_per_field(config.budget_kbps, interval as u32);
-                match send(&f.estimate, budget) {
-                    Sent::Field(field, bytes, coarsened) => (
+                match send(&f.estimate, f.depth.as_ref(), budget) {
+                    Sent::Field(field, depth, bytes, coarsened) => (
                         Outcome::Synthesized { coarsened },
-                        Some((field, bytes)),
+                        Some((field, depth, bytes)),
                         f.estimate_ms,
                     ),
                     Sent::SceneCut => (Outcome::SceneCut, None, f.estimate_ms),
@@ -375,9 +374,9 @@ pub fn run_sequence(
         let truth_planes = load(index)?;
         let mut scores = [[Score::default(); 3]; 2];
         let mut warp_ms = 0.0;
-        let received = sent.as_ref().map(|(field, _)| field).zip(ratio);
-        let meshes: Option<Vec<EyeMesh>> = received.map(|(field, r)| {
-            let depth = usable.and_then(|f| f.depth.as_ref()).zip(sequence.ipd_m());
+        let received = sent.as_ref().zip(ratio);
+        let meshes: Option<Vec<EyeMesh>> = received.map(|((field, depth, _), r)| {
+            let depth = depth.as_ref().zip(sequence.ipd_m());
             let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
                 let head = depth.map(|(depth, ipd)| HeadMotion {
                     depth,
@@ -478,8 +477,10 @@ pub fn run_sequence(
             text_psnr: mean_pair(&text),
             text_sharpness: mean_of(&sharpness),
             geometry,
-            field_bytes: sent.as_ref().map_or(0, |(_, b)| *b),
-            confident: sent.as_ref().map_or(0.0, |(f, _)| f.confident_fraction()),
+            field_bytes: sent.as_ref().map_or(0, |(_, _, b)| *b),
+            confident: sent
+                .as_ref()
+                .map_or(0.0, |(f, _, _)| f.confident_fraction()),
             residual,
             estimate_ms,
             depth_ms: usable.map_or(0.0, |f| f.depth_ms),
@@ -560,9 +561,7 @@ fn estimate_pair(
             estimated: result.field.clone(),
             estimate: result,
             estimate_ms,
-            depth: depth
-                .zip(config.depth)
-                .map(|(depth, c)| depth.quantized(DEPTH_BITS, c.max_inverse)),
+            depth,
             depth_ms,
         };
         attach(&mut field, &inputs, [from, to], sequence, estimator);
@@ -646,6 +645,7 @@ fn attach(
                 e.intrinsics.scaled_to(w, h)
             }),
             &[0, 1].map(|eye| moved(to, from, eye, ipd)),
+            None,
         );
     }
 }
@@ -665,7 +665,7 @@ fn moved(from: &FrameMeta, to: &FrameMeta, eye: usize, ipd: f32) -> [f32; 3] {
     )
 }
 
-/// Depth of frame `to`, rounded like on the wire.
+/// Depth of frame `to`.
 fn solve_depth(
     eyes: [EyeInput<'_>; 2],
     from: &FrameMeta,
@@ -693,22 +693,28 @@ fn solve_depth(
         moved: moved(to, from, eye, ipd),
     });
     let depth = estimate_depth(&inputs, ipd, shape, block_side(estimator), config);
-    Ok(depth.quantized(DEPTH_BITS, config.max_inverse))
+    Ok(depth)
 }
 
-fn send(estimate: &Estimate, budget: usize) -> Sent {
+fn send(estimate: &Estimate, depth: Option<&DepthField>, budget: usize) -> Sent {
     if estimate.scene_cut {
         return Sent::SceneCut;
     }
-    let Some(fitted) = fit_to_budget(&estimate.field, budget) else {
+    let Some(fitted) = fit_to_budget(&estimate.field, depth, budget) else {
         return Sent::OverBudget;
     };
-    let (field, wire, coarsened) = (fitted.field, fitted.payload, fitted.coarsened);
+    let (shape, wire) = (fitted.field.shape(), &fitted.payload);
     // What the headset decodes, not what the PC holds.
-    let received =
-        decode_payload(field.shape(), Encoding::DeltaZeroRun, &wire).expect("codec round trip");
-    debug_assert_eq!(received, field);
-    Sent::Field(received, wire.len(), coarsened)
+    let (field, depth) = match &fitted.depth {
+        None => (decode_payload(shape, Encoding::DeltaZeroRun, wire), None),
+        Some(_) => decode_with_depth(shape, Encoding::DeltaZeroRun, wire)
+            .map(|(field, depth)| (Ok(field), Some(depth)))
+            .expect("codec round trip"),
+    };
+    let field = field.expect("codec round trip");
+    debug_assert_eq!((&field, &depth), (&fitted.field, &fitted.depth));
+    let bytes = wire.len();
+    Sent::Field(field, depth.map(|d| d.field()), bytes, fitted.coarsened)
 }
 
 fn dump_frame(
