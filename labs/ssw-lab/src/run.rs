@@ -27,6 +27,7 @@ use snail_ssw::{
     EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion, MotionField, Plane, PlaneRef,
 };
 
+use crate::gpu::Gpu;
 use crate::metrics::{masked_psnr, masked_ssim, quantile, relative_sharpness};
 use crate::recording::write_pgm;
 use crate::sequence::{FrameMeta, LabError, Sequence};
@@ -90,6 +91,8 @@ pub struct LabConfig {
     /// Stereo depth and the real head pose under the motion field (V2); needs
     /// two eyes and their distance.
     pub depth: Option<DepthConfig>,
+    /// Estimate on the GPU, like the server.
+    pub gpu: bool,
     /// Feed the previous field to the estimator as temporal candidate.
     pub temporal: bool,
     /// Border excluded from the scores, in stored pixels.
@@ -107,6 +110,7 @@ impl Default for LabConfig {
             cadence: Cadence::Half,
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
+            gpu: false,
             temporal: true,
             margin: 4,
             dump: None,
@@ -308,6 +312,10 @@ pub fn run_sequence(
         Ok(planes)
     };
 
+    let mut gpu = config
+        .gpu
+        .then(|| Gpu::new(sequence, &estimator, config.depth))
+        .transpose()?;
     let mut reals: Vec<usize> = Vec::new();
     let mut field: Option<Field> = None;
     let mut results = Vec::new();
@@ -323,8 +331,8 @@ pub fn run_sequence(
                     &mut load,
                     &estimator,
                     config,
-                    previous,
-                    index,
+                    gpu.as_mut(),
+                    [previous, index],
                     field.take(),
                 )?;
             }
@@ -516,8 +524,8 @@ fn estimate_pair(
     load: &mut impl FnMut(usize) -> Result<std::rc::Rc<Vec<Plane>>, LabError>,
     estimator: &EstimatorConfig,
     config: &LabConfig,
-    previous: usize,
-    current: usize,
+    gpu: Option<&mut Gpu>,
+    [previous, current]: [usize; 2],
     last: Option<Field>,
 ) -> Result<Option<Field>, LabError> {
     let frames = sequence.frames();
@@ -544,7 +552,23 @@ fn estimate_pair(
         .map(|f| &f.estimated);
     let start = Instant::now();
     let (from, to) = (&frames[previous], &frames[current]);
-    let mut depth = match (config.depth, sequence.ipd_m(), inputs.as_slice()) {
+    if let Some(gpu) = gpu {
+        let (result, depth, [estimate_ms, depth_ms]) = gpu.run(&inputs, [from, to], temporal)?;
+        let mut field = Field {
+            previous,
+            current,
+            estimated: result.field.clone(),
+            estimate: result,
+            estimate_ms,
+            depth: depth
+                .zip(config.depth)
+                .map(|(depth, c)| depth.quantized(DEPTH_BITS, c.max_inverse)),
+            depth_ms,
+        };
+        attach(&mut field, &inputs, [from, to], sequence, estimator);
+        return Ok(Some(field));
+    }
+    let depth = match (config.depth, sequence.ipd_m(), inputs.as_slice()) {
         (Some(depth), Some(ipd), [left, right]) => Some(solve_depth(
             [*left, *right],
             from,
@@ -556,7 +580,7 @@ fn estimate_pair(
         _ => None,
     };
     let depth_ms = start.elapsed().as_secs_f64() * 1e3;
-    let mut result = match &depth {
+    let result = match &depth {
         None => estimate(
             &inputs,
             from.orientation,
@@ -590,10 +614,31 @@ fn estimate_pair(
         }
     }
     .map_err(|e| LabError::Usage(format!("estimator: {e:?}")))?;
-    let estimated = result.field.clone();
-    if let (Some(depth), Some(ipd), [left, right]) = (&mut depth, sequence.ipd_m(), &inputs[..]) {
+    let mut field = Field {
+        previous,
+        current,
+        estimated: result.field.clone(),
+        estimate: result,
+        estimate_ms: 0.0,
+        depth,
+        depth_ms,
+    };
+    attach(&mut field, &inputs, [from, to], sequence, estimator);
+    field.estimate_ms = start.elapsed().as_secs_f64() * 1e3;
+    Ok(Some(field))
+}
+
+/// [`attach_to_head`] on what will be sent.
+fn attach(
+    field: &mut Field,
+    inputs: &[EyeInput<'_>],
+    [from, to]: [&FrameMeta; 2],
+    sequence: &dyn Sequence,
+    estimator: &EstimatorConfig,
+) {
+    if let (Some(depth), Some(ipd), [left, right]) = (&mut field.depth, sequence.ipd_m(), inputs) {
         attach_to_head(
-            &mut result.field,
+            &mut field.estimate.field,
             depth,
             &[left, right].map(|e| {
                 let scale = usize::from(estimator.plane_scale);
@@ -603,15 +648,6 @@ fn estimate_pair(
             &[0, 1].map(|eye| moved(to, from, eye, ipd)),
         );
     }
-    Ok(Some(Field {
-        previous,
-        current,
-        estimated,
-        estimate: result,
-        estimate_ms: start.elapsed().as_secs_f64() * 1e3,
-        depth,
-        depth_ms,
-    }))
 }
 
 /// Side of a block in stored pixels.

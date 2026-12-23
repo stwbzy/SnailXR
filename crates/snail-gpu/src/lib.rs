@@ -7,6 +7,8 @@ mod bitstream_pool;
 #[allow(unsafe_code)]
 mod capture;
 #[allow(unsafe_code)]
+mod depth;
+#[allow(unsafe_code)]
 mod device;
 #[allow(unsafe_code)]
 pub mod dmabuf;
@@ -65,6 +67,7 @@ mod staging;
 
 pub use bitstream_pool::recycle_bitstream;
 pub use capture::{CapturePool, CaptureReport, CapturedEye, SubmitResult};
+pub use depth::STAGES as DEPTH_STAGES;
 pub use device::{
     discover_render_node, scanout_vk_format, select_hardware, DiscoveredRenderNode, GpuDevice,
     GpuError, GpuImage, PciBusInfo, DEFAULT_RENDER_NODE,
@@ -75,7 +78,7 @@ pub use encoder::{
 };
 pub use hsaa::{GpuHsaa, GpuHsaaOutput, GpuHsaaTiming, HsaaMotionSeed};
 pub use live_encoder::{StreamingAvcEncoder, StreamingEncoderReport};
-pub use motion::{GpuMotionEstimator, GpuMotionTiming};
+pub use motion::{GpuMotionEstimator, GpuMotionTiming, HeadPose};
 pub use scene::{CalibrationScene, SceneEye};
 pub use spectator::{
     camera_to_eye, quat_to_matrix, spectator_fov, SpectatorRenderer, SpectatorView,

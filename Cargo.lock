@@ -827,6 +827,7 @@ version = "0.1.0"
 name = "ssw-lab"
 version = "0.1.0"
 dependencies = [
+ "snail-gpu",
  "snail-ssw",
 ]
 

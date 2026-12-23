@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod gpu;
 pub mod metrics;
 pub mod recording;
 pub mod room;

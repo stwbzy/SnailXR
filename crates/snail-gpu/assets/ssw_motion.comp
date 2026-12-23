@@ -19,6 +19,7 @@ struct EyeParams {
     uvec4 cur_off;    // current frame, levels 0..3 (level 0 = raw slot)
     uvec4 warp_off;   // pre-warped previous frame, levels 0..3
     uvec4 raw;        // x: previous raw level 0, y: valid mask, z: sums offset, w: 0
+    vec4 moved;       // xyz: where the eye was in the previous frame, metres
     vec4 fov;         // foveated encoding: centre x, y and edge ratios; ratios of 1 = linear
 };
 
@@ -43,6 +44,10 @@ layout(std430, set = 0, binding = 4) buffer Params {
 layout(std430, set = 0, binding = 5) readonly buffer HsaaMotion0 { vec4 hsaa0[]; };
 layout(std430, set = 0, binding = 6) readonly buffer HsaaMotion1 { vec4 hsaa1[]; };
 
+// Inverse depth at the block corners (V2, ssw_depth.comp), (grid_w + 1) *
+// (grid_h + 1) per eye.
+layout(std430, set = 0, binding = 7) readonly buffer Corners { float corner[]; };
+
 layout(push_constant) uniform Push {
     uint mode;        // see MODE_*
     uint level;
@@ -63,6 +68,7 @@ const uint MODE_REFINE = 5u;
 const uint MODE_CONFIDENCE = 6u;
 const uint MODE_MEDIAN = 7u;
 const uint MODE_SEED_HSAA = 8u;
+const uint MODE_PREWARP_DEPTH = 9u;
 const uint NONE = 0xffffffffu;
 const uint BLK = 8u;
 
@@ -211,7 +217,21 @@ float warp_axis(float p, float center, float ratio) {
     return center + side * v;
 }
 
-void prewarp(uint x, uint y, uint e) {
+// Inverse depth at pixel centre `at` (snail_ssw::compensate_head).
+float depth_at(vec2 at, uint e) {
+    uvec2 cells = params.grid.xy;
+    uint first = e * (cells.x + 1u) * (cells.y + 1u);
+    vec2 g = at / float(params.grid.z);
+    uvec2 c = min(uvec2(g), cells - 1u);
+    vec2 t = g - vec2(c);
+    uint i = first + c.y * (cells.x + 1u) + c.x;
+    uint j = i + cells.x + 1u;
+    return mix(mix(corner[i], corner[i + 1u], t.x), mix(corner[j], corner[j + 1u], t.x), t.y);
+}
+
+// Turns the previous frame to the current orientation; `with_depth` also gives
+// it the parallax of the head (snail_ssw::compensate_head).
+void prewarp(uint x, uint y, uint e, bool with_depth) {
     uint w = params.lw.x;
     uint h = params.lh.x;
     if (x >= w || y >= h) {
@@ -226,6 +246,9 @@ void prewarp(uint x, uint y, uint e) {
         ep.tan_lrud.x + u * (ep.tan_lrud.y - ep.tan_lrud.x),
         ep.tan_lrud.z - v * (ep.tan_lrud.z - ep.tan_lrud.w),
         -1.0);
+    if (with_depth) {
+        r -= ep.moved.xyz * depth_at(vec2(x, y) + 0.5, e);
+    }
     vec3 d = vec3(
         ep.m0.x * r.x + ep.m0.y * r.y + ep.m0.z * r.z,
         ep.m1.x * r.x + ep.m1.y * r.y + ep.m1.z * r.z,
@@ -615,8 +638,8 @@ void main() {
     if (e >= pc.eyes) {
         return;
     }
-    if (pc.mode == MODE_PREWARP) {
-        prewarp(id.x, id.y, e);
+    if (pc.mode == MODE_PREWARP || pc.mode == MODE_PREWARP_DEPTH) {
+        prewarp(id.x, id.y, e, pc.mode == MODE_PREWARP_DEPTH);
         return;
     }
     if (pc.mode == MODE_DOWNSAMPLE) {

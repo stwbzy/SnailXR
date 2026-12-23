@@ -62,7 +62,11 @@ cargo run --release -p ssw-lab -- export crossing DIR   # escena → grabación 
 ```
 
 `--depth` activa la profundidad estéreo y la pose real de la cabeza (V2 de `SSW_V2_PLAN.md`); necesita
-dos ojos e IPD, y solo existe en CPU. Los bytes del campo no incluyen la profundidad.
+dos ojos e IPD. Los bytes del campo no incluyen la profundidad.
+
+`--gpu` estima con el código del servidor en la GPU de esta máquina, con o sin `--depth`, e imprime el
+tiempo mínimo y mediano por etapa. Hay que compilar con `--features gpu`. Con un juego abierto solo sirven
+los mínimos.
 
 Opciones del estimador para barridos: `--block`, `--quant`, `--levels`, `--passes`,
 `--radius`, `--budget-kbps` y `--no-temporal`. `--dump DIR` escribe PGM con

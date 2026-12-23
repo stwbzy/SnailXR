@@ -7,7 +7,7 @@
 #   cargo test -p snail-gpu --lib gpu_tests -- --nocapture
 set -euo pipefail
 cd "$(dirname "$0")/../crates/snail-gpu/assets"
-for shader in ssw_motion ssw_halve; do
+for shader in ssw_motion ssw_depth ssw_halve; do
     glslc -fshader-stage=compute --target-env=vulkan1.1 -O "$shader.comp" -o "$shader.spv"
     if command -v spirv-val >/dev/null; then
         spirv-val --target-env vulkan1.1 "$shader.spv"

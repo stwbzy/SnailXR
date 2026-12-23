@@ -32,6 +32,10 @@ options:
   --no-settle  --settle-margin F  --settle-grain F  --settle-texture F  --settle-gradient F  --settle-reach N
                           proof a block needs before it moves
   --depth                 stereo depth and the real head pose under the field (V2)
+  --gpu                   the estimator of the server (needs --features gpu)
+  --depth-refine N        steps of the depth refinement
+  --depth-rounds N        rounds of the plane fit
+  --depth-reach N         reach of the plane fit, blocks
   --depth-levels N        the same with N depths searched (default 48)
   --parallel              the GPU form of the recursive passes (what the server runs)
   --budget-kbps N         setting 16 (default 2000)
@@ -129,8 +133,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                 depth.levels = parse(&arg, it.next())?;
                 est.settle = est.settle.over_depth();
             }
+            "--depth-refine" => {
+                args.lab.depth.get_or_insert_default().refine_steps = parse(&arg, it.next())?;
+            }
+            "--depth-rounds" => {
+                args.lab.depth.get_or_insert_default().plane_rounds = parse(&arg, it.next())?;
+            }
+            "--depth-reach" => {
+                args.lab.depth.get_or_insert_default().plane_reach = parse(&arg, it.next())?;
+            }
             "--parallel" => est.scan = snail_ssw::Scan::Parallel,
             "--budget-kbps" => args.lab.budget_kbps = parse(&arg, it.next())?,
+            "--gpu" => args.lab.gpu = true,
             "--no-temporal" => args.lab.temporal = false,
             "--margin" => args.lab.margin = parse(&arg, it.next())?,
             "--csv" => args.csv = Some(parse(&arg, it.next())?),

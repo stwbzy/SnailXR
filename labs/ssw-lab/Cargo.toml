@@ -6,7 +6,12 @@ publish.workspace = true
 description = "Offline SnailXR SSW lab: drop frames, synthesize them and score against the real ones."
 readme = "README.md"
 
+[features]
+# `--gpu`: the estimator of the server, on this machine's GPU.
+gpu = ["dep:snail-gpu"]
+
 [dependencies]
+snail-gpu = { path = "../../crates/snail-gpu", optional = true }
 snail-ssw = { path = "../../crates/snail-ssw" }
 
 [lints]

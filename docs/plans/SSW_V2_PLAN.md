@@ -1,7 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); de V2 está la
-referencia en CPU, comprobada con grabaciones de VRChat (rama `feat/ssw-v2`).** Resultados al final.
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); de V2 está el
+estimador del PC, en CPU y en GPU, comprobado con grabaciones de VRChat (rama `feat/ssw-v2`).** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -191,8 +191,41 @@ Tres tomas (menú con la cabeza de lado a lado, giro de 150° y stick), 10 trozo
   golpe, extrapolar se pasa. Eso es V5, y stick 300 y 420 son las tomas para medirlo.
 - Arreglado: con el campo reducido a 32 px, la malla leía la profundidad con la rejilla de 16.
 
-Falta en V2: versión de GPU (la agregación semiglobal es secuencial y hay que cambiarla), campo v2
-en el protocolo (los bytes de la profundidad y del bit nuevo no están contados) y malla en el visor.
+### Versión de GPU (2026-12-22)
+
+`ssw_depth.comp` y `snail-gpu/src/depth.rs`, dentro de la misma entrega que el estimador de movimiento
+(`GpuMotionEstimator::enable_depth`). El servidor aún no la enciende. Sin posición de la cabeza el
+resultado es el de V1.
+
+La agregación semiglobal no hizo falta cambiarla: cada línea es secuencial, pero todas las líneas de
+las ocho direcciones van a la vez. Lo que se abarató, midiendo cada cambio:
+
+| Cambio | Efecto |
+|---|---|
+| Buscar y refinar con las imágenes a la mitad | refinado de 1,0–2,5 a 0,5 ms |
+| 32 niveles en vez de 48 (con el anterior) | media de +1,55 a +1,51 dB en CPU |
+| Comparar un píxel de cada dos, 3 pasos de refinado, 2 rondas de planos con alcance 3 | sin cambio en las notas |
+| Un pipeline por etapa en vez de uno con ocho modos | de 1,13 a 0,78 ms |
+
+Tiempo mínimo por etapa en la A750, **con VRChat abierto**, 1280×1440 por ojo: imágenes 0,07 · costes 0,24 ·
+caminos 0,25 · refinado 0,08 · planos 0,13 · esquinas 0,01 = **0,78 ms**. Falta sumar recolocar el frame
+anterior una segunda vez, unos 0,1 ms (lo que cuesta la primera). Puerta de ≤ 1 ms ✓, justa y con
+mínimos: con el juego compitiendo la GPU se reparte y la mediana del estimador entero, V1 o V2, sube
+a 9–20 ms. **Falta medir sin juego y dentro del servidor.**
+
+Calidad con la GPU en los mismos diez trozos: **+1,52 dB** de media (V1 +1,23; CPU +1,55), mejor que V1
+en 9 de 10. El peor fotograma de stick 170 empeora de −0,35 (V1) a −0,77. Sintéticas: `room-sway`
+0,11 px y 0,13 de parpadeo, `room-bob` 0,08 y 0,05, `room-neck-yaw` 0,09 y 0,09, `room-hand` 0,44,
+`room-stick` 4,52. GPU y CPU dan la misma profundidad (máximo 0,005 1/m en el test) y los mismos vectores.
+
+Probado y descartado: cuatro direcciones en vez de ocho (caminos de 0,36 a 0,17 ms antes de separar los pipelines, pero
+`room-sway` sube a 0,15 de parpadeo, el límite) y un pipeline por etapa también en
+`ssw_motion.comp` (2,71 frente a 2,56 ms: más lento).
+
+La semilla de HSAA no se usa con profundidad: trae el movimiento entero, no lo que sobra.
+
+Falta en V2: campo v2 en el protocolo (los bytes de la profundidad y del bit nuevo no están contados),
+`attach_to_head` con foveación, encenderlo en el servidor, malla en el visor y cambio v1/v2 en vivo.
 
 ## Descartado
 

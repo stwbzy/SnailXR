@@ -26,7 +26,7 @@ pub struct DepthConfig {
     pub levels: usize,
     /// Nearest distance searched, as inverse depth (1/m).
     pub max_inverse: f32,
-    /// Pixels added around a block when comparing it with the other eye.
+    /// Pixels, of the halved images, added around a block when comparing it.
     pub window: usize,
     /// Weights of the other eye and of the previous frame in the cost.
     pub weights: [f32; 2],
@@ -59,20 +59,27 @@ pub struct DepthConfig {
 impl Default for DepthConfig {
     fn default() -> Self {
         Self {
-            levels: 48,
+            levels: 32,
             max_inverse: 4.0,
-            window: 2,
+            window: 1,
             weights: [0.7, 0.5],
             texture_scale: 20.0,
             cost_cap: 25.0,
             smoothness: [0.6, 6.0],
-            refine_steps: 5,
-            plane_rounds: 3,
-            plane_reach: 4,
+            refine_steps: 3,
+            plane_rounds: 2,
+            plane_reach: 3,
             plane_tolerance: 0.04,
             motion_mismatch: 2.0,
             attached_cost: 1.0,
         }
+    }
+}
+
+impl DepthConfig {
+    /// Inverse depth of a (fractional) level: denser far away, where a room is.
+    pub fn level(&self, l: f32) -> f32 {
+        self.max_inverse * (l / (self.levels - 1) as f32).powf(1.5)
     }
 }
 
@@ -320,7 +327,8 @@ const ATTACHED_FROM_PX: f32 = 0.9;
 ///
 /// # Panics
 ///
-/// If `shape` is not a two-eye grid or the planes differ in size.
+/// If `shape` is not a two-eye grid, the planes differ in size or `block` is
+/// odd.
 pub fn estimate_depth(
     eyes: &[DepthInput<'_>; 2],
     ipd_m: f32,
@@ -328,14 +336,16 @@ pub fn estimate_depth(
     block: usize,
     config: &DepthConfig,
 ) -> DepthField {
-    assert_eq!(shape.eyes(), 2);
+    assert!(shape.eyes() == 2 && block.is_multiple_of(2));
     let size = |p: PlaneRef<'_>| (p.width(), p.height());
     assert!(eyes
         .iter()
         .all(|e| size(e.current) == size(eyes[0].current) && size(e.previous) == size(e.current)));
+    // Half the resolution finds the same depths for a fraction of the reads.
+    let small = [0, 1].map(|e| [eyes[e].current, eyes[e].previous].map(Plane::downsample));
     let solve = |eye: usize| {
         let other = if eye == 0 { ipd_m } else { -ipd_m };
-        View::new(eyes, eye, [other, 0.0, 0.0], shape, block, config).solve()
+        View::new(eyes, &small, eye, [other, 0.0, 0.0], shape, block, config).solve()
     };
     let inverse = std::thread::scope(|scope| {
         let right = scope.spawn(|| solve(1));
@@ -349,8 +359,11 @@ pub fn estimate_depth(
 /// Everything about the eye being solved.
 struct View<'a> {
     config: &'a DepthConfig,
+    /// Current frame, halved.
     current: PlaneRef<'a>,
-    /// The other eye and the previous frame: image, projection, position.
+    /// Full size of the images, which every coordinate below refers to.
+    size: [f32; 2],
+    /// The other eye and the previous frame: halved image, projection, position.
     references: [(PlaneRef<'a>, EyeIntrinsics, [f32; 3]); 2],
     k: EyeIntrinsics,
     gw: usize,
@@ -367,6 +380,7 @@ const MOTION: usize = 1;
 impl<'a> View<'a> {
     fn new(
         eyes: &[DepthInput<'a>; 2],
+        small: &'a [[Plane; 2]; 2],
         eye: usize,
         other: [f32; 3],
         shape: FieldShape,
@@ -379,10 +393,11 @@ impl<'a> View<'a> {
         let k = |e: usize| eyes[e].intrinsics.scaled_to(width, height);
         Self {
             config,
-            current,
+            current: small[eye][0].view(),
+            size: [width as f32, height as f32],
             references: [
-                (eyes[1 - eye].current, k(1 - eye), other),
-                (eyes[eye].previous, k(eye), eyes[eye].moved),
+                (small[1 - eye][0].view(), k(1 - eye), other),
+                (small[eye][1].view(), k(eye), eyes[eye].moved),
             ],
             k: k(eye),
             gw,
@@ -401,45 +416,39 @@ impl<'a> View<'a> {
         [i % self.gw, i / self.gw].map(|b| (b as f32 + 0.5) * self.block as f32)
     }
 
-    /// Inverse depth of a (fractional) level: denser far away, where a room is.
-    fn level(&self, l: f32) -> f32 {
-        self.config.max_inverse * (l / (self.config.levels - 1) as f32).powf(1.5)
-    }
-
     /// Mean absolute difference (scaled and capped) between block `i`,
     /// `inverse` deep, and what one of the references shows there; `None` if
-    /// it falls outside.
-    fn difference(&self, i: usize, reference: usize, inverse: f32, pad: usize) -> Option<f32> {
+    /// it falls outside. Every other pixel is enough, like a chessboard.
+    fn difference(&self, i: usize, reference: usize, inverse: f32) -> Option<f32> {
         let (image, k, translation) = &self.references[reference];
         let at = self.center(i);
         let to = reproject(&self.k, k, at, inverse, *translation)?;
-        let (w, h) = (self.current.width(), self.current.height());
-        let shift = [to[0] - at[0], to[1] - at[1]];
-        if to[0] < 0.0 || to[1] < 0.0 || to[0] > w as f32 || to[1] > h as f32 {
+        if to[0] < 0.0 || to[1] < 0.0 || to[0] > self.size[0] || to[1] > self.size[1] {
             return None;
         }
+        let shift = [to[0] - at[0], to[1] - at[1]].map(|v| v / 2.0);
         let (bx, by) = (i % self.gw, i / self.gw);
-        let range = |b: usize, end: usize| {
-            (b * self.block).saturating_sub(pad)..((b + 1) * self.block + pad).min(end)
-        };
+        let (side, pad) = (self.block / 2, self.config.window);
+        let range =
+            |b: usize, end: usize| (b * side).saturating_sub(pad)..((b + 1) * side + pad).min(end);
         let (mut sum, mut n) = (0.0, 0.0);
-        for y in range(by, h) {
-            for x in range(bx, w) {
+        for y in range(by, self.current.height()) {
+            for x in range(bx, self.current.width()).filter(|x| (x + y) % 2 == 0) {
                 let seen = image.sample(x as f32 + 0.5 + shift[0], y as f32 + 0.5 + shift[1]);
                 sum += (f32::from(self.current.at(x, y)) - seen).abs();
                 n += 1.0;
             }
         }
-        Some((sum / n * self.scale[i]).min(self.config.cost_cap))
+        (n > 0.0).then(|| (sum / n * self.scale[i]).min(self.config.cost_cap))
     }
 
     /// Cost of every level of every block against one reference.
-    fn volume(&self, reference: usize, pad: usize) -> Vec<f32> {
+    fn volume(&self, reference: usize) -> Vec<f32> {
         let levels = self.config.levels;
         let mut out = Vec::with_capacity(self.gw * self.gh * levels);
         for i in 0..self.gw * self.gh {
             let costs: Vec<_> = (0..levels)
-                .map(|l| self.difference(i, reference, self.level(l as f32), pad))
+                .map(|l| self.difference(i, reference, self.config.level(l as f32)))
                 .collect();
             // Depths the reference cannot see are neither good nor bad.
             let (sum, n) = costs
@@ -473,8 +482,8 @@ impl<'a> View<'a> {
 
     fn solve(&self) -> Vec<f32> {
         let levels = self.config.levels;
-        let stereo = self.volume(STEREO, self.config.window);
-        let mut motion = self.volume(MOTION, self.config.window / 2);
+        let stereo = self.volume(STEREO);
+        let mut motion = self.volume(MOTION);
         let mut weights = self.config.weights;
         if !self.head_explains_motion(&stereo, &motion) {
             weights[MOTION] = 0.0;
@@ -494,7 +503,7 @@ impl<'a> View<'a> {
         let mut trust = Vec::with_capacity(self.gw * self.gh);
         for (cost, total) in cost.chunks(levels).zip(total.chunks(levels)) {
             let best = lowest(total);
-            inverse.push(self.level(best as f32 + vertex(total, best)));
+            inverse.push(self.config.level(best as f32 + vertex(total, best)));
             // How much worse the block matches two levels away: how well it
             // pins its own depth.
             let around = cost[best.saturating_sub(2)].min(cost[(best + 2).min(levels - 1)]);
@@ -562,14 +571,13 @@ impl<'a> View<'a> {
                 continue;
             }
             let cap = self.config.cost_cap;
-            let part = |r: usize, w: f32, pad, cap: f32| match weights[r] {
+            let part = |r: usize, w: f32, cap: f32| match weights[r] {
                 0.0 => 0.0,
-                weight => weight * self.difference(i, r, w, pad).unwrap_or(cap).min(cap),
+                weight => weight * self.difference(i, r, w).unwrap_or(cap).min(cap),
             };
-            let pad = self.config.window;
-            let still = self.difference(i, MOTION, 0.0, pad / 2).unwrap_or(cap);
+            let still = self.difference(i, MOTION, 0.0).unwrap_or(cap);
             let most = (still + self.config.attached_cost).min(cap);
-            let cost = |w: f32| part(STEREO, w, pad, cap) + part(MOTION, w, pad / 2, most);
+            let cost = |w: f32| part(STEREO, w, cap) + part(MOTION, w, most);
             let mut step = 0.02 * w.max(0.2);
             let mut here = cost(*w);
             for _ in 0..self.config.refine_steps {

@@ -1,0 +1,542 @@
+#version 450
+// SSW stereo depth (V2 of docs/plans/SSW_V2_PLAN.md): the Vulkan compute form
+// of `snail_ssw::estimate_depth`. One dispatch per stage, both eyes at once.
+// Every stage mirrors a CPU function of crates/snail-ssw/src/depth.rs; keep
+// them in step.
+//
+// The semi-global aggregation stays exact: along one line every block needs
+// the one before it, but all the lines of all eight directions are independent.
+// One workgroup walks one line, one invocation per depth level.
+//
+// Compile: tools/compile_ssw_shaders.sh (committed .spv, like the others).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint LEVELS = 32u;
+
+struct EyeParams {
+    vec4 tan_lrud;    // tan_left, tan_right, tan_up, tan_down
+    vec4 other;       // xyz: the other eye, metres in view axes
+    vec4 moved;       // xyz: this eye in the previous frame
+    vec4 fov;         // foveated encoding, as in ssw_motion.comp
+    uvec4 off;        // current frame, previous frame turned to the current one
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Pix { uint pix[]; };
+// Halved images. Layers: 2 * eye = current frame, 2 * eye + 1 = previous frame.
+layout(set = 0, binding = 1) uniform sampler2DArray small_tex;
+layout(set = 0, binding = 2, r8) uniform writeonly image2DArray small_out;
+// Per eye, block and level: cost against the other eye and against the
+// previous frame, as two halves.
+layout(std430, set = 0, binding = 3) buffer Cost { uint cost[]; };
+// Sum of the eight paths, in 1/PATH_UNIT.
+layout(std430, set = 0, binding = 4) buffer Total { uint total[]; };
+// Slots of `blocks` per eye: inverse depth and trust.
+layout(std430, set = 0, binding = 5) buffer Blocks { vec2 blk[]; };
+// Per eye: blocks whose depth the eyes agree on, and how many of those the
+// previous frame confirms.
+layout(std430, set = 0, binding = 6) buffer Votes { uint votes[4]; };
+layout(std430, set = 0, binding = 7) readonly buffer Params {
+    uvec4 size;       // full width, height, small width, height
+    uvec4 grid;       // grid_w, grid_h, block (full px), blocks per eye
+    vec4 weights;     // other eye, previous frame, texture_scale, cost_cap
+    vec4 penalty;     // smoothness near and far, motion_mismatch, attached_cost
+    vec4 plane;       // tolerance, max_inverse, 0, 0
+    uvec4 steps;      // window, refine steps, plane reach, 0
+    vec4 level[8];    // inverse depth of every level
+    EyeParams eye[2];
+} params;
+// Block texture scale, then inverse depth at the corners, per eye.
+layout(std430, set = 0, binding = 8) buffer Scale { float scale[]; };
+layout(std430, set = 0, binding = 9) buffer Corners { float corner[]; };
+
+// See MODE_*. One pipeline per stage: together, the compiler gives all of them
+// the narrow registers of the worst one.
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(push_constant) uniform Push {
+    uint src;         // block slot read
+    uint dst;         // block slot written
+} pc;
+
+const uint MODE_TEXTURES = 0u;
+const uint MODE_SCALE = 1u;
+const uint MODE_COST = 2u;
+const uint MODE_AGGREGATE = 3u;
+const uint MODE_PICK = 4u;
+const uint MODE_REFINE = 5u;
+const uint MODE_PLANES = 6u;
+const uint MODE_CORNERS = 7u;
+
+const float PATH_UNIT = 2048.0;
+const float UNSEEN = -1.0;
+
+shared vec2 s_cost[LEVELS];
+shared float s_path[2][LEVELS];
+shared uint s_floor[3];
+
+// The same as in ssw_motion.comp.
+float unwarp_axis(float e, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return e;
+    }
+    float side = e < center ? -center : 1.0 - center;
+    float v = (e - center) / side;
+    float k = 2.0 - ratio;
+    float u = v > 1.0 ? 1.0 + (v - 1.0) / ratio
+                      : 2.0 * v / (k + sqrt(max(k * k - 4.0 * (k - 1.0) * v, 0.0)));
+    return center + side * u;
+}
+
+float warp_axis(float p, float center, float ratio) {
+    if (ratio >= 1.0) {
+        return p;
+    }
+    float side = p < center ? -center : 1.0 - center;
+    float u = (p - center) / side;
+    float k = 2.0 - ratio;
+    float v = u > 1.0 ? 1.0 + (u - 1.0) * ratio : u * (k - (k - 1.0) * u);
+    return center + side * v;
+}
+
+uint slot_index(uint slot, uint e, uint i) {
+    return (slot * 2u + e) * params.grid.w + i;
+}
+
+uint cell(uint e, uint i, uint l) {
+    return ((e * params.grid.w) + i) * LEVELS + l;
+}
+
+float level_depth(uint l) {
+    return params.level[l >> 2u][l & 3u];
+}
+
+vec2 block_center(uint i) {
+    return (vec2(i % params.grid.x, i / params.grid.x) + 0.5) * float(params.grid.z);
+}
+
+// depth::reproject, between eyes that may be encoded foveated. Pixels of the
+// full image; w = 0 when it ends up behind.
+vec3 reproject(uint e, uint to, vec2 at, float inverse, vec3 translation) {
+    EyeParams a = params.eye[e];
+    EyeParams b = params.eye[to];
+    vec2 size = vec2(params.size.xy);
+    float u = unwarp_axis(at.x / size.x, a.fov.x, a.fov.z);
+    float v = unwarp_axis(at.y / size.y, a.fov.y, a.fov.w);
+    vec3 d = vec3(
+        a.tan_lrud.x + u * (a.tan_lrud.y - a.tan_lrud.x),
+        a.tan_lrud.z - v * (a.tan_lrud.z - a.tan_lrud.w),
+        -1.0) - translation * inverse;
+    if (d.z > -0.000001) {
+        return vec3(0.0);
+    }
+    vec2 t = d.xy / -d.z;
+    float x = (t.x - b.tan_lrud.x) / (b.tan_lrud.y - b.tan_lrud.x);
+    float y = (b.tan_lrud.z - t.y) / (b.tan_lrud.z - b.tan_lrud.w);
+    return vec3(warp_axis(x, b.fov.x, b.fov.z) * size.x,
+                warp_axis(y, b.fov.y, b.fov.w) * size.y, 1.0);
+}
+
+// Where a block lands in a reference, for the halved image: pixel p of the
+// block is seen at (p + 0.5) * stretch + origin.
+struct Landing {
+    vec2 origin;
+    vec2 stretch;
+    bool seen;
+};
+
+Landing land(uint e, uint to, vec2 at, float inverse, vec3 translation) {
+    vec3 center = reproject(e, to, at, inverse, translation);
+    Landing l;
+    l.seen = center.z != 0.0 && all(greaterThanEqual(center.xy, vec2(0.0)))
+        && all(lessThanEqual(center.xy, vec2(params.size.xy)));
+    l.stretch = vec2(1.0);
+    // Two eyes foveated around different points do not even agree on the size
+    // of a block. No counterpart in the CPU reference.
+    if (min(params.eye[e].fov.z, params.eye[e].fov.w) < 1.0) {
+        float reach = 0.5 * float(params.grid.z);
+        vec3 low = reproject(e, to, at - reach, inverse, translation);
+        vec3 high = reproject(e, to, at + reach, inverse, translation);
+        if (low.z != 0.0 && high.z != 0.0) {
+            l.stretch = (high.xy - low.xy) / (2.0 * reach);
+        }
+    }
+    l.origin = (center.xy - at * l.stretch) * 0.5;
+    return l;
+}
+
+// depth::View::difference against the other eye (x) and the previous frame
+// (y): mean absolute difference, scaled and capped, or UNSEEN when the block
+// falls outside.
+vec2 differences(uint e, uint i, float inverse, float weight) {
+    vec2 at = block_center(i);
+    Landing other = land(e, 1u - e, at, inverse, params.eye[e].other.xyz);
+    Landing before = land(e, e, at, inverse, params.eye[e].moved.xyz);
+    ivec2 end = ivec2(params.size.zw);
+    int side = int(params.grid.z) / 2;
+    int pad = int(params.steps.x);
+    ivec2 b = ivec2(i % params.grid.x, i / params.grid.x);
+    ivec2 from = max(b * side - pad, ivec2(0));
+    ivec2 until = min((b + 1) * side + pad, end);
+    int current = int(2u * e);
+    float other_layer = float(2u * (1u - e));
+    float before_layer = float(2u * e + 1u);
+    vec2 texel = 1.0 / vec2(end);
+    vec2 sum = vec2(0.0);
+    float n = 0.0;
+    for (int y = from.y; y < until.y; y++) {
+        for (int x = from.x + ((from.x + y) & 1); x < until.x; x += 2) {
+            vec2 p = vec2(x, y) + 0.5;
+            float now = texelFetch(small_tex, ivec3(x, y, current), 0).r;
+            vec2 then = vec2(
+                textureLod(small_tex, vec3((p * other.stretch + other.origin) * texel, other_layer), 0.0).r,
+                textureLod(small_tex, vec3((p * before.stretch + before.origin) * texel, before_layer), 0.0).r);
+            sum += abs(now - then);
+            n += 1.0;
+        }
+    }
+    vec2 cost = min(sum * 255.0 / max(n, 1.0) * weight, vec2(params.weights.w));
+    return mix(vec2(UNSEEN), cost, bvec2(other.seen && n > 0.0, before.seen && n > 0.0));
+}
+
+// Both frames of an eye as images, for hardware filtering, halved like
+// Plane::downsample. Invocations walk rows of 32 pixels.
+void textures() {
+    uint e = gl_WorkGroupID.z;
+    uvec2 at = uvec2(gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x, gl_WorkGroupID.y);
+    EyeParams ep = params.eye[e];
+    uvec2 size = params.size.xy;
+    for (uint k = 0u; k < 2u; k++) {
+        uint off = k == 0u ? ep.off.x : ep.off.y;
+        int layer = int(2u * e + k);
+        if (at.x < params.size.z && at.y < params.size.w) {
+            uvec2 a = min(2u * at, size - 1u);
+            uvec2 b = min(2u * at + 1u, size - 1u);
+            uint sum = pix[off + a.y * size.x + a.x] + pix[off + a.y * size.x + b.x]
+                + pix[off + b.y * size.x + a.x] + pix[off + b.y * size.x + b.x];
+            imageStore(small_out, ivec3(at, layer), vec4(float((sum + 2u) / 4u) / 255.0));
+        }
+    }
+}
+
+// Every invocation handles one block in the stages below that say `flat_block`.
+bool flat_block(out uint e, out uint i) {
+    e = gl_WorkGroupID.y;
+    i = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    return i < params.grid.w;
+}
+
+// depth::deviation, as the cost scale of the block.
+void texture_scale() {
+    uint e, i;
+    if (!flat_block(e, i)) {
+        return;
+    }
+    uint off = params.eye[e].off.x;
+    uvec2 from = uvec2(i % params.grid.x, i / params.grid.x) * params.grid.z;
+    uvec2 until = min(from + params.grid.z, params.size.xy);
+    uint sum = 0u;
+    uint squares = 0u;
+    for (uint y = from.y; y < until.y; y++) {
+        for (uint x = from.x; x < until.x; x++) {
+            uint v = pix[off + y * params.size.x + x];
+            sum += v;
+            squares += v * v;
+        }
+    }
+    float n = float((until.x - from.x) * (until.y - from.y));
+    float mean = float(sum) / n;
+    float texture_sd = sqrt(max(float(squares) / n - mean * mean, 0.0));
+    scale[e * params.grid.w + i] = params.weights.z / max(texture_sd, params.weights.z);
+}
+
+// depth::View::volume for both references, and the vote of
+// depth::View::head_explains_motion. One workgroup per block.
+void cost_volume() {
+    uint e = gl_WorkGroupID.z;
+    uint i = gl_WorkGroupID.y * params.grid.x + gl_WorkGroupID.x;
+    uint l = gl_LocalInvocationID.x;
+    float weight = scale[e * params.grid.w + i];
+    float inverse = level_depth(l);
+    s_cost[l] = differences(e, i, inverse, weight);
+    barrier();
+    // Depths the reference cannot see are neither good nor bad.
+    vec2 sum = vec2(0.0);
+    vec2 n = vec2(0.0);
+    for (uint k = 0u; k < LEVELS; k++) {
+        vec2 seen = vec2(greaterThanEqual(s_cost[k], vec2(0.0)));
+        sum += s_cost[k] * seen;
+        n += seen;
+    }
+    vec2 unseen = sum / max(n, vec2(1.0));
+    vec2 own = mix(s_cost[l], unseen, lessThan(s_cost[l], vec2(0.0)));
+    vec2 first = mix(s_cost[0], unseen, lessThan(s_cost[0], vec2(0.0)));
+    // Level 0 is infinitely far: no parallax.
+    cost[cell(e, i, l)] = packHalf2x16(vec2(own.x, min(own.y, first.y + params.penalty.w)));
+    if (l != 0u) {
+        return;
+    }
+    float low = 1.0e9;
+    float high = -1.0e9;
+    float least = 1.0e9;
+    float agreed = 0.0;
+    for (uint k = 0u; k < LEVELS; k++) {
+        vec2 c = mix(s_cost[k], unseen, lessThan(s_cost[k], vec2(0.0)));
+        if (c.x < low) {
+            low = c.x;
+            agreed = c.y;
+        }
+        high = max(high, c.x);
+        least = min(least, c.y);
+    }
+    if (high - low > 4.0) {
+        atomicAdd(votes[2u * e], 1u);
+        if (agreed - least < params.penalty.z) {
+            atomicAdd(votes[2u * e + 1u], 1u);
+        }
+    }
+}
+
+// Weight of the previous frame: 0 when the game moved the camera.
+float motion_weight(uint e) {
+    uint n = votes[2u * e];
+    return n == 0u || votes[2u * e + 1u] > n / 2u ? params.weights.y : 0.0;
+}
+
+float block_cost(uint e, uint i, uint l, float motion) {
+    vec2 c = unpackHalf2x16(cost[cell(e, i, l)]);
+    return params.weights.x * c.x + motion * c.y;
+}
+
+// depth::View::aggregate: one line of one direction. Workgroups are
+// (line, direction, eye).
+void aggregate() {
+    uint e = gl_WorkGroupID.z;
+    uint l = gl_LocalInvocationID.x;
+    ivec2 size = ivec2(params.grid.xy);
+    int line = int(gl_WorkGroupID.x);
+    const ivec2 directions[8] = ivec2[8](
+        ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+        ivec2(1, 1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1));
+    ivec2 d = directions[gl_WorkGroupID.y];
+    // Lines start at the blocks with nothing before them: first those of the
+    // side column, then those of the end row.
+    ivec2 at;
+    int down = d.x != 0 ? size.y : 0;
+    if (line < down) {
+        at = ivec2(d.x > 0 ? 0 : size.x - 1, line);
+    } else {
+        int x = line - down;
+        if (d.y == 0 || x >= size.x) {
+            return;
+        }
+        at = ivec2(x, d.y > 0 ? 0 : size.y - 1);
+        // The corner already belongs to the column.
+        if (d.x != 0 && x == (d.x > 0 ? 0 : size.x - 1)) {
+            return;
+        }
+    }
+    float motion = motion_weight(e);
+    float near = params.penalty.x;
+    float far = params.penalty.y;
+    uvec2 span = uvec2(size);
+    int length = max(size.x, size.y);
+    if (l == 0u) {
+        s_floor[0] = 0xffffffffu;
+        s_floor[1] = 0xffffffffu;
+    }
+    barrier();
+    for (int step = 0; step < length; step++) {
+        if (any(greaterThanEqual(uvec2(at), span))) {
+            break;
+        }
+        uint i = uint(at.y) * span.x + uint(at.x);
+        uint before = uint(step + 1) & 1u;
+        uint after = uint(step) & 1u;
+        float path = block_cost(e, i, l, motion);
+        if (step > 0) {
+            // The floors rotate over three cells, so that one is always free
+            // to be cleared.
+            float floor_cost = uintBitsToFloat(s_floor[uint(step + 2) % 3u]);
+            float best = min(s_path[before][l], floor_cost + far);
+            if (l > 0u) {
+                best = min(best, s_path[before][l - 1u] + near);
+            }
+            if (l + 1u < LEVELS) {
+                best = min(best, s_path[before][l + 1u] + near);
+            }
+            path += best - floor_cost;
+        }
+        s_path[after][l] = path;
+        atomicMin(s_floor[uint(step) % 3u], floatBitsToUint(path));
+        atomicAdd(total[cell(e, i, l)], uint(path * PATH_UNIT + 0.5));
+        at += d;
+        barrier();
+        if (l == 0u) {
+            s_floor[uint(step + 2) % 3u] = 0xffffffffu;
+        }
+    }
+}
+
+// The best level of every block, between levels, and how well the block pins it.
+void pick() {
+    uint e, i;
+    if (!flat_block(e, i)) {
+        return;
+    }
+    uint best = 0u;
+    uint least = total[cell(e, i, 0u)];
+    for (uint l = 1u; l < LEVELS; l++) {
+        uint t = total[cell(e, i, l)];
+        if (t < least) {
+            least = t;
+            best = l;
+        }
+    }
+    // depth::vertex
+    float offset = 0.0;
+    if (best > 0u && best + 1u < LEVELS) {
+        float a = float(total[cell(e, i, best - 1u)] - least) / PATH_UNIT;
+        float c = float(total[cell(e, i, best + 1u)] - least) / PATH_UNIT;
+        if (a + c >= 0.001) {
+            offset = clamp(0.5 * (a - c) / (a + c), -0.5, 0.5);
+        }
+    }
+    float at = (float(best) + offset) / float(LEVELS - 1u);
+    float inverse = params.plane.y * pow(max(at, 0.0), 1.5);
+    float motion = motion_weight(e);
+    float around = min(block_cost(e, i, best > 2u ? best - 2u : 0u, motion),
+                       block_cost(e, i, min(best + 2u, LEVELS - 1u), motion));
+    float trust = clamp(around - block_cost(e, i, best, motion), 0.02, 10.0);
+    blk[slot_index(pc.dst, e, i)] = vec2(inverse, trust);
+}
+
+float refine_cost(uint e, uint i, float inverse, float weight, float motion, float most) {
+    float cap = params.weights.w;
+    vec2 c = differences(e, i, inverse, weight);
+    c = mix(c, vec2(cap), lessThan(c, vec2(0.0)));
+    return params.weights.x * c.x + motion * min(c.y, most);
+}
+
+// depth::View::refine
+void refine() {
+    uint e, i;
+    if (!flat_block(e, i)) {
+        return;
+    }
+    vec2 b = blk[slot_index(pc.src, e, i)];
+    if (b.y >= 0.5) {
+        float weight = scale[e * params.grid.w + i];
+        float motion = motion_weight(e);
+        float still = differences(e, i, 0.0, weight).y;
+        still = still < 0.0 ? params.weights.w : still;
+        float most = min(still + params.penalty.w, params.weights.w);
+        float step = 0.02 * max(b.x, 0.2);
+        float here = refine_cost(e, i, b.x, weight, motion, most);
+        for (uint k = 0u; k < params.steps.y; k++) {
+            float closer = refine_cost(e, i, b.x + step, weight, motion, most);
+            float further = refine_cost(e, i, max(b.x - step, 0.0), weight, motion, most);
+            if (closer < here && closer <= further) {
+                b.x += step;
+                here = closer;
+            } else if (further < here) {
+                b.x = max(b.x - step, 0.0);
+                here = further;
+            } else {
+                step *= 0.5;
+            }
+        }
+    }
+    blk[slot_index(pc.dst, e, i)] = b;
+}
+
+// depth::solve3 for a symmetric system.
+vec3 solve3(vec3 diagonal, vec3 off, vec3 right) {
+    // | d.x o.x o.y |   | r.x |
+    // | o.x d.y o.z | = | r.y |
+    // | o.y o.z d.z |   | r.z |
+    vec3 d = diagonal + 1.0e-5;
+    float a = off.x / d.x;
+    float b = off.y / d.x;
+    float yy = d.y - a * off.x;
+    float yz = off.z - a * off.y;
+    float zz = d.z - b * off.y;
+    float ry = right.y - a * right.x;
+    float rz = right.z - b * right.x;
+    float c = yz / yy;
+    float z = (rz - c * ry) / (zz - c * yz);
+    float y = (ry - yz * z) / yy;
+    return vec3((right.x - off.x * y - off.y * z) / d.x, y, z);
+}
+
+// One round of depth::View::fit_planes.
+void fit_planes() {
+    uint e, i;
+    if (!flat_block(e, i)) {
+        return;
+    }
+    ivec2 size = ivec2(params.grid.xy);
+    ivec2 at = ivec2(i % params.grid.x, i / params.grid.x);
+    int reach = int(params.steps.z);
+    ivec2 from = max(at - reach, ivec2(0));
+    ivec2 until = min(at + reach + 1, size);
+    vec2 own = blk[slot_index(pc.src, e, i)];
+    float tolerance = params.plane.x * max(own.x, 0.25);
+    vec3 plane = vec3(own.x, 0.0, 0.0);
+    for (int round = 0; round < 4; round++) {
+        float spread = 1.0 / ((round == 0 ? 3.0 : 1.0) * tolerance);
+        vec3 diagonal = vec3(0.0);
+        vec3 off = vec3(0.0);
+        vec3 right = vec3(0.0);
+        for (int y = from.y; y < until.y; y++) {
+            for (int x = from.x; x < until.x; x++) {
+                vec2 b = blk[slot_index(pc.src, e, uint(y * size.x + x))];
+                vec3 v = vec3(1.0, float(x - at.x), float(y - at.y));
+                // Relative to the block itself, to keep the digits.
+                float fit = dot(plane, v);
+                float apart = (b.x - fit) * spread;
+                float w = 1.0 + apart * apart;
+                w = b.y / (w * w);
+                diagonal += w * v * v;
+                off += w * vec3(v.y, v.z, v.y * v.z);
+                right += w * v * (b.x - own.x);
+            }
+        }
+        plane = solve3(diagonal, off, right);
+        plane.x += own.x;
+    }
+    blk[slot_index(pc.dst, e, i)] = vec2(clamp(plane.x, 0.0, params.plane.y), own.y);
+}
+
+// depth::DepthField::corner for every corner.
+void corners() {
+    uint e = gl_WorkGroupID.y;
+    uint i = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    ivec2 size = ivec2(params.grid.xy);
+    uint count = uint((size.x + 1) * (size.y + 1));
+    if (i >= count) {
+        return;
+    }
+    ivec2 at = ivec2(int(i) % (size.x + 1), int(i) / (size.x + 1));
+    float sum = 0.0;
+    float n = 0.0;
+    for (int y = max(at.y - 1, 0); y < min(at.y + 1, size.y); y++) {
+        for (int x = max(at.x - 1, 0); x < min(at.x + 1, size.x); x++) {
+            sum += blk[slot_index(pc.src, e, uint(y * size.x + x))].x;
+            n += 1.0;
+        }
+    }
+    corner[e * count + i] = sum / n;
+}
+
+void main() {
+    switch (MODE) {
+        case MODE_TEXTURES: textures(); break;
+        case MODE_SCALE: texture_scale(); break;
+        case MODE_COST: cost_volume(); break;
+        case MODE_AGGREGATE: aggregate(); break;
+        case MODE_PICK: pick(); break;
+        case MODE_REFINE: refine(); break;
+        case MODE_PLANES: fit_planes(); break;
+        case MODE_CORNERS: corners(); break;
+    }
+}
