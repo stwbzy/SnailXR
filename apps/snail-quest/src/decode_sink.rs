@@ -21,6 +21,8 @@ pub(crate) struct SinkReport {
     pub format_changes: u64,
     pub geometry_reconfigs: u64,
     pub flushes: u64,
+    /// Codec failures survived by building a new decoder.
+    pub codec_restarts: u64,
     pub invalidated_pending: u64,
     pub last_decoded_frame_id: Option<u64>,
     pub native_images_acquired: u64,
@@ -42,6 +44,37 @@ pub(crate) struct SinkReport {
 /// Watchdog stall threshold for in-flight `pending` / `native_pending` entries
 /// that stop producing decoded output (250 ms).
 const WATCHDOG_STALL_NS: u64 = 250_000_000;
+
+/// Codec failures survived within [`CODEC_RESTART_WINDOW`]; one more ends the
+/// sink, because a codec that keeps failing will not get better.
+const MAX_CODEC_RESTARTS: usize = 8;
+const CODEC_RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Rate limit for building a new decoder after the platform codec failed.
+#[derive(Debug, Default)]
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+struct CodecRestarts {
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+impl CodecRestarts {
+    /// Counts one failure at `now`; false when there were too many lately.
+    fn admit(&mut self, now: std::time::Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= CODEC_RESTART_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= MAX_CODEC_RESTARTS {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct PendingFrame {
@@ -417,6 +450,28 @@ mod android {
         Ok(handle)
     }
 
+    /// Why the sink loop stopped.
+    enum SinkFault {
+        /// The platform codec failed: a new one can take over.
+        Codec(String),
+        Fatal(String),
+    }
+    impl SinkFault {
+        fn codec(error: crate::android_decoder::AndroidDecoderError) -> Self {
+            Self::Codec(error.to_string())
+        }
+    }
+    impl From<String> for SinkFault {
+        fn from(error: String) -> Self {
+            Self::Fatal(error)
+        }
+    }
+    impl From<&str> for SinkFault {
+        fn from(error: &str) -> Self {
+            Self::Fatal(error.to_owned())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         decoder: &mut AndroidVideoDecoder,
@@ -470,7 +525,15 @@ mod android {
         };
         let mut summary_at = std::time::Instant::now();
         let mut summary_prev = [0u64; 8];
-        let result = (|| -> Result<(), String> {
+        let mut restarts = CodecRestarts::default();
+        let rebuild = std::cell::Cell::new(false);
+        let mut attempt = || -> Result<(), SinkFault> {
+            if rebuild.take() {
+                // Matches no negotiated geometry: the loop below builds a new
+                // codec, or waits here without one until a stream needs it.
+                dimensions = (0, 0);
+                report.codec_restarts = report.codec_restarts.saturating_add(1);
+            }
             while !stop.load(Ordering::Acquire) {
                 drain_returns(&mut retained, report);
                 // One line per second, only when something recovery-related
@@ -524,7 +587,11 @@ mod android {
                         pending.fill(None);
                         report.native_pending_invalidated += native_pending.clear() as u64;
                         retired_pts = last_rendered_pts;
-                        decoder.stop().map_err(|e| e.to_string())?;
+                        // The codec is deleted either way; a failed one always
+                        // reports an error here.
+                        if let Err(error) = decoder.stop() {
+                            log::warn!("video decoder stop before rebuilding: {error}");
+                        }
                         let max_au_bytes = if native {
                             crate::video::MAX_PCVR_FRAME_BYTES
                         } else {
@@ -554,7 +621,7 @@ mod android {
                                 thread::sleep(Duration::from_millis(2));
                                 continue;
                             }
-                            return Err(error);
+                            return Err(error.into());
                         }
                         dimensions = (target_w, target_h);
                         codec = target_codec;
@@ -589,7 +656,7 @@ mod android {
                     drain_returns(&mut retained, report);
                 }
                 if current != generation {
-                    decoder.flush().map_err(|e| e.to_string())?;
+                    decoder.flush().map_err(SinkFault::codec)?;
                     report.flushes += 1;
                     report.invalidated_pending +=
                         pending.iter().filter(|m| m.is_some()).count() as u64;
@@ -602,7 +669,7 @@ mod android {
                 } else {
                     let current_flush_epoch = handoff.decoder_flush_epoch();
                     if current_flush_epoch != flush_epoch {
-                        decoder.flush().map_err(|e| e.to_string())?;
+                        decoder.flush().map_err(SinkFault::codec)?;
                         report.flushes += 1;
                         report.invalidated_pending +=
                             pending.iter().filter(|m| m.is_some()).count() as u64;
@@ -622,18 +689,18 @@ mod android {
                     8
                 };
                 for _ in 0..output_budget {
-                    match decoder.poll_output().map_err(|e| e.to_string())? {
+                    match decoder.poll_output().map_err(SinkFault::codec)? {
                         DecoderEvent::TryAgain => break,
                         DecoderEvent::FormatChanged { width, height, .. } => {
                             if (width, height) != dimensions {
-                                return Err("unexpected decoded dimensions".to_owned());
+                                return Err("unexpected decoded dimensions".into());
                             }
                             report.format_changes += 1;
                         }
                         DecoderEvent::OutputReady(output) => {
                             let pts = decoder
                                 .output_timestamp_ns(output.lease)
-                                .map_err(|e| e.to_string())?;
+                                .map_err(SinkFault::codec)?;
                             let present = pending
                                 .iter()
                                 .flatten()
@@ -649,7 +716,7 @@ mod android {
                                         OutputDisposition::Discard
                                     },
                                 )
-                                .map_err(|e| e.to_string())?;
+                                .map_err(SinkFault::codec)?;
                             let slot = pending
                                 .iter()
                                 .position(|m| {
@@ -665,7 +732,7 @@ mod android {
                                 || original.metadata.target_display_time
                                     != output.metadata.target_display_time
                             {
-                                return Err("network output timing correlation changed".to_owned());
+                                return Err("network output timing correlation changed".into());
                             }
                             report.decoded += 1;
                             report.last_decoded_frame_id = Some(original.metadata.frame_id.get());
@@ -705,7 +772,7 @@ mod android {
                             }
                         }
                         DecoderEvent::DrainComplete => {
-                            return Err("unexpected live sink drain".to_owned());
+                            return Err("unexpected live sink drain".into());
                         }
                     }
                 }
@@ -732,14 +799,14 @@ mod android {
                                 report.native_stale_images += 1;
                                 continue;
                             }
-                            return Err("uncorrelated native image timestamp".to_owned());
+                            return Err("uncorrelated native image timestamp".into());
                         };
                         if (properties.image_width, properties.image_height)
                             != (dimensions.0 as i32, dimensions.1 as i32)
                         {
                             drop(image);
                             report.native_images_returned += 1;
-                            return Err("unexpected native image dimensions".to_owned());
+                            return Err("unexpected native image dimensions".into());
                         }
                         let now = snail_openxr_client::headset_monotonic_now()
                             .map_err(|e| e.to_string())?;
@@ -827,7 +894,7 @@ mod android {
                         );
                         native_handoff.invalidate();
                         drain_returns(&mut retained, report);
-                        decoder.flush().map_err(|e| e.to_string())?;
+                        decoder.flush().map_err(SinkFault::codec)?;
                         report.flushes += 1;
                         report.watchdog_flushes = report.watchdog_flushes.saturating_add(1);
                         report.invalidated_pending += pending_count as u64;
@@ -883,7 +950,7 @@ mod android {
                             }
                             InputDecision::FlushAndAdmitKeyframe { present } => {
                                 drain_returns(&mut retained, report);
-                                decoder.flush().map_err(|e| e.to_string())?;
+                                decoder.flush().map_err(SinkFault::codec)?;
                                 report.flushes += 1;
                                 report.keyframe_pressure_flushes =
                                     report.keyframe_pressure_flushes.saturating_add(1);
@@ -914,11 +981,11 @@ mod android {
                             report.recovery_requests = report.recovery_requests.saturating_add(1);
                             continue;
                         };
-                        let mut lease = match decoder.acquire_input().map_err(|e| e.to_string())? {
+                        let mut lease = match decoder.acquire_input().map_err(SinkFault::codec)? {
                             InputAdmission::Acquired(lease) => Some(lease),
                             _ if is_keyframe => {
                                 drain_returns(&mut retained, report);
-                                decoder.flush().map_err(|e| e.to_string())?;
+                                decoder.flush().map_err(SinkFault::codec)?;
                                 report.flushes += 1;
                                 report.keyframe_pressure_flushes =
                                     report.keyframe_pressure_flushes.saturating_add(1);
@@ -928,7 +995,7 @@ mod android {
                                 report.native_pending_invalidated += native_pending.clear() as u64;
                                 retired_pts = last_rendered_pts;
                                 chain.on_flush();
-                                match decoder.acquire_input().map_err(|e| e.to_string())? {
+                                match decoder.acquire_input().map_err(SinkFault::codec)? {
                                     InputAdmission::Acquired(lease) => Some(lease),
                                     _ => None,
                                 }
@@ -943,16 +1010,16 @@ mod android {
                             continue;
                         };
                         let Some(slot) = pending.iter().position(Option::is_none) else {
-                            decoder.cancel_input(lease).map_err(|e| e.to_string())?;
+                            decoder.cancel_input(lease).map_err(SinkFault::codec)?;
                             report.pressure_drops += 1;
                             chain.mark_chain_broken();
                             handoff.request_decoder_recovery();
                             report.recovery_requests = report.recovery_requests.saturating_add(1);
                             continue;
                         };
-                        let buffer = decoder.input_buffer(lease).map_err(|e| e.to_string())?;
+                        let buffer = decoder.input_buffer(lease).map_err(SinkFault::codec)?;
                         if buffer.len() < frame.bytes.len() {
-                            decoder.cancel_input(lease).map_err(|e| e.to_string())?;
+                            decoder.cancel_input(lease).map_err(SinkFault::codec)?;
                             report.invalid_inputs += 1;
                             chain.mark_chain_broken();
                             handoff.request_decoder_recovery();
@@ -962,7 +1029,7 @@ mod android {
                         buffer[..frame.bytes.len()].copy_from_slice(&frame.bytes);
                         decoder
                             .submit_input(lease, frame.bytes.len(), metadata)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(SinkFault::codec)?;
                         if is_keyframe && is_late {
                             report.late_keyframes_decoded =
                                 report.late_keyframes_decoded.saturating_add(1);
@@ -986,7 +1053,20 @@ mod android {
                 handoff.wait_for_publish(wait_window, stop);
             }
             Ok(())
-        })();
+        };
+        let result = loop {
+            match attempt() {
+                Ok(()) => break Ok(()),
+                Err(SinkFault::Fatal(error)) => break Err(error),
+                Err(SinkFault::Codec(error)) => {
+                    if !restarts.admit(std::time::Instant::now()) {
+                        break Err(format!("video decoder keeps failing: {error}"));
+                    }
+                    log::warn!("video decoder failed ({error}); building a new one");
+                    rebuild.set(true);
+                }
+            }
+        };
         report.invalidated_pending += pending.iter().filter(|m| m.is_some()).count() as u64;
         report.native_pending_invalidated += native_pending.clear() as u64;
         // A caller timeout may detach us, but never permits destroying a reader
@@ -1009,6 +1089,23 @@ mod tests {
     use super::*;
     use snail_core::{FrameId, Pose};
     use snail_protocol::FrameMetadata;
+    #[test]
+    fn codec_restarts_are_limited_within_a_window_only() {
+        let start = std::time::Instant::now();
+        let second = std::time::Duration::from_secs(1);
+        let mut restarts = CodecRestarts::default();
+        for i in 0..MAX_CODEC_RESTARTS as u32 {
+            assert!(restarts.admit(start + second * i));
+        }
+        assert!(!restarts.admit(start + second * 29));
+        // The first failure leaves the window: one more is allowed.
+        assert!(restarts.admit(start + second * 30));
+        assert!(!restarts.admit(start + second * 30));
+        // Isolated failures never add up.
+        for i in 1..50 {
+            assert!(restarts.admit(start + second * (60 * i)));
+        }
+    }
     #[test]
     fn native_correlation_is_bounded_exact_and_generation_scoped() {
         let mut table = NativeCorrelations::default();
