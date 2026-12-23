@@ -1,7 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **V1 programada (rama `feat/ssw-v2`), sin probar
-en el visor; de V0 faltan las grabaciones.** Resultados al final.
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V1 programada e instalada; de V2 está la
+referencia en CPU (rama `feat/ssw-v2`); de V0 faltan las grabaciones.** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -125,6 +125,44 @@ distingue del ruido) y coste del filtro en el visor (9 lecturas en vez de 1).
 
 Idea abierta: con el stick, los bloques de 32 px rinden mejor que los de 16 (+7,5 frente a +6,3 dB),
 pero empeoran las manos (error 0,91 → 2,01 px).
+
+## Resultados de V2, primera parte (2026-12-22, laboratorio sintético, CPU)
+
+`depth.rs`: profundidad por bloque con los dos ojos y el frame anterior. El frame anterior se
+recoloca con esa profundidad y la pose de la cabeza, 3DRS mide solo lo que sobra, y la malla suma
+la paralaje de la pose real de cada refresco. Se activa en el laboratorio con `--depth`; **el servidor
+y el visor aún no la usan**.
+
+V1 → V2, 24 frames, píxeles codificados:
+
+| Escena | dB sobre ATW | error | flicker |
+|---|---|---|---|
+| `room-sway` | +3,18 → +4,04 | 0,72 → 0,10 | 0,48 → 0,13 |
+| `room-bob` | +2,84 → +3,30 | 0,26 → 0,07 | 0,16 → 0,05 |
+| `room-neck-yaw` | +2,03 → +2,35 | 0,62 → 0,06 | 0,50 → 0,05 |
+| `room-hand` | +2,34 → +4,02 | 0,84 → 0,43 | 0,59 → 0,40 |
+| `room-stick` | +7,50 → +7,45 | 4,43 → 4,42 | 1,50 → 1,52 |
+| `room-smooth-turn` | +7,07 → +7,12 | 6,26 → 6,25 | 5,11 → 5,10 |
+
+Con el juego a 24 fps (`every:3`), que es donde más se nota: `room-sway` 0,85 → 0,08 px y
+`room-neck-yaw` 0,86 → 0,09.
+
+Puertas: error ≤ 0,25 y parpadeo ≤ 0,15 en las tres escenas ✓. Coste en la A750 y en el visor: **sin
+medir**, no hay versión de GPU.
+
+Lo que se aprendió:
+- Lo que cae fuera del otro ojo debe costar la media del bloque. Con un coste fijo ganaban
+  profundidades absurdas en los bordes y sobre el texto.
+- El texto pequeño nunca encaja del todo entre los ojos: el coste se divide por el contraste.
+- Un dibujo que se repite aún puede saltar un periodo (una columna, un frame de `room-sway`). Un
+  margen proporcional a la textura lo reduce; se retira cuando se mueve toda la vista.
+- Con 32 niveles de profundidad en vez de 48 el error pasa de 0,057 a 0,070 px; con 24, a 0,113.
+- En `room-hand` el p95 es 0,12 px: lo que queda son paredes arrastradas por las esquinas que
+  comparten con la mano. Es V3.
+
+Falta en V2: comprobar con una grabación de VRChat que los ojos y el IPD son los que suponemos,
+versión de GPU (la agregación semiglobal es secuencial y hay que cambiarla), campo v2 en el
+protocolo (los bytes de la profundidad no están contados) y malla en el visor.
 
 ## Descartado
 

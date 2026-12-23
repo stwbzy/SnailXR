@@ -2,7 +2,7 @@
 //! are small so the debug build stays fast; `ssw-lab` itself defaults to
 //! larger frames.
 
-use snail_ssw::{EstimatorConfig, Scan};
+use snail_ssw::{DepthConfig, EstimatorConfig, Scan, SettleConfig};
 use ssw_lab::run::{run_sequence, summarize, Cadence, LabConfig, Outcome, Summary};
 use ssw_lab::scenes::catalog;
 use ssw_lab::{rooms, Recording, RecordingWriter, RoomSequence, Sequence, SyntheticSequence};
@@ -222,13 +222,22 @@ fn recentering_resets_estimation() {
 
 /// SSW-16: the geometric score of a room at a size that keeps debug fast.
 fn room_geometry(name: &str) -> [ssw_lab::Geometry; 2] {
+    room_geometry_with(name, None)
+}
+
+fn room_geometry_with(name: &str, depth: Option<DepthConfig>) -> [ssw_lab::Geometry; 2] {
     let spec = rooms().into_iter().find(|r| r.name == name).unwrap();
     let sequence = RoomSequence::new(spec, 2, 320, 360, 10).unwrap();
     let config = LabConfig {
         estimator: EstimatorConfig {
             scan: Scan::Parallel,
+            settle: match depth {
+                Some(_) => SettleConfig::default().over_depth(),
+                None => SettleConfig::default(),
+            },
             ..EstimatorConfig::default()
         },
+        depth,
         ..LabConfig::default()
     };
     let summary = summarize(name, &run_sequence(&sequence, &config).unwrap());
@@ -257,8 +266,7 @@ fn walking_with_the_stick_is_always_synthesized() {
 
 /// The 2D field still bends a static world a little when the head translates
 /// (`SSW_STATIC_WORLD_PLAN.md` §1). V1 took most of it away, which the upper
-/// bounds keep; the rest needs depth (V2), which must turn the lower ones
-/// around.
+/// bounds keep; the rest needs depth (V2, the tests below).
 #[test]
 fn known_defect_a_static_world_wobbles_when_the_head_translates() {
     for (name, bend, flicker) in [("room-sway", 0.25, 0.3), ("room-neck-yaw", 0.25, 0.4)] {
@@ -268,4 +276,32 @@ fn known_defect_a_static_world_wobbles_when_the_head_translates() {
         assert!(ssw.bend.value() < bend, "{name}: {:?}", ssw.values());
         assert!(ssw.flicker.value() < flicker, "{name}: {:?}", ssw.values());
     }
+}
+
+/// V2 of `SSW_V2_PLAN.md`: with depth and the real pose a static world moves
+/// as one piece.
+fn static_world_with_depth(name: &str) {
+    let [_, flat] = room_geometry(name);
+    let [_, deep] = room_geometry_with(name, Some(DepthConfig::default()));
+    let (error, flicker) = (deep.error.value(), deep.flicker.value());
+    assert!(
+        error < 0.25 && flicker < 0.15,
+        "{name}: {:?}",
+        deep.values()
+    );
+    assert!(
+        error < 0.5 * flat.error.value(),
+        "{name}: {:?}",
+        flat.values()
+    );
+}
+
+#[test]
+fn depth_holds_a_static_world_when_the_head_sways() {
+    static_world_with_depth("room-sway");
+}
+
+#[test]
+fn depth_holds_a_static_world_when_the_head_turns() {
+    static_world_with_depth("room-neck-yaw");
 }

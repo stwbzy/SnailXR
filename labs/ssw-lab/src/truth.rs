@@ -15,7 +15,7 @@
 //! Cells across two surfaces count in **edge** and the ones on moving objects
 //! in **moving**, both errors.
 
-use snail_ssw::{FieldShape, MeshVertex};
+use snail_ssw::{EyeMesh, MeshVertex};
 
 use crate::metrics::quantile;
 use crate::sequence::{Sequence, TruePoint};
@@ -263,34 +263,18 @@ impl Samples {
     }
 }
 
-/// Displacement the SSW mesh of one eye gives to the stored pixel `at`:
-/// `mesh` from [`snail_ssw::build_mesh`] and `anchors` the blocks of this eye
-/// in [`snail_ssw::anchor_mask`], with the triangles of `mesh_warp`.
-pub fn mesh_motion(
-    mesh: &[MeshVertex],
-    anchors: &[bool],
-    shape: FieldShape,
-    pixels_per_encoded: f32,
-    at: [f32; 2],
-) -> [f32; 2] {
-    let (gw, gh) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
-    let block = f32::from(shape.block_px()) * pixels_per_encoded;
-    let bx = ((at[0] / block) as usize).min(gw - 1);
-    let by = ((at[1] / block) as usize).min(gh - 1);
-    if anchors[by * gw + bx] {
-        return [0.0; 2];
-    }
-    let corner = |x: usize, y: usize| &mesh[y * (gw + 1) + x];
-    let shift = |v: &MeshVertex| [v.dst[0] - v.src[0], v.dst[1] - v.src[1]];
-    let (a, c) = (corner(bx, by), corner(bx + 1, by + 1));
+/// Displacement `mesh` gives to the stored pixel `at`, with the triangles of
+/// [`snail_ssw::draw_mesh`].
+pub fn mesh_motion(mesh: &EyeMesh, at: [f32; 2]) -> [f32; 2] {
+    let block = mesh.quad(0, 0)[2].src;
+    let bx = ((at[0] / block[0]) as usize).min(mesh.grid_w() - 1);
+    let by = ((at[1] / block[1]) as usize).min(mesh.grid_h() - 1);
+    let [a, right, c, below] = mesh.quad(bx, by);
+    let shift = |v: MeshVertex| [v.dst[0] - v.src[0], v.dst[1] - v.src[1]];
     let u = (at[0] - a.src[0]) / (c.src[0] - a.src[0]).max(1e-6);
     let v = (at[1] - a.src[1]) / (c.src[1] - a.src[1]).max(1e-6);
     // Triangles a-b-c (u ≥ v) and a-c-d share the diagonal.
-    let (side, first, second) = if u >= v {
-        (corner(bx + 1, by), u, v)
-    } else {
-        (corner(bx, by + 1), v, u)
-    };
+    let (side, first, second) = if u >= v { (right, u, v) } else { (below, v, u) };
     let (a, b, c) = (shift(a), shift(side), shift(c));
     std::array::from_fn(|i| a[i] + first * (b[i] - a[i]) + second * (c[i] - b[i]))
 }
@@ -299,7 +283,7 @@ pub fn mesh_motion(
 mod tests {
     use super::*;
     use crate::room::{rooms, RoomSequence};
-    use snail_ssw::{anchor_mask, build_mesh, MotionField};
+    use snail_ssw::{FieldShape, MotionField};
 
     fn samples(name: &str) -> (RoomSequence, Samples) {
         let spec = rooms().into_iter().find(|r| r.name == name).unwrap();
@@ -354,22 +338,17 @@ mod tests {
                 field.set(0, bx, by, [4 * bx as i8 + 1, by as i8 * 2 + 1], 1);
             }
         }
-        let mesh = build_mesh(&field, 0, 32, 24, 0.5, 0.5);
-        let anchors = anchor_mask(&field);
-        for (i, v) in mesh.iter().enumerate() {
-            // Just inside the block that has this corner at its top left.
-            if i % 5 == 4 || i / 5 == 3 {
-                continue;
-            }
-            let at = [v.src[0] + 1e-3, v.src[1] + 1e-3];
-            let got = mesh_motion(&mesh, &anchors, shape, 0.5, at);
-            assert!((got[0] - (v.dst[0] - v.src[0])).abs() < 1e-2, "{i}");
-            assert!((got[1] - (v.dst[1] - v.src[1])).abs() < 1e-2, "{i}");
+        let mesh = EyeMesh::new(&field, 0, [32, 24], 0.5, 0.5, None);
+        for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {
+            // Just inside the top left corner of the block.
+            let [corner, ..] = mesh.quad(bx, by);
+            let got = mesh_motion(&mesh, corner.src.map(|c| c + 1e-3));
+            let off = |axis: usize| got[axis] - (corner.dst[axis] - corner.src[axis]);
+            assert!(off(0).abs() < 1e-2 && off(1).abs() < 1e-2, "{bx} {by}");
         }
-        let anchored = vec![true; anchors.len()];
-        assert_eq!(
-            mesh_motion(&mesh, &anchored, shape, 0.5, [9.0, 9.0]),
-            [0.0; 2]
-        );
+        // Certainly static blocks stay put.
+        let still = MotionField::from_parts(shape, vec![[0, 0]; 12], vec![3; 12]).unwrap();
+        let mesh = EyeMesh::new(&still, 0, [32, 24], 0.5, 0.5, None);
+        assert_eq!(mesh_motion(&mesh, [9.0, 9.0]), [0.0; 2]);
     }
 }

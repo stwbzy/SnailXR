@@ -162,6 +162,16 @@ pub struct EyeInput<'a> {
     pub intrinsics: EyeIntrinsics,
 }
 
+/// One eye whose previous frame already looks from the current pose.
+#[derive(Clone, Debug)]
+pub struct CompensatedEye<'a> {
+    /// Previous frame as seen from the current pose, and which of its pixels
+    /// are known: [`prewarp_rotation`] or [`crate::compensate_head`].
+    pub previous: (Plane, Vec<bool>),
+    /// Current frame's luma.
+    pub current: PlaneRef<'a>,
+}
+
 /// Why estimation could not run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EstimateError {
@@ -221,6 +231,29 @@ pub fn estimate(
     config: &EstimatorConfig,
     temporal: Option<&MotionField>,
 ) -> Result<Estimate, EstimateError> {
+    let same = |e: &EyeInput<'_>| {
+        (e.previous.width(), e.previous.height()) == (e.current.width(), e.current.height())
+    };
+    if !eyes.iter().all(same) {
+        return Err(EstimateError::SizeMismatch);
+    }
+    let eyes: Vec<_> = eyes
+        .iter()
+        .map(|e| CompensatedEye {
+            previous: prewarp_rotation(e.previous, e.intrinsics, previous_q, current_q),
+            current: e.current,
+        })
+        .collect();
+    estimate_compensated(&eyes, config, temporal)
+}
+
+/// [`estimate`] over previous frames that were compensated beforehand: the
+/// field holds what that compensation does not explain.
+pub fn estimate_compensated(
+    eyes: &[CompensatedEye<'_>],
+    config: &EstimatorConfig,
+    temporal: Option<&MotionField>,
+) -> Result<Estimate, EstimateError> {
     if eyes.is_empty() || eyes.len() > 2 {
         return Err(EstimateError::Eyes);
     }
@@ -238,7 +271,8 @@ pub fn estimate(
         if (eye.current.width(), eye.current.height()) != (w, h) {
             return Err(EstimateError::Eyes);
         }
-        if (eye.previous.width(), eye.previous.height()) != (w, h) {
+        let (previous, valid) = &eye.previous;
+        if (previous.width(), previous.height(), valid.len()) != (w, h, w * h) {
             return Err(EstimateError::SizeMismatch);
         }
     }
@@ -252,19 +286,27 @@ pub fn estimate(
     )
     .map_err(EstimateError::Field)?;
     let temporal = temporal.filter(|t| t.shape() == shape);
+    // When the whole view moves, neither short vectors nor standing still
+    // deserve credit.
+    let penalty_length = calm_penalty(temporal, config);
+    let calm = if config.penalty_length > 0.0 {
+        penalty_length / config.penalty_length
+    } else {
+        1.0
+    };
     let config = &EstimatorConfig {
-        penalty_length: calm_penalty(temporal, config),
+        penalty_length,
+        settle: SettleConfig {
+            margin_texture: config.settle.margin_texture * calm,
+            ..config.settle
+        },
         ..*config
     };
 
     let outputs: Vec<EyeRaw> = eyes
         .iter()
         .enumerate()
-        .map(|(eye_index, eye)| {
-            estimate_eye(
-                eye, eye_index, shape, previous_q, current_q, config, temporal,
-            )
-        })
+        .map(|(eye_index, eye)| estimate_eye(eye, eye_index, shape, config, temporal))
         .collect();
     Ok(finish(shape, config, &outputs))
 }
@@ -399,17 +441,15 @@ struct Grid {
 }
 
 fn estimate_eye(
-    eye: &EyeInput<'_>,
+    eye: &CompensatedEye<'_>,
     eye_index: usize,
     shape: FieldShape,
-    previous_q: Quat,
-    current_q: Quat,
     config: &EstimatorConfig,
     temporal: Option<&MotionField>,
 ) -> EyeRaw {
     let current = eye.current.to_owned();
     let (width, height) = (current.width(), current.height());
-    let (mut warped, valid) = prewarp_rotation(eye.previous, eye.intrinsics, previous_q, current_q);
+    let (mut warped, valid) = eye.previous.clone();
     // Pixels with no source take the current value, which biases the border
     // toward zero motion instead of matching black.
     for y in 0..height {

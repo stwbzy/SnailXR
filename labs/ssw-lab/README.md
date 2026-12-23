@@ -61,6 +61,9 @@ cargo run --release -p ssw-lab -- recording DIR --csv frames.csv --dump imgs/
 cargo run --release -p ssw-lab -- export crossing DIR   # escena → grabación v1
 ```
 
+`--depth` activa la profundidad estéreo y la pose real de la cabeza (V2 de `SSW_V2_PLAN.md`); necesita
+dos ojos e IPD, y solo existe en CPU. Los bytes del campo no incluyen la profundidad.
+
 Opciones del estimador para barridos: `--block`, `--quant`, `--levels`, `--passes`,
 `--radius`, `--budget-kbps` y `--no-temporal`. `--dump DIR` escribe PGM con
 `verdad | ATW | SSW | error×4` del ojo izquierdo. `--check` sale con código 1 si en alguna

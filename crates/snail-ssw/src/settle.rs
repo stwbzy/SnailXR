@@ -41,6 +41,9 @@ pub struct SettleConfig {
     pub margin: f32,
     /// …plus this many times the grain of the image.
     pub margin_grain: f32,
+    /// …plus this fraction of the texture of the block: a pattern that
+    /// repeats fits one period away about as well as in place.
+    pub margin_texture: f32,
     /// Gradient along an axis above which the block measures that axis, in
     /// grey levels…
     pub gradient: f32,
@@ -51,12 +54,27 @@ pub struct SettleConfig {
     pub reach: u8,
 }
 
+impl SettleConfig {
+    /// For fields over a depth-compensated previous frame
+    /// ([`crate::estimate_compensated`]): there standing still already
+    /// includes the head's parallax, so it deserves more credit. Without
+    /// depth the same margin would freeze things the head really moves.
+    #[must_use]
+    pub const fn over_depth(self) -> Self {
+        Self {
+            margin_texture: 0.1,
+            ..self
+        }
+    }
+}
+
 impl Default for SettleConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             margin: 0.1,
             margin_grain: 0.6,
+            margin_texture: 0.0,
             gradient: 0.5,
             gradient_grain: 1.5,
             reach: 16,
@@ -106,6 +124,7 @@ pub fn settle(eye: &EyeRaw, grid_w: usize, config: &EstimatorConfig) -> (Vec<[i3
         let mut axis: Vec<Axis> = (0..vectors.len())
             .map(|i| {
                 let e = &eye.evidence[i];
+                let margin = margin + s.margin_texture * e.texture;
                 let moves = e.zero_cost - e.residual > margin;
                 if eye.confidence[i] == 0 {
                     Axis::Excluded

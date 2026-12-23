@@ -104,9 +104,10 @@ impl<'a> PlaneRef<'a> {
         top + (bottom - top) * ty
     }
 
-    /// Catmull-Rom sample at the same coordinates as [`Self::sample`], kept
-    /// within the four pixels around it so edges do not ring. Unlike the
-    /// bilinear one it does not soften text that moved a fraction of a pixel.
+    /// Catmull-Rom sample at the same coordinates as [`Self::sample`]. Unlike
+    /// the bilinear one it does not soften text that moved a fraction of a
+    /// pixel. Like the headset shader, it does not limit the slight overshoot
+    /// next to hard edges.
     pub fn sample_sharp(&self, x: f32, y: f32) -> f32 {
         let (fx, fy) = (x - 0.5, y - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
@@ -116,15 +117,10 @@ impl<'a> PlaneRef<'a> {
             let py = (y0 as i32 + dy).clamp(0, self.height as i32 - 1) as usize;
             f32::from(self.at(px, py))
         };
-        let (mut sum, mut low, mut high) = (0.0, f32::INFINITY, f32::NEG_INFINITY);
+        let mut sum = 0.0;
         for (j, wy) in (-1..3).zip(wy) {
             for (i, wx) in (-1..3).zip(wx) {
-                let p = at(i, j);
-                sum += p * wx * wy;
-                if (0..2).contains(&i) && (0..2).contains(&j) {
-                    low = p.min(low);
-                    high = p.max(high);
-                }
+                sum += at(i, j) * wx * wy;
             }
         }
         sum.clamp(0.0, 255.0)

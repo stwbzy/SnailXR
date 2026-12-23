@@ -29,8 +29,10 @@ options:
                           stall:N = two real frames, then N−2 missing (r = 1, 2, …)
   --block 8|16|32  --quant 1|2|4  --levels 1-4  --passes N  --radius N  --length F  --calm F  --fast F
   --sharp-detail F  --sharp-residual F   static text tunables
-  --no-settle  --settle-margin F  --settle-grain F  --settle-gradient F  --settle-reach N
+  --no-settle  --settle-margin F  --settle-grain F  --settle-texture F  --settle-gradient F  --settle-reach N
                           proof a block needs before it moves
+  --depth                 stereo depth and the real head pose under the field (V2)
+  --depth-levels N        the same with N depths searched (default 48)
   --parallel              the GPU form of the recursive passes (what the server runs)
   --budget-kbps N         setting 16 (default 2000)
   --no-temporal           no temporal 3DRS candidate
@@ -115,8 +117,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--no-settle" => est.settle.enabled = false,
             "--settle-margin" => est.settle.margin = parse(&arg, it.next())?,
             "--settle-grain" => est.settle.margin_grain = parse(&arg, it.next())?,
+            "--settle-texture" => est.settle.margin_texture = parse(&arg, it.next())?,
             "--settle-gradient" => est.settle.gradient_grain = parse(&arg, it.next())?,
             "--settle-reach" => est.settle.reach = parse(&arg, it.next())?,
+            "--depth" => {
+                args.lab.depth.get_or_insert_default();
+                est.settle = est.settle.over_depth();
+            }
+            "--depth-levels" => {
+                let depth = args.lab.depth.get_or_insert_default();
+                depth.levels = parse(&arg, it.next())?;
+                est.settle = est.settle.over_depth();
+            }
             "--parallel" => est.scan = snail_ssw::Scan::Parallel,
             "--budget-kbps" => args.lab.budget_kbps = parse(&arg, it.next())?,
             "--no-temporal" => args.lab.temporal = false,
@@ -331,6 +343,9 @@ fn print_summary(s: &Summary) {
         s.estimate_ms,
         s.warp_ms,
     );
+    if s.depth_ms > 0.0 {
+        println!("{:<16} depth: {:.0} ms of the ME time", "", s.depth_ms);
+    }
     if let Some([atw, ssw]) = s.text_psnr {
         println!(
             "{:<16} static text only: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
