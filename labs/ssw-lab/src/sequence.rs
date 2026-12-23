@@ -19,10 +19,23 @@ pub struct FrameMeta {
     pub config_revision: u32,
     /// Reference-space generation; a change (recenter) resets estimation.
     pub reference_space_generation: u32,
-    /// Head position in metres (unused until PR-10).
+    /// Tracked head position in metres.
     pub position: [f32; 3],
     /// Head orientation of the render pose (view → tracking space).
     pub orientation: Quat,
+}
+
+/// Ground truth of one image point (only sequences with real geometry).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TruePoint {
+    /// Identity of the surface the point lies on.
+    pub surface: u16,
+    /// The surface itself moves in the world.
+    pub moving: bool,
+    /// Stored pixels a perfect synthesis moves the point by, before ATW.
+    pub displacement: [f32; 2],
+    /// Where the other eye sees the same point, if in front of it.
+    pub other_eye: Option<[f32; 2]>,
 }
 
 /// A sequence of full-rate frames with known poses.
@@ -38,6 +51,22 @@ pub trait Sequence {
     fn frames(&self) -> &[FrameMeta];
     /// Luma of every eye of frame `index`.
     fn load(&self, index: usize) -> Result<Vec<Plane>, LabError>;
+    /// Distance between the eyes in metres, if known.
+    fn ipd_m(&self) -> Option<f32> {
+        None
+    }
+    /// What is at stored pixel `at` of `eye` in frame `shown`, and where a
+    /// perfect synthesis of frame `index` from it puts that point. `None`
+    /// when the sequence has no geometry (the default) or nothing is there.
+    fn true_point(
+        &self,
+        _shown: usize,
+        _index: usize,
+        _eye: usize,
+        _at: [f32; 2],
+    ) -> Option<TruePoint> {
+        None
+    }
     /// Per eye, the pixels of frame `index` that show static text which frame
     /// `shown` also showed: a perfect synthesis leaves them exactly like ATW.
     /// `None` when the sequence does not know (recordings) or has no text.

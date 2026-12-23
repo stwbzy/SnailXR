@@ -2,9 +2,10 @@
 //! are small so the debug build stays fast; `ssw-lab` itself defaults to
 //! larger frames.
 
+use snail_ssw::{DepthConfig, EstimatorConfig, Scan, SettleConfig};
 use ssw_lab::run::{run_sequence, summarize, Cadence, LabConfig, Outcome, Summary};
 use ssw_lab::scenes::catalog;
-use ssw_lab::{Recording, RecordingWriter, Sequence, SyntheticSequence};
+use ssw_lab::{rooms, Recording, RecordingWriter, RoomSequence, Sequence, SyntheticSequence};
 
 const SIZE: (usize, usize) = (128, 136);
 const FRAMES: usize = 18;
@@ -115,7 +116,7 @@ fn scene_cut_falls_back_to_reprojection() {
 }
 
 #[test]
-fn tiny_budget_coarsens_then_drops_the_field() {
+fn tiny_budget_coarsens_the_field_and_never_drops_it() {
     let sequence = scene("crossing", 1);
     let run = |kbps| {
         let config = LabConfig {
@@ -127,11 +128,11 @@ fn tiny_budget_coarsens_then_drops_the_field() {
     let roomy = run(2_000);
     assert_eq!(roomy.coarsened, 0);
     // ~27.8 ms per field: 40 kbps ≈ 138 B, below the block-16 field but
-    // enough at block 32; 4 kbps (14 B) fits nothing.
+    // enough at block 32; 1 kbps (3 B) does not even fit a field of zeros.
     let tight = run(40);
     assert!(tight.coarsened > 0 && tight.synthesized > 0, "{tight:?}");
     assert!(tight.bytes_p95 <= 138);
-    let starved = run(4);
+    let starved = run(1);
     assert_eq!(starved.synthesized, 0);
     assert_eq!(starved.over_budget, starved.frames);
     assert_eq!(starved.ssw, starved.atw);
@@ -143,7 +144,8 @@ fn recording_round_trip_reproduces_the_synthetic_run() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ssw-lab-roundtrip");
     let _ = std::fs::remove_dir_all(&dir);
     let mut writer =
-        RecordingWriter::create(&dir, synthetic.plane_scale(), synthetic.eyes()).unwrap();
+        RecordingWriter::create(&dir, synthetic.plane_scale(), Some(0.063), synthetic.eyes())
+            .unwrap();
     for (i, meta) in synthetic.frames().iter().enumerate() {
         let planes = synthetic.load(i).unwrap();
         let views: Vec<_> = planes.iter().map(|p| p.view()).collect();
@@ -154,6 +156,7 @@ fn recording_round_trip_reproduces_the_synthetic_run() {
     let recording = Recording::open(&dir).unwrap();
     assert_eq!(recording.eyes(), synthetic.eyes());
     assert_eq!(recording.plane_scale(), 2);
+    assert_eq!(recording.ipd_m(), Some(0.063));
     for (a, b) in recording.frames().iter().zip(synthetic.frames()) {
         assert_eq!(
             (a.frame_id, a.render_ns, a.config_revision),
@@ -215,4 +218,90 @@ fn recentering_resets_estimation() {
     assert_eq!(outcome(11), Outcome::NoField);
     assert_eq!(outcome(9), Outcome::Synthesized { coarsened: 0 });
     assert_eq!(outcome(13), Outcome::Synthesized { coarsened: 0 });
+}
+
+/// SSW-16: the geometric score of a room at a size that keeps debug fast.
+fn room_geometry(name: &str) -> [ssw_lab::Geometry; 2] {
+    room_geometry_with(name, None)
+}
+
+fn room_geometry_with(name: &str, depth: Option<DepthConfig>) -> [ssw_lab::Geometry; 2] {
+    let spec = rooms().into_iter().find(|r| r.name == name).unwrap();
+    let sequence = RoomSequence::new(spec, 2, 320, 360, 10).unwrap();
+    let config = LabConfig {
+        estimator: EstimatorConfig {
+            scan: Scan::Parallel,
+            settle: match depth {
+                Some(_) => SettleConfig::default().over_depth(),
+                None => SettleConfig::default(),
+            },
+            ..EstimatorConfig::default()
+        },
+        depth,
+        ..LabConfig::default()
+    };
+    let summary = summarize(name, &run_sequence(&sequence, &config).unwrap());
+    assert_eq!(summary.synthesized, summary.frames, "{name}");
+    let geometry = summary.geometry.unwrap();
+    for (method, g) in ["ATW", "SSW"].iter().zip(&geometry) {
+        println!("{name} {method}: {:.3?}", g.values());
+    }
+    geometry
+}
+
+/// V1 of `SSW_V2_PLAN.md`: image grain alone moves nothing.
+#[test]
+fn a_still_room_stays_still() {
+    let [_, ssw] = room_geometry("room-still");
+    assert!(ssw.error.value() < 0.1, "{:?}", ssw.values());
+    assert!(ssw.flicker.value() < 0.1, "{:?}", ssw.values());
+}
+
+/// The view moves whole: the field must still fit and help.
+#[test]
+fn walking_with_the_stick_is_always_synthesized() {
+    let [atw, ssw] = room_geometry("room-stick");
+    assert!(ssw.error.value() < atw.error.value(), "{:?}", ssw.values());
+}
+
+/// The 2D field still bends a static world a little when the head translates
+/// (`SSW_STATIC_WORLD_PLAN.md` §1). V1 took most of it away, which the upper
+/// bounds keep; the rest needs depth (V2, the tests below).
+#[test]
+fn known_defect_a_static_world_wobbles_when_the_head_translates() {
+    for (name, bend, flicker) in [("room-sway", 0.25, 0.3), ("room-neck-yaw", 0.25, 0.4)] {
+        let [atw, ssw] = room_geometry(name);
+        assert!(atw.bend.value() < 0.05 && atw.flicker.value() < 0.1);
+        assert!(ssw.bend.value() > 2.0 * atw.bend.value(), "{name}");
+        assert!(ssw.bend.value() < bend, "{name}: {:?}", ssw.values());
+        assert!(ssw.flicker.value() < flicker, "{name}: {:?}", ssw.values());
+    }
+}
+
+/// V2 of `SSW_V2_PLAN.md`: with depth and the real pose a static world moves
+/// as one piece.
+fn static_world_with_depth(name: &str) {
+    let [_, flat] = room_geometry(name);
+    let [_, deep] = room_geometry_with(name, Some(DepthConfig::default()));
+    let (error, flicker) = (deep.error.value(), deep.flicker.value());
+    assert!(
+        error < 0.25 && flicker < 0.15,
+        "{name}: {:?}",
+        deep.values()
+    );
+    assert!(
+        error < 0.5 * flat.error.value(),
+        "{name}: {:?}",
+        flat.values()
+    );
+}
+
+#[test]
+fn depth_holds_a_static_world_when_the_head_sways() {
+    static_world_with_depth("room-sway");
+}
+
+#[test]
+fn depth_holds_a_static_world_when_the_head_turns() {
+    static_world_with_depth("room-neck-yaw");
 }

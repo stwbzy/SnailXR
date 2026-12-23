@@ -80,6 +80,28 @@ pub fn masked_ssim(a: PlaneRef<'_>, b: PlaneRef<'_>, valid: &[bool], margin: usi
     (windows > 0).then(|| total / windows as f64)
 }
 
+/// Detail of `a` relative to `b` over the masked pixels: the ratio of their
+/// RMS Laplacians. 1 is equally sharp, less is blurrier. `None` if `b` has no
+/// detail there.
+pub fn relative_sharpness(a: PlaneRef<'_>, b: PlaneRef<'_>, mask: &[bool]) -> Option<f64> {
+    let energy = |p: PlaneRef<'_>| -> f64 {
+        let mut sum = 0f64;
+        for y in 1..p.height() - 1 {
+            for x in 1..p.width() - 1 {
+                if mask[y * p.width() + x] {
+                    let at = |x, y| f64::from(p.at(x, y));
+                    let l =
+                        4.0 * at(x, y) - at(x - 1, y) - at(x + 1, y) - at(x, y - 1) - at(x, y + 1);
+                    sum += l * l;
+                }
+            }
+        }
+        sum
+    };
+    let reference = energy(b);
+    (reference > 0.0).then(|| (energy(a) / reference).sqrt())
+}
+
 /// Value at quantile `q ∈ [0, 1]` (nearest rank) of unsorted values.
 pub fn quantile(values: &[f64], q: f64) -> Option<f64> {
     if values.is_empty() {
@@ -118,6 +140,22 @@ mod tests {
         let left: Vec<bool> = (0..32 * 24).map(|i| i % 32 < 16).collect();
         assert_eq!(masked_psnr(a.view(), c.view(), &left, 0), Some(PSNR_CAP));
         assert!(masked_psnr(a.view(), c.view(), &vec![false; 32 * 24], 0).is_none());
+    }
+
+    #[test]
+    fn half_pixel_resampling_loses_sharpness() {
+        let a = textured(32, 24, [0.0, 0.0], 5);
+        let mask = vec![true; 32 * 24];
+        let same = relative_sharpness(a.view(), a.view(), &mask).unwrap();
+        assert!((same - 1.0).abs() < 1e-9);
+        let noisy = snail_ssw::Plane::from_fn(32, 24, |x, y| ((x * 7 + y * 13) % 5 * 50) as u8);
+        let noisy = noisy.unwrap();
+        let blurred = snail_ssw::Plane::from_fn(32, 24, |x, y| {
+            noisy.view().sample(x as f32 + 1.0, y as f32 + 0.5) as u8
+        });
+        let blurred = blurred.unwrap();
+        assert!(relative_sharpness(blurred.view(), noisy.view(), &mask).unwrap() < 0.9);
+        assert!(relative_sharpness(a.view(), a.view(), &vec![false; 32 * 24]).is_none());
     }
 
     #[test]

@@ -12,6 +12,7 @@
 use crate::field::{FieldError, FieldShape, MotionField};
 use crate::geometry::{prewarp_rotation, EyeIntrinsics, Quat};
 use crate::plane::{Plane, PlaneRef};
+use crate::settle::{settle, BlockEvidence, SettleConfig};
 
 /// Order of the 3DRS recursive passes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -52,6 +53,14 @@ pub struct EstimatorConfig {
     pub penalty_predicted: f32,
     /// Penalty for random-update candidates.
     pub penalty_update: f32,
+    /// Penalty per input pixel of vector length (|x| + |y|). Along a slanted
+    /// line many vectors match equally well; the shortest is nearly right and
+    /// the others are wild.
+    pub penalty_length: f32,
+    /// Length of the upper-quartile vector of the previous field, in encoded
+    /// pixels, up to which [`Self::penalty_length`] applies whole and from
+    /// which it does not apply ([`calm_penalty`]).
+    pub calm_px: [f32; 2],
     /// Residual (mean abs diff) upper bounds for confidence 3, 2 and 1.
     pub confidence_residual: [f32; 3],
     /// Blocks whose standard deviation is below this are "flat" (confidence 1 at most).
@@ -82,6 +91,8 @@ pub struct EstimatorConfig {
     pub zero_border: bool,
     /// Recursive pass order.
     pub scan: Scan,
+    /// How sure motion must be before a block moves (V1, [`crate::settle`]).
+    pub settle: SettleConfig,
 }
 
 impl Default for EstimatorConfig {
@@ -96,6 +107,8 @@ impl Default for EstimatorConfig {
             min_window: 4,
             penalty_predicted: 0.25,
             penalty_update: 1.0,
+            penalty_length: 0.15,
+            calm_px: [3.0, 6.0],
             confidence_residual: [3.0, 8.0, 20.0],
             flat_stddev: 2.0,
             sharp_detail: 0.4,
@@ -107,6 +120,7 @@ impl Default for EstimatorConfig {
             scene_cut_luma_delta: 40.0,
             zero_border: true,
             scan: Scan::Sequential,
+            settle: SettleConfig::default(),
         }
     }
 }
@@ -146,6 +160,16 @@ pub struct EyeInput<'a> {
     pub current: PlaneRef<'a>,
     /// Projection of this eye (any resolution; it is rescaled).
     pub intrinsics: EyeIntrinsics,
+}
+
+/// One eye whose previous frame already looks from the current pose.
+#[derive(Clone, Debug)]
+pub struct CompensatedEye<'a> {
+    /// Previous frame as seen from the current pose, and which of its pixels
+    /// are known: [`prewarp_rotation`] or [`crate::compensate_head`].
+    pub previous: (Plane, Vec<bool>),
+    /// Current frame's luma.
+    pub current: PlaneRef<'a>,
 }
 
 /// Why estimation could not run.
@@ -207,6 +231,29 @@ pub fn estimate(
     config: &EstimatorConfig,
     temporal: Option<&MotionField>,
 ) -> Result<Estimate, EstimateError> {
+    let same = |e: &EyeInput<'_>| {
+        (e.previous.width(), e.previous.height()) == (e.current.width(), e.current.height())
+    };
+    if !eyes.iter().all(same) {
+        return Err(EstimateError::SizeMismatch);
+    }
+    let eyes: Vec<_> = eyes
+        .iter()
+        .map(|e| CompensatedEye {
+            previous: prewarp_rotation(e.previous, e.intrinsics, previous_q, current_q),
+            current: e.current,
+        })
+        .collect();
+    estimate_compensated(&eyes, config, temporal)
+}
+
+/// [`estimate`] over previous frames that were compensated beforehand: the
+/// field holds what that compensation does not explain.
+pub fn estimate_compensated(
+    eyes: &[CompensatedEye<'_>],
+    config: &EstimatorConfig,
+    temporal: Option<&MotionField>,
+) -> Result<Estimate, EstimateError> {
     if eyes.is_empty() || eyes.len() > 2 {
         return Err(EstimateError::Eyes);
     }
@@ -224,7 +271,8 @@ pub fn estimate(
         if (eye.current.width(), eye.current.height()) != (w, h) {
             return Err(EstimateError::Eyes);
         }
-        if (eye.previous.width(), eye.previous.height()) != (w, h) {
+        let (previous, valid) = &eye.previous;
+        if (previous.width(), previous.height(), valid.len()) != (w, h, w * h) {
             return Err(EstimateError::SizeMismatch);
         }
     }
@@ -238,15 +286,27 @@ pub fn estimate(
     )
     .map_err(EstimateError::Field)?;
     let temporal = temporal.filter(|t| t.shape() == shape);
+    // When the whole view moves, neither short vectors nor standing still
+    // deserve credit.
+    let penalty_length = calm_penalty(temporal, config);
+    let calm = if config.penalty_length > 0.0 {
+        penalty_length / config.penalty_length
+    } else {
+        1.0
+    };
+    let config = &EstimatorConfig {
+        penalty_length,
+        settle: SettleConfig {
+            margin_texture: config.settle.margin_texture * calm,
+            ..config.settle
+        },
+        ..*config
+    };
 
     let outputs: Vec<EyeRaw> = eyes
         .iter()
         .enumerate()
-        .map(|(eye_index, eye)| {
-            estimate_eye(
-                eye, eye_index, shape, previous_q, current_q, config, temporal,
-            )
-        })
+        .map(|(eye_index, eye)| estimate_eye(eye, eye_index, shape, config, temporal))
         .collect();
     Ok(finish(shape, config, &outputs))
 }
@@ -261,6 +321,8 @@ pub struct EyeRaw {
     /// detail (text) and 2 is the most anything else gets; see
     /// [`crate::warp::anchor_mask`].
     pub confidence: Vec<u8>,
+    /// Costs behind each vector, before the median.
+    pub evidence: Vec<BlockEvidence>,
     /// Mean motion-compensated residual over the blocks.
     pub mean_residual: f32,
     /// Mean block standard deviation of the current frame.
@@ -285,7 +347,9 @@ pub fn finish(shape: FieldShape, config: &EstimatorConfig, eyes: &[EyeRaw]) -> E
     let mut texture_sum = 0f64;
     for (eye_index, eye) in eyes.iter().enumerate() {
         assert!(eye.vectors.len() == blocks && eye.confidence.len() == blocks);
-        for (i, (v, &c)) in eye.vectors.iter().zip(&eye.confidence).enumerate() {
+        assert!(eye.evidence.len() == blocks);
+        let (vectors, confidence) = settle(eye, gw, config);
+        for (i, (v, &c)) in vectors.iter().zip(&confidence).enumerate() {
             let q = [
                 (v[0] as f32 * from_qpel).round(),
                 (v[1] as f32 * from_qpel).round(),
@@ -338,6 +402,29 @@ pub fn temporal_qpel(field: &MotionField, eye: usize, config: &EstimatorConfig) 
         .collect()
 }
 
+/// The length penalty to use after `previous`: whole while the view is calm,
+/// none once most of it moves fast (walking or turning with the stick), where
+/// short vectors are no longer the likely ones.
+pub fn calm_penalty(previous: Option<&MotionField>, config: &EstimatorConfig) -> f32 {
+    let Some(field) = previous else {
+        return config.penalty_length;
+    };
+    let mut lengths: Vec<u16> = field
+        .vectors()
+        .iter()
+        .zip(field.confidence())
+        .filter(|(_, &c)| c > 0)
+        .map(|(v, _)| u16::from(v[0].unsigned_abs()) + u16::from(v[1].unsigned_abs()))
+        .collect();
+    if lengths.is_empty() {
+        return config.penalty_length;
+    }
+    let rank = lengths.len() * 3 / 4;
+    let length = f32::from(*lengths.select_nth_unstable(rank).1) / f32::from(field.shape().quant());
+    let [calm, fast] = config.calm_px;
+    config.penalty_length * ((fast - length) / (fast - calm)).clamp(0.0, 1.0)
+}
+
 /// Update candidate `k` of `block` in a [`Scan::Parallel`] pass, before the
 /// `2^level` scale: `k` 0 and 1 update the horizontal and vertical
 /// neighbors, 2 the block's own vector.
@@ -354,17 +441,15 @@ struct Grid {
 }
 
 fn estimate_eye(
-    eye: &EyeInput<'_>,
+    eye: &CompensatedEye<'_>,
     eye_index: usize,
     shape: FieldShape,
-    previous_q: Quat,
-    current_q: Quat,
     config: &EstimatorConfig,
     temporal: Option<&MotionField>,
 ) -> EyeRaw {
     let current = eye.current.to_owned();
     let (width, height) = (current.width(), current.height());
-    let (mut warped, valid) = prewarp_rotation(eye.previous, eye.intrinsics, previous_q, current_q);
+    let (mut warped, valid) = eye.previous.clone();
     // Pixels with no source take the current value, which biases the border
     // toward zero motion instead of matching black.
     for y in 0..height {
@@ -438,6 +523,7 @@ fn estimate_eye(
     let cur = &cur_pyr[0];
     let prev = &prev_pyr[0];
     let mut confidence = vec![0u8; grid.gw * grid.gh];
+    let mut evidence = vec![BlockEvidence::default(); grid.gw * grid.gh];
     let mut residual_sum = 0f64;
     let mut texture_sum = 0f64;
     for by in 0..grid.gh {
@@ -455,51 +541,78 @@ fn estimate_eye(
                 .filter(|&(x, y)| !valid[y * width + x])
                 .count() as f32
                 / ((x1 - x0) * (y1 - y0)) as f32;
-            let [t3, t2, t1] = config.confidence_residual;
-            let mut c = if residual <= t3 {
-                3
-            } else if residual <= t2 {
-                2
-            } else if residual <= t1 {
-                1
-            } else {
-                0
-            };
+            let excluded = invalid > config.max_invalid_fraction
+                || config.zero_border
+                    && (bx == 0 || by == 0 || bx + 1 == grid.gw || by + 1 == grid.gh);
             texture_sum += f64::from(texture);
-            if c > 1 && texture < config.flat_stddev {
-                c = 1;
-            }
-            if vectors[i] == [0, 0] {
+            let zero_cost = cost(cur, prev, (x0, y0, x1, y1), [0.0; 2]);
+            let still = if excluded {
+                0
+            } else {
                 let sharp = texture >= config.flat_stddev
                     && second_difference(cur, (x0, y0, x1, y1)) > config.sharp_detail * texture;
-                if sharp && residual <= t3.max(config.sharp_residual * texture) {
-                    c = 3;
+                let sharp_bound =
+                    config.confidence_residual[0].max(config.sharp_residual * texture);
+                if sharp && zero_cost <= sharp_bound {
+                    3
                 } else {
-                    c = c.min(2);
+                    residual_confidence(zero_cost, texture, config).min(2)
                 }
-            }
-            if invalid > config.max_invalid_fraction {
-                c = 0;
-            }
-            if config.zero_border && (bx == 0 || by == 0 || bx + 1 == grid.gw || by + 1 == grid.gh)
-            {
-                c = 0;
-            }
+            };
+            let c = if excluded {
+                0
+            } else if vectors[i] == [0, 0] {
+                still
+            } else {
+                residual_confidence(residual, texture, config)
+            };
+            evidence[i] = BlockEvidence {
+                residual,
+                texture,
+                zero_cost,
+                without_axis: [[0, vectors[i][1]], [vectors[i][0], 0]]
+                    .map(|v| cost(cur, prev, (x0, y0, x1, y1), qpel_at_level(v, 0))),
+                gradient: gradient(cur, (x0, y0, x1, y1)),
+                still_confidence: still,
+            };
             confidence[i] = c;
         }
     }
     EyeRaw {
         vectors: vector_median(&vectors, &confidence, grid),
         confidence,
+        evidence,
         mean_residual: (residual_sum / (grid.gw * grid.gh) as f64) as f32,
         mean_texture: (texture_sum / (grid.gw * grid.gh) as f64) as f32,
         luma_delta,
     }
 }
 
+/// Confidence of a residual, 1 at most on flat blocks.
+fn residual_confidence(residual: f32, texture: f32, config: &EstimatorConfig) -> u8 {
+    let [t3, t2, t1] = config.confidence_residual;
+    let c = if residual <= t3 {
+        3
+    } else if residual <= t2 {
+        2
+    } else {
+        u8::from(residual <= t1)
+    };
+    if texture < config.flat_stddev {
+        c.min(1)
+    } else {
+        c
+    }
+}
+
 fn mean(plane: &Plane) -> f32 {
     let sum: u64 = plane.data().iter().map(|&v| u64::from(v)).sum();
     (sum as f64 / plane.data().len() as f64) as f32
+}
+
+/// Length penalty of a level-0 qpel vector.
+fn length_penalty(v: [i32; 2], config: &EstimatorConfig) -> f32 {
+    (v[0].abs() + v[1].abs()) as f32 * 0.25 * config.penalty_length
 }
 
 /// Displacement in pixels of `level` for a level-0 qpel vector.
@@ -530,6 +643,11 @@ fn window(
 
 /// Mean absolute difference between `cur` and `prev` displaced by `-v` (pixels).
 fn cost(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2]) -> f32 {
+    cost_fixed(cur, prev, win, v).unwrap_or_else(|| cost_sampled(cur, prev, win, v))
+}
+
+/// [`cost`] by definition: one clamped bilinear sample per pixel.
+fn cost_sampled(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2]) -> f32 {
     let (x0, y0, x1, y1) = win;
     let cv = cur.view();
     let pv = prev.view();
@@ -541,6 +659,47 @@ fn cost(cur: &Plane, prev: &Plane, win: (usize, usize, usize, usize), v: [f32; 2
         }
     }
     sum / ((x1 - x0) * (y1 - y0)) as f32
+}
+
+/// The same value in fixed point, several times faster, when the displaced
+/// window lies inside the plane. Vectors are multiples of 1/32 px at every
+/// level, so nothing is rounded.
+fn cost_fixed(
+    cur: &Plane,
+    prev: &Plane,
+    win: (usize, usize, usize, usize),
+    v: [f32; 2],
+) -> Option<f32> {
+    const ONE: i32 = 32;
+    let (x0, y0, x1, y1) = win;
+    let (width, height) = (cur.width(), cur.height());
+    let k = [-v[0] * ONE as f32, -v[1] * ONE as f32];
+    if k.iter().any(|k| k.fract() != 0.0 || k.abs() > 1e6) {
+        return None;
+    }
+    let k = k.map(|k| k as i32);
+    let (dx, dy) = ((k[0] >> 5) as isize, (k[1] >> 5) as isize);
+    let (tx, ty) = (k[0] & (ONE - 1), k[1] & (ONE - 1));
+    let left = x0.checked_add_signed(dx)?;
+    let top = y0.checked_add_signed(dy)?;
+    let n = x1 - x0;
+    if left + n >= width || top + (y1 - y0) >= height {
+        return None;
+    }
+    let (c, p) = (cur.data(), prev.data());
+    let mut sum = 0u32;
+    for (y, py) in (y0..y1).zip(top..) {
+        let c = &c[y * width + x0..][..n];
+        let a = &p[py * width + left..][..n + 1];
+        let b = &p[(py + 1) * width + left..][..n + 1];
+        for x in 0..n {
+            let upper = i32::from(a[x]) * (ONE - tx) + i32::from(a[x + 1]) * tx;
+            let lower = i32::from(b[x]) * (ONE - tx) + i32::from(b[x + 1]) * tx;
+            let q = upper * (ONE - ty) + lower * ty;
+            sum += (i32::from(c[x]) * ONE * ONE - q).unsigned_abs();
+        }
+    }
+    Some(sum as f32 / (ONE * ONE) as f32 / (n * (y1 - y0)) as f32)
 }
 
 fn stddev(plane: &Plane, win: (usize, usize, usize, usize)) -> f32 {
@@ -558,6 +717,22 @@ fn stddev(plane: &Plane, win: (usize, usize, usize, usize)) -> f32 {
     }
     let m = s / n;
     (s2 / n - m * m).max(0.0).sqrt()
+}
+
+/// Mean `|c − right|` and `|c − below|` of a window (edge pixels repeat).
+fn gradient(plane: &Plane, win: (usize, usize, usize, usize)) -> [f32; 2] {
+    let (x0, y0, x1, y1) = win;
+    let v = plane.view();
+    let (right, bottom) = (plane.width() - 1, plane.height() - 1);
+    let mut sum = [0u32; 2];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = v.at(x, y);
+            sum[0] += u32::from(c.abs_diff(v.at((x + 1).min(right), y)));
+            sum[1] += u32::from(c.abs_diff(v.at(x, (y + 1).min(bottom))));
+        }
+    }
+    sum.map(|s| s as f32 / ((x1 - x0) * (y1 - y0)) as f32)
 }
 
 /// Mean of the horizontal and vertical `|2c − a − b|` of a window (edge
@@ -604,7 +779,8 @@ fn exhaustive(
             let mut best = ([0i32; 2], cost(cur, prev, win, [0.0; 2]));
             for dy in -r..=r {
                 for dx in -r..=r {
-                    let c = cost(cur, prev, win, [dx as f32, dy as f32]);
+                    let c = cost(cur, prev, win, [dx as f32, dy as f32])
+                        + length_penalty([dx * unit, dy * unit], config);
                     if c < best.1 {
                         best = ([dx * unit, dy * unit], c);
                     }
@@ -680,7 +856,9 @@ fn recursive_pass(
             }
             let mut best = (vectors[i], f32::INFINITY);
             for (v, penalty) in candidates {
-                let c = cost(cur, prev, win, qpel_at_level(v, level)) + penalty;
+                let c = cost(cur, prev, win, qpel_at_level(v, level))
+                    + penalty
+                    + length_penalty(v, config);
                 if c < best.1 {
                     best = (v, c);
                 }
@@ -757,7 +935,9 @@ fn parallel_pass(
             }
             let mut best = (input[i], f32::INFINITY);
             for (v, penalty) in candidates {
-                let c = cost(cur, prev, win, qpel_at_level(v, level)) + penalty;
+                let c = cost(cur, prev, win, qpel_at_level(v, level))
+                    + penalty
+                    + length_penalty(v, config);
                 if c < best.1 {
                     best = (v, c);
                 }
@@ -793,7 +973,8 @@ fn subpel_refine(
             ) else {
                 continue;
             };
-            let mut best = (input[i], cost(cur, prev, win, qpel_at_level(input[i], 0)));
+            let total = |v| cost(cur, prev, win, qpel_at_level(v, 0)) + length_penalty(v, config);
+            let mut best = (input[i], total(input[i]));
             for step in [2, 1] {
                 let center = best.0;
                 for dy in -1..=1 {
@@ -802,7 +983,7 @@ fn subpel_refine(
                             continue;
                         }
                         let v = [center[0] + dx * step, center[1] + dy * step];
-                        let c = cost(cur, prev, win, qpel_at_level(v, 0));
+                        let c = total(v);
                         if c < best.1 {
                             best = (v, c);
                         }
@@ -901,6 +1082,26 @@ mod tests {
         }
         .fitting(2, 1280 / 2, 1440 / 2);
         assert_eq!(from_eight.block_px, 16);
+    }
+
+    #[test]
+    fn the_fast_cost_is_the_sampled_one() {
+        let a = textured(64, 48, [0.0, 0.0], 3);
+        let b = textured(64, 48, [1.3, -0.6], 3);
+        let mut fast = 0;
+        for i in 0..400i32 {
+            let v = [
+                (i * 37 % 257 - 128) as f32 / 32.0,
+                (i * 91 % 193 - 96) as f32 / 32.0,
+            ];
+            let (x, y) = ((i as usize * 7) % 56, (i as usize * 11) % 40);
+            let win = (x, y, x + 8, y + 8);
+            if let Some(cost) = cost_fixed(&a, &b, win, v) {
+                fast += 1;
+                assert_eq!(cost, cost_sampled(&a, &b, win, v), "{win:?} {v:?}");
+            }
+        }
+        assert!(fast > 200, "{fast}");
     }
 
     #[test]

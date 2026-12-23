@@ -23,6 +23,7 @@ pub struct Recording {
     dir: PathBuf,
     name: String,
     plane_scale: u8,
+    ipd_m: Option<f32>,
     eyes: Vec<EyeIntrinsics>,
     frames: Vec<FrameMeta>,
     files: Vec<String>,
@@ -82,6 +83,7 @@ fn parse_manifest(text: &str) -> Result<Recording, LabError> {
     }
 
     let mut plane_scale = None;
+    let mut ipd_m = None;
     let mut eyes: Vec<Option<EyeIntrinsics>> = Vec::new();
     let mut frames = Vec::new();
     let mut files = Vec::new();
@@ -95,6 +97,13 @@ fn parse_manifest(text: &str) -> Result<Recording, LabError> {
                     return Err(bad(line, "plane_scale must be 1 or 2"));
                 }
                 plane_scale = Some(scale);
+            }
+            Some("ipd") => {
+                let ipd: f32 = num(line, "ipd", t.next())?;
+                if !(0.04..=0.09).contains(&ipd) {
+                    return Err(bad(line, "ipd out of range (meters)"));
+                }
+                ipd_m = Some(ipd);
             }
             Some("eye") => {
                 let index: usize = num(line, "eye index", t.next())?;
@@ -195,6 +204,7 @@ fn parse_manifest(text: &str) -> Result<Recording, LabError> {
         dir: PathBuf::new(),
         name: String::new(),
         plane_scale,
+        ipd_m,
         eyes,
         frames,
         files,
@@ -209,6 +219,10 @@ impl Sequence for Recording {
 
     fn plane_scale(&self) -> u8 {
         self.plane_scale
+    }
+
+    fn ipd_m(&self) -> Option<f32> {
+        self.ipd_m
     }
 
     fn eyes(&self) -> &[EyeIntrinsics] {
@@ -253,6 +267,7 @@ impl RecordingWriter {
     pub fn create(
         dir: impl Into<PathBuf>,
         plane_scale: u8,
+        ipd_m: Option<f32>,
         eyes: &[EyeIntrinsics],
     ) -> Result<Self, LabError> {
         let dir = dir.into();
@@ -261,6 +276,9 @@ impl RecordingWriter {
         let file = File::create(&path).map_err(|e| LabError::Io(path.clone(), e))?;
         let mut manifest = BufWriter::new(file);
         let mut header = format!("{MAGIC} {VERSION}\nplane_scale {plane_scale}\n");
+        if let Some(ipd) = ipd_m {
+            header += &format!("ipd {ipd}\n");
+        }
         for (i, e) in eyes.iter().enumerate() {
             header += &format!(
                 "eye {i} {} {} {} {} {} {}\n",

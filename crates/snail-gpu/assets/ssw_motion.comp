@@ -19,12 +19,16 @@ struct EyeParams {
     uvec4 cur_off;    // current frame, levels 0..3 (level 0 = raw slot)
     uvec4 warp_off;   // pre-warped previous frame, levels 0..3
     uvec4 raw;        // x: previous raw level 0, y: valid mask, z: sums offset, w: 0
+    vec4 moved;       // xyz: where the eye was in the previous frame, metres
     vec4 fov;         // foveated encoding: centre x, y and edge ratios; ratios of 1 = linear
 };
 
 layout(std430, set = 0, binding = 0) buffer Pix { uint pix[]; };
 layout(std430, set = 0, binding = 1) buffer Vecs { ivec2 vecs[]; };
-// Per block: [confidence, residual bits, texture bits].
+// Per block, BLK words: confidence | confidence if still << 2, then as float
+// bits: residual, texture, cost without moving, cost without the horizontal
+// and without the vertical part, horizontal and vertical gradient
+// (snail_ssw::BlockEvidence).
 layout(std430, set = 0, binding = 2) buffer Blocks { uint blk[]; };
 layout(std430, set = 0, binding = 3) buffer Sums { uint sums[]; };
 layout(std430, set = 0, binding = 4) buffer Params {
@@ -34,11 +38,15 @@ layout(std430, set = 0, binding = 4) buffer Params {
     uvec4 misc;       // min_window, coarse radius, zero_border, blocks per eye
     vec4 pen;         // penalty_predicted, penalty_update, flat_stddev, max_invalid_fraction
     vec4 conf;        // residual bounds for confidence 3, 2, 1
-    vec4 still;       // sharp_detail, sharp_residual, 0, 0
+    vec4 still;       // sharp_detail, sharp_residual, penalty_length, 0
     EyeParams eye[2];
 } params;
 layout(std430, set = 0, binding = 5) readonly buffer HsaaMotion0 { vec4 hsaa0[]; };
 layout(std430, set = 0, binding = 6) readonly buffer HsaaMotion1 { vec4 hsaa1[]; };
+
+// Inverse depth at the block corners (V2, ssw_depth.comp), (grid_w + 1) *
+// (grid_h + 1) per eye.
+layout(std430, set = 0, binding = 7) readonly buffer Corners { float corner[]; };
 
 layout(push_constant) uniform Push {
     uint mode;        // see MODE_*
@@ -60,7 +68,9 @@ const uint MODE_REFINE = 5u;
 const uint MODE_CONFIDENCE = 6u;
 const uint MODE_MEDIAN = 7u;
 const uint MODE_SEED_HSAA = 8u;
+const uint MODE_PREWARP_DEPTH = 9u;
 const uint NONE = 0xffffffffu;
+const uint BLK = 8u;
 
 shared uint s_cur_row[8][8];
 shared uint s_warp_row[8][8];
@@ -171,6 +181,11 @@ float block_cost_qpel(uint cur_off, uint prev_off, uint w, uint h, uvec4 win, iv
     return block_cost(cur_off, prev_off, w, h, win, qpel_at_level(v, level));
 }
 
+// estimate::length_penalty
+float length_penalty(ivec2 v) {
+    return float(abs(v.x) + abs(v.y)) * 0.25 * params.still.z;
+}
+
 uint slot_index(uint slot, uint e, uint block) {
     return (slot * 2u + e) * params.misc.w + block;
 }
@@ -202,7 +217,21 @@ float warp_axis(float p, float center, float ratio) {
     return center + side * v;
 }
 
-void prewarp(uint x, uint y, uint e) {
+// Inverse depth at pixel centre `at` (snail_ssw::compensate_head).
+float depth_at(vec2 at, uint e) {
+    uvec2 cells = params.grid.xy;
+    uint first = e * (cells.x + 1u) * (cells.y + 1u);
+    vec2 g = at / float(params.grid.z);
+    uvec2 c = min(uvec2(g), cells - 1u);
+    vec2 t = g - vec2(c);
+    uint i = first + c.y * (cells.x + 1u) + c.x;
+    uint j = i + cells.x + 1u;
+    return mix(mix(corner[i], corner[i + 1u], t.x), mix(corner[j], corner[j + 1u], t.x), t.y);
+}
+
+// Turns the previous frame to the current orientation; `with_depth` also gives
+// it the parallax of the head (snail_ssw::compensate_head).
+void prewarp(uint x, uint y, uint e, bool with_depth) {
     uint w = params.lw.x;
     uint h = params.lh.x;
     if (x >= w || y >= h) {
@@ -217,6 +246,9 @@ void prewarp(uint x, uint y, uint e) {
         ep.tan_lrud.x + u * (ep.tan_lrud.y - ep.tan_lrud.x),
         ep.tan_lrud.z - v * (ep.tan_lrud.z - ep.tan_lrud.w),
         -1.0);
+    if (with_depth) {
+        r -= ep.moved.xyz * depth_at(vec2(x, y) + 0.5, e);
+    }
     vec3 d = vec3(
         ep.m0.x * r.x + ep.m0.y * r.y + ep.m0.z * r.z,
         ep.m1.x * r.x + ep.m1.y * r.y + ep.m1.z * r.z,
@@ -315,7 +347,7 @@ void exhaustive(uint bx, uint by, uint e) {
                 continue;
             }
             float c = block_cost_int(ep.cur_off[level], ep.warp_off[level], w, h, win,
-                ivec2(dx, dy));
+                ivec2(dx, dy)) + length_penalty(ivec2(dx * unit, dy * unit));
             if (c < best_cost) {
                 best = ivec2(dx * unit, dy * unit);
                 best_cost = c;
@@ -342,7 +374,7 @@ void try_candidate(inout ivec2 best, inout float best_cost,
     uint h = params.lh[level];
     EyeParams ep = params.eye[e];
     float c = block_cost_qpel(ep.cur_off[level], ep.warp_off[level], w, h, win, v, level)
-        + penalty;
+        + penalty + length_penalty(v);
     if (c < best_cost) {
         best = v;
         best_cost = c;
@@ -417,7 +449,8 @@ void refine(uint bx, uint by, uint e) {
         return;
     }
     ivec2 best = own;
-    float best_cost = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, own, 0u);
+    float best_cost = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, own, 0u)
+        + length_penalty(own);
     for (int step = 2; step >= 1; step--) {
         ivec2 center = best;
         for (int dy = -1; dy <= 1; dy++) {
@@ -426,7 +459,8 @@ void refine(uint bx, uint by, uint e) {
                     continue;
                 }
                 ivec2 v = center + ivec2(dx * step, dy * step);
-                float c = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, v, 0u);
+                float c = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, v, 0u)
+                    + length_penalty(v);
                 if (c < best_cost) {
                     best = v;
                     best_cost = c;
@@ -461,24 +495,38 @@ void seed_hsaa(uint bx, uint by, uint e) {
     vecs[slot_index(pc.dst, e, by * params.grid.x + bx)] = v;
 }
 
+// estimate::residual_confidence
+uint residual_confidence(float residual, float texture_sd) {
+    uint c = 0u;
+    if (residual <= params.conf.x) {
+        c = 3u;
+    } else if (residual <= params.conf.y) {
+        c = 2u;
+    } else if (residual <= params.conf.z) {
+        c = 1u;
+    }
+    return texture_sd < params.pen.z ? min(c, 1u) : c;
+}
+
 void confidence(uint bx, uint by, uint e) {
     uint gw = params.grid.x;
     uint gh = params.grid.y;
     uint i = by * gw + bx;
-    uint out_index = (e * params.misc.w + i) * 3u;
+    uint out_index = (e * params.misc.w + i) * BLK;
     uint w = params.lw.x;
     uint h = params.lh.x;
     EyeParams ep = params.eye[e];
     uvec4 win = block_window(0u, bx, by, w, h, 1u);
     if (window_empty(win)) {
-        blk[out_index] = 0u;
-        blk[out_index + 1u] = floatBitsToUint(0.0);
-        blk[out_index + 2u] = floatBitsToUint(0.0);
+        for (uint k = 0u; k < BLK; k++) {
+            blk[out_index + k] = 0u;
+        }
         return;
     }
     ivec2 v = vecs[slot_index(pc.src, e, i)];
     float residual = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, v, 0u);
     uint invalid_count = 0u;
+    uvec2 slope = uvec2(0u); // estimate::gradient, before the mean
     int second = 0; // estimate::second_difference, before the mean
     float s = 0.0;
     float s2 = 0.0;
@@ -493,6 +541,10 @@ void confidence(uint bx, uint by, uint e) {
                 - int(pix[row + min(x + 1u, w - 1u)]));
             second += abs(twice - int(pix[ep.cur_off.x + (y > 0u ? y - 1u : 0u) * w + x])
                 - int(pix[ep.cur_off.x + min(y + 1u, h - 1u) * w + x]));
+            uint right = pix[row + min(x + 1u, w - 1u)];
+            uint below = pix[ep.cur_off.x + min(y + 1u, h - 1u) * w + x];
+            slope.x += uint(abs(int(pix[row + x]) - int(right)));
+            slope.y += uint(abs(int(pix[row + x]) - int(below)));
             float p = float(pix[row + x]);
             s += p;
             s2 += p * p;
@@ -502,35 +554,28 @@ void confidence(uint bx, uint by, uint e) {
     float invalid = float(invalid_count) / n;
     float m = s / n;
     float texture_sd = sqrt(max(s2 / n - m * m, 0.0));
-    uint c = 0u;
-    if (residual <= params.conf.x) {
-        c = 3u;
-    } else if (residual <= params.conf.y) {
-        c = 2u;
-    } else if (residual <= params.conf.z) {
-        c = 1u;
-    }
-    if (c > 1u && texture_sd < params.pen.z) {
-        c = 1u;
-    }
-    if (v == ivec2(0)) {
-        bool sharp = texture_sd >= params.pen.z
-            && float(second) / (2.0 * n) > params.still.x * texture_sd;
-        if (sharp && residual <= max(params.conf.x, params.still.y * texture_sd)) {
-            c = 3u;
-        } else {
-            c = min(c, 2u);
-        }
-    }
-    if (invalid > params.pen.w) {
+    float zero_cost = block_cost_int(ep.cur_off.x, ep.warp_off.x, w, h, win, ivec2(0));
+    bool sharp = texture_sd >= params.pen.z
+        && float(second) / (2.0 * n) > params.still.x * texture_sd;
+    uint still = sharp && zero_cost <= max(params.conf.x, params.still.y * texture_sd)
+        ? 3u
+        : min(residual_confidence(zero_cost, texture_sd), 2u);
+    uint c = v == ivec2(0) ? still : residual_confidence(residual, texture_sd);
+    bool border = bx == 0u || by == 0u || bx + 1u == gw || by + 1u == gh;
+    if (invalid > params.pen.w || (params.misc.z != 0u && border)) {
         c = 0u;
+        still = 0u;
     }
-    if (params.misc.z != 0u && (bx == 0u || by == 0u || bx + 1u == gw || by + 1u == gh)) {
-        c = 0u;
-    }
-    blk[out_index] = c;
+    float without_x = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, ivec2(0, v.y), 0u);
+    float without_y = block_cost_qpel(ep.cur_off.x, ep.warp_off.x, w, h, win, ivec2(v.x, 0), 0u);
+    blk[out_index] = c | (still << 2u);
     blk[out_index + 1u] = floatBitsToUint(residual);
     blk[out_index + 2u] = floatBitsToUint(texture_sd);
+    blk[out_index + 3u] = floatBitsToUint(zero_cost);
+    blk[out_index + 4u] = floatBitsToUint(without_x);
+    blk[out_index + 5u] = floatBitsToUint(without_y);
+    blk[out_index + 6u] = floatBitsToUint(float(slope.x) / n);
+    blk[out_index + 7u] = floatBitsToUint(float(slope.y) / n);
 }
 
 void median(uint bx, uint by, uint e) {
@@ -538,7 +583,7 @@ void median(uint bx, uint by, uint e) {
     uint gh = params.grid.y;
     uint i = by * gw + bx;
     ivec2 own = vecs[slot_index(pc.src, e, i)];
-    if (blk[(e * params.misc.w + i) * 3u] == 0u) {
+    if ((blk[(e * params.misc.w + i) * BLK] & 3u) == 0u) {
         vecs[slot_index(pc.dst, e, i)] = own;
         return;
     }
@@ -551,7 +596,7 @@ void median(uint bx, uint by, uint e) {
             int ay = int(by) + dy;
             if (ax >= 0 && ay >= 0 && ax < int(gw) && ay < int(gh)) {
                 uint a = uint(ay) * gw + uint(ax);
-                if (blk[(e * params.misc.w + a) * 3u] != 0u) {
+                if ((blk[(e * params.misc.w + a) * BLK] & 3u) != 0u) {
                     mv[k] = vecs[slot_index(pc.src, e, a)];
                     mg[k] = true;
                 } else {
@@ -593,8 +638,8 @@ void main() {
     if (e >= pc.eyes) {
         return;
     }
-    if (pc.mode == MODE_PREWARP) {
-        prewarp(id.x, id.y, e);
+    if (pc.mode == MODE_PREWARP || pc.mode == MODE_PREWARP_DEPTH) {
+        prewarp(id.x, id.y, e, pc.mode == MODE_PREWARP_DEPTH);
         return;
     }
     if (pc.mode == MODE_DOWNSAMPLE) {

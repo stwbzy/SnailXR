@@ -13,26 +13,30 @@
 //!   cut, no field, `r` out of range) SSW equals ATW, as on the headset.
 //!
 //! All three are scored over the same mask: pixels ATW can fill, minus a
-//! border margin.
+//! border margin. Sequences with known geometry also get a geometric score
+//! ([`crate::truth`]) for ATW and SSW.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    budget_bytes_per_field, decode_payload, encode_payload, estimate, extrapolation_ratio,
-    mesh_warp, prewarp_rotation, Encoding, Estimate, EstimatorConfig, EyeInput, MotionField, Plane,
-    PlaneRef,
+    attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, draw_mesh, estimate,
+    estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
+    prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
+    EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion, MotionField, Plane, PlaneRef,
 };
 
-use crate::metrics::{masked_psnr, masked_ssim, quantile};
+use crate::gpu::Gpu;
+use crate::metrics::{masked_psnr, masked_ssim, quantile, relative_sharpness};
 use crate::recording::write_pgm;
 use crate::sequence::{FrameMeta, LabError, Sequence};
+use crate::truth::{mesh_motion, Errors, Geometry, Samples};
 
-/// Largest payload the RFC lets a field use (48 chunks of 1 352 bytes).
-pub const MAX_FIELD_PAYLOAD: usize = 48 * 1_352;
 /// Default of setting 16 (SSW motion budget), kbps.
 pub const DEFAULT_BUDGET_KBPS: u32 = 2_000;
+/// Bits of a depth value on the wire.
+const DEPTH_BITS: u32 = 10;
 /// Per-frame ΔPSNR (SSW − ATW) below which a frame counts as made worse.
 pub const WORSE_DB: f64 = -0.5;
 
@@ -84,6 +88,11 @@ pub struct LabConfig {
     pub cadence: Cadence,
     /// Setting 16, kbps.
     pub budget_kbps: u32,
+    /// Stereo depth and the real head pose under the motion field (V2); needs
+    /// two eyes and their distance.
+    pub depth: Option<DepthConfig>,
+    /// Estimate on the GPU, like the server.
+    pub gpu: bool,
     /// Feed the previous field to the estimator as temporal candidate.
     pub temporal: bool,
     /// Border excluded from the scores, in stored pixels.
@@ -100,6 +109,8 @@ impl Default for LabConfig {
             estimator: EstimatorConfig::default(),
             cadence: Cadence::Half,
             budget_kbps: DEFAULT_BUDGET_KBPS,
+            depth: None,
+            gpu: false,
             temporal: true,
             margin: 4,
             dump: None,
@@ -168,6 +179,12 @@ pub struct FrameResult {
     /// PSNR of `[ATW, SSW]` over static text only (mean over eyes), if the
     /// sequence has any.
     pub text_psnr: Option<[f64; 2]>,
+    /// Detail of static text in the synthesized frame relative to the real
+    /// frame it was made from, both before ATW (mean over eyes): below 1 the
+    /// text turns blurry and sharp again on every other refresh.
+    pub text_sharpness: Option<f64>,
+    /// Geometric score of `[ATW, SSW]`, if the sequence knows its geometry.
+    pub geometry: Option<[Geometry; 2]>,
     /// Encoded field bytes on the wire (0 without field).
     pub field_bytes: usize,
     /// Fraction of blocks with nonzero confidence.
@@ -176,6 +193,8 @@ pub struct FrameResult {
     pub residual: f32,
     /// CPU time of the reference estimator for this field, ms.
     pub estimate_ms: f64,
+    /// Part of [`Self::estimate_ms`] spent on depth.
+    pub depth_ms: f64,
     /// CPU time of the reference mesh warp (all eyes), ms.
     pub warp_ms: f64,
 }
@@ -207,6 +226,10 @@ pub struct Summary {
     pub ssw: Score,
     /// Mean of [`FrameResult::text_psnr`].
     pub text_psnr: Option<[f64; 2]>,
+    /// Mean of [`FrameResult::text_sharpness`].
+    pub text_sharpness: Option<f64>,
+    /// [`FrameResult::geometry`] pooled over the frames.
+    pub geometry: Option<[Geometry; 2]>,
     /// 5th percentile of per-frame PSNR(SSW) − PSNR(ATW).
     pub delta_p5: f64,
     /// Frames where SSW lost more than [`WORSE_DB`] against ATW.
@@ -219,6 +242,8 @@ pub struct Summary {
     pub confident: f32,
     /// Mean estimator CPU time per field, ms.
     pub estimate_ms: f64,
+    /// Mean of [`FrameResult::depth_ms`], ms.
+    pub depth_ms: f64,
     /// Mean warp CPU time per synthesized frame, ms.
     pub warp_ms: f64,
 }
@@ -234,29 +259,20 @@ struct Field {
     /// Pair it describes.
     previous: usize,
     current: usize,
+    /// As estimated: the candidates for the next pair.
+    estimated: MotionField,
+    /// As sent.
     estimate: Estimate,
     estimate_ms: f64,
+    /// As the headset receives it.
+    depth: Option<DepthField>,
+    depth_ms: f64,
 }
 
 enum Sent {
     Field(MotionField, usize, u8),
     SceneCut,
     OverBudget,
-}
-
-/// Fits a field into `budget` bytes: encoding 1, then block 32, else nothing.
-pub fn fit_budget(field: &MotionField, budget: usize) -> Option<(MotionField, Vec<u8>, u8)> {
-    let budget = budget.min(MAX_FIELD_PAYLOAD);
-    let mut current = field.clone();
-    let mut halvings = 0;
-    loop {
-        let wire = encode_payload(&current, Encoding::DeltaZeroRun);
-        if wire.len() <= budget {
-            return Some((current, wire, halvings));
-        }
-        current = current.coarsen()?;
-        halvings += 1;
-    }
 }
 
 /// Runs the lab over one sequence.
@@ -296,10 +312,15 @@ pub fn run_sequence(
         Ok(planes)
     };
 
+    let mut gpu = config
+        .gpu
+        .then(|| Gpu::new(sequence, &estimator, config.depth))
+        .transpose()?;
     let mut reals: Vec<usize> = Vec::new();
     let mut field: Option<Field> = None;
     let mut results = Vec::new();
     let mut synthesized = 0usize;
+    let mut last_errors: Option<[Errors; 2]> = None;
 
     for index in 0..frames.len() {
         if config.cadence.is_real(index) {
@@ -310,8 +331,8 @@ pub fn run_sequence(
                     &mut load,
                     &estimator,
                     config,
-                    previous,
-                    index,
+                    gpu.as_mut(),
+                    [previous, index],
                     field.take(),
                 )?;
             }
@@ -354,8 +375,23 @@ pub fn run_sequence(
         let truth_planes = load(index)?;
         let mut scores = [[Score::default(); 3]; 2];
         let mut warp_ms = 0.0;
+        let received = sent.as_ref().map(|(field, _)| field).zip(ratio);
+        let meshes: Option<Vec<EyeMesh>> = received.map(|(field, r)| {
+            let depth = usable.and_then(|f| f.depth.as_ref()).zip(sequence.ipd_m());
+            let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
+                let head = depth.map(|(depth, ipd)| HeadMotion {
+                    depth,
+                    intrinsics: *k,
+                    translation: moved(&cur_meta, &truth_meta, eye, ipd),
+                });
+                EyeMesh::new(field, eye, [k.width, k.height], ppe, r, head.as_ref())
+            };
+            eyes.iter().enumerate().map(mesh).collect()
+        });
         let text_masks = sequence.static_text(current, index);
         let mut text: Vec<[f64; 2]> = Vec::new();
+        let text_before_atw = sequence.static_text(current, current);
+        let mut sharpness: Vec<f64> = Vec::new();
         let dump_this = config.dump.is_some()
             && sent.is_some()
             && synthesized.is_multiple_of(config.dump_every.max(1));
@@ -364,11 +400,16 @@ pub fn run_sequence(
             let truth = truth_planes[eye].view();
             let (atw, valid) =
                 prewarp_rotation(cur, *k, cur_meta.orientation, truth_meta.orientation);
-            let ssw = match (&sent, ratio) {
-                (Some((field, _)), Some(r)) => {
+            let ssw = match &meshes {
+                Some(meshes) => {
                     let start = Instant::now();
-                    let warped = mesh_warp(cur, field, eye, ppe, r);
+                    let warped = draw_mesh(cur, &meshes[eye]);
                     warp_ms += start.elapsed().as_secs_f64() * 1e3;
+                    sharpness.extend(
+                        text_before_atw
+                            .as_ref()
+                            .and_then(|m| relative_sharpness(warped.view(), cur, &m[eye])),
+                    );
                     prewarp_rotation(
                         warped.view(),
                         *k,
@@ -377,7 +418,7 @@ pub fn run_sequence(
                     )
                     .0
                 }
-                _ => atw.clone(),
+                None => atw.clone(),
             };
             let score = |img: PlaneRef<'_>| -> Score {
                 Score {
@@ -404,6 +445,18 @@ pub fn run_sequence(
                 }
             }
         }
+        let mut map_result = Ok(());
+        let geometry = Samples::new(sequence, current, index).map(|samples| {
+            let (scores, errors) = score_geometry(&samples, meshes.as_deref(), &last_errors);
+            last_errors = Some(errors);
+            if let (true, Some(dir), Some(meshes)) = (dump_this, &config.dump, &meshes) {
+                let (w, h, map) = samples.map(|_, at| mesh_motion(&meshes[0], at));
+                let file = format!("{}-{index:05}-motion.pgm", sequence.name());
+                map_result = write_pgm(&dir.join(file), w, h, &map);
+            }
+            scores
+        });
+        map_result?;
         if sent.is_some() {
             synthesized += 1;
         }
@@ -423,14 +476,37 @@ pub fn run_sequence(
             atw: mean(1),
             ssw: mean(2),
             text_psnr: mean_pair(&text),
+            text_sharpness: mean_of(&sharpness),
+            geometry,
             field_bytes: sent.as_ref().map_or(0, |(_, b)| *b),
             confident: sent.as_ref().map_or(0.0, |(f, _)| f.confident_fraction()),
             residual,
             estimate_ms,
+            depth_ms: usable.map_or(0.0, |f| f.depth_ms),
             warp_ms,
         });
     }
     Ok(results)
+}
+
+fn mean_of(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Scores `[ATW, SSW]` of one missing frame; without a field SSW is ATW.
+fn score_geometry(
+    samples: &Samples,
+    meshes: Option<&[EyeMesh]>,
+    last: &Option<[Errors; 2]>,
+) -> ([Geometry; 2], [Errors; 2]) {
+    // ATW only turns the image, and the truth is what remains after that.
+    let (atw, atw_errors) = samples.score(|_, _| [0.0; 2], last.as_ref().map(|l| &l[0]));
+    let before = last.as_ref().map(|l| &l[1]);
+    let (ssw, ssw_errors) = match meshes {
+        None => samples.score(|_, _| [0.0; 2], before),
+        Some(meshes) => samples.score(|eye, at| mesh_motion(&meshes[eye], at), before),
+    };
+    ([atw, ssw], [atw_errors, ssw_errors])
 }
 
 fn mean_pair(values: &[[f64; 2]]) -> Option<[f64; 2]> {
@@ -448,8 +524,8 @@ fn estimate_pair(
     load: &mut impl FnMut(usize) -> Result<std::rc::Rc<Vec<Plane>>, LabError>,
     estimator: &EstimatorConfig,
     config: &LabConfig,
-    previous: usize,
-    current: usize,
+    gpu: Option<&mut Gpu>,
+    [previous, current]: [usize; 2],
     last: Option<Field>,
 ) -> Result<Option<Field>, LabError> {
     let frames = sequence.frames();
@@ -473,31 +549,161 @@ fn estimate_pair(
     let temporal = last
         .as_ref()
         .filter(|f| config.temporal && f.current == previous && !f.estimate.scene_cut)
-        .map(|f| &f.estimate.field);
+        .map(|f| &f.estimated);
     let start = Instant::now();
-    let result = estimate(
-        &inputs,
-        frames[previous].orientation,
-        frames[current].orientation,
-        estimator,
-        temporal,
-    )
+    let (from, to) = (&frames[previous], &frames[current]);
+    if let Some(gpu) = gpu {
+        let (result, depth, [estimate_ms, depth_ms]) = gpu.run(&inputs, [from, to], temporal)?;
+        let mut field = Field {
+            previous,
+            current,
+            estimated: result.field.clone(),
+            estimate: result,
+            estimate_ms,
+            depth: depth
+                .zip(config.depth)
+                .map(|(depth, c)| depth.quantized(DEPTH_BITS, c.max_inverse)),
+            depth_ms,
+        };
+        attach(&mut field, &inputs, [from, to], sequence, estimator);
+        return Ok(Some(field));
+    }
+    let depth = match (config.depth, sequence.ipd_m(), inputs.as_slice()) {
+        (Some(depth), Some(ipd), [left, right]) => Some(solve_depth(
+            [*left, *right],
+            from,
+            to,
+            ipd,
+            estimator,
+            &depth,
+        )?),
+        _ => None,
+    };
+    let depth_ms = start.elapsed().as_secs_f64() * 1e3;
+    let result = match &depth {
+        None => estimate(
+            &inputs,
+            from.orientation,
+            to.orientation,
+            estimator,
+            temporal,
+        ),
+        Some(depth) => {
+            let ipd = sequence.ipd_m().unwrap_or(0.0);
+            let block = block_side(estimator);
+            let turn_and_move = |eye: usize, input: &EyeInput<'_>| {
+                compensate_head(
+                    input,
+                    from.orientation,
+                    to.orientation,
+                    moved(to, from, eye, ipd),
+                    depth,
+                    eye,
+                    block,
+                )
+            };
+            let eyes: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(eye, input)| CompensatedEye {
+                    previous: turn_and_move(eye, input),
+                    current: input.current,
+                })
+                .collect();
+            estimate_compensated(&eyes, estimator, temporal)
+        }
+    }
     .map_err(|e| LabError::Usage(format!("estimator: {e:?}")))?;
-    Ok(Some(Field {
+    let mut field = Field {
         previous,
         current,
+        estimated: result.field.clone(),
         estimate: result,
-        estimate_ms: start.elapsed().as_secs_f64() * 1e3,
-    }))
+        estimate_ms: 0.0,
+        depth,
+        depth_ms,
+    };
+    attach(&mut field, &inputs, [from, to], sequence, estimator);
+    field.estimate_ms = start.elapsed().as_secs_f64() * 1e3;
+    Ok(Some(field))
+}
+
+/// [`attach_to_head`] on what will be sent.
+fn attach(
+    field: &mut Field,
+    inputs: &[EyeInput<'_>],
+    [from, to]: [&FrameMeta; 2],
+    sequence: &dyn Sequence,
+    estimator: &EstimatorConfig,
+) {
+    if let (Some(depth), Some(ipd), [left, right]) = (&mut field.depth, sequence.ipd_m(), inputs) {
+        attach_to_head(
+            &mut field.estimate.field,
+            depth,
+            &[left, right].map(|e| {
+                let scale = usize::from(estimator.plane_scale);
+                let (w, h) = (e.current.width() * scale, e.current.height() * scale);
+                e.intrinsics.scaled_to(w, h)
+            }),
+            &[0, 1].map(|eye| moved(to, from, eye, ipd)),
+        );
+    }
+}
+
+/// Side of a block in stored pixels.
+fn block_side(estimator: &EstimatorConfig) -> usize {
+    usize::from(estimator.block_px / estimator.plane_scale)
+}
+
+/// Movement of `eye` between two frames, in the view axes of the first.
+fn moved(from: &FrameMeta, to: &FrameMeta, eye: usize, ipd: f32) -> [f32; 3] {
+    let offset = if eye == 0 { -ipd } else { ipd } / 2.0;
+    eye_translation(
+        (from.position, from.orientation),
+        (to.position, to.orientation),
+        offset,
+    )
+}
+
+/// Depth of frame `to`, rounded like on the wire.
+fn solve_depth(
+    eyes: [EyeInput<'_>; 2],
+    from: &FrameMeta,
+    to: &FrameMeta,
+    ipd: f32,
+    estimator: &EstimatorConfig,
+    config: &DepthConfig,
+) -> Result<DepthField, LabError> {
+    let scale = usize::from(estimator.plane_scale);
+    let (width, height) = (eyes[0].current.width(), eyes[0].current.height());
+    let shape = FieldShape::covering(
+        2,
+        width * scale,
+        height * scale,
+        estimator.block_px,
+        estimator.quant,
+    )
+    .map_err(|e| LabError::Usage(format!("depth grid: {e:?}")))?;
+    let turned = eyes
+        .map(|e| prewarp_rotation(e.previous, e.intrinsics, from.orientation, to.orientation).0);
+    let inputs = [0, 1].map(|eye| DepthInput {
+        current: eyes[eye].current,
+        previous: turned[eye].view(),
+        intrinsics: eyes[eye].intrinsics,
+        moved: moved(to, from, eye, ipd),
+    });
+    let depth = estimate_depth(&inputs, ipd, shape, block_side(estimator), config);
+    Ok(depth.quantized(DEPTH_BITS, config.max_inverse))
 }
 
 fn send(estimate: &Estimate, budget: usize) -> Sent {
     if estimate.scene_cut {
         return Sent::SceneCut;
     }
-    let Some((field, wire, coarsened)) = fit_budget(&estimate.field, budget) else {
+    let Some(fitted) = fit_to_budget(&estimate.field, budget) else {
         return Sent::OverBudget;
     };
+    let (field, wire, coarsened) = (fitted.field, fitted.payload, fitted.coarsened);
     // What the headset decodes, not what the PC holds.
     let received =
         decode_payload(field.shape(), Encoding::DeltaZeroRun, &wire).expect("codec round trip");
@@ -580,12 +786,28 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
                 .filter_map(|r| r.text_psnr)
                 .collect::<Vec<_>>(),
         ),
+        text_sharpness: mean_of(
+            &results
+                .iter()
+                .filter_map(|r| r.text_sharpness)
+                .collect::<Vec<_>>(),
+        ),
+        geometry: results
+            .iter()
+            .filter_map(|r| r.geometry)
+            .reduce(|mut total, frame| {
+                for (t, f) in total.iter_mut().zip(&frame) {
+                    t.merge(f);
+                }
+                total
+            }),
         delta_p5: quantile(&deltas, 0.05).unwrap_or(0.0),
         worse_frames: deltas.iter().filter(|&&d| d < WORSE_DB).count(),
         bytes_p50: quantile(&bytes, 0.5).unwrap_or(0.0) as usize,
         bytes_p95: quantile(&bytes, 0.95).unwrap_or(0.0) as usize,
         confident: synth.iter().map(|r| r.confident).sum::<f32>() / synth.len().max(1) as f32,
         estimate_ms: mean(&estimates),
+        depth_ms: mean(&results.iter().map(|r| r.depth_ms).collect::<Vec<_>>()),
         warp_ms: mean(&synth.iter().map(|r| r.warp_ms).collect::<Vec<_>>()),
     }
 }
@@ -593,7 +815,6 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snail_ssw::{FieldShape, MotionField};
 
     #[test]
     fn cadences_pick_the_real_frames() {
@@ -602,22 +823,5 @@ mod tests {
         assert_eq!(real(Cadence::Drop(4)), [0, 1, 2, 4, 5, 6]);
         assert_eq!(real(Cadence::Every(3)), [0, 3, 6]);
         assert_eq!(real(Cadence::Stall(4)), [0, 1, 4, 5]);
-    }
-
-    #[test]
-    fn budget_fit_coarsens_until_block_32() {
-        let shape = FieldShape::new(1, 20, 20, 8, 2).unwrap();
-        let mut field = MotionField::zeroed(shape);
-        for i in 0..400 {
-            let v = [(i * 37 % 41) as i8 - 20, (i * 11 % 23) as i8 - 11];
-            field.set(0, i % 20, i / 20, v, 3);
-        }
-        let full = encode_payload(&field, Encoding::DeltaZeroRun).len();
-        let (fit, wire, halvings) = fit_budget(&field, full).unwrap();
-        assert_eq!((halvings, wire.len()), (0, full));
-        assert_eq!(fit, field);
-        let (fit, _, halvings) = fit_budget(&field, full / 3).unwrap();
-        assert!(halvings >= 1 && fit.shape().block_px() > 8);
-        assert!(fit_budget(&field, 4).is_none());
     }
 }

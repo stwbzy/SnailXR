@@ -11,7 +11,9 @@
 //! slides on top of it, and where it leaves one it stretches, so no hole
 //! opens.
 
+use crate::depth::{reproject, DepthField};
 use crate::field::MotionField;
+use crate::geometry::EyeIntrinsics;
 use crate::plane::{Plane, PlaneRef};
 
 /// One mesh vertex: where it samples the source and where it lands.
@@ -21,7 +23,8 @@ pub struct MeshVertex {
     pub src: [f32; 2],
     /// Destination position in frame pixels.
     pub dst: [f32; 2],
-    /// Depth key: larger is nearer (|mv| in encoded pixels).
+    /// Depth key, larger is nearer: |mv| in encoded pixels, or the inverse
+    /// depth when it is known ([`HeadMotion`]).
     pub depth: f32,
 }
 
@@ -145,6 +148,103 @@ pub fn build_mesh(
     out
 }
 
+/// How the head moves an eye from the shown frame to the refresh being drawn,
+/// and how far everything is.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadMotion<'a> {
+    /// Depth of the shown frame.
+    pub depth: &'a DepthField,
+    /// Projection of the eye (any resolution; it is rescaled).
+    pub intrinsics: EyeIntrinsics,
+    /// Eye position at the refresh, metres in the view axes of the shown
+    /// frame ([`crate::eye_translation`]).
+    pub translation: [f32; 3],
+}
+
+/// Mesh of one eye, ready to draw.
+#[derive(Clone, Debug)]
+pub struct EyeMesh {
+    grid_w: usize,
+    /// Corners of the blocks that may move on their own.
+    moving: Vec<MeshVertex>,
+    /// Corners of the anchors.
+    still: Vec<MeshVertex>,
+    anchors: Vec<bool>,
+}
+
+impl EyeMesh {
+    /// Mesh of `field` for a `width × height` frame; arguments as in
+    /// [`build_mesh`]. With `head`, the field is only what the head does not
+    /// explain ([`crate::estimate_compensated`]): the parallax of the real
+    /// pose goes underneath, whole and not scaled by `ratio`, and depth
+    /// decides what is in front.
+    pub fn new(
+        field: &MotionField,
+        eye: usize,
+        [width, height]: [usize; 2],
+        pixels_per_encoded: f32,
+        ratio: f32,
+        head: Option<&HeadMotion<'_>>,
+    ) -> Self {
+        let shape = field.shape();
+        let grid_w = usize::from(shape.grid_w());
+        let mut moving = build_mesh(field, eye, width, height, pixels_per_encoded, ratio);
+        let mut still: Vec<_> = moving
+            .iter()
+            .map(|v| MeshVertex {
+                dst: v.src,
+                depth: 0.0,
+                ..*v
+            })
+            .collect();
+        if let Some(head) = head {
+            let k = head.intrinsics.scaled_to(width, height);
+            // The field may have been coarsened to fit the budget.
+            let finer = usize::from(shape.block_px() / head.depth.shape().block_px());
+            for (i, (m, s)) in moving.iter_mut().zip(&mut still).enumerate() {
+                let fine = head.depth.shape();
+                let cx = (i % (grid_w + 1) * finer).min(usize::from(fine.grid_w()));
+                let cy = (i / (grid_w + 1) * finer).min(usize::from(fine.grid_h()));
+                let inverse = head.depth.corner(eye, cx, cy);
+                let parallax = head.depth.parallax_corner(eye, cx, cy);
+                let to = reproject(&k, &k, m.src, parallax, head.translation).unwrap_or(m.src);
+                m.dst = [m.dst[0] + to[0] - m.src[0], m.dst[1] + to[1] - m.src[1]];
+                s.dst = to;
+                (m.depth, s.depth) = (inverse, inverse);
+            }
+        }
+        let first = shape.index(eye, 0, 0);
+        Self {
+            grid_w,
+            moving,
+            still,
+            anchors: anchor_mask(field)[first..first + shape.blocks_per_eye()].to_vec(),
+        }
+    }
+
+    /// Corners of block `(bx, by)`: top left, top right, bottom right and
+    /// bottom left.
+    pub fn quad(&self, bx: usize, by: usize) -> [MeshVertex; 4] {
+        let vertices = if self.anchors[by * self.grid_w + bx] {
+            &self.still
+        } else {
+            &self.moving
+        };
+        let v = |x: usize, y: usize| vertices[y * (self.grid_w + 1) + x];
+        [v(bx, by), v(bx + 1, by), v(bx + 1, by + 1), v(bx, by + 1)]
+    }
+
+    /// Blocks per row.
+    pub const fn grid_w(&self) -> usize {
+        self.grid_w
+    }
+
+    /// Rows of blocks.
+    pub fn grid_h(&self) -> usize {
+        self.anchors.len() / self.grid_w
+    }
+}
+
 /// Synthesizes one eye: `frame` extrapolated by `ratio` source intervals.
 pub fn mesh_warp(
     frame: PlaneRef<'_>,
@@ -153,25 +253,18 @@ pub fn mesh_warp(
     pixels_per_encoded: f32,
     ratio: f32,
 ) -> Plane {
-    let (width, height) = (frame.width(), frame.height());
+    let size = [frame.width(), frame.height()];
+    let mesh = EyeMesh::new(field, eye, size, pixels_per_encoded, ratio, None);
+    draw_mesh(frame, &mesh)
+}
+
+/// Draws `mesh` over the unwarped frame.
+pub fn draw_mesh(frame: PlaneRef<'_>, mesh: &EyeMesh) -> Plane {
     let mut out = frame.to_owned();
-    let mut zbuf = vec![-1.0f32; width * height];
-    let s = field.shape();
-    let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
-    let mesh = build_mesh(field, eye, width, height, pixels_per_encoded, ratio);
-    let mask = anchor_mask(field);
-    let v = |x: usize, y: usize| mesh[y * (gw + 1) + x];
-    for cy in 0..gh {
-        for cx in 0..gw {
-            let mut quad = [v(cx, cy), v(cx + 1, cy), v(cx + 1, cy + 1), v(cx, cy + 1)];
-            if mask[s.index(eye, cx, cy)] {
-                quad = quad.map(|p| MeshVertex {
-                    dst: p.src,
-                    depth: 0.0,
-                    ..p
-                });
-            }
-            let [a, b, c, d] = quad;
+    let mut zbuf = vec![-1.0f32; frame.width() * frame.height()];
+    for by in 0..mesh.grid_h() {
+        for bx in 0..mesh.grid_w() {
+            let [a, b, c, d] = mesh.quad(bx, by);
             for tri in [[a, b, c], [a, c, d]] {
                 raster_triangle(frame, &mut out, &mut zbuf, tri);
             }
@@ -209,7 +302,7 @@ fn raster_triangle(frame: PlaneRef<'_>, out: &mut Plane, zbuf: &mut [f32], tri: 
             zbuf[i] = depth;
             let sx = w0 * tri[0].src[0] + w1 * tri[1].src[0] + w2 * tri[2].src[0];
             let sy = w0 * tri[0].src[1] + w1 * tri[1].src[1] + w2 * tri[2].src[1];
-            *out.at_mut(x, y) = frame.sample(sx, sy).round().clamp(0.0, 255.0) as u8;
+            *out.at_mut(x, y) = frame.sample_sharp(sx, sy).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -263,6 +356,32 @@ mod tests {
         }
         // Uncovered left/top strip keeps the original pixels.
         assert_eq!(out.view().at(0, 20), frame.view().at(0, 20));
+    }
+
+    #[test]
+    fn a_coarsened_field_keeps_the_depth_in_its_place() {
+        let fine = FieldShape::covering(1, 128, 96, 16, 2).unwrap();
+        let mut inverse = vec![0.5; fine.blocks()];
+        inverse[fine.index(0, 6, 4)] = 3.0;
+        let depth = DepthField::from_parts(fine, inverse).unwrap();
+        let head = HeadMotion {
+            depth: &depth,
+            intrinsics: EyeIntrinsics {
+                tan_left: -1.0,
+                tan_right: 1.0,
+                tan_up: 0.75,
+                tan_down: -0.75,
+                width: 128,
+                height: 96,
+            },
+            translation: [0.02, 0.0, 0.0],
+        };
+        let mesh = |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head));
+        let field = uniform(fine, [0, 0]);
+        let (own, coarse) = (mesh(&field), mesh(&field.coarsen().unwrap()));
+        for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {
+            assert_eq!(coarse.quad(bx, by)[0], own.quad(2 * bx, 2 * by)[0]);
+        }
     }
 
     #[test]

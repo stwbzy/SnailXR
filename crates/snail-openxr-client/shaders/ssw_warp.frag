@@ -9,9 +9,11 @@ layout(constant_id = 0) const bool SRGB_TARGET = true;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(push_constant) uniform FragPush {
-    layout(offset = 48) uint dither; // 0 = off, otherwise on
+    layout(offset = 48) uint flags;  // DITHER | SHARP
     layout(offset = 64) vec4 fov;    // as in ssw_warp.vert
 } fp;
+const uint DITHER = 1u;
+const uint SHARP = 2u;
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) flat in vec4 v_src_rect;
 layout(location = 0) out vec4 color;
@@ -43,6 +45,34 @@ float warp_axis(float p, float center, float ratio) {
     return center + side * (u * (k - (k - 1.0) * u));
 }
 
+// snail_ssw::PlaneRef::sample_sharp (Catmull-Rom) in nine bilinear fetches:
+// the two middle texels of each axis share one. A plain bilinear fetch softens
+// text that moved a fraction of a texel. `lo`/`hi` keep it inside this eye.
+vec3 sample_sharp(vec2 uv, vec2 lo, vec2 hi) {
+    vec2 size = vec2(textureSize(source, 0));
+    vec2 at = uv * size;
+    vec2 center = floor(at - 0.5) + 0.5;
+    vec2 t = at - center;
+    vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
+    vec2 w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    vec2 w3 = t * t * (-0.5 + 0.5 * t);
+    vec2 w12 = w1 + w2;
+    vec2 p0 = clamp((center - 1.0) / size, lo, hi);
+    vec2 p12 = clamp((center + w2 / w12) / size, lo, hi);
+    vec2 p3 = clamp((center + 2.0) / size, lo, hi);
+    vec3 rgb = texture(source, vec2(p12.x, p12.y)).rgb * (w12.x * w12.y);
+    rgb += texture(source, vec2(p0.x, p12.y)).rgb * (w0.x * w12.y);
+    rgb += texture(source, vec2(p3.x, p12.y)).rgb * (w3.x * w12.y);
+    rgb += texture(source, vec2(p12.x, p0.y)).rgb * (w12.x * w0.y);
+    rgb += texture(source, vec2(p12.x, p3.y)).rgb * (w12.x * w3.y);
+    rgb += texture(source, vec2(p0.x, p0.y)).rgb * (w0.x * w0.y);
+    rgb += texture(source, vec2(p3.x, p0.y)).rgb * (w3.x * w0.y);
+    rgb += texture(source, vec2(p0.x, p3.y)).rgb * (w0.x * w3.y);
+    rgb += texture(source, vec2(p3.x, p3.y)).rgb * (w3.x * w3.y);
+    return clamp(rgb, 0.0, 1.0);
+}
+
 void main() {
     vec2 source_uv = v_uv;
     if (min(fp.fov.z, fp.fov.w) < 1.0) {
@@ -51,13 +81,11 @@ void main() {
         source_uv = v_src_rect.xy + eye * v_src_rect.zw;
     }
     vec2 half_texel = 0.5 / vec2(textureSize(source, 0));
-    vec2 uv = clamp(
-        source_uv,
-        v_src_rect.xy + half_texel,
-        v_src_rect.xy + v_src_rect.zw - half_texel
-    );
-    vec3 rgb = texture(source, uv).rgb;
-    if (fp.dither != 0u) {
+    vec2 lo = v_src_rect.xy + half_texel;
+    vec2 hi = v_src_rect.xy + v_src_rect.zw - half_texel;
+    vec2 uv = clamp(source_uv, lo, hi);
+    vec3 rgb = (fp.flags & SHARP) != 0u ? sample_sharp(uv, lo, hi) : texture(source, uv).rgb;
+    if ((fp.flags & DITHER) != 0u) {
         // Pick the 8-bit level here, floor(v * 255 + u) with u uniform in
         // (0, 1): its mean is exactly v, so smooth gradients keep their
         // value instead of stepping, and a value already on a level stays

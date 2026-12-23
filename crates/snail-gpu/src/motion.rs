@@ -21,10 +21,11 @@ use std::time::Instant;
 use ash::vk;
 use snail_core::FoveationParams;
 use snail_ssw::{
-    finish, temporal_qpel, Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape,
-    MotionField, PlaneRef, Quat,
+    calm_penalty, eye_translation, finish, temporal_qpel, BlockEvidence, DepthConfig, DepthField,
+    Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape, MotionField, PlaneRef, Quat,
 };
 
+use crate::depth::{DepthEye, DepthSize, GpuDepth};
 use crate::device::{GpuDevice, GpuError};
 use crate::dmabuf::ImportedDmaBufImage;
 use crate::hsaa::HsaaMotionSeed;
@@ -42,6 +43,7 @@ const MODE_REFINE: u32 = 5;
 const MODE_CONFIDENCE: u32 = 6;
 const MODE_MEDIAN: u32 = 7;
 const MODE_SEED_HSAA: u32 = 8;
+const MODE_PREWARP_DEPTH: u32 = 9;
 const NO_SLOT: u32 = u32::MAX;
 
 /// Vector slots in the `vecs` buffer.
@@ -50,9 +52,11 @@ const SLOT_TEMPORAL: u32 = 1;
 const SLOT_WORK: [u32; 3] = [2, 3, 4];
 const SLOT_OUT: u32 = 5;
 const SLOTS: u32 = 6;
+/// Words per block of the `Blocks` buffer (`BLK` in the shader).
+const BLOCK_WORDS: usize = 8;
 
 /// Bytes of the `Params` storage buffer (std430, see the shader).
-const PARAMS_WORDS: usize = 28 + 2 * 32;
+const PARAMS_WORDS: usize = 28 + 2 * 36;
 /// Foveation of an eye whose pixels are linear: centre, then edge ratios.
 const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
 
@@ -180,6 +184,7 @@ fn pack_params(
     rotation: [[f32; 3]; 3],
     current_slot: usize,
     foveation: [[f32; 4]; 2],
+    moved: [[f32; 3]; 2],
 ) -> Vec<u32> {
     let mut w = Vec::with_capacity(PARAMS_WORDS);
     w.extend_from_slice(&layout.lw);
@@ -200,7 +205,12 @@ fn pack_params(
     ]);
     let [t3, t2, t1] = config.confidence_residual;
     w.extend_from_slice(&[f(t3), f(t2), f(t1), 0]);
-    w.extend_from_slice(&[f(config.sharp_detail), f(config.sharp_residual), 0, 0]);
+    w.extend_from_slice(&[
+        f(config.sharp_detail),
+        f(config.sharp_residual),
+        f(config.penalty_length),
+        0,
+    ]);
     for (e, fov) in foveation.iter().enumerate() {
         let k = intrinsics.get(e).copied().unwrap_or(intrinsics[0]);
         w.extend_from_slice(&[f(k.tan_left), f(k.tan_right), f(k.tan_up), f(k.tan_down)]);
@@ -217,6 +227,8 @@ fn pack_params(
             layout.sums[e],
             0,
         ]);
+        let [x, y, z] = moved[e];
+        w.extend_from_slice(&[f(x), f(y), f(z), 0]);
         w.extend_from_slice(&fov.map(f));
     }
     debug_assert_eq!(w.len(), PARAMS_WORDS);
@@ -274,6 +286,25 @@ fn seeded_vector_schedule(passes: u32) -> (Vec<[u32; 6]>, u32) {
     (steps, dst)
 }
 
+/// Where the head was when a frame was rendered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadPose {
+    /// Orientation.
+    pub orientation: Quat,
+    /// Metres; without it the estimator cannot tell the parallax of the head
+    /// from things that move, and leaves the depth out.
+    pub position: Option<[f32; 3]>,
+}
+
+impl From<Quat> for HeadPose {
+    fn from(orientation: Quat) -> Self {
+        Self {
+            orientation,
+            position: None,
+        }
+    }
+}
+
 fn quats_match(a: Quat, b: Quat) -> bool {
     match (a.normalized(), b.normalized()) {
         (Some(an), Some(bn)) => {
@@ -290,6 +321,8 @@ pub struct GpuMotionTiming {
     /// GPU time of the estimator dispatches (timestamp queries), when the
     /// queue supports them. This is `me_gpu_ms`.
     pub gpu_ns: Option<u64>,
+    /// Part of `gpu_ns` spent on stereo depth, when it ran.
+    pub depth_ns: Option<u64>,
     /// CPU wall time of the call, submission and wait included.
     pub wall_ns: u64,
 }
@@ -505,9 +538,12 @@ pub struct GpuMotionEstimator {
     timestamps: Option<vk::QueryPool>,
     /// Level-0 slot (0 or 1) holding the newest frame.
     current_slot: usize,
-    /// Orientations of the previous and newest frames (`None` = no frame).
-    previous_q: Option<Quat>,
-    current_q: Option<Quat>,
+    /// Poses of the previous and newest frames (`None` = no frame).
+    previous: Option<HeadPose>,
+    current: Option<HeadPose>,
+    /// Stereo depth ([`Self::enable_depth`]) and the depth of the last estimate.
+    depth: Option<GpuDepth>,
+    depth_field: Option<DepthField>,
     /// True when bindings 5–6 currently reference external HSAA motion buffers.
     seed_bound: bool,
     /// Submitted by `submit_sbs_luma`, not yet waited for.
@@ -568,8 +604,10 @@ impl GpuMotionEstimator {
             fence: vk::Fence::null(),
             timestamps: None,
             current_slot: 0,
-            previous_q: None,
-            current_q: None,
+            previous: None,
+            current: None,
+            depth: None,
+            depth_field: None,
             seed_bound: false,
             pending: None,
         };
@@ -581,11 +619,11 @@ impl GpuMotionEstimator {
         let sizes = [
             u64::from(l.pix_words) * 4,
             l.vec_words() * 4,
-            block_count * 12,
+            block_count * BLOCK_WORDS as u64 * 4,
             u64::from(l.sums_words) * 4,
             PARAMS_WORDS as u64 * 4,
             (level0 * 2).max(block_count * 8),
-            block_count * (8 + 12) + u64::from(l.sums_words) * 4,
+            block_count * (16 + BLOCK_WORDS as u64 * 4) + u64::from(l.sums_words) * 4,
         ];
         this.pix = create_buffer(gpu, sizes[0], storage | transfer, DEVICE)?;
         this.vecs = create_buffer(gpu, sizes[1], storage | transfer, DEVICE)?;
@@ -617,6 +655,7 @@ impl GpuMotionEstimator {
             storage(4),
             storage(5),
             storage(6),
+            storage(7),
         ];
         let halve_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -655,14 +694,15 @@ impl GpuMotionEstimator {
                     .push_constant_ranges(&halve_push),
                 None,
             )?;
-            self.pipeline = compute_pipeline(&gpu, MOTION_SPV, self.pipeline_layout)?;
-            self.halve_pipeline = compute_pipeline(&gpu, HALVE_SPV, self.halve_pipeline_layout)?;
+            self.pipeline = compute_pipeline(&gpu, MOTION_SPV, self.pipeline_layout, None)?;
+            self.halve_pipeline =
+                compute_pipeline(&gpu, HALVE_SPV, self.halve_pipeline_layout, None)?;
             self.halve_r16_pipeline =
-                compute_pipeline(&gpu, HALVE_R16_SPV, self.halve_pipeline_layout)?;
+                compute_pipeline(&gpu, HALVE_R16_SPV, self.halve_pipeline_layout, None)?;
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(8),
+                    .descriptor_count(9),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(1),
@@ -687,6 +727,7 @@ impl GpuMotionEstimator {
                 self.blk.buffer,
                 self.sums.buffer,
                 self.params.vk_buffer(),
+                self.vecs.buffer,
                 self.vecs.buffer,
                 self.vecs.buffer,
             ]
@@ -758,18 +799,64 @@ impl GpuMotionEstimator {
         }
     }
 
+    /// Finds how far every block is before searching motion (V2), when the
+    /// frames come with head positions. The field then holds only what the
+    /// parallax of the head does not explain, and [`Self::take_depth`] the rest.
+    /// `ipd_m` is the distance between the eyes.
+    pub fn enable_depth(&mut self, config: DepthConfig, ipd_m: f32) -> Result<(), GpuError> {
+        self.wait_pending()?;
+        if self.layout.eyes != 2 {
+            return Err(GpuError::Invalid("SSW depth needs two eyes"));
+        }
+        let size = DepthSize {
+            width: self.layout.lw[0],
+            height: self.layout.lh[0],
+            grid_w: self.layout.gw,
+            grid_h: self.layout.gh,
+            block: self.layout.block,
+        };
+        let depth = GpuDepth::new(&self.gpu, self.pix.buffer, size, config, ipd_m)?;
+        let corners = [vk::DescriptorBufferInfo::default()
+            .buffer(depth.corner_buffer())
+            .range(vk::WHOLE_SIZE)];
+        // SAFETY: no submission is pending, so the set is not in use.
+        unsafe {
+            self.gpu.0.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&corners)],
+                &[],
+            );
+        }
+        self.depth = Some(depth);
+        Ok(())
+    }
+
+    /// Depth that goes with the last estimate returned; `None` when it ran
+    /// without ([`Self::enable_depth`]).
+    pub fn take_depth(&mut self) -> Option<DepthField> {
+        self.depth_field.take()
+    }
+
+    /// GPU time of each of [`crate::DEPTH_STAGES`] in the last estimate with depth.
+    pub fn depth_stage_ns(&self) -> Option<[u64; crate::DEPTH_STAGES.len()]> {
+        self.depth.as_ref()?.stage_ns()
+    }
+
     /// Forgets the previous frame (recentering, new stream revision): the
     /// next push only primes the estimator.
     pub fn reset(&mut self) {
-        self.previous_q = None;
-        self.current_q = None;
+        self.previous = None;
+        self.current = None;
     }
 
     /// Uploads a new frame from CPU planes, one per eye, at input resolution.
     pub fn push_planes(
         &mut self,
         planes: &[PlaneRef<'_>],
-        orientation: Quat,
+        head: impl Into<HeadPose>,
     ) -> Result<(), GpuError> {
         self.wait_pending()?;
         let l = &self.layout;
@@ -809,7 +896,7 @@ impl GpuMotionEstimator {
                 dev.cmd_copy_buffer(cmd, staging, pix, &regions);
             }
         })?;
-        self.advance(slot, orientation);
+        self.advance(slot, head.into());
         Ok(())
     }
 
@@ -821,10 +908,10 @@ impl GpuMotionEstimator {
     pub fn push_sbs_luma(
         &mut self,
         luma: &ImportedDmaBufImage,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
     ) -> Result<(), GpuError> {
         let is_r16 = Self::check_luma_format(luma)?;
-        self.push_sbs_view_format(luma.view, luma.width, luma.height, is_r16, orientation)
+        self.push_sbs_view_format(luma.view, luma.width, luma.height, is_r16, head.into())
     }
 
     fn check_luma_format(luma: &ImportedDmaBufImage) -> Result<bool, GpuError> {
@@ -843,9 +930,9 @@ impl GpuMotionEstimator {
         view: vk::ImageView,
         width: u32,
         height: u32,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
     ) -> Result<(), GpuError> {
-        self.push_sbs_view_format(view, width, height, false, orientation)
+        self.push_sbs_view_format(view, width, height, false, head.into())
     }
 
     fn push_sbs_view_format(
@@ -854,7 +941,7 @@ impl GpuMotionEstimator {
         width: u32,
         height: u32,
         is_r16: bool,
-        orientation: Quat,
+        head: HeadPose,
     ) -> Result<(), GpuError> {
         self.wait_pending()?;
         let halve = self.prepare_halve(view, width, height, is_r16)?;
@@ -863,7 +950,7 @@ impl GpuMotionEstimator {
             // SAFETY: recording into this estimator's command buffer.
             unsafe { self.record_halve(dev, cmd, &halve) };
         })?;
-        self.advance(halve.slot, orientation);
+        self.advance(halve.slot, head);
         Ok(())
     }
 
@@ -876,10 +963,10 @@ impl GpuMotionEstimator {
     pub fn submit_sbs_luma(
         &mut self,
         luma: &ImportedDmaBufImage,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
         temporal: Option<&MotionField>,
     ) -> Result<bool, GpuError> {
-        self.submit_sbs_luma_seeded(luma, orientation, temporal, None)
+        self.submit_sbs_luma_seeded(luma, head, temporal, None)
     }
 
     /// As [`Self::submit_sbs_luma`], optionally seeding level-0 3DRS passes from
@@ -887,7 +974,7 @@ impl GpuMotionEstimator {
     pub fn submit_sbs_luma_seeded(
         &mut self,
         luma: &ImportedDmaBufImage,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<bool, GpuError> {
@@ -897,7 +984,7 @@ impl GpuMotionEstimator {
             luma.width,
             luma.height,
             is_r16,
-            orientation,
+            head.into(),
             temporal,
             hsaa_seed,
         )
@@ -909,10 +996,10 @@ impl GpuMotionEstimator {
         view: vk::ImageView,
         width: u32,
         height: u32,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
         temporal: Option<&MotionField>,
     ) -> Result<bool, GpuError> {
-        self.submit_sbs_view_seeded(view, width, height, orientation, temporal, None)
+        self.submit_sbs_view_seeded(view, width, height, head, temporal, None)
     }
 
     #[cfg(test)]
@@ -921,7 +1008,7 @@ impl GpuMotionEstimator {
         view: vk::ImageView,
         width: u32,
         height: u32,
-        orientation: Quat,
+        head: impl Into<HeadPose>,
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<bool, GpuError> {
@@ -930,7 +1017,7 @@ impl GpuMotionEstimator {
             width,
             height,
             false,
-            orientation,
+            head.into(),
             temporal,
             hsaa_seed,
         )
@@ -943,14 +1030,14 @@ impl GpuMotionEstimator {
         width: u32,
         height: u32,
         is_r16: bool,
-        orientation: Quat,
+        head: HeadPose,
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<bool, GpuError> {
         self.wait_pending()?;
         let halve = self.prepare_halve(view, width, height, is_r16)?;
         let started = Instant::now();
-        self.advance(halve.slot, orientation);
+        self.advance(halve.slot, head);
         let estimate = match self.prepare_estimate(temporal, hsaa_seed) {
             Ok(estimate) => estimate,
             Err(error) => {
@@ -973,9 +1060,11 @@ impl GpuMotionEstimator {
             return Err(error);
         }
         let has_estimate = estimate.is_some();
+        let with_depth = estimate.is_some_and(|e| e.with_depth);
         self.pending = Some(Pending {
             started,
             has_estimate,
+            with_depth,
         });
         Ok(has_estimate)
     }
@@ -990,7 +1079,7 @@ impl GpuMotionEstimator {
         if !pending.has_estimate {
             return Ok(None);
         }
-        let mut result = self.read_estimate()?;
+        let mut result = self.read_estimate(pending.with_depth)?;
         result.1.wall_ns = u64::try_from(pending.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(Some(result))
     }
@@ -1079,10 +1168,10 @@ impl GpuMotionEstimator {
         }
     }
 
-    fn advance(&mut self, slot: usize, orientation: Quat) {
+    fn advance(&mut self, slot: usize, head: HeadPose) {
         self.current_slot = slot;
-        self.previous_q = self.current_q;
-        self.current_q = Some(orientation);
+        self.previous = self.current;
+        self.current = Some(head);
     }
 
     /// Estimates the motion from the previous pushed frame to the newest.
@@ -1102,7 +1191,7 @@ impl GpuMotionEstimator {
             // SAFETY: recording into this estimator's command buffer.
             unsafe { self.record_estimate(dev, cmd, &estimate) };
         })?;
-        let mut result = self.read_estimate()?;
+        let mut result = self.read_estimate(estimate.with_depth)?;
         result.1.wall_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(Some(result))
     }
@@ -1114,13 +1203,21 @@ impl GpuMotionEstimator {
         temporal: Option<&MotionField>,
         hsaa_seed: Option<HsaaMotionSeed>,
     ) -> Result<Option<EstimateRecord>, GpuError> {
-        let (Some(previous_q), Some(current_q)) = (self.previous_q, self.current_q) else {
+        let (Some(previous), Some(current)) = (self.previous, self.current) else {
             return Ok(None);
         };
+        let (previous_q, current_q) = (previous.orientation, current.orientation);
+        let moved = self.depth.as_ref().and_then(|depth| {
+            let from = (current.position?, current_q);
+            let to = (previous.position?, previous_q);
+            Some([-0.5, 0.5].map(|side| eye_translation(from, to, side * depth.ipd_m)))
+        });
         let layout = &self.layout;
         let scale = u32::from(self.config.plane_scale);
+        // The seed is whole motion, not what the parallax leaves.
         let matched_seed = hsaa_seed.filter(|seed| {
-            layout.eyes == 2
+            moved.is_none()
+                && layout.eyes == 2
                 && seed.grid_w > 0
                 && seed.grid_h > 0
                 && seed.block_px > 0.0
@@ -1177,21 +1274,35 @@ impl GpuMotionEstimator {
             .iter()
             .map(|k| k.scaled_to(layout.lw[0] as usize, layout.lh[0] as usize))
             .collect();
+        let temporal = temporal.filter(|t| t.shape() == layout.shape);
+        let config = EstimatorConfig {
+            penalty_length: calm_penalty(temporal, &self.config),
+            ..self.config
+        };
+        let foveation = self.foveation.map_or([LINEAR_FOV; 2], |warp| {
+            [false, true].map(|right| {
+                let [cx, cy] = warp.center(right);
+                [cx, cy, warp.edge_ratio[0], warp.edge_ratio[1]]
+            })
+        });
+        if let (Some(depth), Some(moved)) = (&self.depth, moved) {
+            depth.write_params(&std::array::from_fn(|e| DepthEye {
+                intrinsics: intrinsics[e],
+                moved: moved[e],
+                foveation: foveation[e],
+                planes: [layout.raw[e][self.current_slot], layout.warp[e][0]],
+            }))?;
+        }
         let params = pack_params(
             layout,
-            &self.config,
+            &config,
             &intrinsics,
             rotation,
             self.current_slot,
-            self.foveation.map_or([LINEAR_FOV; 2], |warp| {
-                [false, true].map(|right| {
-                    let [cx, cy] = warp.center(right);
-                    [cx, cy, warp.edge_ratio[0], warp.edge_ratio[1]]
-                })
-            }),
+            foveation,
+            moved.unwrap_or_default(),
         );
         self.params.write_u32s(&params)?;
-        let temporal = temporal.filter(|t| t.shape() == layout.shape);
         if let Some(t) = temporal {
             let words: Vec<u32> = (0..layout.eyes as usize)
                 .flat_map(|e| temporal_qpel(t, e, &self.config))
@@ -1219,6 +1330,7 @@ impl GpuMotionEstimator {
             final_slot,
             has_temporal: temporal.is_some(),
             hsaa_seed,
+            with_depth: moved.is_some(),
         }))
     }
 
@@ -1270,15 +1382,18 @@ impl GpuMotionEstimator {
             if let Some(pool) = timestamps {
                 dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
             }
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            dev.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                pipeline_layout,
-                0,
-                &[set],
-                &[],
-            );
+            let bind = || {
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            };
+            bind();
             let dispatch = |push: [u32; 8], groups: [u32; 3]| {
                 dev.cmd_push_constants(
                     cmd,
@@ -1297,6 +1412,14 @@ impl GpuMotionEstimator {
                 [MODE_PREWARP, 0, 0, none, none, none, none, eyes],
                 pixels(0),
             );
+            if let Some(depth) = self.depth.as_ref().filter(|_| rec.with_depth) {
+                depth.record(dev, cmd);
+                bind();
+                dispatch(
+                    [MODE_PREWARP_DEPTH, 0, 0, none, none, none, none, eyes],
+                    pixels(0),
+                );
+            }
             dispatch(
                 [MODE_ROWSUM, 0, 0, none, none, none, none, eyes],
                 [1, layout.lh[0].div_ceil(8), eyes],
@@ -1380,7 +1503,7 @@ impl GpuMotionEstimator {
                 &[],
             );
             let vec_bytes = blocks_eyes * 8;
-            let blk_bytes = blocks_eyes * 12;
+            let blk_bytes = blocks_eyes * BLOCK_WORDS as u64 * 4;
             dev.cmd_copy_buffer(
                 cmd,
                 vecs,
@@ -1405,6 +1528,11 @@ impl GpuMotionEstimator {
                     .dst_offset(vec_bytes + blk_bytes)
                     .size(u64::from(layout.sums_words) * 4)],
             );
+            if let Some(depth) = self.depth.as_ref().filter(|_| rec.with_depth) {
+                let (buffer, copy) = depth.result();
+                let at = vec_bytes + blk_bytes + u64::from(layout.sums_words) * 4;
+                dev.cmd_copy_buffer(cmd, buffer, readback, &[copy.dst_offset(at)]);
+            }
             let to_host = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -1421,14 +1549,31 @@ impl GpuMotionEstimator {
     }
 
     /// Reads back a completed estimate (`wall_ns` is set by the caller).
-    fn read_estimate(&self) -> Result<(Estimate, GpuMotionTiming), GpuError> {
+    fn read_estimate(&mut self, with_depth: bool) -> Result<(Estimate, GpuMotionTiming), GpuError> {
         let gpu_ns = self.read_timestamps();
         let words = self
             .readback
             .read_u32s((self.readback.buffer.size / 4) as usize)?;
         let raws = unpack_results(&self.layout, &words);
         let estimate = finish(self.layout.shape, &self.config, &raws);
-        Ok((estimate, GpuMotionTiming { gpu_ns, wall_ns: 0 }))
+        let layout = &self.layout;
+        self.depth_field = with_depth
+            .then(|| {
+                let n = (layout.blocks * layout.eyes) as usize;
+                let at = n * (2 + BLOCK_WORDS) + layout.sums_words as usize;
+                let inverse = words[at..at + 2 * n].chunks(2);
+                let inverse = inverse.map(|w| f32::from_bits(w[0])).collect();
+                DepthField::from_parts(layout.shape, inverse)
+                    .ok_or(GpuError::Invalid("SSW depth: not a depth"))
+            })
+            .transpose()?;
+        let stages = with_depth.then(|| self.depth_stage_ns()).flatten();
+        let timing = GpuMotionTiming {
+            gpu_ns,
+            depth_ns: stages.map(|s| s.iter().sum()),
+            wall_ns: 0,
+        };
+        Ok((estimate, timing))
     }
 
     fn read_timestamps(&self) -> Option<u64> {
@@ -1536,6 +1681,7 @@ struct EstimateRecord {
     final_slot: u32,
     has_temporal: bool,
     hsaa_seed: Option<HsaaSeedRecord>,
+    with_depth: bool,
 }
 
 /// An uncollected streaming submission.
@@ -1543,6 +1689,7 @@ struct EstimateRecord {
 struct Pending {
     started: Instant,
     has_estimate: bool,
+    with_depth: bool,
 }
 
 /// Splits the readback (`vectors | blocks | row sums`) into one [`EyeRaw`]
@@ -1551,7 +1698,7 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
     let blocks = layout.blocks as usize;
     let eyes = layout.eyes as usize;
     let vec_words = blocks * eyes * 2;
-    let blk_words = blocks * eyes * 3;
+    let blk_words = blocks * eyes * BLOCK_WORDS;
     let h = layout.lh[0] as usize;
     let pixels = f64::from(layout.lw[0]) * f64::from(layout.lh[0]);
     (0..eyes)
@@ -1562,8 +1709,19 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
                     [words[at] as i32, words[at + 1] as i32]
                 })
                 .collect();
-            let block = |i: usize, k: usize| words[vec_words + (e * blocks + i) * 3 + k];
-            let confidence = (0..blocks).map(|i| block(i, 0) as u8).collect();
+            let block = |i: usize, k: usize| words[vec_words + (e * blocks + i) * BLOCK_WORDS + k];
+            let confidence = (0..blocks).map(|i| (block(i, 0) & 3) as u8).collect();
+            let value = |i, k| f32::from_bits(block(i, k));
+            let evidence = (0..blocks)
+                .map(|i| BlockEvidence {
+                    residual: value(i, 1),
+                    texture: value(i, 2),
+                    zero_cost: value(i, 3),
+                    without_axis: [value(i, 4), value(i, 5)],
+                    gradient: [value(i, 6), value(i, 7)],
+                    still_confidence: (block(i, 0) >> 2 & 3) as u8,
+                })
+                .collect();
             let residual: f64 = (0..blocks)
                 .map(|i| f64::from(f32::from_bits(block(i, 1))))
                 .sum();
@@ -1577,6 +1735,7 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
             EyeRaw {
                 vectors,
                 confidence,
+                evidence,
                 mean_residual: (residual / blocks as f64) as f32,
                 mean_texture: (texture / blocks as f64) as f32,
                 luma_delta: (mean(cur) - mean(warp)).abs(),
@@ -1585,7 +1744,7 @@ fn unpack_results(layout: &Layout, words: &[u32]) -> Vec<EyeRaw> {
         .collect()
 }
 
-fn words_as_bytes(words: &[u32]) -> &[u8] {
+pub(crate) fn words_as_bytes(words: &[u32]) -> &[u8] {
     // SAFETY: u32 has no padding; the slice is valid for its byte length.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
 }
@@ -1612,11 +1771,18 @@ pub(crate) unsafe fn memory_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
     }
 }
 
-fn compute_pipeline(
+pub(crate) fn compute_pipeline(
     gpu: &GpuDevice,
     spv: &[u8],
     layout: vk::PipelineLayout,
+    // Value of the specialization constant 0, if the shader has one.
+    constant: Option<u32>,
 ) -> Result<vk::Pipeline, GpuError> {
+    let data = constant.unwrap_or_default().to_ne_bytes();
+    let entries = [vk::SpecializationMapEntry::default().size(data.len())];
+    let specialization = vk::SpecializationInfo::default()
+        .map_entries(if constant.is_some() { &entries } else { &[] })
+        .data(&data);
     let words = ash::util::read_spv(&mut Cursor::new(spv))
         .map_err(|_| GpuError::Invalid("SSW estimator: bad SPIR-V"))?;
     let dev = &gpu.0.device;
@@ -1629,7 +1795,8 @@ fn compute_pipeline(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
-                    .name(c"main"),
+                    .name(c"main")
+                    .specialization_info(&specialization),
             )
             .layout(layout);
         let result = dev.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
@@ -1643,6 +1810,7 @@ impl Drop for GpuMotionEstimator {
         if self.pending.take().is_some() {
             let _ = self.wait_fence();
         }
+        self.depth = None;
         let dev = &self.gpu.0.device;
         // SAFETY: every submission was waited for, so nothing is pending;
         // destroying null handles is a no-op.
@@ -1717,14 +1885,14 @@ mod tests {
             EyeIntrinsics::symmetric(0.8, 64, 48),
         ];
         let m = Quat::IDENTITY.matrix();
-        let p = pack_params(&l, &config, &k, m, 1, [LINEAR_FOV; 2]);
+        let p = pack_params(&l, &config, &k, m, 1, [LINEAR_FOV; 2], [[0.0; 3]; 2]);
         assert_eq!(p.len(), PARAMS_WORDS);
         assert_eq!(&p[0..4], &l.lw);
         assert_eq!(p[8..12], [l.gw, l.gh, 8, 4]);
-        // eye[1].tan_lrud starts after the 28 header words and eye[0] (32).
-        assert_eq!(f32::from_bits(p[28 + 32 + 1]), 0.8);
+        // eye[1].tan_lrud starts after the 28 header words and eye[0] (36).
+        assert_eq!(f32::from_bits(p[28 + 36 + 1]), 0.8);
         // The warp closes each eye; off is a ratio of 1.
-        assert_eq!(f32::from_bits(p[28 + 28 + 2]), 1.0);
+        assert_eq!(f32::from_bits(p[28 + 32 + 2]), 1.0);
         // eye[0].cur_off.x is the current raw slot; raw.x the previous one.
         assert_eq!(p[28 + 16], l.raw[0][1]);
         assert_eq!(p[28 + 24], l.raw[0][0]);
@@ -1828,6 +1996,13 @@ mod gpu_tests {
                 q: [Quat::IDENTITY, q1],
             },
             Case {
+                name: "grainy wall with joints",
+                k,
+                previous: vec![wall(0.0, 1)],
+                current: vec![wall(1.5, 2)],
+                q: [Quat::IDENTITY; 2],
+            },
+            Case {
                 name: "cut",
                 k,
                 previous: vec![textured(96, 80, [0.0, 0.0], 3)],
@@ -1835,6 +2010,20 @@ mod gpu_tests {
                 q: [Quat::IDENTITY; 2],
             },
         ]
+    }
+
+    /// A bare wall with image grain and thin joints at `shift` px: what only
+    /// some blocks, and only along one axis, can measure.
+    fn wall(shift: f32, seed: u64) -> Plane {
+        let mut rng = snail_ssw::testscene::Rng::new(seed);
+        Plane::from_fn(96, 80, |x, y| {
+            let line = |at: usize, period: f32| {
+                (1.0 - ((at as f32 - shift).rem_euclid(period) - 2.0).abs()).max(0.0)
+            };
+            let joint = line(x, 37.0).max(line(y, 31.0));
+            (150.0 - 80.0 * joint + 2.0 * (rng.unit() + rng.unit() - 1.0)).round() as u8
+        })
+        .unwrap()
     }
 
     fn views(planes: &[Plane]) -> Vec<PlaneRef<'_>> {
@@ -1919,6 +2108,157 @@ mod gpu_tests {
             est.reset();
             assert!(est.estimate(None).unwrap().is_none());
         }
+    }
+
+    /// Two eyes `ipd` apart, off-center like the Quest's, before a wall at
+    /// 2.5 m with a panel at 0.8 m, seen from `head`. `warp` as the encoder does.
+    fn room(e: usize, head: [f32; 3], warp: Option<FoveationParams>) -> Plane {
+        let k = eye(e);
+        let paint = textured(1024, 1024, [0.0, 0.0], 7);
+        let x = head[0] + (e as f32 - 0.5) * 0.064;
+        let (w, h) = (k.width as f32, k.height as f32);
+        let shift = |v: f32, axis: usize| {
+            let Some(warp) = warp else { return v };
+            let center = warp.center(e == 1)[axis];
+            snail_core::unwarp_axis(v, center, warp.edge_ratio[axis])
+        };
+        Plane::from_fn(k.width, k.height, |px, py| {
+            let (u, v) = (
+                shift((px as f32 + 0.5) / w, 0),
+                shift((py as f32 + 0.5) / h, 1),
+            );
+            let ray = k.ray(u * w, v * h);
+            let on = |distance: f32| [x + ray[0] * distance, head[1] + ray[1] * distance];
+            let panel = on(0.8 + head[2]);
+            let (at, scale) = if (-0.3..0.2).contains(&panel[0]) && panel[1].abs() < 0.25 {
+                (panel, 110.0)
+            } else {
+                (on(2.5 + head[2]), 36.0)
+            };
+            paint
+                .view()
+                .sample(512.0 + at[0] * scale, 512.0 - at[1] * scale)
+                .round() as u8
+        })
+        .unwrap()
+    }
+
+    fn eye(e: usize) -> EyeIntrinsics {
+        let (out, inner) = (1.2, 0.9);
+        EyeIntrinsics {
+            tan_left: if e == 0 { -out } else { -inner },
+            tan_right: if e == 0 { inner } else { out },
+            tan_up: 1.0,
+            tan_down: -1.1,
+            width: 200,
+            height: 176,
+        }
+    }
+
+    fn with_depth(
+        gpu: &GpuDevice,
+        step: [f32; 3],
+        warp: Option<FoveationParams>,
+    ) -> (Estimate, DepthField, GpuMotionTiming) {
+        let mut est = GpuMotionEstimator::new(gpu, &[eye(0), eye(1)], config()).unwrap();
+        est.enable_depth(DepthConfig::default(), 0.064).unwrap();
+        est.set_foveation(warp);
+        for head in [[0.0; 3], step] {
+            let planes = [room(0, head, warp), room(1, head, warp)];
+            let pose = HeadPose {
+                orientation: Quat::IDENTITY,
+                position: Some(head),
+            };
+            est.push_planes(&views(&planes), pose).unwrap();
+        }
+        let (estimate, timing) = est.estimate(None).unwrap().unwrap();
+        (estimate, est.take_depth().unwrap(), timing)
+    }
+
+    #[test]
+    fn depth_matches_the_cpu_reference() {
+        let Some(gpu) = gpu() else { return };
+        let step = [0.02, -0.01, 0.015];
+        let (found, depth, timing) = with_depth(&gpu, step, None);
+        eprintln!("gpu {timing:?}");
+        let still = Quat::IDENTITY;
+        let before = [room(0, [0.0; 3], None), room(1, [0.0; 3], None)];
+        let now = [room(0, step, None), room(1, step, None)];
+        let moved = step.map(|v| -v);
+        let inputs = [0, 1].map(|e| snail_ssw::DepthInput {
+            current: now[e].view(),
+            previous: before[e].view(),
+            intrinsics: eye(e),
+            moved,
+        });
+        let shape = depth.shape();
+        let reference =
+            snail_ssw::estimate_depth(&inputs, 0.064, shape, 8, &DepthConfig::default());
+        let mut off: Vec<f32> = depth
+            .inverse()
+            .iter()
+            .zip(reference.inverse())
+            .map(|(a, b)| (a - b).abs())
+            .collect();
+        off.sort_by(f32::total_cmp);
+        let at = |q: usize| off[(off.len() - 1) * q / 100];
+        eprintln!("depth off by p50 {} p95 {} max {}", at(50), at(95), at(100));
+        assert!(at(50) < 0.004 && at(95) < 0.03, "{} {}", at(50), at(95));
+        // What the compensation of either depth leaves is the same.
+        let eyes = [0, 1].map(|e| {
+            let input = EyeInput {
+                previous: before[e].view(),
+                current: now[e].view(),
+                intrinsics: eye(e),
+            };
+            snail_ssw::CompensatedEye {
+                previous: snail_ssw::compensate_head(&input, still, still, moved, &reference, e, 8),
+                current: now[e].view(),
+            }
+        });
+        let cpu = snail_ssw::estimate_compensated(&eyes, &config(), None).unwrap();
+        let near = found.field.vectors().iter().zip(cpu.field.vectors());
+        let near = near.filter(|(a, b)| a[0].abs_diff(b[0]) <= 1 && a[1].abs_diff(b[1]) <= 1);
+        let same = near.count() as f32 / shape.blocks() as f32;
+        eprintln!("vectors within half a pixel {same}");
+        assert!(same > 0.97, "{same}");
+    }
+
+    #[test]
+    fn depth_survives_foveated_frames() {
+        let Some(gpu) = gpu() else { return };
+        let warp = FoveationParams {
+            center_left: [0.57, 0.48],
+            center_right: [0.43, 0.48],
+            edge_ratio: [0.5, 0.6],
+        };
+        let (_, depth, _) = with_depth(&gpu, [0.02, -0.01, 0.0], Some(warp));
+        let shape = depth.shape();
+        let known = depth.inverse().iter().filter(|w| {
+            let (wall, panel) = ((**w - 0.4).abs(), (**w - 1.25).abs());
+            wall < 0.06 || panel < 0.12
+        });
+        let share = known.count() as f32 / shape.blocks() as f32;
+        eprintln!("blocks on the wall or the panel {share}");
+        assert!(share > 0.9, "{share}");
+    }
+
+    #[test]
+    fn without_a_position_there_is_no_depth() {
+        let Some(gpu) = gpu() else { return };
+        let planes = [room(0, [0.0; 3], None), room(1, [0.0; 3], None)];
+        let run = |depth: bool| {
+            let mut est = GpuMotionEstimator::new(&gpu, &[eye(0), eye(1)], config()).unwrap();
+            if depth {
+                est.enable_depth(DepthConfig::default(), 0.064).unwrap();
+            }
+            est.push_planes(&views(&planes), Quat::IDENTITY).unwrap();
+            est.push_planes(&views(&planes), Quat::IDENTITY).unwrap();
+            let (estimate, timing) = est.estimate(None).unwrap().unwrap();
+            assert!(est.take_depth().is_none() && timing.depth_ns.is_none());
+            estimate
+        };
+        assert_eq!(run(true).field, run(false).field);
     }
 
     /// 1 824 × 2 048 per eye: the field only fits on the wire with 32-px blocks.

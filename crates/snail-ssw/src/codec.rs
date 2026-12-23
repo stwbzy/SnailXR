@@ -241,25 +241,74 @@ pub struct FittedField {
     pub coarsened: u8,
 }
 
+/// Largest budget [`field_budget_kbps`] gives, kbps.
+pub const MAX_BUDGET_KBPS: u32 = 10_000;
+
+/// Field budget for a video stream of `video_bps`: at least `floor_kbps`
+/// (setting 16) and up to an eighth of the video. A fixed budget starves the
+/// field exactly when the whole view moves.
+pub fn field_budget_kbps(floor_kbps: u32, video_bps: u32) -> u32 {
+    floor_kbps.max((video_bps / 8_000).min(MAX_BUDGET_KBPS))
+}
+
 /// RFC-0007 budget rule: `encoding = 1`; if the payload exceeds `budget`
-/// bytes (or [`MAX_FIELD_PAYLOAD`]), halve the grid up to 32-px blocks;
-/// if it still does not fit, `None` (send no field for this frame).
+/// bytes (or [`MAX_FIELD_PAYLOAD`]), halve the grid up to 32-px blocks. If it
+/// still does not fit, give up precision a little at a time: a field that is
+/// off by a pixel is far better than none, which switches SSW off just when
+/// the view moves most. `None` only for budgets no field fits (tens of bytes).
 pub fn fit_to_budget(field: &MotionField, budget: usize) -> Option<FittedField> {
     let budget = budget.min(MAX_FIELD_PAYLOAD);
+    let fits = |field: MotionField, coarsened| {
+        let payload = encode_payload(&field, Encoding::DeltaZeroRun);
+        if payload.is_empty() || payload.len() > budget {
+            return Err(field);
+        }
+        Ok(FittedField {
+            field,
+            payload,
+            coarsened,
+        })
+    };
     let mut current = field.clone();
     let mut coarsened = 0;
     loop {
-        let payload = encode_payload(&current, Encoding::DeltaZeroRun);
-        if !payload.is_empty() && payload.len() <= budget {
-            return Some(FittedField {
-                field: current,
-                payload,
-                coarsened,
-            });
+        match fits(current, coarsened) {
+            Ok(fitted) => return Some(fitted),
+            Err(field) => current = field,
         }
-        current = current.coarsen()?;
+        let Some(coarser) = current.coarsen() else {
+            break;
+        };
+        current = coarser;
         coarsened += 1;
     }
+    (0..8).find_map(|step| fits(simplified(&current, 1 << step), coarsened).ok())
+}
+
+/// `field` with every vector held along its row while it stays within
+/// `tolerance` wire units of the last one sent: runs that compress to nothing.
+/// Large tolerances also flatten the confidence.
+fn simplified(field: &MotionField, tolerance: u8) -> MotionField {
+    let shape = field.shape();
+    let gw = usize::from(shape.grid_w());
+    let mut vectors = field.vectors().to_vec();
+    let mut confidence = field.confidence().to_vec();
+    for (row, conf) in vectors.chunks_mut(gw).zip(confidence.chunks_mut(gw)) {
+        let mut held = [0i8; 2];
+        for (v, c) in row.iter_mut().zip(conf.iter_mut()) {
+            // Without confidence the vector is not used: any value will do.
+            let near = v.iter().zip(held).all(|(a, b)| a.abs_diff(b) <= tolerance);
+            if *c == 0 || near {
+                *v = held;
+            } else {
+                held = *v;
+            }
+            if tolerance >= 8 {
+                *c = (*c).min(1);
+            }
+        }
+    }
+    MotionField::from_parts(shape, vectors, confidence).expect("same shape")
 }
 
 #[cfg(test)]
@@ -417,6 +466,48 @@ mod tests {
         // 2 000 kbps at 36 Hz real frames ≈ 6.9 KB per field.
         assert_eq!(budget_bytes_per_field(2_000, 27_777_778), 6_944);
         assert_eq!(budget_bytes_per_field(0, 27_777_778), 0);
+    }
+
+    #[test]
+    fn the_budget_grows_with_the_video_from_a_floor() {
+        assert_eq!(field_budget_kbps(2_000, 0), 2_000);
+        assert_eq!(field_budget_kbps(2_000, 10_000_000), 2_000);
+        assert_eq!(field_budget_kbps(2_000, 64_000_000), 8_000);
+        assert_eq!(field_budget_kbps(2_000, 240_000_000), MAX_BUDGET_KBPS);
+    }
+
+    /// Walking with the stick: every block moves and nothing repeats. The
+    /// field used to be dropped here, which switched SSW off.
+    #[test]
+    fn a_busy_field_loses_precision_instead_of_being_dropped() {
+        let shape = FieldShape::new(2, 80, 90, 16, 2).unwrap();
+        let mut rng = XorShift(9);
+        let mut field = MotionField::zeroed(shape);
+        for eye in 0..2 {
+            for by in 0..90 {
+                for bx in 0..80 {
+                    let v = [bx, by].map(|b| b as i8 - 40 + (rng.next() % 3) as i8);
+                    field.set(eye, bx, by, v, 1 + (rng.next() % 3) as u8);
+                }
+            }
+        }
+        let error = |budget: usize| {
+            let fitted = fit_to_budget(&field, budget).unwrap();
+            assert!(fitted.payload.len() <= budget);
+            assert_eq!(fitted.field.shape().block_px(), 32);
+            let (coarse, sent) = (field.coarsen().unwrap(), fitted.field);
+            coarse
+                .vectors()
+                .iter()
+                .zip(sent.vectors())
+                .flat_map(|(a, b)| [a[0].abs_diff(b[0]), a[1].abs_diff(b[1])])
+                .max()
+                .unwrap()
+        };
+        assert_eq!(error(16_000), 0);
+        // The default floor at half rate, then the smallest setting at 72 Hz.
+        assert!(error(6_944) <= 4, "two pixels at most");
+        assert!(error(434) <= 64);
     }
 
     #[test]

@@ -2,25 +2,32 @@
 
 pub mod codec;
 pub mod decision;
+pub mod depth;
 pub mod estimate;
 pub mod field;
 pub mod geometry;
 pub mod pacing;
 pub mod plane;
+pub mod settle;
 pub mod testscene;
 pub mod warp;
 
 pub use codec::{
-    budget_bytes_per_field, decode_payload, encode_payload, fit_to_budget, CodecError, Encoding,
-    FittedField, MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
+    budget_bytes_per_field, decode_payload, encode_payload, field_budget_kbps, fit_to_budget,
+    CodecError, Encoding, FittedField, MAX_BUDGET_KBPS, MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS,
+    MOTION_CHUNK_BYTES,
 };
 pub use decision::{
     decide, extrapolation_ratio, Decision, FieldInfo, PresentedFrame, RefreshContext, SkipBucket,
     SkipReason, SswCounters, DEAD_FRAME_NS, EXTRAPOLATION_HEADROOM, STALE_FRAME_NS,
 };
+pub use depth::{
+    attach_to_head, compensate_head, estimate_depth, eye_translation, reproject, DepthConfig,
+    DepthField, DepthInput,
+};
 pub use estimate::{
-    estimate, finish, parallel_update, temporal_qpel, Estimate, EstimateError, EstimatorConfig,
-    EyeInput, EyeRaw, Scan, UPDATES,
+    calm_penalty, estimate, estimate_compensated, finish, parallel_update, temporal_qpel,
+    CompensatedEye, Estimate, EstimateError, EstimatorConfig, EyeInput, EyeRaw, Scan, UPDATES,
 };
 pub use field::{
     FieldError, FieldShape, MotionField, MAX_CONFIDENCE, MAX_GRID_DIM, MAX_MOTION_FIELD_DECODED,
@@ -28,6 +35,8 @@ pub use field::{
 pub use geometry::{prewarp_rotation, EyeIntrinsics, Quat};
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};
+pub use settle::{settle, BlockEvidence, SettleConfig};
 pub use warp::{
-    anchor_mask, build_mesh, mesh_warp, MeshVertex, ANCHOR_CONFIDENCE, SHARP_CONFIDENCE,
+    anchor_mask, build_mesh, draw_mesh, mesh_warp, EyeMesh, HeadMotion, MeshVertex,
+    ANCHOR_CONFIDENCE, SHARP_CONFIDENCE,
 };
