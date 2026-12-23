@@ -1,7 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **V1 programada e instalada; de V2 está la
-referencia en CPU (rama `feat/ssw-v2`); de V0 faltan las grabaciones.** Resultados al final.
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); de V2 está la
+referencia en CPU, comprobada con grabaciones de VRChat (rama `feat/ssw-v2`).** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -160,9 +160,39 @@ Lo que se aprendió:
 - En `room-hand` el p95 es 0,12 px: lo que queda son paredes arrastradas por las esquinas que
   comparten con la mano. Es V3.
 
-Falta en V2: comprobar con una grabación de VRChat que los ojos y el IPD son los que suponemos,
-versión de GPU (la agregación semiglobal es secuencial y hay que cambiarla), campo v2 en el
-protocolo (los bytes de la profundidad no están contados) y malla en el visor.
+### Con grabaciones reales de VRChat (2026-12-22)
+
+Tres tomas (menú con la cabeza de lado a lado, giro de 150° y stick), 10 trozos de 32 frames,
+`--cadence half`. dB de SSW sobre ATW, media / p5:
+
+| Trozo | V1 | V2 como arriba | V2 final |
+|---|---|---|---|
+| menú 100 | +0,92 / +0,32 | +1,27 / +0,41 | +1,22 / +0,42 |
+| menú 400 | +0,62 / +0,10 | +0,96 / +0,70 | +0,96 / +0,71 |
+| menú 600 | +2,64 / +1,72 | +3,40 / +1,92 | +3,43 / +1,93 |
+| giro 60 | +2,24 / +0,20 | +2,49 / +0,19 | +2,47 / +0,19 |
+| giro 220 | +1,35 / −0,46 | +1,14 / −0,44 | +1,15 / −0,60 |
+| giro 380 | +1,97 / +0,50 | +2,54 / +0,60 | +2,44 / +0,62 |
+| stick 60 | +1,27 / −0,25 | +1,63 / −0,38 | +1,60 / −0,38 |
+| stick 170 | +1,07 / −0,35 | +0,87 / −1,68 | +1,48 / +0,13 |
+| stick 300 | +0,48 / −0,74 | +0,60 / −0,49 | +0,72 / −0,41 |
+| stick 420 | −0,22 / −0,80 | +0,02 / −0,20 | +0,03 / −0,25 |
+| **media** | **+1,23** | **+1,49** | **+1,55** |
+
+- **Ojos e IPD: confirmados.** La profundidad sacada solo de los dos ojos y la sacada solo del
+  movimiento de la cabeza tienen la misma escala (moda de la razón: 1,02, 1,00, 1,00 y 0,98).
+- **El cuerpo del jugador va con la cabeza.** Darle la paralaje de una pared hacía temblar brazos y
+  ropa cuando la cabeza cambiaba de velocidad (stick 170). `attach_to_head`: si el movimiento propio
+  de un bloque solo deshace la paralaje, no lleva paralaje. El campo v2 necesita **un bit más por
+  bloque**. Coste en las escenas sintéticas: `room-sway` 0,10 → 0,12 px, `room-neck-yaw` 0,06 → 0,07.
+- En giro 220 la nota baja por la ropa blanca pegada al borde inferior. En los dos frames mirados a
+  ojo, el otro avatar y la habitación tienen menos error que con V1.
+- El juego no va a ritmo fijo: entre frames hay de 14 a 55 ms. Cuando la cámara del stick frena de
+  golpe, extrapolar se pasa. Eso es V5, y stick 300 y 420 son las tomas para medirlo.
+- Arreglado: con el campo reducido a 32 px, la malla leía la profundidad con la rejilla de 16.
+
+Falta en V2: versión de GPU (la agregación semiglobal es secuencial y hay que cambiarla), campo v2
+en el protocolo (los bytes de la profundidad y del bit nuevo no están contados) y malla en el visor.
 
 ## Descartado
 

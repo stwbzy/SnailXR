@@ -22,8 +22,8 @@ pub use decision::{
     SkipReason, SswCounters, DEAD_FRAME_NS, EXTRAPOLATION_HEADROOM, STALE_FRAME_NS,
 };
 pub use depth::{
-    compensate_head, estimate_depth, eye_translation, reproject, DepthConfig, DepthField,
-    DepthInput,
+    attach_to_head, compensate_head, estimate_depth, eye_translation, reproject, DepthConfig,
+    DepthField, DepthInput,
 };
 pub use estimate::{
     calm_penalty, estimate, estimate_compensated, finish, parallel_update, temporal_qpel,

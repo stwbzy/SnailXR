@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    budget_bytes_per_field, compensate_head, decode_payload, draw_mesh, estimate,
+    attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, draw_mesh, estimate,
     estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
     prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
     EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion, MotionField, Plane, PlaneRef,
@@ -255,6 +255,9 @@ struct Field {
     /// Pair it describes.
     previous: usize,
     current: usize,
+    /// As estimated: the candidates for the next pair.
+    estimated: MotionField,
+    /// As sent.
     estimate: Estimate,
     estimate_ms: f64,
     /// As the headset receives it.
@@ -538,10 +541,10 @@ fn estimate_pair(
     let temporal = last
         .as_ref()
         .filter(|f| config.temporal && f.current == previous && !f.estimate.scene_cut)
-        .map(|f| &f.estimate.field);
+        .map(|f| &f.estimated);
     let start = Instant::now();
     let (from, to) = (&frames[previous], &frames[current]);
-    let depth = match (config.depth, sequence.ipd_m(), inputs.as_slice()) {
+    let mut depth = match (config.depth, sequence.ipd_m(), inputs.as_slice()) {
         (Some(depth), Some(ipd), [left, right]) => Some(solve_depth(
             [*left, *right],
             from,
@@ -553,7 +556,7 @@ fn estimate_pair(
         _ => None,
     };
     let depth_ms = start.elapsed().as_secs_f64() * 1e3;
-    let result = match &depth {
+    let mut result = match &depth {
         None => estimate(
             &inputs,
             from.orientation,
@@ -587,9 +590,23 @@ fn estimate_pair(
         }
     }
     .map_err(|e| LabError::Usage(format!("estimator: {e:?}")))?;
+    let estimated = result.field.clone();
+    if let (Some(depth), Some(ipd), [left, right]) = (&mut depth, sequence.ipd_m(), &inputs[..]) {
+        attach_to_head(
+            &mut result.field,
+            depth,
+            &[left, right].map(|e| {
+                let scale = usize::from(estimator.plane_scale);
+                let (w, h) = (e.current.width() * scale, e.current.height() * scale);
+                e.intrinsics.scaled_to(w, h)
+            }),
+            &[0, 1].map(|eye| moved(to, from, eye, ipd)),
+        );
+    }
     Ok(Some(Field {
         previous,
         current,
+        estimated,
         estimate: result,
         estimate_ms: start.elapsed().as_secs_f64() * 1e3,
         depth,

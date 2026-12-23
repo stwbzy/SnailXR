@@ -15,7 +15,7 @@
 //! Uses only the images the game hands over (ADR-0011).
 
 use crate::estimate::EyeInput;
-use crate::field::FieldShape;
+use crate::field::{FieldShape, MotionField};
 use crate::geometry::{EyeIntrinsics, Quat};
 use crate::plane::{Plane, PlaneRef};
 
@@ -50,6 +50,10 @@ pub struct DepthConfig {
     /// eyes agree on explains it this much worse than its best depth: then
     /// the game moved the camera, not the head.
     pub motion_mismatch: f32,
+    /// Most that the previous frame can hold against a depth, over what not
+    /// moving at all costs. The player's own body goes with the head, and
+    /// without this it would look infinitely far.
+    pub attached_cost: f32,
 }
 
 impl Default for DepthConfig {
@@ -67,6 +71,7 @@ impl Default for DepthConfig {
             plane_reach: 4,
             plane_tolerance: 0.04,
             motion_mismatch: 2.0,
+            attached_cost: 1.0,
         }
     }
 }
@@ -91,6 +96,9 @@ pub struct DepthInput<'a> {
 pub struct DepthField {
     shape: FieldShape,
     inverse: Vec<f32>,
+    /// Blocks that go with the head instead of staying in the world
+    /// ([`attach_to_head`]).
+    attached: Vec<bool>,
 }
 
 impl DepthField {
@@ -98,7 +106,15 @@ impl DepthField {
     /// if the count is wrong or a value is negative or not finite.
     pub fn from_parts(shape: FieldShape, inverse: Vec<f32>) -> Option<Self> {
         (inverse.len() == shape.blocks() && inverse.iter().all(|w| w.is_finite() && *w >= 0.0))
-            .then_some(Self { shape, inverse })
+            .then(|| Self::in_the_world(shape, inverse))
+    }
+
+    fn in_the_world(shape: FieldShape, inverse: Vec<f32>) -> Self {
+        Self {
+            attached: vec![false; inverse.len()],
+            shape,
+            inverse,
+        }
     }
 
     /// Grid of the field.
@@ -111,6 +127,11 @@ impl DepthField {
         &self.inverse
     }
 
+    /// Blocks that go with the head: no parallax moves them.
+    pub fn attached(&self) -> &[bool] {
+        &self.attached
+    }
+
     /// The field with values rounded to `bits` bits over `0..=max`, what a
     /// headset would receive.
     #[must_use]
@@ -120,16 +141,34 @@ impl DepthField {
         Self {
             shape: self.shape,
             inverse: self.inverse.iter().map(round).collect(),
+            attached: self.attached.clone(),
         }
     }
 
     /// Inverse depth at block corner `(cx, cy)`: the mean of the blocks around.
     pub fn corner(&self, eye: usize, cx: usize, cy: usize) -> f32 {
+        self.mean_around(eye, cx, cy, |i| self.inverse[i])
+    }
+
+    /// Inverse depth that gives the parallax of corner `(cx, cy)`: what goes
+    /// with the head counts as infinitely far.
+    pub fn parallax_corner(&self, eye: usize, cx: usize, cy: usize) -> f32 {
+        let value = |i: usize| {
+            if self.attached[i] {
+                0.0
+            } else {
+                self.inverse[i]
+            }
+        };
+        self.mean_around(eye, cx, cy, value)
+    }
+
+    fn mean_around(&self, eye: usize, cx: usize, cy: usize, value: impl Fn(usize) -> f32) -> f32 {
         let (gw, gh) = grid(self.shape);
         let (mut sum, mut n) = (0.0, 0.0);
         for by in cy.saturating_sub(1)..(cy + 1).min(gh) {
             for bx in cx.saturating_sub(1)..(cx + 1).min(gw) {
-                sum += self.inverse[self.shape.index(eye, bx, by)];
+                sum += value(self.shape.index(eye, bx, by));
                 n += 1.0;
             }
         }
@@ -224,6 +263,56 @@ pub fn compensate_head(
     (out, valid)
 }
 
+/// Tells what goes with the head (the player's own body, a HUD) from what stays
+/// in the world. `field` is what the parallax of `depth` leaves unexplained
+/// ([`crate::estimate_compensated`]). A block whose own motion only undoes
+/// that parallax never moved in view: it is marked, and its vector becomes its
+/// whole motion. Otherwise it would tremble whenever the head changes speed,
+/// because the parallax follows the real pose and the vector is extrapolated.
+///
+/// `intrinsics` are at the encoded resolution and `moved` is as in [`DepthInput`].
+///
+/// # Panics
+///
+/// If the two grids differ.
+pub fn attach_to_head(
+    field: &mut MotionField,
+    depth: &mut DepthField,
+    intrinsics: &[EyeIntrinsics; 2],
+    moved: &[[f32; 3]; 2],
+) {
+    let shape = field.shape();
+    assert_eq!(shape, depth.shape());
+    let (gw, gh) = grid(shape);
+    let block = f32::from(shape.block_px());
+    let quant = f32::from(shape.quant());
+    for eye in 0..2 {
+        let k = intrinsics[eye];
+        for i in 0..gw * gh {
+            let (bx, by) = (i % gw, i / gw);
+            let index = shape.index(eye, bx, by);
+            let confidence = field.confidence()[index];
+            let at = [bx, by].map(|b| (b as f32 + 0.5) * block);
+            let Some(before) = reproject(&k, &k, at, depth.inverse[index], moved[eye]) else {
+                continue;
+            };
+            let own = field.effective_px(eye, bx, by);
+            let whole = [own[0] + at[0] - before[0], own[1] + at[1] - before[1]];
+            let length = |v: [f32; 2]| v[0].hypot(v[1]);
+            if confidence > 0 && length(own) > ATTACHED_FROM_PX && length(whole) < 0.5 * length(own)
+            {
+                depth.attached[index] = true;
+                let vector = whole.map(|v| (v * quant).round().clamp(-127.0, 127.0) as i8);
+                field.set(eye, bx, by, vector, confidence);
+            }
+        }
+    }
+}
+
+/// Own motion, in encoded pixels, below which [`attach_to_head`] does not
+/// bother: the vectors are quantized to half a pixel.
+const ATTACHED_FROM_PX: f32 = 0.9;
+
 /// Depth of both eyes. `shape` is the grid of the motion field, `ipd_m` the
 /// distance between the eyes and `block` the side of a block in input pixels.
 /// The two eyes must look the same way (parallel
@@ -254,7 +343,7 @@ pub fn estimate_depth(
         inverse.extend(right.join().expect("depth of the right eye"));
         inverse
     });
-    DepthField { shape, inverse }
+    DepthField::in_the_world(shape, inverse)
 }
 
 /// Everything about the eye being solved.
@@ -385,10 +474,15 @@ impl<'a> View<'a> {
     fn solve(&self) -> Vec<f32> {
         let levels = self.config.levels;
         let stereo = self.volume(STEREO, self.config.window);
-        let motion = self.volume(MOTION, self.config.window / 2);
+        let mut motion = self.volume(MOTION, self.config.window / 2);
         let mut weights = self.config.weights;
         if !self.head_explains_motion(&stereo, &motion) {
             weights[MOTION] = 0.0;
+        }
+        // Level 0 is infinitely far: no parallax.
+        for block in motion.chunks_mut(levels) {
+            let most = block[0] + self.config.attached_cost;
+            block.iter_mut().for_each(|c| *c = c.min(most));
         }
         let cost: Vec<f32> = stereo
             .iter()
@@ -467,16 +561,15 @@ impl<'a> View<'a> {
             if trust[i] < 0.5 {
                 continue;
             }
-            let cost = |w: f32| {
-                let part = |r: usize, pad| match weights[r] {
-                    0.0 => 0.0,
-                    weight => {
-                        let cap = self.config.cost_cap;
-                        weight * self.difference(i, r, w, pad).unwrap_or(cap)
-                    }
-                };
-                part(STEREO, self.config.window) + part(MOTION, self.config.window / 2)
+            let cap = self.config.cost_cap;
+            let part = |r: usize, w: f32, pad, cap: f32| match weights[r] {
+                0.0 => 0.0,
+                weight => weight * self.difference(i, r, w, pad).unwrap_or(cap).min(cap),
             };
+            let pad = self.config.window;
+            let still = self.difference(i, MOTION, 0.0, pad / 2).unwrap_or(cap);
+            let most = (still + self.config.attached_cost).min(cap);
+            let cost = |w: f32| part(STEREO, w, pad, cap) + part(MOTION, w, pad / 2, most);
             let mut step = 0.02 * w.max(0.2);
             let mut here = cost(*w);
             for _ in 0..self.config.refine_steps {
@@ -707,6 +800,34 @@ mod tests {
             (t[0] + 0.03).abs() < 1e-5 && (t[2] + 0.03).abs() < 1e-5,
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn a_body_that_goes_with_the_head_gets_no_parallax() {
+        let shape = FieldShape::covering(2, 256, 256, 16, 2).unwrap();
+        let k = [0, 1].map(|e| eye(e, 256, 256));
+        // The head moved 2 cm to the right since the previous frame.
+        let moved = [[-0.02, 0.0, 0.0]; 2];
+        let mut depth = DepthField::from_parts(shape, vec![2.0; shape.blocks()]).unwrap();
+        let at = [136.0, 136.0];
+        let before = reproject(&k[0], &k[0], at, 2.0, moved[0]).unwrap();
+        // The left half undoes the parallax, the right half is a still world.
+        let undo = [0, 1].map(|i| ((before[i] - at[i]) * 2.0).round() as i8);
+        assert!(undo[0].abs() > 4);
+        let mut field = MotionField::zeroed(shape);
+        for (eye, i) in (0..2).flat_map(|eye| (0..256).map(move |i| (eye, i))) {
+            let vector = if i % 16 < 8 { undo } else { [0, 0] };
+            field.set(eye, i % 16, i / 16, vector, 3);
+        }
+        attach_to_head(&mut field, &mut depth, &k, &moved);
+        for (i, attached) in depth.attached().iter().enumerate() {
+            assert_eq!(*attached, i % 16 < 8, "block {i}");
+        }
+        assert!(field.vectors().iter().flatten().all(|v| v.abs() <= 1));
+        assert_eq!(depth.parallax_corner(0, 4, 4), 0.0);
+        assert_eq!(depth.parallax_corner(0, 12, 4), 2.0);
+        // It is still near: it stays in front of the world.
+        assert_eq!(depth.corner(0, 4, 4), 2.0);
     }
 
     #[test]

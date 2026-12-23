@@ -199,9 +199,15 @@ impl EyeMesh {
             .collect();
         if let Some(head) = head {
             let k = head.intrinsics.scaled_to(width, height);
+            // The field may have been coarsened to fit the budget.
+            let finer = usize::from(shape.block_px() / head.depth.shape().block_px());
             for (i, (m, s)) in moving.iter_mut().zip(&mut still).enumerate() {
-                let inverse = head.depth.corner(eye, i % (grid_w + 1), i / (grid_w + 1));
-                let to = reproject(&k, &k, m.src, inverse, head.translation).unwrap_or(m.src);
+                let fine = head.depth.shape();
+                let cx = (i % (grid_w + 1) * finer).min(usize::from(fine.grid_w()));
+                let cy = (i / (grid_w + 1) * finer).min(usize::from(fine.grid_h()));
+                let inverse = head.depth.corner(eye, cx, cy);
+                let parallax = head.depth.parallax_corner(eye, cx, cy);
+                let to = reproject(&k, &k, m.src, parallax, head.translation).unwrap_or(m.src);
                 m.dst = [m.dst[0] + to[0] - m.src[0], m.dst[1] + to[1] - m.src[1]];
                 s.dst = to;
                 (m.depth, s.depth) = (inverse, inverse);
@@ -350,6 +356,32 @@ mod tests {
         }
         // Uncovered left/top strip keeps the original pixels.
         assert_eq!(out.view().at(0, 20), frame.view().at(0, 20));
+    }
+
+    #[test]
+    fn a_coarsened_field_keeps_the_depth_in_its_place() {
+        let fine = FieldShape::covering(1, 128, 96, 16, 2).unwrap();
+        let mut inverse = vec![0.5; fine.blocks()];
+        inverse[fine.index(0, 6, 4)] = 3.0;
+        let depth = DepthField::from_parts(fine, inverse).unwrap();
+        let head = HeadMotion {
+            depth: &depth,
+            intrinsics: EyeIntrinsics {
+                tan_left: -1.0,
+                tan_right: 1.0,
+                tan_up: 0.75,
+                tan_down: -0.75,
+                width: 128,
+                height: 96,
+            },
+            translation: [0.02, 0.0, 0.0],
+        };
+        let mesh = |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head));
+        let field = uniform(fine, [0, 0]);
+        let (own, coarse) = (mesh(&field), mesh(&field.coarsen().unwrap()));
+        for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {
+            assert_eq!(coarse.quad(bx, by)[0], own.quad(2 * bx, 2 * by)[0]);
+        }
     }
 
     #[test]
