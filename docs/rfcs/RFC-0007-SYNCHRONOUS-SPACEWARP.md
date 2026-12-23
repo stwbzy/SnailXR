@@ -73,7 +73,7 @@ el resto del protocolo:
 | 26 | 1 | `grid_h u8` | `1..=160` |
 | 27 | 1 | `block_px u8` | `8`, `16` o `32` |
 | 28 | 1 | `quant u8` | subdivisiones por píxel: `1`, `2` o `4` |
-| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DISPARITY` (reservado, debe ser 0) |
+| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DEPTH` (desde v0.27, §2.3; antes debe ser 0) |
 | 30 | 1 | `encoding u8` | `0` crudo, `1` delta + zero-run v1 |
 | 31 | 1 | `chunk_index u8` | `< chunk_count` |
 | 32 | 1 | `chunk_count u8` | `1..=48` |
@@ -135,6 +135,33 @@ Tamaño fijo de **48 bytes**:
 `synth_frames`, `real_frames`, `skip_no_field`, `skip_scene_cut`, `skip_revision`,
 `skip_ratio`, `skip_prev_mismatch`, `late_field`, `chunks_rejected`,
 `warp_gpu_us_p50`, `warp_gpu_us_p95`, `field_lead_us_p50` (`i32`, puede ser negativo).
+
+### 2.3 Profundidad (v0.27, `SSW_DEPTH_V1 = 1 << 30`)
+
+Con `HAS_DEPTH`, el PC recoloca el frame anterior con el giro **y** la traslación de la
+cabeza, y los vectores solo llevan lo que esa paralaje no explica. El visor suma en cada
+refresco la paralaje de su **pose real**: lo que en N se ve en la dirección `d`, a
+profundidad inversa `w`, pasa a verse en `d − t·w`. No se multiplica por `r`.
+
+`t` es lo que avanzó el ojo **desde el primer refresco que mostró N**, en los ejes de N, y no
+desde la pose con la que se dibujó: los frames reales se enseñan con el error de predicción que
+tuvieran, y si los sintéticos lo corrigieran la imagen temblaría entre unos y otros.
+
+Detrás de la sección de confianza, en el mismo payload:
+
+1. Un byte por bloque de **32 px** (`ceil(grid / (32 / block_px))` por lado, ojo izquierdo
+   primero, por filas): nivel `0..=127`, con `w = 4 · nivel / 127` en 1/m. Va siempre como
+   diferencia (wrap en `u8`) con su predicción a partir de los niveles `a` (izquierda),
+   `b` (arriba) y `c` (arriba a la izquierda): `min(a,b)` si `c ≥ max(a,b)`, `max(a,b)` si
+   `c ≤ min(a,b)`, y si no `a + b − c`. En la primera fila, `a`; en la primera columna, `b`;
+   el primero, 0.
+2. `ceil(B / 8)` bytes, un bit por bloque de vector empezando por los bajos: el bloque **va
+   con la cabeza** (cuerpo del jugador, HUD), no lleva paralaje y su vector es su movimiento
+   entero.
+
+El zero-run cubre todo junto. Se rechaza un nivel > 127 o un relleno distinto de 0. El límite
+de 65 536 bytes se aplica solo a la sección de movimiento. La profundidad cuenta en el
+presupuesto y nunca se quita para que quepa: sin ella los vectores no significan lo mismo.
 
 ## 3. Ajustes (registro de RFC-0006, IDs nuevos estables)
 

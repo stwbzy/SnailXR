@@ -4,7 +4,11 @@
 // adjacent confident blocks, exactly like snail_ssw::warp (build_mesh and
 // mesh_warp). Blocks that surely do not move ("anchors": text, menus) are
 // drawn in place and only the moving side deforms. The depth key puts what
-// moves more in front (−|mv| heuristic until PR-10).
+// moves more in front (−|mv| heuristic).
+//
+// Fields with depth (RFC-0007 §2.3): every corner, anchors included, also moves
+// by the parallax of the head since the frame on screen appeared, whole and not
+// scaled by `ratio`, and depth decides what is in front (snail_ssw::EyeMesh).
 
 layout(push_constant) uniform Push {
     vec4 src_rect;   // u0, v0, u_size, v_size of this eye inside the image
@@ -18,10 +22,13 @@ layout(push_constant) uniform Push {
     // Foveated encoding (snail_core::foveation): centre and edge ratios of
     // this eye. Ratios of 1 leave it linear.
     layout(offset = 64) vec4 fov;
+    vec4 tan_lrud;   // tangents of this eye: left, right, up, down
+    vec4 head;       // eye movement in metres (view axes), and 1/m per depth
+                     // level: 0 for a field without depth
 } pc;
 
 // One word per block: dx i8 | dy i8 << 8 | confidence << 16 | anchor << 18
-// (snail_ssw::anchor_mask).
+// (snail_ssw::anchor_mask) | depth level << 19 | goes with the head << 26.
 layout(std430, set = 0, binding = 1) readonly buffer Field {
     uint blocks[];
 };
@@ -98,6 +105,40 @@ vec2 corner_motion(uvec2 corner) {
     return mv * clamp(0.5 + dot(mv, toward) / len, 0.0, 1.0);
 }
 
+// Inverse depth at a corner, the mean of the blocks around
+// (snail_ssw::DepthField::corner), and the one its parallax takes: what goes
+// with the head counts as infinitely far.
+vec2 corner_depth(uvec2 corner) {
+    vec2 sum = vec2(0.0);
+    float n = 0.0;
+    for (int dy = -1; dy <= 0; ++dy) {
+        for (int dx = -1; dx <= 0; ++dx) {
+            int bx = int(corner.x) + dx;
+            int by = int(corner.y) + dy;
+            if (bx < 0 || by < 0 || bx >= int(pc.grid_w) || by >= int(pc.grid_h)) {
+                continue;
+            }
+            uint word = blocks[pc.eye_offset + uint(by) * pc.grid_w + uint(bx)];
+            float level = float((word >> 19) & 127u);
+            sum += vec2(level, (word & 0x4000000u) != 0u ? 0.0 : level);
+            n += 1.0;
+        }
+    }
+    return sum / n * pc.head.w;
+}
+
+// Linear eye UV where a point at `uv`, `inverse` deep, is seen after the eye
+// moved (snail_ssw::reproject).
+vec2 reproject(vec2 uv, float inverse) {
+    vec2 top_left = pc.tan_lrud.xz;
+    vec2 span = pc.tan_lrud.yw - top_left;
+    vec3 ray = vec3(top_left + uv * span, -1.0) - pc.head.xyz * inverse;
+    if (ray.z > -1e-6) {
+        return uv;
+    }
+    return (ray.xy / -ray.z - top_left) / span;
+}
+
 void main() {
     v_src_rect = pc.src_rect;
     uint quad = uint(gl_VertexIndex) / 6u;
@@ -121,7 +162,15 @@ void main() {
     vec2 dst = src + pc.ratio * mv;
     // The field and the mesh live in encoded pixels; the screen and v_uv are
     // linear, and the fragment shader warps each sample back.
-    v_uv = pc.src_rect.xy + unwarp(src / pc.eye_px) * pc.src_rect.zw;
-    float depth = MESH_FAR * (1.0 - clamp(length(mv) / 256.0, 0.0, 0.99));
-    gl_Position = vec4(unwarp(dst / pc.eye_px) * 2.0 - 1.0, depth, 1.0);
+    vec2 from = unwarp(src / pc.eye_px);
+    vec2 to = unwarp(dst / pc.eye_px);
+    v_uv = pc.src_rect.xy + from * pc.src_rect.zw;
+    float nearness = length(mv) / 256.0;
+    if (pc.head.w > 0.0) {
+        vec2 inverse = corner_depth(corner);
+        to += reproject(from, inverse.y) - from;
+        nearness = inverse.x / (128.0 * pc.head.w);
+    }
+    float depth = MESH_FAR * (1.0 - clamp(nearness, 0.0, 0.99));
+    gl_Position = vec4(to * 2.0 - 1.0, depth, 1.0);
 }

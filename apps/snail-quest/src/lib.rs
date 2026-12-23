@@ -475,6 +475,7 @@ pub fn android_main(app: AndroidApp) {
                                         )
                                         .map(|plan| snail_openxr_client::SswWarp {
                                             field: plan.field,
+                                            depth: plan.depth,
                                             ratio: plan.ratio,
                                             gpu_us: ssw_gpu_us.clone(),
                                         }),

@@ -2648,6 +2648,7 @@ where
     let mut last_glass_blur_gpu_us = 0_u32;
     let mut last_glass_blur_source = false;
     let mut last_ssw_warp: Option<Instant> = None;
+    let mut shown_eyes = crate::ssw_warp::ShownEyes::default();
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -4015,6 +4016,36 @@ where
                 }
             }
 
+            // Every refresh counts, warped or not: the parallax of a warp is
+            // measured from the first one that showed its frame.
+            let ssw_view = decoded.and_then(|(frame, revision)| {
+                let projection = frame.projection?;
+                let turned = [
+                    projection.eye_pose(0)?.orientation,
+                    projection.eye_pose(1)?.orientation,
+                ]
+                .map(snail_ssw::Quat);
+                let eyes = [0, 1].map(|eye| {
+                    let at = located_views[eye].pose.position;
+                    [at.x, at.y, at.z]
+                });
+                let tan = [0, 1].map(|eye| {
+                    let angles = if projection.uses_headset_fov() {
+                        let fov = located_views[eye].fov;
+                        [
+                            fov.angle_left,
+                            fov.angle_right,
+                            fov.angle_up,
+                            fov.angle_down,
+                        ]
+                    } else {
+                        projection.fov()
+                    };
+                    angles.map(f32::tan)
+                });
+                Some((tan, shown_eyes.moved(revision, eyes, turned)))
+            });
+
             // A synthetic pattern and a warped frame change with every refresh.
             if ssw_warp.is_some() {
                 last_ssw_warp = Some(Instant::now());
@@ -4059,12 +4090,26 @@ where
                         shown = None;
                     }
                 } else if let Some((decoded, revision)) = decoded {
-                    let warped = match ssw_warp.as_ref() {
-                        Some(warp) => {
-                            renderer.submit_warped(image_index as usize, decoded, revision, warp)?
-                        }
-                        None => false,
-                    };
+                    let warped =
+                        match ssw_warp.as_ref() {
+                            Some(warp) => {
+                                let head = warp.depth.as_deref().zip(ssw_view).map(
+                                    |(depth, (tan, moved))| crate::ssw_warp::HeadShift {
+                                        depth,
+                                        tan,
+                                        moved,
+                                    },
+                                );
+                                renderer.submit_warped(
+                                    image_index as usize,
+                                    decoded,
+                                    revision,
+                                    warp,
+                                    head,
+                                )?
+                            }
+                            None => false,
+                        };
                     // C3: the present pass replaces the blit for the dither,
                     // and to undo the warp of a foveated stream.
                     let foveated = decoded.projection.is_some_and(|p| p.foveation().is_some());
@@ -7846,6 +7891,7 @@ impl SyntheticRenderer {
         decoded: DecodedFrame,
         source_revision: u64,
         warp: &crate::SswWarp,
+        head: Option<crate::ssw_warp::HeadShift<'_>>,
     ) -> Result<bool, BootstrapError> {
         let Some(projection) = decoded.projection else {
             return Ok(false);
@@ -7899,6 +7945,7 @@ impl SyntheticRenderer {
                 },
                 &warp.field,
                 warp.ratio,
+                head,
             );
             let previous_us = match recorded {
                 Ok(previous_us) => previous_us,

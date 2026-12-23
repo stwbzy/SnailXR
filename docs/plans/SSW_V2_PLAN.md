@@ -1,7 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); de V2 está el
-estimador del PC, en CPU y en GPU, comprobado con grabaciones de VRChat (rama `feat/ssw-v2`).** Resultados al final.
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); V2
+conectada de punta a punta, falta probarla en el visor (rama `feat/ssw-v2`).** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -224,8 +224,42 @@ Probado y descartado: cuatro direcciones en vez de ocho (caminos de 0,36 a 0,17 
 
 La semilla de HSAA no se usa con profundidad: trae el movimiento entero, no lo que sobra.
 
-Falta en V2: campo v2 en el protocolo (los bytes de la profundidad y del bit nuevo no están contados),
-`attach_to_head` con foveación, encenderlo en el servidor, malla en el visor y cambio v1/v2 en vivo.
+### Protocolo, servidor y visor (2026-12-23)
+
+**Conectado de punta a punta; sin instalar ni probar en el visor.** Formato en RFC-0007 §2.3 (v0.27,
+`SSW_DEPTH_V1`). El servidor lo usa si el visor lo admite; `ssw-depth on|off` cambia entre V2 y V1 en
+vivo y no se guarda.
+
+Precisión de la profundidad, media en los diez trozos (dB sobre ATW, GPU, 10 Mbps de presupuesto):
+
+| Envío | dB | Bytes |
+|---|---|---|
+| 10 bits, bloques de 16 px | +1,563 | – |
+| 8 / 7 / 6 bits, 16 px | +1,561 / +1,564 / +1,562 | 7 bits: ~7 000 |
+| 8 / 7 bits, 32 px | +1,566 / +1,566 | 3 083 / **2 354** |
+
+Se envían 7 bits en bloques de 32 px. En las escenas sintéticas la nota cambia menos de 0,03 dB.
+
+Con los bytes reales y el mismo presupuesto para las dos versiones:
+
+| Presupuesto | V1 | V2 |
+|---|---|---|
+| 10 Mbps | +1,326 | **+1,564** |
+| 4 Mbps | +1,302 | **+1,536** |
+
+- **El campo V2 ocupa menos que el de V1** cuando solo se mueve la cabeza (6,7–8,3 KB frente a
+  9–12,6 KB de mediana): los vectores quedan casi todos a cero. Con el stick ocupan parecido
+  (24–36 KB, V1 24–32).
+- Peor caso: stick 170 a 4 Mbps, p5 −0,80 (V1 −0,42).
+- Tiempo de la profundidad sin juego: 0,51 ms de mínimo y 1,1 de mediana (GPU en reposo, sin subir de
+  frecuencia); el estimador de movimiento, 2,1 de mínimo.
+- La malla del visor coincide con la referencia de CPU (diferencia media 0,03 niveles, ≤ 1 píxel > 8) y
+  con foveación da la paralaje exacta (peor píxel 0,5 niveles). En la A750 no añade tiempo medible.
+
+La traslación se mide desde el primer refresco que mostró el frame, no desde la pose con la que se
+dibujó. El laboratorio usa poses exactas, así que esto **solo se puede comprobar en el visor**.
+
+Falta en V2: probarlo en el visor (paredes, stick, cuerpo, coste del pase con `ssw-depth` on/off).
 
 ## Descartado
 

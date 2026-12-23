@@ -77,6 +77,9 @@ pub struct FrameSelectionTime {
 pub struct SswWarp {
     /// Motion field of the decoded frame on screen.
     pub field: std::sync::Arc<snail_ssw::MotionField>,
+    /// Its depth (RFC-0007 §2.3): the head's own movement comes from the live
+    /// pose, and `field` is only the rest.
+    pub depth: Option<std::sync::Arc<snail_ssw::WireDepth>>,
     /// `r` of RFC-0007 §1, in `(0, 1]`.
     pub ratio: f32,
     /// Receives the GPU time of earlier warps, in µs (`u32::MAX` = none yet).
@@ -85,7 +88,9 @@ pub struct SswWarp {
 
 impl PartialEq for SswWarp {
     fn eq(&self, other: &Self) -> bool {
+        let depth = |warp: &Self| warp.depth.as_ref().map(std::sync::Arc::as_ptr);
         std::sync::Arc::ptr_eq(&self.field, &other.field)
+            && depth(self) == depth(other)
             && self.ratio == other.ratio
             && std::sync::Arc::ptr_eq(&self.gpu_us, &other.gpu_us)
     }

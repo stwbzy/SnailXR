@@ -102,19 +102,28 @@ impl WireDepth {
         level_count(shape) + shape.blocks().div_ceil(8)
     }
 
-    /// Depth of every vector block, as [`crate::EyeMesh`] takes it.
-    pub fn field(&self) -> DepthField {
+    /// Grid of the vectors it goes with.
+    pub const fn shape(&self) -> FieldShape {
+        self.shape
+    }
+
+    /// Level and head bit of every vector block, in [`FieldShape::index`] order.
+    pub fn blocks(&self) -> impl Iterator<Item = (u8, bool)> + '_ {
         let (finer, w, h) = grid(self.shape);
         let gw = usize::from(self.shape.grid_w());
-        let inverse = (0..self.shape.blocks())
-            .map(|i| {
-                let (eye, i) = (
-                    i / self.shape.blocks_per_eye(),
-                    i % self.shape.blocks_per_eye(),
-                );
-                let level = self.levels[eye * w * h + i / gw / finer * w + i % gw / finer];
-                f32::from(level) / f32::from(WIRE_DEPTH_TOP) * WIRE_MAX_INVERSE
-            })
+        let per_eye = self.shape.blocks_per_eye();
+        self.attached.iter().enumerate().map(move |(i, &attached)| {
+            let (eye, i) = (i / per_eye, i % per_eye);
+            let level = self.levels[eye * w * h + i / gw / finer * w + i % gw / finer];
+            (level, attached)
+        })
+    }
+
+    /// Depth of every vector block, as [`crate::EyeMesh`] takes it.
+    pub fn field(&self) -> DepthField {
+        let inverse = self
+            .blocks()
+            .map(|(level, _)| f32::from(level) / f32::from(WIRE_DEPTH_TOP) * WIRE_MAX_INVERSE)
             .collect();
         DepthField::with_attached(self.shape, inverse, self.attached.clone())
     }

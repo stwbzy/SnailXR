@@ -20,7 +20,9 @@ use std::io::Cursor;
 
 use ash::vk;
 use snail_core::FoveationParams;
-use snail_ssw::{anchor_mask, MotionField, MAX_GRID_DIM};
+use snail_ssw::{
+    anchor_mask, MotionField, Quat, WireDepth, MAX_GRID_DIM, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE,
+};
 
 const VERTEX_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.vert.spv");
 const FRAGMENT_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.frag.spv");
@@ -31,13 +33,14 @@ const DEPTH_FORMAT: vk::Format = vk::Format::D16_UNORM;
 const MAX_FIELD_WORDS: usize = 2 * MAX_GRID_DIM as usize * MAX_GRID_DIM as usize;
 const FIELD_BYTES: u64 = (MAX_FIELD_WORDS * 4) as u64;
 /// One range for both stages: the mesh block (bytes 0..48), `uint flags`
-/// (48) and the eye's `vec4 fov` (64).
-const PUSH_BYTES: usize = 80;
+/// (48), the eye's `vec4 fov` (64), its tangents (80) and how it moved (96).
+const PUSH_BYTES: usize = 112;
 const FLAGS_OFFSET: usize = 48;
 /// `flags`: dither the final write, sample with Catmull-Rom.
 const FLAG_DITHER: u32 = 1;
 const FLAG_SHARP: u32 = 2;
 const FOV_OFFSET: usize = 64;
+const HEAD_OFFSET: usize = 80;
 /// Centre and edge ratios that leave the eye linear.
 const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
 const COLOR_LAYER_RANGE: fn(u32) -> vk::ImageSubresourceRange = |layer| vk::ImageSubresourceRange {
@@ -87,6 +90,64 @@ pub(crate) struct WarpSource {
     pub(crate) eye_x: [(i32, i32); 2],
     /// Warp of the eyes (foveated encoding); the output is linear again.
     pub(crate) foveation: Option<FoveationParams>,
+}
+
+/// Depth of the frame on screen and how the eyes moved since it appeared.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadShift<'a> {
+    pub(crate) depth: &'a WireDepth,
+    /// Tangents of each eye: left, right, up, down (left and down negative).
+    pub(crate) tan: [[f32; 4]; 2],
+    /// Metres, in the view axes of the frame.
+    pub(crate) moved: [[f32; 3]; 2],
+}
+
+/// Longest believable step of an eye while one frame is on screen, metres.
+/// Beyond it the tracking jumped and there is no parallax to follow.
+const MAX_EYE_STEP: f32 = 0.3;
+
+/// Where the eyes were when the frame on screen appeared.
+///
+/// Real frames are shown as they are, with whatever error the predicted pose
+/// had when they were rendered. Measuring from their first refresh, and not from
+/// that pose, keeps the same error in the synthesized ones: otherwise the world
+/// would tremble between the two.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct ShownEyes {
+    frame: Option<(u64, [[f32; 3]; 2])>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl ShownEyes {
+    /// Notes the eyes at a refresh that shows frame `revision`, and returns how
+    /// far each one moved since its first refresh, in the axes of `orientation`
+    /// (each eye of the frame).
+    pub(crate) fn moved(
+        &mut self,
+        revision: u64,
+        eyes: [[f32; 3]; 2],
+        orientation: [Quat; 2],
+    ) -> [[f32; 3]; 2] {
+        let first = match self.frame {
+            Some((shown, first)) if shown == revision => first,
+            _ => {
+                self.frame = Some((revision, eyes));
+                return [[0.0; 3]; 2];
+            }
+        };
+        let step = |eye: usize| {
+            let step: [f32; 3] = std::array::from_fn(|i| eyes[eye][i] - first[eye][i]);
+            orientation[eye].conjugate().rotate(step)
+        };
+        let moved = [step(0), step(1)];
+        let real = |v: [f32; 3]| v.iter().map(|c| c * c).sum::<f32>() <= MAX_EYE_STEP.powi(2);
+        if moved.into_iter().all(real) {
+            moved
+        } else {
+            [[0.0; 3]; 2]
+        }
+    }
 }
 
 /// `[center_x, center_y, ratio_x, ratio_y]` of one eye.
@@ -642,6 +703,7 @@ impl SswWarpProgram {
         source: WarpSource,
         field: &MotionField,
         ratio: f32,
+        head: Option<HeadShift<'_>>,
     ) -> Result<Option<u32>, WarpError> {
         let shape = field.shape();
         if shape.eyes() != 2 || shape.blocks() > MAX_FIELD_WORDS {
@@ -649,6 +711,9 @@ impl SswWarpProgram {
                 "check field",
                 "needs two eyes within limits",
             ));
+        }
+        if head.is_some_and(|head| head.depth.shape() != shape) {
+            return Err(WarpError::new("check depth", "not the grid of the field"));
         }
         let extent = self.extent;
         let query_pool = self.query_pool;
@@ -665,7 +730,7 @@ impl SswWarpProgram {
             let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
 
             // Field: one word per block, dx | dy << 8 | confidence << 16 |
-            // anchor << 18.
+            // anchor << 18 | depth << 19 | goes with the head << 26.
             let anchors = anchor_mask(field);
             let words = std::slice::from_raw_parts_mut(slot.mapped, shape.blocks());
             for (((word, vector), confidence), anchor) in words
@@ -678,6 +743,11 @@ impl SswWarpProgram {
                     | u32::from(vector[1] as u8) << 8
                     | u32::from(*confidence) << 16
                     | u32::from(anchor) << 18;
+            }
+            if let Some(head) = head {
+                for (word, (level, attached)) in words.iter_mut().zip(head.depth.blocks()) {
+                    *word |= u32::from(level) << 19 | u32::from(attached) << 26;
+                }
             }
 
             if slot.source_id != Some(source.source_id) {
@@ -751,7 +821,7 @@ impl SswWarpProgram {
                         eye as u32 * quads,
                     ],
                     sharp | if self.dither { FLAG_DITHER } else { 0 },
-                    eye_fov(source.foveation, eye),
+                    head_push(eye_fov(source.foveation, eye), head, eye),
                 );
                 device.cmd_begin_render_pass(
                     command,
@@ -909,7 +979,7 @@ impl SswWarpProgram {
                     1.0,
                     [0; 4],
                     dither,
-                    eye_fov(source.foveation, eye),
+                    head_push(eye_fov(source.foveation, eye), None, eye),
                 );
                 device.cmd_begin_render_pass(
                     command,
@@ -1080,6 +1150,16 @@ pub(crate) fn is_srgb(format: vk::Format) -> bool {
     )
 }
 
+/// The eye's `fov`, tangents and movement; the last value is 1/m per depth
+/// level, 0 for a field without depth.
+fn head_push(fov: [f32; 4], head: Option<HeadShift<'_>>, eye: usize) -> [[f32; 4]; 3] {
+    head.map_or([fov, [0.0; 4], [0.0; 4]], |head| {
+        let [x, y, z] = head.moved[eye];
+        let step = WIRE_MAX_INVERSE / f32::from(WIRE_DEPTH_TOP);
+        [fov, head.tan[eye], [x, y, z, step]]
+    })
+}
+
 fn push_constants(
     src_rect: [f32; 4],
     eye_px: [f32; 2],
@@ -1087,7 +1167,7 @@ fn push_constants(
     inv_quant: f32,
     ints: [u32; 4],
     flags: u32,
-    fov: [f32; 4],
+    [fov, tan, moved]: [[f32; 4]; 3],
 ) -> [u8; PUSH_BYTES] {
     let mut bytes = [0_u8; PUSH_BYTES];
     let floats = src_rect.into_iter().chain(eye_px).chain([ratio, inv_quant]);
@@ -1100,6 +1180,9 @@ fn push_constants(
     bytes[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
     for (i, value) in fov.into_iter().enumerate() {
         bytes[FOV_OFFSET + i * 4..FOV_OFFSET + 4 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (i, value) in tan.into_iter().chain(moved).enumerate() {
+        bytes[HEAD_OFFSET + i * 4..HEAD_OFFSET + 4 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     bytes
 }
@@ -1150,9 +1233,15 @@ mod gpu_tests {
 
     use super::*;
     use snail_ssw::testscene::textured;
-    use snail_ssw::{mean_abs_diff, mesh_warp, FieldShape, Plane};
+    use snail_ssw::{
+        draw_mesh, mean_abs_diff, mesh_warp, reproject, DepthField, EyeIntrinsics, EyeMesh,
+        FieldShape, HeadMotion, Plane,
+    };
 
     const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+    /// Depth, tangents and movement of an eye.
+    type EyeShift = (WireDepth, [f32; 4], [f32; 3]);
 
     struct Host {
         _entry: ash::Entry,
@@ -1161,9 +1250,11 @@ mod gpu_tests {
         queue: vk::Queue,
         family: u32,
         memory: vk::PhysicalDeviceMemoryProperties,
-        /// Format of the source and target images (UNORM unless a test sets it).
         /// Warp of the source eyes in the next recordings.
         foveation: std::cell::Cell<Option<FoveationParams>>,
+        /// Depth and eye movement of the next recordings, both eyes alike.
+        head: std::cell::RefCell<Option<EyeShift>>,
+        /// Format of the source and target images (UNORM unless a test sets it).
         format: std::cell::Cell<vk::Format>,
         timestamp_timing: Option<(f32, u32)>,
         name: String,
@@ -1219,6 +1310,7 @@ mod gpu_tests {
                     memory: instance.get_physical_device_memory_properties(physical),
                     format: std::cell::Cell::new(FORMAT),
                     foveation: std::cell::Cell::new(None),
+                    head: std::cell::RefCell::new(None),
                     timestamp_timing: (valid_bits > 0)
                         .then_some((properties.limits.timestamp_period, valid_bits)),
                     name: properties
@@ -1495,7 +1587,15 @@ mod gpu_tests {
                             program.set_dither(dither);
                             program.record_present(command, 0, source_desc)
                         }
-                        None => program.record(command, 0, source_desc, field, ratio),
+                        None => {
+                            let head = self.head.borrow();
+                            let head = head.as_ref().map(|(depth, tan, moved)| HeadShift {
+                                depth,
+                                tan: [*tan; 2],
+                                moved: [*moved; 2],
+                            });
+                            program.record(command, 0, source_desc, field, ratio, head)
+                        }
                     }
                     .unwrap();
                     if pass == 1 {
@@ -1680,6 +1780,139 @@ mod gpu_tests {
             // The objects really moved: the warp is not the identity.
             assert!(mean_abs_diff(gpu[0].view(), eyes[0].view()) > 1.0);
         }
+    }
+
+    const TAN: [f32; 4] = [-1.1, 0.9, 1.0, -1.05];
+
+    fn intrinsics(width: usize, height: usize) -> EyeIntrinsics {
+        let [tan_left, tan_right, tan_up, tan_down] = TAN;
+        EyeIntrinsics {
+            tan_left,
+            tan_right,
+            tan_up,
+            tan_down,
+            width,
+            height,
+        }
+    }
+
+    /// Depth of the V2 fields: the parallax of the head on every block, what
+    /// goes with it left alone, and the nearest in front.
+    #[test]
+    fn gpu_warp_with_depth_matches_the_cpu_reference() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: SSW warp GPU test skipped");
+            return;
+        };
+        let (w, h) = (256, 176);
+        let eyes = [
+            textured(w, h, [0.0, 0.0], 11),
+            textured(w, h, [3.0, 0.0], 12),
+        ];
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        let field = scene_field(shape);
+        // A slanted wall with something near, and a corner of the player.
+        let gw = usize::from(shape.grid_w());
+        let inverse = (0..shape.blocks())
+            .map(|i| match (i % gw, i / gw % usize::from(shape.grid_h())) {
+                (4..=7, 2..=5) => 2.5,
+                (x, _) => 0.2 + x as f32 * 0.03,
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        let world = WireDepth::new(&DepthField::from_parts(shape, inverse).unwrap(), shape);
+        // Through the wire, with the head bits of the last row set.
+        bytes.extend(snail_ssw::encode_with_depth(
+            &field,
+            &world,
+            snail_ssw::Encoding::Raw,
+        ));
+        let last = bytes.len() - 1;
+        bytes[last - 1] = 0xff;
+        let (_, depth) =
+            snail_ssw::decode_with_depth(shape, snail_ssw::Encoding::Raw, &bytes).unwrap();
+        assert!(depth.blocks().any(|(_, attached)| attached));
+        let decoded = depth.field();
+        let k = intrinsics(w, h);
+        for translation in [[0.013, -0.006, 0.009], [-0.03, 0.01, -0.02]] {
+            host.head.replace(Some((depth.clone(), TAN, translation)));
+            for ratio in [0.0_f32, 0.47, 0.93] {
+                let (gpu, timing) = host.warp([&eyes[0], &eyes[1]], &field, ratio);
+                for eye in 0..2 {
+                    let head = HeadMotion {
+                        depth: &decoded,
+                        intrinsics: k,
+                        translation,
+                    };
+                    let mesh = EyeMesh::new(&field, eye, [w, h], 1.0, ratio, Some(&head));
+                    let cpu = draw_mesh(eyes[eye].view(), &mesh);
+                    let mad = mean_abs_diff(gpu[eye].view(), cpu.view());
+                    let off = (0..h)
+                        .flat_map(|y| (0..w).map(move |x| (x, y)))
+                        .filter(|&(x, y)| {
+                            gpu[eye].view().at(x, y).abs_diff(cpu.view().at(x, y)) > 8
+                        })
+                        .count();
+                    eprintln!("depth, ratio {ratio} eye {eye}: mean {mad:.3}, {off} px > 8, gpu {timing:?} µs");
+                    assert!(mad < 0.6, "mean abs diff {mad}");
+                    assert!(off * 1000 < w * h, "{off} pixels differ");
+                    // Even without waiting (`ratio` 0) the world moved.
+                    assert!(mean_abs_diff(gpu[eye].view(), eyes[eye].view()) > 1.0);
+                }
+            }
+        }
+        // The head has not moved: nothing to do.
+        host.head.replace(Some((depth, TAN, [0.0; 3])));
+        let (gpu, _) = host.warp([&eyes[0], &eyes[1]], &field, 0.0);
+        for eye in 0..2 {
+            assert!(mean_abs_diff(gpu[eye].view(), eyes[eye].view()) < 0.02);
+        }
+        host.head.replace(None);
+    }
+
+    /// The parallax is worked out where things are seen, not in the squeezed
+    /// pixels of a foveated stream.
+    #[test]
+    fn parallax_of_a_foveated_frame_is_the_real_one() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: foveation GPU test skipped");
+            return;
+        };
+        let (w, h) = (512_usize, 352_usize);
+        let foveation = FoveationParams {
+            center_left: [0.535, 0.48],
+            center_right: [0.465, 0.48],
+            edge_ratio: [0.45, 0.55],
+        };
+        let encoded = Plane::from_fn(w, h, |x, y| {
+            (128.0 + 90.0 * (x as f32 / 17.0).sin() * (y as f32 / 19.0).cos()).round() as u8
+        })
+        .unwrap();
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        let wall = DepthField::from_parts(shape, vec![1.0; shape.blocks()]).unwrap();
+        let depth = WireDepth::new(&wall, shape);
+        let inverse = depth.field().inverse()[0];
+        let moved = [0.02, 0.01, 0.0];
+        host.foveation.set(Some(foveation));
+        host.head.replace(Some((depth, TAN, moved)));
+        let (warped, _) = host.warp([&encoded, &encoded], &MotionField::zeroed(shape), 0.5);
+        let k = intrinsics(w, h);
+        for (eye, plane) in warped.iter().enumerate() {
+            let mut worst = 0.0_f32;
+            for (x, y) in (24..h - 24).flat_map(|y| (24..w - 24).map(move |x| (x, y))) {
+                // Where this pixel was before the eye moved: a wall facing the
+                // eyes, so going back is the opposite step.
+                let at = [x as f32 + 0.5, y as f32 + 0.5];
+                let from = reproject(&k, &k, at, inverse, moved.map(|c| -c)).unwrap();
+                let uv = foveation.warp(eye == 1, [from[0] / w as f32, from[1] / h as f32]);
+                let want = encoded.view().sample(uv[0] * w as f32, uv[1] * h as f32);
+                worst = worst.max((f32::from(plane.view().at(x, y)) - want).abs());
+            }
+            eprintln!("foveated parallax, eye {eye}: worst {worst:.2} levels");
+            assert!(worst <= 3.0, "eye {eye}: {worst} levels");
+        }
+        host.foveation.set(None);
+        host.head.replace(None);
     }
 
     #[test]
@@ -1952,5 +2185,26 @@ mod gpu_tests {
             dithered_error < plain_error / 2.0,
             "plain {plain_error}, dithered {dithered_error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eyes_move_from_where_the_frame_appeared() {
+        let mut shown = ShownEyes::default();
+        let up = [0.0, 1.0, 0.0];
+        let left = Quat::from_axis_angle(up, std::f32::consts::FRAC_PI_2);
+        let eyes = |x: f32| [[x - 0.03, 1.6, 0.0], [x + 0.03, 1.6, 0.0]];
+        assert_eq!(shown.moved(7, eyes(0.0), [left; 2]), [[0.0; 3]; 2]);
+        // Looking left (−x), a step towards −x goes forward (−z).
+        for v in shown.moved(7, eyes(-0.01), [left; 2]) {
+            assert!((v[2] + 0.01).abs() < 1e-5 && v[0].abs() < 1e-5, "{v:?}");
+        }
+        // Another frame starts over, and a jump of the tracking is not a step.
+        assert_eq!(shown.moved(8, eyes(-0.01), [left; 2]), [[0.0; 3]; 2]);
+        assert_eq!(shown.moved(8, eyes(1.0), [left; 2]), [[0.0; 3]; 2]);
     }
 }

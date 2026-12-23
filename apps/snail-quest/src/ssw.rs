@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
-    decode_payload, Encoding, FieldInfo, FieldShape, MotionField, SswCounters, MAX_MOTION_CHUNKS,
-    MOTION_CHUNK_BYTES,
+    decode_payload, decode_with_depth, Encoding, FieldInfo, FieldShape, MotionField, SswCounters,
+    WireDepth, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -34,6 +34,8 @@ const LEAD_SAMPLES: usize = 96;
 pub(crate) struct CompletedField {
     pub(crate) info: FieldInfo,
     pub(crate) field: Arc<MotionField>,
+    /// How far every block is, in the fields that carry it (`HAS_DEPTH`).
+    pub(crate) depth: Option<Arc<WireDepth>>,
 }
 
 /// What one chunk did to the assembler.
@@ -210,7 +212,12 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         MotionFieldEncoding::Raw => Encoding::Raw,
         MotionFieldEncoding::DeltaZeroRun => Encoding::DeltaZeroRun,
     };
-    let field = decode_payload(shape, encoding, payload).ok()?;
+    let (field, depth) = if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
+        let (field, depth) = decode_with_depth(shape, encoding, payload).ok()?;
+        (field, Some(Arc::new(depth)))
+    } else {
+        (decode_payload(shape, encoding, payload).ok()?, None)
+    };
     Some(CompletedField {
         info: FieldInfo {
             frame_id: header.frame_id,
@@ -220,6 +227,7 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
             source_interval_ns: header.source_interval_ns,
         },
         field: Arc::new(field),
+        depth,
     })
 }
 
@@ -291,7 +299,9 @@ impl SswLink {
     pub(crate) fn begin_session(&self, negotiated: bool) {
         *lock(&self.inner.assembler) = FieldAssembler::default();
         *lock(&self.inner.shared) = Shared::default();
-        self.inner.current_config_revision.store(0, Ordering::Release);
+        self.inner
+            .current_config_revision
+            .store(0, Ordering::Release);
         let default_mode = if negotiated {
             snail_ssw::SswMode::Auto as u8
         } else {
@@ -319,7 +329,9 @@ impl SswLink {
         self.inner
             .mode
             .store(snail_ssw::SswMode::Off as u8, Ordering::Release);
-        self.inner.current_config_revision.store(0, Ordering::Release);
+        self.inner
+            .current_config_revision
+            .store(0, Ordering::Release);
         lock(&self.inner.assembler).reset();
         lock(&self.inner.shared).ready.clear();
     }
@@ -522,6 +534,7 @@ impl ShownFrame {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct WarpPlan {
     pub(crate) field: Arc<MotionField>,
+    pub(crate) depth: Option<Arc<WireDepth>>,
     pub(crate) ratio: f32,
 }
 
@@ -620,6 +633,7 @@ impl SswPresenter {
         match (decision, completed) {
             (snail_ssw::Decision::Synthesize { ratio }, Some(completed)) => Some(WarpPlan {
                 field: completed.field,
+                depth: completed.depth,
                 ratio,
             }),
             _ => None,
@@ -747,6 +761,37 @@ mod tests {
         assert_eq!(got.field.confidence(), source.confidence());
         assert_eq!(parts.len(), usize::from(count));
         assert_eq!(link.summary().fields_completed, 1);
+    }
+
+    #[test]
+    fn a_field_with_depth_arrives_with_it() {
+        let source = field(5);
+        let shape = source.shape();
+        let wall = snail_ssw::DepthField::from_parts(shape, vec![0.5; shape.blocks()]).unwrap();
+        let depth = WireDepth::new(&wall, shape);
+        let payload = snail_ssw::encode_with_depth(&source, &depth, Encoding::DeltaZeroRun);
+        let parts: Vec<_> = payload.chunks(MOTION_CHUNK_BYTES).collect();
+        let link = SswLink::default();
+        link.begin_session(true);
+        let head = MotionFieldFlags::HEAD_COMPENSATED;
+        let send = |frame: u64, flags| {
+            parts.iter().enumerate().all(|(i, part)| {
+                let (count, total) = (parts.len() as u8, payload.len() as u16);
+                let chunk = MotionFieldChunk {
+                    flags,
+                    encoding: MotionFieldEncoding::DeltaZeroRun,
+                    ..chunk(frame, frame - 1, i as u8, count, total, part)
+                };
+                link.push_chunk(&chunk, Instant::now())
+            })
+        };
+        assert!(send(5, head.union(MotionFieldFlags::HAS_DEPTH)));
+        let got = link.field_for(5).expect("complete");
+        assert_eq!(got.field.vectors(), source.vectors());
+        assert_eq!(got.depth.as_deref(), Some(&depth));
+        // The same bytes without the flag are not a field.
+        assert!(!send(6, head));
+        assert!(link.field_for(6).is_none());
     }
 
     #[test]
@@ -1017,7 +1062,10 @@ mod tests {
         link.begin_session(true);
         let (parts, total, count) = chunks(&field(10));
         for fid in 10_u64..14 {
-            assert!(link.push_chunk(&chunk(fid, fid - 1, 0, count, total, &parts[0]), Instant::now()));
+            assert!(link.push_chunk(
+                &chunk(fid, fid - 1, 0, count, total, &parts[0]),
+                Instant::now()
+            ));
         }
         // Older frame 9 arriving when inflight is full must not evict 10..13.
         assert!(link.push_chunk(&chunk(9, 8, 0, count, total, &parts[0]), Instant::now()));
