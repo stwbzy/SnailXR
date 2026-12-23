@@ -61,6 +61,16 @@ recorded in the internal `CAL5_PC_LIVE_RESULTS.md` note. CPU NV12/readback
 and hardware upload remain copies. Persistent encoding is tested only with
 VAAPI here; Vulkan Video and hard GPU-hang latency remain unqualified.
 
+## Fine colour (`set_fine_chroma`, VQ-2)
+
+`dynamic_sbs_nv12.comp` built with `FINE_CHROMA` writes linear luminance and
+mean colour to two half-size `rgba16f` images; `fine_chroma.comp` turns them
+into the NV12 or P010 planes. It sharpens the colour to undo the headset's
+interpolation and solves each luma for the colour that will really be shown.
+With VA-API, U and V also get `FINE_CHROMA_QP_BOOST`. Shaders are recompiled
+with `tools/compile_compositor_shaders.sh`; `tools/video_quality/bench.py`
+measures the result.
+
 ## SSW motion estimation (`GpuMotionEstimator`)
 
 The Vulkan compute form of `snail_ssw::estimate` with `Scan::Parallel`

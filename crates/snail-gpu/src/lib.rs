@@ -57,7 +57,7 @@ pub use sampling::{
 };
 pub use vaapi_encoder::{
     supports_vaapi_codec, supports_vaapi_codec_with_format, PixelFormat, VaapiCodec,
-    VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning,
+    VaapiDmaBufEncoder, VaapiSurfaceDescriptor, VaapiTuning, FINE_CHROMA_QP_BOOST,
 };
 pub use vk_video_encoder::{supports_vk_video_codec_with_format, VkVideoEncoder};
 

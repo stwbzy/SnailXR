@@ -87,7 +87,7 @@ pub(crate) struct WarpSource {
 }
 
 /// `[center_x, center_y, ratio_x, ratio_y]` of one eye.
-fn eye_fov(foveation: Option<FoveationParams>, eye: usize) -> [f32; 4] {
+pub(crate) fn eye_fov(foveation: Option<FoveationParams>, eye: usize) -> [f32; 4] {
     foveation.map_or(LINEAR_FOV, |f| {
         let [cx, cy] = f.center(eye == 1);
         [cx, cy, f.edge_ratio[0], f.edge_ratio[1]]
@@ -1063,7 +1063,7 @@ unsafe fn source_barrier(
 }
 
 /// Whether writes through a view of `format` are sRGB-encoded by the hardware.
-fn is_srgb(format: vk::Format) -> bool {
+pub(crate) fn is_srgb(format: vk::Format) -> bool {
     matches!(
         format,
         vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32

@@ -55,6 +55,9 @@ const VULKAN_API_VERSION: u32 = vk::make_api_version(0, 1, 1, 0);
 const VULKAN_XR_VERSION: xr::Version = xr::Version::new(1, 1, 0);
 const STEREO_VIEW_COUNT: usize = 2;
 pub(crate) const MAX_SWAPCHAIN_IMAGE_COUNT: usize = 8;
+/// How long after an SSW warp the frames keep being converted (VQ-5): the
+/// warp samples the converted copy, and more warps are likely to follow.
+const SSW_KEEPS_CONVERSION: Duration = Duration::from_secs(5);
 const MAX_CONVERTED_IMAGE_COUNT: usize = MAX_SWAPCHAIN_IMAGE_COUNT + 2;
 
 /// Bounded summary retained when the Quest OpenXR client stops.
@@ -346,6 +349,9 @@ pub struct AndroidHardwareBufferSampleReport {
 pub struct AndroidHardwareBufferSample {
     pub report: AndroidHardwareBufferSampleReport,
     pub release_fence_fd: i32,
+    /// Set when the image itself will be drawn (VQ-5): its owner must keep it
+    /// until [`AndroidVulkanProbeContext::take_finished_direct`] names it.
+    pub direct_token: Option<u64>,
 }
 
 /// Extents and layer count reported by the owning Android image and buffer.
@@ -658,7 +664,7 @@ impl AndroidVulkanProbeContext<'_> {
                 "controlled stereo requires even positive dimensions >= 2",
             ));
         }
-        if self.vulkan.pending_sample.is_some() {
+        if self.vulkan.pending_sample.is_some() || self.vulkan.pending_direct.is_some() {
             return Err(BootstrapError::new(
                 "admit Vulkan conversion",
                 "one conversion is already in flight",
@@ -914,6 +920,20 @@ impl AndroidVulkanProbeContext<'_> {
             image_memory_type_bits: image_requirements.memory_type_bits,
             selected_memory_type_index: memory_type_index,
         };
+        if self.live_mode && projection.is_some() && self.vulkan.direct_ready(format_key) {
+            self.vulkan.pending_direct = Some(PendingDirect {
+                resources,
+                import,
+                visible: vk::Extent2D {
+                    width: image.visible_width,
+                    height: image.visible_height,
+                },
+                acquire_fence,
+                started: Instant::now(),
+                projection,
+            });
+            return Ok(());
+        }
         let pending = self.submit_imported_image(
             resources,
             import,
@@ -1014,6 +1034,9 @@ impl AndroidVulkanProbeContext<'_> {
         install: SampleInstallTarget,
         wait_timeout: Option<Duration>,
     ) -> Result<Option<AndroidHardwareBufferSample>, BootstrapError> {
+        if self.vulkan.pending_direct.is_some() {
+            return self.poll_direct(install, wait_timeout.unwrap_or_default());
+        }
         let Some(pending) = self.vulkan.pending_sample.as_ref() else {
             return Ok(None);
         };
@@ -1085,6 +1108,7 @@ impl AndroidVulkanProbeContext<'_> {
             memory_type_index: sample.report.converted_memory_type_index,
             projection: pending.projection,
             desktop: pending.desktop,
+            direct: None,
         };
         match install {
             SampleInstallTarget::Startup => {
@@ -1096,9 +1120,97 @@ impl AndroidVulkanProbeContext<'_> {
         Ok(Some(sample))
     }
 
+    /// The decoder's image needs no conversion: it is ready to draw once the
+    /// decoder has finished writing it.
+    fn poll_direct(
+        &mut self,
+        install: SampleInstallTarget,
+        timeout: Duration,
+    ) -> Result<Option<AndroidHardwareBufferSample>, BootstrapError> {
+        let written = self
+            .vulkan
+            .pending_direct
+            .as_ref()
+            .and_then(|pending| pending.acquire_fence.as_ref())
+            .map_or(Ok(true), |fence| sync_fence_signalled(fence, timeout))?;
+        if !written {
+            return Ok(None);
+        }
+        let Some(mut pending) = self.vulkan.pending_direct.take() else {
+            return Ok(None);
+        };
+        let import = pending.import;
+        let direct_token = if matches!(install, SampleInstallTarget::Live) {
+            self.vulkan.next_decoded_allocation_id =
+                self.vulkan.next_decoded_allocation_id.saturating_add(1);
+            let token = self.vulkan.next_decoded_allocation_id;
+            let resources = &mut pending.resources;
+            let frame = DecodedFrame {
+                image: mem::replace(&mut resources.image, vk::Image::null()),
+                memory: mem::replace(&mut resources.memory, vk::DeviceMemory::null()),
+                view: mem::replace(&mut resources.view, vk::ImageView::null()),
+                seed_image: vk::Image::null(),
+                seed_memory: vk::DeviceMemory::null(),
+                seed_view: vk::ImageView::null(),
+                allocation_id: token,
+                extent: pending.visible,
+                memory_type_index: import.selected_memory_type_index,
+                projection: pending.projection,
+                desktop: false,
+                direct: Some(DirectRead {
+                    physical: (import.width, import.height),
+                    state: DirectState::Ready,
+                }),
+            };
+            self.vulkan.replace_live_decoded_frame(frame);
+            Some(token)
+        } else {
+            // Never submitted: dropping `pending` is all it takes.
+            None
+        };
+        Ok(Some(AndroidHardwareBufferSample {
+            report: AndroidHardwareBufferSampleReport {
+                import,
+                acquire_fence_imported: false,
+                release_fence_present: false,
+                output_memory_type_index: 0,
+                converted_memory_type_index: 0,
+                converted_width: pending.visible.width,
+                converted_height: pending.visible.height,
+                sample_rgba_bits: [0; 4],
+                sample_rgba: [0.0; 4],
+                gpu_elapsed_ns: u64::try_from(pending.started.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX),
+            },
+            release_fence_fd: -1,
+            direct_token,
+        }))
+    }
+
+    /// The next decoder image the GPU no longer reads, by its
+    /// [`AndroidHardwareBufferSample::direct_token`].
+    pub fn take_finished_direct(&mut self) -> Option<u64> {
+        self.vulkan.finished_direct.pop()
+    }
+
+    /// Gives up the image `token` when it is on hold but was never drawn, so
+    /// the decoder that owns it can stop. A drawn one finishes on its own.
+    pub fn abandon_undrawn_direct(&mut self, token: u64) {
+        self.vulkan.finish_live_direct(|frame, state| {
+            frame.allocation_id == token && state == DirectState::Ready
+        });
+    }
+
+    /// Blocking teardown only: afterwards no decoder image is in use.
+    pub fn quiesce_direct(&mut self) {
+        self.vulkan.quiesce_direct();
+    }
+
     /// Blocking exceptional/startup teardown only; never call in a frame loop.
     /// Returns only after submitted GPU work is quiesced (or device loss).
     pub fn cancel_hardware_buffer_sample(&mut self) {
+        // Not submitted yet: nothing to wait for.
+        drop(self.vulkan.pending_direct.take());
         // The resource guard waits for idle if this conversion is unfinished.
         drop(self.vulkan.pending_sample.take());
     }
@@ -1792,6 +1904,40 @@ enum SampleInstallTarget {
     Discard,
 }
 
+/// A decoder image imported to be drawn as it is (VQ-5), waiting for the
+/// decoder to finish writing it. No GPU work reads it yet.
+struct PendingDirect {
+    resources: ImportedHardwareBufferProbe,
+    import: AndroidHardwareBufferImportReport,
+    visible: vk::Extent2D,
+    acquire_fence: Option<OwnedFd>,
+    started: Instant,
+    projection: Option<crate::DecodedStereoProjection>,
+}
+
+/// Whether the sync fence `fence` has signalled, waiting up to `timeout`.
+fn sync_fence_signalled(fence: &OwnedFd, timeout: Duration) -> Result<bool, BootstrapError> {
+    let mut poll = libc::pollfd {
+        fd: fence.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one valid pollfd that outlives the call.
+    match unsafe { libc::poll(&mut poll, 1, millis) } {
+        0 => Ok(false),
+        ready if ready > 0 => Ok(true),
+        _ => {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(BootstrapError::new("wait for the decoder's fence", error))
+            }
+        }
+    }
+}
+
 struct PendingHardwareBufferSample {
     resources: ImportedHardwareBufferProbe,
     release_fence: Result<Option<OwnedFd>, BootstrapError>,
@@ -1857,6 +2003,7 @@ impl PendingHardwareBufferSample {
                 ..self.report
             },
             release_fence_fd,
+            direct_token: None,
         })
     }
 }
@@ -2500,6 +2647,7 @@ where
     let mut glass_blur_refused = false;
     let mut last_glass_blur_gpu_us = 0_u32;
     let mut last_glass_blur_source = false;
+    let mut last_ssw_warp: Option<Instant> = None;
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -2701,6 +2849,7 @@ where
             report.decoded_output_reuses = vulkan.converted_output_reuses;
 
             if !lifecycle.is_running() {
+                vulkan.direct_allowed = false;
                 continue;
             }
 
@@ -3090,6 +3239,7 @@ where
             }
 
             if !frame.should_render {
+                vulkan.direct_allowed = false;
                 frame_stream
                     .end(frame.predicted_display_time, blend_mode, &[])
                     .map_err(|error| BootstrapError::new("end empty OpenXR frame", error))?;
@@ -3827,7 +3977,14 @@ where
                 );
                 vk::Extent2D { width, height }
             };
+            // A single-pass picture is drawn once (VQ-5): keep the swapchain
+            // it is on until the next one comes.
+            let shown_revision = released_picture.and_then(|picture| picture.revision);
+            let direct_shown = decoded.is_some_and(|(frame, revision)| {
+                frame.direct.is_some() && shown_revision == Some(revision)
+            });
             if !skip_projection
+                && !direct_shown
                 && wanted != renderer.dimensions
                 && projection_refused != Some(wanted)
             {
@@ -3859,14 +4016,19 @@ where
             }
 
             // A synthetic pattern and a warped frame change with every refresh.
-            let picture = (ssw_warp.is_none()
+            if ssw_warp.is_some() {
+                last_ssw_warp = Some(Instant::now());
+            }
+            let direct = decoded.is_some_and(|(frame, _)| frame.direct.is_some());
+            let picture = ((ssw_warp.is_none() || direct)
                 && (decoded.is_some() || last_remote_synthetic.is_none()))
             .then(|| ProjectionPicture {
                 revision: decoded.map(|(_, revision)| revision),
                 dither: compositor.dither,
             });
             let reuse_projection = !skip_projection
-                && projection_reusable(overlay.resting(), released_picture, picture);
+                && (direct_shown
+                    || projection_reusable(overlay.resting(), released_picture, picture));
             let (image_index, decoded_presented) = if skip_projection {
                 (0u32, false)
             } else if reuse_projection {
@@ -3881,11 +4043,22 @@ where
                     .map_err(|error| BootstrapError::new("wait OpenXR swapchain image", error))?;
                 sequence.wait_image()?;
 
-                let decoded_presented = decoded.is_some();
+                let mut decoded_presented = decoded.is_some();
+                let mut shown = picture;
                 if let Some(program) = renderer.ssw_warp.as_mut() {
                     program.set_dither(compositor.dither);
                 }
-                if let Some((decoded, revision)) = decoded {
+                if direct {
+                    if !renderer.submit_direct(
+                        &mut vulkan,
+                        image_index as usize,
+                        compositor.dither,
+                    )? {
+                        renderer.submit(image_index as usize, synthetic_frame, false)?;
+                        decoded_presented = false;
+                        shown = None;
+                    }
+                } else if let Some((decoded, revision)) = decoded {
                     let warped = match ssw_warp.as_ref() {
                         Some(warp) => {
                             renderer.submit_warped(image_index as usize, decoded, revision, warp)?
@@ -3913,7 +4086,7 @@ where
                     BootstrapError::new("release OpenXR swapchain image", error)
                 })?;
                 sequence.release_image()?;
-                released_picture = picture;
+                released_picture = shown;
                 (image_index, decoded_presented)
             };
 
@@ -4186,25 +4359,25 @@ where
                 .filter(|q| q.is_submittable())
                 .take(crate::MAX_GLASS_BLUR_QUADS)
                 .collect();
-            let pcvr_blur_source =
-                (!skip_projection)
-                    .then_some(decoded)
-                    .flatten()
-                    .and_then(|(dec, rev)| {
-                        let projection = dec.projection?;
-                        let [Some(left), Some(right)] = [0_usize, 1]
-                            .map(|eye| projection.source_x_range(eye, dec.extent.width))
-                        else {
-                            return None;
-                        };
-                        Some(crate::glass_blur::BlurSourceInput::Pcvr {
-                            revision: rev,
-                            view: dec.seed_view,
-                            extent: dec.extent,
-                            eye_x: [left, right],
-                            foveation: projection.foveation(),
-                        })
-                    });
+            let pcvr_blur_source = (!skip_projection)
+                .then_some(decoded)
+                .flatten()
+                .filter(|(dec, _)| dec.direct.is_none())
+                .and_then(|(dec, rev)| {
+                    let projection = dec.projection?;
+                    let [Some(left), Some(right)] =
+                        [0_usize, 1].map(|eye| projection.source_x_range(eye, dec.extent.width))
+                    else {
+                        return None;
+                    };
+                    Some(crate::glass_blur::BlurSourceInput::Pcvr {
+                        revision: rev,
+                        view: dec.seed_view,
+                        extent: dec.extent,
+                        eye_x: [left, right],
+                        foveation: projection.foveation(),
+                    })
+                });
             let sky_blur_source = sky_cube.as_ref().and_then(|_| {
                 let cube_view = sky_layer.as_ref()?.blur_cube_view()?;
                 let sky_orientation =
@@ -4228,6 +4401,14 @@ where
                 blur_source,
                 brightness.scale(),
             );
+            // VQ-5: whether the next PC frame can go straight to the
+            // swapchain. The glass blur and SSW read the converted copy.
+            vulkan.direct_allowed = compositor.single_pass
+                && !skip_projection
+                && renderer.direct.is_some()
+                && submittable_blur.is_empty()
+                && last_ssw_warp.is_none_or(|at| at.elapsed() > SSW_KEEPS_CONVERSION)
+                && vulkan.prepare_direct(format);
             let blur_quads = match (blur_rendered, glass_blur_layer.as_ref()) {
                 (true, Some(blur)) => glass_blur_quad_layers(blur, &local_space),
                 _ => Vec::new(),
@@ -5980,7 +6161,7 @@ fn create_projection_target(
         // Without it the stream still works; repeats are plain blits.
         // SAFETY: the instance, physical device and device belong to
         // `vulkan`, and the swapchain images outlive the renderer.
-        let program = unsafe {
+        let (program, direct) = unsafe {
             let properties = vulkan
                 .instance
                 .get_physical_device_properties(vulkan.physical_device);
@@ -5989,7 +6170,16 @@ fn create_projection_target(
                 .get_physical_device_queue_family_properties(vulkan.physical_device)
                 .get(vulkan.queue_family_index as usize)
                 .map_or(0, |family| family.timestamp_valid_bits);
-            crate::ssw_warp::SswWarpProgram::new(
+            let timing =
+                (valid_bits > 0).then_some((properties.limits.timestamp_period, valid_bits));
+            let direct = crate::direct_present::DirectTargets::new(
+                vulkan.device(),
+                spec.format,
+                dimensions,
+                &vulkan_images,
+                timing,
+            );
+            let program = crate::ssw_warp::SswWarpProgram::new(
                 vulkan.device(),
                 &vulkan
                     .instance
@@ -5998,9 +6188,14 @@ fn create_projection_target(
                 dimensions,
                 &vulkan_images,
                 spec.blit_filter,
-                (valid_bits > 0).then_some((properties.limits.timestamp_period, valid_bits)),
-            )
+                timing,
+            );
+            (program, direct)
         };
+        match direct {
+            Ok(targets) => renderer.direct = Some(targets),
+            Err(error) => log::warn!("single-pass present unavailable: {error}"),
+        }
         match program {
             Ok(program) => {
                 log::info!("SSW warp ready: {program:?}");
@@ -6636,6 +6831,27 @@ struct DecodedFrame {
     projection: Option<crate::DecodedStereoProjection>,
     /// A desktop frame (UX-11): shown on the desktop layer, not projected.
     desktop: bool,
+    /// Set when `image` is the decoder's own (VQ-5) instead of a converted
+    /// copy. It is drawn once and given back; later refreshes keep showing
+    /// the swapchain image it was drawn on.
+    direct: Option<DirectRead>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectRead {
+    /// Size of the decoder's buffer, at least that of the picture.
+    physical: (u32, u32),
+    state: DirectState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectState {
+    /// Imported; the GPU has not read it.
+    Ready,
+    /// Submitted; in use until that submission completes.
+    Drawn,
+    /// Handles destroyed and image given back; only the metadata remains.
+    Spent,
 }
 
 pub(crate) struct VulkanContext {
@@ -6659,6 +6875,14 @@ pub(crate) struct VulkanContext {
     next_decoded_allocation_id: u64,
     decoded_output_linear: bool,
     pending_sample: Option<PendingHardwareBufferSample>,
+    /// Single-pass present (VQ-5). `direct_allowed` is decided once per frame.
+    direct_allowed: bool,
+    direct_program: Option<(ConversionFormatKey, crate::direct_present::DirectProgram)>,
+    /// It failed once: conversions for the rest of the session.
+    direct_failed: bool,
+    pending_direct: Option<PendingDirect>,
+    /// Decoder images to give back, by token.
+    finished_direct: Vec<u64>,
 }
 
 impl VulkanContext {
@@ -6736,6 +6960,11 @@ impl VulkanContext {
             converted_output_reuses: 0,
             next_decoded_allocation_id: 0,
             decoded_output_linear: true,
+            direct_allowed: false,
+            direct_program: None,
+            direct_failed: false,
+            pending_direct: None,
+            finished_direct: Vec::new(),
             pending_sample: None,
         };
 
@@ -6915,6 +7144,11 @@ impl VulkanContext {
         else {
             return;
         };
+        if self.direct_program.is_some() {
+            // Its pipeline and the live view use the sampler destroyed below.
+            self.quiesce_direct();
+            self.direct_program = None;
+        }
         log::info!(
             "decoded external format changed: {} -> {}",
             program.key.external_format,
@@ -6931,21 +7165,122 @@ impl VulkanContext {
         unsafe { program.destroy(&device) };
     }
 
+    /// Whether an image of this format is drawn as it is, without converting.
+    fn direct_ready(&self, key: ConversionFormatKey) -> bool {
+        self.direct_allowed
+            && !self.direct_failed
+            && self
+                .direct_program
+                .as_ref()
+                .is_some_and(|(program_key, _)| *program_key == key)
+    }
+
+    /// Builds the single-pass program for the current decoder format, if it is
+    /// missing. Returns whether there is one.
+    fn prepare_direct(&mut self, format: vk::Format) -> bool {
+        let Some((key, sampler)) = self
+            .conversion_program
+            .as_ref()
+            .map(|program| (program.key, program.sampler))
+        else {
+            return false;
+        };
+        if self.direct_failed || self.direct_program.is_some() {
+            return !self.direct_failed;
+        }
+        // SAFETY: the sampler belongs to this device and is only destroyed
+        // after this program (`retire_conversion_program`, Drop).
+        let program = unsafe {
+            crate::direct_present::DirectProgram::new(
+                self.device(),
+                format,
+                sampler,
+                MAX_SWAPCHAIN_IMAGE_COUNT as u32,
+            )
+        };
+        match program {
+            Ok(program) => {
+                log::info!(
+                    "single-pass present ready: external_format={}",
+                    key.external_format
+                );
+                self.direct_program = Some((key, program));
+                true
+            }
+            Err(error) => {
+                log::error!("single-pass present unavailable: {error}");
+                self.direct_failed = true;
+                false
+            }
+        }
+    }
+
+    /// Destroys a decoder image nothing reads any more and lists it to be
+    /// given back.
+    fn finish_direct(device: &ash::Device, finished: &mut Vec<u64>, frame: &mut DecodedFrame) {
+        let Some(direct) = frame
+            .direct
+            .as_mut()
+            .filter(|direct| direct.state != DirectState::Spent)
+        else {
+            return;
+        };
+        direct.state = DirectState::Spent;
+        // SAFETY: the caller proved no submitted work reads the frame.
+        unsafe { destroy_decoded_frame_handles(device, frame) };
+        frame.view = vk::ImageView::null();
+        frame.image = vk::Image::null();
+        frame.memory = vk::DeviceMemory::null();
+        finished.push(frame.allocation_id);
+    }
+
+    /// Finishes the frame on screen if `done` says nothing reads it.
+    fn finish_live_direct(&mut self, done: impl Fn(&DecodedFrame, DirectState) -> bool) {
+        let device = self.device().clone();
+        if let Some((_, frame)) = self.live_decoded_frame.as_mut() {
+            if frame.direct.is_some_and(|direct| done(frame, direct.state)) {
+                Self::finish_direct(&device, &mut self.finished_direct, frame);
+            }
+        }
+    }
+
+    /// Waits for the GPU and gives every decoder image back.
+    fn quiesce_direct(&mut self) {
+        let device = self.device().clone();
+        retire_device_work(&device);
+        self.finish_live_direct(|_, _| true);
+        for slot in &mut self.retired_live_frames {
+            if let Some((_, frame)) = slot.as_mut() {
+                Self::finish_direct(&device, &mut self.finished_direct, frame);
+            }
+        }
+    }
+
     fn retire_unused_live_frames(
         &mut self,
         active_revisions: &[u64],
         extra_revisions: &[u64],
         desktop_revision: u64,
     ) {
+        if let Some(revision) = self.live_decoded_frame.map(|(revision, _)| revision) {
+            if !active_revisions.contains(&revision) {
+                self.finish_live_direct(|_, state| state == DirectState::Drawn);
+            }
+        }
         for index in 0..self.retired_live_frames.len() {
             if self.retired_live_frames[index].is_some_and(|(revision, _)| {
                 !active_revisions.contains(&revision)
                     && !extra_revisions.contains(&revision)
                     && revision != desktop_revision
             }) {
-                let (_, frame) = self.retired_live_frames[index]
+                let (_, mut frame) = self.retired_live_frames[index]
                     .take()
                     .expect("checked retired frame");
+                if frame.direct.is_some() {
+                    let device = self.device().clone();
+                    Self::finish_direct(&device, &mut self.finished_direct, &mut frame);
+                    continue;
+                }
                 // The renderer's fence accounting proves this revision is no
                 // longer read by any submitted command before recycling.
                 self.recycle_decoded_frame(frame);
@@ -7061,9 +7396,11 @@ impl Drop for VulkanContext {
                     pending.resources.completed = true;
                     drop(pending);
                 }
+                drop(self.pending_direct.take());
                 if let Some(workspace) = self.conversion_workspace.take() {
                     workspace.destroy(&device);
                 }
+                self.direct_program = None;
                 if let Some(program) = self.conversion_program.take() {
                     program.destroy(&device);
                 }
@@ -7107,6 +7444,8 @@ struct SyntheticRenderer {
     /// SSW mesh warp (PR-8); `None` when it could not be built or failed.
     /// Its present pipeline also replaces the decoded blit (C3 dither).
     ssw_warp: Option<crate::ssw_warp::SswWarpProgram>,
+    /// Eye layers for the single-pass present (VQ-5).
+    direct: Option<crate::direct_present::DirectTargets>,
     /// Present pass (C3): A/B switch polling and GPU time log.
     present: PresentStats,
 }
@@ -7120,6 +7459,10 @@ struct PresentStats {
     gpu_samples: u32,
     blit_fallbacks: u32,
     logged_at: Option<std::time::Instant>,
+    /// The same for the single-pass present (VQ-5).
+    direct_us_sum: u64,
+    direct_samples: u32,
+    direct_logged_at: Option<std::time::Instant>,
 }
 
 impl SyntheticRenderer {
@@ -7183,6 +7526,7 @@ impl SyntheticRenderer {
                 dimensions,
                 view_count,
                 ssw_warp: None,
+                direct: None,
                 present: PresentStats::default(),
             };
 
@@ -7682,10 +8026,147 @@ impl SyntheticRenderer {
                     .is_some_and(|program| program.dither()),
                 stats.blit_fallbacks,
             );
-            *stats = PresentStats {
-                logged_at: Some(now),
-                ..PresentStats::default()
+            stats.logged_at = Some(now);
+            stats.gpu_us_sum = 0;
+            stats.gpu_samples = 0;
+            stats.blit_fallbacks = 0;
+        }
+        Ok(true)
+    }
+
+    /// VQ-5: draws the decoder's own image. Returns `false` (nothing
+    /// submitted) when it cannot be drawn.
+    fn submit_direct(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        image_index: usize,
+        dither: bool,
+    ) -> Result<bool, BootstrapError> {
+        let Some((revision, frame)) = vulkan.live_decoded_frame else {
+            return Ok(false);
+        };
+        let (Some(direct), Some(projection), Some((_, program)), Some(targets)) = (
+            frame
+                .direct
+                .filter(|direct| direct.state == DirectState::Ready),
+            frame.projection,
+            vulkan.direct_program.as_ref(),
+            self.direct.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        let ranges = [0_usize, 1].map(|eye| projection.source_x_range(eye, frame.extent.width));
+        let [Some(left), Some(right)] = ranges else {
+            return Ok(false);
+        };
+        let foveation = projection.foveation();
+        let eyes = [(0, left), (1, right)].map(|(eye, range)| crate::direct_present::DirectEye {
+            src_rect: crate::direct_present::eye_rect(range, frame.extent.height, direct.physical),
+            fov: crate::ssw_warp::eye_fov(foveation, eye),
+        });
+        let now = Instant::now();
+        let command = self.commands[image_index];
+        let fence = self.fences[image_index];
+        // SAFETY: OpenXR completed wait_image for this swapchain image; the
+        // per-image fence makes the command buffer, the descriptor set and
+        // the timestamps of this index idle. The decoder finished writing the
+        // image (its fence signalled) and its owner keeps it until the
+        // revision recorded below is no longer active.
+        unsafe {
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|error| BootstrapError::new("wait Vulkan direct fence", error))?;
+            self.decoded_source_revisions[image_index] = 0;
+            self.device
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+                .map_err(|error| BootstrapError::new("reset Vulkan direct command", error))?;
+            self.device
+                .begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|error| BootstrapError::new("begin Vulkan direct command", error))?;
+            // Taken from the decoder and never given back in Vulkan terms:
+            // the decoder overwrites the whole image, so nothing is kept.
+            let acquire = vk::ImageMemoryBarrier::default()
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(vulkan.queue_family_index)
+                .image(frame.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            self.device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[acquire],
+            );
+            let recorded = program.record(
+                command,
+                targets,
+                image_index,
+                frame.view,
+                direct.physical,
+                eyes,
+                dither,
+            );
+            self.device
+                .end_command_buffer(command)
+                .map_err(|error| BootstrapError::new("end Vulkan direct command", error))?;
+            let previous_us = match recorded {
+                Ok(previous_us) => previous_us,
+                Err(error) => {
+                    log::error!("single-pass present disabled: {error}");
+                    vulkan.direct_failed = true;
+                    return Ok(false);
+                }
             };
+            self.device
+                .reset_fences(&[fence])
+                .map_err(|error| BootstrapError::new("reset Vulkan direct fence", error))?;
+            let commands = [command];
+            self.device
+                .queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    fence,
+                )
+                .map_err(|error| BootstrapError::new("submit Vulkan direct frame", error))?;
+            self.decoded_source_revisions[image_index] = revision;
+            if let Some(us) = previous_us {
+                self.present.direct_us_sum =
+                    self.present.direct_us_sum.saturating_add(u64::from(us));
+                self.present.direct_samples = self.present.direct_samples.saturating_add(1);
+            }
+        }
+        if let Some((_, live)) = vulkan.live_decoded_frame.as_mut() {
+            live.direct = Some(DirectRead {
+                state: DirectState::Drawn,
+                ..direct
+            });
+        }
+        let logged_at = *self.present.direct_logged_at.get_or_insert(now);
+        if now.duration_since(logged_at) >= Duration::from_secs(10) {
+            let samples = u64::from(self.present.direct_samples.max(1));
+            log::info!(
+                "single-pass present: gpu avg {} us over {} frames",
+                self.present.direct_us_sum / samples,
+                self.present.direct_samples
+            );
+            self.present.direct_us_sum = 0;
+            self.present.direct_samples = 0;
+            self.present.direct_logged_at = Some(now);
         }
         Ok(true)
     }
@@ -7751,6 +8232,7 @@ impl Drop for SyntheticRenderer {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.ssw_warp = None;
+            self.direct = None;
             for fence in self.fences.drain(..) {
                 self.device.destroy_fence(fence, None);
             }

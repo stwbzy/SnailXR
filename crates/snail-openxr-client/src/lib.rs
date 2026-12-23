@@ -8,6 +8,9 @@ mod body_meta;
 mod desktop;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
+mod direct_present;
+#[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
 mod glass_blur;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]

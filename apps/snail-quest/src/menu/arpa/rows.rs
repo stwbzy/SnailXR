@@ -121,6 +121,7 @@ pub(crate) enum RowId {
     CompositorFilter,
     ColorSpace,
     Dither,
+    SinglePass,
     // Desktop
     InVr,
     ScreenSize,
@@ -413,6 +414,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                         R::CompositorFilter,
                         R::ColorSpace,
                         R::Dither,
+                        R::SinglePass,
                     ],
                 ),
             ];
@@ -1251,6 +1253,16 @@ impl RowId {
                     on: model.compositor.dither,
                 };
                 name(T::ArpaDither, T::ArpaDitherSub, T::ArpaDitherHelp)
+            }
+            Self::SinglePass => {
+                view.control = Control::Toggle {
+                    on: model.compositor.single_pass,
+                };
+                name(
+                    T::ArpaSinglePass,
+                    T::ArpaSinglePassSub,
+                    T::ArpaSinglePassHelp,
+                )
             }
             Self::ColorSpace => {
                 view.control = Control::Options {
@@ -2821,6 +2833,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         }
         RowId::Dither => {
             model.compositor.dither = on;
+            actions.compositor_changed = true;
+        }
+        RowId::SinglePass => {
+            model.compositor.single_pass = on;
             actions.compositor_changed = true;
         }
         RowId::WireframeLowLight => {

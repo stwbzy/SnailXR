@@ -540,6 +540,9 @@ texts! {
     ArpaDither => "Smooth gradients", "Degradados suaves";
     ArpaDitherSub => "Fine grain, no banding", "Grano fino, sin bandas";
     ArpaDitherHelp => "Adds a very fine grain to the PC's picture so dark gradients do not show steps.", "Añade un grano muy fino a la imagen del PC para que los degradados oscuros no hagan escalones.";
+    ArpaSinglePass => "Direct picture", "Imagen directa";
+    ArpaSinglePassSub => "One step less in the headset", "Un paso menos en el visor";
+    ArpaSinglePassHelp => "Draws the PC's picture without an extra copy, so the headset works less. It should look the same. Paused while glass blur or SSW need the copy.", "Dibuja la imagen del PC sin una copia extra, así el visor trabaja menos. Debería verse igual. Se pausa cuando el cristal o SSW necesitan la copia.";
     ArpaColorSpace => "Panel colors", "Color del panel";
     ArpaColorSpaceSub => "How colors are read", "Cómo se leen los colores";
     ArpaColorSpaceHelp => "«Rec.709» is what the PC encodes. Going back to «Auto» applies when SnailXR reopens.", "«Rec.709» es lo que codifica el PC. Volver a «Auto» se aplica al reabrir SnailXR.";

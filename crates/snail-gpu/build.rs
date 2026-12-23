@@ -14,6 +14,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_nv12.spv");
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_p010.comp");
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_p010.spv");
+    println!("cargo:rerun-if-changed=assets/dynamic_sbs_fine.spv");
+    println!("cargo:rerun-if-changed=assets/fine_chroma.comp");
+    println!("cargo:rerun-if-changed=assets/fine_chroma_nv12.spv");
+    println!("cargo:rerun-if-changed=assets/fine_chroma_p010.spv");
     println!("cargo:rerun-if-changed=assets/ssw_halve.comp");
     println!("cargo:rerun-if-changed=assets/ssw_halve.spv");
     println!("cargo:rerun-if-changed=assets/ssw_halve_r16.comp");

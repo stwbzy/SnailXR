@@ -73,8 +73,8 @@ pub use events::{Event, Events, EventsSocketGuard, StreamStatus, EVENTS_SOCKET_N
 pub use fec_policy::FecPolicy;
 pub use frame_host::{
     ten_bit_requested_from_env, DesktopHostConfig, DynamicStreamConfig, DynamicStreamController,
-    FrameHostConfig, FrameHostReport, FrameIpcHostService, HsaaRecordAction, JitterAction,
-    SswRecordAction,
+    FrameBudgetStats, FrameHostConfig, FrameHostReport, FrameIpcHostService, HsaaRecordAction,
+    JitterAction, SswRecordAction,
 };
 pub use frame_rates::FrameRates;
 pub use hsaa_record::{

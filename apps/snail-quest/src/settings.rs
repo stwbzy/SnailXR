@@ -197,6 +197,8 @@ pub(crate) struct CompositorSettings {
     pub color_space: u8,
     /// Dither the decoded picture's last 8-bit write.
     pub dither: bool,
+    /// Draw the decoder's image without the copy in between (VQ-5).
+    pub single_pass: bool,
 }
 
 /// Names in the settings file, in the order of `CompositorFilter::ALL`.
@@ -1191,6 +1193,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut stream_sized = None;
     let mut compositor_filter = None;
     let mut present_dither = None;
+    let mut single_pass = None;
     let mut panel_color_space = None;
     let mut sleep_brightness = None;
     let mut sleep_fps = None;
@@ -1498,6 +1501,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut present_dither, "present_dither", value)?;
             }
+            "single_pass_present" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("single_pass_present")),
+                };
+                set_once(&mut single_pass, "single_pass_present", value)?;
+            }
             "compositor_filter" => {
                 let value = COMPOSITOR_FILTERS
                     .iter()
@@ -1623,6 +1634,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
             filter: compositor_filter.unwrap_or(0),
             color_space: panel_color_space.unwrap_or(0),
             dither: present_dither.unwrap_or(false),
+            single_pass: single_pass.unwrap_or(false),
         },
         sleep: {
             let defaults = SleepSettings::default();
@@ -1891,6 +1903,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     }
     if compositor.dither {
         output.push_str("present_dither=on\n");
+    }
+    if compositor.single_pass {
+        output.push_str("single_pass_present=on\n");
     }
     if compositor.filter != 0 {
         if let Some(name) = COMPOSITOR_FILTERS.get(usize::from(compositor.filter)) {
@@ -2340,6 +2355,7 @@ mod tests {
                     filter: 2,
                     color_space: 1,
                     dither: true,
+                    single_pass: true,
                 },
             },
             QuestSettings {

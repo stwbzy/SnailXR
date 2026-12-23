@@ -93,6 +93,10 @@ struct SnailVaEnc {
     uint32_t aligned_h;
     uint32_t fps_num;
     uint32_t bitrate_bps;
+    /* What the rate control works to; bitrate_bps unless the host gives each
+     * frame a different share (snail_va_enc_set_rc_bitrate). The AV1 level
+     * always follows bitrate_bps, so it never changes mid-stream. */
+    uint32_t rc_bitrate_bps;
     uint32_t coded_buf_size;
 
     /* Requested tuning (survives reconfigure) and what this driver accepted. */
@@ -525,6 +529,11 @@ static int8_t hevc_slice_qp_delta(const SnailVaEnc *enc) {
     return (enc->rc_mode == VA_RC_CQP) ? (int8_t)(SNAIL_QP_DEFAULT - 26) : 0;
 }
 
+static int8_t hevc_chroma_qp_offset(const SnailVaEnc *enc) {
+    uint32_t boost = enc->tuning.chroma_qp_boost;
+    return (int8_t)-(int32_t)(boost < 12u ? boost : 12u);
+}
+
 static size_t build_hevc_pps(const SnailVaEnc *enc, uint8_t *out, size_t cap) {
     BitWriter bw;
     bw_init(&bw);
@@ -544,8 +553,8 @@ static size_t build_hevc_pps(const SnailVaEnc *enc, uint8_t *out, size_t cap) {
     if (enc->hevc_cu_qp_delta) {
         bw_put_ue(&bw, hevc_diff_cu_qp_delta_depth(enc)); /* diff_cu_qp_delta_depth */
     }
-    bw_put_se(&bw, 0); /* pps_cb_qp_offset */
-    bw_put_se(&bw, 0); /* pps_cr_qp_offset */
+    bw_put_se(&bw, hevc_chroma_qp_offset(enc)); /* pps_cb_qp_offset */
+    bw_put_se(&bw, hevc_chroma_qp_offset(enc)); /* pps_cr_qp_offset */
     bw_put_bit(&bw, 0); /* pps_slice_chroma_qp_offsets_present_flag */
     bw_put_bit(&bw, 0); /* weighted_pred_flag */
     bw_put_bit(&bw, 0); /* weighted_bipred_flag */
@@ -1033,6 +1042,7 @@ static int init_stream_resources(
     enc->aligned_h = (height + 15u) & ~15u;
     enc->fps_num = fps_num;
     enc->bitrate_bps = bitrate_bps;
+    enc->rc_bitrate_bps = bitrate_bps;
     int is_10bit = (enc->pixfmt == SNAIL_VA_PIXFMT_P010);
     uint64_t bytes_mul = is_10bit ? 3ull : 3ull;
     uint64_t bytes_div = is_10bit ? 1ull : 2ull;
@@ -1460,11 +1470,31 @@ int snail_va_enc_set_bitrate(
         set_err(err_buf, err_cap, "invalid bitrate update");
         return -1;
     }
-    if (enc->bitrate_bps != bitrate_bps) {
-        enc->bitrate_bps = bitrate_bps;
+    enc->bitrate_bps = bitrate_bps;
+    return snail_va_enc_set_rc_bitrate(enc, bitrate_bps, err_buf, err_cap);
+}
+
+int snail_va_enc_set_rc_bitrate(
+    SnailVaEnc *enc,
+    uint32_t rc_bitrate_bps,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || rc_bitrate_bps == 0) {
+        set_err(err_buf, err_cap, "invalid rate control update");
+        return -1;
+    }
+    if (enc->rc_bitrate_bps != rc_bitrate_bps) {
+        enc->rc_bitrate_bps = rc_bitrate_bps;
         enc->bitrate_dirty = 1;
     }
     return 0;
+}
+
+void snail_va_enc_set_chroma_qp_boost(SnailVaEnc *enc, uint32_t steps) {
+    if (!enc || enc->tuning.chroma_qp_boost == steps) return;
+    enc->tuning.chroma_qp_boost = steps;
+    enc->has_ref = 0;
 }
 
 int snail_va_enc_codec(const SnailVaEnc *enc) {
@@ -1570,10 +1600,10 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     memset(&rc_msg, 0, sizeof(rc_msg));
     rc_msg.hdr.type = VAEncMiscParameterTypeRateControl;
     if (enc->rc_mode == VA_RC_VBR) {
-        rc_msg.rc.bits_per_second = vbr_peak_bps(enc->bitrate_bps);
+        rc_msg.rc.bits_per_second = vbr_peak_bps(enc->rc_bitrate_bps);
         rc_msg.rc.target_percentage = 80;
     } else {
-        rc_msg.rc.bits_per_second = enc->bitrate_bps;
+        rc_msg.rc.bits_per_second = enc->rc_bitrate_bps;
         rc_msg.rc.target_percentage = 100;
     }
     rc_msg.rc.window_size =
@@ -1601,8 +1631,8 @@ static void submit_rc_hrd_misc(SnailVaEnc *enc, VABufferID *rc_buf, VABufferID *
     /* AV1 VBR: the HRD must agree with the peak the rate control works to. */
     uint32_t buf_bits =
         (enc->codec == SNAIL_VA_CODEC_AV1 && enc->rc_mode == VA_RC_VBR)
-            ? vbr_peak_bps(enc->bitrate_bps)
-            : enc->bitrate_bps;
+            ? vbr_peak_bps(enc->rc_bitrate_bps)
+            : enc->rc_bitrate_bps;
     if (buf_bits < 100000u) buf_bits = 100000u;
     hrd_msg.hrd.initial_buffer_fullness = (buf_bits / 4u) * 3u;
     hrd_msg.hrd.buffer_size = buf_bits;
@@ -1683,7 +1713,7 @@ static int encode_h264_picture(
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->bitrate_bps;
+        seq.bits_per_second = enc->rc_bitrate_bps;
         seq.max_num_ref_frames = 1;
         seq.picture_width_in_mbs = (uint16_t)(enc->aligned_w / 16u);
         seq.picture_height_in_mbs = (uint16_t)(enc->aligned_h / 16u);
@@ -1879,7 +1909,7 @@ static int encode_hevc_picture(
         seq.intra_period = gop_len;
         seq.intra_idr_period = gop_len;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->bitrate_bps;
+        seq.bits_per_second = enc->rc_bitrate_bps;
         seq.pic_width_in_luma_samples = (uint16_t)enc->aligned_w;
         seq.pic_height_in_luma_samples = (uint16_t)enc->aligned_h;
         seq.seq_fields.bits.chroma_format_idc = 1;
@@ -1973,6 +2003,8 @@ static int encode_hevc_picture(
     pic.coded_buf = enc->coded_buf;
     pic.collocated_ref_pic_index = 0xFFu;
     pic.pic_init_qp = 26;
+    pic.pps_cb_qp_offset = hevc_chroma_qp_offset(enc);
+    pic.pps_cr_qp_offset = hevc_chroma_qp_offset(enc);
     pic.diff_cu_qp_delta_depth = hevc_diff_cu_qp_delta_depth(enc);
     pic.log2_parallel_merge_level_minus2 = 0;
     pic.num_ref_idx_l0_default_active_minus1 = 0;
@@ -2202,6 +2234,12 @@ static size_t build_av1_sequence_header(const SnailVaEnc *enc, uint8_t *out, siz
     return av1_wrap_obu(AV1_OBU_SEQUENCE_HEADER, bw.data, bw.byte_len, out, cap);
 }
 
+/* One QP step of the other codecs is about 4 on the AV1 qindex scale. */
+static int8_t av1_uv_delta_q(const SnailVaEnc *enc) {
+    uint32_t boost = enc->tuning.chroma_qp_boost;
+    return (int8_t)-(int32_t)(4u * (boost < 12u ? boost : 12u));
+}
+
 /* OBU_FRAME_HEADER with a fixed 4-byte obu_size the driver can patch. */
 static size_t build_av1_frame_header(
     const SnailVaEnc *enc,
@@ -2281,8 +2319,12 @@ static size_t build_av1_frame_header(
     off->qindex = bw_bits(&bw);
     bw_put_bits(&bw, AV1_BASE_QINDEX, 8); /* base_q_idx */
     bw_put_bit(&bw, 0);                   /* DeltaQYDc delta_coded */
-    bw_put_bit(&bw, 0);                   /* DeltaQUDc delta_coded */
-    bw_put_bit(&bw, 0);                   /* DeltaQUAc delta_coded */
+    /* DeltaQUDc and DeltaQUAc; V shares them (separate_uv_delta_q = 0). */
+    int8_t uv_delta_q = av1_uv_delta_q(enc);
+    for (int i = 0; i < 2; ++i) {
+        bw_put_bit(&bw, uv_delta_q != 0);                             /* delta_coded */
+        if (uv_delta_q) bw_put_bits(&bw, (uint32_t)uv_delta_q & 0x7fu, 7); /* su(1+6) */
+    }
     bw_put_bit(&bw, 0);                   /* using_qmatrix */
     bw_put_bit(&bw, 0);                   /* segmentation_enabled */
     bw_put_bit(&bw, 0);                   /* delta_q_present (base_q_idx > 0) */
@@ -2392,7 +2434,7 @@ static int encode_av1_picture(
         seq.ip_period = 1;
         /* VBR: peak rate (see vbr_peak_bps); CBR: the bitrate itself. */
         seq.bits_per_second =
-            (enc->rc_mode == VA_RC_VBR) ? vbr_peak_bps(enc->bitrate_bps) : enc->bitrate_bps;
+            (enc->rc_mode == VA_RC_VBR) ? vbr_peak_bps(enc->rc_bitrate_bps) : enc->rc_bitrate_bps;
         seq.order_hint_bits_minus_1 = 7;
         seq.seq_fields.bits.enable_order_hint = 1;
         seq.seq_fields.bits.enable_cdef = 1;
@@ -2466,6 +2508,8 @@ static int encode_av1_picture(
     pic.ref_deltas[6] = -1;
     pic.ref_deltas[7] = -1;
     pic.base_qindex = AV1_BASE_QINDEX;
+    pic.u_dc_delta_q = pic.u_ac_delta_q = av1_uv_delta_q(enc);
+    pic.v_dc_delta_q = pic.v_ac_delta_q = av1_uv_delta_q(enc);
     pic.min_base_qindex = 1;
     pic.max_base_qindex = 255;
     pic.mode_control_flags.bits.tx_mode = 2; /* TX_MODE_SELECT */
@@ -2584,7 +2628,7 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
         /* The limit is for P frames; an IDR gets room to stay sharp. */
         uint32_t percent = enc->max_frame_percent;
         if (is_idr && percent < 1000u) percent = 1000u;
-        uint64_t bits = (uint64_t)(enc->bitrate_bps / enc->fps_num) * percent / 100u;
+        uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
     }

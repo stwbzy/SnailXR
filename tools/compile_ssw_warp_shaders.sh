@@ -7,7 +7,7 @@
 #   cargo test -p snail-openxr-client --lib ssw_warp -- --nocapture
 set -euo pipefail
 cd "$(dirname "$0")/../crates/snail-openxr-client/shaders"
-for shader in ssw_warp.vert ssw_warp.frag present.vert; do
+for shader in ssw_warp.vert ssw_warp.frag present.vert direct_present.frag; do
     glslc -fshader-stage="${shader##*.}" --target-env=vulkan1.1 -O "$shader" -o "$shader.spv"
     if command -v spirv-val >/dev/null; then
         spirv-val --target-env vulkan1.1 "$shader.spv"

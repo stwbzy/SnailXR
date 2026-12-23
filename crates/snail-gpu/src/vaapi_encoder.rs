@@ -266,6 +266,15 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        pub fn snail_va_enc_set_rc_bitrate(
+            enc: *mut SnailVaEnc,
+            rc_bitrate_bps: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+
+        pub fn snail_va_enc_set_chroma_qp_boost(enc: *mut SnailVaEnc, steps: u32);
+
         pub fn snail_va_enc_export_surface(
             enc: *const SnailVaEnc,
             index: u32,
@@ -306,6 +315,10 @@ mod ffi {
     }
 }
 
+/// [`VaapiTuning::chroma_qp_boost`] of the fine chroma mode (VQ-2). More than
+/// this starts to take visible bits from luma (`tools/video_quality`).
+pub const FINE_CHROMA_QP_BOOST: u32 = 8;
+
 /// Optional VA-API encoder tuning. The default (all zero) is the shipped
 /// behaviour; a driver that lacks a feature ignores that field.
 ///
@@ -326,6 +339,9 @@ pub struct VaapiTuning {
     pub quality_level: u32,
     /// Horizontal slices per picture (2-4).
     pub slices: u32,
+    /// QP steps that U and V are quantised finer than Y (AV1 and HEVC).
+    /// `SNAILXR_CHROMA=fine` asks for [`FINE_CHROMA_QP_BOOST`].
+    pub chroma_qp_boost: u32,
 }
 
 impl VaapiTuning {
@@ -354,6 +370,14 @@ impl VaapiTuning {
             max_frame_percent: number("SNAILXR_ENC_MAX_FRAME_PCT", 120, 1_000),
             quality_level: number("SNAILXR_ENC_QUALITY", 1, 7),
             slices: number("SNAILXR_ENC_SLICES", 1, 4),
+            chroma_qp_boost: match number("SNAILXR_ENC_CHROMA_BOOST", 1, 12) {
+                0 if var("SNAILXR_CHROMA")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("fine")) =>
+                {
+                    FINE_CHROMA_QP_BOOST
+                }
+                steps => steps,
+            },
         }
     }
 }
@@ -573,6 +597,47 @@ impl VaapiDmaBufEncoder {
             }
             self.bitrate_bps = bitrate_bps;
             Ok(())
+        }
+    }
+
+    /// Rate the encoder's rate control works to, keeping the stream's nominal
+    /// [`Self::bitrate_bps`] and AV1 level: each frame gets
+    /// `rc_bitrate_bps / fps_num`. [`Self::set_bitrate_bps`] and a reconfigure
+    /// go back to the nominal bitrate.
+    pub fn set_rc_bitrate_bps(&mut self, rc_bitrate_bps: u32) -> Result<(), String> {
+        #[cfg(not(snail_has_vaapi))]
+        {
+            let _ = rc_bitrate_bps;
+            Err("VA-API support unavailable".into())
+        }
+        #[cfg(snail_has_vaapi)]
+        {
+            let mut err = [0 as std::ffi::c_char; 256];
+            // SAFETY: self.raw is live; err is a valid 256-byte buffer.
+            let rc = unsafe {
+                ffi::snail_va_enc_set_rc_bitrate(
+                    self.raw,
+                    rc_bitrate_bps,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(c_err_string(&err));
+            }
+            Ok(())
+        }
+    }
+
+    /// Changes [`VaapiTuning::chroma_qp_boost`]; a new value makes the next frame
+    /// a keyframe.
+    pub fn set_chroma_qp_boost(&mut self, steps: u32) {
+        #[cfg(not(snail_has_vaapi))]
+        let _ = steps;
+        // SAFETY: self.raw is live.
+        #[cfg(snail_has_vaapi)]
+        unsafe {
+            ffi::snail_va_enc_set_chroma_qp_boost(self.raw, steps);
         }
     }
 
@@ -825,7 +890,7 @@ fn c_err_string(buf: &[std::ffi::c_char]) -> String {
 
 #[cfg(test)]
 mod tuning_tests {
-    use super::VaapiTuning;
+    use super::{VaapiTuning, FINE_CHROMA_QP_BOOST};
 
     #[test]
     fn tuning_is_off_unless_asked_and_out_of_range_values_are_clamped() {
@@ -834,6 +899,11 @@ mod tuning_tests {
             let tuning = VaapiTuning::from_vars(|_| Some(junk.to_owned()));
             assert_eq!(tuning, VaapiTuning::default(), "{junk:?}");
         }
+        let fine = |name: &str| (name == "SNAILXR_CHROMA").then(|| " Fine".to_owned());
+        assert_eq!(
+            VaapiTuning::from_vars(fine).chroma_qp_boost,
+            FINE_CHROMA_QP_BOOST
+        );
         let vars = |name: &str| {
             Some(
                 match name {
@@ -856,6 +926,7 @@ mod tuning_tests {
                 max_frame_percent: 180,
                 quality_level: 7,
                 slices: 4,
+                chroma_qp_boost: 8,
             }
         );
     }

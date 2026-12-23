@@ -1061,6 +1061,77 @@ fn the_bitrate_follows_what_the_headset_accepts() {
 }
 
 #[test]
+fn the_small_canvas_shrinks_only_what_is_encoded() {
+    let ctrl =
+        DynamicStreamController::new(SessionId::new(1), 1600, 1792, 72_000, 30_000_000).unwrap();
+    let encoded = || {
+        let stream = ctrl
+            .active_config()
+            .protocol_configuration()
+            .unwrap()
+            .stream;
+        (stream.width_pixels(), stream.height_pixels())
+    };
+    let restart = |content| {
+        ctrl.request_reconfigure_with_content(
+            1600,
+            1792,
+            72_000,
+            30_000_000,
+            FrameId::new(1),
+            false,
+            content,
+            CodecId::AVC,
+        )
+        .unwrap()
+    };
+
+    // A headset that cannot undo the warp keeps the whole picture.
+    ctrl.set_small_canvas(true);
+    ctrl.set_foveation_peer(false);
+    assert!(!ctrl.foveation_stale());
+    assert_eq!(encoded(), (3200, 1792));
+
+    // One that can gets it in its first StreamStart, foveated even if the
+    // preset is off.
+    ctrl.set_foveation_peer(true);
+    assert!(!ctrl.foveation_stale());
+    assert_eq!(encoded(), (2560, 1440));
+    let (pending, _) = ctrl.take_pending_stream_start().unwrap();
+    assert_eq!(pending.coded_eye(), (1280, 1440));
+    let foveation = pending.foveation.unwrap();
+    assert_eq!(
+        foveation.edge_ratio[0],
+        FoveationPreset::Balanced.edge_ratio()
+    );
+    // The game keeps drawing at the size of the settings.
+    let feedback = ctrl.current_feedback(0, 0);
+    assert_eq!(feedback.recommended_eye_width, 1600);
+    assert_eq!(feedback.recommended_eye_height, 1792);
+
+    // A preset of the user's own wins, and the desktop is never touched.
+    ctrl.set_foveation_preset(FoveationPreset::Subtle);
+    assert!(ctrl.foveation_stale());
+    let (config, start, feedback) = restart(StreamContent::Immersive);
+    assert_eq!(config.coded_eye(), (1280, 1440));
+    assert_eq!(start.configuration.stream.width_pixels(), 2560);
+    assert_eq!(start.foveation.unwrap().edge_ratio[0], 0.70);
+    assert_eq!(feedback.recommended_eye_width, 1600);
+    restart(StreamContent::Desktop { source_id: 1 });
+    assert_eq!(encoded(), (3200, 1792));
+    assert!(!ctrl.foveation_stale());
+
+    // Back to the full canvas.
+    ctrl.set_foveation_preset(FoveationPreset::Off);
+    restart(StreamContent::Immersive);
+    ctrl.set_small_canvas(false);
+    assert!(ctrl.foveation_stale());
+    restart(StreamContent::Immersive);
+    assert_eq!(encoded(), (3200, 1792));
+    assert!(ctrl.active_config().foveation.is_none());
+}
+
+#[test]
 fn controller_negotiates_refresh_down_and_restores_on_higher_headset_limit() {
     let ctrl =
         DynamicStreamController::new(SessionId::new(1), 1280, 1280, 90_000, 30_000_000).unwrap();
@@ -1498,4 +1569,150 @@ fn ten_bit_policy_gates_hevc_and_av1_never_avc_and_supports_fallback() {
         CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1.union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1),
     );
     assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit8);
+}
+
+/// A game at 30 fps on a 72 Hz stream gets the bytes of the frames it does not send, and turning
+/// the budget off gives them back.
+#[test]
+fn a_slow_game_fills_its_bitrate_through_the_whole_host() {
+    let render_node = PathBuf::from("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = snail_gpu::GpuDevice::create_external() else {
+        return;
+    };
+    if gpu.is_nvidia() {
+        return;
+    }
+    let dir = TempDir::new("snailxr_budget", 0o700);
+    let frame_sock = dir.0.join("frame.sock");
+    let pose_slot = Arc::new(LatestPoseInputSlot::default());
+    let mailbox = LiveVideoMailbox::default();
+    assert!(mailbox.activate_spatial_revision(1));
+    let cfg = FrameHostConfig {
+        frame_socket: frame_sock.clone(),
+        render_node,
+        initial_eye_width: 320,
+        initial_eye_height: 240,
+        refresh_millihz: 72_000,
+        bitrate_bps: 4_000_000,
+        codec: CodecId::AVC,
+        auto_drs: false,
+        auto_drs_min_scale_mille: 700,
+        auto_drs_max_scale_mille: 1_000,
+        desktop: None,
+        min_send_lead_ms: 10,
+        resample_quality: ResampleQuality::BilinearCas,
+        standalone_preconfirmed: true,
+        streamers: None,
+    };
+    let ctrl =
+        DynamicStreamController::new_preconfirmed(SessionId::new(1), 320, 240, 72_000, 4_000_000)
+            .unwrap();
+    let host =
+        FrameIpcHostService::start(cfg, pose_slot.clone(), mailbox.clone(), ctrl.clone()).unwrap();
+    let client = FrameIpcClient::connect_timeout(&frame_sock, Duration::from_secs(1)).unwrap();
+    let eye = snail_gpu::ExportedDmaBufRgba::create_and_upload(
+        &gpu,
+        320,
+        240,
+        &[90_u8, 140, 60, 255].repeat(320 * 240),
+    )
+    .unwrap();
+    for image_id in [1, 2] {
+        let (register, fd) = eye.export_dmabuf(image_id).unwrap();
+        client.register_image(register, &fd, false).unwrap();
+    }
+    client.set_nonblocking(true).unwrap();
+    let mut sequence = 0;
+    let mut play = |frames: u32| {
+        for _ in 0..frames {
+            sequence += 1;
+            // Busy only while the host reads the slot.
+            while pose_slot
+                .try_publish_head(test_head_pose(sequence))
+                .is_err()
+            {
+                thread::yield_now();
+            }
+            for eye in [0_u8, 1] {
+                client
+                    .submit_eye(
+                        SubmitEyeMsg {
+                            frame_id: u64::from(sequence),
+                            eye,
+                            image_id: u64::from(eye) + 1,
+                            uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                            pose_sequence: sequence,
+                            submitted_at_pc_ns: SystemMonotonicClock.now().unwrap().as_nanos()
+                                as i64,
+                            has_acquire_sync_fd: false,
+                            render_work_ns: 5_000_000,
+                            deadline_missed: false,
+                            jitter_mode: JitterMode::Off,
+                            jitter_data: [0.0; 4],
+                            color_space: snail_local_ipc::ColorSpace::Auto,
+                        },
+                        None,
+                        false,
+                    )
+                    .unwrap();
+            }
+            while matches!(client.recv_feedback(), Ok(Some(_))) {}
+            let _ = mailbox.try_take();
+            thread::sleep(Duration::from_millis(33));
+        }
+        host.report()
+    };
+
+    let report = play(50);
+    assert_eq!(report.encode_errors, 0);
+    let video = report.video;
+    assert!(video.active && !video.capped, "{video:?}");
+    // A busy machine may only make the game slower.
+    let fps = f64::from(video.game_millifps) / 1_000.0;
+    assert!((10.0..=30.5).contains(&fps), "{video:?}");
+    let share = 4_000_000.0 / 8.0 / fps;
+    assert!(
+        (f64::from(video.budget_bytes) / share - 1.0).abs() < 0.1,
+        "{video:?}"
+    );
+    assert!(video.frame_bytes.is_some());
+
+    host.set_frame_budget(false).unwrap();
+    let video = play(40).video;
+    assert!(!video.active);
+    assert_eq!(video.budget_bytes, 4_000_000 / 8 / 72);
+
+    // Fine colour switches live too, and frames keep coming.
+    for fine in [true, false] {
+        let before = host.report().encoded_frames;
+        host.set_fine_chroma(fine).unwrap();
+        let report = play(8);
+        assert_eq!(report.encode_errors, 0);
+        assert!(report.encoded_frames > before, "fine chroma {fine}");
+    }
+
+    // So does the canvas, without touching the game's size or its scale.
+    host.set_drs_control(Some(false), Some(1_500)).unwrap();
+    let full = ctrl.active_config().coded_eye();
+    let game = ctrl.current_feedback(0, 0).recommended_eye_width;
+    ctrl.set_foveation_peer(true);
+    for small in [true, false] {
+        let before = host.report().encoded_frames;
+        let (eye, ratio) = host.set_small_canvas(small).unwrap();
+        let wanted = if small {
+            snail_core::small_canvas(full)
+        } else {
+            full
+        };
+        assert_eq!((eye, ratio.is_some()), (wanted, small));
+        assert_eq!(ctrl.current_feedback(0, 0).recommended_eye_width, game);
+        let report = play(8);
+        assert_eq!(report.encode_errors, 0);
+        assert!(report.encoded_frames > before, "small canvas {small}");
+    }
+    drop(client);
+    host.shutdown().unwrap();
 }

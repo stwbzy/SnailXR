@@ -420,6 +420,12 @@ impl E2eLatencyHooks {
         true
     }
 
+    /// Decode time alone: the one window a live controller polls, without
+    /// sorting the rest.
+    pub fn quest_decode(&self) -> Option<LatencySummary> {
+        self.quest_decode.summary().or(self.remote_quest_decode)
+    }
+
     /// Bounded snapshot for session reports and device checklists.
     pub fn snapshot(&self) -> E2eLatencySnapshot {
         E2eLatencySnapshot {
@@ -433,7 +439,7 @@ impl E2eLatencyHooks {
                 .quest_reassembly
                 .summary()
                 .or(self.remote_quest_reassembly),
-            quest_decode: self.quest_decode.summary().or(self.remote_quest_decode),
+            quest_decode: self.quest_decode(),
             quest_ahb_convert: self
                 .quest_ahb_convert
                 .summary()

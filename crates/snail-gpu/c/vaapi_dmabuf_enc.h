@@ -29,6 +29,7 @@ typedef struct SnailVaTuning {
     uint32_t max_frame_percent;    /* P frame cap, percent of bitrate / fps */
     uint32_t quality_level;
     uint32_t slices;               /* horizontal slices per picture */
+    uint32_t chroma_qp_boost;      /* QP steps U and V are finer than Y (AV1, HEVC) */
 } SnailVaTuning;
 
 typedef struct SnailVaSurfaceExport {
@@ -133,10 +134,25 @@ int snail_va_enc_set_bitrate(
     size_t err_cap
 );
 
+/* Rate the rate control works to, without touching the stream's nominal bitrate
+ * (nor its AV1 level). The encoder gives every frame rc_bitrate_bps / fps_num, so
+ * the host uses this to spend the bits of the frames a slow game never sends.
+ * snail_va_enc_set_bitrate and a reconfigure go back to the nominal bitrate. */
+int snail_va_enc_set_rc_bitrate(
+    SnailVaEnc *enc,
+    uint32_t rc_bitrate_bps,
+    char *err_buf,
+    size_t err_cap
+);
+
 int snail_va_enc_codec(const SnailVaEnc *enc);
 int snail_va_enc_pixel_format(const SnailVaEnc *enc);
 
 const char *snail_va_enc_profile_name(const SnailVaEnc *enc);
+
+/* New SnailVaTuning.chroma_qp_boost. The HEVC picture parameter set carries it,
+ * so a change makes the next picture an IDR. */
+void snail_va_enc_set_chroma_qp_boost(SnailVaEnc *enc, uint32_t steps);
 
 int snail_va_enc_export_surface(
     const SnailVaEnc *enc,

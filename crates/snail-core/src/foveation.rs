@@ -146,6 +146,19 @@ impl FoveationParams {
     }
 }
 
+/// Encoded eye of the small canvas (plan VQ-3): four fifths of the linear eye
+/// each way, 64 % of its pixels. The centre of a foveated picture still holds
+/// `0.8 * (2 - ratio)` times the pixels of the linear one: 1.16 with
+/// [`FoveationPreset::Balanced`]. Multiples of 16, which every codec takes
+/// without padding.
+pub fn small_canvas(eye: (u32, u32)) -> (u32, u32) {
+    let shrink = |size: u32| {
+        let blocks = (u64::from(size) + 10) / 20;
+        u32::try_from(blocks.max(1) * 16).map_or(size, |small| small.min(size))
+    };
+    (shrink(eye.0), shrink(eye.1))
+}
+
 /// Where the eye looks straight ahead, in eye UV (`y` down), from
 /// `[tan(left), tan(right), tan(up), tan(down)]`.
 fn optical_center([left, right, up, down]: [f32; 4]) -> [f32; 2] {
@@ -277,6 +290,26 @@ mod tests {
         assert!((params.center_right[0] - 0.465).abs() < 0.005, "{params:?}");
         assert!((params.center_left[1] - 0.482).abs() < 0.005, "{params:?}");
         assert_eq!(params.edge_ratio, [0.55, 0.55]);
+    }
+
+    #[test]
+    fn the_small_canvas_has_fewer_pixels_and_a_denser_centre() {
+        let eye = (1_600, 1_792);
+        let small = small_canvas(eye);
+        assert_eq!(small, (1_280, 1_440));
+        let params =
+            FoveationParams::from_optics(FoveationPreset::Balanced, &HeadsetOptics::default())
+                .unwrap();
+        // Encoded pixels per linear pixel at the optical centre.
+        let (c, h) = (params.center_left[0], 1.0 / 1_024.0);
+        let slope = (params.warp(false, [c + h, 0.5])[0] - c) / h;
+        let density = slope * small.0 as f32 / eye.0 as f32;
+        assert!((density - 1.16).abs() < 0.01, "{density}");
+        for size in 1..5_000 {
+            let (small, _) = small_canvas((size, size));
+            assert!(small <= size, "{size}: {small}");
+            assert!(small == size || small.is_multiple_of(16), "{size}: {small}");
+        }
     }
 
     #[test]

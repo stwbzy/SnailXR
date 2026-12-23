@@ -223,6 +223,7 @@ fn compositor_prefs(
     CompositorPrefs {
         stream_sized: settings.stream_sized,
         dither: settings.dither,
+        single_pass: settings.single_pass,
         filter: CompositorFilter::ALL
             .get(usize::from(settings.filter))
             .copied()
