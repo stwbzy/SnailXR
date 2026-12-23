@@ -218,6 +218,15 @@ pub const MIN_MOTION_SOURCE_INTERVAL_NS: u32 = 1_000_000;
 /// spends more than 100 ms on some frames, when synthesis matters most.
 pub const MAX_MOTION_SOURCE_INTERVAL_NS: u32 = 250_000_000;
 
+/// How long after its `target_display_time` a new game frame may still be sent
+/// (300 ms). A game that falls behind misses that time with every frame, and a
+/// late frame is still newer than the one on screen.
+pub const MAX_LATE_FRAME_SEND_NS: u64 = 300_000_000;
+
+/// How long after its `target_display_time` the headset still decodes and shows
+/// a frame newer than the one on screen: the above plus the trip.
+pub const MAX_LATE_FRAME_SHOW_NS: u64 = 400_000_000;
+
 /// Maximum payload length for [`MessageType::MotionFieldChunk`] after [`HEADER_LEN`].
 pub const MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES: usize =
     MOTION_FIELD_CHUNK_HEADER_LEN + MOTION_CHUNK_BYTES;

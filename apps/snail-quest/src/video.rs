@@ -5,9 +5,9 @@ use std::collections::VecDeque;
 use snail_core::{ClockDomain, DurationNs, FrameId, TimestampNs};
 use snail_protocol::{
     decode_frame_metadata, fec, FrameFlags, FrameMetadata, StreamId, VideoPacket, VideoShardPacket,
-    FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_NACK_SHARDS, MAX_VIDEO_DATA_BYTES,
-    MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME,
-    MAX_VIDEO_SHARD_BYTES,
+    FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_LATE_FRAME_SHOW_NS, MAX_NACK_SHARDS,
+    MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES,
+    MAX_VIDEO_SHARDS_PER_FRAME, MAX_VIDEO_SHARD_BYTES,
 };
 
 pub(crate) const SYNTHETIC_FRAME_BYTES: usize = 4_096;
@@ -23,6 +23,8 @@ const NACK_TAIL_QUIET_NS: u64 = 500_000;
 const NACK_QUIET_NS: u64 = 2_000_000;
 /// Longest wait for the answer (`2.5 × rtt` below this).
 const NACK_MAX_WAIT_NS: u64 = 8_000_000;
+/// Time every frame gets to arrive whole, even one sent after its display time.
+const LATE_ASSEMBLY_NS: u64 = 30_000_000;
 pub(crate) const MAX_PCVR_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
 pub(crate) const MAX_ASSEMBLY_STORAGE_BYTES: usize = MAX_PCVR_FRAME_BYTES * MAX_INCOMPLETE_FRAMES;
 const MAX_ASSEMBLY_FRAGMENTS: usize = 4_096;
@@ -36,6 +38,16 @@ const FRAGMENT_DATA_BYTES: usize = LEGACY_DATAGRAM_BYTES - VIDEO_FIXED_BYTES;
 pub(crate) const LEGACY_FRAGMENT_DATA_BYTES: usize = FRAGMENT_DATA_BYTES;
 #[cfg(test)]
 const SYNTHETIC_PACKET_COUNT: usize = SYNTHETIC_FRAME_BYTES.div_ceil(FRAGMENT_DATA_BYTES);
+
+/// Whether a frame is so late that it is no longer worth decoding or showing.
+/// Until then it is newer than the one on screen, and dropping it would also
+/// break the reference chain of the next ones.
+pub(crate) fn too_late_to_show(target_display_time: TimestampNs, now: TimestampNs) -> bool {
+    now.as_nanos()
+        >= target_display_time
+            .as_nanos()
+            .saturating_add(MAX_LATE_FRAME_SHOW_NS)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AssemblerConfig {
@@ -450,6 +462,38 @@ impl VideoAssembler {
         Some((rtt.saturating_mul(5) / 2).min(NACK_MAX_WAIT_NS))
     }
 
+    /// Until when the packets of a frame are taken: its display time, or
+    /// [`LATE_ASSEMBLY_NS`] after its first packet (`first_seen`, `None` when
+    /// this is it) if that is later. The frames of a game that lags leave the
+    /// PC after their display time and still replace an older one.
+    fn deadline(
+        &self,
+        target_display_time: TimestampNs,
+        first_seen: Option<TimestampNs>,
+        now: TimestampNs,
+    ) -> Result<TimestampNs, AssemblyError> {
+        let deadline = target_display_time
+            .checked_sub(self.config.presentation_safety_margin)
+            .ok_or(AssemblyError::InvalidDeadline)?;
+        let first_seen = first_seen.unwrap_or(now);
+        if too_late_to_show(target_display_time, first_seen) {
+            return Ok(deadline);
+        }
+        let grace = first_seen.as_nanos().saturating_add(LATE_ASSEMBLY_NS);
+        Ok(TimestampNs::new(
+            deadline.domain(),
+            deadline.as_nanos().max(grace),
+        ))
+    }
+
+    /// First packet of `frame_id`, if it is being assembled.
+    fn first_seen(&self, frame_id: FrameId) -> Option<TimestampNs> {
+        self.slots
+            .iter()
+            .find(|slot| slot.kind.is_active() && slot.kind.frame_id() == frame_id)
+            .map(|slot| slot.first_seen)
+    }
+
     /// Whether newer frames must still wait for the frame in `slot`: its
     /// answer is pending, or it can still be asked for with time to spare.
     fn awaits_nack(&self, slot: &FrameSlot, now: TimestampNs) -> bool {
@@ -459,10 +503,8 @@ impl VideoAssembler {
         if !slot.kind.is_active() || slot.nack_shards().is_none() {
             return false;
         }
-        let Some(deadline) = slot
-            .kind
-            .target_display_time()
-            .checked_sub(self.config.presentation_safety_margin)
+        let Ok(deadline) =
+            self.deadline(slot.kind.target_display_time(), Some(slot.first_seen), now)
         else {
             return false;
         };
@@ -812,9 +854,7 @@ impl VideoAssembler {
                 reassembly_ns: None,
             }));
         }
-        let deadline = target_display_time
-            .checked_sub(self.config.presentation_safety_margin)
-            .ok_or(AssemblyError::InvalidDeadline)?;
+        let deadline = self.deadline(target_display_time, self.first_seen(frame_id), now)?;
         if now > deadline {
             self.report.late_fragments = self.report.late_fragments.saturating_add(1);
             let overrun = now
@@ -844,9 +884,8 @@ impl VideoAssembler {
         now: TimestampNs,
     ) -> Result<DurationNs, AssemblyError> {
         self.report.fragments_accepted = self.report.fragments_accepted.saturating_add(1);
-        let slack = deadline
-            .checked_duration_since(now)
-            .map_err(|_| AssemblyError::NonMonotonicTime)?;
+        // Against the display time; a late frame has none left.
+        let slack = DurationNs::new(deadline.as_nanos().saturating_sub(now.as_nanos()));
         record_deadline_bucket(&mut self.report.accepted_deadline_slack_buckets, slack);
         Ok(slack)
     }
@@ -924,18 +963,17 @@ impl VideoAssembler {
 
     pub(crate) fn expire(&mut self, now: TimestampNs) -> Result<(), AssemblyError> {
         ensure_headset_time(now)?;
-        for slot in &mut self.slots {
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
             if !slot.kind.is_active() {
                 continue;
             }
             let age = now
                 .checked_duration_since(slot.first_seen)
                 .map_err(|_| AssemblyError::NonMonotonicTime)?;
-            let deadline = slot
-                .kind
-                .target_display_time()
-                .checked_sub(self.config.presentation_safety_margin)
-                .ok_or(AssemblyError::InvalidDeadline)?;
+            let deadline =
+                self.deadline(slot.kind.target_display_time(), Some(slot.first_seen), now)?;
+            let slot = &mut self.slots[index];
             if age > self.config.maximum_incomplete_age || now > deadline {
                 if is_reference(slot.kind.flags()) {
                     record_reference_loss(
@@ -1343,10 +1381,36 @@ mod tests {
         assert_eq!(assembler.report().retained_storage_bytes, 0);
     }
 
+    /// The test frames are due at 100 ms.
+    const TOO_LATE_NS: u64 = 100_000_000 + MAX_LATE_FRAME_SHOW_NS;
+
+    /// A game that lags sends every frame after its display time.
+    #[test]
+    fn a_late_frame_is_assembled_if_it_comes_in_one_go() {
+        let mut assembler = assembler();
+        let late = 180_000_000;
+        for index in 0..SYNTHETIC_PACKET_COUNT {
+            let update = push(&mut assembler, 1, index, headset(late + index as u64));
+            assembler.expire(headset(late + index as u64)).unwrap();
+            assert_eq!(update.disposition, FragmentDisposition::Accepted);
+            assert_eq!(
+                update.completed.is_some(),
+                index + 1 == SYNTHETIC_PACKET_COUNT
+            );
+        }
+        // Another one whose packets stop coming is given up on.
+        let _ = push(&mut assembler, 2, 0, headset(late));
+        assembler
+            .expire(headset(late + LATE_ASSEMBLY_NS + 1))
+            .unwrap();
+        assert_eq!(assembler.report().incomplete_frames_expired, 1);
+        assert_eq!(assembler.report().late_fragments, 0);
+    }
+
     #[test]
     fn late_wrong_stream_and_metadata_mismatch_are_rejected_observably() {
         let mut assembler = assembler();
-        let late = push(&mut assembler, 1, 0, headset(99_000_001));
+        let late = push(&mut assembler, 1, 0, headset(TOO_LATE_NS));
         assert_eq!(late.disposition, FragmentDisposition::DroppedLate);
 
         let wrong_payload = payload(FrameId::new(1), 0);
@@ -1377,14 +1441,14 @@ mod tests {
         late.metadata.flags = FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME);
         assert_eq!(
             assembler
-                .push(late, headset(99_000_001))
+                .push(late, headset(TOO_LATE_NS))
                 .unwrap()
                 .disposition,
             FragmentDisposition::DroppedLate
         );
         assert_eq!(
             assembler
-                .push(late, headset(99_000_002))
+                .push(late, headset(TOO_LATE_NS + 1))
                 .unwrap()
                 .disposition,
             FragmentDisposition::DroppedLate
@@ -1413,7 +1477,7 @@ mod tests {
             late.metadata.flags = FrameFlags::REFERENCE_FRAME;
             assert_eq!(
                 assembler
-                    .push(late, headset(99_000_001))
+                    .push(late, headset(TOO_LATE_NS))
                     .unwrap()
                     .disposition,
                 FragmentDisposition::DroppedLate
@@ -1443,7 +1507,7 @@ mod tests {
         for index in 0..SYNTHETIC_PACKET_COUNT {
             let _ = push(&mut assembler, 1, index, before_cutoff);
         }
-        let _ = push(&mut assembler, 2, 0, headset(99_000_000));
+        let _ = push(&mut assembler, 2, 0, headset(TOO_LATE_NS));
         let report = assembler.report();
         assert_eq!(report.fragments_accepted, SYNTHETIC_PACKET_COUNT as u64);
         assert_eq!(
@@ -1451,12 +1515,12 @@ mod tests {
             report.fragments_accepted
         );
         assert_eq!(report.completed_deadline_slack_buckets, [1, 0, 0, 0]);
-        assert_eq!(report.late_deadline_overrun_buckets, [1, 0, 0, 0]);
+        assert_eq!(report.late_deadline_overrun_buckets, [0, 0, 0, 1]);
         let mut accumulated = AssemblyReport::default();
         accumulated.accumulate(report);
         accumulated.accumulate(report);
         assert_eq!(accumulated.completed_deadline_slack_buckets, [2, 0, 0, 0]);
-        assert_eq!(accumulated.late_deadline_overrun_buckets, [2, 0, 0, 0]);
+        assert_eq!(accumulated.late_deadline_overrun_buckets, [0, 0, 0, 2]);
     }
 
     #[test]

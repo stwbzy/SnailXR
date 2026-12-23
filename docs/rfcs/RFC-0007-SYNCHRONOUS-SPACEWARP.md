@@ -194,7 +194,19 @@ Sintetiza para el refresco con `predicted_display_time = t` solo si se cumple **
 4. `config_revision` y `reference_space_generation` de N siguen vigentes.
 5. `r > 0` y N lleva menos de 500 ms en pantalla.
 
-Si no se cumple alguna, repite N con ATW y suma el contador `skip_*` correspondiente.
+Si fallan solo los vectores (2, `SCENE_CUT` o el tiempo de 5) y el campo trae `HAS_DEPTH`, sintetiza
+igual con `r = 0`: el mundo quieto sigue a la cabeza con la profundidad de N, sin límite de tiempo.
+Si no, repite N con ATW y suma el contador `skip_*` correspondiente.
+
+La extrapolación es lineal hasta `min(source_interval, 28 ms)` y después se frena en 1,5 veces ese
+tiempo: con frames de 100 ms, un movimiento no se prolonga más de 42 ms.
+
+**Frames tardíos.** Un juego que se retrasa entrega todos sus frames después de su
+`target_display_time`. Un frame nuevo del juego se envía hasta 300 ms después de esa hora
+(`MAX_LATE_FRAME_SEND_NS`) y el visor lo decodifica y lo muestra hasta 400 ms después
+(`MAX_LATE_FRAME_SHOW_NS`): sigue siendo más nuevo que el que está en pantalla, y tirarlo rompe la
+cadena de referencias, cuesta un IDR y deja sin campo al siguiente. Un visor anterior a esta regla
+lo descarta, como antes. Una repetición de los mismos ojos no se envía tarde.
 Varios refrescos seguidos se pueden sintetizar, por ejemplo con 1/3 de la frecuencia. La
 extrapolación es una función continua del tiempo: nunca hay un salto por cruzar `r = 1`.
 

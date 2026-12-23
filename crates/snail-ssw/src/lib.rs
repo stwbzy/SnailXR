@@ -15,13 +15,12 @@ pub mod warp;
 
 pub use codec::{
     budget_bytes_per_field, decode_payload, decode_with_depth, encode_payload, encode_with_depth,
-    field_budget_kbps, fit_to_budget,
-    CodecError, Encoding, FittedField, MAX_BUDGET_KBPS, MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS,
-    MOTION_CHUNK_BYTES,
+    field_budget_kbps, fit_to_budget, CodecError, Encoding, FittedField, MAX_BUDGET_KBPS,
+    MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 pub use decision::{
     decide, extrapolation_ratio, Decision, FieldInfo, PresentedFrame, RefreshContext, SkipBucket,
-    SkipReason, SswCounters, DEAD_FRAME_NS, EXTRAPOLATION_HEADROOM, STALE_FRAME_NS,
+    SkipReason, SswCounters, DEAD_FRAME_NS, EXTRAPOLATION_HEADROOM, MAX_LINEAR_NS, STALE_FRAME_NS,
 };
 pub use depth::{
     attach_to_head, compensate_head, estimate_depth, eye_translation, reproject, DepthConfig,

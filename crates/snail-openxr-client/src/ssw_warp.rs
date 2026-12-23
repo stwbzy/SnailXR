@@ -102,9 +102,14 @@ pub(crate) struct HeadShift<'a> {
     pub(crate) moved: [[f32; 3]; 2],
 }
 
-/// Longest believable step of an eye while one frame is on screen, metres.
-/// Beyond it the tracking jumped and there is no parallax to follow.
-const MAX_EYE_STEP: f32 = 0.3;
+/// Longest believable step of an eye between two refreshes, metres. Beyond it
+/// the tracking jumped and there is no parallax to follow until another frame.
+const MAX_EYE_STEP: f32 = 0.15;
+
+/// How far from its frame the world follows the head exactly, metres. Past it
+/// the frame has too little behind its edges to stretch, and [`held`] slows
+/// down until twice as far.
+const EYE_REACH: f32 = 0.1;
 
 /// Where the eyes were when the frame on screen appeared.
 ///
@@ -115,7 +120,38 @@ const MAX_EYE_STEP: f32 = 0.3;
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct ShownEyes {
-    frame: Option<(u64, [[f32; 3]; 2])>,
+    frame: Option<ShownAt>,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct ShownAt {
+    revision: u64,
+    first: [[f32; 3]; 2],
+    last: [[f32; 3]; 2],
+    jumped: bool,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn between(from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| to[i] - from[i])
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn length(v: [f32; 3]) -> f32 {
+    v.iter().map(|c| c * c).sum::<f32>().sqrt()
+}
+
+/// `step` as it is up to [`EYE_REACH`], then ever shorter: it never jumps and
+/// never gets to twice that.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn held(step: [f32; 3]) -> [f32; 3] {
+    let far = length(step) / EYE_REACH;
+    if far <= 1.0 {
+        return step;
+    }
+    let scale = (2.0 - (1.0 - far).exp()) / far;
+    step.map(|c| c * scale)
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -129,24 +165,26 @@ impl ShownEyes {
         eyes: [[f32; 3]; 2],
         orientation: [Quat; 2],
     ) -> [[f32; 3]; 2] {
-        let first = match self.frame {
-            Some((shown, first)) if shown == revision => first,
-            _ => {
-                self.frame = Some((revision, eyes));
-                return [[0.0; 3]; 2];
-            }
+        let Some(shown) = self.frame.as_mut().filter(|s| s.revision == revision) else {
+            self.frame = Some(ShownAt {
+                revision,
+                first: eyes,
+                last: eyes,
+                jumped: false,
+            });
+            return [[0.0; 3]; 2];
         };
-        let step = |eye: usize| {
-            let step: [f32; 3] = std::array::from_fn(|i| eyes[eye][i] - first[eye][i]);
-            orientation[eye].conjugate().rotate(step)
-        };
-        let moved = [step(0), step(1)];
-        let real = |v: [f32; 3]| v.iter().map(|c| c * c).sum::<f32>() <= MAX_EYE_STEP.powi(2);
-        if moved.into_iter().all(real) {
-            moved
-        } else {
-            [[0.0; 3]; 2]
+        let near = |eye: usize| length(between(shown.last[eye], eyes[eye])) <= MAX_EYE_STEP;
+        shown.jumped |= !(near(0) && near(1));
+        shown.last = eyes;
+        if shown.jumped {
+            return [[0.0; 3]; 2];
         }
+        let first = shown.first;
+        [0, 1].map(|eye| {
+            let step = held(between(first[eye], eyes[eye]));
+            orientation[eye].conjugate().rotate(step)
+        })
     }
 }
 
@@ -2206,5 +2244,25 @@ mod tests {
         // Another frame starts over, and a jump of the tracking is not a step.
         assert_eq!(shown.moved(8, eyes(-0.01), [left; 2]), [[0.0; 3]; 2]);
         assert_eq!(shown.moved(8, eyes(1.0), [left; 2]), [[0.0; 3]; 2]);
+        assert_eq!(shown.moved(8, eyes(1.01), [left; 2]), [[0.0; 3]; 2]);
+    }
+
+    /// The game stopped and the head walks away: the world goes with it at
+    /// first, then slows down, and never jumps.
+    #[test]
+    fn eyes_far_from_a_stopped_frame_slow_down_smoothly() {
+        let mut shown = ShownEyes::default();
+        let still = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.0);
+        let mut last = 0.0;
+        for step in 0..200 {
+            let x = step as f32 * 0.01;
+            let [eye, _] = shown.moved(1, [[x, 1.6, 0.0]; 2], [still; 2]);
+            if x <= EYE_REACH {
+                assert!((eye[0] - x).abs() < 1e-5, "{x}: {eye:?}");
+            }
+            assert!(eye[0] >= last - 1e-6 && eye[0] - last <= 0.0101, "{x}: {eye:?}");
+            last = eye[0];
+        }
+        assert!(last < 2.0 * EYE_REACH + 1e-4 && last > 1.9 * EYE_REACH);
     }
 }

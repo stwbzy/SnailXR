@@ -2180,6 +2180,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     println!("{line}");
                     Ok(line)
                 }
+                ControlCommand::LateFrames(on) => {
+                    mailbox.set_late_frames(on);
+                    let line = format!("LATE-FRAMES {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
                 ControlCommand::FineChroma(on) => match frame_host.set_fine_chroma(on) {
                     Ok(()) => {
                         let line = format!("CHROMA {}", if on { "fine" } else { "off" });
@@ -2521,11 +2527,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     },
                 );
                 println!(
-                    "TELEM codec={} bps={:.1}M enc={} pub={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
+                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
                     codec_label(active.codec),
                     f64::from(active.bitrate_bps) / 1_000_000.0,
                     rep.encoded_frames,
                     rep.published_frames,
+                    rep.published_late,
                     rep.dropped_admission_late,
                     rep.stale_eye_pairs_dropped,
                     rep.pose_history_fallbacks,

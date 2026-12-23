@@ -59,7 +59,8 @@ use crate::desktop::{
 use crate::desktop_layer::{layer_stream_size, AsyncLayerOpener, LayerEncoder, LayerOpenSpec};
 use crate::hsaa_record::{HsaaRecordFrame, HsaaRecordRequest, HsaaRecorder};
 use crate::live_video::{
-    admit_with_expected_codec, live_pcvr_policy, pre_encode_admit, AdmissionError,
+    admit_with_expected_codec, game_frame_policy, live_pcvr_policy, pre_encode_admit,
+    AdmissionError, AdmissionPolicy,
 };
 use crate::socket_guard::validate_private_socket_parent;
 use crate::ssw_record::{SswRecordFrame, SswRecordOptics, SswRecordRequest, SswRecorder};
@@ -1213,6 +1214,8 @@ pub struct FrameHostReport {
     pub dropped_admission_invalid: u64,
     pub dropped_admission_source_changed: u64,
     pub dropped_admission_late: u64,
+    /// Game frames published after the display time they were rendered for.
+    pub published_late: u64,
     pub reconfigurations: u64,
     pub encode_errors: u64,
     /// Bounded capture/IPC→encode & Quest latency distribution recorded by this worker.
@@ -3723,6 +3726,7 @@ fn run_frame_host_worker(
                 &mailbox,
                 source_time,
                 config.min_send_lead_ms,
+                game_frame_policy(mailbox.late_frames()),
                 &report,
             ) {
                 if last_confirmed_rev != Some(prepared.confirmed_rev) {
@@ -4038,6 +4042,8 @@ fn run_frame_host_worker(
                         &mailbox,
                         source_time,
                         config.min_send_lead_ms,
+                        // The same eyes again are worth nothing late.
+                        live_pcvr_policy().into(),
                         &report,
                     ) {
                         if last_confirmed_rev != Some(prepared.confirmed_rev) {
@@ -4620,6 +4626,7 @@ fn encode_desktop_frame(
         mailbox,
         source_time,
         min_send_lead_ms,
+        live_pcvr_policy().into(),
         report,
     ) else {
         return false;
@@ -4721,6 +4728,7 @@ struct PreparedFrame {
     confirmed_rev: u32,
     pose: PoseUpdate,
     render_tracking: RuntimeTracking,
+    policy: AdmissionPolicy,
 }
 
 fn record_admission_drop(report: &Arc<Mutex<FrameHostReport>>, err: AdmissionError) {
@@ -4750,6 +4758,7 @@ fn prepare_encode_frame(
     mailbox: &LiveVideoMailbox,
     source_time: TimestampNs,
     min_send_lead_ms: u64,
+    policy: AdmissionPolicy,
     report: &Arc<Mutex<FrameHostReport>>,
 ) -> Option<PreparedFrame> {
     let active_cfg = controller.active_config();
@@ -4811,7 +4820,7 @@ fn prepare_encode_frame(
         source_time,
         source_time,
         min_send_lead_ms,
-        live_pcvr_policy(),
+        policy,
     ) {
         record_admission_drop(report, err);
         return None;
@@ -4822,6 +4831,7 @@ fn prepare_encode_frame(
         confirmed_rev,
         pose,
         render_tracking,
+        policy,
     })
 }
 
@@ -4905,17 +4915,26 @@ fn finish_publish_prepared(
         now_pc,
         min_send_lead_ms,
         Some(codec),
-        live_pcvr_policy(),
+        prepared.policy,
     ) {
         record_admission_drop(report, err);
         mailbox.request_idr();
         return false;
     }
 
+    let late = pre_encode_admit(
+        live_frame.render_tracking,
+        live_frame.metadata.source_time,
+        now_pc,
+        min_send_lead_ms,
+        live_pcvr_policy(),
+    )
+    .is_err();
     if mailbox.try_publish(live_frame) {
         *last_published_frame = Some(au.frame_id);
         if let Ok(mut guard) = report.lock() {
             guard.published_frames = guard.published_frames.saturating_add(1);
+            guard.published_late = guard.published_late.saturating_add(u64::from(late));
         }
         true
     } else {

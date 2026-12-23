@@ -49,6 +49,8 @@ pub enum ControlCommand {
     FineChroma(bool),
     /// `ssw-depth on|off`: motion fields with depth (SSW V2).
     SswDepth(bool),
+    /// `late-frames on|off`: send game frames after their display time.
+    LateFrames(bool),
     /// Foveated frames on the small canvas (`VQ-3`).
     SmallCanvas(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
@@ -109,6 +111,8 @@ commands:
   ssw off|auto|locked-half|adaptive   synchronous spacewarp mode (fields need an SSW_V1 headset)
   ssw-depth on|off          fields with depth: walls and furniture follow the real head
                             (on by default; not saved; needs an SSW_DEPTH_V1 headset)
+  late-frames on|off        send the frames of a lagging game even when they are late
+                            (on by default; not saved)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
   mic on|off|<0..200>       headset -> PC microphone uplink or gain percent (snailXR (Microphone))
   ssw-record <dir> [s] [delay]  record s seconds (default 10) of the stream for ssw-lab,
@@ -258,6 +262,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
         ("ssw-depth", ["on"]) => Ok(Some(ControlCommand::SswDepth(true))),
         ("ssw-depth", ["off"]) => Ok(Some(ControlCommand::SswDepth(false))),
+        ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
+        ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
         ("canvas", ["small"]) => Ok(Some(ControlCommand::SmallCanvas(true))),
         ("canvas", ["full" | "off"]) => Ok(Some(ControlCommand::SmallCanvas(false))),
@@ -315,7 +321,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "canvas"
             | "jitter" | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save"
             | "help" | "quit" | "exit" | "ssw-record" | "ssw-depth" | "hsaa-record" | "fbt"
-            | "tracking" | "body" | "clips" | "clip" | "mirror",
+            | "tracking" | "body" | "clips" | "clip" | "mirror" | "late-frames",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -660,6 +666,13 @@ mod tests {
             assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswDepth(on))));
         }
         assert!(parse_command("ssw-depth").is_err());
+        for (text, on) in [("late-frames on", true), ("late-frames off", false)] {
+            assert_eq!(
+                parse_command(text),
+                Ok(Some(ControlCommand::LateFrames(on)))
+            );
+        }
+        assert!(parse_command("late-frames").is_err());
         let settings = ServerSettings::default();
         for key in [
             SettingKey::SswMode,

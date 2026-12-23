@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::metrics::{FixedNsSamples, NsSummary};
 use snail_codec::VideoCodec;
 use snail_core::{ClockDomain, DurationNs, FrameId, SessionId, TimestampNs};
-use snail_protocol::{FrameFlags, FrameMetadata, SswTelemetry};
+use snail_protocol::{FrameFlags, FrameMetadata, SswTelemetry, MAX_LATE_FRAME_SEND_NS};
 
 use crate::ssw_send::{LiveMotionField, SswMode, SSW_BUDGET_KBPS_DEFAULT};
 use snail_runtime::{CalibrationPolicy, RuntimeTracking};
@@ -57,6 +57,8 @@ struct Inner {
     busy_drops: AtomicU64,
     active_spatial_revision: AtomicU64,
     last_spatial_revision: AtomicU64,
+    /// Console switch `late-frames off`, never saved.
+    drop_late_frames: AtomicBool,
     ssw: SswShared,
 }
 
@@ -139,6 +141,16 @@ impl LiveVideoMailbox {
         } else {
             self.0.active_spatial_revision.load(Ordering::Acquire)
         }
+    }
+
+    /// Switches sending late game frames on or off, live, to compare.
+    pub fn set_late_frames(&self, on: bool) {
+        self.0.drop_late_frames.store(!on, Ordering::Release);
+    }
+
+    /// Whether a new game frame is sent even after its display time.
+    pub fn late_frames(&self) -> bool {
+        !self.0.drop_late_frames.load(Ordering::Acquire)
     }
 
     /// Requests the live encoder to emit an IDR frame at the next encode opportunity.
@@ -447,6 +459,42 @@ pub(crate) enum AdmissionError {
     Late,
 }
 
+/// When a frame is still worth encoding and sending.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdmissionPolicy {
+    tracking: CalibrationPolicy,
+    /// Past its display time too, up to [`MAX_LATE_FRAME_SEND_NS`].
+    late: bool,
+}
+
+impl From<CalibrationPolicy> for AdmissionPolicy {
+    fn from(tracking: CalibrationPolicy) -> Self {
+        Self {
+            tracking,
+            late: false,
+        }
+    }
+}
+
+/// Time a late frame gets to leave the PC.
+const LATE_SEND_WINDOW_NS: u64 = 15_000_000;
+
+/// Oldest `source_time` of a frame that must be on time.
+const MAX_SOURCE_AGE_NS: u64 = 50_000_000;
+
+/// The live policy for a new frame of the game. With `late` it is admitted
+/// after its display time: dropping it would leave an even older one on screen,
+/// break the reference chain and cost a keyframe, and a game that lags misses
+/// that time over and over.
+pub(crate) fn game_frame_policy(late: bool) -> AdmissionPolicy {
+    let mut tracking = live_pcvr_policy();
+    if late {
+        // The pose was sampled before a long frame, and may be that much older.
+        tracking.max_sample_age = DurationNs::new(500_000_000);
+    }
+    AdmissionPolicy { tracking, late }
+}
+
 /// Live Wi-Fi PCVR admission policy tolerating normal LAN clock-sync jitter
 /// (~2-3 ms on Wi-Fi vs the strict 2 ms calibration-anchor gate) and ~90 ms
 /// end-to-end streaming display horizons (`PCVR_DISPLAY_HORIZON_EXTENSION_NS = 70 ms`).
@@ -491,15 +539,20 @@ fn check_tracking_deadline(
     source_time: TimestampNs,
     now: TimestampNs,
     reserve_ms: u64,
-    policy: CalibrationPolicy,
+    policy: AdmissionPolicy,
 ) -> Result<TimestampNs, AdmissionError> {
     if source_time.domain() != ClockDomain::Pc {
         return Err(AdmissionError::Invalid);
     }
-    if policy.check_source_anchor(tracking, now).is_err()
+    let max_source_age = if policy.late {
+        MAX_LATE_FRAME_SEND_NS
+    } else {
+        MAX_SOURCE_AGE_NS
+    };
+    if policy.tracking.check_source_anchor(tracking, now).is_err()
         || now
             .checked_duration_since(source_time)
-            .map_or(true, |age| age.as_nanos() > 50_000_000)
+            .map_or(true, |age| age.as_nanos() > max_source_age)
     {
         return Err(AdmissionError::Late);
     }
@@ -509,7 +562,16 @@ fn check_tracking_deadline(
         .checked_sub(tracking.mapping_uncertainty.as_nanos())
         .and_then(|value| value.checked_sub(reserve_ms.saturating_mul(1_000_000)))
         .ok_or(AdmissionError::Late)?;
-    if now.domain() != ClockDomain::Pc || deadline <= now.as_nanos() {
+    if now.domain() != ClockDomain::Pc {
+        return Err(AdmissionError::Late);
+    }
+    let deadline =
+        if policy.late && now.as_nanos() <= deadline.saturating_add(MAX_LATE_FRAME_SEND_NS) {
+            deadline.max(now.as_nanos().saturating_add(LATE_SEND_WINDOW_NS))
+        } else {
+            deadline
+        };
+    if deadline <= now.as_nanos() {
         return Err(AdmissionError::Late);
     }
     Ok(TimestampNs::new(ClockDomain::Pc, deadline))
@@ -521,9 +583,9 @@ pub(crate) fn pre_encode_admit(
     source_time: TimestampNs,
     now: TimestampNs,
     reserve_ms: u64,
-    policy: CalibrationPolicy,
+    policy: impl Into<AdmissionPolicy>,
 ) -> Result<TimestampNs, AdmissionError> {
-    check_tracking_deadline(tracking, source_time, now, reserve_ms, policy)
+    check_tracking_deadline(tracking, source_time, now, reserve_ms, policy.into())
 }
 
 /// Validates a rendered-pose-bound live encoded frame against `policy` and an
@@ -537,7 +599,7 @@ pub(crate) fn admit_with_policy(
     last_frame: Option<FrameId>,
     now: TimestampNs,
     reserve_ms: u64,
-    policy: CalibrationPolicy,
+    policy: impl Into<AdmissionPolicy>,
 ) -> Result<TimestampNs, AdmissionError> {
     admit_with_expected_codec(
         frame,
@@ -564,7 +626,7 @@ pub(crate) fn admit_with_expected_codec(
     now: TimestampNs,
     reserve_ms: u64,
     expected_codec: Option<VideoCodec>,
-    policy: CalibrationPolicy,
+    policy: impl Into<AdmissionPolicy>,
 ) -> Result<TimestampNs, AdmissionError> {
     let tracking = frame.render_tracking;
     let metadata = frame.metadata;
@@ -592,8 +654,13 @@ pub(crate) fn admit_with_expected_codec(
     {
         return Err(AdmissionError::Invalid);
     }
-    let deadline =
-        check_tracking_deadline(tracking, metadata.source_time, now, reserve_ms, policy)?;
+    let deadline = check_tracking_deadline(
+        tracking,
+        metadata.source_time,
+        now,
+        reserve_ms,
+        policy.into(),
+    )?;
     snail_codec::validate_access_unit(frame.codec, is_keyframe, &frame.bytes)
         .map_err(|_| AdmissionError::Invalid)?;
     Ok(deadline)
@@ -950,6 +1017,37 @@ pub(crate) mod tests {
             ),
             Ok(pc(1_077_400_000))
         );
+    }
+
+    /// `frame(id)` is due at 1.019 s on the PC, uncertainty taken off.
+    #[test]
+    fn a_late_game_frame_is_sent_but_not_forever() {
+        let value = frame(3);
+        let admitted = |now: u64, late: bool| {
+            admit_with_policy(
+                &value,
+                SessionId::new(7),
+                Some(1),
+                1,
+                None,
+                pc(now),
+                4,
+                game_frame_policy(late),
+            )
+        };
+        // On time nothing changes, unless there is hardly time left to send it.
+        assert_eq!(admitted(1_000_000_000, true), Ok(pc(1_015_000_000)));
+        assert_eq!(admitted(1_010_000_000, true), Ok(pc(1_025_000_000)));
+        assert_eq!(admitted(1_010_000_000, false), Ok(pc(1_015_000_000)));
+        // 65 ms late: the strict policy drops it, twice over (age and deadline).
+        assert_eq!(admitted(1_080_000_000, false), Err(AdmissionError::Late));
+        assert_eq!(admitted(1_080_000_000, true), Ok(pc(1_095_000_000)));
+        assert_eq!(admitted(1_340_000_000, true), Err(AdmissionError::Late));
+
+        let mailbox = LiveVideoMailbox::default();
+        assert!(mailbox.late_frames(), "on by default");
+        mailbox.set_late_frames(false);
+        assert!(!mailbox.late_frames());
     }
 
     #[test]

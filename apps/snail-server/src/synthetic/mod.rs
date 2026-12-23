@@ -2611,9 +2611,9 @@ impl M7SyntheticServer {
                                 self.config.min_avc_send_lead_ms,
                             );
                             let policy = if self.config.source == VideoSourceProfile::PcvrAvcSbs {
-                                crate::live_video::live_pcvr_policy()
+                                crate::live_video::game_frame_policy(run.mailbox.late_frames())
                             } else {
-                                snail_runtime::CalibrationPolicy::default()
+                                snail_runtime::CalibrationPolicy::default().into()
                             };
                             match crate::live_video::admit_with_expected_codec(
                                 &frame,

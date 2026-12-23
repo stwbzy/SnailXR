@@ -259,7 +259,37 @@ Con los bytes reales y el mismo presupuesto para las dos versiones:
 La traslación se mide desde el primer refresco que mostró el frame, no desde la pose con la que se
 dibujó. El laboratorio usa poses exactas, así que esto **solo se puede comprobar en el visor**.
 
-Falta en V2: probarlo en el visor (paredes, stick, cuerpo, coste del pase con `ssw-depth` on/off).
+**Probado en el visor (2026-12-23, VRChat, 72 Hz, `locked_half`, a ciegas):** el mundo se ve bien y no
+tiembla; a simple vista no se distingue de V1 en esa escena. El pase del visor cuesta lo mismo
+(3,40 ms de app frente a 3,34, GPU 33 % en ambos) y el PC 0,5 ms más. Las manos rápidas se deforman en
+las dos versiones (V4). Lo peor es cuando VRChat se retrasa: siguiente apartado.
+
+### V2.1 — Tirones del juego (2026-12-23)
+
+**Causa medida en esa sesión:** con VRChat a unos 17 fps, en 8 s se codificaron 134 frames y se
+enviaron 49. El resto llegaba después de su hora de pantalla y se tiraba ya codificado; cada uno pedía
+un IDR y reiniciaba la cadena, así que el siguiente iba sin campo. El visor tenía la misma regla en
+tres sitios (paquetes, decodificador, presentación).
+
+- Los frames nuevos del juego se envían y se muestran aunque lleguen tarde (300/400 ms de margen,
+  RFC-0007 §4.1). `late-frames on|off` lo cambia en vivo en el servidor; `late_sent` y `late_drop` en
+  `TELEM` los cuentan.
+- Si los vectores no sirven pero hay profundidad, el mundo sigue a la cabeza (`head_only` en el log).
+- La paralaje ya no desaparece de golpe a los 500 ms ni a los 30 cm: sigue a la cabeza 10 cm y se
+  frena hasta 20. Un salto del tracking (15 cm en un refresco) la anula.
+- Los vectores se siguen en línea recta 28 ms como mucho.
+
+Límite de la extrapolación, seis tomas reales con tirones simulados (dB sobre ATW, GPU):
+
+| Límite recto / extra | 1 de cada 4 | 1 de cada 6 | Parón de 6 |
+|---|---|---|---|
+| un intervalo / 0,5 (antes) | +1,17 | +1,19 | +1,22 |
+| **28 ms / 0,5** | **+1,22** | **+1,28** | **+1,24** |
+| 14 ms / 0,5 | +1,20 | +1,26 | +1,28 |
+| solo la cabeza | +0,95 | +1,10 | +1,26 |
+
+La mejora media es pequeña: lo importante son los frames que antes se tiraban. Falta probarlo en el
+visor.
 
 ## Descartado
 

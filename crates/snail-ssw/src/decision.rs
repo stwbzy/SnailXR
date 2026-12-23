@@ -35,6 +35,8 @@ pub struct FieldInfo {
     pub scene_cut: bool,
     /// Source interval in nanoseconds.
     pub source_interval_ns: u32,
+    /// The field carries the depth of its frame (`HAS_DEPTH`).
+    pub has_depth: bool,
 }
 
 /// Inputs for one display refresh.
@@ -67,6 +69,9 @@ pub enum Decision {
         /// `(0, 1 + EXTRAPOLATION_HEADROOM]`.
         ratio: f32,
     },
+    /// The vectors say nothing now, but the frame has depth: move the still
+    /// world with the real head and nothing else (`r = 0`).
+    FollowHead(SkipReason),
     /// Re-submit the frame on screen (runtime ATW only), as before SSW.
     Repeat(SkipReason),
 }
@@ -132,6 +137,11 @@ impl SkipReason {
 /// next real frame is late: `r` saturates at `1 + EXTRAPOLATION_HEADROOM`.
 /// 0 would freeze everything at `r = 1`.
 pub const EXTRAPOLATION_HEADROOM: f64 = 0.5;
+/// Longest time things are believed to keep moving as they did, two refreshes
+/// at 72 Hz. The headroom comes after it, or after one source interval if that
+/// is shorter: a game at 10 fps measures motion over 100 ms, and a hand that
+/// goes on for that long lands far from where it is.
+pub const MAX_LINEAR_NS: u32 = 28_000_000;
 /// Age at which a frame with no successor starts returning to its unwarped
 /// position: this is no longer a slow frame but a stall.
 pub const STALE_FRAME_NS: u64 = 250_000_000;
@@ -152,41 +162,63 @@ pub fn decide(ctx: &RefreshContext) -> Decision {
     let Some(field) = ctx.field.filter(|f| f.frame_id == frame.frame_id) else {
         return Decision::Repeat(SkipReason::NoField);
     };
+    match vectors(ctx, &frame, &field) {
+        Ok(ratio) => Decision::Synthesize { ratio },
+        // Depth belongs to the frame alone: neither the previous one nor its
+        // age matter, only that this is still the same stream and space.
+        Err(reason)
+            if field.has_depth
+                && !frame.config_changed
+                && field.config_revision == frame.config_revision
+                && frame.config_revision == ctx.current_config_revision
+                && frame.reference_space_generation == ctx.current_reference_space_generation =>
+        {
+            Decision::FollowHead(reason)
+        }
+        Err(reason) => Decision::Repeat(reason),
+    }
+}
+
+/// How far to follow the vectors of `field`, or why not.
+fn vectors(
+    ctx: &RefreshContext,
+    frame: &PresentedFrame,
+    field: &FieldInfo,
+) -> Result<f32, SkipReason> {
     if frame.previous_real_frame_id != Some(field.prev_frame_id) {
-        return Decision::Repeat(SkipReason::PrevMismatch);
+        return Err(SkipReason::PrevMismatch);
     }
     if field.scene_cut {
-        return Decision::Repeat(SkipReason::SceneCut);
+        return Err(SkipReason::SceneCut);
     }
     if frame.keyframe {
-        return Decision::Repeat(SkipReason::Keyframe);
+        return Err(SkipReason::Keyframe);
     }
     if frame.config_changed {
-        return Decision::Repeat(SkipReason::ConfigChanged);
+        return Err(SkipReason::ConfigChanged);
     }
     if field.config_revision != frame.config_revision
         || frame.config_revision != ctx.current_config_revision
     {
-        return Decision::Repeat(SkipReason::Revision);
+        return Err(SkipReason::Revision);
     }
     if frame.reference_space_generation != ctx.current_reference_space_generation {
-        return Decision::Repeat(SkipReason::ReferenceSpace);
+        return Err(SkipReason::ReferenceSpace);
     }
-    match extrapolation_ratio(
+    extrapolation_ratio(
         ctx.predicted_display_time_ns,
         frame.render_pose_time_ns,
         field.source_interval_ns,
-    ) {
-        Some(ratio) => Decision::Synthesize { ratio },
-        None => Decision::Repeat(SkipReason::Ratio),
-    }
+    )
+    .ok_or(SkipReason::Ratio)
 }
 
 /// Extrapolation to apply at `display_ns`, in source intervals, or `None`
 /// when nothing should be synthesized (see [`SkipReason::Ratio`]).
 ///
-/// With `r = (t_display − t_render) / interval` it is `r` up to 1 and then
-/// saturates smoothly: `1 + H·(1 − e^(−(r−1)/H))`. It is a continuous function
+/// With `L = min(interval, MAX_LINEAR_NS)` and `x = (t_display − t_render) / L`,
+/// it is `x·L / interval` up to `x = 1` and then saturates smoothly:
+/// `(1 + H·(1 − e^(−(x−1)/H)))·L / interval`. It is a continuous function
 /// of the display time with no exception (SSW-10): when the game misses
 /// frames, moving content slows down and stops instead of jumping back a whole
 /// interval. After [`STALE_FRAME_NS`] it returns to 0 just as smoothly.
@@ -198,12 +230,14 @@ pub fn extrapolation_ratio(display_ns: u64, render_ns: u64, interval_ns: u32) ->
     if age >= DEAD_FRAME_NS {
         return None;
     }
-    let r = age as f64 / f64::from(interval_ns);
-    let saturated = if r <= 1.0 {
-        r
+    let linear = interval_ns.min(MAX_LINEAR_NS);
+    let x = age as f64 / f64::from(linear);
+    let saturated = if x <= 1.0 {
+        x
     } else {
-        1.0 + EXTRAPOLATION_HEADROOM * (1.0 - (-(r - 1.0) / EXTRAPOLATION_HEADROOM).exp())
-    };
+        1.0 + EXTRAPOLATION_HEADROOM * (1.0 - (-(x - 1.0) / EXTRAPOLATION_HEADROOM).exp())
+    } * f64::from(linear)
+        / f64::from(interval_ns);
     let t = age.saturating_sub(STALE_FRAME_NS) as f64 / (DEAD_FRAME_NS - STALE_FRAME_NS) as f64;
     let keep = 1.0 - t * t * (3.0 - 2.0 * t);
     Some((saturated * keep) as f32)
@@ -217,6 +251,9 @@ pub struct SswCounters {
     /// Those of them more than one source interval past their frame. Only for
     /// the log: `SswTelemetry` does not carry it.
     pub synth_extended: u32,
+    /// Those of them with no usable vectors, moved only by the head. Only for
+    /// the log too.
+    pub synth_head_only: u32,
     /// Refreshes with a new real frame.
     pub real_frames: u32,
     /// See [`SkipBucket::NoField`].
@@ -241,9 +278,12 @@ impl SswCounters {
         if matches!(decision, Decision::Synthesize { ratio } if ratio > 1.0) {
             self.synth_extended = self.synth_extended.saturating_add(1);
         }
+        if matches!(decision, Decision::FollowHead(_)) {
+            self.synth_head_only = self.synth_head_only.saturating_add(1);
+        }
         let slot = match decision {
             Decision::PresentReal => &mut self.real_frames,
-            Decision::Synthesize { .. } => &mut self.synth_frames,
+            Decision::Synthesize { .. } | Decision::FollowHead(_) => &mut self.synth_frames,
             Decision::Repeat(reason) => match reason.bucket() {
                 None => return,
                 Some(SkipBucket::NoField) => &mut self.skip_no_field,
@@ -292,6 +332,7 @@ mod tests {
                 config_revision: 3,
                 scene_cut: false,
                 source_interval_ns: INTERVAL,
+                has_depth: false,
             }),
             current_config_revision: 3,
             current_reference_space_generation: 1,
@@ -410,6 +451,57 @@ mod tests {
     }
 
     #[test]
+    fn with_depth_the_world_follows_the_head_when_the_vectors_are_no_use() {
+        let deep = |f: fn(&mut RefreshContext)| {
+            with(|c| {
+                c.field.as_mut().unwrap().has_depth = true;
+                f(c);
+            })
+        };
+        assert!(matches!(deep(|_| ()), Decision::Synthesize { .. }));
+        assert_eq!(
+            deep(|c| c.field.as_mut().unwrap().prev_frame_id = 8),
+            Decision::FollowHead(SkipReason::PrevMismatch)
+        );
+        assert_eq!(
+            deep(|c| c.field.as_mut().unwrap().scene_cut = true),
+            Decision::FollowHead(SkipReason::SceneCut)
+        );
+        // The game stopped: the world stays where it is instead of jumping.
+        assert_eq!(
+            deep(|c| c.predicted_display_time_ns += 3 * DEAD_FRAME_NS),
+            Decision::FollowHead(SkipReason::Ratio)
+        );
+        // Another stream or another origin: its depth is no use either, even
+        // when the vectors were already out for another reason.
+        assert_eq!(
+            deep(|c| c.current_config_revision = 4),
+            Decision::Repeat(SkipReason::Revision)
+        );
+        assert_eq!(
+            deep(|c| {
+                c.field.as_mut().unwrap().prev_frame_id = 8;
+                c.current_reference_space_generation = 2;
+            }),
+            Decision::Repeat(SkipReason::PrevMismatch)
+        );
+    }
+
+    #[test]
+    fn long_intervals_do_not_extrapolate_for_as_long() {
+        let ms = |ms: u64| ms * 1_000_000;
+        // 100 ms between frames: 28 ms in a straight line, 42 at the very most.
+        let at = |age: u64| extrapolation_ratio(ms(age), 0, 100_000_000).unwrap();
+        assert!((at(14) - 0.14).abs() < 1e-4 && (at(28) - 0.28).abs() < 1e-4);
+        assert!(at(100) > 0.40 && at(240) <= 0.42);
+        // Up to 28 ms between frames nothing changes.
+        assert_eq!(
+            extrapolation_ratio(ms(28), 0, 14_000_000),
+            Some(1.0 + 0.5 * (1.0 - (-2.0f64).exp()) as f32)
+        );
+    }
+
+    #[test]
     fn ratio_never_jumps_while_the_next_frame_is_late() {
         for interval_ms in [11u64, 22, 33, 66, 100, 250] {
             let interval = interval_ms * 1_000_000;
@@ -442,6 +534,7 @@ mod tests {
         counters.record(Decision::PresentReal);
         counters.record(Decision::Synthesize { ratio: 0.5 });
         counters.record(Decision::Synthesize { ratio: 1.2 });
+        counters.record(Decision::FollowHead(SkipReason::PrevMismatch));
         counters.record(Decision::Repeat(SkipReason::Disabled));
         counters.record(Decision::Repeat(SkipReason::Keyframe));
         counters.record(Decision::Repeat(SkipReason::ReferenceSpace));
@@ -451,8 +544,9 @@ mod tests {
         assert_eq!(
             counters,
             SswCounters {
-                synth_frames: 2,
+                synth_frames: 3,
                 synth_extended: 1,
+                synth_head_only: 1,
                 real_frames: 1,
                 skip_no_field: 1,
                 skip_revision: 2,

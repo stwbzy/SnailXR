@@ -225,6 +225,7 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
             config_revision: header.config_revision,
             scene_cut: header.flags.contains(MotionFieldFlags::SCENE_CUT),
             source_interval_ns: header.source_interval_ns,
+            has_depth: depth.is_some(),
         },
         field: Arc::new(field),
         depth,
@@ -290,6 +291,7 @@ pub(crate) struct SswReceiveSummary {
     pub(crate) chunks_rejected: u32,
     /// Synthesized refreshes past one source interval.
     pub(crate) synth_extended: u32,
+    pub(crate) synth_head_only: u32,
     pub(crate) lead_us_p50: Option<i32>,
 }
 
@@ -500,6 +502,7 @@ impl SswLink {
             late_field: shared.counters.late_field,
             chunks_rejected: shared.counters.chunks_rejected,
             synth_extended: shared.counters.synth_extended,
+            synth_head_only: shared.counters.synth_head_only,
             lead_us_p50: median_i32(&shared.lead_us),
         }
     }
@@ -630,8 +633,13 @@ impl SswPresenter {
         if mode != snail_ssw::SswMode::Off {
             link.record_decision(decision);
         }
-        match (decision, completed) {
-            (snail_ssw::Decision::Synthesize { ratio }, Some(completed)) => Some(WarpPlan {
+        let ratio = match decision {
+            snail_ssw::Decision::Synthesize { ratio } => Some(ratio),
+            snail_ssw::Decision::FollowHead(_) => Some(0.0),
+            _ => None,
+        };
+        match (ratio, completed) {
+            (Some(ratio), Some(completed)) => Some(WarpPlan {
                 field: completed.field,
                 depth: completed.depth,
                 ratio,

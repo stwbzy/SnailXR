@@ -301,6 +301,7 @@ impl SswSimState {
             config_revision: f.config_revision,
             scene_cut: f.scene_cut,
             source_interval_ns: f.source_interval_ns,
+            has_depth: false,
         });
 
         let ctx = RefreshContext {
