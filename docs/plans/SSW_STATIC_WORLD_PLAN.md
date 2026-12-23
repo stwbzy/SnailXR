@@ -1,8 +1,8 @@
 # Plan SSW-16…22: el mundo estático no se adivina, se reproyecta
 
 Estado (2026-12-03): **SSW-16 implementada** (§8); SSW-17…22 sin empezar. Base: `main` @ `7fcfbe0` (SSW-0…14 ya
-dentro). Contexto: [plan SSW](SSW_SYNCHRONOUS_SPACEWARP_PLAN.md),
-[SSW-10…15](SSW_64W_FIXES_PLAN.md), [RFC-0007](../rfcs/RFC-0007-SYNCHRONOUS-SPACEWARP.md),
+dentro). Contexto: plan SSW (histórico),
+SSW-10…15 (histórico), [RFC-0007](../rfcs/RFC-0007-SYNCHRONOUS-SPACEWARP.md),
 [ADR-0011](../decisions/ADR-0011-SSW-PC-ESTIMATION-HEADSET-SYNTHESIS.md).
 
 Problema: con SSW activo siguen viéndose discrepancias en lo estático y en las líneas rectas
