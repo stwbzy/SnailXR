@@ -32,6 +32,9 @@ options:
   --no-settle  --settle-margin F  --settle-grain F  --settle-texture F  --settle-gradient F  --settle-reach N
                           proof a block needs before it moves
   --depth                 stereo depth and the real head pose under the field (V2)
+  --hands                 --depth, and hands that follow the controllers (V4)
+  --hands-warm            the controllers are trusted from the start
+  --hands-still N         confidence above which a still block is no hand
   --gpu                   the estimator of the server (needs --features gpu)
   --depth-refine N        steps of the depth refinement
   --depth-rounds N        rounds of the plane fit
@@ -127,6 +130,15 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--depth" => {
                 args.lab.depth.get_or_insert_default();
                 est.settle = est.settle.over_depth();
+            }
+            "--hands" => {
+                args.lab.depth.get_or_insert_default();
+                args.lab.hands.get_or_insert_default();
+                est.settle = est.settle.over_depth();
+            }
+            "--hands-warm" => args.lab.hands_warm = true,
+            "--hands-still" => {
+                args.lab.hands.get_or_insert_default().sure_still = parse(&arg, it.next())?;
             }
             "--depth-levels" => {
                 let depth = args.lab.depth.get_or_insert_default();

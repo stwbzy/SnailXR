@@ -23,9 +23,9 @@ use std::time::Instant;
 use snail_ssw::{
     attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, decode_with_depth,
     draw_mesh, estimate, estimate_compensated, estimate_depth, extrapolation_ratio,
-    eye_translation, fit_to_budget, prewarp_rotation, CompensatedEye, DepthConfig, DepthField,
-    DepthInput, Encoding, Estimate, EstimatorConfig, EyeInput, EyeMesh, FieldShape, HeadMotion,
-    MotionField, Plane, PlaneRef,
+    eye_translation, fit_to_budget, follow_hands, prewarp_rotation, CompensatedEye, DepthConfig,
+    DepthField, DepthInput, Encoding, Estimate, EstimatorConfig, EyeInput, EyeMesh, FieldShape,
+    HandConfig, HandPath, HandTrust, HeadMotion, MotionField, Plane, PlaneRef,
 };
 
 use crate::gpu::Gpu;
@@ -90,6 +90,10 @@ pub struct LabConfig {
     /// Stereo depth and the real head pose under the motion field (V2); needs
     /// two eyes and their distance.
     pub depth: Option<DepthConfig>,
+    /// Hands that follow the controllers (V4); needs `depth`.
+    pub hands: Option<HandConfig>,
+    /// Start with the controllers already trusted.
+    pub hands_warm: bool,
     /// Estimate on the GPU, like the server.
     pub gpu: bool,
     /// Feed the previous field to the estimator as temporal candidate.
@@ -109,6 +113,8 @@ impl Default for LabConfig {
             cadence: Cadence::Half,
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
+            hands: None,
+            hands_warm: false,
             gpu: false,
             temporal: true,
             margin: 4,
@@ -320,6 +326,13 @@ pub fn run_sequence(
     let mut results = Vec::new();
     let mut synthesized = 0usize;
     let mut last_errors: Option<[Errors; 2]> = None;
+    // Scenes are short: `--hands-warm` skips the time a hand takes to earn it.
+    let mut trust = [if config.hands_warm {
+        HandTrust::FULL
+    } else {
+        HandTrust::default()
+    }; 2];
+    let mut noted = usize::MAX;
 
     for index in 0..frames.len() {
         if config.cadence.is_real(index) {
@@ -377,13 +390,28 @@ pub fn run_sequence(
         let received = sent.as_ref().zip(ratio);
         let meshes: Option<Vec<EyeMesh>> = received.map(|((field, depth, _), r)| {
             let depth = depth.as_ref().zip(sequence.ipd_m());
+            let steered = depth.zip(config.hands).and_then(|((depth, ipd), hands)| {
+                let metas = [&prev_meta, &cur_meta, &truth_meta];
+                let new_field = std::mem::replace(&mut noted, current) != current;
+                steer(
+                    field, depth, eyes, ipd, metas, r, &hands, &mut trust, new_field,
+                )
+            });
             let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
                 let head = depth.map(|(depth, ipd)| HeadMotion {
                     depth,
                     intrinsics: *k,
                     translation: moved(&cur_meta, &truth_meta, eye, ipd),
                 });
-                EyeMesh::new(field, eye, [k.width, k.height], ppe, r, head.as_ref())
+                EyeMesh::new(
+                    field,
+                    eye,
+                    [k.width, k.height],
+                    ppe,
+                    r,
+                    head.as_ref(),
+                    steered.as_deref(),
+                )
             };
             eyes.iter().enumerate().map(mesh).collect()
         });
@@ -488,6 +516,70 @@ pub fn run_sequence(
         });
     }
     Ok(results)
+}
+
+/// Vectors with the hands where the controllers are in the last frame of
+/// `[previous, current, missing]`. The lab knows the exact pose the missing
+/// frame was drawn with; the headset only its own prediction.
+#[allow(clippy::too_many_arguments)]
+fn steer(
+    field: &MotionField,
+    depth: &DepthField,
+    eyes: &[snail_ssw::EyeIntrinsics],
+    ipd: f32,
+    [previous, current, missing]: [&FrameMeta; 3],
+    ratio: f32,
+    config: &HandConfig,
+    trust: &mut [HandTrust; 2],
+    new_field: bool,
+) -> Option<Vec<[f32; 2]>> {
+    let shape = field.shape();
+    let paths = |trust: &[HandTrust; 2]| -> Vec<(usize, HandPath)> {
+        let path = |hand: usize| {
+            let drawn = current.hands[hand]?;
+            let path = HandPath {
+                before: previous.hands[hand]?,
+                drawn,
+                first: drawn,
+                now: missing.hands[hand]?,
+                trust: trust[hand].value(),
+            };
+            Some((hand, path))
+        };
+        (0..2).filter_map(path).collect()
+    };
+    let encoded = |k: &snail_ssw::EyeIntrinsics| {
+        // The grid covers the encoded eye: twice the stored one at most.
+        let scale = (usize::from(shape.grid_w()) * usize::from(shape.block_px()) / k.width).max(1);
+        k.scaled_to(k.width * scale, k.height * scale)
+    };
+    let [left, right] = eyes else { return None };
+    let follow = |paths: &[(usize, HandPath)]| {
+        follow_hands(
+            field,
+            depth,
+            &[encoded(left), encoded(right)],
+            (current.position, current.orientation),
+            [-ipd / 2.0, ipd / 2.0],
+            None,
+            &paths.iter().map(|p| p.1).collect::<Vec<_>>(),
+            ratio,
+            config,
+        )
+    };
+    if new_field {
+        let paths = paths(trust);
+        for ((hand, _), evidence) in paths.iter().zip(follow(&paths).evidence) {
+            trust[*hand].note(evidence);
+            if std::env::var_os("SSW_LAB_HANDS").is_some() {
+                eprintln!(
+                    "hand {hand} frame {} {evidence:?} {:?}",
+                    current.frame_id, trust[*hand]
+                );
+            }
+        }
+    }
+    follow(&paths(trust)).vectors
 }
 
 fn mean_of(values: &[f64]) -> Option<f64> {

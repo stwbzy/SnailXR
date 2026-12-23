@@ -78,15 +78,40 @@ struct Surface {
     v: V3,
     size: [f32; 2],
     paint: Paint,
-    /// Amplitude in metres and frequency in Hz of a sinusoidal motion.
-    swing: Option<(V3, f32)>,
+    swing: Option<Swing>,
+}
+
+/// Motion of a surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Swing {
+    /// Amplitude in metres and frequency in Hz.
+    Sine(V3, f32),
+    /// At constant speed to one side for the first third of every period, back
+    /// for the second and still for the last: it stops and turns at once.
+    /// Metres of one trip and seconds of the period.
+    Jerk(V3, f32),
+}
+
+impl Swing {
+    fn at(self, t: f32) -> V3 {
+        match self {
+            Self::Sine(amplitude, hz) => scale(amplitude, (std::f32::consts::TAU * hz * t).sin()),
+            Self::Jerk(trip, period) => {
+                let third = (t / period).fract() * 3.0;
+                let gone = if third < 1.0 {
+                    third
+                } else {
+                    (2.0 - third).max(0.0)
+                };
+                scale(trip, gone)
+            }
+        }
+    }
 }
 
 impl Surface {
     fn offset(&self, t: f32) -> V3 {
-        self.swing.map_or([0.0; 3], |(amplitude, hz)| {
-            scale(amplitude, (std::f32::consts::TAU * hz * t).sin())
-        })
+        self.swing.map_or([0.0; 3], |swing| swing.at(t))
     }
 }
 
@@ -120,7 +145,24 @@ pub struct RoomSpec {
     pub plain: bool,
     /// A hand-sized and a person-sized object move in front of the world.
     pub objects: bool,
+    hand: Hand,
 }
+
+/// The hand of a room and the controller that carries it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hand {
+    /// Slow, as big as the ones of [`RoomSpec::objects`].
+    Slow,
+    /// Alone in front of the world, moving like this.
+    Alone(Swing),
+    /// The controller moves like this and the hand of the avatar ignores it.
+    Ignores(Swing),
+}
+
+const SLOW: Swing = Swing::Sine([0.25, 0.08, 0.0], 0.6);
+/// Corner of the hand at rest.
+const HAND_AT: V3 = [0.1, -0.25, -0.55];
+const HAND_SIZE: [f32; 2] = [0.10, 0.16];
 
 /// Every built-in room.
 pub fn rooms() -> Vec<RoomSpec> {
@@ -130,6 +172,7 @@ pub fn rooms() -> Vec<RoomSpec> {
         motion,
         plain: false,
         objects: false,
+        hand: Hand::Slow,
     };
     vec![
         room(
@@ -159,6 +202,38 @@ pub fn rooms() -> Vec<RoomSpec> {
             ..room(
                 "room-hand",
                 "swaying head; a hand and an avatar move over a menu and the walls",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
+            hand: Hand::Alone(Swing::Sine([0.2, 0.06, 0.0], 1.5)),
+            ..room(
+                "room-hand-wave",
+                "a hand waving at up to 1.9 m/s",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
+            hand: Hand::Alone(Swing::Jerk([0.2, 0.05, 0.0], 0.6)),
+            ..room(
+                "room-hand-jerk",
+                "a hand at 1 m/s that stops and turns at once",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
+            hand: Hand::Alone(Swing::Sine([0.25, 0.1, 0.0], 2.5)),
+            ..room(
+                "room-hand-fast",
+                "a hand shaking at up to 4 m/s",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
+            hand: Hand::Ignores(Swing::Jerk([0.2, 0.05, 0.0], 0.6)),
+            ..room(
+                "room-hand-loose",
+                "the controller moves and the hand of the avatar does not",
                 Motion::Sway,
             )
         },
@@ -202,15 +277,35 @@ fn surfaces(spec: &RoomSpec) -> Vec<Surface> {
     ];
     if spec.objects {
         list.push(Surface {
-            swing: Some(([0.25, 0.08, 0.0], 0.6)),
-            ..s([0.1, -0.25, -0.55], X, Y, [0.10, 0.16], Paint::Cloth)
+            swing: Some(SLOW),
+            ..s(HAND_AT, X, Y, HAND_SIZE, Paint::Cloth)
         });
         list.push(Surface {
-            swing: Some(([0.5, 0.0, 0.0], 0.4)),
+            swing: Some(Swing::Sine([0.5, 0.0, 0.0], 0.4)),
             ..s([0.9, -1.5, -2.6], X, Y, [0.45, 1.7], Paint::Cloth)
         });
     }
+    let alone = match spec.hand {
+        Hand::Slow => return list,
+        Hand::Alone(swing) => Some(swing),
+        Hand::Ignores(_) => None,
+    };
+    list.push(Surface {
+        swing: alone,
+        ..s(HAND_AT, X, Y, HAND_SIZE, Paint::Cloth)
+    });
     list
+}
+
+/// Right controller at time `t`: in the middle of the hand.
+fn controller(spec: &RoomSpec, t: f32) -> Option<(V3, Quat)> {
+    let swing = match spec.hand {
+        Hand::Slow if !spec.objects => return None,
+        Hand::Slow => SLOW,
+        Hand::Alone(swing) | Hand::Ignores(swing) => swing,
+    };
+    let middle = add(HAND_AT, [HAND_SIZE[0] / 2.0, HAND_SIZE[1] / 2.0, 0.0]);
+    Some((add(middle, swing.at(t)), Quat::IDENTITY))
 }
 
 /// Uniform hash of a cell, `0..1`.
@@ -351,6 +446,7 @@ impl RoomSequence {
                     reference_space_generation: 1,
                     position: c.tracked_position,
                     orientation: c.tracked_orientation,
+                    hands: [None, controller(&spec, seconds(i))],
                 }
             })
             .collect();

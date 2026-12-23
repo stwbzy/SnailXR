@@ -9,6 +9,7 @@ use policy::parse_ten_bit_env;
 use policy::{pixel_format_for_depth, session_video_codec, vaapi_codec_for, video_codec_for};
 pub use policy::{resolve_codec_for_caps, ten_bit_requested_from_env};
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -2528,6 +2529,8 @@ fn run_frame_host_worker(
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
     let mut pose_hist_idx = 0_usize;
     let mut controllers_latest = [TouchPlusControllerState::DISCONNECTED; 2];
+    // By pose sequence, for the recorder: what the game drew the hands with.
+    let mut controller_history: VecDeque<(u32, [TouchPlusControllerState; 2])> = VecDeque::new();
     let mut next_frame_num = 1_u64;
     let mut dropped_late_frames = 0_u64;
     let mut last_confirmed_rev: Option<u32> = None;
@@ -2600,6 +2603,15 @@ fn run_frame_host_worker(
         // 1. Sample latest pose into bounded ring cache for render_pose provenance lookup.
         if let Ok((SlotSnapshot::Sample(pose), ctrls)) = pose_slot.try_snapshot() {
             controllers_latest = ctrls;
+            match controller_history.back_mut() {
+                Some((sequence, both)) if *sequence == pose.sequence => *both = ctrls,
+                _ => {
+                    if controller_history.len() == POSE_HISTORY_LEN {
+                        controller_history.pop_front();
+                    }
+                    controller_history.push_back((pose.sequence, ctrls));
+                }
+            }
             let space_changed =
                 last_pose_gen.is_some_and(|prev| prev != pose.reference_space_generation);
             let session_changed = last_pose_session.is_some_and(|prev| prev != pose.session_id);
@@ -3949,7 +3961,12 @@ fn run_frame_host_worker(
                         // After the frame is on its way: the readback
                         // only delays the next one.
                         if let Some(recorder) = ssw_recorder.as_mut() {
-                            record_ssw_frame(recorder, &mut session, &prepared, fid);
+                            let sequence = prepared.pose.sequence;
+                            let controllers = controller_history
+                                .iter()
+                                .find(|(s, _)| *s == sequence)
+                                .map(|(_, both)| *both);
+                            record_ssw_frame(recorder, &mut session, &prepared, controllers, fid);
                         }
                     }
                     Err(error) => {
@@ -4389,6 +4406,7 @@ fn record_ssw_frame(
     recorder: &mut SswRecorder,
     session: &mut ZeroCopyVideoSession,
     prepared: &PreparedFrame,
+    controllers: Option<[TouchPlusControllerState; 2]>,
     frame_id: FrameId,
 ) {
     if !recorder.wants_frame(Instant::now()) {
@@ -4403,6 +4421,12 @@ fn record_ssw_frame(
             reference_space_generation: prepared.pose.reference_space_generation.get(),
             position: prepared.pose.head.pose.position,
             orientation: prepared.pose.head.pose.orientation,
+            hands: controllers.map_or([None; 2], |both| {
+                both.map(|c| {
+                    let usable = c.connected && c.sample.validity.position.is_valid();
+                    usable.then_some((c.sample.pose.position, c.sample.pose.orientation))
+                })
+            }),
             width,
             height,
             luma,

@@ -1882,7 +1882,7 @@ mod gpu_tests {
                         intrinsics: k,
                         translation,
                     };
-                    let mesh = EyeMesh::new(&field, eye, [w, h], 1.0, ratio, Some(&head));
+                    let mesh = EyeMesh::new(&field, eye, [w, h], 1.0, ratio, Some(&head), None);
                     let cpu = draw_mesh(eyes[eye].view(), &mesh);
                     let mad = mean_abs_diff(gpu[eye].view(), cpu.view());
                     let off = (0..h)

@@ -291,6 +291,35 @@ Límite de la extrapolación, seis tomas reales con tirones simulados (dB sobre 
 La mejora media es pequeña: lo importante son los frames que antes se tiraban. Falta probarlo en el
 visor.
 
+### V4 — Manos con la pose del mando: laboratorio sintético (2026-12-23)
+
+`hands.rs` (CPU, **sin conectar aún al visor**): cada bloque cercano al mando es un punto 3D gracias a
+la profundidad. Si lo que se midió en la imagen es lo que explica el mando, el bloque sigue al mando
+real. En el laboratorio: `--hands`.
+
+Error de la mano en píxeles codificados, V2 → V4 (`--hands-warm`):
+
+| Escena | juego a 36 fps | juego a 24 fps |
+|---|---|---|
+| `room-hand-wave` (hasta 1,9 m/s) | 12,2 → 4,4 | 29,9 → 7,1 |
+| `room-hand-jerk` (frena y gira en seco) | 5,6 → 1,6 (*) | 13,0 → 2,8 |
+| `room-hand-fast` (hasta 4 m/s) | 49 → 13,5 | 81 → 23 |
+| `room-hand-loose` (el avatar no sigue al mando) | igual que V2 | igual que V2 |
+
+(*) Medido antes de fijar los últimos ajustes. `room-hand-loose` es sin `--hands-warm`.
+
+- **Los vectores tienen un tope de 63 px por intervalo.** A 36 fps y medio metro son ~1,5 m/s: por
+  encima, la mano nunca se pudo medir bien. Ahí manda el mando.
+- **Confianza por mano** (`HandTrust`): nada sigue a un mando hasta que la imagen lo demuestra, y se
+  pierde en pocos campos si el avatar deja de seguirlo.
+- **Se mide desde el primer refresco del frame**, como la cabeza: corregir el error de predicción solo
+  en los frames sintéticos haría temblar la mano.
+- Precio: la pared pegada a la mano se arrastra más (`room-hand-fast` 1,4 → 2,6 px). Es V3.
+
+Falta: comprobar con VRChat que la mano del avatar sigue al mando, y con qué retraso. El grabador ya
+guarda los mandos de cada frame (`hand` en el manifiesto). Aquí la pose del refresco es exacta; en el
+visor es una predicción.
+
 ## Descartado
 
 - Más suavizado del campo: medido, no reduce el error.
