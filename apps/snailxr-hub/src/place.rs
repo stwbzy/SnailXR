@@ -72,6 +72,28 @@ pub fn on_bar(monitors: &[Monitor], icon: (f32, f32)) -> bool {
     })
 }
 
+/// Where the icon was last pressed, kept in `file`, so that the panel opened from a launcher (where
+/// nobody says where the icon is) still comes out beside it. Costs nothing if it is the same.
+pub fn remember(file: &std::path::Path, icon: (f32, f32)) {
+    let text = format!("{} {}\n", icon.0.round(), icon.1.round());
+    if std::fs::read_to_string(file).is_ok_and(|old| old == text) {
+        return;
+    }
+    let temp = file.with_extension("tmp");
+    let _ = file.parent().map(std::fs::create_dir_all);
+    if std::fs::write(&temp, text).is_ok() {
+        let _ = std::fs::rename(&temp, file);
+    }
+}
+
+/// What [`remember`] kept: nothing if there is no file or it makes no sense.
+pub fn recall(file: &std::path::Path) -> Option<(f32, f32)> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut numbers = text.split_whitespace().map(|n| n.parse::<f32>().ok());
+    let (x, y) = (numbers.next()??, numbers.next()??);
+    (numbers.next().is_none() && x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// Whether `point` is in `area`.
 pub fn holds([x, y, w, h]: Area, point: (f32, f32)) -> bool {
     (x..x + w).contains(&point.0) && (y..y + h).contains(&point.1)
@@ -190,6 +212,35 @@ mod tests {
         let free = Some([0.0, 0.0, 1080.0, 1876.0]);
         let one = Monitor::new((0.0, 0.0), (1920.0, 1080.0), 1.0, free);
         assert_eq!(one.whole, [0.0, 0.0, 1080.0, 1920.0]);
+    }
+
+    #[test]
+    fn the_last_press_is_kept_between_runs() {
+        let dir = std::env::temp_dir().join(format!("snailxr-spot-{}", std::process::id()));
+        let file = dir.join("icon-spot");
+        assert_eq!(recall(&file), None);
+        remember(&file, (40.4, 16.0));
+        assert_eq!(recall(&file), Some((40.0, 16.0)));
+        remember(&file, (2_400.0, 16.0));
+        assert_eq!(recall(&file), Some((2_400.0, 16.0)));
+        std::fs::write(&file, "nonsense").unwrap();
+        assert_eq!(recall(&file), None);
+        std::fs::write(&file, "1 2 3").unwrap();
+        assert_eq!(recall(&file), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_remembered_icon_at_the_top_left_opens_there() {
+        let top = Monitor {
+            whole: [0.0, 0.0, 1920.0, 1080.0],
+            free: [0.0, 38.0, 1920.0, 1042.0],
+        };
+        assert!(on_bar(std::slice::from_ref(&top), (60.0, 16.0)));
+        let spot = spot(&top, Some((60.0, 16.0)), false);
+        assert!(!spot.anchor.under);
+        assert_eq!(panel(&spot).0, 10.0);
+        assert_eq!(spot.at.0 + spot.anchor.x, 60.0);
     }
 
     #[test]
