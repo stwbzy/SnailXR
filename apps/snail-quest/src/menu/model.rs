@@ -547,6 +547,8 @@ pub(crate) struct MenuModel {
     pub haptics: bool,
     /// The workspace dock beside the desktop screen (WS-3).
     pub workspace_dock: bool,
+    /// Hovering the laser over a workspace circle switches automatically.
+    pub workspace_dock_dwell: bool,
     /// «Drag space» switch (Quest-local).
     pub space_drag: bool,
     /// Dwell typing on the virtual keyboard.
@@ -687,6 +689,7 @@ impl Default for MenuModel {
             glass_blur_live: true,
             haptics: true,
             workspace_dock: true,
+            workspace_dock_dwell: false,
             space_drag: true,
             keyboard_dwell: false,
             keyboard_dwell_ms: crate::settings::KEYBOARD_DWELL_MS_DEFAULT,
@@ -825,6 +828,7 @@ pub(crate) struct ScreenActions {
     pub touch: Option<super::arpa::Touch>,
     pub haptics_changed: bool,
     pub workspace_dock_changed: bool,
+    pub workspace_dock_dwell_changed: bool,
     pub dwell_changed: bool,
     pub space_drag_changed: bool,
     /// Save the last moments of play.

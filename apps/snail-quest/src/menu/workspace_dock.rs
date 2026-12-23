@@ -1,35 +1,45 @@
-//! Workspace dock (`WORKSPACES_V1`): cards for the PC's workspaces that slide
-//! out from behind the right edge of the desktop screen when a laser nears it,
-//! and slide back behind it when the laser leaves.
+//! Workspace dock (`WORKSPACES_V1`): a smoked-glass visionOS capsule matching
+//! the top desktop toolbar that slides out from behind the right edge of the
+//! desktop screen when a laser nears it, and slides back behind it when the
+//! laser leaves.
 //!
-//! A card switches the PC to its workspace after a short dwell, or at once on
-//! a trigger press. This module is the logic only: which cards exist, where
-//! they sit in the dock's pixel space, the reveal spring and the dwell. The
-//! renderer places the dock quad from [`DockFrame::reveal`].
+//! Each workspace sits in a concentric circular chip (`40 px` inside a `60 px`
+//! capsule, matching the monitor selector pills on the top bar). A chip
+//! switches the PC to its workspace after a short dwell, or at once on a
+//! trigger press.
+
+use std::f32::consts::FRAC_PI_2;
 
 use snail_openxr_client::{DesktopShape, RigidPose};
 use snail_ui::motion::{Spring, SpringParams};
 use snail_ui::vision;
-use snail_ui::{Align, Canvas, Fonts, Point, Rect, TextStyle, Weight};
+use snail_ui::{Align, Canvas, Color, Fonts, Point, Rect, TextStyle, Weight};
 
 use super::geometry::{self, Vec3};
 use crate::desktop::DesktopWorkspace;
 
 /// Dock texture size in pixels; the quad keeps this aspect.
-pub(crate) const DOCK_WIDTH: u32 = 160;
-pub(crate) const DOCK_HEIGHT: u32 = 720;
-/// Dock quad width in metres (height follows the aspect).
-pub(crate) const DOCK_WIDTH_M: f32 = 0.085;
+pub(crate) const DOCK_WIDTH: u32 = 92;
+pub(crate) const DOCK_HEIGHT: u32 = 440;
+/// Dock quad width in metres (~1.04 mm/px, matching the top desktop toolbar's
+/// `60 px` capsule height and `40 px` circular monitor pills 1:1).
+pub(crate) const DOCK_WIDTH_M: f32 = 0.096;
 pub(crate) const DOCK_HEIGHT_M: f32 = DOCK_WIDTH_M * DOCK_HEIGHT as f32 / DOCK_WIDTH as f32;
 /// Strip along the screen's right edge, in metres, whose hover opens the dock.
 pub(crate) const REVEAL_EDGE_M: f32 = 0.045;
-/// Most cards shown at once.
+/// Most workspace chips shown at once.
 pub(crate) const MAX_CARDS: usize = 8;
 
-const CARD_W: f32 = 128.0;
-const CARD_H: f32 = 72.0;
-const CARD_GAP: f32 = 12.0;
-/// A hovered card keeps the laser this many pixels past its edge.
+/// Outer smoked-glass capsule width (matches `RAIL_H = 60.0` on the top bar).
+const CAPSULE_W: f32 = 60.0;
+/// Concentric inset between the outer capsule (`r = 30`) and each chip (`r = 20`).
+const CAPSULE_PAD: f32 = 10.0;
+/// Circular workspace chip diameter (matches `mon_chip_w = 40.0` on the top bar).
+const CARD_W: f32 = 40.0;
+const CARD_H: f32 = 40.0;
+/// Vertical gap between circular chips (matches `mon_gap = 6.0` on the top bar).
+const CARD_GAP: f32 = 6.0;
+/// A hovered chip keeps the laser this many pixels past its edge.
 const STICKY_PX: f32 = 8.0;
 
 /// Laser rest on one card before it switches.
@@ -107,8 +117,8 @@ pub(crate) fn in_reveal_zone(local: [f32; 2], screen_size: [f32; 2]) -> bool {
         && local[1].abs() <= DOCK_HEIGHT_M.min(screen_size[1]) * 0.5
 }
 
-/// Gap between the screen's right edge and the dock, in metres.
-const EDGE_GAP_M: f32 = 0.012;
+/// Gap between the screen's right edge and the dock's hairline/texture edge, in metres.
+const EDGE_GAP_M: f32 = 0.004;
 /// The dock sits this far behind the screen plane, so anything in front of
 /// the screen (toolbar, keyboard) wins the laser.
 const BEHIND_M: f32 = 0.004;
@@ -182,32 +192,20 @@ impl DockPlacement {
         )
     }
 
-    /// How far out the dock's content is: the shown width (metres from
-    /// the cut) and the extra slide past full reveal (the spring's overshoot).
-    fn extent(reveal: f32) -> (f32, f32) {
-        let shown = reveal.clamp(0.0, 1.0) * DOCK_WIDTH_M;
-        let past = (reveal - 1.0).max(0.0) * DOCK_WIDTH_M;
-        (shown, past)
-    }
-
-    /// The quad to draw at `reveal`: the part of the dock already out from
-    /// behind the screen, cropped from the right side of its picture.
-    /// `None` while nothing shows.
+    /// The quad to draw at `reveal`: stays placed beside the right edge of the
+    /// screen so the resting hairline is visible at `reveal == 0` and crossfades
+    /// into the sliding capsule as `reveal` approaches `1` (plus spring overshoot).
     pub(crate) fn quad(&self, reveal: f32) -> Option<(RigidPose, [f32; 2], [f32; 4])> {
-        let (shown, past) = Self::extent(reveal);
-        if shown < 0.002 {
-            return None;
-        }
-        let centre = EDGE_GAP_M + past + shown * 0.5;
+        let past = (reveal - 1.0).max(0.0) * DOCK_WIDTH_M;
+        let centre = EDGE_GAP_M + past + DOCK_WIDTH_M * 0.5;
         let pose = RigidPose {
             position: self.along(centre),
             orientation: self.edge.orientation,
         };
-        let crop = [1.0 - shown / DOCK_WIDTH_M, 0.0, 1.0, 1.0];
-        Some((pose, [shown, DOCK_HEIGHT_M], crop))
+        Some((pose, [DOCK_WIDTH_M, DOCK_HEIGHT_M], [0.0, 0.0, 1.0, 1.0]))
     }
 
-    /// Where a ray meets the shown dock at `reveal`: the hit and the dock
+    /// Where a ray meets the dock quad at `reveal`: the hit and the dock
     /// picture pixel under it.
     pub(crate) fn hit(
         &self,
@@ -230,6 +228,8 @@ pub(crate) struct DockPaint {
     pub hovered: Option<u16>,
     /// Dwell progress in eighths.
     pub dwell_step: u8,
+    /// Open animation progress (`0` = resting vertical hairline, `REVEAL_STEPS` = full capsule).
+    pub reveal_step: u8,
 }
 
 impl DockPaint {
@@ -238,61 +238,122 @@ impl DockPaint {
             cards,
             hovered: frame.hovered,
             dwell_step: (frame.dwell.clamp(0.0, 1.0) * 8.0).round() as u8,
+            reveal_step: frame.reveal_step.min(REVEAL_STEPS),
         }
     }
 }
 
-/// Paints the dock: one glass card per workspace with its number, a dot
-/// per window (up to five) and a filling bar while the laser dwells.
-/// Provisional look until the dock has its own design.
-pub(crate) fn paint(fonts: &mut Fonts, state: &DockPaint) -> Canvas {
+/// Draws a subtle clockwise circular progress arc around `center` for dwell feedback.
+fn stroke_dwell_arc(canvas: &mut Canvas, center: Point, radius: f32, fraction: f32) {
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac <= 0.01 {
+        return;
+    }
+    let segments = ((frac * 32.0).ceil() as usize).max(2);
+    let sweep = std::f32::consts::TAU * frac;
+    let start = -FRAC_PI_2;
+    let mut prev = Point::new(
+        center.x + radius * start.cos(),
+        center.y + radius * start.sin(),
+    );
+    for i in 1..=segments {
+        let angle = start + sweep * (i as f32 / segments as f32);
+        let next = Point::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        canvas.line(prev, next, 1.8, vision::INK_1.with_alpha(230));
+        prev = next;
+    }
+}
+
+/// Computes the outer smoked-glass capsule enclosing `cards`.
+fn capsule_rect(cards: &[DockCard]) -> Option<Rect> {
+    let first = cards.first()?.rect;
+    let last = cards.last()?.rect;
+    let x = (DOCK_WIDTH as f32 - CAPSULE_W) * 0.5;
+    let top = first.y - CAPSULE_PAD;
+    let height = (last.bottom() - first.y) + CAPSULE_PAD * 2.0;
+    Some(Rect::new(x, top, CAPSULE_W, height))
+}
+
+/// Paints the dock: a subtle 5 px vertical visionOS hairline along the right
+/// screen bezel when retracted (mirroring the top desktop bar), crossfading
+/// smoothly into a smoked-glass vertical capsule with circular workspace chips.
+pub(crate) fn paint(fonts: &mut Fonts, state: &DockPaint, glass_blur: bool) -> Canvas {
     let mut canvas = Canvas::new(DOCK_WIDTH, DOCK_HEIGHT);
+    let Some(base_capsule) = capsule_rect(&state.cards) else {
+        return canvas;
+    };
+    let reveal = f32::from(state.reveal_step.min(REVEAL_STEPS)) / f32::from(REVEAL_STEPS);
+
+    // Resting 5 px neutral visionOS vertical hairline along the right screen bezel.
+    let hairline_h = 320.0_f32;
+    let hairline = Rect::new(
+        2.0,
+        (DOCK_HEIGHT as f32 - hairline_h) * 0.5,
+        5.0,
+        hairline_h,
+    );
+    let hairline_alpha = ((1.0 - reveal * 1.4).clamp(0.0, 1.0) * 140.0).round() as u8;
+    if hairline_alpha > 0 {
+        canvas.fill_rounded_rect(hairline, 2.5, Color::rgba(255, 255, 255, hairline_alpha));
+    }
+
+    if state.reveal_step == 0 {
+        return canvas;
+    }
+
+    let x_shift = -(1.0 - reveal) * (CAPSULE_W + 20.0);
+    let capsule = Rect::new(
+        base_capsule.x + x_shift,
+        base_capsule.y,
+        base_capsule.w,
+        base_capsule.h,
+    );
+    let mode = vision::GlassMode::from(glass_blur);
+    let capsule_radius = capsule.w * 0.5;
+    vision::drop_shadow(&mut canvas, capsule, capsule_radius, 5.0);
+    vision::glass_ornament_mode(&mut canvas, capsule, capsule_radius, mode);
+
     for card in &state.cards {
-        let rect = card.rect;
-        let radius = 20.0;
+        let rect = Rect::new(card.rect.x + x_shift, card.rect.y, card.rect.w, card.rect.h);
+        let radius = rect.h * 0.5;
         let workspace = card.workspace;
         let hovered = state.hovered == Some(workspace.id);
-        vision::drop_shadow(&mut canvas, rect, radius, 4.0);
-        vision::glass_ornament(&mut canvas, rect, radius);
-        let ink = if workspace.focused {
-            canvas.fill_rounded_rect(rect, radius, vision::PILL_SELECTED);
-            vision::INK_DARK
+        let fg = vision::pill(&mut canvas, rect, workspace.focused, hovered);
+        if workspace.visible && !workspace.focused {
+            canvas.stroke_rounded_rect(rect, radius, 1.5, vision::INK_3);
+        }
+        let has_windows = workspace.windows > 0 && !workspace.focused;
+        let text_rect = if has_windows {
+            Rect::new(rect.x, rect.y - 2.0, rect.w, rect.h)
         } else {
-            if hovered {
-                canvas.fill_rounded_rect(rect, radius, vision::CARD_HOVER);
-            }
-            if workspace.visible {
-                canvas.stroke_rounded_rect(rect, radius, 2.0, vision::INK_3);
-            }
-            vision::INK_1
+            rect
         };
-        let label = TextStyle::new(30.0, Weight::Bold, ink);
+        let label = TextStyle::new(17.5, Weight::Bold, fg).tabular();
         fonts.draw_in(
             &mut canvas,
             label,
-            Rect::new(rect.x, rect.y + 6.0, rect.w, rect.h - 26.0),
+            text_rect,
             Align::Center,
             &workspace.id.to_string(),
         );
-        let dots = usize::from(workspace.windows.min(5));
-        let pitch = 11.0;
-        let first = rect.center().x - (dots as f32 - 1.0) * pitch * 0.5;
-        for i in 0..dots {
-            canvas.fill_circle(
-                Point::new(first + i as f32 * pitch, rect.y + rect.h - 15.0),
-                3.0,
-                ink.with_alpha(150),
-            );
+        if has_windows {
+            let dots = usize::from(workspace.windows.min(3));
+            let pitch = 5.0;
+            let first = rect.center().x - (dots as f32 - 1.0) * pitch * 0.5;
+            for i in 0..dots {
+                canvas.fill_circle(
+                    Point::new(first + i as f32 * pitch, rect.bottom() - 6.5),
+                    1.6,
+                    fg.with_alpha(165),
+                );
+            }
         }
         if hovered && state.dwell_step > 0 {
-            let full = rect.w - 2.0 * radius;
-            let bar = Rect::new(
-                rect.x + radius,
-                rect.y + rect.h - 5.0,
-                full * f32::from(state.dwell_step.min(8)) / 8.0,
-                3.0,
-            );
-            canvas.fill_rounded_rect(bar, 1.5, vision::INK_1);
+            let frac = f32::from(state.dwell_step.min(8)) / 8.0;
+            stroke_dwell_arc(&mut canvas, rect.center(), radius - 1.5, frac);
         }
     }
     canvas
@@ -305,6 +366,8 @@ pub(crate) struct DockInput {
     pub available: bool,
     /// Something else owns the laser: a mouse button or grab is held.
     pub suppressed: bool,
+    /// Resting the laser over a chip switches automatically (`false` = trigger click only).
+    pub dwell_enabled: bool,
     /// Some laser is in the reveal strip or on the dock.
     pub wake: bool,
     /// Workspace under each hand's laser (left, right).
@@ -459,7 +522,7 @@ impl DockPresence {
                 continue;
             };
             let armed = self.fired[hand].is_none() && Some(id) != focused;
-            let progress = if armed {
+            let progress = if armed && input.dwell_enabled {
                 (*held / DWELL_S).min(1.0)
             } else {
                 0.0
@@ -469,7 +532,8 @@ impl DockPresence {
                 shown_dwell = progress;
             }
             let pressed = input.trigger_rising[hand];
-            if switch_to.is_none() && armed && (pressed || *held >= DWELL_S) {
+            let dwell_fired = input.dwell_enabled && *held >= DWELL_S;
+            if switch_to.is_none() && armed && (pressed || dwell_fired) {
                 switch_to = Some(id);
                 self.fired[hand] = Some(id);
                 self.hold_open_s = AFTER_SWITCH_S;
@@ -488,7 +552,7 @@ impl DockPresence {
         DockFrame {
             reveal,
             reveal_step: (reveal.clamp(0.0, 1.0) * f32::from(REVEAL_STEPS)).round() as u8,
-            visible: reveal > 0.001 || self.want_open,
+            visible: true,
             accepts_input,
             hovered: shown_hover,
             dwell: shown_dwell,
@@ -584,15 +648,14 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_comes_out_of_the_right_edge_cropped_from_its_right_side() {
+    fn the_dock_stays_beside_the_right_edge_and_overshoots_on_spring() {
         let place = DockPlacement::beside(flat());
-        assert!(place.quad(0.0).is_none());
-        let (pose, size, crop) = place.quad(0.5).unwrap();
-        assert!((size[0] - DOCK_WIDTH_M * 0.5).abs() < 1e-5);
-        assert!((crop[0] - 0.5).abs() < 1e-5);
-        let left_edge = pose.position[0] - size[0] * 0.5;
+        let (rest_pose, rest_size, rest_crop) = place.quad(0.0).unwrap();
+        assert_eq!(rest_size, [DOCK_WIDTH_M, DOCK_HEIGHT_M]);
+        assert_eq!(rest_crop, [0.0, 0.0, 1.0, 1.0]);
+        let left_edge = rest_pose.position[0] - rest_size[0] * 0.5;
         assert!((left_edge - (0.8 + EDGE_GAP_M)).abs() < 1e-5);
-        assert!(pose.position[2] < 0.0, "behind the screen plane");
+        assert!(rest_pose.position[2] < 0.0, "behind the screen plane");
         // Overshoot slides the whole dock a little further out.
         let (over, over_size, over_crop) = place.quad(1.04).unwrap();
         assert_eq!(over_crop, [0.0, 0.0, 1.0, 1.0]);
@@ -600,14 +663,14 @@ mod tests {
     }
 
     #[test]
-    fn a_ray_on_the_half_open_dock_hits_the_right_half_of_its_picture() {
+    fn a_ray_on_the_dock_hits_its_picture_centre() {
         let place = DockPlacement::beside(flat());
-        let (pose, _, _) = place.quad(0.5).unwrap();
+        let (pose, _, _) = place.quad(1.0).unwrap();
         let origin = [pose.position[0], 0.0, 1.0];
-        let (_, px) = place.hit(origin, [0.0, 0.0, -1.0], 0.5).unwrap();
-        assert!((px[0] - DOCK_WIDTH as f32 * 0.75).abs() < 0.5, "{px:?}");
+        let (_, px) = place.hit(origin, [0.0, 0.0, -1.0], 1.0).unwrap();
+        assert!((px[0] - DOCK_WIDTH as f32 * 0.5).abs() < 0.5, "{px:?}");
         assert!((px[1] - DOCK_HEIGHT as f32 * 0.5).abs() < 0.5);
-        assert!(place.hit([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 0.5).is_none());
+        assert!(place.hit([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 1.0).is_none());
     }
 
     #[test]
@@ -628,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_fast_and_closes_shortly_after_the_laser_leaves() {
+    fn opens_fast_and_closes_to_resting_hairline_after_the_laser_leaves() {
         let mut dock = DockPresence::new();
         let mut now = 10.0;
         let frames = run(&mut dock, open(), None, 0.25, &mut now);
@@ -640,15 +703,33 @@ mod tests {
         };
         let frames = run(&mut dock, idle, None, 1.2, &mut now);
         assert!(frames[0].accepts_input, "no flicker as the laser leaves");
-        assert_eq!(frames.last().unwrap().reveal, 0.0);
+        let last = frames.last().unwrap();
+        assert_eq!(last.reveal, 0.0);
+        assert!(
+            last.visible,
+            "resting hairline stays visible while available"
+        );
+        assert!(!last.accepts_input);
     }
 
     #[test]
-    fn dwell_switches_once_and_never_on_the_focused_card() {
+    fn dwell_is_off_by_default_and_switches_when_enabled() {
         let mut dock = DockPresence::new();
         let mut now = 0.0;
         run(&mut dock, open(), Some(1), 0.4, &mut now);
+        // Default: dwell_enabled == false -> resting never auto-switches or shows progress.
+        let hover_off = DockInput {
+            hovered: [None, Some(3)],
+            ..open()
+        };
+        let frames = run(&mut dock, hover_off, Some(1), 0.6, &mut now);
+        assert!(frames
+            .iter()
+            .all(|f| f.switch_to.is_none() && f.dwell == 0.0 && f.hovered == Some(3)));
+
+        // Enabled: focused card never switches; unfocused card switches once after DWELL_S.
         let on_focused = DockInput {
+            dwell_enabled: true,
             hovered: [None, Some(1)],
             ..open()
         };
@@ -658,6 +739,7 @@ mod tests {
             .all(|f| f.switch_to.is_none() && f.dwell == 0.0));
 
         let on_three = DockInput {
+            dwell_enabled: true,
             hovered: [None, Some(3)],
             ..open()
         };
@@ -706,5 +788,73 @@ mod tests {
         run(&mut dock, open(), None, 0.4, &mut now);
         let frame = dock.step(DockInput::default(), None, DT, now + 0.01);
         assert_eq!(frame, DockFrame::HIDDEN);
+    }
+
+    #[test]
+    fn capsule_renders_resting_hairline_and_concentric_workspace_chips() {
+        let mut fonts = Fonts::with_set(snail_ui::Appearance::Nacar.font_category().set()).unwrap();
+        let cards_two = layout(&[
+            DesktopWorkspace {
+                id: 1,
+                windows: 0,
+                visible: true,
+                focused: true,
+            },
+            DesktopWorkspace {
+                id: 2,
+                windows: 0,
+                visible: false,
+                focused: false,
+            },
+        ]);
+
+        // Retracted: vertical hairline at x = 4 px, capsule absent at centre.
+        let resting = DockPaint {
+            cards: cards_two.clone(),
+            hovered: None,
+            dwell_step: 0,
+            reveal_step: 0,
+        };
+        let canvas_rest = paint(&mut fonts, &resting, false);
+        assert!(canvas_rest.pixel(4, DOCK_HEIGHT / 2)[3] > 100);
+        assert_eq!(canvas_rest.pixel(DOCK_WIDTH / 2, DOCK_HEIGHT / 2)[3], 0);
+
+        // Open: hairline faded out, capsule chips centred.
+        let two = DockPaint {
+            cards: cards_two.clone(),
+            hovered: None,
+            dwell_step: 0,
+            reveal_step: REVEAL_STEPS,
+        };
+        let canvas_two = paint(&mut fonts, &two, false);
+        let mid_x = DOCK_WIDTH / 2;
+        assert!(canvas_two.pixel(mid_x, two.cards[0].rect.center().y as u32)[3] > 200);
+        assert!(canvas_two.pixel(mid_x, two.cards[1].rect.center().y as u32)[3] > 0);
+        // Outside the hugging capsule vertically stays transparent.
+        assert_eq!(canvas_two.pixel(mid_x, 4)[3], 0);
+
+        let half = DockPaint {
+            cards: cards_two,
+            hovered: None,
+            dwell_step: 0,
+            reveal_step: REVEAL_STEPS / 2,
+        };
+        let canvas_half = paint(&mut fonts, &half, false);
+
+        if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                format!("{dir}/dock_resting.ppm"),
+                snail_ui::encode_ppm(&canvas_rest, snail_ui::Color::rgb(26, 30, 38)),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/dock_half.ppm"),
+                snail_ui::encode_ppm(&canvas_half, snail_ui::Color::rgb(26, 30, 38)),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/dock_two.ppm"),
+                snail_ui::encode_ppm(&canvas_two, snail_ui::Color::rgb(26, 30, 38)),
+            );
+        }
     }
 }

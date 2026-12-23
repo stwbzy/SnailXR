@@ -196,6 +196,7 @@ pub(crate) enum RowId {
     DwellDelay,
     ReduceMotion,
     WorkspaceDock,
+    WorkspaceDockDwell,
     Version,
 }
 
@@ -469,11 +470,14 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                     R::Monitor,
                     R::DesktopResolution,
                     R::DesktopBitrate,
-                    R::Keyboard,
                     R::WorkspaceDock,
+                    R::WorkspaceDockDwell,
                 ],
             ),
-            page(TextId::ArpaPageKeyboard, &[R::Dwell, R::DwellDelay]),
+            page(
+                TextId::ArpaPageKeyboard,
+                &[R::Keyboard, R::Dwell, R::DwellDelay],
+            ),
         ],
         Section::Audio => vec![page(
             TextId::TabAudio,
@@ -2094,6 +2098,21 @@ impl RowId {
                 };
                 name(T::ArpaWorkspaceDock, T::ArpaWorkspaceDockSub, help)
             }
+            Self::WorkspaceDockDwell => {
+                view.control = Control::Toggle {
+                    on: model.workspace_dock_dwell,
+                };
+                let help = if model.desktop.view.workspaces_available {
+                    T::ArpaWorkspaceDockDwellHelp
+                } else {
+                    T::ArpaWorkspaceDockUnavailable
+                };
+                name(
+                    T::ArpaWorkspaceDockDwell,
+                    T::ArpaWorkspaceDockDwellSub,
+                    help,
+                )
+            }
             Self::Version => {
                 view.control = Control::Fact {
                     value: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2863,6 +2882,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::WorkspaceDock => {
             model.workspace_dock = on;
             actions.workspace_dock_changed = true;
+        }
+        RowId::WorkspaceDockDwell => {
+            model.workspace_dock_dwell = on;
+            actions.workspace_dock_dwell_changed = true;
         }
         _ => {}
     }

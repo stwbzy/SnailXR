@@ -458,6 +458,7 @@ pub(crate) struct MenuOverlay {
     menu_haptics: bool,
     /// «Dock de workspaces» in Desktop (WS-3).
     workspace_dock_enabled: bool,
+    workspace_dock_dwell: bool,
     panel_presence: snail_ui::motion::Spring,
     last_now_s: f64,
     last_blur_gpu_us: u32,
@@ -887,6 +888,7 @@ impl MenuOverlay {
         let reduce_motion = setup.settings.reduce_motion;
         let menu_haptics = setup.settings.menu_haptics;
         let workspace_dock_enabled = setup.settings.workspace_dock;
+        let workspace_dock_dwell = setup.settings.workspace_dock_dwell;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
         keyboard.set_full_layout(setup.settings.keyboard_full);
@@ -1093,6 +1095,7 @@ impl MenuOverlay {
             reduce_motion,
             menu_haptics,
             workspace_dock_enabled,
+            workspace_dock_dwell,
             panel_presence: snail_ui::motion::Spring::at_rest(PANEL_OPEN_SPRING, 0.0),
             last_now_s: 0.0,
             last_blur_gpu_us: 0,
@@ -3731,6 +3734,7 @@ impl MenuOverlay {
             workspace_dock::DockInput {
                 available: !cards.is_empty() && !self.zen.is_active(),
                 suppressed: mouse_held || self.vr_desktop_grab.is_some(),
+                dwell_enabled: self.workspace_dock_dwell,
                 wake,
                 hovered,
                 trigger_rising: [trigger_state[LEFT].1, trigger_state[RIGHT].1],

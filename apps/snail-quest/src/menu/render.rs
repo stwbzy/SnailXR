@@ -91,6 +91,8 @@ pub(crate) enum MenuEvent {
     Haptics(bool),
     /// The workspace dock (`workspace_dock`) toggled in Desktop (WS-3).
     WorkspaceDock(bool),
+    /// Hover-to-switch (`workspace_dock_dwell`) toggled in Desktop.
+    WorkspaceDockDwell(bool),
     /// Dwell typing switch and delay (ms) changed in the menu.
     KeyboardDwell(bool, u16),
     /// Backdrop glass blur (`false` = Sin blur, `true` = Con blur) changed.
@@ -971,6 +973,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.glass_blur_live = false;
     model.haptics = settings.menu_haptics;
     model.workspace_dock = settings.workspace_dock;
+    model.workspace_dock_dwell = settings.workspace_dock_dwell;
     model.space_drag = settings.space_drag;
     model.keyboard_dwell = settings.keyboard_dwell;
     model.keyboard_dwell_ms = settings.keyboard_dwell_ms;
@@ -1242,6 +1245,13 @@ impl Effects<'_> {
             let _ = self
                 .events
                 .send(MenuEvent::WorkspaceDock(model.workspace_dock));
+            save = true;
+        }
+        if actions.workspace_dock_dwell_changed {
+            self.settings.workspace_dock_dwell = model.workspace_dock_dwell;
+            let _ = self
+                .events
+                .send(MenuEvent::WorkspaceDockDwell(model.workspace_dock_dwell));
             save = true;
         }
         if actions.dwell_changed {
@@ -1795,7 +1805,11 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         if let Some(state) = workspace_dock_state {
             let previous = lock(&shared.outbox).workspace_dock.take();
             workspace_dock_revision += 1;
-            let canvas = super::workspace_dock::paint(&mut atlas_fonts, &state);
+            let canvas = super::workspace_dock::paint(
+                &mut atlas_fonts,
+                &state,
+                model.glass_blur && model.glass_blur_live,
+            );
             let image = next_image(previous, &canvas, workspace_dock_revision);
             lock(&shared.outbox).workspace_dock = Some(Arc::new(image));
         }

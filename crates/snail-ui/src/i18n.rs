@@ -786,9 +786,12 @@ texts! {
     ArpaHapticsSub => "Subtle pulse on hover and press", "Vibración sutil al señalar y pulsar";
     ArpaHapticsHelp => "Emits light tactile pulses on menu controls. In-game haptics stay untouched.", "Emite toques táctiles en los mandos dentro de la interfaz. No afecta a los juegos.";
     ArpaWorkspaceDock => "Workspace dock", "Dock de workspaces";
-    ArpaWorkspaceDockSub => "Cards on the right edge", "Tarjetas en el borde derecho";
-    ArpaWorkspaceDockHelp => "Point the laser at the screen's right edge and the PC's workspaces come out as cards. Rest on one or pull the trigger to switch.", "Acerca el láser al borde derecho de la pantalla y salen los workspaces del PC como tarjetas. Detente en una o pulsa el gatillo para cambiar.";
-    ArpaWorkspaceDockUnavailable => "Needs a PC running Hyprland with SnailXR 0.23 or newer.", "Necesita un PC con Hyprland y SnailXR 0.23 o posterior.";
+    ArpaWorkspaceDockSub => "Capsule on the right edge", "Cápsula en el borde derecho";
+    ArpaWorkspaceDockHelp => "Point the laser at the screen's right edge to open the PC's workspaces capsule. Pull the trigger to switch.", "Acerca el láser al borde derecho de la pantalla para abrir la cápsula de workspaces del PC. Pulsa el gatillo para cambiar.";
+    ArpaWorkspaceDockUnavailable => "Needs a PC on a supported desktop (Hyprland, KDE, COSMIC, Sway, Niri, or X11) with SnailXR 0.23 or newer.", "Necesita un PC con un escritorio compatible (Hyprland, KDE, COSMIC, Sway, Niri o X11) y SnailXR 0.23 o posterior.";
+    ArpaWorkspaceDockDwell => "Hover to switch", "Cambiar al apuntar";
+    ArpaWorkspaceDockDwellSub => "Rest the laser to switch", "Láser quieto para cambiar";
+    ArpaWorkspaceDockDwellHelp => "Switches workspace automatically when you rest the laser over a circle, without pulling the trigger.", "Cambia de escritorio automáticamente al dejar el láser sobre un número, sin pulsar el gatillo.";
     ArpaMotionSub => "Non-vestibular crossfades", "Transiciones sin desplazamiento";
     ArpaMotionHelp => "Replaces sliding and scaling with calm opacity fades.", "Sustituye deslizamientos y zooms por fundidos suaves.";
     ArpaVersionSub => "Installed build", "Versión instalada";

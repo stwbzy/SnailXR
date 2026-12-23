@@ -307,6 +307,9 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::WorkspaceDock(on) => {
                     self.workspace_dock_enabled = on;
                 }
+                MenuEvent::WorkspaceDockDwell(on) => {
+                    self.workspace_dock_dwell = on;
+                }
                 MenuEvent::KeyboardDwell(on, ms) => {
                     self.keyboard.set_dwell_delay_ms(ms);
                     self.keyboard.set_dwell_enabled(on);

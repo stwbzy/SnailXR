@@ -958,6 +958,8 @@ pub(crate) struct QuestSettings {
     pub menu_haptics: bool,
     /// The workspace dock beside the desktop screen (WS-3).
     pub workspace_dock: bool,
+    /// Hovering the laser over a workspace circle switches automatically (off by default).
+    pub workspace_dock_dwell: bool,
     /// Which menu opens with B.
     pub menu: MenuKind,
     /// Brightness of the VR world, desktop screen and keyboard.
@@ -1020,6 +1022,7 @@ impl Default for QuestSettings {
             glass_blur: false,
             menu_haptics: true,
             workspace_dock: true,
+            workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
@@ -1188,6 +1191,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut glass_blur = None;
     let mut menu_haptics = None;
     let mut workspace_dock = None;
+    let mut workspace_dock_dwell = None;
     let mut menu = None;
     let mut brightness = None;
     let mut stream_sized = None;
@@ -1557,6 +1561,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut workspace_dock, "workspace_dock", value)?;
             }
+            "workspace_dock_dwell" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("workspace_dock_dwell")),
+                };
+                set_once(&mut workspace_dock_dwell, "workspace_dock_dwell", value)?;
+            }
             "menu" => {
                 let value = match value {
                     "arpa" => MenuKind::Arpa,
@@ -1627,6 +1639,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         glass_blur: glass_blur.unwrap_or(false),
         menu_haptics: menu_haptics.unwrap_or(true),
         workspace_dock: workspace_dock.unwrap_or(true),
+        workspace_dock_dwell: workspace_dock_dwell.unwrap_or(false),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
         compositor: CompositorSettings {
@@ -1739,6 +1752,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             glass_blur: false,
             menu_haptics: true,
             workspace_dock: true,
+            workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
             compositor: CompositorSettings::default(),
@@ -1894,6 +1908,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if !settings.workspace_dock {
         output.push_str("workspace_dock=off\n");
     }
+    if settings.workspace_dock_dwell {
+        output.push_str("workspace_dock_dwell=on\n");
+    }
     if settings.menu == MenuKind::Rocio {
         output.push_str("menu=rocio\n");
     }
@@ -1994,6 +2011,7 @@ pub(crate) fn load_settings_with_locale(
             parsed.settings.glass_blur = preferences.settings.glass_blur;
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
             parsed.settings.workspace_dock = preferences.settings.workspace_dock;
+            parsed.settings.workspace_dock_dwell = preferences.settings.workspace_dock_dwell;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
             parsed.settings.compositor = preferences.settings.compositor;
@@ -2263,6 +2281,33 @@ mod tests {
     }
 
     #[test]
+    fn workspace_dock_dwell_is_off_by_default_and_only_written_when_on() {
+        let defaults = QuestSettings::default();
+        assert!(!defaults.workspace_dock_dwell);
+        assert!(!serialize_settings(&defaults).contains("workspace_dock_dwell"));
+        for (line, expected) in [
+            ("workspace_dock_dwell=on", true),
+            ("workspace_dock_dwell=off", false),
+        ] {
+            let parsed = parse_settings(&format!("version=1\n{line}\n")).unwrap();
+            assert_eq!(parsed.settings.workspace_dock_dwell, expected, "{line}");
+        }
+        let on = QuestSettings {
+            workspace_dock_dwell: true,
+            ..QuestSettings::default()
+        };
+        let written = serialize_settings(&on);
+        assert!(written.contains("workspace_dock_dwell=on\n"));
+        assert!(
+            parse_settings(&written)
+                .unwrap()
+                .settings
+                .workspace_dock_dwell
+        );
+        assert!(parse_settings("version=1\nworkspace_dock_dwell=maybe\n").is_err());
+    }
+
+    #[test]
     fn space_drag_is_on_by_default_and_only_written_when_off() {
         let defaults = QuestSettings::default();
         assert!(defaults.space_drag);
@@ -2322,6 +2367,7 @@ mod tests {
                 glass_blur: true,
                 menu_haptics: false,
                 workspace_dock: false,
+                workspace_dock_dwell: true,
                 menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(35.0).unwrap(),
                 sleep: SleepSettings {
