@@ -439,6 +439,18 @@ impl NativeWindow {
         Self { window }
     }
 
+    /// Takes a reference of its own on a `window` somebody else owns.
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a valid `ANativeWindow*`.
+    #[cfg(target_os = "android")]
+    pub(crate) unsafe fn from_borrowed(window: *mut std::ffi::c_void) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe { ANativeWindow_acquire(window) };
+        Self { window }
+    }
+
     /// The `ANativeWindow*`, valid while `self` lives.
     pub fn as_ptr(&self) -> *mut std::ffi::c_void {
         self.window
@@ -803,23 +815,6 @@ impl PassthroughRequest {
     }
 }
 
-/// Filtering the headset compositor applies to the PC's picture
-/// (`XR_FB_composition_layer_settings`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CompositorFilter {
-    /// No flags: the compositor's plain bilinear sampling.
-    #[default]
-    Off,
-    /// Supersampling, without sharpening.
-    SuperSampling,
-    /// Supersampling and sharpening. The PC's own sharpening adds to it.
-    Sharpened,
-}
-
-impl CompositorFilter {
-    pub const ALL: [Self; 3] = [Self::Off, Self::SuperSampling, Self::Sharpened];
-}
-
 /// Colour space the panel reads the app's pictures in (`XR_FB_color_space`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PanelColorSpace {
@@ -844,10 +839,10 @@ pub struct CompositorPrefs {
     /// Draw the projection at the size of the stream instead of the size the
     /// runtime recommends, so the picture is not scaled twice.
     pub stream_sized: bool,
-    pub filter: CompositorFilter,
+    /// The compositor sharpens the PC's picture
+    /// (`XR_FB_composition_layer_settings`). The PC's own sharpening adds up.
+    pub sharpen: bool,
     pub color_space: PanelColorSpace,
-    /// Dither the decoded picture's last 8-bit write (C3).
-    pub dither: bool,
     /// Draw the decoder's image straight onto the swapchain (VQ-5).
     pub single_pass: bool,
 }

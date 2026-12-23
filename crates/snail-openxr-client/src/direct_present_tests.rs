@@ -266,6 +266,7 @@ impl Host {
                     height: EYE.1,
                 },
                 &[target],
+                2,
                 self.timing,
             )
             .unwrap();
@@ -335,7 +336,7 @@ impl Host {
                 fov,
             });
             program
-                .record(command, &mut targets, 0, view, PHYSICAL, eyes, dither)
+                .record(command, &mut targets, 0, view, PHYSICAL, &eyes, dither)
                 .unwrap();
             barriers(&[barrier(
                 target,

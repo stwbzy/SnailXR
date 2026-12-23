@@ -457,6 +457,35 @@ mod tests {
     }
 
     #[test]
+    fn values_from_older_versions_keep_working() {
+        let read = |text: &str| {
+            let conf = parse_server_conf(text);
+            assert!(conf.warnings.is_empty(), "{text}: {:?}", conf.warnings);
+            let mut settings = ServerSettings::default();
+            for change in conf.changes {
+                settings.check(change).unwrap();
+                settings.store(change);
+            }
+            settings
+        };
+        for (value, percent) in [
+            ("off", 0),
+            ("subtle", 30),
+            ("balanced", 50),
+            ("aggressive", 60),
+            ("75", 75),
+        ] {
+            let settings = read(&format!("foveated_encoding={value}\n"));
+            assert_eq!(settings.foveation_percent, percent, "{value}");
+        }
+        for value in ["lanczos", "bilinear-cas", "bilinear", "sgsr"] {
+            let settings = read(&format!("resample={value}\n"));
+            assert_eq!(settings.resample.as_str(), "lanczos", "{value}");
+        }
+        assert_eq!(read("resample=hsaa\n").resample.as_str(), "hsaa");
+    }
+
+    #[test]
     fn parses_known_keys_and_reports_the_rest() {
         let conf = parse_server_conf(
             "# comment\nversion=1\nbitrate_mbps = 45\ncodec=hevc\nfuture_key=7\nabr=maybe\nnonsense\n",
@@ -520,7 +549,7 @@ mod tests {
             &path,
             &[
                 u32_setting(SettingKey::BitrateKbps, 80_000),
-                SettingChange::new(SettingKey::FoveatedEncoding, SettingValue::Choice(3)),
+                u32_setting(SettingKey::FoveationPercent, 65),
                 u32_setting(SettingKey::SleepScalePercent, 30),
                 u32_setting(SettingKey::SleepFpsCap, 30),
             ],
@@ -530,7 +559,7 @@ mod tests {
         assert!(text.contains("# keep comment\n"), "{text}");
         assert!(text.contains("future_opt=42\n"), "{text}");
         assert!(text.contains("bitrate_mbps=80\n"), "{text}");
-        assert!(text.contains("foveated_encoding=aggressive\n"), "{text}");
+        assert!(text.contains("foveated_encoding=65\n"), "{text}");
         assert!(!text.contains("sleep_scale"), "{text}");
         assert!(!text.contains("sleep_fps"), "{text}");
         assert!(

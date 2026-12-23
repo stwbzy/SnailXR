@@ -219,15 +219,11 @@ struct VrDesktopGrab {
 fn compositor_prefs(
     settings: crate::settings::CompositorSettings,
 ) -> snail_openxr_client::CompositorPrefs {
-    use snail_openxr_client::{CompositorFilter, CompositorPrefs, PanelColorSpace};
+    use snail_openxr_client::{CompositorPrefs, PanelColorSpace};
     CompositorPrefs {
         stream_sized: settings.stream_sized,
-        dither: settings.dither,
+        sharpen: settings.sharpen,
         single_pass: settings.single_pass,
-        filter: CompositorFilter::ALL
-            .get(usize::from(settings.filter))
-            .copied()
-            .unwrap_or_default(),
         color_space: PanelColorSpace::ALL
             .get(usize::from(settings.color_space))
             .copied()

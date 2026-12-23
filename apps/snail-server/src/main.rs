@@ -455,8 +455,8 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
-    fn set_foveation(&mut self, preset: snail_core::FoveationPreset) -> Result<(), String> {
-        self.frame_host.set_foveation(preset);
+    fn set_foveation(&mut self, percent: u8) -> Result<(), String> {
+        self.frame_host.set_foveation(percent);
         Ok(())
     }
 
@@ -1614,7 +1614,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             .map_err(|e| format!("initial render scale: {e}"))?;
     }
     // Read when a headset connects (`foveated_encoding` in server.conf).
-    frame_host.set_foveation(settings.foveated_encoding);
+    frame_host.set_foveation(settings.foveation_percent);
     if settings.sharpness_percent > 0 {
         frame_host
             .set_sharpness_percent(settings.sharpness_percent)
@@ -2179,26 +2179,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     }
                     Err(error) => {
                         eprintln!("chroma: {error}");
-                        Err(error)
-                    }
-                },
-                ControlCommand::SmallCanvas(small) => match frame_host.set_small_canvas(small) {
-                    Ok(((width, height), ratio)) => {
-                        let line = match ratio {
-                            Some(ratio) => {
-                                format!("CANVAS {width}x{height} per eye, edges at {ratio:.2}")
-                            }
-                            None if small => format!(
-                                "CANVAS {width}x{height} per eye: small once a headset that \
-                                 supports foveated encoding shows a game"
-                            ),
-                            None => format!("CANVAS {width}x{height} per eye"),
-                        };
-                        println!("{line}");
-                        Ok(line)
-                    }
-                    Err(error) => {
-                        eprintln!("canvas: {error}");
                         Err(error)
                     }
                 },

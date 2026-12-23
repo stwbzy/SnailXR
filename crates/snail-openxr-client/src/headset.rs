@@ -99,7 +99,6 @@ pub(crate) fn performance_level(
 pub(crate) struct ProjectionPicture {
     /// Revision of the PC's frame; `None` is the plain backdrop.
     pub revision: Option<u64>,
-    pub dither: bool,
 }
 
 /// Whether the image released last can be shown again instead of drawing
@@ -112,6 +111,54 @@ pub(crate) fn projection_reusable(
     wanted: Option<ProjectionPicture>,
 ) -> bool {
     resting && wanted.is_some() && released == wanted
+}
+
+/// When the monitor's swapchain may be shown. The application learns that the
+/// decoder rendered a picture a moment before (or after) that picture is drawn,
+/// and must not show the one left from the last time the monitor was open.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PictureGate {
+    drawn: bool,
+    /// The swapchain holds a picture drawn for the present opening.
+    fresh: bool,
+    /// Last change, and what it changed to.
+    changed: Option<(std::time::Instant, bool)>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl PictureGate {
+    /// Pictures of a closed monitor stop coming within this time. A new one
+    /// that has not come by then is not coming: the monitor is still.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    pub(crate) fn set_visible(&mut self, now: std::time::Instant, visible: bool) {
+        if self.changed.is_some_and(|(_, was)| was == visible)
+            || (self.changed.is_none() && !visible)
+        {
+            return;
+        }
+        self.changed = Some((now, visible));
+        if !visible {
+            self.fresh = false;
+        }
+    }
+
+    /// A picture was drawn into the swapchain.
+    pub(crate) fn drawn(&mut self, now: std::time::Instant) {
+        self.drawn = true;
+        self.fresh |= match self.changed {
+            Some((since, false)) => now.saturating_duration_since(since) >= Self::SETTLE,
+            _ => true,
+        };
+    }
+
+    pub(crate) fn shows(&self, now: std::time::Instant) -> bool {
+        let Some((since, true)) = self.changed else {
+            return false;
+        };
+        self.drawn && (self.fresh || now.saturating_duration_since(since) >= Self::SETTLE)
+    }
 }
 
 /// Eye size that keeps the densest part of a foveated eye: its centre holds
@@ -158,12 +205,7 @@ mod tests {
 
     #[test]
     fn a_resting_headset_draws_each_picture_once() {
-        let picture = |revision| {
-            Some(ProjectionPicture {
-                revision,
-                dither: false,
-            })
-        };
+        let picture = |revision| Some(ProjectionPicture { revision });
         let seven = picture(Some(7));
         assert!(projection_reusable(true, seven, seven));
         assert!(!projection_reusable(false, seven, seven), "awake");
@@ -171,8 +213,40 @@ mod tests {
         assert!(!projection_reusable(true, None, seven), "a new swapchain");
         assert!(!projection_reusable(true, None, None), "always different");
         assert!(projection_reusable(true, picture(None), picture(None)));
-        let dithered = seven.map(|it| ProjectionPicture { dither: true, ..it });
-        assert!(!projection_reusable(true, seven, dithered));
+    }
+
+    #[test]
+    fn the_monitor_never_reopens_on_an_old_picture() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut gate = PictureGate::default();
+        gate.set_visible(at(0), false);
+        gate.set_visible(at(5), true);
+        assert!(!gate.shows(at(500)), "nothing was drawn yet");
+        gate.drawn(at(500));
+        assert!(gate.shows(at(500)));
+
+        // Closed: a late picture of that opening does not count as new.
+        gate.set_visible(at(1_000), false);
+        gate.drawn(at(1_010));
+        assert!(!gate.shows(at(1_010)));
+        gate.set_visible(at(5_000), true);
+        assert!(!gate.shows(at(5_000)));
+        gate.drawn(at(5_011));
+        assert!(gate.shows(at(5_011)));
+
+        // The picture may also be drawn just before the opening is known.
+        gate.set_visible(at(6_000), false);
+        gate.drawn(at(9_000));
+        gate.set_visible(at(9_010), true);
+        assert!(gate.shows(at(9_010)));
+
+        // A quick reopening over a still desktop: what there is, is current.
+        gate.set_visible(at(10_000), false);
+        gate.drawn(at(10_050));
+        gate.set_visible(at(10_060), true);
+        assert!(!gate.shows(at(10_060)));
+        assert!(gate.shows(at(10_160)));
     }
 
     #[test]

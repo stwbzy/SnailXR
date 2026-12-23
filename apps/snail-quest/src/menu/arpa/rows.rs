@@ -15,7 +15,8 @@ use snail_sleep::{AlarmTrigger, FpsCap, SleepPhase};
 use snail_ui::{Icon, Language, TextId};
 
 use super::super::model::{
-    ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, LANGUAGES, PRESETS,
+    resample_choice, ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, LANGUAGES,
+    PRESETS, RESAMPLE_VALUES,
 };
 use super::super::screen::{describe, established, MenuStatus, Message, Tone};
 use super::super::streamers_face::estimated_ram_mb;
@@ -117,10 +118,8 @@ pub(crate) enum RowId {
     WireframeColor,
     WireframeBg,
     WireframeLowLight,
-    StreamSized,
     CompositorFilter,
     ColorSpace,
-    Dither,
     SinglePass,
     // Desktop
     InVr,
@@ -410,13 +409,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 ),
                 page(
                     TextId::ArpaPageAdvanced,
-                    &[
-                        R::StreamSized,
-                        R::CompositorFilter,
-                        R::ColorSpace,
-                        R::Dither,
-                        R::SinglePass,
-                    ],
+                    &[R::ColorSpace, R::CompositorFilter, R::SinglePass],
                 ),
             ];
             if model.passthrough.mode == RoomMode::Window {
@@ -711,6 +704,7 @@ fn amount_of(row: RowId) -> Option<Amount> {
             ..percent(SettingId::RENDER_SCALE_PERCENT, 150, 100)
         },
         RowId::Sharpness => percent(SettingId::SHARPNESS_PERCENT, 100, 0),
+        RowId::Foveation => percent(SettingId::FOVEATION_PERCENT, 80, 50),
         RowId::DesktopBitrate => Amount {
             id: SettingId::DESKTOP_BITRATE_KBPS,
             usual: Some(DESKTOP_BITRATE_DEFAULT_KBPS),
@@ -755,17 +749,7 @@ fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8
     Some(match row {
         RowId::Resample => (
             SettingId::RESAMPLE,
-            fixed(&["Lanczos", "Bil. + CAS", "Bilinear", "SGSR", "HSAA"]),
-            0,
-        ),
-        RowId::Foveation => (
-            SettingId::FOVEATED_ENCODING,
-            texts(&[
-                T::FoveationOff,
-                T::FoveationSubtle,
-                T::FoveationBalanced,
-                T::FoveationStrong,
-            ]),
+            [texts(&[T::ResampleNormal]), fixed(&["HSAA"])].concat(),
             0,
         ),
         RowId::Codec => (
@@ -1032,10 +1016,17 @@ impl RowId {
                     .map_or(ClipCodec::H264.bit(), |status| status.codecs);
                 allowed &= u16::from(codecs);
             }
+            if self == Self::Resample {
+                // An older PC may not have HSAA.
+                allowed = 1 | u16::from(options > RESAMPLE_VALUES[1]) << 1;
+            }
             view.control = Control::Options {
-                selected: value
-                    .and_then(|value| value.checked_sub(first))
-                    .map(usize::from),
+                selected: match self {
+                    Self::Resample => value.map(resample_choice),
+                    _ => value
+                        .and_then(|value| value.checked_sub(first))
+                        .map(usize::from),
+                },
                 names,
                 allowed,
             };
@@ -1180,15 +1171,7 @@ impl RowId {
                 }
                 texts
             }
-            Self::Sharpness => {
-                let sgsr = remote.choice(SettingId::RESAMPLE) == Some(3);
-                let help = if sgsr {
-                    T::SgsrFixedSharpnessNote
-                } else {
-                    T::ArpaSharpnessHelp
-                };
-                name(T::Sharpness, T::ArpaSharpnessSub, help)
-            }
+            Self::Sharpness => name(T::Sharpness, T::ArpaSharpnessSub, T::ArpaSharpnessHelp),
             Self::AdaptiveBitrate => {
                 name(T::AdaptiveBitrate, T::ArpaAdaptiveSub, T::ArpaAdaptiveHelp)
             }
@@ -1220,27 +1203,11 @@ impl RowId {
                 view.sub_warn = model.optics != model.startup_optics;
                 name(T::Optics, T::OnReopen, T::ArpaOpticsHelp)
             }
-            Self::StreamSized => {
-                view.control = Control::Toggle {
-                    on: model.compositor.stream_sized,
-                };
-                name(
-                    T::ArpaStreamSized,
-                    T::ArpaStreamSizedSub,
-                    T::ArpaStreamSizedHelp,
-                )
-            }
             Self::CompositorFilter => {
-                view.control = Control::Options {
-                    names: vec![
-                        tr(T::ArpaFilterOff),
-                        tr(T::ArpaFilterSuper),
-                        tr(T::ArpaFilterSharp),
-                    ],
-                    selected: Some(usize::from(model.compositor.filter)),
-                    allowed: u16::MAX,
+                view.control = Control::Toggle {
+                    on: model.compositor.sharpen,
                 };
-                let sharpens_twice = model.compositor.filter == 2
+                let sharpens_twice = model.compositor.sharpen
                     && remote
                         .u32(SettingId::SHARPNESS_PERCENT)
                         .is_some_and(|percent| percent > 0);
@@ -1251,12 +1218,6 @@ impl RowId {
                     T::ArpaFilterSub
                 };
                 name(T::ArpaFilter, sub, T::ArpaFilterHelp)
-            }
-            Self::Dither => {
-                view.control = Control::Toggle {
-                    on: model.compositor.dither,
-                };
-                name(T::ArpaDither, T::ArpaDitherSub, T::ArpaDitherHelp)
             }
             Self::SinglePass => {
                 view.control = Control::Toggle {
@@ -2553,7 +2514,6 @@ pub(crate) fn apply(
                     SettingId::EYE_WIDTH,
                     SettingId::EYE_HEIGHT,
                     SettingId::BITRATE_KBPS,
-                    SettingId::RESAMPLE,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -2756,7 +2716,10 @@ fn set_choice(
     choice: usize,
 ) {
     if let Some((id, _, first)) = list_of(row, Language::English) {
-        let value = choice as u8 + first;
+        let value = match row {
+            RowId::Resample => RESAMPLE_VALUES[choice.min(1)],
+            _ => choice as u8 + first,
+        };
         if model.remote.edit(id, SettingValue::Enum(value)) && row == RowId::Source {
             actions.source_picked = Some(value);
         }
@@ -2771,10 +2734,6 @@ fn set_choice(
                 actions.refresh_hz = Some(hz);
                 model.display_refresh.current_hz = hz;
             }
-        }
-        RowId::CompositorFilter => {
-            model.compositor.filter = choice as u8;
-            actions.compositor_changed = true;
         }
         RowId::ColorSpace => {
             model.compositor.color_space = choice as u8;
@@ -2846,12 +2805,8 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
             model.desktop.layout.curved = on;
             actions.desktop_layout_changed = true;
         }
-        RowId::StreamSized => {
-            model.compositor.stream_sized = on;
-            actions.compositor_changed = true;
-        }
-        RowId::Dither => {
-            model.compositor.dither = on;
+        RowId::CompositorFilter => {
+            model.compositor.sharpen = on;
             actions.compositor_changed = true;
         }
         RowId::SinglePass => {

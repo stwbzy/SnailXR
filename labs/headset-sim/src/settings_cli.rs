@@ -94,13 +94,15 @@ pub fn parse_setting_assignment(expr: &str) -> Result<SettingEntry, String> {
         "resample" => {
             let idx = match val.to_ascii_lowercase().as_str() {
                 "lanczos" | "0" => 0,
-                "bilinear-cas" | "cas" | "1" => 1,
-                "bilinear" | "2" => 2,
-                "sgsr" | "3" => 3,
+                "hsaa" => 4,
                 _ => parse_u8(val, &key)?,
             };
             (SettingId::RESAMPLE, SettingValue::Enum(idx))
         }
+        "foveation" | "foveation_percent" => (
+            SettingId::FOVEATION_PERCENT,
+            SettingValue::U32(parse_u32(val, &key)?),
+        ),
         "ssw" | "ssw_mode" => {
             let idx = match val.to_ascii_lowercase().as_str() {
                 "off" | "0" => 0,
@@ -145,7 +147,7 @@ pub fn parse_setting_assignment(expr: &str) -> Result<SettingEntry, String> {
         ),
         _ => {
             return Err(format!(
-                "unknown setting '{raw_key}' (supported: bitrate_kbps, bitrate_mbps, render_scale, eye_width, eye_height, fps, codec, abr, auto_drs, drs_min, drs_max, resample, ssw_mode, ssw_budget_kbps, ssw_estimator, audio, audio_volume, mic, mic_gain, controller_safeguards, or id:<num>:<type>)"
+                "unknown setting '{raw_key}' (supported: bitrate_kbps, bitrate_mbps, render_scale, eye_width, eye_height, fps, codec, abr, auto_drs, drs_min, drs_max, resample, foveation_percent, ssw_mode, ssw_budget_kbps, ssw_estimator, audio, audio_volume, mic, mic_gain, controller_safeguards, or id:<num>:<type>)"
             ));
         }
     };
@@ -252,10 +254,10 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_setting_assignment("resample=sgsr").unwrap(),
+            parse_setting_assignment("resample=hsaa").unwrap(),
             SettingEntry {
                 id: SettingId::RESAMPLE,
-                value: SettingValue::Enum(3),
+                value: SettingValue::Enum(4),
             }
         );
         assert_eq!(

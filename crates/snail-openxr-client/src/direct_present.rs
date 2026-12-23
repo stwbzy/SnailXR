@@ -4,7 +4,8 @@
 //! The usual path converts every decoded image to a linear `rgba16f` copy and
 //! then draws that copy onto the swapchain. [`DirectProgram`] draws the YCbCr
 //! image itself, one quad per eye, so the copy is neither written nor read.
-//! It applies the same steps: foveation, eye crop and dither.
+//! It applies the same steps: foveation, eye crop and dither. The monitor's
+//! layer draws its video with it too, as a single eye.
 //!
 //! There is no OpenXR and no Android here, so the PC test runs the same code.
 
@@ -85,12 +86,13 @@ unsafe fn create_render_pass(
     .map_err(failed("create render pass"))
 }
 
-/// The two eye layers of every image of one swapchain.
+/// The layers (one per eye) of every image of one swapchain.
 pub(crate) struct DirectTargets {
     device: ash::Device,
     render_pass: vk::RenderPass,
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
+    layers: usize,
     extent: vk::Extent2D,
     query_pool: vk::QueryPool,
     /// `(ns per tick, valid bits)` when the queue has timestamps.
@@ -100,20 +102,23 @@ pub(crate) struct DirectTargets {
 
 impl DirectTargets {
     /// # Safety
-    /// `images` are live two-layer images of `device` with
+    /// `images` are live images of `device` with `layers` layers and
     /// `COLOR_ATTACHMENT` usage and outlive the targets.
     pub(crate) unsafe fn new(
         device: &ash::Device,
         format: vk::Format,
         extent: vk::Extent2D,
         images: &[vk::Image],
+        layers: u32,
         timestamp_timing: Option<(f32, u32)>,
     ) -> Result<Self, String> {
+        let per_image = layers as usize;
         let mut targets = Self {
             device: device.clone(),
             render_pass: vk::RenderPass::null(),
-            views: Vec::with_capacity(images.len() * 2),
-            framebuffers: Vec::with_capacity(images.len() * 2),
+            views: Vec::with_capacity(images.len() * per_image),
+            framebuffers: Vec::with_capacity(images.len() * per_image),
+            layers: per_image,
             extent,
             query_pool: vk::QueryPool::null(),
             timestamp_timing: timestamp_timing.filter(|&(_, bits)| bits > 0),
@@ -134,7 +139,7 @@ impl DirectTargets {
                     .map_err(failed("create timestamp pool"))?;
             }
             for &image in images {
-                for layer in 0..2 {
+                for layer in 0..layers {
                     let view = device
                         .create_image_view(
                             &vk::ImageViewCreateInfo::default()
@@ -384,7 +389,7 @@ impl DirectProgram {
         Ok(())
     }
 
-    /// Records both eyes into swapchain image `slot` of `targets`, leaving it
+    /// Records `eyes` into swapchain image `slot` of `targets`, leaving it
     /// in `COLOR_ATTACHMENT_OPTIMAL`. Returns the GPU time of the previous
     /// drawing of this slot, in µs.
     ///
@@ -401,16 +406,20 @@ impl DirectProgram {
         slot: usize,
         view: vk::ImageView,
         physical: (u32, u32),
-        eyes: [DirectEye; 2],
+        eyes: &[DirectEye],
         dither: bool,
     ) -> Result<Option<u32>, String> {
+        let first = slot * targets.layers;
         let (Some(&set), Some(framebuffers)) = (
             self.sets.get(slot),
-            targets.framebuffers.get(slot * 2..slot * 2 + 2),
+            targets.framebuffers.get(first..first + targets.layers),
         ) else {
             return Err("swapchain image index is out of range".to_owned());
         };
-        let framebuffers = [framebuffers[0], framebuffers[1]];
+        if eyes.len() != framebuffers.len() {
+            return Err("one picture per layer is needed".to_owned());
+        }
+        let framebuffers = framebuffers.to_vec();
         let device = &self.device;
         let extent = targets.extent;
         let half_texel = [
@@ -445,7 +454,7 @@ impl DirectProgram {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent,
             };
-            for (eye, framebuffer) in eyes.into_iter().zip(framebuffers) {
+            for (&eye, framebuffer) in eyes.iter().zip(framebuffers) {
                 device.cmd_begin_render_pass(
                     command,
                     &vk::RenderPassBeginInfo::default()

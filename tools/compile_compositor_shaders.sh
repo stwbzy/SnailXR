@@ -18,3 +18,4 @@ build dynamic_sbs_p010 dynamic_sbs_p010
 build dynamic_sbs_nv12 dynamic_sbs_fine -DFINE_CHROMA
 build fine_chroma fine_chroma_nv12
 build fine_chroma fine_chroma_p010 -DP010
+build shrink_eyes shrink_eyes

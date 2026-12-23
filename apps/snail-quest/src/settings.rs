@@ -186,23 +186,31 @@ pub(crate) fn language_from_locale(tag: &str) -> Language {
     }
 }
 
-/// How the headset composes the PC's picture (NQ-1a). Everything is off by
-/// default: nothing changes until it is asked for.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// How the headset composes the PC's picture (NQ-1a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CompositorSettings {
+    /// Draw at the size the PC sends, so the picture is scaled only once.
+    /// Always wanted: only the settings file can turn it off.
     pub stream_sized: bool,
-    /// Index into [`COMPOSITOR_FILTERS`].
-    pub filter: u8,
+    /// The headset sharpens the picture as it shows it.
+    pub sharpen: bool,
     /// Index into [`PANEL_COLOR_SPACES`].
     pub color_space: u8,
-    /// Dither the decoded picture's last 8-bit write.
-    pub dither: bool,
     /// Draw the decoder's image without the copy in between (VQ-5).
     pub single_pass: bool,
 }
 
-/// Names in the settings file, in the order of `CompositorFilter::ALL`.
-pub(crate) const COMPOSITOR_FILTERS: [&str; 3] = ["off", "supersampling", "sharpened"];
+impl Default for CompositorSettings {
+    fn default() -> Self {
+        Self {
+            stream_sized: true,
+            sharpen: false,
+            color_space: 0,
+            single_pass: false,
+        }
+    }
+}
+
 /// Names in the settings file, in the order of `PanelColorSpace::ALL`.
 pub(crate) const PANEL_COLOR_SPACES: [&str; 4] = ["default", "rec709", "quest", "unmanaged"];
 
@@ -1196,7 +1204,6 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut brightness = None;
     let mut stream_sized = None;
     let mut compositor_filter = None;
-    let mut present_dither = None;
     let mut single_pass = None;
     let mut panel_color_space = None;
     let mut sleep_brightness = None;
@@ -1497,14 +1504,8 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut stream_sized, "stream_sized_swapchain", value)?;
             }
-            "present_dither" => {
-                let value = match value {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(invalid("present_dither")),
-                };
-                set_once(&mut present_dither, "present_dither", value)?;
-            }
+            // Retired: nobody could see the difference.
+            "present_dither" => {}
             "single_pass_present" => {
                 let value = match value {
                     "on" => true,
@@ -1514,11 +1515,13 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 set_once(&mut single_pass, "single_pass_present", value)?;
             }
             "compositor_filter" => {
-                let value = COMPOSITOR_FILTERS
-                    .iter()
-                    .position(|name| *name == value)
-                    .ok_or_else(|| invalid("compositor_filter"))?;
-                set_once(&mut compositor_filter, "compositor_filter", value as u8)?;
+                let value = match value {
+                    "sharpened" => true,
+                    // The runtime never supersampled the game's picture.
+                    "off" | "supersampling" => false,
+                    _ => return Err(invalid("compositor_filter")),
+                };
+                set_once(&mut compositor_filter, "compositor_filter", value)?;
             }
             "panel_color_space" => {
                 let value = PANEL_COLOR_SPACES
@@ -1643,10 +1646,9 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
         compositor: CompositorSettings {
-            stream_sized: stream_sized.unwrap_or(false),
-            filter: compositor_filter.unwrap_or(0),
+            stream_sized: stream_sized.unwrap_or(true),
+            sharpen: compositor_filter.unwrap_or(false),
             color_space: panel_color_space.unwrap_or(0),
-            dither: present_dither.unwrap_or(false),
             single_pass: single_pass.unwrap_or(false),
         },
         sleep: {
@@ -1915,19 +1917,14 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
         output.push_str("menu=rocio\n");
     }
     let compositor = settings.compositor;
-    if compositor.stream_sized {
-        output.push_str("stream_sized_swapchain=on\n");
-    }
-    if compositor.dither {
-        output.push_str("present_dither=on\n");
+    if !compositor.stream_sized {
+        output.push_str("stream_sized_swapchain=off\n");
     }
     if compositor.single_pass {
         output.push_str("single_pass_present=on\n");
     }
-    if compositor.filter != 0 {
-        if let Some(name) = COMPOSITOR_FILTERS.get(usize::from(compositor.filter)) {
-            output.push_str(&format!("compositor_filter={name}\n"));
-        }
+    if compositor.sharpen {
+        output.push_str("compositor_filter=sharpened\n");
     }
     if compositor.color_space != 0 {
         if let Some(name) = PANEL_COLOR_SPACES.get(usize::from(compositor.color_space)) {
@@ -2397,10 +2394,9 @@ mod tests {
                     ambient: false,
                 },
                 compositor: CompositorSettings {
-                    stream_sized: true,
-                    filter: 2,
+                    stream_sized: false,
+                    sharpen: true,
                     color_space: 1,
-                    dither: true,
                     single_pass: true,
                 },
             },

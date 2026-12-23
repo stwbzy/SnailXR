@@ -103,6 +103,8 @@ Banco (3200×1792, 72 fps). ΔL y ΔC son el error de brillo y de color en las l
 **Puerta, pendiente en el visor:** A/B con `chroma fine|off` mirando luces, texto de colores y bordes (que el realce no deje halos), y +0,5 ms de GPU aceptables con el juego saturándola. Supone que el Quest interpola el croma (`LINEAR`, `MIDPOINT`), como pide el cliente.
 
 ### VQ-3 · Foveado con lienzo más pequeño — hecho, no pasó en el visor
+> **2026-12-23:** `canvas small|full` ya no existe. El lienzo lo decide el porcentaje de vídeo foveado (`snail_core::foveated_canvas`): el centro conserva 1,25 veces los píxeles de la imagen lineal, así que solo se recorta desde un 30 % (al 80 %, a la mitad de píxeles) y los bordes se desenfocan aparte. Lo que sigue es el experimento original.
+
 `canvas small|full` en vivo (apagado de fábrica, no se guarda, reinicia el stream). Sin protocolo ni APK nuevos: el visor ya deshace la curva v1 con cualquier tamaño y ajusta su swapchain a la densidad del centro, pero solo con `stream_sized_swapchain` encendido.
 - Lienzo de 1280×1440 por ojo en vez de 1600×1792 (`snail_core::small_canvas`, 64 % de los píxeles). El juego sigue dibujando al mismo tamaño.
 - Usa el preset de `foveated_encoding`; si está en `off`, `balanced` (centro a 1,16× de densidad, bordes a 0,44×).

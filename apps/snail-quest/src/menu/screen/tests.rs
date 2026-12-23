@@ -557,11 +557,7 @@ fn stream_presets_and_switches_edit_the_pc_settings() {
     let mut panel = panel();
     let mut model = streaming_with_settings();
     model.tab = tab_index(Tab::Stream);
-    assert_eq!(
-        model.remote.preset(),
-        None,
-        "bilinear + CAS at 1600 → custom"
-    );
+    assert_eq!(model.remote.preset(), Some(2), "whatever the resampling");
     // "Low" is the first segment of the preset row.
     let low = Point::new(CONTENT.x + 60.0, CONTENT.y + LABEL + CONTROL * 0.5);
     click(&mut panel, &mut model, low);
@@ -573,7 +569,7 @@ fn stream_presets_and_switches_edit_the_pc_settings() {
     let abr = Point::new(CONTENT.x + 100.0, switches_y + theme.row_height * 0.5);
     click(&mut panel, &mut model, abr);
     assert_eq!(model.remote.bool(SettingId::ABR), Some(false));
-    // Low changes width, height and bitrate (resample already matches).
+    // The three values of "Low" and the switch.
     let edits = model.remote.take_edits();
     assert_eq!(edits.len(), 4, "{edits:?}");
 }
@@ -2051,15 +2047,19 @@ fn stream_screen_edits_with_stops_rulers_switches_and_selections() {
     let hevc = Point::new(page.x + 4.0 + codec_cell * 2.5, select_y);
     click(&mut panel, &mut model, hevc);
     assert_eq!(model.remote.choice(SettingId::CODEC), Some(2));
-    // Resample: 4 options (SGSR) when the server announces 4, 3 options on older servers.
+    // Resampling: only «Normal» with a PC that announces fewer than 5.
     let resample_x = page.x + CODEC_W + GUTTER;
     let resample_w = page.w - CODEC_W - GUTTER - 8.0;
     let lanczos = Point::new(resample_x + 60.0, select_y);
     click(&mut panel, &mut model, lanczos);
-    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(0));
-    let fourth = Point::new(resample_x + 4.0 + resample_w * 0.875, select_y);
-    click(&mut panel, &mut model, fourth);
-    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(2));
+    assert_eq!(
+        model.remote.choice(SettingId::RESAMPLE),
+        Some(1),
+        "an old filter already shows as «Normal»"
+    );
+    let hsaa = Point::new(resample_x + 4.0 + resample_w * 0.875, select_y);
+    click(&mut panel, &mut model, hsaa);
+    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(1));
 
     if let Some(snapshot) = model.remote.settings.snapshot.as_mut() {
         if let Some(entry) = snapshot
@@ -2067,12 +2067,14 @@ fn stream_screen_edits_with_stops_rulers_switches_and_selections() {
             .iter_mut()
             .find(|entry| entry.id == SettingId::RESAMPLE)
         {
-            entry.range = SettingRange::Enum { options: 4 };
+            entry.range = SettingRange::Enum { options: 5 };
         }
     }
     frame(&mut panel, &mut model, PointerInput::default());
-    click(&mut panel, &mut model, fourth);
-    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(3));
+    click(&mut panel, &mut model, hsaa);
+    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(4));
+    click(&mut panel, &mut model, lanczos);
+    assert_eq!(model.remote.choice(SettingId::RESAMPLE), Some(0));
 
     // «Low» is the first stop: width, height and bitrate change.
     let low = Point::new(page.x + page.w / 10.0, stops);
@@ -2089,7 +2091,7 @@ fn stream_screen_edits_with_stops_rulers_switches_and_selections() {
 #[test]
 fn stream_screen_with_sharpness_stays_inside_the_lens() {
     for language in [0, 1] {
-        for (auto_drs, resample) in [(false, 0), (true, 3)] {
+        for (auto_drs, resample) in [(false, 0), (true, 4)] {
             let mut panel = panel();
             let mut model = imagen_lens(Tab::Stream);
             model.language = language;
@@ -2097,7 +2099,7 @@ fn stream_screen_with_sharpness_stays_inside_the_lens() {
             if let Some(snapshot) = model.remote.settings.snapshot.as_mut() {
                 for entry in snapshot.settings.iter_mut() {
                     if entry.id == SettingId::RESAMPLE {
-                        entry.range = SettingRange::Enum { options: 4 };
+                        entry.range = SettingRange::Enum { options: 5 };
                     }
                 }
             }
@@ -2257,7 +2259,7 @@ fn imagen_and_audio_texts_fit_in_every_appearance_and_language() {
     let page = lens_page();
     let column = (page.w - GUTTER) / 2.0;
     let codec_cell = (CODEC_W - 8.0) / 4.0 - 24.0;
-    let resample_cell = (page.w - CODEC_W - GUTTER - 8.0) / 4.0 - 24.0;
+    let resample_cell = (page.w - CODEC_W - GUTTER - 8.0) / 2.0 - 24.0;
     let optics_cell = (column - 8.0) / 2.0 - 24.0;
     let stop = page.w / 5.0 - 12.0;
     let toggle = 84.0 + 14.0;

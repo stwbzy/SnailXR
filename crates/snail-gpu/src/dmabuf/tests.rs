@@ -1448,6 +1448,157 @@ fn fine_chroma_shows_small_lights_closer_to_the_game() {
 
 /// The compute shader and `snail-core` have to agree on the curve: the
 /// headset unwarps with the Rust numbers.
+/// The slider must do something at every step, linear and foveated, on both
+/// kinds of game texture, and leave flat areas alone.
+#[test]
+fn sharpness_slider_visibly_sharpens_edges() {
+    let render_node = Path::new("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+        && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+    {
+        return;
+    }
+    let mut session =
+        ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+    // Shown 1:1. Left half of the eye: soft grey stripes, as fine texture
+    // detail; right half: flat.
+    let stripes = |x: u32, _| match (x < 160, x % 8) {
+        (true, 0..=2) => 110,
+        (true, 3 | 7) => 125,
+        (true, _) => 140,
+        (false, _) => 125,
+    };
+    let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+    let _images: Vec<_> = formats
+        .iter()
+        .zip(1..)
+        .map(|(format, id)| register_gray(&gpu, &mut session, id, (640, 360), *format, stripes))
+        .collect();
+    let mut frame = 0;
+    let foveation = FoveationParams {
+        center_left: [0.5; 2],
+        center_right: [0.5; 2],
+        edge_ratio: [0.42; 2],
+    };
+    for params in [None, Some(foveation)] {
+        session.set_foveation(params);
+        for image_id in [1, 2] {
+            let mut contrast = Vec::new();
+            for percent in [0, 5, 20, 50, 100] {
+                session.set_explicit_sharpness(percent);
+                frame += 1;
+                let (luma, _) = left_eye_luma(
+                    &mut session,
+                    image_id,
+                    [0.0, 0.0, 0.5, 1.0],
+                    ResampleQuality::Lanczos2Cas,
+                    frame,
+                );
+                let row = &luma[180 * 320..181 * 320];
+                // Foveation blurs the outer columns on purpose.
+                let steps = if params.is_some() {
+                    row[110..150].windows(2)
+                } else {
+                    row[20..130].windows(2)
+                };
+                contrast.push(steps.map(|p| u32::from(p[0].abs_diff(p[1]))).sum::<u32>());
+                assert!(
+                    row[200..300].iter().all(|v| v.abs_diff(row[200]) <= 1),
+                    "flat area changed at {percent} %"
+                );
+            }
+            println!(
+                "foveated={} image {image_id}: contrast {contrast:?}",
+                params.is_some()
+            );
+            assert!(contrast.windows(2).all(|p| p[1] >= p[0]), "{contrast:?}");
+            assert!(contrast[2] * 10 >= contrast[0] * 12, "{contrast:?}");
+            assert!(contrast[4] * 10 >= contrast[0] * 17, "{contrast:?}");
+        }
+    }
+}
+
+/// A one-pixel ramp between black and white, as the edge of a letter: CAS
+/// leaves it alone, the upper half of the slider must not. And detail fades
+/// towards the edges as foveation grows, but not in the centre.
+#[test]
+fn strong_settings_show_where_it_matters() {
+    let render_node = Path::new("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+        && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+    {
+        return;
+    }
+    let mut session =
+        ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+    let unorm = vk::Format::R8G8B8A8_UNORM;
+    let size = (640, 360);
+    let bounds = [0.0, 0.0, 0.5, 1.0];
+    let quality = ResampleQuality::Lanczos2Cas;
+    let mut frame = 0;
+    let mut next = || {
+        frame += 1;
+        frame
+    };
+
+    let _letter = register_gray(&gpu, &mut session, 1, size, unorm, |x, _| match x % 40 {
+        0..=18 => 0,
+        19 => 90,
+        20..=38 => 255,
+        _ => 90,
+    });
+    let mut edge = |percent| {
+        session.set_explicit_sharpness(percent);
+        let (luma, _) = left_eye_luma(&mut session, 1, bounds, quality, next());
+        luma[180 * 320 + 139]
+    };
+    let (off, half, full) = (edge(0), edge(50), edge(100));
+    assert!(off.abs_diff(half) <= 1, "CAS alone: {off} -> {half}");
+    assert!(full + 20 <= off, "edge boost: {off} -> {full}");
+    session.set_explicit_sharpness(0);
+
+    // Stripes two source pixels wide. Contrast left at the centre and near
+    // the left edge of the eye, for a rising slider.
+    let _stripes = register_gray(&gpu, &mut session, 2, size, unorm, |x, _| {
+        if (x / 2).is_multiple_of(2) {
+            60
+        } else {
+            200
+        }
+    });
+    let mut seen = Vec::new();
+    for percent in [0, 20, 40, 60, 80] {
+        session.set_foveation(FoveationParams::from_optics(
+            percent,
+            &snail_core::HeadsetOptics::default(),
+        ));
+        let (luma, _) = left_eye_luma(&mut session, 2, bounds, quality, next());
+        let row = &luma[173 * 320..174 * 320];
+        let contrast = |columns: std::ops::Range<usize>| {
+            let part = &row[columns];
+            part.iter().max().unwrap() - part.iter().min().unwrap()
+        };
+        seen.push((contrast(150..190), contrast(1..9)));
+    }
+    println!("centre and edge contrast: {seen:?}");
+    let (centre, side) = seen[0];
+    assert!(seen.iter().all(|s| s.0 + 6 >= centre), "{seen:?}");
+    assert!(seen.windows(2).all(|p| p[1].1 <= p[0].1), "{seen:?}");
+    assert!(u32::from(seen[4].1) * 3 < u32::from(side), "{seen:?}");
+}
+
 #[test]
 fn foveated_output_follows_the_shared_unwarp_curve() {
     let render_node = Path::new("/dev/dri/renderD128");

@@ -169,7 +169,9 @@ mod tests {
         let shards: Vec<Vec<u8>> = (0..data_shards)
             .map(|i| {
                 let len = if i + 1 == data_shards { 5 } else { shard_bytes };
-                (0..len).map(|j| ((i as usize * 31 + j * 7 + 3) & 0xff) as u8).collect()
+                (0..len)
+                    .map(|j| ((i as usize * 31 + j * 7 + 3) & 0xff) as u8)
+                    .collect()
             })
             .collect();
         let mut parities = vec![vec![0_u8; shard_bytes]; usize::from(parity_shards)];

@@ -247,6 +247,14 @@ from <https://github.com/SnapdragonStudios/snapdragon-gsr>) is compiled into
 Copyright (c) 2023, 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 [BSD 3-Clause licence](#bsd-3-clause-licence).
 
+## AMD FidelityFX Contrast Adaptive Sharpening (Linux host)
+
+The sharpening maths in `crates/snail-gpu/assets/cas.glsl` follow FidelityFX CAS
+(<https://github.com/GPUOpen-Effects/FidelityFX-CAS>) and are compiled into `snail-server`.
+
+Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
+[MIT licence](#mit-licence).
+
 ## OpenVR SDK (Linux host, `vrclient.so` and `snail-standable-host`)
 
 `crates/snail-vrclient` declares the OpenVR binary interface as described by the OpenVR

@@ -76,8 +76,9 @@ const CODECS: [(&str, &str); 4] = [
     ("av1", "AV1"),
 ];
 
-/// Keys of `foveated_encoding`, weakest first.
-const FOVEATION: [&str; 4] = ["off", "subtle", "balanced", "aggressive"];
+/// `foveated_encoding` goes up to 80 %, 5 % at a time.
+const FOVEATION_STEP: f32 = 5.0;
+const FOVEATION_STEPS: f32 = 16.0;
 
 /// Between two modules.
 const GAP: f32 = 10.0;
@@ -960,24 +961,31 @@ fn video(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Actio
         }
         let mut y = place.bottom() + 14.0;
 
-        if let Some(preset) = model.setting("foveated_encoding").map(str::to_owned) {
+        if let Some(percent) = model
+            .setting("foveated_encoding")
+            .and_then(|v| v.parse::<f32>().ok())
+        {
             kit.hair(inside.x, y, inside.w);
-            let names = [
-                t(l, "Off", "No"),
-                t(l, "Light", "Suave"),
-                t(l, "Medium", "Media"),
-                t(l, "Strong", "Fuerte"),
-            ];
-            let index = FOVEATION.iter().position(|key| *key == preset);
+            let line = Rect::new(inside.x, y + 14.0, inside.w, HEAD.line);
             let name = t(l, "Foveated video", "Vídeo foveado");
-            let place = control(inside, named(kit, inside.from(y), name, note));
-            if let Some(i) = kit.select("foveated_encoding", place, &names, index) {
-                set(model, "foveated_encoding", FOVEATION[i], actions);
+            kit.line(line, 0.0, name, HEAD, kit.inks.ink);
+            let place = Rect::new(inside.x, line.bottom() + 10.0, inside.w, SLIDER);
+            let steps = (0.0, FOVEATION_STEPS);
+            let (shown, keep) =
+                kit.slider("foveated_encoding", place, percent / FOVEATION_STEP, steps);
+            let value = match shown * FOVEATION_STEP {
+                0.0 => t(l, "Off", "No").to_owned(),
+                percent => format!("{percent:.0} %"),
+            };
+            kit.line(line, 1.0, &value, HEAD.tabular(), kit.inks.dim);
+            if let Some(steps) = keep {
+                let percent = format!("{:.0}", steps * FOVEATION_STEP);
+                set(model, "foveated_encoding", &percent, actions);
             }
             let why = t(
                 l,
-                "Sends the edges of the view with less detail: lighter on the network.",
-                "Envía los bordes de la vista con menos detalle: pesa menos en la red.",
+                "The higher, the more detail moves from the edges to the center. Restarts the stream.",
+                "Cuanto más alto, más detalle pasa de los bordes al centro. Reinicia el stream.",
             );
             let words = inside.from(place.bottom() + 8.0);
             y = words.y + kit.words(words, 0.0, why, SMALL, kit.inks.dim) + 14.0;

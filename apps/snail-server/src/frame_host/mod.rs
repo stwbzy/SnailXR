@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use snail_codec::{AccessUnitDependency, VideoCodec};
 use snail_core::{
-    ControllerPoseSample, FoveationParams, FoveationPreset, FrameId, Pose, SessionId,
-    StreamConfiguration, TimestampNs, TrackingSnapshot,
+    ControllerPoseSample, FoveationParams, FrameId, Pose, SessionId, StreamConfiguration,
+    TimestampNs, TrackingSnapshot,
 };
 use snail_gpu::{
     CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, ImportedDmaBufImage,
@@ -220,24 +220,18 @@ pub struct DynamicStreamConfig {
     /// Foveated encoding of this revision (`v0.20`, setting 44); `None` is a
     /// linear image and the only value for desktop content.
     pub foveation: Option<FoveationParams>,
-    /// Encode foveated frames on the small canvas (`VQ-3`). `eye_width` and
-    /// `eye_height` stay those of the linear image, which the game's size
-    /// follows; see [`Self::coded_eye`].
-    pub small_canvas: bool,
     /// Coded color bit depth of this revision (`v0.25`, opt-in via `SNAILXR_10BIT=1`).
     /// Never `Bit10` for AVC/H.264.
     pub color_depth: ColorDepth,
 }
 
 impl DynamicStreamConfig {
-    /// Size of each eye in the encoded frame.
+    /// Size of each eye in the encoded frame. `eye_width` and `eye_height` stay
+    /// those of the linear image, which the game's size follows.
     pub fn coded_eye(&self) -> (u32, u32) {
         let eye = (self.eye_width, self.eye_height);
-        if self.small_canvas && self.foveation.is_some() {
-            snail_core::small_canvas(eye)
-        } else {
-            eye
-        }
+        self.foveation
+            .map_or(eye, |f| snail_core::foveated_canvas(eye, f.edge_ratio))
     }
 
     /// Converts eye dimensions to SBS (immersive) or mono (desktop) wire
@@ -313,10 +307,8 @@ struct ControllerState {
     headset_bitrate_ceiling_bps: Option<u32>,
     /// Live headset optical parameters (`OPTICS_V1`), paired with a monotonic revision.
     headset_optics: Option<(u64, snail_core::HeadsetOptics)>,
-    /// Setting 44, applied only while `foveation_peer`.
-    foveation_preset: FoveationPreset,
-    /// Foveated frames on the small canvas (`canvas small`).
-    small_canvas: bool,
+    /// Setting 48, applied only while `foveation_peer`.
+    foveation_percent: u8,
     /// The connected headset negotiated `FOVEATED_ENCODING_V1`.
     foveation_peer: bool,
     supported_codecs: CodecSet,
@@ -353,19 +345,13 @@ impl ControllerState {
             return None;
         }
         let optics = self.headset_optics.map(|(_, o)| o).unwrap_or_default();
-        // The small canvas only pays for its missing pixels when foveated.
-        let preset = match self.foveation_preset {
-            FoveationPreset::Off if self.small_canvas => FoveationPreset::Balanced,
-            preset => preset,
-        };
-        FoveationParams::from_optics(preset, &optics)
+        FoveationParams::from_optics(self.foveation_percent, &optics)
     }
 
-    /// `config` with the warp and the canvas asked for now.
+    /// `config` with the warp asked for now.
     fn warped(&self, config: DynamicStreamConfig) -> DynamicStreamConfig {
         DynamicStreamConfig {
             foveation: self.foveation_for(config.content),
-            small_canvas: self.small_canvas,
             ..config
         }
     }
@@ -488,7 +474,6 @@ impl DynamicStreamController {
             codec,
             content: StreamContent::Immersive,
             foveation: None,
-            small_canvas: false,
             color_depth: ColorDepth::Bit8,
         };
         let _ = active.protocol_configuration()?;
@@ -501,8 +486,7 @@ impl DynamicStreamController {
                 configured_bitrate_bps: bitrate_bps,
                 headset_bitrate_ceiling_bps: None,
                 headset_optics: None,
-                foveation_preset: FoveationPreset::Off,
-                small_canvas: false,
+                foveation_percent: 0,
                 foveation_peer: false,
                 supported_codecs,
                 hardware_10bit_codecs: CodecSet::EMPTY,
@@ -764,13 +748,11 @@ impl DynamicStreamController {
         if let Some(pending) = &mut guard.pending_start {
             if pending.config_revision == revision {
                 pending.foveation = active.foveation;
-                pending.small_canvas = active.small_canvas;
             }
         }
         if let Some((unsent, _)) = &mut guard.unsent_start {
             if unsent.config_revision == revision {
                 unsent.foveation = active.foveation;
-                unsent.small_canvas = active.small_canvas;
             }
         }
     }
@@ -864,15 +846,12 @@ impl DynamicStreamController {
         }
     }
 
-    /// Stores setting 44. Returns whether the active revision has to be
-    /// replaced for the change to reach the headset.
-    pub fn set_foveation_preset(&self, preset: FoveationPreset) {
-        self.inner.lock().expect("controller lock").foveation_preset = preset;
-    }
-
-    /// Asks for the small canvas (`VQ-3`) in the next revision.
-    pub fn set_small_canvas(&self, small: bool) {
-        self.inner.lock().expect("controller lock").small_canvas = small;
+    /// Stores setting 48, in percent. The next revision carries it.
+    pub fn set_foveation_percent(&self, percent: u8) {
+        self.inner
+            .lock()
+            .expect("controller lock")
+            .foveation_percent = percent;
     }
 
     /// Encoded eye of a revision showing `content` with this linear eye.
@@ -888,8 +867,8 @@ impl DynamicStreamController {
             .coded_eye()
     }
 
-    /// Whether the active revision no longer matches setting 44 or the canvas
-    /// asked for, and has to be replaced for the headset to learn about it.
+    /// Whether the active revision no longer matches setting 48 and
+    /// has to be replaced for the headset to learn about it.
     pub fn foveation_stale(&self) -> bool {
         let guard = self.inner.lock().expect("controller lock");
         let seen = |config: DynamicStreamConfig| {
@@ -1041,7 +1020,6 @@ impl DynamicStreamController {
             codec,
             content,
             foveation: guard.foveation_for(content),
-            small_canvas: guard.small_canvas,
             color_depth: guard.color_depth_for(codec),
         };
         let proto = cfg.protocol_configuration()?;
@@ -1241,12 +1219,6 @@ enum HostCommand {
         refresh_millihz: u32,
         bitrate_bps: u32,
         codec: CodecPreference,
-        /// Keep the manual render scale instead of starting over at 100 %.
-        keep_scale: bool,
-        reply: mpsc::SyncSender<Result<Option<StreamStart>, String>>,
-    },
-    /// Replaces the immersive stream with the one asked for now.
-    RefreshStream {
         reply: mpsc::SyncSender<Result<Option<StreamStart>, String>>,
     },
     SetBitrate {
@@ -1429,7 +1401,6 @@ impl FrameIpcHostService {
                 refresh_millihz,
                 bitrate_bps,
                 codec,
-                keep_scale: false,
                 reply: reply_tx,
             })
             .map_err(|_| "frame host worker has stopped".to_string())?;
@@ -1457,13 +1428,13 @@ impl FrameIpcHostService {
         .ok_or_else(|| "reconfigure unexpectedly returned no StreamStart".to_string())
     }
 
-    /// Updates VA-API encoder target bitrate dynamically without tearing down the stream or VA surfaces.
-    /// Setting 44. The next [`Self::reconfigure_with_codec`] replaces the
+    /// Setting 48, in percent. The next [`Self::reconfigure_with_codec`] replaces the
     /// stream if the warp changed.
-    pub fn set_foveation(&self, preset: FoveationPreset) {
-        self.controller.set_foveation_preset(preset);
+    pub fn set_foveation(&self, percent: u8) {
+        self.controller.set_foveation_percent(percent);
     }
 
+    /// Updates VA-API encoder target bitrate dynamically without tearing down the stream or VA surfaces.
     pub fn set_bitrate_bps(&self, bitrate_bps: u32) -> Result<u32, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.reconfig_tx
@@ -1588,26 +1559,6 @@ impl FrameIpcHostService {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "timed out waiting for the fine colour switch".to_string())?
-    }
-
-    /// Switches foveated frames to the small canvas (`VQ-3`) and back,
-    /// restarting the stream. Returns the encoded eye and its edge ratio, if
-    /// foveated: a headset that cannot undo the warp keeps the full canvas.
-    pub fn set_small_canvas(&self, small: bool) -> Result<((u32, u32), Option<f32>), String> {
-        self.controller.set_small_canvas(small);
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.reconfig_tx
-            .send(HostCommand::RefreshStream { reply: reply_tx })
-            .map_err(|_| "frame host worker has stopped".to_string())?;
-        reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "timed out waiting for the canvas switch".to_string())?
-            .inspect_err(|_| self.controller.set_small_canvas(!small))?;
-        let active = self.controller.active_config();
-        Ok((
-            active.coded_eye(),
-            active.foveation.map(|f| f.edge_ratio[0]),
-        ))
     }
 
     /// Queries or switches HSAA sub-pixel jitter (`off`, `projection`, or `rotation`).
@@ -2623,27 +2574,13 @@ fn run_frame_host_worker(
 
         // 2. Apply any requested live stream/render resolution reconfigure or DRS command.
         while let Ok(cmd) = reconfig_rx.try_recv() {
-            let cmd = match cmd {
-                HostCommand::RefreshStream { reply } => HostCommand::Reconfigure {
-                    eye_width: immersive.eye_width,
-                    eye_height: immersive.eye_height,
-                    refresh_millihz: immersive.refresh_millihz,
-                    bitrate_bps: immersive.bitrate_bps,
-                    codec: immersive.codec,
-                    keep_scale: true,
-                    reply,
-                },
-                cmd => cmd,
-            };
             match cmd {
-                HostCommand::RefreshStream { .. } => {}
                 HostCommand::Reconfigure {
                     eye_width,
                     eye_height,
                     refresh_millihz,
                     bitrate_bps,
                     codec,
-                    keep_scale,
                     reply,
                 } => {
                     let target_codec = match controller.resolve_codec_preference(codec) {
@@ -2774,7 +2711,9 @@ fn run_frame_host_worker(
                             eye_width,
                             eye_height,
                             effective_refresh,
-                            !keep_scale,
+                            // Only the codec or the warp changed: the game goes
+                            // on at the scale it has.
+                            !same_immersive,
                             &controller,
                         );
                         let scale = drs.controller.current_scale();
@@ -4487,7 +4426,6 @@ fn apply_reconfigure(
         content,
         // The encoded size is settled already.
         foveation: None,
-        small_canvas: false,
         color_depth: desired_depth,
     }
     .protocol_configuration()?;

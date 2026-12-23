@@ -1194,6 +1194,12 @@ impl M7SyntheticServer {
             session.receiver.negotiated_features(),
             CapabilityFlags::OVERLAY_EX_V1,
         );
+        // Until the session ends, notifications go straight to the headset.
+        let _notified_headset = self
+            .notifications
+            .as_ref()
+            .filter(|_| overlay_ex_session)
+            .map(|service| service.headset_connected());
         let streamers_link = self.streamers.clone().filter(|_| {
             snail_protocol::capability_negotiated(
                 version,

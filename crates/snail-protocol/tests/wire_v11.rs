@@ -100,7 +100,11 @@ fn key_event_needs_v011_and_capability() {
 
     let kbd = CapabilityFlags::KEYBOARD_V1;
     assert!(message_permitted(V11, kbd, &message));
-    assert!(!message_permitted(V11, CapabilityFlags::DESKTOP_LAYER_V1, &message));
+    assert!(!message_permitted(
+        V11,
+        CapabilityFlags::DESKTOP_LAYER_V1,
+        &message
+    ));
     assert!(!message_permitted(v(10), kbd, &message));
 }
 
@@ -138,8 +142,7 @@ fn invalid_key_events_are_rejected_both_ways() {
 
     // key > MAX_KEY_CODE on wire
     let mut big_key = good.clone();
-    big_key[HEADER_LEN + 4..HEADER_LEN + 6]
-        .copy_from_slice(&(MAX_KEY_CODE + 1).to_le_bytes());
+    big_key[HEADER_LEN + 4..HEADER_LEN + 6].copy_from_slice(&(MAX_KEY_CODE + 1).to_le_bytes());
     assert_eq!(
         decode_message(&big_key),
         Err(DecodeError::InvalidField("key_event.key"))

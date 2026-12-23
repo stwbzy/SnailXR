@@ -68,7 +68,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         list(I::CODEC, 0, 4),
         flag(I::ABR, true),
         flag(I::AUTO_DRS, false),
-        list(I::RESAMPLE, 0, 4),
+        list(I::RESAMPLE, 1, 5),
         flag(I::AUDIO_ENABLED, true),
         number(I::AUDIO_VOLUME_PERCENT, 80, 0, 150, 5),
         flag(I::MIC_ENABLED, false),
@@ -96,6 +96,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         flag(I::CONTROLLER_SAFEGUARDS, true),
         number(I::SLEEP_SCALE_PERCENT, 0, 0, 100, 1),
         number(I::SLEEP_FPS_CAP, 0, 0, 144, 1),
+        number(I::FOVEATION_PERCENT, 0, 0, 80, 5),
     ]
 }
 
@@ -636,6 +637,35 @@ fn options_switches_and_presets_edit_the_pc() {
     assert!(touches(&menu.click(option_rect(row, 2, 3).center())).contains(&Touch::Refuse));
     menu.click(option_rect(row, 1, 3).center());
     assert_eq!(menu.model.remote.choice(SettingId::CLIP_CODEC), Some(1));
+}
+
+#[test]
+fn resampling_offers_only_what_changes_the_picture() {
+    let mut menu = Menu::new(session(1));
+    // A PC on one of the old filters shows as «Normal».
+    let chosen = |menu: &Menu| match menu.view(RowId::Resample).control {
+        Control::Options {
+            selected, allowed, ..
+        } => (selected, allowed & 0b11),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(chosen(&menu), (Some(0), 0b11));
+    menu.open(Section::Image, 2);
+    let hsaa = menu.option(RowId::Resample, 1, 2);
+    menu.click(hsaa);
+    assert_eq!(menu.model.remote.choice(SettingId::RESAMPLE), Some(4));
+    assert_eq!(chosen(&menu).0, Some(1));
+    menu.click(menu.option(RowId::Resample, 0, 2));
+    assert_eq!(menu.model.remote.choice(SettingId::RESAMPLE), Some(0));
+    // Without HSAA in the PC, it cannot be picked.
+    let snapshot = menu.model.remote.settings.snapshot.as_mut().unwrap();
+    let entry = snapshot
+        .settings
+        .iter_mut()
+        .find(|entry| entry.id == SettingId::RESAMPLE)
+        .unwrap();
+    entry.range = SettingRange::Enum { options: 4 };
+    assert_eq!(chosen(&menu).1, 0b01);
 }
 
 #[test]

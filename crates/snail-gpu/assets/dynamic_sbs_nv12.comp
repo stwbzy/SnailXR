@@ -33,12 +33,15 @@ layout(std140, set = 0, binding = 4) uniform CompositorUniforms {
     vec4 hmd_pos_ipd;    // [x, y, z, half_ipd]
     vec4 hmd_quat;       // [x, y, z, w] unit quaternion
     uvec4 mode_counts;   // [has_scene_eyes, skybox_count, overlay_count, skybox_linear_mask]
-    vec4 grid_params;    // [grid_alpha, 0, 0, 0]
+    vec4 grid_params;    // [grid_alpha, 1 if `shrunk` is ready, 0, 0]
     GpuOverlayQuad overlays[4];
 } ubo;
 
 // Slots 0..5: skybox faces / equirectangular; slots 6..9: active visible overlays[0..3].
 layout(set = 0, binding = 5) uniform sampler2D extra_textures[10];
+
+// Both eyes at a quarter each way (shrink_eyes.comp); valid if grid_params.y.
+layout(set = 0, binding = 6) uniform sampler2D shrunk;
 
 layout(push_constant) uniform Params {
     vec4 bounds_left;     // [uMin, vMin, uMax, vMax]
@@ -49,7 +52,7 @@ layout(push_constant) uniform Params {
     uvec2 left_tex_size;  // [width, height] of registered left VkImage
     uvec2 right_tex_size; // [width, height] of registered right VkImage
     uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1, 5=hsaa_confidence_CAS
-    float sharpness;      // 0.0 .. 1.0 CAS sharpening strength (unused by SGSR)
+    float sharpness;      // 0..1 CAS strength, up to 2 with the edge boost (unused by SGSR)
     uint chroma_mode;     // 0 = 2x2 mean of sRGB, 1 = linear-light mean + luma correction
     vec4 cursor_rect;     // desktop mode / overlay: cursor [uMin, vMin, uMax, vMax] in source UV
     uint cursor_enabled;  // 0 = disabled, 1..=10 = extra_textures[cursor_enabled - 1]
@@ -82,10 +85,6 @@ float lanczos2_weight(float x) {
     }
     float pix = PI * ax;
     return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
-}
-
-float luma_approx(vec3 c) {
-    return 0.5 * c.g + 0.25 * (c.r + c.b);
 }
 
 float bt709_y(vec3 srgb) {
@@ -129,13 +128,12 @@ vec3 sample_eye_bilinear(bool is_right, vec2 uv, vec2 uv_lo, vec2 uv_hi, uint ne
     return to_srgb(raw, need_oetf);
 }
 
-vec3 sample_eye_lanczos2(
+vec3 sample_eye_lanczos2_raw(
     bool is_right,
     vec2 uv,
     vec2 tex_dim,
     vec2 uv_lo,
-    vec2 uv_hi,
-    uint need_oetf
+    vec2 uv_hi
 ) {
     vec2 p = uv * tex_dim - vec2(0.5);
     vec2 f = fract(p);
@@ -172,95 +170,64 @@ vec3 sample_eye_lanczos2(
         }
         acc += row * wy[jy];
     }
-    return to_srgb(clamp(acc, 0.0, 1.0), need_oetf);
+    return clamp(acc, 0.0, 1.0);
 }
 
 #include "sgsr1_edge_direction.glsl"
+#include "cas.glsl"
 
+// `spacing` is the distance between CAS neighbours, in source texels.
 vec3 sample_eye_filtered(
     bool is_right,
     vec2 src_uv,
+    vec2 spacing,
     vec2 tex_dim,
     vec2 uv_lo,
     vec2 uv_hi,
-    uint need_oetf
+    uint need_oetf,
+    float sharpness
 ) {
-    if (pc.filter_mode == 5u) {
-        if (pc.sharpness <= 0.001) {
-            return sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
-        }
-        vec2 clamped = clamp(src_uv, uv_lo, uv_hi);
-        vec4 raw_c = is_right ? texture(tex_right, clamped) : texture(tex_left, clamped);
-        vec3 c = to_srgb(raw_c.rgb, need_oetf);
-        // HSAA stores accumulated weight in .a; ramp sharpening only once settled.
-        float sharp = clamp(pc.sharpness * smoothstep(1.5, 4.5, raw_c.a), 0.0, 1.0);
-        if (sharp <= 0.001) {
-            return c;
-        }
-        vec2 texel = vec2(1.0) / tex_dim;
-        vec3 n = sample_eye_bilinear(is_right, src_uv + vec2(0.0, -texel.y), uv_lo, uv_hi, need_oetf);
-        vec3 s = sample_eye_bilinear(is_right, src_uv + vec2(0.0,  texel.y), uv_lo, uv_hi, need_oetf);
-        vec3 w = sample_eye_bilinear(is_right, src_uv + vec2(-texel.x, 0.0), uv_lo, uv_hi, need_oetf);
-        vec3 e = sample_eye_bilinear(is_right, src_uv + vec2( texel.x, 0.0), uv_lo, uv_hi, need_oetf);
-
-        float lc = luma_approx(c);
-        float ln = luma_approx(n);
-        float ls = luma_approx(s);
-        float lw = luma_approx(w);
-        float le = luma_approx(e);
-
-        float min_l = min(lc, min(min(ln, ls), min(lw, le)));
-        float max_l = max(lc, max(max(ln, ls), max(lw, le)));
-        float dist = min(min_l, 1.0 - max_l);
-        float amp = sqrt(clamp(dist / max(max_l, 1.0e-5), 0.0, 1.0));
-        float peak = -1.0 / (8.0 - 3.0 * sharp);
-        float weight = amp * peak;
-
-        vec3 min_c = min(c, min(min(n, s), min(w, e)));
-        vec3 max_c = max(c, max(max(n, s), max(w, e)));
-        vec3 sharpened = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
-        return clamp(sharpened, min_c, max_c);
-    }
+    bool lanczos = (pc.filter_mode == 2u || pc.filter_mode == 3u)
+                && tex_dim.x >= 4.0 && tex_dim.y >= 4.0;
     if (pc.filter_mode == 4u && tex_dim.x >= 4.0 && tex_dim.y >= 4.0) {
         return sample_eye_sgsr(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
     }
-    if (pc.filter_mode == 0u || pc.filter_mode == 4u || pc.sharpness <= 0.001) {
-        if ((pc.filter_mode == 2u || pc.filter_mode == 3u) && tex_dim.x >= 4.0 && tex_dim.y >= 4.0) {
-            return sample_eye_lanczos2(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
-        }
-        return sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
+    vec4 raw;
+    if (lanczos) {
+        raw = vec4(sample_eye_lanczos2_raw(is_right, src_uv, tex_dim, uv_lo, uv_hi), 1.0);
+    } else {
+        vec2 clamped = clamp(src_uv, uv_lo, uv_hi);
+        raw = is_right ? texture(tex_right, clamped) : texture(tex_left, clamped);
     }
-
-    vec3 c = (pc.filter_mode >= 2u && tex_dim.x >= 4.0 && tex_dim.y >= 4.0)
-        ? sample_eye_lanczos2(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf)
-        : sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
-
-    vec2 texel = vec2(1.0) / tex_dim;
-    vec3 n = sample_eye_bilinear(is_right, src_uv + vec2(0.0, -texel.y), uv_lo, uv_hi, need_oetf);
-    vec3 s = sample_eye_bilinear(is_right, src_uv + vec2(0.0,  texel.y), uv_lo, uv_hi, need_oetf);
-    vec3 w = sample_eye_bilinear(is_right, src_uv + vec2(-texel.x, 0.0), uv_lo, uv_hi, need_oetf);
-    vec3 e = sample_eye_bilinear(is_right, src_uv + vec2( texel.x, 0.0), uv_lo, uv_hi, need_oetf);
-
-    float lc = luma_approx(c);
-    float ln = luma_approx(n);
-    float ls = luma_approx(s);
-    float lw = luma_approx(w);
-    float le = luma_approx(e);
-
-    float min_l = min(lc, min(min(ln, ls), min(lw, le)));
-    float max_l = max(lc, max(max(ln, ls), max(lw, le)));
-    float dist = min(min_l, 1.0 - max_l);
-    float amp = sqrt(clamp(dist / max(max_l, 1.0e-5), 0.0, 1.0));
-    float sharp = (pc.filter_mode >= 3u)
-        ? clamp(pc.sharpness * 1.15, 0.0, 1.0)
-        : clamp(pc.sharpness, 0.0, 1.0);
-    float peak = -1.0 / (8.0 - 3.0 * sharp);
-    float weight = amp * peak;
-
-    vec3 min_c = min(c, min(min(n, s), min(w, e)));
-    vec3 max_c = max(c, max(max(n, s), max(w, e)));
-    vec3 sharpened = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
-    return clamp(sharpened, min_c, max_c);
+    float sharp = (pc.filter_mode == 0u || pc.filter_mode == 4u) ? 0.0 : sharpness;
+    if (pc.filter_mode == 5u) {
+        // HSAA stores accumulated weight in .a; ramp sharpening only once settled.
+        sharp *= smoothstep(1.5, 4.5, raw.a);
+    }
+    if (sharp <= 0.001) {
+        return to_srgb(raw.rgb, need_oetf);
+    }
+    vec2 dx = vec2(spacing.x / tex_dim.x, 0.0);
+    vec2 dy = vec2(0.0, spacing.y / tex_dim.y);
+    vec3 c = cas_load(raw.rgb, need_oetf);
+    vec3 sharpened = cas_resolve(
+        c,
+        cas_tap(is_right, src_uv - dy, uv_lo, uv_hi, need_oetf),
+        cas_tap(is_right, src_uv + dy, uv_lo, uv_hi, need_oetf),
+        cas_tap(is_right, src_uv - dx, uv_lo, uv_hi, need_oetf),
+        cas_tap(is_right, src_uv + dx, uv_lo, uv_hi, need_oetf),
+        sharp);
+    vec3 srgb = cas_store(sharpened, need_oetf);
+    if (sharp > 1.0) {
+        vec2 d = 1.5 * (dx + dy);
+        vec2 u = vec2(d.x, -d.y);
+        vec3 ring = cas_tap(is_right, src_uv - d, uv_lo, uv_hi, need_oetf)
+                  + cas_tap(is_right, src_uv + d, uv_lo, uv_hi, need_oetf)
+                  + cas_tap(is_right, src_uv - u, uv_lo, uv_hi, need_oetf)
+                  + cas_tap(is_right, src_uv + u, uv_lo, uv_hi, need_oetf);
+        srgb = clamp(srgb + edge_boost(c, 0.25 * ring, sharp), 0.0, 1.0);
+    }
+    return srgb;
 }
 
 // Foveated encoding, curve v1 (the Rust reference is snail-core/foveation.rs):
@@ -280,19 +247,97 @@ float unwarp_axis(float e, float center, float ratio, out float footprint) {
     return e < center ? center - u * side : center + u * side;
 }
 
-// Scene sample for an encoded pixel covering `texels` source texels. Where the
-// warp shrinks the image the sharp filters would alias, so average a 2x2 box.
-vec3 sample_scene(bool is_right, vec2 src_uv, vec2 texels, vec2 tex_dim,
-                  vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
-    if (max(texels.x, texels.y) <= 1.5) {
-        return sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+// Blur added away from the centre, as a width in 1/1400 of the eye. The curve
+// alone keeps too much detail halfway out for the encoder to save anything, or
+// for anyone to tell. Zero inside the sharp area, which shrinks as the edge
+// ratio drops; round, like the lens.
+float peripheral_blur(vec2 local_uv, vec2 center, float ratio) {
+    vec2 side = mix(1.0 - center, center, lessThan(local_uv, center));
+    // Eased, so that the middle of the slider already shows.
+    float strength = pow(clamp((1.0 - ratio) / 0.75, 0.0, 1.0), 0.6);
+    float sharp_until = mix(0.6, 0.15, strength);
+    float out_there = clamp((length((local_uv - center) / side) - sharp_until)
+                            / mix(0.55, 0.45, strength), 0.0, 1.0);
+    return exp2(4.1 * strength * out_there) - 1.0;
+}
+
+// Mean of the source under an encoded pixel that covers `texels` source texels.
+// A bilinear read spans two of them, so it takes one read per two texels.
+vec3 sample_box(bool is_right, vec2 src_uv, vec2 texels, vec2 tex_dim,
+                vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
+    ivec2 reads = ivec2(clamp(ceil(texels * 0.5 + 0.25), vec2(1.0), vec2(4.0)));
+    vec2 stride = texels / (vec2(reads) * tex_dim);
+    vec2 first = src_uv - 0.5 * vec2(reads - 1) * stride;
+    vec3 sum = vec3(0.0);
+    for (int y = 0; y < reads.y; ++y) {
+        for (int x = 0; x < reads.x; ++x) {
+            sum += cas_tap(is_right, first + vec2(x, y) * stride, uv_lo, uv_hi, need_oetf);
+        }
     }
-    vec2 o = 0.25 * texels / tex_dim;
-    return 0.25 * (
-        sample_eye_bilinear(is_right, src_uv + vec2(-o.x, -o.y), uv_lo, uv_hi, need_oetf)
-        + sample_eye_bilinear(is_right, src_uv + vec2(o.x, -o.y), uv_lo, uv_hi, need_oetf)
-        + sample_eye_bilinear(is_right, src_uv + vec2(-o.x, o.y), uv_lo, uv_hi, need_oetf)
-        + sample_eye_bilinear(is_right, src_uv + vec2(o.x, o.y), uv_lo, uv_hi, need_oetf));
+    return sum / float(reads.x * reads.y);
+}
+
+// Smooth blur as wide as a box of `texels`, always in 16 reads: binomial
+// weights with the variance of that box. The wide ones, most of a strongly
+// foveated frame, read the shrunk eyes, whose own pixels already blur a bit.
+vec3 sample_blurred(bool is_right, vec2 src_uv, vec2 local_uv, vec2 texels, vec2 eye_texels,
+                    vec2 tex_dim, vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
+    vec2 variance = texels * texels / 12.0;
+    bool coarse = ubo.grid_params.y > 0.5 && min(variance.x, variance.y) > 4.0;
+    vec2 stride = sqrt((variance - (coarse ? 4.0 : 0.0)) / 0.75);
+    vec2 edge = 0.5 / vec2(textureSize(shrunk, 0));
+    vec2 eye_lo = vec2(is_right ? 0.5 : 0.0, 0.0) + edge;
+    vec2 eye_hi = vec2(is_right ? 1.0 : 0.5, 1.0) - edge;
+    const float weight[4] = float[4](0.125, 0.375, 0.375, 0.125);
+    vec3 sum = vec3(0.0);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            vec2 off = (vec2(x, y) - 1.5) * stride;
+            vec3 c;
+            if (coarse) {
+                vec2 uv = local_uv + off / eye_texels;
+                uv.x = 0.5 * (uv.x + (is_right ? 1.0 : 0.0));
+                c = texture(shrunk, clamp(uv, eye_lo, eye_hi)).rgb;
+            } else {
+                c = cas_tap(is_right, src_uv + off / tex_dim, uv_lo, uv_hi, need_oetf);
+            }
+            sum += weight[x] * weight[y] * c;
+        }
+    }
+    return sum;
+}
+
+// Scene sample for an encoded pixel covering `texels` source texels. Where the
+// foveation warp shrinks the image the sharp filters would alias, so average
+// the source and sharpen the averages.
+vec3 sample_scene(bool is_right, vec2 src_uv, vec2 local_uv, bool warped, vec2 texels, float blur,
+                  vec2 eye_texels, vec2 tex_dim, vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
+    vec2 spacing = max(texels, vec2(1.0));
+    float dense = max(spacing.x, spacing.y);
+    if (blur > dense) {
+        return cas_store(sample_blurred(is_right, src_uv, local_uv, max(texels, vec2(blur)),
+                                        eye_texels, tex_dim, uv_lo, uv_hi, need_oetf), need_oetf);
+    }
+    // Sharpening dies out before the blur takes over, so no line shows.
+    float sharpness = pc.sharpness * (1.0 - smoothstep(0.0, 1.0, blur / dense));
+    if (!warped || dense <= 1.5) {
+        return sample_eye_filtered(is_right, src_uv, spacing, tex_dim, uv_lo, uv_hi, need_oetf,
+                                   sharpness);
+    }
+    vec3 c = sample_box(is_right, src_uv, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+    if (pc.filter_mode == 0u || pc.filter_mode == 4u || sharpness <= 0.001) {
+        return cas_store(c, need_oetf);
+    }
+    vec2 dx = vec2(spacing.x / tex_dim.x, 0.0);
+    vec2 dy = vec2(0.0, spacing.y / tex_dim.y);
+    vec3 sharpened = cas_resolve(
+        c,
+        sample_box(is_right, src_uv - dy, texels, tex_dim, uv_lo, uv_hi, need_oetf),
+        sample_box(is_right, src_uv + dy, texels, tex_dim, uv_lo, uv_hi, need_oetf),
+        sample_box(is_right, src_uv - dx, texels, tex_dim, uv_lo, uv_hi, need_oetf),
+        sample_box(is_right, src_uv + dx, texels, tex_dim, uv_lo, uv_hi, need_oetf),
+        sharpness);
+    return cas_store(sharpened, need_oetf);
 }
 
 vec3 rotate_quat(vec4 q, vec3 v) {
@@ -449,7 +494,8 @@ void main() {
     bool warped = any(lessThan(pc.fov_ratio, vec2(1.0)));
     vec2 fov_center = is_right ? pc.fov_center_r : pc.fov_center_l;
     // Source texels under one pixel of an unwarped image.
-    vec2 base_texels = abs(bounds.zw - bounds.xy) * tex_dim / eye_dim;
+    vec2 eye_texels = max(abs(bounds.zw - bounds.xy) * tex_dim, vec2(1.0));
+    vec2 base_texels = eye_texels / eye_dim;
 
     vec4 fov = is_right ? ubo.right_fov : ubo.left_fov;
     vec3 eye_local_offset = vec3(is_right ? ubo.hmd_pos_ipd.w : -ubo.hmd_pos_ipd.w, 0.0, 0.0);
@@ -465,18 +511,21 @@ void main() {
             uvec2 out_xy = uvec2(chroma.x * 2u + dx, chroma.y * 2u + dy);
             vec2 local_uv = (vec2(float(eye_x_base + dx) + 0.5, float(out_xy.y) + 0.5)) / eye_dim;
 
-            vec2 texels = vec2(0.0);
+            vec2 texels = base_texels;
+            float blur = 0.0;
             if (warped) {
                 vec2 footprint;
                 local_uv.x = unwarp_axis(local_uv.x, fov_center.x, pc.fov_ratio.x, footprint.x);
                 local_uv.y = unwarp_axis(local_uv.y, fov_center.y, pc.fov_ratio.y, footprint.y);
                 texels = base_texels * footprint;
+                blur = peripheral_blur(local_uv, fov_center, pc.fov_ratio.x) * eye_texels.x / 1400.0;
             }
 
             vec3 srgb;
             if (fast_scene_only) {
                 vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
-                srgb = sample_scene(is_right, src_uv, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+                srgb = sample_scene(is_right, src_uv, local_uv, warped, texels, blur, eye_texels, tex_dim,
+                                    uv_lo, uv_hi, need_oetf);
                 if (pc.cursor_enabled != 0u) {
                     srgb = composite_cursor(srgb, src_uv);
                 }
@@ -487,7 +536,8 @@ void main() {
 
                 if (ubo.mode_counts.x != 0u) {
                     vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
-                    srgb = sample_scene(is_right, src_uv, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+                    srgb = sample_scene(is_right, src_uv, local_uv, warped, texels, blur, eye_texels, tex_dim,
+                                    uv_lo, uv_hi, need_oetf);
                 } else {
                     srgb = sample_skybox(ray_dir, is_right);
                     srgb = mix(srgb, clamp(ubo.bg_fade.rgb, 0.0, 1.0), clamp(ubo.bg_fade.a, 0.0, 1.0));

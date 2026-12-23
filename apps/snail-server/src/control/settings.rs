@@ -4,7 +4,7 @@
 //! the wire in v0.7 (`SettingsSnapshot` / `SettingsUpdate`), so a key that is
 //! retired keeps its number reserved.
 
-use snail_core::FoveationPreset;
+use snail_core::{FOVEATION_PERCENT_DEFAULT, FOVEATION_PERCENT_MAX};
 use snail_gpu::ResampleQuality;
 
 use crate::ssw_send::{
@@ -104,9 +104,6 @@ pub enum SettingKey {
     /// Forward optical hand tracking (XR_EXT_hand_tracking) into SteamVR, on
     /// by default.
     HandTracking = 43,
-    /// Foveated encoding preset (NQ-4). Listed only to
-    /// `FOVEATED_ENCODING_V1` sessions.
-    FoveatedEncoding = 44,
     /// Ask the headset for Meta's high-fidelity body tracking. Listed only to
     /// `META_BODY_V1` sessions; the headset reads it, nothing to apply here.
     BodyMetaFidelity = 45,
@@ -116,6 +113,9 @@ pub enum SettingKey {
     /// When the legs of the Meta body are locked. Listed only to
     /// `META_BODY_V1` sessions.
     BodyMetaLegLock = 47,
+    /// Foveated encoding in percent (NQ-4); 0 is off. Listed only to
+    /// `FOVEATED_ENCODING_V1` sessions.
+    FoveationPercent = 48,
 }
 
 impl SettingKey {
@@ -161,10 +161,10 @@ impl SettingKey {
         Self::SleepScalePercent,
         Self::SleepFpsCap,
         Self::HandTracking,
-        Self::FoveatedEncoding,
         Self::BodyMetaFidelity,
         Self::BodyMetaSupervisor,
         Self::BodyMetaLegLock,
+        Self::FoveationPercent,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -227,7 +227,7 @@ impl SettingKey {
             Self::SleepScalePercent => "sleep_scale",
             Self::SleepFpsCap => "sleep_fps_cap",
             Self::HandTracking => "hand_tracking",
-            Self::FoveatedEncoding => "foveated_encoding",
+            Self::FoveationPercent => "foveated_encoding",
             Self::BodyMetaFidelity => "body_meta_fidelity",
             Self::BodyMetaSupervisor => "body_meta_supervisor",
             Self::BodyMetaLegLock => "body_meta_leg_lock",
@@ -285,7 +285,7 @@ impl SettingKey {
             | Self::EyeHeight
             | Self::RefreshHz
             | Self::Codec
-            | Self::FoveatedEncoding => ApplyClass::RestartsStream,
+            | Self::FoveationPercent => ApplyClass::RestartsStream,
         }
     }
 }
@@ -534,8 +534,26 @@ pub const SPECTATOR_VIEW_OPTIONS: &[&str] = &["16:9", "eye"];
 /// Setting 36 choices, in wire order.
 pub const CLIP_CODEC_OPTIONS: &[&str] = &["h264", "hevc", "av1"];
 
-/// Resampling choices, in wire order.
-pub const FOVEATION_OPTIONS: &[&str] = &["off", "subtle", "balanced", "aggressive"];
+/// Percent of the foveation presets that `server.conf` had up to v0.2.0, with
+/// about the same density at the edges.
+const FOVEATION_PRESETS: [(&str, u8); 4] = [
+    ("off", 0),
+    ("subtle", 30),
+    ("balanced", 50),
+    ("aggressive", 60),
+];
+
+/// Parses `foveated_encoding`: a percent or the name of an old preset.
+pub fn parse_foveation(text: &str) -> Option<u32> {
+    let preset = FOVEATION_PRESETS.iter().find(|(name, _)| *name == text);
+    match preset {
+        Some((_, percent)) => Some(u32::from(*percent)),
+        None => text.strip_suffix('%').unwrap_or(text).trim().parse().ok(),
+    }
+}
+
+/// Resampling choices, in wire order. Only Lanczos and HSAA are offered now
+/// ([`offered_resample`]).
 pub const RESAMPLE_OPTIONS: &[&str] = &["lanczos", "bilinear-cas", "bilinear", "sgsr", "hsaa"];
 
 /// Parses a `--resample` / `resample` / `server.conf` filter name.
@@ -568,6 +586,15 @@ const fn resample_from_index(index: u8) -> Option<ResampleQuality> {
         3 => Some(ResampleQuality::Sgsr),
         4 => Some(ResampleQuality::Hsaa),
         _ => None,
+    }
+}
+
+/// The filter that stands for `quality`. Only Lanczos and HSAA are left to
+/// choose; the others looked the same as Lanczos in the headset.
+pub const fn offered_resample(quality: ResampleQuality) -> ResampleQuality {
+    match quality {
+        ResampleQuality::Hsaa => ResampleQuality::Hsaa,
+        _ => ResampleQuality::Lanczos2Cas,
     }
 }
 
@@ -682,7 +709,8 @@ pub struct ServerSettings {
     pub sleep_fps_cap: u16,
     /// Forward optical hand tracking into SteamVR (setting 43), on by default.
     pub hand_tracking: bool,
-    pub foveated_encoding: FoveationPreset,
+    /// Foveated encoding in percent; 0 is off.
+    pub foveation_percent: u8,
 }
 
 impl Default for ServerSettings {
@@ -727,7 +755,7 @@ impl Default for ServerSettings {
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
             hand_tracking: true,
-            foveated_encoding: FoveationPreset::Balanced,
+            foveation_percent: FOVEATION_PERCENT_DEFAULT,
         }
     }
 }
@@ -911,7 +939,7 @@ impl ServerSettings {
             SettingKey::SleepScalePercent => SettingValue::U32(u32::from(self.sleep_scale_percent)),
             SettingKey::SleepFpsCap => SettingValue::U32(u32::from(self.sleep_fps_cap)),
             SettingKey::HandTracking => SettingValue::Bool(self.hand_tracking),
-            SettingKey::FoveatedEncoding => SettingValue::Choice(self.foveated_encoding.index()),
+            SettingKey::FoveationPercent => SettingValue::U32(u32::from(self.foveation_percent)),
             SettingKey::BodyMetaFidelity => SettingValue::Bool(self.body_meta_fidelity),
             SettingKey::BodyMetaSupervisor => SettingValue::Choice(self.body_meta_supervisor),
             SettingKey::BodyMetaLegLock => SettingValue::Choice(self.body_meta_leg_lock),
@@ -957,9 +985,7 @@ impl ServerSettings {
             SettingKey::BodyMetaLegLock => SettingRange::Choice {
                 options: BODY_META_LEG_LOCK_OPTIONS,
             },
-            SettingKey::FoveatedEncoding => SettingRange::Choice {
-                options: FOVEATION_OPTIONS,
-            },
+            SettingKey::FoveationPercent => u32_range(0, u32::from(FOVEATION_PERCENT_MAX), 5),
             SettingKey::BodySource => SettingRange::Choice {
                 options: BODY_SOURCE_OPTIONS,
             },
@@ -1080,7 +1106,7 @@ impl ServerSettings {
             }
             (SettingKey::Resample, SettingValue::Choice(index)) => {
                 if let Some(quality) = resample_from_index(index) {
-                    self.resample = quality;
+                    self.resample = offered_resample(quality);
                 }
             }
             (SettingKey::SswMode, SettingValue::Choice(index)) => {
@@ -1212,10 +1238,8 @@ impl ServerSettings {
             (SettingKey::HandTracking, SettingValue::Bool(value)) => {
                 self.hand_tracking = value;
             }
-            (SettingKey::FoveatedEncoding, SettingValue::Choice(index)) => {
-                if let Some(preset) = FoveationPreset::from_index(index) {
-                    self.foveated_encoding = preset;
-                }
+            (SettingKey::FoveationPercent, SettingValue::U32(value)) => {
+                self.foveation_percent = u8::try_from(value).unwrap_or(FOVEATION_PERCENT_MAX);
             }
             _ => {}
         }
@@ -1314,7 +1338,10 @@ impl ServerSettings {
                 fps => format!("{fps} fps"),
             },
             SettingKey::HandTracking => on_off(self.hand_tracking).to_owned(),
-            SettingKey::FoveatedEncoding => self.foveated_encoding.name().to_owned(),
+            SettingKey::FoveationPercent => match self.foveation_percent {
+                0 => "off".to_owned(),
+                percent => format!("{percent} %"),
+            },
             SettingKey::BodyMetaFidelity => on_off(self.body_meta_fidelity).to_owned(),
             SettingKey::BodyMetaLegLock => BODY_META_LEG_LOCK_OPTIONS
                 .get(usize::from(self.body_meta_leg_lock))
@@ -1383,7 +1410,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=47).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=48).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1401,18 +1428,15 @@ mod tests {
         assert_eq!(SettingKey::from_id(41), Some(SettingKey::SleepScalePercent));
         assert_eq!(SettingKey::from_id(42), Some(SettingKey::SleepFpsCap));
         assert_eq!(SettingKey::from_id(43), Some(SettingKey::HandTracking));
-        assert_eq!(SettingKey::from_id(44), Some(SettingKey::FoveatedEncoding));
-        assert!(FOVEATION_OPTIONS
-            .iter()
-            .zip(FoveationPreset::ALL)
-            .all(|(option, preset)| *option == preset.name()));
+        assert_eq!(SettingKey::from_id(44), None, "retired");
         assert_eq!(SettingKey::from_id(45), Some(SettingKey::BodyMetaFidelity));
         assert_eq!(
             SettingKey::from_id(46),
             Some(SettingKey::BodyMetaSupervisor)
         );
         assert_eq!(SettingKey::from_id(47), Some(SettingKey::BodyMetaLegLock));
-        assert_eq!(SettingKey::from_id(48), None);
+        assert_eq!(SettingKey::from_id(48), Some(SettingKey::FoveationPercent));
+        assert_eq!(SettingKey::from_id(49), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -1574,7 +1598,12 @@ mod tests {
             SettingValue::U32(120),
         ));
         assert_eq!(settings.codec, CodecPreference::Hevc);
-        assert_eq!(settings.resample, ResampleQuality::Bilinear);
+        assert_eq!(settings.resample, ResampleQuality::Lanczos2Cas, "retired");
+        settings.store(SettingChange::new(
+            SettingKey::Resample,
+            SettingValue::Choice(4),
+        ));
+        assert_eq!(settings.resample, ResampleQuality::Hsaa);
         assert_eq!(settings.drs_max_mille(), 1_200);
     }
 

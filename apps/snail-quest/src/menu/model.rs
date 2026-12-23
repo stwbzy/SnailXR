@@ -84,9 +84,15 @@ pub(crate) struct Preset {
     pub eye_width: u32,
     pub eye_height: u32,
     pub bitrate_kbps: u32,
-    /// Server `RESAMPLE` option: 0 Lanczos, 1 bilinear + CAS, 2 bilinear, 3 SGSR,
-    /// 4 HSAA.
-    pub resample: u8,
+}
+
+/// Values of the `RESAMPLE` setting the menus offer: Lanczos and HSAA. A PC
+/// before v0.2.1 has others in between, which looked the same as Lanczos.
+pub(crate) const RESAMPLE_VALUES: [u8; 2] = [0, 4];
+
+/// Position in [`RESAMPLE_VALUES`] that stands for `value`.
+pub(crate) fn resample_choice(value: u8) -> usize {
+    usize::from(value == RESAMPLE_VALUES[1])
 }
 
 /// Low → Ultra. "High" is what `snail-server serve` starts with.
@@ -96,33 +102,29 @@ pub(crate) const PRESETS: [Preset; 4] = [
         eye_width: 1_280,
         eye_height: 1_440,
         bitrate_kbps: 30_000,
-        resample: 1,
     },
     Preset {
         name: TextId::PresetMedium,
         eye_width: 1_440,
         eye_height: 1_616,
         bitrate_kbps: 50_000,
-        resample: 0,
     },
     Preset {
         name: TextId::PresetHigh,
         eye_width: 1_600,
         eye_height: 1_792,
         bitrate_kbps: 70_000,
-        resample: 0,
     },
     Preset {
         name: TextId::PresetUltra,
         eye_width: 1_824,
         eye_height: 2_048,
         bitrate_kbps: 90_000,
-        resample: 0,
     },
 ];
 
 impl Preset {
-    fn entries(self) -> [SettingEntry; 4] {
+    fn entries(self) -> [SettingEntry; 3] {
         let entry = |id, value| SettingEntry { id, value };
         [
             entry(SettingId::EYE_WIDTH, SettingValue::U32(self.eye_width)),
@@ -131,7 +133,6 @@ impl Preset {
                 SettingId::BITRATE_KBPS,
                 SettingValue::U32(self.bitrate_kbps),
             ),
-            entry(SettingId::RESAMPLE, SettingValue::Enum(self.resample)),
         ]
     }
 }
@@ -943,7 +944,7 @@ mod tests {
         assert!(remote.apply_preset(0));
         assert_eq!(remote.preset(), Some(0));
         let edits = remote.take_edits();
-        assert_eq!(edits.len(), 4);
+        assert_eq!(edits.len(), 3);
         // Ultra asks 1824 px but this PC stops at 1800 → custom, clamped.
         remote.apply_preset(3);
         assert_eq!(remote.u32(SettingId::EYE_WIDTH), Some(1_792));

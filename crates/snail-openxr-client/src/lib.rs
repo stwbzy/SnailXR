@@ -36,13 +36,13 @@ pub use desktop::{
 };
 pub use overlay::{
     copy_overlay_pixels, goo_quad_is_submittable, quad_color_scale, quad_is_submittable,
-    quad_should_submit, CompositorFilter, CompositorPrefs, ContentBrightness, DisplayRefresh,
-    GlassBlurQuad, GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient,
-    OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad,
-    PanelColorSpace, PassthroughRequest, PassthroughWindow, PcContent, RigidPose, RoomTones,
-    SceneryLayer, SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS,
-    MAX_GOO_LAYERS, MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES,
-    MIN_OPAQUE_FALLBACK_OPACITY, SKY_FACE_RANGE,
+    quad_should_submit, CompositorPrefs, ContentBrightness, DisplayRefresh, GlassBlurQuad,
+    GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient, OverlayFrameInput,
+    OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad, PanelColorSpace,
+    PassthroughRequest, PassthroughWindow, PcContent, RigidPose, RoomTones, SceneryLayer,
+    SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS, MAX_GOO_LAYERS,
+    MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY,
+    SKY_FACE_RANGE,
 };
 pub use projection::DecodedStereoProjection;
 #[cfg(any(target_os = "android", test))]

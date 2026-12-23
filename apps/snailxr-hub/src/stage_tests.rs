@@ -311,8 +311,12 @@ fn every_option_asks_the_server_for_its_value() {
     assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
     assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
     assert_eq!(
-        desk.click_at("foveated_encoding", 0.625),
-        set("foveated_encoding", "balanced")
+        desk.click_at("foveated_encoding", 0.5),
+        set("foveated_encoding", "40")
+    );
+    assert_eq!(
+        desk.click_at("foveated_encoding", 0.99),
+        set("foveated_encoding", "80")
     );
     for page in [Page::Video, Page::Home] {
         desk.go(page);

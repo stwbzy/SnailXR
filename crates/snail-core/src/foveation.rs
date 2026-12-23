@@ -27,54 +27,23 @@ pub const FOVEATION_CENTER_RANGE: core::ops::RangeInclusive<f32> = 0.2..=0.8;
 /// Range accepted for an edge ratio.
 pub const FOVEATION_RATIO_RANGE: core::ops::RangeInclusive<f32> = 0.25..=1.0;
 
-/// Product preset. `Off` is the identity.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum FoveationPreset {
-    /// No warp.
-    #[default]
-    Off,
-    /// Pancake lenses with a wide clear area (Quest 3).
-    Subtle,
-    /// General compromise.
-    Balanced,
-    /// Fresnel lenses (Quest 3S, Quest 2).
-    Aggressive,
+/// Highest foveation of the settings, in percent. At this one the edges reach
+/// the lowest ratio of [`FOVEATION_RATIO_RANGE`].
+pub const FOVEATION_PERCENT_MAX: u8 = 80;
+
+/// Foveation of a new installation, in percent.
+pub const FOVEATION_PERCENT_DEFAULT: u8 = 50;
+
+/// Encoded density at the edges relative to the linear image for a foveation
+/// of `percent`: 1 at 0 %, 0.25 at [`FOVEATION_PERCENT_MAX`].
+pub fn foveation_edge_ratio(percent: u8) -> f32 {
+    let (low, high) = (*FOVEATION_RATIO_RANGE.start(), *FOVEATION_RATIO_RANGE.end());
+    let percent = percent.min(FOVEATION_PERCENT_MAX);
+    high - (high - low) * f32::from(percent) / f32::from(FOVEATION_PERCENT_MAX)
 }
 
-impl FoveationPreset {
-    /// All presets, in setting-index order.
-    pub const ALL: [Self; 4] = [Self::Off, Self::Subtle, Self::Balanced, Self::Aggressive];
-
-    /// Encoded density at the edges relative to the linear image.
-    pub const fn edge_ratio(self) -> f32 {
-        match self {
-            Self::Off => 1.0,
-            Self::Subtle => 0.70,
-            Self::Balanced => 0.55,
-            Self::Aggressive => 0.42,
-        }
-    }
-
-    /// Name used by the server settings.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Subtle => "subtle",
-            Self::Balanced => "balanced",
-            Self::Aggressive => "aggressive",
-        }
-    }
-
-    /// Position in [`Self::ALL`].
-    pub const fn index(self) -> u8 {
-        self as u8
-    }
-
-    /// Inverse of [`Self::index`].
-    pub fn from_index(index: u8) -> Option<Self> {
-        Self::ALL.get(usize::from(index)).copied()
-    }
-}
+/// Encoded pixels per linear one that the optical centre always keeps.
+const CENTRE_DENSITY: f32 = 1.25;
 
 /// Curve parameters of one stream. Both eyes share the ratios; each has its
 /// own centre.
@@ -93,12 +62,12 @@ pub struct FoveationParams {
 impl Eq for FoveationParams {}
 
 impl FoveationParams {
-    /// Parameters of `preset` for these optics; `None` for `Off`.
-    pub fn from_optics(preset: FoveationPreset, optics: &HeadsetOptics) -> Option<Self> {
-        if preset == FoveationPreset::Off {
+    /// Parameters of a foveation of `percent` for these optics; `None` for 0.
+    pub fn from_optics(percent: u8, optics: &HeadsetOptics) -> Option<Self> {
+        if percent == 0 {
             return None;
         }
-        let ratio = preset.edge_ratio();
+        let ratio = foveation_edge_ratio(percent);
         Some(Self {
             center_left: optical_center(optics.left_fov_tan()),
             center_right: optical_center(optics.right_fov_tan()),
@@ -146,17 +115,21 @@ impl FoveationParams {
     }
 }
 
-/// Encoded eye of the small canvas (plan VQ-3): four fifths of the linear eye
-/// each way, 64 % of its pixels. The centre of a foveated picture still holds
-/// `0.8 * (2 - ratio)` times the pixels of the linear one: 1.16 with
-/// [`FoveationPreset::Balanced`]. Multiples of 16, which every codec takes
-/// without padding.
-pub fn small_canvas(eye: (u32, u32)) -> (u32, u32) {
-    let shrink = |size: u32| {
-        let blocks = (u64::from(size) + 10) / 20;
-        u32::try_from(blocks.max(1) * 16).map_or(size, |small| small.min(size))
+/// Encoded eye of a foveated picture whose linear eye is `eye`: small enough for
+/// the centre to keep [`CENTRE_DENSITY`] times the pixels of the linear one,
+/// instead of up to 1.75, which no game draws. At 80 % that is half of the
+/// pixels to encode, send and decode. Multiples of 16, which
+/// every codec takes without padding.
+pub fn foveated_canvas(eye: (u32, u32), edge_ratio: [f32; 2]) -> (u32, u32) {
+    let shrink = |size: u32, ratio: f32| {
+        let scale = CENTRE_DENSITY / (2.0 - ratio);
+        if scale >= 1.0 {
+            return size;
+        }
+        let blocks = (size as f32 * scale / 16.0).round() as u32;
+        (blocks.max(1) * 16).min(size)
     };
-    (shrink(eye.0), shrink(eye.1))
+    (shrink(eye.0, edge_ratio[0]), shrink(eye.1, edge_ratio[1]))
 }
 
 /// Where the eye looks straight ahead, in eye UV (`y` down), from
@@ -213,6 +186,7 @@ mod tests {
 
     const CENTERS: [f32; 4] = [0.2, 0.465, 0.535, 0.8];
     const STEPS: u32 = 4_000;
+    const PERCENTS: [u8; 5] = [0, 5, 30, 50, FOVEATION_PERCENT_MAX];
 
     fn points() -> impl Iterator<Item = f32> {
         (0..=STEPS).map(|i| i as f32 / STEPS as f32)
@@ -220,14 +194,14 @@ mod tests {
 
     #[test]
     fn unwarp_inverts_warp_everywhere() {
-        for preset in FoveationPreset::ALL {
-            let r = preset.edge_ratio();
+        for percent in PERCENTS {
+            let r = foveation_edge_ratio(percent);
             for c in CENTERS {
                 for p in points() {
                     let back = unwarp_axis(warp_axis(p, c, r), c, r);
-                    assert!((back - p).abs() < 1e-5, "{preset:?} c={c} p={p}: {back}");
+                    assert!((back - p).abs() < 1e-5, "{percent} % c={c} p={p}: {back}");
                     let forth = warp_axis(unwarp_axis(p, c, r), c, r);
-                    assert!((forth - p).abs() < 1e-5, "{preset:?} c={c} e={p}: {forth}");
+                    assert!((forth - p).abs() < 1e-5, "{percent} % c={c} e={p}: {forth}");
                 }
             }
         }
@@ -235,8 +209,8 @@ mod tests {
 
     #[test]
     fn warp_is_monotonic_and_keeps_edges_and_centre() {
-        for preset in FoveationPreset::ALL {
-            let r = preset.edge_ratio();
+        for percent in PERCENTS {
+            let r = foveation_edge_ratio(percent);
             for c in CENTERS {
                 assert!(warp_axis(0.0, c, r).abs() < 1e-6);
                 assert!((warp_axis(1.0, c, r) - 1.0).abs() < 1e-6);
@@ -244,7 +218,7 @@ mod tests {
                 let mut last = -1.0;
                 for p in points() {
                     let e = warp_axis(p, c, r);
-                    assert!(e > last, "{preset:?} c={c} p={p}");
+                    assert!(e > last, "{percent} % c={c} p={p}");
                     last = e;
                 }
             }
@@ -254,15 +228,15 @@ mod tests {
     #[test]
     fn slope_is_continuous_at_the_centre_and_equals_the_ratio_at_the_edges() {
         let h = 1.0 / 512.0;
-        for preset in FoveationPreset::ALL {
-            let r = preset.edge_ratio();
+        for percent in PERCENTS {
+            let r = foveation_edge_ratio(percent);
             for c in CENTERS {
                 let slope = |a: f32, b: f32| (warp_axis(b, c, r) - warp_axis(a, c, r)) / (b - a);
                 let (below, above) = (slope(c - h, c), slope(c, c + h));
-                assert!((below - (2.0 - r)).abs() < 0.02, "{preset:?} {below}");
-                assert!((above - (2.0 - r)).abs() < 0.02, "{preset:?} {above}");
-                assert!((slope(0.0, h) - r).abs() < 0.02, "{preset:?}");
-                assert!((slope(1.0 - h, 1.0) - r).abs() < 0.02, "{preset:?}");
+                assert!((below - (2.0 - r)).abs() < 0.02, "{percent} % {below}");
+                assert!((above - (2.0 - r)).abs() < 0.02, "{percent} % {above}");
+                assert!((slope(0.0, h) - r).abs() < 0.02, "{percent} %");
+                assert!((slope(1.0 - h, 1.0) - r).abs() < 0.02, "{percent} %");
             }
         }
     }
@@ -274,50 +248,58 @@ mod tests {
             assert_eq!(unwarp_axis(p, 0.535, 1.0), p);
         }
         assert_eq!(
-            FoveationParams::from_optics(FoveationPreset::Off, &HeadsetOptics::default()),
+            FoveationParams::from_optics(0, &HeadsetOptics::default()),
             None
         );
     }
 
     #[test]
     fn centres_follow_the_asymmetry_of_each_eye() {
-        let params =
-            FoveationParams::from_optics(FoveationPreset::Balanced, &HeadsetOptics::default())
-                .unwrap();
+        let params = FoveationParams::from_optics(50, &HeadsetOptics::default()).unwrap();
         assert!(params.is_valid());
         // Quest 3S: more field to the temple, so each centre leans to the nose.
         assert!((params.center_left[0] - 0.535).abs() < 0.005, "{params:?}");
         assert!((params.center_right[0] - 0.465).abs() < 0.005, "{params:?}");
         assert!((params.center_left[1] - 0.482).abs() < 0.005, "{params:?}");
-        assert_eq!(params.edge_ratio, [0.55, 0.55]);
+        assert_eq!(params.edge_ratio, [0.53125, 0.53125]);
     }
 
     #[test]
-    fn the_small_canvas_has_fewer_pixels_and_a_denser_centre() {
-        let eye = (1_600, 1_792);
-        let small = small_canvas(eye);
-        assert_eq!(small, (1_280, 1_440));
-        let params =
-            FoveationParams::from_optics(FoveationPreset::Balanced, &HeadsetOptics::default())
-                .unwrap();
-        // Encoded pixels per linear pixel at the optical centre.
-        let (c, h) = (params.center_left[0], 1.0 / 1_024.0);
-        let slope = (params.warp(false, [c + h, 0.5])[0] - c) / h;
-        let density = slope * small.0 as f32 / eye.0 as f32;
-        assert!((density - 1.16).abs() < 0.01, "{density}");
+    fn the_canvas_shrinks_with_the_slider_but_never_the_centre() {
+        let eye = (1_280, 1_440);
+        let canvas = |percent| foveated_canvas(eye, [foveation_edge_ratio(percent); 2]);
+        assert_eq!(canvas(0), eye);
+        assert_eq!(canvas(25), eye);
+        assert_eq!(canvas(FOVEATION_PERCENT_MAX), (912, 1_024));
+        let mut last = eye;
+        for percent in 0..=FOVEATION_PERCENT_MAX {
+            let (width, height) = canvas(percent);
+            assert!(width <= last.0 && height <= last.1, "{percent} %");
+            last = (width, height);
+            // Encoded pixels per linear pixel at the optical centre.
+            let gain = 2.0 - foveation_edge_ratio(percent);
+            let density = gain * width as f32 / eye.0 as f32;
+            assert!(density >= gain.min(1.23), "{percent} %: {density}");
+        }
         for size in 1..5_000 {
-            let (small, _) = small_canvas((size, size));
+            let (small, _) = foveated_canvas((size, size), [0.25; 2]);
             assert!(small <= size, "{size}: {small}");
             assert!(small == size || small.is_multiple_of(16), "{size}: {small}");
         }
     }
 
     #[test]
-    fn preset_indices_round_trip() {
-        for preset in FoveationPreset::ALL {
-            assert_eq!(FoveationPreset::from_index(preset.index()), Some(preset));
+    fn every_step_of_the_slider_is_stronger_and_valid_on_the_wire() {
+        assert_eq!(foveation_edge_ratio(0), 1.0);
+        assert_eq!(foveation_edge_ratio(FOVEATION_PERCENT_MAX), 0.25);
+        assert_eq!(foveation_edge_ratio(u8::MAX), 0.25);
+        let mut last = 1.0;
+        for percent in (5..=FOVEATION_PERCENT_MAX).step_by(5) {
+            let params = FoveationParams::from_optics(percent, &HeadsetOptics::default()).unwrap();
+            assert!(params.is_valid(), "{percent} %: {params:?}");
+            assert!(params.edge_ratio[0] < last, "{percent} %");
+            last = params.edge_ratio[0];
         }
-        assert_eq!(FoveationPreset::from_index(4), None);
     }
 
     /// SSW measures motion on the encoded frames, one vector per block, and
@@ -327,7 +309,8 @@ mod tests {
     fn a_rigid_shift_survives_block_vectors_on_the_warped_picture() {
         // 16-px blocks of a 1600-px eye; a shift of 32 linear pixels.
         let (block, shift) = (16.0 / 1600.0, 32.0 / 1600.0);
-        for ratio in [0.70, 0.55, 0.42] {
+        // At 0.25 an edge pixel covers four: a sixth of one is 0.65.
+        for (ratio, limit) in [(0.70, 0.1), (0.55, 0.1), (0.42, 0.1), (0.25, 0.7)] {
             let center = 0.54;
             // The vector a perfect estimator reports for the block at `e`.
             let vector =
@@ -341,7 +324,7 @@ mod tests {
                 let moved = unwarp_axis(e + v, center, ratio) - unwarp_axis(e, center, ratio);
                 worst = worst.max((moved - shift).abs() * 1600.0);
             }
-            assert!(worst < 0.1, "ratio {ratio}: {worst} px off");
+            assert!(worst < limit, "ratio {ratio}: {worst} px off");
         }
     }
 }

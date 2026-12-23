@@ -69,6 +69,13 @@ pub(crate) fn resolve_shader_sampling(
     (mode, sharpness)
 }
 
+/// Shader strength of the sharpness slider: AMD's strongest CAS (1.0) halfway,
+/// and the edge boost of `cas.glsl` on top up to 2.0. Automatic sharpening
+/// never goes past 1.0.
+fn slider_strength(percent: u8) -> f32 {
+    f32::from(percent.min(100)) / 50.0
+}
+
 /// Gentle CAS post-filter for HSAA's `rgba16f` output (`rgb, weight`).
 /// Uses compositor shader mode `5` (`hsaa_confidence_CAS`), which scales
 /// sharpness locally by HSAA's accumulated weight (`raw.a`) so settled
@@ -79,7 +86,7 @@ pub fn resolve_hsaa_post_sampling(
     explicit_sharpness_percent: u8,
 ) -> (u32, f32) {
     if explicit_sharpness_percent > 0 {
-        return (5, f32::from(explicit_sharpness_percent.min(100)) / 100.0);
+        return (5, slider_strength(explicit_sharpness_percent));
     }
     let Some([src_w, src_h]) = src_extent else {
         return (0, 0.0);
@@ -108,8 +115,8 @@ pub fn resolve_effective_shader_sampling(
     drs_sharpness_mille: u16,
     explicit_sharpness_percent: u8,
 ) -> (u32, f32) {
-    let explicit_sharp = (explicit_sharpness_percent > 0)
-        .then(|| f32::from(explicit_sharpness_percent.min(100)) / 100.0);
+    let explicit_sharp =
+        (explicit_sharpness_percent > 0).then(|| slider_strength(explicit_sharpness_percent));
 
     let Some([src_w, src_h]) = src_extent else {
         return explicit_sharp.map_or((0, 0.0), |s| (1, s));
@@ -561,13 +568,32 @@ fn lanczos2(x: f32) -> f32 {
     }
 }
 
+/// Below this strength CAS fades to nothing, so 0 % is the untouched image;
+/// from here up it is AMD's own scale (`CAS_FULL_AT` in `cas.glsl`).
+const CAS_FULL_AT: f32 = 0.2;
+
+/// Weight of each of the four neighbours, from the lowest and highest linear
+/// luma of the cross and a strength of 0..=1. CPU reference of `cas.glsl`.
+fn cas_weight(lowest: f32, highest: f32, sharpness: f32) -> f32 {
+    let amount = (lowest.min(1.0 - highest) / highest.max(1.0e-5))
+        .clamp(0.0, 1.0)
+        .sqrt();
+    let sharp = sharpness.clamp(0.0, 1.0);
+    -amount * (sharp / CAS_FULL_AT).min(1.0) / (8.0 - 3.0 * sharp)
+}
+
 /// Applies Contrast Adaptive Sharpening (CAS) across the luma plane.
 fn apply_cas_luma(src: &[u8], dst: &mut [u8], width: usize, height: usize, sharpness_mille: u16) {
     if width < 3 || height < 3 || sharpness_mille == 0 {
         dst.copy_from_slice(src);
         return;
     }
-    let peak = -1.0_f32 / (8.0_f32 - 3.0_f32 * (f32::from(sharpness_mille) / 1_000.0_f32));
+    let sharpness = f32::from(sharpness_mille) / 1_000.0;
+    // Squaring stands in for the sRGB decode, as in the shader.
+    let load = |x: usize, y: usize| {
+        let v = f32::from(src[y * width + x]) / 255.0;
+        v * v
+    };
 
     for y in 0..height {
         let ym = y.saturating_sub(1);
@@ -575,24 +601,13 @@ fn apply_cas_luma(src: &[u8], dst: &mut [u8], width: usize, height: usize, sharp
         for x in 0..width {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(width - 1);
-
-            let c = f32::from(src[y * width + x]) / 255.0;
-            let n = f32::from(src[ym * width + x]) / 255.0;
-            let s = f32::from(src[yp * width + x]) / 255.0;
-            let w = f32::from(src[y * width + xm]) / 255.0;
-            let e = f32::from(src[y * width + xp]) / 255.0;
-
-            let min_l = c.min(n).min(s).min(w).min(e);
-            let max_l = c.max(n).max(s).max(w).max(e);
-            let dist = min_l.min(1.0 - max_l);
-            let amp = if max_l > 1.0e-5 {
-                (dist / max_l).clamp(0.0, 1.0).sqrt()
-            } else {
-                0.0
-            };
-            let weight = amp * peak;
-            let out = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
-            dst[y * width + x] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let c = load(x, y);
+            let around = [load(x, ym), load(x, yp), load(xm, y), load(xp, y)];
+            let lowest = around.into_iter().fold(c, f32::min);
+            let highest = around.into_iter().fold(c, f32::max);
+            let weight = cas_weight(lowest, highest, sharpness);
+            let out = (around.into_iter().sum::<f32>() * weight + c) / (1.0 + 4.0 * weight);
+            dst[y * width + x] = (out.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
         }
     }
 }
@@ -648,6 +663,33 @@ mod tests {
         );
         assert_eq!(cas.stats().upscaled_frames, 1);
         assert_eq!(cas.stats().cas_applied_frames, 1);
+    }
+
+    #[test]
+    fn cas_strength_grows_from_nothing_to_the_amd_maximum() {
+        assert_eq!(cas_weight(0.2, 0.6, 0.0), 0.0);
+        // Mid grey is where CAS works the hardest: -1/5 at 100 %.
+        assert!((cas_weight(0.5, 0.5, 1.0) + 0.2).abs() < 1.0e-6);
+        assert!((cas_weight(0.5, 0.5, 0.5) + 1.0 / 6.5).abs() < 1.0e-6);
+        let weights: Vec<f32> = (0..=20)
+            .map(|step| cas_weight(0.2, 0.6, step as f32 / 20.0))
+            .collect();
+        assert!(weights.windows(2).all(|pair| pair[1] < pair[0]));
+        // Black next to anything, and pure white, are left alone.
+        assert_eq!(cas_weight(0.0, 0.6, 1.0), 0.0);
+        assert_eq!(cas_weight(0.4, 1.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn only_the_upper_half_of_the_slider_goes_past_amd_cas() {
+        assert_eq!(slider_strength(50), 1.0);
+        assert_eq!(slider_strength(100), 2.0);
+        assert_eq!(slider_strength(u8::MAX), 2.0);
+        // Automatic sharpening stays on AMD's scale.
+        for eye in [160, 800, 1_500] {
+            let (_, auto) = resolve_hsaa_post_sampling(Some([eye, eye]), [1_600, 1_600], 0);
+            assert!(auto <= 0.3, "{auto}");
+        }
     }
 
     #[test]
@@ -743,7 +785,7 @@ mod tests {
                     0,
                     35,
                 ),
-                (1, 0.35)
+                (1, 0.70)
             );
         }
 
@@ -791,7 +833,7 @@ mod tests {
                 0,
                 40,
             ),
-            (2, 0.40)
+            (2, 0.80)
         );
 
         // Mixed/anamorphic scaling (one axis up, one axis down): must not invoke upscale-only SGSR.
@@ -804,7 +846,7 @@ mod tests {
                 0,
                 30,
             ),
-            (2, 0.30)
+            (2, 0.60)
         );
     }
 
@@ -823,7 +865,7 @@ mod tests {
         assert!(sharp_20 > sharp_50 && sharp_50 > sharp_85);
         assert_eq!(
             resolve_hsaa_post_sampling(Some([320, 358]), [1600, 1792], 45),
-            (5, 0.45)
+            (5, 0.90)
         );
         assert_eq!(
             resolve_hsaa_post_sampling(Some([1600, 1792]), [1600, 1792], 0),
@@ -835,7 +877,7 @@ mod tests {
         );
         assert_eq!(
             resolve_hsaa_post_sampling(Some([1600, 1792]), [1600, 1792], 35),
-            (5, 0.35)
+            (5, 0.70)
         );
         assert_eq!(resolve_hsaa_post_sampling(None, [1600, 1792], 0), (0, 0.0));
     }

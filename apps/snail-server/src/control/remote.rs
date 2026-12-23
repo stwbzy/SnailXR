@@ -412,10 +412,10 @@ pub fn is_hand_tracking_setting(id: wire::SettingId) -> bool {
     id == wire::SettingId::HAND_TRACKING
 }
 
-/// Setting 44 (foveated encoding): listed only to sessions that negotiated
+/// Setting 48 (foveated encoding): listed only to sessions that negotiated
 /// `FOVEATED_ENCODING_V1`.
 pub fn is_foveation_setting(id: wire::SettingId) -> bool {
-    id == wire::SettingId::FOVEATED_ENCODING
+    id == wire::SettingId::FOVEATION_PERCENT
 }
 
 /// Every snapshot entry as a wire descriptor.
@@ -651,8 +651,8 @@ mod tests {
             (SettingKey::SleepFpsCap, wire::SettingId::SLEEP_FPS_CAP),
             (SettingKey::HandTracking, wire::SettingId::HAND_TRACKING),
             (
-                SettingKey::FoveatedEncoding,
-                wire::SettingId::FOVEATED_ENCODING,
+                SettingKey::FoveationPercent,
+                wire::SettingId::FOVEATION_PERCENT,
             ),
             (
                 SettingKey::BodyMetaFidelity,

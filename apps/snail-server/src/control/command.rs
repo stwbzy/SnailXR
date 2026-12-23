@@ -12,9 +12,9 @@ use crate::ssw_record::{SswRecordRequest, DEFAULT_SSW_RECORD_SECONDS};
 use snail_local_ipc::JitterMode;
 
 use super::settings::{
-    parse_mbps, parse_resample, resample_name, CodecPreference, ServerSettings, SettingChange,
-    SettingKey, SettingValue, SswEstimator, BODY_SIT_MODE_OPTIONS, BODY_TRACKING_OPTIONS,
-    RESAMPLE_OPTIONS,
+    offered_resample, parse_mbps, parse_resample, resample_name, CodecPreference, ServerSettings,
+    SettingChange, SettingKey, SettingValue, SswEstimator, BODY_SIT_MODE_OPTIONS,
+    BODY_TRACKING_OPTIONS, RESAMPLE_OPTIONS,
 };
 use crate::ssw_send::SswMode;
 
@@ -47,8 +47,6 @@ pub enum ControlCommand {
     FrameBudget(Option<bool>),
     /// Turn fine colour (VQ-2) on or off.
     FineChroma(bool),
-    /// Foveated frames on the small canvas (`VQ-3`).
-    SmallCanvas(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -89,14 +87,12 @@ commands:
   scale <pct>               manual render scale, 20..150 (turns Auto-DRS off)
   drs on|off                automatic render scale
   drs <min%> <max%>         Auto-DRS bounds, 20..150
-  resample lanczos|bilinear-cas|bilinear|sgsr|hsaa
-  set foveated_encoding off|subtle|balanced|aggressive
+  resample lanczos|hsaa
+  set foveated_encoding 0..80 (percent, in steps of 5)
   budget [on|off]           bytes per frame from the game's real fps, capped by the headset's
                             decode time (on by default; not saved)
   chroma fine|off           small coloured lights and edges closer to the game (off by
                             default; not saved)
-  canvas small|full         fewer pixels to send: sharper centre, softer edges (full by
-                            default; not saved; restarts the stream)
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)
   codec auto|avc|hevc       used the next time the server starts
@@ -253,8 +249,6 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
-        ("canvas", ["small"]) => Ok(Some(ControlCommand::SmallCanvas(true))),
-        ("canvas", ["full" | "off"]) => Ok(Some(ControlCommand::SmallCanvas(false))),
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
         }
@@ -306,9 +300,9 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             ))))
         }
         (
-            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "canvas"
-            | "jitter" | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save"
-            | "help" | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
+            "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
+            | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help"
+            | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
             | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
@@ -345,8 +339,8 @@ fn invalid(key: SettingKey, text: &str) -> String {
         SettingKey::SpectatorView => super::settings::SPECTATOR_VIEW_OPTIONS.join(", "),
         SettingKey::ClipCodec => super::settings::CLIP_CODEC_OPTIONS.join(", "),
         SettingKey::Codec => CodecPreference::OPTIONS.join(", "),
-        SettingKey::Resample => RESAMPLE_OPTIONS.join(", "),
-        SettingKey::FoveatedEncoding => super::settings::FOVEATION_OPTIONS.join(", "),
+        SettingKey::Resample => "lanczos, hsaa".to_owned(),
+        SettingKey::FoveationPercent => "0 (off) to 80 %, in steps of 5".to_owned(),
         SettingKey::BodyTracking => BODY_TRACKING_OPTIONS.join(", "),
         SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS.join(", "),
         SettingKey::BodyHeightCm => "0 (from calibration) or 120..220 cm".to_owned(),
@@ -468,7 +462,7 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             u8::try_from(index).ok().map(SettingValue::Choice)
         }
         SettingKey::Resample => {
-            let name = resample_name(parse_resample(text)?);
+            let name = resample_name(offered_resample(parse_resample(text)?));
             let index = RESAMPLE_OPTIONS.iter().position(|option| *option == name)?;
             u8::try_from(index).ok().map(SettingValue::Choice)
         }
@@ -480,7 +474,9 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             .parse()
             .ok()
             .map(SettingValue::U32),
-        SettingKey::FoveatedEncoding => choice(super::settings::FOVEATION_OPTIONS, text),
+        SettingKey::FoveationPercent => {
+            super::settings::parse_foveation(text).map(SettingValue::U32)
+        }
         SettingKey::SswEstimator => SswEstimator::OPTIONS
             .iter()
             .position(|name| *name == text)
@@ -530,6 +526,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::BodyHeightCm => settings.body_height_cm.to_string(),
         SettingKey::BodySmoothingPercent => settings.body_smoothing_percent.to_string(),
         SettingKey::SharpnessPercent => settings.sharpness_percent.to_string(),
+        SettingKey::FoveationPercent => settings.foveation_percent.to_string(),
         SettingKey::SleepScalePercent => settings.sleep_scale_percent.to_string(),
         SettingKey::SleepFpsCap => settings.sleep_fps_cap.to_string(),
         SettingKey::BodyStepLengthPercent => settings.body_step_length_percent.to_string(),
@@ -546,7 +543,6 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::BodySource
         | SettingKey::BodyAutoReal
         | SettingKey::HandTracking
-        | SettingKey::FoveatedEncoding
         | SettingKey::BodyMetaFidelity
         | SettingKey::BodyMetaSupervisor
         | SettingKey::BodyMetaLegLock => settings.display(key),
@@ -786,11 +782,12 @@ mod tests {
         );
         assert_eq!(
             parse_command("resample bilinear-cas"),
-            Ok(set(&[(Resample, Choice(1))]))
+            Ok(set(&[(Resample, Choice(0))])),
+            "no longer offered"
         );
         assert_eq!(
-            parse_command("resample sgsr"),
-            Ok(set(&[(Resample, Choice(3))]))
+            parse_command("resample hsaa"),
+            Ok(set(&[(Resample, Choice(4))]))
         );
         assert_eq!(
             parse_command("resample hsaa"),
@@ -827,15 +824,6 @@ mod tests {
             Ok(Some(ControlCommand::FineChroma(false)))
         );
         assert!(parse_command("chroma").is_err());
-        assert_eq!(
-            parse_command("canvas small"),
-            Ok(Some(ControlCommand::SmallCanvas(true)))
-        );
-        assert_eq!(
-            parse_command("canvas full"),
-            Ok(Some(ControlCommand::SmallCanvas(false)))
-        );
-        assert!(parse_command("canvas").is_err());
         assert_eq!(
             parse_command("jitter"),
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
@@ -893,8 +881,8 @@ mod tests {
     #[test]
     fn every_value_round_trips_through_text() {
         for resample in [
-            snail_gpu::ResampleQuality::BilinearCas,
-            snail_gpu::ResampleQuality::Sgsr,
+            snail_gpu::ResampleQuality::Lanczos2Cas,
+            snail_gpu::ResampleQuality::Hsaa,
         ] {
             let settings = ServerSettings {
                 bitrate_kbps: 37_500,

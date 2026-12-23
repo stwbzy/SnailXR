@@ -1,6 +1,5 @@
 //! The single place where setting changes are validated and applied.
 
-use snail_core::FoveationPreset;
 use snail_gpu::ResampleQuality;
 
 use super::settings::{
@@ -115,8 +114,8 @@ pub trait StreamControl {
     }
     /// Foveated encoding (setting 44). Only stores the preset; the change
     /// reaches the headset with the next [`Self::restart_stream`].
-    fn set_foveation(&mut self, preset: FoveationPreset) -> Result<(), String> {
-        let _ = preset;
+    fn set_foveation(&mut self, percent: u8) -> Result<(), String> {
+        let _ = percent;
         Ok(())
     }
 }
@@ -358,7 +357,7 @@ impl ControlApplier {
             SettingKey::EyeHeight,
             SettingKey::RefreshHz,
             SettingKey::Codec,
-            SettingKey::FoveatedEncoding,
+            SettingKey::FoveationPercent,
             SettingKey::DrsMinPercent,
             SettingKey::DrsMaxPercent,
             SettingKey::RenderScalePercent,
@@ -370,10 +369,10 @@ impl ControlApplier {
         let mut current = self.settings;
         let mut small = self.small_stream;
         let mut sleep_error = None;
-        if accepted(SettingKey::FoveatedEncoding, &outcomes).is_some() {
-            if let Err(error) = stream.set_foveation(proposed.foveated_encoding) {
+        if accepted(SettingKey::FoveationPercent, &outcomes).is_some() {
+            if let Err(error) = stream.set_foveation(proposed.foveation_percent) {
                 finish(
-                    &[SettingKey::FoveatedEncoding],
+                    &[SettingKey::FoveationPercent],
                     Err(error),
                     &mut outcomes,
                     &mut current,
@@ -385,7 +384,7 @@ impl ControlApplier {
             SettingKey::EyeHeight,
             SettingKey::RefreshHz,
             SettingKey::Codec,
-            SettingKey::FoveatedEncoding,
+            SettingKey::FoveationPercent,
         ];
         if restart_keys
             .iter()
@@ -410,7 +409,7 @@ impl ControlApplier {
                     SettingKey::RefreshHz,
                     SettingKey::Codec,
                     SettingKey::BitrateKbps,
-                    SettingKey::FoveatedEncoding,
+                    SettingKey::FoveationPercent,
                 ];
                 finish(&keys, result, &mut outcomes, &mut current);
                 // A new stream starts Auto-DRS over at 100 % (clamped).
@@ -843,8 +842,8 @@ mod tests {
         fn set_hand_tracking(&mut self, enabled: bool) -> Result<(), String> {
             self.call("hand_tracking", enabled.to_string())
         }
-        fn set_foveation(&mut self, preset: FoveationPreset) -> Result<(), String> {
-            self.call("foveation", preset.name().to_owned())
+        fn set_foveation(&mut self, percent: u8) -> Result<(), String> {
+            self.call("foveation", percent.to_string())
         }
         fn set_body_source(
             &mut self,
@@ -1114,32 +1113,23 @@ mod tests {
     }
 
     #[test]
-    fn foveated_encoding_is_balanced_by_default_and_restarts_the_stream() {
+    fn foveated_encoding_is_50_percent_by_default_and_restarts_the_stream() {
         let mut applier = ControlApplier::new(ServerSettings::default());
         let mut stream = Recorder::default();
-        assert_eq!(
-            applier.settings().foveated_encoding,
-            FoveationPreset::Balanced
-        );
+        assert_eq!(applier.settings().foveation_percent, 50);
 
         let report = applier.apply(
-            &[change(
-                SettingKey::FoveatedEncoding,
-                SettingValue::Choice(3),
-            )],
+            &[change(SettingKey::FoveationPercent, SettingValue::U32(80))],
             &mut stream,
         );
 
         assert_eq!(
-            report.outcome(SettingKey::FoveatedEncoding),
+            report.outcome(SettingKey::FoveationPercent),
             Some(SettingOutcome::RestartsStream)
         );
-        assert_eq!(stream.calls[0], "foveation aggressive");
+        assert_eq!(stream.calls[0], "foveation 80");
         assert!(stream.calls[1].starts_with("restart"));
-        assert_eq!(
-            applier.settings().foveated_encoding,
-            FoveationPreset::Aggressive
-        );
+        assert_eq!(applier.settings().foveation_percent, 80);
     }
 
     #[test]
@@ -1583,14 +1573,14 @@ mod tests {
                 change(SettingKey::EyeHeight, SettingValue::U32(1792)),
                 change(SettingKey::Codec, SettingValue::Choice(1)),
                 change(SettingKey::BitrateKbps, SettingValue::U32(70_000)),
-                change(SettingKey::Resample, SettingValue::Choice(3)),
+                change(SettingKey::Resample, SettingValue::Choice(4)),
                 change(SettingKey::SharpnessPercent, SettingValue::U32(45)),
             ],
             &mut stream,
         );
         assert_eq!(stream.calls.len(), 3);
         assert!(stream.calls[0].starts_with("restart 1600x1792@90000 70000000 avc"));
-        assert_eq!(stream.calls[1], "resample sgsr");
+        assert_eq!(stream.calls[1], "resample hsaa");
         assert_eq!(stream.calls[2], "sharpness 45");
         assert_eq!(
             report.outcome(SettingKey::Codec),

@@ -144,7 +144,7 @@ pub fn settings(ssw: &str) -> Settings {
             item("bitrate_mbps", "65", Apply::Live),
             item("refresh_hz", "72", Apply::Stream),
             item("codec", "auto", Apply::Stream),
-            item("foveated_encoding", "off", Apply::Stream),
+            item("foveated_encoding", "0", Apply::Stream),
             item("abr", "on", Apply::Live),
             item("ssw_mode", ssw, Apply::Live),
             item("audio", "on", Apply::Live),

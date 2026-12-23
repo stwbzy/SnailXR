@@ -43,7 +43,7 @@ remains in the game.
 Run `snail-server help` for the complete list. Key `serve` flags include:
 
 - **Network & IPC:** `--name NAME`, `--bind IP`, `--control-port N`, `--realtime-port N`, `--discovery-port N`, `--no-discovery`, `--render-node PATH`, `--ipc-dir DIR`, `--capture-socket PATH`, `--no-desktop`, `--allow-unpaired`, `--events-fd N`, `--events-socket PATH`, `--config server.conf`.
-- **Video & pacing:** `--codec auto|hevc|avc|av1`, `--bitrate-mbps N`, `--abr|--no-abr`, `--auto-drs|--no-auto-drs`, `--min-scale PCT`, `--max-scale PCT`, `--min-send-lead-ms MS`, `--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa`, `--sharpness PCT`.
+- **Video & pacing:** `--codec auto|hevc|avc|av1`, `--bitrate-mbps N`, `--abr|--no-abr`, `--auto-drs|--no-auto-drs`, `--min-scale PCT`, `--max-scale PCT`, `--min-send-lead-ms MS`, `--resample lanczos|hsaa`, `--sharpness PCT`.
 - **SSW:** `--ssw off|auto|locked-half|adaptive`, `--ssw-budget-kbps N`.
 - **Audio & input:** `--audio|--no-audio`, `--audio-volume PCT`, `--mic|--no-mic`, `--mic-gain PCT`, `--hand-tracking|--no-hand-tracking`.
 - **Full-body tracking:** `--fbt off|3|6|8`, `--body-height-cm CM`.
@@ -112,7 +112,7 @@ snail-server settings [--config FILE] [--json | set <name> <value>]
 
 `pcvr-zero-copy` connects Canal A (`PoseInputIpcService`) and Canal B (`FrameIpcHostService`, Vulkan DMA-BUF compute + VA-API/NVENC) directly to `snail-vrclient` and the Quest client **without pairing** (development mode, trusted LAN only):
 
-- **Auto-DRS + GPU Resampling / CAS:** Windowed `p95` budget control (`--auto-drs` / `--no-auto-drs`, `--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa`, `--sharpness PCT`, `--min-scale`, `--max-scale`) dynamically scales OpenVR `GetRecommendedRenderTargetSize()` and drives compute resampling + CAS sharpening inside the fixed-canvas encoder pass without restarting the stream. At 1:1 (`src == dst`), upscalers bypass cleanly and `--sharpness` applies CAS-only.
+- **Auto-DRS + GPU Resampling / CAS:** Windowed `p95` budget control (`--auto-drs` / `--no-auto-drs`, `--resample lanczos|hsaa`, `--sharpness PCT`, `--min-scale`, `--max-scale`) dynamically scales OpenVR `GetRecommendedRenderTargetSize()` and drives compute resampling + CAS sharpening inside the fixed-canvas encoder pass without restarting the stream. At 1:1 (`src == dst`), upscalers bypass cleanly and `--sharpness` applies CAS-only.
 - **Live settings (stdin and headset):** Every change goes through `snail_server::control`. Type `help` for commands; `settings` lists every setting with range and apply mode. Headsets negotiating `SETTINGS_V1` drive the same applier over TCP (`SettingsQuery` / `SettingsSnapshot` / `SettingsUpdate` / `SettingsResult`).
 
 | Command | Setting | Applies |
@@ -123,8 +123,8 @@ snail-server settings [--config FILE] [--json | set <name> <value>]
 | `scale <pct>` | manual render scale, 20–150% (pauses Auto-DRS) | live |
 | `drs on\|off` | Auto-DRS | live |
 | `drs <min%> <max%>` | Auto-DRS bounds, 20–150% | live |
-| `resample lanczos\|bilinear-cas\|bilinear\|sgsr\|hsaa` | resampling filter | live |
-| `sharpness <0..100>` | CAS sharpening strength (step 5) | live |
+| `resample lanczos\|hsaa` | resampling filter | live |
+| `sharpness <0..100>` | FidelityFX CAS strength before encoding (step 5; 0 = off) | live |
 | `codec auto\|avc\|hevc\|av1` | preferred codec | new `StreamStart` + IDR (or live if unchanged) |
 | `ssw off\|auto\|locked-half\|adaptive` | SSW mode | live |
 | `set <name> <value>` | any setting by its `server.conf` name | varies |

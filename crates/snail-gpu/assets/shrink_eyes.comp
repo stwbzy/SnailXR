@@ -1,0 +1,48 @@
+#version 450
+// Both eyes at a quarter of their size each way, side by side, in the working
+// space of cas.glsl. The compositor blurs the foveated edges from here: from
+// the full image it would take ten times the reads.
+//
+// Shares the descriptor set and push constants of dynamic_sbs_nv12.comp.
+// Compile: tools/compile_compositor_shaders.sh
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D tex_left;
+layout(set = 0, binding = 1) uniform sampler2D tex_right;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D shrunk;
+
+// The start of the compositor's block.
+layout(push_constant) uniform Params {
+    vec4 bounds_left;
+    vec4 bounds_right;
+    uvec2 stream_size;
+    uint left_linear;
+    uint right_linear;
+    uvec2 left_tex_size;
+    uvec2 right_tex_size;
+} pc;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(shrunk);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    ivec2 eye = ivec2(size.x / 2, size.y);
+    bool is_right = at.x >= eye.x;
+    vec4 bounds = is_right ? pc.bounds_right : pc.bounds_left;
+    vec2 half_texel = 0.5 / max(vec2(is_right ? pc.right_tex_size : pc.left_tex_size), vec2(1.0));
+    vec2 lo = min(bounds.xy, bounds.zw) + half_texel;
+    vec2 hi = max(max(bounds.xy, bounds.zw) - half_texel, lo);
+    vec2 span = (bounds.zw - bounds.xy) / vec2(eye);
+    vec2 centre = bounds.xy + (vec2(at.x - (is_right ? eye.x : 0), at.y) + 0.5) * span;
+    bool linear_light = (is_right ? pc.right_linear : pc.left_linear) != 0u;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        // Each read is the mean of four of the sixteen texels.
+        vec2 uv = clamp(centre + (vec2(i & 1, i >> 1) - 0.5) * 0.5 * span, lo, hi);
+        vec3 c = clamp(is_right ? texture(tex_right, uv).rgb : texture(tex_left, uv).rgb, 0.0, 1.0);
+        sum += linear_light ? c : c * c;
+    }
+    imageStore(shrunk, at, vec4(sum * 0.25, 1.0));
+}

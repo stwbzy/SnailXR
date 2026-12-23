@@ -24,11 +24,17 @@ use snail_core::{
 
 mod desktop_layer;
 mod goo_layers;
+mod hardware_buffer;
+mod managed_layer;
 mod overlay_layers;
 mod passthrough_layer;
 mod room_layer;
 mod sky_layer;
 mod surface_layer;
+
+use hardware_buffer::{
+    create_ycbcr_conversion, create_ycbcr_sampler, create_ycbcr_view, import_hardware_buffer,
+};
 
 use crate::headset::{
     performance_level, projection_reusable, projection_size, PerformanceLevel, ProjectionPicture,
@@ -45,9 +51,8 @@ use crate::{
         pose_sample_is_well_formed, reference_change_is_effective, ControllerPoseHold,
         ObservationState,
     },
-    CompositorFilter, DisplayRefresh, FrameOrderError, FrameSequencer, NoOverlay, OverlayClient,
-    OverlayFrameInput, OverlayFrameOutput, PanelColorSpace, SessionCommand, SessionLifecycle,
-    SessionSignal,
+    DisplayRefresh, FrameOrderError, FrameSequencer, NoOverlay, OverlayClient, OverlayFrameInput,
+    OverlayFrameOutput, PanelColorSpace, SessionCommand, SessionLifecycle, SessionSignal,
 };
 
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -523,38 +528,8 @@ impl AndroidVulkanProbeContext<'_> {
         &self,
         buffer: ptr::NonNull<std::ffi::c_void>,
     ) -> Result<AndroidHardwareBufferFormatReport, BootstrapError> {
-        let loader = ash::android::external_memory_android_hardware_buffer::Device::new(
-            &self.vulkan.instance,
-            self.vulkan.device(),
-        );
-        let mut format = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
-        let mut properties =
-            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut format);
-        // SAFETY: guaranteed by the caller; the extension was enabled when the
-        // OpenXR-selected device was created.
-        unsafe {
-            loader.get_android_hardware_buffer_properties(
-                buffer.as_ptr().cast::<vk::AHardwareBuffer>(),
-                &mut properties,
-            )
-        }
-        .map_err(|error| BootstrapError::new("query Vulkan Android hardware buffer", error))?;
-
-        Ok(AndroidHardwareBufferFormatReport {
-            allocation_size: properties.allocation_size,
-            memory_type_bits: properties.memory_type_bits,
-            format: format.format.as_raw(),
-            external_format: format.external_format,
-            format_features: format.format_features.as_raw(),
-            component_r: format.sampler_ycbcr_conversion_components.r.as_raw(),
-            component_g: format.sampler_ycbcr_conversion_components.g.as_raw(),
-            component_b: format.sampler_ycbcr_conversion_components.b.as_raw(),
-            component_a: format.sampler_ycbcr_conversion_components.a.as_raw(),
-            suggested_ycbcr_model: format.suggested_ycbcr_model.as_raw(),
-            suggested_ycbcr_range: format.suggested_ycbcr_range.as_raw(),
-            suggested_x_chroma_offset: format.suggested_x_chroma_offset.as_raw(),
-            suggested_y_chroma_offset: format.suggested_y_chroma_offset.as_raw(),
-        })
+        // SAFETY: forwarded caller contract.
+        unsafe { self.vulkan.hardware_buffer_format(buffer) }
     }
 
     /// Imports and samples one external-format image on the GPU, returning a
@@ -763,109 +738,21 @@ impl AndroidVulkanProbeContext<'_> {
 
         let device = self.vulkan.device().clone();
         let mut resources = ImportedHardwareBufferProbe::new(&device);
-        let handle_type = vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID;
-        let mut external_memory =
-            vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
-        let mut external_format =
-            vk::ExternalFormatANDROID::default().external_format(format.external_format);
-        let image_info = vk::ImageCreateInfo::default()
-            .push_next(&mut external_memory)
-            .push_next(&mut external_format)
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::UNDEFINED)
-            .extent(vk::Extent3D {
-                width: image.physical_width,
-                height: image.physical_height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(image.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: pNext values and create info remain live for the call.
-        resources.image = unsafe { device.create_image(&image_info, None) }
-            .map_err(|error| BootstrapError::new("create imported Vulkan image", error))?;
+        // SAFETY: the caller keeps the buffer alive and `image` describes it.
+        let (image_requirements, memory_type_index) = unsafe {
+            import_hardware_buffer(
+                &device,
+                buffer,
+                &format,
+                (image.physical_width, image.physical_height),
+                &mut resources.image,
+                &mut resources.memory,
+            )
+        }?;
 
-        // SAFETY: the image belongs to this device and is not yet bound.
-        let image_requirements = unsafe { device.get_image_memory_requirements(resources.image) };
-        let compatible_memory_types = format.memory_type_bits & image_requirements.memory_type_bits;
-        if compatible_memory_types == 0 {
-            return Err(BootstrapError::new(
-                "select imported Vulkan image memory",
-                format!(
-                    "AHB bits {:#x} and image bits {:#x} do not intersect",
-                    format.memory_type_bits, image_requirements.memory_type_bits
-                ),
-            ));
-        }
-        let memory_type_index = compatible_memory_types.trailing_zeros();
-        let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID::default()
-            .buffer(buffer.as_ptr().cast::<vk::AHardwareBuffer>());
-        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(resources.image);
-        let allocation_info = vk::MemoryAllocateInfo::default()
-            .push_next(&mut import_info)
-            .push_next(&mut dedicated_info)
-            .allocation_size(format.allocation_size)
-            .memory_type_index(memory_type_index);
-        // SAFETY: the AHB remains live and the allocation is dedicated to the
-        // just-created image as required by the Android external-memory spec.
-        resources.memory = unsafe { device.allocate_memory(&allocation_info, None) }
-            .map_err(|error| BootstrapError::new("import Android Vulkan memory", error))?;
-        // SAFETY: the imported allocation and image belong to this device and
-        // have not previously been bound.
-        unsafe { device.bind_image_memory(resources.image, resources.memory, 0) }
-            .map_err(|error| BootstrapError::new("bind imported Vulkan image", error))?;
-
-        let components = vk::ComponentMapping {
-            r: vk::ComponentSwizzle::from_raw(format.component_r),
-            g: vk::ComponentSwizzle::from_raw(format.component_g),
-            b: vk::ComponentSwizzle::from_raw(format.component_b),
-            a: vk::ComponentSwizzle::from_raw(format.component_a),
-        };
         if self.vulkan.conversion_program.is_none() {
-            // The PC NV12 compute shader averages each 2x2 RGB block (midpoint
-            // chroma siting). Match it with MIDPOINT when the external format
-            // supports it so colored text edges don't shift by 0.5 px.
-            let (x_chroma_offset, y_chroma_offset) =
-                if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
-                    (vk::ChromaLocation::MIDPOINT, vk::ChromaLocation::MIDPOINT)
-                } else {
-                    (
-                        vk::ChromaLocation::from_raw(format.suggested_x_chroma_offset),
-                        vk::ChromaLocation::from_raw(format.suggested_y_chroma_offset),
-                    )
-                };
-            log::info!(
-                "Vulkan YCbCr chroma siting: suggested=({}, {}) using=({}, {})",
-                format.suggested_x_chroma_offset,
-                format.suggested_y_chroma_offset,
-                x_chroma_offset.as_raw(),
-                y_chroma_offset.as_raw(),
-            );
-            let mut conversion_external_format =
-                vk::ExternalFormatANDROID::default().external_format(format.external_format);
-            let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
-                .push_next(&mut conversion_external_format)
-                .format(vk::Format::UNDEFINED)
-                .ycbcr_model(vk::SamplerYcbcrModelConversion::from_raw(
-                    format.suggested_ycbcr_model,
-                ))
-                .ycbcr_range(vk::SamplerYcbcrRange::from_raw(
-                    format.suggested_ycbcr_range,
-                ))
-                .components(components)
-                .x_chroma_offset(x_chroma_offset)
-                .y_chroma_offset(y_chroma_offset)
-                .chroma_filter(vk::Filter::LINEAR)
-                .force_explicit_reconstruction(false);
-            // SAFETY: properties came from this exact AHB.
-            resources.conversion =
-                unsafe { device.create_sampler_ycbcr_conversion(&conversion_info, None) }.map_err(
-                    |error| BootstrapError::new("create Vulkan YCbCr conversion", error),
-                )?;
+            // SAFETY: the format came from this exact buffer.
+            resources.conversion = unsafe { create_ycbcr_conversion(&device, &format) }?;
         }
         let conversion = self
             .vulkan
@@ -873,41 +760,12 @@ impl AndroidVulkanProbeContext<'_> {
             .as_ref()
             .map_or(resources.conversion, |program| program.conversion);
 
-        let mut view_conversion = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-        // Vulkan VUID-VkImageViewCreateInfo-pNext-01970: when SamplerYcbcrConversionInfo
-        // is attached, view `components` must be IDENTITY because the conversion owns swizzle.
-        let view_info = vk::ImageViewCreateInfo::default()
-            .push_next(&mut view_conversion)
-            .image(resources.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::UNDEFINED)
-            .components(vk::ComponentMapping::default())
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: image.layers,
-            });
-        // SAFETY: image is bound and conversion matches its external format.
-        resources.view = unsafe { device.create_image_view(&view_info, None) }
-            .map_err(|error| BootstrapError::new("create imported Vulkan image view", error))?;
+        // SAFETY: the image is bound and the conversion matches its format.
+        resources.view = unsafe { create_ycbcr_view(&device, resources.image, conversion) }?;
 
         if self.vulkan.conversion_program.is_none() {
-            let mut sampler_conversion =
-                vk::SamplerYcbcrConversionInfo::default().conversion(resources.conversion);
-            let sampler_info = vk::SamplerCreateInfo::default()
-                .push_next(&mut sampler_conversion)
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .min_lod(0.0)
-                .max_lod(0.0);
-            resources.sampler = unsafe { device.create_sampler(&sampler_info, None) }
-                .map_err(|error| BootstrapError::new("create imported Vulkan sampler", error))?;
+            // SAFETY: the conversion was created above on this device.
+            resources.sampler = unsafe { create_ycbcr_sampler(&device, resources.conversion) }?;
         }
 
         let import = AndroidHardwareBufferImportReport {
@@ -1915,6 +1773,44 @@ struct PendingDirect {
     projection: Option<crate::DecodedStereoProjection>,
 }
 
+/// What shows the monitor of the in-VR desktop.
+enum MonitorLayer {
+    /// The runtime takes the video from the decoder.
+    Surface(surface_layer::SurfaceLayer),
+    /// The app draws it, so it follows the colour space of the panel.
+    Managed(Box<managed_layer::ManagedLayer>),
+}
+
+impl MonitorLayer {
+    fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed(_))
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Surface(layer) => (layer.width, layer.height),
+            Self::Managed(layer) => (layer.width, layer.height),
+        }
+    }
+
+    /// The window the decoder renders into.
+    fn window(&self) -> crate::NativeWindow {
+        match self {
+            Self::Surface(layer) => layer.window(),
+            Self::Managed(layer) => layer.window(),
+        }
+    }
+
+    /// Its swapchain and size, when there is a picture to show.
+    fn shown(&self) -> Option<(&xr::Swapchain<xr::Vulkan>, (u32, u32))> {
+        let swapchain = match self {
+            Self::Surface(layer) => Some(layer.swapchain()),
+            Self::Managed(layer) => layer.ready(),
+        };
+        swapchain.map(|swapchain| (swapchain, self.size()))
+    }
+}
+
 /// Whether the sync fence `fence` has signalled, waiting up to `timeout`.
 fn sync_fence_signalled(fence: &OwnedFd, timeout: Duration) -> Result<bool, BootstrapError> {
     let mut poll = libc::pollfd {
@@ -2616,7 +2512,7 @@ where
     // A refused size is not retried every frame.
     let mut projection_refused: Option<vk::Extent2D> = None;
     let mut applied_color_space = PanelColorSpace::Default;
-    let mut applied_filter = CompositorFilter::Off;
+    let mut applied_sharpen = false;
     if available.fb_color_space {
         match session.enumerate_color_spaces() {
             Ok(spaces) => log::info!("OpenXR color spaces: {spaces:?}"),
@@ -2673,7 +2569,9 @@ where
         "UX-11 desktop layer: cylinder={cylinder_available} fade={fade_available} layer_settings={layer_settings_available} surface_swapchain={surface_swapchain_available}"
     );
     let application_vm = app.vm_as_ptr();
-    let mut surface_layer: Option<surface_layer::SurfaceLayer> = None;
+    let mut surface_layer: Option<MonitorLayer> = None;
+    // The monitor could not be drawn by the app: the runtime shows it.
+    let mut managed_layer_failed = false;
     // A refused size is not retried every frame.
     let mut surface_layer_refused: Option<(u32, u32)> = None;
     let mut last_surface_curved: Option<bool> = None;
@@ -3024,10 +2922,10 @@ where
                     applied_color_space = compositor.color_space;
                     set_panel_color_space(&session, available.fb_color_space, applied_color_space);
                 }
-                if compositor.filter != applied_filter {
-                    applied_filter = compositor.filter;
+                if compositor.sharpen != applied_sharpen {
+                    applied_sharpen = compositor.sharpen;
                     log::info!(
-                        "projection filter {applied_filter:?} (layer settings available: {layer_settings_available})"
+                        "projection sharpening {applied_sharpen} (layer settings available: {layer_settings_available})"
                     );
                 }
                 if let Some(requested) = overlay_output.request_refresh_hz {
@@ -3043,10 +2941,16 @@ where
                     .surface_layer
                     .filter(|_| surface_swapchain_available)
                     .map(|request| (request.width, request.height));
-                let current = surface_layer
+                // The runtime ignores the panel's colour space in a layer it
+                // shows by itself, so the app draws the monitor then.
+                let managed = available.fb_color_space
+                    && applied_color_space != PanelColorSpace::Default
+                    && !managed_layer_failed;
+                let current = surface_layer.as_ref().map(MonitorLayer::size);
+                let same_kind = surface_layer
                     .as_ref()
-                    .map(|layer| (layer.width, layer.height));
-                if current.is_some() && wanted != current {
+                    .is_none_or(|layer| layer.is_managed() == managed);
+                if current.is_some() && (wanted != current || !same_kind) {
                     // Stop the decoder first so AMediaCodec releases the
                     // ANativeWindow before xrDestroySwapchain tears down its Surface.
                     overlay.surface_layer_destroyed();
@@ -3055,15 +2959,31 @@ where
                 }
                 if let Some((width, height)) = wanted {
                     if surface_layer.is_none() && surface_layer_refused != Some((width, height)) {
-                        match surface_layer::SurfaceLayer::create(
-                            &instance,
-                            &session,
-                            application_vm,
-                            width,
-                            height,
-                        ) {
+                        let created = if managed {
+                            managed_layer::ManagedLayer::create(
+                                &session, &vulkan, format, width, height,
+                            )
+                            .map(|layer| MonitorLayer::Managed(Box::new(layer)))
+                        } else {
+                            surface_layer::SurfaceLayer::create(
+                                &instance,
+                                &session,
+                                application_vm,
+                                width,
+                                height,
+                            )
+                            .map(MonitorLayer::Surface)
+                        };
+                        match created {
+                            Err(error) if managed => {
+                                // The next frame asks the runtime for its own.
+                                log::error!("the app cannot draw the monitor: {error}");
+                                managed_layer_failed = true;
+                            }
                             Ok(layer) => {
-                                log::info!("SnailXR surface layer created: {width}x{height}");
+                                log::info!(
+                                    "SnailXR surface layer created: {width}x{height}, drawn by the app: {managed}"
+                                );
                                 overlay.surface_layer_created(layer.window(), width, height);
                                 surface_layer = Some(layer);
                                 surface_layer_refused = None;
@@ -3078,6 +2998,15 @@ where
                     }
                 } else {
                     surface_layer_refused = None;
+                }
+                let visible = overlay_output
+                    .surface_layer
+                    .is_some_and(|request| request.visible);
+                if let Some(MonitorLayer::Managed(layer)) = surface_layer.as_mut() {
+                    if let Err(error) = layer.update(&vulkan, visible) {
+                        log::error!("the app cannot draw the monitor: {error}");
+                        managed_layer_failed = true;
+                    }
                 }
                 if frame_focused {
                     for pulse in overlay_output.haptics.iter().take(4) {
@@ -3935,7 +3864,7 @@ where
             let surface_request = overlay_output
                 .surface_layer
                 .filter(|request| request.visible)
-                .zip(surface_layer.as_ref())
+                .zip(surface_layer.as_ref().and_then(MonitorLayer::shown))
                 .filter(|(request, _)| {
                     crate::quad_is_submittable(
                         &crate::OverlayQuad::new(0, request.pose, request.size),
@@ -4024,7 +3953,6 @@ where
                 && (decoded.is_some() || last_remote_synthetic.is_none()))
             .then(|| ProjectionPicture {
                 revision: decoded.map(|(_, revision)| revision),
-                dither: compositor.dither,
             });
             let reuse_projection = !skip_projection
                 && (direct_shown
@@ -4045,15 +3973,8 @@ where
 
                 let mut decoded_presented = decoded.is_some();
                 let mut shown = picture;
-                if let Some(program) = renderer.ssw_warp.as_mut() {
-                    program.set_dither(compositor.dither);
-                }
                 if direct {
-                    if !renderer.submit_direct(
-                        &mut vulkan,
-                        image_index as usize,
-                        compositor.dither,
-                    )? {
+                    if !renderer.submit_direct(&mut vulkan, image_index as usize)? {
                         renderer.submit(image_index as usize, synthetic_frame, false)?;
                         decoded_presented = false;
                         shown = None;
@@ -4065,11 +3986,11 @@ where
                         }
                         None => false,
                     };
-                    // C3: the present pass replaces the blit for the dither,
-                    // and to undo the warp of a foveated stream.
+                    // The present pass replaces the blit to undo the warp of
+                    // a foveated stream.
                     let foveated = decoded.projection.is_some_and(|p| p.foveation().is_some());
                     let presented = !warped
-                        && (compositor.dither || foveated)
+                        && foveated
                         && renderer.submit_presented(image_index as usize, decoded, revision)?;
                     if !warped && !presented {
                         renderer.submit_decoded(image_index as usize, decoded, revision)?;
@@ -4162,7 +4083,7 @@ where
                 .views(&projection_views)
                 .into_raw();
             let projection_settings =
-                projection_layer_settings(compositor.filter, fade_next, layer_settings_available);
+                projection_layer_settings(compositor.sharpen, fade_next, layer_settings_available);
             projection.next = projection_settings.as_ref().map_or(fade_next, |entry| {
                 (entry as *const xr::sys::CompositionLayerSettingsFB).cast()
             });
@@ -4282,15 +4203,15 @@ where
             };
             let mut surface_quad = None;
             let mut surface_cylinder = None;
-            if let Some((request, layer)) = surface_request {
+            if let Some((request, (layer_swapchain, layer_size))) = surface_request {
                 let sub_image = xr::SwapchainSubImage::new()
-                    .swapchain(layer.swapchain())
+                    .swapchain(layer_swapchain)
                     .image_array_index(0)
                     .image_rect(xr::Rect2Di {
                         offset: xr::Offset2Di { x: 0, y: 0 },
                         extent: xr::Extent2Di {
-                            width: layer.width as i32,
-                            height: layer.height as i32,
+                            width: layer_size.0 as i32,
+                            height: layer_size.1 as i32,
                         },
                     });
                 let submitting_cylinder =
@@ -6052,24 +5973,18 @@ fn layer_settings_chain(
     }
 }
 
-/// The compositor's filtering of the PC's picture, ahead of `next` in the
-/// layer's chain. `None` when nothing was asked for.
+/// The compositor's sharpening of the PC's picture, ahead of `next` in the
+/// layer's chain. `None` when it was not asked for. Supersampling is left out:
+/// the runtime does not apply it to projection layers.
 fn projection_layer_settings(
-    filter: CompositorFilter,
+    sharpen: bool,
     next: *const std::ffi::c_void,
     layer_settings_available: bool,
 ) -> Option<xr::sys::CompositionLayerSettingsFB> {
-    use xr::sys::CompositionLayerSettingsFlagsFB as Flags;
-    let layer_flags = match filter {
-        _ if !layer_settings_available => return None,
-        CompositorFilter::Off => return None,
-        CompositorFilter::SuperSampling => Flags::QUALITY_SUPER_SAMPLING,
-        CompositorFilter::Sharpened => Flags::QUALITY_SUPER_SAMPLING | Flags::QUALITY_SHARPENING,
-    };
-    Some(xr::sys::CompositionLayerSettingsFB {
+    (sharpen && layer_settings_available).then_some(xr::sys::CompositionLayerSettingsFB {
         ty: xr::sys::CompositionLayerSettingsFB::TYPE,
         next,
-        layer_flags,
+        layer_flags: xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
     })
 }
 
@@ -6177,6 +6092,7 @@ fn create_projection_target(
                 spec.format,
                 dimensions,
                 &vulkan_images,
+                STEREO_VIEW_COUNT as u32,
                 timing,
             );
             let program = crate::ssw_warp::SswWarpProgram::new(
@@ -7442,7 +7358,7 @@ struct SyntheticRenderer {
     dimensions: vk::Extent2D,
     view_count: u32,
     /// SSW mesh warp (PR-8); `None` when it could not be built or failed.
-    /// Its present pipeline also replaces the decoded blit (C3 dither).
+    /// Its present pipeline also replaces the blit of a foveated picture.
     ssw_warp: Option<crate::ssw_warp::SswWarpProgram>,
     /// Eye layers for the single-pass present (VQ-5).
     direct: Option<crate::direct_present::DirectTargets>,
@@ -7450,7 +7366,7 @@ struct SyntheticRenderer {
     present: PresentStats,
 }
 
-/// Bookkeeping of the dithered present pass (plan
+/// Bookkeeping of the present pass (plan
 /// `COLOR_10BIT_QUALITY_PLAN.md`, C3).
 #[derive(Default)]
 struct PresentStats {
@@ -8018,12 +7934,9 @@ impl SyntheticRenderer {
         if now.duration_since(logged_at) >= std::time::Duration::from_secs(10) {
             let stats = &mut self.present;
             log::info!(
-                "present pass: gpu avg {} us over {} frames, dither {}, blit fallbacks {}",
+                "present pass: gpu avg {} us over {} frames, blit fallbacks {}",
                 stats.gpu_us_sum / u64::from(stats.gpu_samples.max(1)),
                 stats.gpu_samples,
-                self.ssw_warp
-                    .as_ref()
-                    .is_some_and(|program| program.dither()),
                 stats.blit_fallbacks,
             );
             stats.logged_at = Some(now);
@@ -8040,7 +7953,6 @@ impl SyntheticRenderer {
         &mut self,
         vulkan: &mut VulkanContext,
         image_index: usize,
-        dither: bool,
     ) -> Result<bool, BootstrapError> {
         let Some((revision, frame)) = vulkan.live_decoded_frame else {
             return Ok(false);
@@ -8118,8 +8030,9 @@ impl SyntheticRenderer {
                 image_index,
                 frame.view,
                 direct.physical,
-                eyes,
-                dither,
+                &eyes,
+                // Costs nothing in a pass that draws anyway.
+                true,
             );
             self.device
                 .end_command_buffer(command)

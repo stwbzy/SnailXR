@@ -13,12 +13,12 @@
 //! `SNAILXR_ENC_*` tuning applies as in the server. `VQ_FOVEATE=<edge ratio>`
 //! encodes a foveated picture and `VQ_EYE=<width>x<height>` sets the encoded eye
 //! (that of the clip by default). The header line then ends with the encoded
-//! eye and its optical centres.
+//! eye and its optical centres. `VQ_SHARPNESS=<percent>` is the slider.
 
 use std::io::Read;
 use std::path::Path;
 
-use snail_core::{ClockDomain, FoveationParams, FoveationPreset, FrameId, TimestampNs};
+use snail_core::{ClockDomain, FoveationParams, FrameId, TimestampNs};
 use snail_gpu::{
     CompositorRenderParams, ExportedDmaBufRgba, GpuDevice, PixelFormat, VaapiCodec,
     ZeroCopyVideoSession,
@@ -68,8 +68,7 @@ fn main() -> Result<(), Error> {
         Ok(ratio) => {
             let ratio: f32 = ratio.parse()?;
             let optics = snail_core::HeadsetOptics::default();
-            let mut params = FoveationParams::from_optics(FoveationPreset::Subtle, &optics)
-                .ok_or("no foveation")?;
+            let mut params = FoveationParams::from_optics(30, &optics).ok_or("no foveation")?;
             params.edge_ratio = [ratio; 2];
             Some(params).filter(FoveationParams::is_valid)
         }
@@ -96,6 +95,9 @@ fn main() -> Result<(), Error> {
         bps(mbps)?,
     )?;
     session.set_foveation(foveation);
+    if let Ok(percent) = std::env::var("VQ_SHARPNESS") {
+        session.set_explicit_sharpness(percent.parse()?);
+    }
     let params = CompositorRenderParams {
         has_scene_eyes: true,
         ..CompositorRenderParams::default()

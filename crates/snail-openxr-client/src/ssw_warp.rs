@@ -131,7 +131,7 @@ pub(crate) struct SswWarpProgram {
     query_pool: vk::QueryPool,
     /// `(ns per timestamp tick, valid bit width)` when the queue supports timestamps.
     timestamp_timing: Option<(f32, u32)>,
-    /// Dither the final 8-bit write (C3). Off until asked for.
+    /// Dither the final 8-bit write (C3). Only the tests turn it off.
     dither: bool,
 }
 
@@ -195,7 +195,7 @@ impl SswWarpProgram {
             slots: Vec::with_capacity(images.len()),
             query_pool: vk::QueryPool::null(),
             timestamp_timing: timestamp_timing.filter(|&(_, bits)| bits > 0),
-            dither: false,
+            dither: true,
         };
         // SAFETY: every object is created on `device`; on error `program`
         // drops and destroys whatever was created so far.
@@ -816,15 +816,10 @@ impl SswWarpProgram {
         }
     }
 
-    /// Turns the dither of the final 8-bit write on or off (C3 A/B).
+    /// Turns the dither of the final 8-bit write on or off, to compare.
+    #[cfg(test)]
     pub(crate) fn set_dither(&mut self, on: bool) {
         self.dither = on;
-    }
-
-    /// Whether the final write is dithered.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn dither(&self) -> bool {
-        self.dither
     }
 
     /// Records the plain present of `source` (each eye stretched over its

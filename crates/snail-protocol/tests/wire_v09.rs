@@ -322,7 +322,10 @@ fn desktop_overlay_v09_fixed_bytes_roundtrip_and_capability_gating() {
     ));
 
     let bytes = encode(&envelope(V09, msg)).unwrap();
-    assert_eq!(bytes.len(), HEADER_LEN + snail_protocol::DESKTOP_OVERLAY_LEN);
+    assert_eq!(
+        bytes.len(),
+        HEADER_LEN + snail_protocol::DESKTOP_OVERLAY_LEN
+    );
     // Fixed byte-vector check for the 45-byte DesktopOverlay payload (tag 32 in v0.9).
     assert_eq!(bytes[8], 32);
     #[rustfmt::skip]

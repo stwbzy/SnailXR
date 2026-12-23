@@ -31,7 +31,8 @@ impl SettingId {
     pub const DRS_MIN_PERCENT: Self = Self(9);
     /// Upper Auto-DRS bound in percent (`U32`).
     pub const DRS_MAX_PERCENT: Self = Self(10);
-    /// Resampling filter (`Enum`: 0 Lanczos, 1 bilinear + CAS, 2 bilinear).
+    /// Resampling filter (`Enum`: 0 Lanczos, 4 HSAA). 1 bilinear + CAS,
+    /// 2 bilinear and 3 SGSR are retired: a PC takes them as Lanczos.
     pub const RESAMPLE: Self = Self(11);
     /// Reserved: FEC mode.
     pub const FEC_MODE: Self = Self(12);
@@ -136,8 +137,9 @@ impl SettingId {
     /// Only listed after negotiating `HAND_TRACKING_V1` (`v0.18`). Controlled on
     /// the PC (`snail-server` / `snailxr-hub`), synced to the headset.
     pub const HAND_TRACKING: Self = Self(43);
-    /// Foveated encoding preset: 0 off, 1 subtle, 2 balanced, 3 aggressive.
-    /// Only listed after negotiating `FOVEATED_ENCODING_V1` (`v0.20`).
+    /// Retired: foveated encoding preset (`Enum`: 0 off, 1 subtle, 2 balanced,
+    /// 3 aggressive). Servers up to v0.2.0 list it; see
+    /// [`Self::FOVEATION_PERCENT`].
     pub const FOVEATED_ENCODING: Self = Self(44);
     /// Meta body tracking at high fidelity, with the cameras (`Bool`, default
     /// on; `Live`). Only listed after negotiating `META_BODY_V1` (`v0.23`).
@@ -150,6 +152,12 @@ impl SettingId {
     /// [`BODY_META_LEG_LOCK_MODES`], default off; `Live`). Only listed after
     /// negotiating `META_BODY_V1` (`v0.23`).
     pub const BODY_META_LEG_LOCK: Self = Self(47);
+    /// Foveated encoding in percent (`U32`, 0–80 in steps of 5, default 50;
+    /// `RestartsStream`): 0 is off and 80 leaves the edges at a quarter of
+    /// their density. Only listed after negotiating `FOVEATED_ENCODING_V1`.
+    /// It takes the place of [`Self::FOVEATED_ENCODING`], and like
+    /// [`Self::SLEEP_SCALE_PERCENT`] needs no capability of its own.
+    pub const FOVEATION_PERCENT: Self = Self(48);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {

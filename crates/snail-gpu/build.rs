@@ -15,6 +15,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_p010.comp");
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_p010.spv");
     println!("cargo:rerun-if-changed=assets/dynamic_sbs_fine.spv");
+    println!("cargo:rerun-if-changed=assets/shrink_eyes.comp");
+    println!("cargo:rerun-if-changed=assets/shrink_eyes.spv");
     println!("cargo:rerun-if-changed=assets/fine_chroma.comp");
     println!("cargo:rerun-if-changed=assets/fine_chroma_nv12.spv");
     println!("cargo:rerun-if-changed=assets/fine_chroma_p010.spv");
@@ -23,6 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/ssw_halve_r16.comp");
     println!("cargo:rerun-if-changed=assets/ssw_halve_r16.spv");
     println!("cargo:rerun-if-changed=assets/sgsr1_edge_direction.glsl");
+    println!("cargo:rerun-if-changed=assets/cas.glsl");
     println!("cargo:rerun-if-env-changed=FFNVCODEC_INCLUDE_DIR");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

@@ -33,6 +33,8 @@ const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
 const DYNAMIC_SBS_NV12_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_nv12.spv");
 /// `dynamic_sbs_nv12.comp` with `FINE_CHROMA`: feeds [`FineChroma`].
 const DYNAMIC_SBS_FINE_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_fine.spv");
+/// Runs before the compositor on foveated frames; same descriptor set.
+const SHRINK_EYES_SPV: &[u8] = include_bytes!("../../assets/shrink_eyes.spv");
 const DYNAMIC_SBS_P010_SPV: &[u8] = include_bytes!("../../assets/dynamic_sbs_p010.spv");
 
 /// Imported DMA-BUF backed `vk::Image` + `vk::ImageView` with deterministic RAII teardown.
@@ -984,6 +986,17 @@ fn create_device_local_nv12_plane(
     height: u32,
     vk_format: vk::Format,
 ) -> Result<ImportedDmaBufImage, GpuError> {
+    let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
+    create_device_local_image(gpu, width, height, vk_format, usage)
+}
+
+fn create_device_local_image(
+    gpu: &GpuDevice,
+    width: u32,
+    height: u32,
+    vk_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> Result<ImportedDmaBufImage, GpuError> {
     let dev = &gpu.0.device;
     let image_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -997,7 +1010,7 @@ fn create_device_local_nv12_plane(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: `image_info` is valid for this call.
@@ -1418,6 +1431,7 @@ pub struct DynamicSbsNv12Pipeline {
     pipeline: vk::Pipeline,
     pipeline_p010: vk::Pipeline,
     pipeline_fine: vk::Pipeline,
+    pipeline_shrink: vk::Pipeline,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -1433,6 +1447,9 @@ pub struct DynamicSbsNv12Pipeline {
     chroma_mode: u32,
     /// Second pass of [`CHROMA_FINE`], created by the first frame that uses it.
     fine_chroma: Option<FineChroma>,
+    /// Both eyes at a quarter each way while frames are foveated, what the
+    /// blurred edges are read from.
+    shrunk_eyes: Option<ImportedDmaBufImage>,
     /// HSAA state while `resample_quality` is [`ResampleQuality::Hsaa`].
     hsaa: Option<StereoHsaa>,
     hsaa_status: HsaaStatus,
@@ -1474,6 +1491,7 @@ impl Drop for DynamicSbsNv12Pipeline {
         let _ = self.gpu.quiesce_lifecycle();
         self.eye_readback = None;
         self.fine_chroma = None;
+        self.shrunk_eyes = None;
         self.images.clear();
         self.desktop_images.clear();
         // SAFETY: GPU queue is idle and all descriptors/resources belong to this struct.
@@ -1486,6 +1504,10 @@ impl Drop for DynamicSbsNv12Pipeline {
             self.gpu.0.device.destroy_pipeline(self.pipeline, None);
             self.gpu.0.device.destroy_pipeline(self.pipeline_p010, None);
             self.gpu.0.device.destroy_pipeline(self.pipeline_fine, None);
+            self.gpu
+                .0
+                .device
+                .destroy_pipeline(self.pipeline_shrink, None);
             self.gpu
                 .0
                 .device
@@ -1571,6 +1593,16 @@ impl DynamicSbsNv12Pipeline {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(10)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         // SAFETY: bindings slice lives across layout creation.
         let descriptor_layout = unsafe {
@@ -1583,10 +1615,10 @@ impl DynamicSbsNv12Pipeline {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(12),
+                .descriptor_count(13),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(2),
+                .descriptor_count(3),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1),
@@ -1655,6 +1687,7 @@ impl DynamicSbsNv12Pipeline {
         let pipeline = compile_spv(DYNAMIC_SBS_NV12_SPV)?;
         let pipeline_p010 = compile_spv(DYNAMIC_SBS_P010_SPV)?;
         let pipeline_fine = compile_spv(DYNAMIC_SBS_FINE_SPV)?;
+        let pipeline_shrink = compile_spv(SHRINK_EYES_SPV)?;
 
         // SAFETY: create resettable command pool, 1 primary command buffer, and 1 fence.
         let cmd_pool = unsafe {
@@ -1703,6 +1736,7 @@ impl DynamicSbsNv12Pipeline {
             pipeline,
             pipeline_p010,
             pipeline_fine,
+            pipeline_shrink,
             cmd_pool,
             cmd,
             fence,
@@ -1716,6 +1750,7 @@ impl DynamicSbsNv12Pipeline {
             sampling_stats: SamplingStats::default(),
             chroma_mode: chroma_mode(std::env::var("SNAILXR_CHROMA").ok().as_deref()),
             fine_chroma: None,
+            shrunk_eyes: None,
             hsaa: None,
             hsaa_status: HsaaStatus::Untried,
             hsaa_nv12: std::env::var("SNAIL_HSAA_NV12").is_ok_and(|v| v.trim() == "1"),
@@ -1918,6 +1953,30 @@ impl DynamicSbsNv12Pipeline {
                 self.chroma_mode = CHROMA_MEAN;
             }
         }
+    }
+
+    /// Has the image for the shrunk eyes ready, or none if `eye` is `None` or it
+    /// cannot be made: the blur then reads the full eyes, as wide but rougher.
+    fn prepare_shrunk_eyes(&mut self, eye: Option<[u32; 2]>) {
+        let size = eye.map(|[w, h]| (w.div_ceil(4).max(1) * 2, h.div_ceil(4).max(1)));
+        if self.shrunk_eyes.as_ref().map(|i| (i.width, i.height)) == size {
+            return;
+        }
+        if self.shrunk_eyes.is_some() {
+            // Every submission is waited for; idle the queue anyway.
+            let _ = self.gpu.quiesce_lifecycle();
+            self.shrunk_eyes = None;
+        }
+        self.shrunk_eyes = size.and_then(|(width, height)| {
+            create_device_local_image(
+                &self.gpu,
+                width,
+                height,
+                vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+            )
+            .ok()
+        });
     }
 
     /// Lets HSAA write the NV12 planes on frames with nothing to composite
@@ -2363,7 +2422,7 @@ impl DynamicSbsNv12Pipeline {
         } else {
             (params.scene_fade_rgba, params.grid_alpha)
         };
-        let uniforms = CompositorUniforms {
+        let mut uniforms = CompositorUniforms {
             scene_fade,
             bg_fade: params.bg_fade_rgba,
             left_fov: params.left_fov_tan,
@@ -2503,6 +2562,16 @@ impl DynamicSbsNv12Pipeline {
         };
         let is_p010 = y_plane.format == vk::Format::R16_UNORM;
         self.prepare_fine_chroma((w, h), is_p010);
+        let foveated = has_scene != 0 && foveation.edge_ratio.iter().any(|r| *r < 1.0);
+        self.prepare_shrunk_eyes(foveated.then(|| {
+            let [u0, v0, u1, v1] = bounds_left;
+            let texels = |span: f32, size: u32| (span.abs() * size as f32).round() as u32;
+            [
+                texels(u1 - u0, left_tex_size[0]),
+                texels(v1 - v0, left_tex_size[1]),
+            ]
+        }));
+        uniforms.grid_params[1] = f32::from(u8::from(self.shrunk_eyes.is_some()));
         // Plan NQ-8a: with nothing but the 1:1 reconstruction to show, HSAA
         // writes the planes itself and the compositor pass is skipped.
         let fused = (!is_p010
@@ -2630,6 +2699,20 @@ impl DynamicSbsNv12Pipeline {
                     .image_layout(layout)
             });
 
+            let shrunk = self.shrunk_eyes.as_ref();
+            let shrunk_info = [shrunk.map_or(
+                vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(self.fallback_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                |image| {
+                    vk::DescriptorImageInfo::default()
+                        .sampler(self.sampler)
+                        .image_view(image.view)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                },
+            )];
+
             let writes = [
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.descriptor_set)
@@ -2661,10 +2744,22 @@ impl DynamicSbsNv12Pipeline {
                     .dst_binding(5)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&extra_infos),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&shrunk_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&shrunk_info),
             ];
+            // Only the pass that fills the shrunk eyes uses the storage image.
+            let writes = &writes[..if shrunk.is_some() { 8 } else { 7 }];
             // SAFETY: all referenced views are live and queue is serialized by queue_lock.
             unsafe {
-                dev.update_descriptor_sets(&writes, &[]);
+                dev.update_descriptor_sets(writes, &[]);
                 if let Some(hsaa) = self.hsaa.as_mut().filter(|_| fused.is_some()) {
                     // The previous submission was waited for, and the planes
                     // outlive this one.
@@ -2773,11 +2868,6 @@ impl DynamicSbsNv12Pipeline {
                     } else {
                         self.pipeline
                     };
-                    dev.cmd_bind_pipeline(
-                        self.cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        active_pipeline,
-                    );
                     dev.cmd_bind_descriptor_sets(
                         self.cmd,
                         vk::PipelineBindPoint::COMPUTE,
@@ -2792,6 +2882,53 @@ impl DynamicSbsNv12Pipeline {
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         push_bytes,
+                    );
+                    if let Some(shrunk) = shrunk {
+                        let barrier = |from, stage, src, dst| {
+                            dev.cmd_pipeline_barrier(
+                                self.cmd,
+                                stage,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[vk::ImageMemoryBarrier::default()
+                                    .image(shrunk.image)
+                                    .old_layout(from)
+                                    .new_layout(vk::ImageLayout::GENERAL)
+                                    .src_access_mask(src)
+                                    .dst_access_mask(dst)
+                                    .subresource_range(sub)],
+                            );
+                        };
+                        barrier(
+                            vk::ImageLayout::UNDEFINED,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::SHADER_WRITE,
+                        );
+                        dev.cmd_bind_pipeline(
+                            self.cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipeline_shrink,
+                        );
+                        dev.cmd_dispatch(
+                            self.cmd,
+                            shrunk.width.div_ceil(8),
+                            shrunk.height.div_ceil(8),
+                            1,
+                        );
+                        barrier(
+                            vk::ImageLayout::GENERAL,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                    }
+                    dev.cmd_bind_pipeline(
+                        self.cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        active_pipeline,
                     );
                     let gx = (w / 2).div_ceil(8);
                     let gy = (h / 2).div_ceil(8);

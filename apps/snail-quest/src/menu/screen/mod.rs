@@ -12,8 +12,8 @@ use snail_ui::{
 };
 
 use super::model::{
-    parse_manual_ip, ConnectRequest, MenuModel, PairingModel, RemoteAvailability, ScreenActions,
-    StatsView, Tab, LANGUAGES, PRESETS,
+    parse_manual_ip, resample_choice, ConnectRequest, MenuModel, PairingModel, RemoteAvailability,
+    ScreenActions, StatsView, Tab, LANGUAGES, PRESETS, RESAMPLE_VALUES,
 };
 use super::rocio::{Bubble, LENS_PX};
 use crate::connection::{ConnectionIssue, ConnectionPhase, ConnectionStatus};
@@ -21,11 +21,8 @@ use crate::pairing::{PairingCommand, PairingError, PairingPhase};
 use crate::settings::{Brightness, MenuHold};
 use snail_pairing::PairingCode;
 
-/// Server `RESAMPLE` choices in wire order; older servers announce fewer
-/// (SGSR from 4, HSAA from 5) and the list is cut to that.
-const RESAMPLE_NAMES: [&str; 5] = ["Lanczos", "Bil. + CAS", "Bilinear", "SGSR", "HSAA"];
-/// Index of SGSR in [`RESAMPLE_NAMES`].
-const SGSR: u8 = 3;
+/// Names of [`RESAMPLE_VALUES`]; a PC without HSAA leaves only the first.
+const RESAMPLE_NAMES: [&str; 2] = ["Normal", "HSAA"];
 
 /// What the connection card shows.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1111,13 +1108,22 @@ fn stream_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         let SettingRange::Enum { options } = descriptor.range else {
             continue;
         };
+        let announced = options;
         let mut options = usize::from(options).min(names.len());
         if id == SettingId::CODEC && !model.av1_decode_supported {
             options = options.min(3);
         }
+        if id == SettingId::RESAMPLE {
+            options = 1 + usize::from(announced > RESAMPLE_VALUES[1]);
+        }
         let hint = apply_hint(Some(descriptor.apply));
         heading(ui, area.take_top(LABEL), label, hint);
-        let mut selected = usize::from(choice);
+        let resample = id == SettingId::RESAMPLE;
+        let mut selected = if resample {
+            resample_choice(choice)
+        } else {
+            usize::from(choice)
+        };
         if ui
             .segmented(
                 key,
@@ -1127,8 +1133,13 @@ fn stream_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
             )
             .changed
         {
-            if let Ok(selected) = u8::try_from(selected) {
-                remote.edit(id, SettingValue::Enum(selected));
+            let value = if resample {
+                RESAMPLE_VALUES.get(selected).copied()
+            } else {
+                u8::try_from(selected).ok()
+            };
+            if let Some(value) = value {
+                remote.edit(id, SettingValue::Enum(value));
             }
         }
         area.take_top(theme.gap);
@@ -1775,12 +1786,6 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         if let Some(next) = setting_ruler(ui, "sharpness", ruler, value, range, 1.0, Some(0.0)) {
             remote.edit(SettingId::SHARPNESS_PERCENT, SettingValue::U32(next));
         }
-        // Where the other amounts have their switch: SGSR ignores the ruler.
-        if remote.choice(SettingId::RESAMPLE) == Some(SGSR) {
-            body.take_top(RULER_SWITCH - CONTROL);
-            let note = body.take_top(CONTROL);
-            ui.paragraph(note, TextRole::Dim, ui.tr(TextId::SgsrFixedSharpnessNote));
-        }
     }
     area.take_top(MODULE_GAP);
 
@@ -1810,21 +1815,35 @@ fn stream_screen(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel) {
         let SettingRange::Enum { options } = descriptor.range else {
             continue;
         };
+        let announced = options;
         let mut options = usize::from(options).min(names.len());
         if id == SettingId::CODEC && !model.av1_decode_supported {
             options = options.min(3);
+        }
+        if id == SettingId::RESAMPLE {
+            options = 1 + usize::from(announced > RESAMPLE_VALUES[1]);
         }
         let body = ui.module(rect, ui.tr(label), None);
         if let Some(note) = apply_note(Some(descriptor.apply)) {
             ui.module_note(rect, ui.tr(note), theme.text_dim, None);
         }
-        let mut selected = usize::from(choice);
+        let resample = id == SettingId::RESAMPLE;
+        let mut selected = if resample {
+            resample_choice(choice)
+        } else {
+            usize::from(choice)
+        };
         if ui
             .liquid_select(key, body, &names[..options], &mut selected)
             .changed
         {
-            if let Ok(selected) = u8::try_from(selected) {
-                remote.edit(id, SettingValue::Enum(selected));
+            let value = if resample {
+                RESAMPLE_VALUES.get(selected).copied()
+            } else {
+                u8::try_from(selected).ok()
+            };
+            if let Some(value) = value {
+                remote.edit(id, SettingValue::Enum(value));
             }
         }
     }

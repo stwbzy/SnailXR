@@ -11,12 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fine colour** (`chroma fine|off`, or `SNAILXR_CHROMA=fine` at start; off by default): colour is prepared for the way the headset interpolates it, and with VA-API it is quantised finer than brightness (AV1 and HEVC). Small coloured lights and coloured edges look closer to the game at the same bitrate, for about 0.5 ms of GPU on an Arc A750. No new APK needed.
 
-- **Small canvas** (`canvas small|full`; full by default, not saved): foveated frames are encoded at four fifths of the size each way, 64 % of the pixels, for less encode and decode time. The centre keeps more detail than the full picture and the edges lose some. Foveated encoding is `balanced` unless another preset is set. Needs a headset with foveated encoding (`v0.20`); no new APK.
-
 - **Direct picture** (headset, Advanced page, `single_pass_present=on`; off by default): the decoder's image is drawn straight onto the display image instead of going through a 64-bit copy that is written and read again. Each image is drawn once and given back to the decoder. Frames keep being converted while the glass blur or SSW need the copy.
+
+- **Panel colours on the monitor**: with a colour other than «Auto», the headset draws the in-VR monitor itself, so «Panel colors» reaches it too. If it cannot, the monitor is shown as before.
 
 ### Changed
 
+- **Sharpness is AMD FidelityFX CAS**, applied before encoding like SteamVR's «Sharpen image before encoding». The old slider had almost no effect. 0 % leaves the picture alone, 50 % is AMD's strongest, and from there to 100 % it also sharpens text and outlines, which CAS leaves alone next to black or white. Settings saved at a high value will look much sharper than before.
+- **Foveated video is a percentage**, 0 to 80 %, in the headset and in SnailXR Server (new setting 48; 44 is retired). It was four presets that looked alike. Now the picture blurs away from the middle, nearer and more with every step; from 30 % up fewer pixels are encoded, sent and decoded too (half at 80 %). `off`, `subtle`, `balanced` and `aggressive` are still read from `server.conf`, as 0, 30, 50 and 60 %. A new server and an older APK, or the other way round, work together but without this control.
+- **Resampling is «Normal» or HSAA**. The bilinear and SGSR options looked the same as Lanczos; `server.conf` files that name them use Lanczos.
+- **Advanced page** (headset): «Size 1:1» is always on, «Headset filter» is now an on/off sharpening for games, and «Smooth gradients» is gone. The last one is applied where it costs nothing.
+- **Notifications after a break**: with the headset away, at most 5 pending notifications are shown on reconnecting. When there were more, one of them says how many are unread and from which apps.
 - **Per-frame video budget** (VA-API): a game running below the refresh rate now gets the bitrate of the frames it does not send, and no frame grows past what the headset decodes in time, so a very high bitrate no longer adds latency. Compare live with `budget on|off`, or start with `SNAILXR_FRAME_BUDGET=off`. The `TELEM` line reports real Mbps, kB per frame and what limits them.
 
 ## [0.2.0] - 2026-12-20

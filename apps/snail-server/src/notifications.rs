@@ -5,12 +5,15 @@
 //!    SlimeVR, VRCX, and third-party VR notification bridges).
 //! 2. `dbus-monitor --session` on `org.freedesktop.Notifications.Notify` for
 //!    desktop toast notifications (Discord, Telegram, system alerts).
+//!
+//! While no headset is connected they are only counted, with the last few kept:
+//! coming back shows a summary and those, not everything that happened.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -21,6 +24,12 @@ use crate::host_telemetry::truncate_utf8;
 
 pub const XSOVERLAY_NOTIFY_ADDR: &str = "127.0.0.1:42069";
 const MAX_QUEUED_NOTIFICATIONS: usize = 16;
+/// The most that are shown one by one when a headset comes back.
+const MAX_MISSED_SHOWN: usize = 5;
+/// Apps counted apart while away; the rest only add to the total.
+const MAX_MISSED_APPS: usize = 32;
+/// Apps named in the summary.
+const SUMMARY_APPS: usize = 3;
 const DEFAULT_TIMEOUT_MS: u16 = 4500;
 
 /// One owned notification ready to transmit to the Quest overlay.
@@ -32,6 +41,144 @@ pub struct QueuedNotification {
     pub app_name: String,
     pub title: String,
     pub body: String,
+}
+
+/// A notification as an app sent it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedNotification {
+    app: String,
+    title: String,
+    body: String,
+    timeout_ms: u16,
+    urgency: u8,
+    /// It rewrites one already on screen (a download's progress, a song).
+    update: bool,
+}
+
+/// What arrived while no headset was connected.
+#[derive(Default)]
+struct Missed {
+    total: usize,
+    by_app: Vec<(String, usize)>,
+    /// The newest ones, oldest first.
+    recent: VecDeque<QueuedNotification>,
+}
+
+impl Missed {
+    fn add(&mut self, item: QueuedNotification, update: bool) {
+        if update {
+            let same_app = |old: &&mut QueuedNotification| old.app_name == item.app_name;
+            if let Some(old) = self.recent.iter_mut().rev().find(same_app) {
+                *old = item;
+                return;
+            }
+        }
+        self.total = self.total.saturating_add(1);
+        if let Some((_, count)) = self
+            .by_app
+            .iter_mut()
+            .find(|(app, _)| *app == item.app_name)
+        {
+            *count = count.saturating_add(1);
+        } else if self.by_app.len() < MAX_MISSED_APPS && !item.app_name.is_empty() {
+            self.by_app.push((item.app_name.clone(), 1));
+        }
+        while self.recent.len() >= MAX_MISSED_SHOWN {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(item);
+    }
+
+    /// The notification that stands for all of them, when there are too many
+    /// to show one by one.
+    fn summary(&mut self, id: u32, spanish: bool) -> Option<QueuedNotification> {
+        if self.total <= MAX_MISSED_SHOWN {
+            return None;
+        }
+        let title = if spanish {
+            format!("Tienes {} notificaciones sin leer.", self.total)
+        } else {
+            format!("You have {} unread notifications.", self.total)
+        };
+        // Stable: apps with as many keep the order they came in.
+        self.by_app
+            .sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let apps: Vec<String> = self
+            .by_app
+            .iter()
+            .take(SUMMARY_APPS)
+            .map(|(app, count)| format!("{app}: {count}"))
+            .collect();
+        Some(clamp_notification(
+            id,
+            DEFAULT_TIMEOUT_MS,
+            1,
+            "SnailXR",
+            &title,
+            &apps.join(" · "),
+        ))
+    }
+}
+
+/// Where notifications wait: to be sent, or for a headset to come back.
+#[derive(Default)]
+struct Inbox {
+    connected: bool,
+    pending: VecDeque<QueuedNotification>,
+    missed: Missed,
+    last_id: u32,
+}
+
+impl Inbox {
+    fn next_id(&mut self) -> u32 {
+        self.last_id = self.last_id.wrapping_add(1).max(1);
+        self.last_id
+    }
+
+    fn add(&mut self, new: &ParsedNotification) {
+        let id = self.next_id();
+        let item = clamp_notification(
+            id,
+            new.timeout_ms,
+            new.urgency,
+            &new.app,
+            &new.title,
+            &new.body,
+        );
+        if !self.connected {
+            self.missed.add(item, new.update);
+            return;
+        }
+        while self.pending.len() >= MAX_QUEUED_NOTIFICATIONS {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(item);
+    }
+
+    fn connect(&mut self, spanish: bool) {
+        self.connected = true;
+        let mut missed = std::mem::take(&mut self.missed);
+        let id = self.next_id();
+        self.pending.extend(missed.summary(id, spanish));
+        self.pending.extend(missed.recent);
+    }
+
+    fn disconnect(&mut self) {
+        self.connected = false;
+        for item in std::mem::take(&mut self.pending) {
+            self.missed.add(item, false);
+        }
+    }
+}
+
+/// Whether this PC speaks Spanish, by its locale. Notifications come in the
+/// language of the PC, and so does their summary.
+fn pc_speaks_spanish(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|value| !value.is_empty())
+        .is_some_and(|locale| locale == "es" || locale.starts_with("es_"))
 }
 
 fn clamp_notification(
@@ -98,7 +245,7 @@ fn extract_json_number(raw: &str, key: &str) -> Option<f32> {
 }
 
 /// Parses XSOverlay / VRCX / SlimeVR UDP JSON notification payloads.
-pub(crate) fn parse_xsoverlay_json(raw: &str) -> Option<(String, String, String, u16)> {
+pub(crate) fn parse_xsoverlay_json(raw: &str) -> Option<ParsedNotification> {
     let title = extract_json_string(raw, "title").unwrap_or_default();
     let body = extract_json_string(raw, "content")
         .or_else(|| extract_json_string(raw, "body"))
@@ -114,7 +261,14 @@ pub(crate) fn parse_xsoverlay_json(raw: &str) -> Option<(String, String, String,
             val.round().clamp(1000.0, 30_000.0) as u16
         }
     });
-    Some((app, title, body, timeout_ms))
+    Some(ParsedNotification {
+        app,
+        title,
+        body,
+        timeout_ms,
+        urgency: 1,
+        update: false,
+    })
 }
 
 /// Stateful parser for `dbus-monitor --session "interface='org.freedesktop.Notifications',member='Notify'"`.
@@ -127,6 +281,7 @@ pub(crate) struct DbusNotifyParser {
     expect_urgency_byte: bool,
     urgency: u8,
     timeout_ms: i32,
+    update: bool,
 }
 
 impl DbusNotifyParser {
@@ -144,7 +299,7 @@ impl DbusNotifyParser {
     }
 
     /// Feeds one line of `dbus-monitor` stdout; returns `Some(...)` once a `Notify` call finishes.
-    pub(crate) fn feed_line(&mut self, line: &str) -> Option<(String, String, String, u16, u8)> {
+    pub(crate) fn feed_line(&mut self, line: &str) -> Option<ParsedNotification> {
         let raw_line = line.trim_end_matches(['\r', '\n']);
         let trimmed = raw_line.trim();
         if trimmed.starts_with("method call ") && trimmed.contains("member=Notify") {
@@ -156,6 +311,7 @@ impl DbusNotifyParser {
             self.expect_urgency_byte = false;
             self.urgency = 1;
             self.timeout_ms = i32::from(DEFAULT_TIMEOUT_MS);
+            self.update = false;
             return done;
         }
         if !self.in_notify {
@@ -224,6 +380,11 @@ impl DbusNotifyParser {
             }
         }
         if self.container_depth == 0 {
+            // `replaces_id`, the only top-level uint32.
+            if let Some(id) = trimmed.strip_prefix("uint32 ") {
+                self.update = id.trim() != "0";
+                return None;
+            }
             if let Some(t_str) = trimmed.strip_prefix("int32 ") {
                 if let Ok(ms) = t_str.trim().parse::<i32>() {
                     self.timeout_ms = ms;
@@ -234,7 +395,7 @@ impl DbusNotifyParser {
         None
     }
 
-    pub(crate) fn finish(&mut self) -> Option<(String, String, String, u16, u8)> {
+    pub(crate) fn finish(&mut self) -> Option<ParsedNotification> {
         if !self.in_notify {
             return None;
         }
@@ -254,15 +415,21 @@ impl DbusNotifyParser {
         } else {
             self.timeout_ms.clamp(1000, 30_000) as u16
         };
-        Some((app, title, body, timeout_ms, self.urgency))
+        Some(ParsedNotification {
+            app,
+            title,
+            body,
+            timeout_ms,
+            urgency: self.urgency,
+            update: self.update,
+        })
     }
 }
 
 /// Nonblocking background notification listener for VR sessions.
 pub struct NotificationService {
     stop: Arc<AtomicBool>,
-    next_id: Arc<AtomicU32>,
-    queue: Arc<Mutex<VecDeque<QueuedNotification>>>,
+    inbox: Arc<Mutex<Inbox>>,
     dbus_child: Arc<Mutex<Option<Child>>>,
     udp_thread: Option<JoinHandle<()>>,
     dbus_thread: Option<JoinHandle<()>>,
@@ -272,58 +439,57 @@ impl NotificationService {
     /// Starts UDP (`127.0.0.1:42069`) and `dbus-monitor` listeners (best-effort if unavailable).
     pub fn start() -> Arc<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let next_id = Arc::new(AtomicU32::new(1));
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(
-            MAX_QUEUED_NOTIFICATIONS,
-        )));
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
         let dbus_child = Arc::new(Mutex::new(None));
 
         let udp_stop = Arc::clone(&stop);
-        let udp_id = Arc::clone(&next_id);
-        let udp_q = Arc::clone(&queue);
+        let udp_inbox = Arc::clone(&inbox);
         let udp_thread = thread::Builder::new()
             .name("snailxr-notify-udp".into())
-            .spawn(move || run_udp_listener(udp_stop, udp_id, udp_q))
+            .spawn(move || run_udp_listener(udp_stop, udp_inbox))
             .ok();
 
         let dbus_stop = Arc::clone(&stop);
-        let dbus_id = Arc::clone(&next_id);
-        let dbus_q = Arc::clone(&queue);
+        let dbus_inbox = Arc::clone(&inbox);
         let dbus_holder = Arc::clone(&dbus_child);
         let dbus_thread = thread::Builder::new()
             .name("snailxr-notify-dbus".into())
-            .spawn(move || run_dbus_listener(dbus_stop, dbus_id, dbus_q, dbus_holder))
+            .spawn(move || run_dbus_listener(dbus_stop, dbus_inbox, dbus_holder))
             .ok();
 
         Arc::new(Self {
             stop,
-            next_id,
-            queue,
+            inbox,
             dbus_child,
             udp_thread,
             dbus_thread,
         })
     }
 
-    /// Pops the oldest queued notification, if any.
-    pub fn pop_pending(&self) -> Option<QueuedNotification> {
-        self.queue.lock().ok()?.pop_front()
+    /// A headset that shows notifications is connected until the guard drops.
+    /// It first gets what it missed: a few, or a summary and the last few.
+    #[must_use]
+    pub fn headset_connected(&self) -> HeadsetPresence {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.connect(pc_speaks_spanish(|name| std::env::var(name).ok()));
+        }
+        HeadsetPresence(Arc::clone(&self.inbox))
     }
 
-    /// Enqueues a synthetic notification (used by tests).
-    pub fn push_notification(
-        &self,
-        timeout_ms: u16,
-        urgency: u8,
-        app: &str,
-        title: &str,
-        body: &str,
-    ) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        push_to_queue(
-            &self.queue,
-            clamp_notification(id, timeout_ms, urgency, app, title, body),
-        );
+    /// Pops the oldest queued notification, if any.
+    pub fn pop_pending(&self) -> Option<QueuedNotification> {
+        self.inbox.lock().ok()?.pending.pop_front()
+    }
+}
+
+/// See [`NotificationService::headset_connected`].
+pub struct HeadsetPresence(Arc<Mutex<Inbox>>);
+
+impl Drop for HeadsetPresence {
+    fn drop(&mut self) {
+        if let Ok(mut inbox) = self.0.lock() {
+            inbox.disconnect();
+        }
     }
 }
 
@@ -345,20 +511,13 @@ impl Drop for NotificationService {
     }
 }
 
-fn push_to_queue(queue: &Mutex<VecDeque<QueuedNotification>>, item: QueuedNotification) {
-    if let Ok(mut q) = queue.lock() {
-        while q.len() >= MAX_QUEUED_NOTIFICATIONS {
-            q.pop_front();
-        }
-        q.push_back(item);
+fn receive(inbox: &Mutex<Inbox>, new: &ParsedNotification) {
+    if let Ok(mut inbox) = inbox.lock() {
+        inbox.add(new);
     }
 }
 
-fn run_udp_listener(
-    stop: Arc<AtomicBool>,
-    next_id: Arc<AtomicU32>,
-    queue: Arc<Mutex<VecDeque<QueuedNotification>>>,
-) {
+fn run_udp_listener(stop: Arc<AtomicBool>, inbox: Arc<Mutex<Inbox>>) {
     let Ok(socket) = UdpSocket::bind(XSOVERLAY_NOTIFY_ADDR) else {
         return;
     };
@@ -367,12 +526,8 @@ fn run_udp_listener(
     while !stop.load(Ordering::Acquire) {
         if let Ok((n, _)) = socket.recv_from(&mut buf) {
             if let Ok(raw) = std::str::from_utf8(&buf[..n]) {
-                if let Some((app, title, body, timeout_ms)) = parse_xsoverlay_json(raw) {
-                    let id = next_id.fetch_add(1, Ordering::Relaxed);
-                    push_to_queue(
-                        &queue,
-                        clamp_notification(id, timeout_ms, 1, &app, &title, &body),
-                    );
+                if let Some(new) = parse_xsoverlay_json(raw) {
+                    receive(&inbox, &new);
                 }
             }
         }
@@ -381,8 +536,7 @@ fn run_udp_listener(
 
 fn run_dbus_listener(
     stop: Arc<AtomicBool>,
-    next_id: Arc<AtomicU32>,
-    queue: Arc<Mutex<VecDeque<QueuedNotification>>>,
+    inbox: Arc<Mutex<Inbox>>,
     child_holder: Arc<Mutex<Option<Child>>>,
 ) {
     let Ok(mut child) = Command::new("dbus-monitor")
@@ -423,12 +577,8 @@ fn run_dbus_listener(
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                if let Some((app, title, body, timeout_ms, urgency)) = parser.feed_line(&line) {
-                    let id = next_id.fetch_add(1, Ordering::Relaxed);
-                    push_to_queue(
-                        &queue,
-                        clamp_notification(id, timeout_ms, urgency, &app, &title, &body),
-                    );
+                if let Some(new) = parser.feed_line(&line) {
+                    receive(&inbox, &new);
                 }
             }
         }
@@ -443,10 +593,11 @@ mod tests {
     fn parses_xsoverlay_json_payload() {
         let json = r#"{"messageType":1,"title":"Discord","content":"Nuevo mensaje \"hola\"","sourceApp":"Discord","timeout":4.5}"#;
         let parsed = parse_xsoverlay_json(json).unwrap();
-        assert_eq!(parsed.0, "Discord");
-        assert_eq!(parsed.1, "Discord");
-        assert_eq!(parsed.2, "Nuevo mensaje \"hola\"");
-        assert_eq!(parsed.3, 4500);
+        assert_eq!(parsed.app, "Discord");
+        assert_eq!(parsed.title, "Discord");
+        assert_eq!(parsed.body, "Nuevo mensaje \"hola\"");
+        assert_eq!(parsed.timeout_ms, 4500);
+        assert!(!parsed.update);
     }
 
     #[test]
@@ -478,13 +629,14 @@ mod tests {
         }
         assert_eq!(
             emitted.unwrap(),
-            (
-                "Discord".to_owned(),
-                "Alex".to_owned(),
-                "Entras a VRC?".to_owned(),
-                5000,
-                2
-            )
+            ParsedNotification {
+                app: "Discord".to_owned(),
+                title: "Alex".to_owned(),
+                body: "Entras a VRC?".to_owned(),
+                timeout_ms: 5000,
+                urgency: 2,
+                update: false,
+            }
         );
     }
 
@@ -523,13 +675,14 @@ mod tests {
         }
         assert_eq!(
             emitted.unwrap(),
-            (
-                "Telegram".to_owned(),
-                "Sam".to_owned(),
-                "Listo para jugar?".to_owned(),
-                DEFAULT_TIMEOUT_MS,
-                1
-            )
+            ParsedNotification {
+                app: "Telegram".to_owned(),
+                title: "Sam".to_owned(),
+                body: "Listo para jugar?".to_owned(),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                urgency: 1,
+                update: false,
+            }
         );
     }
 
@@ -563,13 +716,14 @@ mod tests {
         }
         assert_eq!(
             emitted.unwrap(),
-            (
-                "Discord".to_owned(),
-                "Alex".to_owned(),
-                "Linea 1\nLinea 2\nLinea 3".to_owned(),
-                6000,
-                2
-            )
+            ParsedNotification {
+                app: "Discord".to_owned(),
+                title: "Alex".to_owned(),
+                body: "Linea 1\nLinea 2\nLinea 3".to_owned(),
+                timeout_ms: 6000,
+                urgency: 2,
+                update: false,
+            }
         );
     }
 
@@ -588,5 +742,111 @@ mod tests {
         assert_eq!(clamped.app_name.len(), MAX_NOTIFY_APP_BYTES);
         assert_eq!(clamped.title.len(), MAX_NOTIFY_TITLE_BYTES);
         assert_eq!(clamped.body.len(), MAX_NOTIFY_BODY_BYTES);
+    }
+
+    fn from(app: &str, title: &str) -> ParsedNotification {
+        ParsedNotification {
+            app: app.to_owned(),
+            title: title.to_owned(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            urgency: 1,
+            ..ParsedNotification::default()
+        }
+    }
+
+    fn titles(inbox: &mut Inbox) -> Vec<String> {
+        inbox.pending.drain(..).map(|item| item.title).collect()
+    }
+
+    #[test]
+    fn a_long_absence_comes_back_as_a_summary_and_the_last_five() {
+        let mut inbox = Inbox::default();
+        for n in 1..=60 {
+            inbox.add(&from("Discord", &format!("msg {n}")));
+        }
+        for n in 61..=67 {
+            inbox.add(&from("Telegram", &format!("msg {n}")));
+        }
+        inbox.connect(true);
+        let summary = inbox.pending.front().unwrap().clone();
+        assert_eq!(summary.app_name, "SnailXR");
+        assert_eq!(summary.body, "Discord: 60 · Telegram: 7");
+        assert_eq!(
+            titles(&mut inbox),
+            [
+                "Tienes 67 notificaciones sin leer.",
+                "msg 63",
+                "msg 64",
+                "msg 65",
+                "msg 66",
+                "msg 67"
+            ]
+        );
+        // From here on, one by one as they come.
+        inbox.add(&from("Discord", "live"));
+        assert_eq!(titles(&mut inbox), ["live"]);
+        // The count starts over at every absence.
+        inbox.disconnect();
+        inbox.connect(true);
+        assert!(titles(&mut inbox).is_empty());
+    }
+
+    #[test]
+    fn a_few_missed_notifications_need_no_summary() {
+        let mut inbox = Inbox::default();
+        inbox.connect(false);
+        inbox.add(&from("Discord", "not sent yet"));
+        inbox.disconnect();
+        for n in 1..=4 {
+            inbox.add(&from("Discord", &format!("msg {n}")));
+        }
+        inbox.connect(false);
+        assert_eq!(
+            titles(&mut inbox),
+            ["not sent yet", "msg 1", "msg 2", "msg 3", "msg 4"]
+        );
+    }
+
+    #[test]
+    fn a_progress_bar_counts_once_while_away() {
+        let mut inbox = Inbox::default();
+        inbox.add(&from("Discord", "hello"));
+        for percent in 0..100 {
+            inbox.add(&ParsedNotification {
+                update: percent > 0,
+                ..from("Firefox", &format!("Downloading {percent} %"))
+            });
+        }
+        inbox.connect(false);
+        assert_eq!(titles(&mut inbox), ["hello", "Downloading 99 %"]);
+    }
+
+    #[test]
+    fn replaced_notifications_are_told_apart() {
+        for (id, update) in [("0", false), ("42", true)] {
+            let mut parser = DbusNotifyParser::default();
+            let block = format!(
+                "method call time=1.0 sender=:1.42 member=Notify\n   string \"Firefox\"\n   \
+                 uint32 {id}\n   string \"icon\"\n   string \"Download\"\n   string \"\"\n   \
+                 int32 -1"
+            );
+            let parsed = block.lines().find_map(|line| parser.feed_line(line));
+            assert_eq!(parsed.unwrap().update, update, "replaces_id {id}");
+        }
+    }
+
+    #[test]
+    fn the_summary_speaks_the_language_of_the_pc() {
+        let locale = |all: &'static str, lang: &'static str| {
+            pc_speaks_spanish(move |name| match name {
+                "LC_ALL" => Some(all.to_owned()),
+                "LANG" => Some(lang.to_owned()),
+                _ => None,
+            })
+        };
+        assert!(locale("", "es_MX.UTF-8"));
+        assert!(!locale("en_US.UTF-8", "es_MX.UTF-8"));
+        assert!(!locale("", "et_EE.UTF-8"));
+        assert!(!locale("", "C"));
     }
 }

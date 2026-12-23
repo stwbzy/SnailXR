@@ -1053,15 +1053,47 @@ fn the_bitrate_follows_what_the_headset_accepts() {
     assert_eq!(ctrl.negotiate_bitrate_bps(250_000_000), Some(160_000_000));
 
     // Ending a foveated session clears active foveation for the next peer.
-    ctrl.set_foveation_preset(FoveationPreset::Balanced);
+    ctrl.set_foveation_percent(50);
     ctrl.set_foveation_peer(true);
     assert!(ctrl.active_config().foveation.is_some());
     ctrl.clear_headset_session();
     assert!(ctrl.active_config().foveation.is_none());
 }
 
+/// Every step of the slider asks for a new stream and the headset gets its
+/// ratio in `StreamStart`.
 #[test]
-fn the_small_canvas_shrinks_only_what_is_encoded() {
+fn each_foveation_step_reaches_the_headset() {
+    let ctrl =
+        DynamicStreamController::new(SessionId::new(1), 1600, 1792, 72_000, 30_000_000).unwrap();
+    ctrl.set_foveation_peer(true);
+    let mut last = 1.0;
+    for percent in (5..=snail_core::FOVEATION_PERCENT_MAX).step_by(5) {
+        ctrl.set_foveation_percent(percent);
+        assert!(ctrl.foveation_stale(), "{percent} %");
+        let (_, start, _) = ctrl
+            .request_reconfigure_with_content(
+                1600,
+                1792,
+                72_000,
+                30_000_000,
+                FrameId::new(1),
+                false,
+                StreamContent::Immersive,
+                CodecId::AVC,
+            )
+            .unwrap();
+        let ratio = start.foveation.unwrap().edge_ratio;
+        assert_eq!(ratio, [snail_core::foveation_edge_ratio(percent); 2]);
+        assert!(ratio[0] < last, "{percent} %");
+        last = ratio[0];
+        assert!(!ctrl.foveation_stale(), "{percent} %");
+    }
+}
+
+/// Strong foveation encodes fewer pixels; the game keeps drawing as many.
+#[test]
+fn foveation_shrinks_only_what_is_encoded() {
     let ctrl =
         DynamicStreamController::new(SessionId::new(1), 1600, 1792, 72_000, 30_000_000).unwrap();
     let encoded = || {
@@ -1087,48 +1119,33 @@ fn the_small_canvas_shrinks_only_what_is_encoded() {
     };
 
     // A headset that cannot undo the warp keeps the whole picture.
-    ctrl.set_small_canvas(true);
+    ctrl.set_foveation_percent(snail_core::FOVEATION_PERCENT_MAX);
     ctrl.set_foveation_peer(false);
     assert!(!ctrl.foveation_stale());
     assert_eq!(encoded(), (3200, 1792));
 
-    // One that can gets it in its first StreamStart, foveated even if the
-    // preset is off.
+    // One that can gets the small one in its first StreamStart.
     ctrl.set_foveation_peer(true);
     assert!(!ctrl.foveation_stale());
-    assert_eq!(encoded(), (2560, 1440));
+    assert_eq!(encoded(), (2272, 1280));
     let (pending, _) = ctrl.take_pending_stream_start().unwrap();
-    assert_eq!(pending.coded_eye(), (1280, 1440));
-    let foveation = pending.foveation.unwrap();
-    assert_eq!(
-        foveation.edge_ratio[0],
-        FoveationPreset::Balanced.edge_ratio()
-    );
-    // The game keeps drawing at the size of the settings.
+    assert_eq!(pending.coded_eye(), (1136, 1280));
     let feedback = ctrl.current_feedback(0, 0);
     assert_eq!(feedback.recommended_eye_width, 1600);
     assert_eq!(feedback.recommended_eye_height, 1792);
 
-    // A preset of the user's own wins, and the desktop is never touched.
-    ctrl.set_foveation_preset(FoveationPreset::Subtle);
+    // Weak foveation has no pixels to spare, and the desktop is never touched.
+    ctrl.set_foveation_percent(20);
     assert!(ctrl.foveation_stale());
     let (config, start, feedback) = restart(StreamContent::Immersive);
-    assert_eq!(config.coded_eye(), (1280, 1440));
-    assert_eq!(start.configuration.stream.width_pixels(), 2560);
-    assert_eq!(start.foveation.unwrap().edge_ratio[0], 0.70);
+    assert_eq!(config.coded_eye(), (1600, 1792));
+    assert_eq!(start.configuration.stream.width_pixels(), 3200);
+    assert_eq!(start.foveation.unwrap().edge_ratio[0], 0.8125);
     assert_eq!(feedback.recommended_eye_width, 1600);
+    ctrl.set_foveation_percent(snail_core::FOVEATION_PERCENT_MAX);
     restart(StreamContent::Desktop { source_id: 1 });
     assert_eq!(encoded(), (3200, 1792));
     assert!(!ctrl.foveation_stale());
-
-    // Back to the full canvas.
-    ctrl.set_foveation_preset(FoveationPreset::Off);
-    restart(StreamContent::Immersive);
-    ctrl.set_small_canvas(false);
-    assert!(ctrl.foveation_stale());
-    restart(StreamContent::Immersive);
-    assert_eq!(encoded(), (3200, 1792));
-    assert!(ctrl.active_config().foveation.is_none());
 }
 
 #[test]
@@ -1694,24 +1711,29 @@ fn a_slow_game_fills_its_bitrate_through_the_whole_host() {
         assert!(report.encoded_frames > before, "fine chroma {fine}");
     }
 
-    // So does the canvas, without touching the game's size or its scale.
+    // So does strong foveation, without touching the game's size or its scale.
     host.set_drs_control(Some(false), Some(1_500)).unwrap();
-    let full = ctrl.active_config().coded_eye();
+    let full = ctrl.active_config();
     let game = ctrl.current_feedback(0, 0).recommended_eye_width;
     ctrl.set_foveation_peer(true);
-    for small in [true, false] {
+    for percent in [snail_core::FOVEATION_PERCENT_MAX, 0] {
         let before = host.report().encoded_frames;
-        let (eye, ratio) = host.set_small_canvas(small).unwrap();
-        let wanted = if small {
-            snail_core::small_canvas(full)
-        } else {
-            full
-        };
-        assert_eq!((eye, ratio.is_some()), (wanted, small));
+        host.set_foveation(percent);
+        host.reconfigure_with_codec(
+            full.eye_width,
+            full.eye_height,
+            full.refresh_millihz,
+            full.bitrate_bps,
+            CodecPreference::Auto,
+        )
+        .unwrap()
+        .expect("a new stream");
+        let coded = ctrl.active_config().coded_eye();
+        assert_eq!(coded.0 < full.eye_width, percent > 0, "{coded:?}");
         assert_eq!(ctrl.current_feedback(0, 0).recommended_eye_width, game);
         let report = play(8);
         assert_eq!(report.encode_errors, 0);
-        assert!(report.encoded_frames > before, "small canvas {small}");
+        assert!(report.encoded_frames > before, "foveation {percent} %");
     }
     drop(client);
     host.shutdown().unwrap();
