@@ -113,8 +113,12 @@ pub(crate) struct RoomBadge {
 pub(crate) struct ClipBadge {
     /// The PC's replay buffer is recording.
     pub recording: bool,
+    /// The PC's replay buffer is paused.
+    pub paused: bool,
     /// A clip is being written.
     pub saving: bool,
+    /// Seconds held by the replay buffer.
+    pub buffered_s: u32,
 }
 
 /// Live per-stage latency & stream telemetry for the watch performance card (P1-05).
@@ -156,6 +160,8 @@ pub(crate) struct FaceContent {
     pub perf_pinned: bool,
     /// Quantized Telemetry drawer unfold progress (`0..=12`), 0 when settled closed.
     pub perf_progress: u8,
+    /// Quantized hover-revealed music island progress (`0..=8`), 0 when hidden.
+    pub media_island_progress: u8,
     /// Live per-stage performance telemetry for the watch card.
     pub perf: WatchPerfSnapshot,
     pub mic_enabled: Option<bool>,
@@ -183,11 +189,7 @@ impl FaceContent {
                 .battery
                 .map(|battery| (battery.percent(), battery.charging))
         };
-        let glance_unchanged = if !self.expanded
-            && !other.expanded
-            && matches!(self.layout, WatchLayout::Standard | WatchLayout::Compact)
-            && matches!(other.layout, WatchLayout::Standard | WatchLayout::Compact)
-        {
+        let glance_unchanged = if !self.expanded && !other.expanded {
             self.unread_notifications == other.unread_notifications
                 && self.desktop_open == other.desktop_open
                 && self.glass_blur == other.glass_blur
@@ -207,6 +209,7 @@ impl FaceContent {
                 && self.telemetry.is_playing() == other.telemetry.is_playing()
                 && self.telemetry.media_title == other.telemetry.media_title
                 && self.telemetry.media_artist == other.telemetry.media_artist
+                && self.telemetry.media_app == other.telemetry.media_app
                 && self.telemetry.host_fps_tenths == other.telemetry.host_fps_tenths
         } else {
             self.telemetry == other.telemetry
@@ -239,6 +242,7 @@ impl FaceContent {
             && self.clock == other.clock
             && battery(self) == battery(other)
             && self.clip == other.clip
+            && self.media_island_progress == other.media_island_progress
             && self.layout == other.layout
             && self.language == other.language
             && self.expanded == other.expanded
@@ -270,6 +274,7 @@ impl FaceContent {
             perf_open: false,
             perf_pinned: false,
             perf_progress: 0,
+            media_island_progress: 0,
             perf: WatchPerfSnapshot::default(),
             mic_enabled: None,
             sleep_active: false,
@@ -541,23 +546,17 @@ pub(crate) fn paint(
             let fit = fonts.ellipsize(style, &text, sub_rect.w);
             fonts.draw_in(&mut canvas, style, sub_rect, sub_align, &fit);
         }
-        WatchLayout::Performance => {
-            let fps = if content.telemetry.host_fps_tenths > 0 {
-                format!("{}", content.telemetry.host_fps_tenths / 10)
-            } else {
-                "--".to_owned()
+        WatchLayout::Recording => {
+            let line = match content.clip {
+                Some(clip) if clip.saving => {
+                    TextId::WatchSavingShort.text(content.language).to_owned()
+                }
+                Some(clip) if clip.recording => format!("REC · {}s", clip.buffered_s),
+                Some(clip) if clip.paused => {
+                    TextId::WatchPausedShort.text(content.language).to_owned()
+                }
+                _ => TextId::WatchClipsOffShort.text(content.language).to_owned(),
             };
-            let cpu = if content.telemetry.cpu_percent <= 100 {
-                format!("{}%", content.telemetry.cpu_percent)
-            } else {
-                "--".to_owned()
-            };
-            let gpu = if content.telemetry.gpu_percent <= 100 {
-                format!("{}%", content.telemetry.gpu_percent)
-            } else {
-                "--".to_owned()
-            };
-            let line = format!("{fps}f · C {cpu} · G {gpu}");
             let style = TextStyle::new(13.0, Weight::Bold, theme.text_dim);
             let fit = fonts.ellipsize(style, &line, sub_rect.w);
             fonts.draw_in(&mut canvas, style, sub_rect, sub_align, &fit);
@@ -1624,6 +1623,7 @@ struct Style {
     perf_open: bool,
     perf_pinned: bool,
     perf_progress: u8,
+    media_island_progress: u8,
     perf: WatchPerfSnapshot,
     mic_enabled: Option<bool>,
     sleep_active: bool,
@@ -1695,6 +1695,7 @@ impl WatchFaceThread {
                     perf_open: false,
                     perf_pinned: false,
                     perf_progress: 0,
+                    media_island_progress: 0,
                     perf: WatchPerfSnapshot::default(),
                     mic_enabled: None,
                     sleep_active: false,
@@ -1772,6 +1773,7 @@ impl WatchFaceThread {
         settings_open: bool,
         perf_open: bool,
         perf_progress: u8,
+        media_island_progress: u8,
         mic_enabled: Option<bool>,
         sleep_active: bool,
         host_name: Option<String>,
@@ -1801,6 +1803,7 @@ impl WatchFaceThread {
             || state.style.settings_open != settings_open
             || state.style.perf_open != perf_open
             || state.style.perf_progress != perf_progress
+            || state.style.media_island_progress != media_island_progress
             || state.style.mic_enabled != mic_enabled
             || state.style.sleep_active != sleep_active
             || state.style.host_name != host_name
@@ -1827,6 +1830,7 @@ impl WatchFaceThread {
             state.style.settings_open = settings_open;
             state.style.perf_open = perf_open;
             state.style.perf_progress = perf_progress;
+            state.style.media_island_progress = media_island_progress;
             state.style.mic_enabled = mic_enabled;
             state.style.sleep_active = sleep_active;
             state.style.host_name = host_name;
@@ -1961,6 +1965,7 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             perf_open: style.perf_open,
             perf_pinned: style.perf_pinned,
             perf_progress: style.perf_progress,
+            media_island_progress: style.media_island_progress,
             perf: style.perf,
             mic_enabled: style.mic_enabled,
             sleep_active: style.sleep_active,
@@ -2112,7 +2117,9 @@ mod tests {
                         }),
                         clip: Some(ClipBadge {
                             recording: true,
+                            paused: false,
                             saving: true,
+                            buffered_s: 30,
                         }),
                         unread_notifications: 16,
                         ..FaceContent::sample()

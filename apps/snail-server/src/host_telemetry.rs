@@ -1,15 +1,17 @@
 //! Host telemetry sampler and MPRIS / player-volume controller (`OVERLAY_EX_V1`).
 //!
 //! Runs a low-rate background poller so the real-time PCVR video and tracking
-//! loops never block on `/proc/stat`, `nvidia-smi`, or `playerctl`.
-//! Media volume controls exclusively target the active MPRIS media player
-//! (`playerctl volume`), never the global system audio sink.
+//! loops never block on `/proc/stat`, `nvidia-smi`, `playerctl`, or `gdbus`.
+//! Media volume controls exclusively target the active MPRIS media player,
+//! never the global system audio sink.
 
+use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -332,6 +334,7 @@ fn sample_gpu() -> (u8, u16, u16) {
 #[derive(Clone, Debug)]
 struct MediaControlState {
     active_player: String,
+    active_bus_name: String,
     last_nonzero_vol: f32,
 }
 
@@ -339,9 +342,269 @@ impl Default for MediaControlState {
     fn default() -> Self {
         Self {
             active_player: String::new(),
+            active_bus_name: String::new(),
             last_nonzero_vol: 0.75,
         }
     }
+}
+
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+
+fn playerctl_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        env::var_os("PATH").is_some_and(|paths| {
+            env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join("playerctl");
+                fs::metadata(&candidate)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+        })
+    })
+}
+
+/// Reads a single- or double-quoted GVariant string literal, handling backslash escapes.
+fn read_gvariant_string(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    let mut chars = trimmed.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            let mapped = match ch {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            };
+            out.push(mapped);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some((out, &trimmed[idx + ch.len_utf8()..]));
+        }
+        out.push(ch);
+    }
+    None
+}
+
+/// Parses `org.freedesktop.DBus.ListNames` output from `gdbus` and returns MPRIS bus names.
+pub(crate) fn parse_gdbus_mpris_bus_names(output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = output;
+    while !rest.is_empty() {
+        let Some(pos) = rest.find(&['\'', '"'][..]) else {
+            break;
+        };
+        let slice = &rest[pos..];
+        if let Some((value, after)) = read_gvariant_string(slice) {
+            if value.starts_with(MPRIS_PREFIX) {
+                names.push(value);
+            }
+            rest = after;
+        } else {
+            rest = &slice[1..];
+        }
+    }
+    names
+}
+
+/// Converts `org.mpris.MediaPlayer2.firefox.instance_1_274` into `"firefox"`.
+pub(crate) fn mpris_friendly_app_name(bus_name: &str) -> String {
+    let stripped = bus_name.strip_prefix(MPRIS_PREFIX).unwrap_or(bus_name);
+    let short = stripped.split('.').next().unwrap_or(stripped);
+    truncate_utf8(short, MAX_MEDIA_APP_BYTES)
+}
+
+/// Finds the value slice immediately following `'key': <` inside a GVariant dict string.
+fn gvariant_dict_value<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
+    for quote in ['\'', '"'] {
+        let pattern = format!("{quote}{key}{quote}: <");
+        if let Some(pos) = dict.find(&pattern) {
+            return Some(&dict[pos + pattern.len()..]);
+        }
+    }
+    None
+}
+
+/// Reads a GVariant string array like `['Artist A', "Artist B"]`.
+fn read_gvariant_string_array(input: &str) -> Vec<String> {
+    let Some(mut rest) = input.trim_start().strip_prefix('[') else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with(']') || rest.starts_with('>') {
+            break;
+        }
+        if let Some((item, after)) = read_gvariant_string(rest) {
+            if !item.is_empty() {
+                items.push(item);
+            }
+            rest = after.trim_start().strip_prefix(',').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    items
+}
+
+/// Parses `gdbus` `Properties.Get org.mpris.MediaPlayer2.Player Volume` output (`(<0.50>,)` or `(<double 0.50>,)`).
+pub(crate) fn parse_gdbus_volume(output: &str) -> Option<f32> {
+    let inner = output.split('<').nth(1)?.split('>').next()?.trim();
+    let num = inner.strip_prefix("double ").unwrap_or(inner).trim();
+    num.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.clamp(0.0, 1.0))
+}
+
+/// Parses `gdbus` `Properties.GetAll org.mpris.MediaPlayer2.Player` output.
+pub(crate) fn parse_gdbus_player_props(
+    bus_name: &str,
+    output: &str,
+) -> Option<(u8, u8, String, String, String)> {
+    let status = gvariant_dict_value(output, "PlaybackStatus")
+        .and_then(read_gvariant_string)
+        .map(|(s, _)| s)
+        .unwrap_or_default();
+
+    let title = gvariant_dict_value(output, "xesam:title")
+        .and_then(read_gvariant_string)
+        .map(|(s, _)| s.trim().to_owned())
+        .unwrap_or_default();
+
+    if status.eq_ignore_ascii_case("Stopped") && title.is_empty() {
+        return None;
+    }
+
+    let artist = gvariant_dict_value(output, "xesam:artist")
+        .map(read_gvariant_string_array)
+        .filter(|list| !list.is_empty())
+        .map(|list| list.join(", "))
+        .unwrap_or_default();
+
+    let vol_pct = gvariant_dict_value(output, "Volume")
+        .and_then(|s| s.split('>').next())
+        .map(|raw| {
+            raw.trim()
+                .strip_prefix("double ")
+                .unwrap_or(raw.trim())
+                .trim()
+        })
+        .and_then(|num| num.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(UNKNOWN_PERCENT, |v| {
+            (v * 100.0).round().clamp(0.0, 100.0) as u8
+        });
+
+    let can_control = gvariant_dict_value(output, "CanControl")
+        .and_then(|s| s.split('>').next())
+        .map(str::trim)
+        .is_none_or(|raw| !raw.eq_ignore_ascii_case("false"));
+
+    let mut flags = MEDIA_FLAG_HAS_MEDIA;
+    if can_control {
+        flags |= MEDIA_FLAG_CAN_CONTROL;
+    }
+    if status.eq_ignore_ascii_case("Playing") {
+        flags |= MEDIA_FLAG_PLAYING;
+    }
+    if vol_pct == 0 {
+        flags |= MEDIA_FLAG_MUTED;
+    }
+
+    Some((
+        flags,
+        vol_pct,
+        truncate_utf8(&title, MAX_MEDIA_TITLE_BYTES),
+        truncate_utf8(&artist, MAX_MEDIA_ARTIST_BYTES),
+        mpris_friendly_app_name(bus_name),
+    ))
+}
+
+fn sample_media_via_gdbus() -> (u8, u8, String, String, String, String) {
+    let Some(list_out) = run_command_stdout(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.ListNames",
+        ],
+    ) else {
+        return (
+            0,
+            UNKNOWN_PERCENT,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+    };
+
+    let mut best_paused: Option<(u8, u8, String, String, String, String)> = None;
+    for bus_name in parse_gdbus_mpris_bus_names(&list_out) {
+        let Some(props_out) = run_command_stdout(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                &bus_name,
+                "--object-path",
+                MPRIS_PATH,
+                "--method",
+                "org.freedesktop.DBus.Properties.GetAll",
+                MPRIS_PLAYER_IFACE,
+            ],
+        ) else {
+            continue;
+        };
+        let Some((flags, vol_pct, title, artist, app)) =
+            parse_gdbus_player_props(&bus_name, &props_out)
+        else {
+            continue;
+        };
+        if flags & MEDIA_FLAG_PLAYING != 0 {
+            return (flags, vol_pct, title, artist, app, bus_name);
+        }
+        let has_title = !title.is_empty();
+        let replace = match &best_paused {
+            None => true,
+            Some((_, _, existing_title, _, _, _)) => has_title && existing_title.is_empty(),
+        };
+        if replace {
+            best_paused = Some((flags, vol_pct, title, artist, app, bus_name));
+        }
+    }
+
+    best_paused.unwrap_or_else(|| {
+        (
+            0,
+            UNKNOWN_PERCENT,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    })
 }
 
 fn run_playerctl_stdout(player: &str, args: &[&str]) -> Option<String> {
@@ -364,45 +627,117 @@ fn run_playerctl_status(player: &str, args: &[&str]) -> bool {
     run_status("playerctl", &cmd_args)
 }
 
+fn gdbus_player_call(bus_name: &str, method: &str) -> bool {
+    let full_method = format!("{MPRIS_PLAYER_IFACE}.{method}");
+    run_status(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            MPRIS_PATH,
+            "--method",
+            &full_method,
+        ],
+    )
+}
+
+fn gdbus_get_volume(bus_name: &str) -> Option<f32> {
+    let out = run_command_stdout(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            MPRIS_PATH,
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            MPRIS_PLAYER_IFACE,
+            "Volume",
+        ],
+    )?;
+    parse_gdbus_volume(&out)
+}
+
+fn gdbus_set_volume(bus_name: &str, target: f32) -> bool {
+    let val = format!("<double {target:.4}>");
+    run_status(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            MPRIS_PATH,
+            "--method",
+            "org.freedesktop.DBus.Properties.Set",
+            MPRIS_PLAYER_IFACE,
+            "Volume",
+            &val,
+        ],
+    )
+}
+
 fn sample_media_and_volume(ctrl: &Mutex<MediaControlState>) -> (u8, u8, String, String, String) {
-    let (mut flags, vol_pct, title, artist, app) = if let Some(out) = run_command_stdout(
-        "playerctl",
-        &[
-            "--all-players",
-            "metadata",
-            "--format",
-            "{{status}}\t{{playerName}}\t{{volume}}\t{{title}}\t{{artist}}",
-        ],
-    ) {
-        parse_playerctl_metadata_with_volume(&out)
-    } else if let Some(out) = run_command_stdout(
-        "playerctl",
-        &[
-            "--all-players",
-            "metadata",
-            "--format",
-            "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}",
-        ],
-    ) {
-        let (flags, title, artist, app) = parse_playerctl_metadata(&out);
-        let vol_pct = if !app.is_empty() {
-            run_playerctl_stdout(&app, &["volume"])
-                .and_then(|v| parse_playerctl_volume_float(&v))
-                .map_or(UNKNOWN_PERCENT, |v| {
-                    (v * 100.0).round().clamp(0.0, 100.0) as u8
-                })
+    let (mut flags, vol_pct, title, artist, app, bus_name) = if playerctl_available() {
+        let from_playerctl = if let Some(out) = run_command_stdout(
+            "playerctl",
+            &[
+                "--all-players",
+                "metadata",
+                "--format",
+                "{{status}}\t{{playerName}}\t{{volume}}\t{{title}}\t{{artist}}",
+            ],
+        ) {
+            parse_playerctl_metadata_with_volume(&out)
+        } else if let Some(out) = run_command_stdout(
+            "playerctl",
+            &[
+                "--all-players",
+                "metadata",
+                "--format",
+                "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}",
+            ],
+        ) {
+            let (flags, title, artist, app) = parse_playerctl_metadata(&out);
+            let vol_pct = if !app.is_empty() {
+                run_playerctl_stdout(&app, &["volume"])
+                    .and_then(|v| parse_playerctl_volume_float(&v))
+                    .map_or(UNKNOWN_PERCENT, |v| {
+                        (v * 100.0).round().clamp(0.0, 100.0) as u8
+                    })
+            } else {
+                UNKNOWN_PERCENT
+            };
+            (flags, vol_pct, title, artist, app)
         } else {
-            UNKNOWN_PERCENT
+            (
+                0,
+                UNKNOWN_PERCENT,
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         };
-        (flags, vol_pct, title, artist, app)
+        if from_playerctl.0 & MEDIA_FLAG_HAS_MEDIA != 0 {
+            (
+                from_playerctl.0,
+                from_playerctl.1,
+                from_playerctl.2,
+                from_playerctl.3,
+                from_playerctl.4,
+                String::new(),
+            )
+        } else {
+            sample_media_via_gdbus()
+        }
     } else {
-        (
-            0,
-            UNKNOWN_PERCENT,
-            String::new(),
-            String::new(),
-            String::new(),
-        )
+        sample_media_via_gdbus()
     };
 
     if vol_pct == 0 && (flags & MEDIA_FLAG_HAS_MEDIA != 0) {
@@ -413,6 +748,7 @@ fn sample_media_and_volume(ctrl: &Mutex<MediaControlState>) -> (u8, u8, String, 
         if !app.is_empty() {
             guard.active_player = app.clone();
         }
+        guard.active_bus_name = bus_name;
         if vol_pct <= 100 && vol_pct > 0 {
             guard.last_nonzero_vol = (f32::from(vol_pct) / 100.0).clamp(0.05, 1.0);
         }
@@ -422,71 +758,144 @@ fn sample_media_and_volume(ctrl: &Mutex<MediaControlState>) -> (u8, u8, String, 
 }
 
 fn execute_media_command(cmd: MediaCommand, ctrl: &Mutex<MediaControlState>) {
-    let (player, last_nonzero) = ctrl.lock().map_or_else(
-        |_| (String::new(), 0.75),
-        |g| (g.active_player.clone(), g.last_nonzero_vol),
+    let (player, mut bus_name, last_nonzero) = ctrl.lock().map_or_else(
+        |_| (String::new(), String::new(), 0.75),
+        |g| {
+            (
+                g.active_player.clone(),
+                g.active_bus_name.clone(),
+                g.last_nonzero_vol,
+            )
+        },
     );
 
-    let read_player_vol = || -> Option<f32> {
-        run_playerctl_stdout(&player, &["volume"]).and_then(|s| parse_playerctl_volume_float(&s))
-    };
+    if playerctl_available() {
+        let read_player_vol = || -> Option<f32> {
+            run_playerctl_stdout(&player, &["volume"])
+                .and_then(|s| parse_playerctl_volume_float(&s))
+        };
 
-    let ok = match cmd.action {
-        MediaAction::PlayPause => run_playerctl_status(&player, &["play-pause"]),
-        MediaAction::Next => run_playerctl_status(&player, &["next"]),
-        MediaAction::Previous => run_playerctl_status(&player, &["previous"]),
-        MediaAction::VolumeUp => {
-            if let Some(cur) = read_player_vol() {
+        let ok = match cmd.action {
+            MediaAction::PlayPause => run_playerctl_status(&player, &["play-pause"]),
+            MediaAction::Next => run_playerctl_status(&player, &["next"]),
+            MediaAction::Previous => run_playerctl_status(&player, &["previous"]),
+            MediaAction::VolumeUp => {
+                if let Some(cur) = read_player_vol() {
+                    let next = (cur + 0.05).clamp(0.0, 1.0);
+                    if next > 0.005 {
+                        if let Ok(mut guard) = ctrl.lock() {
+                            guard.last_nonzero_vol = next.clamp(0.05, 1.0);
+                        }
+                    }
+                    let val = format!("{next:.2}");
+                    run_playerctl_status(&player, &["volume", &val])
+                } else {
+                    run_playerctl_status(&player, &["volume", "0.05+"])
+                }
+            }
+            MediaAction::VolumeDown => {
+                if let Some(cur) = read_player_vol() {
+                    let next = (cur - 0.05).clamp(0.0, 1.0);
+                    if next > 0.005 {
+                        if let Ok(mut guard) = ctrl.lock() {
+                            guard.last_nonzero_vol = next.clamp(0.05, 1.0);
+                        }
+                    }
+                    let val = format!("{next:.2}");
+                    run_playerctl_status(&player, &["volume", &val])
+                } else {
+                    run_playerctl_status(&player, &["volume", "0.05-"])
+                }
+            }
+            MediaAction::ToggleMute => {
+                let current = read_player_vol().unwrap_or(last_nonzero);
+                let (target, next_saved) = compute_toggle_mute_target(current, last_nonzero);
+                if let Ok(mut guard) = ctrl.lock() {
+                    guard.last_nonzero_vol = next_saved;
+                }
+                let val = format!("{target:.2}");
+                run_playerctl_status(&player, &["volume", &val])
+            }
+            MediaAction::SetVolume => {
+                let target = (f32::from(cmd.value.min(100)) / 100.0).clamp(0.0, 1.0);
+                if target > 0.005 {
+                    if let Ok(mut guard) = ctrl.lock() {
+                        guard.last_nonzero_vol = target.clamp(0.05, 1.0);
+                    }
+                }
+                let val = format!("{target:.2}");
+                run_playerctl_status(&player, &["volume", &val])
+            }
+            MediaAction::ShareNowPlaying => true,
+        };
+        if ok {
+            return;
+        }
+    }
+
+    if bus_name.is_empty() {
+        let (_, _, _, _, resolved_app, resolved_bus) = sample_media_via_gdbus();
+        if !resolved_bus.is_empty() {
+            bus_name = resolved_bus.clone();
+            if let Ok(mut guard) = ctrl.lock() {
+                guard.active_bus_name = resolved_bus;
+                if !resolved_app.is_empty() {
+                    guard.active_player = resolved_app;
+                }
+            }
+        }
+    }
+
+    let ok = if bus_name.is_empty() {
+        matches!(cmd.action, MediaAction::ShareNowPlaying)
+    } else {
+        match cmd.action {
+            MediaAction::PlayPause => gdbus_player_call(&bus_name, "PlayPause"),
+            MediaAction::Next => gdbus_player_call(&bus_name, "Next"),
+            MediaAction::Previous => gdbus_player_call(&bus_name, "Previous"),
+            MediaAction::VolumeUp => {
+                let cur = gdbus_get_volume(&bus_name).unwrap_or(last_nonzero);
                 let next = (cur + 0.05).clamp(0.0, 1.0);
                 if next > 0.005 {
                     if let Ok(mut guard) = ctrl.lock() {
                         guard.last_nonzero_vol = next.clamp(0.05, 1.0);
                     }
                 }
-                let val = format!("{next:.2}");
-                run_playerctl_status(&player, &["volume", &val])
-            } else {
-                run_playerctl_status(&player, &["volume", "0.05+"])
+                gdbus_set_volume(&bus_name, next)
             }
-        }
-        MediaAction::VolumeDown => {
-            if let Some(cur) = read_player_vol() {
+            MediaAction::VolumeDown => {
+                let cur = gdbus_get_volume(&bus_name).unwrap_or(last_nonzero);
                 let next = (cur - 0.05).clamp(0.0, 1.0);
                 if next > 0.005 {
                     if let Ok(mut guard) = ctrl.lock() {
                         guard.last_nonzero_vol = next.clamp(0.05, 1.0);
                     }
                 }
-                let val = format!("{next:.2}");
-                run_playerctl_status(&player, &["volume", &val])
-            } else {
-                run_playerctl_status(&player, &["volume", "0.05-"])
+                gdbus_set_volume(&bus_name, next)
             }
-        }
-        MediaAction::ToggleMute => {
-            let current = read_player_vol().unwrap_or(last_nonzero);
-            let (target, next_saved) = compute_toggle_mute_target(current, last_nonzero);
-            if let Ok(mut guard) = ctrl.lock() {
-                guard.last_nonzero_vol = next_saved;
-            }
-            let val = format!("{target:.2}");
-            run_playerctl_status(&player, &["volume", &val])
-        }
-        MediaAction::SetVolume => {
-            let target = (f32::from(cmd.value.min(100)) / 100.0).clamp(0.0, 1.0);
-            if target > 0.005 {
+            MediaAction::ToggleMute => {
+                let current = gdbus_get_volume(&bus_name).unwrap_or(last_nonzero);
+                let (target, next_saved) = compute_toggle_mute_target(current, last_nonzero);
                 if let Ok(mut guard) = ctrl.lock() {
-                    guard.last_nonzero_vol = target.clamp(0.05, 1.0);
+                    guard.last_nonzero_vol = next_saved;
                 }
+                gdbus_set_volume(&bus_name, target)
             }
-            let val = format!("{target:.2}");
-            run_playerctl_status(&player, &["volume", &val])
+            MediaAction::SetVolume => {
+                let target = (f32::from(cmd.value.min(100)) / 100.0).clamp(0.0, 1.0);
+                if target > 0.005 {
+                    if let Ok(mut guard) = ctrl.lock() {
+                        guard.last_nonzero_vol = target.clamp(0.05, 1.0);
+                    }
+                }
+                gdbus_set_volume(&bus_name, target)
+            }
+            MediaAction::ShareNowPlaying => true,
         }
-        MediaAction::ShareNowPlaying => true,
     };
     if !ok {
         eprintln!(
-            "snail-server: media command {:?} failed or no MPRIS player active (player={player:?})",
+            "snail-server: media command {:?} failed or no MPRIS player active (player={player:?}, bus={bus_name:?})",
             cmd.action
         );
     }
@@ -723,5 +1132,68 @@ mod tests {
         let s = "Canción ♫ largo";
         let t = truncate_utf8(s, 7);
         assert_eq!(t, "Canció");
+    }
+
+    #[test]
+    fn parses_gdbus_mpris_names_props_and_volume() {
+        let list = "(['org.freedesktop.DBus', 'org.mpris.MediaPlayer2.firefox.instance_1_274', 'org.mpris.MediaPlayer2.spotify'],)";
+        let names = parse_gdbus_mpris_bus_names(list);
+        assert_eq!(
+            names,
+            vec![
+                "org.mpris.MediaPlayer2.firefox.instance_1_274",
+                "org.mpris.MediaPlayer2.spotify",
+            ]
+        );
+        assert_eq!(
+            mpris_friendly_app_name("org.mpris.MediaPlayer2.spotify"),
+            "spotify"
+        );
+        assert_eq!(
+            mpris_friendly_app_name("org.mpris.MediaPlayer2.firefox.instance_1_274"),
+            "firefox"
+        );
+
+        let spotify = "({'PlaybackStatus': <'Playing'>, 'LoopStatus': <'Playlist'>, 'Metadata': <{'mpris:trackid': <'/com/spotify/track/2j5'>, 'xesam:artist': <['Nsqk']>, 'xesam:title': <'Dientes De Fierro'>}>, 'Volume': <0.50536354619668877>, 'CanControl': <true>},)";
+        let parsed = parse_gdbus_player_props("org.mpris.MediaPlayer2.spotify", spotify).unwrap();
+        assert_eq!(
+            parsed,
+            (
+                MEDIA_FLAG_HAS_MEDIA | MEDIA_FLAG_CAN_CONTROL | MEDIA_FLAG_PLAYING,
+                51,
+                "Dientes De Fierro".to_owned(),
+                "Nsqk".to_owned(),
+                "spotify".to_owned(),
+            )
+        );
+
+        // Double-quoted strings containing apostrophes, multiple artists, and muted volume.
+        let tricky = r#"({'PlaybackStatus': <'Paused'>, 'Metadata': <{'xesam:artist': <['A', "O'Neill"]>, 'xesam:title': <"Don't Stop">}>, 'Volume': <double 0.0>, 'CanControl': <true>},)"#;
+        let parsed_tricky = parse_gdbus_player_props("org.mpris.MediaPlayer2.vlc", tricky).unwrap();
+        assert_eq!(
+            parsed_tricky,
+            (
+                MEDIA_FLAG_HAS_MEDIA | MEDIA_FLAG_CAN_CONTROL | MEDIA_FLAG_MUTED,
+                0,
+                "Don't Stop".to_owned(),
+                "A, O'Neill".to_owned(),
+                "vlc".to_owned(),
+            )
+        );
+
+        let firefox = "({'PlaybackStatus': <'Paused'>, 'Metadata': <{'xesam:title': <'(Impossible Demon) Stalemate by Nox 55%'>, 'xesam:artist': <['SrGuillester']>}>, 'Volume': <1.0>, 'CanControl': <true>},)";
+        let parsed_ff =
+            parse_gdbus_player_props("org.mpris.MediaPlayer2.firefox.instance_1_274", firefox)
+                .unwrap();
+        assert_eq!(parsed_ff.4, "firefox");
+        assert_eq!(parsed_ff.1, 100);
+        assert_eq!(parsed_ff.0 & MEDIA_FLAG_PLAYING, 0);
+
+        let stopped = "({'PlaybackStatus': <'Stopped'>, 'Metadata': <{}>, 'Volume': <0.5>},)";
+        assert!(parse_gdbus_player_props("org.mpris.MediaPlayer2.mpv", stopped).is_none());
+
+        assert_eq!(parse_gdbus_volume("(<0.505>,)"), Some(0.505));
+        assert_eq!(parse_gdbus_volume("(<double 0.0>,)"), Some(0.0));
+        assert_eq!(parse_gdbus_volume("(<1.5>,)"), Some(1.0));
     }
 }

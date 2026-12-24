@@ -1223,7 +1223,9 @@ impl MenuOverlay {
             let clips_on = ui.available && ui.values().is_some_and(|values| values.clips);
             face.set_clip(clips_on.then_some(watch_face::ClipBadge {
                 recording: ui.status.recording,
+                paused: ui.status.paused,
                 saving: ui.save == SaveView::Saving,
+                buffered_s: ui.status.buffered_s,
             }));
             let telemetry = self
                 .overlay_ex
@@ -1258,6 +1260,9 @@ impl MenuOverlay {
                 (self.watch.perf_progress(now) * 12.0)
                     .round()
                     .clamp(0.0, 12.0) as u8,
+                (self.watch.media_island_progress(now) * 8.0)
+                    .round()
+                    .clamp(0.0, 8.0) as u8,
                 mic_effective,
                 sleep_active,
                 self.connected_host_name.clone(),
@@ -1301,6 +1306,7 @@ impl MenuOverlay {
             self.watch.set_hovered(None, now);
             self.watch.set_hovered_action(None, now);
             self.watch.update_volume_hover(false, false, now);
+            self.watch.update_media_island(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
             self.watch_menu_idle_since = None;
@@ -1321,6 +1327,7 @@ impl MenuOverlay {
         if !self.watch.drawn(now) {
             self.watch.set_hovered_action(None, now);
             self.watch.update_volume_hover(false, false, now);
+            self.watch.update_media_island(false, false, now);
             self.watch_armed = false;
             self.watch_primary = false;
             self.watch_menu_idle_since = None;
@@ -1508,6 +1515,7 @@ impl MenuOverlay {
             {
                 self.watch_uniforms = None;
             }
+            self.watch.update_media_island(false, false, now);
         } else {
             self.watch.set_hovered_action(None, now);
             if self.watch.update_volume_hover(false, false, now) {
@@ -1518,6 +1526,12 @@ impl MenuOverlay {
                 self.emit_haptic(output, controller, 0.11, 6);
             }
             self.watch.set_hovered(hovered, now);
+            let island_allowed = !self.watch.is_expanded()
+                && watch_has_media
+                && !self.watch.is_perf_pinned()
+                && self.watch.config().layout != crate::settings::WatchLayout::Music;
+            self.watch
+                .update_media_island(hovered.is_some(), island_allowed, now);
         }
 
         if let Some((aim, hit, drop_opt, action_opt)) = claimed {
@@ -1670,10 +1684,6 @@ impl MenuOverlay {
                             self.watch_uniforms = None;
                             self.emit_haptic(output, controller, 0.4, 22);
                         }
-                        WatchDrop::Mic => {
-                            outcome.mic_toggle = true;
-                            self.emit_haptic(output, controller, 0.4, 22);
-                        }
                         WatchDrop::Room => {
                             if self.room_available {
                                 self.room_mix.toggle();
@@ -1684,9 +1694,21 @@ impl MenuOverlay {
                             outcome.monitor = true;
                             self.emit_haptic(output, controller, 0.5, 30);
                         }
+                        WatchDrop::MediaPrev => {
+                            if let Some(ex) = &self.overlay_ex {
+                                ex.send_media(snail_protocol::MediaAction::Previous, 0);
+                            }
+                            self.emit_haptic(output, controller, 0.4, 20);
+                        }
                         WatchDrop::MediaPlayPause => {
                             if let Some(ex) = &self.overlay_ex {
                                 ex.send_media(snail_protocol::MediaAction::PlayPause, 0);
+                            }
+                            self.emit_haptic(output, controller, 0.4, 20);
+                        }
+                        WatchDrop::MediaNext => {
+                            if let Some(ex) = &self.overlay_ex {
+                                ex.send_media(snail_protocol::MediaAction::Next, 0);
                             }
                             self.emit_haptic(output, controller, 0.4, 20);
                         }

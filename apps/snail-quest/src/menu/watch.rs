@@ -82,10 +82,10 @@ const ROOM_FILL_SPRING: SpringParams = SpringParams::new(2.30, 0.55);
 
 /// Center of Watch v2's integrated Monitor button on the watch plane (metres).
 #[cfg(test)]
-pub(crate) const MONITOR_CENTER: Point = Point::new(186.0 / WATCH_PX_PER_M, 0.0);
-/// Clip drop (RFC-0010 R8), to the left of Watch, only while clips are on.
+pub(crate) const MONITOR_CENTER: Point = Point::new(152.0 / WATCH_PX_PER_M, 0.0);
+/// Clip drop (RFC-0010 R8), to the left of Standard Watch, only while clips are on.
 #[cfg(test)]
-pub(crate) const CLIP_CENTER: Point = Point::new((64.0 - 360.0) / WATCH_PX_PER_M, 0.0);
+pub(crate) const CLIP_CENTER: Point = Point::new((114.0 - 360.0) / WATCH_PX_PER_M, 0.0);
 const CLIP_RADIUS: f32 = 30.0 / WATCH_PX_PER_M;
 
 /// Liquid smoothness in metres (`14.4 px` at `2400 px/m`).
@@ -105,6 +105,7 @@ const PERF_CLOSE_SPRING: SpringParams = SpringParams::new(5.0, 1.0);
 const REDUCE_FADE_S: f64 = 0.14;
 const VOL_POP_SPRING: SpringParams = SpringParams::new(2.30, 0.62);
 const VOL_LEAVE_GRACE_S: f64 = 0.22;
+const MEDIA_ISLAND_LEAVE_GRACE_S: f64 = 0.40;
 
 fn smooth_fade(from: f32, to: f32, started_at: f64, now: f64) -> f32 {
     if started_at == f64::NEG_INFINITY {
@@ -131,20 +132,22 @@ const INBOX_FULL_CENTER_PX: Point = Point::new(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WatchDrop {
     Face,
-    Mic,
     Room,
     Monitor,
+    MediaPrev,
     MediaPlayPause,
+    MediaNext,
     Clip,
 }
 
 impl WatchDrop {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Face,
-        Self::Mic,
         Self::Room,
         Self::Monitor,
+        Self::MediaPrev,
         Self::MediaPlayPause,
+        Self::MediaNext,
         Self::Clip,
     ];
 
@@ -322,8 +325,8 @@ pub(crate) struct Watch {
     shown: bool,
     /// When `shown` last changed, and each part's scale then.
     changed_at: f64,
-    from: [f32; 6],
-    hover: [Spring; 6],
+    from: [f32; 7],
+    hover: [Spring; 7],
     hovered: Option<WatchDrop>,
     expanded: bool,
     morph: Spring,
@@ -339,6 +342,10 @@ pub(crate) struct Watch {
     perf_pinned: bool,
     perf_anim: Spring,
     inbox_anim: Spring,
+    media_island_open: bool,
+    media_island_leave_at: Option<f64>,
+    media_island_anim: Spring,
+    media_island_fade: (f32, f32, f64),
     appear_fade: (f32, f32, f64),
     morph_fade: (f32, f32, f64),
     inbox_fade: (f32, f32, f64),
@@ -354,8 +361,8 @@ impl Watch {
             gaze: GazeGesture::default(),
             shown: false,
             changed_at: f64::NEG_INFINITY,
-            from: [0.0; 6],
-            hover: [Spring::at_rest(WATCH_HOVER_SPRING, 1.0); 6],
+            from: [0.0; 7],
+            hover: [Spring::at_rest(WATCH_HOVER_SPRING, 1.0); 7],
             hovered: None,
             expanded: false,
             morph: Spring::at_rest(MORPH_OPEN_SPRING, 0.0),
@@ -370,6 +377,10 @@ impl Watch {
             perf_pinned: false,
             perf_anim: Spring::at_rest(PERF_OPEN_SPRING, 0.0),
             inbox_anim: Spring::at_rest(INBOX_OPEN_SPRING, 0.0),
+            media_island_open: false,
+            media_island_leave_at: None,
+            media_island_anim: Spring::at_rest(PERF_OPEN_SPRING, 0.0),
+            media_island_fade: (0.0, 0.0, f64::NEG_INFINITY),
             appear_fade: (0.0, 0.0, f64::NEG_INFINITY),
             morph_fade: (0.0, 0.0, f64::NEG_INFINITY),
             inbox_fade: (0.0, 0.0, f64::NEG_INFINITY),
@@ -389,13 +400,17 @@ impl Watch {
             let mp = if self.expanded { 1.0 } else { 0.0 };
             let ip = if self.inbox_open { 1.0 } else { 0.0 };
             let pp = if self.perf_open { 1.0 } else { 0.0 };
+            let mi = if self.media_island_open { 1.0 } else { 0.0 };
             self.morph.snap(mp);
             self.vol_pop.snap(if self.vol_hovered { 1.0 } else { 0.0 });
             self.inbox_anim.snap(ip);
             self.perf_anim.snap(pp);
+            self.media_island_anim.snap(mi);
+            self.media_island_leave_at = None;
             self.appear_fade = (ap, ap, f64::NEG_INFINITY);
             self.morph_fade = (mp, mp, f64::NEG_INFINITY);
             self.inbox_fade = (ip, ip, f64::NEG_INFINITY);
+            self.media_island_fade = (mi, mi, f64::NEG_INFINITY);
             for spring in &mut self.hover {
                 spring.snap(1.0);
             }
@@ -449,6 +464,57 @@ impl Watch {
             self.perf_anim.target()
         } else {
             self.perf_anim.value(now).clamp(0.0, 1.0)
+        }
+    }
+
+    pub(crate) fn update_media_island(&mut self, hovered: bool, allowed: bool, now: f64) {
+        let next_open = if !allowed {
+            self.media_island_leave_at = None;
+            Some(false)
+        } else if hovered {
+            self.media_island_leave_at = None;
+            Some(true)
+        } else if self.media_island_open {
+            let since = *self.media_island_leave_at.get_or_insert(now);
+            if now - since >= MEDIA_ISLAND_LEAVE_GRACE_S {
+                self.media_island_leave_at = None;
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(open) = next_open {
+            if self.media_island_open != open {
+                let cur = self.media_island_progress(now);
+                self.media_island_open = open;
+                let target = if open { 1.0 } else { 0.0 };
+                let params = if open {
+                    PERF_OPEN_SPRING
+                } else {
+                    PERF_CLOSE_SPRING
+                };
+                if self.reduce_motion {
+                    self.media_island_anim.params = params;
+                    self.media_island_anim.snap(target);
+                    self.media_island_fade = (cur.clamp(0.0, 1.0), target, now);
+                } else {
+                    self.media_island_anim.retarget(target, params, now);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn media_island_progress(&self, now: f64) -> f32 {
+        if self.reduce_motion {
+            let (from, to, at) = self.media_island_fade;
+            smooth_fade(from, to, at, now)
+        } else if self.media_island_anim.is_settled(now, SETTLED) {
+            self.media_island_anim.target()
+        } else {
+            self.media_island_anim.value(now).clamp(0.0, 1.0)
         }
     }
 
@@ -627,6 +693,10 @@ impl Watch {
             self.morph.snap(0.0);
             self.vol_pop.snap(0.0);
             self.inbox_anim.snap(0.0);
+            self.media_island_open = false;
+            self.media_island_leave_at = None;
+            self.media_island_anim.snap(0.0);
+            self.media_island_fade = (0.0, 0.0, f64::NEG_INFINITY);
             self.afloat = None;
             for spring in &mut self.hover {
                 spring.snap(1.0);
@@ -918,7 +988,8 @@ impl Watch {
                 |(_, _, at): (f32, f32, f64)| at != f64::NEG_INFINITY && (now - at) < REDUCE_FADE_S;
             return active_fade(self.appear_fade)
                 || active_fade(self.morph_fade)
-                || active_fade(self.inbox_fade);
+                || active_fade(self.inbox_fade)
+                || active_fade(self.media_island_fade);
         }
         let settle = if self.shown { 2.0 } else { HIDE_SECONDS };
         (now - self.changed_at) < f64::from(settle)
@@ -926,6 +997,8 @@ impl Watch {
             || !self.vol_pop.is_settled(now, SETTLED)
             || !self.inbox_anim.is_settled(now, SETTLED)
             || !self.perf_anim.is_settled(now, SETTLED)
+            || !self.media_island_anim.is_settled(now, SETTLED)
+            || self.media_island_leave_at.is_some()
             || !self.room_fill.is_settled(now, SETTLED)
             || !self.room_hover.is_settled(now, SETTLED)
             || self.vol_leave_at.is_some()
@@ -1009,14 +1082,21 @@ impl Watch {
     }
 
     fn clip_center_layer(&self, now: f64) -> (Point, f32) {
-        let base = Point::new(
-            if self.config.hand == WatchHand::Right {
-                64.0
-            } else {
-                656.0
-            },
-            480.0,
-        );
+        if self.config.layout == WatchLayout::Recording {
+            return (Point::new(360.0, 480.0), 0.0);
+        }
+        let half_w = match self.config.layout {
+            WatchLayout::Standard => 198.0,
+            WatchLayout::Music | WatchLayout::Recording => 232.0,
+            WatchLayout::Compact => 55.0,
+        };
+        let offset = half_w + 48.0;
+        let x = if self.config.hand == WatchHand::Right {
+            360.0 - offset
+        } else {
+            360.0 + offset
+        };
+        let base = Point::new(x, 480.0);
         let scale = self.appear_scale(WatchDrop::Clip, now);
         let morph_fade = (1.0 - self.morph_progress(now).clamp(0.0, 1.0) * 2.0).clamp(0.0, 1.0);
         let radius = (CLIP_RADIUS * WATCH_PX_PER_M)
@@ -1107,7 +1187,7 @@ impl Watch {
             return None;
         }
         let px = self.to_layer(point);
-        if clip {
+        if clip && self.config.layout != WatchLayout::Recording {
             let (clip_c, clip_r) = self.clip_center_layer(now);
             if clip_r > 2.0 && (px.x - clip_c.x).hypot(px.y - clip_c.y) <= clip_r + HIT_MARGIN_PX {
                 return Some(WatchDrop::Clip);
@@ -1118,9 +1198,11 @@ impl Watch {
                 px.x - (COLLAPSED_SHELL.x - 12.0),
                 px.y - (COLLAPSED_SHELL.y - 12.0),
             );
+            let media_island_open = self.media_island_progress(now) > 0.05;
             return super::vision_watch::collapsed_hit_test(
                 face_local,
                 has_media,
+                media_island_open,
                 self.perf_pinned,
                 self.config.layout,
                 self.room.is_some(),
@@ -1837,7 +1919,8 @@ mod tests {
             ..WatchSettings::default()
         });
         left.update(Some(grip(false)), Some(HEAD), false, 0.0);
-        let clip_right_px = Point::new((656.0 - 360.0) / WATCH_PX_PER_M, 0.0);
+        let left_clip_x = 360.0 + (198.0 + 48.0);
+        let clip_right_px = Point::new((left_clip_x - 360.0) / WATCH_PX_PER_M, 0.0);
         assert_eq!(
             left.target(clip_right_px, true, true, now),
             Some(WatchDrop::Clip)
@@ -1931,7 +2014,9 @@ mod tests {
         let collapsed_content = FaceContent {
             clip: Some(watch_face::ClipBadge {
                 recording: true,
+                paused: false,
                 saving: true,
+                buffered_s: 30,
             }),
             ..FaceContent::sample()
         };

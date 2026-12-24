@@ -836,7 +836,7 @@ fn watch_layouts() -> [TextId; 4] {
     [
         TextId::WatchLayoutStandard,
         TextId::WatchLayoutMusic,
-        TextId::WatchLayoutPerformance,
+        TextId::WatchLayoutRecording,
         TextId::WatchLayoutCompact,
     ]
 }

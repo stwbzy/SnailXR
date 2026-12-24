@@ -459,23 +459,18 @@ pub(crate) enum WatchLayout {
     #[default]
     Standard,
     Music,
-    Performance,
+    Recording,
     Compact,
 }
 
 impl WatchLayout {
-    pub const ALL: [Self; 4] = [
-        Self::Standard,
-        Self::Music,
-        Self::Performance,
-        Self::Compact,
-    ];
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Music, Self::Recording, Self::Compact];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::Music => "music",
-            Self::Performance => "performance",
+            Self::Recording => "recording",
             Self::Compact => "compact",
         }
     }
@@ -484,7 +479,7 @@ impl WatchLayout {
         match value {
             "standard" => Some(Self::Standard),
             "music" => Some(Self::Music),
-            "performance" => Some(Self::Performance),
+            "recording" | "performance" => Some(Self::Recording),
             "compact" => Some(Self::Compact),
             _ => None,
         }
@@ -2357,7 +2352,7 @@ mod tests {
                     mode: WatchMode::Always,
                     hand: WatchHand::Left,
                     clock: ClockFormat::H12,
-                    layout: WatchLayout::Performance,
+                    layout: WatchLayout::Recording,
                 },
                 appearance: Appearance::CreamBubbles,
                 reduce_motion: true,
@@ -2450,6 +2445,22 @@ mod tests {
             Some("00112233445566778899aabbccddeeff")
         );
         assert_eq!(parsed.refresh_hz, Some(120));
+        assert_eq!(
+            WatchLayout::parse("performance"),
+            Some(WatchLayout::Recording)
+        );
+        assert_eq!(
+            WatchLayout::parse("recording"),
+            Some(WatchLayout::Recording)
+        );
+        assert_eq!(
+            parse_settings("version=1\nwatch_layout=performance\n")
+                .unwrap()
+                .settings
+                .watch
+                .layout,
+            WatchLayout::Recording
+        );
         assert_eq!(parsed.desktop, DesktopScreen::default());
         let screen = parse_settings(
             "version=1\ndesktop_distance=2.25\ndesktop_width=4\ndesktop_shape=flat\n",

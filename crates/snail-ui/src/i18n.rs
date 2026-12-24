@@ -447,7 +447,7 @@ texts! {
     WatchLayout => "Watch face layout", "Diseño del reloj";
     WatchLayoutStandard => "Standard", "Estándar";
     WatchLayoutMusic => "Music", "Música";
-    WatchLayoutPerformance => "Performance", "Rendimiento";
+    WatchLayoutRecording => "Recording", "Grabación";
     WatchLayoutCompact => "Compact", "Compacto";
     ToolbarWorld => "World", "Mundo";
     ToolbarHead => "Head", "Cabeza";
@@ -761,7 +761,7 @@ texts! {
     ArpaWatchHandHelp => "The pointer ray uses the opposite hand.", "El láser para controlarlo sale de la otra mano.";
     ArpaClockSub => "12 or 24-hour format", "Formato de 12 o 24 horas";
     ArpaWatchLayoutSub => "Compact watch style", "Estilo del reloj compacto";
-    ArpaWatchLayoutHelp => "«Standard» shows quick toggles and monitor; «Compact» shows essential info only.", "«Estándar» incluye accesos rápidos y monitor; «Compacto» muestra solo lo esencial.";
+    ArpaWatchLayoutHelp => "Standard shows date & quick actions; Music adds controls; Recording adds Clip; Compact is round.", "Estándar añade fecha; Música controles; Grabación integra Clip; Compacto es redondo.";
     ArpaColorSub => "Whole menu style", "Estilo de la interfaz";
     ArpaColorHelp => "Pressing the left stick cycles appearance.", "Pulsar el joystick izquierdo cambia al siguiente.";
     ArpaColorNacre => "Nacre", "Nácar";
@@ -859,6 +859,11 @@ texts! {
     ArpaOptionsCaption => "SETTINGS", "OPCIONES";
     ArpaPresetCustomSub => "Custom", "Personalizado";
     WatchMicShort => "Mic", "Micro";
+    WatchClipShort => "Clip", "Clip";
+    WatchClipsOffShort => "No clips", "Sin clips";
+    WatchSavingShort => "Saving...", "Guardando...";
+    WatchPausedShort => "Paused", "Pausa";
+    WatchNoMusicShort => "No media", "Sin música";
     WatchTelemetry => "Telemetry", "Rendimiento";
     WatchScreenOn => "On", "Activa";
     WatchScreenOff => "Off", "Apagada";

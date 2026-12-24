@@ -1250,13 +1250,15 @@ impl OverlayClient for MenuOverlay {
                         .overlay_ex
                         .as_ref()
                         .is_some_and(|ex| ex.telemetry().has_media());
+                    let media_island_visible =
+                        has_media && self.watch.media_island_progress(now_s) > 0.65;
                     for (rect, r) in vision_watch::blur_rects(
                         expanded,
                         inbox_open,
                         self.watch.is_perf_open(),
                         self.watch.is_perf_pinned(),
                         self.watch.config().layout,
-                        has_media,
+                        media_island_visible,
                     ) {
                         if output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS {
                             output.glass_blur_quads.push(Self::subrect_blur_quad(

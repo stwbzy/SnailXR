@@ -2248,7 +2248,7 @@ fn settings_screen(
         let layouts = [
             ui.tr(TextId::WatchLayoutStandard),
             ui.tr(TextId::WatchLayoutMusic),
-            ui.tr(TextId::WatchLayoutPerformance),
+            ui.tr(TextId::WatchLayoutRecording),
             ui.tr(TextId::WatchLayoutCompact),
         ];
         actions.watch_changed |= ui

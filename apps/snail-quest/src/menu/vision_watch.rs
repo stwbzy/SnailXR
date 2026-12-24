@@ -28,16 +28,34 @@ pub(crate) const ENABLED: bool = true;
 
 // ------------------------------------------------------------------ Collapsed Geometry (FACE_RECT-local 488 × 176)
 
-/// Outer capsule (`464 × 92 px`) inset by 12 px inside `FACE_RECT` for drop-shadow headroom.
+/// Full outer capsule (`464 × 92 px`) used by Music & Recording layouts, inset 12 px for shadows.
 const CAPSULE_LOCAL: Rect = Rect::new(12.0, 12.0, COLLAPSED_SHELL.w, COLLAPSED_SHELL.h);
-const MIC_BTN_LOCAL: Rect = Rect::new(251.0, 25.0, 66.0, 66.0);
-const ROOM_BTN_LOCAL: Rect = Rect::new(324.0, 25.0, 66.0, 66.0);
-const MONITOR_BTN_LOCAL: Rect = Rect::new(397.0, 25.0, 66.0, 66.0);
 
-/// Floating Now-Playing micro pill centered 12 px beneath the collapsed capsule.
-const NP_PILL_LOCAL: Rect = Rect::new(96.0, 116.0, 296.0, 48.0);
-const NP_PLAY_LOCAL: Rect = Rect::new(350.0, 122.0, 36.0, 36.0);
-const NP_PLAY_HIT_LOCAL: Rect = Rect::new(344.0, 116.0, 48.0, 48.0);
+/// Standard capsule (`396 × 92 px`, centered at x=244) with Room + Monitor buttons (no Mic).
+const STD_CAPSULE_LOCAL: Rect = Rect::new(46.0, 12.0, 396.0, 92.0);
+const STD_ROOM_BTN_LOCAL: Rect = Rect::new(289.0, 25.0, 66.0, 66.0);
+const STD_MONITOR_BTN_LOCAL: Rect = Rect::new(363.0, 25.0, 66.0, 66.0);
+
+/// Music capsule playback controls (centered vertically at y=58 inside `CAPSULE_LOCAL`).
+const MUSIC_PREV_LOCAL: Rect = Rect::new(308.0, 36.0, 44.0, 44.0);
+const MUSIC_PREV_HIT_LOCAL: Rect = Rect::new(304.0, 22.0, 50.0, 72.0);
+const MUSIC_PLAY_LOCAL: Rect = Rect::new(358.0, 30.0, 56.0, 56.0);
+const MUSIC_PLAY_HIT_LOCAL: Rect = Rect::new(354.0, 22.0, 64.0, 72.0);
+const MUSIC_NEXT_LOCAL: Rect = Rect::new(420.0, 36.0, 44.0, 44.0);
+const MUSIC_NEXT_HIT_LOCAL: Rect = Rect::new(418.0, 22.0, 50.0, 72.0);
+
+/// Recording capsule 3 concentric circular action buttons (Clip, Room, Monitor).
+const REC_CLIP_BTN_LOCAL: Rect = Rect::new(251.0, 25.0, 66.0, 66.0);
+const REC_ROOM_BTN_LOCAL: Rect = Rect::new(324.0, 25.0, 66.0, 66.0);
+const REC_MONITOR_BTN_LOCAL: Rect = Rect::new(397.0, 25.0, 66.0, 66.0);
+
+/// Compact round watch dial (`110 × 110 px`, centered at `(244, 60)`).
+const COMPACT_CIRCLE_LOCAL: Rect = Rect::new(189.0, 5.0, 110.0, 110.0);
+
+/// Floating Now-Playing micro pill revealed on hover beneath non-Music layouts.
+const NP_PILL_LOCAL: Rect = Rect::new(96.0, 120.0, 296.0, 46.0);
+const NP_PLAY_LOCAL: Rect = Rect::new(350.0, 125.0, 36.0, 36.0);
+const NP_PLAY_HIT_LOCAL: Rect = Rect::new(344.0, 120.0, 48.0, 46.0);
 /// Pinned compact performance card beneath the collapsed capsule (`perf_pinned == true`).
 const PINNED_PERF_LOCAL: Rect = Rect::new(12.0, 114.0, 464.0, 56.0);
 
@@ -158,44 +176,81 @@ pub(crate) const INBOX_ROW_PITCH: f32 = INBOX_ROW_H + INBOX_ROW_GAP;
 pub(crate) fn collapsed_hit_test(
     face_local: Point,
     has_media: bool,
+    media_island_open: bool,
     perf_pinned: bool,
     layout: WatchLayout,
     room_available: bool,
 ) -> Option<WatchDrop> {
     let margin = 10.0;
-    let compact = layout == WatchLayout::Compact;
-    let shell_hit = if compact {
-        Rect::new(
-            112.0 - margin,
-            CAPSULE_LOCAL.y - margin,
-            264.0 + margin * 2.0,
-            CAPSULE_LOCAL.h + margin * 2.0,
-        )
-    } else {
-        CAPSULE_LOCAL.inset(-margin)
-    };
-    if shell_hit.contains(face_local) {
-        if !compact {
-            if MIC_BTN_LOCAL.contains(face_local) {
-                return Some(WatchDrop::Mic);
-            }
-            if ROOM_BTN_LOCAL.contains(face_local) && room_available {
-                return Some(WatchDrop::Room);
-            }
-            if MONITOR_BTN_LOCAL.contains(face_local) {
-                return Some(WatchDrop::Monitor);
+    match layout {
+        WatchLayout::Standard => {
+            if STD_CAPSULE_LOCAL.inset(-margin).contains(face_local) {
+                if STD_ROOM_BTN_LOCAL.contains(face_local) && room_available {
+                    return Some(WatchDrop::Room);
+                }
+                if STD_MONITOR_BTN_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::Monitor);
+                }
+                return Some(WatchDrop::Face);
             }
         }
-        return Some(WatchDrop::Face);
+        WatchLayout::Music => {
+            if CAPSULE_LOCAL.inset(-margin).contains(face_local) {
+                if MUSIC_PREV_HIT_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::MediaPrev);
+                }
+                if MUSIC_PLAY_HIT_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::MediaPlayPause);
+                }
+                if MUSIC_NEXT_HIT_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::MediaNext);
+                }
+                return Some(WatchDrop::Face);
+            }
+            return None;
+        }
+        WatchLayout::Recording => {
+            if CAPSULE_LOCAL.inset(-margin).contains(face_local) {
+                if REC_CLIP_BTN_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::Clip);
+                }
+                if REC_ROOM_BTN_LOCAL.contains(face_local) && room_available {
+                    return Some(WatchDrop::Room);
+                }
+                if REC_MONITOR_BTN_LOCAL.contains(face_local) {
+                    return Some(WatchDrop::Monitor);
+                }
+                return Some(WatchDrop::Face);
+            }
+        }
+        WatchLayout::Compact => {
+            let c = COMPACT_CIRCLE_LOCAL.center();
+            let r = COMPACT_CIRCLE_LOCAL.w * 0.5 + margin;
+            if (face_local.x - c.x).hypot(face_local.y - c.y) <= r {
+                return Some(WatchDrop::Face);
+            }
+        }
     }
+
     if perf_pinned && PINNED_PERF_LOCAL.inset(-6.0).contains(face_local) {
         return Some(WatchDrop::Face);
     }
-    if !perf_pinned && has_media && NP_PILL_LOCAL.inset(-8.0).contains(face_local) {
-        if NP_PLAY_HIT_LOCAL.contains(face_local) {
-            return Some(WatchDrop::MediaPlayPause);
+    if !perf_pinned && layout != WatchLayout::Music && has_media && media_island_open {
+        let bridge = Rect::new(
+            NP_PILL_LOCAL.x,
+            100.0,
+            NP_PILL_LOCAL.w,
+            NP_PILL_LOCAL.y - 100.0,
+        );
+        if NP_PILL_LOCAL.inset(-8.0).contains(face_local) {
+            if NP_PLAY_HIT_LOCAL.contains(face_local) {
+                return Some(WatchDrop::MediaPlayPause);
+            }
+            return Some(WatchDrop::Face);
         }
-        return Some(WatchDrop::Face);
+        if bridge.contains(face_local) {
+            return Some(WatchDrop::Face);
+        }
     }
     None
 }
@@ -320,43 +375,22 @@ pub(crate) fn blur_rects(
     perf_open: bool,
     perf_pinned: bool,
     layout: WatchLayout,
-    has_media: bool,
+    media_island_visible: bool,
 ) -> Vec<(Rect, f32)> {
     let mut out = Vec::with_capacity(11);
     if !expanded {
-        if layout == WatchLayout::Compact {
-            out.push((
-                Rect::new(
-                    COLLAPSED_SHELL.x + 100.0,
-                    COLLAPSED_SHELL.y,
-                    264.0,
-                    COLLAPSED_SHELL.h,
-                ),
-                46.0,
-            ));
-        } else {
-            out.push((COLLAPSED_SHELL, 46.0));
+        let base_x = COLLAPSED_SHELL.x - 12.0;
+        let base_y = COLLAPSED_SHELL.y - 12.0;
+        let shift = |r: Rect| Rect::new(base_x + r.x, base_y + r.y, r.w, r.h);
+        match layout {
+            WatchLayout::Standard => out.push((shift(STD_CAPSULE_LOCAL), 46.0)),
+            WatchLayout::Music | WatchLayout::Recording => out.push((shift(CAPSULE_LOCAL), 46.0)),
+            WatchLayout::Compact => out.push((shift(COMPACT_CIRCLE_LOCAL), 55.0)),
         }
         if perf_pinned {
-            out.push((
-                Rect::new(
-                    COLLAPSED_SHELL.x - 12.0 + PINNED_PERF_LOCAL.x,
-                    COLLAPSED_SHELL.y - 12.0 + PINNED_PERF_LOCAL.y,
-                    PINNED_PERF_LOCAL.w,
-                    PINNED_PERF_LOCAL.h,
-                ),
-                18.0,
-            ));
-        } else if layout != WatchLayout::Compact && has_media {
-            out.push((
-                Rect::new(
-                    COLLAPSED_SHELL.x - 12.0 + NP_PILL_LOCAL.x,
-                    COLLAPSED_SHELL.y - 12.0 + NP_PILL_LOCAL.y,
-                    NP_PILL_LOCAL.w,
-                    NP_PILL_LOCAL.h,
-                ),
-                24.0,
-            ));
+            out.push((shift(PINNED_PERF_LOCAL), 18.0));
+        } else if layout != WatchLayout::Music && media_island_visible {
+            out.push((shift(NP_PILL_LOCAL), NP_PILL_LOCAL.h * 0.5));
         }
         return out;
     }
@@ -528,31 +562,119 @@ pub(crate) fn paint(fonts: &mut Fonts, content: &FaceContent) -> (Canvas, FaceLa
     )
 }
 
-fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceContent) {
-    let compact = content.layout == WatchLayout::Compact;
-    let ox = FACE_RECT.x;
-    let oy = FACE_RECT.y;
-    let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
-
-    let mode = vision::GlassMode::from(content.glass_blur);
-    let capsule = if compact {
-        shift(Rect::new(112.0, CAPSULE_LOCAL.y, 264.0, CAPSULE_LOCAL.h))
+fn draw_battery_chip(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    x: f32,
+    y: f32,
+    h: f32,
+    battery: crate::menu::battery::HeadsetBattery,
+    size: f32,
+) -> f32 {
+    let bat_col = semantic_battery_color(battery.level);
+    let cy = y + h * 0.5;
+    if battery.charging {
+        draw_icon(canvas, Icon::Bolt, Point::new(x + 6.0, cy), size, bat_col);
     } else {
-        shift(CAPSULE_LOCAL)
-    };
-    vision::drop_shadow(canvas, capsule, capsule.h * 0.5, 7.0);
-    vision::glass_window_mode(canvas, capsule, capsule.h * 0.5, mode);
+        canvas.fill_circle(Point::new(x + 4.5, cy), 3.4, bat_col);
+    }
+    let pct_str = format!("{}%", battery.percent());
+    let pct_style = TextStyle::new(size, Weight::Bold, vision::INK_1).tabular();
+    let pct_w = fonts.measure(pct_style, &pct_str);
+    fonts.draw_in(
+        canvas,
+        pct_style,
+        Rect::new(x + 13.5, y, pct_w + 4.0, h),
+        Align::Start,
+        &pct_str,
+    );
+    13.5 + pct_w
+}
 
+fn draw_room_and_monitor_btns(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    room_rect: Rect,
+    mon_rect: Rect,
+) {
+    let room_avail = content.room.is_some();
+    let room_on = content.room.is_some_and(|r| r.on);
+    let room_hovered = room_avail && content.hovered_watch_drop == Some(WatchDrop::Room);
+    let room_pressed = room_avail && content.pressed_watch_drop == Some(WatchDrop::Room);
+    let room_r = room_rect.w * 0.5 - if room_pressed { 1.5 } else { 0.0 };
+    let room_fg = vision::circle_btn(
+        canvas,
+        room_rect.center(),
+        room_r,
+        room_on,
+        room_hovered || room_pressed,
+    );
+    let room_fg = if room_avail { room_fg } else { vision::INK_3 };
+    draw_icon(
+        canvas,
+        Icon::Eye,
+        Point::new(room_rect.center().x, room_rect.y + 22.0),
+        21.0,
+        room_fg,
+    );
+    let room_lbl = TextId::ArpaPagePassthrough.text(content.language);
+    let room_style = TextStyle::new(10.0, Weight::Medium, room_fg);
+    let room_fit = fonts.ellipsize(room_style, room_lbl, room_rect.w - 8.0);
+    fonts.draw_in(
+        canvas,
+        room_style,
+        Rect::new(
+            room_rect.x + 4.0,
+            room_rect.y + 40.0,
+            room_rect.w - 8.0,
+            15.0,
+        ),
+        Align::Center,
+        &room_fit,
+    );
+
+    let mon_hovered = content.hovered_watch_drop == Some(WatchDrop::Monitor);
+    let mon_pressed = content.pressed_watch_drop == Some(WatchDrop::Monitor);
+    let mon_r = mon_rect.w * 0.5 - if mon_pressed { 1.5 } else { 0.0 };
+    let mon_fg = vision::circle_btn(
+        canvas,
+        mon_rect.center(),
+        mon_r,
+        content.desktop_open,
+        mon_hovered || mon_pressed,
+    );
+    draw_icon(
+        canvas,
+        Icon::Monitor,
+        Point::new(mon_rect.center().x, mon_rect.y + 22.0),
+        21.0,
+        mon_fg,
+    );
+    let mon_lbl = TextId::WatchMonitor.text(content.language);
+    let mon_style = TextStyle::new(10.0, Weight::Medium, mon_fg);
+    let mon_fit = fonts.ellipsize(mon_style, mon_lbl, mon_rect.w - 8.0);
+    fonts.draw_in(
+        canvas,
+        mon_style,
+        Rect::new(mon_rect.x + 4.0, mon_rect.y + 40.0, mon_rect.w - 8.0, 15.0),
+        Align::Center,
+        &mon_fit,
+    );
+}
+
+fn draw_large_time_row(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    content: &FaceContent,
+    bounds: Rect,
+    dot_color: Color,
+    show_eq: bool,
+) {
+    let x = bounds.x;
+    let max_w = bounds.w;
     let time = content.time.time_text(content.clock);
     let suffix = content.time.meridiem(content.clock);
-    let clock_left = capsule.x + 24.0;
-    let clock_zone_right = if compact {
-        capsule.right() - 24.0
-    } else {
-        ox + 228.0
-    };
-    let max_w = (clock_zone_right - clock_left).max(60.0);
-
     let mut digits = TextStyle::new(
         if suffix.is_some() { 31.0 } else { 34.0 },
         Weight::Bold,
@@ -567,7 +689,7 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
     let gap = 3.0;
     let mut time_w = fonts.measure(digits, &time);
     let mut suffix_w = suffix.map_or(0.0, |t| gap + fonts.measure(meridiem, t));
-    let reserve_icons = 26.0;
+    let reserve_icons = if show_eq { 26.0 } else { 12.0 };
     if time_w + suffix_w + reserve_icons > max_w && time_w + suffix_w > 0.0 {
         let scale = ((max_w - reserve_icons).max(52.0) / (time_w + suffix_w)).clamp(0.58, 1.0);
         digits.size = (digits.size * scale).floor().max(20.0);
@@ -575,33 +697,27 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         time_w = fonts.measure(digits, &time);
         suffix_w = suffix.map_or(0.0, |t| gap + fonts.measure(meridiem, t));
     }
+    let _ = (time_w, suffix_w);
 
-    let digits_x = if !compact || content.battery.is_some() {
-        clock_left
-    } else {
-        (capsule.center().x - (time_w + suffix_w) * 0.5).round()
-    };
-    let digits_box = Rect::new(digits_x, capsule.y + 14.0, max_w, 34.0);
+    let digits_box = Rect::new(x, bounds.y, max_w, bounds.h);
     let baseline =
         (digits_box.y + (digits_box.h + fonts.line_metrics(digits).cap_height) * 0.5).round();
-    let pen = fonts.draw(canvas, digits, digits_x, baseline, &time);
+    let pen = fonts.draw(canvas, digits, x, baseline, &time);
     let mut dot_x = pen + 7.0;
     if let Some(text) = suffix {
         let end_pen = fonts.draw(canvas, meridiem, (pen + gap).round(), baseline, text);
         dot_x = end_pen + 7.0;
     }
-
-    let connected = content.host_name.is_some() || content.telemetry.host_fps_tenths > 0;
-    if dot_x + 8.0 <= clock_zone_right {
-        let dot_col = if connected {
-            vision::GREEN
-        } else {
-            vision::ORANGE
-        };
-        canvas.fill_circle(Point::new(dot_x, digits_box.center().y + 1.0), 3.6, dot_col);
+    let right_limit = x + max_w;
+    if dot_x + 8.0 <= right_limit {
+        canvas.fill_circle(
+            Point::new(dot_x, digits_box.center().y + 1.0),
+            3.6,
+            dot_color,
+        );
         dot_x += 9.0;
     }
-    if content.telemetry.has_media() && dot_x + 14.0 <= clock_zone_right {
+    if show_eq && content.telemetry.has_media() && dot_x + 14.0 <= right_limit {
         draw_eq_bars(
             canvas,
             dot_x + 2.0,
@@ -609,183 +725,552 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             content.telemetry.is_playing(),
         );
     }
+}
 
-    let sub_y = capsule.y + 54.0;
-    let mut sub_x = digits_x;
-    if let Some(battery) = content.battery {
-        let bat_col = semantic_battery_color(battery.level);
-        if battery.charging {
+/// Premultiplied src-over blit of `src` onto `dst` at `(dst_x, dst_y)`.
+fn blit_src_over(dst: &mut Canvas, src: &Canvas, dst_x: f32, dst_y: f32) {
+    let sb = src.bounds();
+    let rect = Rect::new(dst_x, dst_y, sb.w, sb.h);
+    let mut bg = dst.read_region(rect);
+    let fg = src.pixels();
+    if bg.len() != fg.len() {
+        return;
+    }
+    for (d, s) in bg.iter_mut().zip(fg.iter()) {
+        let sa = u32::from(s[3]);
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            *d = *s;
+            continue;
+        }
+        let inv = 255 - sa;
+        d[0] = (u32::from(s[0]) + ((u32::from(d[0]) * inv + 127) / 255)).min(255) as u8;
+        d[1] = (u32::from(s[1]) + ((u32::from(d[1]) * inv + 127) / 255)).min(255) as u8;
+        d[2] = (u32::from(s[2]) + ((u32::from(d[2]) * inv + 127) / 255)).min(255) as u8;
+        d[3] = (sa + ((u32::from(d[3]) * inv + 127) / 255)).min(255) as u8;
+    }
+    dst.write_region(rect, &bg);
+}
+
+fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceContent) {
+    let ox = FACE_RECT.x;
+    let oy = FACE_RECT.y;
+    let shift = |r: Rect| Rect::new(ox + r.x, oy + r.y, r.w, r.h);
+    let mode = vision::GlassMode::from(content.glass_blur);
+    let connected = content.host_name.is_some() || content.telemetry.host_fps_tenths > 0;
+    let conn_dot = if connected {
+        vision::GREEN
+    } else {
+        vision::ORANGE
+    };
+
+    let pip_anchor = match content.layout {
+        WatchLayout::Standard => {
+            let capsule = shift(STD_CAPSULE_LOCAL);
+            vision::drop_shadow(canvas, capsule, capsule.h * 0.5, 7.0);
+            vision::glass_window_mode(canvas, capsule, capsule.h * 0.5, mode);
+
+            let clock_left = capsule.x + 24.0;
+            let clock_right = ox + 266.0;
+            draw_large_time_row(
+                canvas,
+                fonts,
+                content,
+                Rect::new(
+                    clock_left,
+                    capsule.y + 14.0,
+                    (clock_right - clock_left).max(60.0),
+                    34.0,
+                ),
+                conn_dot,
+                true,
+            );
+
+            let sub_y = capsule.y + 54.0;
+            let mut sub_x = clock_left;
+            if let Some(battery) = content.battery {
+                sub_x += draw_battery_chip(canvas, fonts, sub_x, sub_y, 20.0, battery, 12.0);
+                let sep_style = TextStyle::new(12.0, Weight::Medium, vision::INK_3);
+                let sep = " · ";
+                let sep_w = fonts.measure(sep_style, sep);
+                fonts.draw_in(
+                    canvas,
+                    sep_style,
+                    Rect::new(sub_x, sub_y, sep_w + 2.0, 20.0),
+                    Align::Start,
+                    sep,
+                );
+                sub_x += sep_w;
+            }
+            let date_text = content.time.date_text();
+            let date_rect = Rect::new(sub_x, sub_y, (clock_right - sub_x).max(24.0), 20.0);
+            let date_style = TextStyle::new(12.0, Weight::Medium, vision::INK_2).tabular();
+            let date_fit = fonts.ellipsize(date_style, &date_text, date_rect.w);
+            fonts.draw_in(canvas, date_style, date_rect, Align::Start, &date_fit);
+
+            vision::hairline_v_faded(
+                canvas,
+                ox + 277.0,
+                capsule.y + 18.0,
+                capsule.bottom() - 18.0,
+            );
+            draw_room_and_monitor_btns(
+                canvas,
+                fonts,
+                content,
+                shift(STD_ROOM_BTN_LOCAL),
+                shift(STD_MONITOR_BTN_LOCAL),
+            );
+            Point::new(capsule.x + 14.0, capsule.y + 12.0)
+        }
+        WatchLayout::Music => {
+            let capsule = shift(CAPSULE_LOCAL);
+            vision::drop_shadow(canvas, capsule, capsule.h * 0.5, 7.0);
+            vision::glass_window_mode(canvas, capsule, capsule.h * 0.5, mode);
+
+            let left_x = capsule.x + 22.0;
+            let left_right = ox + 286.0;
+            let left_w = (left_right - left_x).max(80.0);
+
+            // Top compact status row: time + dot + battery.
+            let top_y = capsule.y + 12.0;
+            let time = content.time.time_text(content.clock);
+            let suffix = content.time.meridiem(content.clock);
+            let t_style = TextStyle::new(18.0, Weight::Bold, vision::INK_1)
+                .display()
+                .tabular()
+                .tracked(-0.02);
+            let base = (top_y + (22.0 + fonts.line_metrics(t_style).cap_height) * 0.5).round();
+            let mut pen = fonts.draw(canvas, t_style, left_x, base, &time);
+            if let Some(m) = suffix {
+                let m_style = TextStyle::new(10.0, Weight::Bold, vision::INK_2).display();
+                pen = fonts.draw(canvas, m_style, pen + 2.5, base, m);
+            }
+            canvas.fill_circle(Point::new(pen + 7.5, top_y + 11.0), 3.0, conn_dot);
+            if let Some(battery) = content.battery {
+                draw_battery_chip(canvas, fonts, pen + 16.0, top_y + 1.0, 20.0, battery, 11.5);
+            }
+
+            // Middle row: music icon / eq + track title.
+            let has_media = content.telemetry.has_media();
+            let mid_y = capsule.y + 39.0;
+            if has_media && content.telemetry.is_playing() {
+                draw_eq_bars(canvas, left_x + 1.0, mid_y + 15.0, true);
+            } else {
+                draw_icon(
+                    canvas,
+                    Icon::Music,
+                    Point::new(left_x + 6.5, mid_y + 10.0),
+                    13.0,
+                    if has_media {
+                        vision::INK_1
+                    } else {
+                        vision::INK_3
+                    },
+                );
+            }
+            let title_raw = if has_media {
+                let t = sanitize_latin1(&content.telemetry.media_title);
+                if t.is_empty() {
+                    TextId::WatchNoMusicShort.text(content.language).to_owned()
+                } else {
+                    t
+                }
+            } else {
+                TextId::WatchNoMusicShort.text(content.language).to_owned()
+            };
+            let title_style = TextStyle::new(
+                13.5,
+                Weight::Bold,
+                if has_media {
+                    vision::INK_1
+                } else {
+                    vision::INK_2
+                },
+            );
+            let title_rect = Rect::new(left_x + 19.0, mid_y, (left_w - 19.0).max(20.0), 20.0);
+            let title_fit = fonts.ellipsize(title_style, &title_raw, title_rect.w);
+            fonts.draw_in(canvas, title_style, title_rect, Align::Start, &title_fit);
+
+            // Bottom row: artist (fallback to app) or date when nothing plays.
+            let bot_y = capsule.y + 60.0;
+            let artist_raw = if has_media {
+                let artist = sanitize_latin1(&content.telemetry.media_artist);
+                if !artist.is_empty() {
+                    artist
+                } else {
+                    let app = sanitize_latin1(&content.telemetry.media_app);
+                    if !app.is_empty() {
+                        app
+                    } else {
+                        content.time.date_text()
+                    }
+                }
+            } else {
+                content.time.date_text()
+            };
+            let artist_style = TextStyle::new(11.5, Weight::Medium, vision::INK_2);
+            let artist_rect = Rect::new(left_x + 19.0, bot_y, (left_w - 19.0).max(20.0), 18.0);
+            let artist_fit = fonts.ellipsize(artist_style, &artist_raw, artist_rect.w);
+            fonts.draw_in(canvas, artist_style, artist_rect, Align::Start, &artist_fit);
+
+            vision::hairline_v_faded(
+                canvas,
+                ox + 296.0,
+                capsule.y + 18.0,
+                capsule.bottom() - 18.0,
+            );
+
+            // Prev / Play-Pause / Next buttons.
+            let prev_r = shift(MUSIC_PREV_LOCAL);
+            let prev_hov = content.hovered_watch_drop == Some(WatchDrop::MediaPrev);
+            let prev_prs = content.pressed_watch_drop == Some(WatchDrop::MediaPrev);
+            let prev_fg = vision::circle_btn(
+                canvas,
+                prev_r.center(),
+                prev_r.w * 0.5 - if prev_prs { 1.5 } else { 0.0 },
+                false,
+                prev_hov || prev_prs,
+            );
+            draw_icon(canvas, Icon::SkipPrev, prev_r.center(), 18.5, prev_fg);
+
+            let play_r = shift(MUSIC_PLAY_LOCAL);
+            let play_hov = content.hovered_watch_drop == Some(WatchDrop::MediaPlayPause);
+            let play_prs = content.pressed_watch_drop == Some(WatchDrop::MediaPlayPause);
+            let is_playing = content.telemetry.is_playing();
+            let play_fg = vision::circle_btn(
+                canvas,
+                play_r.center(),
+                play_r.w * 0.5 - if play_prs { 1.5 } else { 0.0 },
+                is_playing,
+                play_hov || play_prs,
+            );
             draw_icon(
                 canvas,
-                Icon::Bolt,
-                Point::new(sub_x + 6.0, sub_y + 10.0),
-                12.5,
-                bat_col,
+                if is_playing { Icon::Pause } else { Icon::Play },
+                play_r.center(),
+                21.0,
+                play_fg,
             );
-        } else {
-            canvas.fill_circle(Point::new(sub_x + 4.5, sub_y + 10.0), 3.5, bat_col);
-        }
-        let pct_str = format!("{}%", battery.percent());
-        let pct_style = TextStyle::new(12.0, Weight::Bold, vision::INK_1).tabular();
-        let pct_w = fonts.measure(pct_style, &pct_str);
-        fonts.draw_in(
-            canvas,
-            pct_style,
-            Rect::new(sub_x + 14.0, sub_y, pct_w + 4.0, 20.0),
-            Align::Start,
-            &pct_str,
-        );
-        sub_x += 14.0 + pct_w + 7.0;
-    }
-    let sub_text = if content.telemetry.host_fps_tenths > 0 {
-        let fps = content.telemetry.host_fps_tenths / 10;
-        if let Some(ms) = content.latency_ms {
-            format!("{fps} fps · {ms} ms")
-        } else {
-            format!("{fps} fps")
-        }
-    } else if let Some(host) = &content.host_name {
-        sanitize_latin1(host)
-    } else {
-        content.time.date_text()
-    };
-    let sub_rect = Rect::new(sub_x, sub_y, (clock_zone_right - sub_x).max(24.0), 20.0);
-    let sub_style = TextStyle::new(12.0, Weight::Medium, vision::INK_2).tabular();
-    let sub_fit = fonts.ellipsize(sub_style, &sub_text, sub_rect.w);
-    fonts.draw_in(canvas, sub_style, sub_rect, Align::Start, &sub_fit);
 
-    if !compact {
-        vision::hairline_v_faded(
-            canvas,
-            ox + 238.0,
-            capsule.y + 18.0,
-            capsule.bottom() - 18.0,
-        );
-
-        let mic_muted = content.mic_enabled == Some(false);
-        let mic_rect = shift(MIC_BTN_LOCAL);
-        let mic_hovered = content.hovered_watch_drop == Some(WatchDrop::Mic);
-        let mic_pressed = content.pressed_watch_drop == Some(WatchDrop::Mic);
-        let mic_r = mic_rect.w * 0.5 - if mic_pressed { 1.5 } else { 0.0 };
-        let mic_fg = if mic_muted {
-            vision::muted_circle_btn(canvas, mic_rect.center(), mic_r, mic_hovered || mic_pressed)
-        } else {
-            vision::circle_btn(
+            let next_r = shift(MUSIC_NEXT_LOCAL);
+            let next_hov = content.hovered_watch_drop == Some(WatchDrop::MediaNext);
+            let next_prs = content.pressed_watch_drop == Some(WatchDrop::MediaNext);
+            let next_fg = vision::circle_btn(
                 canvas,
-                mic_rect.center(),
-                mic_r,
+                next_r.center(),
+                next_r.w * 0.5 - if next_prs { 1.5 } else { 0.0 },
                 false,
-                mic_hovered || mic_pressed,
+                next_hov || next_prs,
+            );
+            draw_icon(canvas, Icon::SkipNext, next_r.center(), 18.5, next_fg);
+
+            Point::new(capsule.x + 14.0, capsule.y + 12.0)
+        }
+        WatchLayout::Recording => {
+            let capsule = shift(CAPSULE_LOCAL);
+            vision::drop_shadow(canvas, capsule, capsule.h * 0.5, 7.0);
+            vision::glass_window_mode(canvas, capsule, capsule.h * 0.5, mode);
+
+            let clip = content.clip;
+            let is_recording = clip.is_some_and(|c| c.recording);
+            let is_saving = clip.is_some_and(|c| c.saving);
+            let is_paused = clip.is_some_and(|c| c.paused);
+            let dot_col = if is_recording {
+                vision::RED
+            } else if is_saving || is_paused || !connected {
+                vision::ORANGE
+            } else {
+                vision::GREEN
+            };
+
+            let clock_left = capsule.x + 24.0;
+            let clock_right = ox + 228.0;
+            draw_large_time_row(
+                canvas,
+                fonts,
+                content,
+                Rect::new(
+                    clock_left,
+                    capsule.y + 14.0,
+                    (clock_right - clock_left).max(60.0),
+                    34.0,
+                ),
+                dot_col,
+                false,
+            );
+
+            let sub_y = capsule.y + 54.0;
+            let mut sub_x = clock_left;
+            if let Some(battery) = content.battery {
+                sub_x += draw_battery_chip(canvas, fonts, sub_x, sub_y, 20.0, battery, 12.0);
+                let sep_style = TextStyle::new(12.0, Weight::Medium, vision::INK_3);
+                let sep = " · ";
+                let sep_w = fonts.measure(sep_style, sep);
+                fonts.draw_in(
+                    canvas,
+                    sep_style,
+                    Rect::new(sub_x, sub_y, sep_w + 2.0, 20.0),
+                    Align::Start,
+                    sep,
+                );
+                sub_x += sep_w;
+            }
+            let (status_txt, status_col) = if is_saving {
+                (
+                    TextId::WatchSavingShort.text(content.language).to_owned(),
+                    vision::ORANGE,
+                )
+            } else if let Some(c) = clip.filter(|c| c.recording) {
+                (format!("REC · {}s", c.buffered_s), vision::RED)
+            } else if is_paused {
+                (
+                    TextId::WatchPausedShort.text(content.language).to_owned(),
+                    vision::INK_2,
+                )
+            } else {
+                (
+                    TextId::WatchClipsOffShort.text(content.language).to_owned(),
+                    vision::INK_2,
+                )
+            };
+            let st_rect = Rect::new(sub_x, sub_y, (clock_right - sub_x).max(24.0), 20.0);
+            let st_style = TextStyle::new(12.0, Weight::Bold, status_col).tabular();
+            let st_fit = fonts.ellipsize(st_style, &status_txt, st_rect.w);
+            fonts.draw_in(canvas, st_style, st_rect, Align::Start, &st_fit);
+
+            vision::hairline_v_faded(
+                canvas,
+                ox + 238.0,
+                capsule.y + 18.0,
+                capsule.bottom() - 18.0,
+            );
+
+            // Clip button (semantic red tint when recording, progress arc when saving).
+            let clip_rect = shift(REC_CLIP_BTN_LOCAL);
+            let clip_hov = content.hovered_watch_drop == Some(WatchDrop::Clip);
+            let clip_prs = content.pressed_watch_drop == Some(WatchDrop::Clip);
+            let clip_r = clip_rect.w * 0.5 - if clip_prs { 1.5 } else { 0.0 };
+            let clip_fg = if is_recording {
+                vision::muted_circle_btn(canvas, clip_rect.center(), clip_r, clip_hov || clip_prs)
+            } else {
+                vision::circle_btn(
+                    canvas,
+                    clip_rect.center(),
+                    clip_r,
+                    false,
+                    clip_hov || clip_prs,
+                )
+            };
+            let clip_fg = if clip.is_some() {
+                clip_fg
+            } else {
+                vision::INK_3
+            };
+            if is_saving {
+                canvas.stroke_arc(
+                    clip_rect.center(),
+                    clip_r - 2.0,
+                    2.4,
+                    -std::f32::consts::FRAC_PI_2,
+                    1.35,
+                    vision::ORANGE,
+                );
+            }
+            draw_icon(
+                canvas,
+                Icon::Clip,
+                Point::new(clip_rect.center().x, clip_rect.y + 22.0),
+                21.0,
+                clip_fg,
+            );
+            let clip_lbl = TextId::WatchClipShort.text(content.language);
+            let clip_lbl_col = if is_recording && clip.is_some() {
+                Color::rgba(255, 196, 192, 255)
+            } else {
+                clip_fg
+            };
+            fonts.draw_in(
+                canvas,
+                TextStyle::new(10.0, Weight::Medium, clip_lbl_col),
+                Rect::new(
+                    clip_rect.x + 4.0,
+                    clip_rect.y + 40.0,
+                    clip_rect.w - 8.0,
+                    15.0,
+                ),
+                Align::Center,
+                clip_lbl,
+            );
+
+            draw_room_and_monitor_btns(
+                canvas,
+                fonts,
+                content,
+                shift(REC_ROOM_BTN_LOCAL),
+                shift(REC_MONITOR_BTN_LOCAL),
+            );
+            Point::new(capsule.x + 14.0, capsule.y + 12.0)
+        }
+        WatchLayout::Compact => {
+            let circle = shift(COMPACT_CIRCLE_LOCAL);
+            let radius = circle.w * 0.5;
+            let center = circle.center();
+            vision::drop_shadow(canvas, circle, radius, 6.0);
+            vision::glass_window_mode(canvas, circle, radius, mode);
+
+            // Subtle concentric battery progress ring around the dial.
+            if let Some(battery) = content.battery {
+                let ring_r = radius - 6.0;
+                canvas.stroke_arc(
+                    center,
+                    ring_r,
+                    2.2,
+                    0.0,
+                    std::f32::consts::TAU,
+                    Color::rgba(255, 255, 255, 22),
+                );
+                let sweep = battery.level.clamp(0.0, 1.0) * std::f32::consts::TAU;
+                if sweep > 0.02 {
+                    canvas.stroke_arc(
+                        center,
+                        ring_r,
+                        2.2,
+                        -std::f32::consts::FRAC_PI_2,
+                        sweep,
+                        semantic_battery_color(battery.level),
+                    );
+                }
+            }
+
+            // Top row: status dot + optional AM/PM + optional EQ bars.
+            let time = content.time.time_text(content.clock);
+            let suffix = content.time.meridiem(content.clock);
+            let top_y = circle.y + 16.0;
+            let m_style = TextStyle::new(10.0, Weight::Bold, vision::INK_2)
+                .display()
+                .tracked(0.02);
+            let show_eq = content.telemetry.has_media() && content.telemetry.is_playing();
+            let mut row_w = 6.5_f32;
+            let suf_w = suffix.map_or(0.0, |s| 4.5 + fonts.measure(m_style, s));
+            row_w += suf_w;
+            if show_eq {
+                row_w += 16.0;
+            }
+            let mut rx = center.x - row_w * 0.5;
+            canvas.fill_circle(Point::new(rx + 3.0, top_y + 8.0), 3.0, conn_dot);
+            rx += 6.5;
+            if let Some(s) = suffix {
+                let b = (top_y + (16.0 + fonts.line_metrics(m_style).cap_height) * 0.5).round();
+                fonts.draw(canvas, m_style, rx + 4.5, b, s);
+                rx += suf_w;
+            }
+            if show_eq {
+                draw_eq_bars(canvas, rx + 5.0, top_y + 13.0, true);
+            }
+
+            // Middle row: centered bold tabular time.
+            let mut digits = TextStyle::new(
+                if suffix.is_some() { 25.0 } else { 27.0 },
+                Weight::Bold,
+                vision::INK_1,
             )
-        };
-        draw_icon(
-            canvas,
-            if mic_muted { Icon::MicOff } else { Icon::Mic },
-            Point::new(mic_rect.center().x, mic_rect.y + 22.0),
-            21.0,
-            mic_fg,
-        );
-        let mic_lbl = TextId::WatchMicShort.text(content.language);
-        fonts.draw_in(
-            canvas,
-            TextStyle::new(10.0, Weight::Medium, mic_fg),
-            Rect::new(mic_rect.x + 4.0, mic_rect.y + 40.0, mic_rect.w - 8.0, 15.0),
-            Align::Center,
-            mic_lbl,
-        );
+            .display()
+            .tabular()
+            .tracked(-0.028);
+            let max_time_w = circle.w - 26.0;
+            let measured = fonts.measure(digits, &time);
+            if measured > max_time_w && measured > 0.0 {
+                digits.size = (digits.size * (max_time_w / measured)).floor().max(19.0);
+            }
+            fonts.draw_in(
+                canvas,
+                digits,
+                Rect::new(circle.x + 12.0, circle.y + 34.0, circle.w - 24.0, 34.0),
+                Align::Center,
+                &time,
+            );
 
-        let room_avail = content.room.is_some();
-        let room_on = content.room.is_some_and(|r| r.on);
-        let room_rect = shift(ROOM_BTN_LOCAL);
-        let room_hovered = room_avail && content.hovered_watch_drop == Some(WatchDrop::Room);
-        let room_pressed = room_avail && content.pressed_watch_drop == Some(WatchDrop::Room);
-        let room_r = room_rect.w * 0.5 - if room_pressed { 1.5 } else { 0.0 };
-        let room_fg = vision::circle_btn(
-            canvas,
-            room_rect.center(),
-            room_r,
-            room_on,
-            room_hovered || room_pressed,
-        );
-        let room_fg = if room_avail { room_fg } else { vision::INK_3 };
-        draw_icon(
-            canvas,
-            Icon::Eye,
-            Point::new(room_rect.center().x, room_rect.y + 22.0),
-            21.0,
-            room_fg,
-        );
-        let room_lbl = TextId::ArpaPagePassthrough.text(content.language);
-        let room_style = TextStyle::new(10.0, Weight::Medium, room_fg);
-        let room_fit = fonts.ellipsize(room_style, room_lbl, room_rect.w - 8.0);
-        fonts.draw_in(
-            canvas,
-            room_style,
-            Rect::new(
-                room_rect.x + 4.0,
-                room_rect.y + 40.0,
-                room_rect.w - 8.0,
-                15.0,
-            ),
-            Align::Center,
-            &room_fit,
-        );
+            // Bottom row: centered battery % (or date if battery unavailable).
+            let bot_y = circle.y + 72.0;
+            if let Some(battery) = content.battery {
+                let bat_col = semantic_battery_color(battery.level);
+                let pct_str = format!("{}%", battery.percent());
+                let p_style = TextStyle::new(11.5, Weight::Bold, vision::INK_1).tabular();
+                let pct_w = fonts.measure(p_style, &pct_str);
+                let icon_w = if battery.charging { 12.5 } else { 0.0 };
+                let bx = center.x - (icon_w + pct_w) * 0.5;
+                if battery.charging {
+                    draw_icon(
+                        canvas,
+                        Icon::Bolt,
+                        Point::new(bx + 5.0, bot_y + 9.0),
+                        11.0,
+                        bat_col,
+                    );
+                }
+                fonts.draw_in(
+                    canvas,
+                    p_style,
+                    Rect::new(bx + icon_w, bot_y, pct_w + 4.0, 18.0),
+                    Align::Start,
+                    &pct_str,
+                );
+            } else {
+                let short_date = format!("{:02}/{:02}", content.time.day, content.time.month);
+                fonts.draw_in(
+                    canvas,
+                    TextStyle::new(11.0, Weight::Medium, vision::INK_2).tabular(),
+                    Rect::new(circle.x + 14.0, bot_y, circle.w - 28.0, 18.0),
+                    Align::Center,
+                    &short_date,
+                );
+            }
 
-        let mon_rect = shift(MONITOR_BTN_LOCAL);
-        let mon_hovered = content.hovered_watch_drop == Some(WatchDrop::Monitor);
-        let mon_pressed = content.pressed_watch_drop == Some(WatchDrop::Monitor);
-        let mon_r = mon_rect.w * 0.5 - if mon_pressed { 1.5 } else { 0.0 };
-        let mon_fg = vision::circle_btn(
-            canvas,
-            mon_rect.center(),
-            mon_r,
-            content.desktop_open,
-            mon_hovered || mon_pressed,
-        );
-        draw_icon(
-            canvas,
-            Icon::Monitor,
-            Point::new(mon_rect.center().x, mon_rect.y + 22.0),
-            21.0,
-            mon_fg,
-        );
-        let mon_lbl = TextId::WatchMonitor.text(content.language);
-        let mon_style = TextStyle::new(10.0, Weight::Medium, mon_fg);
-        let mon_fit = fonts.ellipsize(mon_style, mon_lbl, mon_rect.w - 8.0);
-        fonts.draw_in(
-            canvas,
-            mon_style,
-            Rect::new(mon_rect.x + 4.0, mon_rect.y + 40.0, mon_rect.w - 8.0, 15.0),
-            Align::Center,
-            &mon_fit,
-        );
-    }
+            Point::new(circle.right() - 16.0, circle.y + 16.0)
+        }
+    };
 
     if content.unread_notifications > 0 {
-        draw_badge_pip(
-            canvas,
-            fonts,
-            Point::new(capsule.x + 14.0, capsule.y + 12.0),
-            content.unread_notifications,
-        );
+        draw_badge_pip(canvas, fonts, pip_anchor, content.unread_notifications);
     }
 
-    // Pinned compact performance card (when pinned) or floating Now-Playing micro pill.
+    // Pinned compact performance card (when pinned) or hover-revealed Now-Playing micro pill.
     if content.perf_pinned {
         paint_pinned_perf_card(canvas, fonts, content, shift(PINNED_PERF_LOCAL), mode);
-    } else if content.telemetry.has_media() {
-        let np = shift(NP_PILL_LOCAL);
-        vision::drop_shadow(canvas, np, np.h * 0.5, 6.0);
-        vision::glass_ornament_mode(canvas, np, np.h * 0.5, mode);
+    } else if content.layout != WatchLayout::Music
+        && content.telemetry.has_media()
+        && content.media_island_progress > 0
+    {
+        let t = (f32::from(content.media_island_progress) / 8.0).clamp(0.0, 1.0);
+        let sub_x = ox + 84.0;
+        let sub_y = oy + 116.0;
+        let mut sub = Canvas::new(320, 60);
+        let dy = -(1.0 - t) * 8.0;
+        let np = Rect::new(
+            ox + NP_PILL_LOCAL.x - sub_x,
+            oy + NP_PILL_LOCAL.y - sub_y + dy,
+            NP_PILL_LOCAL.w,
+            NP_PILL_LOCAL.h,
+        );
+        vision::drop_shadow(&mut sub, np, np.h * 0.5, 4.0);
+        vision::glass_ornament_mode(&mut sub, np, np.h * 0.5, mode);
 
-        let disc_c = Point::new(np.x + 24.0, np.center().y);
-        canvas.fill_circle(disc_c, 15.0, Color::rgba(255, 255, 255, 28));
-        draw_icon(canvas, Icon::Music, disc_c, 15.0, vision::INK_1);
+        let disc_c = Point::new(np.x + 23.0, np.center().y);
+        sub.fill_circle(disc_c, 14.5, Color::rgba(255, 255, 255, 28));
+        draw_icon(&mut sub, Icon::Music, disc_c, 14.5, vision::INK_1);
 
         let title = sanitize_latin1(&content.telemetry.media_title);
         let artist = sanitize_latin1(&content.telemetry.media_artist);
-        let np_play = shift(NP_PLAY_LOCAL);
-        let txt_x = np.x + 46.0;
+        let np_play = Rect::new(
+            ox + NP_PLAY_LOCAL.x - sub_x,
+            oy + NP_PLAY_LOCAL.y - sub_y + dy,
+            NP_PLAY_LOCAL.w,
+            NP_PLAY_LOCAL.h,
+        );
+        let txt_x = np.x + 44.0;
         let txt_max_w = (np_play.x - txt_x - 8.0).max(40.0);
         let title_str = if title.is_empty() {
             TextId::NoMediaPlaying.text(content.language).to_owned()
@@ -796,7 +1281,7 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         let t_fit = fonts.ellipsize(t_style, &title_str, txt_max_w);
         let t_w = fonts.measure(t_style, &t_fit);
         fonts.draw_in(
-            canvas,
+            &mut sub,
             t_style,
             Rect::new(txt_x, np.y, t_w + 2.0, np.h),
             Align::Start,
@@ -809,7 +1294,7 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             let a_txt = format!("· {artist}");
             let a_fit = fonts.ellipsize(a_style, &a_txt, art_w);
             fonts.draw_in(
-                canvas,
+                &mut sub,
                 a_style,
                 Rect::new(art_x, np.y, art_w, np.h),
                 Align::Start,
@@ -827,9 +1312,9 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         } else {
             vision::CARD_HOVER
         };
-        canvas.fill_circle(np_play.center(), play_r, play_fill);
+        sub.fill_circle(np_play.center(), play_r, play_fill);
         draw_icon(
-            canvas,
+            &mut sub,
             if content.telemetry.is_playing() {
                 Icon::Pause
             } else {
@@ -839,6 +1324,10 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             14.5,
             vision::INK_1,
         );
+        if t < 1.0 {
+            sub.fade(t);
+        }
+        blit_src_over(canvas, &sub, sub_x, sub_y);
     }
 }
 
@@ -2317,21 +2806,12 @@ mod tests {
         assert_eq!(room_mix_from_dashboard_x(r_box.x + 8.0, false), 0);
         assert_eq!(room_mix_from_dashboard_x(r_box.right() - 8.0, false), 100);
 
-        // Verify collapsed hit zones match 3 buttons + mini media pill.
+        // Verify collapsed hit zones across all 4 watch layouts + hover music island.
         assert_eq!(
             collapsed_hit_test(
-                MIC_BTN_LOCAL.center(),
+                STD_ROOM_BTN_LOCAL.center(),
                 true,
                 false,
-                WatchLayout::Standard,
-                true
-            ),
-            Some(WatchDrop::Mic)
-        );
-        assert_eq!(
-            collapsed_hit_test(
-                ROOM_BTN_LOCAL.center(),
-                true,
                 false,
                 WatchLayout::Standard,
                 true
@@ -2340,17 +2820,31 @@ mod tests {
         );
         assert_eq!(
             collapsed_hit_test(
-                MONITOR_BTN_LOCAL.center(),
+                STD_MONITOR_BTN_LOCAL.center(),
                 true,
+                false,
                 false,
                 WatchLayout::Standard,
                 true
             ),
             Some(WatchDrop::Monitor)
         );
+        // Music island only hit-tests when revealed on hover (never in Music layout).
         assert_eq!(
             collapsed_hit_test(
                 NP_PLAY_LOCAL.center(),
+                true,
+                false,
+                false,
+                WatchLayout::Standard,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                NP_PLAY_LOCAL.center(),
+                true,
                 true,
                 false,
                 WatchLayout::Standard,
@@ -2362,16 +2856,95 @@ mod tests {
             collapsed_hit_test(
                 Point::new(150.0, 140.0),
                 true,
+                true,
                 false,
                 WatchLayout::Standard,
                 true
             ),
             Some(WatchDrop::Face)
         );
+        assert_eq!(
+            collapsed_hit_test(
+                NP_PLAY_LOCAL.center(),
+                true,
+                true,
+                false,
+                WatchLayout::Music,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                MUSIC_PREV_LOCAL.center(),
+                true,
+                false,
+                false,
+                WatchLayout::Music,
+                true
+            ),
+            Some(WatchDrop::MediaPrev)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                MUSIC_PLAY_LOCAL.center(),
+                true,
+                false,
+                false,
+                WatchLayout::Music,
+                true
+            ),
+            Some(WatchDrop::MediaPlayPause)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                MUSIC_NEXT_LOCAL.center(),
+                true,
+                false,
+                false,
+                WatchLayout::Music,
+                true
+            ),
+            Some(WatchDrop::MediaNext)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                REC_CLIP_BTN_LOCAL.center(),
+                false,
+                false,
+                false,
+                WatchLayout::Recording,
+                true
+            ),
+            Some(WatchDrop::Clip)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                COMPACT_CIRCLE_LOCAL.center(),
+                true,
+                false,
+                false,
+                WatchLayout::Compact,
+                true
+            ),
+            Some(WatchDrop::Face)
+        );
+        assert_eq!(
+            collapsed_hit_test(
+                Point::new(80.0, 60.0),
+                true,
+                false,
+                false,
+                WatchLayout::Compact,
+                true
+            ),
+            None
+        );
         // Verify pinned performance card hit-test, blur rect, and Pin button in expanded mode.
         assert_eq!(
             collapsed_hit_test(
                 PINNED_PERF_LOCAL.center(),
+                false,
                 false,
                 true,
                 WatchLayout::Standard,
@@ -2385,6 +2958,18 @@ mod tests {
                 && r.contains(BTN_PERF_PIN_RECT.center())));
         assert_eq!(
             blur_rects(false, false, false, true, WatchLayout::Standard, false).len(),
+            2
+        );
+        assert_eq!(
+            blur_rects(false, false, false, false, WatchLayout::Music, true).len(),
+            1
+        );
+        assert_eq!(
+            blur_rects(false, false, false, false, WatchLayout::Compact, false).len(),
+            1
+        );
+        assert_eq!(
+            blur_rects(false, false, false, false, WatchLayout::Compact, true).len(),
             2
         );
         let pinned_collapsed = FaceContent {
@@ -2406,8 +2991,94 @@ mod tests {
         };
         let (_pinned_atlas, _pinned_layout) = paint(&mut fonts, &pinned_collapsed);
 
+        let std_idle = FaceContent {
+            layout: WatchLayout::Standard,
+            media_island_progress: 0,
+            ..collapsed.clone()
+        };
+        let std_hover_island = FaceContent {
+            layout: WatchLayout::Standard,
+            media_island_progress: 8,
+            ..collapsed.clone()
+        };
+        let music_playing = FaceContent {
+            layout: WatchLayout::Music,
+            media_island_progress: 8,
+            ..collapsed.clone()
+        };
+        let rec_active = FaceContent {
+            layout: WatchLayout::Recording,
+            media_island_progress: 0,
+            clip: Some(crate::menu::watch_face::ClipBadge {
+                recording: true,
+                paused: false,
+                saving: false,
+                buffered_s: 45,
+            }),
+            ..collapsed.clone()
+        };
+        let compact_round = FaceContent {
+            layout: WatchLayout::Compact,
+            media_island_progress: 0,
+            ..collapsed.clone()
+        };
+        let compact_hover_island = FaceContent {
+            layout: WatchLayout::Compact,
+            media_island_progress: 8,
+            ..collapsed.clone()
+        };
+        let mut watch_collapsed = Watch::new(WatchSettings {
+            mode: WatchMode::Always,
+            hand: WatchHand::Right,
+            ..WatchSettings::default()
+        });
+        watch_collapsed.update(Some(grip), Some(head), false, 0.0);
+        let mut dump_face = |fc: &FaceContent, fonts: &mut Fonts| {
+            watch_collapsed.set_config(WatchSettings {
+                mode: WatchMode::Always,
+                hand: WatchHand::Right,
+                layout: fc.layout,
+                ..WatchSettings::default()
+            });
+            let (atlas, layout) = paint(fonts, fc);
+            let scene = watch_collapsed
+                .scene(Appearance::Nacar, &layout, 5.0)
+                .unwrap();
+            render(&scene, &atlas)
+        };
+        let std_idle_out = dump_face(&std_idle, &mut fonts);
+        let std_hover_out = dump_face(&std_hover_island, &mut fonts);
+        let music_out = dump_face(&music_playing, &mut fonts);
+        let rec_out = dump_face(&rec_active, &mut fonts);
+        let compact_out = dump_face(&compact_round, &mut fonts);
+        let compact_hover_out = dump_face(&compact_hover_island, &mut fonts);
+
         if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
             let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                format!("{dir}/watch_standard_idle.rgba"),
+                vision::encode_rgba_dump(&std_idle_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_standard_hover_island.rgba"),
+                vision::encode_rgba_dump(&std_hover_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_music_playing.rgba"),
+                vision::encode_rgba_dump(&music_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_recording_active.rgba"),
+                vision::encode_rgba_dump(&rec_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_compact_round.rgba"),
+                vision::encode_rgba_dump(&compact_out),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/watch_compact_hover_island.rgba"),
+                vision::encode_rgba_dump(&compact_hover_out),
+            );
             let _ = std::fs::write(
                 format!("{dir}/watch_collapsed.rgba"),
                 vision::encode_rgba_dump(&c_out),
