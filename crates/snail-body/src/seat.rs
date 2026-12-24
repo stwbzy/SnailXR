@@ -24,7 +24,7 @@ const LEAN_BASE: f32 = 0.17;
 const LEAN_SIN: (f32, f32) = (0.0, 0.82);
 /// The rule phases in over this drop of the neck (looking at the floor
 /// lowers it by less).
-const DEPTH: (f32, f32) = (0.05, 0.12);
+const DEPTH: (f32, f32) = (0.03, 0.17);
 /// Neck behind the ankles (over the height) that means support, and the drop
 /// it takes for that to be a seat rather than swaying back.
 const BEHIND: (f32, f32) = (0.06, 0.13);
@@ -36,6 +36,8 @@ const AHEAD: (f32, f32) = (0.12, 0.18);
 /// The lean fades out while a foot is in the air, and back in after.
 const STEP_TAU_S: f32 = 0.08;
 const LANDED_TAU_S: f32 = 0.16;
+/// Shares of the lean per second.
+const LEAN_RATE: f32 = 4.5;
 const SEAT_DEPTH: (f32, f32) = (0.10, 0.18);
 /// Trunk lean on a seat until the hips are kept there, radians.
 const SEATED_LEAN: f32 = 0.035;
@@ -112,6 +114,7 @@ pub struct Seat {
     low: bool,
     /// Share of the lean let through, `0..=1` (see [`STEP_TAU_S`]).
     balance: Option<f32>,
+    weight: Option<f32>,
     cue: SeatCue,
 }
 
@@ -170,8 +173,17 @@ impl Seat {
             .min(input.straight.clamp(0.0, 1.0).acos());
         (
             free + (SEATED_LEAN - free) * ramp(STRAIGHT, -ahead) * ramp(SEAT_DEPTH, depth),
-            ramp(DEPTH, depth) * balance,
+            self.weight(ramp(DEPTH, depth) * balance, dt),
         )
+    }
+
+    /// The weight of the lean, let in and out no faster than [`LEAN_RATE`].
+    fn weight(&mut self, to: f32, dt: f32) -> f32 {
+        let from = self.weight.unwrap_or(to);
+        let step = LEAN_RATE * dt.max(0.0);
+        let weight = from + (to - from).clamp(-step, step);
+        self.weight = Some(weight);
+        weight
     }
 
     /// Keeps `hips` on the seat once they rest on it. `neck_base` and `trunk`
@@ -251,7 +263,10 @@ mod tests {
         let mut s = Seat::default();
         let (up, w) = s.lean(&input(0.0, 0.0), DT);
         assert!(w == 0.0 && up.abs() < 0.1);
-        let (down, w) = s.lean(&input(0.10, 0.35), DT);
+        let (mut down, mut w) = (0.0, 0.0);
+        for _ in 0..40 {
+            (down, w) = s.lean(&input(0.10, 0.35), DT);
+        }
         assert!(w == 1.0 && (0.45..0.75).contains(&down), "{down}");
         assert_eq!(s.cue().supported, 0.0);
         let (seated, _) = s.lean(&input(-0.30, 0.30), DT);

@@ -15,7 +15,7 @@ uso:
   body-lab list
   body-lab run <escenario|all> [--out DIR] [--trackers 3|6|8] [--every SEG] [overrides]
   body-lab replay <grabación.rec> [--out DIR] [--trackers 3|6|8] [--every SEG] [--from SEG] [--to SEG] [overrides]
-  body-lab gait [--gait MODO]
+  body-lab gait [--gait MODO] [--out DIR]
   body-lab export <escenario> <grabación.rec>
 
 Overrides para ajustar parámetros sobre grabaciones reales:
@@ -226,6 +226,12 @@ fn main_inner(args: &[String]) -> Result<(), String> {
         Some("gait") => {
             let o = parse_options(&args[1..])?;
             print!("{}{}", gait::table(o.gait), gait::sit_table(o.gait));
+            if o.out.is_some() {
+                for w in gait::walks() {
+                    let name = format!("{} {:.1}", w.name, w.speed).replace(' ', "_");
+                    process(&name, w.inputs(10.0), &o)?;
+                }
+            }
             Ok(())
         }
         Some("run") => {

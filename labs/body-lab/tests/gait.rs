@@ -1,6 +1,6 @@
 //! Walking looks like walking: limits on what `body-lab gait` prints.
 
-use body_lab::gait::{sit, walk, walks, GaitReport};
+use body_lab::gait::{day, sit, walk, walks, GaitReport};
 use snail_body::GaitMode;
 
 fn each(name: &str, check: impl Fn(&str, f32, &GaitReport)) {
@@ -63,4 +63,22 @@ fn sitting_leans_forward_and_stays_on_the_seat() {
             assert!(r.feet < 0.01, "{mode:?} {down}: {r:?}");
         }
     }
+}
+
+#[test]
+fn no_direction_leaves_a_leg_behind() {
+    each("", |walk, _, r| {
+        assert!(r.reach < 1.13, "{walk}: {}", r.reach);
+        assert!(r.cadence < 130.0, "{walk}: {} steps/min", r.cadence);
+    });
+}
+
+#[test]
+fn walking_turning_and_sitting_follow_each_other() {
+    let r = day(GaitMode::Hybrid);
+    assert!(r.jump < 0.06, "{r:?}");
+    assert!(r.slip < 0.002, "{r:?}");
+    assert!(r.reach < 1.15, "{r:?}");
+    // The feet do pass each other in the quick turn round, for 0.7 s.
+    assert!(r.crossed < 0.04, "{r:?}");
 }

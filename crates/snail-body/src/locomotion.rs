@@ -128,6 +128,9 @@ const SEAT_SPREAD: f32 = 0.45;
 const SEAT_TURN: f32 = 45.0 * DEG;
 const SEAT_SLIDE_MPS: f32 = 0.8;
 const SEAT_TURN_RAD_S: f32 = 2.0;
+/// A seated foot this near the standing one is on it.
+const SAME_SPOT_M: f32 = 0.002;
+const SAME_SPOT_RAD: f32 = 0.02;
 /// A seated foot may be this far past the middle of the hips (leg lengths).
 const SEAT_CROSS: f32 = 0.08;
 /// The sliding foot keeps its turn until it has rested this long, so the
@@ -724,6 +727,14 @@ impl Locomotion {
                 let mut p = pose.transform.position;
                 p.y = floor;
                 foot.planted = Transform::new(p, Quat::from_yaw(yaw));
+                // Getting up they are still on the very same spot.
+                if let Some(pin) = self.seat[i].filter(|pin| {
+                    !lying
+                        && pin.position.distance(p) < SAME_SPOT_M
+                        && pin.rotation.angle_to(foot.planted.rotation) < SAME_SPOT_RAD
+                }) {
+                    foot.planted = pin;
+                }
                 foot.step = None;
             }
         }

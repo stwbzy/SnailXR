@@ -364,46 +364,9 @@ pub struct SitReport {
 /// Stands 2 s, sits down in `down_s`, leans over a table and looks to both
 /// sides, and gets up.
 pub fn sit(down_s: f32, mode: GaitMode) -> SitReport {
-    let eye = BodyProportions::from_height(1.70).eye_height;
     let up_s = down_s * 1.15;
     let (seated, table, up) = (2.0 + down_s, 4.0 + down_s, 11.0 + down_s);
-    let bump = |t: f32, from: f32| {
-        smoothstep((t - from) / 0.8) * (1.0 - smoothstep((t - from - 1.4) / 0.8))
-    };
-    let inputs: Vec<_> = (0..((up + up_s + 2.5) * RATE) as usize)
-        .map(|i| {
-            let t = i as f32 / RATE;
-            let u =
-                ((t - 2.0) / down_s).clamp(0.0, 1.0) * (1.0 - ((t - up) / up_s).clamp(0.0, 1.0));
-            // The trunk leans over the feet half way.
-            let bend = (PI * u).sin();
-            let desk = bump(t, table);
-            let look = bump(t, table + 2.4) - bump(t, table + 4.6);
-            let drop = 0.28 * smoothstep(u) + 0.05 * bend + 0.05 * desk;
-            let back = 0.38 * smoothstep((u - 0.15) / 0.85) - 0.20 * bend - 0.24 * desk;
-            let noise = |f: f32| 0.002 * (t * f).sin();
-            let head = Vec3::new(
-                noise(91.0),
-                eye * (1.0 - drop) + noise(83.0),
-                back + noise(77.0),
-            );
-            let hand = |side: f32| {
-                let at = Vec3::new(side * 0.22, 0.75, back - 0.05 - 0.3 * u);
-                Some(Transform::new(at, Quat::from_axis_angle(Vec3::RIGHT, -0.6)))
-            };
-            BodyInput {
-                time_s: f64::from(i as u32) / f64::from(RATE),
-                head: Some(Transform::new(
-                    head,
-                    Quat::from_yaw(1.0 * look)
-                        * Quat::from_axis_angle(Vec3::RIGHT, -0.1 - 0.4 * bend - 0.4 * desk),
-                )),
-                left_hand: hand(-1.0),
-                right_hand: hand(1.0),
-            }
-        })
-        .collect();
-    let all = frames(&inputs, 1.70, mode);
+    let all = frames(&sit_inputs(down_s), 1.70, mode);
     let at = |t: f32| ((t * RATE) as usize).min(all.len() - 1);
     let hips = |i: usize| pose(&all[i], TrackerRole::Waist).position;
     let fastest = |from: f32, to: f32| {
@@ -438,6 +401,49 @@ pub fn sit(down_s: f32, mode: GaitMode) -> SitReport {
     r
 }
 
+/// Stands, sits down behind, leans on the table, looks aside and gets up.
+fn sit_inputs(down_s: f32) -> Vec<BodyInput> {
+    let eye = BodyProportions::from_height(1.70).eye_height;
+    let up_s = down_s * 1.15;
+    let (table, up) = (4.0 + down_s, 11.0 + down_s);
+    let bump = |t: f32, from: f32| {
+        smoothstep((t - from) / 0.8) * (1.0 - smoothstep((t - from - 1.4) / 0.8))
+    };
+    (0..((up + up_s + 2.5) * RATE) as usize)
+        .map(|i| {
+            let t = i as f32 / RATE;
+            let u =
+                ((t - 2.0) / down_s).clamp(0.0, 1.0) * (1.0 - ((t - up) / up_s).clamp(0.0, 1.0));
+            // The trunk leans over the feet half way.
+            let bend = (PI * u).sin();
+            let desk = bump(t, table);
+            let look = bump(t, table + 2.4) - bump(t, table + 4.6);
+            let drop = 0.28 * smoothstep(u) + 0.05 * bend + 0.05 * desk;
+            let back = 0.38 * smoothstep((u - 0.15) / 0.85) - 0.20 * bend - 0.24 * desk;
+            let noise = |f: f32| 0.002 * (t * f).sin();
+            let head = Vec3::new(
+                noise(91.0),
+                eye * (1.0 - drop) + noise(83.0),
+                back + noise(77.0),
+            );
+            let hand = |side: f32| {
+                let at = Vec3::new(side * 0.22, 0.75, back - 0.05 - 0.3 * u);
+                Some(Transform::new(at, Quat::from_axis_angle(Vec3::RIGHT, -0.6)))
+            };
+            BodyInput {
+                time_s: f64::from(i as u32) / f64::from(RATE),
+                head: Some(Transform::new(
+                    head,
+                    Quat::from_yaw(1.0 * look)
+                        * Quat::from_axis_angle(Vec3::RIGHT, -0.1 - 0.4 * bend - 0.4 * desk),
+                )),
+                left_hand: hand(-1.0),
+                right_hand: hand(1.0),
+            }
+        })
+        .collect()
+}
+
 /// One line per pace of sitting down.
 pub fn sit_table(mode: GaitMode) -> String {
     let mut s = format!("== sentarse y levantarse {}\n", mode.as_str());
@@ -450,4 +456,78 @@ pub fn sit_table(mode: GaitMode) -> String {
         );
     }
     s
+}
+
+/// How a bit of everything went.
+#[derive(Clone, Debug, Default)]
+pub struct DayReport {
+    /// As in [`GaitReport`].
+    pub jump: f32,
+    pub slip: f32,
+    pub reach: f32,
+    /// Share of the time standing with the feet nearly crossed.
+    pub crossed: f32,
+}
+
+/// Walks, stops, turns round, sits down, gets up and walks again.
+pub fn day(mode: GaitMode) -> DayReport {
+    let mut inputs: Vec<BodyInput> = Vec::new();
+    let mut append = |part: Vec<BodyInput>, turn: f32| {
+        let last = inputs.last().and_then(|i| i.head);
+        let first = part[0].head.expect("a head");
+        let yaw = last.map_or(0.0, |h| h.rotation.robust_yaw());
+        let start = last.map_or(Vec3::ZERO, |h| h.position.horizontal());
+        let time = inputs.len();
+        for (i, input) in part.iter().enumerate() {
+            let t = i as f32 / RATE;
+            let q = Quat::from_yaw(yaw + turn * smoothstep((t - 0.3) / 1.5));
+            let place = |x: Transform| {
+                let from = x.position - first.position.horizontal();
+                Transform::new(start + q.rotate(from), q * x.rotation)
+            };
+            inputs.push(BodyInput {
+                time_s: (time + i) as f64 / f64::from(RATE),
+                head: input.head.map(place),
+                left_hand: input.left_hand.map(place),
+                right_hand: input.right_hand.map(place),
+            });
+        }
+    };
+    let walk = Walk::new("", 0.8);
+    append(walk.inputs(5.0), 0.0);
+    append(Walk { speed: 0.0, ..walk }.inputs(1.0), PI);
+    append(sit_inputs(1.3), 0.0);
+    append(walk.inputs(5.0), 0.0);
+
+    let all = frames(&inputs, walk.height, mode);
+    let leg = BodyProportions::from_height(walk.height).leg_length();
+    let mut r = DayReport::default();
+    let mut standing = 0_usize;
+    let mut crossed = 0_usize;
+    for (i, f) in all.iter().enumerate().skip(RATE as usize) {
+        let hips = pose(f, TrackerRole::Waist);
+        let feet = FEET.map(|role| pose(f, role));
+        for (role, foot) in FEET.iter().zip(feet) {
+            let (now, was) = (f.tracker(*role), all[i - 1].tracker(*role));
+            let moved = foot.position.distance(pose(&all[i - 1], *role).position);
+            r.jump = r.jump.max(moved);
+            if now.is_some_and(|t| t.planted) && was.is_some_and(|t| t.planted) {
+                r.slip = r.slip.max(moved);
+            }
+            r.reach = r.reach.max(foot.position.distance(hips.position) / leg);
+        }
+        r.jump = r.jump.max(
+            hips.position
+                .distance(pose(&all[i - 1], TrackerRole::Waist).position),
+        );
+        let head = inputs[i].head.expect("a head").position.y;
+        if head > 0.93 * inputs[0].head.expect("a head").position.y {
+            standing += 1;
+            let right = Quat::from_yaw(hips.rotation.robust_yaw()).rotate(Vec3::RIGHT);
+            let gap = (feet[1].position - feet[0].position).dot(right);
+            crossed += usize::from(gap < 0.02);
+        }
+    }
+    r.crossed = crossed as f32 / standing.max(1) as f32;
+    r
 }

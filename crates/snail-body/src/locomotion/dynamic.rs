@@ -7,27 +7,27 @@ use crate::rhythm::{Rhythm, RhythmSample};
 #[derive(Clone, Debug, Default)]
 pub(super) struct Planner {
     pub(super) mode: GaitMode,
-    hands: [Option<Vec3>; 2],
-    head: Option<(Transform, crate::MotionHints)>,
+    pub(super) hands: [Option<Vec3>; 2],
+    pub(super) head: Option<(Transform, crate::MotionHints)>,
     calibrating: bool,
     observer: Rhythm,
     moving: f32,
     speed_envelope: f32,
-    period: f32,
+    pub(super) period: f32,
     correction: f32,
     needed: f32,
     velocity: Vec3,
     acceleration: Vec3,
     pub(super) locked: bool,
-    limited: bool,
+    pub(super) limited: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Proposal {
-    side: usize,
-    reason: GaitReason,
+pub(super) struct Proposal {
+    pub(super) side: usize,
+    pub(super) reason: GaitReason,
     velocity: Vec3,
-    period: f32,
+    pub(super) period: f32,
     duration: f32,
     narrow: bool,
 }
@@ -177,14 +177,7 @@ impl Locomotion {
         self.diagnostics.rhythm_confidence = cue.rhythm_confidence;
         self.diagnostics.side_confidence = cue.side_confidence;
         if self.dynamic.mode == GaitMode::Hybrid {
-            self.advance_hybrid(
-                frame,
-                self.dynamic.head,
-                self.dynamic.hands,
-                cue,
-                upright,
-                dt,
-            );
+            self.advance_hybrid(frame, posture, cue, upright, dt);
             return;
         }
         if dt == 0.0 {
@@ -222,7 +215,7 @@ impl Locomotion {
         self.still_for = 0.0;
     }
 
-    fn track_motion(&mut self, frame: &Frame, dt: f32) -> Motion {
+    pub(super) fn track_motion(&mut self, frame: &Frame, dt: f32) -> Motion {
         let leg = frame.cal.proportions.leg_length();
         let speed = self.velocity.length();
         let upright = !self.dynamic.locked;
@@ -334,7 +327,7 @@ impl Locomotion {
         false
     }
 
-    fn propose(
+    pub(super) fn propose(
         &self,
         frame: &Frame,
         posture: &PostureState,
@@ -417,7 +410,7 @@ impl Locomotion {
         let predicted = if travel { v } else { Vec3::ZERO };
         // A reach-limited rhythm may require two or more contacts in an
         // observed beat. Keep lateral gathers short enough to clear the lead.
-        let lateral_limit = 0.22 * leg / predicted.dot(right).abs().max(0.01);
+        let lateral_limit = 0.35 * leg / predicted.dot(right).abs().max(0.01);
         let stride = 0.96 - 0.19 * smoothstep((speed / leg - 1.72) / 0.37);
         let length_limit = stride * leg / predicted.length().max(0.01);
         let period = nominal
@@ -501,11 +494,11 @@ impl Locomotion {
 }
 
 #[derive(Clone, Copy)]
-struct Motion {
+pub(super) struct Motion {
     velocity: Vec3,
     predicted: Vec3,
     narrow: bool,
-    braking: bool,
+    pub(super) braking: bool,
 }
 
 impl Planner {
@@ -565,7 +558,7 @@ impl Proposal {
 
     /// Search a fixed number of alternatives. Score the planted leg through
     /// landing, then the new support through the following weight transfer.
-    fn choose(self, frame: &Frame, feet: [Transform; 2], braking: bool) -> (Step, bool) {
+    pub(super) fn choose(self, frame: &Frame, feet: [Transform; 2], braking: bool) -> (Step, bool) {
         let i = self.side;
         let from = feet[i];
         let other = feet[1 - i].position;

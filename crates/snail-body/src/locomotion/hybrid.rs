@@ -4,6 +4,25 @@ use super::predictor::{Estimate, Predictor};
 use super::*;
 use crate::rhythm::RhythmSample;
 
+/// Least distance ahead of the hips a moving foot lands, leg lengths.
+const LAND_AHEAD: f32 = 0.12;
+/// The swinging foot is no further behind than this at its start, and has
+/// passed the hips after this long.
+const LATE_FROM: f32 = -0.52;
+const LATE_SWING_S: f32 = 0.66;
+/// Above this speed (leg lengths per second) with less than this share of it
+/// forwards, the walk is oblique.
+const OBLIQUE_SPEED: f32 = 0.35;
+const OBLIQUE_SHARE: f32 = 0.87;
+const OBLIQUE_S: f32 = 0.45;
+/// Still this long, a foot further off than this (metres at the reference
+/// height) or turned more than this goes home.
+const SETTLE_QUIET_S: f32 = 0.40;
+const SETTLE_AWAY_M: f32 = 0.13;
+const SETTLE_TURN: f32 = 26.0 * DEG;
+/// Feet closer together than this do too.
+const SETTLE_GAP_M: f32 = 0.10;
+
 #[derive(Clone, Debug)]
 pub(super) struct Controller {
     predictor: Predictor,
@@ -12,6 +31,8 @@ pub(super) struct Controller {
     yaw_offset: f32,
     quiet: f32,
     traverse: f32,
+    /// Seconds walking obliquely.
+    oblique: f32,
     /// Signed speed at lift-off of the preceding rhythmic side step.
     last_lateral: f32,
     bob: f32,
@@ -19,6 +40,18 @@ pub(super) struct Controller {
     nod: f32,
     loading: f32,
     filtered: [Vec3; 2],
+}
+
+/// What the walk is doing in this frame.
+#[derive(Clone, Copy)]
+struct Pace {
+    velocity: Vec3,
+    cue: RhythmSample,
+    dt: f32,
+}
+
+fn velocity_share(velocity: Vec3, along: Vec3) -> f32 {
+    velocity.normalize_or(along).dot(along)
 }
 
 impl Controller {
@@ -30,6 +63,7 @@ impl Controller {
             yaw_offset: 0.0,
             quiet: 0.0,
             traverse: 0.0,
+            oblique: 0.0,
             last_lateral: 0.0,
             bob: 0.0,
             pitch: 0.0,
@@ -151,6 +185,24 @@ impl Controller {
             }
         }
         None
+    }
+
+    /// Standing still, brings home the foot that is furthest off or turned
+    /// away: the network only knows the steps of people going somewhere.
+    fn settle(&self, frame: &Frame, feet: &[Foot; 2], since_landing: f32) -> Option<usize> {
+        if self.quiet < SETTLE_QUIET_S || since_landing < SETTLE_GAP_S {
+            return None;
+        }
+        let off = [0, 1].map(|i| {
+            let rest = frame.rest(i, Vec3::ZERO);
+            let foot = feet[i].planted;
+            let away = (rest.position - foot.position).horizontal().length() / frame.scale;
+            let turn = angle_diff(foot.rotation.robust_yaw(), rest.rotation.robust_yaw()).abs();
+            (away / SETTLE_AWAY_M).max(turn / SETTLE_TURN)
+        });
+        let i = usize::from(off[1] > off[0]);
+        let gap = (feet[1].planted.position - feet[0].planted.position).dot(frame.right());
+        (off[i] > 1.0 || gap < SETTLE_GAP_M * frame.scale).then_some(i)
     }
 
     fn lateral_step(
@@ -277,14 +329,17 @@ impl Locomotion {
     pub(super) fn advance_hybrid(
         &mut self,
         frame: &Frame,
-        source: Option<(Transform, crate::MotionHints)>,
-        hands: [Option<Vec3>; 2],
+        posture: &PostureState,
         cue: RhythmSample,
         upright: bool,
         dt: f32,
     ) {
-        let Some((head, hints)) = source else { return };
+        let Some((head, hints)) = self.dynamic.head else {
+            return;
+        };
+        let hands = self.dynamic.hands;
         let yaw = head.rotation.robust_yaw();
+        let motion_seen = (dt > 0.0).then(|| self.track_motion(frame, dt));
         let feet = self.feet.as_mut().expect("feet initialized");
         let state = self
             .hybrid
@@ -325,7 +380,6 @@ impl Locomotion {
             0.0
         };
         state.pitch = pitch;
-        self.since_landing += dt;
 
         state.quiet = if moving || motion > 0.24 * leg {
             0.0
@@ -339,10 +393,16 @@ impl Locomotion {
                 .min(angle_diff(angle, frame.torso.stance_yaw).abs())
         });
         let turn = usize::from(turning[1] > turning[0]);
-        state.turn_time = if turning[turn] > 62.0 * DEG {
+        state.turn_time = if turning[turn] > 45.0 * DEG {
             state.turn_time + dt
         } else {
             0.0
+        };
+        let ahead = velocity_share(self.velocity, frame.forward());
+        state.oblique = if speed > OBLIQUE_SPEED * leg && ahead < OBLIQUE_SHARE {
+            (state.oblique + dt).min(2.0 * OBLIQUE_S)
+        } else {
+            (state.oblique - dt).max(0.0)
         };
         let lateral = self.velocity.dot(frame.right());
         let cross = lateral.abs() > 0.80 * speed;
@@ -372,6 +432,14 @@ impl Locomotion {
                 {
                     step.duration = step.duration.min(step.elapsed + 0.065);
                 }
+                // The leg on the floor does not wait for a slow swing either.
+                let hurry = smoothstep((speed / leg - 0.6) / 0.9);
+                if step.elapsed > 0.20
+                    && trailing.length() > (0.46 + 0.27 * hurry) * leg
+                    && trailing.dot(self.velocity) > 0.0
+                {
+                    step.duration = step.duration.min(step.elapsed + 0.10);
+                }
             }
             let landing = if step.sample.is_none() {
                 step.elapsed += dt;
@@ -382,7 +450,17 @@ impl Locomotion {
                     now: state.filtered[i],
                     ..preds[i]
                 });
-                step.advance_prediction(frame, i, feet[1 - i].planted.position, target, cue, dt)
+                step.advance_prediction(
+                    frame,
+                    i,
+                    feet[1 - i].planted.position,
+                    target,
+                    Pace {
+                        velocity: self.velocity,
+                        cue,
+                        dt,
+                    },
+                )
             };
             if landing {
                 feet[i].step = None;
@@ -435,6 +513,22 @@ impl Locomotion {
             self.diagnostics.reason = GaitReason::InPlace;
             return;
         }
+        // The network has mostly seen people walk forwards. Across that, the
+        // rules place the feet better.
+        if state.oblique > OBLIQUE_S {
+            let planted = feet.map(|f| f.planted);
+            let motion = motion_seen.expect("dt is positive here");
+            if let Some(plan) = self.propose(frame, posture, cue, motion, planted) {
+                let (step, limited) = plan.choose(frame, planted, motion.braking);
+                self.dynamic.period = plan.period;
+                self.dynamic.limited = limited;
+                self.diagnostics.reason = plan.reason;
+                if let Some(feet) = self.feet.as_mut() {
+                    feet[plan.side].step = Some(step);
+                }
+            }
+            return;
+        }
         let velocity = self.velocity;
         let reach = [0, 1].map(|i| {
             (feet[i].planted.position - frame.torso.support)
@@ -462,7 +556,11 @@ impl Locomotion {
         let recovery_gap = if fast { 0.12 } else { 0.27 };
         // If the support centre also lags, a release on the wrong side
         // would leave both feet behind the torso for a full swing.
-        let recover = (reach[lag] > 0.72 || (drift > 0.32 && reach[lag] > 0.58))
+        // Slowly nobody lets a leg trail as far as in a long stride.
+        let hurry = smoothstep((speed / leg - 0.6) / 0.9);
+        let far = 0.56 + 0.16 * hurry;
+        let recover = (reach[lag] > far
+            || (drift > 0.24 + 0.08 * hurry && reach[lag] > far - 0.14))
             && state.since[lag] > recovery_gap;
         // A single sideways velocity sample during a turn is ambiguous.
         // Require alignment with the hips or a sustained traverse.
@@ -492,8 +590,8 @@ impl Locomotion {
                 || (!sway && self.since_landing < 0.26)
                 || (drift > 0.07 && state.bob > 0.125));
 
-        let narrow = across.dot(frame.torso.pelvis.rotation.right()) < leg * 0.055;
-        let pivot_needed = (narrow && turning[turn] > 0.78)
+        let narrow = across.dot(frame.torso.pelvis.rotation.right()) < leg * 0.075;
+        let pivot_needed = (narrow && turning[turn] > 0.45)
             || (state.turn_time > 0.26
                 && (preds[turn].contact[1] < 0.55 || drift > 0.32 || turning[turn] > 2.05));
         let (i, reason) = if (translate || (state.quiet > 0.24 && drift > 0.28)) && recover {
@@ -509,6 +607,8 @@ impl Locomotion {
             )
         } else if state.quiet > 0.075 && pivot_needed {
             (turn, GaitReason::Turn)
+        } else if let Some(i) = state.settle(frame, feet, self.since_landing) {
+            (i, GaitReason::Settle)
         } else {
             return;
         };
@@ -516,7 +616,7 @@ impl Locomotion {
         let mut to = frame.rest(i, Vec3::ZERO);
         state.last_lateral = 0.0;
         state.loading = 0.0;
-        let pivot = reason == GaitReason::Turn;
+        let pivot = matches!(reason, GaitReason::Turn | GaitReason::Settle);
         if pivot {
             to = frame.keep_apart(i, to, feet[1 - i].planted.position);
             to.position = from.position + (to.position - from.position).clamp_length(leg * 0.52);
@@ -580,8 +680,7 @@ impl Step {
         side: usize,
         other: Vec3,
         target: Option<Estimate>,
-        cue: RhythmSample,
-        dt: f32,
+        Pace { velocity, cue, dt }: Pace,
     ) -> bool {
         self.elapsed += dt;
         let current = self.sample.unwrap_or(self.from);
@@ -589,9 +688,15 @@ impl Step {
         let leg = p.leg_length();
         let floor = frame.ankle_y();
         let q = target.unwrap_or_default().contact;
+        let along = velocity.normalize_or(Vec3::ZERO);
+        let going = smoothstep((velocity.length() / leg - 0.35) / 0.35);
         if let Some(estimate) = target {
             let mut aim = estimate.ahead;
-            let delta = (aim - frame.torso.support).horizontal();
+            let mut delta = (aim - frame.torso.support).horizontal();
+            // Going somewhere, a foot lands ahead of the body whatever the
+            // direction: the network has mostly seen people walk forwards.
+            let ahead = LAND_AHEAD * leg * going;
+            delta += along * (ahead - delta.dot(along)).max(0.0);
             aim = frame.torso.support.horizontal()
                 + (delta * frame.step_scale).clamp_length(leg * 0.74)
                 + Vec3::UP * floor;
@@ -602,8 +707,16 @@ impl Step {
             );
         }
         self.update_landing(q, cue, target.is_some());
-        let remaining = (self.duration - self.elapsed).max(0.0);
         let mut goal = target.map_or(current.position, |p| p.now);
+        // Nor does it hang behind when the network has not noticed the step.
+        let late = (self.elapsed / LATE_SWING_S).min(1.0);
+        let least = (LATE_FROM + (LAND_AHEAD - LATE_FROM) * smoothstep(late)) * leg;
+        let behind = least - (goal - frame.torso.support).dot(along);
+        goal += along * (behind * going).max(0.0);
+        if late >= 1.0 && going > 0.5 {
+            self.duration = self.duration.min(self.elapsed + 0.09);
+        }
+        let remaining = (self.duration - self.elapsed).max(0.0);
         let blend = 1.0 - smoothstep(remaining / 0.105);
         goal = goal.lerp(self.to.position, blend);
         let right = frame
@@ -617,7 +730,7 @@ impl Step {
         // Allow narrow strides, leaving extra clearance when a long
         // step could cross the pelvis midline as the torso turns.
         let spread = (goal - other).horizontal().length() / leg;
-        let margin = (0.036 + 0.100 * smoothstep((spread - 0.22) / 0.40)) * leg;
+        let margin = (0.080 + 0.056 * smoothstep((spread - 0.22) / 0.40)) * leg;
         goal += right * (SIDES[side] * (margin - gap).max(0.0));
         // One foot stays planted. At running speeds the swinging leg
         // has to travel more than twice as fast as the torso.
