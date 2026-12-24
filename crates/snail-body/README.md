@@ -29,11 +29,11 @@ histéresis y tiempo mínimo.
 El banco de pruebas de [`labs/body-lab`](../../labs/body-lab) contiene
 escenarios sintéticos, métricas de estabilidad y tiras de imágenes.
 
-## Marcha híbrida experimental
+## Marcha híbrida
 
 Selecciona `GaitMode::Hybrid` antes de la primera muestra. El servidor lo
-activa para el seguimiento estimado con `SNAILXR_GAIT=hybrid`. El modo
-predeterminado sigue siendo `Original`.
+usa por defecto en el seguimiento estimado; `SNAILXR_GAIT=original` vuelve al
+anterior. En el crate, el modo predeterminado sigue siendo `Original`.
 
 El predictor remuestrea a 30 Hz el movimiento del cuello, el giro del visor
 y los mandos respecto al cuerpo. Usa la estatura física para normalizar las
@@ -50,6 +50,17 @@ iniciar la marcha en el sitio usa el balanceo y la inversión del movimiento
 de los brazos. Cuando faltan los mandos puede omitir el primer paso hasta
 identificar el ritmo. Las manos sin seguimiento fiable se pueden excluir
 con `update_with_motion`.
+
+La red ha visto sobre todo gente que camina hacia delante: de lado, en
+diagonal o hacia atrás deciden las reglas de `dynamic`. Al quedarse quieto, un
+pie que quedó junto al otro, girado o lejos vuelve a su sitio.
+
+`locomotion/roll.rs` da forma al paso en todos los modos menos `Original`: el
+talón sube sobre la punta antes de despegar, el pie pasa bajo y pisa de talón.
+Mientras rueda no se publica como plantado.
+
+`seat` inclina el tronco sobre los pies al sentarse y al levantarse, y ancla la
+cadera al asiento: apoyarse en la mesa o mirar a un lado no la mueve.
 
 Los pesos cuantizados de `src/locomotion/contact.bin` y
 `src/locomotion/pelvis.bin` se integran en el ejecutable. Se entrenaron

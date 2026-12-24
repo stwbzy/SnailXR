@@ -1,8 +1,36 @@
 # FBT estimado: caminar y sentarse naturales (CS-0…5)
 
 Fecha: 2026-12-24. Base: `feat/fbt-lying` (be20e82).
-Estado: **plan, sin código**. Solo servidor: ni APK, ni protocolo, ni menú.
+Estado: **CS-0…5 hechas, solo validación sintética**; falta el visor. Solo servidor: ni APK, ni protocolo, ni menú.
 Validación **sintética**, sin sesiones nuevas en el visor.
+
+## Resultado
+
+Persona sintética de 1,70 m con la híbrida, 22 secuencias de personas reales
+(Carnegie Mellon, fuera del repositorio) y 18 min de pie de grabaciones propias.
+
+| Caminar | Antes | Ahora | Personas |
+| :--- | :--- | :--- | :--- |
+| Pasos/min a 0,3 / 0,7 / 1,3 m/s (antes = `original`) | 180 / 169 / 91 | 57 / 80 / 109 | 53 / 80 / 110 |
+| Giro del pie al despegar / en el vuelo / al pisar | 0° | −31° / −48° / +12° | −38° / −57° / +13° |
+| Subida y bajada de la cadera, secuencias reales | 6,8 cm | 3,9 cm | 2,9 cm |
+| Hacia atrás a 0,5 m/s, pasos/min | 121 | 69 | 68 |
+| De lado / en diagonal, alcance de la pierna | 1,14 / 1,35 | 1,03 / 1,09 | |
+| Pies casi cruzados en grabaciones (híbrida) | 7,6 % | 0,8 % | |
+| Pierna estirada más de un 8 % (híbrida) | 3,9 % | 1,1 % | |
+
+| Sentarse | Antes | Ahora | Objetivo |
+| :--- | :--- | :--- | :--- |
+| Cadera al inclinarse sobre la mesa | 21 cm | 0 cm | < 3 cm |
+| Cadera al mirar a los lados | 8 cm | 0 cm | < 2 cm |
+| Pasos al levantarse | 2–3 | 0 | 0–1 |
+| Velocidad máxima en 2,2 s | 0,89 m/s | 0,63 m/s | ≤ 0,45 m/s, **no se alcanza** |
+
+**Lo que queda flojo:** de lado y en diagonal da unos 105 pasos/min (la ley
+humana, medida hacia delante, daría 70–80); los pies se cruzan un momento en
+medias vueltas rápidas; al dejarse caer en la silla la cadera llega a 1,7 m/s.
+Las grabaciones no guardan la velocidad del visor: en vivo puede variar algo.
+Acostado da lo mismo que la versión 4, milímetro a milímetro.
 
 ## De dónde se parte
 
