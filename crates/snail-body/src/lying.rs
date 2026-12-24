@@ -33,6 +33,8 @@ const SIDE_ROLL: f32 = 82.0 * DEG;
 const LEAVE_BACK: f32 = 62.0 * DEG;
 /// The same with both hands on that side already: the body is on its way.
 const LEAVE_BACK_AGREE: f32 = 48.0 * DEG;
+/// With a hand on each side it is only looking: the neck alone gets here.
+const LEAVE_BACK_APART: f32 = 97.0 * DEG;
 /// On a side: the head back up to here goes back onto the back, past the
 /// second one onto the front.
 const LEAVE_SIDE: (f32, f32) = (30.0 * DEG, 140.0 * DEG);
@@ -51,7 +53,7 @@ const DWELL_AGREE_S: f32 = 0.05;
 const DWELL_S: f32 = 0.25;
 const DWELL_DISAGREE_S: f32 = 1.0;
 /// Before that is face down for sure, the head turned to a side.
-const DWELL_FRONT_S: f32 = 0.4;
+const DWELL_FRONT_S: f32 = 0.3;
 /// Both hands this far to one side of the neck, metres.
 const HANDS_ASIDE_M: f32 = 0.06;
 /// Turning the head lifts a shoulder: from this twist on, by this share, up
@@ -62,15 +64,20 @@ const LEAN_MAX: f32 = 22.0 * DEG;
 const LEAN_HIPS: f32 = 0.35;
 /// The chest turns this far, in this many steps to each side, looking for
 /// ease of the arms; the hips follow a share of it.
-const EASE_MAX: f32 = 36.0 * DEG;
+const EASE_MAX: f32 = 30.0 * DEG;
 const EASE_STEPS: i32 = 6;
 const EASE_HIPS: f32 = 0.3;
 /// Turn of the chest as unwelcome as an arm one unit out of its ease.
 const EASE_TURN: f32 = 22.0 * DEG;
 /// Shoulder to wrist, as a share of the arm, within which an arm is at ease;
 /// a wrist this far beyond it, or this far behind the chest, is one unit out.
-const ARM_EASE: (f32, f32) = (0.35, 0.90);
-const ARM_UNIT_M: f32 = 0.06;
+const ARM_EASE: (f32, f32) = (0.15, 0.90);
+const ARM_UNIT_M: f32 = 0.04;
+/// Hands on the bed beside the body are this far behind the chest.
+const ARM_BEHIND_M: f32 = 0.12;
+/// Lying on a side the chest never turns further face down than this: the
+/// arms would go through it.
+const SIDE_MAX: f32 = 95.0 * DEG;
 /// How fast the chest goes to another side and the hips follow it, and how
 /// fast it leans and eases the arms (critically damped), 1/s.
 const CHEST_RATE: f32 = 9.5;
@@ -135,10 +142,15 @@ impl Rest {
     fn next(self, head: f32, hands: HandsAside) -> Self {
         let turned = head.abs();
         let agree = hands == HandsAside::Together(head.signum());
+        let leave_back = match hands {
+            _ if agree => LEAVE_BACK_AGREE,
+            HandsAside::Apart if self == Self::Back => LEAVE_BACK_APART,
+            _ => LEAVE_BACK,
+        };
         let from_any = || {
             if turned > LEAVE_SIDE.1 {
                 Self::Front
-            } else if turned > LEAVE_BACK || (agree && turned > LEAVE_BACK_AGREE) {
+            } else if turned > leave_back {
                 Self::Side(head.signum())
             } else {
                 Self::Back
@@ -207,7 +219,7 @@ impl Arms<'_> {
             let to = wrist - shoulder;
             let reach = to.length();
             let far = (reach - ARM_EASE.1 * arm).max(ARM_EASE.0 * arm - reach);
-            let behind = -to.dot(face);
+            let behind = -to.dot(face) - ARM_BEHIND_M * self.p.height / REF_HEIGHT;
             (far.max(0.0) / ARM_UNIT_M).powi(2) + (behind.max(0.0) / ARM_UNIT_M).powi(2)
         };
         (self.wrists.iter().zip(SIDES))
@@ -284,14 +296,21 @@ impl LyingRoll {
         arms: Option<&Arms>,
         dt: f32,
     ) -> Rolls {
-        let mut lean = 0.0;
+        let mut lean: f32 = 0.0;
         if let Some(head) = head {
             self.choose(head, hands, dt);
             let twist = angle_diff(self.rest.roll(), head);
             lean = twist.signum() * ((twist.abs() - LEAN_FROM).max(0.0) * LEAN_SHARE).min(LEAN_MAX);
         }
         let rest = self.rest.roll();
-        let ease = arms.map_or(0.0, |arms| arms.ease(rest + lean));
+        let mut ease = arms.map_or(0.0, |arms| arms.ease(rest + lean));
+        if let Rest::Side(s) = self.rest {
+            let over = (s * (rest + lean + ease) - SIDE_MAX).max(0.0);
+            // The lean gives way first.
+            let from_lean = over.min((s * lean).max(0.0));
+            lean -= s * from_lean;
+            ease -= s * (over - from_lean);
+        }
         if dt > 0.0 {
             self.chest.to(rest, CHEST_RATE, dt);
             self.hips.to(self.chest.angle, HIPS_RATE, dt);
@@ -360,6 +379,129 @@ pub fn sideness(roll: f32) -> (f32, f32) {
     (side * (1.0 - front), front)
 }
 
+/// An arm of a lying body: where its elbow goes.
+#[derive(Clone, Copy, Debug)]
+pub struct RestingArm<'a> {
+    pub shoulder: Vec3,
+    pub wrist: Vec3,
+    pub chest: &'a Transform,
+    /// The spine: hips and base of the neck.
+    pub spine: [Vec3; 2],
+    /// `-1.0` left, `1.0` right.
+    pub side: f32,
+    pub rolls: Rolls,
+    /// Lowest an elbow lies.
+    pub bed: f32,
+    /// Where the elbow points now (chest space).
+    pub last: Option<Vec3>,
+    pub p: &'a BodyProportions,
+}
+
+/// Places tried around the shoulder→wrist line.
+const ELBOW_STEPS: usize = 36;
+/// Half width (as a share of the shoulders) and half depth (metres at
+/// [`REF_HEIGHT`]) of the torso an arm keeps out of.
+const TORSO_WIDTH: f32 = 0.85;
+const TORSO_DEPTH_M: f32 = 0.13;
+/// How bad it is to go through the torso, into the bed and up in the air (per
+/// this many metres, squared) and to leave the place the elbow is in.
+const THROUGH_TORSO: f32 = 18.0;
+const INTO_BED_M: f32 = 0.03;
+const HELD_UP_M: f32 = 0.08;
+const ELBOW_STAY: f32 = 0.5;
+
+impl RestingArm<'_> {
+    /// Where the elbow likes to point (chest space: right, up, backwards):
+    /// it falls outwards on the back, lies in front of the body on a side
+    /// (the upper one along the flank) and out on the bed face down.
+    fn comfort(&self) -> Vec3 {
+        let (side, front) = sideness(self.rolls.chest);
+        let back = 1.0 - side - front;
+        let out = self.side;
+        // The same side the legs call upper.
+        let on_side = if out * self.rolls.chest > 0.0 {
+            Vec3::new(out * 0.5, -0.7, -0.4)
+        } else {
+            Vec3::new(0.0, -0.5, -0.8)
+        };
+        Vec3::new(out * 0.8, -0.5, 0.2) * back
+            + on_side * side
+            + Vec3::new(out * 0.95, 0.15, -0.2) * front
+    }
+
+    /// How deep `at` is inside the torso, `0..=1`.
+    fn inside(&self, at: Vec3) -> f32 {
+        let [hips, neck] = self.spine;
+        let line = neck - hips;
+        let t = (at - hips).dot(line) / line.dot(line).max(1.0e-4);
+        if !(-0.05..=1.0).contains(&t) {
+            return 0.0;
+        }
+        let off = self.chest.rotation.conjugate().rotate(at - hips - line * t);
+        let wide = off.x / (self.p.shoulder_half_width * TORSO_WIDTH);
+        let deep = off.z / (TORSO_DEPTH_M * self.p.height / REF_HEIGHT);
+        (1.0 - wide.hypot(deep)).max(0.0)
+    }
+
+    /// Direction of the elbow from the shoulder→wrist line.
+    pub fn elbow(&self) -> Vec3 {
+        let p = self.p;
+        let axis = (self.wrist - self.shoulder).normalize_or(Vec3::DOWN);
+        let across = |v: Vec3| v - axis * v.dot(axis);
+        let comfort = across(self.chest.rotation.rotate(self.comfort()));
+        let e1 = comfort.normalize_or(across(Vec3::UP).normalize_or(Vec3::RIGHT));
+        let e2 = axis.cross(e1);
+        let last = self
+            .last
+            .map(|l| across(self.chest.rotation.rotate(l)).normalize_or(e1));
+        let arm = |dir: Vec3| {
+            let pole = self.shoulder + dir;
+            crate::ik::solve_two_bone(self.shoulder, self.wrist, p.upper_arm, p.forearm, pole).mid
+        };
+        let dir = |k: usize| {
+            let (s, c) = (k as f32 * TAU / ELBOW_STEPS as f32).sin_cos();
+            e1 * c + e2 * s
+        };
+        let cost = |k: usize| {
+            let d = dir(k);
+            let elbow = arm(d);
+            // A hand may rest on the body, so the forearm counts less there.
+            let through = [0.6, 1.0]
+                .map(|t| self.inside(self.shoulder.lerp(elbow, t)))
+                .into_iter()
+                .chain(
+                    [(0.35, 1.0), (0.65, 0.3)]
+                        .map(|(t, w)| w * self.inside(elbow.lerp(self.wrist, t))),
+                )
+                .map(|deep| deep * (deep + 0.2))
+                .sum::<f32>();
+            let sunk = (self.bed - elbow.y).max(0.0) / INTO_BED_M;
+            // Nothing holds an elbow up over the shoulder and the hand.
+            let up = (elbow.y - self.shoulder.y.max(self.wrist.y) - 0.03).max(0.0) / HELD_UP_M;
+            (1.0 - d.dot(e1))
+                + last.map_or(0.0, |l| ELBOW_STAY * (1.0 - d.dot(l)))
+                + through * THROUGH_TORSO
+                + sunk * sunk
+                + up * up
+        };
+        let mut costs = [0.0; ELBOW_STEPS];
+        let mut best = 0;
+        for k in 0..ELBOW_STEPS {
+            costs[k] = cost(k);
+            if costs[k] < costs[best] {
+                best = k;
+            }
+        }
+        // Between the best place and its neighbours, so it moves smoothly.
+        let mut sum = Vec3::ZERO;
+        for near in 0..=6 {
+            let k = (best + ELBOW_STEPS + near - 3) % ELBOW_STEPS;
+            sum += dir(k) * ((costs[best] - costs[k]) * 4.0).exp();
+        }
+        sum.normalize_or(e1)
+    }
+}
+
 /// Chest rise with the breath, metres, and breaths per second.
 const BREATH_M: f32 = 0.004;
 const BREATH_HZ: f32 = 0.23;
@@ -372,18 +514,21 @@ pub fn breath(phase: f32) -> f32 {
 /// One breath, seconds: the phase wraps here.
 pub const BREATH_S: f32 = 1.0 / BREATH_HZ;
 
-/// Hip and knee bend of a resting leg.
+/// Hip and knee bend of a resting leg, and how far the knee falls outwards
+/// from where the hips face.
 #[derive(Clone, Copy)]
 struct Bend {
     hip: f32,
     knee: f32,
+    open: f32,
 }
 
 impl Bend {
-    const fn new(hip: f32, knee: f32) -> Self {
+    const fn new(hip: f32, knee: f32, open: f32) -> Self {
         Self {
             hip: hip * DEG,
             knee: knee * DEG,
+            open: open * DEG,
         }
     }
 
@@ -391,22 +536,24 @@ impl Bend {
         Self {
             hip: self.hip + (o.hip - self.hip) * t,
             knee: self.knee + (o.knee - self.knee) * t,
+            open: self.open + (o.open - self.open) * t,
         }
     }
 }
 
 /// On the back, `[left, right]`: nobody lies symmetrical.
-const ON_BACK: [Bend; 2] = [Bend::new(11.0, 25.0), Bend::new(15.0, 32.0)];
-const ON_FRONT: [Bend; 2] = [Bend::new(0.0, 8.0), Bend::new(2.0, 14.0)];
+const ON_BACK: [Bend; 2] = [Bend::new(20.0, 44.0, 35.0), Bend::new(28.0, 60.0, 42.0)];
+/// Face down a knee is drawn up along the bed, never into it.
+const ON_FRONT: [Bend; 2] = [Bend::new(6.0, 14.0, 80.0), Bend::new(34.0, 66.0, 80.0)];
 /// On a side, the leg on top and the one on the bed.
-const SIDE_UPPER: Bend = Bend::new(56.0, 78.0);
-const SIDE_LOWER: Bend = Bend::new(20.0, 38.0);
+const SIDE_UPPER: Bend = Bend::new(60.0, 86.0, 0.0);
+const SIDE_LOWER: Bend = Bend::new(30.0, 58.0, 0.0);
 /// On the back the feet lie this much further apart than the hips, metres at
 /// [`REF_HEIGHT`], and fall outwards.
 const SPREAD_M: f32 = 0.05;
 const SPLAY: f32 = 22.0 * DEG;
 /// The feet hang relaxed, toes pointed: on the back, a side and the front.
-const POINTED: [f32; 3] = [25.0 * DEG, 30.0 * DEG, 60.0 * DEG];
+const POINTED: [f32; 3] = [12.0 * DEG, 30.0 * DEG, 60.0 * DEG];
 /// The upper foot rests on the lower leg, and passes over it on the way.
 const UPPER_REST_M: f32 = 0.06;
 const UPPER_LIFT_M: f32 = 0.04;
@@ -495,28 +642,41 @@ impl LyingBody<'_> {
         facing(self.axis, self.rolls.hips)
     }
 
-    /// Ankle of leg `i` at rest. Its upper leg starts bending with the
-    /// chest, before the hips turn: it is what pushes a body over.
-    fn ankle(&self, i: usize) -> Vec3 {
-        let p = self.p;
-        let scale = p.height / REF_HEIGHT;
+    /// How leg `i` rests. The upper leg starts bending with the chest,
+    /// before the hips turn: it is what pushes a body over.
+    fn bend(&self, i: usize) -> Bend {
         let (side, front) = sideness(self.rolls.hips);
         let (early, _) = sideness(self.rolls.chest);
-        let upper = self.is_upper(i);
-        let (on_side, bent) = if upper {
+        let (on_side, bent) = if self.is_upper(i) {
             (SIDE_UPPER, side.max(early * (1.0 - front) * 0.6))
         } else {
             (SIDE_LOWER, side)
         };
-        let bend = ON_BACK[i].mix(ON_FRONT[i], front).mix(on_side, bent);
+        ON_BACK[i].mix(ON_FRONT[i], front).mix(on_side, bent)
+    }
+
+    /// Where the knee of leg `i` points.
+    pub fn knee_facing(&self, i: usize) -> Vec3 {
+        let out = self.face().cross(self.axis) * SIDES[i];
+        let (s, c) = self.bend(i).open.sin_cos();
+        self.face() * c + out * s
+    }
+
+    /// Ankle of leg `i` at rest.
+    fn ankle(&self, i: usize) -> Vec3 {
+        let p = self.p;
+        let scale = p.height / REF_HEIGHT;
+        let (side, _) = sideness(self.rolls.hips);
+        let upper = self.is_upper(i);
+        let bend = self.bend(i);
         let down = -self.axis;
-        let face = self.face();
-        let out = down.cross(face) * SIDES[i];
+        let out = self.face().cross(self.axis) * SIDES[i];
+        let knee = self.knee_facing(i);
         let (hs, hc) = bend.hip.sin_cos();
         let (ks, kc) = (bend.knee - bend.hip).sin_cos();
         let mut ankle = self.hips[i]
-            + (down * hc + face * hs) * p.thigh
-            + (down * kc - face * ks) * p.shin
+            + (down * hc + knee * hs) * p.thigh
+            + (down * kc - knee * ks) * p.shin
             + out * (SPREAD_M * scale * (1.0 - side));
         ankle.y = self.floor_y + p.ankle_height * ANKLE_SCALE;
         if upper {
@@ -529,9 +689,17 @@ impl LyingBody<'_> {
     fn foot(&self, i: usize, ankle: Vec3) -> Transform {
         let hip = self.hips[i];
         let face = self.face();
-        let leg = crate::ik::solve_two_bone(hip, ankle, self.p.thigh, self.p.shin, hip + face);
+        let leg = crate::ik::solve_two_bone(
+            hip,
+            ankle,
+            self.p.thigh,
+            self.p.shin,
+            hip + self.knee_facing(i),
+        );
         let shin = (leg.mid - ankle).normalize_or(self.axis);
-        let toes = (face - shin * face.dot(shin)).normalize_or(face);
+        // The toes go halfway with the knee.
+        let ahead = face.lerp(self.knee_facing(i), 0.5);
+        let toes = (ahead - shin * ahead.dot(shin)).normalize_or(face);
         let (side, front) = sideness(self.rolls.hips);
         let back = 1.0 - side - front;
         let pointed = POINTED[0] * back + POINTED[1] * side + POINTED[2] * front;
@@ -613,6 +781,74 @@ mod tests {
     }
 
     #[test]
+    fn looking_aside_for_long_with_a_hand_on_each_side_is_not_a_roll() {
+        for deg in [-87.0, -77.0, 77.0] {
+            let mut roll = LyingRoll::default();
+            roll.enter(0.0, HandsAside::Apart);
+            let seen = run(&mut roll, 10.0, deg, HandsAside::Apart);
+            assert!(seen
+                .iter()
+                .all(|r| r.chest.abs() < 25.0 * DEG && r.hips.abs() < 10.0 * DEG));
+        }
+    }
+
+    #[test]
+    fn elbows_keep_out_of_the_torso_and_the_bed() {
+        let p = BodyProportions::from_height(1.70);
+        let axis = Vec3::FORWARD;
+        // On each side with the hands in front of the chest, on the back with
+        // them on the belly and face down with them beside the head.
+        let cases = [
+            (82.0, [(0.18, 0.10, -0.1), (0.14, 0.03, -0.06)]),
+            (-82.0, [(-0.14, 0.03, -0.06), (-0.25, 0.08, -0.18)]),
+            (0.0, [(-0.08, 0.28, 0.05), (0.08, 0.28, 0.05)]),
+            (180.0, [(0.30, 0.03, -0.25), (-0.30, 0.03, -0.25)]),
+        ];
+        for (deg, wrists) in cases {
+            let roll = deg * DEG;
+            let face = facing(axis, roll);
+            let chest = Transform::new(
+                Vec3::UP * 0.15,
+                Quat::from_up_forward(axis, face, face.cross(axis)),
+            );
+            let neck = chest.position + axis * 0.15;
+            for (i, side) in SIDES.into_iter().enumerate() {
+                let (x, y, z) = wrists[i];
+                let arm = RestingArm {
+                    shoulder: neck + chest.rotation.right() * (side * p.shoulder_half_width)
+                        - axis * p.shoulder_drop,
+                    wrist: Vec3::new(x, y, z),
+                    chest: &chest,
+                    spine: [chest.position - axis * 0.3, neck],
+                    side,
+                    rolls: Rolls {
+                        chest: roll,
+                        hips: roll,
+                        hips_speed: 0.0,
+                    },
+                    bed: 0.05,
+                    last: None,
+                    p: &p,
+                };
+                let pole = arm.shoulder + arm.elbow();
+                let leg = crate::ik::solve_two_bone(
+                    arm.shoulder,
+                    arm.wrist,
+                    p.upper_arm,
+                    p.forearm,
+                    pole,
+                );
+                let elbow = leg.mid;
+                let on_bed = elbow.y > 0.03 || arm.shoulder.y < 0.05;
+                assert!(on_bed, "{deg}° {side}: elbow in the bed {elbow:?}");
+                assert!(arm.inside(elbow) < 0.05, "{deg}° {side}: {elbow:?}");
+                let half = arm.inside(elbow.lerp(arm.wrist, 0.35));
+                assert!(half < 0.2, "{deg}° {side}: forearm {half} deep");
+            }
+        }
+    }
+
+    #[test]
     fn on_a_side_looking_half_up_stays_there() {
         let mut roll = LyingRoll::default();
         roll.enter(88.0 * DEG, HandsAside::Unknown);
@@ -647,12 +883,12 @@ mod tests {
             p: &p,
         };
         // On the back, the hands at the hips: nothing to do.
-        let rest = arms(Vec3::new(-0.3, 0.15, 0.45), Vec3::new(0.3, 0.15, 0.45));
+        let rest = arms(Vec3::new(0.3, 0.15, 0.4), Vec3::new(-0.3, 0.15, 0.4));
         assert!(rest.ease(0.0).abs() < 4.0 * DEG);
         // Reaching far across with the left hand lifts that shoulder.
-        let across = arms(Vec3::new(0.45, 0.25, 0.15), Vec3::new(0.35, 0.15, 0.3));
+        let across = arms(Vec3::new(-0.45, 0.25, 0.15), Vec3::new(-0.35, 0.15, 0.3));
         let ease = across.ease(0.0);
-        assert!((8.0 * DEG..=EASE_MAX).contains(&ease), "ease {ease}");
+        assert!((8.0 * DEG..=EASE_MAX).contains(&-ease), "ease {ease}");
         assert!(across.strain(ease) < across.strain(0.0));
     }
 
@@ -685,7 +921,7 @@ mod tests {
             assert!(feet[upper].y > feet[1 - upper].y);
             // Bent, and the other one less.
             let bent = |i: usize| b.hips[i].distance(feet[i]) / p.leg_length();
-            assert!(bent(upper) < 0.85 && (0.90..0.98).contains(&bent(1 - upper)));
+            assert!(bent(upper) < 0.80 && (0.82..0.92).contains(&bent(1 - upper)));
         }
     }
 
@@ -699,7 +935,7 @@ mod tests {
         assert!((0.20..0.35).contains(&apart), "apart {apart}");
         for (i, foot) in feet.iter().enumerate() {
             let toes = foot.rotation.forward();
-            assert!(toes.y > 0.5, "toes {toes:?}");
+            assert!(toes.y > 0.4, "toes {toes:?}");
             assert!(toes.dot(right) * SIDES[i] > 0.15, "toes {toes:?}");
         }
     }

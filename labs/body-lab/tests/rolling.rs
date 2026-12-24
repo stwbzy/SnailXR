@@ -15,7 +15,8 @@ fn lying(roll: f32, aside: f32) -> (Transform, [Option<Transform>; 2]) {
     let rot = Quat::from_up_forward(Vec3::BACK, face, Vec3::RIGHT);
     let head = Transform::new(NECK + rot.rotate(Vec3::new(0.0, 0.078, -0.068)), rot);
     let hand = |side: f32| {
-        let apart = Vec3::new(side * 0.25, 0.0, -0.45);
+        // Face down the left hand is on the other side of the bed.
+        let apart = Vec3::new(side * 0.25 * roll.cos().signum(), 0.0, -0.45);
         let front = Vec3::new(0.30 * aside.signum(), 0.0, -0.2 + 0.1 * side);
         let at = NECK + apart.lerp(front, aside.abs());
         Some(Transform::new(Vec3::new(at.x, 0.1, at.z), rot))
