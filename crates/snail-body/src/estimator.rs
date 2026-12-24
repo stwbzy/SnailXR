@@ -241,7 +241,7 @@ impl BodyEstimator {
     pub fn new(config: BodyConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let height = config.user_height_m.unwrap_or(DEFAULT_HEIGHT_M);
-        let mut calibration = Calibration::assumed(height, 0.0, 0.0);
+        let mut calibration = Calibration::assumed(height, config.floor_y, 0.0);
         calibration.proportions =
             crate::skeleton::BodyProportions::for_user(height, &config.proportions);
         let elbow_params = elbow_filter_params(config.smoothing);
@@ -346,6 +346,11 @@ impl BodyEstimator {
             };
             self.needs_reset = true;
         }
+        // Only a new floor moves it: one measured live stays meanwhile, and
+        // storing that one does not restart the pose.
+        if config.floor_y != self.config.floor_y && config.floor_y != self.floor_y() {
+            self.set_floor_y(config.floor_y);
+        }
         self.torso.set_config(&config);
         let elbow_params = elbow_filter_params(config.smoothing);
         for f in &mut self.elbow_pos {
@@ -362,9 +367,13 @@ impl BodyEstimator {
     /// Starts "stand straight, look ahead"; progress arrives in
     /// [`BodyUpdate::calibration`]. Restarts a running calibration.
     pub fn start_calibration(&mut self) {
+        // On the bed the eye height says nothing about the user: only what is
+        // already known does.
+        let known =
+            (self.config.seated && self.calibrated).then_some(self.calibration.proportions.height);
         self.calibrator = Some(Calibrator::new(
             self.calibration.floor_y,
-            self.config.user_height_m,
+            self.config.user_height_m.or(known),
         ));
     }
 
@@ -420,6 +429,7 @@ impl BodyEstimator {
     pub fn t_pose(&self) -> Vec<TrackerPose> {
         let config = BodyConfig {
             sit_mode: SitMode::ForceStanding,
+            seated: false,
             ..self.config
         };
         let Ok(mut est) = Self::new(config) else {
@@ -652,6 +662,9 @@ impl BodyEstimator {
         self.torso.reset(head.rotation.robust_yaw());
         self.locomotion.reset();
         self.low.reset();
+        if self.config.seated && initial_posture == Posture::Crouching {
+            self.low.start_seated(ratio);
+        }
         self.low_released = [false; 2];
         self.low_knee_s = [0.0; 2];
         self.low_pins = [None; 2];
@@ -745,6 +758,7 @@ impl BodyEstimator {
             floor_sit_first(to, f, across)
         });
         let cues = LowCues {
+            seated: self.config.seated,
             floor_sit_first,
             crouching: posture.current == Posture::Crouching,
             height_ratio: posture.height_ratio,
@@ -2232,6 +2246,74 @@ mod tests {
         settle(&mut e, &mut t);
         go_low(&mut e, &mut t, 0.42, 0.35, 2.0);
         (e, t)
+    }
+
+    /// Sitting on a bed 80 cm high whose top is the floor of the profile.
+    #[test]
+    fn a_bed_as_the_floor_seats_the_user_on_it() {
+        const BED: f32 = 0.8;
+        let mut e = BodyEstimator::new(BodyConfig {
+            user_height_m: Some(1.70),
+            seated: true,
+            floor_y: BED,
+            ..BodyConfig::default()
+        })
+        .unwrap();
+        let mut t = 0.0;
+        let at =
+            |t, y: f32, rot| BodyInput::head_only(t, Transform::new(Vec3::new(0.0, y, 0.0), rot));
+        let mut last = None;
+        for _ in 0..270 {
+            last = e.update(&at(t, BED + 0.76, Quat::IDENTITY)).frame;
+            t += DT;
+        }
+        let frame = last.take().unwrap();
+        for tracker in &frame.trackers {
+            let y = tracker.pose.position.y - BED;
+            assert!(y > 0.0 && y < 0.76, "{:?} at {y}", tracker.role);
+        }
+        let of = |role| frame.tracker(role).unwrap().pose.position;
+        assert!(of(TrackerRole::Waist).y - BED < 0.30);
+        let legs = of(TrackerRole::Waist).z - of(TrackerRole::LeftFoot).z;
+        assert!(legs > 0.4, "legs out in front of the hips: {legs}");
+        let hips = of(TrackerRole::Waist).z;
+        assert!(hips.abs() < 0.3, "sitting upright, not bent over: {hips}");
+        // Lying back on the pillow.
+        let up = Quat::from_axis_angle(Vec3::RIGHT, 1.4);
+        for _ in 0..180 {
+            last = e.update(&at(t, BED + 0.18, up)).frame;
+            t += DT;
+        }
+        let frame = last.unwrap();
+        assert_eq!(frame.posture.current, Posture::Lying);
+        for tracker in &frame.trackers {
+            let y = tracker.pose.position.y - BED;
+            assert!((0.0..0.6).contains(&y), "{:?} at {y}", tracker.role);
+        }
+    }
+
+    #[test]
+    fn calibrating_on_the_bed_keeps_the_known_height() {
+        let mut e = est(TrackerSet::Six);
+        e.set_calibration(Calibration::assumed(1.82, 0.0, 0.0));
+        e.set_config(BodyConfig {
+            seated: true,
+            floor_y: 0.8,
+            ..BodyConfig::default()
+        })
+        .unwrap();
+        assert_eq!(e.floor_y(), 0.8);
+        e.start_calibration();
+        let mut done = false;
+        for k in 0..200 {
+            let head = Transform::new(Vec3::new(0.0, 1.55, 0.0), Quat::IDENTITY);
+            let update = e.update(&BodyInput::head_only(f64::from(k) * DT, head));
+            done |= matches!(update.calibration, Some(CalibrationStatus::Done(_)));
+        }
+        assert!(done);
+        let cal = e.calibration().unwrap();
+        assert!((cal.proportions.height - 1.82).abs() < 1e-5);
+        assert_eq!(cal.floor_y, 0.8);
     }
 
     #[test]

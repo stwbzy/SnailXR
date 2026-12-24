@@ -59,8 +59,10 @@ const GESTURE_PRESS: f32 = 0.85;
 /// Height of the grip pose origin above the floor when a Touch controller
 /// rests on the ground (floor recentering).
 const CONTROLLER_REST_HEIGHT_M: f32 = 0.05;
-/// A recentered floor further than this from the tracking floor is refused.
-const MAX_FLOOR_OFFSET_M: f32 = 0.5;
+/// The floor of a profile is refused outside this range over the tracking
+/// floor. Standing it is the real floor; seated, the bed or the seat.
+const STANDING_FLOOR_RANGE_M: (f32, f32) = (-0.5, 0.5);
+const SEATED_FLOOR_RANGE_M: (f32, f32) = snail_body::config::FLOOR_RANGE_M;
 /// Queued actions beyond this are dropped.
 const MAX_PENDING_ACTIONS: usize = 8;
 /// VRChat log events beyond this are dropped (nobody is streaming).
@@ -175,6 +177,14 @@ fn posture_name(posture: Posture) -> &'static str {
     }
 }
 
+/// A floor measured with the lower controller, for the settings of its profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeasuredFloor {
+    pub seated: bool,
+    /// Over the tracking floor.
+    pub mm: i16,
+}
+
 #[derive(Debug)]
 struct ControlInner {
     config: Option<BodyConfig>,
@@ -187,6 +197,8 @@ struct ControlInner {
     /// What VRChat's log said since the last sample.
     vrchat_events: Vec<VrchatEvent>,
     status: BodyStatus,
+    /// Floor measured with a controller and not yet stored in the settings.
+    measured_floor: Option<MeasuredFloor>,
     /// Answers not yet sent over TCP to the headset.
     pending_answers: VecDeque<BodyAnswer>,
     /// Active recording owned on the control/stdin side so `stop_recording()`
@@ -232,6 +244,7 @@ impl BodyControl {
                 serial: 1,
                 actions: Vec::new(),
                 vrchat_events: Vec::new(),
+                measured_floor: None,
                 pending_answers: VecDeque::new(),
                 active_recorder: None,
                 recorder_update: None,
@@ -312,6 +325,11 @@ impl BodyControl {
     /// Forgets queued events when the headset session ends.
     fn clear_vrchat_events(&self) {
         self.lock().vrchat_events.clear();
+    }
+
+    /// The floor measured since the last call, for the caller to store.
+    pub fn take_measured_floor(&self) -> Option<MeasuredFloor> {
+        self.lock().measured_floor.take()
     }
 
     pub fn status(&self) -> BodyStatus {
@@ -459,9 +477,12 @@ pub struct BodyService {
     meta_revision: u32,
     /// Kept while switched off, so turning it back on needs no new calibration.
     saved_calibration: Option<Calibration>,
-    saved_floor_y: f32,
+    /// Measured floor waiting for the control lock.
+    measured_floor: Option<MeasuredFloor>,
     gesture: CalibrationGesture,
     last_published: u8,
+    /// World shift of the last published body block.
+    last_world_y: f32,
     /// Request that started the running calibration (0 = stdin/gesture).
     calibration_request: Option<u32>,
     last_answer: Option<BodyAnswer>,
@@ -490,9 +511,10 @@ impl BodyService {
             meta_skeleton: None,
             meta_revision: 0,
             saved_calibration: None,
-            saved_floor_y: 0.0,
+            measured_floor: None,
             gesture: CalibrationGesture::new(),
             last_published: 0,
+            last_world_y: 0.0,
             calibration_request: None,
             last_answer: None,
             answers: 0,
@@ -520,6 +542,7 @@ impl BodyService {
         self.auto_tpose.cancel();
         self.pending_buzz = None;
         self.last_published = 0;
+        self.last_world_y = 0.0;
         if let Some(est) = &mut self.estimator {
             est.cancel_calibration();
         }
@@ -543,6 +566,7 @@ impl BodyService {
     /// The user took the headset off: the caller invalidated the slot, body
     /// block included.
     pub fn on_absent(&mut self) {
+        self.last_world_y = 0.0;
         if self.meta.is_some() {
             self.last_published = 0;
             self.auto_tpose.cancel();
@@ -802,9 +826,10 @@ impl BodyService {
         if let (Some(frame), Some(head)) = (&mut frame, &input.head) {
             self.auto_tpose.apply(&mut frame.trackers, head, time_s);
         }
-        let snapshot = frame.as_ref().map_or(BodySnapshot::EMPTY, |frame| {
+        let mut snapshot = frame.as_ref().map_or(BodySnapshot::EMPTY, |frame| {
             to_snapshot(frame, tracking.sequence, tracking.pose_time_pc.as_nanos())
         });
+        lower_world(&mut snapshot, est.floor_y());
         let status = BodyStatus {
             trackers: est.config().trackers.count(),
             publishing: snapshot.count,
@@ -954,6 +979,9 @@ impl BodyService {
             self.recorder = recorder;
             self.record_state();
         }
+        if let Some(floor) = self.measured_floor.take() {
+            inner.measured_floor = Some(floor);
+        }
         self.vrchat_events.append(&mut inner.vrchat_events);
         std::mem::take(&mut inner.actions)
     }
@@ -988,7 +1016,6 @@ impl BodyService {
         match (config, &mut self.estimator) {
             (None, Some(est)) => {
                 self.saved_calibration = est.calibration().copied();
-                self.saved_floor_y = est.floor_y();
                 self.estimator = None;
                 self.record(RecordingEvent::Config(None));
             }
@@ -1008,7 +1035,7 @@ impl BodyService {
                         }
                         est.set_calibration(cal);
                     }
-                    est.set_floor_y(self.saved_floor_y);
+                    est.set_floor_y(config.floor_y);
                     self.estimator = Some(est);
                     self.record_state();
                 }
@@ -1070,15 +1097,24 @@ impl BodyService {
                 self.answer(request, true);
             }
             BodyAction::RecenterFloor => {
+                let seated = est.config().seated;
+                let range = if seated {
+                    SEATED_FLOOR_RANGE_M
+                } else {
+                    STANDING_FLOOR_RANGE_M
+                };
                 let lowest = [input.left_hand, input.right_hand]
                     .into_iter()
                     .flatten()
                     .map(|t| t.position.y)
                     .reduce(f32::min);
                 let ok = match lowest {
-                    Some(y) if (y - CONTROLLER_REST_HEIGHT_M).abs() <= MAX_FLOOR_OFFSET_M => {
-                        let floor = y - CONTROLLER_REST_HEIGHT_M;
+                    Some(y) if (range.0..=range.1).contains(&(y - CONTROLLER_REST_HEIGHT_M)) => {
+                        // Whole millimetres, as the settings keep it.
+                        let mm = ((y - CONTROLLER_REST_HEIGHT_M) * 1000.0).round() as i16;
+                        let floor = f32::from(mm) / 1000.0;
                         est.set_floor_y(floor);
+                        self.measured_floor = Some(MeasuredFloor { seated, mm });
                         self.record(RecordingEvent::Floor(floor));
                         println!("BODY floor set to {floor:+.3}m");
                         buzz_now(slot, 0.06, 0.5);
@@ -1107,10 +1143,12 @@ impl BodyService {
             if gate.active() != source {
                 // Another source owns the block (the switch emptied it).
                 self.last_published = 0;
+                self.last_world_y = 0.0;
                 return;
             }
         }
-        if snapshot.count == 0 && self.last_published == 0 {
+        let world_y = snapshot.world_y_offset_m;
+        if snapshot.count == 0 && self.last_published == 0 && world_y == self.last_world_y {
             return;
         }
         let written = match &self.gate {
@@ -1129,6 +1167,7 @@ impl BodyService {
                 );
             }
             self.last_published = snapshot.count;
+            self.last_world_y = world_y;
         }
     }
 }
@@ -1205,6 +1244,19 @@ fn to_snapshot(frame: &BodyFrame, sequence: u32, pose_time_pc_ns: u64) -> BodySn
         &frame.trackers,
         |_| frame.held,
     )
+}
+
+/// Makes the floor of the profile the floor of the game: the trackers go down
+/// by it here, the headset and the controllers in the game's runtime. Kept
+/// without trackers, so losing them does not lift the player.
+fn lower_world(snapshot: &mut BodySnapshot, floor_y: f32) {
+    if floor_y == 0.0 {
+        return;
+    }
+    snapshot.world_y_offset_m = -floor_y;
+    for tracker in &mut snapshot.trackers[..usize::from(snapshot.count)] {
+        tracker.pose.position[1] -= floor_y;
+    }
 }
 
 /// `snapshot` with `trackers` in it, or empty if one of them is broken.
@@ -1653,6 +1705,61 @@ pub(crate) mod tests {
         assert!(control.push_action(BodyAction::RecenterFloor));
         run(&mut service, &slot, 22..24, hands(0.0, 0.0));
         assert!((control.status().floor_y - 0.03).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_seated_profile_makes_the_bed_the_floor_of_the_game() {
+        let seated = |floor_y| {
+            Some(BodyConfig {
+                seated: true,
+                floor_y,
+                ..BodyConfig::default()
+            })
+        };
+        let control = Arc::new(BodyControl::new(seated(0.0)));
+        let mut service = BodyService::new(Arc::clone(&control));
+        let slot = slot();
+        run(&mut service, &slot, 1..20, hands(0.0, 0.0));
+        assert_eq!(slot.try_snapshot_body().unwrap().world_y_offset_m, 0.0);
+        // The lower controller rests on a bed 80 cm high.
+        let mut on_bed = hands(0.0, 0.0);
+        on_bed[1].sample = tracked([0.3, 0.8504, -0.2]);
+        on_bed[0].sample = tracked([-0.3, 1.2, -0.2]);
+        assert!(control.push_action(BodyAction::RecenterFloor));
+        run(&mut service, &slot, 20..23, on_bed);
+        let floor = MeasuredFloor {
+            seated: true,
+            mm: 800,
+        };
+        assert_eq!(control.take_measured_floor(), Some(floor));
+        assert_eq!(control.take_measured_floor(), None);
+        // The settings store it, which changes nothing.
+        control.set_config(seated(0.8));
+        run(&mut service, &slot, 23..60, hands(0.0, 0.0));
+        let body = slot.try_snapshot_body().unwrap();
+        assert_eq!(body.world_y_offset_m, -0.8);
+        for role in [body_roles::LEFT_FOOT, body_roles::RIGHT_FOOT] {
+            let y = body.tracker(role).unwrap().pose.position[1];
+            assert!((0.0..0.2).contains(&y), "{y}");
+        }
+        // Without trackers the player stays down.
+        let mut lost = tracked([0.0, 1.6, 0.0]);
+        lost.validity.position = PoseComponentState::Invalid;
+        for seq in 60..400 {
+            service.on_tracking(&tracking(seq, lost), &hands(0.0, 0.0), &slot);
+        }
+        let body = slot.try_snapshot_body().unwrap();
+        assert_eq!((body.count, body.world_y_offset_m), (0, -0.8));
+        // Back to standing.
+        control.set_config(Some(BodyConfig::default()));
+        run(&mut service, &slot, 400..420, hands(0.0, 0.0));
+        assert_eq!(slot.try_snapshot_body().unwrap().world_y_offset_m, 0.0);
+        control.set_config(seated(0.8));
+        run(&mut service, &slot, 420..440, hands(0.0, 0.0));
+        control.set_config(None);
+        run(&mut service, &slot, 440..442, hands(0.0, 0.0));
+        let body = slot.try_snapshot_body().unwrap();
+        assert_eq!((body.count, body.world_y_offset_m), (0, 0.0));
     }
 
     #[test]

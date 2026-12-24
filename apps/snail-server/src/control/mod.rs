@@ -41,9 +41,9 @@ pub use remote::{
     MAX_PENDING_SETTINGS_REQUESTS,
 };
 pub use settings::{
-    default_bitrate_kbps_for_eye, desktop_resolution_height, parse_resample, resample_name,
-    ApplyClass, CodecPreference, RejectReason, ServerSettings, SettingChange, SettingEntry,
-    SettingKey, SettingRange, SettingValue, SettingsSnapshot, SswEstimator,
+    default_bitrate_kbps_for_eye, desktop_resolution_height, floor_to_wire, parse_resample,
+    resample_name, ApplyClass, CodecPreference, RejectReason, ServerSettings, SettingChange,
+    SettingEntry, SettingKey, SettingRange, SettingValue, SettingsSnapshot, SswEstimator,
     DESKTOP_RESOLUTION_OPTIONS,
 };
 pub use settings_json::settings_json;

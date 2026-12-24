@@ -2334,6 +2334,34 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 println!("{message}");
             }
         }
+        // A floor measured with a controller belongs to the settings.
+        if let Some(floor) = body_control.take_measured_floor() {
+            let mut stream = ZeroCopyStream {
+                frame_host: &frame_host,
+                abr: &mut abr,
+                mailbox: &mailbox,
+                desktop: desktop_link.as_deref(),
+                body: &body_control,
+                body_gate: &body_gate,
+                pose_slot: &pose_slot,
+                #[cfg(target_os = "linux")]
+                audio: audio_runtime.as_deref(),
+                streamers: streamers_link.as_ref(),
+                controller_safeguards: &controller_safeguards,
+                hand_tracking: &hand_tracking,
+            };
+            let change = SettingChange {
+                key: if floor.seated {
+                    SettingKey::BodyFloorSeated
+                } else {
+                    SettingKey::BodyFloorStanding
+                },
+                value: SettingValue::U32(snail_server::control::floor_to_wire(floor.mm)),
+            };
+            for message in applier.apply(&[change], &mut stream).messages {
+                println!("{message}");
+            }
+        }
         // The «Tracking» bubble: shared state and the headset's requests.
         body_gate.flush_pending(&pose_slot);
         let slime = slime_control

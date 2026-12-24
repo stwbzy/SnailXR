@@ -6,9 +6,9 @@
 //! the hand knows it, unusable, and the foot says why.
 
 use snail_protocol::{
-    BodyPart, BodyPosture, BodyRequest, ClipCodec, ProportionSource, SettingApply, SettingEntry,
-    SettingId, SettingRange, SettingValue, SlimeLink, SlimeReset, TrackerEntry, TrackerHealth,
-    TrackingRequest, CLIP_SECONDS_DEFAULT_INDEX, CLIP_SECONDS_OPTIONS,
+    BodyPart, BodyRequest, ClipCodec, ProportionSource, SettingApply, SettingEntry, SettingId,
+    SettingRange, SettingValue, SlimeLink, SlimeReset, TrackerEntry, TrackerHealth,
+    TrackingRequest, BODY_FLOOR_ZERO_MM, CLIP_SECONDS_DEFAULT_INDEX, CLIP_SECONDS_OPTIONS,
     DESKTOP_BITRATE_DEFAULT_KBPS,
 };
 use snail_sleep::{AlarmTrigger, FpsCap, SleepPhase};
@@ -147,8 +147,8 @@ pub(crate) enum RowId {
     Source,
     AutoReal,
     TrackerSet,
-    Sitting,
-    Posture,
+    /// Standing or seated, each with its own floor.
+    Profile,
     Trackers,
     MetaSupervisor,
     LegLock,
@@ -164,6 +164,8 @@ pub(crate) enum RowId {
     Height,
     Part(BodyPart),
     ResetMeasures,
+    /// The way into the measures of each part of the body.
+    BodyParts,
     // Streamers
     Clips,
     ClipLength,
@@ -204,6 +206,8 @@ pub(crate) enum RowId {
 pub(crate) struct Page {
     pub name: TextId,
     pub rows: Vec<RowId>,
+    /// The page is inside another one: its own name, next to the way back.
+    pub back: Option<TextId>,
 }
 
 /// What the right half of a row is.
@@ -267,6 +271,8 @@ pub(crate) struct RowView {
     pub help: String,
     pub enabled: bool,
     pub control: Control,
+    /// Its options are cards with a picture and a second line, not pills.
+    pub cards: Vec<(Icon, String)>,
 }
 
 /// What the user did on a row.
@@ -333,6 +339,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
     let page = |name, rows: &[RowId]| Page {
         name,
         rows: rows.to_vec(),
+        back: None,
     };
     match section {
         Section::Pc => {
@@ -352,6 +359,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 Page {
                     name: TextId::ArpaPagePcs,
                     rows,
+                    back: None,
                 },
                 page(
                     TextId::ArpaPageLink,
@@ -479,7 +487,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             TextId::TabAudio,
             &[R::Audio, R::Volume, R::Microphone, R::MicGain],
         )],
-        Section::Tracking => tracking_pages(body_source(model)),
+        Section::Tracking => tracking_pages(body_source(model), state.part),
         Section::Settings => vec![
             page(
                 TextId::ArpaPageInterface,
@@ -533,7 +541,60 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
     }
 }
 
-fn tracking_pages(source: u8) -> Vec<Page> {
+/// The parts of the estimated body: their icon, their name and what is inside.
+const BODY_PARTS: [(Icon, TextId, TextId); 3] = [
+    (
+        Icon::Torso,
+        TextId::TrackingGroupTorso,
+        TextId::ArpaPartTorsoSub,
+    ),
+    (
+        Icon::Leg,
+        TextId::TrackingGroupLegs,
+        TextId::ArpaPartLegsSub,
+    ),
+    (
+        Icon::Arm,
+        TextId::TrackingGroupArms,
+        TextId::ArpaPartArmsSub,
+    ),
+];
+
+/// The three parts of the body, or the measures of the one that is open.
+fn body_page(part: Option<u8>) -> Page {
+    use BodyPart as P;
+    use RowId as R;
+    let part = part.map(usize::from).filter(|p| *p < BODY_PARTS.len());
+    Page {
+        name: TextId::ArpaPageBody,
+        rows: match part {
+            None => vec![R::BodyParts],
+            Some(0) => vec![
+                R::Height,
+                R::Part(P::Neck),
+                R::Part(P::Spine),
+                R::Part(P::ChestAlongSpine),
+                R::ResetMeasures,
+            ],
+            Some(1) => vec![
+                R::Part(P::HipsWidth),
+                R::Part(P::UpperLeg),
+                R::Part(P::LowerLeg),
+                R::Part(P::AnkleHeight),
+                R::Part(P::FootLength),
+            ],
+            Some(_) => vec![
+                R::Part(P::ShouldersWidth),
+                R::Part(P::ShoulderDrop),
+                R::Part(P::UpperArm),
+                R::Part(P::LowerArm),
+            ],
+        },
+        back: part.map(|part| BODY_PARTS[part].1),
+    }
+}
+
+fn tracking_pages(source: u8, part: Option<u8>) -> Vec<Page> {
     use BodyPart as P;
     use RowId as R;
     let parts = |name, parts: &[BodyPart], rest: &[RowId]| Page {
@@ -543,53 +604,24 @@ fn tracking_pages(source: u8) -> Vec<Page> {
             .map(|part| R::Part(*part))
             .chain(rest.iter().copied())
             .collect(),
+        back: None,
     };
     let page = |name, rows: &[RowId]| Page {
         name,
         rows: rows.to_vec(),
+        back: None,
     };
     match source {
         1 => vec![
             page(
                 TextId::ArpaPageSource,
-                &[
-                    R::Source,
-                    R::AutoReal,
-                    R::TrackerSet,
-                    R::Sitting,
-                    R::Posture,
-                ],
+                &[R::Source, R::TrackerSet, R::Profile, R::Floor],
             ),
             page(
                 TextId::ArpaPageCalibrate,
-                &[R::Calibrate, R::Floor, R::Feet, R::Smoothing, R::StepLength],
+                &[R::Calibrate, R::Feet, R::Smoothing, R::StepLength],
             ),
-            Page {
-                name: TextId::TrackingGroupTorso,
-                rows: vec![
-                    R::Height,
-                    R::Part(P::Neck),
-                    R::Part(P::Spine),
-                    R::Part(P::ChestAlongSpine),
-                    R::ResetMeasures,
-                ],
-            },
-            parts(
-                TextId::TrackingGroupLegs,
-                &[
-                    P::HipsWidth,
-                    P::UpperLeg,
-                    P::LowerLeg,
-                    P::AnkleHeight,
-                    P::FootLength,
-                ],
-                &[],
-            ),
-            parts(
-                TextId::TrackingGroupArms,
-                &[P::ShouldersWidth, P::ShoulderDrop, P::UpperArm, P::LowerArm],
-                &[],
-            ),
+            body_page(part),
         ],
         2 => vec![
             page(
@@ -805,13 +837,9 @@ fn list_of(row: RowId, language: Language) -> Option<(SettingId, Vec<String>, u8
             0,
         ),
         RowId::TrackerSet => (SettingId::BODY_TRACKING, fixed(&["3", "6", "8"]), 1),
-        RowId::Sitting => (
-            SettingId::BODY_SIT_MODE,
-            texts(&[
-                T::TrackingSitAuto,
-                T::TrackingSitAlways,
-                T::TrackingSitNever,
-            ]),
+        RowId::Profile => (
+            SettingId::BODY_PROFILE,
+            texts(&[T::ArpaProfileStanding, T::ArpaProfileSeated]),
             0,
         ),
         RowId::ClipQuality => (
@@ -959,6 +987,15 @@ fn part_range(state: &ArpaState, part: BodyPart, mm: i32) -> (i32, u32) {
 }
 
 impl RowId {
+    /// Rows of the page it takes.
+    pub(crate) const fn slots(self) -> usize {
+        match self {
+            Self::Profile => 2,
+            Self::BodyParts => ROWS,
+            _ => 1,
+        }
+    }
+
     /// The row as `model` is now.
     pub(crate) fn view(self, model: &MenuModel, state: &ArpaState, language: Language) -> RowView {
         use TextId as T;
@@ -972,6 +1009,7 @@ impl RowId {
             help: String::new(),
             enabled: true,
             control: Control::Toggle { on: false },
+            cards: Vec::new(),
         };
         let name = |name, sub, help| (tr(name), tr(sub), tr(help));
 
@@ -1374,26 +1412,24 @@ impl RowId {
             Self::Source => name(T::TrackingSource, T::ArpaSourceSub, T::ArpaSourceHelp),
             Self::AutoReal => name(T::ArpaAutoReal, T::ArpaAutoRealSub, T::ArpaAutoRealHelp),
             Self::TrackerSet => name(T::TrackingTrackers, T::ArpaSetSub, T::ArpaSetHelp),
-            Self::Sitting => name(T::TrackingSitMode, T::ArpaSitSub, T::ArpaSitHelp),
-            Self::Posture => {
-                let body = remote.settings.body.status;
-                let posture = body.and_then(|body| match body.posture {
-                    BodyPosture::Standing => Some(T::PostureStanding),
-                    BodyPosture::Crouching => Some(T::PostureCrouching),
-                    BodyPosture::Sitting => Some(T::PostureSitting),
-                    BodyPosture::Lying => Some(T::PostureLying),
-                    _ => None,
-                });
-                let calibrated = body.is_some_and(|body| body.calibrated);
-                view.control = Control::Fact {
-                    value: tr(match (calibrated, posture) {
-                        (true, Some(posture)) => posture,
-                        (true, None) => T::BodyCalibrated,
-                        (false, _) => T::BodyNotCalibrated,
-                    }),
-                    warn: !calibrated,
+            Self::Profile => {
+                view.cards = [
+                    (Icon::FigureStanding, SettingId::BODY_FLOOR_STANDING),
+                    (Icon::FigureOnBed, SettingId::BODY_FLOOR_SEATED),
+                ]
+                .into_iter()
+                .map(|(icon, floor)| (icon, floor_text(remote.u32(floor))))
+                .collect();
+                name(T::ArpaProfile, T::ArpaProfileSub, T::ArpaProfileHelp)
+            }
+            Self::BodyParts => {
+                view.control = Control::Options {
+                    names: BODY_PARTS.map(|(_, name, _)| tr(name)).to_vec(),
+                    selected: None,
+                    allowed: 0b111,
                 };
-                name(T::BodyPosture, T::ArpaPostureSub, T::ArpaPostureHelp)
+                view.cards = BODY_PARTS.map(|(icon, _, sub)| (icon, tr(sub))).to_vec();
+                name(T::ArpaBodyParts, T::ArpaBodyPartsSub, T::ArpaBodyPartsHelp)
             }
             Self::LegLock => name(T::LegLock, T::ArpaLegLockSub, T::ArpaLegLockHelp),
             Self::MetaSupervisor => name(
@@ -1489,7 +1525,12 @@ impl RowId {
             }
             Self::Floor => {
                 view.control = action(tr(T::ArpaFloorLabel));
-                name(T::BodySetFloor, T::ArpaFloorSub, T::BodyFloorFailed)
+                let sub = if remote.choice(SettingId::BODY_PROFILE) == Some(1) {
+                    T::ArpaFloorSeatedSub
+                } else {
+                    T::ArpaFloorSub
+                };
+                name(T::ArpaFloor, sub, T::ArpaFloorHelp)
             }
             Self::Feet => {
                 view.control = action(tr(T::ArpaFeetLabel));
@@ -2128,8 +2169,7 @@ impl RowId {
     fn needs_pc(self) -> bool {
         matches!(
             self,
-            Self::Posture
-                | Self::Trackers
+            Self::Trackers
                 | Self::PauseTracking
                 | Self::Calibrate
                 | Self::Floor
@@ -2160,6 +2200,17 @@ impl RowId {
                 _ => None,
             })
     }
+}
+
+/// Height of a floor over the one of the headset, as the PC keeps it.
+fn floor_text(value: Option<u32>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |value| {
+            let mm = i64::from(value) - i64::from(BODY_FLOOR_ZERO_MM);
+            format!("{:.1} cm", mm as f32 / 10.0)
+        },
+    )
 }
 
 fn action(label: String) -> Control {

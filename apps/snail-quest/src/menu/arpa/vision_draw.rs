@@ -13,11 +13,11 @@ use snail_ui::{
     Ui, Weight,
 };
 
-use super::rows::{Control, RowId, Section};
+use super::rows::{Control, RowId, RowView, Section};
 use super::{
     action_rect, area, bubble_center, bubble_paint, control_rect, motion, option_rect_for,
-    row_rect, row_y, stop_x, tab_rect, undo_rect, Motion, Scene, Spot, CONTROL_X, END_X, FOOT,
-    FOOT_Y, HEADER, HISTORY_W, ORIGIN, PLUS_X, ROW_PITCH, TEXT_X,
+    row_rect, stop_x, tab_rect, undo_rect, Motion, Place, Scene, Spot, BACK, CONTROL_X, END_X,
+    FOOT, FOOT_Y, HEADER, HISTORY_W, ORIGIN, PLUS_X, TEXT_X,
 };
 use crate::menu::model::PRESETS;
 use snail_ui::arpa as art;
@@ -120,16 +120,23 @@ fn draw_backdrop(ui: &mut Ui<'_>, scene: &Scene) {
         vision::glass_window_mode(canvas, MAIN_WINDOW_RECT, 36.0, glass);
 
         if scene.takeover.is_none() && !scene.rows.is_empty() {
-            let has_quality_hero = scene.rows.first().is_some_and(|r| r.id == RowId::Quality);
-            let first_card_row = usize::from(has_quality_hero);
-            if first_card_row < scene.rows.len() {
-                let top = ORIGIN.y + row_y(first_card_row) - ROW_PITCH * 0.5;
-                let bottom = ORIGIN.y + row_y(scene.rows.len() - 1) + ROW_PITCH * 0.5;
-                let card = Rect::new(CONTENT_LEFT, top, CONTENT_W, (bottom - top).max(0.0));
+            // The rows between those that are cards themselves share one card.
+            let plain = |view: &RowView| view.id != RowId::Quality && view.cards.is_empty();
+            let mut first = 0;
+            for group in scene.rows.chunk_by(|a, b| plain(a) && plain(b)) {
+                let places = &scene.places[first..first + group.len()];
+                first += group.len();
+                if !plain(&group[0]) {
+                    continue;
+                }
+                let end = |place: &Place| ORIGIN.y + place.y + place.half;
+                let top = ORIGIN.y + places[0].y - places[0].half;
+                let height = end(&places[places.len() - 1]) - top;
+                let card = Rect::new(CONTENT_LEFT, top, CONTENT_W, height);
                 vision::glass_card(canvas, card, 22.0);
-                for idx in first_card_row..scene.rows.len().saturating_sub(1) {
-                    let div_y = ORIGIN.y + row_y(idx) + ROW_PITCH * 0.5;
-                    vision::hairline_h(canvas, CONTENT_LEFT + 20.0, CONTENT_RIGHT - 20.0, div_y);
+                for place in &places[..places.len() - 1] {
+                    let (from, to) = (CONTENT_LEFT + 20.0, CONTENT_RIGHT - 20.0);
+                    vision::hairline_h(canvas, from, to, end(place));
                 }
             }
             vision::hairline_h(canvas, CONTENT_LEFT, CONTENT_RIGHT, 716.0);
@@ -415,6 +422,7 @@ fn draw_quality_cards(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
     language: Language,
+    place: Place,
     enabled: bool,
     names: &[String],
     selected: Option<usize>,
@@ -428,7 +436,7 @@ fn draw_quality_cards(
         let hovered = hover == Some(Spot::Option(0, option)) && usable;
         let pressed = down == Some(Spot::Option(0, option)) && usable;
         let card_r = vision::press_inset(
-            option_rect_for(Some(RowId::Quality), 0, option, names.len()),
+            option_rect_for(Some(RowId::Quality), place, option, names.len()),
             pressed,
         );
         if hovered || pressed {
@@ -440,7 +448,7 @@ fn draw_quality_cards(
     }
 
     let active_r = selected.filter(|s| *s < names.len()).map(|sel| {
-        let base = option_rect_for(Some(RowId::Quality), 0, sel, names.len());
+        let base = option_rect_for(Some(RowId::Quality), place, sel, names.len());
         let pressed =
             down == Some(Spot::Option(0, sel)) && enabled && allowed & (1 << sel.min(15)) != 0;
         let r = Rect::new(gliding_x.unwrap_or(base.x), base.y, base.w, base.h);
@@ -459,7 +467,7 @@ fn draw_quality_cards(
         let usable = enabled && allowed & (1 << option.min(15)) != 0;
         let pressed = down == Some(Spot::Option(0, option)) && usable;
         let card_r = vision::press_inset(
-            option_rect_for(Some(RowId::Quality), 0, option, names.len()),
+            option_rect_for(Some(RowId::Quality), place, option, names.len()),
             pressed,
         );
         let title_col = if usable { vision::INK_1 } else { vision::INK_3 };
@@ -503,7 +511,7 @@ fn draw_quality_cards(
             let usable = enabled && allowed & (1 << option.min(15)) != 0;
             let pressed = down == Some(Spot::Option(0, option)) && usable;
             let card_r = vision::press_inset(
-                option_rect_for(Some(RowId::Quality), 0, option, names.len()),
+                option_rect_for(Some(RowId::Quality), place, option, names.len()),
                 pressed,
             );
             if card_r.intersect(ar).is_empty() {
@@ -535,17 +543,131 @@ fn draw_quality_cards(
     }
 }
 
+/// The options of a row as cards with a picture: beside the text when they are
+/// wide, over it when they are square. `active_x` is where the light of the
+/// chosen one is.
+fn draw_picture_cards(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    scene: &Scene,
+    index: usize,
+    active_x: Option<f32>,
+) {
+    let view = &scene.rows[index];
+    let Control::Options {
+        names, selected, ..
+    } = &view.control
+    else {
+        return;
+    };
+    let rect_of = |option: usize| {
+        let pressed = scene.down == Some(Spot::Option(index, option)) && view.enabled;
+        let rect = option_rect_for(Some(view.id), scene.places[index], option, names.len());
+        vision::press_inset(rect, pressed)
+    };
+    let mut contents = |canvas: &mut Canvas, option: usize, ink: Color, sub_ink: Color| {
+        let rect = rect_of(option);
+        let (icon, sub) = &view.cards[option];
+        let square = rect.w < rect.h * 1.5;
+        let (icon_at, icon_size, title, line, align) = if square {
+            (
+                Point::new(rect.center().x, rect.y + rect.h * 0.37),
+                184.0,
+                Rect::new(rect.x + 16.0, rect.bottom() - 98.0, rect.w - 32.0, 36.0),
+                Rect::new(rect.x + 16.0, rect.bottom() - 60.0, rect.w - 32.0, 26.0),
+                Align::Center,
+            )
+        } else {
+            let text = rect.x + 176.0;
+            let width = rect.right() - 20.0 - text;
+            (
+                Point::new(rect.x + 96.0, rect.center().y),
+                124.0,
+                Rect::new(text, rect.center().y - 38.0, width, 36.0),
+                Rect::new(text, rect.center().y + 4.0, width, 30.0),
+                Align::Start,
+            )
+        };
+        draw_icon(canvas, *icon, icon_at, icon_size, ink);
+        fitted(canvas, fonts, bold(28.0, ink), title, align, &names[option]);
+        let style = medium(if square { 18.0 } else { 22.0 }, sub_ink).tabular();
+        fitted(canvas, fonts, style, line, align, sub);
+    };
+    for option in 0..names.len().min(view.cards.len()) {
+        let rect = rect_of(option);
+        let spot = Some(Spot::Option(index, option));
+        if view.enabled && (scene.hover == spot || scene.down == spot) {
+            canvas.fill_rounded_rect(rect, 26.0, vision::CARD_HOVER);
+            canvas.stroke_rounded_rect(rect, 26.0, 1.0, Color::rgba(255, 255, 255, 42));
+        } else {
+            vision::glass_card(canvas, rect, 26.0);
+        }
+        let (ink, sub_ink) = if view.enabled {
+            (vision::INK_1, vision::INK_2)
+        } else {
+            (vision::INK_3, vision::INK_3)
+        };
+        contents(canvas, option, ink, sub_ink);
+    }
+    let Some((x, chosen)) = active_x.zip(*selected) else {
+        return;
+    };
+    let base = rect_of(chosen);
+    let slot = option_rect_for(Some(view.id), scene.places[index], chosen, names.len());
+    let light = Rect::new(x + base.x - slot.x, base.y, base.w, base.h);
+    if !view.enabled {
+        canvas.stroke_rounded_rect(light, 26.0, 2.0, Color::rgba(255, 255, 255, 60));
+        return;
+    }
+    // Opaque: the light inks under it must not show through.
+    canvas.fill_rounded_rect(light, 26.0, Color::rgb(245, 245, 247));
+    let clip = canvas.set_clip(light.intersect(canvas.clip()));
+    for option in 0..names.len().min(view.cards.len()) {
+        if !rect_of(option).intersect(light).is_empty() {
+            let sub_ink = Color::rgba(17, 19, 24, 185);
+            contents(canvas, option, vision::INK_DARK, sub_ink);
+        }
+    }
+    canvas.set_clip(clip);
+}
+
+/// The arrow back, below the tabs, and the name of what is open.
+fn draw_back(ui: &mut Ui<'_>, scene: &Scene) {
+    let Some(title) = scene.back.filter(|_| ui.shows(BACK.inset(-4.0))) else {
+        return;
+    };
+    let pressed = scene.down == Some(Spot::Back);
+    let hovered = scene.hover == Some(Spot::Back);
+    ui.paint(|canvas, fonts| {
+        let center = Point::new(BACK.x + 20.0, BACK.center().y);
+        let radius = if pressed { 16.5 } else { 18.0 };
+        let ink = vision::circle_btn(canvas, center, radius, false, hovered || pressed);
+        draw_icon(canvas, Icon::ChevronLeft, center, 20.0, ink);
+        let text = Rect::new(BACK.x + 50.0, BACK.y, BACK.w - 56.0, BACK.h);
+        let style = bold(22.0, vision::INK_1);
+        fitted(
+            canvas,
+            fonts,
+            style,
+            text,
+            Align::Start,
+            title.text(scene.language),
+        );
+    });
+}
+
 fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
     let view = &scene.rows[index];
-    let motion_state = motion(ui, index, view);
-    let rect = row_rect(index);
+    let place = scene.places[index];
+    let motion_state = motion(ui, place, view);
+    let rect = row_rect(place);
     let (gliding_opt_x, gliding_qual_x) = if view.id == RowId::Quality {
         let qx = if let Control::Options {
             names, selected, ..
         } = &view.control
         {
             selected.filter(|s| *s < names.len()).map(|sel| {
-                let target = option_rect_for(Some(RowId::Quality), 0, sel, names.len());
+                let target = option_rect_for(Some(RowId::Quality), place, sel, names.len());
                 ui.glide("vqual_x", SpringParams::new(5.2, 0.96), target.x, rect)
                     .0
             })
@@ -558,7 +680,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
     } = &view.control
     {
         let ox = selected.filter(|s| *s < names.len()).map(|sel| {
-            let target = option_rect_for(Some(view.id), index, sel, names.len());
+            let target = option_rect_for(Some(view.id), place, sel, names.len());
             ui.glide(
                 &format!("vopt{:?}", view.id),
                 SpringParams::new(5.2, 0.96),
@@ -574,7 +696,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
     if !ui.shows(rect) {
         return;
     }
-    let y = ORIGIN.y + row_y(index);
+    let y = ORIGIN.y + place.y;
     let ink = if view.enabled {
         vision::INK_1
     } else {
@@ -589,6 +711,10 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
     };
 
     ui.paint(|canvas, fonts| {
+        if !view.cards.is_empty() {
+            draw_picture_cards(canvas, fonts, scene, index, gliding_opt_x);
+            return;
+        }
         if view.id == RowId::Quality {
             if let Control::Options {
                 names,
@@ -600,6 +726,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                     canvas,
                     fonts,
                     scene.language,
+                    place,
                     view.enabled,
                     names,
                     *selected,
@@ -612,12 +739,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             }
         }
 
-        let name = area(
-            TEXT_X,
-            row_y(index) - 34.0,
-            CONTROL_X - 24.0,
-            row_y(index) - 2.0,
-        );
+        let name = area(TEXT_X, place.y - 34.0, CONTROL_X - 24.0, place.y - 2.0);
         fitted(
             canvas,
             fonts,
@@ -626,12 +748,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             Align::Start,
             &view.name,
         );
-        let sub = area(
-            TEXT_X,
-            row_y(index) + 4.0,
-            CONTROL_X - 24.0,
-            row_y(index) + 32.0,
-        );
+        let sub = area(TEXT_X, place.y + 4.0, CONTROL_X - 24.0, place.y + 32.0);
         fitted(
             canvas,
             fonts,
@@ -685,9 +802,9 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             } => {
                 let usable = |opt: usize| view.enabled && allowed & (1 << opt.min(15)) != 0;
                 if !names.is_empty() {
-                    let first_r = option_rect_for(Some(view.id), index, 0, names.len());
+                    let first_r = option_rect_for(Some(view.id), place, 0, names.len());
                     let last_r =
-                        option_rect_for(Some(view.id), index, names.len() - 1, names.len());
+                        option_rect_for(Some(view.id), place, names.len() - 1, names.len());
                     let track = Rect::new(
                         first_r.x - 4.0,
                         first_r.y - 4.0,
@@ -706,7 +823,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                 let active_r = gliding_opt_x
                     .zip(selected.filter(|s| *s < names.len()))
                     .map(|(gx, sel)| {
-                        let base_r = option_rect_for(Some(view.id), index, sel, names.len());
+                        let base_r = option_rect_for(Some(view.id), place, sel, names.len());
                         let pressed = scene.down == Some(Spot::Option(index, sel)) && usable(sel);
                         vision::press_inset(Rect::new(gx, base_r.y, base_r.w, base_r.h), pressed)
                     });
@@ -722,7 +839,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                 for (option, text) in names.iter().enumerate() {
                     let pressed = scene.down == Some(Spot::Option(index, option)) && usable(option);
                     let pill_r = vision::press_inset(
-                        option_rect_for(Some(view.id), index, option, names.len()),
+                        option_rect_for(Some(view.id), place, option, names.len()),
                         pressed,
                     );
                     let is_selected = *selected == Some(option);
@@ -760,7 +877,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                         let pressed =
                             scene.down == Some(Spot::Option(index, option)) && usable(option);
                         let pill_r = vision::press_inset(
-                            option_rect_for(Some(view.id), index, option, names.len()),
+                            option_rect_for(Some(view.id), place, option, names.len()),
                             pressed,
                         );
                         if !pill_r.intersect(active_r).is_empty() {
@@ -808,7 +925,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             }
             Control::Action { label, .. } => {
                 let pressed = scene.down == Some(Spot::Button(index));
-                let btn_r = vision::press_inset(action_rect(index), pressed);
+                let btn_r = vision::press_inset(action_rect(place), pressed);
                 let hovered = scene.hover == Some(Spot::Button(index));
                 let front = match motion_state {
                     Motion::Front(front) => front,
@@ -859,7 +976,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                 limit,
                 below: _,
             } => {
-                let rect = control_rect(index, 0.0, HISTORY_W, 34.0);
+                let rect = control_rect(place, 0.0, HISTORY_W, 34.0);
                 let (norm, th_01) = normalized_sparkline(samples, *limit);
                 vision::sparkline(canvas, rect, &norm, th_01, *bad);
                 let color = if *bad { vision::ORANGE } else { vision::INK_1 };
@@ -985,6 +1102,7 @@ pub(super) fn draw(ui: &mut Ui<'_>, scene: &Scene) {
     if let Some(page) = &scene.takeover {
         super::pages::draw(ui, scene, &skin, page);
     } else {
+        draw_back(ui, scene);
         for index in 0..scene.rows.len() {
             draw_row(ui, scene, index);
         }
@@ -1059,6 +1177,28 @@ mod tests {
                 format!("{dir}/settings_video.rgba"),
                 vision::encode_rgba_dump(menu.panel.canvas()),
             );
+        }
+
+        if let Some(dir) = &dump_ppm {
+            let write = |menu: &Menu, name: &str| {
+                let image = encode_ppm(menu.panel.canvas(), bg);
+                std::fs::write(format!("{dir}/{name}.ppm"), image).unwrap();
+            };
+            menu.open(Section::Tracking, 0);
+            write(&menu, "body_standing");
+            menu.click(menu.option(RowId::Profile, 1, 2));
+            menu.rest();
+            write(&menu, "body_seated");
+            for part in 0..3 {
+                menu.open(Section::Tracking, 2);
+                let card = menu.option(RowId::BodyParts, part, 3);
+                if part == 0 {
+                    write(&menu, "body_parts");
+                }
+                menu.click(card);
+                menu.rest();
+                write(&menu, &format!("body_part_{part}"));
+            }
         }
 
         menu.open(Section::Pc, 2);

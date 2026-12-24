@@ -662,7 +662,13 @@ the calibrating flag, then sends `1` (done) or `2` (failed) with the same
 `BODY_HEIGHT_CM` (0–220 step 1, 0 = from calibration, 1–119 rejected), 26
 `BODY_SMOOTHING_PERCENT` (0–100 step 5), 27 `BODY_STEP_LENGTH_PERCENT`
 (50–150 step 5), 28 `BODY_SIT_MODE` (enum: auto, always sitting, always
-standing).
+standing), 48 `BODY_PROFILE` (enum: standing, seated), 49 `BODY_FLOOR_STANDING`
+and 50 `BODY_FLOOR_SEATED` (0–2000 mm step 1, 500 = the tracking floor).
+
+`RecenterFloor` measures the floor of the profile in use with the lower
+controller. The game sees the headset, the controllers and the trackers lowered
+by that floor, so it always is the game's floor; the poses echoed to the headset
+are not changed.
 
 ## v0.13 Space drag
 

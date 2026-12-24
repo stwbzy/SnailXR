@@ -105,7 +105,7 @@ pub(crate) enum MenuEvent {
     /// The controller in use answers a gesture on the «Arpa» menu.
     Touch(super::arpa::Touch),
     /// The row in use, for the stroke behind it.
-    ArpaRow(Option<usize>),
+    ArpaRow(Option<f32>),
     /// «Drag space» was switched in the menu.
     SpaceDrag(bool),
     /// The body source was picked by hand: not worth a notice.
@@ -2298,7 +2298,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             let _ = events.send(MenuEvent::HostName(host_name));
         }
         if let Some(arpa) = &model.arpa {
-            let row = arpa.row_in_use();
+            let row = arpa.row_in_use_y();
             if arpa_row != Some(row) {
                 arpa_row = Some(row);
                 let _ = events.send(MenuEvent::ArpaRow(row));
@@ -2997,7 +2997,7 @@ mod tests {
         assert_eq!((first.width, first.height), arpa::PANEL_PX);
         assert_eq!(
             wait_for(|| renderer.try_event()),
-            MenuEvent::ArpaRow(Some(0))
+            MenuEvent::ArpaRow(Some(arpa::row_y(0)))
         );
         renderer.set_visible(true);
         renderer.command(Commands {

@@ -30,6 +30,9 @@ const KNEEL_EXIT_RATIO: f32 = 0.80;
 const KNEEL_BOTH_RATIO: f32 = 0.58;
 const FLOOR_SIT_ENTER_RATIO: f32 = 0.55;
 const FLOOR_SIT_EXIT_RATIO: f32 = 0.62;
+/// How much higher a user on a bed or seat may sit: whoever is low there is
+/// sitting, also with a cushion under them.
+const SEATED_SIT_EXTRA_RATIO: f32 = 0.06;
 /// Head behind the feet midpoint (along the stance facing) that means sitting
 /// down on the floor, metres at [`REF_HEIGHT`]; kneeling needs the head no
 /// further back than [`KNEEL_MAX_BEHIND_M`].
@@ -135,6 +138,8 @@ impl LowPose {
 /// Facts about the current pose the sub-state rules look at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LowCues {
+    /// The floor is the bed or the seat the user is on (seated profile).
+    pub seated: bool,
     /// The posture classifier says crouching.
     pub crouching: bool,
     /// Head height over standing eye height.
@@ -208,6 +213,20 @@ impl LowPoseTracker {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Starts on a bed or seat with the head at `ratio`: already sitting if it
+    /// is that low, without squatting onto it first (which would leave the
+    /// hips behind).
+    pub fn start_seated(&mut self, ratio: f32) {
+        if ratio < FLOOR_SIT_ENTER_RATIO + SEATED_SIT_EXTRA_RATIO {
+            self.mode = Mode::FloorSit;
+            self.out.legs = [LegLow {
+                pose: Some(LegPose::FloorSit),
+                weight: 1.0,
+                ..LegLow::default()
+            }; 2];
+        }
     }
 
     /// While a pinned foot slides after the hips, the other leg must not
@@ -328,11 +347,16 @@ impl LowPoseTracker {
         if !c.crouching || !c.height_ratio.is_finite() {
             return Mode::Squat;
         }
-        let floor_sit = c.height_ratio < FLOOR_SIT_ENTER_RATIO
-            && c.head_behind_feet > FLOOR_SIT_BEHIND_M * c.scale;
+        let extra = if c.seated {
+            SEATED_SIT_EXTRA_RATIO
+        } else {
+            0.0
+        };
+        let floor_sit = c.height_ratio < FLOOR_SIT_ENTER_RATIO + extra
+            && (c.seated || c.head_behind_feet > FLOOR_SIT_BEHIND_M * c.scale);
         match self.mode {
             Mode::FloorSit => {
-                if c.height_ratio < FLOOR_SIT_EXIT_RATIO {
+                if c.height_ratio < FLOOR_SIT_EXIT_RATIO + extra {
                     Mode::FloorSit
                 } else {
                     Mode::Squat
@@ -341,7 +365,8 @@ impl LowPoseTracker {
             Mode::Kneel(legs) => {
                 if floor_sit {
                     Mode::FloorSit
-                } else if c.height_ratio < KNEEL_EXIT_RATIO
+                } else if !c.seated
+                    && c.height_ratio < KNEEL_EXIT_RATIO
                     && c.knee_reach_excess <= KNEEL_REACH_STAY_M * c.scale
                 {
                     Mode::Kneel(legs)
@@ -352,7 +377,8 @@ impl LowPoseTracker {
             Mode::Squat => {
                 if floor_sit {
                     Mode::FloorSit
-                } else if c.height_ratio < KNEEL_ENTER_RATIO
+                } else if !c.seated
+                    && c.height_ratio < KNEEL_ENTER_RATIO
                     && c.knee_reach_excess <= KNEEL_REACH_ENTER_M * c.scale
                     && c.head_behind_feet < KNEEL_MAX_BEHIND_M * c.scale
                 {
@@ -452,6 +478,7 @@ mod tests {
 
     fn cues(ratio: f32, behind: f32) -> LowCues {
         LowCues {
+            seated: false,
             crouching: true,
             height_ratio: ratio,
             head_behind_feet: behind,
@@ -606,6 +633,25 @@ mod tests {
                 assert!(knee.distance(q) < 0.01, "{k}");
             }
             prev = Some(knee);
+        }
+    }
+
+    #[test]
+    fn on_a_bed_a_low_head_is_always_sitting() {
+        let mut t = LowPoseTracker::new();
+        // Straight above the feet, where on the floor it would be kneeling.
+        for ratio in [0.45, 0.58] {
+            t.reset();
+            let c = LowCues {
+                seated: true,
+                knee_reach_excess: -0.1,
+                ..cues(ratio, 0.0)
+            };
+            for _ in 0..270 {
+                t.update(&c, 1.0 / 90.0);
+                assert_eq!(t.pose().kneel(), 0.0);
+            }
+            assert_eq!(t.pose().floor_sit(), 1.0, "{ratio}");
         }
     }
 

@@ -356,6 +356,10 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::BodyMetaFidelity => "on or off".to_owned(),
         SettingKey::BodyMetaSupervisor => super::settings::BODY_META_SUPERVISOR_OPTIONS.join(", "),
         SettingKey::BodyMetaLegLock => super::settings::BODY_META_LEG_LOCK_OPTIONS.join(", "),
+        SettingKey::BodyProfile => super::settings::BODY_PROFILE_OPTIONS.join(", "),
+        SettingKey::BodyFloorStanding | SettingKey::BodyFloorSeated => {
+            "-50..150 cm over the tracking floor".to_owned()
+        }
         SettingKey::BodySource => super::settings::BODY_SOURCE_OPTIONS.join(", "),
         SettingKey::ClipSeconds => super::settings::CLIP_SECONDS_NAMES.join(", "),
         SettingKey::ClipQuality => super::settings::CLIP_QUALITY_OPTIONS.join(", "),
@@ -478,6 +482,19 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             choice(super::settings::BODY_META_SUPERVISOR_OPTIONS, text)
         }
         SettingKey::BodyMetaLegLock => choice(super::settings::BODY_META_LEG_LOCK_OPTIONS, text),
+        SettingKey::BodyProfile => choice(super::settings::BODY_PROFILE_OPTIONS, text),
+        SettingKey::BodyFloorStanding | SettingKey::BodyFloorSeated => {
+            let cm: f32 = text
+                .strip_suffix("cm")
+                .unwrap_or(text)
+                .trim()
+                .parse()
+                .ok()?;
+            (-50.0..=150.0)
+                .contains(&cm)
+                .then(|| super::settings::floor_to_wire((cm * 10.0).round() as i16))
+                .map(SettingValue::U32)
+        }
         SettingKey::Codec => {
             let codec = CodecPreference::parse(text)?;
             let index = CodecPreference::OPTIONS
@@ -567,7 +584,10 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::FoveatedEncoding
         | SettingKey::BodyMetaFidelity
         | SettingKey::BodyMetaSupervisor
-        | SettingKey::BodyMetaLegLock => settings.display(key),
+        | SettingKey::BodyMetaLegLock
+        | SettingKey::BodyProfile
+        | SettingKey::BodyFloorStanding
+        | SettingKey::BodyFloorSeated => settings.display(key),
     }
 }
 
@@ -592,6 +612,13 @@ mod tests {
         assert_eq!(
             parse_command("set body_source estimated"),
             Ok(set(&[(SettingKey::BodySource, SettingValue::Choice(1))]))
+        );
+        assert_eq!(
+            parse_command("set body_floor_seated 80.5cm"),
+            Ok(set(&[(
+                SettingKey::BodyFloorSeated,
+                SettingValue::U32(1_305)
+            )]))
         );
         assert_eq!(
             parse_command("set body_height_cm 172cm"),

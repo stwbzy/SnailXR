@@ -605,6 +605,9 @@ impl ControlApplier {
             SettingKey::BodySitMode,
             SettingKey::BodyMetaSupervisor,
             SettingKey::BodyMetaLegLock,
+            SettingKey::BodyProfile,
+            SettingKey::BodyFloorStanding,
+            SettingKey::BodyFloorSeated,
         ];
         if body.iter().any(|&key| accepted(key, &outcomes).is_some()) {
             let result = stream

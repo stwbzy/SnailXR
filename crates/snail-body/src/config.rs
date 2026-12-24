@@ -122,6 +122,11 @@ pub struct BodyConfig {
     /// Multiplier on the natural step length.
     pub step_length_scale: f32,
     pub sit_mode: SitMode,
+    /// The user stays on a bed or a seat that counts as the floor
+    /// ([`Self::floor_y`]): a low head is sitting on it, never kneeling.
+    pub seated: bool,
+    /// Height of the floor in the tracking space, metres.
+    pub floor_y: f32,
     /// Segments set by hand on top of the height (Tracking bubble).
     pub proportions: crate::skeleton::ProportionOverrides,
 }
@@ -134,6 +139,8 @@ impl Default for BodyConfig {
             smoothing: 0.5,
             step_length_scale: 1.0,
             sit_mode: SitMode::Auto,
+            seated: false,
+            floor_y: 0.0,
             proportions: crate::skeleton::ProportionOverrides::default(),
         }
     }
@@ -143,6 +150,8 @@ impl Default for BodyConfig {
 pub const USER_HEIGHT_RANGE_M: (f32, f32) = (1.20, 2.20);
 pub const SMOOTHING_RANGE: (f32, f32) = (0.0, 1.0);
 pub const STEP_LENGTH_RANGE: (f32, f32) = (0.5, 1.5);
+/// Floor over the tracking floor, metres.
+pub const FLOOR_RANGE_M: (f32, f32) = (-0.5, 1.5);
 
 /// A rejected [`BodyConfig`] field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +159,7 @@ pub enum ConfigError {
     UserHeight,
     Smoothing,
     StepLength,
+    Floor,
     Proportions,
 }
 
@@ -159,6 +169,7 @@ impl fmt::Display for ConfigError {
             Self::UserHeight => ("user height", USER_HEIGHT_RANGE_M),
             Self::Smoothing => ("smoothing", SMOOTHING_RANGE),
             Self::StepLength => ("step length", STEP_LENGTH_RANGE),
+            Self::Floor => ("floor", FLOOR_RANGE_M),
             Self::Proportions => return f.write_str("body proportion out of range"),
         };
         write!(f, "{field} out of range {}..={}", range.0, range.1)
@@ -185,6 +196,9 @@ impl BodyConfig {
         }
         if !in_range(self.step_length_scale, STEP_LENGTH_RANGE) {
             return Err(ConfigError::StepLength);
+        }
+        if !in_range(self.floor_y, FLOOR_RANGE_M) {
+            return Err(ConfigError::Floor);
         }
         if !self.proportions.in_range() {
             return Err(ConfigError::Proportions);
