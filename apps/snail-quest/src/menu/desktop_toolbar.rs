@@ -314,6 +314,7 @@ impl ToolbarPresence {
 pub(crate) enum ToolbarAction {
     SelectMonitor(u32),
     ToggleKeyboard,
+    ToggleGamepad,
     SetAnchor(DesktopAnchorMode),
     ToggleRotate,
     ToggleLock,
@@ -338,6 +339,8 @@ pub(crate) struct ToolbarState {
     pub monitors: Vec<(u32, String)>,
     pub active_source: Option<u32>,
     pub keyboard_visible: bool,
+    pub gamepad_mode: bool,
+    pub gamepad_available: bool,
     pub glass_blur: bool,
     pub rotating: bool,
     pub locked: bool,
@@ -360,6 +363,8 @@ impl Default for ToolbarState {
             monitors: Vec::new(),
             active_source: None,
             keyboard_visible: false,
+            gamepad_mode: false,
+            gamepad_available: false,
             glass_blur: false,
             rotating: false,
             locked: false,
@@ -385,6 +390,8 @@ impl ToolbarState {
             monitors: self.monitors.clone(),
             active_source: self.active_source,
             keyboard_visible: self.keyboard_visible,
+            gamepad_mode: self.gamepad_mode,
+            gamepad_available: self.gamepad_available,
             glass_blur: self.glass_blur,
             rotating: self.rotating,
             locked: self.locked,
@@ -406,6 +413,8 @@ pub(crate) struct ToolbarAtlasState {
     pub monitors: Vec<(u32, String)>,
     pub active_source: Option<u32>,
     pub keyboard_visible: bool,
+    pub gamepad_mode: bool,
+    pub gamepad_available: bool,
     pub glass_blur: bool,
     pub rotating: bool,
     pub locked: bool,
@@ -425,6 +434,8 @@ impl From<&ToolbarAtlasState> for ToolbarState {
             monitors: s.monitors.clone(),
             active_source: s.active_source,
             keyboard_visible: s.keyboard_visible,
+            gamepad_mode: s.gamepad_mode,
+            gamepad_available: s.gamepad_available,
             glass_blur: s.glass_blur,
             rotating: s.rotating,
             locked: s.locked,
@@ -463,6 +474,7 @@ pub(super) struct ToolbarGeometry {
     pub close_center: Point,
     pub monitors: Vec<(Rect, u32, usize, bool)>,
     pub keyboard_btn: Rect,
+    pub gamepad_btn: Rect,
     pub anchor_valve: Rect,
     pub opacity_slider: Rect,
     pub screen_valve: Rect,
@@ -507,7 +519,9 @@ pub(super) fn geometry_for_floats(
         0.0
     };
     let keyboard_w = 136.0_f32;
-    let left_pill_w = 8.0 + mon_section_w + keyboard_w + 8.0;
+    let gamepad_w = 122.0_f32;
+    let left_gap = 6.0_f32;
+    let left_pill_w = 8.0 + mon_section_w + keyboard_w + left_gap + gamepad_w + 8.0;
 
     let grab_gap = 16.0_f32;
     let grab_w = 88.0_f32;
@@ -557,6 +571,7 @@ pub(super) fn geometry_for_floats(
     };
 
     let keyboard_btn = Rect::new(x, cy - 21.0, keyboard_w, 42.0);
+    let gamepad_btn = Rect::new(keyboard_btn.right() + left_gap, cy - 21.0, gamepad_w, 42.0);
     let anchor_valve = Rect::new(right_pill.x + 8.0, cy - 21.0, anchor_w, 42.0);
     let screen_valve = Rect::new(anchor_valve.right() + pill_gap, cy - 21.0, screen_w, 42.0);
 
@@ -661,6 +676,7 @@ pub(super) fn geometry_for_floats(
         close_center,
         monitors,
         keyboard_btn,
+        gamepad_btn,
         anchor_valve,
         opacity_slider,
         screen_valve,
@@ -831,6 +847,9 @@ fn hit_test_floats(
     }
     if g.keyboard_btn.contains(pt) {
         return Some(ToolbarHover::Action(ToolbarAction::ToggleKeyboard));
+    }
+    if state.gamepad_available && g.gamepad_btn.contains(pt) {
+        return Some(ToolbarHover::Action(ToolbarAction::ToggleGamepad));
     }
     if g.anchor_valve.contains(pt) {
         return Some(ToolbarHover::AnchorValve);

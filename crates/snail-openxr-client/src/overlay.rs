@@ -584,6 +584,19 @@ impl GlassBlurQuad {
 /// Maximum number of backdrop blur quads submitted per frame.
 pub const MAX_GLASS_BLUR_QUADS: usize = 16;
 
+/// State of a physical Bluetooth/USB Android gamepad forwarded from the OS.
+/// Uses the exact same button bitmask and axis ranges as `snail_protocol::GamepadState`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AndroidGamepadSnapshot {
+    pub buttons: u16,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
 /// What the loop knows this frame. Poses are `None` when not located (session
 /// not focused, controller asleep, tracking lost).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -621,6 +634,8 @@ pub struct OverlayFrameInput {
     /// Last frame had something to blur (PC stream or sky). Without it glass
     /// panels should fall back to their solid look.
     pub glass_blur_source: bool,
+    /// Physical Bluetooth/USB Android gamepad snapshot, when one has reported input.
+    pub android_gamepad: Option<AndroidGamepadSnapshot>,
 }
 
 /// What the client wants this frame. The loop clears it before each call and

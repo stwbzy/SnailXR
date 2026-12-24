@@ -1040,7 +1040,8 @@ impl M7SyntheticServer {
                 .union(CapabilityFlags::DESKTOP_V1)
                 .union(CapabilityFlags::POINTER_V1)
                 .union(CapabilityFlags::DESKTOP_OVERLAY_V1)
-                .union(CapabilityFlags::KEYBOARD_V1);
+                .union(CapabilityFlags::KEYBOARD_V1)
+                .union(CapabilityFlags::GAMEPAD_V1);
             if crate::workspaces::available() {
                 features = features.union(CapabilityFlags::WORKSPACES_V1);
             }
@@ -1181,6 +1182,12 @@ impl M7SyntheticServer {
                 session.receiver.negotiated_features(),
                 CapabilityFlags::KEYBOARD_V1,
             );
+        let gamepad_session = desktop_session
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::GAMEPAD_V1,
+            );
         // The dock switches with reserved `KeyEvent` codes, so it needs a
         // keyboard session too.
         let workspaces_session = keyboard_session
@@ -1217,6 +1224,7 @@ impl M7SyntheticServer {
         let mut layer_frames_sent = 0_u64;
         let mut virtual_pointer = snail_local_ipc::VirtualPointer::lazy();
         let mut virtual_keyboard = snail_local_ipc::VirtualKeyboard::lazy();
+        let mut virtual_gamepad = snail_local_ipc::VirtualGamepad::lazy();
         if let Some(ctrl) = &dynamic_ctrl {
             // A desktop stream from the previous session ends within a few
             // milliseconds; never offer it to a headset that cannot show it.
@@ -1485,6 +1493,7 @@ impl M7SyntheticServer {
                 // iteration's UDP `PointerMotion` so events land on the new cursor.
                 let mut tick_pointer_button = None;
                 let mut tick_pointer_scroll = None;
+                let mut tick_gamepad_reliable = None;
                 if live_stopped(live) {
                     let _ = send_stream_stop_once(
                         &mut session.control,
@@ -1706,6 +1715,14 @@ impl M7SyntheticServer {
                                 Message::PointerScroll(scroll) => {
                                     if pointer_session {
                                         tick_pointer_scroll = Some(scroll);
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::GamepadState(state) => {
+                                    if gamepad_session {
+                                        tick_gamepad_reliable = Some(state);
                                     } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
@@ -2448,6 +2465,14 @@ impl M7SyntheticServer {
                     }
                     if !pointer_active && keyboard_session {
                         virtual_keyboard.release_all();
+                    }
+                }
+                if gamepad_session {
+                    if let Some(state) = session.receiver.take_gamepad_state() {
+                        virtual_gamepad.apply(state);
+                    }
+                    if let Some(state) = tick_gamepad_reliable.take() {
+                        virtual_gamepad.apply(state);
                     }
                 }
 

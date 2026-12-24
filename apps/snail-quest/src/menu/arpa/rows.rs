@@ -196,6 +196,7 @@ pub(crate) enum RowId {
     ReduceMotion,
     WorkspaceDock,
     WorkspaceDockDwell,
+    GamepadMode,
     Version,
 }
 
@@ -469,7 +470,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             ),
             page(
                 TextId::ArpaPageKeyboard,
-                &[R::Keyboard, R::Dwell, R::DwellDelay],
+                &[R::Keyboard, R::Dwell, R::DwellDelay, R::GamepadMode],
             ),
         ],
         Section::Audio => vec![page(
@@ -2074,6 +2075,16 @@ impl RowId {
                     help,
                 )
             }
+            Self::GamepadMode => {
+                view.control = Control::Toggle {
+                    on: model.gamepad_mode,
+                };
+                name(
+                    T::ArpaGamepadMode,
+                    T::ArpaGamepadModeSub,
+                    T::ArpaGamepadModeHelp,
+                )
+            }
             Self::Version => {
                 view.control = Control::Fact {
                     value: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2841,6 +2852,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::WorkspaceDockDwell => {
             model.workspace_dock_dwell = on;
             actions.workspace_dock_dwell_changed = true;
+        }
+        RowId::GamepadMode => {
+            model.gamepad_mode = on;
+            actions.gamepad_mode_changed = true;
         }
         _ => {}
     }

@@ -283,6 +283,9 @@ impl CapabilityFlags {
     /// Server lists the PC's workspaces (`WorkspaceList`) and switches to the
     /// one the headset picks with a reserved `KeyEvent` code (`v0.26`).
     pub const WORKSPACES_V1: Self = Self(1 << 29);
+    /// Headset forwards a virtual Xbox 360 gamepad state (`GamepadState`) to
+    /// the PC (`v0.27`).
+    pub const GAMEPAD_V1: Self = Self(1 << 30);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

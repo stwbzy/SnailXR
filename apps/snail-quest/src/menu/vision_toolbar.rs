@@ -78,6 +78,7 @@ fn paint_rail_contents(
     divider: Option<Rect>,
     monitors: &[(Rect, u32, usize, bool)],
     keyboard_btn: Rect,
+    gamepad_btn: Rect,
     anchor_valve: Rect,
     screen_valve: Rect,
     ao_open: bool,
@@ -131,6 +132,32 @@ fn paint_rail_contents(
         let style = TextStyle::new(16.5, Weight::Bold, fg);
         let text = TextId::ToolbarKeyboard.text(state.language);
         let text_rect = Rect::new(r.x + 40.0, r.y, r.w - 48.0, r.h);
+        let fit = fonts.ellipsize(style, text, text_rect.w);
+        fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
+    }
+
+    // Mando (Gamepad Mode) pill
+    {
+        let pressed = state.pressed == Some(ToolbarAction::ToggleGamepad);
+        let r = vision::press_inset(gamepad_btn, pressed);
+        let hovered = state.gamepad_available
+            && state.hovered == Some(ToolbarHover::Action(ToolbarAction::ToggleGamepad));
+        let fg = if state.gamepad_available {
+            vision::pill(canvas, r, state.gamepad_mode, hovered || pressed)
+        } else {
+            vision::pill(canvas, r, false, false);
+            vision::INK_3
+        };
+        draw_icon(
+            canvas,
+            Icon::Controller,
+            Point::new(r.x + 22.0, r.center().y),
+            19.0,
+            fg,
+        );
+        let style = TextStyle::new(16.0, Weight::Bold, fg);
+        let text = TextId::ToolbarGamepad.text(state.language);
+        let text_rect = Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h);
         let fit = fonts.ellipsize(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
     }
@@ -461,6 +488,7 @@ pub(crate) fn paint_atlas(
         a_div,
         &a_mons,
         shift_rect(g.keyboard_btn, r_dx, r_dy),
+        shift_rect(g.gamepad_btn, r_dx, r_dy),
         shift_rect(g.anchor_valve, r_dx, r_dy),
         shift_rect(g.screen_valve, r_dx, r_dy),
         ao_open,
@@ -611,6 +639,7 @@ pub(crate) fn paint(fonts: &mut Fonts, state: &ToolbarState) -> Canvas {
         g.divider,
         &g.monitors,
         g.keyboard_btn,
+        g.gamepad_btn,
         g.anchor_valve,
         g.screen_valve,
         state.anchor_step >= 4,
@@ -719,8 +748,37 @@ mod tests {
                 encode_ppm(&scr_canvas, Color::rgb(12, 14, 18)),
             );
         }
+        let four_off = ToolbarState {
+            monitors: vec![
+                (1, "HDMI-A-1".into()),
+                (2, "DP-1".into()),
+                (3, "DP-2".into()),
+                (4, "DP-3".into()),
+            ],
+            active_source: Some(1),
+            gamepad_available: true,
+            gamepad_mode: false,
+            reveal_step: REVEAL_STEPS,
+            language: Language::Spanish,
+            ..ToolbarState::default()
+        };
+        let four_on = ToolbarState {
+            gamepad_mode: true,
+            ..four_off.clone()
+        };
+        let four_off_canvas = render_case(&mut fonts, four_off, 0.0, 0.0);
+        let four_on_canvas = render_case(&mut fonts, four_on, 0.0, 0.0);
+
         if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
             let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                format!("{dir}/toolbar_gp_off.rgba"),
+                vision::encode_rgba_dump(&four_off_canvas),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/toolbar_gp_on.rgba"),
+                vision::encode_rgba_dump(&four_on_canvas),
+            );
             let _ = std::fs::write(
                 format!("{dir}/toolbar_open.rgba"),
                 vision::encode_rgba_dump(&open_canvas),

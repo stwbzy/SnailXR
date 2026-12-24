@@ -216,9 +216,10 @@ fn paint_key_face(
     let shift_active = state.modifiers & MOD_SHIFT != 0;
     let letters_upper = shift_active ^ state.caps_lock;
     let altgr = state.modifiers & MOD_ALTGR != 0;
+    let kind = crate::menu::keyboard::effective_key_kind(spec, state.full_layout, state.layout);
     let is_pressed = state.pressed.contains(&Some(idx));
     let is_hovered = state.hovered.contains(&Some(idx));
-    let is_latched = match spec.kind {
+    let is_latched = match kind {
         // AltGr and Left Alt share MOD_ALT; light only the one actually latched.
         KeyKind::StickyModifier {
             code: KEY_LEFTALT, ..
@@ -230,8 +231,8 @@ fn paint_key_face(
         KeyKind::CapsLock => state.caps_lock,
         _ => false,
     };
-    let is_hide = matches!(spec.kind, KeyKind::Hide);
-    let is_island = is_typing_island(spec.kind, spec.is_letter);
+    let is_hide = matches!(kind, KeyKind::Hide);
+    let is_island = is_typing_island(kind, spec.is_letter);
 
     let visual = if is_pressed {
         KeyVisual::Pressed
@@ -334,13 +335,16 @@ fn paint_key_face(
         spec.kind,
         KeyKind::Normal(c) if (KEY_F1..=KEY_F12).contains(&c) || matches!(c, KEY_F13 | KEY_F14)
     );
-    let label = match spec.kind {
+    let label = match kind {
         KeyKind::Normal(KEY_SPACE) => TextId::KeyboardSpace.text(state.language),
+        KeyKind::StickyModifier {
+            code: KEY_RIGHTALT, ..
+        } if state.layout == KeyboardLayout::En => "Alt",
         _ => {
             let raw = localized_labels(spec, state.layout, shift_active, letters_upper, altgr);
             match raw {
                 "€" => "EUR",
-                "<" if spec.kind == KeyKind::Normal(KEY_102ND) => "< >",
+                "<" if kind == KeyKind::Normal(KEY_102ND) => "< >",
                 other => other,
             }
         }
@@ -687,6 +691,16 @@ mod tests {
             let _ = std::fs::write(
                 format!("{dir}/kb_compact.rgba"),
                 vision::encode_rgba_dump(compact),
+            );
+            let compact_en = painter.paint(KeyboardVisualState {
+                language: Language::English,
+                layout: KeyboardLayout::En,
+                full_layout: false,
+                ..KeyboardVisualState::default()
+            });
+            let _ = std::fs::write(
+                format!("{dir}/kb_compact_en.rgba"),
+                vision::encode_rgba_dump(compact_en),
             );
             let full = painter.paint(KeyboardVisualState {
                 modifiers: MOD_CTRL,

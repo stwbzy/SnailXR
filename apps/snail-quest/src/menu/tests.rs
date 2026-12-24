@@ -58,6 +58,7 @@ fn input(ms: u64, right_buttons: u16, trigger: f32) -> OverlayFrameInput {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     }
 }
 
@@ -1693,6 +1694,7 @@ fn menu_tap_toggles_vr_desktop_blocks_aiming_hand_and_grabs() {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         }
     };
 
@@ -1825,6 +1827,7 @@ fn a_bare_hand_carries_the_screen_but_never_resizes_or_pushes_it() {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         };
         if optical {
             frame.optical_hands[RIGHT] = Some(snail_core::HandTrackingHand {
@@ -2173,6 +2176,7 @@ fn standalone_desktop_anchors_keyboard_below_screen_and_emits_key_events() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     let hover = step(&mut menu, &make_frame(10, 0.0));
@@ -2253,6 +2257,7 @@ fn vrchat_overlay_keyboard_types_blocks_input_and_grabs_together_with_screen() {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         }
     };
 
@@ -2429,6 +2434,7 @@ fn desktop_step(
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
     let haptics = step(menu, &frame).haptics.len();
     let mut events = Vec::new();
@@ -2617,6 +2623,7 @@ fn vr_desktop_edge_click_completes_when_jerk_leaves_screen_and_blocks_vrchat() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     menu.open_vr_desktop(&make_frame(0, 0.0, 0.0), &mut OverlayFrameOutput::default());
@@ -2708,6 +2715,7 @@ fn hand_switch_does_not_spuriously_prearm_cursor() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     // Start pointing with right hand, then pull left trigger (0.8) to switch hands.
@@ -2818,6 +2826,7 @@ fn keyboard_hide_fades_releases_mods_shows_bubble_and_tap_restores() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     // Latch Ctrl, then click Hide -> Ctrl must be released immediately.
@@ -2951,6 +2960,7 @@ fn vrchat_bubble_blocks_input_follows_screen_and_grabs_screen() {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         };
 
     // Open VR desktop with a Menu tap, then collapse keyboard to bubble.
@@ -3105,6 +3115,7 @@ fn two_hands_type_without_losing_first_press_emit_two_lasers_and_preserve_mouse(
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
                 glass_blur_source: false,
+                android_gamepad: None,
             }
         };
 
@@ -3220,6 +3231,7 @@ fn vrchat_two_hands_block_each_hand_independently() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     // Open VR desktop.
@@ -3322,6 +3334,7 @@ fn a_trembling_hand_sends_a_steadier_desktop_cursor() {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         };
         step(&mut menu, &frame);
         if let Some((_, u, _)) = desktop.take_pointer_motion() {
@@ -3446,6 +3459,7 @@ fn free_rotate_grab_tilts_rolls_preserves_and_recenter_resets() {
                 optical_hands: [None; 2],
                 glass_blur_gpu_us: 0,
                 glass_blur_source: false,
+                android_gamepad: None,
             }
         };
 
@@ -3565,6 +3579,7 @@ fn centered_keyboard_bubble_morphs_on_hover_and_restores_keyboard_on_tap() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
 
     let away = RigidPose {
@@ -3680,6 +3695,7 @@ fn retractable_toolbar_glides_on_top_zone_and_drawers_remain_hover_only() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
     let away = RigidPose {
         position: [0.1, 1.5, -0.3],
@@ -3914,6 +3930,7 @@ fn gpu_toolbar_emits_goo_quad_when_goo_available_and_animates_drawers() {
         optical_hands: [None; 2],
         glass_blur_gpu_us: 0,
         glass_blur_source: false,
+        android_gamepad: None,
     };
     let away = RigidPose {
         position: [0.1, 1.5, -0.3],
@@ -4465,6 +4482,7 @@ fn subrect_blur_quad_maps_pixel_rects_and_respects_glass_blur_flag() {
     menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
     let sourced = |ms| OverlayFrameInput {
         glass_blur_source: true,
+        android_gamepad: None,
         ..input(ms, 0, 0.0)
     };
     let off = step(&mut menu, &sourced(16));
@@ -4485,6 +4503,7 @@ fn glass_falls_back_to_solid_without_a_blur_source() {
     menu.open(&input(0, 0, 0.0), &mut OverlayFrameOutput::default());
     let sourced = |ms, source| OverlayFrameInput {
         glass_blur_source: source,
+        android_gamepad: None,
         ..input(ms, 0, 0.0)
     };
     // Starts solid and waits a moment for the source to settle.
@@ -4817,6 +4836,64 @@ fn keyboard_compact_and_full_layouts_match_redesign() {
     assert!(!compact
         .iter()
         .any(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_ESC)));
+    // Compact replaces right Alt/Ctrl with Left/Right arrow keys between Space and < >.
+    assert!(!compact.iter().any(|k| matches!(
+        k.kind,
+        keyboard::KeyKind::StickyModifier {
+            code: keyboard::KEY_RIGHTALT,
+            ..
+        }
+    )));
+    assert!(!compact.iter().any(|k| matches!(
+        k.kind,
+        keyboard::KeyKind::StickyModifier {
+            code: keyboard::KEY_RIGHTCTRL,
+            ..
+        }
+    )));
+    let c_space = compact
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_SPACE))
+        .unwrap();
+    let c_left = compact
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_LEFT))
+        .unwrap();
+    let c_right = compact
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_RIGHT))
+        .unwrap();
+    let c_iso = compact
+        .iter()
+        .find(|k| k.kind == keyboard::KeyKind::Normal(keyboard::KEY_102ND))
+        .unwrap();
+    assert!((c_space.rect.y - c_left.rect.y).abs() < 1.0);
+    assert!((c_left.rect.y - c_right.rect.y).abs() < 1.0);
+    assert!((c_right.rect.y - c_iso.rect.y).abs() < 1.0);
+    assert!(
+        c_space.rect.x < c_left.rect.x
+            && c_left.rect.x < c_right.rect.x
+            && c_right.rect.x < c_iso.rect.x
+    );
+    assert_eq!(
+        keyboard::effective_key_kind(c_iso, false, crate::settings::KeyboardLayout::En),
+        keyboard::KeyKind::StickyModifier {
+            code: keyboard::KEY_RIGHTALT,
+            mask: keyboard::MOD_ALT,
+        }
+    );
+    assert_eq!(
+        keyboard::effective_key_kind(c_iso, false, crate::settings::KeyboardLayout::Es),
+        keyboard::KeyKind::Normal(keyboard::KEY_102ND)
+    );
+    assert_eq!(
+        keyboard::effective_key_kind(c_iso, false, crate::settings::KeyboardLayout::Latam),
+        keyboard::KeyKind::Normal(keyboard::KEY_102ND)
+    );
+    assert_eq!(
+        keyboard::effective_key_kind(c_iso, true, crate::settings::KeyboardLayout::En),
+        keyboard::KeyKind::Normal(keyboard::KEY_102ND)
+    );
     // No bottom chrome hide button remains in top_bar_buttons.
     assert!(keyboard::top_bar_buttons(keyboard::KeyboardMode::Pc).len() == 5);
 

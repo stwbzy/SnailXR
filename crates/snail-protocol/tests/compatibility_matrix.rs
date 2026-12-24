@@ -28,26 +28,28 @@ use snail_protocol::{
     ClientTelemetry, ClipAction, ClipCommand, ClipResult, ClockSyncComplete, ClockSyncRequest,
     ClockSyncResponse, CodecId, CodecSet, ColorDepth, DesktopLayerConfig, DesktopLayerState,
     DesktopLayerStatus, DesktopLayerStream, DesktopOverlay, Disconnect, DisconnectReason,
-    EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, HandTrackingPacket, HapticFeedback,
-    HeadsetOpticsUpdate, Heartbeat, HostTelemetry, KeyEvent, KeyframeReason, KeyframeRequest,
-    MediaAction, MediaCommand, Message, MessageType, MotionFieldChunk, MotionFieldEncoding,
-    MotionFieldFlags, PackedQuat, PairingChallenge, PairingKind, PairingResponse, PairingResult,
-    PairingStatus, PointerButton, PointerButtonId, PointerMotion, PointerScroll, PoseFlags,
-    ProportionEntry, ProportionSource, ProtocolVersion, Sequence, ServerHello, SettingDescriptor,
-    SettingEntry, SettingId, SettingOutcome, SettingResult, SettingValue, SettingsQuery,
-    SettingsResult, SettingsSnapshot, SettingsUpdate, SlimeLink, Source, SourceList, SourceSelect,
-    SswTelemetry, StreamContent, StreamId, StreamProtocolConfiguration, StreamReady, StreamStart,
-    StreamStop, StreamStopReason, StreamersFlags, StreamersStatus, TelemetryQuantiles, TrackedPose,
-    TrackerEntry, TrackingCommand, TrackingPacket, TrackingRequest, TrackingResult, TrackingStatus,
+    EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, GamepadState, HandTrackingPacket,
+    HapticFeedback, HeadsetOpticsUpdate, Heartbeat, HostTelemetry, KeyEvent, KeyframeReason,
+    KeyframeRequest, MediaAction, MediaCommand, Message, MessageType, MotionFieldChunk,
+    MotionFieldEncoding, MotionFieldFlags, PackedQuat, PairingChallenge, PairingKind,
+    PairingResponse, PairingResult, PairingStatus, PointerButton, PointerButtonId, PointerMotion,
+    PointerScroll, PoseFlags, ProportionEntry, ProportionSource, ProtocolVersion, Sequence,
+    ServerHello, SettingDescriptor, SettingEntry, SettingId, SettingOutcome, SettingResult,
+    SettingValue, SettingsQuery, SettingsResult, SettingsSnapshot, SettingsUpdate, SlimeLink,
+    Source, SourceList, SourceSelect, SswTelemetry, StreamContent, StreamId,
+    StreamProtocolConfiguration, StreamReady, StreamStart, StreamStop, StreamStopReason,
+    StreamersFlags, StreamersStatus, TelemetryQuantiles, TrackedPose, TrackerEntry,
+    TrackingCommand, TrackingPacket, TrackingRequest, TrackingResult, TrackingStatus,
     VideoFeedback, VideoNack, VideoPacket, VideoShardPacket, ViewLayout, VrNotification, WireList,
     WorkspaceEntry, WorkspaceList, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_AV1_MINOR,
-    DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR, HAND_TRACKING_MINOR,
-    INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, MAX_NACK_SHARDS, MAX_PROPORTION_PARTS,
-    MAX_TRACKING_ENTRIES, MAX_WORKSPACES, MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT,
-    META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR,
-    STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
-    WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
+    DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR, GAMEPAD_BTN_A, GAMEPAD_BTN_DPAD_UP,
+    GAMEPAD_BTN_START, GAMEPAD_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
+    MAX_NACK_SHARDS, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES,
+    MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR,
+    OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
+    TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED,
+    WORKSPACE_FLAG_VISIBLE,
 };
 
 const fn v(minor: u16) -> ProtocolVersion {
@@ -55,7 +57,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 30] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 31] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -89,6 +91,7 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 30] = [
     (CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1, TEN_BIT_MINOR),
     (CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1, TEN_BIT_MINOR),
     (CapabilityFlags::WORKSPACES_V1, WORKSPACES_MINOR),
+    (CapabilityFlags::GAMEPAD_V1, GAMEPAD_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {
@@ -919,6 +922,22 @@ fn canonical_message_cases() -> Vec<MessageCase> {
                 entries: workspaces,
             }),
         },
+        MessageCase {
+            tag: MessageType::GamepadState as u8,
+            name: "GamepadState",
+            introduced_minor: GAMEPAD_MINOR,
+            required_capability: CapabilityFlags::GAMEPAD_V1,
+            message: Message::GamepadState(GamepadState {
+                sequence: Sequence::new(54),
+                buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_START | GAMEPAD_BTN_DPAD_UP,
+                lt: 120,
+                rt: 255,
+                lx: -12_000,
+                ly: 6_400,
+                rx: 32_767,
+                ry: -32_768,
+            }),
+        },
     ]
 }
 
@@ -927,7 +946,7 @@ fn all_message_types_encode_decode_and_gate_across_v05_to_current() {
     let cases = canonical_message_cases();
     assert_eq!(
         cases.len(),
-        MessageType::WorkspaceList as usize,
+        MessageType::GamepadState as usize,
         "extend canonical_message_cases when adding a new MessageType"
     );
     let mut seen_tags = vec![false; cases.len() + 1];

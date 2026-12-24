@@ -475,6 +475,14 @@ texts! {
     ToolbarLock => "Lock", "Bloquear";
     ToolbarCurve => "Curve", "Curvar";
     ToolbarKeyboard => "Keyboard", "Teclado";
+    ToolbarGamepad => "Gamepad", "Mando";
+    ArpaGamepadMode => "Gamepad mode", "Modo mando";
+    ArpaGamepadModeSub => "Quest pad as Xbox", "Mandos como Xbox";
+    ArpaGamepadModeHelp => "Turns Touch controllers into an Xbox pad (thumb-rest: D-Pad/Start). Hold L3+R3 to toggle.", "Convierte los mandos en un mando Xbox (pulgar en reposo: cruceta/Start). Mantén L3+R3 para alternar.";
+    GamepadModeOnTitle => "Gamepad mode on", "Modo mando activado";
+    GamepadModeOnBody => "Hold L3 + R3 to exit. Thumb-rest: D-Pad & Start.", "Mantén L3 + R3 para salir. Pulgar en reposo: cruceta y Start.";
+    GamepadModeOffTitle => "Gamepad mode off", "Modo mando desactivado";
+    GamepadModeOffBody => "Controllers returned to VR mode.", "Los mandos volvieron al modo VR.";
     WatchHeadset => "Headset", "Visor";
     WatchCharging => "Charging", "Cargando";
     WatchMonitor => "Monitor", "Monitor";

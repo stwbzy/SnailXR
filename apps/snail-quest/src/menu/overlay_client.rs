@@ -310,6 +310,9 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::WorkspaceDockDwell(on) => {
                     self.workspace_dock_dwell = on;
                 }
+                MenuEvent::GamepadMode(on) => {
+                    self.set_gamepad_mode(on, output);
+                }
                 MenuEvent::KeyboardDwell(on, ms) => {
                     self.keyboard.set_dwell_delay_ms(ms);
                     self.keyboard.set_dwell_enabled(on);
@@ -603,6 +606,45 @@ impl OverlayClient for MenuOverlay {
         }
         let drag_on = self.streamers.space_drag && self.streamers.space_drag_session;
         let menu_owned = overlay_supported || drag_on;
+        let gamepad_available = self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.gamepad_available());
+        let desktop_showing = self.vr_desktop_open || input.desktop_shape.is_some();
+        if self.gamepad_mode && (!gamepad_available || !desktop_showing) {
+            self.set_gamepad_mode(false, output);
+        }
+        let left_l3 = raw.inputs[LEFT].is_some_and(|left| {
+            u64::from(left.buttons_pressed) & touch_plus_buttons::THUMBSTICK_CLICK != 0
+        });
+        let right_r3 = raw.inputs[RIGHT].is_some_and(|right| {
+            u64::from(right.buttons_pressed) & touch_plus_buttons::THUMBSTICK_CLICK != 0
+        });
+        if desktop_showing
+            && !self.open
+            && !self.watch.is_expanded()
+            && gamepad_available
+            && input.focused
+        {
+            if self.gamepad_combo.update(left_l3, right_r3, now_s) {
+                self.set_gamepad_mode(!self.gamepad_mode, output);
+            }
+        } else {
+            self.gamepad_combo.reset();
+        }
+        let touch_gamepad_live = self.gamepad_mode
+            && gamepad_available
+            && desktop_showing
+            && !self.open
+            && !self.watch.is_expanded()
+            && input.focused;
+        let gamepad_pointing = touch_gamepad_live.then(|| {
+            let mut muted = *input;
+            muted.aim = [None; 2];
+            muted.inputs = [None; 2];
+            muted
+        });
+        let input = gamepad_pointing.as_ref().unwrap_or(input);
         // Menu (≡) belongs to SnailXR while the overlay exists or space drag
         // is on: the game never sees it (VRChat would get ApplicationMenu).
         // The right stick click belongs to SnailXR too (menu hold, desktop
@@ -621,28 +663,29 @@ impl OverlayClient for MenuOverlay {
             self.space_drag.request_reset(now);
         }
         self.space_drag_was_on = drag_on;
-        let menu_tapped = if self.open || input.desktop_shape.is_some() || !menu_owned {
-            self.menu_button.reset(left_menu_held);
-            self.space_drag.release();
-            false
-        } else {
-            match raw.inputs[LEFT].filter(|_| input.focused) {
-                Some(left) => {
-                    let pressed = left.buttons_pressed & MENU != 0;
-                    let events = self.menu_button.update(now, pressed);
-                    self.space_drag.feed(now, &events);
-                    events
-                        .into_iter()
-                        .flatten()
-                        .any(|event| event == MenuButtonEvent::Tap)
+        let menu_tapped =
+            if self.open || input.desktop_shape.is_some() || !menu_owned || touch_gamepad_live {
+                self.menu_button.reset(left_menu_held);
+                self.space_drag.release();
+                false
+            } else {
+                match raw.inputs[LEFT].filter(|_| input.focused) {
+                    Some(left) => {
+                        let pressed = left.buttons_pressed & MENU != 0;
+                        let events = self.menu_button.update(now, pressed);
+                        self.space_drag.feed(now, &events);
+                        events
+                            .into_iter()
+                            .flatten()
+                            .any(|event| event == MenuButtonEvent::Tap)
+                    }
+                    None => {
+                        self.menu_button.reset(false);
+                        self.space_drag.release();
+                        false
+                    }
                 }
-                None => {
-                    self.menu_button.reset(false);
-                    self.space_drag.release();
-                    false
-                }
-            }
-        };
+            };
 
         if (menu_tapped || toggle_vr_desktop_requested)
             && !self.open
@@ -656,7 +699,12 @@ impl OverlayClient for MenuOverlay {
             }
         }
 
-        if stick_tap && input.desktop_shape.is_none() && overlay_supported {
+        if stick_tap
+            && !(left_l3 && right_r3)
+            && !touch_gamepad_live
+            && input.desktop_shape.is_none()
+            && overlay_supported
+        {
             self.set_desktop_mode(!self.desktop_mode, input, output);
         }
 
@@ -737,7 +785,11 @@ impl OverlayClient for MenuOverlay {
             // Every desktop laser (mouse, keyboard, bubble) uses the smoothed ray.
             let smoothed = self.aim_filter.smooth(input);
             let input = &smoothed;
-            output.forwarded_inputs = self.gate.forward_gated(raw.inputs, watch.gates());
+            output.forwarded_inputs = if touch_gamepad_live {
+                self.gate.forward_gated(raw.inputs, [HandGate::Blocked; 2])
+            } else {
+                self.gate.forward_gated(raw.inputs, watch.gates())
+            };
             let (anchor, presence) = if keyboard_supported {
                 let presence =
                     self.keyboard_presence
@@ -1080,7 +1132,8 @@ impl OverlayClient for MenuOverlay {
             .flatten();
             let gates = watch.gates();
             let gates = [LEFT, RIGHT].map(|hand| {
-                if targets[hand].is_any_hit()
+                if touch_gamepad_live
+                    || targets[hand].is_any_hit()
                     || grabbing_hand == Some(hand)
                     || click_active_hand == Some(hand)
                     || self.toolbar_dragging_opacity[hand]
@@ -1220,7 +1273,11 @@ impl OverlayClient for MenuOverlay {
             self.toolbar_pressed = [None; 2];
             self.keyboard_presence.set_bubble_hovered(false, now_s);
             self.sync_keyboard_bubble_visual(false, 0.0);
-            output.forwarded_inputs = self.gate.forward_gated(raw.inputs, watch.gates());
+            output.forwarded_inputs = if touch_gamepad_live {
+                self.gate.forward_gated(raw.inputs, [HandGate::Blocked; 2])
+            } else {
+                self.gate.forward_gated(raw.inputs, watch.gates())
+            };
             self.release_desktop_pointer();
             self.release_keyboard();
             self.aim_filter.reset();
@@ -1364,6 +1421,34 @@ impl OverlayClient for MenuOverlay {
         self.room_mix
             .step(dt_clamped, &self.passthrough, room, output);
         self.request_desktop_layer(input, output);
+        if let Some(desktop) = &self.desktop {
+            let touch_gp = touch_gamepad_live.then(|| gamepad::map_touch_to_gamepad(raw.inputs));
+            let android_gp = gamepad_available
+                .then_some(raw.android_gamepad)
+                .flatten()
+                .map(gamepad::from_android_snapshot);
+            let merged = gamepad::merge_gamepad(touch_gp, android_gp);
+            match merged {
+                Some(state) if !state.is_neutral() || touch_gamepad_live => {
+                    if self.gamepad_last_sent != Some(state) || touch_gamepad_live {
+                        desktop.push_gamepad_realtime(state);
+                        self.gamepad_last_sent = Some(state);
+                        self.gamepad_was_active = true;
+                    }
+                }
+                Some(neutral) if self.gamepad_was_active => {
+                    desktop.push_gamepad_reliable(neutral);
+                    self.gamepad_last_sent = Some(neutral);
+                    self.gamepad_was_active = false;
+                }
+                _ if self.gamepad_was_active => {
+                    desktop.push_gamepad_reliable(snail_protocol::GamepadState::default());
+                    self.gamepad_last_sent = None;
+                    self.gamepad_was_active = false;
+                }
+                _ => {}
+            }
+        }
         self.append_space_drag_bits(now, output);
         self.apply_brightness(dt, output);
     }

@@ -363,8 +363,8 @@ pub(crate) fn build_layout_for(full: bool) -> Vec<KeySpec> {
                 modifier(1.25, "Win", KEY_LEFTMETA, MOD_META),
                 modifier(1.25, "Alt", KEY_LEFTALT, MOD_ALT),
                 key(6.25, "Space", "Space", KEY_SPACE),
-                modifier(1.25, "Alt", KEY_RIGHTALT, MOD_ALT),
-                modifier(1.25, "Ctrl", KEY_RIGHTCTRL, MOD_CTRL),
+                key(1.25, "<", "<", KEY_LEFT),
+                key(1.25, ">", ">", KEY_RIGHT),
                 key(1.25, "<", ">", KEY_102ND),
                 hide_key(1.25),
             ],
@@ -752,6 +752,24 @@ fn compose(accent: &str, letter: &str) -> Option<&'static str> {
     LETTERS.find(first).map(|index| accented[index])
 }
 
+pub(crate) const fn effective_key_kind(
+    spec: &KeySpec,
+    full_layout: bool,
+    layout: KeyboardLayout,
+) -> KeyKind {
+    if !full_layout
+        && matches!(layout, KeyboardLayout::En)
+        && matches!(spec.kind, KeyKind::Normal(KEY_102ND))
+    {
+        KeyKind::StickyModifier {
+            code: KEY_RIGHTALT,
+            mask: MOD_ALT,
+        }
+    } else {
+        spec.kind
+    }
+}
+
 pub(super) fn localized_labels(
     spec: &KeySpec,
     layout: KeyboardLayout,
@@ -972,10 +990,12 @@ impl KeyboardState {
     fn dwell_needed(&self, target: DwellTarget) -> f32 {
         let careful = match target {
             DwellTarget::Top(_) => true,
-            DwellTarget::Key(idx) => match self.layout[idx].kind {
-                KeyKind::Hide | KeyKind::StickyModifier { .. } | KeyKind::CapsLock => true,
-                KeyKind::Normal(code) => code == KEY_ENTER,
-            },
+            DwellTarget::Key(idx) => {
+                match effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang) {
+                    KeyKind::Hide | KeyKind::StickyModifier { .. } | KeyKind::CapsLock => true,
+                    KeyKind::Normal(code) => code == KEY_ENTER,
+                }
+            }
         };
         if careful {
             self.dwell_delay_s * (DWELL_CAREFUL_DELAY_S / DWELL_DELAY_S)
@@ -1092,8 +1112,12 @@ impl KeyboardState {
 
     fn any_normal_key_held(&self) -> bool {
         self.hands.iter().any(|h| {
-            h.held
-                .is_some_and(|(idx, _)| matches!(self.layout[idx].kind, KeyKind::Normal(_)))
+            h.held.is_some_and(|(idx, _)| {
+                matches!(
+                    effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang),
+                    KeyKind::Normal(_)
+                )
+            })
         })
     }
 
@@ -1106,7 +1130,11 @@ impl KeyboardState {
             // key remains held by either hand. One latched after the key went
             // down stays for the next key (Shift tapped while the other hand
             // still holds the previous letter).
-            if matches!(self.layout[idx].kind, KeyKind::Normal(_)) && !self.any_normal_key_held() {
+            if matches!(
+                effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang),
+                KeyKind::Normal(_)
+            ) && !self.any_normal_key_held()
+            {
                 let in_use = std::mem::take(&mut self.mods_in_use);
                 for (slot, latched) in self.latched_mod_codes.iter_mut().enumerate() {
                     if in_use & (1 << slot) == 0 {
@@ -1321,7 +1349,8 @@ impl KeyboardState {
             }
             if let Some(idx) = hovered {
                 if self.mode == KeyboardMode::VrcChat {
-                    match self.layout[idx].kind {
+                    match effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang)
+                    {
                         KeyKind::Hide => {
                             out.hide_requested = true;
                             out.key_pressed_haptic = true;
@@ -1389,7 +1418,7 @@ impl KeyboardState {
                     }
                     return out;
                 }
-                match self.layout[idx].kind {
+                match effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang) {
                     KeyKind::Normal(code) => {
                         self.release_held_for_hand(hand, &mut out.events);
                         // The modifiers latched now apply to this key.
@@ -1973,9 +2002,10 @@ impl KeyboardPainter {
         let letters_upper = shift_active ^ state.caps_lock;
 
         for (idx, spec) in active_layout.iter().enumerate() {
+            let kind = effective_key_kind(spec, state.full_layout, state.layout);
             let is_pressed = state.pressed.contains(&Some(idx));
             let is_hovered = state.hovered.contains(&Some(idx));
-            let is_latched = match spec.kind {
+            let is_latched = match kind {
                 // AltGr and Left Alt share MOD_ALT; light only the one actually latched.
                 KeyKind::StickyModifier {
                     code: KEY_LEFTALT, ..
@@ -1989,7 +2019,7 @@ impl KeyboardPainter {
                 KeyKind::CapsLock => state.caps_lock,
                 _ => false,
             };
-            let is_hide = matches!(spec.kind, KeyKind::Hide);
+            let is_hide = matches!(kind, KeyKind::Hide);
             let radius = 12.0;
 
             let text_color = if is_pressed {
@@ -2023,7 +2053,7 @@ impl KeyboardPainter {
                 self.canvas
                     .stroke_rounded_rect(spec.rect, radius, 1.5, self.theme.liquid_rim);
                 self.theme.text
-            } else if is_typing_island(spec.kind, spec.is_letter) {
+            } else if is_typing_island(kind, spec.is_letter) {
                 self.canvas
                     .fill_rounded_rect(spec.rect, radius, self.theme.surface);
                 let cap_sheen = Rect::new(
@@ -2070,13 +2100,23 @@ impl KeyboardPainter {
             }
 
             let altgr = state.modifiers & MOD_ALTGR != 0;
-            let label = localized_labels(spec, state.layout, shift_active, letters_upper, altgr);
+            let label = if kind
+                == (KeyKind::StickyModifier {
+                    code: KEY_RIGHTALT,
+                    mask: MOD_ALT,
+                })
+                && state.layout == KeyboardLayout::En
+            {
+                "Alt"
+            } else {
+                localized_labels(spec, state.layout, shift_active, letters_upper, altgr)
+            };
 
             let label = match label {
                 // The fonts have no euro sign.
                 "€" => "EUR",
                 // Both symbols, so it does not read as the left arrow.
-                "<" if spec.kind == KeyKind::Normal(KEY_102ND) => "< >",
+                "<" if kind == KeyKind::Normal(KEY_102ND) => "< >",
                 other => other,
             };
 

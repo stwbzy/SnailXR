@@ -2606,6 +2606,7 @@ where
     let mut last_decoded_remote_frame_id = None;
 
     let mut current_optics: Option<snail_core::HeadsetOptics> = None;
+    let mut android_gamepad = AndroidGamepadTracker::default();
     let loop_result = (|| -> Result<(), BootstrapError> {
         'application: loop {
             let timeout = if lifecycle.is_running() {
@@ -2616,7 +2617,7 @@ where
             app.poll_events(timeout, |event| {
                 if let PollEvent::Main(event) = event {
                     match event {
-                        MainEvent::InputAvailable => drain_android_input(&app),
+                        MainEvent::InputAvailable => poll_android_input(&app, &mut android_gamepad),
                         MainEvent::Destroy => activity_destroyed.set(true),
                         _ => {}
                     }
@@ -2909,6 +2910,7 @@ where
                     optical_hands: bare_hands,
                     glass_blur_gpu_us: last_glass_blur_gpu_us,
                     glass_blur_source: last_glass_blur_source,
+                    android_gamepad: android_gamepad.snapshot(),
                 };
                 overlay.pc_content(pc_content);
                 overlay
@@ -6605,6 +6607,193 @@ fn drain_android_input(app: &AndroidApp) {
         Ok(mut events) => while events.next(|_| InputStatus::Unhandled) {},
         Err(error) => log::warn!("failed to drain Android input events: {error}"),
     }
+}
+
+const GP_BTN_A: u16 = 1 << 0;
+const GP_BTN_B: u16 = 1 << 1;
+const GP_BTN_X: u16 = 1 << 2;
+const GP_BTN_Y: u16 = 1 << 3;
+const GP_BTN_LB: u16 = 1 << 4;
+const GP_BTN_RB: u16 = 1 << 5;
+const GP_BTN_BACK: u16 = 1 << 6;
+const GP_BTN_START: u16 = 1 << 7;
+const GP_BTN_GUIDE: u16 = 1 << 8;
+const GP_BTN_L3: u16 = 1 << 9;
+const GP_BTN_R3: u16 = 1 << 10;
+const GP_BTN_DPAD_UP: u16 = 1 << 11;
+const GP_BTN_DPAD_DOWN: u16 = 1 << 12;
+const GP_BTN_DPAD_LEFT: u16 = 1 << 13;
+const GP_BTN_DPAD_RIGHT: u16 = 1 << 14;
+
+#[derive(Default)]
+struct AndroidGamepadTracker {
+    active: bool,
+    buttons: u16,
+    dpad_key_bits: u16,
+    hat_bits: u16,
+    lt: u8,
+    rt: u8,
+    lt_analog: bool,
+    rt_analog: bool,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+}
+
+impl AndroidGamepadTracker {
+    fn snapshot(&self) -> Option<crate::AndroidGamepadSnapshot> {
+        self.active.then_some(crate::AndroidGamepadSnapshot {
+            buttons: self.buttons | self.dpad_key_bits | self.hat_bits,
+            lt: self.lt,
+            rt: self.rt,
+            lx: self.lx,
+            ly: self.ly,
+            rx: self.rx,
+            ry: self.ry,
+        })
+    }
+}
+
+fn is_gamepad_source(source: android_activity::input::Source) -> bool {
+    use android_activity::input::Source;
+    match source {
+        Source::Gamepad | Source::Joystick | Source::Dpad => true,
+        Source::__Unknown(raw) => {
+            let v = raw;
+            (v & 0x0000_0401) == 0x0000_0401
+                || (v & 0x0100_0010) == 0x0100_0010
+                || (v & 0x0000_0201) == 0x0000_0201
+        }
+        _ => false,
+    }
+}
+
+fn axis_to_i16(raw: f32) -> i16 {
+    if !raw.is_finite() || raw.abs() < 0.08 {
+        return 0;
+    }
+    let clamped = raw.clamp(-1.0, 1.0);
+    if clamped < 0.0 {
+        (clamped * 32_768.0).round().clamp(-32_768.0, 0.0) as i16
+    } else {
+        (clamped * 32_767.0).round().clamp(0.0, 32_767.0) as i16
+    }
+}
+
+fn axis_to_u8(raw: f32) -> u8 {
+    if !raw.is_finite() || raw < 0.02 {
+        return 0;
+    }
+    (raw.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn poll_android_input(app: &AndroidApp, tracker: &mut AndroidGamepadTracker) {
+    use android_activity::input::{Axis, InputEvent, KeyAction, Keycode};
+    let Ok(mut events) = app.input_events_iter() else {
+        return;
+    };
+    while events.next(|event| match event {
+        InputEvent::KeyEvent(ev) => {
+            let pressed = match ev.action() {
+                KeyAction::Down => true,
+                KeyAction::Up => false,
+                _ => return InputStatus::Unhandled,
+            };
+            let gamepad_src = is_gamepad_source(ev.source());
+            let (mask, is_dpad, digital_trigger) = match ev.key_code() {
+                Keycode::ButtonA => (GP_BTN_A, false, None),
+                Keycode::ButtonB => (GP_BTN_B, false, None),
+                Keycode::ButtonX => (GP_BTN_X, false, None),
+                Keycode::ButtonY => (GP_BTN_Y, false, None),
+                Keycode::ButtonL1 => (GP_BTN_LB, false, None),
+                Keycode::ButtonR1 => (GP_BTN_RB, false, None),
+                Keycode::ButtonL2 => (0, false, Some(false)),
+                Keycode::ButtonR2 => (0, false, Some(true)),
+                Keycode::ButtonSelect => (GP_BTN_BACK, false, None),
+                Keycode::ButtonStart => (GP_BTN_START, false, None),
+                Keycode::ButtonMode => (GP_BTN_GUIDE, false, None),
+                Keycode::ButtonThumbl => (GP_BTN_L3, false, None),
+                Keycode::ButtonThumbr => (GP_BTN_R3, false, None),
+                Keycode::DpadUp if gamepad_src => (GP_BTN_DPAD_UP, true, None),
+                Keycode::DpadDown if gamepad_src => (GP_BTN_DPAD_DOWN, true, None),
+                Keycode::DpadLeft if gamepad_src => (GP_BTN_DPAD_LEFT, true, None),
+                Keycode::DpadRight if gamepad_src => (GP_BTN_DPAD_RIGHT, true, None),
+                _ => return InputStatus::Unhandled,
+            };
+            tracker.active = true;
+            if let Some(is_right) = digital_trigger {
+                if is_right {
+                    if !tracker.rt_analog {
+                        tracker.rt = if pressed { 255 } else { 0 };
+                    }
+                } else if !tracker.lt_analog {
+                    tracker.lt = if pressed { 255 } else { 0 };
+                }
+            } else if is_dpad {
+                if pressed {
+                    tracker.dpad_key_bits |= mask;
+                } else {
+                    tracker.dpad_key_bits &= !mask;
+                }
+            } else if pressed {
+                tracker.buttons |= mask;
+            } else {
+                tracker.buttons &= !mask;
+            }
+            InputStatus::Handled
+        }
+        InputEvent::MotionEvent(ev) => {
+            if !is_gamepad_source(ev.source()) {
+                return InputStatus::Unhandled;
+            }
+            let Some(p) = ev.pointers().next() else {
+                return InputStatus::Unhandled;
+            };
+            tracker.active = true;
+            tracker.lx = axis_to_i16(p.axis_value(Axis::X));
+            tracker.ly = axis_to_i16(p.axis_value(Axis::Y));
+            let z = p.axis_value(Axis::Z);
+            let rz = p.axis_value(Axis::Rz);
+            if z.abs() >= 0.01 || rz.abs() >= 0.01 {
+                tracker.rx = axis_to_i16(z);
+                tracker.ry = axis_to_i16(rz);
+            } else {
+                tracker.rx = axis_to_i16(p.axis_value(Axis::Rx));
+                tracker.ry = axis_to_i16(p.axis_value(Axis::Ry));
+            }
+            let lt_f = p.axis_value(Axis::Ltrigger).max(p.axis_value(Axis::Brake));
+            let rt_f = p.axis_value(Axis::Rtrigger).max(p.axis_value(Axis::Gas));
+            if lt_f > 0.0 {
+                tracker.lt_analog = true;
+            }
+            if rt_f > 0.0 {
+                tracker.rt_analog = true;
+            }
+            if tracker.lt_analog {
+                tracker.lt = axis_to_u8(lt_f);
+            }
+            if tracker.rt_analog {
+                tracker.rt = axis_to_u8(rt_f);
+            }
+            let hx = p.axis_value(Axis::HatX);
+            let hy = p.axis_value(Axis::HatY);
+            let mut hat = 0_u16;
+            if hx < -0.5 {
+                hat |= GP_BTN_DPAD_LEFT;
+            } else if hx > 0.5 {
+                hat |= GP_BTN_DPAD_RIGHT;
+            }
+            if hy < -0.5 {
+                hat |= GP_BTN_DPAD_UP;
+            } else if hy > 0.5 {
+                hat |= GP_BTN_DPAD_DOWN;
+            }
+            tracker.hat_bits = hat;
+            InputStatus::Handled
+        }
+        _ => InputStatus::Unhandled,
+    }) {}
 }
 
 fn select_blend_mode(

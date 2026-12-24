@@ -22,6 +22,7 @@ mod click_hold;
 mod clock;
 mod desktop_toolbar;
 mod finger_touch;
+mod gamepad;
 mod gate;
 mod geometry;
 mod goo_demo;
@@ -455,6 +456,10 @@ pub(crate) struct MenuOverlay {
     /// «Dock de workspaces» in Desktop (WS-3).
     workspace_dock_enabled: bool,
     workspace_dock_dwell: bool,
+    gamepad_mode: bool,
+    gamepad_combo: gamepad::GamepadToggleCombo,
+    gamepad_was_active: bool,
+    gamepad_last_sent: Option<snail_protocol::GamepadState>,
     panel_presence: snail_ui::motion::Spring,
     last_now_s: f64,
     last_blur_gpu_us: u32,
@@ -1092,6 +1097,10 @@ impl MenuOverlay {
             menu_haptics,
             workspace_dock_enabled,
             workspace_dock_dwell,
+            gamepad_mode: false,
+            gamepad_combo: gamepad::GamepadToggleCombo::default(),
+            gamepad_was_active: false,
+            gamepad_last_sent: None,
             panel_presence: snail_ui::motion::Spring::at_rest(PANEL_OPEN_SPRING, 0.0),
             last_now_s: 0.0,
             last_blur_gpu_us: 0,
@@ -3892,6 +3901,8 @@ impl MenuOverlay {
             monitors,
             active_source,
             keyboard_visible: self.keyboard_presence.is_showing_or_shown(),
+            gamepad_mode: self.gamepad_mode,
+            gamepad_available: view.as_ref().is_some_and(|v| v.gamepad_available),
             glass_blur: self.glass_blur,
             rotating: self.vr_desktop_free_orient,
             locked: self.vr_desktop_locked,
@@ -3920,6 +3931,48 @@ impl MenuOverlay {
         } else if self.last_toolbar_state.as_ref() != Some(&next) {
             self.last_toolbar_state = Some(next.clone());
             self.renderer.request_toolbar(next);
+        }
+    }
+
+    fn set_gamepad_mode(&mut self, on: bool, output: &mut OverlayFrameOutput) {
+        if self.gamepad_mode == on {
+            return;
+        }
+        let available = self.desktop.as_ref().is_some_and(|d| d.gamepad_available());
+        let next = on && available;
+        if self.gamepad_mode == next {
+            return;
+        }
+        self.gamepad_mode = next;
+        self.renderer.set_gamepad_mode(next);
+        if next {
+            self.release_desktop_pointer();
+            self.release_keyboard();
+        }
+        self.emit_haptic(output, ControllerId::LEFT, 0.42, 24);
+        self.emit_haptic(output, ControllerId::RIGHT, 0.42, 24);
+        if let Some(ex) = &self.overlay_ex {
+            let lang = self.ui_language;
+            let (title, body) = if next {
+                (
+                    snail_ui::TextId::GamepadModeOnTitle.text(lang),
+                    snail_ui::TextId::GamepadModeOnBody.text(lang),
+                )
+            } else {
+                (
+                    snail_ui::TextId::GamepadModeOffTitle.text(lang),
+                    snail_ui::TextId::GamepadModeOffBody.text(lang),
+                )
+            };
+            ex.push_toast(crate::overlay_ex::VrNotificationItem {
+                id: 0,
+                timeout_ms: 3500,
+                urgency: 0,
+                app_name: "SnailXR".to_owned(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                received_at: std::time::Instant::now(),
+            });
         }
     }
 
@@ -3996,6 +4049,9 @@ impl MenuOverlay {
                     self.release_keyboard();
                 }
                 self.emit_haptic(output, controller, 0.30, 14);
+            }
+            Act::ToggleGamepad => {
+                self.set_gamepad_mode(!self.gamepad_mode, output);
             }
             Act::ToggleRotate => {
                 self.vr_desktop_free_orient = !self.vr_desktop_free_orient;

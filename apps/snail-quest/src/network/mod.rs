@@ -1636,6 +1636,11 @@ where
                     session.negotiated_features,
                     CapabilityFlags::KEYBOARD_V1,
                 ));
+                desktop.set_gamepad_available(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::GAMEPAD_V1,
+                ));
                 desktop.set_workspaces_available(
                     capability_negotiated(
                         session.version,
@@ -2229,6 +2234,7 @@ where
     let mut heartbeat_sequence = Sequence::new(0);
     let mut sync_sequence = Sequence::new(0);
     let mut pointer_motion_sequence = Sequence::new(0);
+    let mut gamepad_sequence = Sequence::new(0);
     let mut pending_sync: Option<(Sequence, TimestampNs, Instant)> = None;
     let mut next_heartbeat = Instant::now();
     let mut next_sync = Instant::now();
@@ -2597,6 +2603,47 @@ where
         }
         if let Some((dx, dy)) = desktop.take_pointer_scroll() {
             send_pointer_scroll(session, dx, dy, &mut settings_sequence, config, handoff)?;
+        }
+        if let Some(gp) = desktop.take_gamepad_reliable() {
+            let next = Sequence::new(gamepad_sequence.get().wrapping_add(1));
+            let message = Message::GamepadState(snail_protocol::GamepadState {
+                sequence: next,
+                ..gp
+            });
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                gamepad_sequence = next;
+                send_control(
+                    &mut session.control,
+                    Envelope {
+                        version: session.version,
+                        session_id: session.session_id,
+                        message,
+                    },
+                    config.handshake_timeout,
+                    config.poll_interval,
+                    handoff,
+                )?;
+            }
+        }
+        if let Some(gp) = desktop.take_gamepad_realtime() {
+            let next = Sequence::new(gamepad_sequence.get().wrapping_add(1));
+            let message = Message::GamepadState(snail_protocol::GamepadState {
+                sequence: next,
+                ..gp
+            });
+            if message_permitted(session.version, session.negotiated_features, &message) {
+                gamepad_sequence = next;
+                let now = read_clock(clock)?;
+                let _ = send_realtime(
+                    session,
+                    config.realtime_address,
+                    now,
+                    Channel::Telemetry,
+                    next,
+                    message,
+                    None,
+                )?;
+            }
         }
         if let Some(overlay) = desktop.take_overlay_reliable() {
             send_desktop_overlay_control(

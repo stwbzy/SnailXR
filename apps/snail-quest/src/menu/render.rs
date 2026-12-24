@@ -93,6 +93,8 @@ pub(crate) enum MenuEvent {
     WorkspaceDock(bool),
     /// Hover-to-switch (`workspace_dock_dwell`) toggled in Desktop.
     WorkspaceDockDwell(bool),
+    /// Gamepad Mode («Modo mando») toggled in Desktop.
+    GamepadMode(bool),
     /// Dwell typing switch and delay (ms) changed in the menu.
     KeyboardDwell(bool, u16),
     /// Backdrop glass blur (`false` = Sin blur, `true` = Con blur) changed.
@@ -199,6 +201,7 @@ struct Inbox {
     glass_blur_gpu_us: Option<u32>,
     /// Glass look in use (setting && blur source), from the XR thread.
     glass_blur_live: Option<bool>,
+    gamepad_mode: Option<bool>,
     /// The depth sensor can draw the wireframe room.
     room_depth: Option<bool>,
     dirty: bool,
@@ -509,6 +512,10 @@ impl MenuRenderer {
 
     pub(crate) fn set_glass_blur_live(&self, live: bool) {
         self.send(|inbox| inbox.glass_blur_live = Some(live));
+    }
+
+    pub(crate) fn set_gamepad_mode(&self, on: bool) {
+        self.send(|inbox| inbox.gamepad_mode = Some(on));
     }
 
     pub(crate) fn set_room_depth(&self, available: bool) {
@@ -1254,6 +1261,9 @@ impl Effects<'_> {
                 .send(MenuEvent::WorkspaceDockDwell(model.workspace_dock_dwell));
             save = true;
         }
+        if actions.gamepad_mode_changed {
+            let _ = self.events.send(MenuEvent::GamepadMode(model.gamepad_mode));
+        }
         if actions.dwell_changed {
             self.settings.keyboard_dwell = model.keyboard_dwell;
             self.settings.keyboard_dwell_ms = model.keyboard_dwell_ms;
@@ -1642,6 +1652,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             sleep_toggle,
             glass_blur_gpu_us,
             glass_blur_live,
+            gamepad_mode_in,
             room_depth,
         ) = {
             let mut inbox = lock(&shared.inbox);
@@ -1724,6 +1735,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 std::mem::take(&mut inbox.sleep_toggle),
                 inbox.glass_blur_gpu_us.take(),
                 inbox.glass_blur_live.take(),
+                inbox.gamepad_mode.take(),
                 inbox.room_depth.take(),
             )
         };
@@ -1940,6 +1952,10 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
         }
         if let Some(live) = glass_blur_live.filter(|live| *live != model.glass_blur_live) {
             model.glass_blur_live = live;
+            model_changed = true;
+        }
+        if let Some(on) = gamepad_mode_in.filter(|on| *on != model.gamepad_mode) {
+            model.gamepad_mode = on;
             model_changed = true;
         }
         if let Some(available) = room_depth.filter(|available| *available != model.room_depth) {

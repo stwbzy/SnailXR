@@ -550,6 +550,7 @@ pub(crate) struct MenuModel {
     pub workspace_dock: bool,
     /// Hovering the laser over a workspace circle switches automatically.
     pub workspace_dock_dwell: bool,
+    pub gamepad_mode: bool,
     /// «Drag space» switch (Quest-local).
     pub space_drag: bool,
     /// Dwell typing on the virtual keyboard.
@@ -691,6 +692,7 @@ impl Default for MenuModel {
             haptics: true,
             workspace_dock: true,
             workspace_dock_dwell: false,
+            gamepad_mode: false,
             space_drag: true,
             keyboard_dwell: false,
             keyboard_dwell_ms: crate::settings::KEYBOARD_DWELL_MS_DEFAULT,
@@ -830,6 +832,7 @@ pub(crate) struct ScreenActions {
     pub haptics_changed: bool,
     pub workspace_dock_changed: bool,
     pub workspace_dock_dwell_changed: bool,
+    pub gamepad_mode_changed: bool,
     pub dwell_changed: bool,
     pub space_drag_changed: bool,
     /// Save the last moments of play.

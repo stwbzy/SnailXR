@@ -43,6 +43,8 @@ pub(crate) struct DesktopView {
     pub overlay_available: bool,
     /// The connected PC supports virtual keyboard events (`KEYBOARD_V1`).
     pub keyboard_available: bool,
+    /// The connected PC supports virtual Xbox 360 gamepad input (`GAMEPAD_V1`).
+    pub gamepad_available: bool,
     /// The connected PC lists and switches workspaces (`WORKSPACES_V1`).
     pub workspaces_available: bool,
     /// The PC's workspaces, ordered by id; empty when it cannot switch.
@@ -73,6 +75,7 @@ struct State {
     pointer_available: bool,
     overlay_available: bool,
     keyboard_available: bool,
+    gamepad_available: bool,
     overlay_visible: bool,
     overlay_source_id: u32,
     session_generation: u64,
@@ -82,6 +85,8 @@ struct State {
     pending_buttons: VecDeque<(PointerButtonId, bool)>,
     pending_scroll: [f32; 2],
     pending_keys: VecDeque<(u16, bool)>,
+    pending_gamepad_realtime: Option<snail_protocol::GamepadState>,
+    pending_gamepad_reliable: Option<snail_protocol::GamepadState>,
     /// Layout-select code already requested this session.
     sent_layout: Option<u16>,
     /// Layout-select code waiting to be sent, ahead of any queued key.
@@ -135,6 +140,9 @@ impl DesktopHandle {
             state.pending_buttons.clear();
             state.pending_scroll = [0.0; 2];
             state.pending_keys.clear();
+            state.pending_gamepad_realtime = None;
+            state.pending_gamepad_reliable = None;
+            state.gamepad_available = false;
             state.sent_layout = None;
             state.pending_layout = None;
             state.pending_workspace = None;
@@ -143,6 +151,7 @@ impl DesktopHandle {
             view.available = available;
             view.overlay_available = false;
             view.keyboard_available = false;
+            view.gamepad_available = false;
             view.workspaces_available = false;
             view.workspaces.clear();
             view.monitors.clear();
@@ -298,6 +307,51 @@ impl DesktopHandle {
     /// True when the connected PC supports `KEYBOARD_V1`.
     pub(crate) fn keyboard_available(&self) -> bool {
         self.lock().keyboard_available
+    }
+
+    /// Marks whether the current session negotiated `GAMEPAD_V1`.
+    pub(crate) fn set_gamepad_available(&self, available: bool) {
+        {
+            let mut state = self.lock();
+            state.gamepad_available = available;
+            if !available {
+                state.pending_gamepad_realtime = None;
+                state.pending_gamepad_reliable = None;
+            }
+        }
+        self.change(|view| view.gamepad_available = available);
+    }
+
+    /// True when the connected PC supports `GAMEPAD_V1`.
+    pub(crate) fn gamepad_available(&self) -> bool {
+        self.lock().gamepad_available
+    }
+
+    /// Queues a real-time gamepad update (latest wins over UDP).
+    pub(crate) fn push_gamepad_realtime(&self, gp: snail_protocol::GamepadState) {
+        let mut state = self.lock();
+        if !state.gamepad_available {
+            return;
+        }
+        state.pending_gamepad_realtime = Some(gp);
+    }
+
+    /// Queues a reliable gamepad update (TCP, used for neutral release on exit).
+    pub(crate) fn push_gamepad_reliable(&self, gp: snail_protocol::GamepadState) {
+        let mut state = self.lock();
+        if !state.gamepad_available {
+            return;
+        }
+        state.pending_gamepad_realtime = None;
+        state.pending_gamepad_reliable = Some(gp);
+    }
+
+    pub(crate) fn take_gamepad_realtime(&self) -> Option<snail_protocol::GamepadState> {
+        self.lock().pending_gamepad_realtime.take()
+    }
+
+    pub(crate) fn take_gamepad_reliable(&self) -> Option<snail_protocol::GamepadState> {
+        self.lock().pending_gamepad_reliable.take()
     }
 
     /// Queues a Linux evdev key press or release for reliable delivery on TCP.

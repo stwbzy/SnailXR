@@ -214,6 +214,77 @@ impl WorkspaceList {
     }
 }
 
+/// Exact payload length in bytes of [`GamepadState`] (`GAMEPAD_V1`).
+pub const GAMEPAD_STATE_LEN: usize = 16;
+
+/// [`GamepadState::buttons`] bitmask constants (Xbox 360 layout).
+pub const GAMEPAD_BTN_A: u16 = 1 << 0;
+pub const GAMEPAD_BTN_B: u16 = 1 << 1;
+pub const GAMEPAD_BTN_X: u16 = 1 << 2;
+pub const GAMEPAD_BTN_Y: u16 = 1 << 3;
+pub const GAMEPAD_BTN_LB: u16 = 1 << 4;
+pub const GAMEPAD_BTN_RB: u16 = 1 << 5;
+pub const GAMEPAD_BTN_BACK: u16 = 1 << 6;
+pub const GAMEPAD_BTN_START: u16 = 1 << 7;
+pub const GAMEPAD_BTN_GUIDE: u16 = 1 << 8;
+pub const GAMEPAD_BTN_L3: u16 = 1 << 9;
+pub const GAMEPAD_BTN_R3: u16 = 1 << 10;
+pub const GAMEPAD_BTN_DPAD_UP: u16 = 1 << 11;
+pub const GAMEPAD_BTN_DPAD_DOWN: u16 = 1 << 12;
+pub const GAMEPAD_BTN_DPAD_LEFT: u16 = 1 << 13;
+pub const GAMEPAD_BTN_DPAD_RIGHT: u16 = 1 << 14;
+/// Union of all defined [`GamepadState::buttons`] bits.
+pub const GAMEPAD_BUTTONS_MASK: u16 = 0x7FFF;
+
+/// Virtual Xbox 360 gamepad state sent from headset to PC (`v0.27`, `GAMEPAD_V1`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GamepadState {
+    /// Monotonic sequence number (newest wins on UDP).
+    pub sequence: crate::Sequence,
+    /// Bitmask of `GAMEPAD_BTN_*` flags; bit 15 must be zero.
+    pub buttons: u16,
+    /// Left analog trigger (`0..=255`).
+    pub lt: u8,
+    /// Right analog trigger (`0..=255`).
+    pub rt: u8,
+    /// Left thumbstick X (`-32768..=32767`, negative left, positive right).
+    pub lx: i16,
+    /// Left thumbstick Y (`-32768..=32767`, negative up, positive down — Linux evdev).
+    pub ly: i16,
+    /// Right thumbstick X (`-32768..=32767`).
+    pub rx: i16,
+    /// Right thumbstick Y (`-32768..=32767`, negative up, positive down — Linux evdev).
+    pub ry: i16,
+}
+
+impl Default for GamepadState {
+    fn default() -> Self {
+        Self {
+            sequence: crate::Sequence::new(0),
+            buttons: 0,
+            lt: 0,
+            rt: 0,
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+        }
+    }
+}
+
+impl GamepadState {
+    /// Returns `true` when all buttons, triggers, and thumbsticks are released/centered.
+    pub const fn is_neutral(&self) -> bool {
+        self.buttons == 0
+            && self.lt == 0
+            && self.rt == 0
+            && self.lx == 0
+            && self.ly == 0
+            && self.rx == 0
+            && self.ry == 0
+    }
+}
+
 #[cfg(test)]
 mod keyboard_tests {
     use super::{

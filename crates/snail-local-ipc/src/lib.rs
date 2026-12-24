@@ -16,6 +16,8 @@ mod model;
 pub mod portal_capture;
 mod slot;
 #[allow(unsafe_code)]
+mod uinput_gamepad;
+#[allow(unsafe_code)]
 mod uinput_keyboard;
 #[allow(unsafe_code)]
 mod uinput_pointer;
@@ -56,6 +58,7 @@ pub use input::{
 };
 pub use model::{InvalidationReason, PoseSource, PoseUpdate};
 pub use slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot, SlotStats};
+pub use uinput_gamepad::VirtualGamepad;
 pub use uinput_keyboard::VirtualKeyboard;
 pub use uinput_pointer::VirtualPointer;
 pub use unix::{serve_connection, serve_connection_until, PoseIpcListener, PoseIpcReport};

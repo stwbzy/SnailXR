@@ -20,7 +20,7 @@ const ABS_MAX: i32 = 65_535;
 pub(crate) const EV_SYN: u16 = 0x00;
 pub(crate) const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
-const EV_ABS: u16 = 0x03;
+pub(crate) const EV_ABS: u16 = 0x03;
 
 pub(crate) const SYN_REPORT: u16 = 0x00;
 
@@ -43,7 +43,7 @@ pub(crate) const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
 pub(crate) const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 pub(crate) const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
-const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
+pub(crate) const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,9 +70,9 @@ pub(crate) struct UinputUserDev {
 #[derive(Clone, Copy)]
 pub(crate) struct InputEvent {
     time: libc::timeval,
-    type_: u16,
-    code: u16,
-    value: i32,
+    pub(crate) type_: u16,
+    pub(crate) code: u16,
+    pub(crate) value: i32,
 }
 
 enum Backend {
@@ -208,7 +208,9 @@ impl VirtualPointer {
                     self.backend = Backend::Active(file);
                 }
                 Err(error) => {
-                    eprintln!("snail-server: virtual desktop pointer disabled (/dev/uinput: {error})");
+                    eprintln!(
+                        "snail-server: virtual desktop pointer disabled (/dev/uinput: {error})"
+                    );
                     self.backend = Backend::Disabled;
                 }
             }
@@ -259,10 +261,7 @@ pub(crate) fn make_event(type_: u16, code: u16, value: i32) -> InputEvent {
 pub(crate) fn write_events(file: &mut File, events: &[InputEvent]) -> io::Result<()> {
     let bytes = unsafe {
         // SAFETY: `InputEvent` is a `#[repr(C)]` plain-old-data struct with no padding invariants.
-        std::slice::from_raw_parts(
-            events.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(events),
-        )
+        std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
     };
     file.write_all(bytes)
 }

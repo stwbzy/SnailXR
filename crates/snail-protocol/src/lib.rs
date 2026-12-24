@@ -17,6 +17,7 @@ mod codec_v18;
 mod codec_v21;
 mod codec_v23;
 mod codec_v26;
+mod codec_v27;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -44,9 +45,13 @@ pub use codec::{
 };
 pub use codec_v10::{MAX_DESKTOP_LAYER_SIDE, MIN_DESKTOP_LAYER_SIDE};
 pub use desktop::{
-    keyboard_v1_key_allowed, workspace_from_select_code, workspace_select_code, HostKeyboardLayout,
-    PointerButtonId, Source, SourceKind, StreamContent, WorkspaceEntry, WorkspaceList,
-    MAX_WORKSPACES, MAX_WORKSPACE_SELECT, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
+    keyboard_v1_key_allowed, workspace_from_select_code, workspace_select_code, GamepadState,
+    HostKeyboardLayout, PointerButtonId, Source, SourceKind, StreamContent, WorkspaceEntry,
+    WorkspaceList, GAMEPAD_BTN_A, GAMEPAD_BTN_B, GAMEPAD_BTN_BACK, GAMEPAD_BTN_DPAD_DOWN,
+    GAMEPAD_BTN_DPAD_LEFT, GAMEPAD_BTN_DPAD_RIGHT, GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_GUIDE,
+    GAMEPAD_BTN_L3, GAMEPAD_BTN_LB, GAMEPAD_BTN_R3, GAMEPAD_BTN_RB, GAMEPAD_BTN_START,
+    GAMEPAD_BTN_X, GAMEPAD_BTN_Y, GAMEPAD_BUTTONS_MASK, GAMEPAD_STATE_LEN, MAX_WORKSPACES,
+    MAX_WORKSPACE_SELECT, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
 };
 pub use discovery::{
     decode_discovery, encode_discovery, truncate_server_name, valid_server_name, DiscoveryError,
@@ -113,6 +118,7 @@ pub use version::{
     ten_bit_negotiated_for_codec,
 };
 pub use wire::FAST_NACK_MINOR;
+pub use wire::GAMEPAD_MINOR;
 pub use wire::WIRED_TCP_MINOR;
 pub use wire::WORKSPACES_MINOR;
 pub use wire::{

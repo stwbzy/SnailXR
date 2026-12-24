@@ -219,6 +219,9 @@ pub struct TrackingReceiver {
     /// Newest `PointerMotion` (`POINTER_V1`), until the network thread takes it.
     pending_pointer_motion: Option<snail_protocol::PointerMotion>,
     last_pointer_sequence: Option<Sequence>,
+    /// Newest `GamepadState` (`GAMEPAD_V1`), until the network thread takes it.
+    pending_gamepad_state: Option<snail_protocol::GamepadState>,
+    last_gamepad_sequence: Option<Sequence>,
     /// Bounded queue of received headset microphone frames (`MIC_V1`), stored inline
     /// without per-packet heap allocations.
     pending_uplink_mic_frames: VecDeque<UplinkMicFrame>,
@@ -319,6 +322,8 @@ impl TrackingReceiver {
             pending_ssw_telemetry: None,
             pending_pointer_motion: None,
             last_pointer_sequence: None,
+            pending_gamepad_state: None,
+            last_gamepad_sequence: None,
             pending_uplink_mic_frames: VecDeque::with_capacity(16),
             pending_desktop_overlay: None,
             last_desktop_overlay_sequence: None,
@@ -444,6 +449,22 @@ impl TrackingReceiver {
                 if newer {
                     self.last_pointer_sequence = Some(motion.sequence);
                     self.pending_pointer_motion = Some(motion);
+                }
+                DatagramOutcome::Accepted(Channel::Telemetry)
+            }
+            Message::GamepadState(state)
+                if capability_negotiated(
+                    self.version,
+                    self.negotiated_features,
+                    CapabilityFlags::GAMEPAD_V1,
+                ) =>
+            {
+                let newer = self
+                    .last_gamepad_sequence
+                    .is_none_or(|last| state.sequence.is_newer_than(last));
+                if newer {
+                    self.last_gamepad_sequence = Some(state.sequence);
+                    self.pending_gamepad_state = Some(state);
                 }
                 DatagramOutcome::Accepted(Channel::Telemetry)
             }
@@ -618,6 +639,11 @@ impl TrackingReceiver {
     /// Consumes the newest validated `PointerMotion` (`POINTER_V1`), if any.
     pub fn take_pointer_motion(&mut self) -> Option<snail_protocol::PointerMotion> {
         self.pending_pointer_motion.take()
+    }
+
+    /// Consumes the newest validated `GamepadState` (`GAMEPAD_V1`), if any.
+    pub fn take_gamepad_state(&mut self) -> Option<snail_protocol::GamepadState> {
+        self.pending_gamepad_state.take()
     }
 
     /// Consumes the newest validated `DesktopOverlay` (`DESKTOP_OVERLAY_V1`), if any.

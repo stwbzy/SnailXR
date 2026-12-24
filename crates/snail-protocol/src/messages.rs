@@ -1151,6 +1151,8 @@ pub enum Message<'a> {
     BodySkeleton(crate::meta_body::BodySkeleton),
     /// The PC's workspaces (`v0.26`, `WORKSPACES_V1`).
     WorkspaceList(crate::desktop::WorkspaceList),
+    /// Virtual Xbox 360 gamepad state (`v0.27`, `GAMEPAD_V1`).
+    GamepadState(crate::desktop::GamepadState),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

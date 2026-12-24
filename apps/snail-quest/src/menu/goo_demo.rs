@@ -149,6 +149,7 @@ mod tests {
             optical_hands: [None; 2],
             glass_blur_gpu_us: 0,
             glass_blur_source: false,
+            android_gamepad: None,
         }
     }
 
