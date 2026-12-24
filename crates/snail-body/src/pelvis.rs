@@ -88,6 +88,9 @@ const LYING_SIDE_RISE_M: f32 = 0.045;
 /// radian rolled, at most this fast (1/s).
 const ROLL_RESEAT: f32 = 0.9;
 const ROLL_RESEAT_MAX: f32 = 2.0;
+/// Lying, a neck bent further than this (cosine) does not tell which way the
+/// body faces.
+const NECK_FOLDED_COS: f32 = -0.80;
 /// Lying down, the body lies between the feet and the head when they are at
 /// least this far apart (horizontal), metres.
 const LYING_FEET_MIN_M: f32 = 0.25;
@@ -837,6 +840,11 @@ impl TorsoSolver {
         self.floor_sit = unit(floor_sit);
     }
 
+    /// The body lies face down.
+    pub fn is_face_down(&self) -> bool {
+        self.was_lying && self.lying_roll.is_front()
+    }
+
     pub fn update(
         &mut self,
         head: &Transform,
@@ -934,12 +942,13 @@ impl TorsoSolver {
         // Torso roll about the lying axis from the head's facing (see
         // [`LyingRoll`]).
         let lying_side = self.lying_axis.cross(Vec3::UP).normalize_or(right_of(fwd));
-        // Looking away from the feet (lying face down, looking ahead) faces
-        // down; towards them (on the back, chin raised) does not count.
-        let along_body = head_fwd.dot(self.lying_axis);
-        let across = head_fwd - self.lying_axis * along_body + Vec3::DOWN * along_body.max(0.0);
-        let facing = (across.length_squared() > 0.04)
-            .then(|| across.dot(lying_side).atan2(across.dot(Vec3::UP)));
+        // Nodding does not count: the face is looked at with the neck laid
+        // straight along the body. Sitting up from the back with the chin
+        // down is not face down, nor is looking ahead face down on the back.
+        let facing = (head_up.dot(self.lying_axis) > NECK_FOLDED_COS).then(|| {
+            let face = Quat::from_rotation_arc(head_up, self.lying_axis).rotate(head_fwd);
+            face.dot(lying_side).atan2(face.dot(Vec3::UP))
+        });
         let wrists = hands.map(|hand| hand.map(|h| h.transform_point(GRIP_TO_WRIST)));
         let aside = HandsAside::of(wrists, c1, lying_side);
         if entering {

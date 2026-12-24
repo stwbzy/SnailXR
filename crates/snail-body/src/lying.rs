@@ -323,6 +323,11 @@ impl LyingRoll {
         self.rolls()
     }
 
+    /// Resting face down.
+    pub fn is_front(&self) -> bool {
+        self.rest == Rest::Front
+    }
+
     pub fn rolls(&self) -> Rolls {
         let (lean, ease) = (self.lean, self.ease);
         let share = |lean: f32, ease: f32| lean * LEAN_HIPS + ease * EASE_HIPS;

@@ -568,7 +568,15 @@ impl BodyEstimator {
             mode => mode,
         };
         self.posture.set_hips(self.last_hips);
+        let bed = self.config.seated.then(|| self.torso.is_face_down());
+        self.posture.set_bed(bed);
+        let was_lying = self.posture.state().current == Posture::Lying;
         let posture = self.posture.update(&head, &self.calibration, sit_mode, dt);
+        if was_lying && bed.is_some() && posture.current == Posture::Crouching {
+            // Sitting up in bed: the legs go straight to where they lie
+            // sitting, with the cross-fade out of lying.
+            self.low.start_seated(posture.height_ratio);
+        }
         let hands = [input.left_hand, input.right_hand];
         let support = self.locomotion.support();
         let crouch_w = posture.weight(Posture::Crouching);
@@ -2320,6 +2328,73 @@ mod tests {
             let y = tracker.pose.position.y - BED;
             assert!((0.0..0.6).contains(&y), "{:?} at {y}", tracker.role);
         }
+    }
+
+    /// On a bed: lying on the back (head towards +Z) or face down for a
+    /// while, then the head moves to `to` in a second and stays.
+    fn from_lying_in_bed(from: Transform, to: Transform) -> BodyFrame {
+        const BED: f32 = 0.5;
+        let mut e = BodyEstimator::new(BodyConfig {
+            user_height_m: Some(1.70),
+            seated: true,
+            floor_y: BED,
+            ..BodyConfig::default()
+        })
+        .unwrap();
+        let mut last: Option<BodyFrame> = None;
+        for i in 0..450 {
+            let u = crate::math::smoothstep((i as f32 - 180.0) / 90.0);
+            let mut head = Transform::new(
+                from.position.lerp(to.position, u),
+                from.rotation.slerp(to.rotation, u),
+            );
+            head.position.y += BED;
+            let input = BodyInput::head_only(f64::from(i) * DT, head);
+            let mut frame = e.update(&input).frame.unwrap();
+            for tracker in &mut frame.trackers {
+                tracker.pose.position.y -= BED;
+            }
+            if let Some(last) = &last {
+                for (a, b) in last.trackers.iter().zip(&frame.trackers) {
+                    let step = a.pose.position.distance(b.pose.position);
+                    assert!(step < 0.06, "{:?} jumps {step} at {i}", b.role);
+                }
+            }
+            last = Some(frame);
+        }
+        last.unwrap()
+    }
+
+    #[test]
+    fn sitting_up_slumped_in_bed_with_the_chin_down_is_sitting() {
+        let pitch = |deg: f32| Quat::from_axis_angle(Vec3::RIGHT, deg.to_radians());
+        let back = Transform::new(Vec3::new(0.0, 0.29, 0.0), pitch(70.0));
+        // Recording of 2026-12-24: against the headboard, eyes half a metre
+        // over the bed, looking down at the lap.
+        for chin in [-10.0, -28.0] {
+            let sitting = Transform::new(Vec3::new(0.0, 0.52, -0.15), pitch(chin));
+            let f = from_lying_in_bed(back, sitting);
+            assert_eq!(f.posture.current, Posture::Crouching, "chin {chin}");
+            let of = |role| f.tracker(role).unwrap().pose;
+            let hips = of(TrackerRole::Waist);
+            assert!(hips.rotation.forward().y > -0.1, "{hips:?}");
+            for foot in [TrackerRole::LeftFoot, TrackerRole::RightFoot] {
+                let ahead = hips.position.z - of(foot).position.z;
+                assert!(ahead > 0.4, "{foot:?} in front of the hips: {ahead}");
+            }
+        }
+    }
+
+    #[test]
+    fn propped_on_the_elbows_face_down_in_bed_is_still_lying() {
+        let pitch = |deg: f32| Quat::from_axis_angle(Vec3::RIGHT, deg.to_radians());
+        // Face down with the head towards -Z.
+        let down = Transform::new(Vec3::new(0.0, 0.20, 0.0), pitch(-75.0));
+        let propped = Transform::new(Vec3::new(0.0, 0.43, 0.1), pitch(-15.0));
+        let f = from_lying_in_bed(down, propped);
+        assert_eq!(f.posture.current, Posture::Lying);
+        let hips = f.tracker(TrackerRole::Waist).unwrap().pose;
+        assert!(hips.rotation.forward().y < -0.8, "{hips:?}");
     }
 
     #[test]
