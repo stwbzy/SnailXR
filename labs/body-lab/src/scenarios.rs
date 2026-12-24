@@ -528,7 +528,7 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "walk_look_down",
         description: "caminar recto mirando al suelo, algo encorvado; no es inclinarse",
-        duration_s: 11.0,
+        duration_s: 12.0,
         expect: Expect {
             no_steps: false,
             min_steps: 10,

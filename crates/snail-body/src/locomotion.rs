@@ -29,6 +29,7 @@ use crate::posture::{Posture, PostureState};
 mod dynamic;
 mod hybrid;
 mod predictor;
+mod roll;
 
 const DEG: f32 = PI / 180.0;
 /// Reference height the distances below are tuned for, metres.
@@ -177,6 +178,22 @@ impl Step {
         (self.elapsed / self.duration).clamp(0.0, 1.0)
     }
 
+    /// Turn of the foot without its pitch.
+    fn level_rotation(&self) -> Quat {
+        self.sample.map_or_else(
+            || {
+                let e = smoothstep(self.progress());
+                self.from.rotation.slerp(self.to.rotation, e)
+            },
+            |pose| pose.rotation,
+        )
+    }
+
+    /// Pitch of [`Self::pose`], toes up positive.
+    fn pitch(&self) -> f32 {
+        self.pose().rotation.forward().y.clamp(-1.0, 1.0).asin()
+    }
+
     fn pose(&self) -> Transform {
         if let Some(pose) = self.sample {
             // The controller owns yaw. Roll off the toes, then lift the
@@ -272,6 +289,7 @@ struct SeatTurn {
 pub struct Locomotion {
     dynamic: dynamic::Planner,
     hybrid: Option<Box<hybrid::Controller>>,
+    roll: roll::Roll,
     pub(crate) diagnostics: GaitDiagnostics,
     feet: Option<[Foot; 2]>,
     last_side: Option<usize>,
@@ -418,7 +436,21 @@ impl Locomotion {
         let loco = self.stepping_feet();
         let unsettled = self.update_seat(&frame, posture, dt);
         let lie = self.update_lying(&frame, posture, &loco, dt);
-        let mut out = blend_feet(&frame, posture, loco, &self.seat, &lie, unsettled);
+        let mut walked = loco;
+        if let (true, Some(feet)) = (self.dynamic.mode != GaitMode::Original, &self.feet) {
+            let p = &cal.proportions;
+            let input = roll::RollInput {
+                hips: [0, 1].map(|i| hip_joint(torso, cal, i)),
+                velocity: self.velocity,
+                forward: frame.forward(),
+                leg: p.leg_length().max(0.1),
+                height: p.height,
+                sole: p.sole(),
+                walking: !self.dynamic.locked,
+            };
+            self.roll.apply(feet, &mut walked, &input, dt);
+        }
+        let mut out = blend_feet(&frame, posture, walked, &self.seat, &lie, unsettled);
         self.calm_feet(&mut out, posture.weight(Posture::Lying) > 0.0, dt);
         if w_loco <= FOLLOW_BELOW {
             // Fully seated or lying: the output is the seated/lying pose

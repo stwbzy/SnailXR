@@ -124,6 +124,12 @@ pub struct BodyProportions {
     pub forearm: f32,
 }
 
+/// From the ankle ahead to the ball of the foot and to the heel, over the
+/// body height, and down to the sole there, over the ankle height.
+const BALL_AHEAD: f32 = 0.076;
+const HEEL_AHEAD: f32 = -0.026;
+const SOLE_BELOW: f32 = 0.9;
+
 impl BodyProportions {
     /// Proportions for a standing height in metres (clamped to a sane range so a
     /// bad input can never produce degenerate segments).
@@ -220,6 +226,13 @@ impl BodyProportions {
     /// Height whose standing eye height is `eye_height`.
     pub fn height_from_eye_height(eye_height: f32) -> f32 {
         eye_height / EYE_HEIGHT_RATIO
+    }
+
+    /// Ball of the foot and heel, where the foot touches the floor, from the
+    /// ankle in the space of the foot.
+    pub fn sole(&self) -> [Vec3; 2] {
+        [BALL_AHEAD, HEEL_AHEAD]
+            .map(|ahead| Vec3::new(0.0, -SOLE_BELOW * self.ankle_height, -ahead * self.height))
     }
 
     /// Hip joint to ankle with the knee straight.

@@ -15,9 +15,10 @@ pub(super) struct Planner {
     speed_envelope: f32,
     period: f32,
     correction: f32,
+    needed: f32,
     velocity: Vec3,
     acceleration: Vec3,
-    locked: bool,
+    pub(super) locked: bool,
     limited: bool,
 }
 
@@ -34,6 +35,13 @@ struct Proposal {
 const MIN_SWING: f32 = 0.125;
 const MAX_MEAN_SPEED: f32 = 3.48;
 const REACH_TOLERANCE: f32 = 1.05;
+/// How fast the hips follow what the legs need to reach, how long they
+/// remember it and the share they keep of it meanwhile.
+const DROP_TAU_S: f32 = 0.07;
+const WALK_LOW_TAU_S: f32 = 0.60;
+const WALK_LOW: f32 = 0.60;
+/// The leg gives this much (pelvis tilt, heel) before the hips go down.
+const LEG_GIVE: f32 = 1.015;
 
 impl Locomotion {
     pub(crate) fn prepare_gait(
@@ -92,6 +100,7 @@ impl Locomotion {
             if !self.dynamic.locked {
                 for (i, foot) in feet.iter().enumerate() {
                     let d = hip_joint(torso, cal, i) - foot.transform.position;
+                    let leg = leg * LEG_GIVE;
                     let vertical = (leg * leg - d.horizontal().length_squared())
                         .max(0.0)
                         .sqrt();
@@ -100,8 +109,13 @@ impl Locomotion {
             }
             let available = spine_slack(torso, cal);
             let target = drop.min(available);
+            // Walkers keep their knees a little bent all along: straightening
+            // up between two long reaches would bob twice as much as they do.
+            let needed = &mut self.dynamic.needed;
+            *needed = target.max(*needed * (-dt / WALK_LOW_TAU_S).exp());
+            let target = target.max(*needed * WALK_LOW);
             let c = &mut self.dynamic.correction;
-            *c += (target - *c) * (1.0 - (-dt / 0.04).exp());
+            *c += (target - *c) * (1.0 - (-dt / DROP_TAU_S).exp());
             *c = c.min(available);
             if *c > 0.0 {
                 torso.pelvis.position.y -= *c;

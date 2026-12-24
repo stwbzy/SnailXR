@@ -415,6 +415,11 @@ impl BodyEstimator {
         self.bump_revision();
     }
 
+    /// Calibrated or, until then, assumed.
+    pub fn proportions(&self) -> &crate::BodyProportions {
+        &self.calibration.proportions
+    }
+
     pub fn floor_y(&self) -> f32 {
         self.calibration.floor_y
     }
@@ -1543,7 +1548,10 @@ mod tests {
                 let feet = [TrackerRole::LeftFoot, TrackerRole::RightFoot]
                     .map(|role| *f.tracker(role).unwrap());
                 assert_eq!(f.revision, revision);
-                assert!(feet[0].planted || feet[1].planted);
+                // On the floor: planted, or turning on the heel or the toes.
+                let sole = e.proportions().sole();
+                assert!(feet.iter().any(|foot| foot.planted
+                    || sole.iter().any(|&s| foot.pose.transform_point(s).y < 0.02)));
                 assert!(feet[0].pose.position.x < feet[1].pose.position.x);
                 if let Some(last) = prev {
                     for (a, b) in feet.iter().zip(last) {
