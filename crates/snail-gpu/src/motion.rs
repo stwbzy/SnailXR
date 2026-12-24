@@ -22,7 +22,8 @@ use ash::vk;
 use snail_core::FoveationParams;
 use snail_ssw::{
     calm_penalty, eye_translation, finish, temporal_qpel, BlockEvidence, DepthConfig, DepthField,
-    Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape, MotionField, PlaneRef, Quat,
+    Estimate, EstimatorConfig, EyeIntrinsics, EyeRaw, FieldShape, MotionField, Plane, PlaneRef,
+    Quat,
 };
 
 use crate::depth::{DepthEye, DepthSize, GpuDepth};
@@ -418,6 +419,15 @@ impl MappedBuffer {
         Ok(unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), count).to_vec() })
     }
 
+    /// All of it.
+    fn read_bytes(&self) -> Result<Vec<u8>, GpuError> {
+        if self.ptr.is_null() {
+            return Err(GpuError::Invalid("GPU mapped buffer: not mapped"));
+        }
+        // SAFETY: as in `read_u32s`; the whole buffer is mapped.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.buffer.size as usize).to_vec() })
+    }
+
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
         // SAFETY: callers ensure no pending submission references this buffer; null handles are no-ops.
         unsafe {
@@ -544,6 +554,9 @@ pub struct GpuMotionEstimator {
     /// Stereo depth ([`Self::enable_depth`]) and the depth of the last estimate.
     depth: Option<GpuDepth>,
     depth_field: Option<DepthField>,
+    /// Where the halved current frame is copied ([`Self::keep_halves`]).
+    halves: MappedBuffer,
+    halved: Option<[Plane; 2]>,
     /// True when bindings 5–6 currently reference external HSAA motion buffers.
     seed_bound: bool,
     /// Submitted by `submit_sbs_luma`, not yet waited for.
@@ -608,6 +621,8 @@ impl GpuMotionEstimator {
             current: None,
             depth: None,
             depth_field: None,
+            halves: MappedBuffer::NULL,
+            halved: None,
             seed_bound: false,
             pending: None,
         };
@@ -838,6 +853,33 @@ impl GpuMotionEstimator {
     /// without ([`Self::enable_depth`]).
     pub fn take_depth(&mut self) -> Option<DepthField> {
         self.depth_field.take()
+    }
+
+    /// From now on every estimate with depth also brings its newest frame back at
+    /// half the input size ([`Self::take_halves`]), to look for the hands.
+    pub fn keep_halves(&mut self, on: bool) -> Result<(), GpuError> {
+        let kept = self.halves.vk_buffer() != vk::Buffer::null();
+        if on == kept || self.depth.is_none() {
+            return Ok(());
+        }
+        self.wait_pending()?;
+        self.halves.destroy(&self.gpu.0.device);
+        if let (true, Some(depth)) = (on, &self.depth) {
+            let [_, last] = depth.halves().1;
+            let size = 2 * last.buffer_offset;
+            self.halves = MappedBuffer::new(
+                &self.gpu,
+                size,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                HOST_READ,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Both eyes of the newest frame of the last estimate, as encoded and halved.
+    pub fn take_halves(&mut self) -> Option<[Plane; 2]> {
+        self.halved.take()
     }
 
     /// GPU time of each of [`crate::DEPTH_STAGES`] in the last estimate with depth.
@@ -1532,6 +1574,16 @@ impl GpuMotionEstimator {
                 let (buffer, copy) = depth.result();
                 let at = vec_bytes + blk_bytes + u64::from(layout.sums_words) * 4;
                 dev.cmd_copy_buffer(cmd, buffer, readback, &[copy.dst_offset(at)]);
+                if self.halves.vk_buffer() != vk::Buffer::null() {
+                    let (image, eyes) = depth.halves();
+                    dev.cmd_copy_image_to_buffer(
+                        cmd,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        self.halves.vk_buffer(),
+                        &eyes,
+                    );
+                }
             }
             let to_host = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -1567,6 +1619,22 @@ impl GpuMotionEstimator {
                     .ok_or(GpuError::Invalid("SSW depth: not a depth"))
             })
             .transpose()?;
+        self.halved = match &self.depth {
+            Some(depth) if with_depth && self.halves.vk_buffer() != vk::Buffer::null() => {
+                let [width, height] = depth.halves_size().map(|n| n as usize);
+                let bytes = self.halves.read_bytes()?;
+                let eyes = depth.halves().1.map(|copy| {
+                    let at = copy.buffer_offset as usize;
+                    let pixels = bytes[at..at + width * height].to_vec();
+                    Plane::from_vec(width, height, pixels)
+                });
+                let [Ok(left), Ok(right)] = eyes else {
+                    return Err(GpuError::Invalid("SSW estimator: halved frame"));
+                };
+                Some([left, right])
+            }
+            _ => None,
+        };
         let stages = with_depth.then(|| self.depth_stage_ns()).flatten();
         let timing = GpuMotionTiming {
             gpu_ns,
@@ -1836,6 +1904,7 @@ impl Drop for GpuMotionEstimator {
         self.params.destroy(dev);
         self.staging.destroy(dev);
         self.readback.destroy(dev);
+        self.halves.destroy(dev);
     }
 }
 
@@ -2173,6 +2242,34 @@ mod gpu_tests {
         }
         let (estimate, timing) = est.estimate(None).unwrap().unwrap();
         (estimate, est.take_depth().unwrap(), timing)
+    }
+
+    #[test]
+    fn the_halved_frame_comes_back() {
+        let Some(gpu) = gpu() else { return };
+        let mut est = GpuMotionEstimator::new(&gpu, &[eye(0), eye(1)], config()).unwrap();
+        est.enable_depth(DepthConfig::default(), 0.064).unwrap();
+        est.keep_halves(true).unwrap();
+        let mut last = None;
+        for x in [0.0, 0.02, 0.05] {
+            let planes = [0, 1].map(|e| room(e, [x, 0.0, 0.0], None));
+            let pose = HeadPose {
+                orientation: Quat::IDENTITY,
+                position: Some([x, 0.0, 0.0]),
+            };
+            est.push_planes(&views(&planes), pose).unwrap();
+            let estimated = est.estimate(None).unwrap().is_some();
+            let halves = est.take_halves();
+            assert_eq!(halves.is_some(), estimated);
+            if let Some(halves) = halves {
+                assert_eq!(halves, planes.map(|p| Plane::downsample(p.view())));
+                last = Some(x);
+            }
+        }
+        assert_eq!(last, Some(0.05));
+        est.keep_halves(false).unwrap();
+        est.estimate(None).unwrap();
+        assert!(est.take_halves().is_none());
     }
 
     #[test]

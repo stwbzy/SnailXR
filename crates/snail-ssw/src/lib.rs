@@ -7,7 +7,9 @@ pub mod depth_wire;
 pub mod estimate;
 pub mod field;
 pub mod geometry;
-pub mod hands;
+pub mod hand_path;
+mod hands;
+mod hands_wire;
 pub mod pacing;
 pub mod plane;
 pub mod settle;
@@ -15,9 +17,9 @@ pub mod testscene;
 pub mod warp;
 
 pub use codec::{
-    budget_bytes_per_field, decode_payload, decode_with_depth, encode_payload, encode_with_depth,
-    field_budget_kbps, fit_to_budget, CodecError, Encoding, FittedField, MAX_BUDGET_KBPS,
-    MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
+    budget_bytes_per_field, decode_payload, decode_with_depth, decode_with_hands, encode_payload,
+    encode_with_depth, field_budget_kbps, fit_to_budget, CodecError, Encoding, FittedField,
+    MAX_BUDGET_KBPS, MAX_FIELD_PAYLOAD, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 pub use decision::{
     decide, extrapolation_ratio, Decision, FieldInfo, PresentedFrame, RefreshContext, SkipBucket,
@@ -36,7 +38,10 @@ pub use field::{
     FieldError, FieldShape, MotionField, MAX_CONFIDENCE, MAX_GRID_DIM, MAX_MOTION_FIELD_DECODED,
 };
 pub use geometry::{prewarp_rotation, EyeIntrinsics, Quat};
-pub use hands::{match_hands, Arm, HandConfig, HandField, HandFrames, Rigid};
+pub use hand_path::ControllerPath;
+pub use hands::{
+    between, HandConfig, HandField, HandFrames, HandMove, HandPicture, HandTracker, Rigid,
+};
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};
 pub use settle::{settle, BlockEvidence, SettleConfig};

@@ -56,7 +56,7 @@ pub use sequencing::{
     FrameOrderError, FrameSequencer, FrameStage, SessionCommand, SessionLifecycle, SessionSignal,
 };
 #[cfg(any(target_os = "android", test))]
-pub use synthetic::{FrameSelectionTime, SswWarp, SyntheticFrame, SyntheticFrameInput};
+pub use synthetic::{FrameSelectionTime, SswWarp, SyntheticFrame, SyntheticFrameInput, WarpHands};
 
 #[cfg(target_os = "android")]
 pub(crate) use time_conversion::timespec_parts_to_nanos;

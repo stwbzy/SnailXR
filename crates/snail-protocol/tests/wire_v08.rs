@@ -451,7 +451,7 @@ fn unknown_flag_bits_encodings_and_reserved_byte_are_rejected_by_the_decoder() {
             "byte {offset} = {value:#04x}"
         );
     }
-    assert!(MotionFieldFlags::from_bits(0x08).is_none());
+    assert!(MotionFieldFlags::from_bits(0x10).is_none());
 }
 
 #[test]

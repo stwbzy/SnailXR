@@ -5,13 +5,13 @@
 //! interpreting the motion field belongs to `snail-ssw`.
 
 use crate::settings::SettingRange;
-use crate::wire::{MAX_MOTION_FIELD_DECODED, SSW_DEPTH_MINOR};
+use crate::wire::{MAX_MOTION_FIELD_DECODED, SSW_DEPTH_MINOR, SSW_HANDS_MINOR};
 
 /// Processing bits of a motion field.
 ///
 /// [`Self::HEAD_COMPENSATED`] is mandatory. [`Self::HAS_DEPTH`] was reserved
-/// until v0.27: a chunk of an older version that sets it is rejected. Unknown
-/// bits are rejected.
+/// until v0.27 and [`Self::HAS_HANDS`] until v0.28: a chunk of an older version
+/// that sets them is rejected. Unknown bits are rejected.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct MotionFieldFlags(u8);
@@ -28,8 +28,11 @@ impl MotionFieldFlags {
     /// was moved as well as turned to this frame's pose: vectors hold only what
     /// the parallax of a static world leaves. `v0.27`, `SSW_DEPTH_V1`.
     pub const HAS_DEPTH: Self = Self(1 << 2);
+    /// After the depth, which it needs, the payload says which blocks go with a
+    /// controller and how (RFC-0007 §2.4). `v0.28`, `SSW_HANDS_V1`.
+    pub const HAS_HANDS: Self = Self(1 << 3);
 
-    pub(crate) const KNOWN_BITS: u8 = (1 << 3) - 1;
+    pub(crate) const KNOWN_BITS: u8 = (1 << 4) - 1;
 
     /// Creates flags only when all bits are defined through v0.8.
     pub const fn from_bits(bits: u8) -> Option<Self> {
@@ -56,10 +59,13 @@ impl MotionFieldFlags {
     }
 
     /// Whether a sender may emit these flags in a session of `minor`:
-    /// `HEAD_COMPENSATED` always, `HAS_DEPTH` from v0.27.
+    /// `HEAD_COMPENSATED` always, `HAS_DEPTH` from v0.27, and `HAS_HANDS` with it
+    /// from v0.28.
     pub(crate) const fn is_valid_for(self, minor: u16) -> bool {
         self.contains(Self::HEAD_COMPENSATED)
             && (minor >= SSW_DEPTH_MINOR || !self.contains(Self::HAS_DEPTH))
+            && (minor >= SSW_HANDS_MINOR && self.contains(Self::HAS_DEPTH)
+                || !self.contains(Self::HAS_HANDS))
     }
 }
 
@@ -115,6 +121,13 @@ pub const fn motion_field_depth_len(eyes: u8, grid_w: u8, grid_h: u8, block_px: 
     depth_blocks + blocks.div_ceil(8)
 }
 
+/// Decompressed bytes the hands of a field add (RFC-0007 §2.4): how far they lag,
+/// 15 floats per hand, and two bits per vector block.
+pub const fn motion_field_hands_len(eyes: u8, grid_w: u8, grid_h: u8) -> usize {
+    let blocks = eyes as usize * grid_w as usize * grid_h as usize;
+    1 + 2 * 15 * 4 + 2 * blocks.div_ceil(8)
+}
+
 /// Range of setting 15, SSW mode: 0 off, 1 auto, 2 locked half, 3 adaptive.
 pub const SSW_MODE_RANGE: SettingRange = SettingRange::Enum { options: 4 };
 
@@ -164,7 +177,7 @@ mod tests {
 
     #[test]
     fn flags_reject_unknown_bits_and_need_head_compensation() {
-        assert_eq!(MotionFieldFlags::from_bits(1 << 3), None);
+        assert_eq!(MotionFieldFlags::from_bits(1 << 4), None);
         let head = MotionFieldFlags::HEAD_COMPENSATED;
         assert!(head.is_valid_for(8));
         assert!(head.union(MotionFieldFlags::SCENE_CUT).is_valid_for(8));
@@ -173,6 +186,12 @@ mod tests {
         assert!(!depth.is_valid_for(SSW_DEPTH_MINOR - 1));
         assert!(depth.is_valid_for(SSW_DEPTH_MINOR));
         assert!(!MotionFieldFlags::HAS_DEPTH.is_valid_for(SSW_DEPTH_MINOR));
+        let hands = depth.union(MotionFieldFlags::HAS_HANDS);
+        assert!(!hands.is_valid_for(SSW_HANDS_MINOR - 1));
+        assert!(hands.is_valid_for(SSW_HANDS_MINOR));
+        assert!(!head
+            .union(MotionFieldFlags::HAS_HANDS)
+            .is_valid_for(SSW_HANDS_MINOR));
     }
 
     #[test]

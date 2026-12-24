@@ -73,7 +73,7 @@ el resto del protocolo:
 | 26 | 1 | `grid_h u8` | `1..=160` |
 | 27 | 1 | `block_px u8` | `8`, `16` o `32` |
 | 28 | 1 | `quant u8` | subdivisiones por píxel: `1`, `2` o `4` |
-| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DEPTH` (desde v0.27, §2.3; antes debe ser 0) |
+| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DEPTH` (desde v0.27, §2.3; antes debe ser 0), bit3 `HAS_HANDS` (desde v0.28, §2.4; exige `HAS_DEPTH`) |
 | 30 | 1 | `encoding u8` | `0` crudo, `1` delta + zero-run v1 |
 | 31 | 1 | `chunk_index u8` | `< chunk_count` |
 | 32 | 1 | `chunk_count u8` | `1..=48` |
@@ -162,6 +162,32 @@ Detrás de la sección de confianza, en el mismo payload:
 El zero-run cubre todo junto. Se rechaza un nivel > 127 o un relleno distinto de 0. El límite
 de 65 536 bytes se aplica solo a la sección de movimiento. La profundidad cuenta en el
 presupuesto y nunca se quita para que quepa: sin ella los vectores no significan lo mismo.
+
+### 2.4 Manos (v0.28, `SSW_HANDS_V1 = 1 << 31`)
+
+Con `HAS_HANDS`, el campo dice qué bloques son de cada mano del avatar y cómo sigue cada una
+a su mando. El visor no usa los vectores de esos bloques: en cada refresco calcula otros con la
+**pose real** (`grip`) de los mandos. Detrás de la sección de profundidad, en el mismo payload:
+
+1. Un byte: `lag`, los milisegundos que la mano dibujada va por detrás del mando.
+2. Por mano (izquierda, derecha), 15 `f32` little-endian: profundidad inversa (1/m), brazo
+   (punto de giro x, y, z desde el grip, en metros y en los ejes del espacio de tracking, y
+   alcance de más), desplazamiento sin explicar por intervalo (x, y), sus cuatro variaciones por
+   píxel (giro, tamaño y dos de inclinación) y dónde ve cada ojo el grip (x, y). Los píxeles son
+   codificados sin foveación. Todo ceros: no hay esa mano.
+3. `ceil(B / 8)` bytes, un bit por bloque de vector empezando por los bajos: es de una mano.
+4. Otros `ceil(B / 8)`: es de la derecha.
+
+El visor guarda las poses de los mandos que envía al PC. La mano parte de la de
+`render_pose_time de N − lag`, con la que se dibujó, y va a la de `r` intervalos
+después: donde la pondría un frame dibujado para este refresco. En el primer refresco no se
+mueve nada, y como N tarda en llegar, las dos poses ya están medidas, no predichas. Lo que avanzó
+el mando va entero y solo lo que no explica se multiplica por `r`. Si un mando no está localizado,
+sus bloques usan los vectores del campo.
+
+La profundidad de §2.3 lleva, en los bloques de las manos, la del fondo; la de la mano va en 2.
+Se rechaza un número no finito o fuera de rango, un bloque de una mano que no está o un relleno
+distinto de 0.
 
 ## 3. Ajustes (registro de RFC-0006, IDs nuevos estables)
 

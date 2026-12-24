@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
-    decode_payload, decode_with_depth, Encoding, FieldInfo, FieldShape, MotionField, SswCounters,
-    WireDepth, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
+    decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldInfo, FieldShape,
+    HandField, MotionField, SswCounters, WireDepth, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -36,6 +36,8 @@ pub(crate) struct CompletedField {
     pub(crate) field: Arc<MotionField>,
     /// How far every block is, in the fields that carry it (`HAS_DEPTH`).
     pub(crate) depth: Option<Arc<WireDepth>>,
+    /// Which blocks are the hands and how they go on (`HAS_HANDS`).
+    pub(crate) hands: Option<Arc<HandField>>,
 }
 
 /// What one chunk did to the assembler.
@@ -212,11 +214,14 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         MotionFieldEncoding::Raw => Encoding::Raw,
         MotionFieldEncoding::DeltaZeroRun => Encoding::DeltaZeroRun,
     };
-    let (field, depth) = if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
+    let (field, depth, hands) = if header.flags.contains(MotionFieldFlags::HAS_HANDS) {
+        let (field, depth, hands) = decode_with_hands(shape, encoding, payload).ok()?;
+        (field, Some(Arc::new(depth)), Some(Arc::new(hands)))
+    } else if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
         let (field, depth) = decode_with_depth(shape, encoding, payload).ok()?;
-        (field, Some(Arc::new(depth)))
+        (field, Some(Arc::new(depth)), None)
     } else {
-        (decode_payload(shape, encoding, payload).ok()?, None)
+        (decode_payload(shape, encoding, payload).ok()?, None, None)
     };
     Some(CompletedField {
         info: FieldInfo {
@@ -229,6 +234,7 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         },
         field: Arc::new(field),
         depth,
+        hands,
     })
 }
 
@@ -516,6 +522,8 @@ pub(crate) struct ShownFrame {
     pub(crate) reference_space_generation: u32,
     pub(crate) keyframe: bool,
     pub(crate) config_changed: bool,
+    /// Time of the poses it was drawn with, headset clock.
+    pub(crate) render_pose_ns: u64,
 }
 
 impl ShownFrame {
@@ -528,6 +536,7 @@ impl ShownFrame {
             reference_space_generation: metadata.reference_space_generation,
             keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
             config_changed: metadata.flags.contains(FrameFlags::CONFIG_CHANGED),
+            render_pose_ns: metadata.render_pose_time.as_nanos(),
         }
     }
 }
@@ -538,6 +547,9 @@ impl ShownFrame {
 pub(crate) struct WarpPlan {
     pub(crate) field: Arc<MotionField>,
     pub(crate) depth: Option<Arc<WireDepth>>,
+    /// The hands, and how long before this refresh their controllers were where the
+    /// frame shows them and where they are to be drawn now.
+    pub(crate) hands: Option<(Arc<HandField>, [i64; 2])>,
     pub(crate) ratio: f32,
 }
 
@@ -642,11 +654,29 @@ impl SswPresenter {
             (Some(ratio), Some(completed)) => Some(WarpPlan {
                 field: completed.field,
                 depth: completed.depth,
+                hands: completed.hands.map(|hands| {
+                    let interval = f64::from(completed.info.source_interval_ns);
+                    let moved = (interval * f64::from(ratio)) as i64;
+                    let ago = grips_ago(shown.render_pose_ns, display_ns, moved, hands.lag_ms());
+                    (hands, ago)
+                }),
                 ratio,
             }),
             _ => None,
         }
     }
+}
+
+/// How long before the refresh at `display_ns` a controller was where the hand of a
+/// frame is, and where that hand has to go: as much later as the field is stretched
+/// (`moved_ns`), so that in a stall it slows down with everything else.
+///
+/// The hand is as old as the frame: it goes on from there, over poses that were
+/// already measured, to where the next real frame will show it.
+fn grips_ago(render_pose_ns: u64, display_ns: u64, moved_ns: i64, lag_ms: f32) -> [i64; 2] {
+    let lag = (f64::from(lag_ms) * 1e6) as i64;
+    let age = display_ns.wrapping_sub(render_pose_ns) as i64 + lag;
+    [age, age - moved_ns]
 }
 
 fn micros(duration: std::time::Duration) -> i32 {
@@ -803,6 +833,71 @@ mod tests {
     }
 
     #[test]
+    fn hands_arrive_and_start_from_the_pose_they_were_drawn_with() {
+        let source = field(5);
+        let shape = source.shape();
+        let wall = snail_ssw::DepthField::from_parts(shape, vec![0.5; shape.blocks()]).unwrap();
+        let depth = WireDepth::new(&wall, shape);
+        // A left hand 14 ms late that has the first block, and no right one.
+        let mut payload = snail_ssw::encode_with_depth(&source, &depth, Encoding::Raw);
+        payload.push(14);
+        payload.extend(
+            [2.0_f32, 0.0, 0.0, 0.05]
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        payload.extend([0; 4 * 26]);
+        let mask = shape.blocks().div_ceil(8);
+        payload.push(1);
+        payload.resize(payload.len() + 2 * mask - 1, 0);
+
+        let link = SswLink::default();
+        link.begin_session(true);
+        let flags = MotionFieldFlags::HEAD_COMPENSATED
+            .union(MotionFieldFlags::HAS_DEPTH)
+            .union(MotionFieldFlags::HAS_HANDS);
+        let parts: Vec<_> = payload.chunks(MOTION_CHUNK_BYTES).collect();
+        let mut presenter = SswPresenter::default();
+        let t0 = Instant::now();
+        presenter.on_refresh(&link, 4, Some(shown(4)), 1, 1_000_000_000, t0);
+        for (i, part) in parts.iter().enumerate() {
+            let (count, total) = (parts.len() as u8, payload.len() as u16);
+            let chunk = MotionFieldChunk {
+                flags,
+                encoding: MotionFieldEncoding::Raw,
+                ..chunk(5, 4, i as u8, count, total, part)
+            };
+            assert!(link.push_chunk(&chunk, t0));
+        }
+        let got = link.field_for(5).expect("complete");
+        assert_eq!(got.depth.as_deref(), Some(&depth));
+        assert_eq!(got.hands.as_ref().expect("hands").owner()[0], 1);
+
+        // Drawn for 900 ms, first seen at 1022 ms.
+        let first = 1_000_000_000 + 2 * REFRESH_NS;
+        assert!(presenter
+            .on_refresh(&link, 5, Some(shown(5)), 1, first, t0)
+            .is_none());
+        let mut at = |refresh: u64| {
+            let display = first + refresh * REFRESH_NS;
+            let warp = presenter.on_refresh(&link, 5, Some(shown(5)), 1, display, t0);
+            let (_, ago) = warp.expect("synthesized").hands.expect("hands");
+            ago.map(|ago| display as i64 - ago)
+        };
+        let [from, to] = at(1);
+        assert_eq!(from, 900_000_000 - 14_000_000);
+        assert!(
+            (to - from - REFRESH_NS as i64).abs() < 1_000,
+            "{}",
+            to - from
+        );
+        // In a stall they stop with the rest, short of two intervals.
+        let [from, to] = at(20);
+        assert_eq!(from, 900_000_000 - 14_000_000);
+        assert!(to - from < 4 * REFRESH_NS as i64);
+    }
+
+    #[test]
     fn a_missing_chunk_never_publishes_a_field() {
         let link = SswLink::default();
         link.begin_session(true);
@@ -926,6 +1021,7 @@ mod tests {
             reference_space_generation: 1,
             keyframe: false,
             config_changed: false,
+            render_pose_ns: 900_000_000,
         }
     }
 

@@ -2649,6 +2649,8 @@ where
     let mut last_glass_blur_source = false;
     let mut last_ssw_warp: Option<Instant> = None;
     let mut shown_eyes = crate::ssw_warp::ShownEyes::default();
+    // The controllers as the PC gets them, for the hands of the synthesized frames.
+    let mut grip_path = (None, snail_ssw::ControllerPath::default());
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -3138,6 +3140,16 @@ where
                     optical,
                 ) {
                     Ok(snapshot) => {
+                        if grip_path.0 != Some(current_generation) {
+                            grip_path = (Some(current_generation), Default::default());
+                        }
+                        if let Ok(time) = u64::try_from(frame.predicted_display_time.as_nanos()) {
+                            let grips = snapshot.controllers.map(|c| {
+                                let pose = c.filter(|c| c.pose.validity.position.is_valid())?.pose.pose;
+                                Some((pose.position, snail_ssw::Quat(pose.orientation)))
+                            });
+                            grip_path.1.push(time, grips);
+                        }
                         let observed_time = snapshot.observed_time;
                         let pose_time = snapshot.pose_time;
                         tracking_observer.observe(snapshot, &mut report);
@@ -4093,11 +4105,24 @@ where
                     let warped =
                         match ssw_warp.as_ref() {
                             Some(warp) => {
+                                let hands = warp.hands.as_ref().and_then(|hands| {
+                                    let mut projection = decoded.projection?;
+                                    if let Some(optics) = current_optics {
+                                        projection = projection.with_ipd_meters(optics.ipd_meters);
+                                    }
+                                    let display = frame.predicted_display_time.as_nanos();
+                                    let grips = hands.grips_ago_ns.map(|ago| {
+                                        let time = u64::try_from(display - ago).ok();
+                                        [0, 1].map(|hand| grip_path.1.at(hand, time?))
+                                    });
+                                    Some(hand_shift(&hands.field, projection, grips))
+                                });
                                 let head = warp.depth.as_deref().zip(ssw_view).map(
                                     |(depth, (tan, moved))| crate::ssw_warp::HeadShift {
                                         depth,
                                         tan,
                                         moved,
+                                        hands,
                                     },
                                 );
                                 renderer.submit_warped(
@@ -6013,6 +6038,20 @@ fn set_performance_level(
         } else {
             log::warn!("OpenXR performance level {domain:?}={raw:?} refused: {result:?}");
         }
+    }
+}
+
+/// The hands of a frame, with the grips `[it was drawn with, now]`.
+fn hand_shift(
+    field: &snail_ssw::HandField,
+    projection: crate::DecodedStereoProjection,
+    [first, now]: [[Option<snail_ssw::Rigid>; 2]; 2],
+) -> crate::ssw_warp::HandShift<'_> {
+    let (head, ipd_m) = projection.head_and_ipd();
+    crate::ssw_warp::HandShift {
+        field,
+        head: ((head.position, snail_ssw::Quat(head.orientation)), ipd_m),
+        grips: [0, 1].map(|hand| Some([first[hand]?, now[hand]?])),
     }
 }
 

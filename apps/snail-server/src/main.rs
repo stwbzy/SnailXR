@@ -1031,14 +1031,16 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         },
     );
     format!(
-        "SSW mode={} budget={}kbps active={} depth={} est={} fields={} (with_depth={} published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} unpublished={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}, depth {:.2}) me_wall={:.2}ms {headset}",
+        "SSW mode={} budget={}kbps active={} depth={} hands={} est={} fields={} (with_depth={} with_hands={} published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} unpublished={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}, depth {:.2}) me_wall={:.2}ms hands_ms={:.2} (max {:.2}, busy {}) {headset}",
         mailbox.ssw_mode().name(),
         mailbox.ssw_budget_kbps(),
         mailbox.ssw_active(),
         mailbox.ssw_depth_active(),
+        mailbox.ssw_hands_active(),
         stats.estimates,
         stats.fields,
         stats.with_depth,
+        stats.with_hands,
         stats.coarsened,
         stats.over_budget,
         stats.skipped_interval,
@@ -1053,6 +1055,9 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         ms(stats.me_gpu_ns_max),
         ms(stats.depth_gpu_ns_last),
         ms(stats.me_wall_ns_last),
+        ms(stats.hands_ns_last),
+        ms(stats.hands_ns_max),
+        stats.hands_busy,
     )
 }
 
@@ -2177,6 +2182,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 ControlCommand::SswDepth(on) => {
                     mailbox.set_ssw_depth(on);
                     let line = format!("SSW-DEPTH {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
+                ControlCommand::SswHands(on) => {
+                    mailbox.set_ssw_hands(on);
+                    let line = format!("SSW-HANDS {}", if on { "on" } else { "off" });
                     println!("{line}");
                     Ok(line)
                 }

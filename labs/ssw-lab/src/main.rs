@@ -33,7 +33,7 @@ options:
                           proof a block needs before it moves
   --depth                 stereo depth and the real head pose under the field (V2)
   --hands                 --depth, and hands that follow the controllers (V4)
-  --hands-delay MS        time the avatar takes to follow a controller
+  --hands-lag MS          how late the game draws the hands, until they show it
   --hands-gain F  --hands-reach M  --hands-search PX  --hands-cling N   see HandConfig
   --gpu                   the estimator of the server (needs --features gpu)
   --depth-refine N        steps of the depth refinement
@@ -136,7 +136,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                 args.lab.hands.get_or_insert_default();
                 est.settle = est.settle.over_depth();
             }
-            "--hands-delay" => args.lab.hands_delay_ms = parse(&arg, it.next())?,
+            "--hands-lag" => {
+                args.lab.hands.get_or_insert_default().lag_ms = parse(&arg, it.next())?;
+            }
             "--hands-gain" => {
                 args.lab.hands.get_or_insert_default().gain = parse(&arg, it.next())?;
             }

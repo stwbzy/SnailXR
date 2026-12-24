@@ -1023,6 +1023,7 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::SSW_DEPTH_V1)
+            .union(CapabilityFlags::SSW_HANDS_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
@@ -1287,6 +1288,12 @@ impl M7SyntheticServer {
                     version,
                     features,
                     CapabilityFlags::SSW_DEPTH_V1,
+                ));
+            run.mailbox
+                .set_ssw_hands_peer(snail_protocol::capability_negotiated(
+                    version,
+                    features,
+                    CapabilityFlags::SSW_HANDS_V1,
                 ));
             run.mailbox.set_ssw_peer(ssw.negotiated);
         }
@@ -4097,17 +4104,23 @@ fn send_control(
     Ok(())
 }
 
-/// Whether this headset understands `field`: one with depth may have been
-/// estimated for the session before.
+/// Whether this headset understands `field`: one with depth or hands may have
+/// been estimated for the session before.
 fn field_fits_session(
     field: &crate::ssw_send::LiveMotionField,
     version: snail_protocol::ProtocolVersion,
     features: CapabilityFlags,
 ) -> bool {
-    !field
-        .flags
-        .contains(snail_protocol::MotionFieldFlags::HAS_DEPTH)
-        || snail_protocol::capability_negotiated(version, features, CapabilityFlags::SSW_DEPTH_V1)
+    use snail_protocol::MotionFieldFlags;
+    [
+        (MotionFieldFlags::HAS_DEPTH, CapabilityFlags::SSW_DEPTH_V1),
+        (MotionFieldFlags::HAS_HANDS, CapabilityFlags::SSW_HANDS_V1),
+    ]
+    .into_iter()
+    .all(|(flag, needed)| {
+        !field.flags.contains(flag)
+            || snail_protocol::capability_negotiated(version, features, needed)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

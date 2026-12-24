@@ -6,12 +6,16 @@
 //! its measured depth are to be trusted.
 //!
 //! Both sides know where the controller was. The PC starts from there and asks the
-//! picture how the hand moved, all of it as one piece ([`match_hands`]), and learns
-//! on the way how the arm of this avatar follows the controller ([`Arm`]). The
+//! picture how the hand moved, all of it as one piece ([`HandTracker::find`]), and
+//! learns on the way how the arm of this avatar follows the controller. The
 //! headset then moves it like the controller goes on ([`HandField::steer`]), so a
 //! hand that brakes or turns does not overshoot.
+//!
+//! Pixels here are those of the undistorted eye unless they are said to be encoded;
+//! both have the same size, and are the same without foveated encoding.
 
-use crate::depth::DepthField;
+use crate::depth::{DepthField, EyeLens};
+use crate::depth_wire::WireDepth;
 use crate::field::{FieldShape, MotionField};
 use crate::geometry::{EyeIntrinsics, Quat};
 use crate::plane::{Plane, PlaneRef};
@@ -19,7 +23,17 @@ use crate::plane::{Plane, PlaneRef};
 /// Position and orientation in tracking space.
 pub type Rigid = ([f32; 3], Quat);
 
-/// Tunables of [`match_hands`].
+/// Pose `k` of the way from `a` to `b`, not too far from each other.
+pub fn between(a: Rigid, b: Rigid, k: f32) -> Option<Rigid> {
+    let ((pa, Quat(qa)), (pb, Quat(qb))) = (a, b);
+    let dot: f32 = qa.iter().zip(&qb).map(|(a, b)| a * b).sum();
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+    let turn = Quat(std::array::from_fn(|i| qa[i] + k * (sign * qb[i] - qa[i])));
+    let at = std::array::from_fn(|i| pa[i] + k * (pb[i] - pa[i]));
+    Some((at, turn.normalized()?))
+}
+
+/// Tunables of [`HandTracker`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandConfig {
     /// Farther than this from the grip nothing is the hand, metres.
@@ -34,6 +48,9 @@ pub struct HandConfig {
     pub cling: f32,
     /// Rounds in which the blocks listen to their neighbors.
     pub rounds: usize,
+    /// How far behind the controller the game draws the hand, milliseconds, until
+    /// the hands show it. VRChat: one frame.
+    pub lag_ms: f32,
 }
 
 impl Default for HandConfig {
@@ -45,39 +62,83 @@ impl Default for HandConfig {
             gain: 0.15,
             cling: 20.0,
             rounds: 12,
+            lag_ms: 14.0,
         }
     }
 }
 
+/// Times a picture is halved: the smaller, the farther a hand can be recognized from.
+const LEVELS: usize = 4;
+
+/// Both eyes of a frame at half the size, a quarter…
+#[derive(Clone, Debug)]
+pub struct HandPicture {
+    /// Input size of an eye.
+    size: [usize; 2],
+    levels: Vec<[Plane; 2]>,
+}
+
+impl HandPicture {
+    /// From the input planes of both eyes.
+    pub fn new(eyes: [PlaneRef<'_>; 2]) -> Self {
+        let size = [eyes[0].width(), eyes[0].height()];
+        Self::from_halves(size, eyes.map(Plane::downsample))
+    }
+
+    /// From planes already halved; `size` is what they were.
+    pub fn from_halves(size: [usize; 2], halves: [Plane; 2]) -> Self {
+        let mut levels = vec![halves];
+        while levels.len() < LEVELS {
+            let [left, right] = &levels[levels.len() - 1];
+            levels.push([left, right].map(|eye| Plane::downsample(eye.view())));
+        }
+        Self { size, levels }
+    }
+}
+
 /// Two frames in a row of the game, both eyes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct HandFrames<'a> {
-    /// Eyes of the frame before.
-    pub previous: [PlaneRef<'a>; 2],
-    /// Eyes of the frame described by the field.
-    pub current: [PlaneRef<'a>; 2],
+    /// The frame before.
+    pub previous: &'a HandPicture,
+    /// The frame described by the field.
+    pub current: &'a HandPicture,
     /// Projection of each eye (any resolution; it is rescaled).
     pub intrinsics: [EyeIntrinsics; 2],
     /// Head poses of both frames, `[previous, current]`.
     pub heads: [Rigid; 2],
     /// Distance between the eyes.
     pub ipd_m: f32,
+    /// How the pictures are distorted (foveated encoding), if they are.
+    pub lens: Option<EyeLens<'a>>,
 }
 
-/// Which blocks go with a controller.
+/// How a hand goes on, for [`HandField::steer`]. In encoded sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HandMove {
+    /// Inverse depth of the hand seen from the head.
+    pub inverse: f32,
+    /// What it turns around, from the grip, in the axes of the tracking space, and
+    /// how much farther than the controller it goes (0 = the same).
+    pub arm: [f32; 4],
+    /// Motion per interval at the grip that the controller does not explain.
+    pub shift: [f32; 2],
+    /// The same per pixel away from it: turn, growth, and the two ways a hand that
+    /// tilts gets narrower.
+    pub bend: [f32; 4],
+    /// Where each eye sees the grip.
+    pub grips: [[f32; 2]; 2],
+}
+
+/// Which blocks go with a controller, and how.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandField {
-    shape: FieldShape,
+    pub(crate) shape: FieldShape,
     /// 0 = none, otherwise the hand plus one.
-    owner: Vec<u8>,
-    /// Motion per interval the controller does not explain, encoded pixels.
-    rest: Vec<[f32; 2]>,
-    /// Inverse depth of each hand seen from the head.
-    inverse: [f32; 2],
-    /// How each hand followed its controller in this field.
-    arms: [Arm; 2],
-    /// The same, with what this field taught.
-    learned: [Arm; 2],
+    pub(crate) owner: Vec<u8>,
+    pub(crate) moves: [Option<HandMove>; 2],
+    /// Milliseconds the hands are behind the controllers.
+    pub(crate) lag_ms: f32,
 }
 
 /// How the hand of the avatar follows the controller. An avatar has other arms
@@ -87,25 +148,23 @@ pub struct HandField {
 /// It is learned from how the hands moved in the picture, field after field, as
 /// least squares that forget.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Arm {
-    /// What the hand turns around, from the grip, in the axes of the tracking
-    /// space, and how much farther than the controller it goes (0 = the same).
+struct Arm {
+    /// As [`HandMove::arm`].
     is: [f32; 4],
     normal: [[f32; 4]; 4],
     right: [f32; 4],
 }
 
-impl Arm {
-    /// Where the point `p` goes when the controller goes from pose `a` to `b`.
-    fn carry(&self, a: Rigid, b: Rigid, p: [f32; 3]) -> [f32; 3] {
-        let [x, y, z, more] = self.is;
-        let pivot = [x, y, z];
-        let held = std::array::from_fn(|i| p[i] - a.0[i] - pivot[i]);
-        let turned = b.1.rotate(a.1.conjugate().rotate(held));
-        std::array::from_fn(|i| b.0[i] + more * (b.0[i] - a.0[i]) + pivot[i] + turned[i])
-    }
+/// Where the point `p` goes when the controller goes from pose `a` to `b`.
+fn carry([x, y, z, more]: [f32; 4], a: Rigid, b: Rigid, p: [f32; 3]) -> [f32; 3] {
+    let pivot = [x, y, z];
+    let held = std::array::from_fn(|i| p[i] - a.0[i] - pivot[i]);
+    let turned = b.1.rotate(a.1.conjugate().rotate(held));
+    std::array::from_fn(|i| b.0[i] + more * (b.0[i] - a.0[i]) + pivot[i] + turned[i])
+}
 
-    /// The point `p` went `off` farther than [`Self::carry`] says along `axis`.
+impl Arm {
+    /// A point went `off` farther than [`carry`] says along `axis`.
     fn learn(&mut self, a: Rigid, b: Rigid, axis: [f32; 3], off: f32) {
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         // What each unknown moves along the axis.
@@ -154,10 +213,6 @@ impl Arm {
     }
 }
 
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
-}
-
 /// An eye in tracking space.
 #[derive(Clone, Copy)]
 struct Eye {
@@ -177,13 +232,9 @@ impl Eye {
         }
     }
 
-    /// What a pixel shows, one metre deep, from the eye.
-    fn ray(&self, at: [f32; 2]) -> [f32; 3] {
-        self.turn.rotate(self.k.ray(at[0], at[1]))
-    }
-
-    /// Point at `inverse` depth along a [`Self::ray`].
-    fn along(&self, ray: [f32; 3], inverse: f32) -> [f32; 3] {
+    /// Point that the pixel `at` shows, `inverse` deep.
+    fn point(&self, at: [f32; 2], inverse: f32) -> [f32; 3] {
+        let ray = self.turn.rotate(self.k.ray(at[0], at[1]));
         std::array::from_fn(|i| self.at[i] + ray[i] / inverse)
     }
 
@@ -193,16 +244,106 @@ impl Eye {
     }
 }
 
-/// A pixel of the current frame and its [`Eye::ray`].
-type Seen = ([f32; 2], [f32; 3]);
+/// Where another eye sees, after a rigid motion, what a pixel of this one shows:
+/// everything between two pictures in one product.
+#[derive(Clone, Copy)]
+struct Track {
+    /// Homogeneous pixel from `(x, y, 1, inverse depth)`.
+    rows: [[f32; 4]; 3],
+}
+
+impl Track {
+    fn new(from: &Eye, to: &Eye, moved: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+        let view = |p: [f32; 3]| {
+            let p = moved(p);
+            to.turn
+                .conjugate()
+                .rotate(std::array::from_fn(|i| p[i] - to.at[i]))
+        };
+        let origin = view(from.at);
+        // Motions are affine: how a direction turns is the same from any point.
+        let toward = |x: f32, y: f32| {
+            let ray = from.turn.rotate(from.k.ray(x, y));
+            let end = view(std::array::from_fn(|i| from.at[i] + ray[i]));
+            std::array::from_fn::<f32, 3, _>(|i| end[i] - origin[i])
+        };
+        let (w, h) = (from.k.width as f32, from.k.height as f32);
+        let (corner, right, below) = (toward(0.0, 0.0), toward(w, 0.0), toward(0.0, h));
+        let columns = [
+            std::array::from_fn(|i| (right[i] - corner[i]) / w),
+            std::array::from_fn(|i| (below[i] - corner[i]) / h),
+            corner,
+            origin,
+        ];
+        let k = &to.k;
+        let per_x = k.width as f32 / (k.tan_right - k.tan_left);
+        let per_y = k.height as f32 / (k.tan_up - k.tan_down);
+        let pixel = |v: [f32; 3]| {
+            [
+                (v[0] + k.tan_left * v[2]) * per_x,
+                -(v[1] + k.tan_up * v[2]) * per_y,
+                -v[2],
+            ]
+        };
+        let columns = columns.map(pixel);
+        Self {
+            rows: std::array::from_fn(|r| std::array::from_fn(|c| columns[c][r])),
+        }
+    }
+
+    /// Where the pixel `at`, `inverse` deep, was; `None` behind.
+    #[inline]
+    fn at(&self, at: [f32; 2], inverse: f32) -> Option<[f32; 2]> {
+        let [x, y, z] = self
+            .rows
+            .map(|r| r[0] * at[0] + r[1] * at[1] + r[2] + r[3] * inverse);
+        (z > 1e-6 * inverse).then(|| [x / z, y / z])
+    }
+}
+
+/// The lens of both eyes as tables, one entry per input pixel: it is asked
+/// thousands of times per field.
+struct LensTables {
+    to_linear: [[Vec<f32>; 2]; 2],
+    to_encoded: [[Vec<f32>; 2]; 2],
+}
+
+impl LensTables {
+    fn new(lens: &EyeLens<'_>, size: [usize; 2]) -> Self {
+        let table = |warp: &dyn Fn(usize, [f32; 2]) -> [f32; 2]| {
+            [0, 1].map(|eye| {
+                [0, 1].map(|axis| {
+                    let length = size[axis] as f32;
+                    (0..=size[axis])
+                        .map(|i| warp(eye, [i as f32 / length; 2])[axis] * length)
+                        .collect()
+                })
+            })
+        };
+        Self {
+            to_linear: table(lens.to_linear),
+            to_encoded: table(lens.to_encoded),
+        }
+    }
+
+    fn look([along_x, along_y]: &[Vec<f32>; 2], [x, y]: [f32; 2]) -> [f32; 2] {
+        let axis = |table: &[f32], v: f32| {
+            let v = v.clamp(0.0, (table.len() - 1) as f32);
+            let i = (v as usize).min(table.len() - 2);
+            table[i] + (table[i + 1] - table[i]) * (v - i as f32)
+        };
+        [axis(along_x, x), axis(along_y, y)]
+    }
+}
 
 /// A block that may be the hand.
 struct Candidate {
     index: usize,
     eye: usize,
-    /// Its center.
+    /// Its center, as encoded.
     at: [f32; 2],
-    window: Vec<Seen>,
+    /// What it shows.
+    now: [f32; PATCH * PATCH],
     /// Mismatch if nothing had moved it.
     still: f32,
     /// Measured inverse depth.
@@ -212,12 +353,10 @@ struct Candidate {
 }
 
 /// What the picture says that the controller does not, for a whole hand: the game
-/// draws it a little later or earlier, or smooths it. In input pixels.
+/// draws it a little later or earlier, or smooths it. In pixels, as in [`HandMove`].
 #[derive(Clone, Copy, Default)]
 struct Slip {
     shift: [f32; 2],
-    /// Around the grip, per pixel: turn, growth, and the two ways a hand that
-    /// tilts gets narrower.
     bend: [f32; 4],
 }
 
@@ -226,6 +365,7 @@ impl Slip {
     const WAYS: usize = 12;
 
     /// What it adds at `from` the grip, forwards in time.
+    #[inline]
     fn at(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         let [turn, grow, flat, lean] = self.bend;
         [
@@ -255,93 +395,127 @@ const CORNER: [f32; 2] = [-0.25, 0.25];
 /// From the grip to the fingertips, more or less.
 const HAND_PX: f32 = 100.0;
 
-/// Both frames at half the size, a quarter…: the smaller, the farther a hand can
-/// be recognized from.
-struct Smaller {
-    /// Input pixels in one of these.
-    scale: f32,
-    current: [Plane; 2],
-    previous: [Plane; 2],
+/// Bilinear sample at `[x, y]`, where pixel 0 is at 0. Clamped to the edge.
+#[inline]
+fn sample(plane: &Plane, [x, y]: [f32; 2]) -> f32 {
+    let (data, width) = (plane.data(), plane.width());
+    let last = [width - 1, plane.height() - 1].map(|n| n as f32);
+    // In this order, a NaN becomes 0.
+    let (x, y) = (x.max(0.0).min(last[0]), y.max(0.0).min(last[1]));
+    let (x0, y0) = (x as usize, y as usize);
+    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+    let at = y0 * width + x0;
+    let right = usize::from(x < last[0]);
+    let below = if y < last[1] { width } else { 0 };
+    let see = |i: usize| f32::from(data[i]);
+    let top = see(at) + (see(at + right) - see(at)) * tx;
+    let bottom = see(at + below) + (see(at + below + right) - see(at + below)) * tx;
+    top + (bottom - top) * ty
 }
 
-impl Smaller {
-    fn all(frames: &HandFrames<'_>) -> Vec<Self> {
-        let half = |eyes: [PlaneRef<'_>; 2]| eyes.map(Plane::downsample);
-        let mut levels: Vec<Self> = Vec::new();
-        for level in 1..=4 {
-            let (current, previous) = match levels.last() {
-                Some(l) => (
-                    half([l.current[0].view(), l.current[1].view()]),
-                    half([l.previous[0].view(), l.previous[1].view()]),
-                ),
-                None => (half(frames.current), half(frames.previous)),
-            };
-            levels.push(Self {
-                scale: (1 << level) as f32,
-                current,
-                previous,
-            });
-        }
-        levels
-    }
+/// Samples per side of what is compared of a block: it and half of its neighbors.
+const PATCH: usize = 4;
 
-    fn see(&self, plane: &Plane, at: [f32; 2]) -> f32 {
-        plane.view().sample(at[0] / self.scale, at[1] / self.scale)
-    }
-
-    /// Mean difference between what some pixels show now and what the frame before
-    /// showed where `source` says what they see was. Infinite out of view.
-    fn mismatch(
-        &self,
-        eye: usize,
-        window: &[Seen],
-        source: impl Fn([f32; 3]) -> Option<[f32; 2]>,
-    ) -> f32 {
-        let (w, h) = (self.previous[eye].width(), self.previous[eye].height());
-        let inside = |at: &[f32; 2]| {
-            let [x, y] = at.map(|c| c / self.scale);
-            x >= 0.0 && y >= 0.0 && x <= w as f32 && y <= h as f32
-        };
-        let mut sum = 0.0;
-        for &(at, ray) in window {
-            let Some(from) = source(ray).filter(inside) else {
-                return f32::INFINITY;
-            };
-            sum += (self.see(&self.current[eye], at) - self.see(&self.previous[eye], from)).abs();
-        }
-        if window.is_empty() {
-            f32::INFINITY
-        } else {
-            sum / window.len() as f32
-        }
-    }
-
-    /// What `spots` gain if they slip like that, of what changed there.
-    /// Looks at one of every `skip`.
-    fn gain(&self, spots: &[Spot], skip: usize, slip: Slip) -> f32 {
-        let (mut gain, mut change) = (0.0, 1.0);
-        for s in spots.iter().step_by(skip) {
-            let adds = slip.at(s.from_grip);
-            let from = [s.carried[0] - adds[0], s.carried[1] - adds[1]];
-            let now = self.see(&self.current[s.eye], s.at);
-            let still = (now - self.see(&self.previous[s.eye], s.still)).abs();
-            gain += (still - (now - self.see(&self.previous[s.eye], from)).abs()).max(0.0);
-            change += still;
-        }
-        // In doubt, the controller is right.
-        gain / change - 0.0015 * slip.size()
-    }
+/// Samples of a [`Plane`] in rows from `corner`, `right` apart, and `down` between rows.
+fn patch(plane: &Plane, corner: [f32; 2], right: [f32; 2], down: [f32; 2]) -> [f32; PATCH * PATCH] {
+    std::array::from_fn(|i| {
+        let (x, y) = ((i % PATCH) as f32, (i / PATCH) as f32);
+        sample(
+            plane,
+            std::array::from_fn(|c| corner[c] + x * right[c] + y * down[c]),
+        )
+    })
 }
 
 /// A place of the picture that changed, and where it comes from.
 struct Spot {
     eye: usize,
+    /// As encoded.
     at: [f32; 2],
     from_grip: [f32; 2],
-    /// In the frame before, if nothing moved it.
+    /// In the frame before and as encoded, if nothing moved it.
     still: [f32; 2],
     /// In the frame before, if the controller did.
     carried: [f32; 2],
+}
+
+/// A [`Spot`] in the pixels of one level.
+struct Probe {
+    from_grip: [f32; 2],
+    carried: [f32; 2],
+    now: f32,
+    /// Difference if nothing moved it.
+    still: f32,
+}
+
+/// Places of one level where slips are tried.
+struct Trial<'a> {
+    planes: &'a [Plane; 2],
+    lens: Option<&'a LensTables>,
+    /// Input pixels in one of these.
+    scale: f32,
+    eyes: [Vec<Probe>; 2],
+    /// All that changed.
+    change: f32,
+}
+
+impl<'a> Trial<'a> {
+    fn new(scene: &'a Scene<'_>, level: usize, spots: &[Spot], skip: usize) -> Self {
+        let scale = (2 << level) as f32;
+        let [now, before] = [&scene.current.levels[level], &scene.previous.levels[level]];
+        let pixel = |at: [f32; 2]| at.map(|c| c / scale - 0.5);
+        let mut eyes = [Vec::new(), Vec::new()];
+        let mut change = 1.0;
+        for s in spots.iter().step_by(skip) {
+            let now = sample(&now[s.eye], pixel(s.at));
+            let still = (now - sample(&before[s.eye], pixel(s.still))).abs();
+            change += still;
+            // Nothing to gain where nothing changed.
+            if still > 0.0 {
+                eyes[s.eye].push(Probe {
+                    from_grip: s.from_grip,
+                    carried: s.carried,
+                    now,
+                    still,
+                });
+            }
+        }
+        Self {
+            planes: before,
+            lens: scene.lens.as_ref(),
+            scale,
+            eyes,
+            change,
+        }
+    }
+
+    /// Part of what changed that they explain if they slip like that.
+    fn gain(&self, slip: Slip) -> f32 {
+        let gain = match self.lens {
+            None => self.explained(slip, |_, at| at),
+            Some(lens) => {
+                self.explained(slip, |eye, at| LensTables::look(&lens.to_encoded[eye], at))
+            }
+        };
+        // In doubt, the controller is right.
+        gain / self.change - 0.0015 * slip.size()
+    }
+
+    #[inline]
+    fn explained(&self, slip: Slip, encoded: impl Fn(usize, [f32; 2]) -> [f32; 2]) -> f32 {
+        let per_px = 1.0 / self.scale;
+        let mut gain = 0.0;
+        for (eye, probes) in self.eyes.iter().enumerate() {
+            let plane = &self.planes[eye];
+            for p in probes {
+                let adds = slip.at(p.from_grip);
+                let from = encoded(eye, [p.carried[0] - adds[0], p.carried[1] - adds[1]]);
+                let was = sample(plane, from.map(|c| c * per_px - 0.5));
+                gain += (p.still - (p.now - was).abs()).max(0.0);
+            }
+        }
+        gain
+    }
 }
 
 /// Places looked at for every slip tried: from afar and up close.
@@ -349,11 +523,9 @@ const COARSE: usize = 150;
 const FINE: usize = 400;
 
 /// The slip that explains most of what changed, and how much.
-fn best_slip(levels: &[Smaller], spots: &[Spot], config: &HandConfig) -> (Slip, f32) {
-    let Some(coarse) = levels.last() else {
-        return (Slip::default(), 0.0);
-    };
+fn best_slip(scene: &Scene<'_>, spots: &[Spot], config: &HandConfig) -> (Slip, f32) {
     let few = |n: usize| (spots.len() / n) | 1;
+    let trial = Trial::new(scene, LEVELS - 1, spots, few(COARSE));
     let mut tries: Vec<(Slip, f32)> = (0..9 * 9 * 7)
         .map(|i| {
             let part = |i: usize, n: usize| (i as f32 / n as f32 - 1.0) * config.search;
@@ -361,21 +533,22 @@ fn best_slip(levels: &[Smaller], spots: &[Spot], config: &HandConfig) -> (Slip, 
                 shift: [part(i % 9, 4), part(i / 9 % 9, 4)],
                 bend: [part(i / 81, 3) / HAND_PX, 0.0, 0.0, 0.0],
             };
-            (slip, coarse.gain(spots, few(COARSE), slip))
+            (slip, trial.gain(slip))
         })
         .collect();
     let mut step = config.search / 8.0;
-    for (i, level) in levels.iter().rev().enumerate() {
+    for (i, level) in (0..LEVELS).rev().enumerate() {
         // The next finger may look better from afar.
         tries.sort_by(|a, b| b.1.total_cmp(&a.1));
         tries.truncate(6 >> i.min(2));
+        let trial = Trial::new(scene, level, spots, few(FINE));
         for (slip, gain) in &mut tries {
-            *gain = level.gain(spots, few(FINE), *slip);
+            *gain = trial.gain(*slip);
             for _ in 0..8 {
                 let before = *gain;
                 for way in 0..Slip::WAYS {
                     let next = slip.step(way, step);
-                    let g = level.gain(spots, few(FINE), next);
+                    let g = trial.gain(next);
                     if g > *gain {
                         (*slip, *gain) = (next, g);
                     }
@@ -393,236 +566,525 @@ fn best_slip(levels: &[Smaller], spots: &[Spot], config: &HandConfig) -> (Slip, 
         .unwrap_or_default()
 }
 
-/// Decides which blocks of the current frame were carried by a controller between two
-/// frames. `hands` are their poses `[previous, current]` when the game drew each
-/// frame, and `learned` is [`HandField::learned`] of the field before.
-///
-/// The depth measured on a hand is not to be trusted: bare skin has nothing to
-/// match, and the gaps between fingers take the depth of the fingers. The
-/// controller knows better.
-///
-/// A hand is one piece: how it hangs and how far it was from where the controller
-/// says are the same for all of it, the ones that explain most of the
-/// picture. Deciding block by block would twist the fingers.
-pub fn match_hands(
-    frames: &HandFrames<'_>,
-    depth: &DepthField,
-    hands: &[Option<[Rigid; 2]>; 2],
-    learned: [Arm; 2],
-    config: &HandConfig,
-) -> HandField {
-    let shape = depth.shape();
-    let per_eye = shape.blocks_per_eye();
-    let gw = usize::from(shape.grid_w());
-    let mut out = HandField {
-        shape,
-        owner: vec![0; shape.blocks()],
-        rest: vec![[0.0; 2]; shape.blocks()],
-        inverse: [0.0; 2],
-        arms: learned,
-        learned,
-    };
-    // The grid covers the eye in encoded pixels, one or two per input one.
-    let (width, height) = (frames.current[0].width(), frames.current[0].height());
-    let per_input = (gw * usize::from(shape.block_px()) / width).max(1) as f32;
-    let block = f32::from(shape.block_px()) / per_input;
-    let [then, now] = [0, 1].map(|frame: usize| {
-        [0, 1].map(|eye| {
-            let k = frames.intrinsics[eye].scaled_to(width, height);
-            Eye::new(k, frames.heads[frame], frames.ipd_m, eye)
-        })
-    });
+/// What [`HandTracker::find`] looks at.
+struct Scene<'a> {
+    current: &'a HandPicture,
+    previous: &'a HandPicture,
+    lens: Option<LensTables>,
+    then: [Eye; 2],
+    now: [Eye; 2],
+    /// If nothing moved.
+    still: [Track; 2],
+    /// Input pixels per block.
+    block: f32,
+    shape: FieldShape,
+}
 
-    // Depth of a grip, seen from the head.
-    let grips = [0, 1].map(|hand: usize| {
-        let (position, _) = hands[hand]?[1];
-        let (head, turn) = frames.heads[1];
-        let from_head = std::array::from_fn(|i| position[i] - head[i]);
-        Some(-turn.conjugate().rotate(from_head)[2]).filter(|&deep| deep > 0.08)
-    });
+/// A controller between the two frames.
+struct Grip {
+    /// In the frame before and in this one.
+    poses: [Rigid; 2],
+    /// Inverse depth now, seen from the head.
+    inverse: f32,
+    /// Where each eye sees it now.
+    at: [[f32; 2]; 2],
+    /// Pixels around it that the hand may cover.
+    reach_px: f32,
+}
 
-    let levels = Smaller::all(frames);
-    let half = &levels[0];
-    let mut candidates: [Vec<Candidate>; 2] = [Vec::new(), Vec::new()];
-    for index in 0..shape.blocks() {
-        let (eye, i) = (index / per_eye, index % per_eye);
-        let (bx, by) = (i % gw, i / gw);
-        let at = [bx, by].map(|b| (b as f32 + 0.5) * block);
-        let ray = now[eye].ray(at);
-        let nearest = (0..2)
-            .filter_map(|h| {
-                let point = now[eye].along(ray, 1.0 / grips[h]?);
-                Some((h, distance(point, hands[h]?[1].0)))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((hand, _)) = nearest.filter(|&(_, away)| away <= config.reach_m) else {
-            continue;
-        };
-        // 4×4 samples over the block and half of its neighbors.
-        let window: Vec<Seen> = (0..16)
-            .map(|s| {
-                let d = [s % 4, s / 4].map(|c| ((c as f32 + 0.5) / 2.0 - 1.0) * block);
-                [at[0] + d[0], at[1] + d[1]]
-            })
-            .filter(|p| p[0] > 0.0 && p[1] > 0.0 && p[0] < width as f32 && p[1] < height as f32)
-            .map(|p| (p, now[eye].ray(p)))
-            .collect();
-        let deep = depth.inverse()[index].max(0.01);
-        let still = half.mismatch(eye, &window, |ray| then[eye].see(now[eye].along(ray, deep)));
-        let bright = |(p, _): &Seen| half.see(&half.current[eye], *p);
-        let tone = window.iter().map(bright).sum::<f32>() / window.len().max(1) as f32;
-        if still.is_finite() {
-            candidates[hand].push(Candidate {
-                index,
-                eye,
-                at,
-                window,
-                still,
-                deep,
-                tone,
-            });
+/// What was found of one hand.
+struct Found {
+    slip: Slip,
+    /// Where each eye saw in the frame before what is at the grip.
+    was: [Option<[f32; 2]>; 2],
+    arm: Arm,
+    blocks: Vec<usize>,
+}
+
+impl Scene<'_> {
+    /// Undistorted pixel of an encoded one.
+    fn linear(&self, eye: usize, at: [f32; 2]) -> [f32; 2] {
+        match &self.lens {
+            Some(lens) => LensTables::look(&lens.to_linear[eye], at),
+            None => at,
         }
     }
 
-    for (hand, blocks) in candidates.iter().enumerate() {
-        let (Some([before, drawn]), Some(grip)) = (hands[hand], grips[hand]) else {
-            continue;
+    fn encoded(&self, eye: usize, at: [f32; 2]) -> [f32; 2] {
+        match &self.lens {
+            Some(lens) => LensTables::look(&lens.to_encoded[eye], at),
+            None => at,
+        }
+    }
+
+    /// What is around the encoded pixel `at` of the current frame.
+    fn shown(&self, eye: usize, at: [f32; 2]) -> [f32; PATCH * PATCH] {
+        let step = self.block / 2.0;
+        let corner = at.map(|c| (c - 1.5 * step) / 2.0 - 0.5);
+        let plane = &self.current.levels[0][eye];
+        patch(plane, corner, [step / 2.0, 0.0], [0.0, step / 2.0])
+    }
+
+    /// Mean difference between what is `now` around the encoded pixel `at` and what
+    /// the frame before showed where `source` says it was (undistorted, both).
+    /// Infinite out of view.
+    fn mismatch(
+        &self,
+        eye: usize,
+        at: [f32; 2],
+        now: &[f32; PATCH * PATCH],
+        source: impl Fn([f32; 2]) -> Option<[f32; 2]>,
+    ) -> f32 {
+        let [w, h] = self.previous.size.map(|n| n as f32);
+        let from = |x: f32, y: f32| {
+            let from = source(self.linear(eye, [at[0] + x, at[1] + y]))?;
+            Some(self.encoded(eye, from))
         };
-        let grip_at = [0, 1].map(|eye: usize| now[eye].see(drawn.0));
-        let from_grip = |eye: usize, at: [f32; 2]| {
-            let grip = grip_at[eye].unwrap_or(at);
-            [at[0] - grip[0], at[1] - grip[1]]
+        // Over a block it is as good as straight.
+        let step = self.block / 2.0;
+        let (Some(center), Some(right), Some(down)) =
+            (from(0.0, 0.0), from(step, 0.0), from(0.0, step))
+        else {
+            return f32::INFINITY;
         };
-        let cost = |b: &Candidate, slip: Slip| {
-            let adds = slip.at(from_grip(b.eye, b.at));
-            half.mismatch(b.eye, &b.window, |ray| {
-                let point = now[b.eye].along(ray, 1.0 / grip);
-                let at = then[b.eye].see(learned[hand].carry(drawn, before, point))?;
-                Some([at[0] - adds[0], at[1] - adds[1]])
+        if !(0.0..=w).contains(&center[0]) || !(0.0..=h).contains(&center[1]) {
+            return f32::INFINITY;
+        }
+        let [right, down] =
+            [right, down].map(|to| [0, 1].map(|c: usize| (to[c] - center[c]) / 2.0));
+        let corner = [0, 1].map(|c: usize| center[c] / 2.0 - 0.5 - 1.5 * (right[c] + down[c]));
+        let was = patch(&self.previous.levels[0][eye], corner, right, down);
+        let apart: f32 = now.iter().zip(&was).map(|(a, b)| (a - b).abs()).sum();
+        apart / now.len() as f32
+    }
+
+    fn grip(&self, heads: &[Rigid; 2], poses: [Rigid; 2], reach_m: f32) -> Option<Grip> {
+        let (head, turn) = heads[1];
+        let from_head = std::array::from_fn(|i| poses[1].0[i] - head[i]);
+        let deep = -turn.conjugate().rotate(from_head)[2];
+        if deep <= 0.08 {
+            return None;
+        }
+        let k = self.now[0].k;
+        Some(Grip {
+            poses,
+            inverse: 1.0 / deep,
+            at: [self.now[0].see(poses[1].0)?, self.now[1].see(poses[1].0)?],
+            reach_px: reach_m / deep * k.width as f32 / (k.tan_right - k.tan_left),
+        })
+    }
+
+    /// Blocks of an eye near each grip, each with the nearest one.
+    fn candidates(
+        &self,
+        eye: usize,
+        grips: &[Option<Grip>; 2],
+        depth: &DepthField,
+    ) -> [Vec<Candidate>; 2] {
+        let shape = self.shape;
+        let gw = usize::from(shape.grid_w());
+        let mut out = [Vec::new(), Vec::new()];
+        if grips.iter().all(Option::is_none) {
+            return out;
+        }
+        // Pixels may not be square.
+        let k = self.now[0].k;
+        let squash = (k.width as f32 / (k.tan_right - k.tan_left))
+            / (k.height as f32 / (k.tan_up - k.tan_down));
+        for i in 0..shape.blocks_per_eye() {
+            let index = eye * shape.blocks_per_eye() + i;
+            let at = [i % gw, i / gw].map(|b| (b as f32 + 0.5) * self.block);
+            let seen = self.linear(eye, at);
+            let nearest = (0..2)
+                .filter_map(|h| {
+                    let grip = grips[h].as_ref()?;
+                    let [x, y] = grip.at[eye];
+                    let away = (seen[0] - x).hypot((seen[1] - y) * squash);
+                    // In metres, as far as the comparison goes.
+                    (away <= grip.reach_px).then_some((h, away / grip.reach_px))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((hand, _)) = nearest else {
+                continue;
+            };
+            let now = self.shown(eye, at);
+            let deep = depth.inverse()[index].max(0.01);
+            let still = self.mismatch(eye, at, &now, |p| self.still[eye].at(p, deep));
+            if still.is_finite() {
+                out[hand].push(Candidate {
+                    index,
+                    eye,
+                    at,
+                    now,
+                    still,
+                    deep,
+                    tone: now.iter().sum::<f32>() / now.len() as f32,
+                });
+            }
+        }
+        out
+    }
+
+    /// The hand that `grip` holds among the `blocks` around it, if there is one.
+    fn hand(
+        &self,
+        grip: &Grip,
+        blocks: &[Candidate],
+        mut arm: Arm,
+        config: &HandConfig,
+    ) -> Option<Found> {
+        let [before, drawn] = grip.poses;
+        let carried = [0, 1].map(|eye: usize| {
+            Track::new(&self.now[eye], &self.then[eye], |p| {
+                carry(arm.is, drawn, before, p)
             })
+        });
+        let from_grip = |eye: usize, at: [f32; 2]| {
+            let [x, y] = grip.at[eye];
+            [at[0] - x, at[1] - y]
         };
         // Two by two in every block that changed.
         let mut spots = Vec::new();
-        for b in blocks {
-            if b.still.is_nan() || b.still <= config.grain {
-                continue;
-            }
+        for b in blocks.iter().filter(|b| b.still > config.grain) {
             for c in 0..4 {
                 let at = [
-                    b.at[0] + CORNER[c % 2] * block,
-                    b.at[1] + CORNER[c / 2] * block,
+                    b.at[0] + CORNER[c % 2] * self.block,
+                    b.at[1] + CORNER[c / 2] * self.block,
                 ];
-                let ray = now[b.eye].ray(at);
-                let point = now[b.eye].along(ray, 1.0 / grip);
-                let old = then[b.eye];
-                let still = old.see(now[b.eye].along(ray, b.deep));
-                let carried = old.see(learned[hand].carry(drawn, before, point));
+                let seen = self.linear(b.eye, at);
+                let still = self.still[b.eye].at(seen, b.deep);
+                let carried = carried[b.eye].at(seen, grip.inverse);
                 if let (Some(still), Some(carried)) = (still, carried) {
                     spots.push(Spot {
                         eye: b.eye,
                         at,
-                        from_grip: from_grip(b.eye, at),
-                        still,
+                        from_grip: from_grip(b.eye, seen),
+                        still: self.encoded(b.eye, still),
                         carried,
                     });
                 }
             }
         }
         if spots.len() < 32 {
-            continue;
+            return None;
         }
-        let (slip, gain) = best_slip(&levels, &spots, config);
+        let (slip, gain) = best_slip(self, &spots, config);
         if gain < config.gain {
-            continue;
+            return None;
         }
-        out.inverse[hand] = 1.0 / grip;
-        // What the arm should have said, at the corners of the hand.
-        let arm = &mut out.learned[hand];
+        // For or against the hand, by what each block shows.
+        let votes: Vec<(usize, f32, f32)> = blocks
+            .iter()
+            .map(|b| {
+                let adds = slip.at(from_grip(b.eye, self.linear(b.eye, b.at)));
+                let cost = self.mismatch(b.eye, b.at, &b.now, |p| {
+                    let from = carried[b.eye].at(p, grip.inverse)?;
+                    Some([from[0] - adds[0], from[1] - adds[1]])
+                });
+                let vote = if cost.is_finite() {
+                    (b.still - cost).clamp(-TELLING, TELLING)
+                } else {
+                    0.0
+                };
+                (b.index, vote, b.tone)
+            })
+            .collect();
+        let blocks = agree(&votes, self.shape, config);
+        let was = [0, 1].map(|eye: usize| {
+            let [x, y] = carried[eye].at(grip.at[eye], grip.inverse)?;
+            Some([x - slip.shift[0], y - slip.shift[1]])
+        });
+        self.teach(&mut arm, grip, slip);
+        Some(Found {
+            slip,
+            was,
+            arm,
+            blocks,
+        })
+    }
+
+    /// What the arm should have said, at the corners of the hand.
+    fn teach(&self, arm: &mut Arm, grip: &Grip, slip: Slip) {
+        let ([before, drawn], said_by) = (grip.poses, arm.is);
         for corner in 0..8 {
             let eye = corner / 4;
-            let Some(center) = grip_at[eye] else {
-                continue;
-            };
             let from = [0, 1].map(|c| if corner >> c & 1 == 0 { -0.5 } else { 0.5 } * HAND_PX);
-            let point = now[eye].along(
-                now[eye].ray([center[0] + from[0], center[1] + from[1]]),
-                1.0 / grip,
-            );
-            let Some(said) = then[eye].see(learned[hand].carry(drawn, before, point)) else {
+            let [x, y] = grip.at[eye];
+            let point = self.now[eye].point([x + from[0], y + from[1]], grip.inverse);
+            let then = &self.then[eye];
+            let Some(said) = then.see(carry(said_by, drawn, before, point)) else {
                 continue;
             };
-            let off = slip.at(from).map(|c| -c * grip);
-            let ahead = then[eye].k.ray(said[0], said[1]);
+            let off = slip.at(from).map(|c| -c / grip.inverse);
+            let ahead = then.k.ray(said[0], said[1]);
             for axis in 0..2 {
                 let mut next = said;
                 next[axis] += 1.0;
-                let per_px = then[eye].k.ray(next[0], next[1])[axis] - ahead[axis];
+                let per_px = then.k.ray(next[0], next[1])[axis] - ahead[axis];
                 let mut unit = [0.0; 3];
                 unit[axis] = per_px.signum();
-                let unit = then[eye].turn.rotate(unit);
+                let unit = then.turn.rotate(unit);
                 arm.learn(drawn, before, unit, off[axis] * per_px.abs());
             }
         }
         arm.settle();
-        // For or against the hand, by what each block shows.
-        let mut votes = vec![None; shape.blocks()];
-        for b in blocks {
-            let cost = cost(b, slip);
-            let vote = if cost.is_finite() {
-                (b.still - cost).clamp(-TELLING, TELLING)
-            } else {
-                0.0
-            };
-            votes[b.index] = Some((vote, b.tone));
-        }
-        for index in agree(&votes, shape, config) {
-            out.owner[index] = hand as u8 + 1;
-            let (eye, i) = (index / per_eye, index % per_eye);
-            let at = [i % gw, i / gw].map(|b| (b as f32 + 0.5) * block);
-            out.rest[index] = slip.at(from_grip(eye, at)).map(|c| c * per_input);
-        }
     }
-    out
 }
 
-/// Blocks that go with the hand. A finger may look like the one next to it and
-/// skin looks the same wherever it goes, so what a block shows spreads to the ones
-/// around it that are as bright: every block ends up with the mean of its own vote
-/// and theirs, each as heavy as it is telling.
-fn agree(votes: &[Option<(f32, f32)>], shape: FieldShape, config: &HandConfig) -> Vec<usize> {
-    let gw = usize::from(shape.grid_w());
-    let gh = usize::from(shape.grid_h());
-    let mut mind = vec![0f32; votes.len()];
-    let known: Vec<usize> = (0..votes.len()).filter(|&i| votes[i].is_some()).collect();
-    let mut listen = |index: usize| {
-        let Some((vote, tone)) = votes[index] else {
-            return;
-        };
-        let i = index % shape.blocks_per_eye();
-        let (bx, by) = (i % gw, i / gw);
-        let around = [
-            (bx > 0).then(|| index - 1),
-            (bx + 1 < gw).then(|| index + 1),
-            (by > 0).then(|| index - gw),
-            (by + 1 < gh).then(|| index + gw),
-        ];
-        // In doubt, it is not the hand.
-        let (mut sum, mut weight) = (vote - DOUBT, vote.abs() + DOUBT);
-        for j in around.into_iter().flatten() {
-            if let Some((_, other)) = votes[j] {
-                let w = config.cling * (-((other - tone) / ALIKE).powi(2)).exp();
-                sum += w * mind[j];
-                weight += w;
+/// `work` for 0 and for 1 at the same time.
+fn both<T: Send>(work: impl Fn(usize) -> T + Sync) -> [T; 2] {
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| work(1));
+        let first = work(0);
+        match other.join() {
+            Ok(second) => [first, second],
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// How far behind the controllers the hands are drawn. Games read the controllers a
+/// frame or two before they draw, and frames last more or less: whenever a hand
+/// changes speed, the picture says which delay explains where it was.
+#[derive(Clone, Debug)]
+struct Lag {
+    /// Index in [`LAGS_MS`]; anything else until the hands show it.
+    known: Option<usize>,
+    /// Squared pixels each one was off by, forgetting.
+    off: [f32; LAGS_MS.len()],
+}
+
+const LAGS_MS: [f32; 9] = [0.0, 7.0, 14.0, 21.0, 28.0, 35.0, 42.0, 49.0, 56.0];
+
+impl Lag {
+    /// Chooses again after `off` pixels² each.
+    fn learn(&mut self, off: [f32; LAGS_MS.len()], now_ms: f32) {
+        for (sum, off) in self.off.iter_mut().zip(off) {
+            // A wild one must not decide alone.
+            *sum = 0.98 * *sum + off.min(400.0);
+        }
+        let near = |i: &usize| (LAGS_MS[*i] - now_ms).abs();
+        let used = (0..LAGS_MS.len()).min_by(|a, b| near(a).total_cmp(&near(b)));
+        let best = (0..LAGS_MS.len()).min_by(|&a, &b| self.off[a].total_cmp(&self.off[b]));
+        if let (Some(used), Some(best)) = (used, best) {
+            // Changing it is a small jump: only when it clearly pays.
+            if self.off[best] < 0.85 * self.off[used] - 50.0 {
+                self.known = Some(best);
             }
         }
-        mind[index] = sum / weight;
+    }
+}
+
+/// Finds the hands of a game, frame after frame, and learns how they follow the
+/// controllers.
+#[derive(Clone, Debug)]
+pub struct HandTracker {
+    config: HandConfig,
+    arms: [Arm; 2],
+    lag: Lag,
+}
+
+impl Default for HandTracker {
+    fn default() -> Self {
+        Self::new(HandConfig::default())
+    }
+}
+
+impl HandTracker {
+    /// With other tunables.
+    pub fn new(config: HandConfig) -> Self {
+        Self {
+            config,
+            arms: Default::default(),
+            lag: Lag {
+                known: None,
+                off: Default::default(),
+            },
+        }
+    }
+
+    /// Milliseconds the hands are behind the controllers, as far as is known.
+    pub fn lag_ms(&self) -> f32 {
+        self.lag.known.map_or(self.config.lag_ms, |i| LAGS_MS[i])
+    }
+
+    /// Decides which blocks of the current frame were carried by a controller between
+    /// two frames. `controller(hand, frame, lag_ms)` is its pose so long before the
+    /// one with which the previous (0) or the current (1) frame was drawn. `None`
+    /// when there is no hand to speak of.
+    ///
+    /// The depth measured on a hand is not to be trusted: bare skin has nothing to
+    /// match, and the gaps between fingers take the depth of the fingers. The
+    /// controller knows better.
+    ///
+    /// A hand is one piece: how it hangs and how far it was from where the controller
+    /// says are the same for all of it, the ones that explain most of the
+    /// picture. Deciding block by block would twist the fingers.
+    pub fn find(
+        &mut self,
+        frames: &HandFrames<'_>,
+        depth: &DepthField,
+        controller: &dyn Fn(usize, usize, f32) -> Option<Rigid>,
+    ) -> Option<HandField> {
+        // Blocks of 16 px see too little of a hand each: with 32 it is found better
+        // (0.4 dB) and in half the time.
+        let shape = depth.shape();
+        let (w, h) = (shape.grid_w().div_ceil(2), shape.grid_h().div_ceil(2));
+        let wide = FieldShape::new(shape.eyes(), w, h, 32, shape.quant());
+        match wide {
+            Ok(wide) if shape.block_px() == 16 => {
+                let depth = WireDepth::new(depth, wide).field();
+                let found = self.find_in(frames, &depth, controller)?;
+                Some(found.on(shape))
+            }
+            _ => self.find_in(frames, depth, controller),
+        }
+    }
+
+    fn find_in(
+        &mut self,
+        frames: &HandFrames<'_>,
+        depth: &DepthField,
+        controller: &dyn Fn(usize, usize, f32) -> Option<Rigid>,
+    ) -> Option<HandField> {
+        let shape = depth.shape();
+        let size = frames.current.size;
+        if frames.previous.size != size || shape.eyes() != 2 {
+            return None;
+        }
+        // The grid covers the eye in encoded pixels, one or two per input one.
+        let across = usize::from(shape.grid_w()) * usize::from(shape.block_px());
+        let per_input = (across / size[0]).max(1) as f32;
+        let [then, now] = [0, 1].map(|frame: usize| {
+            [0, 1].map(|eye| {
+                let k = frames.intrinsics[eye].scaled_to(size[0], size[1]);
+                Eye::new(k, frames.heads[frame], frames.ipd_m, eye)
+            })
+        });
+        let scene = Scene {
+            current: frames.current,
+            previous: frames.previous,
+            lens: frames.lens.as_ref().map(|lens| LensTables::new(lens, size)),
+            still: [0, 1].map(|eye: usize| Track::new(&now[eye], &then[eye], |p| p)),
+            then,
+            now,
+            block: f32::from(shape.block_px()) / per_input,
+            shape,
+        };
+        let config = &self.config;
+        let lag_ms = self.lag_ms();
+        let poses = |hand: usize, lag_ms: f32| {
+            Some([controller(hand, 0, lag_ms)?, controller(hand, 1, lag_ms)?])
+        };
+        let grips =
+            [0, 1].map(|hand| scene.grip(&frames.heads, poses(hand, lag_ms)?, config.reach_m));
+        // An eye each, then a hand each.
+        let [mut around, others] = both(|eye| scene.candidates(eye, &grips, depth));
+        for (blocks, others) in around.iter_mut().zip(others) {
+            blocks.extend(others);
+        }
+        let found = both(|hand| {
+            scene.hand(
+                grips[hand].as_ref()?,
+                &around[hand],
+                self.arms[hand],
+                config,
+            )
+        });
+
+        let mut out = HandField {
+            shape,
+            owner: vec![0; shape.blocks()],
+            moves: [None; 2],
+            lag_ms,
+        };
+        for (hand, found) in found.into_iter().enumerate() {
+            let (Some(found), Some(grip)) = (found, &grips[hand]) else {
+                continue;
+            };
+            for index in found.blocks {
+                out.owner[index] = hand as u8 + 1;
+            }
+            let arm = self.arms[hand].is;
+            let off = LAGS_MS.map(|lag_ms| {
+                let [before, drawn] = poses(hand, lag_ms)?;
+                let off = [0, 1].map(|eye: usize| {
+                    let at = scene.now[eye].point(grip.at[eye], grip.inverse);
+                    let says = scene.then[eye].see(carry(arm, drawn, before, at))?;
+                    let was = found.was[eye]?;
+                    Some((says[0] - was[0]).powi(2) + (says[1] - was[1]).powi(2))
+                });
+                Some(off[0]? + off[1]?)
+            });
+            if off.iter().all(Option::is_some) {
+                self.lag.learn(off.map(Option::unwrap_or_default), lag_ms);
+            }
+            out.moves[hand] = Some(HandMove {
+                inverse: grip.inverse,
+                arm,
+                shift: found.slip.shift.map(|c| c * per_input),
+                bend: found.slip.bend,
+                grips: grip.at.map(|at| at.map(|c| c * per_input)),
+            });
+            self.arms[hand] = found.arm;
+        }
+        out.owner.iter().any(|&o| o > 0).then_some(out)
+    }
+}
+
+/// Blocks that go with the hand, from `(index, vote, tone)` in field order. A finger
+/// may look like the one next to it and skin looks the same wherever it goes, so what
+/// a block shows spreads to the ones around it that are as bright: every block ends
+/// up with the mean of its own vote and theirs, each as heavy as it is telling.
+fn agree(votes: &[(usize, f32, f32)], shape: FieldShape, config: &HandConfig) -> Vec<usize> {
+    let gw = usize::from(shape.grid_w());
+    let gh = usize::from(shape.grid_h());
+    let mut place = vec![usize::MAX; shape.blocks()];
+    for (i, &(index, ..)) in votes.iter().enumerate() {
+        place[index] = i;
+    }
+    // Nobody: weighs nothing.
+    let nobody = votes.len();
+    // Who each one listens to and how much, its own vote and one over the total.
+    type Listener = ([(usize, f32); 4], f32, f32);
+    let blocks: Vec<Listener> = votes
+        .iter()
+        .map(|&(index, vote, tone)| {
+            let i = index % shape.blocks_per_eye();
+            let (bx, by) = (i % gw, i / gw);
+            let around = [
+                (bx > 0).then(|| index - 1),
+                (bx + 1 < gw).then(|| index + 1),
+                (by > 0).then(|| index - gw),
+                (by + 1 < gh).then(|| index + gw),
+            ];
+            // In doubt, it is not the hand.
+            let mut weight = vote.abs() + DOUBT;
+            let around = around.map(|other| {
+                let Some(other) = other.map(|o| place[o]).filter(|&o| o < nobody) else {
+                    return (nobody, 0.0);
+                };
+                let apart = (votes[other].2 - tone) / ALIKE;
+                let w = config.cling * (-apart * apart).exp();
+                weight += w;
+                (other, w)
+            });
+            (around, vote - DOUBT, 1.0 / weight)
+        })
+        .collect();
+    let mut mind = vec![0f32; nobody + 1];
+    let mut listen = |i: usize| {
+        let (around, own, share) = &blocks[i];
+        let theirs: f32 = around.iter().map(|&(other, w)| w * mind[other]).sum();
+        mind[i] = (own + theirs) * share;
     };
     // Back and forth, so that it reaches the whole hand in a few rounds.
     for _ in 0..config.rounds {
-        known.iter().for_each(|&i| listen(i));
-        known.iter().rev().for_each(|&i| listen(i));
+        (0..nobody).for_each(&mut listen);
+        (0..nobody).rev().for_each(&mut listen);
     }
-    known.into_iter().filter(|&i| mind[i] > 0.0).collect()
+    let on_hand = |(i, &(index, ..)): (usize, &(usize, f32, f32))| (mind[i] > 0.0).then_some(index);
+    votes.iter().enumerate().filter_map(on_hand).collect()
 }
 
 /// Weight of a block that says nothing, in grey levels.
@@ -633,14 +1095,24 @@ const TELLING: f32 = 20.0;
 const ALIKE: f32 = 15.0;
 
 impl HandField {
+    /// Grid of the field.
+    pub const fn shape(&self) -> FieldShape {
+        self.shape
+    }
+
     /// Whose every block is, in field order: 0 for none, or the hand plus one.
     pub fn owner(&self) -> &[u8] {
         &self.owner
     }
 
-    /// How each hand follows its controller, for the next [`match_hands`].
-    pub const fn learned(&self) -> [Arm; 2] {
-        self.learned
+    /// How each hand goes on.
+    pub const fn moves(&self) -> &[Option<HandMove>; 2] {
+        &self.moves
+    }
+
+    /// Milliseconds the hands are behind the controllers.
+    pub const fn lag_ms(&self) -> f32 {
+        self.lag_ms
     }
 
     /// Puts the hands where they are in a measured `depth`.
@@ -649,57 +1121,101 @@ impl HandField {
             return;
         }
         for (index, &owner) in self.owner.iter().enumerate() {
-            if let Some(hand) = usize::from(owner).checked_sub(1) {
-                depth.put(index, self.inverse[hand]);
+            let hand = usize::from(owner).checked_sub(1);
+            if let Some(hand) = hand.and_then(|h| self.moves.get(h)?.as_ref()) {
+                depth.put(index, hand.inverse);
             }
         }
     }
 
-    /// The vectors of `field`, in encoded pixels per interval and field order, so
-    /// that `ratio` times each one puts the hands where the controllers went.
-    /// `None` when there is no hand to move.
+    /// Calls `put(block, vector)` for every block of a hand, in field order. The
+    /// vectors are encoded pixels per interval, and `ratio` times each one puts
+    /// the hands where the controllers went. Nothing for a hand without poses.
     ///
-    /// `hands` are the poses at the first refresh of the frame on screen and at
-    /// the one being drawn. From the first refresh, and not from what the game
-    /// drew: the error of its prediction stays as it is, or the hand would
-    /// tremble between real and synthesized frames.
+    /// `intrinsics` are at the encoded resolution, `head` is where the frame on
+    /// screen was drawn from, and `hands` are the poses its hands were drawn with
+    /// ([`Self::lag_ms`] before its render time) and those as much later as the
+    /// frame has been on screen: where a frame drawn for this refresh would have
+    /// them. At its first refresh both are the same and nothing moves.
     pub fn steer(
         &self,
-        field: &MotionField,
         intrinsics: &[EyeIntrinsics; 2],
         (head, ipd_m): (Rigid, f32),
         hands: &[Option<[Rigid; 2]>; 2],
         ratio: f32,
-    ) -> Option<Vec<[f32; 2]>> {
-        let shape = self.shape;
-        if field.shape() != shape
-            || ratio.is_nan()
-            || ratio <= 0.0
-            || self.owner.iter().all(|&o| o == 0)
-        {
-            return None;
+        lens: Option<EyeLens<'_>>,
+        mut put: impl FnMut(usize, [f32; 2]),
+    ) {
+        if ratio.is_nan() || ratio <= 0.0 {
+            return;
         }
+        let shape = self.shape;
         let gw = usize::from(shape.grid_w());
         let block = f32::from(shape.block_px());
         let eyes = [0, 1].map(|eye| Eye::new(intrinsics[eye], head, ipd_m, eye));
-        let steered = |index: usize, eye: usize, bx: usize, by: usize| {
-            let hand = usize::from(self.owner[index]).checked_sub(1)?;
-            let [first, now] = (*hands.get(hand)?)?;
-            let at = [bx, by].map(|b| (b as f32 + 0.5) * block);
-            let point = eyes[eye].along(eyes[eye].ray(at), self.inverse[hand]);
-            let to = eyes[eye].see(self.arms[hand].carry(first, now, point))?;
-            let rest = self.rest[index];
-            Some(std::array::from_fn(|c| rest[c] + (to[c] - at[c]) / ratio))
+        let tracks = [0, 1].map(|hand: usize| {
+            let (going, [first, now]) = (self.moves[hand]?, hands[hand]?);
+            let along = |eye: &Eye| Track::new(eye, eye, |p| carry(going.arm, first, now, p));
+            Some((going, [along(&eyes[0]), along(&eyes[1])]))
+        });
+        let warped = |warp: &dyn Fn(usize, [f32; 2]) -> [f32; 2], eye: usize, at: [f32; 2]| {
+            let k = &intrinsics[eye];
+            let [w, h] = [k.width as f32, k.height as f32];
+            let [x, y] = warp(eye, [at[0] / w, at[1] / h]);
+            [x * w, y * h]
         };
-        let vector = |index: usize| {
+        for (index, &owner) in self.owner.iter().enumerate() {
+            let hand = usize::from(owner).checked_sub(1);
+            let Some((going, tracks)) = hand.and_then(|h| tracks.get(h)?.as_ref()) else {
+                continue;
+            };
             let (eye, i) = (
                 index / shape.blocks_per_eye(),
                 index % shape.blocks_per_eye(),
             );
-            let (bx, by) = (i % gw, i / gw);
-            steered(index, eye, bx, by).unwrap_or_else(|| field.effective_px(eye, bx, by))
-        };
-        Some((0..shape.blocks()).map(vector).collect())
+            let at = [i % gw, i / gw].map(|b| (b as f32 + 0.5) * block);
+            let seen = lens.map_or(at, |lens| warped(lens.to_linear, eye, at));
+            let Some(to) = tracks[eye].at(seen, going.inverse) else {
+                continue;
+            };
+            let slip = Slip {
+                shift: going.shift,
+                bend: going.bend,
+            };
+            let grip = going.grips[eye];
+            let adds = slip.at([seen[0] - grip[0], seen[1] - grip[1]]);
+            let to = [to[0] + ratio * adds[0], to[1] + ratio * adds[1]];
+            let to = lens.map_or(to, |lens| warped(lens.to_encoded, eye, to));
+            put(index, [(to[0] - at[0]) / ratio, (to[1] - at[1]) / ratio]);
+        }
+    }
+
+    /// The vectors of `field` with the hands steered ([`Self::steer`]), in field order.
+    pub fn steered(
+        &self,
+        field: &MotionField,
+        intrinsics: &[EyeIntrinsics; 2],
+        head: (Rigid, f32),
+        hands: &[Option<[Rigid; 2]>; 2],
+        ratio: f32,
+    ) -> Vec<[f32; 2]> {
+        let shape = field.shape();
+        let gw = usize::from(shape.grid_w());
+        let mut vectors: Vec<[f32; 2]> = (0..shape.blocks())
+            .map(|index| {
+                let (eye, i) = (
+                    index / shape.blocks_per_eye(),
+                    index % shape.blocks_per_eye(),
+                );
+                field.effective_px(eye, i % gw, i / gw)
+            })
+            .collect();
+        if shape == self.shape {
+            self.steer(intrinsics, head, hands, ratio, None, |index, vector| {
+                vectors[index] = vector;
+            });
+        }
+        vectors
     }
 }
 
@@ -744,8 +1260,7 @@ mod tests {
         [0, 1].map(|index| {
             let eye = Eye::new(eye_k(), HEAD, IPD, index);
             Plane::from_fn(SIDE, SIDE, |x, y| {
-                let ray = eye.ray([x as f32 + 0.5, y as f32 + 0.5]);
-                let p = eye.along(ray, 1.0 / 0.4);
+                let p = eye.point([x as f32 + 0.5, y as f32 + 0.5], 1.0 / 0.4);
                 let from = std::array::from_fn(|i| p[i] - hand.0[i]);
                 let [u, v, _] = hand.1.conjugate().rotate(from);
                 if skin(u, v) {
@@ -758,18 +1273,20 @@ mod tests {
         })
     }
 
-    fn found(images: [Rigid; 2], controller: [Rigid; 2], learned: [Arm; 2]) -> HandField {
-        let [previous, current] = images.map(draw);
+    fn found(images: [Rigid; 2], controller: [Rigid; 2]) -> Option<HandField> {
+        let [previous, current] =
+            images.map(|hand| HandPicture::new(draw(hand).each_ref().map(Plane::view)));
         let frames = HandFrames {
-            previous: [previous[0].view(), previous[1].view()],
-            current: [current[0].view(), current[1].view()],
+            previous: &previous,
+            current: &current,
             intrinsics: [eye_k(); 2],
             heads: [HEAD; 2],
             ipd_m: IPD,
+            lens: None,
         };
         let depth = DepthField::from_parts(shape(), vec![0.1; shape().blocks()]).unwrap();
-        let hands = [None, Some(controller)];
-        match_hands(&frames, &depth, &hands, learned, &HandConfig::default())
+        let controller = |hand, frame: usize, _| (hand == 1).then_some(controller[frame]);
+        HandTracker::default().find(&frames, &depth, &controller)
     }
 
     /// Blocks of the left eye with only skin, and with only wall.
@@ -791,15 +1308,12 @@ mod tests {
     /// Where `steer` leaves a block of the left eye, and where the hand took it.
     fn off(field: &HandField, index: usize, path: [Rigid; 2]) -> f32 {
         let zero = MotionField::zeroed(shape());
-        let steered = field
-            .steer(&zero, &[eye_k(); 2], (HEAD, IPD), &[None, Some(path)], 0.5)
-            .unwrap();
+        let paths = [None, Some(path)];
+        let steered = field.steered(&zero, &[eye_k(); 2], (HEAD, IPD), &paths, 0.5);
         let at = [index % 40, index / 40].map(|b| (b as f32 + 0.5) * 8.0);
         let eye = Eye::new(eye_k(), HEAD, IPD, 0);
-        let point = eye.along(eye.ray(at), 1.0 / 0.4);
-        let truth = eye
-            .see(Arm::default().carry(path[0], path[1], point))
-            .unwrap();
+        let point = eye.point(at, 1.0 / 0.4);
+        let truth = eye.see(carry([0.0; 4], path[0], path[1], point)).unwrap();
         let [dx, dy] = steered[index];
         (at[0] + 0.5 * dx - truth[0]).hypot(at[1] + 0.5 * dy - truth[1])
     }
@@ -808,7 +1322,7 @@ mod tests {
     fn a_fast_hand_goes_whole_and_brakes_with_the_controller() {
         // 40 px and 17° between two frames, far more than its fingers are apart.
         let path = [pose(-0.05, 0.0, 0.0), pose(0.05, 0.02, 0.3)];
-        let field = found(path, path, Default::default());
+        let field = found(path, path).unwrap();
         let [hand, wall] = blocks_of(path[1]);
         assert!(part(&field, &hand) > 0.95, "{}", part(&field, &hand));
         assert!(part(&field, &wall) < 0.05, "{}", part(&field, &wall));
@@ -828,37 +1342,31 @@ mod tests {
     fn a_hand_drawn_late_keeps_its_own_motion() {
         let drawn = [pose(-0.03, 0.0, 0.0), pose(0.03, 0.0, 0.0)];
         let controller = [pose(-0.02, 0.0, 0.0), pose(0.05, 0.0, 0.0)];
-        let field = found(drawn, controller, Default::default());
+        let field = found(drawn, controller).unwrap();
         let [hand, _] = blocks_of(drawn[1]);
         assert!(part(&field, &hand) > 0.95);
         // It moved 24 px and the controller 28: the rest is −4, as seen at half size.
-        let mean =
-            |c: usize| hand.iter().map(|&i| field.rest[i][c]).sum::<f32>() / hand.len() as f32;
-        assert!(
-            (mean(0) + 4.0).abs() < 1.5 && mean(1).abs() < 1.5,
-            "{} {}",
-            mean(0),
-            mean(1)
-        );
+        let going = field.moves()[1].unwrap();
+        let slip = Slip {
+            shift: going.shift,
+            bend: going.bend,
+        };
+        // In the middle of the hand.
+        let [x, y] = slip.at([0.0, -20.0]);
+        assert!((x + 4.0).abs() < 1.5 && y.abs() < 1.5, "{x} {y}");
     }
 
     #[test]
     fn a_hand_that_ignores_the_controller_stays() {
         let still = pose(0.0, 0.0, 0.0);
         let controller = [pose(-0.05, 0.0, 0.0), pose(0.05, 0.0, 0.2)];
-        let field = found([still; 2], controller, Default::default());
-        assert!(field.owner().iter().all(|&o| o == 0));
-        let zero = MotionField::zeroed(shape());
-        let hands = [None, Some(controller)];
-        assert!(field
-            .steer(&zero, &[eye_k(); 2], (HEAD, IPD), &hands, 0.5)
-            .is_none());
+        assert_eq!(found([still; 2], controller), None);
     }
 
     #[test]
     fn hands_are_placed_where_the_controller_is() {
         let path = [pose(-0.05, 0.0, 0.0), pose(0.05, 0.0, 0.0)];
-        let field = found(path, path, Default::default());
+        let field = found(path, path).unwrap();
         let mut depth = DepthField::from_parts(shape(), vec![0.1; shape().blocks()]).unwrap();
         field.place(&mut depth);
         let [hand, wall] = blocks_of(path[1]);
@@ -868,6 +1376,19 @@ mod tests {
         assert!(near.count() * 20 > hand.len() * 19);
         let far = wall.iter().filter(|&&i| depth.inverse()[i] == 0.1).count();
         assert!(far * 20 > wall.len() * 19);
+    }
+
+    #[test]
+    fn the_lag_that_explains_the_hands_is_learned() {
+        let mut lag = HandTracker::default().lag;
+        // Nothing moves, or as fast all the time: every lag is as good.
+        (0..100).for_each(|_| lag.learn([1.0; LAGS_MS.len()], 14.0));
+        assert_eq!(lag.known, None);
+        // It is drawn 28 ms late, and shakes.
+        for _ in 0..30 {
+            lag.learn(LAGS_MS.map(|ms| ((ms - 28.0) / 3.0).powi(2) + 2.0), 14.0);
+        }
+        assert_eq!(lag.known.map(|i| LAGS_MS[i]), Some(28.0));
     }
 
     #[test]
@@ -889,7 +1410,7 @@ mod tests {
                 turned(0.1 * (0.7 * t).sin(), 0.15 * (2.1 * t).sin(), 0.2 * t.cos()),
             );
             let p = [a.0[0] + 0.03, a.0[1] + 0.05, a.0[2]];
-            let (should, says) = (real.carry(a, b, p), arm.carry(a, b, p));
+            let (should, says) = (carry(real.is, a, b, p), carry(arm.is, a, b, p));
             for axis in 0..2 {
                 for _ in 0..4 {
                     let unit = std::array::from_fn(|i| if i == axis { 1.0 } else { 0.0 });

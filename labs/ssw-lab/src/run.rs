@@ -21,11 +21,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    attach_to_head, budget_bytes_per_field, compensate_head, decode_payload, decode_with_depth,
-    draw_mesh, estimate, estimate_compensated, estimate_depth, extrapolation_ratio,
-    eye_translation, fit_to_budget, match_hands, prewarp_rotation, Arm, CompensatedEye,
-    DepthConfig, DepthField, DepthInput, Encoding, Estimate, EstimatorConfig, EyeInput, EyeMesh,
-    FieldShape, HandConfig, HandField, HandFrames, HeadMotion, MotionField, Plane, PlaneRef, Quat,
+    attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
+    decode_with_depth, decode_with_hands, draw_mesh, estimate, estimate_compensated,
+    estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget, prewarp_rotation,
+    CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate, EstimatorConfig,
+    EyeInput, EyeMesh, FieldShape, HandConfig, HandField, HandFrames, HandPicture, HandTracker,
+    HeadMotion, MotionField, Plane, PlaneRef, Rigid,
 };
 
 use crate::gpu::Gpu;
@@ -92,8 +93,6 @@ pub struct LabConfig {
     pub depth: Option<DepthConfig>,
     /// Hands that follow the controllers (V4); needs `depth`.
     pub hands: Option<HandConfig>,
-    /// How long the avatar takes to follow a controller, ms.
-    pub hands_delay_ms: f32,
     /// Estimate on the GPU, like the server.
     pub gpu: bool,
     /// Feed the previous field to the estimator as temporal candidate.
@@ -114,7 +113,6 @@ impl Default for LabConfig {
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
             hands: None,
-            hands_delay_ms: 0.0,
             gpu: false,
             temporal: true,
             margin: 4,
@@ -279,8 +277,15 @@ struct Field {
     depth_ms: f64,
 }
 
+#[allow(clippy::large_enum_variant)] // one at a time
 enum Sent {
-    Field(MotionField, Option<DepthField>, usize, u8),
+    Field(
+        MotionField,
+        Option<DepthField>,
+        Option<HandField>,
+        usize,
+        u8,
+    ),
     SceneCut,
     OverBudget,
 }
@@ -332,8 +337,8 @@ pub fn run_sequence(
     let mut synthesized = 0usize;
     let mut last_errors: Option<[Errors; 2]> = None;
     // What each hand turns around: it belongs to the avatar.
-    let mut learned = [Arm::default(); 2];
-    let hands_meta = delayed_hands(frames, config.hands_delay_ms);
+    let mut tracker = config.hands.map(HandTracker::new);
+    let mut hands: Option<HandField> = None;
 
     for index in 0..frames.len() {
         if config.cadence.is_real(index) {
@@ -348,6 +353,10 @@ pub fn run_sequence(
                     [previous, index],
                     field.take(),
                 )?;
+            }
+            hands = None;
+            if let (Some(tracker), Some(f)) = (tracker.as_mut(), &field) {
+                hands = find_hands(sequence, &mut load, f, tracker)?;
             }
             reals.push(index);
             continue;
@@ -372,10 +381,10 @@ pub fn run_sequence(
             (Some(f), None) => (Outcome::Ratio, None, f.estimate_ms),
             (Some(f), Some(_)) => {
                 let budget = budget_bytes_per_field(config.budget_kbps, interval as u32);
-                match send(&f.estimate, f.depth.as_ref(), budget) {
-                    Sent::Field(field, depth, bytes, coarsened) => (
+                match send(&f.estimate, f.depth.as_ref(), hands.as_ref(), budget) {
+                    Sent::Field(field, depth, hands, bytes, coarsened) => (
                         Outcome::Synthesized { coarsened },
-                        Some((field, depth, bytes)),
+                        Some((field, depth, hands, bytes)),
                         f.estimate_ms,
                     ),
                     Sent::SceneCut => (Outcome::SceneCut, None, f.estimate_ms),
@@ -384,46 +393,34 @@ pub fn run_sequence(
             }
         };
 
-        let previous_planes = load(previous)?;
         let current_planes = load(current)?;
         let truth_planes = load(index)?;
         let mut scores = [[Score::default(); 3]; 2];
         let mut warp_ms = 0.0;
         let received = sent.as_ref().zip(ratio);
-        let meshes: Option<Vec<EyeMesh>> = received.map(|((field, depth, _), r)| {
+        let meshes: Option<Vec<EyeMesh>> = received.map(|((field, depth, hands, _), r)| {
             let mut depth = depth.clone();
             let ipd = sequence.ipd_m();
-            let steered =
-                depth
-                    .as_mut()
-                    .zip(ipd)
-                    .zip(config.hands)
-                    .and_then(|((depth, ipd), hands)| {
-                        let [was, is, next] = [previous, current, index].map(|i| &hands_meta[i]);
-                        let planes = [&previous_planes[..], &current_planes[..]];
-                        let started = std::time::Instant::now();
-                        let found =
-                            find_hands(depth, sequence, planes, [was, is], learned, &hands)?;
-                        learned = found.learned();
-                        if std::env::var_os("SSW_LAB_HANDS").is_some() {
-                            let n = found.owner().iter().filter(|&&o| o > 0).count();
-                            let ms = started.elapsed().as_secs_f32() * 1e3;
-                            eprintln!("hands {} blocks {n} in {ms:.1} ms", cur_meta.frame_id);
-                        }
-                        // The lab knows the exact pose the missing frame was drawn with;
-                        // the headset only its own prediction.
-                        let paths = [0, 1].map(|h| Some([is.hands[h]?, next.hands[h]?]));
-                        let shape = field.shape();
-                        let encoded = [0, 1].map(|eye: usize| {
-                            let k = eyes[eye];
-                            let side = usize::from(shape.grid_w()) * usize::from(shape.block_px());
-                            let scale = (side / k.width).max(1);
-                            k.scaled_to(k.width * scale, k.height * scale)
-                        });
-                        let head = (cur_meta.position, cur_meta.orientation);
-                        found.place(depth);
-                        found.steer(field, &encoded, (head, ipd), &paths, r)
-                    });
+            let steered = hands.as_ref().zip(ipd).map(|(hands, ipd)| {
+                // The lab knows the exact pose the missing frame was drawn with;
+                // the headset only its own prediction.
+                let lag = (f64::from(hands.lag_ms()) * 1e6) as i64;
+                let at =
+                    |hand, f: &FrameMeta| controller_at(frames, hand, f.render_ns as i64 - lag);
+                let paths = [0, 1].map(|hand| Some([at(hand, &cur_meta)?, at(hand, &truth_meta)?]));
+                let shape = field.shape();
+                let encoded = [0, 1].map(|eye: usize| {
+                    let k = eyes[eye];
+                    let side = usize::from(shape.grid_w()) * usize::from(shape.block_px());
+                    let scale = (side / k.width).max(1);
+                    k.scaled_to(k.width * scale, k.height * scale)
+                });
+                if let Some(depth) = depth.as_mut() {
+                    hands.place(depth);
+                }
+                let head = (cur_meta.position, cur_meta.orientation);
+                hands.steered(field, &encoded, (head, ipd), &paths, r)
+            });
             let depth = depth.as_ref().zip(ipd);
             let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
                 let head = depth.map(|(depth, ipd)| HeadMotion {
@@ -541,10 +538,8 @@ pub fn run_sequence(
             hands_psnr: mean_pair(&around_hands),
             text_sharpness: mean_of(&sharpness),
             geometry,
-            field_bytes: sent.as_ref().map_or(0, |(_, _, b)| *b),
-            confident: sent
-                .as_ref()
-                .map_or(0.0, |(f, _, _)| f.confident_fraction()),
+            field_bytes: sent.as_ref().map_or(0, |(.., b)| *b),
+            confident: sent.as_ref().map_or(0.0, |(f, ..)| f.confident_fraction()),
             residual,
             estimate_ms,
             depth_ms: usable.map_or(0.0, |f| f.depth_ms),
@@ -593,64 +588,67 @@ fn hand_mask(
     any.then_some(mask)
 }
 
-/// Controllers `delay_ms` before each frame, between the samples around.
-fn delayed_hands(frames: &[FrameMeta], delay_ms: f32) -> Vec<FrameMeta> {
-    let delay = (f64::from(delay_ms) * 1e6) as i64;
-    let hand_at = |hand: usize, time: i64| {
-        let known = |f: &&FrameMeta| f.hands[hand].is_some();
-        let i = frames.partition_point(|f| (f.render_ns as i64) <= time);
-        let a = frames[..i].iter().rev().find(known)?;
-        let (pa, qa) = a.hands[hand]?;
-        let since = time - a.render_ns as i64;
-        if since == 0 {
-            return Some((pa, qa));
-        }
-        let b = frames[i..].iter().find(known)?;
-        let (pb, qb) = b.hands[hand]?;
-        let gap = (b.render_ns - a.render_ns) as i64;
-        if gap > 60_000_000 {
-            return None;
-        }
-        let k = since as f32 / gap as f32;
-        let dot: f32 = qa.0.iter().zip(&qb.0).map(|(a, b)| a * b).sum();
-        let sign = if dot < 0.0 { -1.0 } else { 1.0 };
-        let q = Quat(std::array::from_fn(|i| {
-            qa.0[i] + k * (sign * qb.0[i] - qa.0[i])
-        }));
-        let p = std::array::from_fn(|i| pa[i] + k * (pb[i] - pa[i]));
-        Some((p, q.normalized()?))
-    };
-    frames
-        .iter()
-        .map(|f| FrameMeta {
-            hands: [0, 1].map(|hand| hand_at(hand, f.render_ns as i64 - delay)),
-            ..*f
-        })
-        .collect()
+/// A controller at any time, between the samples around.
+fn controller_at(frames: &[FrameMeta], hand: usize, time: i64) -> Option<Rigid> {
+    let known = |f: &&FrameMeta| f.hands[hand].is_some();
+    let i = frames.partition_point(|f| (f.render_ns as i64) <= time);
+    let a = frames[..i].iter().rev().find(known)?;
+    let (pa, qa) = a.hands[hand]?;
+    let since = time - a.render_ns as i64;
+    if since == 0 {
+        return Some((pa, qa));
+    }
+    let b = frames[i..].iter().find(known)?;
+    let gap = (b.render_ns - a.render_ns) as i64;
+    (gap <= 60_000_000).then(|| between((pa, qa), b.hands[hand]?, since as f32 / gap as f32))?
 }
 
-/// Which blocks the controllers carried from `previous` to `current`.
+/// Which blocks of `field` the controllers carried.
 fn find_hands(
-    depth: &DepthField,
     sequence: &dyn Sequence,
-    planes: [&[Plane]; 2],
-    [previous, current]: [&FrameMeta; 2],
-    learned: [Arm; 2],
-    config: &HandConfig,
-) -> Option<HandField> {
-    let [previous_eyes, current_eyes] = planes.map(|p| p.first().zip(p.get(1)));
-    let (pl, pr) = previous_eyes?;
-    let (cl, cr) = current_eyes?;
+    load: &mut impl FnMut(usize) -> Result<std::rc::Rc<Vec<Plane>>, LabError>,
+    field: &Field,
+    tracker: &mut HandTracker,
+) -> Result<Option<HandField>, LabError> {
+    let all = sequence.frames();
+    let [previous, current] = [field.previous, field.current].map(|i| all[i]);
+    let (Some(depth), Some(ipd_m)) = (&field.depth, sequence.ipd_m()) else {
+        return Ok(None);
+    };
+    if field.estimate.scene_cut || !same_space(&previous, &current) {
+        return Ok(None);
+    }
+    let (before, now) = (load(field.previous)?, load(field.current)?);
+    let started = Instant::now();
+    let picture = |planes: &[Plane]| match planes {
+        [left, right] => Some(HandPicture::new([left.view(), right.view()])),
+        _ => None,
+    };
+    let (Some(before), Some(now)) = (picture(&before), picture(&now)) else {
+        return Ok(None);
+    };
     let eyes = sequence.eyes();
     let frames = HandFrames {
-        previous: [pl.view(), pr.view()],
-        current: [cl.view(), cr.view()],
+        previous: &before,
+        current: &now,
         intrinsics: [eyes[0], eyes[1]],
         heads: [previous, current].map(|m| (m.position, m.orientation)),
-        ipd_m: sequence.ipd_m()?,
+        ipd_m,
+        lens: None,
     };
-    let hands = [0, 1].map(|h| Some([previous.hands[h]?, current.hands[h]?]));
-    Some(match_hands(&frames, depth, &hands, learned, config))
+    let drawn = [previous, current].map(|m| m.render_ns as i64);
+    let controller = |hand: usize, frame: usize, lag_ms: f32| {
+        let time = drawn[frame] - (f64::from(lag_ms) * 1e6) as i64;
+        controller_at(all, hand, time)
+    };
+    let found = tracker.find(&frames, depth, &controller);
+    if let (Some(found), true) = (&found, std::env::var_os("SSW_LAB_HANDS").is_some()) {
+        let n = found.owner().iter().filter(|&&o| o > 0).count();
+        let ms = started.elapsed().as_secs_f32() * 1e3;
+        let (id, lag) = (current.frame_id, found.lag_ms());
+        eprintln!("hands {id} blocks {n} lag {lag} in {ms:.1} ms");
+    }
+    Ok(found)
 }
 
 fn mean_of(values: &[f64]) -> Option<f64> {
@@ -859,25 +857,42 @@ fn solve_depth(
     Ok(depth)
 }
 
-fn send(estimate: &Estimate, depth: Option<&DepthField>, budget: usize) -> Sent {
+fn send(
+    estimate: &Estimate,
+    depth: Option<&DepthField>,
+    hands: Option<&HandField>,
+    budget: usize,
+) -> Sent {
     if estimate.scene_cut {
         return Sent::SceneCut;
     }
-    let Some(fitted) = fit_to_budget(&estimate.field, depth, budget) else {
+    let mut depth = depth.cloned();
+    if let (Some(depth), Some(hands)) = (&mut depth, hands) {
+        hands.make_room(depth);
+    }
+    let Some(fitted) = fit_to_budget(&estimate.field, depth.as_ref(), hands, budget) else {
         return Sent::OverBudget;
     };
     let (shape, wire) = (fitted.field.shape(), &fitted.payload);
     // What the headset decodes, not what the PC holds.
-    let (field, depth) = match &fitted.depth {
-        None => (decode_payload(shape, Encoding::DeltaZeroRun, wire), None),
-        Some(_) => decode_with_depth(shape, Encoding::DeltaZeroRun, wire)
-            .map(|(field, depth)| (Ok(field), Some(depth)))
-            .expect("codec round trip"),
+    let encoding = Encoding::DeltaZeroRun;
+    let decoded = match (&fitted.depth, &fitted.hands) {
+        (Some(_), Some(_)) => decode_with_hands(shape, encoding, wire)
+            .map(|(field, depth, hands)| (field, Some(depth), Some(hands))),
+        (Some(_), None) => decode_with_depth(shape, encoding, wire)
+            .map(|(field, depth)| (field, Some(depth), None)),
+        (None, _) => decode_payload(shape, encoding, wire).map(|field| (field, None, None)),
     };
-    let field = field.expect("codec round trip");
+    let (field, depth, hands) = decoded.expect("codec round trip");
     debug_assert_eq!((&field, &depth), (&fitted.field, &fitted.depth));
     let bytes = wire.len();
-    Sent::Field(field, depth.map(|d| d.field()), bytes, fitted.coarsened)
+    Sent::Field(
+        field,
+        depth.map(|d| d.field()),
+        hands,
+        bytes,
+        fitted.coarsened,
+    )
 }
 
 fn dump_frame(

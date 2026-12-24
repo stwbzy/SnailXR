@@ -65,7 +65,8 @@ use crate::live_video::{
 };
 use crate::socket_guard::validate_private_socket_parent;
 use crate::ssw_record::{SswRecordFrame, SswRecordOptics, SswRecordRequest, SswRecorder};
-use crate::ssw_send::{LiveMotionField, SeenDepth, SswChain, SswFrame, SswSendStats};
+use crate::ssw_hands::{HandInput, HandWorker};
+use crate::ssw_send::{FieldJob, LiveMotionField, SeenDepth, SswChain, SswFrame, SswSendStats};
 use crate::{LiveEncodedFrame, LiveVideoMailbox};
 
 const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
@@ -2625,6 +2626,11 @@ fn run_frame_host_worker(
                     desktop_dirty |= last_desktop.is_some();
                 }
             }
+            if space_changed || session_changed {
+                ssw.path.clear();
+            }
+            ssw.path
+                .push(pose.pose_time_headset.as_nanos(), grips_of(&ctrls));
             last_pose_gen = Some(pose.reference_space_generation);
             last_pose_session = Some(pose.session_id);
             let same_seq = pose_history
@@ -3809,6 +3815,7 @@ fn run_frame_host_worker(
                                 live_optics_entry,
                                 hsaa_seed,
                                 foveation,
+                                mailbox.ssw_hands_active(),
                             );
                         }
                     },
@@ -3930,14 +3937,14 @@ fn run_frame_host_worker(
                         let _ = send_feedback_with_retry(active_conn, fb);
                         if let Some(estimating) = ssw_submitted {
                             let field = if estimating {
-                                let keyframe = independent;
                                 ssw.collect(
-                                    keyframe,
+                                    independent,
                                     snail_ssw::field_budget_kbps(
                                         mailbox.ssw_budget_kbps(),
                                         session.bitrate_bps(),
                                     ),
                                     prepared.spatial_revision,
+                                    published.then_some(&mailbox),
                                 )
                             } else {
                                 ssw.wait_priming();
@@ -4166,12 +4173,18 @@ struct HostSsw {
     /// Depth failed for this estimator; motion goes on without it.
     depth_failed: bool,
     foveation: Option<FoveationParams>,
+    /// Where the controllers were, for the hands of the fields.
+    path: snail_ssw::ControllerPath,
+    /// Started with the first field that has hands to look for.
+    hands: Option<HandWorker>,
+    hands_failed: bool,
 }
 
 impl HostSsw {
     /// Submits frame N between composition and encoding. Returns `None` if
     /// skipped/failed, `Some(false)` when priming, `Some(true)` when an
     /// estimate is coming.
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
         gpu: &GpuDevice,
@@ -4180,6 +4193,7 @@ impl HostSsw {
         live_optics: Option<(u64, snail_core::HeadsetOptics)>,
         hsaa_seed: Option<snail_gpu::HsaaMotionSeed>,
         foveation: Option<FoveationParams>,
+        hands: bool,
     ) -> Option<bool> {
         let extent = (luma.width, luma.height);
         let optics_rev = live_optics.map_or(0, |(rev, _)| rev);
@@ -4240,6 +4254,10 @@ impl HostSsw {
         }
         self.foveation = foveation;
         estimator.set_foveation(foveation);
+        if let Err(error) = estimator.keep_halves(hands && !self.hands_failed) {
+            self.hands_failed = true;
+            eprintln!("SSW: fields without hands: {error}");
+        }
         // `seed_hsaa` in `ssw_motion.comp` maps linear HSAA vectors into
         // encoded (foveated) space via `unwarp_axis` / `warp_axis`.
         if reset {
@@ -4281,18 +4299,23 @@ impl HostSsw {
     }
 
     /// Collects the estimate of the frame submitted last and builds its field.
+    /// With hands to look for, their thread finishes the field and gives it to
+    /// `mailbox` (`None`: the headset will not have the frame).
     fn collect(
         &mut self,
         keyframe: bool,
         budget_kbps: u32,
         spatial_revision: u64,
+        mailbox: Option<&LiveVideoMailbox>,
     ) -> Option<LiveMotionField> {
+        self.count_hands();
         let estimator = self.estimator.as_mut()?;
         match estimator.collect() {
             Ok(Some((estimate, timing))) => {
                 self.stats
                     .record_timing(timing.gpu_ns, timing.depth_ns, timing.wall_ns);
                 let depth = estimator.take_depth();
+                let halves = estimator.take_halves();
                 let depth = match (depth, self.eyes, self.depth_ipd_m) {
                     (Some(depth), Some(eyes), Some(ipd_m)) => Some(SeenDepth {
                         depth,
@@ -4302,10 +4325,22 @@ impl HostSsw {
                     }),
                     _ => None,
                 };
-                let result =
+                let scene_cut = estimate.scene_cut;
+                let job =
                     self.chain
-                        .complete(&estimate, depth, keyframe, budget_kbps, spatial_revision);
-                self.stats.record(&result, estimate.scene_cut);
+                        .prepare(estimate, depth, keyframe, budget_kbps, spatial_revision);
+                let result = match (job, halves, mailbox) {
+                    (Err(skip), ..) => Err(skip),
+                    (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
+                        match self.find_hands(job, halves, mailbox) {
+                            Ok(()) => return None,
+                            Err(job) => job.build(|_, _| None),
+                        }
+                    }
+                    (Ok(job), ..) => job.build(|_, _| None),
+                };
+                let facts = result.as_ref().map(LiveMotionField::facts);
+                self.stats.record(&facts.map_err(|skip| *skip), scene_cut);
                 result.ok()
             }
             Ok(None) => None,
@@ -4313,6 +4348,43 @@ impl HostSsw {
                 self.fail(self.extent, &error.to_string());
                 None
             }
+        }
+    }
+
+    /// Gives a field to the thread that finds the hands, or back if it cannot.
+    fn find_hands(
+        &mut self,
+        job: FieldJob,
+        halves: [snail_ssw::Plane; 2],
+        mailbox: &LiveVideoMailbox,
+    ) -> Result<(), Box<FieldJob>> {
+        if self.hands.is_none() && !self.hands_failed {
+            let mailbox = mailbox.clone();
+            match HandWorker::start(move |field| {
+                mailbox.try_publish_motion(field);
+            }) {
+                Ok(worker) => self.hands = Some(worker),
+                Err(error) => {
+                    self.hands_failed = true;
+                    eprintln!("SSW: fields without hands: {error}");
+                }
+            }
+        }
+        let Some(worker) = &self.hands else {
+            return Err(Box::new(job));
+        };
+        let path = self.path.clone();
+        let sent = worker.send(job, HandInput { halves, path });
+        self.stats.hands_busy += u64::from(sent.is_err());
+        sent
+    }
+
+    /// Counts the fields that the thread of the hands finished.
+    fn count_hands(&mut self) {
+        while let Some(report) = self.hands.as_ref().and_then(HandWorker::report) {
+            self.stats.record(&report.result, report.scene_cut);
+            self.stats.hands_ns_last = report.took_ns;
+            self.stats.hands_ns_max = self.stats.hands_ns_max.max(report.took_ns);
         }
     }
 
@@ -4326,6 +4398,14 @@ impl HostSsw {
             extent.0, extent.1
         );
     }
+}
+
+/// Grip poses of both controllers, of those that are tracked.
+fn grips_of(controllers: &[TouchPlusControllerState; 2]) -> [Option<snail_ssw::Rigid>; 2] {
+    controllers.map(|c| {
+        let usable = c.connected && c.sample.validity.position.is_valid();
+        usable.then_some((c.sample.pose.position, Quat(c.sample.pose.orientation)))
+    })
 }
 
 /// The estimator's view of a frame about to be encoded.
@@ -4422,10 +4502,7 @@ fn record_ssw_frame(
             position: prepared.pose.head.pose.position,
             orientation: prepared.pose.head.pose.orientation,
             hands: controllers.map_or([None; 2], |both| {
-                both.map(|c| {
-                    let usable = c.connected && c.sample.validity.position.is_valid();
-                    usable.then_some((c.sample.pose.position, c.sample.pose.orientation))
-                })
+                grips_of(&both).map(|grip| grip.map(|(position, Quat(turn))| (position, turn)))
             }),
             width,
             height,

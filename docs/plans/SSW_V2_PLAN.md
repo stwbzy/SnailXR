@@ -293,7 +293,7 @@ visor.
 
 ### V4 — Manos con la pose del mando: laboratorio (2026-12-23)
 
-`hands.rs` (CPU, **sin conectar aún al visor**). En el laboratorio: `--hands`. La primera versión seguía al
+`hands.rs` (CPU). En el laboratorio: `--hands`. La primera versión seguía al
 mando solo donde los vectores medidos coincidían con él; con tomas reales casi no servía (+0,1 dB), porque la mano
 real del avatar no se deja medir por bloques. La actual:
 
@@ -338,8 +338,30 @@ Límites:
 - Precio: el fondo pegado a la mano se arrastra más (error medio de `wave` 0,86 → 1,23 px, `fast` 1,4 → 4,1).
   Es V3, y las tomas son sobre un fondo oscuro y liso: falta un mundo con textura.
 - Aún hay cuadros sueltos con dedos torcidos.
-- Tarda ~20 ms por frame en un núcleo: para usarlo en vivo hay que pasarlo a la GPU o recortarlo.
-- Aquí la pose del refresco es exacta; en el visor es una predicción.
+- Aquí la pose del refresco es exacta.
+
+### V4 — En vivo (2026-12-23)
+
+Conectado de punta a punta; falta probarlo en el visor.
+
+- **Más rápido:** de 20–33 ms a ~7 ms por frame en el laboratorio (~1,6 son reducir las imágenes, que en vivo
+  hace la GPU en su mayor parte). Dos hilos: un ojo cada uno y luego una mano cada uno.
+- Busca en bloques de **32 px** aunque el campo sea de 16: +0,4 dB y la mitad de tiempo.
+- **El retraso de la mano se aprende** (`Lag`, 0–56 ms, empieza en 14): prueba qué retraso explica mejor dónde estaba.
+  Las tomas dan 14 ms y las salas sintéticas aprenden 0, que es el suyo.
+- **Servidor** (`ssw_hands.rs`): la GPU devuelve la imagen a la mitad (`keep_halves`) y un hilo aparte busca las
+  manos, empaqueta el campo y lo publica. Si va con retraso, el campo sale sin manos: el vídeo nunca espera.
+- **Protocolo v0.28**, `SSW_HANDS_V1` (RFC-0007 §2.4).
+- **Visor:** los vectores de las manos se calculan en cada refresco con los mandos reales, medidos y no predichos:
+  la mano parte de la pose con la que se dibujó, que al llegar el frame ya pasó. Pasan de 8 a 10 bits en el
+  shader (±256 px por intervalo). La GPU coincide con la referencia (0,04–0,12 niveles de diferencia media).
+- Consola: `ssw-hands on|off` (encendido por defecto) para comparar; `status` da `with_hands` y `hands_ms`.
+
+Por el mismo camino que el visor (empaquetar y descomprimir), dB sobre ATW cerca de los mandos a 36 fps: saludo 279
++4,05, frenar 403 +4,96, láser 185 +0,90; sin usar al afinar: saludo 520 +3,67, frenar 460 +4,70. A 24 fps: 403
++2,97, saludo 640 +3,24, frenar 660 +2,60.
+
+Si el juego se para, las manos frenan con el resto del campo (`r` ≤ 1,5) y esperan.
 
 ## Descartado
 

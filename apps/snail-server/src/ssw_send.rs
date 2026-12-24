@@ -12,6 +12,8 @@
 //!    [`LiveMotionField`] with [`SswChain::complete`], which applies the
 //!    RFC-0007 rules: source interval 1–250 ms, no field for keyframes, and
 //!    the bitrate budget (encoding 1 → 32-px blocks → less precise vectors).
+//!    With hands, [`SswChain::prepare`] gives a [`FieldJob`] that
+//!    [`crate::ssw_hands`] finishes on its own thread.
 
 use snail_core::{FoveationParams, FrameId};
 use snail_protocol::{
@@ -20,7 +22,7 @@ use snail_protocol::{
 };
 use snail_ssw::{
     attach_to_head, budget_bytes_per_field, eye_translation, fit_to_budget, DepthField, Estimate,
-    EyeIntrinsics, EyeLens, MotionField, Quat,
+    EyeIntrinsics, EyeLens, HandField, MotionField, Quat,
 };
 
 /// Setting 15, SSW mode.
@@ -134,14 +136,20 @@ impl SeenDepth {
                 side * self.ipd_m,
             )
         });
-        let foveation = self.foveation;
-        let to_linear = |eye, uv| foveation.map_or(uv, |f| f.unwarp(eye == 1, uv));
-        let to_encoded = |eye, uv| foveation.map_or(uv, |f| f.warp(eye == 1, uv));
-        let lens = foveation.is_some().then_some(EyeLens {
-            to_linear: &to_linear,
-            to_encoded: &to_encoded,
-        });
-        attach_to_head(field, &mut self.depth, &self.eyes, &moved, lens);
+        let mut depth = self.depth.clone();
+        self.with_lens(|lens| attach_to_head(field, &mut depth, &self.eyes, &moved, lens));
+        self.depth = depth;
+    }
+
+    /// Calls `work` with how the encoded picture is distorted, if it is.
+    pub(crate) fn with_lens<T>(&self, work: impl FnOnce(Option<EyeLens<'_>>) -> T) -> T {
+        let Some(f) = self.foveation else {
+            return work(None);
+        };
+        work(Some(EyeLens {
+            to_linear: &|eye, uv| f.unwarp(eye == 1, uv),
+            to_encoded: &|eye, uv| f.warp(eye == 1, uv),
+        }))
     }
 }
 
@@ -167,7 +175,25 @@ pub struct LiveMotionField {
     pub coarsened: u8,
 }
 
+/// What [`SswSendStats`] counts of a field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FieldFacts {
+    pub bytes: u32,
+    pub coarsened: bool,
+    pub with_depth: bool,
+    pub with_hands: bool,
+}
+
 impl LiveMotionField {
+    pub fn facts(&self) -> FieldFacts {
+        FieldFacts {
+            bytes: self.payload.len() as u32,
+            coarsened: self.coarsened > 0,
+            with_depth: self.flags.contains(MotionFieldFlags::HAS_DEPTH),
+            with_hands: self.flags.contains(MotionFieldFlags::HAS_HANDS),
+        }
+    }
+
     /// Datagrams this field needs.
     pub fn chunk_count(&self) -> usize {
         self.payload.len().div_ceil(MOTION_CHUNK_BYTES)
@@ -225,6 +251,13 @@ pub struct SswSendStats {
     pub fields: u64,
     /// Fields that carried depth.
     pub with_depth: u64,
+    /// Fields that carried a hand.
+    pub with_hands: u64,
+    /// Fields sent without looking for hands: the thread was busy.
+    pub hands_busy: u64,
+    /// Time to find the hands and encode the last field with them, and the longest.
+    pub hands_ns_last: u64,
+    pub hands_ns_max: u64,
     /// Fields sent with 32-px blocks to fit the budget.
     pub coarsened: u64,
     pub skipped_interval: u64,
@@ -254,14 +287,15 @@ pub struct SswSendStats {
 
 impl SswSendStats {
     /// Counts what [`SswChain::complete`] returned.
-    pub fn record(&mut self, result: &Result<LiveMotionField, SswSkip>, scene_cut: bool) {
+    pub fn record(&mut self, result: &Result<FieldFacts, SswSkip>, scene_cut: bool) {
         self.estimates += 1;
         match result {
             Ok(field) => {
-                let bytes = field.payload.len() as u32;
+                let bytes = field.bytes;
                 self.fields += 1;
-                self.with_depth += u64::from(field.flags.contains(MotionFieldFlags::HAS_DEPTH));
-                self.coarsened += u64::from(field.coarsened > 0);
+                self.with_depth += u64::from(field.with_depth);
+                self.with_hands += u64::from(field.with_hands);
+                self.coarsened += u64::from(field.coarsened);
                 self.scene_cuts += u64::from(scene_cut);
                 self.last_payload_bytes = bytes;
                 self.max_payload_bytes = self.max_payload_bytes.max(bytes);
@@ -350,6 +384,25 @@ impl SswChain {
         budget_kbps: u32,
         spatial_revision: u64,
     ) -> Result<LiveMotionField, SswSkip> {
+        self.prepare(
+            estimate.clone(),
+            depth,
+            keyframe,
+            budget_kbps,
+            spatial_revision,
+        )?
+        .build(|_, _| None)
+    }
+
+    /// As [`Self::complete`], leaving the work for later.
+    pub fn prepare(
+        &mut self,
+        estimate: Estimate,
+        depth: Option<SeenDepth>,
+        keyframe: bool,
+        budget_kbps: u32,
+        spatial_revision: u64,
+    ) -> Result<FieldJob, SswSkip> {
         let (Some(previous), Some(current)) = (self.previous, self.current) else {
             return Err(SswSkip::NoPrevious);
         };
@@ -359,18 +412,57 @@ impl SswChain {
         };
         // A cut's field is no prediction for the next frame.
         self.temporal = (!estimate.scene_cut).then(|| estimate.field.clone());
-        build_field(
-            &previous,
-            &current,
+        Ok(FieldJob {
+            previous,
+            current,
             estimate,
             depth,
             budget_kbps,
             spatial_revision,
+        })
+    }
+}
+
+/// An estimate still to be turned into a field.
+pub struct FieldJob {
+    previous: SswFrame,
+    current: SswFrame,
+    estimate: Estimate,
+    depth: Option<SeenDepth>,
+    budget_kbps: u32,
+    spatial_revision: u64,
+}
+
+impl FieldJob {
+    pub fn frame_id(&self) -> FrameId {
+        self.current.frame_id
+    }
+
+    pub fn scene_cut(&self) -> bool {
+        self.estimate.scene_cut
+    }
+
+    pub fn depth(&self) -> Option<&SeenDepth> {
+        self.depth.as_ref()
+    }
+
+    /// The field, with the hands that `find` sees in a field with depth.
+    pub fn build(
+        self,
+        find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
+    ) -> Result<LiveMotionField, SswSkip> {
+        build_with_hands(
+            [&self.previous, &self.current],
+            &self.estimate,
+            self.depth,
+            self.budget_kbps,
+            self.spatial_revision,
+            find,
         )
     }
 }
 
-/// RFC-0007 rules for one field (see the module docs).
+/// RFC-0007 rules for one field (see the module docs), without hands.
 pub fn build_field(
     previous: &SswFrame,
     current: &SswFrame,
@@ -378,6 +470,24 @@ pub fn build_field(
     depth: Option<SeenDepth>,
     budget_kbps: u32,
     spatial_revision: u64,
+) -> Result<LiveMotionField, SswSkip> {
+    build_with_hands(
+        [previous, current],
+        estimate,
+        depth,
+        budget_kbps,
+        spatial_revision,
+        |_, _| None,
+    )
+}
+
+fn build_with_hands(
+    [previous, current]: [&SswFrame; 2],
+    estimate: &Estimate,
+    depth: Option<SeenDepth>,
+    budget_kbps: u32,
+    spatial_revision: u64,
+    find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
 ) -> Result<LiveMotionField, SswSkip> {
     let interval = current
         .render_ns
@@ -390,11 +500,17 @@ pub fn build_field(
     }
     let budget = budget_bytes_per_field(budget_kbps, interval);
     let fitted = match depth {
-        None => fit_to_budget(&estimate.field, None, budget),
+        None => fit_to_budget(&estimate.field, None, None, budget),
         Some(mut seen) => {
             let mut field = estimate.field.clone();
             seen.attach(&mut field, previous, current);
-            fit_to_budget(&field, Some(&seen.depth), budget)
+            let hands = (!estimate.scene_cut)
+                .then(|| find([previous, current], &seen))
+                .flatten();
+            if let Some(hands) = &hands {
+                hands.make_room(&mut seen.depth);
+            }
+            fit_to_budget(&field, Some(&seen.depth), hands.as_ref(), budget)
         }
     }
     .ok_or(SswSkip::OverBudget)?;
@@ -405,6 +521,9 @@ pub fn build_field(
     }
     if fitted.depth.is_some() {
         flags = flags.union(MotionFieldFlags::HAS_DEPTH);
+    }
+    if fitted.hands.is_some() {
+        flags = flags.union(MotionFieldFlags::HAS_HANDS);
     }
     Ok(LiveMotionField {
         spatial_revision,
@@ -613,7 +732,10 @@ mod tests {
             2_000,
             1,
         );
-        stats.record(&field, true);
+        stats.record(
+            &field.as_ref().map(LiveMotionField::facts).map_err(|e| *e),
+            true,
+        );
         stats.record(&Err(SswSkip::OverBudget), false);
         stats.record(&Err(SswSkip::Interval), false);
         stats.record_timing(Some(700_000), None, 2_000_000);

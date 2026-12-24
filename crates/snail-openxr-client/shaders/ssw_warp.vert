@@ -9,6 +9,7 @@
 // Fields with depth (RFC-0007 §2.3): every corner, anchors included, also moves
 // by the parallax of the head since the frame on screen appeared, whole and not
 // scaled by `ratio`, and depth decides what is in front (snail_ssw::EyeMesh).
+// The blocks of the hands (§2.4) arrive with the vectors of the controllers.
 
 layout(push_constant) uniform Push {
     vec4 src_rect;   // u0, v0, u_size, v_size of this eye inside the image
@@ -27,8 +28,9 @@ layout(push_constant) uniform Push {
                      // level: 0 for a field without depth
 } pc;
 
-// One word per block: dx i8 | dy i8 << 8 | confidence << 16 | anchor << 18
-// (snail_ssw::anchor_mask) | depth level << 19 | goes with the head << 26.
+// One word per block: dx | dy << 8 (low 8 bits) | confidence << 16 | anchor << 18
+// (snail_ssw::anchor_mask) | depth level << 19 | goes with the head << 26 |
+// high 2 bits of dx << 27 | of dy << 29 (both are signed, 10 bits).
 layout(std430, set = 0, binding = 1) readonly buffer Field {
     uint blocks[];
 };
@@ -64,6 +66,13 @@ vec2 unwarp(vec2 e) {
     return vec2(unwarp_axis(e.x, pc.fov.x, pc.fov.z), unwarp_axis(e.y, pc.fov.y, pc.fov.w));
 }
 
+// Motion of a block, in wire units.
+vec2 block_motion(uint word) {
+    uint dx = (word & 0xffu) | ((word >> 19) & 0x300u);
+    uint dy = ((word >> 8) & 0xffu) | ((word >> 21) & 0x300u);
+    return vec2(float(int(dx << 22) >> 22), float(int(dy << 22) >> 22));
+}
+
 bool is_anchor(uint word) {
     return (word & 0x40000u) != 0u;
 }
@@ -86,7 +95,7 @@ vec2 corner_motion(uvec2 corner) {
                 anchors = true;
                 toward += vec2(dx == 0 ? 1.0 : -1.0, dy == 0 ? 1.0 : -1.0);
             } else if (((word >> 16) & 3u) != 0u) {
-                sum += vec2(float(int(word << 24) >> 24), float(int(word << 16) >> 24));
+                sum += block_motion(word);
                 n += 1.0;
             }
         }

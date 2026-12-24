@@ -80,10 +80,27 @@ pub struct SswWarp {
     /// Its depth (RFC-0007 §2.3): the head's own movement comes from the live
     /// pose, and `field` is only the rest.
     pub depth: Option<std::sync::Arc<snail_ssw::WireDepth>>,
+    /// Its hands (RFC-0007 §2.4): they follow the live controllers.
+    pub hands: Option<WarpHands>,
     /// `r` of RFC-0007 §1, in `(0, 1]`.
     pub ratio: f32,
     /// Receives the GPU time of earlier warps, in µs (`u32::MAX` = none yet).
     pub gpu_us: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// The hands of an [`SswWarp`].
+#[derive(Clone, Debug)]
+pub struct WarpHands {
+    pub field: std::sync::Arc<snail_ssw::HandField>,
+    /// How long before this refresh the controllers were where the frame shows the
+    /// hands, and where they are to be drawn now.
+    pub grips_ago_ns: [i64; 2],
+}
+
+impl PartialEq for WarpHands {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.field, &other.field) && self.grips_ago_ns == other.grips_ago_ns
+    }
 }
 
 impl PartialEq for SswWarp {
@@ -91,6 +108,7 @@ impl PartialEq for SswWarp {
         let depth = |warp: &Self| warp.depth.as_ref().map(std::sync::Arc::as_ptr);
         std::sync::Arc::ptr_eq(&self.field, &other.field)
             && depth(self) == depth(other)
+            && self.hands == other.hands
             && self.ratio == other.ratio
             && std::sync::Arc::ptr_eq(&self.gpu_us, &other.gpu_us)
     }

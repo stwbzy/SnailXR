@@ -433,7 +433,7 @@ bytes (no length field; the header fixes it):
 | 26 | 1 | `grid_h u8` | `1..=160` |
 | 27 | 1 | `block_px u8` | `8`, `16` or `32` |
 | 28 | 1 | `quant u8` | `1`, `2` or `4` subdivisions per pixel |
-| 29 | 1 | `flags u8` | bit 0 `HEAD_COMPENSATED` (required), bit 1 `SCENE_CUT`, bit 2 `HAS_DEPTH` (from v0.27 with `SSW_DEPTH_V1`, 0 before); other bits rejected |
+| 29 | 1 | `flags u8` | bit 0 `HEAD_COMPENSATED` (required), bit 1 `SCENE_CUT`, bit 2 `HAS_DEPTH` (from v0.27 with `SSW_DEPTH_V1`, 0 before), bit 3 `HAS_HANDS` (from v0.28 with `SSW_HANDS_V1`, only with bit 2); other bits rejected |
 | 30 | 1 | `encoding u8` | `0` raw, `1` delta + zero-run v1 |
 | 31 | 1 | `chunk_index u8` | `< chunk_count` |
 | 32 | 1 | `chunk_count u8` | `1..=48`, equal to `ceil(payload_total / 1,352)` |
@@ -458,6 +458,10 @@ zero-run tokens).
 With `HAS_DEPTH` the depth section follows (`motion_field_depth_len`, not
 counted in that limit): one byte per 32-px block, then `ceil(B / 8)` bytes with
 one bit per vector block. See RFC-0007 §2.3.
+
+With `HAS_HANDS` the hands section goes last (`motion_field_hands_len`): one byte
+of lag, 15 `f32` per hand, then two bitmaps of `ceil(B / 8)` bytes. See RFC-0007
+§2.4.
 
 ### SswTelemetry
 

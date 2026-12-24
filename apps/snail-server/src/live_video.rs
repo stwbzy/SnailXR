@@ -73,6 +73,10 @@ struct SswShared {
     depth_peer: AtomicBool,
     /// Console switch `ssw-depth`, on by default and never saved.
     depth: AtomicBool,
+    /// The headset moves hands with its controllers (`SSW_HANDS_V1`).
+    hands_peer: AtomicBool,
+    /// Console switch `ssw-hands`, on by default and never saved.
+    hands: AtomicBool,
     motion: Mutex<Option<LiveMotionField>>,
     telemetry: Mutex<Option<SswTelemetry>>,
     published: AtomicU64,
@@ -87,6 +91,8 @@ impl Default for SswShared {
             peer: AtomicBool::new(false),
             depth_peer: AtomicBool::new(false),
             depth: AtomicBool::new(true),
+            hands_peer: AtomicBool::new(false),
+            hands: AtomicBool::new(true),
             motion: Mutex::new(None),
             telemetry: Mutex::new(None),
             published: AtomicU64::new(0),
@@ -348,7 +354,26 @@ impl LiveVideoMailbox {
             && self.0.ssw.depth_peer.load(Ordering::Acquire)
     }
 
-    /// Hands a field to the network thread, replacing an unsent older one.
+    /// Set by the network thread beside [`Self::set_ssw_peer`]: `SSW_HANDS_V1`
+    /// negotiated on a v0.28 session.
+    pub fn set_ssw_hands_peer(&self, negotiated: bool) {
+        self.0.ssw.hands_peer.store(negotiated, Ordering::Release);
+    }
+
+    /// Switches the hands of the fields (V4) on or off, live.
+    pub fn set_ssw_hands(&self, on: bool) {
+        self.0.ssw.hands.store(on, Ordering::Release);
+    }
+
+    /// Whether to look for the hands too. They go behind the depth.
+    pub fn ssw_hands_active(&self) -> bool {
+        self.ssw_depth_active()
+            && self.0.ssw.hands.load(Ordering::Acquire)
+            && self.0.ssw.hands_peer.load(Ordering::Acquire)
+    }
+
+    /// Hands a field to the network thread, replacing an unsent older one. One
+    /// older than what waits (the hands take their time) is dropped.
     pub fn try_publish_motion(&self, field: LiveMotionField) -> bool {
         if !self.ssw_active() || !self.is_spatial_revision_active(field.spatial_revision) {
             return false;
@@ -356,6 +381,12 @@ impl LiveVideoMailbox {
         let Ok(mut slot) = self.0.ssw.motion.try_lock() else {
             return false;
         };
+        let newer = |waiting: &LiveMotionField| {
+            waiting.spatial_revision == field.spatial_revision && waiting.frame_id > field.frame_id
+        };
+        if slot.as_ref().is_some_and(newer) {
+            return false;
+        }
         if slot.replace(field).is_some() {
             self.0.ssw.replaced.fetch_add(1, Ordering::Relaxed);
         }

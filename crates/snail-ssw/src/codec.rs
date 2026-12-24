@@ -1,11 +1,13 @@
 //! Payload codec of RFC-0007 §2.1: the decoded layout plus `encoding = 1`
 //! (horizontal delta + zero-run). The chunk header itself belongs to
 //! `snail-protocol`; this module only turns a [`MotionField`] into the
-//! concatenated payload bytes and back, alone or with its depth (§2.3).
+//! concatenated payload bytes and back, alone, with its depth (§2.3), or with
+//! depth and hands (§2.4).
 
 use crate::depth::DepthField;
 use crate::depth_wire::WireDepth;
 use crate::field::{FieldShape, MotionField, MAX_CONFIDENCE};
+use crate::hands::HandField;
 
 /// Payload encoding byte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,26 +43,37 @@ pub enum CodecError {
     NonZeroPadding,
     /// A depth level is above [`crate::WIRE_DEPTH_TOP`].
     DepthRange,
+    /// A hand that cannot be, or a block of one that is not there.
+    HandRange,
 }
 
 /// Encodes `field` as payload bytes.
 pub fn encode_payload(field: &MotionField, encoding: Encoding) -> Vec<u8> {
-    encode(field, None, encoding)
+    encode(field, None, None, encoding)
 }
 
 /// Encodes `field` followed by its depth, which must have been rounded for the
 /// same shape.
 pub fn encode_with_depth(field: &MotionField, depth: &WireDepth, encoding: Encoding) -> Vec<u8> {
-    encode(field, Some(depth), encoding)
+    encode(field, Some(depth), None, encoding)
 }
 
-fn encode(field: &MotionField, depth: Option<&WireDepth>, encoding: Encoding) -> Vec<u8> {
+/// `hands` only go behind a depth.
+fn encode(
+    field: &MotionField,
+    depth: Option<&WireDepth>,
+    hands: Option<&HandField>,
+    encoding: Encoding,
+) -> Vec<u8> {
     let mut decoded = layout(field);
     if encoding == Encoding::DeltaZeroRun {
         delta_forward(field.shape(), &mut decoded);
     }
     if let Some(depth) = depth {
         depth.write(&mut decoded);
+        if let Some(hands) = hands {
+            hands.write(&mut decoded);
+        }
     }
     match encoding {
         Encoding::Raw => decoded,
@@ -93,6 +106,22 @@ pub fn decode_with_depth(
     let depth = WireDepth::read(shape, &decoded[motion_len..])?;
     decoded.truncate(motion_len);
     Ok((motion(shape, encoding, decoded)?, depth))
+}
+
+/// Decodes the payload of a field that carries depth and hands.
+pub fn decode_with_hands(
+    shape: FieldShape,
+    encoding: Encoding,
+    payload: &[u8],
+) -> Result<(MotionField, WireDepth, HandField), CodecError> {
+    let depth_at = shape.decoded_len();
+    let hands_at = depth_at + WireDepth::decoded_len(shape);
+    let total = hands_at + HandField::decoded_len(shape);
+    let mut decoded = expand(encoding, payload, total)?;
+    let depth = WireDepth::read(shape, &decoded[depth_at..hands_at])?;
+    let hands = HandField::read(shape, &decoded[hands_at..])?;
+    decoded.truncate(depth_at);
+    Ok((motion(shape, encoding, decoded)?, depth, hands))
 }
 
 fn expand(encoding: Encoding, payload: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
@@ -273,12 +302,14 @@ pub const MAX_MOTION_CHUNKS: usize = 48;
 pub const MAX_FIELD_PAYLOAD: usize = MOTION_CHUNK_BYTES * MAX_MOTION_CHUNKS;
 
 /// A field ready for the wire.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FittedField {
     /// The field that was encoded (coarser than the input if it was halved).
     pub field: MotionField,
     /// Its depth, if it carries any.
     pub depth: Option<WireDepth>,
+    /// Its hands, if it carries any.
+    pub hands: Option<HandField>,
     /// `encoding = 1` payload.
     pub payload: Vec<u8>,
     /// Times the grid was halved to fit (0 or 1 with 16-px blocks).
@@ -303,21 +334,31 @@ pub fn field_budget_kbps(floor_kbps: u32, video_bps: u32) -> u32 {
 ///
 /// `depth` (as estimated, same grid as `field`) travels in the same payload and
 /// counts against the same budget. It is never dropped to make room: the
-/// vectors are only what it leaves unexplained.
+/// vectors are only what it leaves unexplained. `hands` (same grid) go with it.
 pub fn fit_to_budget(
     field: &MotionField,
     depth: Option<&DepthField>,
+    hands: Option<&HandField>,
     budget: usize,
 ) -> Option<FittedField> {
     let budget = budget.min(MAX_FIELD_PAYLOAD);
     let fits = |field: MotionField, depth: Option<WireDepth>, coarsened| {
-        let payload = encode(&field, depth.as_ref(), Encoding::DeltaZeroRun);
+        let hands = hands
+            .filter(|_| depth.is_some())
+            .map(|h| h.on(field.shape()));
+        let payload = encode(
+            &field,
+            depth.as_ref(),
+            hands.as_ref(),
+            Encoding::DeltaZeroRun,
+        );
         if payload.is_empty() || payload.len() > budget {
             return Err(field);
         }
         Ok(FittedField {
             field,
             depth,
+            hands,
             payload,
             coarsened,
         })
@@ -554,7 +595,7 @@ mod tests {
             }
         }
         let error = |budget: usize| {
-            let fitted = fit_to_budget(&field, None, budget).unwrap();
+            let fitted = fit_to_budget(&field, None, None, budget).unwrap();
             assert!(fitted.payload.len() <= budget);
             assert_eq!(fitted.field.shape().block_px(), 32);
             let (coarse, sent) = (field.coarsen().unwrap(), fitted.field);
@@ -586,9 +627,9 @@ mod tests {
             }
         }
         let full = encode_payload(&field, Encoding::DeltaZeroRun).len();
-        let fitted = fit_to_budget(&field, None, full).unwrap();
+        let fitted = fit_to_budget(&field, None, None, full).unwrap();
         assert_eq!((fitted.coarsened, fitted.payload.len()), (0, full));
-        let fitted = fit_to_budget(&field, None, full - 1).unwrap();
+        let fitted = fit_to_budget(&field, None, None, full - 1).unwrap();
         assert_eq!(fitted.coarsened, 1);
         assert_eq!(fitted.field.shape().block_px(), 32);
         assert_eq!(
@@ -600,7 +641,7 @@ mod tests {
             .unwrap(),
             fitted.field
         );
-        assert!(fit_to_budget(&field, None, 10).is_none());
+        assert!(fit_to_budget(&field, None, None, 10).is_none());
         assert_eq!(MAX_FIELD_PAYLOAD, 64_896);
     }
 }

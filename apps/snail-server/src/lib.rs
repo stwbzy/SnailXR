@@ -40,6 +40,7 @@ pub mod slimevr;
 pub mod slimevr_control;
 pub mod socket_guard;
 mod solarxr;
+mod ssw_hands;
 mod ssw_pacing;
 mod ssw_record;
 mod ssw_send;

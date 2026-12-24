@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 27;
+pub const PROTOCOL_MINOR: u16 = 28;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -112,6 +112,10 @@ pub const WORKSPACES_MINOR: u16 = 26;
 /// First minor where a motion field may carry depth
 /// ([`crate::MotionFieldFlags::HAS_DEPTH`], `SSW_DEPTH_V1`).
 pub const SSW_DEPTH_MINOR: u16 = 27;
+
+/// First minor where a motion field with depth may carry hands
+/// ([`crate::MotionFieldFlags::HAS_HANDS`], `SSW_HANDS_V1`).
+pub const SSW_HANDS_MINOR: u16 = 28;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;

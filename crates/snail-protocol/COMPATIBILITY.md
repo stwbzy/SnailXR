@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 27 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 28 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -119,6 +119,7 @@ top of negotiation (RFC-0006):
 | `1<<28` | `COLOR_DEPTH_10BIT_AV1_V1` (10-bit AV1 `StreamStart::color_depth`) | v0.25 |
 | `1<<29` | `WORKSPACES_V1` (`WorkspaceList`) | v0.26 |
 | `1<<30` | `SSW_DEPTH_V1` (depth inside `MotionFieldChunk`) | v0.27 |
+| `1<<31` | `SSW_HANDS_V1` (hands inside `MotionFieldChunk`) | v0.28 |
 
 ## Matrix
 
@@ -145,9 +146,9 @@ top of negotiation (RFC-0006):
 | 0.23 | 0.5 (18r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
 
 `Nr` = after `N` retries against a pre-RFC-0006 exact-version `0.5` server.
-`version::tests::compatibility_matrix_v05_to_v27` and
-`tests/compatibility_matrix.rs` check all 529 `(0.5..=0.27) × (0.5..=0.27)`
-pairs, all 53 message types, and all 30 capability flags automatically. The
+`version::tests::compatibility_matrix_v05_to_v28` and
+`tests/compatibility_matrix.rs` check all 576 `(0.5..=0.28) × (0.5..=0.28)`
+pairs, all 53 message types, and all 32 capability flags automatically. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
 `apps/snail-quest/src/network.rs` (exact 0.5 server, negotiating 0.6 server,
@@ -211,3 +212,6 @@ Motion fields with depth (v0.27) set `HAS_DEPTH` in `MotionFieldChunk` and
 append a depth section to its payload. The server does it only after
 negotiating `SSW_DEPTH_V1` (`1<<30`); any older session keeps the v0.8 fields
 and rejects the flag.
+
+Motion fields with hands (v0.28) also set `HAS_HANDS` and append a hands
+section after the depth, only after negotiating `SSW_HANDS_V1` (`1<<31`).

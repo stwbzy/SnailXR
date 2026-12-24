@@ -87,8 +87,8 @@ pub use settings::{
 };
 pub use ssw::{
     motion_field_decoded_len, motion_field_decoded_len_checked, motion_field_depth_len,
-    MotionFieldEncoding, MotionFieldFlags, SSW_ESTIMATOR_RANGE, SSW_MODE_RANGE,
-    SSW_MOTION_BUDGET_DEFAULT_KBPS, SSW_MOTION_BUDGET_RANGE,
+    motion_field_hands_len, MotionFieldEncoding, MotionFieldFlags, SSW_ESTIMATOR_RANGE,
+    SSW_MODE_RANGE, SSW_MOTION_BUDGET_DEFAULT_KBPS, SSW_MOTION_BUDGET_RANGE,
 };
 pub use streamers::{
     ClipAction, ClipCodec, ClipQuality, ClipResult, SpectatorView, StreamersFlags,
@@ -150,4 +150,4 @@ pub use wire::{
     MAX_MOTION_SOURCE_INTERVAL_NS, MIN_MOTION_SOURCE_INTERVAL_NS, MOTION_CHUNK_BYTES,
     MOTION_FIELD_CHUNK_HEADER_LEN, SSW_MINOR, SSW_TELEMETRY_LEN,
 };
-pub use wire::{SSW_DEPTH_MINOR, WORKSPACES_MINOR};
+pub use wire::{SSW_DEPTH_MINOR, SSW_HANDS_MINOR, WORKSPACES_MINOR};

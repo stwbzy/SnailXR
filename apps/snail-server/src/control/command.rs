@@ -49,6 +49,8 @@ pub enum ControlCommand {
     FineChroma(bool),
     /// `ssw-depth on|off`: motion fields with depth (SSW V2).
     SswDepth(bool),
+    /// `ssw-hands on|off`: hands that follow the controllers in those fields (SSW V4).
+    SswHands(bool),
     /// `late-frames on|off`: send game frames after their display time.
     LateFrames(bool),
     /// Foveated frames on the small canvas (`VQ-3`).
@@ -111,6 +113,8 @@ commands:
   ssw off|auto|locked-half|adaptive   synchronous spacewarp mode (fields need an SSW_V1 headset)
   ssw-depth on|off          fields with depth: walls and furniture follow the real head
                             (on by default; not saved; needs an SSW_DEPTH_V1 headset)
+  ssw-hands on|off          your hands follow the real controllers between frames
+                            (on by default; not saved; needs an SSW_HANDS_V1 headset)
   late-frames on|off        send the frames of a lagging game even when they are late
                             (on by default; not saved)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
@@ -262,6 +266,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
         ("ssw-depth", ["on"]) => Ok(Some(ControlCommand::SswDepth(true))),
         ("ssw-depth", ["off"]) => Ok(Some(ControlCommand::SswDepth(false))),
+        ("ssw-hands", ["on"]) => Ok(Some(ControlCommand::SswHands(true))),
+        ("ssw-hands", ["off"]) => Ok(Some(ControlCommand::SswHands(false))),
         ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
         ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
@@ -320,7 +326,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "canvas"
             | "jitter" | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save"
-            | "help" | "quit" | "exit" | "ssw-record" | "ssw-depth" | "hsaa-record" | "fbt"
+            | "help" | "quit" | "exit" | "ssw-record" | "ssw-depth" | "ssw-hands" | "hsaa-record" | "fbt"
             | "tracking" | "body" | "clips" | "clip" | "mirror" | "late-frames",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
@@ -666,6 +672,10 @@ mod tests {
             assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswDepth(on))));
         }
         assert!(parse_command("ssw-depth").is_err());
+        for (text, on) in [("ssw-hands on", true), ("ssw-hands off", false)] {
+            assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswHands(on))));
+        }
+        assert!(parse_command("ssw-hands").is_err());
         for (text, on) in [("late-frames on", true), ("late-frames off", false)] {
             assert_eq!(
                 parse_command(text),

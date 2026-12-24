@@ -21,7 +21,8 @@ use std::io::Cursor;
 use ash::vk;
 use snail_core::FoveationParams;
 use snail_ssw::{
-    anchor_mask, MotionField, Quat, WireDepth, MAX_GRID_DIM, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE,
+    anchor_mask, EyeIntrinsics, EyeLens, HandField, MotionField, Quat, Rigid, WireDepth,
+    MAX_GRID_DIM, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE,
 };
 
 const VERTEX_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.vert.spv");
@@ -100,6 +101,93 @@ pub(crate) struct HeadShift<'a> {
     pub(crate) tan: [[f32; 4]; 2],
     /// Metres, in the view axes of the frame.
     pub(crate) moved: [[f32; 3]; 2],
+    pub(crate) hands: Option<HandShift<'a>>,
+}
+
+/// The hands of the frame on screen and where their controllers went.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HandShift<'a> {
+    pub(crate) field: &'a HandField,
+    /// Head the frame was rendered from, and the distance between its eyes.
+    pub(crate) head: (Rigid, f32),
+    /// Grips the hands of the frame were drawn with, and the ones for this refresh.
+    /// `None`: not tracked, the hand moves like the rest of the field.
+    pub(crate) grips: [Option<[Rigid; 2]>; 2],
+}
+
+/// Largest vector that fits in a word, in wire units.
+const WORD_REACH: f32 = 511.0;
+
+/// A block of the vertex shader: what the field says of it.
+fn field_word(vector: [i32; 2], confidence: u8, anchor: bool) -> u32 {
+    let [dx, dy] = vector.map(|v| (v & 0x3ff) as u32);
+    (dx & 0xff)
+        | (dy & 0xff) << 8
+        | u32::from(confidence) << 16
+        | u32::from(anchor) << 18
+        | (dx >> 8) << 27
+        | (dy >> 8) << 29
+}
+
+/// ... and its depth.
+fn depth_word(level: u8, attached: bool) -> u32 {
+    u32::from(level) << 19 | u32::from(attached) << 26
+}
+
+/// Rewrites the blocks of the hands: they go where the controllers went, in front
+/// at their own depth, and pull the blocks around like any that moves.
+fn steer_words(
+    words: &mut [u32],
+    hands: &HandShift<'_>,
+    tan: &[[f32; 4]; 2],
+    eye_px: [usize; 2],
+    foveation: Option<FoveationParams>,
+    (quant, ratio): (u8, f32),
+) {
+    let eyes = tan.map(|t| EyeIntrinsics {
+        tan_left: t[0],
+        tan_right: t[1],
+        tan_up: t[2],
+        tan_down: t[3],
+        width: eye_px[0],
+        height: eye_px[1],
+    });
+    let to_linear = |eye: usize, uv: [f32; 2]| foveation.map_or(uv, |f| f.unwarp(eye == 1, uv));
+    let to_encoded = |eye: usize, uv: [f32; 2]| foveation.map_or(uv, |f| f.warp(eye == 1, uv));
+    let lens = foveation.is_some().then_some(EyeLens {
+        to_linear: &to_linear,
+        to_encoded: &to_encoded,
+    });
+    let field = hands.field;
+    let levels = field.moves().map(|hand| {
+        let inverse = hand.map_or(0.0, |hand| hand.inverse);
+        let top = f32::from(WIRE_DEPTH_TOP);
+        (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8
+    });
+    // The depth of the field is what is behind them.
+    for (word, owner) in words.iter_mut().zip(field.owner()) {
+        if let Some(level) = usize::from(*owner).checked_sub(1).map(|h| levels[h]) {
+            *word = *word & !depth_word(WIRE_DEPTH_TOP, true) | depth_word(level, false);
+        }
+    }
+    field.steer(
+        &eyes,
+        hands.head,
+        &hands.grips,
+        ratio,
+        lens,
+        |block, vector| {
+            let vector = vector.map(|v| {
+                (v * f32::from(quant))
+                    .round()
+                    .clamp(-WORD_REACH, WORD_REACH) as i32
+            });
+            if let Some(word) = words.get_mut(block) {
+                let depth = *word & depth_word(WIRE_DEPTH_TOP, true);
+                *word = field_word(vector, 3, false) | depth;
+            }
+        },
+    );
 }
 
 /// Longest believable step of an eye between two refreshes, metres. Beyond it
@@ -767,8 +855,7 @@ impl SswWarpProgram {
         unsafe {
             let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
 
-            // Field: one word per block, dx | dy << 8 | confidence << 16 |
-            // anchor << 18 | depth << 19 | goes with the head << 26.
+            // Field: one word per block ([`field_word`], [`depth_word`]).
             let anchors = anchor_mask(field);
             let words = std::slice::from_raw_parts_mut(slot.mapped, shape.blocks());
             for (((word, vector), confidence), anchor) in words
@@ -777,14 +864,17 @@ impl SswWarpProgram {
                 .zip(field.confidence())
                 .zip(anchors)
             {
-                *word = u32::from(vector[0] as u8)
-                    | u32::from(vector[1] as u8) << 8
-                    | u32::from(*confidence) << 16
-                    | u32::from(anchor) << 18;
+                *word = field_word(vector.map(i32::from), *confidence, anchor);
             }
             if let Some(head) = head {
                 for (word, (level, attached)) in words.iter_mut().zip(head.depth.blocks()) {
-                    *word |= u32::from(level) << 19 | u32::from(attached) << 26;
+                    *word |= depth_word(level, attached);
+                }
+                if let Some(hands) = head.hands.filter(|h| h.field.shape() == shape) {
+                    let (x0, x1) = source.eye_x[0];
+                    let eye_px = [(x1 - x0).max(1) as usize, source.extent.height as usize];
+                    let step = (shape.quant(), ratio);
+                    steer_words(words, &hands, &head.tan, eye_px, source.foveation, step);
                 }
             }
 
@@ -1281,6 +1371,9 @@ mod gpu_tests {
     /// Depth, tangents and movement of an eye.
     type EyeShift = (WireDepth, [f32; 4], [f32; 3]);
 
+    /// Hands, head with the distance between the eyes, and grips.
+    type Hands = (HandField, (Rigid, f32), [Option<[Rigid; 2]>; 2]);
+
     struct Host {
         _entry: ash::Entry,
         instance: ash::Instance,
@@ -1292,6 +1385,8 @@ mod gpu_tests {
         foveation: std::cell::Cell<Option<FoveationParams>>,
         /// Depth and eye movement of the next recordings, both eyes alike.
         head: std::cell::RefCell<Option<EyeShift>>,
+        /// Hands of the next recordings; they need `head`.
+        hands: std::cell::RefCell<Option<Hands>>,
         /// Format of the source and target images (UNORM unless a test sets it).
         format: std::cell::Cell<vk::Format>,
         timestamp_timing: Option<(f32, u32)>,
@@ -1349,6 +1444,7 @@ mod gpu_tests {
                     format: std::cell::Cell::new(FORMAT),
                     foveation: std::cell::Cell::new(None),
                     head: std::cell::RefCell::new(None),
+                    hands: std::cell::RefCell::new(None),
                     timestamp_timing: (valid_bits > 0)
                         .then_some((properties.limits.timestamp_period, valid_bits)),
                     name: properties
@@ -1627,10 +1723,17 @@ mod gpu_tests {
                         }
                         None => {
                             let head = self.head.borrow();
+                            let hands = self.hands.borrow();
+                            let hands = hands.as_ref().map(|(field, head, grips)| HandShift {
+                                field,
+                                head: *head,
+                                grips: *grips,
+                            });
                             let head = head.as_ref().map(|(depth, tan, moved)| HeadShift {
                                 depth,
                                 tan: [*tan; 2],
                                 moved: [*moved; 2],
+                                hands,
                             });
                             program.record(command, 0, source_desc, field, ratio, head)
                         }
@@ -1905,6 +2008,104 @@ mod gpu_tests {
         for eye in 0..2 {
             assert!(mean_abs_diff(gpu[eye].view(), eyes[eye].view()) < 0.02);
         }
+        host.head.replace(None);
+    }
+
+    /// A field of `shape` with a hand of each side, over a wall 2 m away.
+    fn field_with_hands(shape: FieldShape) -> (MotionField, WireDepth, HandField) {
+        let blocks = shape.blocks();
+        let gw = usize::from(shape.grid_w());
+        let field = scene_field(shape);
+        let wall = DepthField::from_parts(shape, vec![0.5; blocks]).unwrap();
+        let mut bytes = snail_ssw::encode_with_depth(
+            &field,
+            &WireDepth::new(&wall, shape),
+            snail_ssw::Encoding::Raw,
+        );
+        bytes.push(14);
+        for grip_x in [60.0_f32, 190.0] {
+            // Inverse depth, arm, shift, bend and where the eyes see the grip.
+            for v in [
+                2.5, 0.02, 0.0, 0.01, 0.1, 3.0, -2.0, 0.02, -0.01, 0.0, 0.01_f32,
+            ] {
+                bytes.extend(v.to_le_bytes());
+            }
+            for v in [grip_x, 90.0, grip_x, 90.0] {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        let mut masks = [vec![0u8; blocks.div_ceil(8)], vec![0u8; blocks.div_ceil(8)]];
+        for i in 0..blocks {
+            let (x, y) = (
+                i % shape.blocks_per_eye() % gw,
+                i % shape.blocks_per_eye() / gw,
+            );
+            let right = (10..=12).contains(&x);
+            if (right || (3..=5).contains(&x)) && (4..=7).contains(&y) {
+                masks[0][i / 8] |= 1 << (i % 8);
+                masks[1][i / 8] |= u8::from(right) << (i % 8);
+            }
+        }
+        bytes.extend(masks.concat());
+        snail_ssw::decode_with_hands(shape, snail_ssw::Encoding::Raw, &bytes).unwrap()
+    }
+
+    /// The hands go where the controllers went, also farther than a byte reaches,
+    /// and one without a controller moves like the field says.
+    #[test]
+    fn gpu_warp_with_hands_matches_the_cpu_reference() {
+        let Some(host) = Host::new() else {
+            eprintln!("no Vulkan device: SSW hands GPU test skipped");
+            return;
+        };
+        let (w, h) = (256, 176);
+        let eyes = [
+            textured(w, h, [0.0, 0.0], 21),
+            textured(w, h, [3.0, 0.0], 22),
+        ];
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        let (field, depth, hands) = field_with_hands(shape);
+        let k = intrinsics(w, h);
+        let head = (([0.0, 1.6, 0.0], Quat::IDENTITY), 0.064);
+        let turned = Quat([0.0, 0.0, 0.05, (1.0_f32 - 0.05 * 0.05).sqrt()]);
+        let grip = |x: f32, y: f32, q| ([x, y, -0.4], q);
+        let still = grip(-0.15, 1.5, Quat::IDENTITY);
+        let slow = Some([still, grip(-0.12, 1.52, turned)]);
+        let right = grip(0.15, 1.5, Quat::IDENTITY);
+        let fast = Some([right, grip(-0.05, 1.45, turned)]);
+        let translation = [0.013, -0.006, 0.009];
+        host.head.replace(Some((depth.clone(), TAN, translation)));
+        for (grips, ratio) in [
+            ([slow, fast], 0.47_f32),
+            ([slow, None], 0.93),
+            ([slow, fast], 0.0),
+        ] {
+            host.hands.replace(Some((hands.clone(), head, grips)));
+            let (gpu, _) = host.warp([&eyes[0], &eyes[1]], &field, ratio);
+            let steered = hands.steered(&field, &[k; 2], head, &grips, ratio);
+            let mut placed = depth.field();
+            hands.place(&mut placed);
+            let longest = steered.iter().map(|v| v[0].abs()).fold(0.0, f32::max);
+            assert_eq!(
+                longest > 64.0,
+                grips[1].is_some() && ratio > 0.0,
+                "{longest}"
+            );
+            for eye in 0..2 {
+                let head = HeadMotion {
+                    depth: &placed,
+                    intrinsics: k,
+                    translation,
+                };
+                let mesh =
+                    EyeMesh::new(&field, eye, [w, h], 1.0, ratio, Some(&head), Some(&steered));
+                let cpu = draw_mesh(eyes[eye].view(), &mesh);
+                let mad = mean_abs_diff(gpu[eye].view(), cpu.view());
+                eprintln!("hands, ratio {ratio} eye {eye}: mean {mad:.3}, longest {longest:.0}");
+                assert!(mad < 0.8, "mean abs diff {mad}");
+            }
+        }
+        host.hands.replace(None);
         host.head.replace(None);
     }
 
@@ -2260,7 +2461,10 @@ mod tests {
             if x <= EYE_REACH {
                 assert!((eye[0] - x).abs() < 1e-5, "{x}: {eye:?}");
             }
-            assert!(eye[0] >= last - 1e-6 && eye[0] - last <= 0.0101, "{x}: {eye:?}");
+            assert!(
+                eye[0] >= last - 1e-6 && eye[0] - last <= 0.0101,
+                "{x}: {eye:?}"
+            );
             last = eye[0];
         }
         assert!(last < 2.0 * EYE_REACH + 1e-4 && last > 1.9 * EYE_REACH);

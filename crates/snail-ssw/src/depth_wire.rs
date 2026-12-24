@@ -293,7 +293,7 @@ mod tests {
         let shape = FieldShape::covering(2, 1600, 1792, 16, 2).unwrap();
         let (field, depth) = (MotionField::zeroed(shape), scene(shape));
         let alone = encode_payload(&field, Encoding::DeltaZeroRun).len();
-        let fitted = fit_to_budget(&field, Some(&depth), 100_000).unwrap();
+        let fitted = fit_to_budget(&field, Some(&depth), None, 100_000).unwrap();
         assert!(
             fitted.payload.len() < alone + 2_000,
             "{}",
@@ -301,7 +301,7 @@ mod tests {
         );
         let full = fitted.payload.len();
         for budget in [full - 1, 1_000] {
-            let less = fit_to_budget(&field, Some(&depth), budget).unwrap();
+            let less = fit_to_budget(&field, Some(&depth), None, budget).unwrap();
             assert!(less.payload.len() <= budget);
             assert!(less.depth.is_some(), "depth is never dropped");
         }

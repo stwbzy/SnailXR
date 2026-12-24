@@ -67,6 +67,7 @@ pub(super) fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::KEYBOARD_V1)
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::SSW_DEPTH_V1)
+            .union(CapabilityFlags::SSW_HANDS_V1)
             .union(CapabilityFlags::STREAMERS_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
