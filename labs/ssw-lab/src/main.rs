@@ -33,8 +33,8 @@ options:
                           proof a block needs before it moves
   --depth                 stereo depth and the real head pose under the field (V2)
   --hands                 --depth, and hands that follow the controllers (V4)
-  --hands-warm            the controllers are trusted from the start
-  --hands-still N         confidence above which a still block is no hand
+  --hands-delay MS        time the avatar takes to follow a controller
+  --hands-gain F  --hands-reach M  --hands-search PX  --hands-cling N   see HandConfig
   --gpu                   the estimator of the server (needs --features gpu)
   --depth-refine N        steps of the depth refinement
   --depth-rounds N        rounds of the plane fit
@@ -136,9 +136,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                 args.lab.hands.get_or_insert_default();
                 est.settle = est.settle.over_depth();
             }
-            "--hands-warm" => args.lab.hands_warm = true,
-            "--hands-still" => {
-                args.lab.hands.get_or_insert_default().sure_still = parse(&arg, it.next())?;
+            "--hands-delay" => args.lab.hands_delay_ms = parse(&arg, it.next())?,
+            "--hands-gain" => {
+                args.lab.hands.get_or_insert_default().gain = parse(&arg, it.next())?;
+            }
+            "--hands-reach" => {
+                args.lab.hands.get_or_insert_default().reach_m = parse(&arg, it.next())?;
+            }
+            "--hands-search" => {
+                args.lab.hands.get_or_insert_default().search = parse(&arg, it.next())?;
+            }
+            "--hands-cling" => {
+                args.lab.hands.get_or_insert_default().cling = parse(&arg, it.next())?;
             }
             "--depth-levels" => {
                 let depth = args.lab.depth.get_or_insert_default();
@@ -375,6 +384,13 @@ fn print_summary(s: &Summary) {
     if let Some([atw, ssw]) = s.text_psnr {
         println!(
             "{:<16} static text only: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
+            "",
+            ssw - atw
+        );
+    }
+    if let Some([atw, ssw]) = s.hands_psnr {
+        println!(
+            "{:<16} around the controllers: ATW {atw:.2}  SSW {ssw:.2}  Δ{:+.2}",
             "",
             ssw - atw
         );

@@ -36,7 +36,7 @@ pub use field::{
     FieldError, FieldShape, MotionField, MAX_CONFIDENCE, MAX_GRID_DIM, MAX_MOTION_FIELD_DECODED,
 };
 pub use geometry::{prewarp_rotation, EyeIntrinsics, Quat};
-pub use hands::{follow_hands, Followed, HandConfig, HandEvidence, HandPath, HandTrust, Rigid};
+pub use hands::{match_hands, Arm, HandConfig, HandField, HandFrames, Rigid};
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};
 pub use settle::{settle, BlockEvidence, SettleConfig};

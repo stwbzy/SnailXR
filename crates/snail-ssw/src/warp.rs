@@ -66,7 +66,7 @@ pub fn anchor_mask(field: &MotionField) -> Vec<bool> {
 }
 
 /// A field with the vectors of the hands in place of their own, if there are any
-/// ([`crate::follow_hands`]).
+/// ([`crate::HandField::steer`]).
 struct Blocks<'a> {
     field: &'a MotionField,
     anchors: Vec<bool>,
@@ -234,7 +234,7 @@ impl EyeMesh {
     /// explain ([`crate::estimate_compensated`]): the parallax of the real
     /// pose goes underneath, whole and not scaled by `ratio`, and depth
     /// decides what is in front. `hands` are the vectors of
-    /// [`crate::follow_hands`], which take the place of the ones of the field.
+    /// [`crate::HandField::steer`], which take the place of the ones of the field.
     pub fn new(
         field: &MotionField,
         eye: usize,
@@ -435,7 +435,8 @@ mod tests {
             },
             translation: [0.02, 0.0, 0.0],
         };
-        let mesh = |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head), None);
+        let mesh =
+            |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head), None);
         let field = uniform(fine, [0, 0]);
         let (own, coarse) = (mesh(&field), mesh(&field.coarsen().unwrap()));
         for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {

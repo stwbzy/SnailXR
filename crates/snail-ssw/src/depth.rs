@@ -154,6 +154,12 @@ impl DepthField {
         self.mean_around(eye, cx, cy, |i| self.inverse[i])
     }
 
+    /// Something of the world known to be `inverse` deep.
+    pub(crate) fn put(&mut self, index: usize, inverse: f32) {
+        self.inverse[index] = inverse;
+        self.attached[index] = false;
+    }
+
     /// Inverse depth that gives the parallax of corner `(cx, cy)`: what goes
     /// with the head counts as infinitely far.
     pub fn parallax_corner(&self, eye: usize, cx: usize, cy: usize) -> f32 {
