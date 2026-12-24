@@ -127,6 +127,8 @@ const SEAT_SPREAD: f32 = 0.45;
 const SEAT_TURN: f32 = 45.0 * DEG;
 const SEAT_SLIDE_MPS: f32 = 0.8;
 const SEAT_TURN_RAD_S: f32 = 2.0;
+/// A seated foot may be this far past the middle of the hips (leg lengths).
+const SEAT_CROSS: f32 = 0.08;
 /// The sliding foot keeps its turn until it has rested this long, so the
 /// planted flag does not flicker; it hands over to the other foot after
 /// [`SEAT_HOLD_MAX_S`] if that one is waiting.
@@ -590,7 +592,10 @@ impl Locomotion {
             let fresh = seated_foot(frame, i);
             let pin = self.seat[i].get_or_insert_with(|| {
                 // A foot in the air is pinned where it was going to land.
-                let from = feet[i].step.map_or(feet[i].planted, |s| s.to);
+                let Some(step) = feet[i].step else {
+                    return feet[i].planted;
+                };
+                let from = step.to;
                 let mut at = from.position;
                 at.y = floor;
                 Transform::new(at, Quat::from_yaw(from.rotation.robust_yaw()))
@@ -607,7 +612,7 @@ impl Locomotion {
                 .horizontal()
                 .dot(right)
                 * SIDES[i]
-                >= 0.0;
+                >= -SEAT_CROSS * leg;
             let turn = pin.rotation.angle_to(fresh.rotation);
             let ok = (SEAT_REACH.0..=SEAT_REACH.1).contains(&reach)
                 && ahead >= -SEAT_BEHIND
@@ -993,6 +998,10 @@ fn blend_feet(
             rot = rot.slerp(sit.rotation, w_sit / (w_loco + w_sit));
         }
         rot = rot.slerp(lie[i].rotation, w_lie);
+        // Sitting down on a foot that stays where it stood.
+        if w_lie <= 0.0 && loco[i].planted && !unsettled[i] && seat[i] == Some(loco[i].transform) {
+            continue;
+        }
         *foot = FootPose {
             transform: Transform::new(pos, rot),
             planted: w_sit >= 1.0 && seat[i].is_some() && !unsettled[i],

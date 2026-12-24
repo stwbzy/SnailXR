@@ -26,6 +26,7 @@ use crate::filter::{OneEuroParams, OneEuroQuat, OneEuroVec3};
 use crate::lying::{breath, sideness, Arms, HandsAside, LyingRoll, Rolls, BREATH_S};
 use crate::math::{angle_diff, smoothstep, unlerp, wrap_angle, Quat, Transform, Vec3};
 use crate::posture::{Posture, PostureState};
+use crate::seat::{Seat, SeatCue, SeatInput};
 
 const DEG: f32 = PI / 180.0;
 /// Largest head-to-torso yaw twist, radians.
@@ -235,6 +236,12 @@ const ONE_ARM_RAISED: (f32, f32) = (0.0, 0.30);
 /// (sine of its angle from vertical) goes through this range.
 const LYING_FACE_FLAT: (f32, f32) = (0.25, 0.60);
 pub(crate) const FLOOR_HIPS_MAX_SPINE: f32 = 1.12;
+/// Shortest trunk while lying (in spine lengths) and how fast it gets there.
+const LYING_MIN_SPINE: f32 = 0.75;
+const LYING_LAY_TAU_S: f32 = 0.20;
+/// Neck over the lowest hips (metres) where that stops: sitting up is still
+/// lying for a while, with the hips where they are.
+const LYING_FLAT: (f32, f32) = (0.06, 0.18);
 /// How fast the floor anchor is let go of (and taken back).
 const FLOOR_HIPS_TAU_S: f32 = 0.15;
 
@@ -749,6 +756,7 @@ pub struct TorsoSolver {
     floor_sit: f32,
     /// Smoothed one-arm reach twist (yaw, radians) and side bend (radians).
     reach: ReachTwist,
+    seat: Seat,
 }
 
 /// Chest twist and side bend from the hands, see [`reach_cue`].
@@ -784,6 +792,7 @@ impl TorsoSolver {
             kneel: 0.0,
             floor_sit: 0.0,
             reach: ReachTwist::default(),
+            seat: Seat::default(),
         }
     }
 
@@ -824,6 +833,7 @@ impl TorsoSolver {
         self.kneel = 0.0;
         self.floor_sit = 0.0;
         self.reach = ReachTwist::default();
+        self.seat.reset();
     }
 
     /// Shares of the crouch that are kneeling and sitting on the floor,
@@ -838,6 +848,11 @@ impl TorsoSolver {
         };
         self.kneel = unit(kneel);
         self.floor_sit = unit(floor_sit);
+    }
+
+    /// Whether something holds the hips up (previous update's).
+    pub fn seat(&self) -> SeatCue {
+        self.seat.cue()
     }
 
     /// The body lies face down.
@@ -998,6 +1013,27 @@ impl TorsoSolver {
                 Posture::Lying => lying_spine,
             })
             .normalize_or(Vec3::UP);
+        // Going down to a seat, on it and getting up from it.
+        let (lean, lean_w) = self.seat.lean(
+            &SeatInput {
+                neck: c1,
+                ankles: self.support.map(|sup| (sup.feet[0] + sup.feet[1]) * 0.5),
+                planted: self.support.is_some_and(|sup| sup.planted == [true; 2]),
+                forward: Vec3::from_yaw(yaws.stance),
+                depth: 1.0
+                    - (c1.y - calibration.floor_y)
+                        / (calibration.eye_height() + p.eye_to_c1.y).max(0.5),
+                height: p.height,
+                straight: (c1.y - p.neck_length - calibration.floor_y - p.hip_height)
+                    / p.spine_length.max(0.2),
+            },
+            dt,
+        );
+        let low = posture.weight(Posture::Crouching) * self.kneel.max(self.floor_sit);
+        let lean_w = lean_w * (1.0 - lying) * (1.0 - low);
+        let spine_up = spine_up
+            .lerp(tilt(fwd, lean), lean_w)
+            .normalize_or(spine_up);
 
         // Chain: eyes → C1 → neck base → pelvis.
         let neck_dir = (spine_up + head_up.lerp(lying_spine, lying)).normalize_or(spine_up);
@@ -1015,10 +1051,10 @@ impl TorsoSolver {
                 .sqrt();
             hips.y = neck_base.y - rise;
             let hinged_up = (neck_base - hips).normalize_or(spine_up);
-            pelvis = pelvis.lerp(hips, hinge.amount);
-            spine_up = spine_up
-                .lerp(hinged_up, hinge.amount)
-                .normalize_or(spine_up);
+            // Low, the lean above already balances the hips over the feet.
+            let amount = hinge.amount * (1.0 - lean_w);
+            pelvis = pelvis.lerp(hips, amount);
+            spine_up = spine_up.lerp(hinged_up, amount).normalize_or(spine_up);
         }
         // Balance over the feet (standing, not hinged): the hips move towards
         // the loaded foot and stay over the feet while the head sways, so the
@@ -1113,6 +1149,10 @@ impl TorsoSolver {
             *anchor = anchor.lerp(pelvis, 1.0 - (-reseat * dt).exp());
         }
         let pelvis = self.hold_floor_hips(pelvis, neck_base, min_y, p.spine_length, posture, dt);
+        let sitting = posture.current == Posture::Sitting && self.floor_hips.is_none();
+        let pelvis = self
+            .seat
+            .keep(pelvis, neck_base, p.spine_length, fwd, sitting, dt);
 
         let limit = |target: Vec3| match (self.last_pelvis_pos, dt > 0.0) {
             (Some(prev), true) => prev + (target - prev).clamp_length(MAX_PELVIS_SPEED_MPS * dt),
@@ -1217,6 +1257,15 @@ impl TorsoSolver {
             let max_flat = (reach * reach - dy * dy).max(0.0).sqrt();
             let off = (anchor - neck_base).horizontal().clamp_length(max_flat);
             anchor = neck_base + off;
+        }
+        // Lying, the trunk is laid out: hips that touched the floor under
+        // the neck go on towards the feet.
+        let lying = posture.weight(Posture::Lying);
+        let laid = (neck_base - anchor).dot(self.lying_axis);
+        let flat = 1.0 - smoothstep(unlerp(LYING_FLAT.0, LYING_FLAT.1, dy));
+        let short = (spine * LYING_MIN_SPINE - laid).max(0.0) * lying * flat;
+        if short > 0.0 && dt > 0.0 {
+            anchor -= self.lying_axis * (short * (1.0 - (-dt / LYING_LAY_TAU_S).exp()));
         }
         anchor.y = min_y;
         let target = if grounded { 1.0 } else { 0.0 };

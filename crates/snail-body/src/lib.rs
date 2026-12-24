@@ -20,6 +20,7 @@ pub mod pelvis;
 pub mod posture;
 pub mod recording;
 mod rhythm;
+mod seat;
 pub mod skeleton;
 pub mod supervisor;
 

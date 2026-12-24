@@ -12,6 +12,7 @@
 use crate::calibration::Calibration;
 use crate::config::SitMode;
 use crate::math::{smoothstep, unlerp, Transform, Vec3};
+use crate::seat::SeatCue;
 
 /// Posture of the whole body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,6 +49,8 @@ const STAND_EXIT: f32 = 0.85;
 const UPRIGHT: f32 = 0.95;
 /// Below this the head is too low for a chair: crouching (or floor).
 const CHAIR_MIN: f32 = 0.55;
+/// On a known seat, leaning over (tying the shoes) may go this low.
+const SEAT_LEAN_MIN: f32 = 0.35;
 /// A head rolled far over a shoulder is a side lean: it lowers the eyes
 /// without any crouch, so standing allows this much more drop, phased in over
 /// the roll range.
@@ -193,6 +196,7 @@ pub struct PostureTracker {
     hips: Option<(Vec3, Vec3)>,
     /// On a bed or seat (seated profile), and whether face down on it.
     bed: Option<bool>,
+    seat: SeatCue,
 }
 
 impl PostureTracker {
@@ -206,6 +210,7 @@ impl PostureTracker {
             steady_for: 0.0,
             hips: None,
             bed: None,
+            seat: SeatCue::default(),
         }
     }
 
@@ -213,6 +218,11 @@ impl PostureTracker {
     /// for the next update.
     pub fn set_bed(&mut self, bed: Option<bool>) {
         self.bed = bed;
+    }
+
+    /// Whether something holds the hips up, for the next update.
+    pub(crate) fn set_seat(&mut self, seat: SeatCue) {
+        self.seat = seat;
     }
 
     /// Where the hips are and which way the body faces, for the next update.
@@ -359,6 +369,15 @@ impl PostureTracker {
         }
         if sit_mode == SitMode::ForceStanding {
             return Posture::Crouching;
+        }
+        // The hips are held up by something at chair height.
+        let low = if self.seat.seated {
+            SEAT_LEAN_MIN
+        } else {
+            CHAIR_MIN
+        };
+        if ratio >= low && (self.seat.seated || self.seat.supported >= 1.0) {
+            return Posture::Sitting;
         }
         let back = self.backwards_travel(head);
         // Normalise the travel thresholds to body size (tuned for 1.70 m).

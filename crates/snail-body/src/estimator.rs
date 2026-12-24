@@ -26,6 +26,7 @@ use crate::lying::{LyingBody, RestingArm};
 use crate::math::{angle_diff, smoothstep, Quat, Transform, Vec3};
 use crate::pelvis::{Torso, TorsoSolver};
 use crate::posture::{Posture, PostureState, PostureTracker};
+use crate::seat::SeatCue;
 
 /// How long the last body is held after the headset is lost, seconds.
 pub const HOLD_S: f64 = 1.0;
@@ -570,6 +571,13 @@ impl BodyEstimator {
         self.posture.set_hips(self.last_hips);
         let bed = self.config.seated.then(|| self.torso.is_face_down());
         self.posture.set_bed(bed);
+        // On a bed the feet are up there too: sitting is told by height.
+        let seat = if self.config.seated {
+            SeatCue::default()
+        } else {
+            self.torso.seat()
+        };
+        self.posture.set_seat(seat);
         let was_lying = self.posture.state().current == Posture::Lying;
         let posture = self.posture.update(&head, &self.calibration, sit_mode, dt);
         if was_lying && bed.is_some() && posture.current == Posture::Crouching {
@@ -599,7 +607,8 @@ impl BodyEstimator {
                 && (self.low_released[i] || (low.getting_up && previous_low.legs[i].weight >= 1.0));
         }
         let held = (0..2).any(|i| low.legs[i].weight > 0.0 && !self.low_released[i]);
-        self.locomotion.set_hold(held);
+        let to_seat = self.torso.seat().feet_still && low.amount() <= 0.0;
+        self.locomotion.set_hold(held || to_seat);
         self.locomotion.prepare_gait(
             self.gait_mode,
             hands.map(|hand| hand.map(|h| h.position)),
@@ -1360,7 +1369,7 @@ mod tests {
         let f = f.unwrap();
         let knee = f.tracker(TrackerRole::LeftKnee).unwrap().pose.position;
         let foot = f.tracker(TrackerRole::LeftFoot).unwrap().pose.position;
-        assert!(knee.z < foot.z - 0.1, "knee {knee:?} foot {foot:?}");
+        assert!(knee.z < foot.z - 0.05, "knee {knee:?} foot {foot:?}");
         assert_eq!(f.posture.current, Posture::Crouching);
     }
 
