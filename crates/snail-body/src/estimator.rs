@@ -45,7 +45,7 @@ const RESUME_MAX_DROP_M: f32 = 0.15;
 const RESUME_MAX_TURN_RAD: f32 = 0.5;
 /// Grip pose origin to wrist, in controller space (Quest Touch: the wrist is
 /// behind and slightly below the grip centre).
-const GRIP_TO_WRIST: Vec3 = Vec3::new(0.0, -0.01, 0.07);
+pub(crate) const GRIP_TO_WRIST: Vec3 = Vec3::new(0.0, -0.01, 0.07);
 /// Light position smoothing on elbows (damps controller occlusion/re-acquire
 /// pops while staying responsive during fast gestures).
 const ELBOW_BETA: f32 = 2.0;
@@ -110,6 +110,8 @@ const ELBOW_POLE_FILTER: OneEuroParams = OneEuroParams {
     d_cutoff: 1.0,
     enabled: true,
 };
+/// Elbow tracker over the bed, at least, metres.
+const ELBOW_OVER_BED_M: f32 = 0.05;
 /// Fastest turn of the elbow pole about the shoulder, rad/s: a controller
 /// rotation glitch (re-acquire, occlusion) cannot swing the elbow.
 const MAX_ELBOW_POLE_TURN_RAD_S: f32 = 6.0;
@@ -608,7 +610,9 @@ impl BodyEstimator {
             .finish_gait(&mut torso, &feet, &self.calibration, dt);
         self.last_hips = Some((torso.pelvis.position, Vec3::from_yaw(torso.stance_yaw)));
         let knees = self.solve_knees(&torso, &posture, &feet, knee_targets, dt);
-        let elbows = self.solve_elbows(&torso, hands, dt);
+        let bed = (posture.weight(Posture::Lying) > 0.0)
+            .then_some(self.calibration.floor_y + ELBOW_OVER_BED_M);
+        let elbows = self.solve_elbows(&torso, hands, bed, dt);
         let solved = Solved {
             torso,
             feet,
@@ -1012,6 +1016,7 @@ impl BodyEstimator {
         &mut self,
         torso: &Torso,
         hands: [Option<Transform>; 2],
+        bed: Option<f32>,
         dt: f32,
     ) -> [Option<Transform>; 2] {
         let p = &self.calibration.proportions;
@@ -1052,6 +1057,19 @@ impl BodyEstimator {
                         up,
                         1.0 - at_face,
                     );
+                    let pole_dir = match bed {
+                        Some(bed) => {
+                            let arm = solve_two_bone(
+                                shoulder,
+                                wrist,
+                                p.upper_arm,
+                                p.forearm,
+                                shoulder + pole_dir,
+                            );
+                            over_bed(shoulder, wrist, arm.mid, bed).unwrap_or(pole_dir)
+                        }
+                        None => pole_dir,
+                    };
                     let local = chest.rotation.conjugate().rotate(pole_dir);
                     let local = match (self.last_elbow_pole[i], dt > 0.0) {
                         (Some(prev), true) => slew_dir(prev, local, MAX_ELBOW_POLE_TURN_RAD_S * dt),
@@ -1196,6 +1214,30 @@ fn elbow_swivel(
     let w = ELBOW_SWIVEL_SHARE * strength * plausible * near * (1.0 - 0.85 * raised) * trust;
     let (s, c) = (angle * w).sin_cos();
     e1 * c + e2 * s
+}
+
+/// Where an elbow at `elbow` has to point to rest on the bed instead of
+/// sinking into it: the nearest place on the circle it can lie on. `None`
+/// when it is over the bed already or the arm is straight.
+fn over_bed(shoulder: Vec3, wrist: Vec3, elbow: Vec3, bed: f32) -> Option<Vec3> {
+    if elbow.y >= bed {
+        return None;
+    }
+    let axis = (wrist - shoulder).normalize_or(Vec3::DOWN);
+    let centre = shoulder + axis * (elbow - shoulder).dot(axis);
+    let radius = elbow.distance(centre);
+    if radius < 0.01 {
+        return None;
+    }
+    let e1 = (elbow - centre) * (1.0 / radius);
+    let e2 = axis.cross(e1);
+    let top = e2.y.atan2(e1.y);
+    let height = radius * e1.y.hypot(e2.y);
+    let off = ((bed - centre.y) / height.max(1.0e-4))
+        .clamp(-1.0, 1.0)
+        .acos();
+    let (s, c) = (top - top.signum() * off).sin_cos();
+    Some(e1 * c + e2 * s)
 }
 
 /// `from` moved towards `to` by `w`.
@@ -1386,6 +1428,22 @@ mod tests {
             assert!(b.planted);
         }
         assert_eq!(e.steps_taken(), steps);
+    }
+
+    #[test]
+    fn an_elbow_rests_on_the_bed_instead_of_sinking_into_it() {
+        let (shoulder, wrist) = (Vec3::new(0.0, 0.12, 0.0), Vec3::new(0.35, 0.10, 0.1));
+        let bent = |pole: Vec3| solve_two_bone(shoulder, wrist, 0.28, 0.25, shoulder + pole).mid;
+        for pole in [Vec3::new(0.0, -1.0, 0.2), Vec3::new(0.0, -1.0, -0.2)] {
+            let elbow = bent(pole);
+            assert!(elbow.y < 0.0);
+            let rests = bent(over_bed(shoulder, wrist, elbow, 0.05).expect("sinks"));
+            assert!((rests.y - 0.05).abs() < 1.0e-3, "{rests:?}");
+            // On the side it was already leaning to.
+            assert!(rests.z * pole.z > 0.0, "{rests:?}");
+        }
+        let up = bent(Vec3::UP);
+        assert_eq!(over_bed(shoulder, wrist, up, 0.05), None);
     }
 
     #[test]

@@ -21,8 +21,9 @@ use std::collections::VecDeque;
 
 use crate::calibration::Calibration;
 use crate::config::BodyConfig;
+use crate::estimator::GRIP_TO_WRIST;
 use crate::filter::{OneEuroParams, OneEuroQuat, OneEuroVec3};
-use crate::lying::{breath, sideness, HandsAside, LyingRoll, Rolls, BREATH_S};
+use crate::lying::{breath, sideness, Arms, HandsAside, LyingRoll, Rolls, BREATH_S};
 use crate::math::{angle_diff, smoothstep, unlerp, wrap_angle, Quat, Transform, Vec3};
 use crate::posture::{Posture, PostureState};
 
@@ -939,12 +940,18 @@ impl TorsoSolver {
         let across = head_fwd - self.lying_axis * along_body + Vec3::DOWN * along_body.max(0.0);
         let facing = (across.length_squared() > 0.04)
             .then(|| across.dot(lying_side).atan2(across.dot(Vec3::UP)));
+        let wrists = hands.map(|hand| hand.map(|h| h.transform_point(GRIP_TO_WRIST)));
+        let aside = HandsAside::of(wrists, c1, lying_side);
         if entering {
-            self.lying_roll.enter(facing.unwrap_or(0.0));
+            self.lying_roll.enter(facing.unwrap_or(0.0), aside);
         } else if lying > 0.0 {
-            let hands = hands.map(|hand| hand.map(|h| h.position));
-            let aside = HandsAside::of(hands, c1, lying_side);
-            self.lying_roll.update(facing, aside, dt);
+            let arms = Arms {
+                neck: c1 - self.lying_axis * p.neck_length,
+                axis: self.lying_axis,
+                wrists,
+                p,
+            };
+            self.lying_roll.update(facing, aside, Some(&arms), dt);
         } else {
             self.lying_roll = LyingRoll::default();
         }

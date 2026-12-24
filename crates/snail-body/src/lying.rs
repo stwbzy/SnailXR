@@ -10,6 +10,10 @@
 //! each side of the body; on a side both are in front of the chest, on the
 //! side the face looks to (seen in every recording of a user in bed).
 //!
+//! They also tell a side from lying face down with the head turned, and the
+//! arms how far the chest is turned in between ([`Arms`]): it turns to where
+//! both shoulders reach the hands at ease.
+//!
 //! The legs ([`LyingLegs`]) rest apart and almost straight on the back. On a
 //! side the upper one bends forward over the lower one. They stay where they
 //! lie until the body has clearly moved.
@@ -27,18 +31,27 @@ const SIDES: [f32; 2] = [-1.0, 1.0];
 const SIDE_ROLL: f32 = 82.0 * DEG;
 /// Head roll that leaves the back for a side.
 const LEAVE_BACK: f32 = 62.0 * DEG;
+/// The same with both hands on that side already: the body is on its way.
+const LEAVE_BACK_AGREE: f32 = 48.0 * DEG;
 /// On a side: the head back up to here goes back onto the back, past the
 /// second one onto the front.
 const LEAVE_SIDE: (f32, f32) = (30.0 * DEG, 140.0 * DEG);
 /// Face down, the head turned to a side stays this far from facing up.
 const LEAVE_FRONT: f32 = 75.0 * DEG;
+/// Between a side and face down the head may look the same way (turned to a
+/// side): from the first angle on, hands on both sides mean face down; up to
+/// the second one, both hands where the face looks mean that side.
+const FRONT_APART: f32 = 112.0 * DEG;
+const SIDE_TOGETHER: f32 = 135.0 * DEG;
 /// A neck does not turn further than this: the body did.
 const NECK_LIMIT: f32 = 105.0 * DEG;
 /// How long the head holds a new side before the body goes there: with the
 /// hands there too, without knowing, and with the hands saying otherwise.
-const DWELL_AGREE_S: f32 = 0.12;
-const DWELL_S: f32 = 0.35;
-const DWELL_DISAGREE_S: f32 = 1.2;
+const DWELL_AGREE_S: f32 = 0.05;
+const DWELL_S: f32 = 0.25;
+const DWELL_DISAGREE_S: f32 = 1.0;
+/// Before that is face down for sure, the head turned to a side.
+const DWELL_FRONT_S: f32 = 0.4;
 /// Both hands this far to one side of the neck, metres.
 const HANDS_ASIDE_M: f32 = 0.06;
 /// Turning the head lifts a shoulder: from this twist on, by this share, up
@@ -47,9 +60,23 @@ const LEAN_FROM: f32 = 25.0 * DEG;
 const LEAN_SHARE: f32 = 0.45;
 const LEAN_MAX: f32 = 22.0 * DEG;
 const LEAN_HIPS: f32 = 0.35;
-/// How fast the chest and the hips follow (critically damped), 1/s.
-const CHEST_RATE: f32 = 5.0;
-const HIPS_RATE: f32 = 3.8;
+/// The chest turns this far, in this many steps to each side, looking for
+/// ease of the arms; the hips follow a share of it.
+const EASE_MAX: f32 = 36.0 * DEG;
+const EASE_STEPS: i32 = 6;
+const EASE_HIPS: f32 = 0.3;
+/// Turn of the chest as unwelcome as an arm one unit out of its ease.
+const EASE_TURN: f32 = 22.0 * DEG;
+/// Shoulder to wrist, as a share of the arm, within which an arm is at ease;
+/// a wrist this far beyond it, or this far behind the chest, is one unit out.
+const ARM_EASE: (f32, f32) = (0.35, 0.90);
+const ARM_UNIT_M: f32 = 0.06;
+/// How fast the chest goes to another side and the hips follow it, and how
+/// fast it leans and eases the arms (critically damped), 1/s.
+const CHEST_RATE: f32 = 9.5;
+const HIPS_RATE: f32 = 13.0;
+const LEAN_RATE: f32 = 5.0;
+const EASE_RATE: f32 = 6.0;
 /// Lying down straight onto a side, the hips start this much of the way.
 const ENTRY_HIPS: f32 = 0.5;
 /// The waist does not twist further than this.
@@ -103,21 +130,28 @@ impl Rest {
         }
     }
 
-    /// The side `head` (its roll) belongs to, coming from this one.
-    fn next(self, head: f32) -> Self {
-        let from_any = |head: f32| {
-            if head.abs() > LEAVE_SIDE.1 {
+    /// The side `head` (its roll) and the hands belong to, coming from this
+    /// one.
+    fn next(self, head: f32, hands: HandsAside) -> Self {
+        let turned = head.abs();
+        let agree = hands == HandsAside::Together(head.signum());
+        let from_any = || {
+            if turned > LEAVE_SIDE.1 {
                 Self::Front
-            } else if head.abs() > LEAVE_BACK {
+            } else if turned > LEAVE_BACK || (agree && turned > LEAVE_BACK_AGREE) {
                 Self::Side(head.signum())
             } else {
                 Self::Back
             }
         };
         match self {
+            Self::Side(_) if hands == HandsAside::Apart && turned > FRONT_APART => Self::Front,
             Self::Side(s) if (LEAVE_SIDE.0..=LEAVE_SIDE.1).contains(&(s * head)) => self,
-            Self::Front if head.abs() > LEAVE_FRONT => self,
-            _ => from_any(head),
+            Self::Front if agree && (LEAVE_BACK_AGREE..SIDE_TOGETHER).contains(&turned) => {
+                Self::Side(head.signum())
+            }
+            Self::Front if turned > LEAVE_FRONT => self,
+            _ => from_any(),
         }
     }
 }
@@ -149,6 +183,58 @@ impl HandsAside {
     }
 }
 
+/// The arms, as far as they tell how the chest is turned: a shoulder cannot
+/// be further from the wrist than the arm is long, and hands lie in front of
+/// the chest.
+#[derive(Clone, Copy, Debug)]
+pub struct Arms<'a> {
+    pub neck: Vec3,
+    /// From the hips to the head, horizontal.
+    pub axis: Vec3,
+    pub wrists: [Option<Vec3>; 2],
+    pub p: &'a BodyProportions,
+}
+
+impl Arms<'_> {
+    /// How far out of its ease the chest rolled `roll` puts the arms.
+    fn strain(&self, roll: f32) -> f32 {
+        let face = facing(self.axis, roll);
+        let right = face.cross(self.axis);
+        let arm = self.p.arm_length();
+        let outside = |wrist: Vec3, side: f32| {
+            let shoulder = self.neck + right * (side * self.p.shoulder_half_width)
+                - self.axis * self.p.shoulder_drop;
+            let to = wrist - shoulder;
+            let reach = to.length();
+            let far = (reach - ARM_EASE.1 * arm).max(ARM_EASE.0 * arm - reach);
+            let behind = -to.dot(face);
+            (far.max(0.0) / ARM_UNIT_M).powi(2) + (behind.max(0.0) / ARM_UNIT_M).powi(2)
+        };
+        (self.wrists.iter().zip(SIDES))
+            .filter_map(|(wrist, side)| wrist.map(|w| outside(w, side)))
+            .sum()
+    }
+
+    /// Turn of the chest from `roll` that puts the arms at ease: `0` when
+    /// they already are. The average of all turns by how good they are, so
+    /// it moves smoothly with the hands.
+    fn ease(&self, roll: f32) -> f32 {
+        let (mut sum, mut weight) = (0.0, 0.0);
+        let mut costs = [0.0; 2 * EASE_STEPS as usize + 1];
+        let turn = |i: usize| (i as i32 - EASE_STEPS) as f32 * EASE_MAX / EASE_STEPS as f32;
+        for (i, cost) in costs.iter_mut().enumerate() {
+            *cost = self.strain(roll + turn(i)) + (turn(i) / EASE_TURN).powi(2);
+        }
+        let best = costs.iter().copied().fold(f32::INFINITY, f32::min);
+        for (i, cost) in costs.iter().enumerate() {
+            let w = (best - cost).exp();
+            sum += turn(i) * w;
+            weight += w;
+        }
+        sum / weight
+    }
+}
+
 /// Roll of the chest and the hips about the body axis, `0` facing up.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rolls {
@@ -164,33 +250,40 @@ pub struct LyingRoll {
     rest: Rest,
     /// The side the head asks for, and for how long.
     wanted: Option<(Rest, f32)>,
+    /// Roll of the chest and the hips from side to side.
     chest: Follow,
     hips: Follow,
+    /// On top of it: the chest after the head, and after the arms.
+    lean: Follow,
+    ease: Follow,
 }
 
 impl LyingRoll {
     /// Lying down with the head rolled `head`.
-    pub fn enter(&mut self, head: f32) {
-        self.rest = Rest::Back.next(head);
+    pub fn enter(&mut self, head: f32, hands: HandsAside) {
+        self.rest = Rest::Back.next(head, hands);
         self.wanted = None;
         let roll = self.rest.roll();
         let hips = match self.rest {
             Rest::Side(_) => roll * ENTRY_HIPS,
             _ => roll,
         };
-        self.chest = Follow {
-            angle: roll,
-            speed: 0.0,
-        };
-        self.hips = Follow {
-            angle: hips,
-            speed: 0.0,
-        };
+        let still = |angle| Follow { angle, speed: 0.0 };
+        self.chest = still(roll);
+        self.hips = still(hips);
+        self.lean = still(0.0);
+        self.ease = still(0.0);
     }
 
     /// `head`: roll of the face about the body axis, `None` while it looks
     /// along it.
-    pub fn update(&mut self, head: Option<f32>, hands: HandsAside, dt: f32) -> Rolls {
+    pub fn update(
+        &mut self,
+        head: Option<f32>,
+        hands: HandsAside,
+        arms: Option<&Arms>,
+        dt: f32,
+    ) -> Rolls {
         let mut lean = 0.0;
         if let Some(head) = head {
             self.choose(head, hands, dt);
@@ -198,9 +291,12 @@ impl LyingRoll {
             lean = twist.signum() * ((twist.abs() - LEAN_FROM).max(0.0) * LEAN_SHARE).min(LEAN_MAX);
         }
         let rest = self.rest.roll();
+        let ease = arms.map_or(0.0, |arms| arms.ease(rest + lean));
         if dt > 0.0 {
-            self.chest.to(rest + lean, CHEST_RATE, dt);
-            self.hips.to(rest + lean * LEAN_HIPS, HIPS_RATE, dt);
+            self.chest.to(rest, CHEST_RATE, dt);
+            self.hips.to(self.chest.angle, HIPS_RATE, dt);
+            self.lean.to(lean, LEAN_RATE, dt);
+            self.ease.to(ease, EASE_RATE, dt);
             let twist = angle_diff(self.hips.angle, self.chest.angle);
             let over = twist - twist.clamp(-WAIST_TWIST, WAIST_TWIST);
             self.hips.angle = wrap_angle(self.hips.angle + over);
@@ -209,15 +305,17 @@ impl LyingRoll {
     }
 
     pub fn rolls(&self) -> Rolls {
+        let (lean, ease) = (self.lean, self.ease);
+        let share = |lean: f32, ease: f32| lean * LEAN_HIPS + ease * EASE_HIPS;
         Rolls {
-            chest: self.chest.angle,
-            hips: self.hips.angle,
-            hips_speed: self.hips.speed,
+            chest: wrap_angle(self.chest.angle + lean.angle + ease.angle),
+            hips: wrap_angle(self.hips.angle + share(lean.angle, ease.angle)),
+            hips_speed: self.hips.speed + share(lean.speed, ease.speed),
         }
     }
 
     fn choose(&mut self, head: f32, hands: HandsAside, dt: f32) {
-        let next = self.rest.next(head);
+        let next = self.rest.next(head, hands);
         if next == self.rest {
             self.wanted = None;
             return;
@@ -230,7 +328,10 @@ impl LyingRoll {
             0.0
         } else {
             match (next, hands) {
-                (_, HandsAside::Unknown) | (Rest::Front, _) => DWELL_S,
+                (_, HandsAside::Unknown) => DWELL_S,
+                (Rest::Front, HandsAside::Together(_)) => DWELL_S,
+                (Rest::Front, HandsAside::Apart) if head.abs() < SIDE_TOGETHER => DWELL_FRONT_S,
+                (Rest::Front, HandsAside::Apart) => DWELL_AGREE_S,
                 (Rest::Side(s), HandsAside::Together(h)) if s == h => DWELL_AGREE_S,
                 (Rest::Back, HandsAside::Apart) => DWELL_AGREE_S,
                 _ => DWELL_DISAGREE_S,
@@ -315,8 +416,8 @@ const ANKLE_SCALE: f32 = 0.8;
 /// The feet stay where they lie until they should be this far away, metres.
 const STICK_M: f32 = 0.025;
 /// How fast the upper and the lower leg follow, 1/s: the last of the body.
-const UPPER_RATE: f32 = 4.2;
-const LOWER_RATE: f32 = 3.4;
+const UPPER_RATE: f32 = 7.5;
+const LOWER_RATE: f32 = 6.0;
 /// The most a leg stretches lying down.
 const STRETCH: f32 = 0.995;
 
@@ -452,7 +553,7 @@ mod tests {
 
     fn run(roll: &mut LyingRoll, secs: f32, head: f32, hands: HandsAside) -> Vec<Rolls> {
         (0..(secs / DT) as usize)
-            .map(|_| roll.update(Some(head * DEG), hands, DT))
+            .map(|_| roll.update(Some(head * DEG), hands, None, DT))
             .collect()
     }
 
@@ -477,7 +578,7 @@ mod tests {
     #[test]
     fn a_glance_lifts_a_shoulder_and_comes_back() {
         let mut roll = LyingRoll::default();
-        roll.enter(0.0);
+        roll.enter(0.0, HandsAside::Apart);
         let seen = run(&mut roll, 0.9, 80.0, HandsAside::Apart);
         assert!(seen
             .iter()
@@ -490,7 +591,7 @@ mod tests {
     fn rolling_over_runs_down_the_body_and_ends_on_the_side() {
         for s in [-1.0, 1.0] {
             let mut roll = LyingRoll::default();
-            roll.enter(0.0);
+            roll.enter(0.0, HandsAside::Apart);
             let seen = run(&mut roll, 2.2, 88.0 * s, HandsAside::Together(s));
             let at = |deg: f32, f: fn(&Rolls) -> f32| {
                 seen.iter().position(|r| f(r) * s > deg * DEG).unwrap() as f32 * DT
@@ -514,12 +615,45 @@ mod tests {
     #[test]
     fn on_a_side_looking_half_up_stays_there() {
         let mut roll = LyingRoll::default();
-        roll.enter(88.0 * DEG);
+        roll.enter(88.0 * DEG, HandsAside::Unknown);
         run(&mut roll, 2.0, 88.0, HandsAside::Together(1.0));
         let seen = run(&mut roll, 5.0, 40.0, HandsAside::Together(1.0));
         assert!(seen.iter().all(|r| r.hips > 65.0 * DEG));
         let back = run(&mut roll, 2.5, 0.0, HandsAside::Apart);
         assert!(back.last().unwrap().hips.abs() < 3.0 * DEG);
+    }
+
+    #[test]
+    fn from_face_down_the_hands_bring_the_body_to_the_side() {
+        let mut roll = LyingRoll::default();
+        roll.enter(170.0 * DEG, HandsAside::Apart);
+        // The head turned to a side, a hand on each side: still face down.
+        let down = run(&mut roll, 3.0, 95.0, HandsAside::Apart);
+        assert!(down.iter().all(|r| r.hips.abs() > 150.0 * DEG));
+        let aside = run(&mut roll, 1.0, 95.0, HandsAside::Together(1.0));
+        assert!((aside.last().unwrap().hips - SIDE_ROLL).abs() < 8.0 * DEG);
+        // And back: the head cannot look further down than this.
+        let down = run(&mut roll, 1.5, 115.0, HandsAside::Apart);
+        assert!(down.last().unwrap().hips.abs() > 165.0 * DEG);
+    }
+
+    #[test]
+    fn the_chest_turns_until_both_arms_are_at_ease() {
+        let p = BodyProportions::from_height(1.70);
+        let arms = |l: Vec3, r: Vec3| Arms {
+            neck: Vec3::UP * 0.15,
+            axis: Vec3::FORWARD,
+            wrists: [Some(l), Some(r)],
+            p: &p,
+        };
+        // On the back, the hands at the hips: nothing to do.
+        let rest = arms(Vec3::new(-0.3, 0.15, 0.45), Vec3::new(0.3, 0.15, 0.45));
+        assert!(rest.ease(0.0).abs() < 4.0 * DEG);
+        // Reaching far across with the left hand lifts that shoulder.
+        let across = arms(Vec3::new(0.45, 0.25, 0.15), Vec3::new(0.35, 0.15, 0.3));
+        let ease = across.ease(0.0);
+        assert!((8.0 * DEG..=EASE_MAX).contains(&ease), "ease {ease}");
+        assert!(across.strain(ease) < across.strain(0.0));
     }
 
     #[test]
