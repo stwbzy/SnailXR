@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use crate::calibration::Calibration;
 use crate::config::BodyConfig;
 use crate::filter::{OneEuroParams, OneEuroQuat, OneEuroVec3};
+use crate::lying::{breath, sideness, HandsAside, LyingRoll, Rolls, BREATH_S};
 use crate::math::{angle_diff, smoothstep, unlerp, wrap_angle, Quat, Transform, Vec3};
 use crate::posture::{Posture, PostureState};
 
@@ -79,11 +80,13 @@ const REF_HEIGHT: f32 = 1.70;
 /// [`LYING_AXIS_TAU_S`].
 const LYING_AXIS_DEADBAND: f32 = 35.0 * DEG;
 const LYING_AXIS_TAU_S: f32 = 0.6;
-/// Lying, the torso rolls about its axis with the head's facing beyond this
-/// angle from facing up (onto a side, face down), with this time constant:
-/// a glance to the side leaves it, looking that way for a while turns it.
-const LYING_ROLL_DEADBAND: f32 = 30.0 * DEG;
-const LYING_ROLL_TAU_S: f32 = 1.0;
+/// Resting on a side the hips are this much higher than on the back (at
+/// 1.70 m reference height).
+const LYING_SIDE_RISE_M: f32 = 0.045;
+/// Rolling over, the hips settle back in line with the neck: this much per
+/// radian rolled, at most this fast (1/s).
+const ROLL_RESEAT: f32 = 0.9;
+const ROLL_RESEAT_MAX: f32 = 2.0;
 /// Lying down, the body lies between the feet and the head when they are at
 /// least this far apart (horizontal), metres.
 const LYING_FEET_MIN_M: f32 = 0.25;
@@ -251,6 +254,8 @@ pub struct Torso {
     /// Horizontal pelvis→head axis used while lying on the floor (unit length,
     /// never crosses zero during sit-up/lie-down transitions).
     pub lying_axis: Vec3,
+    /// Lying: roll of the chest and the hips about `lying_axis`.
+    pub rolls: Rolls,
     /// Point over which the body balances, the feet stand under it: the neck
     /// pivot, or where it was before a hip hinge.
     pub support: Vec3,
@@ -710,9 +715,10 @@ pub struct TorsoSolver {
     /// Horizontal pelvis→head spine direction used while lying on the floor,
     /// so lifting the chin to look at a mirror never shoots the legs upwards.
     lying_axis: Vec3,
-    /// Lying: roll of the torso about `lying_axis` from facing up, radians
-    /// (`±PI` face down).
-    lying_roll: f32,
+    /// Lying: roll of the torso about `lying_axis`.
+    lying_roll: LyingRoll,
+    /// Time in the current breath, seconds.
+    breath: f32,
     /// Whether the last update had any lying weight.
     was_lying: bool,
     /// Last horizontal direction used by the floor guard, kept continuous so
@@ -757,7 +763,8 @@ impl TorsoSolver {
             dynamic_gait: false,
             hinge: HipHinge::default(),
             lying_axis: Vec3::BACK,
-            lying_roll: 0.0,
+            lying_roll: LyingRoll::default(),
+            breath: 0.0,
             was_lying: false,
             floor_back_dir: None,
             floor_hips: None,
@@ -796,7 +803,8 @@ impl TorsoSolver {
         self.yaw.snap(yaw);
         self.hinge.reset();
         self.lying_axis = -Vec3::from_yaw(yaw);
-        self.lying_roll = 0.0;
+        self.lying_roll = LyingRoll::default();
+        self.breath = 0.0;
         self.was_lying = false;
         self.floor_back_dir = None;
         self.floor_hips = None;
@@ -923,29 +931,28 @@ impl TorsoSolver {
             self.lying_axis = -fwd;
         }
         // Torso roll about the lying axis from the head's facing (see
-        // [`LYING_ROLL_DEADBAND`]).
+        // [`LyingRoll`]).
         let lying_side = self.lying_axis.cross(Vec3::UP).normalize_or(right_of(fwd));
         // Looking away from the feet (lying face down, looking ahead) faces
         // down; towards them (on the back, chin raised) does not count.
         let along_body = head_fwd.dot(self.lying_axis);
         let across = head_fwd - self.lying_axis * along_body + Vec3::DOWN * along_body.max(0.0);
-        if across.length_squared() > 0.04 {
-            let facing = across.dot(lying_side).atan2(across.dot(Vec3::UP));
-            let target = facing.signum() * (facing.abs() - LYING_ROLL_DEADBAND).max(0.0);
-            self.lying_roll = if entering || dt <= 0.0 {
-                target
-            } else {
-                let a = 1.0 - (-dt / LYING_ROLL_TAU_S).exp();
-                wrap_angle(self.lying_roll + angle_diff(self.lying_roll, target) * a)
-            };
-        }
-        if lying <= 0.0 {
-            self.lying_roll = 0.0;
+        let facing = (across.length_squared() > 0.04)
+            .then(|| across.dot(lying_side).atan2(across.dot(Vec3::UP)));
+        if entering {
+            self.lying_roll.enter(facing.unwrap_or(0.0));
+        } else if lying > 0.0 {
+            let hands = hands.map(|hand| hand.map(|h| h.position));
+            let aside = HandsAside::of(hands, c1, lying_side);
+            self.lying_roll.update(facing, aside, dt);
+        } else {
+            self.lying_roll = LyingRoll::default();
         }
         self.was_lying = lying > 0.0;
-        let lying_face = (Vec3::UP * self.lying_roll.cos() + lying_side * self.lying_roll.sin())
-            .normalize_or(Vec3::UP);
-        let min_y_lying = calibration.floor_y + PELVIS_MIN_LYING_Y_M * scale;
+        let rolls = self.lying_roll.rolls();
+        let roll_face = |roll: f32| Vec3::UP * roll.cos() + lying_side * roll.sin();
+        let lying_min = PELVIS_MIN_LYING_Y_M + LYING_SIDE_RISE_M * sideness(rolls.hips).0;
+        let min_y_lying = calibration.floor_y + lying_min * scale;
         let lying_rise = ((c1.y - min_y_lying) / p.spine_length.max(0.2)).clamp(0.0, 0.30);
         let lying_spine = (self.lying_axis * (1.0 - lying_rise * lying_rise).sqrt()
             + Vec3::UP * lying_rise)
@@ -1048,7 +1055,7 @@ impl TorsoSolver {
 
         let max_y = calibration.floor_y + p.hip_height + HIP_HEADROOM_M;
         let min_y = calibration.floor_y
-            + (PELVIS_MIN_UPRIGHT_Y_M * (1.0 - lying) + PELVIS_MIN_LYING_Y_M * lying) * scale;
+            + (PELVIS_MIN_UPRIGHT_Y_M * (1.0 - lying) + lying_min * lying) * scale;
         let raw_back = (pelvis - neck_base).horizontal();
         if raw_back.length_squared() > 0.04 * 0.04 {
             let dir = raw_back.normalize_or(-fwd);
@@ -1084,6 +1091,10 @@ impl TorsoSolver {
             }
         } else if pelvis.y > max_y.max(min_y) {
             pelvis.y = max_y.max(min_y);
+        }
+        let reseat = (rolls.hips_speed.abs() * ROLL_RESEAT).min(ROLL_RESEAT_MAX) * lying;
+        if let Some((anchor, _)) = self.floor_hips.as_mut() {
+            *anchor = anchor.lerp(pelvis, 1.0 - (-reseat * dt).exp());
         }
         let pelvis = self.hold_floor_hips(pelvis, neck_base, min_y, p.spine_length, posture, dt);
 
@@ -1124,12 +1135,12 @@ impl TorsoSolver {
         let flat = spine_up.dot(self.lying_axis);
         let face_up = lying * smoothstep(unlerp(LYING_FACE_FLAT.0, LYING_FACE_FLAT.1, flat));
         let face = Vec3::from_yaw(yaw + gait_yaw + self.reach.yaw * REACH_PELVIS_SHARE)
-            .lerp(lying_face, face_up);
+            .lerp(roll_face(rolls.hips), face_up);
         let raw_pelvis_rot = Quat::from_up_forward(pelvis_up, face, head.rotation.right());
         let chest_yaw = yaws.torso + angle_diff(yaws.torso, head_yaw) * CHEST_TWIST_SHARE
             - gait_yaw * GAIT_CHEST_COUNTER
             + self.reach.yaw;
-        let chest_face = Vec3::from_yaw(chest_yaw).lerp(lying_face, face_up);
+        let chest_face = Vec3::from_yaw(chest_yaw).lerp(roll_face(rolls.chest), face_up);
         let head_tilt = head_up.dot(right_axis) * CHEST_HEAD_ROLL_SHARE * (1.0 - lying);
         let chest_up =
             (spine_up + right_axis * (head_tilt - self.reach.bend.tan())).normalize_or(spine_up);
@@ -1141,7 +1152,10 @@ impl TorsoSolver {
         let chest_rot = self.chest_rot.update(chest_rot_target, dt);
         self.last_pelvis_rot = Some(pelvis_rot);
         self.last_chest_rot = Some(chest_rot);
-        let chest_pos = pelvis + (neck_base - pelvis) * p.chest_along_spine;
+        self.breath = (self.breath + dt.max(0.0)) % BREATH_S;
+        let chest_pos = pelvis
+            + (neck_base - pelvis) * p.chest_along_spine
+            + chest_rot.forward() * (breath(self.breath) * face_up);
 
         Torso {
             c1,
@@ -1152,6 +1166,7 @@ impl TorsoSolver {
             stance_yaw: yaws.stance,
             spine_up,
             lying_axis: self.lying_axis,
+            rolls,
             support,
             hinge: hinge.amount,
             lean_hint: hinge.hint,

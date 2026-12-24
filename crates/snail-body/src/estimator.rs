@@ -22,6 +22,7 @@ use crate::lowpose::{
     floor_sit_first, floor_sit_foot, knee_reach_excess, kneeling_leg, LegPose, LowCues, LowPose,
     LowPoseTracker,
 };
+use crate::lying::facing;
 use crate::math::{angle_diff, smoothstep, Quat, Transform, Vec3};
 use crate::pelvis::{Torso, TorsoSolver};
 use crate::posture::{Posture, PostureState, PostureTracker};
@@ -934,8 +935,10 @@ impl BodyEstimator {
                 .horizontal()
                 .normalize_or(fwd_h);
             let knee_fwd = fwd_h.lerp(foot_fwd, foot_share).normalize_or(fwd_h);
-            let mut pole_dir = (knee_fwd * (1.0 - 0.7 * lying)
-                + Vec3::UP * (0.75 + 0.25 * lying)
+            // Lying they bend to where the hips face (sitting up, the pelvis
+            // itself faces along the legs).
+            let upright = knee_fwd + Vec3::UP * 0.75;
+            let mut pole_dir = (upright.lerp(facing(torso.lying_axis, torso.rolls.hips), lying)
                 + right * (side * 0.06))
                 .normalize_or(Vec3::UP);
             // Kneeling: the thigh points at the knee resting on the floor.

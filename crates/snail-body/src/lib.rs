@@ -13,6 +13,7 @@ pub mod input;
 pub mod leg_lock;
 pub mod locomotion;
 pub mod lowpose;
+mod lying;
 pub mod math;
 pub mod meta;
 pub mod pelvis;

@@ -1,0 +1,597 @@
+//! Lying on a bed or the floor: how the body rolls over, and where the legs
+//! rest.
+//!
+//! Rolling over ([`LyingRoll`]) goes from one resting side to another (back,
+//! either side, face down), never stopping half way: a glance only lifts a
+//! shoulder. It runs down the body like a real one, chest first, hips after
+//! it and the legs last, each starting and stopping smoothly.
+//!
+//! What tells a glance from a roll are the hands. On the back they lie one on
+//! each side of the body; on a side both are in front of the chest, on the
+//! side the face looks to (seen in every recording of a user in bed).
+//!
+//! The legs ([`LyingLegs`]) rest apart and almost straight on the back. On a
+//! side the upper one bends forward over the lower one. They stay where they
+//! lie until the body has clearly moved.
+
+use core::f32::consts::{PI, TAU};
+
+use crate::math::{angle_diff, smoothstep, unlerp, wrap_angle, Quat, Transform, Vec3};
+use crate::skeleton::BodyProportions;
+
+const DEG: f32 = PI / 180.0;
+/// Left, right.
+const SIDES: [f32; 2] = [-1.0, 1.0];
+
+/// Roll of the body resting on a side.
+const SIDE_ROLL: f32 = 82.0 * DEG;
+/// Head roll that leaves the back for a side.
+const LEAVE_BACK: f32 = 62.0 * DEG;
+/// On a side: the head back up to here goes back onto the back, past the
+/// second one onto the front.
+const LEAVE_SIDE: (f32, f32) = (30.0 * DEG, 140.0 * DEG);
+/// Face down, the head turned to a side stays this far from facing up.
+const LEAVE_FRONT: f32 = 75.0 * DEG;
+/// A neck does not turn further than this: the body did.
+const NECK_LIMIT: f32 = 105.0 * DEG;
+/// How long the head holds a new side before the body goes there: with the
+/// hands there too, without knowing, and with the hands saying otherwise.
+const DWELL_AGREE_S: f32 = 0.12;
+const DWELL_S: f32 = 0.35;
+const DWELL_DISAGREE_S: f32 = 1.2;
+/// Both hands this far to one side of the neck, metres.
+const HANDS_ASIDE_M: f32 = 0.06;
+/// Turning the head lifts a shoulder: from this twist on, by this share, up
+/// to this much, and the hips follow a share of it.
+const LEAN_FROM: f32 = 25.0 * DEG;
+const LEAN_SHARE: f32 = 0.45;
+const LEAN_MAX: f32 = 22.0 * DEG;
+const LEAN_HIPS: f32 = 0.35;
+/// How fast the chest and the hips follow (critically damped), 1/s.
+const CHEST_RATE: f32 = 5.0;
+const HIPS_RATE: f32 = 3.8;
+/// Lying down straight onto a side, the hips start this much of the way.
+const ENTRY_HIPS: f32 = 0.5;
+/// The waist does not twist further than this.
+const WAIST_TWIST: f32 = 45.0 * DEG;
+
+/// Critically damped move of `x` (as an offset from its target) with speed
+/// `v`: no jump in speed when the target changes, no overshoot.
+fn settle<T>(offset: T, v: T, rate: f32, dt: f32) -> (T, T)
+where
+    T: Copy
+        + core::ops::Add<Output = T>
+        + core::ops::Sub<Output = T>
+        + core::ops::Mul<f32, Output = T>,
+{
+    let decay = (-rate * dt).exp();
+    let step = (v + offset * rate) * dt;
+    ((offset + step) * decay, (v - step * rate) * decay)
+}
+
+/// An angle that follows its target the short way round.
+#[derive(Clone, Copy, Debug, Default)]
+struct Follow {
+    angle: f32,
+    speed: f32,
+}
+
+impl Follow {
+    fn to(&mut self, target: f32, rate: f32, dt: f32) {
+        let (offset, speed) = settle(angle_diff(target, self.angle), self.speed, rate, dt);
+        self.angle = wrap_angle(target + offset);
+        self.speed = speed;
+    }
+}
+
+/// What the body rests on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Rest {
+    #[default]
+    Back,
+    /// `1.0` towards positive rolls, `-1.0` the other way.
+    Side(f32),
+    Front,
+}
+
+impl Rest {
+    fn roll(self) -> f32 {
+        match self {
+            Self::Back => 0.0,
+            Self::Side(s) => s * SIDE_ROLL,
+            Self::Front => PI,
+        }
+    }
+
+    /// The side `head` (its roll) belongs to, coming from this one.
+    fn next(self, head: f32) -> Self {
+        let from_any = |head: f32| {
+            if head.abs() > LEAVE_SIDE.1 {
+                Self::Front
+            } else if head.abs() > LEAVE_BACK {
+                Self::Side(head.signum())
+            } else {
+                Self::Back
+            }
+        };
+        match self {
+            Self::Side(s) if (LEAVE_SIDE.0..=LEAVE_SIDE.1).contains(&(s * head)) => self,
+            Self::Front if head.abs() > LEAVE_FRONT => self,
+            _ => from_any(head),
+        }
+    }
+}
+
+/// Which side of the body the hands are on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HandsAside {
+    /// A hand is not tracked.
+    Unknown,
+    /// One on each side (or in the middle).
+    Apart,
+    /// Both towards positive (`1.0`) or negative (`-1.0`) rolls.
+    Together(f32),
+}
+
+impl HandsAside {
+    /// `side`: the direction of positive rolls.
+    pub fn of(hands: [Option<Vec3>; 2], neck: Vec3, side: Vec3) -> Self {
+        let [Some(l), Some(r)] = hands.map(|h| h.map(|h| (h - neck).dot(side))) else {
+            return Self::Unknown;
+        };
+        if l.min(r) > HANDS_ASIDE_M {
+            Self::Together(1.0)
+        } else if l.max(r) < -HANDS_ASIDE_M {
+            Self::Together(-1.0)
+        } else {
+            Self::Apart
+        }
+    }
+}
+
+/// Roll of the chest and the hips about the body axis, `0` facing up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rolls {
+    pub chest: f32,
+    pub hips: f32,
+    /// How fast the hips roll, rad/s.
+    pub hips_speed: f32,
+}
+
+/// See the module documentation.
+#[derive(Clone, Debug, Default)]
+pub struct LyingRoll {
+    rest: Rest,
+    /// The side the head asks for, and for how long.
+    wanted: Option<(Rest, f32)>,
+    chest: Follow,
+    hips: Follow,
+}
+
+impl LyingRoll {
+    /// Lying down with the head rolled `head`.
+    pub fn enter(&mut self, head: f32) {
+        self.rest = Rest::Back.next(head);
+        self.wanted = None;
+        let roll = self.rest.roll();
+        let hips = match self.rest {
+            Rest::Side(_) => roll * ENTRY_HIPS,
+            _ => roll,
+        };
+        self.chest = Follow {
+            angle: roll,
+            speed: 0.0,
+        };
+        self.hips = Follow {
+            angle: hips,
+            speed: 0.0,
+        };
+    }
+
+    /// `head`: roll of the face about the body axis, `None` while it looks
+    /// along it.
+    pub fn update(&mut self, head: Option<f32>, hands: HandsAside, dt: f32) -> Rolls {
+        let mut lean = 0.0;
+        if let Some(head) = head {
+            self.choose(head, hands, dt);
+            let twist = angle_diff(self.rest.roll(), head);
+            lean = twist.signum() * ((twist.abs() - LEAN_FROM).max(0.0) * LEAN_SHARE).min(LEAN_MAX);
+        }
+        let rest = self.rest.roll();
+        if dt > 0.0 {
+            self.chest.to(rest + lean, CHEST_RATE, dt);
+            self.hips.to(rest + lean * LEAN_HIPS, HIPS_RATE, dt);
+            let twist = angle_diff(self.hips.angle, self.chest.angle);
+            let over = twist - twist.clamp(-WAIST_TWIST, WAIST_TWIST);
+            self.hips.angle = wrap_angle(self.hips.angle + over);
+        }
+        self.rolls()
+    }
+
+    pub fn rolls(&self) -> Rolls {
+        Rolls {
+            chest: self.chest.angle,
+            hips: self.hips.angle,
+            hips_speed: self.hips.speed,
+        }
+    }
+
+    fn choose(&mut self, head: f32, hands: HandsAside, dt: f32) {
+        let next = self.rest.next(head);
+        if next == self.rest {
+            self.wanted = None;
+            return;
+        }
+        let held = match self.wanted {
+            Some((side, held)) if side == next => held + dt,
+            _ => 0.0,
+        };
+        let dwell = if angle_diff(self.rest.roll(), head).abs() > NECK_LIMIT {
+            0.0
+        } else {
+            match (next, hands) {
+                (_, HandsAside::Unknown) | (Rest::Front, _) => DWELL_S,
+                (Rest::Side(s), HandsAside::Together(h)) if s == h => DWELL_AGREE_S,
+                (Rest::Back, HandsAside::Apart) => DWELL_AGREE_S,
+                _ => DWELL_DISAGREE_S,
+            }
+        };
+        if held >= dwell {
+            self.rest = next;
+            self.wanted = None;
+        } else {
+            self.wanted = Some((next, held));
+        }
+    }
+}
+
+/// Where a body along `axis` (hips to head, horizontal) rolled `roll` faces.
+pub fn facing(axis: Vec3, roll: f32) -> Vec3 {
+    let side = axis.cross(Vec3::UP).normalize_or(Vec3::RIGHT);
+    Vec3::UP * roll.cos() + side * roll.sin()
+}
+
+/// How much a roll is lying on a side, and how much face down, `0..=1`.
+pub fn sideness(roll: f32) -> (f32, f32) {
+    let roll = wrap_angle(roll).abs();
+    let front = smoothstep(unlerp(115.0 * DEG, 165.0 * DEG, roll));
+    let side = smoothstep(unlerp(15.0 * DEG, 70.0 * DEG, roll));
+    (side * (1.0 - front), front)
+}
+
+/// Chest rise with the breath, metres, and breaths per second.
+const BREATH_M: f32 = 0.004;
+const BREATH_HZ: f32 = 0.23;
+
+/// How far the breath lifts the chest at `phase` seconds.
+pub fn breath(phase: f32) -> f32 {
+    BREATH_M * (phase * BREATH_HZ * TAU).sin()
+}
+
+/// One breath, seconds: the phase wraps here.
+pub const BREATH_S: f32 = 1.0 / BREATH_HZ;
+
+/// Hip and knee bend of a resting leg.
+#[derive(Clone, Copy)]
+struct Bend {
+    hip: f32,
+    knee: f32,
+}
+
+impl Bend {
+    const fn new(hip: f32, knee: f32) -> Self {
+        Self {
+            hip: hip * DEG,
+            knee: knee * DEG,
+        }
+    }
+
+    fn mix(self, o: Self, t: f32) -> Self {
+        Self {
+            hip: self.hip + (o.hip - self.hip) * t,
+            knee: self.knee + (o.knee - self.knee) * t,
+        }
+    }
+}
+
+/// On the back, `[left, right]`: nobody lies symmetrical.
+const ON_BACK: [Bend; 2] = [Bend::new(11.0, 25.0), Bend::new(15.0, 32.0)];
+const ON_FRONT: [Bend; 2] = [Bend::new(0.0, 8.0), Bend::new(2.0, 14.0)];
+/// On a side, the leg on top and the one on the bed.
+const SIDE_UPPER: Bend = Bend::new(56.0, 78.0);
+const SIDE_LOWER: Bend = Bend::new(20.0, 38.0);
+/// On the back the feet lie this much further apart than the hips, metres at
+/// [`REF_HEIGHT`], and fall outwards.
+const SPREAD_M: f32 = 0.05;
+const SPLAY: f32 = 22.0 * DEG;
+/// The feet hang relaxed, toes pointed: on the back, a side and the front.
+const POINTED: [f32; 3] = [25.0 * DEG, 30.0 * DEG, 60.0 * DEG];
+/// The upper foot rests on the lower leg, and passes over it on the way.
+const UPPER_REST_M: f32 = 0.06;
+const UPPER_LIFT_M: f32 = 0.04;
+const REF_HEIGHT: f32 = 1.70;
+/// Ankle tracker over the bed, as a share of its standing height (heel down).
+const ANKLE_SCALE: f32 = 0.8;
+/// The feet stay where they lie until they should be this far away, metres.
+const STICK_M: f32 = 0.025;
+/// How fast the upper and the lower leg follow, 1/s: the last of the body.
+const UPPER_RATE: f32 = 4.2;
+const LOWER_RATE: f32 = 3.4;
+/// The most a leg stretches lying down.
+const STRETCH: f32 = 0.995;
+
+/// The body the legs hang from.
+#[derive(Clone, Copy, Debug)]
+pub struct LyingBody<'a> {
+    pub hips: [Vec3; 2],
+    /// From the hips to the head, horizontal.
+    pub axis: Vec3,
+    pub rolls: Rolls,
+    pub floor_y: f32,
+    pub p: &'a BodyProportions,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Resting {
+    /// Where the foot lies; lags behind the pose, see [`STICK_M`].
+    at: Vec3,
+    pos: Vec3,
+    vel: Vec3,
+}
+
+/// See the module documentation.
+#[derive(Clone, Debug, Default)]
+pub struct LyingLegs {
+    feet: [Option<Resting>; 2],
+}
+
+impl LyingLegs {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Feet lying down. They start from `from`, so sitting back stretches
+    /// the legs along the bed instead of moving them there at once.
+    pub fn update(&mut self, body: &LyingBody, from: [Vec3; 2], dt: f32) -> [Transform; 2] {
+        [0, 1].map(|i| {
+            let hip = body.hips[i];
+            let pose = body.ankle(i);
+            let foot = self.feet[i].get_or_insert(Resting {
+                at: pose,
+                pos: if dt > 0.0 { from[i] } else { pose },
+                vel: Vec3::ZERO,
+            });
+            let off = (pose - foot.at).horizontal();
+            foot.at += off - off.clamp_length(STICK_M);
+            foot.at.y = pose.y;
+            if dt > 0.0 {
+                let rate = if body.is_upper(i) {
+                    UPPER_RATE
+                } else {
+                    LOWER_RATE
+                };
+                let (offset, vel) = settle(foot.pos - foot.at, foot.vel, rate, dt);
+                foot.pos = foot.at + offset;
+                foot.vel = vel;
+            }
+            // Never further than the leg reaches (the hips drag the foot).
+            let drop = foot.pos.y - hip.y;
+            let reach = body.p.leg_length() * STRETCH;
+            let flat = (reach * reach - drop * drop).max(0.0).sqrt();
+            let ankle = hip + (foot.pos - hip).horizontal().clamp_length(flat) + Vec3::UP * drop;
+            foot.pos = ankle;
+            body.foot(i, ankle)
+        })
+    }
+}
+
+impl LyingBody<'_> {
+    fn is_upper(&self, i: usize) -> bool {
+        SIDES[i] * self.rolls.hips > 0.0
+    }
+
+    fn face(&self) -> Vec3 {
+        facing(self.axis, self.rolls.hips)
+    }
+
+    /// Ankle of leg `i` at rest. Its upper leg starts bending with the
+    /// chest, before the hips turn: it is what pushes a body over.
+    fn ankle(&self, i: usize) -> Vec3 {
+        let p = self.p;
+        let scale = p.height / REF_HEIGHT;
+        let (side, front) = sideness(self.rolls.hips);
+        let (early, _) = sideness(self.rolls.chest);
+        let upper = self.is_upper(i);
+        let (on_side, bent) = if upper {
+            (SIDE_UPPER, side.max(early * (1.0 - front) * 0.6))
+        } else {
+            (SIDE_LOWER, side)
+        };
+        let bend = ON_BACK[i].mix(ON_FRONT[i], front).mix(on_side, bent);
+        let down = -self.axis;
+        let face = self.face();
+        let out = down.cross(face) * SIDES[i];
+        let (hs, hc) = bend.hip.sin_cos();
+        let (ks, kc) = (bend.knee - bend.hip).sin_cos();
+        let mut ankle = self.hips[i]
+            + (down * hc + face * hs) * p.thigh
+            + (down * kc - face * ks) * p.shin
+            + out * (SPREAD_M * scale * (1.0 - side));
+        ankle.y = self.floor_y + p.ankle_height * ANKLE_SCALE;
+        if upper {
+            ankle.y += (UPPER_REST_M * side + UPPER_LIFT_M * 4.0 * side * (1.0 - side)) * scale;
+        }
+        ankle
+    }
+
+    /// The foot at `ankle`: along the shin, relaxed.
+    fn foot(&self, i: usize, ankle: Vec3) -> Transform {
+        let hip = self.hips[i];
+        let face = self.face();
+        let leg = crate::ik::solve_two_bone(hip, ankle, self.p.thigh, self.p.shin, hip + face);
+        let shin = (leg.mid - ankle).normalize_or(self.axis);
+        let toes = (face - shin * face.dot(shin)).normalize_or(face);
+        let (side, front) = sideness(self.rolls.hips);
+        let back = 1.0 - side - front;
+        let pointed = POINTED[0] * back + POINTED[1] * side + POINTED[2] * front;
+        let (s, c) = pointed.sin_cos();
+        let up = shin * c + toes * s;
+        let forward = toes * c - shin * s;
+        // Outwards is a turn about the shin: right foot clockwise from above.
+        let splay = Quat::from_axis_angle(shin, -SIDES[i] * SPLAY * back);
+        let right = forward.cross(up);
+        Transform::new(ankle, splay * Quat::from_up_forward(up, forward, right))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 90.0;
+
+    fn run(roll: &mut LyingRoll, secs: f32, head: f32, hands: HandsAside) -> Vec<Rolls> {
+        (0..(secs / DT) as usize)
+            .map(|_| roll.update(Some(head * DEG), hands, DT))
+            .collect()
+    }
+
+    fn body(p: &BodyProportions, roll: f32) -> LyingBody<'_> {
+        // Head towards -Z, so positive rolls (axis × up) face +X, the right.
+        let face = facing(Vec3::FORWARD, roll);
+        let right = face.cross(Vec3::FORWARD);
+        let hip = Vec3::UP * 0.14;
+        LyingBody {
+            hips: SIDES.map(|s| hip + right * (s * p.hip_half_width)),
+            axis: Vec3::FORWARD,
+            rolls: Rolls {
+                chest: roll,
+                hips: roll,
+                hips_speed: 0.0,
+            },
+            floor_y: 0.0,
+            p,
+        }
+    }
+
+    #[test]
+    fn a_glance_lifts_a_shoulder_and_comes_back() {
+        let mut roll = LyingRoll::default();
+        roll.enter(0.0);
+        let seen = run(&mut roll, 0.9, 80.0, HandsAside::Apart);
+        assert!(seen
+            .iter()
+            .all(|r| r.chest < 25.0 * DEG && r.hips < 10.0 * DEG));
+        let last = *run(&mut roll, 2.0, 0.0, HandsAside::Apart).last().unwrap();
+        assert!(last.chest.abs() < DEG && last.hips.abs() < DEG);
+    }
+
+    #[test]
+    fn rolling_over_runs_down_the_body_and_ends_on_the_side() {
+        for s in [-1.0, 1.0] {
+            let mut roll = LyingRoll::default();
+            roll.enter(0.0);
+            let seen = run(&mut roll, 2.2, 88.0 * s, HandsAside::Together(s));
+            let at = |deg: f32, f: fn(&Rolls) -> f32| {
+                seen.iter().position(|r| f(r) * s > deg * DEG).unwrap() as f32 * DT
+            };
+            let (chest, hips) = (at(45.0, |r| r.chest), at(45.0, |r| r.hips));
+            assert!(chest < 0.6, "chest took {chest} s");
+            assert!(
+                (0.05..0.5).contains(&(hips - chest)),
+                "hips {hips}, chest {chest}"
+            );
+            let last = seen.last().unwrap();
+            assert!(last.hips * s > 78.0 * DEG && last.chest * s > 78.0 * DEG);
+            // Starts and stops softly: speed never jumps, no overshoot.
+            for w in seen.windows(2) {
+                assert!((w[1].hips_speed - w[0].hips_speed).abs() < 0.35);
+                assert!(w[1].hips * s <= SIDE_ROLL + LEAN_MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_side_looking_half_up_stays_there() {
+        let mut roll = LyingRoll::default();
+        roll.enter(88.0 * DEG);
+        run(&mut roll, 2.0, 88.0, HandsAside::Together(1.0));
+        let seen = run(&mut roll, 5.0, 40.0, HandsAside::Together(1.0));
+        assert!(seen.iter().all(|r| r.hips > 65.0 * DEG));
+        let back = run(&mut roll, 2.5, 0.0, HandsAside::Apart);
+        assert!(back.last().unwrap().hips.abs() < 3.0 * DEG);
+    }
+
+    #[test]
+    fn hands_tell_only_what_both_say() {
+        let aside = |l: f32, r: f32| {
+            HandsAside::of(
+                [l, r].map(|x| Some(Vec3::new(x, 0.1, 0.0))),
+                Vec3::ZERO,
+                Vec3::RIGHT,
+            )
+        };
+        assert_eq!(aside(0.3, 0.1), HandsAside::Together(1.0));
+        assert_eq!(aside(-0.3, -0.1), HandsAside::Together(-1.0));
+        assert_eq!(aside(0.3, -0.2), HandsAside::Apart);
+        let one = HandsAside::of([None, Some(Vec3::RIGHT)], Vec3::ZERO, Vec3::RIGHT);
+        assert_eq!(one, HandsAside::Unknown);
+    }
+
+    #[test]
+    fn on_a_side_the_upper_leg_bends_forward_over_the_lower_one() {
+        let p = BodyProportions::from_height(1.70);
+        for roll in [-SIDE_ROLL, SIDE_ROLL] {
+            let b = body(&p, roll);
+            let upper = usize::from(roll > 0.0);
+            assert!(b.hips[upper].y > b.hips[1 - upper].y, "roll {roll}");
+            let feet = [0, 1].map(|i| b.ankle(i));
+            let ahead = (feet[upper] - feet[1 - upper]).dot(b.face());
+            assert!((0.08..0.30).contains(&ahead), "ahead {ahead}");
+            assert!(feet[upper].y > feet[1 - upper].y);
+            // Bent, and the other one less.
+            let bent = |i: usize| b.hips[i].distance(feet[i]) / p.leg_length();
+            assert!(bent(upper) < 0.85 && (0.90..0.98).contains(&bent(1 - upper)));
+        }
+    }
+
+    #[test]
+    fn on_the_back_the_feet_lie_apart_and_fall_outwards() {
+        let p = BodyProportions::from_height(1.70);
+        let b = body(&p, 0.0);
+        let right = (b.hips[1] - b.hips[0]).normalize_or(Vec3::RIGHT);
+        let feet = LyingLegs::default().update(&b, [Vec3::ZERO; 2], 0.0);
+        let apart = (feet[1].position - feet[0].position).dot(right);
+        assert!((0.20..0.35).contains(&apart), "apart {apart}");
+        for (i, foot) in feet.iter().enumerate() {
+            let toes = foot.rotation.forward();
+            assert!(toes.y > 0.5, "toes {toes:?}");
+            assert!(toes.dot(right) * SIDES[i] > 0.15, "toes {toes:?}");
+        }
+    }
+
+    #[test]
+    fn resting_feet_ignore_small_moves_and_slide_smoothly_after_big_ones() {
+        let p = BodyProportions::from_height(1.70);
+        let mut legs = LyingLegs::default();
+        let still = body(&p, 0.0);
+        let rest = legs.update(&still, [Vec3::ZERO; 2], 0.0);
+        let moved = |by: f32| {
+            let mut b = still;
+            b.hips = b.hips.map(|h| h + Vec3::RIGHT * by);
+            b
+        };
+        for i in 0..90 {
+            let feet = legs.update(&moved(0.02 * (i as f32 * 0.3).sin()), [Vec3::ZERO; 2], DT);
+            assert!(feet[0].position.distance(rest[0].position) < 1e-3);
+        }
+        let mut last = rest;
+        for _ in 0..180 {
+            let feet = legs.update(&moved(0.20), [Vec3::ZERO; 2], DT);
+            assert!(feet[0].position.distance(last[0].position) < 0.01);
+            last = feet;
+        }
+        let slid = (last[0].position - rest[0].position).x;
+        assert!((slid - 0.20 + STICK_M).abs() < 0.01, "slid {slid}");
+    }
+}
