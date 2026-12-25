@@ -73,7 +73,7 @@ imágenes: hace falta la dependencia `png` (Rust puro) en PC y gafas, pasando po
   que él mismo envió y monta la orden; nunca llega un comando ni una URL.
 - Orden: `steam steam://launch/<id>/VR`, la URL que Steam pone en su manifiesto.
   `steam://rungameid/<id>` no: con VRChat abre el diálogo «Select launch option»
-  (GL-0). Falta probar `launch/…/VR` con un juego fuera del manifiesto (Basis).
+  (GL-0). `launch/…/VR` también abre en VR un juego fuera del manifiesto (Basis).
   En Flatpak,
   `flatpak run com.valvesoftware.Steam …`.
 - Si Steam está cerrado, arrancaría como hijo del servidor y moriría con él: se
@@ -165,8 +165,18 @@ GL-3. Todo en local, sin push.
 | VRChat con `launch/438100/VR`, Steam abierto | sin diálogo; `VRChat.exe` a los 20 s; carga el cliente de SnailXR y reconoce «Meta Quest 3S» |
 | VRChat con `rungameid/438100` | diálogo para elegir VR o escritorio; descartado |
 | Identificar el juego | `VRChat.exe` tiene la conexión a `frame.sock`, comparte espacio de PID con el servidor y trae `SteamAppId`. `SO_PEERCRED` no se leyó en el propio servidor (ptrace lo impide); se cubre en GL-1 |
-| Steam cerrado | pendiente: Standable está abierto y cerrar Steam lo cerraría |
+| VRChat con Steam cerrado, `launch/438100/VR` | Steam arranca solo y VRChat entra en VR sin diálogo; proceso a los 36 s, ventana a los 40 s |
+| Basis Labs (3157090, fuera del manifiesto), `launch/3157090/VR` | sin diálogo y en modo OpenVR, pero cayó a escritorio: sus opciones de lanzamiento fijan `VR_OVERRIDE` a una compilación borrada (`Init_InterfaceNotFound`) |
+| La misma orden de Basis sin `VR_OVERRIDE`, fuera de Steam | conecta por SnailXR con «Meta Quest 3S» y lleva `SteamAppId=3157090` |
 | Steam Flatpak | pendiente: no está instalado aquí |
+
+Consecuencias para GL-1:
+
+- El juego se identifica por `SteamAppId`, nunca por el nombre del proceso:
+  el de Basis pasa a llamarse «Unity Main Thre».
+- Un juego puede abrirse y no entrar en VR. `GameLaunchStatus` da el
+  lanzamiento por bueno solo cuando el juego conecta con SnailXR; si no, avisa.
+  El tiempo de espera debe cubrir el arranque de Steam en frío.
 
 ## 8. Riesgos
 
