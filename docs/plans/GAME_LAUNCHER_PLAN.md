@@ -5,8 +5,8 @@ VR del usuario (1 a 3). Con el láser se elige uno y el PC lo abre. El panel dur
 20 segundos; después los mismos juegos quedan en el menú, sección PC, debajo de
 la dirección del PC, mientras no haya un juego VR abierto.
 
-Estado (2026-12-25): GL-0 a GL-5 hechas, panel y menú sin probar aún con las
-gafas. Diseño elegido: **Isla**. Falta la prueba completa (GL-6).
+Estado (2026-12-25): GL-0 a GL-6 hechas. Diseño elegido: **Isla**. El usuario lo
+probó con las gafas (servidor y APK v59) y funcionó bien, sin pedir ajustes.
 
 ## 1. Qué ve el usuario
 
@@ -238,7 +238,12 @@ igual en `main` (`343b0f2`) sin estos cambios.
 - Tarjetas de 104 px de alto (124 en la maqueta), para dejar sitio a 4 filas.
 - «Juegos al conectar» (`games_on_connect`), activado por defecto. Encenderlo
   cuenta desde la siguiente conexión; la franja no depende de él.
-- Pendiente: probarlo con las gafas.
+
+### Resultados de GL-6 (2026-12-25, Quest 3S)
+
+- El usuario confirma que funciona bien. No pidió cambios de distancia, altura
+  ni seguimiento: quedan los valores de GL-4.
+- No consta prueba aparte por wifi ni con Steam Flatpak.
 
 ## 8. Riesgos
 
