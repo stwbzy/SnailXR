@@ -37,7 +37,7 @@ Reunir los datos en el servidor (`apps/snail-server/src/games/`):
 
 | Dato | Fuente | Comprobado en este PC |
 | --- | --- | --- |
-| Es VR, seguro | Registro propio: al conectarse un juego a SnailXR se lee su `SteamAppId` (`SO_PEERCRED` → `/proc/<pid>/environ`) y se guarda la hora | falta probarlo (GL-0); `snail-spout` ya lee así el entorno de VRChat |
+| Es VR, seguro | Registro propio: al conectarse un juego a SnailXR se lee su `SteamAppId` (`SO_PEERCRED` → `/proc/<pid>/environ`) y se guarda la hora | `VRChat.exe` es quien abre `frame.sock` y su entorno trae `SteamAppId=438100` (GL-0) |
 | Es VR, según Steam | `config/steamapps.vrmanifest` | VRChat y PAYDAY 2; Steam no lo toca desde el 12 oct |
 | Última partida | `userdata/*/config/localconfig.vdf`, `LastPlayed` | al día |
 | Instalado y nombre | `steamapps/appmanifest_*.acf` en todas las bibliotecas | sí |
@@ -71,8 +71,10 @@ imágenes: hace falta la dependencia `png` (Rust puro) en PC y gafas, pasando po
 
 - Las gafas mandan solo el `app_id`. El servidor comprueba que está en la lista
   que él mismo envió y monta la orden; nunca llega un comando ni una URL.
-- Orden: `steam steam://launch/<id>/VR` si el juego viene del manifiesto (es la
-  URL que usa Steam), `steam://rungameid/<id>` en el resto. En Flatpak,
+- Orden: `steam steam://launch/<id>/VR`, la URL que Steam pone en su manifiesto.
+  `steam://rungameid/<id>` no: con VRChat abre el diálogo «Select launch option»
+  (GL-0). Falta probar `launch/…/VR` con un juego fuera del manifiesto (Basis).
+  En Flatpak,
   `flatpak run com.valvesoftware.Steam …`.
 - Si Steam está cerrado, arrancaría como hijo del servidor y moriría con él: se
   lanza separado (`systemd-run --user --scope`, o grupo de procesos propio).
@@ -95,9 +97,8 @@ Capacidad `GAME_LAUNCHER_V1` y cuatro mensajes por el canal de control fiable:
   juego.
 - Las gafas guardan los iconos por hash; solo se envían la primera vez, un trozo
   por vuelta del bucle para no retrasar los mandos.
-- Números: `main` va por la 0.27 y la integración de SSW/FBT en curso usa la 0.28
-  y la 0.29 (bits 31 y 32). Este plan reservaría **0.30, bit 33 y mensajes desde
-  el 55**, a confirmar cuando esa integración esté en `main`.
+- Números: `main` va por la 0.29 (bit 32, mensaje 54). Este plan usa **0.30, bit
+  33 y mensajes desde el 55**.
 - Con un PC o un APK antiguo todo funciona igual, sin lanzador.
 
 ## 5. Panel en las gafas
@@ -154,9 +155,18 @@ antiguo no la lleva.
 | GL-5 | Franja en el menú y ajuste «Juegos al conectar» | aparece y se oculta según la tabla de la sección 1 |
 | GL-6 | Prueba completa en Quest y documentación | sesión real: conectar, abrir, cerrar, reabrir desde el menú |
 
-GL-0 a GL-2 pueden empezar ya. GL-3 espera a que la integración en curso entre en
-`main`, porque toca los mismos archivos de protocolo y red. Todo en local, sin
-push.
+La integración de SSW/FBT ya está en `main` (`343b0f2`), así que nada bloquea
+GL-3. Todo en local, sin push.
+
+### Resultados de GL-0 (2026-12-25, sin gafas conectadas)
+
+| Prueba | Resultado |
+| --- | --- |
+| VRChat con `launch/438100/VR`, Steam abierto | sin diálogo; `VRChat.exe` a los 20 s; carga el cliente de SnailXR y reconoce «Meta Quest 3S» |
+| VRChat con `rungameid/438100` | diálogo para elegir VR o escritorio; descartado |
+| Identificar el juego | `VRChat.exe` tiene la conexión a `frame.sock`, comparte espacio de PID con el servidor y trae `SteamAppId`. `SO_PEERCRED` no se leyó en el propio servidor (ptrace lo impide); se cubre en GL-1 |
+| Steam cerrado | pendiente: Standable está abierto y cerrar Steam lo cerraría |
+| Steam Flatpak | pendiente: no está instalado aquí |
 
 ## 8. Riesgos
 
