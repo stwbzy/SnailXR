@@ -57,6 +57,10 @@ pub enum ControlCommand {
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
     ClipSave,
+    /// The last VR games played and how the last launch went.
+    Games,
+    /// Open one of those games in VR, by its Steam app id.
+    LaunchGame(u32),
     /// Estimated body trackers: calibrate, reset or report.
     Body(BodyAction),
     /// Start or stop recording the body estimator input for `body-lab`.
@@ -131,6 +135,8 @@ commands:
   clip save                 write the last clip to ~/Videos/SnailXR
   clip <seconds>            clip length: 10 15 20 30 45 60 90 120 180 240 300 (30 recommended)
   mirror on|off             OBS mirror socket (off by default)
+  games                     the last VR games played (Steam), as the headset gets them
+  launch <app id>           open one of them in VR
   help                      this list
   quit                      end the session cleanly and stop the server";
 
@@ -243,6 +249,11 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         }
         ("clips", [_]) => one(SettingKey::ClipsEnabled, args.first()),
         ("clip", ["save"]) => Ok(Some(ControlCommand::ClipSave)),
+        ("games", []) => Ok(Some(ControlCommand::Games)),
+        ("launch", [app_id]) => app_id
+            .parse()
+            .map(|app_id| Some(ControlCommand::LaunchGame(app_id)))
+            .map_err(|_| format!("launch: '{app_id}' is not a Steam app id (see 'games')")),
         ("clip", [_]) => one(SettingKey::ClipSeconds, args.first()),
         ("mirror", [_]) => one(SettingKey::MirrorEnabled, args.first()),
         ("settings", []) => Ok(Some(ControlCommand::Settings)),
@@ -321,7 +332,8 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
             | "codec" | "ssw" | "ssw-depth" | "ssw-hands" | "late-frames" | "audio" | "mic" | "set"
             | "settings" | "status" | "save" | "help" | "quit" | "exit" | "ssw-record"
-            | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror",
+            | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror" | "games"
+            | "launch",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -821,6 +833,14 @@ mod tests {
             Ok(set(&[(BitrateKbps, U32(45_000))]))
         );
         assert_eq!(parse_command("status"), Ok(Some(ControlCommand::Status)));
+        assert_eq!(parse_command("games"), Ok(Some(ControlCommand::Games)));
+        assert_eq!(
+            parse_command("launch 438100"),
+            Ok(Some(ControlCommand::LaunchGame(438_100)))
+        );
+        for bad in ["launch", "launch steam://x", "launch -1", "games all"] {
+            assert!(parse_command(bad).is_err(), "{bad}");
+        }
         assert_eq!(
             parse_command("status --json"),
             Ok(Some(ControlCommand::StatusJson))

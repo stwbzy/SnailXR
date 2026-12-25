@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::games::steam::{steam_roots, SteamRoot};
+
 /// A reload that keeps its calibration measures the avatar sooner than this.
 pub const MEASURE_GATE: Duration = Duration::from_millis(700);
 const POLL: Duration = Duration::from_millis(100);
@@ -296,19 +298,11 @@ fn log_dirs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
-    let mut libraries = Vec::new();
-    for root in [
-        ".local/share/Steam",
-        ".steam/steam",
-        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-    ] {
-        let root = home.join(root);
-        if let Ok(vdf) = std::fs::read_to_string(root.join("steamapps/libraryfolders.vdf")) {
-            libraries.extend(library_paths(&vdf));
-        }
-        libraries.push(root);
-    }
-    let mut dirs: Vec<PathBuf> = libraries.iter().map(|l| log_dir_in(l)).collect();
+    let mut dirs: Vec<PathBuf> = steam_roots(&home)
+        .iter()
+        .flat_map(SteamRoot::libraries)
+        .map(|library| log_dir_in(&library))
+        .collect();
     dirs.sort();
     dirs.dedup();
     dirs
@@ -321,25 +315,13 @@ fn log_dir_in(library: &Path) -> PathBuf {
         .join(LOG_IN_PREFIX)
 }
 
-/// The `"path"` values of `libraryfolders.vdf`.
-fn library_paths(vdf: &str) -> Vec<PathBuf> {
-    vdf.lines()
-        .filter_map(|line| {
-            let mut quoted = line.split('"').skip(1).step_by(2);
-            (quoted.next() == Some("path"))
-                .then(|| quoted.next())
-                .flatten()
-        })
-        .map(|path| PathBuf::from(path.replace("\\\\", "\\")))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::sync::Mutex;
 
     use super::*;
+    use crate::games::steam::library_paths;
 
     const MEASURE: &str = "Measure Human Avatar Avatar isRemeasure:True";
 

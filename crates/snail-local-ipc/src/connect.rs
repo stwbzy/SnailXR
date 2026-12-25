@@ -24,8 +24,8 @@ pub(crate) fn connect_seqpacket_timeout(path: &Path, timeout: Duration) -> io::R
 
 pub(crate) fn poll_fd_readable(fd: RawFd, timeout_ms: i32) -> bool {
     let timeout_ms = timeout_ms.max(0);
-    let deadline = (timeout_ms > 0)
-        .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+    let deadline =
+        (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
     loop {
         let remaining_ms = match deadline {
             Some(end) => {
@@ -534,12 +534,8 @@ pub(crate) fn create_memfd_result(name: &std::ffi::CStr) -> io::Result<std::fs::
 
 pub(crate) fn create_sealed_memfd(name: &std::ffi::CStr, len: u64) -> io::Result<std::fs::File> {
     // SAFETY: memfd_create takes valid CStr name and valid flags.
-    let raw = unsafe {
-        libc::memfd_create(
-            name.as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
+    let raw =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -574,6 +570,24 @@ pub(crate) fn create_memfd_file(name: &std::ffi::CStr) -> std::fs::File {
 }
 
 pub(crate) fn verify_same_user(fd: &impl AsRawFd) -> io::Result<()> {
+    let peer = peer_credentials(fd)?;
+    if peer.uid != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC socket peer must have the same effective uid",
+        ));
+    }
+    Ok(())
+}
+
+/// The process that opened the other end, or `None` if it cannot be seen from
+/// here (another PID namespace). It may be gone already.
+pub(crate) fn peer_pid(fd: &impl AsRawFd) -> Option<u32> {
+    let pid = u32::try_from(peer_credentials(fd).ok()?.pid).ok()?;
+    (pid != 0).then_some(pid)
+}
+
+fn peer_credentials(fd: &impl AsRawFd) -> io::Result<libc::ucred> {
     // SAFETY: zero is valid initial ucred storage; getsockopt initializes it.
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut length = size_of::<libc::ucred>() as libc::socklen_t;
@@ -591,14 +605,13 @@ pub(crate) fn verify_same_user(fd: &impl AsRawFd) -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    let own_uid = effective_uid();
-    if length as usize != size_of::<libc::ucred>() || peer.uid != own_uid {
+    if length as usize != size_of::<libc::ucred>() {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "IPC socket peer must have the same effective uid",
+            io::ErrorKind::InvalidData,
+            "short SO_PEERCRED reply",
         ));
     }
-    Ok(())
+    Ok(peer)
 }
 
 #[cfg(test)]

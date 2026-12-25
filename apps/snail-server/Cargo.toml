@@ -22,6 +22,7 @@ snail-telemetry = { path = "../../crates/snail-telemetry" }
 snail-sleep = { path = "../../crates/snail-sleep" }
 snail-timing = { path = "../../crates/snail-timing" }
 snail-transport = { path = "../../crates/snail-transport" }
+png = "0.18.1"
 
 [lints]
 workspace = true

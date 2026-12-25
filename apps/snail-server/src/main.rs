@@ -1918,6 +1918,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let abr_link_fb = frame_host.shared_link_feedback();
     let mut next_telemetry_log = Instant::now() + Duration::from_secs(2);
     let mut frame_rates = FrameRates::default();
+    let mut games = snail_server::games::GamesService::start()
+        .map_err(|e| eprintln!("warning: VR game launcher unavailable: {e}"))
+        .ok();
     let mut next_rate_sample = Instant::now();
     #[cfg(target_os = "linux")]
     snail_audio::install_shutdown_signal_handlers();
@@ -1965,8 +1968,29 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             );
             frame_rates.observe_bytes(now, rep.encoded_bytes);
         }
+        if let Some(games) = &mut games {
+            games.set_client(frame_host.active_client_pid());
+        }
         while let Ok(request) = cmd_rx.try_recv() {
             let command = request.command.clone();
+            // Answered by the launcher's thread: it reads files and runs Steam.
+            if let ControlCommand::Games | ControlCommand::LaunchGame(_) = command {
+                let reply: snail_server::games::Reply = Box::new(move |outcome| {
+                    match &outcome {
+                        Ok(line) => println!("{line}"),
+                        Err(error) => eprintln!("games: {error}"),
+                    }
+                    request.respond(outcome);
+                });
+                match (&games, command) {
+                    (Some(games), ControlCommand::LaunchGame(app_id)) => {
+                        games.launch(app_id, reply);
+                    }
+                    (Some(games), _) => games.list(reply),
+                    (None, _) => reply(Err("the game launcher is not available".to_owned())),
+                }
+                continue;
+            }
             let outcome: Result<String, String> = match command {
                 ControlCommand::Set(changes) => {
                     let mut stream = ZeroCopyStream {
@@ -2058,6 +2082,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 ControlCommand::Help => {
                     println!("{COMMAND_HELP}");
                     Ok(String::new())
+                }
+                ControlCommand::Games | ControlCommand::LaunchGame(_) => {
+                    unreachable!("handed to the game launcher above")
                 }
                 ControlCommand::ClipSave => match &streamers_link {
                     Some(link) => match link.clips().request_save(0) {

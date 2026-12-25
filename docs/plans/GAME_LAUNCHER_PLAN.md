@@ -39,7 +39,7 @@ Reunir los datos en el servidor (`apps/snail-server/src/games/`):
 | --- | --- | --- |
 | Es VR, seguro | Registro propio: al conectarse un juego a SnailXR se lee su `SteamAppId` (`SO_PEERCRED` → `/proc/<pid>/environ`) y se guarda la hora | `VRChat.exe` es quien abre `frame.sock` y su entorno trae `SteamAppId=438100` (GL-0) |
 | Es VR, según Steam | `config/steamapps.vrmanifest` | VRChat y PAYDAY 2; Steam no lo toca desde el 12 oct |
-| Última partida | `userdata/*/config/localconfig.vdf`, `LastPlayed` | al día |
+| Última partida | `LastPlayed` del mismo `appmanifest_*.acf` | igual que `localconfig.vdf`, con 1 s de diferencia como mucho |
 | Instalado y nombre | `steamapps/appmanifest_*.acf` en todas las bibliotecas | sí |
 
 - Entra un juego si está instalado **y** es VR por el registro propio o por el
@@ -177,6 +177,23 @@ Consecuencias para GL-1:
 - Un juego puede abrirse y no entrar en VR. `GameLaunchStatus` da el
   lanzamiento por bueno solo cuando el juego conecta con SnailXR; si no, avisa.
   El tiempo de espera debe cubrir el arranque de Steam en frío.
+
+### Resultados de GL-1 (2026-12-25, sin gafas conectadas)
+
+Hecho en `apps/snail-server/src/games/`, con `ctl games` y `ctl launch <id>`.
+Probado con un servidor aparte (otros puertos y carpeta), sin tocar el instalado:
+
+- `ctl games` da VRChat con su icono de Steam (7 KB). Basis Labs entra en cuanto
+  se conecta un proceso con su `SteamAppId`, con el icono de su `.exe` (14 KB).
+- `ctl launch 438100` abre VRChat en 19 s; sigue abierto al parar el servidor.
+- Se rechaza un juego fuera de la lista, un segundo lanzamiento y abrir con otro
+  juego VR conectado.
+- El registro propio está en `~/.local/state/snailxr/vr_games`.
+- Pendiente: ver «abierto en VR» con un juego real; hace falta instalar este
+  servidor, porque los juegos conectan con el instalado.
+
+La prueba `without_a_vr_app_a_desktop_session_streams_the_captured_monitor` falla
+igual en `main` (`343b0f2`) sin estos cambios.
 
 ## 8. Riesgos
 
