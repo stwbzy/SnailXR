@@ -5,8 +5,8 @@ VR del usuario (1 a 3). Con el láser se elige uno y el PC lo abre. El panel dur
 20 segundos; después los mismos juegos quedan en el menú, sección PC, debajo de
 la dirección del PC, mientras no haya un juego VR abierto.
 
-Estado (2026-12-25): GL-0 a GL-3 hechas. Diseño elegido: **Isla**. Falta el panel
-(GL-4), el menú (GL-5) y la prueba completa (GL-6).
+Estado (2026-12-25): GL-0 a GL-4 hechas, el panel sin probar aún con las gafas.
+Diseño elegido: **Isla**. Falta el menú (GL-5) y la prueba completa (GL-6).
 
 ## 1. Qué ve el usuario
 
@@ -119,8 +119,8 @@ Capacidad `GAME_LAUNCHER_V1` y cuatro mensajes por el canal de control fiable:
 - **Aspecto**: el cristal oscuro visionOS de los avisos y del reloj, con entrada
   y salida de `toast.rs`.
 - **Capas**: `MAX_OVERLAY_LAYERS` está en 15 y Arpa usa las 15; sube a 16. Quest
-  compone 16 en total y el peor caso documentado es 14, así que cabe con una más,
-  pero el panel no convive con teclado, dock ni menú abierto.
+  compone 16 en total y el peor caso documentado es 14, así que cabe con una más.
+  Al abrir el menú se va; al teclado y al dock los tapa mientras dura.
 
 ### Seguimiento «por bloques»
 
@@ -138,8 +138,8 @@ y entonces se desliza a su nuevo sitio.
 - Con el láser encima o el gatillo pulsado no se mueve.
 - «Reducir movimiento»: cambia de sitio con un fundido.
 
-Los avisos salen en el mismo lugar: mientras el panel esté visible suben por
-encima de él. El panel va antes que la pantalla en `classify_desktop_targets`,
+Los avisos salen unos 13° por encima de la mirada y el panel 14° por debajo, así
+que no se pisan. El panel va antes que la pantalla en `classify_desktop_targets`,
 así el ratón del PC no se mueve debajo.
 
 ## 6. Juegos en el menú
@@ -209,6 +209,20 @@ Probado con un servidor aparte (otros puertos y carpeta), sin tocar el instalado
 - Una prueba de ida y vuelta con el cliente y el servidor reales por loopback
   cubre lista, icono, abrir, otro juego VR abierto y cierre.
 - Pendiente: probarlo por wifi con las gafas, junto con el panel.
+
+### Resultados de GL-4 (2026-12-25, sin gafas conectadas)
+
+- `menu/game_launcher.rs` con sus pruebas: 20 s con pausa al señalar, espera de
+  iconos (2,5 s como mucho), gafas puestas, menú, alarma y sueño; seguimiento por
+  bloques, tumbado y al caminar; abrir, fallo y reintento.
+- Una prueba del menú completo comprueba que tapa la pantalla para el láser y que
+  el gatillo que cierra el panel no hace clic en el escritorio de detrás.
+- Los dibujos salen iguales que la maqueta (`SNAIL_DUMP_VISION_RGBA_DIR`).
+- Distinto de la maqueta: la × sigue también en «Abriendo…». Steam puede
+  preguntar algo en el escritorio y el panel quedaría delante hasta 90 s.
+- Si la pantalla del PC está a menos de 1,17 m, el panel se acerca y encoge para
+  quedar delante con el mismo tamaño aparente.
+- Pendiente: probarlo con las gafas y ajustar distancia, altura y umbrales.
 
 La prueba `without_a_vr_app_a_desktop_session_streams_the_captured_monitor` falla
 igual en `main` (`343b0f2`) sin estos cambios.

@@ -27,6 +27,7 @@ snail-telemetry = { path = "../../crates/snail-telemetry" }
 snail-timing = { path = "../../crates/snail-timing" }
 snail-ui = { path = "../../crates/snail-ui" }
 log = "0.4"
+png = "0.18.1"
 snail-transport = { path = "../../crates/snail-transport" }
 
 # Only for the headset-PC interoperability test (`src/interop_tests.rs`).

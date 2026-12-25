@@ -894,6 +894,17 @@ texts! {
     KeyboardFullLayout => "Full (F1–F12)", "F1–F12";
     KeyboardSpace => "Space", "Espacio";
     NotificationFallbackTitle => "Notification", "Notificación";
+    GamesJustNow => "Just now", "Ahora mismo";
+    GamesDay => "day", "día";
+    GamesDays => "days", "días";
+    GamesClosesIn => "Closes in", "Se cierra en";
+    GamesOpening => "Opening…", "Abriendo…";
+    GamesNotInVr => "did not enter VR", "no entró en VR";
+    GamesNotOpened => "did not open", "no se abrió";
+    GamesCheckSteam => "Check Steam on the PC", "Mira Steam en el PC";
+    GamesOtherOpen => "Another VR game is open", "Hay otro juego VR abierto";
+    GamesNotInstalled => "It is no longer installed", "Ya no está instalado";
+    GamesRetry => "Try again", "Reintentar";
     NoMediaPlayingSub => "Play media on your PC", "Abre música en tu PC";
     PerfRender => "Render", "Render";
     PerfEncode => "Encode", "Codif.";

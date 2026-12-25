@@ -768,6 +768,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "ndk-sys",
+ "png",
  "snail-audio",
  "snail-codec",
  "snail-core",

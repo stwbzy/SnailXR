@@ -4056,6 +4056,7 @@ fn curved_desktop_toolbar_offsets_in_front_of_sagitta_and_never_steals_screen_hi
         None,
         Some((tb_pose, tb_size, &tb_state, tb_frame)),
         None,
+        None,
     );
     assert!(
         matches!(targets[RIGHT], DesktopTarget::Screen(_)),
@@ -4955,4 +4956,133 @@ fn keyboard_compact_and_full_layouts_match_redesign() {
         .unwrap();
     assert!((iso.rect.y - hide.rect.y).abs() < 1.0);
     assert!(iso.rect.x < hide.rect.x);
+}
+
+#[test]
+fn the_game_launcher_comes_up_over_the_desktop_and_opens_a_game() {
+    use snail_protocol::{GameAction, GameEntry, GameLaunchState, GameList, Sequence, MAX_GAMES};
+    let desktop = DesktopHandle::default();
+    desktop.begin_session(true);
+    desktop.set_pointer_available(true);
+    let mut menu = MenuOverlay::new(MenuSetup {
+        settings: QuestSettings::default(),
+        settings_dir: None,
+        links: Some(MenuLinks {
+            connection: crate::connection::ConnectionStatusHandle::new(None),
+            remote: crate::remote_settings::RemoteSettingsHandle::default(),
+            target: crate::connection::ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: Some(desktop.clone()),
+            overlay_ex: None,
+            pairing: None,
+        }),
+        open_at_start: false,
+        battery: None,
+    })
+    .unwrap();
+    let mut ms = 0;
+    let mut frame = |menu: &mut MenuOverlay, aim: Option<geometry::Vec3>, trigger: f32| {
+        ms += 14;
+        let mut frame = input(ms, 0, trigger);
+        frame.desktop_shape = Some(DesktopShape::Quad {
+            pose: RigidPose {
+                position: [0.0, 1.6, -2.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            size: [2.4, 1.35],
+        });
+        // From the head to `aim`, or off to the side.
+        let to = aim.unwrap_or([-9.0, 9.0, -1.0]);
+        let mut pose = geometry::billboard([0.0, 1.6, 0.0], to).unwrap();
+        let turn = geometry::yaw_rotation(std::f32::consts::PI);
+        pose.orientation = geometry::mul_quat(pose.orientation, turn);
+        frame.aim[RIGHT] = Some(pose);
+        step(menu, &frame)
+    };
+    let list = |vr_active: bool| {
+        let mut entries = [GameEntry::default(); MAX_GAMES];
+        entries[0] = GameEntry {
+            app_id: 438_100,
+            icon: 0,
+            minutes_ago: 5,
+            name: "VRChat",
+        };
+        GameList {
+            sequence: Sequence::new(1),
+            vr_active,
+            count: 1,
+            entries,
+        }
+    };
+    let panel = |output: &OverlayFrameOutput| {
+        let quads = &output.quads;
+        quads.iter().find(|quad| quad.layer == GAMES).copied()
+    };
+    for _ in 0..20 {
+        assert!(panel(&frame(&mut menu, None, 0.0)).is_none());
+    }
+
+    let games = desktop.games().clone();
+    games.begin_session(true);
+    games.set_list(&list(false));
+    // The picture is painted on its own thread.
+    let mut shown = None;
+    for _ in 0..400 {
+        shown = panel(&frame(&mut menu, None, 0.0));
+        if shown.is_some_and(|quad| quad.opacity == 1.0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let quad = shown.expect("comes up");
+    let image = menu.latest_image(GAMES, 0).unwrap();
+    assert!(image.matches(menu.layer_specs()[GAMES]));
+
+    // The icon is near the left end, the × at the right end.
+    let along = |x: f32| {
+        let local = [x * quad.size[0], 0.0, 0.0];
+        geometry::add(
+            quad.pose.position,
+            geometry::rotate(quad.pose.orientation, local),
+        )
+    };
+    let (icon, close) = (along(-0.35), along(0.42));
+    while desktop.take_pointer_motion().is_some() {}
+    let pointing = frame(&mut menu, Some(icon), 0.0);
+    assert!(layers(&pointing).contains(&CURSOR));
+    let at = |layer: usize| layers(&pointing).iter().position(|l| *l == layer);
+    assert!(at(GAMES) < at(BEAM), "the laser is drawn over it");
+    let pressed = frame(&mut menu, Some(icon), 1.0);
+    assert!(!pressed.haptics.is_empty());
+    assert_eq!(games.take_request(), Some(GameAction::Launch(438_100)));
+    assert_eq!(games.view().launch, GameLaunchState::Opening(438_100));
+    assert!(desktop.take_pointer_motion().is_none(), "the mouse stays");
+    // The smoothed laser takes a moment to get to the ×.
+    for _ in 0..30 {
+        frame(&mut menu, Some(close), 0.0);
+    }
+
+    // Closed with the trigger still down: the screen behind gets no click.
+    frame(&mut menu, Some(close), 1.0);
+    for _ in 0..30 {
+        frame(&mut menu, Some(close), 1.0);
+    }
+    assert!(panel(&frame(&mut menu, Some(close), 1.0)).is_none());
+    assert!(desktop.take_pointer_button().is_none());
+    frame(&mut menu, Some(close), 0.0);
+    frame(&mut menu, Some(close), 1.0);
+    for _ in 0..30 {
+        frame(&mut menu, Some(close), 1.0);
+    }
+    assert!(desktop.take_pointer_button().is_some(), "the next one does");
+
+    // The game opens and closes: it does not come back.
+    for vr_active in [true, false] {
+        games.set_list(&list(vr_active));
+        for _ in 0..40 {
+            assert!(panel(&frame(&mut menu, None, 0.0)).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }

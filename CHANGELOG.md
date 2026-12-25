@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Direct picture** (headset, Advanced page, `single_pass_present=on`; off by default): the decoder's image is drawn straight onto the display image instead of going through a 64-bit copy that is written and read again. Each image is drawn once and given back to the decoder. Frames keep being converted while the glass blur or SSW need the copy.
 
-- **VR game list and launcher, PC side** (`ctl games`, `ctl launch <app id>`): the server knows the last three VR games played on Steam, native or Flatpak, with their icons, and opens one straight in VR. It remembers which games connected to it in `~/.local/state/snailxr/vr_games`; nothing leaves the PC. Protocol `v0.30` carries the list, the icons and the order to open one to paired headsets; the headset panel comes later.
+- **VR game list and launcher, PC side** (`ctl games`, `ctl launch <app id>`): the server knows the last three VR games played on Steam, native or Flatpak, with their icons, and opens one straight in VR. It remembers which games connected to it in `~/.local/state/snailxr/vr_games`; nothing leaves the PC. Protocol `v0.30` carries the list, the icons and the order to open one to paired headsets.
+- **VR game launcher** (headset): on every connection to a PC showing its desktop, a small panel offers the last three VR games for 20 seconds. Point at one and pull the trigger to open it; the clock stops while you point. It stays still and glides back in front of you when you look away. Needs the new server and APK.
 
 - **Panel colours on the monitor**: with a colour other than «Auto», the headset draws the in-VR monitor itself, so «Panel colors» reaches it too. If it cannot, the monitor is shown as before.
 

@@ -193,6 +193,16 @@ pub(crate) fn keyboard_bubble_below_desktop(shape: DesktopShape) -> (RigidPose, 
     }
 }
 
+/// Normalised blend from `a` to `b` by `t`, the short way round.
+pub(crate) fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let sign = if a.iter().zip(&b).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    normalize_quat(core::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * sign * t))
+}
+
 /// Linear interpolation between two 3D vectors.
 pub(crate) fn lerp_vec3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
     [

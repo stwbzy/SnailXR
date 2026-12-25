@@ -191,6 +191,8 @@ struct Inbox {
     zen_bubble: Option<super::zen_art::BubbleState>,
     /// The workspace dock's picture (`WORKSPACES_V1`).
     workspace_dock: Option<super::workspace_dock::DockPaint>,
+    /// The game launcher's picture (`GAME_LAUNCHER_V1`).
+    games: Option<super::game_launcher::Face>,
     /// The scene the user picked, to keep for the next session.
     zen_saved_scene: Option<crate::settings::ZenScene>,
     /// Buttons pressed while the «Arpa» menu is open.
@@ -219,6 +221,7 @@ struct Outbox {
     toast: Option<Arc<OverlayImage>>,
     zen_bubble: Option<Arc<OverlayImage>>,
     workspace_dock: Option<Arc<OverlayImage>>,
+    games: Option<GamesImage>,
     atlas: Option<RocioAtlas>,
 }
 
@@ -227,6 +230,14 @@ struct Outbox {
 pub(crate) struct ToolbarAtlas {
     pub image: Arc<OverlayImage>,
     pub layout: super::desktop_toolbar::ToolbarAtlasLayout,
+}
+
+/// The game launcher as painted, with what it shows: the XR thread crops and
+/// aims at this one, never at one still being painted.
+#[derive(Clone)]
+pub(crate) struct GamesImage {
+    pub image: Arc<OverlayImage>,
+    pub face: Arc<super::game_launcher::Face>,
 }
 
 /// Atlas of the «Gota» layer (drop icons and hover labels) and where each
@@ -426,6 +437,17 @@ impl MenuRenderer {
 
     pub(crate) fn set_zen_bubble(&self, state: super::zen_art::BubbleState) {
         self.send(|inbox| inbox.zen_bubble = Some(state));
+    }
+
+    pub(crate) fn set_games(&self, face: super::game_launcher::Face) {
+        self.send(|inbox| inbox.games = Some(face));
+    }
+
+    /// The launcher's picture, when newer than `revision`.
+    pub(crate) fn games_image_since(&self, revision: u64) -> Option<GamesImage> {
+        let outbox = self.shared.outbox.try_lock().ok()?;
+        let games = outbox.games.as_ref()?;
+        (games.image.revision > revision).then(|| games.clone())
     }
 
     pub(crate) fn set_workspace_dock(&self, state: super::workspace_dock::DockPaint) {
@@ -1559,6 +1581,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut painted_zen_bubble: Option<(super::zen_art::BubbleState, Appearance)> = None;
     let mut zen_bubble_revision = 0_u64;
     let mut workspace_dock_revision = 0_u64;
+    let mut games_revision = 0_u64;
+    let mut game_icons = super::game_launcher::IconCache::default();
     let mut zen_scene_wanted: Option<crate::settings::ZenScene> = None;
     let mut painted_zen_sky: Option<(crate::settings::ZenScene, Appearance)> = None;
     let mut zen_sky_revision = 0_u64;
@@ -1647,6 +1671,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             zen_scene,
             zen_bubble_state,
             workspace_dock_state,
+            games_face,
             zen_saved_scene,
             commands,
             sleep_toggle,
@@ -1730,6 +1755,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.zen_scene.take(),
                 inbox.zen_bubble.take(),
                 inbox.workspace_dock.take(),
+                inbox.games.take(),
                 inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
                 std::mem::take(&mut inbox.sleep_toggle),
@@ -1824,6 +1850,17 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             );
             let image = next_image(previous, &canvas, workspace_dock_revision);
             lock(&shared.outbox).workspace_dock = Some(Arc::new(image));
+        }
+
+        if let Some(face) = games_face {
+            let previous = lock(&shared.outbox).games.take();
+            games_revision += 1;
+            let canvas = super::game_launcher::paint(&mut atlas_fonts, &mut game_icons, &face);
+            let image = next_image(previous.map(|games| games.image), &canvas, games_revision);
+            lock(&shared.outbox).games = Some(GamesImage {
+                image: Arc::new(image),
+                face: Arc::new(face),
+            });
         }
 
         if let Some(item) = toast_item {

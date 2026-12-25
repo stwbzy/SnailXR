@@ -167,15 +167,19 @@ impl GamesHandle {
         self.lock().requests.pop_front()
     }
 
-    /// What to draw now.
-    #[cfg_attr(not(test), expect(dead_code, reason = "drawn by the panel, GL-4"))]
+    /// What to draw, when it is not the view with this revision.
+    pub(crate) fn view_since(&self, revision: u64) -> Option<GamesView> {
+        let state = self.lock();
+        (state.view.revision != revision).then(|| state.view.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn view(&self) -> GamesView {
         self.lock().view.clone()
     }
 
     /// Asks the PC to open a listed game in VR. It shows as opening right
     /// away; the PC corrects that if it refuses.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the panel, GL-4"))]
     pub(crate) fn launch(&self, app_id: u32) -> bool {
         let mut state = self.lock();
         let view = &state.view;
