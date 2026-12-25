@@ -20,6 +20,8 @@ pub enum LaunchFailure {
     NotInVr,
     /// Another VR game connected meanwhile.
     OtherGame,
+    /// It is not one of the last VR games.
+    NotListed,
 }
 
 impl std::fmt::Display for LaunchFailure {
@@ -31,6 +33,7 @@ impl std::fmt::Display for LaunchFailure {
                 f.write_str("the game is open but not in VR; check its launch options in Steam")
             }
             Self::OtherGame => f.write_str("another VR game opened"),
+            Self::NotListed => f.write_str("it is not one of the last VR games (see 'games')"),
         }
     }
 }

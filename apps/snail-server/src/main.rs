@@ -1681,6 +1681,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     if let Some(link) = &desktop_link {
         server = server.with_desktop(Arc::clone(link));
     }
+    let mut games = snail_server::games::GamesService::start()
+        .map_err(|e| eprintln!("warning: VR game launcher unavailable: {e}"))
+        .ok();
+    if let Some(games) = &games {
+        server = server.with_games(games.link());
+    }
     let pairing_status = pairing.as_ref().map(PairingGate::describe);
     if let Some(gate) = pairing {
         server = server.with_pairing(gate);
@@ -1918,9 +1924,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let abr_link_fb = frame_host.shared_link_feedback();
     let mut next_telemetry_log = Instant::now() + Duration::from_secs(2);
     let mut frame_rates = FrameRates::default();
-    let mut games = snail_server::games::GamesService::start()
-        .map_err(|e| eprintln!("warning: VR game launcher unavailable: {e}"))
-        .ok();
     let mut next_rate_sample = Instant::now();
     #[cfg(target_os = "linux")]
     snail_audio::install_shutdown_signal_handlers();

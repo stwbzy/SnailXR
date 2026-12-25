@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use super::Game;
 
 /// Games offered to the headset.
-pub const MAX_GAMES: usize = 3;
+pub const MAX_GAMES: usize = snail_protocol::MAX_GAMES;
 /// Longest name sent to the headset.
-pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_NAME_BYTES: usize = snail_protocol::MAX_GAME_NAME_BYTES;
 /// `StateFlags` bit of a game that can be started.
 const FULLY_INSTALLED: u32 = 4;
 

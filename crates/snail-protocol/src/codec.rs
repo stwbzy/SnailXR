@@ -22,6 +22,7 @@ use crate::codec_v21;
 use crate::codec_v23;
 use crate::codec_v26;
 use crate::codec_v27;
+use crate::codec_v30;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -589,6 +590,13 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::GamepadState(_) => (
             MessageType::of(&envelope.message),
             codec_v27::payload_len(&envelope.message)?,
+        ),
+        Message::GameList(_)
+        | Message::GameIcon(_)
+        | Message::GameRequest(_)
+        | Message::GameLaunchStatus(_) => (
+            MessageType::of(&envelope.message),
+            codec_v30::payload_len(&envelope.message)?,
         ),
     };
 
@@ -1183,6 +1191,10 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         Message::BodyJoints(_) | Message::BodySkeleton(_) => codec_v23::write(writer, message),
         Message::WorkspaceList(_) => codec_v26::write(writer, message),
         Message::GamepadState(_) => codec_v27::write(writer, message),
+        Message::GameList(_)
+        | Message::GameIcon(_)
+        | Message::GameRequest(_)
+        | Message::GameLaunchStatus(_) => codec_v30::write(writer, message),
     }
 }
 
@@ -1658,6 +1670,10 @@ fn read_message<'a>(
         }
         MessageType::WorkspaceList => codec_v26::read(reader),
         MessageType::GamepadState => codec_v27::read(reader),
+        MessageType::GameList
+        | MessageType::GameIcon
+        | MessageType::GameRequest
+        | MessageType::GameLaunchStatus => codec_v30::read(reader, message_type),
     }
 }
 

@@ -112,6 +112,8 @@ pub struct M7SyntheticServer {
     events: crate::events::Events,
     /// Desktop mode link; `DESKTOP_V1` is advertised only with it (UX-11).
     desktop: Option<Arc<crate::DesktopLink>>,
+    /// VR game launcher; `GAME_LAUNCHER_V1` is advertised only with it.
+    games: Option<crate::games::GamesLink>,
     /// Bidirectional Linux virtual audio runtime (`AUDIO_V1` + `MIC_V1`, RFC-0008).
     #[cfg(target_os = "linux")]
     audio: Option<Arc<snail_audio::LinuxAudioRuntime>>,
@@ -330,6 +332,7 @@ impl M7SyntheticServer {
             session_active: None,
             events: crate::events::Events::new(),
             desktop: None,
+            games: None,
             #[cfg(target_os = "linux")]
             audio: None,
             advertise_audio_v1: false,
@@ -350,6 +353,14 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_pairing(mut self, gate: PairingGate) -> Self {
         self.pairing = Some(gate);
+        self
+    }
+
+    /// Lists the last VR games and opens them for the headset
+    /// (`GAME_LAUNCHER_V1`) in dynamic PCVR sessions.
+    #[must_use]
+    pub fn with_games(mut self, games: crate::games::GamesLink) -> Self {
+        self.games = Some(games);
         self
     }
 
@@ -1037,6 +1048,9 @@ impl M7SyntheticServer {
         if self.settings.is_some() {
             features = features.union(CapabilityFlags::SETTINGS_V1);
         }
+        if self.games.is_some() {
+            features = features.union(CapabilityFlags::GAME_LAUNCHER_V1);
+        }
         if self.desktop.is_some() {
             features = features
                 .union(CapabilityFlags::DESKTOP_V1)
@@ -1198,6 +1212,17 @@ impl M7SyntheticServer {
                 session.receiver.negotiated_features(),
                 CapabilityFlags::WORKSPACES_V1,
             );
+        let mut games_session = self
+            .games
+            .clone()
+            .filter(|_| {
+                snail_protocol::capability_negotiated(
+                    version,
+                    session.receiver.negotiated_features(),
+                    CapabilityFlags::GAME_LAUNCHER_V1,
+                )
+            })
+            .map(crate::games::GamesSession::new);
         let overlay_ex_session = snail_protocol::capability_negotiated(
             version,
             session.receiver.negotiated_features(),
@@ -1658,6 +1683,25 @@ impl M7SyntheticServer {
                 {
                     break SessionEndReason::ControlClosed;
                 }
+                if let Some(games) = &mut games_session {
+                    let sequence = Sequence::new(next_control_sequence.saturating_add(1));
+                    if let Some(message) = games.next(sequence) {
+                        next_control_sequence = sequence.get();
+                        if let Err(err) = send_control(
+                            &mut session.control,
+                            Envelope {
+                                version,
+                                session_id: session.session_id,
+                                message,
+                            },
+                            self.config.handshake_timeout,
+                            self.config.poll_interval,
+                        ) {
+                            eprintln!("snail-server: control closed sending VR games: {err}");
+                            break SessionEndReason::ControlClosed;
+                        }
+                    }
+                }
                 let mut settings_request = None;
                 let mut body_command = None;
                 let mut tracking_command = None;
@@ -1676,6 +1720,14 @@ impl M7SyntheticServer {
                                     settings_request =
                                         self.settings_request(version, features, message);
                                     if settings_request.is_none() {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::GameRequest(request) => {
+                                    if let Some(games) = &mut games_session {
+                                        games.request(request.action);
+                                    } else {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
                                     }

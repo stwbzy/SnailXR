@@ -7,17 +7,20 @@
 mod icon;
 mod launch;
 mod registry;
+mod session;
 pub mod steam;
 
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use launch::LaunchFailure;
+pub(crate) use session::GamesSession;
+use snail_protocol::{game_icon_hash, GameLaunchFailure, GameLaunchState};
 use steam::{recent_vr_games, steam_roots, SteamRoot};
 
 /// From the order to the game connecting. With Steam closed VRChat took 36 s;
@@ -44,20 +47,99 @@ enum LaunchState {
     Failed { app_id: u32, reason: LaunchFailure },
 }
 
+impl LaunchState {
+    /// Wire form for a `GameLaunchStatus`.
+    fn wire(&self) -> GameLaunchState {
+        match self {
+            Self::Idle => GameLaunchState::Idle,
+            Self::Opening { app_id, .. } => GameLaunchState::Opening(*app_id),
+            Self::Open { app_id } => GameLaunchState::Open(*app_id),
+            Self::Failed { app_id, reason } => GameLaunchState::Failed(
+                *app_id,
+                match reason {
+                    LaunchFailure::Steam(_) => GameLaunchFailure::Steam,
+                    LaunchFailure::NotStarted => GameLaunchFailure::NotStarted,
+                    LaunchFailure::NotInVr => GameLaunchFailure::NotInVr,
+                    LaunchFailure::OtherGame => GameLaunchFailure::OtherGame,
+                    LaunchFailure::NotListed => GameLaunchFailure::NotListed,
+                },
+            ),
+        }
+    }
+}
+
+/// A game ready to be sent to the headset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PublishedGame {
+    app_id: u32,
+    name: String,
+    /// Unix seconds.
+    last_played: u64,
+    /// [`game_icon_hash`] and the PNG.
+    icon: Option<(u64, Arc<[u8]>)>,
+}
+
+impl PublishedGame {
+    fn icon_hash(&self) -> u64 {
+        self.icon.as_ref().map_or(0, |(hash, _)| *hash)
+    }
+}
+
+/// What the headset sessions read, renewed by the launcher's thread.
+#[derive(Debug, Default)]
+struct Published {
+    list_revision: u64,
+    vr_active: bool,
+    games: Vec<PublishedGame>,
+    /// Also changes with every launch order, so that each gets an answer.
+    launch_revision: u64,
+    launch: GameLaunchState,
+}
+
+/// Access to the launcher for the headset sessions.
+#[derive(Clone, Debug)]
+pub struct GamesLink {
+    sender: Sender<Message>,
+    published: Arc<Mutex<Published>>,
+}
+
+impl GamesLink {
+    fn published(&self) -> MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn refresh(&self) {
+        let _ = self.sender.send(Message::Refresh);
+    }
+
+    fn launch(&self, app_id: u32) {
+        let reply: Reply = Box::new(|outcome| match outcome {
+            Ok(line) => println!("{line} (from the headset)"),
+            Err(error) => eprintln!("games: {error}"),
+        });
+        let _ = self.sender.send(Message::Launch(app_id, reply));
+    }
+}
+
 /// Gets the outcome of a request, on the launcher's thread.
 pub type Reply = Box<dyn FnOnce(Result<String, String>) + Send>;
 
 enum Message {
     /// The game connected to SnailXR; `Some(0)` if its process is unknown.
     Client(Option<u32>),
+    /// A headset connected.
+    Refresh,
     List(Reply),
     Launch(u32, Reply),
+    Stop,
 }
 
 /// Handle to the launcher's thread, which ends with it.
 #[derive(Debug)]
 pub struct GamesService {
-    sender: Option<Sender<Message>>,
+    link: GamesLink,
     client: Option<u32>,
     thread: Option<JoinHandle<()>>,
 }
@@ -68,16 +150,27 @@ impl GamesService {
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::other("HOME is not set"))?;
         let registry = registry::default_path().ok_or_else(|| io::Error::other("no state dir"))?;
-        Self::run(Launcher::new(home, registry, Box::new(launch::start)))
+        Self::start_with(home, registry, Box::new(launch::start))
+    }
+
+    /// Like [`Self::start`] for the Steam under `home`, keeping its record in
+    /// `registry` and opening games with `start`.
+    pub fn start_with(home: PathBuf, registry: PathBuf, start: StartGame) -> io::Result<Self> {
+        Self::run(Launcher::new(home, registry, start))
     }
 
     fn run(mut launcher: Launcher) -> io::Result<Self> {
         let (sender, messages) = mpsc::channel();
+        let link = GamesLink {
+            sender,
+            published: Arc::clone(&launcher.published),
+        };
         let thread = std::thread::Builder::new()
             .name("games".into())
             .spawn(move || {
                 launcher.refresh();
                 loop {
+                    launcher.publish();
                     let message = match launcher.deadline() {
                         Some(at) => {
                             messages.recv_timeout(at.saturating_duration_since(Instant::now()))
@@ -86,21 +179,30 @@ impl GamesService {
                     };
                     match message {
                         Ok(Message::Client(pid)) => launcher.client_changed(pid),
+                        Ok(Message::Refresh) => launcher.refresh(),
                         Ok(Message::List(reply)) => {
                             launcher.refresh();
                             reply(Ok(launcher.summary()));
                         }
-                        Ok(Message::Launch(app_id, reply)) => reply(launcher.launch(app_id)),
+                        Ok(Message::Launch(app_id, reply)) => {
+                            reply(launcher.launch(app_id));
+                            launcher.answer = true;
+                        }
                         Err(RecvTimeoutError::Timeout) => launcher.timed_out(),
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })?;
         Ok(Self {
-            sender: Some(sender),
+            link,
             client: None,
             thread: Some(thread),
         })
+    }
+
+    /// Access for the headset sessions.
+    pub fn link(&self) -> GamesLink {
+        self.link.clone()
     }
 
     /// Call regularly with the process of the connected VR game.
@@ -122,11 +224,8 @@ impl GamesService {
     }
 
     fn send(&self, message: Message) {
-        let message = match &self.sender {
-            Some(sender) => sender.send(message).map_err(|error| error.0),
-            None => Err(message),
-        };
-        if let Err(Message::List(reply) | Message::Launch(_, reply)) = message {
+        let sent = self.link.sender.send(message).map_err(|error| error.0);
+        if let Err(Message::List(reply) | Message::Launch(_, reply)) = sent {
             reply(Err("the game launcher stopped".to_owned()));
         }
     }
@@ -134,20 +233,22 @@ impl GamesService {
 
 impl Drop for GamesService {
     fn drop(&mut self) {
-        self.sender = None;
+        self.send(Message::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-type StartGame = Box<dyn FnMut(&Game) -> io::Result<()> + Send>;
+/// Opens a game; returns once Steam took the order.
+pub type StartGame = Box<dyn FnMut(&Game) -> io::Result<()> + Send>;
 
 /// An icon already converted, and the file version it came from.
 struct CachedIcon {
     source: PathBuf,
     modified: Option<SystemTime>,
-    png: Option<Arc<[u8]>>,
+    /// With its [`game_icon_hash`].
+    png: Option<(u64, Arc<[u8]>)>,
 }
 
 struct Launcher {
@@ -158,6 +259,9 @@ struct Launcher {
     icons: HashMap<u32, Vec<CachedIcon>>,
     client: Option<u32>,
     state: LaunchState,
+    /// A launch was asked for since the last [`Self::publish`].
+    answer: bool,
+    published: Arc<Mutex<Published>>,
     start: StartGame,
 }
 
@@ -171,6 +275,8 @@ impl Launcher {
             icons: HashMap::new(),
             client: None,
             state: LaunchState::Idle,
+            answer: false,
+            published: Arc::default(),
             start,
         }
     }
@@ -189,7 +295,7 @@ impl Launcher {
                     .position(|c| c.source == source && c.modified == modified)
                     .map(|at| known.swap_remove(at));
                 let cached = cached.unwrap_or_else(|| CachedIcon {
-                    png: icon::load_icon(&source).map(Into::into),
+                    png: icon::load_icon(&source).map(|png| (game_icon_hash(&png), png.into())),
                     source,
                     modified,
                 });
@@ -203,8 +309,37 @@ impl Launcher {
         }
     }
 
-    fn icon(&self, app_id: u32) -> Option<&Arc<[u8]>> {
+    fn icon(&self, app_id: u32) -> Option<&(u64, Arc<[u8]>)> {
         self.icons.get(&app_id)?.iter().find_map(|c| c.png.as_ref())
+    }
+
+    /// Shows the sessions what changed.
+    fn publish(&mut self) {
+        let games: Vec<_> = self
+            .games
+            .iter()
+            .map(|game| PublishedGame {
+                app_id: game.app_id,
+                name: game.name.clone(),
+                last_played: game.last_played,
+                icon: self.icon(game.app_id).cloned(),
+            })
+            .collect();
+        let vr_active = self.client.is_some();
+        let launch = self.state.wire();
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if published.games != games || published.vr_active != vr_active {
+            published.games = games;
+            published.vr_active = vr_active;
+            published.list_revision += 1;
+        }
+        if std::mem::take(&mut self.answer) || published.launch != launch {
+            published.launch = launch;
+            published.launch_revision += 1;
+        }
     }
 
     fn client_changed(&mut self, pid: Option<u32>) {
@@ -248,11 +383,14 @@ impl Launcher {
         if matches!(self.state, LaunchState::Opening { .. }) {
             return Err("a game is already opening".to_owned());
         }
-        let game = self
-            .games
-            .iter()
-            .find(|game| game.app_id == app_id)
-            .ok_or_else(|| format!("{app_id} is not one of the last VR games (see 'games')"))?;
+        let Some(game) = self.games.iter().find(|game| game.app_id == app_id) else {
+            let reason = LaunchFailure::NotListed;
+            let message = format!("{app_id}: {reason}");
+            if app_id != 0 {
+                self.state = LaunchState::Failed { app_id, reason };
+            }
+            return Err(message);
+        };
         if let Err(error) = (self.start)(game) {
             let reason = LaunchFailure::Steam(error.to_string());
             let message = reason.to_string();
@@ -293,7 +431,7 @@ impl Launcher {
             .map(|game| {
                 let icon = self.icon(game.app_id).map_or_else(
                     || "no icon".to_owned(),
-                    |png| format!("icon {} KB", png.len().div_ceil(1024)),
+                    |(_, png)| format!("icon {} KB", png.len().div_ceil(1024)),
                 );
                 let minutes = now.saturating_sub(game.last_played) / 60;
                 let ago = match minutes {
@@ -492,11 +630,87 @@ pub(crate) mod tests {
         assert_eq!(app_id_in(b""), None);
     }
 
+    /// What a session sends until it has nothing left, one line per message.
+    fn drain(session: &mut GamesSession, png: &mut Vec<u8>) -> Vec<String> {
+        let mut sent = Vec::new();
+        while let Some(message) = session.next(snail_protocol::Sequence::new(1)) {
+            sent.push(match message {
+                snail_protocol::Message::GameList(list) => format!(
+                    "list {} {:?}",
+                    list.vr_active,
+                    list.games().iter().map(|g| g.app_id).collect::<Vec<_>>()
+                ),
+                snail_protocol::Message::GameLaunchStatus(status) => format!("{:?}", status.state),
+                snail_protocol::Message::GameIcon(icon) => {
+                    assert_eq!(icon.offset as usize, png.len());
+                    png.extend_from_slice(icon.data);
+                    continue;
+                }
+                other => panic!("{other:?}"),
+            });
+        }
+        sent
+    }
+
+    #[test]
+    fn a_session_gets_the_list_icons_and_every_answer() {
+        use snail_protocol::GameAction;
+        let home = TempHome::new("session");
+        let (mut launcher, _) = launcher(&home);
+        let icon: Arc<[u8]> = (0..1000_u32).map(|n| n as u8).collect();
+        let hash = game_icon_hash(&icon);
+        launcher.icons.insert(
+            1,
+            vec![CachedIcon {
+                source: PathBuf::new(),
+                modified: None,
+                png: Some((hash, Arc::clone(&icon))),
+            }],
+        );
+        launcher.publish();
+        let (sender, orders) = mpsc::channel();
+        let mut session = GamesSession::new(GamesLink {
+            sender,
+            published: Arc::clone(&launcher.published),
+        });
+        assert!(matches!(orders.try_recv(), Ok(Message::Refresh)));
+        let mut png = Vec::new();
+        assert_eq!(drain(&mut session, &mut png), ["list false [2, 1]"]);
+        assert!(png.is_empty(), "icons only on request");
+
+        session.request(GameAction::Icon(hash));
+        session.request(GameAction::Icon(hash));
+        session.request(GameAction::Icon(5));
+        assert!(drain(&mut session, &mut png).is_empty());
+        assert_eq!(png[..], icon[..]);
+
+        // The answer to a refused order is the state, even if it is the same.
+        for expected in ["Opening(1)", "Opening(1)"] {
+            session.request(GameAction::Launch(1));
+            let Ok(Message::Launch(app_id, reply)) = orders.try_recv() else {
+                panic!("no order");
+            };
+            reply(launcher.launch(app_id));
+            launcher.answer = true;
+            launcher.publish();
+            assert_eq!(drain(&mut session, &mut png), [expected]);
+        }
+        connect(&mut launcher, Some(1));
+        launcher.publish();
+        assert_eq!(
+            drain(&mut session, &mut png),
+            ["list true [1, 2]", "Open(1)"]
+        );
+        launcher.publish();
+        assert!(drain(&mut session, &mut png).is_empty());
+    }
+
     #[test]
     fn the_service_answers_and_stops() {
         let home = TempHome::new("service");
         let (launcher, _) = launcher(&home);
         let service = GamesService::run(launcher).unwrap();
+        let _session = service.link();
         let (tx, rx) = mpsc::channel();
         service.list(Box::new(move |answer| tx.send(answer).unwrap()));
         let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();

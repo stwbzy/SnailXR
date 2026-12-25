@@ -28,7 +28,8 @@ use snail_protocol::{
     ClientTelemetry, ClipAction, ClipCommand, ClipResult, ClockSyncComplete, ClockSyncRequest,
     ClockSyncResponse, CodecId, CodecSet, ColorDepth, DesktopLayerConfig, DesktopLayerState,
     DesktopLayerStatus, DesktopLayerStream, DesktopOverlay, Disconnect, DisconnectReason,
-    EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, GamepadState, HandTrackingPacket,
+    EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, GameAction, GameEntry, GameIcon,
+    GameLaunchState, GameLaunchStatus, GameList, GameRequest, GamepadState, HandTrackingPacket,
     HapticFeedback, HeadsetOpticsUpdate, Heartbeat, HostTelemetry, KeyEvent, KeyframeReason,
     KeyframeRequest, MediaAction, MediaCommand, Message, MessageType, MotionFieldChunk,
     MotionFieldEncoding, MotionFieldFlags, PackedQuat, PairingChallenge, PairingKind,
@@ -43,13 +44,14 @@ use snail_protocol::{
     VideoFeedback, VideoNack, VideoPacket, VideoShardPacket, ViewLayout, VrNotification, WireList,
     WorkspaceEntry, WorkspaceList, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_AV1_MINOR,
     DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR, GAMEPAD_BTN_A, GAMEPAD_BTN_DPAD_UP,
-    GAMEPAD_BTN_START, GAMEPAD_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
-    MAX_NACK_SHARDS, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES,
-    MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR,
-    OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR,
-    STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
-    WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
+    GAMEPAD_BTN_START, GAMEPAD_MINOR, GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR,
+    INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, MAX_NACK_SHARDS, MAX_PROPORTION_PARTS,
+    MAX_TRACKING_ENTRIES, MAX_WORKSPACES, MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT,
+    META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR,
+    SSW_HANDS_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR,
+    USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED,
+    WORKSPACE_FLAG_VISIBLE,
 };
 
 const fn v(minor: u16) -> ProtocolVersion {
@@ -57,7 +59,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 33] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 34] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -94,6 +96,7 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 33] = [
     (CapabilityFlags::GAMEPAD_V1, GAMEPAD_MINOR),
     (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
     (CapabilityFlags::SSW_HANDS_V1, SSW_HANDS_MINOR),
+    (CapabilityFlags::GAME_LAUNCHER_V1, GAME_LAUNCHER_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {
@@ -940,6 +943,60 @@ fn canonical_message_cases() -> Vec<MessageCase> {
                 ry: -32_768,
             }),
         },
+        MessageCase {
+            tag: MessageType::GameList as u8,
+            name: "GameList",
+            introduced_minor: GAME_LAUNCHER_MINOR,
+            required_capability: CapabilityFlags::GAME_LAUNCHER_V1,
+            message: Message::GameList(GameList {
+                sequence: Sequence::new(55),
+                vr_active: true,
+                count: 1,
+                entries: [
+                    GameEntry {
+                        app_id: 438_100,
+                        icon: 7,
+                        minutes_ago: 11,
+                        name: "VRChat",
+                    },
+                    GameEntry::default(),
+                    GameEntry::default(),
+                ],
+            }),
+        },
+        MessageCase {
+            tag: MessageType::GameIcon as u8,
+            name: "GameIcon",
+            introduced_minor: GAME_LAUNCHER_MINOR,
+            required_capability: CapabilityFlags::GAME_LAUNCHER_V1,
+            message: Message::GameIcon(GameIcon {
+                sequence: Sequence::new(56),
+                icon: 7,
+                total_bytes: 3,
+                offset: 0,
+                data: &[1, 2, 3],
+            }),
+        },
+        MessageCase {
+            tag: MessageType::GameRequest as u8,
+            name: "GameRequest",
+            introduced_minor: GAME_LAUNCHER_MINOR,
+            required_capability: CapabilityFlags::GAME_LAUNCHER_V1,
+            message: Message::GameRequest(GameRequest {
+                sequence: Sequence::new(57),
+                action: GameAction::Launch(438_100),
+            }),
+        },
+        MessageCase {
+            tag: MessageType::GameLaunchStatus as u8,
+            name: "GameLaunchStatus",
+            introduced_minor: GAME_LAUNCHER_MINOR,
+            required_capability: CapabilityFlags::GAME_LAUNCHER_V1,
+            message: Message::GameLaunchStatus(GameLaunchStatus {
+                sequence: Sequence::new(58),
+                state: GameLaunchState::Opening(438_100),
+            }),
+        },
     ]
 }
 
@@ -948,7 +1005,7 @@ fn all_message_types_encode_decode_and_gate_across_v05_to_current() {
     let cases = canonical_message_cases();
     assert_eq!(
         cases.len(),
-        MessageType::GamepadState as usize,
+        MessageType::GameLaunchStatus as usize,
         "extend canonical_message_cases when adding a new MessageType"
     );
     let mut seen_tags = vec![false; cases.len() + 1];

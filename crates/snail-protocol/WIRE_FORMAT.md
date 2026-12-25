@@ -880,6 +880,35 @@ Note: `BodyCommand` with `BodyRequest::ResetCalibration = 5`, `TrackingStatus`
 with `source = 4`, and `TrackerHealth::Held = 6` are rejected when encoding or
 decoding sessions with `minor < 23`.
 
+## v0.30 VR game launcher
+
+`GAME_LAUNCHER_V1` (`1<<33`), reliable control channel. The headset only names a
+listed app id: commands and paths never travel.
+
+`GameList` (tag 55, PC → headset), on connecting and on any change:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| sequence | `u32` | |
+| flags | `u8` | bit 0: a VR game is connected now; others 0 |
+| count | `u8` | 0–3, newest first |
+| per game: app id | `u32` | Steam's, nonzero, unique in the list |
+| icon | `u64` | FNV-1a 64 of the PNG; 0 without icon |
+| minutes ago | `u32` | since it was played, when sent |
+| name length, name | `u8`, UTF-8 | 1–64 bytes, no control characters |
+
+`GameIcon` (tag 56, PC → headset), pieces in order after a request: sequence
+`u32`, icon `u64`, total bytes `u32` (1–65536), offset `u32` (multiple of 480),
+data length `u16` and data (480 bytes, or what is left).
+
+`GameRequest` (tag 57, headset → PC): sequence `u32`, action `u8` (1 icon,
+2 launch), value `u64` (icon hash or app id, nonzero).
+
+`GameLaunchStatus` (tag 58, PC → headset), on any change and after every launch
+request: sequence `u32`, state `u8` (0 idle, 1 opening, 2 open in VR, 3 failed),
+app id `u32` (0 only when idle), reason `u8` (0 unless failed: 1 Steam did not
+run, 2 not started, 3 not in VR, 4 another game is open, 5 not listed).
+
 ## LAN discovery (UX-6)
 
 Discovery datagrams are not session messages: they have their own magic and

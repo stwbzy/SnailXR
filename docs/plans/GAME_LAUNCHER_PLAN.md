@@ -5,7 +5,8 @@ VR del usuario (1 a 3). Con el láser se elige uno y el PC lo abre. El panel dur
 20 segundos; después los mismos juegos quedan en el menú, sección PC, debajo de
 la dirección del PC, mientras no haya un juego VR abierto.
 
-Estado: **solo plan** (2026-12-25). No hay código.
+Estado (2026-12-25): GL-0 a GL-3 hechas. Diseño elegido: **Isla**. Falta el panel
+(GL-4), el menú (GL-5) y la prueba completa (GL-6).
 
 ## 1. Qué ve el usuario
 
@@ -87,10 +88,10 @@ Capacidad `GAME_LAUNCHER_V1` y cuatro mensajes por el canal de control fiable:
 
 | Mensaje | Sentido | Contenido |
 | --- | --- | --- |
-| `GameList` | PC → gafas | revisión, `vr_active`, hasta 3 × {`app_id`, nombre ≤ 64 bytes, hash del icono} |
-| `GameIcon` | PC → gafas | hash, trozo i de n, bytes |
-| `GameIconRequest` / `GameLaunch` | gafas → PC | hash que falta / `app_id` |
-| `GameLaunchStatus` | PC → gafas | `app_id`, abriendo · abierto · error (motivo) |
+| `GameList` (55) | PC → gafas | `vr_active`, hasta 3 × {`app_id`, hash del icono, minutos desde la última partida, nombre ≤ 64 bytes} |
+| `GameIcon` (56) | PC → gafas | hash, tamaño total, posición, hasta 480 bytes |
+| `GameRequest` (57) | gafas → PC | pedir un icono (hash) o abrir un juego (`app_id`) |
+| `GameLaunchStatus` (58) | PC → gafas | `app_id`, abriendo · abierto · error (motivo); responde a cada orden |
 
 - `vr_active` sale del servidor (`client_connected`). No basta con mirar si el
   vídeo es de escritorio: sin permiso de captura no hay escritorio aunque no haya
@@ -106,12 +107,17 @@ Capacidad `GAME_LAUNCHER_V1` y cuatro mensajes por el canal de control fiable:
 `apps/snail-quest/src/menu/game_launcher.rs`, con el patrón de
 `workspace_dock.rs` (lógica pura y probada, dibujo aparte).
 
-- **Tamaño** (a ajustar en las gafas): alto 13 cm; ancho 15, 27 o 39 cm según
-  1, 2 o 3 juegos. Icono de unos 8 cm y nombre debajo. Una sola textura para 3;
-  el ancho se recorta con `OverlayQuad.crop`, como el dock.
+- **Diseño «Isla»** (elegido en GL-2; maqueta en
+  <https://claude.ai/artifact/37paVkeemmAzGujJKAzZeo>): cápsula baja con los
+  iconos en fila y, a la derecha, el nombre y «Hace …» del juego señalado (el
+  último si no se señala ninguno). Los últimos 5 s pone «Se cierra en N s».
+- **Tamaño** (a ajustar en las gafas): alto 8,4 cm; ancho 25,4, 32,4 o 39,4 cm
+  según 1, 2 o 3 juegos. Icono de 6 cm. El fallo mide 48 cm: «… no entró en VR»,
+  «Mira Steam en el PC» y «Reintentar». Una sola textura; el ancho se recorta con
+  `OverlayQuad.crop`, como el dock.
 - **Sitio**: a 1,05 m, unos 14° por debajo de la mirada, delante de la pantalla.
 - **Aspecto**: el cristal oscuro visionOS de los avisos y del reloj, con entrada
-  y salida de `toast.rs`. Antes de programarlo, maqueta viva para elegir (GL-2).
+  y salida de `toast.rs`.
 - **Capas**: `MAX_OVERLAY_LAYERS` está en 15 y Arpa usa las 15; sube a 16. Quest
   compone 16 en total y el peor caso documentado es 14, así que cabe con una más,
   pero el panel no convive con teclado, dock ni menú abierto.
@@ -191,6 +197,18 @@ Probado con un servidor aparte (otros puertos y carpeta), sin tocar el instalado
 - El registro propio está en `~/.local/state/snailxr/vr_games`.
 - Pendiente: ver «abierto en VR» con un juego real; hace falta instalar este
   servidor, porque los juegos conectan con el instalado.
+
+### Resultados de GL-3 (2026-12-25, sin gafas conectadas)
+
+- Protocolo 0.30 con vectores de bytes fijos y la matriz de versiones 0.5 a 0.30:
+  con un PC o un APK antiguo no se negocia el lanzador y nada más cambia.
+- El servidor envía un solo mensaje del lanzador por vuelta del bucle; relee los
+  juegos al conectar las gafas. Unas gafas sin emparejar nunca lo reciben.
+- En las gafas, `games.rs` guarda la lista, los iconos por hash (se conservan al
+  reconectar) y la orden de abrir. Aún no se dibuja nada.
+- Una prueba de ida y vuelta con el cliente y el servidor reales por loopback
+  cubre lista, icono, abrir, otro juego VR abierto y cierre.
+- Pendiente: probarlo por wifi con las gafas, junto con el panel.
 
 La prueba `without_a_vr_app_a_desktop_session_streams_the_captured_monitor` falla
 igual en `main` (`343b0f2`) sin estos cambios.

@@ -1654,6 +1654,11 @@ where
                         CapabilityFlags::KEYBOARD_V1,
                     ),
                 );
+                desktop.games().begin_session(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::GAME_LAUNCHER_V1,
+                ));
                 video_handoff.ssw().begin_session(capability_negotiated(
                     session.version,
                     session.negotiated_features,
@@ -1698,6 +1703,7 @@ where
                 video_handoff.ssw().end_session();
                 desktop.layer().begin_session(false);
                 desktop.end_session();
+                desktop.games().begin_session(false);
                 overlay_ex.begin_session(false);
                 video_handoff.set_desktop_source(None);
                 video_handoff.set_foveation(None);
@@ -2465,6 +2471,28 @@ where
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
                     }
+                } else if matches!(
+                    envelope.message,
+                    Message::GameList(_) | Message::GameIcon(_) | Message::GameLaunchStatus(_)
+                ) {
+                    last_peer_response = Instant::now();
+                    if message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) {
+                        match &envelope.message {
+                            Message::GameList(list) => desktop.games().set_list(list),
+                            Message::GameIcon(icon) => desktop.games().push_icon(icon),
+                            Message::GameLaunchStatus(status) => {
+                                desktop.games().set_launch(status.state);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
                 } else if let Message::HostTelemetry(tel) = &envelope.message {
                     last_peer_response = Instant::now();
                     if message_permitted(
@@ -2592,6 +2620,9 @@ where
         }
         if let Some(code) = desktop.take_workspace_select() {
             send_key_event(session, code, true, &mut settings_sequence, config, handoff)?;
+        }
+        while let Some(action) = desktop.games().take_request() {
+            send_game_request(session, action, &mut settings_sequence, config, handoff)?;
         }
         while let Some((key, pressed)) = desktop.take_key_event() {
             send_key_event(
@@ -3625,6 +3656,35 @@ fn send_key_event(
         sequence: next,
         key,
         pressed,
+    });
+    if !message_permitted(session.version, session.negotiated_features, &message) {
+        return Ok(());
+    }
+    *sequence = next;
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
+fn send_game_request(
+    session: &mut NetworkSession,
+    action: snail_protocol::GameAction,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let next = Sequence::new(sequence.get().wrapping_add(1));
+    let message = Message::GameRequest(snail_protocol::GameRequest {
+        sequence: next,
+        action,
     });
     if !message_permitted(session.version, session.negotiated_features, &message) {
         return Ok(());

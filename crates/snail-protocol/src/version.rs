@@ -11,11 +11,11 @@ use crate::messages::Message;
 use crate::types::{CapabilityFlags, CodecId, ColorDepth, ProtocolVersion};
 use crate::wire::{
     MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR,
-    GAMEPAD_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, META_BODY_MINOR,
-    OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR,
-    STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
-    WORKSPACES_MINOR,
+    GAMEPAD_MINOR, GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
+    META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR,
+    SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR,
+    WIRED_TCP_MINOR, WORKSPACES_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -179,7 +179,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 33] = [
+    const KNOWN: [(CapabilityFlags, u16); 34] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -216,6 +216,7 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
         (CapabilityFlags::GAMEPAD_V1, GAMEPAD_MINOR),
         (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
         (CapabilityFlags::SSW_HANDS_V1, SSW_HANDS_MINOR),
+        (CapabilityFlags::GAME_LAUNCHER_V1, GAME_LAUNCHER_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -306,12 +307,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.29} × server {0.5 exact, 0.6 … 0.29}:
+    /// Client {0.5 … 0.30} × server {0.5 exact, 0.6 … 0.30}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v29() {
+    fn compatibility_matrix_v05_to_v30() {
         assert_eq!(
-            PROTOCOL_MINOR, SSW_HANDS_MINOR,
+            PROTOCOL_MINOR, GAME_LAUNCHER_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -340,6 +341,7 @@ mod tests {
             Server::Negotiating(27),
             Server::Negotiating(28),
             Server::Negotiating(29),
+            Server::Negotiating(30),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -364,7 +366,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 625);
+        assert_eq!(pairs, 676);
     }
 
     #[test]

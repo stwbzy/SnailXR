@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use snail_core::{ClockDomain, SessionId, TimestampNs};
 use snail_pairing::{PairedHeadsets, PairingCode};
 use snail_server::control::{settings_link, ControlApplier, ServerSettings, StreamControl};
+use snail_server::games::GamesService;
 use snail_server::streamers::{ClipService, StreamersLink};
 use snail_server::{
     DesktopLink, DesktopSource, DynamicStreamController, LiveTrackingSink, LiveVideoMailbox,
@@ -109,12 +110,49 @@ impl snail_runtime::TrackingSink for NoSink {
 
 impl LiveTrackingSink for NoSink {}
 
+/// A launcher over a Steam folder with one VR game; opening it only sets
+/// `opened`.
+fn games(home: &Path, opened: Arc<AtomicBool>) -> GamesService {
+    let steam = home.join(".local/share/Steam");
+    let icons = home.join(".local/share/icons/hicolor/256x256/apps");
+    std::fs::create_dir_all(steam.join("steamapps/common/One")).unwrap();
+    std::fs::create_dir_all(steam.join("config")).unwrap();
+    std::fs::create_dir_all(&icons).unwrap();
+    std::fs::write(
+        steam.join("config/steamapps.vrmanifest"),
+        r#""steam.app.11""#,
+    )
+    .unwrap();
+    std::fs::write(
+        steam.join("steamapps/appmanifest_11.acf"),
+        "\"AppState\"\n{\n\"appid\" \"11\"\n\"name\" \"One\"\n\"StateFlags\" \"4\"\n\
+         \"installdir\" \"One\"\n\"LastPlayed\" \"100\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        icons.join("steam_icon_11.png"),
+        include_bytes!("../../../tools/dist/snailxr-server.png"),
+    )
+    .unwrap();
+    GamesService::start_with(
+        home.to_owned(),
+        home.join("vr_games"),
+        Box::new(move |_| {
+            opened.store(true, Ordering::Release);
+            Ok(())
+        }),
+    )
+    .unwrap()
+}
+
 /// The PC: what `serve` wires together, minus the hardware.
 struct Pc {
     endpoints: ServerEndpoints,
     secrets: PathBuf,
     codes: Arc<Mutex<Vec<String>>>,
     desktop: Arc<DesktopLink>,
+    games: GamesService,
+    game_opened: Arc<AtomicBool>,
     session_active: Arc<AtomicBool>,
     mailbox: LiveVideoMailbox,
     server: JoinHandle<SyntheticServerReport>,
@@ -146,6 +184,8 @@ impl Pc {
         };
         desktop.publish(vec![monitor(42, "A"), monitor(43, "B")], Some(42));
         let streamers = StreamersLink::new(ClipService::start(directory.join("clips")).unwrap(), 1);
+        let game_opened = Arc::new(AtomicBool::new(false));
+        let games = games(&directory.join("home"), Arc::clone(&game_opened));
         let session_active = Arc::new(AtomicBool::new(false));
         let (mut host_link, session_link) = settings_link();
         let server = M7SyntheticServer::bind(config)
@@ -153,6 +193,7 @@ impl Pc {
             .with_settings(session_link)
             .with_desktop(Arc::clone(&desktop))
             .with_streamers(streamers)
+            .with_games(games.link())
             .with_audio_capabilities(true, true)
             .with_session_indicator(Arc::clone(&session_active))
             .with_pairing(gate);
@@ -185,6 +226,8 @@ impl Pc {
             secrets,
             codes,
             desktop,
+            games,
+            game_opened,
             session_active,
             mailbox,
             server,
@@ -428,4 +471,48 @@ fn headset_and_pc_pair_reconnect_and_forget_over_loopback() {
     // Sessions: the first pairing, its reconnection, one restart, the new
     // pairing and one more restart.
     assert_eq!(pc.finish().sessions_established, 5);
+}
+
+#[test]
+fn the_headset_gets_the_pc_games_and_opens_one() {
+    use snail_protocol::{GameLaunchFailure, GameLaunchState};
+
+    let pc_directory = Directory::new("games-pc");
+    let data = Directory::new("games-headset");
+    let mut pc = Pc::start(&pc_directory.0);
+    let headset = Headset::launch(&data.0, pc.endpoints);
+    headset.wait_pairing(PairingPhase::Required(None));
+    let desktop = headset.worker.desktop();
+    let games = desktop.games();
+    assert!(games.view().listed_at.is_none(), "nothing before pairing");
+    let code = headset.request_code(&pc);
+    headset.submit(&code);
+    headset.wait_session(&pc);
+
+    wait_until("the game and its icon", || {
+        games.view().games.iter().any(|game| game.icon.is_some())
+    });
+    let view = games.view();
+    assert_eq!((view.connection, view.vr_active), (1, false));
+    assert_eq!((view.games[0].app_id, &*view.games[0].name), (11, "One"));
+    let icon = view.games[0].icon.clone().unwrap();
+    assert_eq!(icon[..4], *b"\x89PNG");
+
+    // Another VR game connects while this one opens.
+    assert!(games.launch(11));
+    wait_until("the PC to open it", || {
+        pc.game_opened.load(Ordering::Acquire)
+    });
+    pc.games.set_client(Some(0));
+    wait_until("the PC to report the other game", || {
+        let view = games.view();
+        view.vr_active && view.launch == GameLaunchState::Failed(11, GameLaunchFailure::OtherGame)
+    });
+    assert!(!games.launch(11));
+    pc.games.set_client(None);
+    wait_until("that game to close", || !games.view().vr_active);
+
+    headset.close();
+    assert!(games.view().games.is_empty());
+    pc.finish();
 }
