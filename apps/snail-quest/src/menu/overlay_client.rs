@@ -108,6 +108,7 @@ impl OverlayClient for MenuOverlay {
             spec(toast::TOAST_WIDTH, toast::TOAST_HEIGHT),
             spec(zen_art::BUBBLE_PX, zen_art::BUBBLE_PX),
             spec(workspace_dock::DOCK_WIDTH, workspace_dock::DOCK_HEIGHT),
+            spec(game_launcher::PANEL_WIDTH, game_launcher::PANEL_HEIGHT),
         ];
         if self.arpa.is_some() {
             debug_assert_eq!(specs.len(), STROKES);
@@ -306,6 +307,9 @@ impl OverlayClient for MenuOverlay {
                 }
                 MenuEvent::WorkspaceDock(on) => {
                     self.workspace_dock_enabled = on;
+                }
+                MenuEvent::GamesOnConnect(on) => {
+                    self.launcher.set_enabled(on);
                 }
                 MenuEvent::WorkspaceDockDwell(on) => {
                     self.workspace_dock_dwell = on;
@@ -739,6 +743,10 @@ impl OverlayClient for MenuOverlay {
             accepts_keyboard_input: false,
             accepts_bubble_input: false,
         };
+        self.sync_games();
+        if self.open || input.desktop_shape.is_none() {
+            self.rest_games(input, dt_clamped, output);
+        }
         if self.open {
             if self.vr_desktop_grab.take().is_some() {
                 self.publish_vr_desktop(true);
@@ -815,8 +823,16 @@ impl OverlayClient for MenuOverlay {
                     })
                 });
             let dock = self.place_dock(shape);
-            let targets =
-                classify_desktop_targets(input, shape, kbd_hit, bubble_hit, None, None, dock);
+            let targets = classify_desktop_targets(
+                input,
+                shape,
+                kbd_hit,
+                bubble_hit,
+                None,
+                None,
+                dock,
+                self.games_target(),
+            );
             self.point_desktop(input, anchor, presence, targets, dt, now_s, output, false);
         } else if self.vr_desktop_open {
             // Every desktop laser (mouse, keyboard, bubble, screen grab) uses the
@@ -963,6 +979,7 @@ impl OverlayClient for MenuOverlay {
                 zen_hit,
                 initial_toolbar_hit,
                 dock,
+                None,
             );
 
             self.zen_hovered = targets
@@ -1508,6 +1525,11 @@ impl OverlayClient for MenuOverlay {
             TOOLBAR => self.renderer.toolbar_image().and_then(newer),
             TOAST => self.renderer.toast_image().and_then(newer),
             ZEN_BUBBLE => self.renderer.zen_bubble_image().and_then(newer),
+            GAMES => self
+                .games_image
+                .as_ref()
+                .map(|games| games.image.clone())
+                .and_then(newer),
             DOCK => self.renderer.workspace_dock_image().and_then(newer),
             _ => {
                 let images = self.arpa.as_ref()?.strokes.images()?;

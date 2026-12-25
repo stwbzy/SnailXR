@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 29;
+pub const PROTOCOL_MINOR: u16 = 30;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -119,6 +119,9 @@ pub const SSW_DEPTH_MINOR: u16 = 28;
 /// First minor where a motion field with depth may carry hands
 /// ([`crate::MotionFieldFlags::HAS_HANDS`], `SSW_HANDS_V1`).
 pub const SSW_HANDS_MINOR: u16 = 29;
+
+/// First minor with the VR game launcher (`GAME_LAUNCHER_V1`).
+pub const GAME_LAUNCHER_MINOR: u16 = 30;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -459,6 +462,14 @@ pub enum MessageType {
     WorkspaceList = 53,
     /// [`crate::GamepadState`]
     GamepadState = 54,
+    /// [`crate::GameList`]
+    GameList = 55,
+    /// [`crate::GameIcon`]
+    GameIcon = 56,
+    /// [`crate::GameRequest`]
+    GameRequest = 57,
+    /// [`crate::GameLaunchStatus`]
+    GameLaunchStatus = 58,
 }
 
 impl MessageType {
@@ -519,6 +530,10 @@ impl MessageType {
             Message::BodySkeleton(_) => Self::BodySkeleton,
             Message::WorkspaceList(_) => Self::WorkspaceList,
             Message::GamepadState(_) => Self::GamepadState,
+            Message::GameList(_) => Self::GameList,
+            Message::GameIcon(_) => Self::GameIcon,
+            Message::GameRequest(_) => Self::GameRequest,
+            Message::GameLaunchStatus(_) => Self::GameLaunchStatus,
         }
     }
 
@@ -578,6 +593,10 @@ impl MessageType {
             52 => Some(Self::BodySkeleton),
             53 => Some(Self::WorkspaceList),
             54 => Some(Self::GamepadState),
+            55 => Some(Self::GameList),
+            56 => Some(Self::GameIcon),
+            57 => Some(Self::GameRequest),
+            58 => Some(Self::GameLaunchStatus),
             _ => None,
         }
     }
@@ -625,6 +644,9 @@ impl MessageType {
             Self::BodyJoints | Self::BodySkeleton => META_BODY_MINOR,
             Self::WorkspaceList => WORKSPACES_MINOR,
             Self::GamepadState => GAMEPAD_MINOR,
+            Self::GameList | Self::GameIcon | Self::GameRequest | Self::GameLaunchStatus => {
+                GAME_LAUNCHER_MINOR
+            }
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -665,6 +687,9 @@ impl MessageType {
             Self::BodyJoints | Self::BodySkeleton => CapabilityFlags::META_BODY_V1,
             Self::WorkspaceList => CapabilityFlags::WORKSPACES_V1,
             Self::GamepadState => CapabilityFlags::GAMEPAD_V1,
+            Self::GameList | Self::GameIcon | Self::GameRequest | Self::GameLaunchStatus => {
+                CapabilityFlags::GAME_LAUNCHER_V1
+            }
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

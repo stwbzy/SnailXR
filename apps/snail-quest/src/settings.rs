@@ -35,6 +35,7 @@
 //! menu_haptics=on              # on | off: the controller taps while the menu is used
 //! workspace_dock=on            # on | off: laser cards on the screen's right edge switch
 //!                              # the PC's workspaces (WS-3); local, never sent to the PC
+//! games_on_connect=on          # on | off: offer the PC's last VR games on every connection
 //! menu=arpa                    # arpa | rocio: rocio goes back to the previous menu
 //! space_drag=on                # on | off: hold Menu and move the controller to drag the
 //!                              # VR world (MB-2); local, the PC never sees the switch
@@ -961,6 +962,8 @@ pub(crate) struct QuestSettings {
     pub menu_haptics: bool,
     /// The workspace dock beside the desktop screen (WS-3).
     pub workspace_dock: bool,
+    /// Offer the PC's last VR games on every connection (`GAME_LAUNCHER_V1`).
+    pub games_on_connect: bool,
     /// Hovering the laser over a workspace circle switches automatically (off by default).
     pub workspace_dock_dwell: bool,
     /// Which menu opens with B.
@@ -1025,6 +1028,7 @@ impl Default for QuestSettings {
             glass_blur: false,
             menu_haptics: true,
             workspace_dock: true,
+            games_on_connect: true,
             workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1194,6 +1198,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut glass_blur = None;
     let mut menu_haptics = None;
     let mut workspace_dock = None;
+    let mut games_on_connect = None;
     let mut workspace_dock_dwell = None;
     let mut menu = None;
     let mut brightness = None;
@@ -1559,6 +1564,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut workspace_dock, "workspace_dock", value)?;
             }
+            "games_on_connect" => {
+                let value = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid("games_on_connect")),
+                };
+                set_once(&mut games_on_connect, "games_on_connect", value)?;
+            }
             "workspace_dock_dwell" => {
                 let value = match value {
                     "on" => true,
@@ -1637,6 +1650,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         glass_blur: glass_blur.unwrap_or(false),
         menu_haptics: menu_haptics.unwrap_or(true),
         workspace_dock: workspace_dock.unwrap_or(true),
+        games_on_connect: games_on_connect.unwrap_or(true),
         workspace_dock_dwell: workspace_dock_dwell.unwrap_or(false),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
@@ -1749,6 +1763,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             glass_blur: false,
             menu_haptics: true,
             workspace_dock: true,
+            games_on_connect: true,
             workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1905,6 +1920,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if !settings.workspace_dock {
         output.push_str("workspace_dock=off\n");
     }
+    if !settings.games_on_connect {
+        output.push_str("games_on_connect=off\n");
+    }
     if settings.workspace_dock_dwell {
         output.push_str("workspace_dock_dwell=on\n");
     }
@@ -2003,6 +2021,7 @@ pub(crate) fn load_settings_with_locale(
             parsed.settings.glass_blur = preferences.settings.glass_blur;
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
             parsed.settings.workspace_dock = preferences.settings.workspace_dock;
+            parsed.settings.games_on_connect = preferences.settings.games_on_connect;
             parsed.settings.workspace_dock_dwell = preferences.settings.workspace_dock_dwell;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
@@ -2254,6 +2273,22 @@ mod tests {
     }
 
     #[test]
+    fn games_on_connect_is_on_by_default_and_only_written_when_off() {
+        let defaults = QuestSettings::default();
+        assert!(defaults.games_on_connect);
+        assert!(!serialize_settings(&defaults).contains("games_on_connect"));
+        let off = QuestSettings {
+            games_on_connect: false,
+            ..QuestSettings::default()
+        };
+        let written = serialize_settings(&off);
+        assert!(written.contains("games_on_connect=off\n"));
+        let read = parse_settings(&written).unwrap().settings;
+        assert!(!read.games_on_connect);
+        assert!(parse_settings("version=1\ngames_on_connect=maybe\n").is_err());
+    }
+
+    #[test]
     fn workspace_dock_is_on_by_default_and_only_written_when_off() {
         let defaults = QuestSettings::default();
         assert!(defaults.workspace_dock);
@@ -2359,6 +2394,7 @@ mod tests {
                 glass_blur: true,
                 menu_haptics: false,
                 workspace_dock: false,
+                games_on_connect: false,
                 workspace_dock_dwell: true,
                 menu: MenuKind::Rocio,
                 brightness: Brightness::from_percent(35.0).unwrap(),

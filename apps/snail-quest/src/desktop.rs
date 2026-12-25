@@ -100,12 +100,18 @@ struct State {
 pub(crate) struct DesktopHandle {
     state: Arc<Mutex<State>>,
     layer: crate::desktop_layer::DesktopLayerLink,
+    games: crate::games::GamesHandle,
 }
 
 impl DesktopHandle {
     /// The native desktop layer stream (`DESKTOP_LAYER_V1`).
     pub(crate) fn layer(&self) -> &crate::desktop_layer::DesktopLayerLink {
         &self.layer
+    }
+
+    /// The PC's last VR games (`GAME_LAUNCHER_V1`).
+    pub(crate) fn games(&self) -> &crate::games::GamesHandle {
+        &self.games
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

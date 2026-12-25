@@ -294,6 +294,9 @@ impl CapabilityFlags {
     /// go with a controller, for the headset to move them with the real one
     /// (`v0.29`, RFC-0007 §2.4). Needs `SSW_DEPTH_V1` too.
     pub const SSW_HANDS_V1: Self = Self(1 << 32);
+    /// Server lists the last VR games and opens the one the headset picks
+    /// (`GameList`, `GameIcon`, `GameRequest`, `GameLaunchStatus`; `v0.30`).
+    pub const GAME_LAUNCHER_V1: Self = Self(1 << 33);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

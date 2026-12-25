@@ -20,8 +20,8 @@ use snail_pairing::{
 use snail_protocol::{CapabilityFlags, PairingResponse, Sequence};
 
 /// Capabilities that `--allow-unpaired` headsets never get: they read the PC
-/// screen, type or click on it, feed its microphone, change its settings or
-/// write clips to its disk.
+/// screen, type or click on it, feed its microphone, change its settings,
+/// write clips to its disk, or open its games.
 const UNPAIRED_BLOCKED: CapabilityFlags = CapabilityFlags::DESKTOP_V1
     .union(CapabilityFlags::POINTER_V1)
     .union(CapabilityFlags::KEYBOARD_V1)
@@ -30,7 +30,8 @@ const UNPAIRED_BLOCKED: CapabilityFlags = CapabilityFlags::DESKTOP_V1
     .union(CapabilityFlags::MIC_V1)
     .union(CapabilityFlags::SETTINGS_V1)
     .union(CapabilityFlags::STREAMERS_V1)
-    .union(CapabilityFlags::OVERLAY_EX_V1);
+    .union(CapabilityFlags::OVERLAY_EX_V1)
+    .union(CapabilityFlags::GAME_LAUNCHER_V1);
 
 /// A repeated refusal is printed at most this often.
 const REPEAT_LOG_PERIOD: Duration = Duration::from_secs(10);

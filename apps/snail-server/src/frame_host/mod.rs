@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1307,6 +1307,8 @@ pub enum SswRecordAction {
 pub struct FrameIpcHostService {
     stop: Arc<AtomicBool>,
     client_connected: Arc<AtomicBool>,
+    /// Process of the connected game, 0 if unknown.
+    client_pid: Arc<AtomicU32>,
     reconfig_tx: mpsc::Sender<HostCommand>,
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
@@ -1335,6 +1337,7 @@ impl FrameIpcHostService {
 
         let stop = Arc::new(AtomicBool::new(false));
         let client_connected = Arc::new(AtomicBool::new(false));
+        let client_pid = Arc::new(AtomicU32::new(0));
         let report = Arc::new(Mutex::new(FrameHostReport::default()));
         let latency = Arc::new(Mutex::new(E2eLatencyHooks::default()));
         let link_feedback = Arc::new(Mutex::new(None));
@@ -1344,6 +1347,7 @@ impl FrameIpcHostService {
 
         let worker_stop = stop.clone();
         let worker_connected = client_connected.clone();
+        let worker_pid = client_pid.clone();
         let worker_report = report.clone();
         let worker_latency = latency.clone();
         let thread = thread::Builder::new()
@@ -1358,6 +1362,7 @@ impl FrameIpcHostService {
                     reconfig_rx,
                     worker_stop,
                     worker_connected,
+                    worker_pid,
                     worker_report,
                     worker_latency,
                     ready_tx,
@@ -1368,6 +1373,7 @@ impl FrameIpcHostService {
             Ok(Ok(())) => Ok(Self {
                 stop,
                 client_connected,
+                client_pid,
                 reconfig_tx,
                 report,
                 latency,
@@ -1619,6 +1625,12 @@ impl FrameIpcHostService {
     /// Returns true while a Canal B scene application (`vrclient`) is connected.
     pub fn has_active_client(&self) -> bool {
         self.client_connected.load(Ordering::Acquire)
+    }
+
+    /// The connected game: `Some(0)` if its process cannot be told.
+    pub fn active_client_pid(&self) -> Option<u32> {
+        self.has_active_client()
+            .then(|| self.client_pid.load(Ordering::Acquire))
     }
 
     pub fn shutdown(mut self) -> io::Result<FrameHostReport> {
@@ -2383,6 +2395,7 @@ fn run_frame_host_worker(
     reconfig_rx: mpsc::Receiver<HostCommand>,
     stop: Arc<AtomicBool>,
     client_connected: Arc<AtomicBool>,
+    client_pid: Arc<AtomicU32>,
     report: Arc<Mutex<FrameHostReport>>,
     latency: Arc<Mutex<E2eLatencyHooks>>,
     ready_tx: mpsc::SyncSender<Result<(), io::Error>>,
@@ -3504,6 +3517,7 @@ fn run_frame_host_worker(
                             last_optics_send_attempt = Some((rev, Instant::now()));
                         }
                     }
+                    client_pid.store(c.peer_pid().unwrap_or(0), Ordering::Release);
                     conn = Some(c);
                     client_connected.store(true, Ordering::Release);
                     last_published_frame = None;

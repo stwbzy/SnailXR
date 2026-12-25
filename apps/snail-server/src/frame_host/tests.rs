@@ -181,6 +181,11 @@ fn frame_host_requires_0700_dir_and_live_reconfigure_updates_vaapi_and_client_fe
         .expect("recv initial feedback")
         .unwrap();
     assert_eq!(fb1.config_revision, 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while host.active_client_pid() != Some(std::process::id()) {
+        assert!(Instant::now() < deadline, "the client's process is unknown");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(fb1.recommended_eye_width, 640);
     assert_eq!(fb1.recommended_eye_height, 360);
 

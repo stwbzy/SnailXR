@@ -14,32 +14,39 @@ Sources are available from <https://crates.io> under the same names and versions
 
 | Crate | Version | Licence | Linux | Quest | Copyright |
 | --- | --- | --- | --- | --- | --- |
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | yes | - | Jonas Schievink |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | - | yes | 2015 Andrew Gallant |
 | android-activity | 0.6.2 | MIT OR Apache-2.0 | - | yes | The android-activity authors |
 | android_log-sys | 0.3.2 | MIT OR Apache-2.0 | - | yes | 2016 The android_log_sys Developers |
 | android_logger | 0.15.1 | MIT OR Apache-2.0 | - | yes | 2016 The android_logger Developers |
 | android_system_properties | 0.1.7 | MIT OR Apache-2.0 | - | yes | 2020 The android_system_properties Developers |
 | ash | 0.38.0 | MIT OR Apache-2.0 | yes | yes | 2016 Maik Klein; 2016 ASH |
-| bitflags | 2.13.1 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
+| bitflags | 2.13.1 | MIT OR Apache-2.0 | yes | yes | 2014 The Rust Project Developers |
 | bytes | 1.12.1 | MIT | - | yes | 2018 Carl Lerche |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | yes | yes | 2014 Alex Crichton |
 | combine | 4.6.8 | MIT | - | yes | 2015 Markus Westerlind |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | yes | - | 2018 Sam Rijs, Alex Crichton and contributors |
 | env_filter | 0.1.4 | MIT OR Apache-2.0 | - | yes | Individual contributors |
+| fdeflate | 0.3.7 | MIT OR Apache-2.0 | yes | - | The image-rs Developers |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 | yes | - | 2014-2026 Alex Crichton |
 | jni | 0.22.4 | MIT OR Apache-2.0 | - | yes | The jni-rs authors |
 | jni-sys | 0.3.1, 0.4.1 | MIT OR Apache-2.0 | - | yes | 2015 The rust-jni-sys Developers |
 | libc | 0.2.191 | MIT OR Apache-2.0 | yes | yes | The Rust Project Developers |
 | libloading | 0.8.9, 0.9.0 | ISC | yes | yes | 2015 Simonas Kazlauskas |
 | log | 0.4.35 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | memchr | 2.8.3 | Unlicense OR MIT | - | yes | 2015 Andrew Gallant |
+| miniz_oxide | 0.8.9, 0.9.1 | MIT OR Zlib OR Apache-2.0 | yes | - | 2010-2014 Rich Geldreich and Tenacious Software LLC; 2013-2014 RAD Game Tools and Valve Software; 2017, 2020 Frommi; 2017-2024 oyvindln |
 | ndk | 0.9.0 | MIT OR Apache-2.0 | - | yes | The rust-mobile/ndk authors |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | - | yes | The android-ndk-rs authors |
 | ndk-sys | 0.6.0 | MIT OR Apache-2.0 | - | yes | The rust-mobile/ndk authors |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | - | yes | 2018 Daniel Wagner-Hall |
 | openxr | 0.21.1 | MIT OR Apache-2.0 | - | yes | The openxrs authors |
 | openxr-sys | 0.13.1 | MIT OR Apache-2.0 | - | yes | The openxrs authors |
+| png | 0.18.1 | MIT OR Apache-2.0 | yes | - | 2015 nwin |
 | regex | 1.13.1 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
+| simd-adler32 | 0.3.10 | MIT | yes | - | 2021 Marvin Countryman |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT | - | yes | The simd_cesu8 authors |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | - | yes | The simdutf8 authors |
 | socket2 | 0.5.10 | MIT OR Apache-2.0 | yes | yes | 2014 Alex Crichton |

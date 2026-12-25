@@ -11,7 +11,7 @@ use snail_core::HeadsetOptics;
 
 use crate::connect::{
     accept_seqpacket, bind_seqpacket, connect_seqpacket_timeout, create_memfd_result,
-    create_seqpacket_pair, listen_seqpacket, poll_fd_readable, recv_seqpacket_with_fd,
+    create_seqpacket_pair, listen_seqpacket, peer_pid, poll_fd_readable, recv_seqpacket_with_fd,
     send_seqpacket_with_fd, set_nonblocking_fd, validate_private_parent, verify_same_user,
 };
 use crate::wire::{get_u16, get_u32, get_u64, invalid_data, put_u16, put_u32, put_u64};
@@ -562,6 +562,11 @@ impl FrameIpcServerConn {
     pub fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
         verify_same_user(&fd)?;
         Ok(Self { fd })
+    }
+
+    /// The game's process, or `None` if it is in a PID namespace of its own.
+    pub fn peer_pid(&self) -> Option<u32> {
+        peer_pid(&self.fd)
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {

@@ -27,8 +27,8 @@ use snail_ui::{
 use super::battery::BatterySource;
 use super::clock::LocalTime;
 use super::model::{
-    rates, BodyCountdown, ConnectRequest, MenuModel, ScreenActions, StatsSample, StatsView, Tab,
-    LANGUAGES,
+    rates, BodyCountdown, ConnectRequest, GamesModel, MenuModel, ScreenActions, StatsSample,
+    StatsView, Tab, LANGUAGES,
 };
 use super::rocio::{self, AtlasLayout, Bubble};
 use super::screen::{self, MenuStatus};
@@ -91,6 +91,8 @@ pub(crate) enum MenuEvent {
     Haptics(bool),
     /// The workspace dock (`workspace_dock`) toggled in Desktop (WS-3).
     WorkspaceDock(bool),
+    /// The panel with the last VR games (`games_on_connect`) toggled.
+    GamesOnConnect(bool),
     /// Hover-to-switch (`workspace_dock_dwell`) toggled in Desktop.
     WorkspaceDockDwell(bool),
     /// Gamepad Mode («Modo mando») toggled in Desktop.
@@ -191,6 +193,8 @@ struct Inbox {
     zen_bubble: Option<super::zen_art::BubbleState>,
     /// The workspace dock's picture (`WORKSPACES_V1`).
     workspace_dock: Option<super::workspace_dock::DockPaint>,
+    /// The game launcher's picture (`GAME_LAUNCHER_V1`).
+    games: Option<super::game_launcher::Face>,
     /// The scene the user picked, to keep for the next session.
     zen_saved_scene: Option<crate::settings::ZenScene>,
     /// Buttons pressed while the «Arpa» menu is open.
@@ -219,6 +223,7 @@ struct Outbox {
     toast: Option<Arc<OverlayImage>>,
     zen_bubble: Option<Arc<OverlayImage>>,
     workspace_dock: Option<Arc<OverlayImage>>,
+    games: Option<GamesImage>,
     atlas: Option<RocioAtlas>,
 }
 
@@ -227,6 +232,14 @@ struct Outbox {
 pub(crate) struct ToolbarAtlas {
     pub image: Arc<OverlayImage>,
     pub layout: super::desktop_toolbar::ToolbarAtlasLayout,
+}
+
+/// The game launcher as painted, with what it shows: the XR thread crops and
+/// aims at this one, never at one still being painted.
+#[derive(Clone)]
+pub(crate) struct GamesImage {
+    pub image: Arc<OverlayImage>,
+    pub face: Arc<super::game_launcher::Face>,
 }
 
 /// Atlas of the «Gota» layer (drop icons and hover labels) and where each
@@ -426,6 +439,17 @@ impl MenuRenderer {
 
     pub(crate) fn set_zen_bubble(&self, state: super::zen_art::BubbleState) {
         self.send(|inbox| inbox.zen_bubble = Some(state));
+    }
+
+    pub(crate) fn set_games(&self, face: super::game_launcher::Face) {
+        self.send(|inbox| inbox.games = Some(face));
+    }
+
+    /// The launcher's picture, when newer than `revision`.
+    pub(crate) fn games_image_since(&self, revision: u64) -> Option<GamesImage> {
+        let outbox = self.shared.outbox.try_lock().ok()?;
+        let games = outbox.games.as_ref()?;
+        (games.image.revision > revision).then(|| games.clone())
     }
 
     pub(crate) fn set_workspace_dock(&self, state: super::workspace_dock::DockPaint) {
@@ -701,6 +725,8 @@ struct Live {
     remote_revision: Option<u64>,
     discovery_revision: Option<u64>,
     desktop_revision: Option<u64>,
+    games_revision: Option<u64>,
+    game_icons: super::game_launcher::IconCache,
     pairing_revision: Option<u64>,
     started: Instant,
     previous_sample: Option<StatsSample>,
@@ -716,6 +742,8 @@ impl Live {
             remote_revision: None,
             discovery_revision: None,
             desktop_revision: None,
+            games_revision: None,
+            game_icons: super::game_launcher::IconCache::default(),
             pairing_revision: None,
             started: now,
             previous_sample: None,
@@ -732,11 +760,10 @@ impl Live {
                 .discovery
                 .as_ref()
                 .is_some_and(|discovery| Some(discovery.revision()) != self.discovery_revision)
-            || self
-                .links
-                .desktop
-                .as_ref()
-                .is_some_and(|desktop| Some(desktop.view().revision) != self.desktop_revision)
+            || self.links.desktop.as_ref().is_some_and(|desktop| {
+                Some(desktop.view().revision) != self.desktop_revision
+                    || Some(desktop.games().revision()) != self.games_revision
+            })
             || self
                 .links
                 .pairing
@@ -775,6 +802,17 @@ impl Live {
             if Some(view.revision) != self.desktop_revision {
                 self.desktop_revision = Some(view.revision);
                 model.desktop.view = view;
+                changed = true;
+            }
+            let shown = self.games_revision.unwrap_or(u64::MAX);
+            if let Some(view) = desktop.games().view_since(shown) {
+                self.games_revision = Some(view.revision);
+                let side = super::arpa::GAME_ICON_SIDE;
+                let icons = view.games.iter();
+                model.games = GamesModel {
+                    icons: icons.map(|game| self.game_icons.get(game, side)).collect(),
+                    view,
+                };
                 changed = true;
             }
         }
@@ -980,6 +1018,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.glass_blur_live = false;
     model.haptics = settings.menu_haptics;
     model.workspace_dock = settings.workspace_dock;
+    model.games_on_connect = settings.games_on_connect;
     model.workspace_dock_dwell = settings.workspace_dock_dwell;
     model.space_drag = settings.space_drag;
     model.keyboard_dwell = settings.keyboard_dwell;
@@ -1253,6 +1292,19 @@ impl Effects<'_> {
                 .events
                 .send(MenuEvent::WorkspaceDock(model.workspace_dock));
             save = true;
+        }
+        if actions.games_on_connect_changed {
+            self.settings.games_on_connect = model.games_on_connect;
+            let _ = self
+                .events
+                .send(MenuEvent::GamesOnConnect(model.games_on_connect));
+            save = true;
+        }
+        if let Some(app_id) = actions.launch_game {
+            let desktop = self.links.and_then(|links| links.desktop.as_ref());
+            if desktop.is_some_and(|desktop| desktop.games().launch(app_id)) {
+                log::info!("SnailXR menu: opening game {app_id}");
+            }
         }
         if actions.workspace_dock_dwell_changed {
             self.settings.workspace_dock_dwell = model.workspace_dock_dwell;
@@ -1559,6 +1611,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut painted_zen_bubble: Option<(super::zen_art::BubbleState, Appearance)> = None;
     let mut zen_bubble_revision = 0_u64;
     let mut workspace_dock_revision = 0_u64;
+    let mut games_revision = 0_u64;
+    let mut game_icons = super::game_launcher::IconCache::default();
     let mut zen_scene_wanted: Option<crate::settings::ZenScene> = None;
     let mut painted_zen_sky: Option<(crate::settings::ZenScene, Appearance)> = None;
     let mut zen_sky_revision = 0_u64;
@@ -1647,6 +1701,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             zen_scene,
             zen_bubble_state,
             workspace_dock_state,
+            games_face,
             zen_saved_scene,
             commands,
             sleep_toggle,
@@ -1730,6 +1785,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.zen_scene.take(),
                 inbox.zen_bubble.take(),
                 inbox.workspace_dock.take(),
+                inbox.games.take(),
                 inbox.zen_saved_scene.take(),
                 std::mem::take(&mut inbox.commands),
                 std::mem::take(&mut inbox.sleep_toggle),
@@ -1824,6 +1880,17 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             );
             let image = next_image(previous, &canvas, workspace_dock_revision);
             lock(&shared.outbox).workspace_dock = Some(Arc::new(image));
+        }
+
+        if let Some(face) = games_face {
+            let previous = lock(&shared.outbox).games.take();
+            games_revision += 1;
+            let canvas = super::game_launcher::paint(&mut atlas_fonts, &mut game_icons, &face);
+            let image = next_image(previous.map(|games| games.image), &canvas, games_revision);
+            lock(&shared.outbox).games = Some(GamesImage {
+                image: Arc::new(image),
+                face: Arc::new(face),
+            });
         }
 
         if let Some(item) = toast_item {
@@ -2501,6 +2568,67 @@ mod tests {
         assert_eq!(saved.desktop.distance_dm, 20);
         assert!(!saved.desktop.curved);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The games of the PC reach the menu, and what is picked there the PC.
+    #[test]
+    fn a_game_picked_in_the_menu_is_asked_of_the_pc() {
+        use snail_protocol::{GameAction, GameEntry, GameLaunchState, GameList, MAX_GAMES};
+        let desktop = crate::desktop::DesktopHandle::default();
+        let links = MenuLinks {
+            connection: ConnectionStatusHandle::new(None),
+            remote: RemoteSettingsHandle::default(),
+            target: ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: Some(desktop.clone()),
+            overlay_ex: None,
+            pairing: None,
+        };
+        let mut live = Live::new(links.clone());
+        let mut model = MenuModel::default();
+        live.refresh(&mut model);
+        assert!(!live.moved());
+        let mut entries = [GameEntry::default(); MAX_GAMES];
+        entries[0] = GameEntry {
+            app_id: 7,
+            icon: 0,
+            minutes_ago: 1,
+            name: "Game",
+        };
+        desktop.games().begin_session(true);
+        desktop.games().set_list(&GameList {
+            sequence: snail_protocol::Sequence::new(1),
+            vr_active: false,
+            count: 1,
+            entries,
+        });
+        assert!(live.moved() && live.refresh(&mut model) && !live.moved());
+        assert_eq!(
+            (model.games.view.games.len(), model.games.icons.len()),
+            (1, 1)
+        );
+
+        let (sender, events) = mpsc::channel();
+        let mut settings = QuestSettings::default();
+        let mut effects = Effects {
+            events: &sender,
+            links: Some(&links),
+            settings: &mut settings,
+            settings_dir: None,
+        };
+        model.games_on_connect = false;
+        let actions = ScreenActions {
+            launch_game: Some(7),
+            games_on_connect_changed: true,
+            ..ScreenActions::default()
+        };
+        effects.apply(&mut model, actions);
+        assert_eq!(desktop.games().take_request(), Some(GameAction::Launch(7)));
+        assert_eq!(events.try_recv(), Ok(MenuEvent::GamesOnConnect(false)));
+        assert!(!settings.games_on_connect);
+        assert!(live.moved() && live.refresh(&mut model));
+        assert_eq!(model.games.view.launch, GameLaunchState::Opening(7));
     }
 
     /// The PC slows down with the night, gets it again when it comes back in

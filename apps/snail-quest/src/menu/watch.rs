@@ -199,16 +199,6 @@ struct Afloat {
     returning_from: Option<(f64, RigidPose)>,
 }
 
-/// Normalised blend from `a` to `b` by `t`, the short way round.
-fn nlerp(a: geometry::Quat, b: geometry::Quat, t: f32) -> geometry::Quat {
-    let sign = if a.iter().zip(&b).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    geometry::normalize_quat(core::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * sign * t))
-}
-
 // ------------------------------------------------------------------ Gesture
 
 /// WristXR glance thresholds: shows when wrist rolls within ~50°, face within
@@ -913,7 +903,7 @@ impl Watch {
             let ease = t * t * (3.0 - 2.0 * t);
             RigidPose {
                 position: geometry::lerp_vec3(from.position, wrist.plane.position, ease),
-                orientation: nlerp(from.orientation, wrist.plane.orientation, ease),
+                orientation: geometry::nlerp(from.orientation, wrist.plane.orientation, ease),
             }
         };
         afloat.plane = plane;

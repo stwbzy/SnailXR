@@ -1106,6 +1106,7 @@ pub(super) fn draw(ui: &mut Ui<'_>, scene: &Scene) {
         for index in 0..scene.rows.len() {
             draw_row(ui, scene, index);
         }
+        super::games::draw(ui, scene);
         draw_foot(ui, scene);
     }
     if let Some(card) = &scene.card {

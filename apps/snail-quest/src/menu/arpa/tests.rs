@@ -1748,6 +1748,28 @@ fn arpa_preview() {
     menu.click(menu.action(RowId::Alarm));
     menu.rest();
     write(&menu, "alarms_none", false);
+    for (name, count, pcs, launch) in {
+        use snail_protocol::{GameLaunchFailure as F, GameLaunchState as L};
+        [
+            ("games", 3, 3, L::Idle),
+            ("games_one", 1, 1, L::Idle),
+            ("games_pcs", 2, 6, L::Idle),
+            ("games_opening", 3, 3, L::Opening(3_157_090)),
+            ("games_failed", 3, 3, L::Failed(438_100, F::NotInVr)),
+        ]
+    } {
+        let mut model = session(1);
+        model.connect.servers.truncate(pcs);
+        more_pcs(&mut model, pcs);
+        offer_games(&mut model, count);
+        model.games.view.launch = launch;
+        let mut menu = Menu::new(model);
+        if name == "games" {
+            menu.pointer = Some(games::card_rect(0).center());
+            menu.settle();
+        }
+        write(&menu, name, false);
+    }
     let mut model = session(1);
     model.pairing.view.phase = PairingPhase::EnterCode(None);
     write(&Menu::new(model), "pairing", false);
@@ -1975,4 +1997,225 @@ fn dwell_typing_has_a_switch_and_a_delay_slider_on_the_keyboard_page() {
     assert_eq!(shown(&menu), "220");
     menu.model.keyboard_dwell_ms = 400;
     assert_eq!(shown(&menu), "400");
+}
+
+// -------------------------------------------------------------------- Games
+
+/// The PC offers `count` VR games. `SNAIL_GAME_ICONS`: see the launcher's tests.
+fn offer_games(model: &mut MenuModel, count: usize) {
+    use crate::games::{Game, GamesView};
+    let mut cache = crate::menu::game_launcher::IconCache::default();
+    let games = [
+        (438_100, "VRChat", 11),
+        (3_157_090, "Basis Labs", 130),
+        (546_560, "Half-Life: Alyx", 9000),
+    ];
+    let games = games.into_iter().take(count).enumerate();
+    let games: Vec<Game> = games
+        .map(|(index, (app_id, name, minutes_ago))| {
+            let picture = std::env::var("SNAIL_GAME_ICONS")
+                .ok()
+                .and_then(|dir| std::fs::read(format!("{dir}/{index}.png")).ok());
+            Game {
+                app_id,
+                name: name.to_owned(),
+                minutes_ago,
+                icon_hash: picture.as_ref().map_or(0, |_| index as u64 + 1),
+                icon: picture.map(Into::into),
+            }
+        })
+        .collect();
+    model.games.icons = games
+        .iter()
+        .map(|game| cache.get(game, GAME_ICON_SIDE))
+        .collect();
+    model.games.view = GamesView {
+        connection: 1,
+        listed_at: Some(Instant::now()),
+        games,
+        ..GamesView::default()
+    };
+}
+
+fn more_pcs(model: &mut MenuModel, total: usize) {
+    for index in model.connect.servers.len()..total {
+        let (name, ip) = (format!("PC-{index}"), format!("192.168.1.{}", 100 + index));
+        let version = Some(ProtocolVersion::new(0, 17));
+        model.connect.servers.push(server(&name, &ip, version));
+    }
+}
+
+fn strip_text(menu: &Menu) -> Option<String> {
+    let scene = menu.state().painted.as_ref().unwrap();
+    scene.strip.as_ref().map(|strip| format!("{strip:?}"))
+}
+
+/// Compares what is shown with a full repaint.
+fn assert_repainted(menu: &mut Menu, what: &str) {
+    let shown = menu.panel.canvas().pixels().to_vec();
+    menu.panel.invalidate();
+    menu.frame();
+    let full = menu.panel.canvas().pixels();
+    let wrong = (0..full.len()).filter(|index| full[*index] != shown[*index]);
+    let wrong: Vec<_> = wrong
+        .map(|i| (i % PANEL_PX.0 as usize, i / PANEL_PX.0 as usize))
+        .take(4)
+        .collect();
+    assert!(wrong.is_empty(), "{what}: {wrong:?}");
+}
+
+#[test]
+fn games_open_on_release_and_one_at_a_time() {
+    use snail_protocol::{GameLaunchFailure, GameLaunchState};
+    let mut menu = Menu::new(session(1));
+    offer_games(&mut menu.model, 3);
+    menu.settle();
+    assert!(strip_text(&menu).unwrap().contains("Juegos VR en TORRE"));
+    let second = games::card_rect(1).center();
+    let launched = |actions: &[ScreenActions]| -> Vec<u32> {
+        actions.iter().filter_map(|a| a.launch_game).collect()
+    };
+    let done = menu.click(second);
+    assert_eq!(launched(&done), [3_157_090]);
+    assert!(done[1].launch_game.is_none(), "not before the release");
+    // The list changes under a held trigger: nothing opens.
+    menu.pointer = Some(second);
+    menu.held = true;
+    menu.frame();
+    menu.model.games.view.games.swap(0, 1);
+    menu.held = false;
+    assert!(menu.frame().launch_game.is_none());
+    menu.model.games.view.games.swap(0, 1);
+
+    menu.model.games.view.launch = GameLaunchState::Opening(3_157_090);
+    menu.rest();
+    assert!(strip_text(&menu).unwrap().contains("Abriendo…"));
+    let refused = menu.click(games::card_rect(0).center());
+    assert!(launched(&refused).is_empty());
+    assert!(touches(&refused).contains(&Touch::Refuse));
+
+    let failed = GameLaunchState::Failed(3_157_090, GameLaunchFailure::NotInVr);
+    menu.model.games.view.launch = failed;
+    menu.rest();
+    let text = strip_text(&menu).unwrap();
+    assert!(text.contains("No entró en VR") && text.contains("Mira Steam en el PC"));
+    assert_eq!(launched(&menu.click(second)), [3_157_090]);
+}
+
+#[test]
+fn games_are_only_on_the_page_of_the_pcs_and_without_a_vr_game() {
+    let mut menu = Menu::new(session(1));
+    let press = |menu: &mut Menu| {
+        let done = menu.click(games::card_rect(0).center());
+        menu.rest();
+        done.iter().any(|a| a.launch_game.is_some())
+    };
+    assert!(strip_text(&menu).is_none() && !press(&mut menu));
+    let empty = menu.panel.canvas().pixels().to_vec();
+    offer_games(&mut menu.model, 1);
+    menu.rest();
+    assert!(press(&mut menu));
+    menu.open(Section::Pc, 1);
+    assert!(strip_text(&menu).is_none() && !press(&mut menu));
+    menu.open(Section::Pc, 0);
+    assert!(press(&mut menu));
+
+    // A game connects: it fades and leaves the page as it was.
+    menu.model.games.view.vr_active = true;
+    menu.frame();
+    assert!(menu.panel.animating() && !press(&mut menu));
+    menu.model.games.view.vr_active = false;
+    menu.rest();
+    assert!(press(&mut menu));
+    menu.model.games = Default::default();
+    menu.rest();
+    assert!(menu.panel.canvas().pixels() == empty);
+}
+
+#[test]
+fn games_take_the_place_of_a_pc_and_the_rest_are_still_reached() {
+    let mut menu = Menu::new(session(1));
+    more_pcs(&mut menu.model, 7);
+    offer_games(&mut menu.model, 3);
+    menu.rest();
+    let last = |menu: &Menu| {
+        menu.state()
+            .painted
+            .as_ref()
+            .unwrap()
+            .places
+            .last()
+            .copied()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let scene = menu.state().painted.as_ref().unwrap();
+        seen.extend(scene.rows.iter().filter_map(|row| match row.id {
+            RowId::Server(index) => Some(index),
+            _ => None,
+        }));
+        let place = last(&menu).unwrap();
+        assert!(ORIGIN.y + place.y + place.half <= games::STRIP.y);
+        menu.click(menu.action(RowId::MorePcs));
+        menu.rest();
+    }
+    assert_eq!(seen.len(), 7);
+    assert_eq!(menu.row_of(RowId::Server(0)), 0);
+    // Their place is needed at once: they do not fade under a row.
+    menu.model.games.view.vr_active = true;
+    menu.frame();
+    assert!(strip_text(&menu).is_none());
+    assert_eq!(menu.state().painted.as_ref().unwrap().rows.len(), ROWS);
+}
+
+#[test]
+fn games_repaint_all_that_changes_and_their_texts_fit() {
+    use snail_protocol::{GameLaunchFailure, GameLaunchState};
+    let mut menu = Menu::new(session(1));
+    offer_games(&mut menu.model, 3);
+    for step in 0..12 {
+        menu.now += 1.0 / 90.0;
+        menu.frame();
+        assert_repainted(&mut menu, &format!("coming up {step}"));
+    }
+    menu.settle();
+    for launch in [
+        GameLaunchState::Idle,
+        GameLaunchState::Opening(438_100),
+        GameLaunchState::Failed(438_100, GameLaunchFailure::OtherGame),
+    ] {
+        menu.model.games.view.launch = launch;
+        menu.rest();
+        assert_repainted(&mut menu, "at rest");
+        for index in [0, 1, 2] {
+            for held in [false, true, false] {
+                menu.pointer = Some(games::card_rect(index).center());
+                menu.held = held;
+                menu.settle();
+                assert_repainted(&mut menu, &format!("{launch:?} {index} {held}"));
+            }
+        }
+    }
+    let mut fonts = Fonts::with_set(FontCategory::Console.set()).unwrap();
+    let room = games::card_rect(0).w - 122.0;
+    for language in Language::ALL {
+        for text in [
+            TextId::GamesNotInVr,
+            TextId::GamesNotOpened,
+            TextId::GamesOpening,
+            TextId::GamesRetry,
+        ] {
+            let width = fonts.measure(medium(20.0, Color::WHITE), text.text(language));
+            assert!(width <= room, "{} {width}", text.text(language));
+        }
+    }
+}
+
+#[test]
+fn games_on_connect_has_a_switch() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 5);
+    let done = menu.click(menu.switch(RowId::GamesOnConnect));
+    assert!(done.iter().any(|a| a.games_on_connect_changed));
+    assert!(!menu.model.games_on_connect);
 }

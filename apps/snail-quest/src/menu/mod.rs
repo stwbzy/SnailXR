@@ -22,6 +22,7 @@ mod click_hold;
 mod clock;
 mod desktop_toolbar;
 mod finger_touch;
+mod game_launcher;
 mod gamepad;
 mod gate;
 mod geometry;
@@ -126,8 +127,10 @@ const TOAST: usize = 9;
 const ZEN_BUBBLE: usize = 10;
 /// The workspace dock beside the desktop screen (`WORKSPACES_V1`).
 const DOCK: usize = 11;
+/// The game launcher in front of the desktop (`GAME_LAUNCHER_V1`).
+const GAMES: usize = 12;
 /// The strokes behind the «Arpa» menu, in the order of `snail_ui::Stroke::ALL`.
-const STROKES: usize = 12;
+const STROKES: usize = 13;
 /// Volume of the zen ambient sound; it stays under a game's voices.
 const ZEN_AMBIENT_VOLUME_PERCENT: u8 = 35;
 
@@ -433,6 +436,10 @@ pub(crate) struct MenuOverlay {
     dock_hovered: [Option<u16>; 2],
     dock_painted: Option<workspace_dock::DockPaint>,
     dock_stepped_at: f64,
+    launcher: game_launcher::Launcher,
+    /// Picture asked for and picture on show.
+    games_wanted: Option<game_launcher::Face>,
+    games_image: Option<render::GamesImage>,
     toolbar_dragging_opacity: [bool; 2],
     toolbar_opacity_last_pct: [Option<u8>; 2],
     toast_ctrl: toast::ToastController,
@@ -752,6 +759,11 @@ enum DesktopTarget {
         hit: geometry::QuadHit,
         pixel: [f32; 2],
     },
+    /// The game launcher, in front of everything else.
+    Games {
+        hit: geometry::QuadHit,
+        pixel: [f32; 2],
+    },
     Screen(geometry::DesktopHit),
     /// The zen-mode bubble beside the screen.
     Zen(geometry::QuadHit),
@@ -767,6 +779,7 @@ impl DesktopTarget {
                 | Self::Keyboard { .. }
                 | Self::Toolbar { .. }
                 | Self::Dock { .. }
+                | Self::Games { .. }
         )
     }
 
@@ -778,7 +791,11 @@ impl DesktopTarget {
         match self {
             Self::Bubble(h) | Self::Keyboard { hit: h, .. } => Some((h.distance, h.point)),
             Self::Screen(h) => Some((h.distance, h.point)),
-            Self::Toolbar { .. } | Self::Dock { .. } | Self::Zen(_) | Self::Nothing => None,
+            Self::Toolbar { .. }
+            | Self::Dock { .. }
+            | Self::Games { .. }
+            | Self::Zen(_)
+            | Self::Nothing => None,
         }
     }
 }
@@ -889,6 +906,7 @@ impl MenuOverlay {
         let reduce_motion = setup.settings.reduce_motion;
         let menu_haptics = setup.settings.menu_haptics;
         let workspace_dock_enabled = setup.settings.workspace_dock;
+        let games_on_connect = setup.settings.games_on_connect;
         let workspace_dock_dwell = setup.settings.workspace_dock_dwell;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
@@ -1062,6 +1080,9 @@ impl MenuOverlay {
             dock_hovered: [None; 2],
             dock_painted: None,
             dock_stepped_at: 0.0,
+            launcher: game_launcher::Launcher::new(games_on_connect),
+            games_wanted: None,
+            games_image: None,
             toolbar_presence,
             toolbar_frame: desktop_toolbar::ToolbarPresenceFrame {
                 reveal: 1.0,
@@ -3811,6 +3832,187 @@ impl MenuOverlay {
         }
     }
 
+    /// Takes the PC's news and the last picture for the game launcher and
+    /// asks for a new one when it changed.
+    fn sync_games(&mut self) {
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        if let Some(view) = desktop.games().view_since(self.launcher.revision()) {
+            self.launcher.set_view(view);
+        }
+        if !self.launcher.is_active() {
+            return;
+        }
+        let face = self.launcher.face(self.glass_blur, self.ui_language);
+        if self.games_wanted.as_ref() != Some(&face) {
+            self.renderer.set_games(face.clone());
+            self.games_wanted = Some(face);
+        }
+        let shown = self.games_image.as_ref().map_or(0, |g| g.image.revision);
+        if let Some(image) = self.renderer.games_image_since(shown) {
+            self.games_image = Some(image);
+        }
+    }
+
+    /// What a laser can hit of the game launcher. A mouse drag that crosses
+    /// it stays on the screen.
+    fn games_target(&self) -> Option<(game_launcher::Placed, &game_launcher::Face)> {
+        let dragging = self.desktop_left
+            || self.desktop_right
+            || self.desktop_middle
+            || self.click.is_engaged();
+        let face = &*self.games_image.as_ref().filter(|_| !dragging)?.face;
+        Some((self.launcher.placed(face, self.reduce_motion)?, face))
+    }
+
+    fn launcher_input(&self, input: &OverlayFrameInput, dt: f32) -> game_launcher::LauncherInput {
+        let asleep = Self::sleep_phase_active(self.sleep_phase);
+        // In front of the PC's screen, also when that is very near.
+        let screen = input
+            .desktop_shape
+            .zip(input.head)
+            .and_then(|(shape, head)| {
+                let ray = geometry::normalize(game_launcher::placing_ray(head))?;
+                geometry::ray_hit_desktop(head.position, ray, shape).map(|hit| hit.distance)
+            });
+        game_launcher::LauncherInput {
+            head: input.head,
+            worn: input.focused,
+            free: input.desktop_shape.is_some() && !self.open,
+            taken: self.open || self.alarm.ringing,
+            skip: asleep,
+            distance: game_launcher::distance_for(screen),
+            pixels: [None; 2],
+            trigger_rising: [false; 2],
+            trigger_held: false,
+            painted: self
+                .games_image
+                .as_ref()
+                .is_some_and(|image| Some(&*image.face) == self.games_wanted.as_ref()),
+            reduce_motion: self.reduce_motion,
+            dt,
+        }
+    }
+
+    /// The game launcher while the lasers are elsewhere: it only leaves.
+    fn rest_games(&mut self, input: &OverlayFrameInput, dt: f32, output: &mut OverlayFrameOutput) {
+        if self.launcher.is_active() {
+            let frame = self.launcher_input(input, dt);
+            self.launcher.step(&frame, None);
+            self.draw_games(output);
+        }
+    }
+
+    /// The game launcher in front of the desktop: follows the head, takes the
+    /// lasers, opens the game picked and draws itself.
+    #[allow(clippy::too_many_arguments)]
+    fn step_games(
+        &mut self,
+        input: &OverlayFrameInput,
+        targets: [DesktopTarget; 2],
+        trigger_state: [(bool, bool); 2],
+        beams: &mut [Option<OverlayQuad>; 2],
+        cursors: &mut [Option<OverlayQuad>; 2],
+        dt: f32,
+        output: &mut OverlayFrameOutput,
+    ) {
+        if !self.launcher.is_active() {
+            return;
+        }
+        let eye = input.head.map_or([0.0; 3], |head| head.position);
+        let mut frame = self.launcher_input(input, dt);
+        frame.trigger_rising = trigger_state.map(|(_, rising)| rising);
+        frame.trigger_held = trigger_state.iter().any(|(pressed, _)| *pressed);
+        for hand in [LEFT, RIGHT] {
+            let DesktopTarget::Games { hit, pixel } = targets[hand] else {
+                continue;
+            };
+            frame.pixels[hand] = Some(pixel);
+            if trigger_state[hand].0 && self.pointer.hand() == hand {
+                // The panel may be gone before this pull ends: it must not
+                // turn into a click on the screen behind.
+                self.pointer.arm_after_release();
+            }
+            let Some(aim) = input.aim[hand] else {
+                continue;
+            };
+            if let Some((pose, length)) = geometry::beam_pose(aim.position, hit.point, eye) {
+                beams[hand] = Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+            }
+            if let Some(face) = geometry::billboard(hit.point, eye) {
+                let normal = geometry::rotate(face.orientation, [0.0, 0.0, 1.0]);
+                cursors[hand] = Some(OverlayQuad::new(
+                    CURSOR,
+                    RigidPose {
+                        position: geometry::add(hit.point, geometry::scale(normal, CURSOR_LIFT)),
+                        orientation: face.orientation,
+                    },
+                    [CURSOR_SIZE; 2],
+                ));
+            }
+        }
+        let face = self.games_image.as_ref().map(|image| image.face.clone());
+        let done = self.launcher.step(&frame, face.as_deref());
+        let controller = |hand: usize| {
+            if hand == LEFT {
+                ControllerId::LEFT
+            } else {
+                ControllerId::RIGHT
+            }
+        };
+        for hand in [LEFT, RIGHT] {
+            if done.entered[hand] {
+                self.emit_haptic(output, controller(hand), 0.10, 5);
+            }
+        }
+        if let Some((app_id, hand)) = done.launch {
+            let desktop = self.desktop.as_ref();
+            if desktop.is_some_and(|desktop| desktop.games().launch(app_id)) {
+                self.emit_haptic(output, controller(hand), 0.35, 18);
+                log::info!("SnailXR launcher: opening game {app_id}");
+            }
+        }
+        if let Some(hand) = done.closed_by {
+            self.emit_haptic(output, controller(hand), 0.26, 14);
+        }
+        self.draw_games(output);
+    }
+
+    fn draw_games(&self, output: &mut OverlayFrameOutput) {
+        let Some(image) = &self.games_image else {
+            return;
+        };
+        let Some(placed) = self.launcher.placed(&image.face, self.reduce_motion) else {
+            return;
+        };
+        if placed.opacity <= 0.01 {
+            return;
+        }
+        if self.glass_blur && placed.opacity > 0.25 {
+            let used = placed.crop[2] * game_launcher::PANEL_WIDTH as f32;
+            for (rect, radius) in image.face.glass() {
+                if output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS {
+                    output.glass_blur_quads.push(
+                        Self::subrect_blur_quad(
+                            placed.pose,
+                            placed.size,
+                            (used as u32, game_launcher::PANEL_HEIGHT),
+                            rect,
+                            radius,
+                        )
+                        .with_opacity(placed.opacity),
+                    );
+                }
+            }
+        }
+        output.quads.push(
+            OverlayQuad::new(GAMES, placed.pose, placed.size)
+                .with_crop(placed.crop)
+                .with_opacity(placed.opacity),
+        );
+    }
+
     fn vr_desktop_shape(&self) -> DesktopShape {
         let native_layer_showing = self
             .desktop
@@ -4130,7 +4332,7 @@ impl MenuOverlay {
         let scale = crate::settings::Brightness::scale_of(percent);
         output.brightness = snail_openxr_client::ContentBrightness::new(scale);
         for quad in &mut output.quads {
-            if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR) {
+            if matches!(quad.layer, KEYBOARD | KEYBOARD_BUBBLE | TOOLBAR | GAMES) {
                 quad.brightness = scale;
             }
         }
@@ -4611,6 +4813,19 @@ impl MenuOverlay {
             now_s,
             output,
         );
+
+        // 3d. The game launcher, in front of the screen (`GAME_LAUNCHER_V1`).
+        if !in_vr_overlay {
+            self.step_games(
+                input,
+                targets,
+                trigger_state,
+                &mut beams,
+                &mut cursors,
+                dt,
+                output,
+            );
+        }
 
         // 4. Single-cursor desktop mouse routing: a hand aiming at the keyboard
         //    or bubble never steals the mouse from the other hand, and an active
@@ -5099,6 +5314,7 @@ fn overlay_changed_significantly(a: DesktopOverlayUpdate, b: DesktopOverlayUpdat
         || (0..2).any(|i| (a.size[i] - b.size[i]).abs() > EPS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_desktop_targets(
     input: &OverlayFrameInput,
     shape: DesktopShape,
@@ -5112,6 +5328,7 @@ fn classify_desktop_targets(
         desktop_toolbar::ToolbarPresenceFrame,
     )>,
     dock: Option<(workspace_dock::DockPlacement, f32)>,
+    games: Option<(game_launcher::Placed, &game_launcher::Face)>,
 ) -> [DesktopTarget; 2] {
     if !input.focused {
         return [DesktopTarget::Nothing; 2];
@@ -5121,6 +5338,11 @@ fn classify_desktop_targets(
             return DesktopTarget::Nothing;
         };
         let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+        if let Some((hit, pixel)) =
+            games.and_then(|(placed, face)| placed.hit(face, aim.position, dir))
+        {
+            return DesktopTarget::Games { hit, pixel };
+        }
         if let Some((b_pose, b_size)) = bubble_hit_capsule {
             if let Some(hit) =
                 geometry::ray_hit_capsule(aim.position, dir, b_pose, b_size[0], b_size[1])

@@ -26,9 +26,9 @@ pub use snail_ui::GooUniforms;
 /// Most quad layers an application may declare. Quest composes 16 layers per
 /// frame including the projection; with the [`MAX_GOO_LAYERS`] and the desktop
 /// layer this still keeps a margin: they are never all shown at once (the
-/// menu hides the keyboard, the toolbar, the workspace dock and the second
-/// laser).
-pub const MAX_OVERLAY_LAYERS: usize = 15;
+/// menu hides the keyboard, the toolbar, the workspace dock, the game
+/// launcher and the second laser).
+pub const MAX_OVERLAY_LAYERS: usize = 16;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.

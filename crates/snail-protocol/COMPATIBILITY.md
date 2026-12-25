@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 29 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 30 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -59,7 +59,7 @@ advertised window is informative: the session still negotiates as usual.
 ## Required tests for a protocol change
 
 - Fixed byte vectors for every new or changed layout, in every minor that
-  encodes it (`tests/wire.rs`, `tests/wire_v07.rs` … `tests/wire_v29.rs`).
+  encodes it (`tests/wire.rs`, `tests/wire_v07.rs` … `tests/wire_v30.rs`).
 - Automated full-window matrix coverage (`tests/compatibility_matrix.rs`):
   every `MessageType`, every `CapabilityFlags` bit, every `(client, server)`
   wire handshake pair across `v0.5..=PROTOCOL_MINOR`, and version-gated suffix
@@ -121,6 +121,7 @@ top of negotiation (RFC-0006):
 | `1<<30` | `GAMEPAD_V1` (`GamepadState`) | v0.27 |
 | `1<<31` | `SSW_DEPTH_V1` (depth inside `MotionFieldChunk`) | v0.28 |
 | `1<<32` | `SSW_HANDS_V1` (hands inside `MotionFieldChunk`) | v0.29 |
+| `1<<33` | `GAME_LAUNCHER_V1` (`GameList`, `GameIcon`, `GameRequest`, `GameLaunchStatus`) | v0.30 |
 
 ## Matrix
 
@@ -219,3 +220,6 @@ and rejects the flag.
 
 Motion fields with hands (v0.29) also set `HAS_HANDS` and append a hands
 section after the depth, only after negotiating `SSW_HANDS_V1` (`1<<32`).
+
+The VR game launcher (v0.30) adds tags 55 to 58 gated behind
+`GAME_LAUNCHER_V1` (`1<<33`). Headsets that did not pair never get it.

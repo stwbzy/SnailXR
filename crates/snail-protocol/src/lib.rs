@@ -18,9 +18,11 @@ mod codec_v21;
 mod codec_v23;
 mod codec_v26;
 mod codec_v27;
+mod codec_v30;
 mod desktop;
 mod discovery;
 pub mod fec;
+mod games;
 mod list;
 mod messages;
 mod meta_body;
@@ -58,6 +60,11 @@ pub use discovery::{
     DiscoveryPacket, DiscoveryProbe, ProtocolWindow, ServerBeacon, BEACON_FIXED_LEN,
     DISCOVERY_FORMAT, DISCOVERY_HEADER_LEN, DISCOVERY_MAGIC, DISCOVERY_PORT,
     MAX_DISCOVERY_DATAGRAM_BYTES, MAX_SERVER_NAME_BYTES,
+};
+pub use games::{
+    game_icon_hash, GameAction, GameEntry, GameIcon, GameLaunchFailure, GameLaunchState,
+    GameLaunchStatus, GameList, GameRequest, GAME_ICON_CHUNK_BYTES, MAX_GAMES, MAX_GAME_ICON_BYTES,
+    MAX_GAME_NAME_BYTES,
 };
 pub use list::{ListItem, WireList, WireListIter};
 pub use messages::{
@@ -157,4 +164,4 @@ pub use wire::{
     MAX_MOTION_SOURCE_INTERVAL_NS, MIN_MOTION_SOURCE_INTERVAL_NS, MOTION_CHUNK_BYTES,
     MOTION_FIELD_CHUNK_HEADER_LEN, SSW_MINOR, SSW_TELEMETRY_LEN,
 };
-pub use wire::{SSW_DEPTH_MINOR, SSW_HANDS_MINOR, WORKSPACES_MINOR};
+pub use wire::{GAME_LAUNCHER_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, WORKSPACES_MINOR};

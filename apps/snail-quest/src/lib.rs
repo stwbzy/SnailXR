@@ -23,6 +23,8 @@ mod desktop_layer;
 #[cfg(any(target_os = "android", test))]
 mod discovery;
 #[cfg(any(target_os = "android", test))]
+mod games;
+#[cfg(any(target_os = "android", test))]
 mod generation_hold;
 #[cfg(any(target_os = "android", test))]
 mod image_layout;

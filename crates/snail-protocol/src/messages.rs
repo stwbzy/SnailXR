@@ -1164,6 +1164,14 @@ pub enum Message<'a> {
     WorkspaceList(crate::desktop::WorkspaceList),
     /// Virtual Xbox 360 gamepad state (`v0.27`, `GAMEPAD_V1`).
     GamepadState(crate::desktop::GamepadState),
+    /// The PC's last VR games (`v0.30`, `GAME_LAUNCHER_V1`).
+    GameList(crate::games::GameList<'a>),
+    /// A piece of a game icon (`v0.30`, `GAME_LAUNCHER_V1`).
+    GameIcon(crate::games::GameIcon<'a>),
+    /// Asks for an icon or opens a game (`v0.30`, `GAME_LAUNCHER_V1`).
+    GameRequest(crate::games::GameRequest),
+    /// How opening a game goes (`v0.30`, `GAME_LAUNCHER_V1`).
+    GameLaunchStatus(crate::games::GameLaunchStatus),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.
