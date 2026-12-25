@@ -43,6 +43,9 @@
 
 ---
 
+> [!NOTE]
+> **AI Disclosure — Made with AI:** SnailXR is built with AI assistance. Architecture, direction, real-hardware testing, and releases are handled and reviewed by the maintainer.
+
 **SnailXR** is an end-to-end wireless PC VR streaming stack built natively for **Linux** and **Meta Quest** in Rust. Instead of wrapping SteamVR, SnailXR ships its own standalone OpenVR runtime (`vrclient.so`), zero-copy Vulkan DMA-BUF capture and hardware encoding pipeline, and a native OpenXR/Vulkan headset client — giving Linux VR users a clean, self-contained path from Steam/Proton games straight to the headset over Wi-Fi (or USB via `adb reverse`).
 
 ## Why SnailXR on Linux?
