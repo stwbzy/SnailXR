@@ -1,0 +1,178 @@
+# Lanzador rápido de juegos VR (GL-0..6)
+
+Al conectar las gafas sale un panel pequeño con los iconos de los últimos juegos
+VR del usuario (1 a 3). Con el láser se elige uno y el PC lo abre. El panel dura
+20 segundos; después los mismos juegos quedan en el menú, sección PC, debajo de
+la dirección del PC, mientras no haya un juego VR abierto.
+
+Estado: **solo plan** (2026-12-25). No hay código.
+
+## 1. Qué ve el usuario
+
+1. Se conecta y ve su escritorio (sin juego VR). Aparece el panel.
+2. Un juego: panel compacto. Dos o tres: el mismo panel, más ancho. Sin juegos
+   VR conocidos no sale nada.
+3. Pulsa un icono: la tarjeta pasa a «Abriendo…» hasta que el juego se conecta a
+   SnailXR. Si no llega en 90 s, lo dice y deja reintentar.
+4. Si no elige nada, a los 20 s se va.
+5. Para volver a verlo: menú → PC → página «PCs», debajo de la IP.
+
+| Situación | Panel al conectar | Juegos en el menú |
+| --- | --- | --- |
+| Conectado, sin juego VR | sí, 20 s | sí |
+| Conectado con un juego VR ya abierto | no | no |
+| Se abre un juego VR por cualquier vía | se cierra | se ocultan |
+| Se cierra el juego VR | no vuelve a salir solo | sí |
+| Microcorte de red (misma sesión de uso, < 2 min) | no se repite | sí |
+| Emparejando, alarma sonando o modo sueño | espera o no sale | sí |
+
+Los 20 s cuentan desde que el panel se ve (iconos listos y gafas puestas), y se
+pausan mientras el láser está encima, para que no desaparezca al ir a pulsar.
+Una × lo cierra antes. Ajustes → «Juegos al conectar» lo apaga (activado por
+defecto).
+
+## 2. Qué juegos salen
+
+Reunir los datos en el servidor (`apps/snail-server/src/games/`):
+
+| Dato | Fuente | Comprobado en este PC |
+| --- | --- | --- |
+| Es VR, seguro | Registro propio: al conectarse un juego a SnailXR se lee su `SteamAppId` (`SO_PEERCRED` → `/proc/<pid>/environ`) y se guarda la hora | falta probarlo (GL-0); `snail-spout` ya lee así el entorno de VRChat |
+| Es VR, según Steam | `config/steamapps.vrmanifest` | VRChat y PAYDAY 2; Steam no lo toca desde el 12 oct |
+| Última partida | `userdata/*/config/localconfig.vdf`, `LastPlayed` | al día |
+| Instalado y nombre | `steamapps/appmanifest_*.acf` en todas las bibliotecas | sí |
+
+- Entra un juego si está instalado **y** es VR por el registro propio o por el
+  manifiesto. Se ordenan por última partida y se toman 3. Si el registro propio
+  tiene hora se usa esa: la de Steam también cuenta partidas sin VR.
+- Con los datos de hoy saldría solo VRChat (PAYDAY 2 no está instalado). Basis
+  aparecerá tras abrirse una vez con esta versión.
+- Descartado: buscar `openvr_api`/`openxr_loader` en la carpeta del juego.
+  Blender y Standable las traen y no son juegos VR.
+- Descartado: `appcache/appinfo` (formato nuevo sin documentar) y la web de Steam
+  (enviaría fuera los juegos del usuario).
+- Rutas de Steam nativo y Flatpak, reutilizando `library_paths` de
+  `vrchat_log.rs`. Se relee al conectar y cuando un juego se cierra, en un hilo
+  aparte.
+- Primera versión: solo Steam. Juegos externos quedan para después.
+
+### Iconos
+
+1. `~/.local/share/icons/hicolor/256x256/apps/steam_icon_<id>.png` (VRChat lo tiene).
+2. Icono de 256 px dentro del `.exe` del juego (VRChat y Basis lo tienen).
+3. Si no hay, una ficha con la inicial y el nombre.
+
+El icono de la caché de Steam es de 32 px: se vería borroso. El servidor lo deja
+en PNG de 192 × 192 y como mucho 64 KB. El repo no tiene decodificador de
+imágenes: hace falta la dependencia `png` (Rust puro) en PC y gafas, pasando por
+`deny.toml`.
+
+## 3. Abrir el juego
+
+- Las gafas mandan solo el `app_id`. El servidor comprueba que está en la lista
+  que él mismo envió y monta la orden; nunca llega un comando ni una URL.
+- Orden: `steam steam://launch/<id>/VR` si el juego viene del manifiesto (es la
+  URL que usa Steam), `steam://rungameid/<id>` en el resto. En Flatpak,
+  `flatpak run com.valvesoftware.Steam …`.
+- Si Steam está cerrado, arrancaría como hijo del servidor y moriría con él: se
+  lanza separado (`systemd-run --user --scope`, o grupo de procesos propio).
+- Una orden a la vez; se rechaza si ya hay un juego VR conectado.
+- «Abierto» = ese juego se conectó a SnailXR, no que Steam aceptara la orden.
+
+## 4. Protocolo
+
+Capacidad `GAME_LAUNCHER_V1` y cuatro mensajes por el canal de control fiable:
+
+| Mensaje | Sentido | Contenido |
+| --- | --- | --- |
+| `GameList` | PC → gafas | revisión, `vr_active`, hasta 3 × {`app_id`, nombre ≤ 64 bytes, hash del icono} |
+| `GameIcon` | PC → gafas | hash, trozo i de n, bytes |
+| `GameIconRequest` / `GameLaunch` | gafas → PC | hash que falta / `app_id` |
+| `GameLaunchStatus` | PC → gafas | `app_id`, abriendo · abierto · error (motivo) |
+
+- `vr_active` sale del servidor (`client_connected`). No basta con mirar si el
+  vídeo es de escritorio: sin permiso de captura no hay escritorio aunque no haya
+  juego.
+- Las gafas guardan los iconos por hash; solo se envían la primera vez, un trozo
+  por vuelta del bucle para no retrasar los mandos.
+- Números: `main` va por la 0.27 y la integración de SSW/FBT en curso usa la 0.28
+  y la 0.29 (bits 31 y 32). Este plan reservaría **0.30, bit 33 y mensajes desde
+  el 55**, a confirmar cuando esa integración esté en `main`.
+- Con un PC o un APK antiguo todo funciona igual, sin lanzador.
+
+## 5. Panel en las gafas
+
+`apps/snail-quest/src/menu/game_launcher.rs`, con el patrón de
+`workspace_dock.rs` (lógica pura y probada, dibujo aparte).
+
+- **Tamaño** (a ajustar en las gafas): alto 13 cm; ancho 15, 27 o 39 cm según
+  1, 2 o 3 juegos. Icono de unos 8 cm y nombre debajo. Una sola textura para 3;
+  el ancho se recorta con `OverlayQuad.crop`, como el dock.
+- **Sitio**: a 1,05 m, unos 14° por debajo de la mirada, delante de la pantalla.
+- **Aspecto**: el cristal oscuro visionOS de los avisos y del reloj, con entrada
+  y salida de `toast.rs`. Antes de programarlo, maqueta viva para elegir (GL-2).
+- **Capas**: `MAX_OVERLAY_LAYERS` está en 15 y Arpa usa las 15; sube a 16. Quest
+  compone 16 en total y el peor caso documentado es 14, así que cabe con una más,
+  pero el panel no convive con teclado, dock ni menú abierto.
+
+### Seguimiento «por bloques»
+
+Partir de `Watch::follow` (reloj flotante): quieto hasta que la cabeza se aleja,
+y entonces se desliza a su nuevo sitio.
+
+- Quieto mientras la mirada esté a menos de 18° en horizontal o 12° en vertical
+  del sitio donde se colocó, o la cabeza se mueva menos de 25 cm.
+- Al pasarse, espera 0,25 s (un vistazo rápido no lo mueve) y va al sitio nuevo en
+  unos 0,45 s, sin rebote. Se detiene del todo al llegar.
+- Giro: mira siempre a los ojos y se mantiene derecho; no copia la inclinación
+  de la cabeza. Tumbado usa la regla actual de `place_in_gaze`.
+- Si la cabeza gira muy rápido (> 60° de golpe) se desvanece y reaparece delante
+  en vez de cruzar la vista.
+- Con el láser encima o el gatillo pulsado no se mueve.
+- «Reducir movimiento»: cambia de sitio con un fundido.
+
+Los avisos salen en el mismo lugar: mientras el panel esté visible suben por
+encima de él. El panel va antes que la pantalla en `classify_desktop_targets`,
+así el ratón del PC no se mueve debajo.
+
+## 6. Juegos en el menú
+
+En Arpa, sección PC, página «PCs» (la de la lista con la IP): una franja al final
+con los mismos iconos, solo con sesión activa y `vr_active` apagado. La página
+muestra 5 filas; con franja muestra 3 y «Más PCs» pagina el resto. El menú Rocío
+antiguo no la lleva.
+
+## 7. Fases
+
+| Fase | Qué | Se da por buena cuando |
+| --- | --- | --- |
+| GL-0 | Pruebas sin tocar el producto: identificar el juego por su PID (Proton y Flatpak), abrir VRChat con `launch/…/VR` con Steam abierto y cerrado | VRChat entra en VR sin diálogo en el escritorio |
+| GL-1 | Servidor: lista, registro propio, iconos y lanzamiento, con `ctl games` y `ctl launch` | la lista de este PC es correcta y VRChat se abre desde la terminal |
+| GL-2 | Maqueta viva del panel (1, 2 y 3 juegos, abriendo, error) | el usuario elige |
+| GL-3 | Protocolo y red en las dos puntas, caché de iconos | pruebas de compatibilidad con versiones viejas |
+| GL-4 | Panel: dibujo, 20 s, seguimiento, láser y manos | pruebas de lógica y prueba en las gafas |
+| GL-5 | Franja en el menú y ajuste «Juegos al conectar» | aparece y se oculta según la tabla de la sección 1 |
+| GL-6 | Prueba completa en Quest y documentación | sesión real: conectar, abrir, cerrar, reabrir desde el menú |
+
+GL-0 a GL-2 pueden empezar ya. GL-3 espera a que la integración en curso entre en
+`main`, porque toca los mismos archivos de protocolo y red. Todo en local, sin
+push.
+
+## 8. Riesgos
+
+- **El PID no lleva al juego** (contenedor de Steam o Flatpak): el cliente VR
+  enviaría su propio `SteamAppId` al conectarse; cambia el IPC local.
+- **Steam enseña un diálogo** (actualización, nube, elegir modo): no se puede
+  pulsar por el usuario; las gafas dicen «Míralo en el escritorio», que está
+  detrás del panel.
+- **El seguimiento molesta**: los umbrales son constantes en un solo sitio y se
+  ajustan en GL-4 con las gafas puestas.
+
+## 9. Por confirmar
+
+1. «Menú principal (PC)» se entiende como la sección PC del menú **de las gafas**.
+   Si era la ventana SnailXR Server del ordenador, bajo «Dirección», GL-5 cambia
+   de sitio y usa el canal de eventos del servidor.
+2. Al cerrar un juego VR, los juegos vuelven a verse en el menú pero el panel no
+   sale solo.
+3. Los 20 s se pausan con el láser encima.
