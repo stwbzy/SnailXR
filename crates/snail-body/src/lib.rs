@@ -13,12 +13,14 @@ pub mod input;
 pub mod leg_lock;
 pub mod locomotion;
 pub mod lowpose;
+mod lying;
 pub mod math;
 pub mod meta;
 pub mod pelvis;
 pub mod posture;
 pub mod recording;
 mod rhythm;
+mod seat;
 pub mod skeleton;
 pub mod supervisor;
 

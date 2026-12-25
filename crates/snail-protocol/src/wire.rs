@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 27;
+pub const PROTOCOL_MINOR: u16 = 29;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -111,6 +111,14 @@ pub const WORKSPACES_MINOR: u16 = 26;
 
 /// First minor with `GamepadState` (`GAMEPAD_V1`).
 pub const GAMEPAD_MINOR: u16 = 27;
+
+/// First minor where a motion field may carry depth
+/// ([`crate::MotionFieldFlags::HAS_DEPTH`], `SSW_DEPTH_V1`).
+pub const SSW_DEPTH_MINOR: u16 = 28;
+
+/// First minor where a motion field with depth may carry hands
+/// ([`crate::MotionFieldFlags::HAS_HANDS`], `SSW_HANDS_V1`).
+pub const SSW_HANDS_MINOR: u16 = 29;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -216,6 +224,15 @@ pub const MIN_MOTION_SOURCE_INTERVAL_NS: u32 = 1_000_000;
 /// Longest `source_interval_ns` of a motion field (250 ms). A saturated GPU
 /// spends more than 100 ms on some frames, when synthesis matters most.
 pub const MAX_MOTION_SOURCE_INTERVAL_NS: u32 = 250_000_000;
+
+/// How long after its `target_display_time` a new game frame may still be sent
+/// (300 ms). A game that falls behind misses that time with every frame, and a
+/// late frame is still newer than the one on screen.
+pub const MAX_LATE_FRAME_SEND_NS: u64 = 300_000_000;
+
+/// How long after its `target_display_time` the headset still decodes and shows
+/// a frame newer than the one on screen: the above plus the trip.
+pub const MAX_LATE_FRAME_SHOW_NS: u64 = 400_000_000;
 
 /// Maximum payload length for [`MessageType::MotionFieldChunk`] after [`HEADER_LEN`].
 pub const MAX_MOTION_FIELD_CHUNK_PAYLOAD_BYTES: usize =

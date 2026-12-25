@@ -28,7 +28,7 @@ use crate::remote_settings::{BodyOutcome, ClipSaveOutcome, TrackingOutcome, Upda
 use alarm::{Card, Part};
 use pages::Takeover;
 pub(crate) use rows::Section;
-use rows::{Back, Control, Edit, RowId, RowView, ROWS};
+use rows::{Back, Control, Edit, Page, RowId, RowView, ROWS};
 
 /// Latency of a head movement that starts to be noticed.
 const BAD_LATENCY_MS: f32 = 60.0;
@@ -72,6 +72,46 @@ const CONTROL_GLOW: f32 = 12.0;
 pub(super) const HISTORY_W: f32 = 470.0;
 pub(super) const TABS_X: f32 = -418.0;
 const CLOSE_R: f32 = 27.0;
+
+/// Height of the bar with the way back, between the tabs and the rows.
+const BACK_H: f32 = 44.0;
+
+/// Where a row is, in layout coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Place {
+    /// Its middle.
+    pub y: f32,
+    /// Half of its height.
+    pub half: f32,
+}
+
+impl Place {
+    /// An ordinary row on a page where all are.
+    #[cfg(test)]
+    pub(super) const fn row(index: usize) -> Self {
+        Self {
+            y: row_y(index),
+            half: ROW_PITCH * 0.5,
+        }
+    }
+
+    /// The rows of `page`, from the top down.
+    fn all(page: &Page) -> Vec<Self> {
+        let mut top = ROW_TOP - ROW_PITCH * 0.5;
+        if page.back.is_some() {
+            top += BACK_H;
+        }
+        page.rows
+            .iter()
+            .map(|row| {
+                let half = ROW_PITCH * 0.5 * row.slots() as f32;
+                let y = top + half;
+                top = y + half;
+                Self { y, half }
+            })
+            .collect()
+    }
+}
 
 /// Middle of row `index` in layout coordinates.
 pub(crate) const fn row_y(index: usize) -> f32 {
@@ -125,17 +165,17 @@ pub(super) const FOOT: Rect = area(TEXT_X - 30.0, 270.0, 686.0, 352.0);
 /// It only touches the rows: regions that overlap are painted as one.
 const FAN: Rect = area(FAN_X - 6.0, -440.0, TEXT_X - 10.0, 440.0);
 
-pub(super) fn row_rect(index: usize) -> Rect {
-    let y = row_y(index);
+pub(super) fn row_rect(place: Place) -> Rect {
+    let Place { y, half } = place;
     if vision_draw::ENABLED {
-        area(TEXT_X - 28.0, y - 49.0, 642.0, y + 49.0)
+        area(TEXT_X - 28.0, y - half, 642.0, y + half)
     } else {
-        area(TEXT_X - 10.0, y - 64.0, 686.0, y + 64.0)
+        area(TEXT_X - 10.0, y - half - 15.0, 686.0, y + half + 15.0)
     }
 }
 
-pub(super) fn control_rect(index: usize, from: f32, to: f32, half: f32) -> Rect {
-    let y = row_y(index);
+pub(super) fn control_rect(place: Place, from: f32, to: f32, half: f32) -> Rect {
+    let y = place.y;
     area(CONTROL_X + from, y - half, CONTROL_X + to, y + half)
 }
 
@@ -150,7 +190,7 @@ fn option_width(count: usize) -> f32 {
     }
 }
 
-pub(super) fn option_rect(row: usize, index: usize, count: usize) -> Rect {
+pub(super) fn option_rect(row: Place, index: usize, count: usize) -> Rect {
     let width = option_width(count);
     if vision_draw::ENABLED {
         let total = width * count.max(1) as f32 + PILL_GAP * count.saturating_sub(1) as f32;
@@ -166,7 +206,7 @@ pub(super) fn option_rect(row: usize, index: usize, count: usize) -> Rect {
 /// Option hitbox matching the visual widget (`Quality` preset cards vs right-aligned segmented pills).
 pub(super) fn option_rect_for(
     row_id: Option<RowId>,
-    row: usize,
+    row: Place,
     index: usize,
     count: usize,
 ) -> Rect {
@@ -176,36 +216,50 @@ pub(super) fn option_rect_for(
         let card_w = (vision_draw::CONTENT_W - gap * count.saturating_sub(1) as f32) / n;
         let x = vision_draw::CONTENT_LEFT + (card_w + gap) * index as f32;
         Rect::new(x, 170.0, card_w, 84.0)
+    } else if vision_draw::ENABLED && row_id == Some(RowId::Profile) {
+        let (gap, high) = (16.0, row.half * 2.0 - 20.0);
+        let width = (vision_draw::CONTENT_W - gap) * 0.5;
+        let x = vision_draw::CONTENT_LEFT + (width + gap) * index as f32;
+        Rect::new(x, ORIGIN.y + row.y - high * 0.5, width, high)
+    } else if vision_draw::ENABLED && row_id == Some(RowId::BodyParts) {
+        // Squares, as wide as three of them can be.
+        let gap = 24.0;
+        let side = (vision_draw::CONTENT_W - gap * 2.0) / 3.0;
+        let x = vision_draw::CONTENT_LEFT + (side + gap) * index as f32;
+        Rect::new(x, ORIGIN.y + row.y - side * 0.5, side, side)
     } else {
         option_rect(row, index, count)
     }
 }
 
-pub(super) fn toggle_hit_rect(index: usize) -> Rect {
+pub(super) fn toggle_hit_rect(place: Place) -> Rect {
     if vision_draw::ENABLED {
         control_rect(
-            index,
+            place,
             (END_X - CONTROL_X) - 210.0,
             (END_X - CONTROL_X) + 6.0,
             44.0,
         )
     } else {
-        control_rect(index, -8.0, 340.0, 50.0)
+        control_rect(place, -8.0, 340.0, 50.0)
     }
 }
 
-pub(super) fn action_rect(index: usize) -> Rect {
+pub(super) fn action_rect(place: Place) -> Rect {
     if vision_draw::ENABLED {
         control_rect(
-            index,
+            place,
             (END_X - CONTROL_X) - ACTION_W,
             END_X - CONTROL_X,
             24.0,
         )
     } else {
-        control_rect(index, 0.0, ACTION_W, art::PILL * 0.5)
+        control_rect(place, 0.0, ACTION_W, art::PILL * 0.5)
     }
 }
+
+/// The arrow back to the page before and the name of this one: one target.
+pub(super) const BACK: Rect = Rect::new(vision_draw::CONTENT_LEFT, 163.0, 300.0, BACK_H);
 
 pub(super) fn tab_rect(index: usize, count: usize) -> Rect {
     if vision_draw::ENABLED {
@@ -246,6 +300,8 @@ enum Spot {
     Section(usize),
     Page(usize),
     Close,
+    /// From a part of the body to the three of them.
+    Back,
     Undo,
     Row(usize),
     Minus(usize),
@@ -317,6 +373,7 @@ struct Undo {
     row: RowId,
     section: Section,
     page: usize,
+    part: Option<u8>,
     back: Back,
     /// The old value, in words.
     was: String,
@@ -357,6 +414,8 @@ pub(crate) struct ArpaState {
     /// Page and row each theme was left on.
     page: [usize; 6],
     focus: [usize; 6],
+    /// The part of the body that is open, on its page.
+    part: Option<u8>,
     hover: Option<Spot>,
     down: Option<Spot>,
     held: Option<Held>,
@@ -396,6 +455,7 @@ impl Default for ArpaState {
             section: Section::Pc,
             page: [0; 6],
             focus: [0; 6],
+            part: None,
             hover: None,
             down: None,
             held: None,
@@ -443,6 +503,12 @@ impl ArpaState {
         rows.then_some(scene.focus)
     }
 
+    /// Middle of that row in the layout.
+    pub(crate) fn row_in_use_y(&self) -> Option<f32> {
+        let places = &self.painted.as_ref()?.places;
+        places.get(self.row_in_use()?).map(|place| place.y)
+    }
+
     /// The flat panel's tab that shows the same, so the rest of the menu
     /// thread knows what is on screen.
     fn tab(&self) -> Tab {
@@ -470,6 +536,10 @@ pub(super) struct Scene {
     pages: Vec<TextId>,
     status: Vec<(String, bool)>,
     rows: Vec<RowView>,
+    /// Where each of `rows` is.
+    places: Vec<Place>,
+    /// What the arrow back is next to.
+    back: Option<TextId>,
     focus: usize,
     note: (String, bool),
     undo: Option<String>,
@@ -497,6 +567,8 @@ impl Scene {
                 .map(|row| row.view(model, state, language))
                 .collect()
         };
+        let places = Place::all(&pages[page]);
+        let back = pages[page].back.filter(|_| takeover.is_none());
         let focus = state.focus[section.index()].min(rows.len().saturating_sub(1));
         let note = match state.notice.filter(|(.., until)| now < *until) {
             Some((text, warn, _)) => (text.text(language).to_owned(), warn),
@@ -527,6 +599,8 @@ impl Scene {
             },
             status: rows::status(model, language),
             rows,
+            places,
+            back,
             focus,
             note,
             undo,
@@ -544,12 +618,15 @@ impl Scene {
         if vision_draw::ENABLED {
             return Rect::default();
         }
+        let Some(place) = self.places.get(row).copied() else {
+            return Rect::default();
+        };
         match self.rows.get(row) {
             Some(view) if !matches!(view.control, Control::Range { .. }) => {
-                let y = row_y(row);
+                let y = place.y;
                 area(TEXT_X - 10.0, y - 10.0, thread_end(view) + 8.0, y + 10.0)
             }
-            _ => row_rect(row),
+            _ => row_rect(place),
         }
     }
 
@@ -559,8 +636,12 @@ impl Scene {
         let Some(row) = spot.row() else {
             return Rect::default();
         };
-        let reach =
-            |from: f32, to: f32, half: f32| control_rect(row, from, to, half).inset(-CONTROL_GLOW);
+        let Some(place) = self.places.get(row).copied() else {
+            return Rect::default();
+        };
+        let reach = |from: f32, to: f32, half: f32| {
+            control_rect(place, from, to, half).inset(-CONTROL_GLOW)
+        };
         match spot {
             Spot::Minus(_) => {
                 if vision_draw::ENABLED {
@@ -588,13 +669,13 @@ impl Scene {
                 let count = match row_view.map(|view| &view.control) {
                     Some(Control::Options { names, .. }) => names.len(),
                     // Not what it was: all of the selector.
-                    _ => return row_rect(row),
+                    _ => return row_rect(place),
                 };
-                option_rect_for(row_view.map(|v| v.id), row, option, count).inset(-CONTROL_GLOW)
+                option_rect_for(row_view.map(|v| v.id), place, option, count).inset(-CONTROL_GLOW)
             }
-            Spot::Switch(_) => toggle_hit_rect(row).inset(-CONTROL_GLOW),
-            Spot::Button(_) => action_rect(row).inset(-CONTROL_GLOW),
-            _ => control_rect(row, -12.0, 716.0, 63.0),
+            Spot::Switch(_) => toggle_hit_rect(place).inset(-CONTROL_GLOW),
+            Spot::Button(_) => action_rect(place).inset(-CONTROL_GLOW),
+            _ => control_rect(place, -12.0, 716.0, 63.0),
         }
     }
 
@@ -624,7 +705,8 @@ impl Scene {
             || self.page != old.page
             || self.pages != old.pages
             || self.takeover != old.takeover
-            || self.rows.len() != old.rows.len()
+            || self.places != old.places
+            || self.back != old.back
         {
             out.push(PAGE);
             return out;
@@ -635,9 +717,9 @@ impl Scene {
         if self.note != old.note || self.undo != old.undo {
             out.push(FOOT);
         }
-        for (index, (new, old)) in self.rows.iter().zip(&old.rows).enumerate() {
+        for (place, (new, old)) in self.places.iter().zip(self.rows.iter().zip(&old.rows)) {
             if new != old {
-                out.push(row_rect(index));
+                out.push(row_rect(*place));
             }
         }
         if self.focus != old.focus {
@@ -657,6 +739,7 @@ impl Scene {
                     } else {
                         HEADER
                     }),
+                    Some(Spot::Back) => Some(BACK.inset(-4.0)),
                     Some(Spot::Undo) => Some(FOOT),
                     Some(Spot::Key(_) | Spot::PageButton(_)) => Some(PAGE),
                     Some(Spot::Card(part)) => self.card.as_ref().and_then(|card| card.paint(part)),
@@ -874,8 +957,15 @@ fn interact(
             let (pressed, _) = hands.spot(ui, Spot::Page(index), rect);
             if pressed {
                 hands.touch(Touch::Press);
-                go_to(&mut hands, model, section, Some(index));
+                go_to(&mut hands, model, section, Some((index, None)));
             }
+        }
+    }
+    if open.is_none() && pages[page].back.is_some() {
+        let (pressed, _) = hands.spot(ui, Spot::Back, BACK);
+        if pressed {
+            hands.touch(Touch::Press);
+            go_to(&mut hands, model, section, Some((page, None)));
         }
     }
     let undo = hands.state.painted.as_ref().and_then(|s| s.undo.clone());
@@ -893,8 +983,16 @@ fn interact(
     if let Some(page) = &open {
         pages::interact(ui, &mut hands, model, page);
     } else {
+        let places = Place::all(&pages[page]);
         for (index, row) in pages[page].rows.iter().take(ROWS).enumerate() {
-            interact_row(ui, &mut hands, model, index, *row, language);
+            interact_row(
+                ui,
+                &mut hands,
+                model,
+                (index, places[index]),
+                *row,
+                language,
+            );
         }
     }
 
@@ -966,22 +1064,29 @@ fn step_due(state: &mut ArpaState, row: usize, up: bool, pressed: bool, now: f64
     true
 }
 
-/// Opens a theme (where it was left) or one of its pages.
-fn go_to(hands: &mut Hands<'_>, model: &mut MenuModel, section: Section, page: Option<usize>) {
+/// Opens a theme (where it was left) or one of its pages, with a part of the
+/// body or without.
+fn go_to(
+    hands: &mut Hands<'_>,
+    model: &mut MenuModel,
+    section: Section,
+    page: Option<(usize, Option<u8>)>,
+) {
     let state = &mut *hands.state;
     let index = section.index();
-    let page = page.unwrap_or(state.page[index]);
-    if section == state.section && page == state.page[index] {
+    let (page, part) = page.unwrap_or((state.page[index], state.part));
+    if section == state.section && page == state.page[index] && part == state.part {
         if section == Section::Pc {
             // Pressing PC again leaves the number pad.
             model.connect.manual = None;
         }
         return;
     }
-    if page != state.page[index] {
+    if page != state.page[index] || part != state.part {
         state.focus[index] = 0;
     }
     state.section = section;
+    state.part = part;
     state.page[index] = page;
     state.held = None;
     state.notice = None;
@@ -1002,9 +1107,7 @@ fn take_back(hands: &mut Hands<'_>, model: &mut MenuModel) {
     };
     rows::restore(model, hands.state, hands.actions, undo.row, undo.back);
     hands.touch(Touch::Back);
-    if hands.state.section != undo.section || hands.state.page[undo.section.index()] != undo.page {
-        go_to(hands, model, undo.section, Some(undo.page));
-    }
+    go_to(hands, model, undo.section, Some((undo.page, undo.part)));
     let pages = rows::pages(model, hands.state, undo.section);
     let rows = &pages[undo.page.min(pages.len() - 1)].rows;
     if let Some(row) = rows.iter().position(|row| *row == undo.row) {
@@ -1016,7 +1119,7 @@ fn interact_row(
     ui: &mut Ui<'_>,
     hands: &mut Hands<'_>,
     model: &mut MenuModel,
-    index: usize,
+    (index, place): (usize, Place),
     row: RowId,
     language: Language,
 ) {
@@ -1033,9 +1136,9 @@ fn interact_row(
             ..
         } => {
             let track = if vision_draw::ENABLED {
-                control_rect(index, 46.0, 472.0, 44.0)
+                control_rect(place, 46.0, 472.0, 44.0)
             } else {
-                control_rect(index, 60.0, 476.0, 52.0)
+                control_rect(place, 60.0, 476.0, 52.0)
             };
             let (pressed, _) = hands.spot(ui, Spot::Track(index), track);
             refused |= pressed && !view.enabled;
@@ -1054,18 +1157,18 @@ fn interact_row(
                     Spot::Minus(index),
                     false,
                     if vision_draw::ENABLED {
-                        control_rect(index, -4.0, 44.0, 44.0)
+                        control_rect(place, -4.0, 44.0, 44.0)
                     } else {
-                        control_rect(index, -10.0, 58.0, 52.0)
+                        control_rect(place, -10.0, 58.0, 52.0)
                     },
                 ),
                 (
                     Spot::Plus(index),
                     true,
                     if vision_draw::ENABLED {
-                        control_rect(index, PLUS_X - 24.0, PLUS_X + 24.0, 44.0)
+                        control_rect(place, PLUS_X - 24.0, PLUS_X + 24.0, 44.0)
                     } else {
-                        control_rect(index, PLUS_X - 30.0, PLUS_X + 38.0, 52.0)
+                        control_rect(place, PLUS_X - 30.0, PLUS_X + 38.0, 52.0)
                     },
                 ),
             ] {
@@ -1093,8 +1196,12 @@ fn interact_row(
             allowed,
         } => {
             for option in 0..names.len() {
-                let rect =
-                    option_rect_for(Some(row), index, option, names.len()).inset_xy(-4.0, -12.0);
+                let rect = option_rect_for(Some(row), place, option, names.len());
+                let rect = if view.cards.is_empty() {
+                    rect.inset_xy(-4.0, -12.0)
+                } else {
+                    rect
+                };
                 let (pressed, _) = hands.spot(ui, Spot::Option(index, option), rect);
                 if pressed && *selected != Some(option) {
                     let usable = view.enabled && allowed & (1_u16 << option.min(15)) != 0;
@@ -1104,7 +1211,7 @@ fn interact_row(
             }
         }
         Control::Toggle { .. } => {
-            let rect = toggle_hit_rect(index);
+            let rect = toggle_hit_rect(place);
             let (pressed, _) = hands.spot(ui, Spot::Switch(index), rect);
             if pressed {
                 refused |= !view.enabled;
@@ -1112,7 +1219,7 @@ fn interact_row(
             }
         }
         Control::Action { done, .. } => {
-            let rect = action_rect(index).inset_xy(-8.0, -12.0);
+            let rect = action_rect(place).inset_xy(-8.0, -12.0);
             let (pressed, clicked) = hands.spot(ui, Spot::Button(index), rect);
             if pressed {
                 refused |= !view.enabled || *done;
@@ -1128,7 +1235,7 @@ fn interact_row(
         Control::Read { .. } | Control::Fact { .. } => {}
     }
     // What is left of the row, after its controls.
-    hands.spot(ui, Spot::Row(index), row_rect(index));
+    hands.spot(ui, Spot::Row(index), row_rect(place));
     if refused {
         hands.touch(Touch::Refuse);
     }
@@ -1137,6 +1244,13 @@ fn interact_row(
     };
     let section = hands.state.section;
     let page = hands.state.page[section.index()];
+    if let (RowId::BodyParts, Edit::Choice(part)) = (row, edit) {
+        // A door, not a setting.
+        hands.touch(Touch::Press);
+        go_to(hands, model, section, Some((page, u8::try_from(part).ok())));
+        return;
+    }
+    let part = hands.state.part;
     let back = rows::apply(model, hands.state, hands.actions, row, edit);
     if edit != Edit::Press {
         hands.touch(touch);
@@ -1157,6 +1271,7 @@ fn interact_row(
                 row,
                 section,
                 page,
+                part,
                 back,
                 was: value_text(&view, language),
                 merge_until: now + MERGE_S,
@@ -1456,7 +1571,8 @@ fn thread_end(view: &RowView) -> f32 {
 }
 
 fn draw_thread(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
-    if !ui.shows(FAN) && !ui.shows(row_rect(index)) {
+    let place = scene.places[index];
+    if !ui.shows(FAN) && !ui.shows(row_rect(place)) {
         return;
     }
     let bubble = bubble_center(scene.section.index());
@@ -1471,7 +1587,7 @@ fn draw_thread(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
             from,
             ORIGIN.x + TEXT_X - 8.0,
             ORIGIN.x + end,
-            ORIGIN.y + row_y(index),
+            ORIGIN.y + place.y,
             focus,
         );
     });
@@ -1487,7 +1603,7 @@ pub(super) enum Motion {
 }
 
 /// Moves the selector of a row and says where it is. Runs in both passes.
-pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
+pub(super) fn motion(ui: &mut Ui<'_>, place: Place, view: &RowView) -> Motion {
     let drop_params = if vision_draw::ENABLED {
         VISION_DROP
     } else {
@@ -1496,7 +1612,7 @@ pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
     let key = |part: &str| format!("{part}{:?}", view.id);
     match &view.control {
         Control::Range { stop, last, .. } => {
-            let region = control_rect(index, -12.0, 560.0, 60.0);
+            let region = control_rect(place, -12.0, 560.0, 60.0);
             let (x, speed) = ui.glide(&key("drop"), drop_params, stop_x(*stop, *last), region);
             Motion::Drop {
                 x: x.clamp(stop_x(0, *last) - 12.0, stop_x(*last, *last) + 12.0),
@@ -1512,8 +1628,8 @@ pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
             let Some(selected) = selected.filter(|selected| *selected < names.len()) else {
                 return Motion::None;
             };
-            let target = option_rect(index, selected, names.len());
-            let region = control_rect(index, -12.0, 716.0, 44.0);
+            let target = option_rect(place, selected, names.len());
+            let region = control_rect(place, -12.0, 716.0, 44.0);
             let (x, speed) = ui.glide(&key("pick"), SpringParams::FLOW, target.x, region);
             // It stretches towards where it goes and thins as it does.
             let stretch = (speed.abs() / 4200.0).min(0.5);
@@ -1527,9 +1643,9 @@ pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
         }
         Control::Toggle { on } => {
             let region = if vision_draw::ENABLED {
-                row_rect(index)
+                row_rect(place)
             } else {
-                control_rect(index, -8.0, art::TOGGLE + 8.0, 40.0)
+                control_rect(place, -8.0, art::TOGGLE + 8.0, 40.0)
             };
             let (from, to) = (art::TOGGLE_END, art::TOGGLE - art::TOGGLE_END);
             let target = if *on { to } else { from };
@@ -1543,9 +1659,9 @@ pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
         }
         Control::Action { progress, done, .. } => {
             let region = if vision_draw::ENABLED {
-                row_rect(index)
+                row_rect(place)
             } else {
-                control_rect(index, -8.0, ACTION_W + 8.0, 40.0)
+                control_rect(place, -8.0, ACTION_W + 8.0, 40.0)
             };
             let target = if *done { 1.0 } else { progress.unwrap_or(0.0) };
             let slow = SpringParams::new(0.9, 1.0);
@@ -1557,13 +1673,14 @@ pub(super) fn motion(ui: &mut Ui<'_>, index: usize, view: &RowView) -> Motion {
 }
 
 fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
+    let place = scene.places[index];
     let view = &scene.rows[index];
-    let motion = motion(ui, index, view);
-    let rect = row_rect(index);
+    let motion = motion(ui, place, view);
+    let rect = row_rect(place);
     if !ui.shows(rect) {
         return;
     }
-    let y = ORIGIN.y + row_y(index);
+    let y = ORIGIN.y + place.y;
     let hot = |spot| if scene.hover == Some(spot) { 1.0 } else { 0.0 };
     let ink = if view.enabled {
         skin.ink
@@ -1572,12 +1689,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
     };
     let warn = skin.warn.with_alpha(ink.a.max(200));
     ui.paint(|canvas, fonts| {
-        let name = area(
-            TEXT_X,
-            row_y(index) - 44.0,
-            CONTROL_X - 28.0,
-            row_y(index) - 6.0,
-        );
+        let name = area(TEXT_X, place.y - 44.0, CONTROL_X - 28.0, place.y - 6.0);
         fitted(
             canvas,
             fonts,
@@ -1586,12 +1698,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
             Align::Start,
             &view.name,
         );
-        let sub = area(
-            TEXT_X,
-            row_y(index) + 8.0,
-            CONTROL_X - 28.0,
-            row_y(index) + 38.0,
-        );
+        let sub = area(TEXT_X, place.y + 8.0, CONTROL_X - 28.0, place.y + 38.0);
         let sub_ink = if view.sub_warn { warn } else { ink };
         fitted(
             canvas,
@@ -1641,7 +1748,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
             Control::Options { names, allowed, .. } => {
                 let usable = |option: usize| view.enabled && allowed & (1 << option.min(15)) != 0;
                 for option in 0..names.len() {
-                    let rect = option_rect(index, option, names.len());
+                    let rect = option_rect(place, option, names.len());
                     let spot = Spot::Option(index, option);
                     let chosen = matches!(&motion, Motion::Liquid(l) if (l.x - rect.x).abs() < 1.0);
                     art::pill(canvas, skin, rect, hot(spot), usable(option) || chosen);
@@ -1654,7 +1761,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
                     _ => Rect::new(0.0, 0.0, 0.0, 0.0),
                 };
                 for (option, text) in names.iter().enumerate() {
-                    let rect = option_rect(index, option, names.len());
+                    let rect = option_rect(place, option, names.len());
                     let color = if usable(option) {
                         skin.ink
                     } else {
@@ -1673,18 +1780,18 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
                 }
             }
             Control::Toggle { on } => {
-                let rect = control_rect(index, 0.0, art::TOGGLE, art::PILL * 0.5);
+                let rect = control_rect(place, 0.0, art::TOGGLE, art::PILL * 0.5);
                 if let Motion::Knob { x, fill, stretch } = motion {
                     let hot = hot(Spot::Switch(index));
                     art::toggle(canvas, skin, rect, x, fill, stretch, hot, view.enabled);
                 }
                 let word = if *on { TextId::ArpaOn } else { TextId::ArpaOff };
-                let rect = control_rect(index, art::TOGGLE + 20.0, 400.0, 30.0);
+                let rect = control_rect(place, art::TOGGLE + 20.0, 400.0, 30.0);
                 let word = word.text(scene.language);
                 fonts.draw_in(canvas, medium(BUTTON_TEXT, ink), rect, Align::Start, word);
             }
             Control::Action { label, .. } => {
-                let rect = control_rect(index, 0.0, ACTION_W, art::PILL * 0.5);
+                let rect = control_rect(place, 0.0, ACTION_W, art::PILL * 0.5);
                 let hot = 0.35 + 0.65 * hot(Spot::Button(index));
                 art::pill(canvas, skin, rect, hot, view.enabled);
                 let front = match motion {
@@ -1714,13 +1821,13 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
                 limit,
                 below,
             } => {
-                let rect = control_rect(index, 0.0, HISTORY_W, 40.0);
+                let rect = control_rect(place, 0.0, HISTORY_W, 40.0);
                 art::history(canvas, skin, rect, samples, *limit, *below);
                 let color = if *bad { skin.warn } else { ink };
                 figure(canvas, fonts, skin, y, value, unit, color);
             }
             Control::Fact { value, warn: bad } => {
-                let rect = control_rect(index, 60.0, END_X - CONTROL_X, 30.0);
+                let rect = control_rect(place, 60.0, END_X - CONTROL_X, 30.0);
                 let color = if *bad { warn } else { ink };
                 fitted(canvas, fonts, bold(27.0, color), rect, Align::Start, value);
             }
@@ -1844,13 +1951,13 @@ pub(crate) fn minus_of_row(row: usize) -> Point {
 /// Center of the action button on a row.
 #[cfg(test)]
 pub(crate) fn action_of_row(row: usize) -> Point {
-    action_rect(row).center()
+    action_rect(Place::row(row)).center()
 }
 
 /// Center of option `index` (out of `count`) on `row`.
 #[cfg(test)]
 pub(crate) fn option_of_row(row: usize, index: usize, count: usize) -> Point {
-    option_rect(row, index, count).center()
+    option_rect(Place::row(row), index, count).center()
 }
 
 /// The tab of the sleep page, in Settings.

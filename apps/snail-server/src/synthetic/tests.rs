@@ -1082,7 +1082,7 @@ fn dynamic_pcvr_reconfigures_stream_live_without_ending_session() {
     }
 
     // Send a fresh tracked sample with comfortable lead within live_pcvr_policy (max 200ms).
-    let send_track = |seq: u32| {
+    let send_track_due_in = |seq: u32, lead_ns: u64| {
         let now_ns = snail_local_ipc::SystemMonotonicClock
             .now()
             .unwrap()
@@ -1090,7 +1090,7 @@ fn dynamic_pcvr_reconfigures_stream_live_without_ending_session() {
         let mut pkt = tracking(seq);
         pkt.observed_time = TimestampNs::new(ClockDomain::Headset, now_ns);
         pkt.pose_time = TimestampNs::new(ClockDomain::Headset, now_ns);
-        pkt.target_display_time = TimestampNs::new(ClockDomain::Headset, now_ns + 150_000_000);
+        pkt.target_display_time = TimestampNs::new(ClockDomain::Headset, now_ns + lead_ns);
         pkt.head.flags = PoseFlags::POSITION_VALID
             .union(PoseFlags::POSITION_TRACKED)
             .union(PoseFlags::ORIENTATION_VALID)
@@ -1098,6 +1098,7 @@ fn dynamic_pcvr_reconfigures_stream_live_without_ending_session() {
             .union(PoseFlags::TRACKED);
         send_datagram(&udp, endpoints.realtime, sid, Message::Tracking(pkt));
     };
+    let send_track = |seq: u32| send_track_due_in(seq, 150_000_000);
     send_track(10);
 
     let rt = wait_tracking(10);
@@ -1178,6 +1179,29 @@ fn dynamic_pcvr_reconfigures_stream_live_without_ending_session() {
     assert_eq!(pkt2.stream_id.get(), 2);
     assert_eq!(pkt2.metadata.config_revision, 2);
 
+    // A lagging game: the frame leaves after its display time, whole.
+    send_track_due_in(13, 20_000_000);
+    let rt4 = wait_tracking(13);
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(mailbox.publish_blocking(make_live_frame(4, 2, rt4)));
+    let mut late_packets = 0;
+    loop {
+        let (len, _) = udp.recv_from(&mut buf).unwrap();
+        let env = decode_message(&buf[..len]).unwrap();
+        if let Message::Video(p) = env.message {
+            if p.metadata.frame_id.get() == 4 {
+                late_packets += 1;
+                if late_packets == p.packet_count {
+                    break;
+                }
+            }
+        }
+    }
+    // With the switch off it is dropped, as it used to be.
+    mailbox.set_late_frames(false);
+    assert!(mailbox.publish_blocking(make_live_frame(5, 2, rt4)));
+    assert!(mailbox.wait_until_taken(5, Duration::from_secs(2)));
+
     send_control_message(
         &mut control,
         sid,
@@ -1201,7 +1225,8 @@ fn dynamic_pcvr_reconfigures_stream_live_without_ending_session() {
     assert_eq!(report.sessions_established, 1);
     let ses = report.last_session.unwrap();
     assert_eq!(ses.live_video.invalid_drops, 1);
-    assert_eq!(ses.frames_sent_complete, 2);
+    assert_eq!(ses.live_video.late_drops, 1);
+    assert_eq!(ses.frames_sent_complete, 3);
 }
 
 /// Owned copy of a received settings message.

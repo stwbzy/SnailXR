@@ -47,6 +47,12 @@ pub enum ControlCommand {
     FrameBudget(Option<bool>),
     /// Turn fine colour (VQ-2) on or off.
     FineChroma(bool),
+    /// `ssw-depth on|off`: motion fields with depth (SSW V2).
+    SswDepth(bool),
+    /// `ssw-hands on|off`: hands that follow the controllers in those fields (SSW V4).
+    SswHands(bool),
+    /// `late-frames on|off`: send game frames after their display time.
+    LateFrames(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -101,6 +107,12 @@ commands:
   save                      write the settings to server.conf
   status [--json]           stream state and telemetry (--json: one JSON line for apps)
   ssw off|auto|locked-half|adaptive   synchronous spacewarp mode (fields need an SSW_V1 headset)
+  ssw-depth on|off          fields with depth: walls and furniture follow the real head
+                            (on by default; not saved; needs an SSW_DEPTH_V1 headset)
+  ssw-hands on|off          your hands follow the real controllers between frames
+                            (on by default; not saved; needs an SSW_HANDS_V1 headset)
+  late-frames on|off        send the frames of a lagging game even when they are late
+                            (on by default; not saved)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
   mic on|off|<0..200>       headset -> PC microphone uplink or gain percent (snailXR (Microphone))
   ssw-record <dir> [s] [delay]  record s seconds (default 10) of the stream for ssw-lab,
@@ -248,6 +260,12 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("budget", ["on"]) => Ok(Some(ControlCommand::FrameBudget(Some(true)))),
         ("budget", ["off"]) => Ok(Some(ControlCommand::FrameBudget(Some(false)))),
         ("chroma", ["fine" | "on"]) => Ok(Some(ControlCommand::FineChroma(true))),
+        ("ssw-depth", ["on"]) => Ok(Some(ControlCommand::SswDepth(true))),
+        ("ssw-depth", ["off"]) => Ok(Some(ControlCommand::SswDepth(false))),
+        ("ssw-hands", ["on"]) => Ok(Some(ControlCommand::SswHands(true))),
+        ("ssw-hands", ["off"]) => Ok(Some(ControlCommand::SswHands(false))),
+        ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
+        ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
         ("jitter", []) | ("jitter", ["status"]) => {
             Ok(Some(ControlCommand::Jitter(JitterAction::Status)))
@@ -301,9 +319,9 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         }
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
-            | "codec" | "ssw" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help"
-            | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
-            | "clips" | "clip" | "mirror",
+            | "codec" | "ssw" | "ssw-depth" | "ssw-hands" | "late-frames" | "audio" | "mic" | "set"
+            | "settings" | "status" | "save" | "help" | "quit" | "exit" | "ssw-record"
+            | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -332,6 +350,10 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::BodyMetaFidelity => "on or off".to_owned(),
         SettingKey::BodyMetaSupervisor => super::settings::BODY_META_SUPERVISOR_OPTIONS.join(", "),
         SettingKey::BodyMetaLegLock => super::settings::BODY_META_LEG_LOCK_OPTIONS.join(", "),
+        SettingKey::BodyProfile => super::settings::BODY_PROFILE_OPTIONS.join(", "),
+        SettingKey::BodyFloorStanding | SettingKey::BodyFloorSeated => {
+            "-50..150 cm over the tracking floor".to_owned()
+        }
         SettingKey::BodySource => super::settings::BODY_SOURCE_OPTIONS.join(", "),
         SettingKey::ClipSeconds => super::settings::CLIP_SECONDS_NAMES.join(", "),
         SettingKey::ClipQuality => super::settings::CLIP_QUALITY_OPTIONS.join(", "),
@@ -454,6 +476,19 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             choice(super::settings::BODY_META_SUPERVISOR_OPTIONS, text)
         }
         SettingKey::BodyMetaLegLock => choice(super::settings::BODY_META_LEG_LOCK_OPTIONS, text),
+        SettingKey::BodyProfile => choice(super::settings::BODY_PROFILE_OPTIONS, text),
+        SettingKey::BodyFloorStanding | SettingKey::BodyFloorSeated => {
+            let cm: f32 = text
+                .strip_suffix("cm")
+                .unwrap_or(text)
+                .trim()
+                .parse()
+                .ok()?;
+            (-50.0..=150.0)
+                .contains(&cm)
+                .then(|| super::settings::floor_to_wire((cm * 10.0).round() as i16))
+                .map(SettingValue::U32)
+        }
         SettingKey::Codec => {
             let codec = CodecPreference::parse(text)?;
             let index = CodecPreference::OPTIONS
@@ -545,7 +580,10 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         | SettingKey::HandTracking
         | SettingKey::BodyMetaFidelity
         | SettingKey::BodyMetaSupervisor
-        | SettingKey::BodyMetaLegLock => settings.display(key),
+        | SettingKey::BodyMetaLegLock
+        | SettingKey::BodyProfile
+        | SettingKey::BodyFloorStanding
+        | SettingKey::BodyFloorSeated => settings.display(key),
     }
 }
 
@@ -570,6 +608,13 @@ mod tests {
         assert_eq!(
             parse_command("set body_source estimated"),
             Ok(set(&[(SettingKey::BodySource, SettingValue::Choice(1))]))
+        );
+        assert_eq!(
+            parse_command("set body_floor_seated 80.5cm"),
+            Ok(set(&[(
+                SettingKey::BodyFloorSeated,
+                SettingValue::U32(1_305)
+            )]))
         );
         assert_eq!(
             parse_command("set body_height_cm 172cm"),
@@ -646,6 +691,21 @@ mod tests {
             )]))
         );
         assert!(parse_command("ssw sometimes").is_err());
+        for (text, on) in [("ssw-depth on", true), ("ssw-depth off", false)] {
+            assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswDepth(on))));
+        }
+        assert!(parse_command("ssw-depth").is_err());
+        for (text, on) in [("ssw-hands on", true), ("ssw-hands off", false)] {
+            assert_eq!(parse_command(text), Ok(Some(ControlCommand::SswHands(on))));
+        }
+        assert!(parse_command("ssw-hands").is_err());
+        for (text, on) in [("late-frames on", true), ("late-frames off", false)] {
+            assert_eq!(
+                parse_command(text),
+                Ok(Some(ControlCommand::LateFrames(on)))
+            );
+        }
+        assert!(parse_command("late-frames").is_err());
         let settings = ServerSettings::default();
         for key in [
             SettingKey::SswMode,

@@ -12,6 +12,7 @@
 use crate::calibration::Calibration;
 use crate::config::SitMode;
 use crate::math::{smoothstep, unlerp, Transform, Vec3};
+use crate::seat::SeatCue;
 
 /// Posture of the whole body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,6 +49,8 @@ const STAND_EXIT: f32 = 0.85;
 const UPRIGHT: f32 = 0.95;
 /// Below this the head is too low for a chair: crouching (or floor).
 const CHAIR_MIN: f32 = 0.55;
+/// On a known seat, leaning over (tying the shoes) may go this low.
+const SEAT_LEAN_MIN: f32 = 0.35;
 /// A head rolled far over a shoulder is a side lean: it lowers the eyes
 /// without any crouch, so standing allows this much more drop, phased in over
 /// the roll range.
@@ -72,6 +75,11 @@ const LIE_FACE_DOWN_Y: f32 = -0.35;
 const LIE_BACK_RATIO: f32 = 0.35;
 const LIE_BACK_BEHIND_M: f32 = 0.40;
 const LIE_BACK_HIPS_M: f32 = 0.30;
+/// On a bed or seat a head held upright this high is sitting up, also slumped
+/// against the headboard: first ratio to lie down, second one to sit up,
+/// third one to sit up from face down (propped on the elbows is lower).
+const BED_SIT_RATIO: (f32, f32, f32) = (0.26, 0.285, 0.34);
+const BED_SIT_TILT_COS: f32 = 0.87; // up axis < 30° from vertical
 const LIE_EXIT_TILT_COS: f32 = 0.766; // up axis < 40° from vertical
 /// Backwards head travel since upright that means sitting, metres. Leaving a
 /// squat for a chair needs more, so a squatting user does not drift into it.
@@ -186,6 +194,9 @@ pub struct PostureTracker {
     steady_for: f32,
     /// Hips position and body facing, when known.
     hips: Option<(Vec3, Vec3)>,
+    /// On a bed or seat (seated profile), and whether face down on it.
+    bed: Option<bool>,
+    seat: SeatCue,
 }
 
 impl PostureTracker {
@@ -198,7 +209,20 @@ impl PostureTracker {
             last_y: None,
             steady_for: 0.0,
             hips: None,
+            bed: None,
+            seat: SeatCue::default(),
         }
+    }
+
+    /// The floor is a bed or seat, and whether the user lies face down on it,
+    /// for the next update.
+    pub fn set_bed(&mut self, bed: Option<bool>) {
+        self.bed = bed;
+    }
+
+    /// Whether something holds the hips up, for the next update.
+    pub(crate) fn set_seat(&mut self, seat: SeatCue) {
+        self.seat = seat;
     }
 
     /// Where the hips are and which way the body faces, for the next update.
@@ -309,7 +333,17 @@ impl PostureTracker {
         let current = self.state.current;
         let up_y = head.rotation.up().y;
 
-        let lying = if current == Posture::Lying {
+        let sitting_up = self.bed.is_some_and(|face_down| {
+            let from = match (current, face_down) {
+                (Posture::Lying, true) => BED_SIT_RATIO.2,
+                (Posture::Lying, false) => BED_SIT_RATIO.1,
+                _ => BED_SIT_RATIO.0,
+            };
+            ratio > from && up_y > BED_SIT_TILT_COS
+        });
+        let lying = if sitting_up {
+            false
+        } else if current == Posture::Lying {
             ratio < LIE_HOLD_LOW_RATIO || (ratio < LIE_EXIT_RATIO && up_y < LIE_EXIT_TILT_COS)
         } else {
             (ratio < LIE_ENTER_RATIO && up_y < LIE_ENTER_TILT_COS)
@@ -335,6 +369,15 @@ impl PostureTracker {
         }
         if sit_mode == SitMode::ForceStanding {
             return Posture::Crouching;
+        }
+        // The hips are held up by something at chair height.
+        let low = if self.seat.seated {
+            SEAT_LEAN_MIN
+        } else {
+            CHAIR_MIN
+        };
+        if ratio >= low && (self.seat.seated || self.seat.supported >= 1.0) {
+            return Posture::Sitting;
         }
         let back = self.backwards_travel(head);
         // Normalise the travel thresholds to body size (tuned for 1.70 m).

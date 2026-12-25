@@ -21,9 +21,12 @@ use std::collections::VecDeque;
 
 use crate::calibration::Calibration;
 use crate::config::BodyConfig;
+use crate::estimator::GRIP_TO_WRIST;
 use crate::filter::{OneEuroParams, OneEuroQuat, OneEuroVec3};
+use crate::lying::{breath, sideness, Arms, HandsAside, LyingRoll, Rolls, BREATH_S};
 use crate::math::{angle_diff, smoothstep, unlerp, wrap_angle, Quat, Transform, Vec3};
 use crate::posture::{Posture, PostureState};
+use crate::seat::{Seat, SeatCue, SeatInput};
 
 const DEG: f32 = PI / 180.0;
 /// Largest head-to-torso yaw twist, radians.
@@ -79,11 +82,16 @@ const REF_HEIGHT: f32 = 1.70;
 /// [`LYING_AXIS_TAU_S`].
 const LYING_AXIS_DEADBAND: f32 = 35.0 * DEG;
 const LYING_AXIS_TAU_S: f32 = 0.6;
-/// Lying, the torso rolls about its axis with the head's facing beyond this
-/// angle from facing up (onto a side, face down), with this time constant:
-/// a glance to the side leaves it, looking that way for a while turns it.
-const LYING_ROLL_DEADBAND: f32 = 30.0 * DEG;
-const LYING_ROLL_TAU_S: f32 = 1.0;
+/// Resting on a side the hips are this much higher than on the back (at
+/// 1.70 m reference height).
+const LYING_SIDE_RISE_M: f32 = 0.045;
+/// Rolling over, the hips settle back in line with the neck: this much per
+/// radian rolled, at most this fast (1/s).
+const ROLL_RESEAT: f32 = 0.9;
+const ROLL_RESEAT_MAX: f32 = 2.0;
+/// Lying, a neck bent further than this (cosine) does not tell which way the
+/// body faces.
+const NECK_FOLDED_COS: f32 = -0.80;
 /// Lying down, the body lies between the feet and the head when they are at
 /// least this far apart (horizontal), metres.
 const LYING_FEET_MIN_M: f32 = 0.25;
@@ -228,6 +236,12 @@ const ONE_ARM_RAISED: (f32, f32) = (0.0, 0.30);
 /// (sine of its angle from vertical) goes through this range.
 const LYING_FACE_FLAT: (f32, f32) = (0.25, 0.60);
 pub(crate) const FLOOR_HIPS_MAX_SPINE: f32 = 1.12;
+/// Shortest trunk while lying (in spine lengths) and how fast it gets there.
+const LYING_MIN_SPINE: f32 = 0.75;
+const LYING_LAY_TAU_S: f32 = 0.20;
+/// Neck over the lowest hips (metres) where that stops: sitting up is still
+/// lying for a while, with the hips where they are.
+const LYING_FLAT: (f32, f32) = (0.06, 0.18);
 /// How fast the floor anchor is let go of (and taken back).
 const FLOOR_HIPS_TAU_S: f32 = 0.15;
 
@@ -251,6 +265,8 @@ pub struct Torso {
     /// Horizontal pelvis→head axis used while lying on the floor (unit length,
     /// never crosses zero during sit-up/lie-down transitions).
     pub lying_axis: Vec3,
+    /// Lying: roll of the chest and the hips about `lying_axis`.
+    pub rolls: Rolls,
     /// Point over which the body balances, the feet stand under it: the neck
     /// pivot, or where it was before a hip hinge.
     pub support: Vec3,
@@ -710,9 +726,10 @@ pub struct TorsoSolver {
     /// Horizontal pelvis→head spine direction used while lying on the floor,
     /// so lifting the chin to look at a mirror never shoots the legs upwards.
     lying_axis: Vec3,
-    /// Lying: roll of the torso about `lying_axis` from facing up, radians
-    /// (`±PI` face down).
-    lying_roll: f32,
+    /// Lying: roll of the torso about `lying_axis`.
+    lying_roll: LyingRoll,
+    /// Time in the current breath, seconds.
+    breath: f32,
     /// Whether the last update had any lying weight.
     was_lying: bool,
     /// Last horizontal direction used by the floor guard, kept continuous so
@@ -739,6 +756,7 @@ pub struct TorsoSolver {
     floor_sit: f32,
     /// Smoothed one-arm reach twist (yaw, radians) and side bend (radians).
     reach: ReachTwist,
+    seat: Seat,
 }
 
 /// Chest twist and side bend from the hands, see [`reach_cue`].
@@ -757,7 +775,8 @@ impl TorsoSolver {
             dynamic_gait: false,
             hinge: HipHinge::default(),
             lying_axis: Vec3::BACK,
-            lying_roll: 0.0,
+            lying_roll: LyingRoll::default(),
+            breath: 0.0,
             was_lying: false,
             floor_back_dir: None,
             floor_hips: None,
@@ -773,6 +792,7 @@ impl TorsoSolver {
             kneel: 0.0,
             floor_sit: 0.0,
             reach: ReachTwist::default(),
+            seat: Seat::default(),
         }
     }
 
@@ -796,7 +816,8 @@ impl TorsoSolver {
         self.yaw.snap(yaw);
         self.hinge.reset();
         self.lying_axis = -Vec3::from_yaw(yaw);
-        self.lying_roll = 0.0;
+        self.lying_roll = LyingRoll::default();
+        self.breath = 0.0;
         self.was_lying = false;
         self.floor_back_dir = None;
         self.floor_hips = None;
@@ -812,6 +833,7 @@ impl TorsoSolver {
         self.kneel = 0.0;
         self.floor_sit = 0.0;
         self.reach = ReachTwist::default();
+        self.seat.reset();
     }
 
     /// Shares of the crouch that are kneeling and sitting on the floor,
@@ -826,6 +848,16 @@ impl TorsoSolver {
         };
         self.kneel = unit(kneel);
         self.floor_sit = unit(floor_sit);
+    }
+
+    /// Whether something holds the hips up (previous update's).
+    pub fn seat(&self) -> SeatCue {
+        self.seat.cue()
+    }
+
+    /// The body lies face down.
+    pub fn is_face_down(&self) -> bool {
+        self.was_lying && self.lying_roll.is_front()
     }
 
     pub fn update(
@@ -923,29 +955,35 @@ impl TorsoSolver {
             self.lying_axis = -fwd;
         }
         // Torso roll about the lying axis from the head's facing (see
-        // [`LYING_ROLL_DEADBAND`]).
+        // [`LyingRoll`]).
         let lying_side = self.lying_axis.cross(Vec3::UP).normalize_or(right_of(fwd));
-        // Looking away from the feet (lying face down, looking ahead) faces
-        // down; towards them (on the back, chin raised) does not count.
-        let along_body = head_fwd.dot(self.lying_axis);
-        let across = head_fwd - self.lying_axis * along_body + Vec3::DOWN * along_body.max(0.0);
-        if across.length_squared() > 0.04 {
-            let facing = across.dot(lying_side).atan2(across.dot(Vec3::UP));
-            let target = facing.signum() * (facing.abs() - LYING_ROLL_DEADBAND).max(0.0);
-            self.lying_roll = if entering || dt <= 0.0 {
-                target
-            } else {
-                let a = 1.0 - (-dt / LYING_ROLL_TAU_S).exp();
-                wrap_angle(self.lying_roll + angle_diff(self.lying_roll, target) * a)
+        // Nodding does not count: the face is looked at with the neck laid
+        // straight along the body. Sitting up from the back with the chin
+        // down is not face down, nor is looking ahead face down on the back.
+        let facing = (head_up.dot(self.lying_axis) > NECK_FOLDED_COS).then(|| {
+            let face = Quat::from_rotation_arc(head_up, self.lying_axis).rotate(head_fwd);
+            face.dot(lying_side).atan2(face.dot(Vec3::UP))
+        });
+        let wrists = hands.map(|hand| hand.map(|h| h.transform_point(GRIP_TO_WRIST)));
+        let aside = HandsAside::of(wrists, c1, lying_side);
+        if entering {
+            self.lying_roll.enter(facing.unwrap_or(0.0), aside);
+        } else if lying > 0.0 {
+            let arms = Arms {
+                neck: c1 - self.lying_axis * p.neck_length,
+                axis: self.lying_axis,
+                wrists,
+                p,
             };
-        }
-        if lying <= 0.0 {
-            self.lying_roll = 0.0;
+            self.lying_roll.update(facing, aside, Some(&arms), dt);
+        } else {
+            self.lying_roll = LyingRoll::default();
         }
         self.was_lying = lying > 0.0;
-        let lying_face = (Vec3::UP * self.lying_roll.cos() + lying_side * self.lying_roll.sin())
-            .normalize_or(Vec3::UP);
-        let min_y_lying = calibration.floor_y + PELVIS_MIN_LYING_Y_M * scale;
+        let rolls = self.lying_roll.rolls();
+        let roll_face = |roll: f32| Vec3::UP * roll.cos() + lying_side * roll.sin();
+        let lying_min = PELVIS_MIN_LYING_Y_M + LYING_SIDE_RISE_M * sideness(rolls.hips).0;
+        let min_y_lying = calibration.floor_y + lying_min * scale;
         let lying_rise = ((c1.y - min_y_lying) / p.spine_length.max(0.2)).clamp(0.0, 0.30);
         let lying_spine = (self.lying_axis * (1.0 - lying_rise * lying_rise).sqrt()
             + Vec3::UP * lying_rise)
@@ -975,6 +1013,27 @@ impl TorsoSolver {
                 Posture::Lying => lying_spine,
             })
             .normalize_or(Vec3::UP);
+        // Going down to a seat, on it and getting up from it.
+        let (lean, lean_w) = self.seat.lean(
+            &SeatInput {
+                neck: c1,
+                ankles: self.support.map(|sup| (sup.feet[0] + sup.feet[1]) * 0.5),
+                planted: self.support.is_some_and(|sup| sup.planted == [true; 2]),
+                forward: Vec3::from_yaw(yaws.stance),
+                depth: 1.0
+                    - (c1.y - calibration.floor_y)
+                        / (calibration.eye_height() + p.eye_to_c1.y).max(0.5),
+                height: p.height,
+                straight: (c1.y - p.neck_length - calibration.floor_y - p.hip_height)
+                    / p.spine_length.max(0.2),
+            },
+            dt,
+        );
+        let low = posture.weight(Posture::Crouching) * self.kneel.max(self.floor_sit);
+        let lean_w = lean_w * (1.0 - lying) * (1.0 - low);
+        let spine_up = spine_up
+            .lerp(tilt(fwd, lean), lean_w)
+            .normalize_or(spine_up);
 
         // Chain: eyes → C1 → neck base → pelvis.
         let neck_dir = (spine_up + head_up.lerp(lying_spine, lying)).normalize_or(spine_up);
@@ -992,10 +1051,10 @@ impl TorsoSolver {
                 .sqrt();
             hips.y = neck_base.y - rise;
             let hinged_up = (neck_base - hips).normalize_or(spine_up);
-            pelvis = pelvis.lerp(hips, hinge.amount);
-            spine_up = spine_up
-                .lerp(hinged_up, hinge.amount)
-                .normalize_or(spine_up);
+            // Low, the lean above already balances the hips over the feet.
+            let amount = hinge.amount * (1.0 - lean_w);
+            pelvis = pelvis.lerp(hips, amount);
+            spine_up = spine_up.lerp(hinged_up, amount).normalize_or(spine_up);
         }
         // Balance over the feet (standing, not hinged): the hips move towards
         // the loaded foot and stay over the feet while the head sways, so the
@@ -1048,7 +1107,7 @@ impl TorsoSolver {
 
         let max_y = calibration.floor_y + p.hip_height + HIP_HEADROOM_M;
         let min_y = calibration.floor_y
-            + (PELVIS_MIN_UPRIGHT_Y_M * (1.0 - lying) + PELVIS_MIN_LYING_Y_M * lying) * scale;
+            + (PELVIS_MIN_UPRIGHT_Y_M * (1.0 - lying) + lying_min * lying) * scale;
         let raw_back = (pelvis - neck_base).horizontal();
         if raw_back.length_squared() > 0.04 * 0.04 {
             let dir = raw_back.normalize_or(-fwd);
@@ -1085,7 +1144,15 @@ impl TorsoSolver {
         } else if pelvis.y > max_y.max(min_y) {
             pelvis.y = max_y.max(min_y);
         }
+        let reseat = (rolls.hips_speed.abs() * ROLL_RESEAT).min(ROLL_RESEAT_MAX) * lying;
+        if let Some((anchor, _)) = self.floor_hips.as_mut() {
+            *anchor = anchor.lerp(pelvis, 1.0 - (-reseat * dt).exp());
+        }
         let pelvis = self.hold_floor_hips(pelvis, neck_base, min_y, p.spine_length, posture, dt);
+        let sitting = posture.current == Posture::Sitting && self.floor_hips.is_none();
+        let pelvis = self
+            .seat
+            .keep(pelvis, neck_base, p.spine_length, fwd, sitting, dt);
 
         let limit = |target: Vec3| match (self.last_pelvis_pos, dt > 0.0) {
             (Some(prev), true) => prev + (target - prev).clamp_length(MAX_PELVIS_SPEED_MPS * dt),
@@ -1124,12 +1191,12 @@ impl TorsoSolver {
         let flat = spine_up.dot(self.lying_axis);
         let face_up = lying * smoothstep(unlerp(LYING_FACE_FLAT.0, LYING_FACE_FLAT.1, flat));
         let face = Vec3::from_yaw(yaw + gait_yaw + self.reach.yaw * REACH_PELVIS_SHARE)
-            .lerp(lying_face, face_up);
+            .lerp(roll_face(rolls.hips), face_up);
         let raw_pelvis_rot = Quat::from_up_forward(pelvis_up, face, head.rotation.right());
         let chest_yaw = yaws.torso + angle_diff(yaws.torso, head_yaw) * CHEST_TWIST_SHARE
             - gait_yaw * GAIT_CHEST_COUNTER
             + self.reach.yaw;
-        let chest_face = Vec3::from_yaw(chest_yaw).lerp(lying_face, face_up);
+        let chest_face = Vec3::from_yaw(chest_yaw).lerp(roll_face(rolls.chest), face_up);
         let head_tilt = head_up.dot(right_axis) * CHEST_HEAD_ROLL_SHARE * (1.0 - lying);
         let chest_up =
             (spine_up + right_axis * (head_tilt - self.reach.bend.tan())).normalize_or(spine_up);
@@ -1141,7 +1208,10 @@ impl TorsoSolver {
         let chest_rot = self.chest_rot.update(chest_rot_target, dt);
         self.last_pelvis_rot = Some(pelvis_rot);
         self.last_chest_rot = Some(chest_rot);
-        let chest_pos = pelvis + (neck_base - pelvis) * p.chest_along_spine;
+        self.breath = (self.breath + dt.max(0.0)) % BREATH_S;
+        let chest_pos = pelvis
+            + (neck_base - pelvis) * p.chest_along_spine
+            + chest_rot.forward() * (breath(self.breath) * face_up);
 
         Torso {
             c1,
@@ -1152,6 +1222,7 @@ impl TorsoSolver {
             stance_yaw: yaws.stance,
             spine_up,
             lying_axis: self.lying_axis,
+            rolls,
             support,
             hinge: hinge.amount,
             lean_hint: hinge.hint,
@@ -1186,6 +1257,15 @@ impl TorsoSolver {
             let max_flat = (reach * reach - dy * dy).max(0.0).sqrt();
             let off = (anchor - neck_base).horizontal().clamp_length(max_flat);
             anchor = neck_base + off;
+        }
+        // Lying, the trunk is laid out: hips that touched the floor under
+        // the neck go on towards the feet.
+        let lying = posture.weight(Posture::Lying);
+        let laid = (neck_base - anchor).dot(self.lying_axis);
+        let flat = 1.0 - smoothstep(unlerp(LYING_FLAT.0, LYING_FLAT.1, dy));
+        let short = (spine * LYING_MIN_SPINE - laid).max(0.0) * lying * flat;
+        if short > 0.0 && dt > 0.0 {
+            anchor -= self.lying_axis * (short * (1.0 - (-dt / LYING_LAY_TAU_S).exp()));
         }
         anchor.y = min_y;
         let target = if grounded { 1.0 } else { 0.0 };

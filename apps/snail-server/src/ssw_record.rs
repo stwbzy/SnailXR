@@ -81,6 +81,9 @@ pub struct SswRecordFrame {
     pub position: [f32; 3],
     /// `[x, y, z, w]`.
     pub orientation: [f32; 4],
+    /// Position and orientation of the controllers (left, right) the game got
+    /// together with that head pose.
+    pub hands: [Option<([f32; 3], [f32; 4])>; 2],
     /// Full SBS stream width (both eyes).
     pub width: u32,
     pub height: u32,
@@ -431,6 +434,15 @@ fn write_recording(
             q[2],
             q[3]
         )?;
+        for (hand, pose) in frame.hands.iter().enumerate() {
+            let Some((p, q)) = pose else { continue };
+            let q = normalized(*q);
+            writeln!(
+                out,
+                "hand {hand} {} {} {} {} {} {} {}",
+                p[0], p[1], p[2], q[0], q[1], q[2], q[3]
+            )?;
+        }
         out.flush()?;
         written += 1;
         if let Ok(mut status) = status.lock() {
@@ -468,6 +480,10 @@ mod tests {
             reference_space_generation: 1,
             position: [0.0, 1.6, 0.0],
             orientation: [0.0, 0.2, 0.0, 0.9],
+            hands: [
+                None,
+                (i == 1).then_some(([0.2, 1.1, -0.4], [0.0, 0.0, 0.0, 2.0])),
+            ],
             width,
             height,
             luma,
@@ -516,7 +532,8 @@ mod tests {
         assert_eq!(lines[2], "ipd 0.063");
         assert_eq!(lines[3], "eye 0 4 4 -1.15 1 1.11 -1.19");
         assert_eq!(lines[4], "eye 1 4 4 -1 1.15 1.11 -1.19");
-        assert_eq!(lines.len(), 5 + 3, "1 s × 3 Hz");
+        assert_eq!(lines.len(), 5 + 3 + 1, "1 s × 3 Hz and a hand");
+        assert_eq!(lines[7], "hand 1 0.2 1.1 -0.4 0 0 0 1");
         let fields: Vec<&str> = lines[6].split_whitespace().collect();
         assert_eq!(&fields[..5], ["frame", "000001.pgm", "11", "1100", "2"]);
         let q: Vec<f32> = fields[9..].iter().map(|v| v.parse().unwrap()).collect();

@@ -286,6 +286,14 @@ impl CapabilityFlags {
     /// Headset forwards a virtual Xbox 360 gamepad state (`GamepadState`) to
     /// the PC (`v0.27`).
     pub const GAMEPAD_V1: Self = Self(1 << 30);
+    /// Endpoint sends (server) or draws (headset) motion fields with depth:
+    /// the head's own movement comes from the real pose and the vectors are
+    /// only the rest (`v0.28`, RFC-0007 §2.3). Needs `SSW_V1` too.
+    pub const SSW_DEPTH_V1: Self = Self(1 << 31);
+    /// Endpoint sends (server) or draws (headset) which blocks of a motion field
+    /// go with a controller, for the headset to move them with the real one
+    /// (`v0.29`, RFC-0007 §2.4). Needs `SSW_DEPTH_V1` too.
+    pub const SSW_HANDS_V1: Self = Self(1 << 32);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

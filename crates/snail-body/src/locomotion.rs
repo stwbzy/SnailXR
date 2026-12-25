@@ -21,6 +21,7 @@ use core::f32::consts::PI;
 
 use crate::calibration::Calibration;
 use crate::gait::{GaitDiagnostics, GaitMode, GaitReason};
+use crate::lying::{LyingBody, LyingLegs};
 use crate::math::{angle_diff, smoothstep, Quat, Transform, Vec3};
 use crate::pelvis::{SupportFeedback, SwingCue, Torso};
 use crate::posture::{Posture, PostureState};
@@ -28,6 +29,7 @@ use crate::posture::{Posture, PostureState};
 mod dynamic;
 mod hybrid;
 mod predictor;
+mod roll;
 
 const DEG: f32 = PI / 180.0;
 /// Reference height the distances below are tuned for, metres.
@@ -80,13 +82,15 @@ const PIN_TURN_RAD_PER_M: f32 = 4.0;
 /// While a step is in its first part, its target may still follow the body.
 const RETARGET_UNTIL: f32 = 0.55;
 const RETARGET_TAU_S: f32 = 0.045;
+/// Fastest a foot moves (m/s) and turns (rad/s) while lying down and getting
+/// up.
+const LYING_FOOT_MPS: f32 = 3.2;
+const LYING_FOOT_TURN: f32 = 9.0;
 /// Locomotion weight under which the planted feet follow the seated/lying pose.
 const FOLLOW_BELOW: f32 = 1.0e-4;
 /// Minimum locomotion weight before initiating brand-new steps (prevents
 /// stacking step velocity onto a posture exit cross-fade).
 const STEP_START_MIN_LOCO: f32 = 0.85;
-/// Ankle tracker sits this far above the floor while lying (heel down).
-const LYING_ANKLE_SCALE: f32 = 0.8;
 /// Peak ankle pitch angles during a forward step (push-off toes-down,
 /// heel-strike toes-up), radians.
 const STEP_TOE_OFF_PITCH: f32 = -16.0 * DEG;
@@ -124,6 +128,11 @@ const SEAT_SPREAD: f32 = 0.45;
 const SEAT_TURN: f32 = 45.0 * DEG;
 const SEAT_SLIDE_MPS: f32 = 0.8;
 const SEAT_TURN_RAD_S: f32 = 2.0;
+/// A seated foot this near the standing one is on it.
+const SAME_SPOT_M: f32 = 0.002;
+const SAME_SPOT_RAD: f32 = 0.02;
+/// A seated foot may be this far past the middle of the hips (leg lengths).
+const SEAT_CROSS: f32 = 0.08;
 /// The sliding foot keeps its turn until it has rested this long, so the
 /// planted flag does not flicker; it hands over to the other foot after
 /// [`SEAT_HOLD_MAX_S`] if that one is waiting.
@@ -170,6 +179,22 @@ struct Step {
 impl Step {
     fn progress(&self) -> f32 {
         (self.elapsed / self.duration).clamp(0.0, 1.0)
+    }
+
+    /// Turn of the foot without its pitch.
+    fn level_rotation(&self) -> Quat {
+        self.sample.map_or_else(
+            || {
+                let e = smoothstep(self.progress());
+                self.from.rotation.slerp(self.to.rotation, e)
+            },
+            |pose| pose.rotation,
+        )
+    }
+
+    /// Pitch of [`Self::pose`], toes up positive.
+    fn pitch(&self) -> f32 {
+        self.pose().rotation.forward().y.clamp(-1.0, 1.0).asin()
     }
 
     fn pose(&self) -> Transform {
@@ -267,6 +292,7 @@ struct SeatTurn {
 pub struct Locomotion {
     dynamic: dynamic::Planner,
     hybrid: Option<Box<hybrid::Controller>>,
+    roll: roll::Roll,
     pub(crate) diagnostics: GaitDiagnostics,
     feet: Option<[Foot; 2]>,
     last_side: Option<usize>,
@@ -282,6 +308,10 @@ pub struct Locomotion {
     hold: bool,
     /// Seated feet pinned to the floor (see [`Self::update_seat`]).
     seat: [Option<Transform>; 2],
+    lying: LyingLegs,
+    /// Feet of the previous update while lying down or getting up from it
+    /// (see [`Self::calm_feet`]).
+    calmed: [Option<Transform>; 2],
     /// The seated foot whose turn it is to slide.
     seat_turn: Option<SeatTurn>,
     /// Filtered vertical speed of the neck pivot, m/s.
@@ -408,13 +438,88 @@ impl Locomotion {
         }
         let loco = self.stepping_feet();
         let unsettled = self.update_seat(&frame, posture, dt);
-        let out = blend_feet(&frame, posture, loco, &self.seat, unsettled);
+        let lie = self.update_lying(&frame, posture, &loco, dt);
+        let mut walked = loco;
+        if let (true, Some(feet)) = (self.dynamic.mode != GaitMode::Original, &self.feet) {
+            let p = &cal.proportions;
+            let input = roll::RollInput {
+                hips: [0, 1].map(|i| hip_joint(torso, cal, i)),
+                velocity: self.velocity,
+                forward: frame.forward(),
+                leg: p.leg_length().max(0.1),
+                height: p.height,
+                sole: p.sole(),
+                walking: !self.dynamic.locked,
+            };
+            self.roll.apply(feet, &mut walked, &input, dt);
+        }
+        let mut out = blend_feet(&frame, posture, walked, &self.seat, &lie, unsettled);
+        self.calm_feet(&mut out, posture.weight(Posture::Lying) > 0.0, dt);
         if w_loco <= FOLLOW_BELOW {
             // Fully seated or lying: the output is the seated/lying pose
             // alone, so the planted feet can follow it invisibly.
-            self.follow(&frame, &out);
+            let lying = posture.weight(Posture::Lying) > posture.weight(Posture::Sitting);
+            self.follow(&frame, &out, lying);
         }
         out
+    }
+
+    /// Lying down and getting up the feet cross poses that may point opposite
+    /// ways: they turn and move there at the pace of a leg, and carry on
+    /// until they have arrived.
+    fn calm_feet(&mut self, feet: &mut Feet, lying: bool, dt: f32) {
+        for (foot, calmed) in feet.iter_mut().zip(&mut self.calmed) {
+            let Some(prev) = calmed.filter(|_| dt > 0.0) else {
+                *calmed = lying.then_some(foot.transform);
+                continue;
+            };
+            let to = foot.transform;
+            let step = to.position - prev.position;
+            let turn = prev.rotation.angle_to(to.rotation);
+            let (reach, reach_turn) = (LYING_FOOT_MPS * dt, LYING_FOOT_TURN * dt);
+            if step.length() <= reach && turn <= reach_turn {
+                *calmed = lying.then_some(to);
+                continue;
+            }
+            foot.transform = Transform::new(
+                prev.position + step.clamp_length(reach),
+                prev.rotation
+                    .slerp(to.rotation, (reach_turn / turn.max(1.0e-5)).min(1.0)),
+            );
+            foot.planted = false;
+            *calmed = Some(foot.transform);
+        }
+    }
+
+    /// Lying legs. They start where the feet were.
+    fn update_lying(
+        &mut self,
+        frame: &Frame,
+        posture: &PostureState,
+        loco: &Feet,
+        dt: f32,
+    ) -> [Transform; 2] {
+        if posture.weight(Posture::Lying) <= 0.0 {
+            self.lying.reset();
+            return [loco[0].transform, loco[1].transform];
+        }
+        let from = [0, 1].map(|i| {
+            let stand = posture.weight(Posture::Standing) + posture.weight(Posture::Crouching);
+            let sit = posture.weight(Posture::Sitting);
+            let foot = loco[i].transform.position;
+            match self.seat[i] {
+                Some(seat) if sit > 0.0 => foot.lerp(seat.position, sit / (sit + stand)),
+                _ => foot,
+            }
+        });
+        let body = LyingBody {
+            hips: [0, 1].map(|i| hip_joint(frame.torso, frame.cal, i)),
+            axis: frame.torso.lying_axis,
+            rolls: frame.torso.rolls,
+            floor_y: frame.cal.floor_y,
+            p: &frame.cal.proportions,
+        };
+        self.lying.update(&body, from, dt)
     }
 
     /// While set, no new steps start (a step in the air still lands).
@@ -522,7 +627,10 @@ impl Locomotion {
             let fresh = seated_foot(frame, i);
             let pin = self.seat[i].get_or_insert_with(|| {
                 // A foot in the air is pinned where it was going to land.
-                let from = feet[i].step.map_or(feet[i].planted, |s| s.to);
+                let Some(step) = feet[i].step else {
+                    return feet[i].planted;
+                };
+                let from = step.to;
                 let mut at = from.position;
                 at.y = floor;
                 Transform::new(at, Quat::from_yaw(from.rotation.robust_yaw()))
@@ -539,7 +647,7 @@ impl Locomotion {
                 .horizontal()
                 .dot(right)
                 * SIDES[i]
-                >= 0.0;
+                >= -SEAT_CROSS * leg;
             let turn = pin.rotation.angle_to(fresh.rotation);
             let ok = (SEAT_REACH.0..=SEAT_REACH.1).contains(&reach)
                 && ahead >= -SEAT_BEHIND
@@ -605,14 +713,28 @@ impl Locomotion {
         [pose(&feet[0]), pose(&feet[1])]
     }
 
-    fn follow(&mut self, frame: &Frame, out: &Feet) {
+    /// `lying`: the feet point anywhere (backwards face down); they will stand
+    /// facing with the body.
+    fn follow(&mut self, frame: &Frame, out: &Feet, lying: bool) {
         let floor = frame.cal.floor_y + frame.cal.proportions.ankle_height;
         if let Some(feet) = self.feet.as_mut() {
-            for (foot, pose) in feet.iter_mut().zip(out) {
-                let yaw = pose.transform.rotation.robust_yaw();
+            for (i, (foot, pose)) in feet.iter_mut().zip(out).enumerate() {
+                let yaw = if lying {
+                    frame.torso.stance_yaw - SIDES[i] * TOE_OUT
+                } else {
+                    pose.transform.rotation.robust_yaw()
+                };
                 let mut p = pose.transform.position;
                 p.y = floor;
                 foot.planted = Transform::new(p, Quat::from_yaw(yaw));
+                // Getting up they are still on the very same spot.
+                if let Some(pin) = self.seat[i].filter(|pin| {
+                    !lying
+                        && pin.position.distance(p) < SAME_SPOT_M
+                        && pin.rotation.angle_to(foot.planted.rotation) < SAME_SPOT_RAD
+                }) {
+                    foot.planted = pin;
+                }
                 foot.step = None;
             }
         }
@@ -900,6 +1022,7 @@ fn blend_feet(
     posture: &PostureState,
     loco: Feet,
     seat: &[Option<Transform>; 2],
+    lie: &[Transform; 2],
     unsettled: [bool; 2],
 ) -> Feet {
     let w_loco = posture.weight(Posture::Standing) + posture.weight(Posture::Crouching);
@@ -911,13 +1034,17 @@ fn blend_feet(
     let mut out = loco;
     for (i, foot) in out.iter_mut().enumerate() {
         let sit = seat[i].unwrap_or_else(|| seated_foot(frame, i));
-        let lie = lying_foot(frame, i);
-        let pos = loco[i].transform.position * w_loco + sit.position * w_sit + lie.position * w_lie;
+        let pos =
+            loco[i].transform.position * w_loco + sit.position * w_sit + lie[i].position * w_lie;
         let mut rot = loco[i].transform.rotation;
         if w_loco + w_sit > 0.0 {
             rot = rot.slerp(sit.rotation, w_sit / (w_loco + w_sit));
         }
-        rot = rot.slerp(lie.rotation, w_lie);
+        rot = rot.slerp(lie[i].rotation, w_lie);
+        // Sitting down on a foot that stays where it stood.
+        if w_lie <= 0.0 && loco[i].planted && !unsettled[i] && seat[i] == Some(loco[i].transform) {
+            continue;
+        }
         *foot = FootPose {
             transform: Transform::new(pos, rot),
             planted: w_sit >= 1.0 && seat[i].is_some() && !unsettled[i],
@@ -958,29 +1085,6 @@ fn seated_foot(frame: &Frame, i: usize) -> Transform {
         ankle,
         Quat::from_yaw(frame.torso.stance_yaw - SIDES[i] * TOE_OUT),
     )
-}
-
-/// Legs relaxed along the floor along `-torso.lying_axis` (strictly horizontal
-/// and never crosses zero during sit-up/lie-down, so lifting the chin to look
-/// at a mirror never floats the feet into the air).
-fn lying_foot(frame: &Frame, i: usize) -> Transform {
-    let p = &frame.cal.proportions;
-    let down_body = (-frame.torso.lying_axis)
-        .horizontal()
-        .normalize_or(frame.forward());
-    let hip = hip_joint(frame.torso, frame.cal, i);
-    let mut ankle = hip + down_body * (p.leg_length() * 0.94);
-    ankle.y = frame.cal.floor_y + p.ankle_height * LYING_ANKLE_SCALE;
-    // `-down_body` is strictly horizontal, so projecting toes onto the vertical
-    // plane perpendicular to it with a strong `Vec3::UP` component is never
-    // collinear and never flips during Crouching <-> Lying transitions.
-    let up_body = -down_body;
-    let chest_fwd = frame.torso.pelvis.rotation.forward();
-    let chest_perp = chest_fwd - up_body * chest_fwd.dot(up_body);
-    let toes = (Vec3::UP * 0.65 + chest_perp.clamp_length(1.0) * 0.55).normalize_or(Vec3::UP);
-    let fallback_right = down_body.cross(Vec3::UP).normalize_or(Vec3::RIGHT);
-    let rot = Quat::from_up_forward(up_body, toes, fallback_right);
-    Transform::new(ankle, rot)
 }
 
 #[cfg(test)]

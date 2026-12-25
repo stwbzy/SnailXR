@@ -367,6 +367,7 @@ impl SyntheticSequence {
                     reference_space_generation: 1,
                     position: [0.0; 3],
                     orientation: q,
+                    hands: [None; 2],
                 }
             })
             .collect();

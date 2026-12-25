@@ -338,7 +338,7 @@ mod tests {
                 field.set(0, bx, by, [4 * bx as i8 + 1, by as i8 * 2 + 1], 1);
             }
         }
-        let mesh = EyeMesh::new(&field, 0, [32, 24], 0.5, 0.5, None);
+        let mesh = EyeMesh::new(&field, 0, [32, 24], 0.5, 0.5, None, None);
         for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {
             // Just inside the top left corner of the block.
             let [corner, ..] = mesh.quad(bx, by);
@@ -348,7 +348,7 @@ mod tests {
         }
         // Certainly static blocks stay put.
         let still = MotionField::from_parts(shape, vec![[0, 0]; 12], vec![3; 12]).unwrap();
-        let mesh = EyeMesh::new(&still, 0, [32, 24], 0.5, 0.5, None);
+        let mesh = EyeMesh::new(&still, 0, [32, 24], 0.5, 0.5, None, None);
         assert_eq!(mesh_motion(&mesh, [9.0, 9.0]), [0.0; 2]);
     }
 }

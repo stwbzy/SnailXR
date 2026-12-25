@@ -1,7 +1,7 @@
 # SSW v2: menos anomalías en la imagen
 
-2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); de V2 está el
-estimador del PC, en CPU y en GPU, comprobado con grabaciones de VRChat (rama `feat/ssw-v2`).** Resultados al final.
+2026-12-22 · Base revisada: `main` @ `f80702b`. **V0 y V1 hechas (V1 instalada); V2
+conectada de punta a punta, falta probarla en el visor (rama `feat/ssw-v2`).** Resultados al final.
 Recoge lo que quedó sin hacer de `SSW_STATIC_WORLD_PLAN.md` (rama `origin/feat/ssw-lab-parallax`)
 y añade la autocomprobación, el relleno con el otro ojo y las manos con la pose del mando.
 
@@ -224,8 +224,144 @@ Probado y descartado: cuatro direcciones en vez de ocho (caminos de 0,36 a 0,17 
 
 La semilla de HSAA no se usa con profundidad: trae el movimiento entero, no lo que sobra.
 
-Falta en V2: campo v2 en el protocolo (los bytes de la profundidad y del bit nuevo no están contados),
-`attach_to_head` con foveación, encenderlo en el servidor, malla en el visor y cambio v1/v2 en vivo.
+### Protocolo, servidor y visor (2026-12-23)
+
+**Conectado de punta a punta; sin instalar ni probar en el visor.** Formato en RFC-0007 §2.3 (v0.28,
+`SSW_DEPTH_V1`). El servidor lo usa si el visor lo admite; `ssw-depth on|off` cambia entre V2 y V1 en
+vivo y no se guarda.
+
+Precisión de la profundidad, media en los diez trozos (dB sobre ATW, GPU, 10 Mbps de presupuesto):
+
+| Envío | dB | Bytes |
+|---|---|---|
+| 10 bits, bloques de 16 px | +1,563 | – |
+| 8 / 7 / 6 bits, 16 px | +1,561 / +1,564 / +1,562 | 7 bits: ~7 000 |
+| 8 / 7 bits, 32 px | +1,566 / +1,566 | 3 083 / **2 354** |
+
+Se envían 7 bits en bloques de 32 px. En las escenas sintéticas la nota cambia menos de 0,03 dB.
+
+Con los bytes reales y el mismo presupuesto para las dos versiones:
+
+| Presupuesto | V1 | V2 |
+|---|---|---|
+| 10 Mbps | +1,326 | **+1,564** |
+| 4 Mbps | +1,302 | **+1,536** |
+
+- **El campo V2 ocupa menos que el de V1** cuando solo se mueve la cabeza (6,7–8,3 KB frente a
+  9–12,6 KB de mediana): los vectores quedan casi todos a cero. Con el stick ocupan parecido
+  (24–36 KB, V1 24–32).
+- Peor caso: stick 170 a 4 Mbps, p5 −0,80 (V1 −0,42).
+- Tiempo de la profundidad sin juego: 0,51 ms de mínimo y 1,1 de mediana (GPU en reposo, sin subir de
+  frecuencia); el estimador de movimiento, 2,1 de mínimo.
+- La malla del visor coincide con la referencia de CPU (diferencia media 0,03 niveles, ≤ 1 píxel > 8) y
+  con foveación da la paralaje exacta (peor píxel 0,5 niveles). En la A750 no añade tiempo medible.
+
+La traslación se mide desde el primer refresco que mostró el frame, no desde la pose con la que se
+dibujó. El laboratorio usa poses exactas, así que esto **solo se puede comprobar en el visor**.
+
+**Probado en el visor (2026-12-23, VRChat, 72 Hz, `locked_half`, a ciegas):** el mundo se ve bien y no
+tiembla; a simple vista no se distingue de V1 en esa escena. El pase del visor cuesta lo mismo
+(3,40 ms de app frente a 3,34, GPU 33 % en ambos) y el PC 0,5 ms más. Las manos rápidas se deforman en
+las dos versiones (V4). Lo peor es cuando VRChat se retrasa: siguiente apartado.
+
+### V2.1 — Tirones del juego (2026-12-23)
+
+**Causa medida en esa sesión:** con VRChat a unos 17 fps, en 8 s se codificaron 134 frames y se
+enviaron 49. El resto llegaba después de su hora de pantalla y se tiraba ya codificado; cada uno pedía
+un IDR y reiniciaba la cadena, así que el siguiente iba sin campo. El visor tenía la misma regla en
+tres sitios (paquetes, decodificador, presentación).
+
+- Los frames nuevos del juego se envían y se muestran aunque lleguen tarde (300/400 ms de margen,
+  RFC-0007 §4.1). `late-frames on|off` lo cambia en vivo en el servidor; `late_sent` y `late_drop` en
+  `TELEM` los cuentan.
+- Si los vectores no sirven pero hay profundidad, el mundo sigue a la cabeza (`head_only` en el log).
+- La paralaje ya no desaparece de golpe a los 500 ms ni a los 30 cm: sigue a la cabeza 10 cm y se
+  frena hasta 20. Un salto del tracking (15 cm en un refresco) la anula.
+- Los vectores se siguen en línea recta 28 ms como mucho.
+
+Límite de la extrapolación, seis tomas reales con tirones simulados (dB sobre ATW, GPU):
+
+| Límite recto / extra | 1 de cada 4 | 1 de cada 6 | Parón de 6 |
+|---|---|---|---|
+| un intervalo / 0,5 (antes) | +1,17 | +1,19 | +1,22 |
+| **28 ms / 0,5** | **+1,22** | **+1,28** | **+1,24** |
+| 14 ms / 0,5 | +1,20 | +1,26 | +1,28 |
+| solo la cabeza | +0,95 | +1,10 | +1,26 |
+
+La mejora media es pequeña: lo importante son los frames que antes se tiraban. Falta probarlo en el
+visor.
+
+### V4 — Manos con la pose del mando: laboratorio (2026-12-23)
+
+`hands.rs` (CPU). En el laboratorio: `--hands`. La primera versión seguía al
+mando solo donde los vectores medidos coincidían con él; con tomas reales casi no servía (+0,1 dB), porque la mano
+real del avatar no se deja medir por bloques. La actual:
+
+1. Parte de dónde estaba el mando en los dos frames y busca en la imagen, de grueso a fino, cómo se movió
+   **la mano entera** (desplazamiento, giro y estirado).
+2. Reparte los bloques: lo que se explica con la mano va con ella, y la piel lisa hace lo que su alrededor
+   de brillo parecido.
+3. Aprende cómo sigue al mando el brazo de este avatar (`Arm`: punto de giro y alcance).
+4. El visor moverá la mano como siga el mando real, desde el primer refresco del frame.
+
+**Tomas reales de VRChat** (4-saludo, 5-frenar, 6-laser; trozos de 44 frames), dB sobre ATW a menos de 20 cm de
+los mandos:
+
+| Trozo | 36 fps, V2 → V4 | 24 fps, V2 → V4 |
+|---|---|---|
+| saludo 6 / 279 | +0,74 → +3,26 / +0,80 → +3,94 | +0,17 → +2,40 / +0,07 → +3,04 (*) |
+| frenar 569 / 403 | +0,37 → +3,75 / +0,77 → +5,08 | +0,03 → +2,11 / +0,38 → +3,11 (*) |
+| láser (lento) 185 / 55 | +0,68 → +0,95 / +0,94 → +1,26 | — / +0,20 → +0,61 (*) |
+| **sin usar al afinar:** saludo 520 / 640 | +0,16 → +3,72 / +2,03 → +4,04 | −0,07 → +2,91 / — |
+| **sin usar al afinar:** frenar 460 / 660 | +0,19 → +4,19 / +1,40 → +3,82 | +0,14 → +3,02 / +0,43 → +2,49 |
+
+(*) Medido antes de los últimos ajustes.
+
+Error de la mano en las salas sintéticas (px codificados), V2 → V4:
+
+| Escena | 36 fps | 24 fps |
+|---|---|---|
+| `room-hand-wave` | 12,2 → 3,3 | 29,9 → 6,8 |
+| `room-hand-jerk` | 5,6 → 1,5 | 13,0 → 3,5 |
+| `room-hand-fast` | 49 → 22 | 81 → 26 |
+| `room-hand-loose` (no sigue al mando), dB | +2,42 → +2,38 | +4,17 → +4,00 |
+
+Lo que enseñaron las tomas:
+
+- La mano del avatar va **un frame (14 ms) por detrás** del mando: con 5 o 21 ms se pierden 0,2–0,7 dB.
+- Ni sus vectores ni su **profundidad estéreo** valen: la palma lisa sale hueca y los huecos entre dedos salen
+  pegados a la mano. Se usa la profundidad del mando.
+- Los vectores tienen un tope de 63 px por intervalo (~1,5 m/s a medio metro): la mano real lo pasa.
+
+Límites:
+
+- Precio: el fondo pegado a la mano se arrastra más (error medio de `wave` 0,86 → 1,23 px, `fast` 1,4 → 4,1).
+  Es V3, y las tomas son sobre un fondo oscuro y liso: falta un mundo con textura.
+- Aún hay cuadros sueltos con dedos torcidos.
+- Aquí la pose del refresco es exacta.
+
+### V4 — En vivo (2026-12-23)
+
+Conectado de punta a punta; falta probarlo en el visor.
+
+- **Más rápido:** de 20–33 ms a ~7 ms por frame en el laboratorio (~1,6 son reducir las imágenes, que en vivo
+  hace la GPU en su mayor parte). Dos hilos: un ojo cada uno y luego una mano cada uno.
+- Busca en bloques de **32 px** aunque el campo sea de 16: +0,4 dB y la mitad de tiempo.
+- **El retraso de la mano se aprende** (`Lag`, 0–56 ms, empieza en 14): prueba qué retraso explica mejor dónde estaba.
+  Las tomas dan 14 ms y las salas sintéticas aprenden 0, que es el suyo.
+- **Servidor** (`ssw_hands.rs`): la GPU devuelve la imagen a la mitad (`keep_halves`) y un hilo aparte busca las
+  manos, empaqueta el campo y lo publica. Si va con retraso, el campo sale sin manos: el vídeo nunca espera.
+- **Protocolo v0.29**, `SSW_HANDS_V1` (RFC-0007 §2.4).
+- **Visor:** los vectores de las manos se calculan en cada refresco con los mandos reales, medidos y no predichos:
+  la mano parte de la pose con la que se dibujó, que al llegar el frame ya pasó. Pasan de 8 a 10 bits en el
+  shader (±256 px por intervalo). La GPU coincide con la referencia (0,04–0,12 niveles de diferencia media).
+- Consola: `ssw-hands on|off` (encendido por defecto) para comparar; `status` da `with_hands` y `hands_ms`.
+
+Por el mismo camino que el visor (empaquetar y descomprimir), dB sobre ATW cerca de los mandos a 36 fps: saludo 279
++4,05, frenar 403 +4,96, láser 185 +0,90; sin usar al afinar: saludo 520 +3,67, frenar 460 +4,70. A 24 fps: 403
++2,97, saludo 640 +3,24, frenar 660 +2,60.
+
+Si el juego se para, las manos frenan con el resto del campo (`r` ≤ 1,5) y esperan.
 
 ## Descartado
 

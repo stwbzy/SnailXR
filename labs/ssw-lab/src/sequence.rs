@@ -23,6 +23,9 @@ pub struct FrameMeta {
     pub position: [f32; 3],
     /// Head orientation of the render pose (view → tracking space).
     pub orientation: Quat,
+    /// Controllers the game drew the hands with (left, right): position in
+    /// the space of the head and orientation.
+    pub hands: [Option<([f32; 3], Quat)>; 2],
 }
 
 /// Ground truth of one image point (only sequences with real geometry).

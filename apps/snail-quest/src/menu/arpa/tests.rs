@@ -85,6 +85,9 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         number(I::BODY_SMOOTHING_PERCENT, 50, 0, 100, 5),
         number(I::BODY_STEP_LENGTH_PERCENT, 100, 50, 150, 5),
         list(I::BODY_SIT_MODE, 0, 3),
+        list(I::BODY_PROFILE, 0, 2),
+        number(I::BODY_FLOOR_STANDING, 500, 0, 2_000, 1),
+        number(I::BODY_FLOOR_SEATED, 1_300, 0, 2_000, 1),
         flag(I::CLIPS_ENABLED, true),
         list(I::CLIP_SECONDS, 3, 11),
         list(I::CLIP_QUALITY, 1, 3),
@@ -320,7 +323,7 @@ impl Menu {
     }
 
     /// Points somewhere, presses and lets go; what each frame did.
-    fn click(&mut self, point: Point) -> Vec<ScreenActions> {
+    pub(super) fn click(&mut self, point: Point) -> Vec<ScreenActions> {
         self.pointer = Some(point);
         let mut out = vec![self.frame()];
         for held in [true, false] {
@@ -353,24 +356,29 @@ impl Menu {
         scene.rows.iter().position(|row| row.id == id).unwrap()
     }
 
+    /// Where a row of the open page is.
+    fn place(&self, id: RowId) -> Place {
+        self.state().painted.as_ref().unwrap().places[self.row_of(id)]
+    }
+
     fn view(&self, id: RowId) -> RowView {
         id.view(&self.model, self.state(), Language::Spanish)
     }
 
     fn control(&self, id: RowId, x: f32) -> Point {
-        at(CONTROL_X + x, row_y(self.row_of(id)))
+        at(CONTROL_X + x, self.place(id).y)
     }
 
     fn switch(&self, id: RowId) -> Point {
-        toggle_hit_rect(self.row_of(id)).center()
+        toggle_hit_rect(self.place(id)).center()
     }
 
     fn action(&self, id: RowId) -> Point {
-        action_rect(self.row_of(id)).center()
+        action_rect(self.place(id)).center()
     }
 
-    fn option(&self, id: RowId, index: usize, count: usize) -> Point {
-        option_rect_for(Some(id), self.row_of(id), index, count).center()
+    pub(super) fn option(&self, id: RowId, index: usize, count: usize) -> Point {
+        option_rect_for(Some(id), self.place(id), index, count).center()
     }
 
     fn rest_pointer(&mut self) {
@@ -378,7 +386,7 @@ impl Menu {
         self.held = false;
     }
 
-    fn rest(&mut self) {
+    pub(super) fn rest(&mut self) {
         self.pointer = None;
         self.held = false;
         self.settle();
@@ -430,7 +438,7 @@ fn nothing_leaves_the_panel_and_targets_are_large() {
         }
     }
     for index in 0..ROWS {
-        assert!(inside(row_rect(index)));
+        assert!(inside(row_rect(Place::row(index))));
     }
     for count in 2..=7 {
         let last = tab_rect(count - 1, count);
@@ -442,7 +450,7 @@ fn nothing_leaves_the_panel_and_targets_are_large() {
         assert!(last.w >= 100.0);
     }
     for count in 1..=5 {
-        let last = option_rect(0, count - 1, count);
+        let last = option_rect(Place::row(0), count - 1, count);
         assert!(last.right() <= ORIGIN.x + END_X + 0.5);
         assert!(last.w >= 120.0);
     }
@@ -495,6 +503,15 @@ fn every_page_fits_its_five_rows_in_both_languages() {
                 fits(25.0, Weight::Medium, &view.help, room * 1.06, "help");
                 assert!(!view.name.is_empty() && !view.help.is_empty(), "{name}");
                 match &view.control {
+                    Control::Options { names, .. } if !view.cards.is_empty() => {
+                        for (index, (text, (_, sub))) in names.iter().zip(&view.cards).enumerate() {
+                            let place = Place::row(2);
+                            let card = option_rect_for(Some(*row), place, index, names.len());
+                            let room = card.w.min(520.0 - 176.0) - 32.0;
+                            fits(28.0, Weight::Bold, text, room, "card");
+                            fits(18.0, Weight::Medium, sub, room, "card");
+                        }
+                    }
                     Control::Options { names, .. } => {
                         for text in names {
                             let room = option_width(names.len()) - 18.0;
@@ -534,7 +551,7 @@ fn bubbles_open_their_theme_where_it_was_left_and_answer() {
 fn drops_drag_step_by_step_and_undo_goes_back_to_where_they_were() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Image, 1);
-    let y = row_y(menu.row_of(RowId::Bitrate));
+    let y = menu.place(RowId::Bitrate).y;
     let bitrate = |menu: &Menu| menu.model.remote.u32(SettingId::BITRATE_KBPS).unwrap();
     menu.pointer = Some(at(CONTROL_X + 300.0, y));
     menu.frame();
@@ -633,7 +650,7 @@ fn options_switches_and_presets_edit_the_pc() {
 
     // A codec the PC cannot encode refuses the press.
     menu.open(Section::Settings, 4);
-    let row = menu.row_of(RowId::ClipCodec);
+    let row = menu.place(RowId::ClipCodec);
     assert!(touches(&menu.click(option_rect(row, 2, 3).center())).contains(&Touch::Refuse));
     menu.click(option_rect(row, 1, 3).center());
     assert_eq!(menu.model.remote.choice(SettingId::CLIP_CODEC), Some(1));
@@ -699,6 +716,7 @@ fn actions_wait_for_the_release_and_ask_once() {
     assert!(!menu.frame().body_calibrate);
     let done = menu.click(calibrate);
     assert_eq!(done.iter().filter(|a| a.body_calibrate).count(), 1);
+    menu.open(Section::Tracking, 0);
     let floor = menu.action(RowId::Floor);
     let floor = menu.click(floor);
     assert!(floor
@@ -894,6 +912,8 @@ fn the_left_stick_goes_around_the_colors() {
 fn proportions_are_sent_once_when_let_go() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Tracking, 2);
+    menu.click(menu.option(RowId::BodyParts, 0, 3));
+    menu.rest();
     let row = RowId::Part(BodyPart::Neck);
     assert_eq!(menu.view(row).sub, "Según tu altura");
     let plus = menu.control(row, PLUS_X);
@@ -923,11 +943,99 @@ fn proportions_are_sent_once_when_let_go() {
 }
 
 #[test]
+fn the_three_parts_of_the_body_open_and_go_back() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 2);
+    let names = |menu: &Menu| {
+        rows::pages(&menu.model, menu.state(), Section::Tracking)
+            .iter()
+            .map(|page| page.name.text(Language::Spanish))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&menu), ["Fuente", "Ajustar", "Cuerpo"]);
+    let ids = |menu: &Menu| {
+        let scene = menu.state().painted.as_ref().unwrap();
+        scene.rows.iter().map(|row| row.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&menu), [RowId::BodyParts]);
+    let last = [
+        RowId::ResetMeasures,
+        RowId::Part(BodyPart::FootLength),
+        RowId::Part(BodyPart::LowerArm),
+    ];
+    for (part, last) in last.into_iter().enumerate() {
+        let actions = menu.click(menu.option(RowId::BodyParts, part, 3));
+        assert!(touches(&actions).contains(&Touch::Press));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a.tracking, Some(TrackingRequest::ProportionsGet(_)))),
+            "its measures are asked for"
+        );
+        menu.rest();
+        assert_eq!(ids(&menu).last(), Some(&last));
+        // Below the tabs, over the rows and over the foot.
+        let scene = menu.state().painted.as_ref().unwrap();
+        assert!(BACK.y >= tab_rect(2, 3).bottom());
+        assert!(row_rect(scene.places[0]).y >= BACK.bottom());
+        assert!(row_rect(scene.places[ids(&menu).len() - 1]).bottom() < 716.0);
+        // Another theme and back: it is where it was left.
+        menu.open(Section::Audio, 0);
+        menu.click(bubble_cell(Section::Tracking.index()).center());
+        menu.rest();
+        assert_eq!(ids(&menu).last(), Some(&last));
+        if part == 1 {
+            menu.click(tab_rect(2, 3).center());
+        } else {
+            menu.click(Point::new(BACK.x + 20.0, BACK.center().y));
+        }
+        menu.rest();
+        assert_eq!(ids(&menu), [RowId::BodyParts]);
+    }
+    // Undo goes back into the part it changes.
+    menu.click(menu.option(RowId::BodyParts, 0, 3));
+    menu.rest();
+    menu.click(menu.control(RowId::Height, PLUS_X));
+    menu.rest();
+    menu.click(Point::new(BACK.x + 20.0, BACK.center().y));
+    menu.model.arpa.as_mut().unwrap().commands.undo = true;
+    menu.frame();
+    menu.settle();
+    assert_eq!(menu.row_of(RowId::Height), 0);
+    assert_eq!(menu.model.remote.u32(SettingId::BODY_HEIGHT_CM), Some(0));
+}
+
+#[test]
+fn the_profiles_are_chosen_with_their_floor() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Tracking, 0);
+    let view = menu.view(RowId::Profile);
+    let floors: Vec<_> = view.cards.iter().map(|(_, floor)| floor.as_str()).collect();
+    assert_eq!(floors, ["0.0 cm", "80.0 cm"]);
+    assert_eq!(menu.view(RowId::Floor).sub, "Deja un mando en el suelo");
+    menu.click(menu.option(RowId::Profile, 1, 2));
+    menu.rest();
+    assert_eq!(menu.model.remote.choice(SettingId::BODY_PROFILE), Some(1));
+    assert_eq!(menu.view(RowId::Floor).sub, "Deja un mando sobre la cama");
+    let undo = menu.state().painted.as_ref().unwrap().undo.clone();
+    assert_eq!(undo.as_deref(), Some("Volver a Parado"));
+    // A PC without them says so and does not take the press.
+    let mut old = session(1);
+    let snapshot = old.remote.settings.snapshot.as_mut().unwrap();
+    snapshot
+        .settings
+        .retain(|d| d.id.get() < SettingId::BODY_PROFILE.get());
+    let mut menu = Menu::new(old);
+    menu.open(Section::Tracking, 0);
+    assert!(!menu.view(RowId::Profile).enabled);
+}
+
+#[test]
 fn picking_slimevr_by_hand_is_said_so_it_is_not_news() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Tracking, 4);
+    menu.open(Section::Tracking, 2);
     menu.open(Section::Tracking, 0);
-    let row = menu.row_of(RowId::Source);
+    let row = menu.place(RowId::Source);
     let actions = menu.click(option_rect(row, 2, 4).center());
     assert!(actions.iter().any(|a| a.source_picked == Some(2)));
     menu.rest();
@@ -1039,6 +1147,20 @@ fn repainting_by_region_gives_the_same_pixels_as_a_full_repaint() {
         sample(&mut menu.model, t as f32);
         check(&mut menu, "a new sample");
     }
+    menu.open(Section::Tracking, 0);
+    menu.click(menu.option(RowId::Profile, 1, 2));
+    check(&mut menu, "the other profile");
+    menu.open(Section::Tracking, 2);
+    for part in 0..3 {
+        menu.pointer = Some(menu.option(RowId::BodyParts, part, 3));
+        check(&mut menu, "pointing at a part of the body");
+        menu.click(menu.option(RowId::BodyParts, part, 3));
+        check(&mut menu, "a part of the body");
+        menu.pointer = Some(BACK.center());
+        check(&mut menu, "pointing at the way back");
+        menu.click(BACK.center());
+        check(&mut menu, "back to the parts");
+    }
     menu.open(Section::Settings, 0);
     menu.click(menu.switch(RowId::Haptics));
     check(&mut menu, "a switch");
@@ -1111,9 +1233,10 @@ fn every_selector_repaints_all_that_its_laser_changes() {
                 menu.state().painted.as_ref().unwrap().rows[row].control,
                 Control::Range { .. }
             );
+            let y = menu.state().painted.as_ref().unwrap().places[row].y;
             for x in [-8.0, 60.0, 300.0, 508.0, 640.0] {
                 for held in [false, range] {
-                    menu.pointer = Some(at(CONTROL_X + x, row_y(row)));
+                    menu.pointer = Some(at(CONTROL_X + x, y));
                     menu.held = held;
                     menu.now += 0.02;
                     menu.frame();
@@ -1540,10 +1663,10 @@ fn composed(menu: &Menu, pigments: &[Pigment; 3], world: [f32; 3]) -> Canvas {
     for (stroke, pigment) in Stroke::ALL.into_iter().zip(pigments) {
         let mut area = stroke.area();
         if stroke == Stroke::Row {
-            let Some(row) = menu.state().row_in_use() else {
+            let Some(y) = menu.state().row_in_use_y() else {
                 continue;
             };
-            area = area.translate(0.0, row_y(row));
+            area = area.translate(0.0, y);
         }
         lay(&pigment.paint(&skin), area);
     }

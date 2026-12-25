@@ -117,6 +117,12 @@ pub fn format_event(event: &RecordingEvent) -> String {
                 c.step_length_scale,
                 sit_mode_name(c.sit_mode)
             );
+            if c.seated {
+                out.push_str(" seated=1");
+            }
+            if c.floor_y != 0.0 {
+                out.push_str(&format!(" floor={}", c.floor_y));
+            }
             let mut props = c.proportions;
             for (name, field) in PROP_FIELDS {
                 if let Some(v) = *field(&mut props) {
@@ -175,6 +181,7 @@ fn parse_event(text: &str) -> Result<RecordingEvent, &'static str> {
                 _ => return Err("bad sit mode"),
             };
             let mut proportions = ProportionOverrides::default();
+            let (mut seated, mut floor_y) = (false, 0.0);
             for token in words.by_ref() {
                 let (name, val) = token.split_once('=').ok_or("too many event values")?;
                 let val: f32 = val
@@ -182,6 +189,17 @@ fn parse_event(text: &str) -> Result<RecordingEvent, &'static str> {
                     .ok()
                     .filter(|x: &f32| x.is_finite())
                     .ok_or("bad event value")?;
+                match name {
+                    "seated" => {
+                        seated = val != 0.0;
+                        continue;
+                    }
+                    "floor" => {
+                        floor_y = val;
+                        continue;
+                    }
+                    _ => {}
+                }
                 let (_, field) = PROP_FIELDS
                     .iter()
                     .find(|(key, _)| *key == name)
@@ -194,6 +212,8 @@ fn parse_event(text: &str) -> Result<RecordingEvent, &'static str> {
                 smoothing: v[2],
                 step_length_scale: v[3],
                 sit_mode,
+                seated,
+                floor_y,
                 proportions,
             };
             config.validate().map_err(|_| "config out of range")?;
@@ -369,6 +389,8 @@ mod tests {
             smoothing: 0.25,
             step_length_scale: 1.2,
             sit_mode: SitMode::ForceStanding,
+            seated: true,
+            floor_y: 0.8,
             proportions: ProportionOverrides {
                 thigh: Some(0.47),
                 upper_arm: Some(0.32),

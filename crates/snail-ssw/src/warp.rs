@@ -65,12 +65,52 @@ pub fn anchor_mask(field: &MotionField) -> Vec<bool> {
     mask
 }
 
+/// A field with the vectors of the hands in place of their own, if there are any
+/// ([`crate::HandField::steer`]).
+struct Blocks<'a> {
+    field: &'a MotionField,
+    anchors: Vec<bool>,
+    hands: Option<&'a [[f32; 2]]>,
+}
+
+impl<'a> Blocks<'a> {
+    fn new(field: &'a MotionField, hands: Option<&'a [[f32; 2]]>) -> Self {
+        let mut blocks = Self {
+            field,
+            anchors: anchor_mask(field),
+            hands,
+        };
+        let s = field.shape();
+        let grid_w = usize::from(s.grid_w());
+        for i in 0..s.blocks() {
+            let (eye, at) = (i / s.blocks_per_eye(), i % s.blocks_per_eye());
+            if blocks.hand(eye, at % grid_w, at / grid_w).is_some() {
+                blocks.anchors[i] = false;
+            }
+        }
+        blocks
+    }
+
+    /// Vector of a block that follows a hand.
+    fn hand(&self, eye: usize, bx: usize, by: usize) -> Option<[f32; 2]> {
+        let v = self.hands?[self.field.shape().index(eye, bx, by)];
+        (v != self.field.effective_px(eye, bx, by)).then_some(v)
+    }
+
+    /// Vector of a block in encoded pixels, if it is trusted.
+    fn vector(&self, eye: usize, bx: usize, by: usize) -> Option<[f32; 2]> {
+        let trusted = self.field.confidence()[self.field.shape().index(eye, bx, by)] > 0;
+        self.hand(eye, bx, by)
+            .or_else(|| trusted.then(|| self.field.effective_px(eye, bx, by)))
+    }
+}
+
 /// Motion of corner `(cx, cy)` as seen by the blocks that are not anchors, in
 /// encoded pixels: the mean of the adjacent confident non-anchor blocks,
 /// scaled by how much it moves **toward** the adjacent anchors. Moving away
 /// from them it is zero (the corner stays attached), across them half.
-fn corner_motion(field: &MotionField, mask: &[bool], eye: usize, cx: usize, cy: usize) -> [f32; 2] {
-    let s = field.shape();
+fn corner_motion(blocks: &Blocks<'_>, eye: usize, cx: usize, cy: usize) -> [f32; 2] {
+    let s = blocks.field.shape();
     let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
     let mut sum = [0f32; 2];
     let mut n = 0f32;
@@ -79,12 +119,12 @@ fn corner_motion(field: &MotionField, mask: &[bool], eye: usize, cx: usize, cy: 
     let mut anchors = false;
     for by in cy.saturating_sub(1)..(cy + 1).min(gh) {
         for bx in cx.saturating_sub(1)..(cx + 1).min(gw) {
-            if mask[s.index(eye, bx, by)] {
+            let i = s.index(eye, bx, by);
+            if blocks.anchors[i] {
                 anchors = true;
                 toward[0] += if bx == cx { 1.0 } else { -1.0 };
                 toward[1] += if by == cy { 1.0 } else { -1.0 };
-            } else if field.confidence()[s.index(eye, bx, by)] > 0 {
-                let v = field.effective_px(eye, bx, by);
+            } else if let Some(v) = blocks.vector(eye, bx, by) {
                 sum[0] += v[0];
                 sum[1] += v[1];
                 n += 1.0;
@@ -123,14 +163,30 @@ pub fn build_mesh(
     pixels_per_encoded: f32,
     ratio: f32,
 ) -> Vec<MeshVertex> {
-    let s = field.shape();
+    let blocks = Blocks::new(field, None);
+    corners(
+        &blocks,
+        eye,
+        [frame_width, frame_height],
+        pixels_per_encoded,
+        ratio,
+    )
+}
+
+fn corners(
+    blocks: &Blocks<'_>,
+    eye: usize,
+    [frame_width, frame_height]: [usize; 2],
+    pixels_per_encoded: f32,
+    ratio: f32,
+) -> Vec<MeshVertex> {
+    let s = blocks.field.shape();
     let (gw, gh) = (usize::from(s.grid_w()), usize::from(s.grid_h()));
     let block = f32::from(s.block_px()) * pixels_per_encoded;
-    let mask = anchor_mask(field);
     let mut out = Vec::with_capacity((gw + 1) * (gh + 1));
     for cy in 0..=gh {
         for cx in 0..=gw {
-            let mv = corner_motion(field, &mask, eye, cx, cy);
+            let mv = corner_motion(blocks, eye, cx, cy);
             let src = [
                 (cx as f32 * block).min(frame_width as f32),
                 (cy as f32 * block).min(frame_height as f32),
@@ -177,7 +233,8 @@ impl EyeMesh {
     /// [`build_mesh`]. With `head`, the field is only what the head does not
     /// explain ([`crate::estimate_compensated`]): the parallax of the real
     /// pose goes underneath, whole and not scaled by `ratio`, and depth
-    /// decides what is in front.
+    /// decides what is in front. `hands` are the vectors of
+    /// [`crate::HandField::steer`], which take the place of the ones of the field.
     pub fn new(
         field: &MotionField,
         eye: usize,
@@ -185,10 +242,12 @@ impl EyeMesh {
         pixels_per_encoded: f32,
         ratio: f32,
         head: Option<&HeadMotion<'_>>,
+        hands: Option<&[[f32; 2]]>,
     ) -> Self {
         let shape = field.shape();
+        let blocks = Blocks::new(field, hands);
         let grid_w = usize::from(shape.grid_w());
-        let mut moving = build_mesh(field, eye, width, height, pixels_per_encoded, ratio);
+        let mut moving = corners(&blocks, eye, [width, height], pixels_per_encoded, ratio);
         let mut still: Vec<_> = moving
             .iter()
             .map(|v| MeshVertex {
@@ -218,7 +277,7 @@ impl EyeMesh {
             grid_w,
             moving,
             still,
-            anchors: anchor_mask(field)[first..first + shape.blocks_per_eye()].to_vec(),
+            anchors: blocks.anchors[first..first + shape.blocks_per_eye()].to_vec(),
         }
     }
 
@@ -254,7 +313,7 @@ pub fn mesh_warp(
     ratio: f32,
 ) -> Plane {
     let size = [frame.width(), frame.height()];
-    let mesh = EyeMesh::new(field, eye, size, pixels_per_encoded, ratio, None);
+    let mesh = EyeMesh::new(field, eye, size, pixels_per_encoded, ratio, None, None);
     draw_mesh(frame, &mesh)
 }
 
@@ -376,7 +435,8 @@ mod tests {
             },
             translation: [0.02, 0.0, 0.0],
         };
-        let mesh = |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head));
+        let mesh =
+            |field: &MotionField| EyeMesh::new(field, 0, [128, 96], 1.0, 0.5, Some(&head), None);
         let field = uniform(fine, [0, 0]);
         let (own, coarse) = (mesh(&field), mesh(&field.coarsen().unwrap()));
         for (bx, by) in (0..12).map(|i| (i % 4, i / 4)) {

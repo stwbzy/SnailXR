@@ -10,18 +10,18 @@ See the [root README](../../README.md) for quick-start instructions, [`WIRE_FORM
 cargo run --release -p snail-server -- serve
 ```
 
-For **Estimated** body tracking, set `SNAILXR_GAIT` before launching the
-server. For example, run `SNAILXR_GAIT=hybrid snail-server serve`. The server
+For **Estimated** body tracking, `SNAILXR_GAIT` selects how the feet walk.
+For example, run `SNAILXR_GAIT=original snail-server serve`. The server
 logs the selected gait when Estimated starts. Restart the server to change it.
 
 | Value | Effect |
 | --- | --- |
-| `original` (default) | Use the original estimator. Unsetting the variable also restores this mode. |
+| `original` | Use the original estimator, with flat feet. |
 | `dynamic` | Estimate step timing from head motion, arm swing and calibrated leg length. |
 | `dynamic-in-place` | Also lift the feet when stepping rhythmically in place. |
-| `hybrid` | Predict each ankle and its next ground contact with a small recurrent model. Combine predictions with measured cadence, tracked hands, available headset velocity and planted-foot constraints. |
+| `hybrid` (default) | Predict each ankle and its next ground contact with a small recurrent model. Combine predictions with measured cadence, tracked hands, available headset velocity and planted-foot constraints. Walks across the gaze use the `dynamic` rules. |
 
-The three optional modes are experimental. The current `.rec` format stores
+In every mode but `original` the feet roll over heel and toes. The current `.rec` format stores
 poses without velocity or tracking quality, so a hybrid replay can differ from
 the live session.
 

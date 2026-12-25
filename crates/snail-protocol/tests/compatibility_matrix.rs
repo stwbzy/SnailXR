@@ -1,11 +1,11 @@
 //! Automated backwards-compatibility matrix for `snail-protocol`.
 //!
 //! Verifies across the entire negotiated window (`v0.5..=PROTOCOL_MINOR`):
-//! 1. Every `MessageType` discriminant (`1..=53`) is rejected before its
+//! 1. Every `MessageType` discriminant (`1..=54`) is rejected before its
 //!    `introduced_minor`, gated by its `required_capability`, and round-trips
 //!    cleanly on the wire at every minor `>= introduced_minor`.
-//! 2. Every known `CapabilityFlags` bit (`1<<0..1<<29`) gates cleanly at its
-//!    exact minor boundary, while unknown bits (`1<<30..1<<63`) are never
+//! 2. Every known `CapabilityFlags` bit (`1<<0..1<<32`) gates cleanly at its
+//!    exact minor boundary, while unknown bits (`1<<33..1<<63`) are never
 //!    accepted.
 //! 3. Every `(client_minor, server_minor)` pair in `0.5..=PROTOCOL_MINOR`
 //!    completes a wire-encoded `ClientHello` / `ServerHello` handshake with
@@ -47,9 +47,9 @@ use snail_protocol::{
     MAX_NACK_SHARDS, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES,
     MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR,
     OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
-    TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED,
-    WORKSPACE_FLAG_VISIBLE,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR,
+    STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
+    WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
 };
 
 const fn v(minor: u16) -> ProtocolVersion {
@@ -57,7 +57,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 31] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 33] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -92,6 +92,8 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 31] = [
     (CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1, TEN_BIT_MINOR),
     (CapabilityFlags::WORKSPACES_V1, WORKSPACES_MINOR),
     (CapabilityFlags::GAMEPAD_V1, GAMEPAD_MINOR),
+    (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
+    (CapabilityFlags::SSW_HANDS_V1, SSW_HANDS_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {
@@ -1141,7 +1143,7 @@ fn all_capability_flags_gate_cleanly_across_v05_to_current() {
         }
     }
 
-    // All 30 contiguous bits 0..30 must be covered, and any unknown bit (>= 30) must be rejected.
+    // All 33 contiguous bits 0..33 must be covered, and any unknown bit (>= 33) must be rejected.
     assert_eq!(union_bits, (1_u64 << CAPABILITY_TABLE.len()) - 1);
     for bit in CAPABILITY_TABLE.len()..64 {
         let unknown = CapabilityFlags::from_bits(1_u64 << bit);

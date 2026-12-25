@@ -191,7 +191,11 @@ impl GpuDepth {
                     .array_layers(2 * EYES)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED)
+                    .usage(
+                        vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
@@ -341,6 +345,33 @@ impl GpuDepth {
             }
         }
         Ok(())
+    }
+
+    /// Size of an eye of [`Self::halves`].
+    pub(crate) fn halves_size(&self) -> [u32; 2] {
+        self.size.small()
+    }
+
+    /// The halved image that every estimate leaves in `GENERAL` layout, and how to
+    /// copy the current frame out of it: both eyes in packed rows.
+    pub(crate) fn halves(&self) -> (vk::Image, [vk::BufferImageCopy; 2]) {
+        let [width, height] = self.size.small();
+        let eye = |eye: u32| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(u64::from(eye) * u64::from(width * height).next_multiple_of(4))
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_array_layer(2 * eye)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+        };
+        (self.small.image, [eye(0), eye(1)])
     }
 
     /// Inverse depth at the block corners, both eyes, read by the pre-warp.

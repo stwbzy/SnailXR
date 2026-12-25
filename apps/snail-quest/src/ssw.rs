@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
-    decode_payload, Encoding, FieldInfo, FieldShape, MotionField, SswCounters, MAX_MOTION_CHUNKS,
-    MOTION_CHUNK_BYTES,
+    decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldInfo, FieldShape,
+    HandField, MotionField, SswCounters, WireDepth, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -34,6 +34,10 @@ const LEAD_SAMPLES: usize = 96;
 pub(crate) struct CompletedField {
     pub(crate) info: FieldInfo,
     pub(crate) field: Arc<MotionField>,
+    /// How far every block is, in the fields that carry it (`HAS_DEPTH`).
+    pub(crate) depth: Option<Arc<WireDepth>>,
+    /// Which blocks are the hands and how they go on (`HAS_HANDS`).
+    pub(crate) hands: Option<Arc<HandField>>,
 }
 
 /// What one chunk did to the assembler.
@@ -210,7 +214,15 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         MotionFieldEncoding::Raw => Encoding::Raw,
         MotionFieldEncoding::DeltaZeroRun => Encoding::DeltaZeroRun,
     };
-    let field = decode_payload(shape, encoding, payload).ok()?;
+    let (field, depth, hands) = if header.flags.contains(MotionFieldFlags::HAS_HANDS) {
+        let (field, depth, hands) = decode_with_hands(shape, encoding, payload).ok()?;
+        (field, Some(Arc::new(depth)), Some(Arc::new(hands)))
+    } else if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
+        let (field, depth) = decode_with_depth(shape, encoding, payload).ok()?;
+        (field, Some(Arc::new(depth)), None)
+    } else {
+        (decode_payload(shape, encoding, payload).ok()?, None, None)
+    };
     Some(CompletedField {
         info: FieldInfo {
             frame_id: header.frame_id,
@@ -218,8 +230,11 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
             config_revision: header.config_revision,
             scene_cut: header.flags.contains(MotionFieldFlags::SCENE_CUT),
             source_interval_ns: header.source_interval_ns,
+            has_depth: depth.is_some(),
         },
         field: Arc::new(field),
+        depth,
+        hands,
     })
 }
 
@@ -282,6 +297,7 @@ pub(crate) struct SswReceiveSummary {
     pub(crate) chunks_rejected: u32,
     /// Synthesized refreshes past one source interval.
     pub(crate) synth_extended: u32,
+    pub(crate) synth_head_only: u32,
     pub(crate) lead_us_p50: Option<i32>,
 }
 
@@ -291,7 +307,9 @@ impl SswLink {
     pub(crate) fn begin_session(&self, negotiated: bool) {
         *lock(&self.inner.assembler) = FieldAssembler::default();
         *lock(&self.inner.shared) = Shared::default();
-        self.inner.current_config_revision.store(0, Ordering::Release);
+        self.inner
+            .current_config_revision
+            .store(0, Ordering::Release);
         let default_mode = if negotiated {
             snail_ssw::SswMode::Auto as u8
         } else {
@@ -319,7 +337,9 @@ impl SswLink {
         self.inner
             .mode
             .store(snail_ssw::SswMode::Off as u8, Ordering::Release);
-        self.inner.current_config_revision.store(0, Ordering::Release);
+        self.inner
+            .current_config_revision
+            .store(0, Ordering::Release);
         lock(&self.inner.assembler).reset();
         lock(&self.inner.shared).ready.clear();
     }
@@ -488,6 +508,7 @@ impl SswLink {
             late_field: shared.counters.late_field,
             chunks_rejected: shared.counters.chunks_rejected,
             synth_extended: shared.counters.synth_extended,
+            synth_head_only: shared.counters.synth_head_only,
             lead_us_p50: median_i32(&shared.lead_us),
         }
     }
@@ -501,6 +522,8 @@ pub(crate) struct ShownFrame {
     pub(crate) reference_space_generation: u32,
     pub(crate) keyframe: bool,
     pub(crate) config_changed: bool,
+    /// Time of the poses it was drawn with, headset clock.
+    pub(crate) render_pose_ns: u64,
 }
 
 impl ShownFrame {
@@ -513,6 +536,7 @@ impl ShownFrame {
             reference_space_generation: metadata.reference_space_generation,
             keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
             config_changed: metadata.flags.contains(FrameFlags::CONFIG_CHANGED),
+            render_pose_ns: metadata.render_pose_time.as_nanos(),
         }
     }
 }
@@ -522,6 +546,10 @@ impl ShownFrame {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct WarpPlan {
     pub(crate) field: Arc<MotionField>,
+    pub(crate) depth: Option<Arc<WireDepth>>,
+    /// The hands, and how long before this refresh their controllers were where the
+    /// frame shows them and where they are to be drawn now.
+    pub(crate) hands: Option<(Arc<HandField>, [i64; 2])>,
     pub(crate) ratio: f32,
 }
 
@@ -617,14 +645,38 @@ impl SswPresenter {
         if mode != snail_ssw::SswMode::Off {
             link.record_decision(decision);
         }
-        match (decision, completed) {
-            (snail_ssw::Decision::Synthesize { ratio }, Some(completed)) => Some(WarpPlan {
+        let ratio = match decision {
+            snail_ssw::Decision::Synthesize { ratio } => Some(ratio),
+            snail_ssw::Decision::FollowHead(_) => Some(0.0),
+            _ => None,
+        };
+        match (ratio, completed) {
+            (Some(ratio), Some(completed)) => Some(WarpPlan {
                 field: completed.field,
+                depth: completed.depth,
+                hands: completed.hands.map(|hands| {
+                    let interval = f64::from(completed.info.source_interval_ns);
+                    let moved = (interval * f64::from(ratio)) as i64;
+                    let ago = grips_ago(shown.render_pose_ns, display_ns, moved, hands.lag_ms());
+                    (hands, ago)
+                }),
                 ratio,
             }),
             _ => None,
         }
     }
+}
+
+/// How long before the refresh at `display_ns` a controller was where the hand of a
+/// frame is, and where that hand has to go: as much later as the field is stretched
+/// (`moved_ns`), so that in a stall it slows down with everything else.
+///
+/// The hand is as old as the frame: it goes on from there, over poses that were
+/// already measured, to where the next real frame will show it.
+fn grips_ago(render_pose_ns: u64, display_ns: u64, moved_ns: i64, lag_ms: f32) -> [i64; 2] {
+    let lag = (f64::from(lag_ms) * 1e6) as i64;
+    let age = display_ns.wrapping_sub(render_pose_ns) as i64 + lag;
+    [age, age - moved_ns]
 }
 
 fn micros(duration: std::time::Duration) -> i32 {
@@ -747,6 +799,102 @@ mod tests {
         assert_eq!(got.field.confidence(), source.confidence());
         assert_eq!(parts.len(), usize::from(count));
         assert_eq!(link.summary().fields_completed, 1);
+    }
+
+    #[test]
+    fn a_field_with_depth_arrives_with_it() {
+        let source = field(5);
+        let shape = source.shape();
+        let wall = snail_ssw::DepthField::from_parts(shape, vec![0.5; shape.blocks()]).unwrap();
+        let depth = WireDepth::new(&wall, shape);
+        let payload = snail_ssw::encode_with_depth(&source, &depth, Encoding::DeltaZeroRun);
+        let parts: Vec<_> = payload.chunks(MOTION_CHUNK_BYTES).collect();
+        let link = SswLink::default();
+        link.begin_session(true);
+        let head = MotionFieldFlags::HEAD_COMPENSATED;
+        let send = |frame: u64, flags| {
+            parts.iter().enumerate().all(|(i, part)| {
+                let (count, total) = (parts.len() as u8, payload.len() as u16);
+                let chunk = MotionFieldChunk {
+                    flags,
+                    encoding: MotionFieldEncoding::DeltaZeroRun,
+                    ..chunk(frame, frame - 1, i as u8, count, total, part)
+                };
+                link.push_chunk(&chunk, Instant::now())
+            })
+        };
+        assert!(send(5, head.union(MotionFieldFlags::HAS_DEPTH)));
+        let got = link.field_for(5).expect("complete");
+        assert_eq!(got.field.vectors(), source.vectors());
+        assert_eq!(got.depth.as_deref(), Some(&depth));
+        // The same bytes without the flag are not a field.
+        assert!(!send(6, head));
+        assert!(link.field_for(6).is_none());
+    }
+
+    #[test]
+    fn hands_arrive_and_start_from_the_pose_they_were_drawn_with() {
+        let source = field(5);
+        let shape = source.shape();
+        let wall = snail_ssw::DepthField::from_parts(shape, vec![0.5; shape.blocks()]).unwrap();
+        let depth = WireDepth::new(&wall, shape);
+        // A left hand 14 ms late that has the first block, and no right one.
+        let mut payload = snail_ssw::encode_with_depth(&source, &depth, Encoding::Raw);
+        payload.push(14);
+        payload.extend(
+            [2.0_f32, 0.0, 0.0, 0.05]
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        payload.extend([0; 4 * 26]);
+        let mask = shape.blocks().div_ceil(8);
+        payload.push(1);
+        payload.resize(payload.len() + 2 * mask - 1, 0);
+
+        let link = SswLink::default();
+        link.begin_session(true);
+        let flags = MotionFieldFlags::HEAD_COMPENSATED
+            .union(MotionFieldFlags::HAS_DEPTH)
+            .union(MotionFieldFlags::HAS_HANDS);
+        let parts: Vec<_> = payload.chunks(MOTION_CHUNK_BYTES).collect();
+        let mut presenter = SswPresenter::default();
+        let t0 = Instant::now();
+        presenter.on_refresh(&link, 4, Some(shown(4)), 1, 1_000_000_000, t0);
+        for (i, part) in parts.iter().enumerate() {
+            let (count, total) = (parts.len() as u8, payload.len() as u16);
+            let chunk = MotionFieldChunk {
+                flags,
+                encoding: MotionFieldEncoding::Raw,
+                ..chunk(5, 4, i as u8, count, total, part)
+            };
+            assert!(link.push_chunk(&chunk, t0));
+        }
+        let got = link.field_for(5).expect("complete");
+        assert_eq!(got.depth.as_deref(), Some(&depth));
+        assert_eq!(got.hands.as_ref().expect("hands").owner()[0], 1);
+
+        // Drawn for 900 ms, first seen at 1022 ms.
+        let first = 1_000_000_000 + 2 * REFRESH_NS;
+        assert!(presenter
+            .on_refresh(&link, 5, Some(shown(5)), 1, first, t0)
+            .is_none());
+        let mut at = |refresh: u64| {
+            let display = first + refresh * REFRESH_NS;
+            let warp = presenter.on_refresh(&link, 5, Some(shown(5)), 1, display, t0);
+            let (_, ago) = warp.expect("synthesized").hands.expect("hands");
+            ago.map(|ago| display as i64 - ago)
+        };
+        let [from, to] = at(1);
+        assert_eq!(from, 900_000_000 - 14_000_000);
+        assert!(
+            (to - from - REFRESH_NS as i64).abs() < 1_000,
+            "{}",
+            to - from
+        );
+        // In a stall they stop with the rest, short of two intervals.
+        let [from, to] = at(20);
+        assert_eq!(from, 900_000_000 - 14_000_000);
+        assert!(to - from < 4 * REFRESH_NS as i64);
     }
 
     #[test]
@@ -873,6 +1021,7 @@ mod tests {
             reference_space_generation: 1,
             keyframe: false,
             config_changed: false,
+            render_pose_ns: 900_000_000,
         }
     }
 
@@ -1017,7 +1166,10 @@ mod tests {
         link.begin_session(true);
         let (parts, total, count) = chunks(&field(10));
         for fid in 10_u64..14 {
-            assert!(link.push_chunk(&chunk(fid, fid - 1, 0, count, total, &parts[0]), Instant::now()));
+            assert!(link.push_chunk(
+                &chunk(fid, fid - 1, 0, count, total, &parts[0]),
+                Instant::now()
+            ));
         }
         // Older frame 9 arriving when inflight is full must not evict 10..13.
         assert!(link.push_chunk(&chunk(9, 8, 0, count, total, &parts[0]), Instant::now()));

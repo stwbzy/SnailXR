@@ -60,6 +60,12 @@ impl DecodedStereoProjection {
         self.headset_fov
     }
 
+    /// Head these pixels were rendered from and the distance between its eyes.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) const fn head_and_ipd(self) -> (Pose, f32) {
+        (self.head, self.ipd_meters)
+    }
+
     pub fn eye_pose(self, eye: usize) -> Option<Pose> {
         let half = self.ipd_meters * 0.5;
         let x = match eye {

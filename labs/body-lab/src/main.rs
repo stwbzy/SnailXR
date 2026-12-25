@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use body_lab::analysis::{run_entries_mode, to_csv_slice};
+use body_lab::gait;
 use body_lab::render::filmstrip_with_floor;
 use body_lab::scenarios::{find, SCENARIOS};
 use snail_body::recording::{format_sample, parse_entries, RecordingEntry, RecordingEvent, HEADER};
@@ -14,6 +15,7 @@ uso:
   body-lab list
   body-lab run <escenario|all> [--out DIR] [--trackers 3|6|8] [--every SEG] [overrides]
   body-lab replay <grabación.rec> [--out DIR] [--trackers 3|6|8] [--every SEG] [--from SEG] [--to SEG] [overrides]
+  body-lab gait [--gait MODO] [--out DIR]
   body-lab export <escenario> <grabación.rec>
 
 Overrides para ajustar parámetros sobre grabaciones reales:
@@ -218,6 +220,17 @@ fn main_inner(args: &[String]) -> Result<(), String> {
         Some("list") => {
             for s in SCENARIOS {
                 println!("{:<14} {:>5.1} s  {}", s.name, s.duration_s, s.description);
+            }
+            Ok(())
+        }
+        Some("gait") => {
+            let o = parse_options(&args[1..])?;
+            print!("{}{}", gait::table(o.gait), gait::sit_table(o.gait));
+            if o.out.is_some() {
+                for w in gait::walks() {
+                    let name = format!("{} {:.1}", w.name, w.speed).replace(' ', "_");
+                    process(&name, w.inputs(10.0), &o)?;
+                }
             }
             Ok(())
         }

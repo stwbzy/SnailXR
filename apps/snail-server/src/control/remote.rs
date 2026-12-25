@@ -372,11 +372,13 @@ pub fn is_desktop_layer_setting(id: wire::SettingId) -> bool {
     .contains(&id)
 }
 
-/// Settings 24–28 (estimated body trackers): listed only to sessions that
+/// Settings 24–28 and 48–50 (estimated body trackers): listed only to sessions that
 /// negotiated `BODY_V1` (protocol v0.16, FBT plan stage 5). Until then no
 /// session lists them; they are set from `server.conf`, flags and stdin.
 pub fn is_body_setting(id: wire::SettingId) -> bool {
     (24..=28).contains(&id.get())
+        || (wire::SettingId::BODY_PROFILE.get()..=wire::SettingId::BODY_FLOOR_SEATED.get())
+            .contains(&id.get())
 }
 
 /// Settings 38–39 (body source, tracking plan): listed only to sessions that
@@ -665,6 +667,15 @@ mod tests {
             (
                 SettingKey::BodyMetaLegLock,
                 wire::SettingId::BODY_META_LEG_LOCK,
+            ),
+            (SettingKey::BodyProfile, wire::SettingId::BODY_PROFILE),
+            (
+                SettingKey::BodyFloorStanding,
+                wire::SettingId::BODY_FLOOR_STANDING,
+            ),
+            (
+                SettingKey::BodyFloorSeated,
+                wire::SettingId::BODY_FLOOR_SEATED,
             ),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());

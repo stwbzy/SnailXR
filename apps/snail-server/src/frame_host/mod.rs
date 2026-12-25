@@ -9,6 +9,7 @@ use policy::parse_ten_bit_env;
 use policy::{pixel_format_for_depth, session_video_codec, vaapi_codec_for, video_codec_for};
 pub use policy::{resolve_codec_for_caps, ten_bit_requested_from_env};
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -23,8 +24,9 @@ use snail_core::{
     TimestampNs, TrackingSnapshot,
 };
 use snail_gpu::{
-    CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, ImportedDmaBufImage,
-    OverlayRenderQuad, PixelFormat, ResampleQuality, SamplingStats, ZeroCopyVideoSession,
+    CompositorRenderParams, EncodedAccessUnit, GpuDevice, GpuMotionEstimator, HeadPose,
+    ImportedDmaBufImage, OverlayRenderQuad, PixelFormat, ResampleQuality, SamplingStats,
+    ZeroCopyVideoSession,
 };
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn, JitterMode,
@@ -44,7 +46,7 @@ use snail_runtime::{
     RuntimeTracking,
 };
 use snail_sleep::FpsCap;
-use snail_ssw::{EstimatorConfig, EyeIntrinsics, Quat, Scan};
+use snail_ssw::{DepthConfig, EstimatorConfig, EyeIntrinsics, Quat, Scan};
 use snail_telemetry::{DrsTelemetry, DrsTelemetrySnapshot, E2eLatencyHooks, E2eLatencySnapshot};
 use snail_timing::{
     AutoDrsConfig, AutoDrsController, DrsAction, DrsBudgetSample, RenderScaleMille, SamplingFilter,
@@ -58,11 +60,13 @@ use crate::desktop::{
 use crate::desktop_layer::{layer_stream_size, AsyncLayerOpener, LayerEncoder, LayerOpenSpec};
 use crate::hsaa_record::{HsaaRecordFrame, HsaaRecordRequest, HsaaRecorder};
 use crate::live_video::{
-    admit_with_expected_codec, live_pcvr_policy, pre_encode_admit, AdmissionError,
+    admit_with_expected_codec, game_frame_policy, live_pcvr_policy, pre_encode_admit,
+    AdmissionError, AdmissionPolicy,
 };
 use crate::socket_guard::validate_private_socket_parent;
+use crate::ssw_hands::{HandInput, HandWorker};
 use crate::ssw_record::{SswRecordFrame, SswRecordOptics, SswRecordRequest, SswRecorder};
-use crate::ssw_send::{LiveMotionField, SswChain, SswFrame, SswSendStats};
+use crate::ssw_send::{FieldJob, LiveMotionField, SeenDepth, SswChain, SswFrame, SswSendStats};
 use crate::{LiveEncodedFrame, LiveVideoMailbox};
 
 const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
@@ -1190,6 +1194,8 @@ pub struct FrameHostReport {
     pub dropped_admission_invalid: u64,
     pub dropped_admission_source_changed: u64,
     pub dropped_admission_late: u64,
+    /// Game frames published after the display time they were rendered for.
+    pub published_late: u64,
     pub reconfigurations: u64,
     pub encode_errors: u64,
     /// Bounded capture/IPC→encode & Quest latency distribution recorded by this worker.
@@ -2475,6 +2481,8 @@ fn run_frame_host_worker(
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
     let mut pose_hist_idx = 0_usize;
     let mut controllers_latest = [TouchPlusControllerState::DISCONNECTED; 2];
+    // By pose sequence, for the recorder: what the game drew the hands with.
+    let mut controller_history: VecDeque<(u32, [TouchPlusControllerState; 2])> = VecDeque::new();
     let mut next_frame_num = 1_u64;
     let mut dropped_late_frames = 0_u64;
     let mut last_confirmed_rev: Option<u32> = None;
@@ -2547,6 +2555,15 @@ fn run_frame_host_worker(
         // 1. Sample latest pose into bounded ring cache for render_pose provenance lookup.
         if let Ok((SlotSnapshot::Sample(pose), ctrls)) = pose_slot.try_snapshot() {
             controllers_latest = ctrls;
+            match controller_history.back_mut() {
+                Some((sequence, both)) if *sequence == pose.sequence => *both = ctrls,
+                _ => {
+                    if controller_history.len() == POSE_HISTORY_LEN {
+                        controller_history.pop_front();
+                    }
+                    controller_history.push_back((pose.sequence, ctrls));
+                }
+            }
             let space_changed =
                 last_pose_gen.is_some_and(|prev| prev != pose.reference_space_generation);
             let session_changed = last_pose_session.is_some_and(|prev| prev != pose.session_id);
@@ -2560,6 +2577,11 @@ fn run_frame_host_worker(
                     desktop_dirty |= last_desktop.is_some();
                 }
             }
+            if space_changed || session_changed {
+                ssw.path.clear();
+            }
+            ssw.path
+                .push(pose.pose_time_headset.as_nanos(), grips_of(&ctrls));
             last_pose_gen = Some(pose.reference_space_generation);
             last_pose_session = Some(pose.session_id);
             let same_seq = pose_history
@@ -3661,6 +3683,7 @@ fn run_frame_host_worker(
                 &mailbox,
                 source_time,
                 config.min_send_lead_ms,
+                game_frame_policy(mailbox.late_frames()),
                 &report,
             ) {
                 if last_confirmed_rev != Some(prepared.confirmed_rev) {
@@ -3691,7 +3714,9 @@ fn run_frame_host_worker(
                 if !mailbox.ssw_active() {
                     ssw.chain.clear();
                 }
-                let ssw_frame = mailbox.ssw_active().then(|| ssw_frame_of(&prepared, fid));
+                let ssw_frame = mailbox
+                    .ssw_active()
+                    .then(|| ssw_frame_of(&prepared, fid, mailbox.ssw_depth_active()));
                 let mut ssw_submitted = None;
                 let foveation = controller.active_config().foveation;
                 session.set_foveation(foveation);
@@ -3729,6 +3754,7 @@ fn run_frame_host_worker(
                                 live_optics_entry,
                                 hsaa_seed,
                                 foveation,
+                                mailbox.ssw_hands_active(),
                             );
                         }
                     },
@@ -3850,14 +3876,14 @@ fn run_frame_host_worker(
                         let _ = send_feedback_with_retry(active_conn, fb);
                         if let Some(estimating) = ssw_submitted {
                             let field = if estimating {
-                                let keyframe = independent;
                                 ssw.collect(
-                                    keyframe,
+                                    independent,
                                     snail_ssw::field_budget_kbps(
                                         mailbox.ssw_budget_kbps(),
                                         session.bitrate_bps(),
                                     ),
                                     prepared.spatial_revision,
+                                    published.then_some(&mailbox),
                                 )
                             } else {
                                 ssw.wait_priming();
@@ -3881,7 +3907,12 @@ fn run_frame_host_worker(
                         // After the frame is on its way: the readback
                         // only delays the next one.
                         if let Some(recorder) = ssw_recorder.as_mut() {
-                            record_ssw_frame(recorder, &mut session, &prepared, fid);
+                            let sequence = prepared.pose.sequence;
+                            let controllers = controller_history
+                                .iter()
+                                .find(|(s, _)| *s == sequence)
+                                .map(|(_, both)| *both);
+                            record_ssw_frame(recorder, &mut session, &prepared, controllers, fid);
                         }
                     }
                     Err(error) => {
@@ -3974,6 +4005,8 @@ fn run_frame_host_worker(
                         &mailbox,
                         source_time,
                         config.min_send_lead_ms,
+                        // The same eyes again are worth nothing late.
+                        live_pcvr_policy().into(),
                         &report,
                     ) {
                         if last_confirmed_rev != Some(prepared.confirmed_rev) {
@@ -4072,12 +4105,25 @@ struct HostSsw {
     /// Stream extent at which the estimator failed; it is not retried for
     /// that size (a resize tries again).
     failed_at: Option<(u32, u32)>,
+    /// The eyes as encoded.
+    eyes: Option<[EyeIntrinsics; 2]>,
+    /// Distance between them, when `estimator` finds depth.
+    depth_ipd_m: Option<f32>,
+    /// Depth failed for this estimator; motion goes on without it.
+    depth_failed: bool,
+    foveation: Option<FoveationParams>,
+    /// Where the controllers were, for the hands of the fields.
+    path: snail_ssw::ControllerPath,
+    /// Started with the first field that has hands to look for.
+    hands: Option<HandWorker>,
+    hands_failed: bool,
 }
 
 impl HostSsw {
     /// Submits frame N between composition and encoding. Returns `None` if
     /// skipped/failed, `Some(false)` when priming, `Some(true)` when an
     /// estimate is coming.
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
         gpu: &GpuDevice,
@@ -4086,6 +4132,7 @@ impl HostSsw {
         live_optics: Option<(u64, snail_core::HeadsetOptics)>,
         hsaa_seed: Option<snail_gpu::HsaaMotionSeed>,
         foveation: Option<FoveationParams>,
+        hands: bool,
     ) -> Option<bool> {
         let extent = (luma.width, luma.height);
         let optics_rev = live_optics.map_or(0, |(rev, _)| rev);
@@ -4114,7 +4161,11 @@ impl HostSsw {
                 ..EstimatorConfig::default()
             }
             .fitting(2, eye_w, eye_h);
-            match GpuMotionEstimator::new(gpu, &[eye(left_fov_tan), eye(right_fov_tan)], config) {
+            let eyes = [eye(left_fov_tan), eye(right_fov_tan)];
+            self.eyes = Some(eyes);
+            self.depth_ipd_m = None;
+            self.depth_failed = false;
+            match GpuMotionEstimator::new(gpu, &eyes, config) {
                 Ok(estimator) => {
                     self.estimator = Some(estimator);
                     self.extent = extent;
@@ -4129,7 +4180,23 @@ impl HostSsw {
         }
         let reset = self.chain.begin(frame);
         let estimator = self.estimator.as_mut()?;
+        // Depth needs the real distance between the eyes.
+        let missing = frame.position.is_some() && self.depth_ipd_m.is_none() && !self.depth_failed;
+        if let (true, Some((_, optics))) = (missing, live_optics) {
+            match estimator.enable_depth(DepthConfig::default(), optics.ipd_meters) {
+                Ok(()) => self.depth_ipd_m = Some(optics.ipd_meters),
+                Err(error) => {
+                    self.depth_failed = true;
+                    eprintln!("SSW: motion without depth: {error}");
+                }
+            }
+        }
+        self.foveation = foveation;
         estimator.set_foveation(foveation);
+        if let Err(error) = estimator.keep_halves(hands && !self.hands_failed) {
+            self.hands_failed = true;
+            eprintln!("SSW: fields without hands: {error}");
+        }
         // `seed_hsaa` in `ssw_motion.comp` maps linear HSAA vectors into
         // encoded (foveated) space via `unwarp_axis` / `warp_axis`.
         if reset {
@@ -4138,7 +4205,10 @@ impl HostSsw {
         }
         match estimator.submit_sbs_luma_seeded(
             luma,
-            frame.orientation,
+            HeadPose {
+                orientation: frame.orientation,
+                position: frame.position,
+            },
             self.chain.temporal(),
             hsaa_seed,
         ) {
@@ -4168,20 +4238,48 @@ impl HostSsw {
     }
 
     /// Collects the estimate of the frame submitted last and builds its field.
+    /// With hands to look for, their thread finishes the field and gives it to
+    /// `mailbox` (`None`: the headset will not have the frame).
     fn collect(
         &mut self,
         keyframe: bool,
         budget_kbps: u32,
         spatial_revision: u64,
+        mailbox: Option<&LiveVideoMailbox>,
     ) -> Option<LiveMotionField> {
+        self.count_hands();
         let estimator = self.estimator.as_mut()?;
         match estimator.collect() {
             Ok(Some((estimate, timing))) => {
-                self.stats.record_timing(timing.gpu_ns, timing.wall_ns);
-                let result =
+                self.stats
+                    .record_timing(timing.gpu_ns, timing.depth_ns, timing.wall_ns);
+                let depth = estimator.take_depth();
+                let halves = estimator.take_halves();
+                let depth = match (depth, self.eyes, self.depth_ipd_m) {
+                    (Some(depth), Some(eyes), Some(ipd_m)) => Some(SeenDepth {
+                        depth,
+                        eyes,
+                        ipd_m,
+                        foveation: self.foveation,
+                    }),
+                    _ => None,
+                };
+                let scene_cut = estimate.scene_cut;
+                let job =
                     self.chain
-                        .complete(&estimate, keyframe, budget_kbps, spatial_revision);
-                self.stats.record(&result, estimate.scene_cut);
+                        .prepare(estimate, depth, keyframe, budget_kbps, spatial_revision);
+                let result = match (job, halves, mailbox) {
+                    (Err(skip), ..) => Err(skip),
+                    (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
+                        match self.find_hands(job, halves, mailbox) {
+                            Ok(()) => return None,
+                            Err(job) => job.build(|_, _| None),
+                        }
+                    }
+                    (Ok(job), ..) => job.build(|_, _| None),
+                };
+                let facts = result.as_ref().map(LiveMotionField::facts);
+                self.stats.record(&facts.map_err(|skip| *skip), scene_cut);
                 result.ok()
             }
             Ok(None) => None,
@@ -4189,6 +4287,43 @@ impl HostSsw {
                 self.fail(self.extent, &error.to_string());
                 None
             }
+        }
+    }
+
+    /// Gives a field to the thread that finds the hands, or back if it cannot.
+    fn find_hands(
+        &mut self,
+        job: FieldJob,
+        halves: [snail_ssw::Plane; 2],
+        mailbox: &LiveVideoMailbox,
+    ) -> Result<(), Box<FieldJob>> {
+        if self.hands.is_none() && !self.hands_failed {
+            let mailbox = mailbox.clone();
+            match HandWorker::start(move |field| {
+                mailbox.try_publish_motion(field);
+            }) {
+                Ok(worker) => self.hands = Some(worker),
+                Err(error) => {
+                    self.hands_failed = true;
+                    eprintln!("SSW: fields without hands: {error}");
+                }
+            }
+        }
+        let Some(worker) = &self.hands else {
+            return Err(Box::new(job));
+        };
+        let path = self.path.clone();
+        let sent = worker.send(job, HandInput { halves, path });
+        self.stats.hands_busy += u64::from(sent.is_err());
+        sent
+    }
+
+    /// Counts the fields that the thread of the hands finished.
+    fn count_hands(&mut self) {
+        while let Some(report) = self.hands.as_ref().and_then(HandWorker::report) {
+            self.stats.record(&report.result, report.scene_cut);
+            self.stats.hands_ns_last = report.took_ns;
+            self.stats.hands_ns_max = self.stats.hands_ns_max.max(report.took_ns);
         }
     }
 
@@ -4204,8 +4339,16 @@ impl HostSsw {
     }
 }
 
+/// Grip poses of both controllers, of those that are tracked.
+fn grips_of(controllers: &[TouchPlusControllerState; 2]) -> [Option<snail_ssw::Rigid>; 2] {
+    controllers.map(|c| {
+        let usable = c.connected && c.sample.validity.position.is_valid();
+        usable.then_some((c.sample.pose.position, Quat(c.sample.pose.orientation)))
+    })
+}
+
 /// The estimator's view of a frame about to be encoded.
-fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId) -> SswFrame {
+fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId, depth: bool) -> SswFrame {
     SswFrame {
         frame_id,
         render_ns: prepared.pose.pose_time_headset.as_nanos(),
@@ -4213,6 +4356,7 @@ fn ssw_frame_of(prepared: &PreparedFrame, frame_id: FrameId) -> SswFrame {
         reference_space_generation: prepared.pose.reference_space_generation.get(),
         keyframe: false,
         orientation: Quat(prepared.pose.head.pose.orientation),
+        position: depth.then_some(prepared.pose.head.pose.position),
     }
 }
 
@@ -4281,6 +4425,7 @@ fn record_ssw_frame(
     recorder: &mut SswRecorder,
     session: &mut ZeroCopyVideoSession,
     prepared: &PreparedFrame,
+    controllers: Option<[TouchPlusControllerState; 2]>,
     frame_id: FrameId,
 ) {
     if !recorder.wants_frame(Instant::now()) {
@@ -4295,6 +4440,9 @@ fn record_ssw_frame(
             reference_space_generation: prepared.pose.reference_space_generation.get(),
             position: prepared.pose.head.pose.position,
             orientation: prepared.pose.head.pose.orientation,
+            hands: controllers.map_or([None; 2], |both| {
+                grips_of(&both).map(|grip| grip.map(|(position, Quat(turn))| (position, turn)))
+            }),
             width,
             height,
             luma,
@@ -4517,6 +4665,7 @@ fn encode_desktop_frame(
         mailbox,
         source_time,
         min_send_lead_ms,
+        live_pcvr_policy().into(),
         report,
     ) else {
         return false;
@@ -4618,6 +4767,7 @@ struct PreparedFrame {
     confirmed_rev: u32,
     pose: PoseUpdate,
     render_tracking: RuntimeTracking,
+    policy: AdmissionPolicy,
 }
 
 fn record_admission_drop(report: &Arc<Mutex<FrameHostReport>>, err: AdmissionError) {
@@ -4647,6 +4797,7 @@ fn prepare_encode_frame(
     mailbox: &LiveVideoMailbox,
     source_time: TimestampNs,
     min_send_lead_ms: u64,
+    policy: AdmissionPolicy,
     report: &Arc<Mutex<FrameHostReport>>,
 ) -> Option<PreparedFrame> {
     let active_cfg = controller.active_config();
@@ -4708,7 +4859,7 @@ fn prepare_encode_frame(
         source_time,
         source_time,
         min_send_lead_ms,
-        live_pcvr_policy(),
+        policy,
     ) {
         record_admission_drop(report, err);
         return None;
@@ -4719,6 +4870,7 @@ fn prepare_encode_frame(
         confirmed_rev,
         pose,
         render_tracking,
+        policy,
     })
 }
 
@@ -4802,17 +4954,26 @@ fn finish_publish_prepared(
         now_pc,
         min_send_lead_ms,
         Some(codec),
-        live_pcvr_policy(),
+        prepared.policy,
     ) {
         record_admission_drop(report, err);
         mailbox.request_idr();
         return false;
     }
 
+    let late = pre_encode_admit(
+        live_frame.render_tracking,
+        live_frame.metadata.source_time,
+        now_pc,
+        min_send_lead_ms,
+        live_pcvr_policy(),
+    )
+    .is_err();
     if mailbox.try_publish(live_frame) {
         *last_published_frame = Some(au.frame_id);
         if let Ok(mut guard) = report.lock() {
             guard.published_frames = guard.published_frames.saturating_add(1);
+            guard.published_late = guard.published_late.saturating_add(u64::from(late));
         }
         true
     } else {

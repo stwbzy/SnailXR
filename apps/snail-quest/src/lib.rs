@@ -475,6 +475,13 @@ pub fn android_main(app: AndroidApp) {
                                         )
                                         .map(|plan| snail_openxr_client::SswWarp {
                                             field: plan.field,
+                                            depth: plan.depth,
+                                            hands: plan.hands.map(|(field, grips_ago_ns)| {
+                                                snail_openxr_client::WarpHands {
+                                                    field,
+                                                    grips_ago_ns,
+                                                }
+                                            }),
                                             ratio: plan.ratio,
                                             gpu_us: ssw_gpu_us.clone(),
                                         }),

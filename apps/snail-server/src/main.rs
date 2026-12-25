@@ -1031,12 +1031,16 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         },
     );
     format!(
-        "SSW mode={} budget={}kbps active={} est={} fields={} (published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} unpublished={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}) me_wall={:.2}ms {headset}",
+        "SSW mode={} budget={}kbps active={} depth={} hands={} est={} fields={} (with_depth={} with_hands={} published={published} replaced={replaced}) coarse={} over_budget={} skip_interval={} skip_key={} cuts={} resets={} unpublished={} errors={} bytes last={} mean={mean_bytes} max={} me_gpu={:.2}ms (max {:.2}, depth {:.2}) me_wall={:.2}ms hands_ms={:.2} (max {:.2}, busy {}) {headset}",
         mailbox.ssw_mode().name(),
         mailbox.ssw_budget_kbps(),
         mailbox.ssw_active(),
+        mailbox.ssw_depth_active(),
+        mailbox.ssw_hands_active(),
         stats.estimates,
         stats.fields,
+        stats.with_depth,
+        stats.with_hands,
         stats.coarsened,
         stats.over_budget,
         stats.skipped_interval,
@@ -1049,7 +1053,11 @@ fn ssw_status_line(mailbox: &LiveVideoMailbox, stats: &SswSendStats) -> String {
         stats.max_payload_bytes,
         ms(stats.me_gpu_ns_last),
         ms(stats.me_gpu_ns_max),
+        ms(stats.depth_gpu_ns_last),
         ms(stats.me_wall_ns_last),
+        ms(stats.hands_ns_last),
+        ms(stats.hands_ns_max),
+        stats.hands_busy,
     )
 }
 
@@ -1434,10 +1442,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     // Meta's internal fallback, keep their own behavior.
     let gait = std::env::var("SNAILXR_GAIT")
         .ok()
-        .map_or(snail_body::GaitMode::Original, |value| {
+        .map_or(snail_body::GaitMode::Hybrid, |value| {
             value.trim().parse().unwrap_or_else(|error| {
-                eprintln!("warning: unknown SNAILXR_GAIT '{value}' ({error}), using original");
-                snail_body::GaitMode::Original
+                eprintln!("warning: unknown SNAILXR_GAIT '{value}' ({error}), using hybrid");
+                snail_body::GaitMode::Hybrid
             })
         });
     let body_control = Arc::new(BodyControl::new(settings.body_config()).with_gait_mode(gait));
@@ -2171,6 +2179,24 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         }
                     }
                 }
+                ControlCommand::SswDepth(on) => {
+                    mailbox.set_ssw_depth(on);
+                    let line = format!("SSW-DEPTH {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
+                ControlCommand::SswHands(on) => {
+                    mailbox.set_ssw_hands(on);
+                    let line = format!("SSW-HANDS {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
+                ControlCommand::LateFrames(on) => {
+                    mailbox.set_late_frames(on);
+                    let line = format!("LATE-FRAMES {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
                 ControlCommand::FineChroma(on) => match frame_host.set_fine_chroma(on) {
                     Ok(()) => {
                         let line = format!("CHROMA {}", if on { "fine" } else { "off" });
@@ -2283,6 +2309,34 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             let change = SettingChange {
                 key: SettingKey::BodySource,
                 value: SettingValue::Choice(next.index()),
+            };
+            for message in applier.apply(&[change], &mut stream).messages {
+                println!("{message}");
+            }
+        }
+        // A floor measured with a controller belongs to the settings.
+        if let Some(floor) = body_control.take_measured_floor() {
+            let mut stream = ZeroCopyStream {
+                frame_host: &frame_host,
+                abr: &mut abr,
+                mailbox: &mailbox,
+                desktop: desktop_link.as_deref(),
+                body: &body_control,
+                body_gate: &body_gate,
+                pose_slot: &pose_slot,
+                #[cfg(target_os = "linux")]
+                audio: audio_runtime.as_deref(),
+                streamers: streamers_link.as_ref(),
+                controller_safeguards: &controller_safeguards,
+                hand_tracking: &hand_tracking,
+            };
+            let change = SettingChange {
+                key: if floor.seated {
+                    SettingKey::BodyFloorSeated
+                } else {
+                    SettingKey::BodyFloorStanding
+                },
+                value: SettingValue::U32(snail_server::control::floor_to_wire(floor.mm)),
             };
             for message in applier.apply(&[change], &mut stream).messages {
                 println!("{message}");
@@ -2492,11 +2546,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     },
                 );
                 println!(
-                    "TELEM codec={} bps={:.1}M enc={} pub={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
+                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
                     codec_label(active.codec),
                     f64::from(active.bitrate_bps) / 1_000_000.0,
                     rep.encoded_frames,
                     rep.published_frames,
+                    rep.published_late,
                     rep.dropped_admission_late,
                     rep.stale_eye_pairs_dropped,
                     rep.pose_history_fallbacks,
@@ -2993,7 +3048,7 @@ fn run_settings(
 
 fn usage(executable: &str) -> String {
     format!(
-        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]\n  (--render-node defaults to auto-discovery matching the selected Vulkan GPU; falls back to /dev/dri/renderD128)\n  SNAILXR_GAIT=original|dynamic|dynamic-in-place|hybrid (Estimated FBT only, default original)"
+        "usage:\n  {executable} help\n  {executable} serve [--name NAME] [--bind IP] [--control-port N] [--realtime-port N] [--discovery-port N] [--no-discovery] [--render-node PATH] [--ipc-dir DIR] [--capture-socket PATH] [--no-desktop] [--allow-unpaired] [--events-fd N] [--events-socket PATH] [--config server.conf] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} ctl <command>   (a stdin command to a running serve, e.g. ctl clip save; ctl status --json for apps)\n  {executable} settings [--config FILE] [--json | set <name> <value>]   (what the next serve starts with)\n  {executable} pairings list | forget <client-id or prefix> | reset   (headsets serve accepts)\n  {executable} audio-check\n  {executable} pcvr-zero-copy <control-bind> <realtime-bind> <private-dir/pose.sock> <private-dir/frame.sock> [VAAPI-render-node] [eye-width] [eye-height] [refresh-hz] [duration-seconds] [--codec auto|hevc|avc|av1] [--abr|--no-abr] [--auto-drs|--no-auto-drs] [--audio|--no-audio] [--audio-volume PCT] [--mic|--no-mic] [--mic-gain PCT] [--hand-tracking|--no-hand-tracking] [--resample lanczos|bilinear-cas|bilinear|sgsr|hsaa] [--sharpness PCT] [--bitrate-mbps N] [--min-send-lead-ms MS] [--min-scale PCT] [--max-scale PCT] [--config server.conf] [--ssw off|auto|locked-half|adaptive] [--ssw-budget-kbps N] [--fbt off|3|6|8] [--body-height-cm CM] [--ssw-record DIR [--ssw-record-seconds N] [--ssw-record-delay S]] [--hsaa-record DIR [--hsaa-record-seconds N] [--hsaa-record-delay S]]\n  {executable} sampling-tool [width] [height] [scale-mille] [lanczos|bilinear-cas|bilinear] [frames]\n  {executable} m9-calibration-ipc <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> [duration-seconds]\n  {executable} pcvr-pose-fixture <private-dir/socket> [duration-seconds:1..600] [interval-ms:1..1000] [source-space-id]\n  {executable} m9-ipc-tracking <control-bind> <realtime-bind> <private-dir/socket> <source-space-id> <generation> <spatial-revision> [duration-seconds]\n  {executable} m6-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-mock-tracking <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m9-calibration-observe <control-bind> <realtime-bind> [duration-seconds]\n  {executable} m7-synthetic <control-bind> <realtime-bind> [frame-count] [duration-seconds] [none|qualification|recovery-retry]\n  {executable} m8-avc-fixture <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-late-frame] [min-lead-ms:8..16]\n  {executable} m8-avc-dependent <control-bind> <realtime-bind> [frame-count:1..18000] [duration-seconds] [none|avc-qualification|avc-deferred-recovery|avc-whole-frame-loss|avc-recovery-churn|avc-recovery-retry|avc-late-frame] [min-lead-ms:8..16]\n  (--render-node defaults to auto-discovery matching the selected Vulkan GPU; falls back to /dev/dri/renderD128)\n  SNAILXR_GAIT=original|dynamic|dynamic-in-place|hybrid (Estimated FBT only, default hybrid)"
     )
 }
 

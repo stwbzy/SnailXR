@@ -433,7 +433,7 @@ bytes (no length field; the header fixes it):
 | 26 | 1 | `grid_h u8` | `1..=160` |
 | 27 | 1 | `block_px u8` | `8`, `16` or `32` |
 | 28 | 1 | `quant u8` | `1`, `2` or `4` subdivisions per pixel |
-| 29 | 1 | `flags u8` | bit 0 `HEAD_COMPENSATED` (required), bit 1 `SCENE_CUT`, bit 2 `HAS_DISPARITY` (reserved, must be 0); other bits rejected |
+| 29 | 1 | `flags u8` | bit 0 `HEAD_COMPENSATED` (required), bit 1 `SCENE_CUT`, bit 2 `HAS_DEPTH` (from v0.28 with `SSW_DEPTH_V1`, 0 before), bit 3 `HAS_HANDS` (from v0.29 with `SSW_HANDS_V1`, only with bit 2); other bits rejected |
 | 30 | 1 | `encoding u8` | `0` raw, `1` delta + zero-run v1 |
 | 31 | 1 | `chunk_index u8` | `< chunk_count` |
 | 32 | 1 | `chunk_count u8` | `1..=48`, equal to `ceil(payload_total / 1,352)` |
@@ -454,6 +454,14 @@ rejected. With `encoding = 0` the field is sent as is, so `payload_total` must
 equal that size. This crate does not decompress `encoding = 1` or interpret
 vectors; `snail-ssw` does (RFC-0007 §2.1 has the payload layout and the
 zero-run tokens).
+
+With `HAS_DEPTH` the depth section follows (`motion_field_depth_len`, not
+counted in that limit): one byte per 32-px block, then `ceil(B / 8)` bytes with
+one bit per vector block. See RFC-0007 §2.3.
+
+With `HAS_HANDS` the hands section goes last (`motion_field_hands_len`): one byte
+of lag, 15 `f32` per hand, then two bitmaps of `ceil(B / 8)` bytes. See RFC-0007
+§2.4.
 
 ### SswTelemetry
 
@@ -654,7 +662,13 @@ the calibrating flag, then sends `1` (done) or `2` (failed) with the same
 `BODY_HEIGHT_CM` (0–220 step 1, 0 = from calibration, 1–119 rejected), 26
 `BODY_SMOOTHING_PERCENT` (0–100 step 5), 27 `BODY_STEP_LENGTH_PERCENT`
 (50–150 step 5), 28 `BODY_SIT_MODE` (enum: auto, always sitting, always
-standing).
+standing), 49 `BODY_PROFILE` (enum: standing, seated), 50 `BODY_FLOOR_STANDING`
+and 51 `BODY_FLOOR_SEATED` (0–2000 mm step 1, 500 = the tracking floor).
+
+`RecenterFloor` measures the floor of the profile in use with the lower
+controller. The game sees the headset, the controllers and the trackers lowered
+by that floor, so it always is the game's floor; the poses echoed to the headset
+are not changed.
 
 ## v0.13 Space drag
 

@@ -179,8 +179,26 @@ fn parse_manifest(text: &str) -> Result<Recording, LabError> {
                     reference_space_generation,
                     position: [v[0], v[1], v[2]],
                     orientation,
+                    hands: [None; 2],
                 });
                 files.push(file);
+            }
+            Some("hand") => {
+                let hand: usize = num(line, "hand", t.next())?;
+                let mut v = [0f32; 7];
+                for slot in &mut v {
+                    *slot = num(line, "hand pose", t.next())?;
+                }
+                let orientation = Quat([v[3], v[4], v[5], v[6]])
+                    .normalized()
+                    .ok_or_else(|| bad(line, "invalid hand orientation"))?;
+                if hand > 1 || v.iter().any(|x| !x.is_finite()) {
+                    return Err(bad(line, "invalid hand"));
+                }
+                let frame: &mut FrameMeta = frames
+                    .last_mut()
+                    .ok_or_else(|| bad(line, "hand before any frame"))?;
+                frame.hands[hand] = Some(([v[0], v[1], v[2]], orientation));
             }
             Some(_) => ignored_keys += 1,
             None => {}
@@ -395,6 +413,21 @@ mod tests {
     use super::*;
 
     const HEADER: &str = "snailxr-ssw-recording 1\nplane_scale 2\neye 0 4 2 -1 1 1 -1\n";
+
+    #[test]
+    fn hands_belong_to_the_frame_above() {
+        let text = format!(
+            "{HEADER}frame a.pgm 1 100 1 0 0 0 0 0 0 0 1\nhand 1 0.1 0.2 -0.3 0 0 0 1\nframe b.pgm 2 200 1 0 0 0 0 0 0 0 1\n"
+        );
+        let r = parse_manifest(&text).unwrap();
+        let hand = r.frames[0].hands[1].unwrap();
+        assert_eq!(hand, ([0.1, 0.2, -0.3], Quat::IDENTITY));
+        assert_eq!((r.frames[0].hands[0], r.frames[1].hands), (None, [None; 2]));
+        for bad in ["hand 2 0 0 0 0 0 0 1", "hand 0 0 0 0 0 0 0 0", "hand 0 0 0"] {
+            assert!(parse_manifest(&format!("{text}{bad}\n")).is_err(), "{bad}");
+        }
+        assert!(parse_manifest(&format!("{HEADER}hand 0 0 0 0 0 0 0 1\n")).is_err());
+    }
 
     #[test]
     fn manifest_rejects_bad_input() {

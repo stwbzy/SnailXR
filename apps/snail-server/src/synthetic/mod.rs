@@ -1022,6 +1022,8 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::COMPACT_VIDEO_FEC)
             .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
             .union(CapabilityFlags::SSW_V1)
+            .union(CapabilityFlags::SSW_DEPTH_V1)
+            .union(CapabilityFlags::SSW_HANDS_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
@@ -1295,6 +1297,18 @@ impl M7SyntheticServer {
             ..Default::default()
         };
         if let Some(run) = live.as_ref() {
+            run.mailbox
+                .set_ssw_depth_peer(snail_protocol::capability_negotiated(
+                    version,
+                    features,
+                    CapabilityFlags::SSW_DEPTH_V1,
+                ));
+            run.mailbox
+                .set_ssw_hands_peer(snail_protocol::capability_negotiated(
+                    version,
+                    features,
+                    CapabilityFlags::SSW_HANDS_V1,
+                ));
             run.mailbox.set_ssw_peer(ssw.negotiated);
         }
         let mut next_motion_sequence = 0_u32;
@@ -2635,9 +2649,9 @@ impl M7SyntheticServer {
                                 self.config.min_avc_send_lead_ms,
                             );
                             let policy = if self.config.source == VideoSourceProfile::PcvrAvcSbs {
-                                crate::live_video::live_pcvr_policy()
+                                crate::live_video::game_frame_policy(run.mailbox.late_frames())
                             } else {
-                                snail_runtime::CalibrationPolicy::default()
+                                snail_runtime::CalibrationPolicy::default().into()
                             };
                             match crate::live_video::admit_with_expected_codec(
                                 &frame,
@@ -2810,7 +2824,9 @@ impl M7SyntheticServer {
                         if !ssw.negotiated {
                             // Unreachable: the frame thread only estimates
                             // for negotiated peers. Drop it anyway.
-                        } else if field.config_revision != active_config_revision {
+                        } else if field.config_revision != active_config_revision
+                            || !field_fits_session(&field, version, features)
+                        {
                             ssw.fields_stale += 1;
                         } else if let Some(peer) = session.receiver.realtime_peer() {
                             self.send_motion_field(
@@ -4117,6 +4133,25 @@ fn send_control(
         outcome = control.poll_flush()?;
     }
     Ok(())
+}
+
+/// Whether this headset understands `field`: one with depth or hands may have
+/// been estimated for the session before.
+fn field_fits_session(
+    field: &crate::ssw_send::LiveMotionField,
+    version: snail_protocol::ProtocolVersion,
+    features: CapabilityFlags,
+) -> bool {
+    use snail_protocol::MotionFieldFlags;
+    [
+        (MotionFieldFlags::HAS_DEPTH, CapabilityFlags::SSW_DEPTH_V1),
+        (MotionFieldFlags::HAS_HANDS, CapabilityFlags::SSW_HANDS_V1),
+    ]
+    .into_iter()
+    .all(|(flag, needed)| {
+        !field.flags.contains(flag)
+            || snail_protocol::capability_negotiated(version, features, needed)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

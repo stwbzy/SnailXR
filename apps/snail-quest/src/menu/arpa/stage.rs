@@ -73,16 +73,16 @@ impl Stage {
         self.shown.set_target(1.0, now);
     }
 
-    /// The row in use changed (`None`: there are no rows).
-    pub(crate) fn set_row(&mut self, row: Option<usize>, now: f64) {
-        if let Some(row) = row {
+    /// The row in use changed: its middle in the layout (`None`: there are no rows).
+    pub(crate) fn set_row(&mut self, y: Option<f32>, now: f64) {
+        if let Some(y) = y {
             if self.reduce_motion || self.row_shown.value(now) < 0.05 {
-                self.row.snap(row_y(row));
+                self.row.snap(y);
             } else {
-                self.row.set_target(row_y(row), now);
+                self.row.set_target(y, now);
             }
         }
-        let shown = if row.is_some() { 1.0 } else { 0.0 };
+        let shown = if y.is_some() { 1.0 } else { 0.0 };
         if self.reduce_motion {
             self.row_shown.snap(shown);
         } else {
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn strokes_line_up_with_the_panel_from_where_it_was_opened() {
         let mut stage = Stage::new(true);
-        stage.set_row(Some(3), 0.0);
+        stage.set_row(Some(row_y(3)), 0.0);
         stage.open(0.0);
         let layers = stage.layers(PANEL, EYE, 0.0);
         let mut nearest = f32::MIN;
@@ -187,18 +187,18 @@ mod tests {
     fn the_row_stroke_travels_and_hides_without_rows() {
         let mut stage = Stage::new(false);
         stage.open(0.0);
-        stage.set_row(Some(0), 0.0);
+        stage.set_row(Some(row_y(0)), 0.0);
         let y = |stage: &Stage, t: f64| stage.layers(PANEL, EYE, t)[2].pose.position[1];
         let opacity = |stage: &Stage, t: f64| stage.layers(PANEL, EYE, t)[2].opacity;
         assert!(opacity(&stage, 0.0) < 0.01 && opacity(&stage, 1.0) > 0.99);
         let top = y(&stage, 1.0);
-        stage.set_row(Some(4), 1.0);
+        stage.set_row(Some(row_y(4)), 1.0);
         let (half, end) = (y(&stage, 1.08), y(&stage, 2.0));
         assert!(end < half && half < top);
         stage.set_row(None, 2.0);
         assert!(opacity(&stage, 3.0) < 0.01);
         // Back with rows: it appears where it has to, without travelling.
-        stage.set_row(Some(1), 3.0);
+        stage.set_row(Some(row_y(1)), 3.0);
         assert!((y(&stage, 3.0) - y(&stage, 4.0)).abs() < 1e-4);
     }
 }

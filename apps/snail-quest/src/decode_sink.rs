@@ -165,7 +165,7 @@ impl ChainRecoveryState {
         let is_keyframe = metadata.flags.contains(FrameFlags::KEYFRAME);
         let is_late = now.domain() == ClockDomain::Headset
             && metadata.target_display_time.domain() == ClockDomain::Headset
-            && now >= metadata.target_display_time;
+            && crate::video::too_late_to_show(metadata.target_display_time, now);
         if is_keyframe {
             // Decode keyframes unconditionally so the DPB always recovers;
             // skip presentation if late unless no frame has been shown yet in
@@ -297,7 +297,8 @@ fn input_metadata_with_policy(
     if now.domain() != ClockDomain::Headset
         || m.source_time.domain() != ClockDomain::Pc
         || m.target_display_time.domain() != ClockDomain::Headset
-        || (now >= m.target_display_time && !(allow_late_keyframe && is_keyframe))
+        || (crate::video::too_late_to_show(m.target_display_time, now)
+            && !(allow_late_keyframe && is_keyframe))
         || frame.bytes.is_empty()
         || frame.bytes.len() > max_input_bytes
     {
@@ -328,8 +329,8 @@ mod android {
         VideoDecoderBackend,
     };
     use std::sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
         mpsc,
     };
     use std::thread::{self, JoinHandle};
@@ -915,7 +916,8 @@ mod android {
                         let now = snail_openxr_client::headset_monotonic_now()
                             .map_err(|e| e.to_string())?;
                         let is_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
-                        let is_late = now >= frame.metadata.target_display_time;
+                        let is_late =
+                            crate::video::too_late_to_show(frame.metadata.target_display_time, now);
                         let in_flight_count =
                             pending.iter().filter(|m| m.is_some()).count() + native_pending.len();
                         let decision =
@@ -1089,6 +1091,13 @@ mod tests {
     use super::*;
     use snail_core::{FrameId, Pose};
     use snail_protocol::FrameMetadata;
+    fn too_late(metadata: &snail_protocol::FrameMetadata) -> TimestampNs {
+        TimestampNs::new(
+            ClockDomain::Headset,
+            metadata.target_display_time.as_nanos() + snail_protocol::MAX_LATE_FRAME_SHOW_NS,
+        )
+    }
+
     #[test]
     fn codec_restarts_are_limited_within_a_window_only() {
         let start = std::time::Instant::now();
@@ -1211,7 +1220,8 @@ mod tests {
     #[test]
     fn sink_rejects_late_wrong_clock_reference_and_oversized_input() {
         let mut f = frame();
-        assert!(input_metadata(&f, TimestampNs::new(ClockDomain::Headset, 100)).is_none());
+        assert!(input_metadata(&f, TimestampNs::new(ClockDomain::Headset, 100)).is_some());
+        assert!(input_metadata(&f, too_late(&f.metadata)).is_none());
         assert!(input_metadata(&f, TimestampNs::new(ClockDomain::Pc, 1)).is_none());
         f.metadata.flags = FrameFlags::REFERENCE_FRAME;
         assert!(input_metadata(&f, TimestampNs::new(ClockDomain::Headset, 1)).is_none());
@@ -1325,7 +1335,7 @@ mod tests {
 
         // First late keyframe after reset/reconfig is still presented so a
         // static desktop appears immediately even after codec recreation.
-        let late_now = TimestampNs::new(ClockDomain::Headset, 150);
+        let late_now = too_late(&kf.metadata);
         assert!(
             input_metadata_with_policy(&kf, late_now, VideoCodec::Avc, 64 * 1024, true).is_some()
         );
@@ -1386,10 +1396,15 @@ mod tests {
         );
         chain.on_submitted(3, false, TimestampNs::new(ClockDomain::Headset, 110));
 
-        // Late P-frame 4 breaks chain and triggers recovery.
+        // Past its display time P-frame 4 still goes on with the chain and shows.
         meta.frame_id = FrameId::new(4);
         assert_eq!(
             chain.classify_input(meta, TimestampNs::new(ClockDomain::Headset, 200), 1, 4),
+            InputDecision::Admit { present: true }
+        );
+        // Hopelessly late, it breaks the chain and triggers recovery.
+        assert_eq!(
+            chain.classify_input(meta, too_late(&meta), 1, 4),
             InputDecision::BreakChainLate
         );
         // Subsequent P-frame 5 is dropped while awaiting keyframe.

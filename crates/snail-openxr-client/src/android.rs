@@ -2544,6 +2544,9 @@ where
     let mut last_glass_blur_gpu_us = 0_u32;
     let mut last_glass_blur_source = false;
     let mut last_ssw_warp: Option<Instant> = None;
+    let mut shown_eyes = crate::ssw_warp::ShownEyes::default();
+    // The controllers as the PC gets them, for the hands of the synthesized frames.
+    let mut grip_path = (None, snail_ssw::ControllerPath::default());
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -3068,6 +3071,17 @@ where
                     optical,
                 ) {
                     Ok(snapshot) => {
+                        if grip_path.0 != Some(current_generation) {
+                            grip_path = (Some(current_generation), Default::default());
+                        }
+                        if let Ok(time) = u64::try_from(frame.predicted_display_time.as_nanos()) {
+                            let grips = snapshot.controllers.map(|c| {
+                                let pose =
+                                    c.filter(|c| c.pose.validity.position.is_valid())?.pose.pose;
+                                Some((pose.position, snail_ssw::Quat(pose.orientation)))
+                            });
+                            grip_path.1.push(time, grips);
+                        }
                         let observed_time = snapshot.observed_time;
                         let pose_time = snapshot.pose_time;
                         tracking_observer.observe(snapshot, &mut report);
@@ -3946,6 +3960,36 @@ where
                 }
             }
 
+            // Every refresh counts, warped or not: the parallax of a warp is
+            // measured from the first one that showed its frame.
+            let ssw_view = decoded.and_then(|(frame, revision)| {
+                let projection = frame.projection?;
+                let turned = [
+                    projection.eye_pose(0)?.orientation,
+                    projection.eye_pose(1)?.orientation,
+                ]
+                .map(snail_ssw::Quat);
+                let eyes = [0, 1].map(|eye| {
+                    let at = located_views[eye].pose.position;
+                    [at.x, at.y, at.z]
+                });
+                let tan = [0, 1].map(|eye| {
+                    let angles = if projection.uses_headset_fov() {
+                        let fov = located_views[eye].fov;
+                        [
+                            fov.angle_left,
+                            fov.angle_right,
+                            fov.angle_up,
+                            fov.angle_down,
+                        ]
+                    } else {
+                        projection.fov()
+                    };
+                    angles.map(f32::tan)
+                });
+                Some((tan, shown_eyes.moved(revision, eyes, turned)))
+            });
+
             // A synthetic pattern and a warped frame change with every refresh.
             if ssw_warp.is_some() {
                 last_ssw_warp = Some(Instant::now());
@@ -3982,12 +4026,39 @@ where
                         shown = None;
                     }
                 } else if let Some((decoded, revision)) = decoded {
-                    let warped = match ssw_warp.as_ref() {
-                        Some(warp) => {
-                            renderer.submit_warped(image_index as usize, decoded, revision, warp)?
-                        }
-                        None => false,
-                    };
+                    let warped =
+                        match ssw_warp.as_ref() {
+                            Some(warp) => {
+                                let hands = warp.hands.as_ref().and_then(|hands| {
+                                    let mut projection = decoded.projection?;
+                                    if let Some(optics) = current_optics {
+                                        projection = projection.with_ipd_meters(optics.ipd_meters);
+                                    }
+                                    let display = frame.predicted_display_time.as_nanos();
+                                    let grips = hands.grips_ago_ns.map(|ago| {
+                                        let time = u64::try_from(display - ago).ok();
+                                        [0, 1].map(|hand| grip_path.1.at(hand, time?))
+                                    });
+                                    Some(hand_shift(&hands.field, projection, grips))
+                                });
+                                let head = warp.depth.as_deref().zip(ssw_view).map(
+                                    |(depth, (tan, moved))| crate::ssw_warp::HeadShift {
+                                        depth,
+                                        tan,
+                                        moved,
+                                        hands,
+                                    },
+                                );
+                                renderer.submit_warped(
+                                    image_index as usize,
+                                    decoded,
+                                    revision,
+                                    warp,
+                                    head,
+                                )?
+                            }
+                            None => false,
+                        };
                     // The present pass replaces the blit to undo the warp of
                     // a foveated stream.
                     let foveated = decoded.projection.is_some_and(|p| p.foveation().is_some());
@@ -5891,6 +5962,20 @@ fn set_performance_level(
         } else {
             log::warn!("OpenXR performance level {domain:?}={raw:?} refused: {result:?}");
         }
+    }
+}
+
+/// The hands of a frame, with the grips `[it was drawn with, now]`.
+fn hand_shift(
+    field: &snail_ssw::HandField,
+    projection: crate::DecodedStereoProjection,
+    [first, now]: [[Option<snail_ssw::Rigid>; 2]; 2],
+) -> crate::ssw_warp::HandShift<'_> {
+    let (head, ipd_m) = projection.head_and_ipd();
+    crate::ssw_warp::HandShift {
+        field,
+        head: ((head.position, snail_ssw::Quat(head.orientation)), ipd_m),
+        grips: [0, 1].map(|hand| Some([first[hand]?, now[hand]?])),
     }
 }
 
@@ -7951,6 +8036,7 @@ impl SyntheticRenderer {
         decoded: DecodedFrame,
         source_revision: u64,
         warp: &crate::SswWarp,
+        head: Option<crate::ssw_warp::HeadShift<'_>>,
     ) -> Result<bool, BootstrapError> {
         let Some(projection) = decoded.projection else {
             return Ok(false);
@@ -8004,6 +8090,7 @@ impl SyntheticRenderer {
                 },
                 &warp.field,
                 warp.ratio,
+                head,
             );
             let previous_us = match recorded {
                 Ok(previous_us) => previous_us,

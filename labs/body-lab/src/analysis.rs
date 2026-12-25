@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use snail_body::recording::RecordingEntry;
 use snail_body::{
-    BodyConfig, BodyEstimator, BodyFrame, BodyInput, GaitMode, Posture, TrackerRole, TrackerSet,
+    BodyConfig, BodyEstimator, BodyFrame, BodyInput, GaitMode, Posture, TrackerPose, TrackerRole,
+    TrackerSet, Transform, Vec3,
 };
 
 /// Stability and behaviour metrics of one run.
@@ -103,7 +104,8 @@ pub fn run_entries_mode(entries: Vec<RecordingEntry>, config: BodyConfig, mode: 
         inputs.push(input);
         frames.push(frame);
     }
-    let mut metrics = measure(&frames);
+    let sole = est.as_ref().map(|e| (e.proportions().sole(), e.floor_y()));
+    let mut metrics = measure(&frames, sole);
     metrics.steps = steps;
     metrics.step_times = step_times;
     metrics.mean_update_us = total_us / updates.max(1) as f64;
@@ -117,7 +119,17 @@ pub fn run_entries_mode(entries: Vec<RecordingEntry>, config: BodyConfig, mode: 
     }
 }
 
-fn measure(frames: &[Option<BodyFrame>]) -> Metrics {
+/// A sole this near the floor touches it, metres.
+pub const TOUCH_M: f32 = 0.02;
+
+/// How high the lowest of heel and ball of the foot is over the floor. The
+/// foot may be turning on it, which is not being planted.
+pub fn clearance(ankle: &Transform, sole: &[Vec3; 2], floor_y: f32) -> f32 {
+    let [a, b] = sole.map(|s| ankle.transform_point(s).y);
+    a.min(b) - floor_y
+}
+
+fn measure(frames: &[Option<BodyFrame>], sole: Option<([Vec3; 2], f32)>) -> Metrics {
     let mut m = Metrics {
         frames: frames.len(),
         ..Metrics::default()
@@ -151,7 +163,10 @@ fn measure(frames: &[Option<BodyFrame>]) -> Metrics {
         let stepping_posture = f.posture.is_settled()
             && matches!(f.posture.current, Posture::Standing | Posture::Crouching);
         if let [Some(l), Some(r)] = feet {
-            if stepping_posture && !l.planted && !r.planted {
+            let up = |t: &TrackerPose| {
+                !t.planted && sole.is_none_or(|(s, floor)| clearance(&t.pose, &s, floor) > TOUCH_M)
+            };
+            if stepping_posture && up(l) && up(r) {
                 m.both_feet_airborne += 1;
             }
             if let Some(w) = f.tracker(TrackerRole::Waist) {

@@ -8,3 +8,5 @@
 /apps/snail-quest/android/app/build/
 /apps/snail-quest/android/build/
 *.apk
+__pycache__/
+*.pyc

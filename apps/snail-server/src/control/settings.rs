@@ -116,11 +116,18 @@ pub enum SettingKey {
     /// Foveated encoding in percent (NQ-4); 0 is off. Listed only to
     /// `FOVEATED_ENCODING_V1` sessions.
     FoveationPercent = 48,
+    /// Floor profile of the estimator: standing or seated (bed, chair).
+    BodyProfile = 49,
+    /// Floor of the standing profile, in millimetres plus
+    /// `snail_protocol::BODY_FLOOR_ZERO_MM`.
+    BodyFloorStanding = 50,
+    /// Floor of the seated profile, encoded alike.
+    BodyFloorSeated = 51,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 47] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -165,6 +172,9 @@ impl SettingKey {
         Self::BodyMetaSupervisor,
         Self::BodyMetaLegLock,
         Self::FoveationPercent,
+        Self::BodyProfile,
+        Self::BodyFloorStanding,
+        Self::BodyFloorSeated,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -231,6 +241,9 @@ impl SettingKey {
             Self::BodyMetaFidelity => "body_meta_fidelity",
             Self::BodyMetaSupervisor => "body_meta_supervisor",
             Self::BodyMetaLegLock => "body_meta_leg_lock",
+            Self::BodyProfile => "body_profile",
+            Self::BodyFloorStanding => "body_floor_standing",
+            Self::BodyFloorSeated => "body_floor_seated",
         }
     }
 
@@ -280,7 +293,10 @@ impl SettingKey {
             | Self::HandTracking
             | Self::BodyMetaFidelity
             | Self::BodyMetaSupervisor
-            | Self::BodyMetaLegLock => ApplyClass::Live,
+            | Self::BodyMetaLegLock
+            | Self::BodyProfile
+            | Self::BodyFloorStanding
+            | Self::BodyFloorSeated => ApplyClass::Live,
             Self::EyeWidth
             | Self::EyeHeight
             | Self::RefreshHz
@@ -521,6 +537,8 @@ pub const BODY_SOURCE_OPTIONS: &[&str] = &["off", "estimated", "slimevr", "stand
 pub const BODY_META_SUPERVISOR_OPTIONS: &[&str] = &snail_protocol::BODY_META_SUPERVISOR_PROFILES;
 /// Setting 47 choices, in wire order.
 pub const BODY_META_LEG_LOCK_OPTIONS: &[&str] = &snail_protocol::BODY_META_LEG_LOCK_MODES;
+/// Values of [`SettingKey::BodyProfile`], in wire order.
+pub const BODY_PROFILE_OPTIONS: &[&str] = &snail_protocol::BODY_PROFILES;
 /// Setting 30 choices: the clip window in seconds.
 pub const CLIP_SECONDS_NAMES: &[&str] = &[
     "10", "15", "20", "30", "45", "60", "90", "120", "180", "240", "300",
@@ -701,6 +719,11 @@ pub struct ServerSettings {
     /// Leg lock of the Meta body (setting 47), index into
     /// [`BODY_META_LEG_LOCK_OPTIONS`], off by default.
     pub body_meta_leg_lock: u8,
+    /// Floor profile (setting 49), index into [`BODY_PROFILE_OPTIONS`].
+    pub body_profile: u8,
+    /// Floor of each profile over the tracking floor, millimetres (settings
+    /// 50 and 51).
+    pub body_floor_mm: [i16; 2],
     /// Estimator segments set by hand in the Tracking bubble (`tracking.conf`).
     pub body_proportions: crate::body_proportions::BodyProportionsMm,
     /// Scale asked for by a sleeping headset (setting 41); 0 is off.
@@ -751,6 +774,8 @@ impl Default for ServerSettings {
             body_meta_fidelity: true,
             body_meta_supervisor: snail_protocol::BODY_META_SUPERVISOR_DEFAULT,
             body_meta_leg_lock: 0,
+            body_profile: 0,
+            body_floor_mm: [0; 2],
             body_proportions: crate::body_proportions::BodyProportionsMm([0; 11]),
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
@@ -885,6 +910,8 @@ impl ServerSettings {
                 2 => snail_body::SitMode::ForceStanding,
                 _ => snail_body::SitMode::Auto,
             },
+            seated: self.body_profile == 1,
+            floor_y: f32::from(self.body_floor_mm[usize::from(self.body_profile.min(1))]) / 1000.0,
             proportions: self.body_proportions.to_overrides(),
         })
     }
@@ -943,6 +970,11 @@ impl ServerSettings {
             SettingKey::BodyMetaFidelity => SettingValue::Bool(self.body_meta_fidelity),
             SettingKey::BodyMetaSupervisor => SettingValue::Choice(self.body_meta_supervisor),
             SettingKey::BodyMetaLegLock => SettingValue::Choice(self.body_meta_leg_lock),
+            SettingKey::BodyProfile => SettingValue::Choice(self.body_profile),
+            SettingKey::BodyFloorStanding => {
+                SettingValue::U32(floor_to_wire(self.body_floor_mm[0]))
+            }
+            SettingKey::BodyFloorSeated => SettingValue::U32(floor_to_wire(self.body_floor_mm[1])),
         }
     }
 
@@ -986,6 +1018,12 @@ impl ServerSettings {
                 options: BODY_META_LEG_LOCK_OPTIONS,
             },
             SettingKey::FoveationPercent => u32_range(0, u32::from(FOVEATION_PERCENT_MAX), 5),
+            SettingKey::BodyProfile => SettingRange::Choice {
+                options: BODY_PROFILE_OPTIONS,
+            },
+            SettingKey::BodyFloorStanding | SettingKey::BodyFloorSeated => {
+                u32_range(0, BODY_FLOOR_WIRE_MAX, 1)
+            }
             SettingKey::BodySource => SettingRange::Choice {
                 options: BODY_SOURCE_OPTIONS,
             },
@@ -1177,6 +1215,17 @@ impl ServerSettings {
                     self.body_meta_leg_lock = index;
                 }
             }
+            (SettingKey::BodyProfile, SettingValue::Choice(index)) => {
+                if usize::from(index) < BODY_PROFILE_OPTIONS.len() {
+                    self.body_profile = index;
+                }
+            }
+            (SettingKey::BodyFloorStanding, SettingValue::U32(value)) => {
+                self.body_floor_mm[0] = floor_from_wire(value);
+            }
+            (SettingKey::BodyFloorSeated, SettingValue::U32(value)) => {
+                self.body_floor_mm[1] = floor_from_wire(value);
+            }
             (SettingKey::BodyHeightCm, SettingValue::U32(value)) => {
                 self.body_height_cm = narrow(value);
             }
@@ -1348,6 +1397,9 @@ impl ServerSettings {
                 .copied()
                 .unwrap_or("?")
                 .to_owned(),
+            SettingKey::BodyProfile => choice_name(BODY_PROFILE_OPTIONS, self.body_profile),
+            SettingKey::BodyFloorStanding => format_floor(self.body_floor_mm[0]),
+            SettingKey::BodyFloorSeated => format_floor(self.body_floor_mm[1]),
             SettingKey::BodyMetaSupervisor => BODY_META_SUPERVISOR_OPTIONS
                 .get(usize::from(self.body_meta_supervisor))
                 .copied()
@@ -1355,6 +1407,28 @@ impl ServerSettings {
                 .to_owned(),
         }
     }
+}
+
+/// Largest wire value of the floor settings.
+const BODY_FLOOR_WIRE_MAX: u32 = match snail_protocol::BODY_FLOOR_RANGE {
+    snail_protocol::SettingRange::U32 { maximum, .. } => maximum,
+    _ => 0,
+};
+
+/// Wire value of a floor `mm` over the tracking floor.
+pub fn floor_to_wire(mm: i16) -> u32 {
+    let zero = snail_protocol::BODY_FLOOR_ZERO_MM as i32;
+    (i32::from(mm) + zero).clamp(0, BODY_FLOOR_WIRE_MAX as i32) as u32
+}
+
+fn floor_from_wire(value: u32) -> i16 {
+    let zero = snail_protocol::BODY_FLOOR_ZERO_MM as i32;
+    (value.min(BODY_FLOOR_WIRE_MAX) as i32 - zero) as i16
+}
+
+/// `80.0cm`, readable by `parse_value`.
+pub fn format_floor(mm: i16) -> String {
+    format!("{:.1}cm", f32::from(mm) / 10.0)
 }
 
 fn choice_name(options: &[&str], index: u8) -> String {
@@ -1410,7 +1484,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=48).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=51).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1436,7 +1510,10 @@ mod tests {
         );
         assert_eq!(SettingKey::from_id(47), Some(SettingKey::BodyMetaLegLock));
         assert_eq!(SettingKey::from_id(48), Some(SettingKey::FoveationPercent));
-        assert_eq!(SettingKey::from_id(49), None);
+        assert_eq!(SettingKey::from_id(49), Some(SettingKey::BodyProfile));
+        assert_eq!(SettingKey::from_id(50), Some(SettingKey::BodyFloorStanding));
+        assert_eq!(SettingKey::from_id(51), Some(SettingKey::BodyFloorSeated));
+        assert_eq!(SettingKey::from_id(52), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));
@@ -1474,6 +1551,42 @@ mod tests {
         assert_eq!(config.user_height_m, Some(1.72));
         assert_eq!(config.sit_mode, snail_body::SitMode::ForceSitting);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn each_body_profile_keeps_its_own_floor() {
+        let mut settings = ServerSettings {
+            body_source: crate::body_source::BodySource::Estimated,
+            ..ServerSettings::default()
+        };
+        let set = |settings: &mut ServerSettings, key, value| {
+            let change = SettingChange::new(key, value);
+            assert_eq!(settings.check(change), Ok(()));
+            settings.store(change);
+        };
+        set(
+            &mut settings,
+            SettingKey::BodyFloorStanding,
+            SettingValue::U32(480),
+        );
+        set(
+            &mut settings,
+            SettingKey::BodyFloorSeated,
+            SettingValue::U32(1_300),
+        );
+        let config = settings.body_config().unwrap();
+        assert!(!config.seated && config.floor_y == -0.02);
+        set(
+            &mut settings,
+            SettingKey::BodyProfile,
+            SettingValue::Choice(1),
+        );
+        let config = settings.body_config().unwrap();
+        assert!(config.seated && config.floor_y == 0.8);
+        assert!(config.validate().is_ok());
+        assert_eq!(settings.display(SettingKey::BodyFloorSeated), "80.0cm");
+        let too_high = SettingChange::new(SettingKey::BodyFloorSeated, SettingValue::U32(2_001));
+        assert_eq!(settings.check(too_high), Err(RejectReason::OutOfRange));
     }
 
     #[test]

@@ -553,9 +553,16 @@ fn presentation_selection_enforces_active_generation_deadline_and_contention() {
             source_time: TimestampNs::new(ClockDomain::Pc, 1),
         }
     );
+    // Late, but newer than the one on screen.
     handoff.try_publish(frame(2, 100));
-    assert_eq!(
+    assert!(matches!(
         handoff.select_for_presentation(TimestampNs::new(ClockDomain::Headset, 101)),
+        VideoPresentationSelection::Remote { .. }
+    ));
+    handoff.try_publish(frame(3, 100));
+    let too_late = 100 + snail_protocol::MAX_LATE_FRAME_SHOW_NS;
+    assert_eq!(
+        handoff.select_for_presentation(TimestampNs::new(ClockDomain::Headset, too_late)),
         VideoPresentationSelection::ReuseRemote
     );
     let guard = handoff.shared.slot.lock().unwrap();
@@ -570,7 +577,7 @@ fn presentation_selection_enforces_active_generation_deadline_and_contention() {
         VideoPresentationSelection::Local
     );
     let report = handoff.report();
-    assert_eq!(report.presentation_selected, 1);
+    assert_eq!(report.presentation_selected, 2);
     assert_eq!(report.presentation_late_drops, 1);
     assert_eq!(report.presentation_contention, 1);
 }

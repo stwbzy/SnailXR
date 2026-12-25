@@ -109,10 +109,18 @@ pub enum Icon {
     ChevronDown,
     /// Leftward navigation chevron.
     ChevronLeft,
+    /// Someone standing (solid, to be shown large).
+    FigureStanding,
+    /// Someone sitting up on a bed, legs out.
+    FigureOnBed,
+    /// The standing figure with its trunk, legs or arms lit.
+    Torso,
+    Leg,
+    Arm,
 }
 
 impl Icon {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 51] = [
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -159,6 +167,11 @@ impl Icon {
         Self::Music,
         Self::ChevronDown,
         Self::ChevronLeft,
+        Self::FigureStanding,
+        Self::FigureOnBed,
+        Self::Torso,
+        Self::Leg,
+        Self::Arm,
     ];
 }
 
@@ -581,6 +594,44 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
         }
         Icon::ChevronLeft => {
             polyline(canvas, &[(0.26, -0.56), (-0.30, 0.0), (0.26, 0.56)]);
+        }
+        Icon::FigureStanding => {
+            canvas.fill_circle(p(0.0, -0.80), 0.19 * s, color);
+            canvas.fill_rounded_rect(r(-0.25, -0.54, 0.25, 0.20), 0.15 * s, color);
+            for side in [-1.0, 1.0] {
+                canvas.line(p(side * 0.36, -0.40), p(side * 0.42, 0.14), 0.15 * s, color);
+                canvas.line(p(side * 0.135, 0.08), p(side * 0.15, 0.88), 0.21 * s, color);
+            }
+        }
+        Icon::FigureOnBed => {
+            canvas.fill_circle(p(-0.34, -0.66), 0.19 * s, color);
+            canvas.line(p(-0.40, -0.28), p(-0.44, 0.14), 0.30 * s, color);
+            canvas.line(p(-0.42, 0.18), p(0.52, 0.20), 0.21 * s, color);
+            canvas.line(p(0.56, 0.18), p(0.60, 0.04), 0.16 * s, color);
+            canvas.line(p(-0.24, -0.26), p(0.06, -0.02), 0.13 * s, color);
+            canvas.fill_rounded_rect(r(-0.94, 0.38, 0.94, 0.62), 0.09 * s, color);
+            canvas.line(p(-0.90, -0.16), p(-0.90, 0.88), 0.10 * s, color);
+            canvas.line(p(0.90, 0.52), p(0.90, 0.88), 0.10 * s, color);
+        }
+        // The standing figure with one part lit. The parts do not touch, so
+        // the dim ones are even.
+        Icon::Torso | Icon::Leg | Icon::Arm => {
+            let ink = |part: Icon| {
+                if part == icon {
+                    color
+                } else {
+                    color.with_alpha((u16::from(color.a) * 7 / 25) as u8)
+                }
+            };
+            canvas.fill_circle(p(0.0, -0.80), 0.18 * s, ink(Icon::Snail));
+            let trunk = r(-0.27, -0.55, 0.27, 0.17);
+            canvas.fill_rounded_rect(trunk, 0.13 * s, ink(Icon::Torso));
+            for side in [-1.0, 1.0] {
+                let (from, to) = (p(side * 0.43, -0.43), p(side * 0.50, 0.14));
+                canvas.line(from, to, 0.19 * s, ink(Icon::Arm));
+                let (from, to) = (p(side * 0.15, 0.36), p(side * 0.165, 0.85));
+                canvas.line(from, to, 0.25 * s, ink(Icon::Leg));
+            }
         }
     }
 }

@@ -12,13 +12,18 @@
 //!    [`LiveMotionField`] with [`SswChain::complete`], which applies the
 //!    RFC-0007 rules: source interval 1–250 ms, no field for keyframes, and
 //!    the bitrate budget (encoding 1 → 32-px blocks → less precise vectors).
+//!    With hands, [`SswChain::prepare`] gives a [`FieldJob`] that
+//!    [`crate::ssw_hands`] finishes on its own thread.
 
-use snail_core::FrameId;
+use snail_core::{FoveationParams, FrameId};
 use snail_protocol::{
     MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, MAX_MOTION_SOURCE_INTERVAL_NS,
     MIN_MOTION_SOURCE_INTERVAL_NS, MOTION_CHUNK_BYTES, SSW_MOTION_BUDGET_DEFAULT_KBPS,
 };
-use snail_ssw::{budget_bytes_per_field, fit_to_budget, Estimate, MotionField, Quat};
+use snail_ssw::{
+    attach_to_head, budget_bytes_per_field, eye_translation, fit_to_budget, DepthField, Estimate,
+    EyeIntrinsics, EyeLens, HandField, MotionField, Quat,
+};
 
 /// Setting 15, SSW mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -99,6 +104,53 @@ pub struct SswFrame {
     pub keyframe: bool,
     /// `render_pose` orientation (view → tracking).
     pub orientation: Quat,
+    /// `render_pose` position in metres; `None` while depth is off
+    /// ([`crate::LiveVideoMailbox::ssw_depth_active`]).
+    pub position: Option<[f32; 3]>,
+}
+
+/// Depth of an estimate and what it was seen with.
+#[derive(Clone, Debug)]
+pub struct SeenDepth {
+    /// As the estimator found it, on the grid of its field.
+    pub depth: DepthField,
+    /// Encoded size and tangents of each eye.
+    pub eyes: [EyeIntrinsics; 2],
+    /// Distance between the eyes, metres.
+    pub ipd_m: f32,
+    /// Warp of the encoded picture.
+    pub foveation: Option<FoveationParams>,
+}
+
+impl SeenDepth {
+    /// Marks in the depth what goes with the head, and gives those blocks of
+    /// `field` their whole motion.
+    fn attach(&mut self, field: &mut MotionField, previous: &SswFrame, current: &SswFrame) {
+        let (Some(from), Some(to)) = (current.position, previous.position) else {
+            return;
+        };
+        let moved = [-0.5, 0.5].map(|side| {
+            eye_translation(
+                (from, current.orientation),
+                (to, previous.orientation),
+                side * self.ipd_m,
+            )
+        });
+        let mut depth = self.depth.clone();
+        self.with_lens(|lens| attach_to_head(field, &mut depth, &self.eyes, &moved, lens));
+        self.depth = depth;
+    }
+
+    /// Calls `work` with how the encoded picture is distorted, if it is.
+    pub(crate) fn with_lens<T>(&self, work: impl FnOnce(Option<EyeLens<'_>>) -> T) -> T {
+        let Some(f) = self.foveation else {
+            return work(None);
+        };
+        work(Some(EyeLens {
+            to_linear: &|eye, uv| f.unwarp(eye == 1, uv),
+            to_encoded: &|eye, uv| f.warp(eye == 1, uv),
+        }))
+    }
 }
 
 /// A motion field ready for the network thread.
@@ -123,7 +175,25 @@ pub struct LiveMotionField {
     pub coarsened: u8,
 }
 
+/// What [`SswSendStats`] counts of a field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FieldFacts {
+    pub bytes: u32,
+    pub coarsened: bool,
+    pub with_depth: bool,
+    pub with_hands: bool,
+}
+
 impl LiveMotionField {
+    pub fn facts(&self) -> FieldFacts {
+        FieldFacts {
+            bytes: self.payload.len() as u32,
+            coarsened: self.coarsened > 0,
+            with_depth: self.flags.contains(MotionFieldFlags::HAS_DEPTH),
+            with_hands: self.flags.contains(MotionFieldFlags::HAS_HANDS),
+        }
+    }
+
     /// Datagrams this field needs.
     pub fn chunk_count(&self) -> usize {
         self.payload.len().div_ceil(MOTION_CHUNK_BYTES)
@@ -179,6 +249,15 @@ pub struct SswSendStats {
     pub estimates: u64,
     /// Fields handed to the network thread.
     pub fields: u64,
+    /// Fields that carried depth.
+    pub with_depth: u64,
+    /// Fields that carried a hand.
+    pub with_hands: u64,
+    /// Fields sent without looking for hands: the thread was busy.
+    pub hands_busy: u64,
+    /// Time to find the hands and encode the last field with them, and the longest.
+    pub hands_ns_last: u64,
+    pub hands_ns_max: u64,
     /// Fields sent with 32-px blocks to fit the budget.
     pub coarsened: u64,
     pub skipped_interval: u64,
@@ -200,19 +279,23 @@ pub struct SswSendStats {
     /// Estimator GPU time of the last estimate (`me_gpu_ms`).
     pub me_gpu_ns_last: u64,
     pub me_gpu_ns_max: u64,
+    /// Part of `me_gpu_ns_last` spent on depth.
+    pub depth_gpu_ns_last: u64,
     /// Submit → collect wall time of the last estimate.
     pub me_wall_ns_last: u64,
 }
 
 impl SswSendStats {
     /// Counts what [`SswChain::complete`] returned.
-    pub fn record(&mut self, result: &Result<LiveMotionField, SswSkip>, scene_cut: bool) {
+    pub fn record(&mut self, result: &Result<FieldFacts, SswSkip>, scene_cut: bool) {
         self.estimates += 1;
         match result {
             Ok(field) => {
-                let bytes = field.payload.len() as u32;
+                let bytes = field.bytes;
                 self.fields += 1;
-                self.coarsened += u64::from(field.coarsened > 0);
+                self.with_depth += u64::from(field.with_depth);
+                self.with_hands += u64::from(field.with_hands);
+                self.coarsened += u64::from(field.coarsened);
                 self.scene_cuts += u64::from(scene_cut);
                 self.last_payload_bytes = bytes;
                 self.max_payload_bytes = self.max_payload_bytes.max(bytes);
@@ -225,11 +308,12 @@ impl SswSendStats {
         }
     }
 
-    pub fn record_timing(&mut self, gpu_ns: Option<u64>, wall_ns: u64) {
+    pub fn record_timing(&mut self, gpu_ns: Option<u64>, depth_ns: Option<u64>, wall_ns: u64) {
         if let Some(ns) = gpu_ns {
             self.me_gpu_ns_last = ns;
             self.me_gpu_ns_max = self.me_gpu_ns_max.max(ns);
         }
+        self.depth_gpu_ns_last = depth_ns.unwrap_or(0);
         self.me_wall_ns_last = wall_ns;
     }
 }
@@ -295,10 +379,30 @@ impl SswChain {
     pub fn complete(
         &mut self,
         estimate: &Estimate,
+        depth: Option<SeenDepth>,
         keyframe: bool,
         budget_kbps: u32,
         spatial_revision: u64,
     ) -> Result<LiveMotionField, SswSkip> {
+        self.prepare(
+            estimate.clone(),
+            depth,
+            keyframe,
+            budget_kbps,
+            spatial_revision,
+        )?
+        .build(|_, _| None)
+    }
+
+    /// As [`Self::complete`], leaving the work for later.
+    pub fn prepare(
+        &mut self,
+        estimate: Estimate,
+        depth: Option<SeenDepth>,
+        keyframe: bool,
+        budget_kbps: u32,
+        spatial_revision: u64,
+    ) -> Result<FieldJob, SswSkip> {
         let (Some(previous), Some(current)) = (self.previous, self.current) else {
             return Err(SswSkip::NoPrevious);
         };
@@ -308,17 +412,82 @@ impl SswChain {
         };
         // A cut's field is no prediction for the next frame.
         self.temporal = (!estimate.scene_cut).then(|| estimate.field.clone());
-        build_field(&previous, &current, estimate, budget_kbps, spatial_revision)
+        Ok(FieldJob {
+            previous,
+            current,
+            estimate,
+            depth,
+            budget_kbps,
+            spatial_revision,
+        })
     }
 }
 
-/// RFC-0007 rules for one field (see the module docs).
+/// An estimate still to be turned into a field.
+pub struct FieldJob {
+    previous: SswFrame,
+    current: SswFrame,
+    estimate: Estimate,
+    depth: Option<SeenDepth>,
+    budget_kbps: u32,
+    spatial_revision: u64,
+}
+
+impl FieldJob {
+    pub fn frame_id(&self) -> FrameId {
+        self.current.frame_id
+    }
+
+    pub fn scene_cut(&self) -> bool {
+        self.estimate.scene_cut
+    }
+
+    pub fn depth(&self) -> Option<&SeenDepth> {
+        self.depth.as_ref()
+    }
+
+    /// The field, with the hands that `find` sees in a field with depth.
+    pub fn build(
+        self,
+        find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
+    ) -> Result<LiveMotionField, SswSkip> {
+        build_with_hands(
+            [&self.previous, &self.current],
+            &self.estimate,
+            self.depth,
+            self.budget_kbps,
+            self.spatial_revision,
+            find,
+        )
+    }
+}
+
+/// RFC-0007 rules for one field (see the module docs), without hands.
 pub fn build_field(
     previous: &SswFrame,
     current: &SswFrame,
     estimate: &Estimate,
+    depth: Option<SeenDepth>,
     budget_kbps: u32,
     spatial_revision: u64,
+) -> Result<LiveMotionField, SswSkip> {
+    build_with_hands(
+        [previous, current],
+        estimate,
+        depth,
+        budget_kbps,
+        spatial_revision,
+        |_, _| None,
+    )
+}
+
+fn build_with_hands(
+    [previous, current]: [&SswFrame; 2],
+    estimate: &Estimate,
+    depth: Option<SeenDepth>,
+    budget_kbps: u32,
+    spatial_revision: u64,
+    find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
 ) -> Result<LiveMotionField, SswSkip> {
     let interval = current
         .render_ns
@@ -330,11 +499,31 @@ pub fn build_field(
         return Err(SswSkip::Keyframe);
     }
     let budget = budget_bytes_per_field(budget_kbps, interval);
-    let fitted = fit_to_budget(&estimate.field, budget).ok_or(SswSkip::OverBudget)?;
+    let fitted = match depth {
+        None => fit_to_budget(&estimate.field, None, None, budget),
+        Some(mut seen) => {
+            let mut field = estimate.field.clone();
+            seen.attach(&mut field, previous, current);
+            let hands = (!estimate.scene_cut)
+                .then(|| find([previous, current], &seen))
+                .flatten();
+            if let Some(hands) = &hands {
+                hands.make_room(&mut seen.depth);
+            }
+            fit_to_budget(&field, Some(&seen.depth), hands.as_ref(), budget)
+        }
+    }
+    .ok_or(SswSkip::OverBudget)?;
     let shape = fitted.field.shape();
     let mut flags = MotionFieldFlags::HEAD_COMPENSATED;
     if estimate.scene_cut {
         flags = flags.union(MotionFieldFlags::SCENE_CUT);
+    }
+    if fitted.depth.is_some() {
+        flags = flags.union(MotionFieldFlags::HAS_DEPTH);
+    }
+    if fitted.hands.is_some() {
+        flags = flags.union(MotionFieldFlags::HAS_HANDS);
     }
     Ok(LiveMotionField {
         spatial_revision,
@@ -356,7 +545,7 @@ pub fn build_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snail_ssw::{decode_payload, Encoding, FieldShape};
+    use snail_ssw::{decode_payload, decode_with_depth, reproject, Encoding, FieldShape};
 
     const MS: u64 = 1_000_000;
 
@@ -368,6 +557,7 @@ mod tests {
             reference_space_generation: 1,
             keyframe: false,
             orientation: Quat::IDENTITY,
+            position: None,
         }
     }
 
@@ -410,12 +600,12 @@ mod tests {
         let mut chain = SswChain::default();
         assert!(chain.begin(frame(1, 0)), "first frame only primes");
         assert_eq!(
-            chain.complete(&estimate((4, 3), false), false, 2_000, 1),
+            chain.complete(&estimate((4, 3), false), None, false, 2_000, 1),
             Err(SswSkip::NoPrevious)
         );
         assert!(!chain.begin(frame(2, 11)));
         let field = chain
-            .complete(&estimate((4, 3), false), false, 2_000, 1)
+            .complete(&estimate((4, 3), false), None, false, 2_000, 1)
             .unwrap();
         assert_eq!((field.prev_frame_id.get(), field.frame_id.get()), (1, 2));
         assert_eq!(field.source_interval_ns, 11_000_000);
@@ -439,7 +629,7 @@ mod tests {
         // A cut's field is not kept as the temporal candidate.
         assert!(!chain.begin(frame(6, 11)));
         chain
-            .complete(&estimate((4, 3), true), false, 2_000, 1)
+            .complete(&estimate((4, 3), true), None, false, 2_000, 1)
             .unwrap();
         assert!(chain.temporal().is_none());
     }
@@ -447,37 +637,39 @@ mod tests {
     #[test]
     fn rfc_rules_interval_keyframe_and_budget() {
         let small = estimate((8, 6), false);
-        let ok = build_field(&frame(1, 0), &frame(2, 11), &small, 2_000, 7).unwrap();
+        let ok = build_field(&frame(1, 0), &frame(2, 11), &small, None, 2_000, 7).unwrap();
         assert_eq!(ok.flags, MotionFieldFlags::HEAD_COMPENSATED);
         assert_eq!((ok.block_px, ok.grid_w, ok.coarsened), (16, 8, 0));
         assert_eq!(ok.spatial_revision, 7);
         assert_eq!(
-            build_field(&frame(1, 0), &frame(2, 0), &small, 2_000, 1),
+            build_field(&frame(1, 0), &frame(2, 0), &small, None, 2_000, 1),
             Err(SswSkip::Interval)
         );
         assert_eq!(
-            build_field(&frame(1, 0), &frame(2, 251), &small, 2_000, 1),
+            build_field(&frame(1, 0), &frame(2, 251), &small, None, 2_000, 1),
             Err(SswSkip::Interval)
         );
         // A slow frame of a saturated GPU still gets its field, and neither
         // the budget nor the chunk limit grows out of bounds with it.
-        let slow = build_field(&frame(1, 0), &frame(2, 250), &small, 2_000, 1).unwrap();
+        let slow = build_field(&frame(1, 0), &frame(2, 250), &small, None, 2_000, 1).unwrap();
         assert_eq!(slow.source_interval_ns, 250_000_000);
         let slow_big = estimate((100, 112), false);
-        let slow_big = build_field(&frame(1, 0), &frame(2, 250), &slow_big, 8_000, 1).unwrap();
+        let slow_big =
+            build_field(&frame(1, 0), &frame(2, 250), &slow_big, None, 8_000, 1).unwrap();
         assert!(slow_big.chunk_count() <= 48);
         let key = SswFrame {
             keyframe: true,
             ..frame(2, 11)
         };
         assert_eq!(
-            build_field(&frame(1, 0), &key, &small, 2_000, 1),
+            build_field(&frame(1, 0), &key, &small, None, 2_000, 1),
             Err(SswSkip::Keyframe)
         );
         let cut = build_field(
             &frame(1, 0),
             &frame(2, 11),
             &estimate((8, 6), true),
+            None,
             2_000,
             1,
         )
@@ -486,13 +678,13 @@ mod tests {
         // 100×112 incompressible blocks: ~45 KB. 2 Mbps at 11 ms allows
         // ~2.7 KB, so it gives up precision but still goes out; 8 Mbps at 100 ms allows 100 KB.
         let big = estimate((100, 112), false);
-        let tight = build_field(&frame(1, 0), &frame(2, 11), &big, 2_000, 1).unwrap();
+        let tight = build_field(&frame(1, 0), &frame(2, 11), &big, None, 2_000, 1).unwrap();
         assert_eq!((tight.coarsened, tight.block_px), (1, 32));
         assert!(tight.payload.len() <= budget_bytes_per_field(2_000, 11_000_000));
-        let roomy = build_field(&frame(1, 0), &frame(2, 100), &big, 8_000, 1).unwrap();
+        let roomy = build_field(&frame(1, 0), &frame(2, 100), &big, None, 8_000, 1).unwrap();
         assert_eq!(roomy.coarsened, 0);
         let budget = budget_bytes_per_field(8_000, 25_000_000);
-        let squeezed = build_field(&frame(1, 0), &frame(2, 25), &big, 8_000, 1).unwrap();
+        let squeezed = build_field(&frame(1, 0), &frame(2, 25), &big, None, 8_000, 1).unwrap();
         assert_eq!((squeezed.coarsened, squeezed.block_px), (1, 32));
         assert!(squeezed.payload.len() <= budget);
     }
@@ -503,6 +695,7 @@ mod tests {
             &frame(1, 0),
             &frame(2, 100),
             &estimate((100, 112), false),
+            None,
             8_000,
             1,
         )
@@ -535,14 +728,18 @@ mod tests {
             &frame(1, 0),
             &frame(2, 11),
             &estimate((8, 6), false),
+            None,
             2_000,
             1,
         );
-        stats.record(&field, true);
+        stats.record(
+            &field.as_ref().map(LiveMotionField::facts).map_err(|e| *e),
+            true,
+        );
         stats.record(&Err(SswSkip::OverBudget), false);
         stats.record(&Err(SswSkip::Interval), false);
-        stats.record_timing(Some(700_000), 2_000_000);
-        stats.record_timing(None, 1_000_000);
+        stats.record_timing(Some(700_000), None, 2_000_000);
+        stats.record_timing(None, None, 1_000_000);
         assert_eq!((stats.estimates, stats.fields, stats.scene_cuts), (3, 1, 1));
         assert_eq!((stats.over_budget, stats.skipped_interval), (1, 1));
         assert_eq!(stats.max_payload_bytes, field.unwrap().payload.len() as u32);
@@ -550,5 +747,86 @@ mod tests {
             (stats.me_gpu_ns_last, stats.me_wall_ns_last),
             (700_000, 1_000_000)
         );
+    }
+
+    /// A wall 1 m away and a body that goes with the head, seen while it
+    /// steps 2 cm to the right.
+    fn seen(foveation: Option<FoveationParams>) -> (Estimate, SeenDepth, [SswFrame; 2]) {
+        let shape = FieldShape::covering(2, 640, 720, 16, 2).unwrap();
+        let eye = EyeIntrinsics::symmetric(1.0, 640, 720);
+        let at = |id, ms, x| SswFrame {
+            position: Some([x, 1.6, 0.0]),
+            ..frame(id, ms)
+        };
+        let frames = [at(1, 0, 0.0), at(2, 14, 0.02)];
+        let lens = |eye: usize, uv: [f32; 2], back: bool| match foveation {
+            None => uv,
+            Some(f) if back => f.unwarp(eye == 1, uv),
+            Some(f) => f.warp(eye == 1, uv),
+        };
+        let mut field = MotionField::zeroed(shape);
+        for eye_index in 0..2 {
+            for by in 0..45 {
+                for bx in 0..40 {
+                    // The lower half stays put in the picture: its own motion
+                    // undoes the parallax a wall would have.
+                    let p = [bx, by].map(|b| b as f32 * 16.0 + 8.0);
+                    let uv = lens(eye_index, [p[0] / 640.0, p[1] / 720.0], true);
+                    let from = [uv[0] * 640.0, uv[1] * 720.0];
+                    let to = reproject(&eye, &eye, from, 1.0, [-0.02, 0.0, 0.0]).unwrap();
+                    let to = lens(eye_index, [to[0] / 640.0, to[1] / 720.0], false);
+                    let undo = ((to[0] * 640.0 - p[0]) * 2.0).round() as i8;
+                    let v = if by >= 23 { [undo, 0] } else { [0, 0] };
+                    field.set(eye_index, bx, by, v, 3);
+                }
+            }
+        }
+        let depth = SeenDepth {
+            depth: DepthField::from_parts(shape, vec![1.0; shape.blocks()]).unwrap(),
+            eyes: [eye; 2],
+            ipd_m: 0.064,
+            foveation,
+        };
+        let estimate = Estimate {
+            field,
+            ..estimate((4, 3), false)
+        };
+        (estimate, depth, frames)
+    }
+
+    #[test]
+    fn a_field_with_depth_says_so_and_marks_what_goes_with_the_head() {
+        let foveation = FoveationParams {
+            center_left: [0.55, 0.5],
+            center_right: [0.45, 0.5],
+            edge_ratio: [0.6, 0.6],
+        };
+        for foveation in [None, Some(foveation)] {
+            let (estimate, depth, [previous, current]) = seen(foveation);
+            let sent = build_field(&previous, &current, &estimate, Some(depth), 8_000, 1).unwrap();
+            assert!(sent.flags.contains(MotionFieldFlags::HAS_DEPTH));
+            let shape =
+                FieldShape::new(2, sent.grid_w, sent.grid_h, sent.block_px, sent.quant).unwrap();
+            let (field, depth) =
+                decode_with_depth(shape, Encoding::DeltaZeroRun, &sent.payload).unwrap();
+            let depth = depth.field();
+            for (i, attached) in depth.attached().iter().enumerate() {
+                assert_eq!(*attached, i % 1_800 / 40 >= 23, "{foveation:?} block {i}");
+                assert!(field.vectors()[i].iter().all(|v| v.abs() <= 1));
+                assert!((depth.inverse()[i] - 1.0).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_frame_starts_from_the_motion_as_estimated() {
+        let (estimate, depth, [previous, current]) = seen(None);
+        let mut chain = SswChain::default();
+        chain.begin(previous);
+        chain.begin(current);
+        chain
+            .complete(&estimate, Some(depth), false, 8_000, 1)
+            .unwrap();
+        assert_eq!(chain.temporal(), Some(&estimate.field));
     }
 }

@@ -158,6 +158,17 @@ impl SettingId {
     /// It takes the place of [`Self::FOVEATED_ENCODING`], and like
     /// [`Self::SLEEP_SCALE_PERCENT`] needs no capability of its own.
     pub const FOVEATION_PERCENT: Self = Self(48);
+    /// Floor profile of the estimated body (`Enum` index into
+    /// [`BODY_PROFILES`], default standing; `Live`). Listed with the other
+    /// body settings (`BODY_V1`).
+    pub const BODY_PROFILE: Self = Self(49);
+    /// Floor of the standing profile over the tracking floor (`U32`
+    /// millimetres plus [`BODY_FLOOR_ZERO_MM`]; `Live`). The PC measures it
+    /// with [`crate::BodyRequest::RecenterFloor`].
+    pub const BODY_FLOOR_STANDING: Self = Self(50);
+    /// Like [`Self::BODY_FLOOR_STANDING`] for the seated profile: the bed or
+    /// the seat.
+    pub const BODY_FLOOR_SEATED: Self = Self(51);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -222,6 +233,25 @@ pub const BODY_STEP_LENGTH_RANGE: SettingRange = SettingRange::U32 {
 
 /// Advertised range of [`SettingId::BODY_SIT_MODE`].
 pub const BODY_SIT_MODE_RANGE: SettingRange = SettingRange::Enum { options: 3 };
+
+/// Options of [`SettingId::BODY_PROFILE`], by wire index.
+pub const BODY_PROFILES: [&str; 2] = ["standing", "seated"];
+
+/// Advertised range of [`SettingId::BODY_PROFILE`].
+pub const BODY_PROFILE_RANGE: SettingRange = SettingRange::Enum {
+    options: BODY_PROFILES.len() as u8,
+};
+
+/// Value of the floor settings that means «at the tracking floor»: a floor
+/// can be up to this many millimetres below it.
+pub const BODY_FLOOR_ZERO_MM: u32 = 500;
+
+/// Advertised range of the floor settings: -0.5 m to 1.5 m.
+pub const BODY_FLOOR_RANGE: SettingRange = SettingRange::U32 {
+    minimum: 0,
+    maximum: 2_000,
+    step: 1,
+};
 
 /// Advertised range of [`SettingId::BODY_SOURCE`].
 pub const BODY_SOURCE_RANGE: SettingRange = SettingRange::Enum { options: 4 };

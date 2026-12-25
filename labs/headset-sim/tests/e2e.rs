@@ -642,9 +642,10 @@ fn v08_ssw_motion_field_and_telemetry_and_slow_wifi_queue_delay() {
                     reference_space_generation: tr.reference_space_generation().get(),
                     keyframe: fid == 1,
                     orientation: Quat::IDENTITY,
+                    position: None,
                 };
                 let _ = chain.begin(ssw_frame);
-                let live_field = chain.complete(&estimate, fid == 1, 2_000, 1);
+                let live_field = chain.complete(&estimate, None, fid == 1, 2_000, 1);
                 let frame = LiveEncodedFrame {
                     spatial_revision: 1,
                     codec: VideoCodec::Avc,

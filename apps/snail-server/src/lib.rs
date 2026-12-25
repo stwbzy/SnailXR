@@ -40,6 +40,7 @@ pub mod slimevr;
 pub mod slimevr_control;
 pub mod socket_guard;
 mod solarxr;
+mod ssw_hands;
 mod ssw_pacing;
 mod ssw_record;
 mod ssw_send;
@@ -115,7 +116,7 @@ pub use ssw_record::{
     DEFAULT_SSW_RECORD_SECONDS, MAX_SSW_RECORD_SECONDS, SSW_RECORDING_MAGIC, SSW_RECORD_QUEUE,
 };
 pub use ssw_send::{
-    build_field, LiveMotionField, SswChain, SswFrame, SswMode, SswSendStats, SswSkip,
+    build_field, LiveMotionField, SeenDepth, SswChain, SswFrame, SswMode, SswSendStats, SswSkip,
     SSW_BUDGET_KBPS_DEFAULT, SSW_BUDGET_KBPS_MAX, SSW_BUDGET_KBPS_MIN, SSW_BUDGET_KBPS_STEP,
 };
 pub use synthetic::{

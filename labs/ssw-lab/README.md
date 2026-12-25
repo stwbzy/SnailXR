@@ -202,6 +202,8 @@ directorio con:
     - `frame_id` y `render_ns` deben crecer estrictamente.
     - Si cambia `config_revision` o `reference_space_generation`, se reinicia la
       estimación, como en el visor.
+  - `hand i px py pz qx qy qz qw` (opcional, V4): mando izquierdo (0) o derecho (1) con el que
+    el juego dibujó el `frame` de arriba, en el mismo espacio que la cabeza.
   - Las claves desconocidas de la cabecera se ignoran (compatibilidad hacia delante).
 
 - Un PGM binario (`P5`, maxval 255) por frame, con la luma de los ojos **lado a lado**
