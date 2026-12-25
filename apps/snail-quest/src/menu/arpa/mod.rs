@@ -9,6 +9,7 @@
 //! are layers of their own ([`strokes`], [`stage`]).
 
 mod alarm;
+mod games;
 mod pages;
 mod rows;
 pub(crate) mod stage;
@@ -26,6 +27,7 @@ use super::model::{LatencyHistory, MenuModel, ScreenActions, Tab};
 use super::screen;
 use crate::remote_settings::{BodyOutcome, ClipSaveOutcome, TrackingOutcome, UpdateResult};
 use alarm::{Card, Part};
+pub(crate) use games::ICON_SIDE as GAME_ICON_SIDE;
 use pages::Takeover;
 pub(crate) use rows::Section;
 use rows::{Back, Control, Edit, Page, RowId, RowView, ROWS};
@@ -313,6 +315,8 @@ enum Spot {
     /// A key of the number pad, and a button of its page.
     Key(usize),
     PageButton(usize),
+    /// A VR game of the PC: its place and its `app_id`.
+    Game(usize, u32),
     /// Something on the card of the alarms.
     Card(Part),
 }
@@ -547,6 +551,8 @@ pub(super) struct Scene {
     hover: Option<Spot>,
     down: Option<Spot>,
     takeover: Option<Takeover>,
+    /// The PC's VR games, under its rows.
+    strip: Option<games::Strip>,
     /// What is open over everything else.
     card: Option<Card>,
 }
@@ -568,6 +574,12 @@ impl Scene {
                 .collect()
         };
         let places = Place::all(&pages[page]);
+        let strip = if section == Section::Pc && page == 0 && takeover.is_none() {
+            let old = state.painted.as_ref().and_then(|old| old.strip.as_ref());
+            games::Strip::of(model, language, rows.len(), old)
+        } else {
+            None
+        };
         let back = pages[page].back.filter(|_| takeover.is_none());
         let focus = state.focus[section.index()].min(rows.len().saturating_sub(1));
         let note = match state.notice.filter(|(.., until)| now < *until) {
@@ -608,6 +620,7 @@ impl Scene {
             hover: state.hover,
             down: state.down,
             takeover,
+            strip,
             card: Card::of(model, state, language),
         }
     }
@@ -714,6 +727,9 @@ impl Scene {
         if self.status != old.status {
             out.push(HEADER);
         }
+        if self.strip != old.strip {
+            out.push(games::STRIP);
+        }
         if self.note != old.note || self.undo != old.undo {
             out.push(FOOT);
         }
@@ -742,6 +758,7 @@ impl Scene {
                     Some(Spot::Back) => Some(BACK.inset(-4.0)),
                     Some(Spot::Undo) => Some(FOOT),
                     Some(Spot::Key(_) | Spot::PageButton(_)) => Some(PAGE),
+                    Some(Spot::Game(index, _)) => Some(games::card_rect(index)),
                     Some(Spot::Card(part)) => self.card.as_ref().and_then(|card| card.paint(part)),
                     Some(Spot::Row(_)) | None => None,
                     Some(spot) => Some(self.control_paint(spot)),
@@ -993,6 +1010,9 @@ fn interact(
                 *row,
                 language,
             );
+        }
+        if section == Section::Pc && page == 0 {
+            games::interact(ui, &mut hands, model);
         }
     }
 

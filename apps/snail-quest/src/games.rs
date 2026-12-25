@@ -173,6 +173,11 @@ impl GamesHandle {
         (state.view.revision != revision).then(|| state.view.clone())
     }
 
+    /// Changes with the view.
+    pub(crate) fn revision(&self) -> u64 {
+        self.lock().view.revision
+    }
+
     #[cfg(test)]
     pub(crate) fn view(&self) -> GamesView {
         self.lock().view.clone()

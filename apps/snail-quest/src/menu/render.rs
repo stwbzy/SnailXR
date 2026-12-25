@@ -27,8 +27,8 @@ use snail_ui::{
 use super::battery::BatterySource;
 use super::clock::LocalTime;
 use super::model::{
-    rates, BodyCountdown, ConnectRequest, MenuModel, ScreenActions, StatsSample, StatsView, Tab,
-    LANGUAGES,
+    rates, BodyCountdown, ConnectRequest, GamesModel, MenuModel, ScreenActions, StatsSample,
+    StatsView, Tab, LANGUAGES,
 };
 use super::rocio::{self, AtlasLayout, Bubble};
 use super::screen::{self, MenuStatus};
@@ -91,6 +91,8 @@ pub(crate) enum MenuEvent {
     Haptics(bool),
     /// The workspace dock (`workspace_dock`) toggled in Desktop (WS-3).
     WorkspaceDock(bool),
+    /// The panel with the last VR games (`games_on_connect`) toggled.
+    GamesOnConnect(bool),
     /// Hover-to-switch (`workspace_dock_dwell`) toggled in Desktop.
     WorkspaceDockDwell(bool),
     /// Gamepad Mode («Modo mando») toggled in Desktop.
@@ -723,6 +725,8 @@ struct Live {
     remote_revision: Option<u64>,
     discovery_revision: Option<u64>,
     desktop_revision: Option<u64>,
+    games_revision: Option<u64>,
+    game_icons: super::game_launcher::IconCache,
     pairing_revision: Option<u64>,
     started: Instant,
     previous_sample: Option<StatsSample>,
@@ -738,6 +742,8 @@ impl Live {
             remote_revision: None,
             discovery_revision: None,
             desktop_revision: None,
+            games_revision: None,
+            game_icons: super::game_launcher::IconCache::default(),
             pairing_revision: None,
             started: now,
             previous_sample: None,
@@ -754,11 +760,10 @@ impl Live {
                 .discovery
                 .as_ref()
                 .is_some_and(|discovery| Some(discovery.revision()) != self.discovery_revision)
-            || self
-                .links
-                .desktop
-                .as_ref()
-                .is_some_and(|desktop| Some(desktop.view().revision) != self.desktop_revision)
+            || self.links.desktop.as_ref().is_some_and(|desktop| {
+                Some(desktop.view().revision) != self.desktop_revision
+                    || Some(desktop.games().revision()) != self.games_revision
+            })
             || self
                 .links
                 .pairing
@@ -797,6 +802,17 @@ impl Live {
             if Some(view.revision) != self.desktop_revision {
                 self.desktop_revision = Some(view.revision);
                 model.desktop.view = view;
+                changed = true;
+            }
+            let shown = self.games_revision.unwrap_or(u64::MAX);
+            if let Some(view) = desktop.games().view_since(shown) {
+                self.games_revision = Some(view.revision);
+                let side = super::arpa::GAME_ICON_SIDE;
+                let icons = view.games.iter();
+                model.games = GamesModel {
+                    icons: icons.map(|game| self.game_icons.get(game, side)).collect(),
+                    view,
+                };
                 changed = true;
             }
         }
@@ -1002,6 +1018,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.glass_blur_live = false;
     model.haptics = settings.menu_haptics;
     model.workspace_dock = settings.workspace_dock;
+    model.games_on_connect = settings.games_on_connect;
     model.workspace_dock_dwell = settings.workspace_dock_dwell;
     model.space_drag = settings.space_drag;
     model.keyboard_dwell = settings.keyboard_dwell;
@@ -1275,6 +1292,19 @@ impl Effects<'_> {
                 .events
                 .send(MenuEvent::WorkspaceDock(model.workspace_dock));
             save = true;
+        }
+        if actions.games_on_connect_changed {
+            self.settings.games_on_connect = model.games_on_connect;
+            let _ = self
+                .events
+                .send(MenuEvent::GamesOnConnect(model.games_on_connect));
+            save = true;
+        }
+        if let Some(app_id) = actions.launch_game {
+            let desktop = self.links.and_then(|links| links.desktop.as_ref());
+            if desktop.is_some_and(|desktop| desktop.games().launch(app_id)) {
+                log::info!("SnailXR menu: opening game {app_id}");
+            }
         }
         if actions.workspace_dock_dwell_changed {
             self.settings.workspace_dock_dwell = model.workspace_dock_dwell;
@@ -2538,6 +2568,67 @@ mod tests {
         assert_eq!(saved.desktop.distance_dm, 20);
         assert!(!saved.desktop.curved);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The games of the PC reach the menu, and what is picked there the PC.
+    #[test]
+    fn a_game_picked_in_the_menu_is_asked_of_the_pc() {
+        use snail_protocol::{GameAction, GameEntry, GameLaunchState, GameList, MAX_GAMES};
+        let desktop = crate::desktop::DesktopHandle::default();
+        let links = MenuLinks {
+            connection: ConnectionStatusHandle::new(None),
+            remote: RemoteSettingsHandle::default(),
+            target: ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: Some(desktop.clone()),
+            overlay_ex: None,
+            pairing: None,
+        };
+        let mut live = Live::new(links.clone());
+        let mut model = MenuModel::default();
+        live.refresh(&mut model);
+        assert!(!live.moved());
+        let mut entries = [GameEntry::default(); MAX_GAMES];
+        entries[0] = GameEntry {
+            app_id: 7,
+            icon: 0,
+            minutes_ago: 1,
+            name: "Game",
+        };
+        desktop.games().begin_session(true);
+        desktop.games().set_list(&GameList {
+            sequence: snail_protocol::Sequence::new(1),
+            vr_active: false,
+            count: 1,
+            entries,
+        });
+        assert!(live.moved() && live.refresh(&mut model) && !live.moved());
+        assert_eq!(
+            (model.games.view.games.len(), model.games.icons.len()),
+            (1, 1)
+        );
+
+        let (sender, events) = mpsc::channel();
+        let mut settings = QuestSettings::default();
+        let mut effects = Effects {
+            events: &sender,
+            links: Some(&links),
+            settings: &mut settings,
+            settings_dir: None,
+        };
+        model.games_on_connect = false;
+        let actions = ScreenActions {
+            launch_game: Some(7),
+            games_on_connect_changed: true,
+            ..ScreenActions::default()
+        };
+        effects.apply(&mut model, actions);
+        assert_eq!(desktop.games().take_request(), Some(GameAction::Launch(7)));
+        assert_eq!(events.try_recv(), Ok(MenuEvent::GamesOnConnect(false)));
+        assert!(!settings.games_on_connect);
+        assert!(live.moved() && live.refresh(&mut model));
+        assert_eq!(model.games.view.launch, GameLaunchState::Opening(7));
     }
 
     /// The PC slows down with the night, gets it again when it comes back in

@@ -905,6 +905,10 @@ texts! {
     GamesOtherOpen => "Another VR game is open", "Hay otro juego VR abierto";
     GamesNotInstalled => "It is no longer installed", "Ya no está instalado";
     GamesRetry => "Try again", "Reintentar";
+    GamesOnPc => "VR games on", "Juegos VR en";
+    ArpaGames => "Games on connect", "Juegos al conectar";
+    ArpaGamesSub => "Panel with your last 3", "Panel con los 3 últimos";
+    ArpaGamesHelp => "Offers your last VR games for 20 seconds when you connect. They are always in Connection, PCs.", "Ofrece tus últimos juegos VR durante 20 segundos al conectarte. Siempre están en Conexión, PCs.";
     NoMediaPlayingSub => "Play media on your PC", "Abre música en tu PC";
     PerfRender => "Render", "Render";
     PerfEncode => "Encode", "Codif.";

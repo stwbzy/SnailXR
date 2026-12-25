@@ -521,6 +521,7 @@ pub(crate) struct MenuModel {
     /// closed so Pulso opens with its wave.
     pub latency_history: LatencyHistory,
     pub desktop: DesktopModel,
+    pub games: GamesModel,
     /// Running "calibrating in 3, 2, 1" before a body calibration.
     pub body_countdown: Option<BodyCountdown>,
     /// «Rocío» layout (BUB-6): the screen is the lens of the active drop.
@@ -548,6 +549,8 @@ pub(crate) struct MenuModel {
     pub haptics: bool,
     /// The workspace dock beside the desktop screen (WS-3).
     pub workspace_dock: bool,
+    /// The panel with the last VR games shows on every connection.
+    pub games_on_connect: bool,
     /// Hovering the laser over a workspace circle switches automatically.
     pub workspace_dock_dwell: bool,
     pub gamepad_mode: bool,
@@ -660,6 +663,14 @@ pub(crate) struct DesktopModel {
     pub layout: snail_openxr_client::DesktopLayout,
 }
 
+/// The PC's last VR games (`GAME_LAUNCHER_V1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GamesModel {
+    pub view: crate::games::GamesView,
+    /// The icon of each game, once it is here.
+    pub icons: Vec<Option<std::sync::Arc<super::game_launcher::Icon>>>,
+}
+
 impl Default for MenuModel {
     fn default() -> Self {
         Self {
@@ -678,6 +689,7 @@ impl Default for MenuModel {
             stats: StatsView::default(),
             latency_history: LatencyHistory::default(),
             desktop: DesktopModel::default(),
+            games: GamesModel::default(),
             body_countdown: None,
             rocio: false,
             appearance: 0,
@@ -691,6 +703,7 @@ impl Default for MenuModel {
             glass_blur_live: true,
             haptics: true,
             workspace_dock: true,
+            games_on_connect: true,
             workspace_dock_dwell: false,
             gamepad_mode: false,
             space_drag: true,
@@ -831,6 +844,9 @@ pub(crate) struct ScreenActions {
     pub touch: Option<super::arpa::Touch>,
     pub haptics_changed: bool,
     pub workspace_dock_changed: bool,
+    pub games_on_connect_changed: bool,
+    /// Open this VR game on the PC (`app_id`).
+    pub launch_game: Option<u32>,
     pub workspace_dock_dwell_changed: bool,
     pub gamepad_mode_changed: bool,
     pub dwell_changed: bool,

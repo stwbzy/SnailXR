@@ -906,6 +906,7 @@ impl MenuOverlay {
         let reduce_motion = setup.settings.reduce_motion;
         let menu_haptics = setup.settings.menu_haptics;
         let workspace_dock_enabled = setup.settings.workspace_dock;
+        let games_on_connect = setup.settings.games_on_connect;
         let workspace_dock_dwell = setup.settings.workspace_dock_dwell;
         let mut keyboard = keyboard::KeyboardState::new();
         keyboard.set_keyboard_layout(setup.settings.keyboard_layout);
@@ -1079,7 +1080,7 @@ impl MenuOverlay {
             dock_hovered: [None; 2],
             dock_painted: None,
             dock_stepped_at: 0.0,
-            launcher: game_launcher::Launcher::default(),
+            launcher: game_launcher::Launcher::new(games_on_connect),
             games_wanted: None,
             games_image: None,
             toolbar_presence,

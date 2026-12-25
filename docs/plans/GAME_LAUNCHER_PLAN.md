@@ -5,8 +5,8 @@ VR del usuario (1 a 3). Con el láser se elige uno y el PC lo abre. El panel dur
 20 segundos; después los mismos juegos quedan en el menú, sección PC, debajo de
 la dirección del PC, mientras no haya un juego VR abierto.
 
-Estado (2026-12-25): GL-0 a GL-4 hechas, el panel sin probar aún con las gafas.
-Diseño elegido: **Isla**. Falta el menú (GL-5) y la prueba completa (GL-6).
+Estado (2026-12-25): GL-0 a GL-5 hechas, panel y menú sin probar aún con las
+gafas. Diseño elegido: **Isla**. Falta la prueba completa (GL-6).
 
 ## 1. Qué ve el usuario
 
@@ -29,7 +29,7 @@ Diseño elegido: **Isla**. Falta el menú (GL-5) y la prueba completa (GL-6).
 
 Los 20 s cuentan desde que el panel se ve (iconos listos y gafas puestas), y se
 pausan mientras el láser está encima, para que no desaparezca al ir a pulsar.
-Una × lo cierra antes. Ajustes → «Juegos al conectar» lo apaga (activado por
+Una × lo cierra antes. Sistema → Visor → «Juegos al conectar» lo apaga (activado por
 defecto).
 
 ## 2. Qué juegos salen
@@ -146,7 +146,7 @@ así el ratón del PC no se mueve debajo.
 
 En Arpa, sección PC, página «PCs» (la de la lista con la IP): una franja al final
 con los mismos iconos, solo con sesión activa y `vr_active` apagado. La página
-muestra 5 filas; con franja muestra 3 y «Más PCs» pagina el resto. El menú Rocío
+muestra 5 filas; con franja 4: hasta 4 PCs, o 3 y «Otros PCs». El menú Rocío
 antiguo no la lleva.
 
 ## 7. Fases
@@ -226,6 +226,19 @@ Probado con un servidor aparte (otros puertos y carpeta), sin tocar el instalado
 
 La prueba `without_a_vr_app_a_desktop_session_streams_the_captured_monitor` falla
 igual en `main` (`343b0f2`) sin estos cambios.
+
+### Resultados de GL-5 (2026-12-25, sin gafas conectadas)
+
+- `menu/arpa/games.rs`: la franja, siempre a la misma altura sobre la ayuda. Se
+  abre al soltar el gatillo; si la lista cambia con el gatillo pulsado, no abre.
+- Un fallo se dice en la tarjeta («No entró en VR») y encima («Mira Steam en el
+  PC»); al señalarla pone «Reintentar».
+- Entra y sale con fundido. Con más de 4 PCs sale sin él, porque la quinta fila
+  ocupa su sitio al momento.
+- Tarjetas de 104 px de alto (124 en la maqueta), para dejar sitio a 4 filas.
+- «Juegos al conectar» (`games_on_connect`), activado por defecto. Encenderlo
+  cuenta desde la siguiente conexión; la franja no depende de él.
+- Pendiente: probarlo con las gafas.
 
 ## 8. Riesgos
 

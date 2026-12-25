@@ -308,6 +308,9 @@ impl OverlayClient for MenuOverlay {
                 MenuEvent::WorkspaceDock(on) => {
                     self.workspace_dock_enabled = on;
                 }
+                MenuEvent::GamesOnConnect(on) => {
+                    self.launcher.set_enabled(on);
+                }
                 MenuEvent::WorkspaceDockDwell(on) => {
                     self.workspace_dock_dwell = on;
                 }

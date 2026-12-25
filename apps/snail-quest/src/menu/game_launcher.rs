@@ -6,6 +6,7 @@
 //! they have looked away for a moment, never while a laser is on it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use snail_openxr_client::RigidPose;
 use snail_protocol::{GameLaunchFailure, GameLaunchState, MAX_GAMES};
@@ -25,7 +26,8 @@ const MARGIN_X: f32 = 16.0;
 const MARGIN_Y: f32 = 17.0;
 const CAPSULE_H: f32 = 8.4 * PX;
 const ICON: f32 = 6.0 * PX;
-const ICON_RADIUS: f32 = 1.9 * PX;
+/// Radius of the corners of an icon, as part of its side.
+const CORNER: f32 = 1.9 / 6.0;
 const ICON_PITCH: f32 = 7.0 * PX;
 const ICON_LEFT: f32 = 1.7 * PX;
 const CAPTION_W: f32 = 15.4 * PX;
@@ -153,7 +155,7 @@ impl Face {
 }
 
 /// «Hace 2 h», in the largest unit that fits.
-fn played_ago(minutes: u32, language: Language) -> String {
+pub(crate) fn played_ago(minutes: u32, language: Language) -> String {
     let (amount, unit) = match minutes {
         0 => return TextId::GamesJustNow.text(language).to_owned(),
         1..=59 => (minutes, "min"),
@@ -181,34 +183,45 @@ fn closes_in(seconds: u8, language: Language) -> String {
 // -------------------------------------------------------------------- Icons
 
 /// A decoded icon, already at its size on the panel, premultiplied.
-struct Icon {
+#[derive(Debug)]
+pub(crate) struct Icon {
+    hash: u64,
+    side: usize,
     pixels: Vec<[u8; 4]>,
     /// It has see-through parts, so it goes on a tile.
     see_through: bool,
 }
 
-/// Icons decoded so far, by hash; `None` for one that cannot be read.
+/// The hash stands for the picture.
+impl PartialEq for Icon {
+    fn eq(&self, other: &Self) -> bool {
+        (self.hash, self.side) == (other.hash, other.side)
+    }
+}
+
+/// Icons decoded so far, by hash and side; `None` for one that cannot be read.
 #[derive(Default)]
-pub(crate) struct IconCache(HashMap<u64, Option<Icon>>);
+pub(crate) struct IconCache(HashMap<(u64, usize), Option<Arc<Icon>>>);
 
 const ICON_SIDE: usize = ICON as usize;
 /// Largest icon accepted from the PC; it sends 192 px.
 const MAX_SOURCE_SIDE: u32 = 512;
 
 impl IconCache {
-    fn get(&mut self, game: &Game) -> Option<&Icon> {
+    /// The icon of `game`, `side` pixels wide.
+    pub(crate) fn get(&mut self, game: &Game, side: usize) -> Option<Arc<Icon>> {
         let png = game.icon.as_deref()?;
         if self.0.len() > 4 * MAX_GAMES {
             self.0.clear();
         }
         self.0
-            .entry(game.icon_hash)
-            .or_insert_with(|| decode_icon(png))
-            .as_ref()
+            .entry((game.icon_hash, side))
+            .or_insert_with(|| decode_icon(png, game.icon_hash, side).map(Arc::new))
+            .clone()
     }
 }
 
-fn decode_icon(png: &[u8]) -> Option<Icon> {
+fn decode_icon(png: &[u8], hash: u64, to: usize) -> Option<Icon> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -230,7 +243,9 @@ fn decode_icon(png: &[u8]) -> Option<Icon> {
     let see_through =
         source[..side * side].iter().filter(|p| p[3] < 128).count() * 10 > side * side;
     Some(Icon {
-        pixels: resize(source, side, ICON_SIDE),
+        hash,
+        side: to,
+        pixels: resize(source, side, to),
         see_through,
     })
 }
@@ -270,9 +285,11 @@ fn corner_coverage(x: usize, y: usize, side: f32, radius: f32) -> f32 {
 }
 
 fn draw_picture(canvas: &mut Canvas, icon: &Icon, rect: Rect) {
-    let rect = Rect::new(rect.x.round(), rect.y.round(), ICON, ICON);
+    let side = icon.side as f32;
+    let rect = Rect::new(rect.x.round(), rect.y.round(), side, side);
+    let clip = canvas.clip();
     let scale = if icon.see_through { 0.84 } else { 1.0 };
-    let inset = ICON * (1.0 - scale) * 0.5;
+    let inset = side * (1.0 - scale) * 0.5;
     let mut region = canvas.read_region(rect);
     if region.len() != icon.pixels.len() {
         return;
@@ -284,11 +301,11 @@ fn draw_picture(canvas: &mut Canvas, icon: &Icon, rect: Rect) {
         for (dy, wy) in [(0.0, 1.0 - (v - v.floor())), (1.0, v - v.floor())] {
             for (dx, wx) in [(0.0, 1.0 - (u - u.floor())), (1.0, u - u.floor())] {
                 let (px, py) = (u.floor() + dx, v.floor() + dy);
-                let last = ICON - 1.0;
+                let last = side - 1.0;
                 if px < 0.0 || py < 0.0 || px > last || py > last {
                     continue;
                 }
-                let pixel = icon.pixels[py as usize * ICON_SIDE + px as usize];
+                let pixel = icon.pixels[py as usize * icon.side + px as usize];
                 for (total, value) in out.iter_mut().zip(pixel) {
                     *total += f32::from(value) * wx * wy;
                 }
@@ -296,14 +313,16 @@ fn draw_picture(canvas: &mut Canvas, icon: &Icon, rect: Rect) {
         }
         out
     };
-    for y in 0..ICON_SIDE {
-        for x in 0..ICON_SIDE {
-            let cover = corner_coverage(x, y, ICON, ICON_RADIUS);
-            if cover <= 0.0 {
+    for y in 0..icon.side {
+        for x in 0..icon.side {
+            let cover = corner_coverage(x, y, side, side * CORNER);
+            // A region is written back whole, so the clip is kept here.
+            let at = Point::new(rect.x + x as f32 + 0.5, rect.y + y as f32 + 0.5);
+            if cover <= 0.0 || !clip.contains(at) {
                 continue;
             }
             let over = sample(x, y).map(|value| value * cover);
-            let under = &mut region[y * ICON_SIDE + x];
+            let under = &mut region[y * icon.side + x];
             let keep = 1.0 - over[3] / 255.0;
             for (value, over) in under.iter_mut().zip(over) {
                 *value = (over + f32::from(*value) * keep).round() as u8;
@@ -316,39 +335,36 @@ fn draw_picture(canvas: &mut Canvas, icon: &Icon, rect: Rect) {
 /// Background of a game without an icon.
 const LETTER_TILE: Color = Color::rgb(74, 90, 115);
 
-fn draw_game(
+/// A game in `rect`, as wide as its `icon`: that, or the initial of `name`.
+pub(crate) fn draw_game(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
-    icons: &mut IconCache,
-    game: &Game,
+    icon: Option<&Icon>,
+    name: &str,
     rect: Rect,
     hovered: bool,
 ) {
+    let radius = rect.w * CORNER;
     if hovered {
         let ring = rect.inset(-5.0);
-        canvas.stroke_rounded_rect(
-            ring,
-            ICON_RADIUS + 5.0,
-            3.5,
-            Color::rgba(255, 255, 255, 217),
-        );
+        canvas.stroke_rounded_rect(ring, radius + 5.0, 3.5, Color::rgba(255, 255, 255, 217));
     }
-    if let Some(icon) = icons.get(game) {
+    if let Some(icon) = icon {
         if icon.see_through {
-            canvas.fill_rounded_rect(rect, ICON_RADIUS, vision::CARD_BG);
+            canvas.fill_rounded_rect(rect, radius, vision::CARD_BG);
         }
         draw_picture(canvas, icon, rect);
         return;
     }
-    canvas.fill_rounded_rect(rect, ICON_RADIUS, LETTER_TILE);
-    let name = sanitize_latin1(&game.name);
+    canvas.fill_rounded_rect(rect, radius, LETTER_TILE);
+    let name = sanitize_latin1(name);
     let initial: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .into_iter()
         .flat_map(char::to_uppercase)
         .collect();
-    let style = TextStyle::new(3.3 * PX, Weight::Bold, Color::WHITE);
+    let style = TextStyle::new(rect.w * 0.55, Weight::Bold, Color::WHITE);
     fonts.draw_in(canvas, style, rect, Align::Center, &initial);
 }
 
@@ -406,14 +422,15 @@ fn paint_games(
     };
     for (index, game) in face.games.iter().enumerate() {
         let rect = icon_rect(capsule, index);
+        let icon = icons.get(game, ICON_SIDE);
         if opening.is_some_and(|open| open != index) {
             let bare = canvas.read_region(rect);
-            draw_game(canvas, fonts, icons, game, rect, false);
+            draw_game(canvas, fonts, icon.as_deref(), &game.name, rect, false);
             let drawn = canvas.read_region(rect);
             canvas.blend_region(rect, &bare, &drawn, 0.28);
         } else {
             let hovered = face.hovered == Some(Button::Game(index));
-            draw_game(canvas, fonts, icons, game, rect, hovered);
+            draw_game(canvas, fonts, icon.as_deref(), &game.name, rect, hovered);
         }
     }
     let Some(game) = face.games.get(opening.unwrap_or(face.captioned)) else {
@@ -454,6 +471,18 @@ fn draw_text(
     fonts.draw_in(canvas, medium, line(4.4, 1.9), Align::Start, second);
 }
 
+/// What happened to a game, after its name, and what to do about it.
+pub(crate) fn failure_text(reason: GameLaunchFailure) -> (TextId, TextId) {
+    match reason {
+        GameLaunchFailure::NotInVr => (TextId::GamesNotInVr, TextId::GamesCheckSteam),
+        GameLaunchFailure::Steam | GameLaunchFailure::NotStarted => {
+            (TextId::GamesNotOpened, TextId::GamesCheckSteam)
+        }
+        GameLaunchFailure::OtherGame => (TextId::GamesNotOpened, TextId::GamesOtherOpen),
+        GameLaunchFailure::NotListed => (TextId::GamesNotOpened, TextId::GamesNotInstalled),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_failure(
     canvas: &mut Canvas,
@@ -465,16 +494,10 @@ fn paint_failure(
     index: usize,
     reason: GameLaunchFailure,
 ) {
-    let (title, hint) = match reason {
-        GameLaunchFailure::NotInVr => (TextId::GamesNotInVr, TextId::GamesCheckSteam),
-        GameLaunchFailure::Steam | GameLaunchFailure::NotStarted => {
-            (TextId::GamesNotOpened, TextId::GamesCheckSteam)
-        }
-        GameLaunchFailure::OtherGame => (TextId::GamesNotOpened, TextId::GamesOtherOpen),
-        GameLaunchFailure::NotListed => (TextId::GamesNotOpened, TextId::GamesNotInstalled),
-    };
+    let (title, hint) = failure_text(reason);
     let icon = icon_rect(capsule, 0);
-    draw_game(canvas, fonts, icons, game, icon, false);
+    let picture = icons.get(game, ICON_SIDE);
+    draw_game(canvas, fonts, picture.as_deref(), &game.name, icon, false);
     let retry = retry_rect(capsule);
     let x = capsule.x + 8.9 * PX;
     let width = retry.x - x - 0.8 * PX;
@@ -517,7 +540,7 @@ fn paint_failure(
 }
 
 /// Orange light enough to read on the glass.
-const WARNING: Color = Color::rgb(255, 194, 102);
+pub(crate) const WARNING: Color = Color::rgb(255, 194, 102);
 
 fn paint_close(canvas: &mut Canvas, rect: Rect, hovered: bool, mode: vision::GlassMode) {
     vision::glass_ornament_mode(canvas, rect, rect.w * 0.5, mode);
@@ -815,15 +838,18 @@ pub(crate) struct Placed {
 #[derive(Debug)]
 pub(crate) struct Launcher {
     view: GamesView,
+    /// «Games on connect» of the menu.
+    enabled: bool,
     /// Connection already served (or skipped).
     seen: u32,
     phase: Phase,
 }
 
-impl Default for Launcher {
-    fn default() -> Self {
+impl Launcher {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             view: GamesView::default(),
+            enabled,
             seen: 0,
             phase: Phase::Hidden,
         }
@@ -831,6 +857,14 @@ impl Default for Launcher {
 }
 
 impl Launcher {
+    /// Switched on, it waits for the next connection.
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            self.leave();
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.view.revision
     }
@@ -850,10 +884,12 @@ impl Launcher {
             self.phase = Phase::Hidden;
         } else if self.seen != view.connection {
             self.seen = view.connection;
-            self.phase = Phase::Waiting {
-                icons_s: 0.0,
-                blocked_s: 0.0,
-            };
+            if self.enabled {
+                self.phase = Phase::Waiting {
+                    icons_s: 0.0,
+                    blocked_s: 0.0,
+                };
+            }
         }
     }
 

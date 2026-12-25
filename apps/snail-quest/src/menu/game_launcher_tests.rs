@@ -64,7 +64,7 @@ struct Rig(Launcher);
 
 impl Rig {
     fn connected(count: usize) -> Self {
-        let mut launcher = Launcher::default();
+        let mut launcher = Launcher::new(true);
         launcher.set_view(view(1, count));
         Self(launcher)
     }
@@ -133,7 +133,7 @@ fn it_shows_once_per_connection_for_twenty_seconds() {
 
 #[test]
 fn closing_a_vr_game_never_brings_it_up() {
-    let mut rig = Rig(Launcher::default());
+    let mut rig = Rig(Launcher::new(true));
     rig.0.set_view(GamesView {
         vr_active: true,
         ..view(1, 2)
@@ -158,7 +158,7 @@ fn closing_a_vr_game_never_brings_it_up() {
 
 #[test]
 fn it_waits_for_icons_a_worn_headset_and_a_free_view() {
-    let mut launcher = Launcher::default();
+    let mut launcher = Launcher::new(true);
     let mut pending = view(1, 1);
     pending.games[0].icon_hash = 7;
     launcher.set_view(pending.clone());
@@ -249,7 +249,7 @@ fn a_press_opens_the_game_and_a_failure_can_be_retried() {
     assert!(!rig.0.is_active());
 
     // A failure from before this panel is not news.
-    let mut late = Rig(Launcher::default());
+    let mut late = Rig(Launcher::new(true));
     opening.connection = 2;
     late.0.set_view(opening);
     late.run(&FRAME, 0.5);
@@ -479,17 +479,22 @@ fn png_of(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
 
 #[test]
 fn icons_are_decoded_shrunk_and_a_broken_one_is_left_out() {
-    let solid = decode_icon(&png_of(192, |_, _| [200, 100, 0, 255])).unwrap();
+    let solid = decode_icon(&png_of(192, |_, _| [200, 100, 0, 255]), 1, ICON_SIDE).unwrap();
     assert!(!solid.see_through);
     assert!(solid.pixels.iter().all(|p| *p == [200, 100, 0, 255]));
-    let small = decode_icon(&png_of(64, |_, _| [9, 9, 9, 255])).unwrap();
+    let small = decode_icon(&png_of(64, |_, _| [9, 9, 9, 255]), 1, ICON_SIDE).unwrap();
     assert_eq!(small.pixels.len(), ICON_SIDE * ICON_SIDE);
     // Half of each pair of columns is clear: half covered, not darkened.
-    let half = decode_icon(&png_of(192, |x, _| [255, 255, 255, (x % 2 * 255) as u8])).unwrap();
+    let half = decode_icon(
+        &png_of(192, |x, _| [255, 255, 255, (x % 2 * 255) as u8]),
+        1,
+        ICON_SIDE,
+    )
+    .unwrap();
     assert!(half.see_through);
     assert!(half.pixels.iter().all(|p| *p == [128; 4]));
-    assert!(decode_icon(b"not a picture").is_none());
-    assert!(decode_icon(&png_of(8, |_, _| [0; 4])).is_none());
+    assert!(decode_icon(b"not a picture", 1, ICON_SIDE).is_none());
+    assert!(decode_icon(&png_of(8, |_, _| [0; 4]), 1, ICON_SIDE).is_none());
 }
 
 /// Set `SNAIL_DUMP_VISION_RGBA_DIR` to look at the pictures, and
@@ -580,4 +585,18 @@ fn every_state_paints() {
             );
         }
     }
+}
+
+#[test]
+fn switched_off_it_stays_away_until_the_next_connection() {
+    let mut off = Launcher::new(false);
+    off.set_view(view(1, 3));
+    assert!(!off.is_active());
+    off.set_enabled(true);
+    off.set_view(view(1, 2));
+    assert!(!off.is_active(), "this connection had its turn");
+    off.set_view(view(2, 3));
+    assert!(off.is_active());
+    off.set_enabled(false);
+    assert!(!off.is_active());
 }

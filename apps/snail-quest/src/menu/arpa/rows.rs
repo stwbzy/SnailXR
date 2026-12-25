@@ -21,7 +21,7 @@ use super::super::model::{
 use super::super::screen::{describe, established, MenuStatus, Message, Tone};
 use super::super::streamers_face::estimated_ram_mb;
 use super::super::tracking_face::{part_text, place_text, RESET_DELAYS};
-use super::{ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
+use super::{games, ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
 use crate::pairing::PairingCommand;
 use crate::settings::{Brightness, MenuHold, PassthroughSettings, RoomMode, WireframeColor};
 use crate::sleep::SleepSettings;
@@ -198,6 +198,7 @@ pub(crate) enum RowId {
     ReduceMotion,
     WorkspaceDock,
     WorkspaceDockDwell,
+    GamesOnConnect,
     GamepadMode,
     Version,
 }
@@ -334,6 +335,15 @@ fn body_source(model: &MenuModel) -> u8 {
     model.remote.choice(SettingId::BODY_SOURCE).unwrap_or(0)
 }
 
+/// Rows of the page of the PCs: its games take the place of one.
+fn pc_rows(model: &MenuModel) -> usize {
+    if games::offered(model) {
+        games::ROWS_ABOVE
+    } else {
+        ROWS
+    }
+}
+
 /// Pages and rows of `section`.
 pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> Vec<Page> {
     use RowId as R;
@@ -346,12 +356,13 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
         Section::Pc => {
             let found = model.connect.servers.len();
             let mut rows = Vec::new();
+            let room = pc_rows(model);
             if found == 0 {
                 rows.push(R::Searching);
-            } else if found <= ROWS {
+            } else if found <= room {
                 rows.extend((0..found).map(|index| R::Server(index as u8)));
             } else {
-                let each = ROWS - 1;
+                let each = room - 1;
                 let from = (state.first_server / each * each).min(found - 1);
                 rows.extend((from..found.min(from + each)).map(|i| R::Server(i as u8)));
                 rows.push(R::MorePcs);
@@ -533,7 +544,13 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             ),
             page(
                 TextId::ArpaPageHeadset,
-                &[R::Safeguards, R::SpaceDrag, R::MirrorStatus, R::Version],
+                &[
+                    R::GamesOnConnect,
+                    R::Safeguards,
+                    R::SpaceDrag,
+                    R::MirrorStatus,
+                    R::Version,
+                ],
             ),
         ],
     }
@@ -2101,6 +2118,12 @@ impl RowId {
                 };
                 name(T::ArpaWorkspaceDock, T::ArpaWorkspaceDockSub, help)
             }
+            Self::GamesOnConnect => {
+                view.control = Control::Toggle {
+                    on: model.games_on_connect,
+                };
+                name(T::ArpaGames, T::ArpaGamesSub, T::ArpaGamesHelp)
+            }
             Self::WorkspaceDockDwell => {
                 view.control = Control::Toggle {
                     on: model.workspace_dock_dwell,
@@ -2900,6 +2923,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
             model.workspace_dock = on;
             actions.workspace_dock_changed = true;
         }
+        RowId::GamesOnConnect => {
+            model.games_on_connect = on;
+            actions.games_on_connect_changed = true;
+        }
         RowId::WorkspaceDockDwell => {
             model.workspace_dock_dwell = on;
             actions.workspace_dock_dwell_changed = true;
@@ -2924,7 +2951,7 @@ fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActio
                 });
         }
         RowId::MorePcs => {
-            let each = ROWS - 1;
+            let each = pc_rows(model) - 1;
             let next = state.first_server + each;
             state.first_server = if next < model.connect.servers.len() {
                 next
