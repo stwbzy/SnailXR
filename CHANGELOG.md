@@ -7,16 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+Protocol: `v0.30` (up from `v0.25` in `0.2.0`) · Android: `versionCode 46` (up from `45`, `io.github.stwbzy.snailxr`).
+
+> **Note:** Protocol `v0.30` adds the VR game launcher and several headset/server features; install the `0.3.0` Linux host and Quest APK together for full functionality.
+
+### Highlights vs. 0.2.0
+
+- **VR game launcher (`v0.30`)**: automatic discovery of your last three Steam VR games (native or Flatpak) with icons, a 20-second quick-launch panel on connect, and in-menu launching under *Connection → PCs*.
+- **Video quality & pipeline**: AMD FidelityFX CAS sharpness, percentage foveated video slider (0–80%), per-frame VA-API byte budget, opt-in fine colour chroma (`chroma fine`), opt-in direct single-pass present on Quest, and an opt-in Vulkan Video (`VK_KHR_video_encode_*`) H.264/HEVC encoder prototype.
+- **SSW & Full-Body Tracking (`v0.28–v0.29`)**: GPU stereo depth for Synchronous SpaceWarp (SSW), natural walking (hybrid gait by default with heel-to-toe roll), sitting/standing profiles, and lying-down posture handling for estimated FBT.
+- **Workspaces, input & watch (`v0.26–v0.27`)**: multi-DE Linux workspace switcher with a visionOS capsule dock beside the in-VR screen, dwell typing, native Gamepad Mode, compact keyboard arrow keys, direct MPRIS D-Bus media controls, and a 4-layout visionOS wrist watch with instant sleep toggle.
+
 ### Added
-
-- **Fine colour** (`chroma fine|off`, or `SNAILXR_CHROMA=fine` at start; off by default): colour is prepared for the way the headset interpolates it, and with VA-API it is quantised finer than brightness (AV1 and HEVC). Small coloured lights and coloured edges look closer to the game at the same bitrate, for about 0.5 ms of GPU on an Arc A750. No new APK needed.
-
-- **Direct picture** (headset, Advanced page, `single_pass_present=on`; off by default): the decoder's image is drawn straight onto the display image instead of going through a 64-bit copy that is written and read again. Each image is drawn once and given back to the decoder. Frames keep being converted while the glass blur or SSW need the copy.
 
 - **VR game list and launcher, PC side** (`ctl games`, `ctl launch <app id>`): the server knows the last three VR games played on Steam, native or Flatpak, with their icons, and opens one straight in VR. It remembers which games connected to it in `~/.local/state/snailxr/vr_games`; nothing leaves the PC. Protocol `v0.30` carries the list, the icons and the order to open one to paired headsets.
 - **VR game launcher** (headset): on every connection to a PC showing its desktop, a small panel offers the last three VR games for 20 seconds. Point at one and pull the trigger to open it; the clock stops while you point. It stays still and glides back in front of you when you look away. Needs the new server and APK.
 - **VR games in the headset menu** (Connection, PCs): the same last three games sit under the PCs while no VR game is open, and say so when one did not open. *Games on connect* (System, Headset) turns off the panel shown on every connection; it is on by default.
-
+- **Fine colour** (`chroma fine|off`, or `SNAILXR_CHROMA=fine` at start; off by default): colour is prepared for the way the headset interpolates it, and with VA-API it is quantised finer than brightness (AV1 and HEVC). Small coloured lights and coloured edges look closer to the game at the same bitrate, for about 0.5 ms of GPU on an Arc A750. No new APK needed.
+- **Direct picture** (headset, Advanced page, `single_pass_present=on`; off by default): the decoder's image is drawn straight onto the display image instead of going through a 64-bit copy that is written and read again. Each image is drawn once and given back to the decoder. Frames keep being converted while the glass blur or SSW need the copy.
+- **Multi-DE workspace dock** (protocol `v0.26`): live PC workspace list and switching from the headset with a visionOS capsule dock beside the in-VR screen, resting hairline, and opt-in hover switch.
+- **Native Gamepad Mode & dwell typing** (protocol `v0.27`, `GAMEPAD_V1`): lazy `/dev/uinput` virtual Xbox 360 gamepad on Linux, Touch-to-Xbox mapping with thumb-rest modifier and L3+R3 hold toggle, Android Bluetooth/USB gamepad forwarding, dwell typing with progress ring and configurable delay (220 ms default), compact keyboard arrow keys, and keyboard redesign.
+- **Wrist watch MPRIS media controls & 4-layout redesign**: direct `gdbus` MPRIS playback fallback when `playerctl` is absent, redesigned collapsed watch layouts (Standard, Music, Recording with Clip button, Compact dial with battery ring), hover-revealed floating music island, instant watch sleep toggle, auto-persistence, and world-anchored toasts.
+- **SSW stereo depth on GPU & motion verification** (protocol `v0.28–v0.29`): GPU stereo depth estimation within 1 ms, verified motion-field gating with Catmull-Rom 1:1 synthesis, live controller-following hands, and parallax lab.
+- **Natural walking, sitting & lying for estimated FBT**: hybrid recurrent gait prediction by default with heel-to-toe foot roll, standing and seated profiles on a unified Body page, balanced sitting/standing transitions, and lying-down posture handling.
+- **Opt-in Vulkan Video encoder prototype** (`VK_KHR_video_encode_*` H.264/HEVC) and **OpenXR Phase 2** composition layers, visibility mask, OpenGL enable, and refresh rate support.
 - **Panel colours on the monitor**: with a colour other than «Auto», the headset draws the in-VR monitor itself, so «Panel colors» reaches it too. If it cannot, the monitor is shown as before.
 
 ### Changed
@@ -27,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Advanced page** (headset): «Size 1:1» is always on, «Headset filter» is now an on/off sharpening for games, and «Smooth gradients» is gone. The last one is applied where it costs nothing.
 - **Notifications after a break**: with the headset away, at most 5 pending notifications are shown on reconnecting. When there were more, one of them says how many are unread and from which apps.
 - **Per-frame video budget** (VA-API): a game running below the refresh rate now gets the bitrate of the frames it does not send, and no frame grows past what the headset decodes in time, so a very high bitrate no longer adds latency. Compare live with `budget on|off`, or start with `SNAILXR_FRAME_BUDGET=off`. The `TELEM` line reports real Mbps, kB per frame and what limits them.
+- **Codebase hardening**: eliminated all production `.unwrap()` calls with `clippy::unwrap_used` enforced in CI, modularized large source files, and added an automated `v0.5..v0.26+` protocol compatibility test matrix.
+
+### Fixed
+
+- **Quest video decoder recovery**: rebuilds the `MediaCodec` decoder and requests a keyframe (up to 8 times in 30 s) when a codec flush fails, instead of terminating the session.
+- **SnailXR Server tray placement**: opens the panel beside the tray icon even when launched without a click, and keeps the panel open on Hyprland focus loss.
+- **In-VR desktop grab & sizing**: stateless head-facing grab stops frame oscillation, and desktop width is capped by head distance.
+- **Sleep Mode**: reduced headset workload while asleep, volume buttons restore hands, and the XR loop tracks sleep phase with the menu closed.
+- **Desktop layer**: keeps the frame deadline live while tracking is paused.
 
 ## [0.2.0] - 2026-12-20
 
