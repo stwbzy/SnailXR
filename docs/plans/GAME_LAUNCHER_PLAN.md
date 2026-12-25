@@ -23,7 +23,7 @@ Estado: **solo plan** (2026-12-25). No hay código.
 | Conectado con un juego VR ya abierto | no | no |
 | Se abre un juego VR por cualquier vía | se cierra | se ocultan |
 | Se cierra el juego VR | no vuelve a salir solo | sí |
-| Microcorte de red (misma sesión de uso, < 2 min) | no se repite | sí |
+| Reconexión sin juego VR abierto | sí, otra vez 20 s | sí |
 | Emparejando, alarma sonando o modo sueño | espera o no sale | sí |
 
 Los 20 s cuentan desde que el panel se ve (iconos listos y gafas puestas), y se
@@ -168,11 +168,9 @@ push.
 - **El seguimiento molesta**: los umbrales son constantes en un solo sitio y se
   ajustan en GL-4 con las gafas puestas.
 
-## 9. Por confirmar
+## 9. Decidido con el usuario (2026-12-25)
 
-1. «Menú principal (PC)» se entiende como la sección PC del menú **de las gafas**.
-   Si era la ventana SnailXR Server del ordenador, bajo «Dirección», GL-5 cambia
-   de sitio y usa el canal de eventos del servidor.
-2. Al cerrar un juego VR, los juegos vuelven a verse en el menú pero el panel no
-   sale solo.
+1. Los juegos van en la sección PC del menú **de las gafas**, bajo la IP.
+2. El panel sale en cada conexión o reconexión en modo desktop, y solo entonces:
+   cerrar un juego VR no lo muestra.
 3. Los 20 s se pausan con el láser encima.
