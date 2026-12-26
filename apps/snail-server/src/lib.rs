@@ -18,6 +18,7 @@ mod fec_policy;
 mod frame_host;
 pub mod frame_rates;
 pub mod games;
+pub mod hand_predict;
 pub mod host_telemetry;
 mod hsaa_record;
 mod keyboard_layout;

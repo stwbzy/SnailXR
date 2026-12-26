@@ -207,6 +207,9 @@ pub struct PoseInputTrackingSink {
     safeguards: Option<Arc<AtomicBool>>,
     guard: ControllerGuard,
     guard_epoch: Instant,
+    /// How far ahead the game's controllers go, and the stream to ask
+    /// whether SSW is on (`hand_predict`).
+    prediction: Option<(Duration, crate::LiveVideoMailbox)>,
     slimevr: Option<SlimeVrInputHandle>,
     standable: Option<StandableInputHandle>,
     /// Setting 43 (`hand_tracking`), shared with the settings applier.
@@ -230,6 +233,7 @@ impl PoseInputTrackingSink {
             safeguards: None,
             guard: ControllerGuard::new(),
             guard_epoch: Instant::now(),
+            prediction: None,
             slimevr: None,
             standable: None,
             hand_tracking_enabled: None,
@@ -272,6 +276,16 @@ impl PoseInputTrackingSink {
     /// `flag` on every publish. Without it the guard stays off.
     pub fn with_controller_safeguards(mut self, flag: Arc<AtomicBool>) -> Self {
         self.safeguards = Some(flag);
+        self
+    }
+
+    /// Gives the game its controllers `horizon` ahead, except while SSW is on.
+    pub fn with_hand_prediction(
+        mut self,
+        horizon: Duration,
+        stream: crate::LiveVideoMailbox,
+    ) -> Self {
+        self.prediction = Some((horizon, stream));
         self
     }
 
@@ -499,6 +513,13 @@ impl TrackingSink for PoseInputTrackingSink {
                 tracking.source.head,
                 controllers,
             );
+        }
+        if let Some((horizon, stream)) = &self.prediction {
+            if !stream.ssw_active() {
+                for controller in controllers.iter_mut().filter(|c| c.connected) {
+                    controller.sample = crate::hand_predict::predict(controller.sample, *horizon);
+                }
+            }
         }
         if let Some(body) = &mut self.body {
             body.filter_controllers(&tracking, &mut controllers);
@@ -876,6 +897,25 @@ mod tests {
         flag.store(false, Ordering::Relaxed);
         sink.try_submit_tracking(safeguard_tracking(5, flying));
         assert_eq!(published_left(&slot).sample, flying);
+    }
+
+    #[test]
+    fn predicted_hands_reach_the_game_but_not_the_cache() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let good = left_sample([0.1, 1.0, -0.3], PoseComponentState::Tracked);
+        let (mut plain, slot) = safeguard_sink(&flag);
+        plain.try_submit_tracking(safeguard_tracking(1, good));
+        assert_eq!(published_left(&slot).sample, good);
+        let (sink, slot) = safeguard_sink(&flag);
+        let mut sink = sink.with_hand_prediction(
+            Duration::from_millis(20),
+            crate::LiveVideoMailbox::default(),
+        );
+        sink.try_submit_tracking(safeguard_tracking(1, good));
+        // 4 m/s for 20 ms at a gain of 0.8.
+        let moved = published_left(&slot).sample.pose.position[0] - 0.1;
+        assert!((moved - 0.064).abs() < 1e-5, "{moved}");
+        assert_eq!(sink.latest_controllers[0].sample, good);
     }
 
     #[test]

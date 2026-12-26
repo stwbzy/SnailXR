@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Where encoding time goes**: `TELEM` adds `vk_wall`, the composing step seen from the CPU. What it takes over `vk` is waiting for the game's image or for a turn on the GPU. `SNAILXR_GPU_PRIORITY=high` asks the driver to run the server's work first; off by default, and usually refused without `CAP_SYS_NICE`.
 
+- **Hands ahead** (experiment, `SNAILXR_HAND_PREDICT_MS=28` on the PC, off by default): the game gets each controller where it will be when its picture is seen. Over recorded movement a fast hand goes from 24 mm behind to about 6 mm off after 28 ms, and some 4 cm too far when it stops dead. Does nothing while SSW is on.
+
 ### Changed
 
 - **HEVC uses the headset's low-latency decoder** (`c2.qti.hevc.decoder.low_latency`), as AV1 already did, and goes back to the default one if it does not open. 0.5 to 3.1 ms faster per frame in a bench on a Quest 3S; not measured inside the app yet. Needs the new APK.

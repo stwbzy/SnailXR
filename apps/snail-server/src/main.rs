@@ -1520,6 +1520,13 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     .with_gated_body(Arc::clone(&body_control), Arc::clone(&body_gate))
     .with_controller_safeguards(Arc::clone(&controller_safeguards))
     .with_hand_tracking(Arc::clone(&hand_tracking));
+    if let Some(horizon) = snail_server::hand_predict::horizon_from_env() {
+        println!(
+            "Hands: {} ms ahead for the game (SNAILXR_HAND_PREDICT_MS), except with SSW on",
+            horizon.as_millis()
+        );
+        sink = sink.with_hand_prediction(horizon, mailbox.clone());
+    }
     if let Some(bridge) = &slimevr_bridge {
         sink = sink.with_slimevr(bridge.input_handle());
     }
