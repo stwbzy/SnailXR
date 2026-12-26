@@ -218,6 +218,31 @@ impl E2eLatencySnapshot {
         }
     }
 
+    /// Estimated post-submit pipeline tail in nanoseconds
+    /// (`ipc_queue + vk_compose + encode + one-way network + quest reassembly +
+    /// quest decode + AHB convert`) for Reflex-1 Phase Sync lead budgeting.
+    /// Returns `0` when no stage has reported yet.
+    pub fn pipeline_tail_ns(&self) -> u64 {
+        let p50 = |s: Option<LatencySummary>| -> u64 {
+            s.map_or(0, |v| u64::try_from(v.p50_ns.max(0)).unwrap_or(0))
+        };
+        let queue = p50(self.ipc_queue_to_encode);
+        let compose = p50(self.gpu_vk_compose);
+        let encode = p50(self.vaapi_encode.or(self.capture_encode));
+        let downlink = p50(self.lan_source_to_receive).max(self.rtt_ns.map_or(0, |rtt| rtt / 2));
+        let reassembly = p50(self.quest_reassembly);
+        let decode = p50(self.quest_decode);
+        let convert = p50(self.quest_ahb_convert);
+        queue
+            .saturating_add(compose)
+            .saturating_add(encode)
+            .saturating_add(downlink)
+            .saturating_add(reassembly)
+            .saturating_add(decode)
+            .saturating_add(convert)
+            .min(120_000_000)
+    }
+
     /// Formats one concise multi-stage `ms` breakdown (`p50/p95/max`) for operator logs.
     pub fn format_stage_summary(&self) -> String {
         fn fmt_opt(label: &str, s: Option<LatencySummary>) -> String {

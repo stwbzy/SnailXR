@@ -12,7 +12,9 @@ mod hands;
 mod hands_wire;
 pub mod pacing;
 pub mod plane;
+pub mod reflex;
 pub mod settle;
+pub mod stick;
 pub mod testscene;
 pub mod warp;
 
@@ -44,8 +46,14 @@ pub use hands::{
 };
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};
+pub use reflex::{
+    frame_supports_reflex2, FieldChoice, LateWarpDecision, Reflex2Counters, Reflex2EyeOrigin,
+    UnifiedLateWarp, UnifiedLateWarpConfig,
+};
 pub use settle::{settle, BlockEvidence, SettleConfig};
+pub use stick::{estimate_field_yaw_rad, StickCalibratorConfig, StickHistory, StickTurnCalibrator};
 pub use warp::{
-    anchor_mask, build_mesh, draw_mesh, mesh_warp, EyeMesh, HeadMotion, MeshVertex,
-    ANCHOR_CONFIDENCE, SHARP_CONFIDENCE,
+    anchor_mask, build_mesh, draw_mesh, draw_mesh_inpainted, mesh_warp, reproject_with_rotation,
+    rotate_rodrigues, EyeMesh, HeadMotion, InpaintContext, InpaintStats, MeshVertex,
+    ANCHOR_CONFIDENCE, DEFAULT_DEPTH_CUT_THRESHOLD, DEFAULT_DEPTH_GATE_TOLERANCE, SHARP_CONFIDENCE,
 };

@@ -38,24 +38,46 @@ pub(super) unsafe extern "system" fn wait_frame(
     if session.phase != FramePhase::Idle {
         return xr::Result::ERROR_CALL_ORDER_INVALID;
     }
-    let period = if session.ipc.has_frame_sink() || session.ipc.feedback().has_live_feedback() {
-        session
-            .ipc
-            .feedback()
-            .display_period_ns()
-            .clamp(2_000_000, 100_000_000)
-    } else {
-        PERIOD
-    };
+    let (period, refresh_period_ns, pace_divisor) =
+        if session.ipc.has_frame_sink() || session.ipc.feedback().has_live_feedback() {
+            let (refresh_ns, divisor) = session.ipc.feedback().refresh_period_and_divisor();
+            let period = session
+                .ipc
+                .feedback()
+                .display_period_ns()
+                .clamp(2_000_000, 100_000_000);
+            (period, refresh_ns, divisor)
+        } else {
+            (PERIOD, PERIOD as u64, 1)
+        };
     let previous = session.last_prediction;
-    let clock = xr_try!(
-        i64::try_from(xr_try!(now()).as_nanos()).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
-    );
-    let delay = previous.saturating_sub(clock).max(0);
-    if delay > 1_000_000_000 {
-        return xr::Result::ERROR_RUNTIME_FAILURE;
-    }
-    let sleep_ns = delay.min(period);
+    let clock_u64 = xr_try!(now()).as_nanos();
+    let clock = xr_try!(i64::try_from(clock_u64).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
+    let (phase_sync_enabled, vsync_anchor, pipeline_tail_ns, mapping_unc_ns, margin_ns) =
+        session.ipc.feedback().phase_sync_state();
+    let sleep_ns = if phase_sync_enabled && vsync_anchor.is_some() {
+        if pipeline_tail_ns > 0 {
+            session.phase_pacer.observe_pipeline_tail(pipeline_tail_ns);
+        }
+        let decision = session.phase_pacer.plan_wake(snail_timing::PhaseSyncInput {
+            now_pc_ns: clock_u64,
+            refresh_period_ns,
+            pace_divisor,
+            phase_sync_enabled,
+            vsync_anchor_pc_ns: vsync_anchor,
+            mapping_uncertainty_ns: mapping_unc_ns,
+            safety_margin_override_ns: margin_ns,
+        });
+        i64::try_from(decision.sleep_ns)
+            .unwrap_or(period)
+            .min(period)
+    } else {
+        let delay = previous.saturating_sub(clock).max(0);
+        if delay > 1_000_000_000 {
+            return xr::Result::ERROR_RUNTIME_FAILURE;
+        }
+        delay.min(period)
+    };
     session.phase = FramePhase::Waiting;
     drop(state);
     // WaitFrame is the sole intentional pacer. Neither provider state nor GPU
@@ -71,9 +93,9 @@ pub(super) unsafe extern "system" fn wait_frame(
     if session.phase != FramePhase::Waiting {
         return xr::Result::ERROR_CALL_ORDER_INVALID;
     }
-    let clock = xr_try!(
-        i64::try_from(xr_try!(now()).as_nanos()).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
-    );
+    let wake_u64 = xr_try!(now()).as_nanos();
+    session.phase_pacer.record_wake(wake_u64);
+    let clock = xr_try!(i64::try_from(wake_u64).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE));
     let prediction = xr_try!(clock
         .checked_add(period)
         .map(|value| value.max(previous.saturating_add(period)))
@@ -794,6 +816,12 @@ pub(super) unsafe extern "system" fn end_frame(
     let render_work_ns = submitted_at_pc_ns
         .saturating_sub(session.frame_begin_ns)
         .max(0) as u64;
+    if render_work_ns > 0 {
+        let budget_ns = session.ipc.feedback().display_period_ns().max(1) as u64;
+        session
+            .phase_pacer
+            .observe_render(render_work_ns, render_work_ns > budget_ns);
+    }
 
     // Check if both eyes are LabGpu (legacy CapturePool path) vs live IPC path.
     let lab_sources: Option<[(Arc<GpuImage>, u32); 2]> = (|| {

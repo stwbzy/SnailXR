@@ -123,11 +123,14 @@ pub enum SettingKey {
     BodyFloorStanding = 50,
     /// Floor of the seated profile, encoded alike.
     BodyFloorSeated = 51,
+    /// Reflex-2 SSW (V3 depth-cut/inpainting, Unified Late-Warp on real & SSW
+    /// frames, local stick-turn warp). Listed with SSW settings (`SSW_V1`).
+    SswReflex2 = 52,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -175,6 +178,7 @@ impl SettingKey {
         Self::BodyProfile,
         Self::BodyFloorStanding,
         Self::BodyFloorSeated,
+        Self::SswReflex2,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -244,6 +248,7 @@ impl SettingKey {
             Self::BodyProfile => "body_profile",
             Self::BodyFloorStanding => "body_floor_standing",
             Self::BodyFloorSeated => "body_floor_seated",
+            Self::SswReflex2 => "ssw_reflex2",
         }
     }
 
@@ -296,7 +301,8 @@ impl SettingKey {
             | Self::BodyMetaLegLock
             | Self::BodyProfile
             | Self::BodyFloorStanding
-            | Self::BodyFloorSeated => ApplyClass::Live,
+            | Self::BodyFloorSeated
+            | Self::SswReflex2 => ApplyClass::Live,
             Self::EyeWidth
             | Self::EyeHeight
             | Self::RefreshHz
@@ -686,6 +692,8 @@ pub struct ServerSettings {
     pub ssw_mode: SswMode,
     pub ssw_budget_kbps: u32,
     pub ssw_estimator: SswEstimator,
+    /// Reflex-2 low-latency SSW on the headset (setting 52), on by default.
+    pub ssw_reflex2: bool,
     pub audio_enabled: bool,
     pub audio_volume_percent: u16,
     pub mic_enabled: bool,
@@ -756,6 +764,7 @@ impl Default for ServerSettings {
             ssw_mode: SswMode::Auto,
             ssw_budget_kbps: SSW_BUDGET_KBPS_DEFAULT,
             ssw_estimator: SswEstimator::Pc,
+            ssw_reflex2: true,
             audio_enabled: true,
             audio_volume_percent: 100,
             mic_enabled: true,
@@ -935,6 +944,7 @@ impl ServerSettings {
             SettingKey::SswMode => SettingValue::Choice(self.ssw_mode.index()),
             SettingKey::SswMotionBudgetKbps => SettingValue::U32(self.ssw_budget_kbps),
             SettingKey::SswEstimator => SettingValue::Choice(self.ssw_estimator.index()),
+            SettingKey::SswReflex2 => SettingValue::Bool(self.ssw_reflex2),
             SettingKey::AudioEnabled => SettingValue::Bool(self.audio_enabled),
             SettingKey::AudioVolumePercent => {
                 SettingValue::U32(u32::from(self.audio_volume_percent))
@@ -1010,7 +1020,8 @@ impl ServerSettings {
             | SettingKey::ControllerSafeguards
             | SettingKey::BodyAutoReal
             | SettingKey::HandTracking
-            | SettingKey::BodyMetaFidelity => SettingRange::Bool,
+            | SettingKey::BodyMetaFidelity
+            | SettingKey::SswReflex2 => SettingRange::Bool,
             SettingKey::BodyMetaSupervisor => SettingRange::Choice {
                 options: BODY_META_SUPERVISOR_OPTIONS,
             },
@@ -1159,6 +1170,9 @@ impl ServerSettings {
                 if let Some(estimator) = SswEstimator::from_index(index) {
                     self.ssw_estimator = estimator;
                 }
+            }
+            (SettingKey::SswReflex2, SettingValue::Bool(value)) => {
+                self.ssw_reflex2 = value;
             }
             (SettingKey::AudioEnabled, SettingValue::Bool(value)) => self.audio_enabled = value,
             (SettingKey::AudioVolumePercent, SettingValue::U32(value)) => {
@@ -1328,6 +1342,7 @@ impl ServerSettings {
             SettingKey::SswMode => self.ssw_mode.name().to_owned(),
             SettingKey::SswMotionBudgetKbps => format!("{} kbps", self.ssw_budget_kbps),
             SettingKey::SswEstimator => self.ssw_estimator.name().to_owned(),
+            SettingKey::SswReflex2 => on_off(self.ssw_reflex2).to_owned(),
             SettingKey::AudioEnabled => on_off(self.audio_enabled).to_owned(),
             SettingKey::AudioVolumePercent => format!("{} %", self.audio_volume_percent),
             SettingKey::MicEnabled => on_off(self.mic_enabled).to_owned(),
@@ -1484,7 +1499,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=51).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=52).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1513,7 +1528,8 @@ mod tests {
         assert_eq!(SettingKey::from_id(49), Some(SettingKey::BodyProfile));
         assert_eq!(SettingKey::from_id(50), Some(SettingKey::BodyFloorStanding));
         assert_eq!(SettingKey::from_id(51), Some(SettingKey::BodyFloorSeated));
-        assert_eq!(SettingKey::from_id(52), None);
+        assert_eq!(SettingKey::from_id(52), Some(SettingKey::SswReflex2));
+        assert_eq!(SettingKey::from_id(53), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));

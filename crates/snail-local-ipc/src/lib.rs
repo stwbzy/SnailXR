@@ -43,11 +43,12 @@ pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, ColorSpace, CompositorVisualsMsg, FrameClientMessage,
     FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,
     JitterMode, OverlayLayerMsg, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
-    SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN, FRAME_IPC_VERSION,
-    FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_PACE_DIVISOR, MAX_RAW_UPLOAD_BYTES,
-    MAX_RAW_UPLOAD_DIM, MAX_REGISTERED_IMAGES, OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
-    OVERLAY_TRANSFORM_ABSOLUTE_STANDING, OVERLAY_TRANSFORM_HEAD_RELATIVE,
-    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    ServerPacingMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg, FRAME_CLIENT_MSG_LEN,
+    FRAME_IPC_VERSION, FRAME_SERVER_MSG_LEN, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_PACE_DIVISOR,
+    MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM, MAX_REGISTERED_IMAGES,
+    OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
+    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
+    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 pub use input::{
     bind_v2_listener, serve_v2_connection_until, touch_plus_buttons, HandPoseSnapshot,

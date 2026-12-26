@@ -19,7 +19,7 @@ use snail_local_ipc::{
     create_raw_rgba_memfd, BodySnapshot, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
     HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply,
     PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
-    SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
+    ServerPacingMsg, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
 };
 
 const MAX_HAPTIC_QUEUE: usize = 16;
@@ -193,6 +193,12 @@ pub(crate) struct LiveOpticsAndFeedback {
     pose_connected: AtomicBool,
     frame_connected: AtomicBool,
     frames_submitted: AtomicU64,
+    phase_sync_enabled: AtomicBool,
+    phase_sync_env_override: bool,
+    vsync_anchor_pc_ns: AtomicU64,
+    pipeline_tail_ns: AtomicU64,
+    mapping_uncertainty_ns: AtomicU32,
+    safety_margin_ns: AtomicU32,
 }
 
 impl Default for LiveOpticsAndFeedback {
@@ -213,6 +219,16 @@ impl Default for LiveOpticsAndFeedback {
             .unwrap_or(90_000)
             .clamp(30_000, 144_000);
         let defaults = HeadsetOptics::QUEST_3S_DEFAULT;
+        let (phase_sync_enabled, phase_sync_env_override) =
+            match std::env::var("SNAILXR_PHASE_SYNC")
+                .ok()
+                .map(|raw| raw.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("0" | "false" | "off") => (false, true),
+                Some("1" | "true" | "on") => (true, true),
+                _ => (true, false),
+            };
         Self {
             eye_width: AtomicU32::new(width),
             eye_height: AtomicU32::new(height),
@@ -226,6 +242,12 @@ impl Default for LiveOpticsAndFeedback {
             pose_connected: AtomicBool::new(false),
             frame_connected: AtomicBool::new(false),
             frames_submitted: AtomicU64::new(0),
+            phase_sync_enabled: AtomicBool::new(phase_sync_enabled),
+            phase_sync_env_override,
+            vsync_anchor_pc_ns: AtomicU64::new(0),
+            pipeline_tail_ns: AtomicU64::new(0),
+            mapping_uncertainty_ns: AtomicU32::new(0),
+            safety_margin_ns: AtomicU32::new(0),
         }
     }
 }
@@ -261,6 +283,41 @@ impl LiveOpticsAndFeedback {
             self.right_fov_bits[i].store(msg.optics.right_fov_rad[i].to_bits(), Ordering::Release);
         }
         self.optics_received.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn apply_pacing(&self, msg: ServerPacingMsg) {
+        if !msg.is_well_formed() {
+            return;
+        }
+        if !self.phase_sync_env_override {
+            self.phase_sync_enabled
+                .store(msg.phase_sync_enabled, Ordering::Release);
+        }
+        self.vsync_anchor_pc_ns
+            .store(msg.vsync_anchor_pc_ns, Ordering::Release);
+        if msg.pipeline_tail_ns > 0 {
+            self.pipeline_tail_ns
+                .store(msg.pipeline_tail_ns, Ordering::Release);
+        }
+        self.mapping_uncertainty_ns
+            .store(msg.mapping_uncertainty_ns, Ordering::Release);
+        self.safety_margin_ns
+            .store(msg.safety_margin_ns, Ordering::Release);
+    }
+
+    pub(crate) fn phase_sync_state(&self) -> (bool, Option<u64>, u64, u64, u64) {
+        let enabled = self.phase_sync_enabled.load(Ordering::Acquire);
+        let anchor = self.vsync_anchor_pc_ns.load(Ordering::Acquire);
+        let tail = self.pipeline_tail_ns.load(Ordering::Acquire);
+        let unc = u64::from(self.mapping_uncertainty_ns.load(Ordering::Acquire));
+        let margin = u64::from(self.safety_margin_ns.load(Ordering::Acquire));
+        (enabled, (anchor > 0).then_some(anchor), tail, unc, margin)
+    }
+
+    pub(crate) fn refresh_period_and_divisor(&self) -> (u64, u8) {
+        let refresh_mhz = u64::from(self.refresh_millihz.load(Ordering::Acquire).max(30_000));
+        let divisor = self.pace_divisor.load(Ordering::Acquire).max(1);
+        (1_000_000_000_000_u64 / refresh_mhz, divisor)
     }
 
     pub(crate) fn recommended_eye_size(&self) -> (u32, u32) {
@@ -844,6 +901,7 @@ fn run_frame_worker(
                 match c.try_recv_server_message() {
                     Ok(Some(FrameServerMessage::Feedback(msg))) => feedback.apply_feedback(msg),
                     Ok(Some(FrameServerMessage::Optics(msg))) => feedback.apply_optics(msg),
+                    Ok(Some(FrameServerMessage::Pacing(msg))) => feedback.apply_pacing(msg),
                     Ok(None) => break,
                     Err(_) => {
                         client = None;

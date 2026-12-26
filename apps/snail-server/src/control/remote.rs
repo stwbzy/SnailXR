@@ -338,6 +338,7 @@ pub fn is_ssw_setting(id: wire::SettingId) -> bool {
         wire::SettingId::SSW_MODE,
         wire::SettingId::SSW_MOTION_BUDGET_KBPS,
         wire::SettingId::SSW_ESTIMATOR,
+        wire::SettingId::SSW_REFLEX2,
     ]
     .contains(&id)
 }
@@ -563,14 +564,14 @@ mod tests {
     }
 
     #[test]
-    fn ssw_settings_are_15_to_17() {
+    fn ssw_settings_are_15_to_17_and_reflex2() {
         let ids: Vec<u16> = SettingKey::ALL
             .into_iter()
             .map(key_to_wire)
             .filter(|id| is_ssw_setting(*id))
             .map(wire::SettingId::get)
             .collect();
-        assert_eq!(ids, [15, 16, 17]);
+        assert_eq!(ids, [15, 16, 17, 52]);
     }
 
     #[test]
@@ -600,6 +601,7 @@ mod tests {
                 wire::SettingId::SSW_MOTION_BUDGET_KBPS,
             ),
             (SettingKey::SswEstimator, wire::SettingId::SSW_ESTIMATOR),
+            (SettingKey::SswReflex2, wire::SettingId::SSW_REFLEX2),
             (SettingKey::AudioEnabled, wire::SettingId::AUDIO_ENABLED),
             (
                 SettingKey::AudioVolumePercent,

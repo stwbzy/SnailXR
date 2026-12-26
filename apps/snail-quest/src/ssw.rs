@@ -15,8 +15,9 @@ use std::time::Instant;
 
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
-    decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldInfo, FieldShape,
-    HandField, MotionField, SswCounters, WireDepth, MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
+    decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldChoice, FieldInfo,
+    FieldShape, HandField, MotionField, SswCounters, UnifiedLateWarp, WireDepth, MAX_MOTION_CHUNKS,
+    MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -276,6 +277,9 @@ pub(crate) struct SswLink {
 struct LinkInner {
     negotiated: AtomicBool,
     mode: AtomicU8,
+    /// Reflex-2 Unified Late-Warp + V3 Inpainting + Local Stick-Turn toggle
+    /// (controlled by `SettingId::SSW_REFLEX2`, enabled by default when SSW is negotiated).
+    reflex2: AtomicBool,
     current_config_revision: AtomicU32,
     assembler: Mutex<FieldAssembler>,
     shared: Mutex<Shared>,
@@ -316,6 +320,10 @@ impl SswLink {
             snail_ssw::SswMode::Off as u8
         };
         self.inner.mode.store(default_mode, Ordering::Release);
+        // Reflex-2 turns on when the server advertises SettingId::SSW_REFLEX2 = true
+        // (ServerSettings::default() enables it automatically on new servers, while
+        // older servers stay on legacy V2/V4 synthesis).
+        self.inner.reflex2.store(false, Ordering::Release);
         self.inner.negotiated.store(negotiated, Ordering::Release);
     }
 
@@ -337,11 +345,24 @@ impl SswLink {
         self.inner
             .mode
             .store(snail_ssw::SswMode::Off as u8, Ordering::Release);
+        self.inner.reflex2.store(false, Ordering::Release);
         self.inner
             .current_config_revision
             .store(0, Ordering::Release);
         lock(&self.inner.assembler).reset();
         lock(&self.inner.shared).ready.clear();
+    }
+
+    /// Enables or disables Reflex-2 mode (V3 depth-cut/inpainting + Unified
+    /// Late-Warp on real & SSW frames + local stick-turn warp).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_reflex2(&self, enabled: bool) {
+        self.inner.reflex2.store(enabled, Ordering::Release);
+    }
+
+    /// Whether Reflex-2 mode is active for this session.
+    pub(crate) fn reflex2(&self) -> bool {
+        self.negotiated() && self.inner.reflex2.load(Ordering::Acquire)
     }
 
     /// Whether this session negotiated `SSW_V1`.
@@ -446,10 +467,12 @@ impl SswLink {
         if let Some(lead_us) = lead {
             shared.push_lead(lead_us);
         }
-        // Fields for frames older than the one now shown are no longer needed.
+        // Keep up to 2 recent fields before `frame_id` so Reflex-2 Unified
+        // Late-Warp can fall back to `N-1` depth if `field(N)` finishes arriving
+        // slightly after real frame `N` decodes.
         shared
             .ready
-            .retain(|ready| ready.completed.info.frame_id >= frame_id);
+            .retain(|ready| ready.completed.info.frame_id.saturating_add(2) >= frame_id);
     }
 
     /// Render thread: the field for `frame_id`, if it is complete.
@@ -458,6 +481,19 @@ impl SswLink {
             .ready
             .iter()
             .find(|ready| ready.completed.info.frame_id == frame_id)
+            .map(|ready| ready.completed.clone())
+    }
+
+    /// Render thread: newest complete depth-bearing field strictly older than
+    /// `frame_id`, for Reflex-2 head-only fallback when `field(N)` arrives late.
+    pub(crate) fn fallback_depth_for(&self, frame_id: u64) -> Option<CompletedField> {
+        lock(&self.inner.shared)
+            .ready
+            .iter()
+            .rev()
+            .find(|ready| {
+                ready.completed.info.frame_id < frame_id && ready.completed.depth.is_some()
+            })
             .map(|ready| ready.completed.clone())
     }
 
@@ -551,22 +587,22 @@ pub(crate) struct WarpPlan {
     /// frame shows them and where they are to be drawn now.
     pub(crate) hands: Option<(Arc<HandField>, [i64; 2])>,
     pub(crate) ratio: f32,
+    pub(crate) v3_inpaint: bool,
+    pub(crate) reflex2_origin: bool,
+    pub(crate) blend: f32,
+    pub(crate) exact_field: bool,
+    pub(crate) render_pose_ns: u64,
+    pub(crate) prev_render_pose_ns: Option<u64>,
 }
 
-/// Per-refresh SSW decisions of the render thread (RFC-0007 §4.1).
-///
-/// One deliberate difference from the RFC formula: `r` is measured from the
-/// display time at which the frame on screen was **first shown**, not from
-/// its `render_pose_time`. The headset predicts poses far ahead for the PC
-/// (Wi-Fi horizon), so `render_pose_time` is later than the refreshes that
-/// show the frame and `r` would never be positive. What matters for smooth
-/// motion is how far the display advanced since the frame appeared, in units
-/// of the interval between real frames: 0.5 for every other refresh at half
-/// rate.
+/// Per-refresh SSW decisions of the render thread (RFC-0007 §4.1 + Reflex-2
+/// Unified Late-Warp).
 #[derive(Debug, Default)]
 pub(crate) struct SswPresenter {
     current: Option<(ShownFrame, u64)>,
     previous_real: Option<u64>,
+    previous_render_pose_ns: Option<u64>,
+    unified: UnifiedLateWarp,
 }
 
 impl SswPresenter {
@@ -592,12 +628,15 @@ impl SswPresenter {
             .current
             .is_none_or(|(shown, _)| shown.frame_id != frame_id);
         if new_real {
-            let previous = self.current.map(|(shown, _)| shown.frame_id);
-            if previous.is_some_and(|prev_id| frame_id < prev_id) {
+            let previous = self.current.map(|(shown, _)| shown);
+            if previous.is_some_and(|prev| frame_id < prev.frame_id) {
                 // Frame ids went back: a new stream.
                 self.previous_real = None;
+                self.previous_render_pose_ns = None;
+                self.unified.reset();
             } else {
-                self.previous_real = previous;
+                self.previous_real = previous.map(|prev| prev.frame_id);
+                self.previous_render_pose_ns = previous.map(|prev| prev.render_pose_ns);
             }
             link.note_presented(frame_id, now);
             let Some(frame) = frame else {
@@ -612,10 +651,12 @@ impl SswPresenter {
         }
         let (shown, first_display_ns) = self.current?;
         let mode = link.mode();
-        let completed = if new_real {
-            None
+        let reflex2 = link.reflex2();
+        let exact = link.field_for(shown.frame_id);
+        let fallback = if reflex2 && exact.is_none() {
+            link.fallback_depth_for(shown.frame_id)
         } else {
-            link.field_for(shown.frame_id)
+            None
         };
         let current_config_revision = link
             .current_config_revision()
@@ -625,7 +666,7 @@ impl SswPresenter {
         } else {
             shown.reference_space_generation
         };
-        let decision = snail_ssw::decide(&snail_ssw::RefreshContext {
+        let ctx = snail_ssw::RefreshContext {
             mode,
             new_real_frame_ready: new_real,
             presented: Some(snail_ssw::PresentedFrame {
@@ -637,46 +678,55 @@ impl SswPresenter {
                 keyframe: shown.keyframe,
                 config_changed: shown.config_changed,
             }),
-            field: completed.as_ref().map(|c| c.info),
+            field: exact.as_ref().map(|c| c.info),
             current_config_revision,
             current_reference_space_generation,
             predicted_display_time_ns: display_ns,
-        });
-        if mode != snail_ssw::SswMode::Off {
-            link.record_decision(decision);
-        }
-        let ratio = match decision {
-            snail_ssw::Decision::Synthesize { ratio } => Some(ratio),
-            snail_ssw::Decision::FollowHead(_) => Some(0.0),
-            _ => None,
         };
-        match (ratio, completed) {
-            (Some(ratio), Some(completed)) => Some(WarpPlan {
-                field: completed.field,
-                depth: completed.depth,
-                hands: completed.hands.map(|hands| {
-                    let interval = f64::from(completed.info.source_interval_ns);
-                    let moved = (interval * f64::from(ratio)) as i64;
-                    let ago = grips_ago(shown.render_pose_ns, display_ns, moved, hands.lag_ms());
-                    (hands, ago)
-                }),
-                ratio,
-            }),
-            _ => None,
+        let late = self
+            .unified
+            .decide_refresh(&ctx, reflex2, fallback.as_ref().map(|c| c.info));
+        if mode != snail_ssw::SswMode::Off {
+            link.record_decision(late.base_decision);
         }
+        if !late.should_warp {
+            return None;
+        }
+        let (completed, exact_field) = match late.field_choice {
+            Some(FieldChoice::Exact) => (exact?, true),
+            Some(FieldChoice::FallbackDepthOnly) => (fallback?, false),
+            None => return None,
+        };
+        let hands = if exact_field {
+            completed.hands.map(|hands| {
+                let interval = f64::from(completed.info.source_interval_ns);
+                let moved = (interval * f64::from(late.ratio)) as i64;
+                let ago = self.unified.hand_grips_ago(
+                    shown.render_pose_ns,
+                    display_ns,
+                    moved,
+                    hands.lag_ms(),
+                    late.live_hand_target,
+                );
+                (hands, ago)
+            })
+        } else {
+            None
+        };
+        let v3_inpaint = reflex2 && completed.depth.is_some();
+        Some(WarpPlan {
+            field: completed.field,
+            depth: completed.depth,
+            hands,
+            ratio: late.ratio,
+            v3_inpaint,
+            reflex2_origin: late.use_render_pose_origin,
+            blend: late.blend,
+            exact_field,
+            render_pose_ns: shown.render_pose_ns,
+            prev_render_pose_ns: self.previous_render_pose_ns,
+        })
     }
-}
-
-/// How long before the refresh at `display_ns` a controller was where the hand of a
-/// frame is, and where that hand has to go: as much later as the field is stretched
-/// (`moved_ns`), so that in a stall it slows down with everything else.
-///
-/// The hand is as old as the frame: it goes on from there, over poses that were
-/// already measured, to where the next real frame will show it.
-fn grips_ago(render_pose_ns: u64, display_ns: u64, moved_ns: i64, lag_ms: f32) -> [i64; 2] {
-    let lag = (f64::from(lag_ms) * 1e6) as i64;
-    let age = display_ns.wrapping_sub(render_pose_ns) as i64 + lag;
-    [age, age - moved_ns]
 }
 
 fn micros(duration: std::time::Duration) -> i32 {
@@ -1211,5 +1261,94 @@ mod tests {
             .on_refresh(&link, 7, Some(shown(7)), 2, 7 * REFRESH_NS, t0)
             .is_none());
         assert_eq!(link.telemetry().skip_no_field, 0);
+    }
+
+    fn deliver_with_depth(link: &SswLink, frame_id: u64, prev: u64, now: Instant) {
+        let source = field(frame_id as i8);
+        let depth_field =
+            snail_ssw::DepthField::from_parts(source.shape(), vec![0.5; source.shape().blocks()])
+                .unwrap();
+        let wire = WireDepth::new(&depth_field, source.shape());
+        let payload = snail_ssw::encode_with_depth(&source, &wire, Encoding::Raw);
+        let parts: Vec<Vec<u8>> = payload
+            .chunks(MOTION_CHUNK_BYTES)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let count = parts.len() as u8;
+        let total = payload.len() as u16;
+        for (idx, part) in parts.iter().enumerate() {
+            let mut c = chunk(frame_id, prev, idx as u8, count, total, part);
+            c.flags = MotionFieldFlags::HEAD_COMPENSATED.union(MotionFieldFlags::HAS_DEPTH);
+            assert!(link.push_chunk(&c, now));
+        }
+    }
+
+    #[test]
+    fn reflex2_warps_real_and_ssw_frames_and_falls_back_on_late_field() {
+        let link = SswLink::default();
+        link.begin_session(true);
+        assert!(
+            !link.reflex2(),
+            "waits for server SettingId::SSW_REFLEX2 before enabling"
+        );
+        link.set_reflex2(true);
+        assert!(link.reflex2());
+        let mut presenter = SswPresenter::default();
+        let t0 = Instant::now();
+
+        // Frame 4: prime
+        deliver_with_depth(&link, 4, 3, t0);
+        let w4_real = presenter
+            .on_refresh(&link, 4, Some(shown(4)), 1, 1_000_000_000, t0)
+            .expect("Reflex-2 warps real frame 4 when depth is ready");
+        assert_eq!(w4_real.ratio, 0.0);
+        assert!(w4_real.reflex2_origin && w4_real.v3_inpaint && w4_real.exact_field);
+
+        // Frame 5 real arrives BEFORE field(5): falls back to field(4) depth smoothly!
+        let w5_real = presenter
+            .on_refresh(
+                &link,
+                5,
+                Some(shown(5)),
+                1,
+                1_000_000_000 + 2 * REFRESH_NS,
+                t0,
+            )
+            .expect("Reflex-2 falls back to N-1 depth when field(N) is late");
+        assert_eq!(w5_real.ratio, 0.0);
+        assert!(w5_real.reflex2_origin && w5_real.v3_inpaint && !w5_real.exact_field);
+        assert!(w5_real.hands.is_none(), "never apply N-1 hands to N");
+
+        // Now field(5) completes before the SSW refresh of frame 5!
+        deliver_with_depth(&link, 5, 4, t0 + Duration::from_millis(4));
+        let w5_ssw = presenter
+            .on_refresh(
+                &link,
+                5,
+                Some(shown(5)),
+                1,
+                1_000_000_000 + 3 * REFRESH_NS,
+                t0,
+            )
+            .expect("SSW refresh uses exact field(5)");
+        assert!(w5_ssw.ratio > 0.4 && w5_ssw.ratio < 0.6);
+        assert!(w5_ssw.reflex2_origin && w5_ssw.v3_inpaint && w5_ssw.exact_field);
+
+        // Turning Reflex-2 off returns to legacy real-unwarped behavior.
+        link.set_reflex2(false);
+        deliver_with_depth(&link, 6, 5, t0);
+        assert!(
+            presenter
+                .on_refresh(
+                    &link,
+                    6,
+                    Some(shown(6)),
+                    1,
+                    1_000_000_000 + 4 * REFRESH_NS,
+                    t0,
+                )
+                .is_none(),
+            "legacy mode must not warp real frame 6"
+        );
     }
 }

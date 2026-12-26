@@ -1190,6 +1190,64 @@ impl HandField {
         }
     }
 
+    /// Direct displacement `to - at` in encoded pixels for each hand block,
+    /// without dividing by `ratio`. Used by Reflex-2 Unified Late-Warp on real
+    /// frames (`ratio = 0`) where `slip_ratio = 0.0` so only measured
+    /// controller motion is applied with zero blind slip extrapolation.
+    pub fn steer_direct(
+        &self,
+        intrinsics: &[EyeIntrinsics; 2],
+        (head, ipd_m): (Rigid, f32),
+        hands: &[Option<[Rigid; 2]>; 2],
+        slip_ratio: f32,
+        lens: Option<EyeLens<'_>>,
+        mut put: impl FnMut(usize, [f32; 2]),
+    ) {
+        let shape = self.shape;
+        let gw = usize::from(shape.grid_w());
+        let block = f32::from(shape.block_px());
+        let eyes = [0, 1].map(|eye| Eye::new(intrinsics[eye], head, ipd_m, eye));
+        let tracks = [0, 1].map(|hand: usize| {
+            let (going, [first, now]) = (self.moves[hand]?, hands[hand]?);
+            let along = |eye: &Eye| Track::new(eye, eye, |p| carry(going.arm, first, now, p));
+            Some((going, [along(&eyes[0]), along(&eyes[1])]))
+        });
+        let warped = |warp: &dyn Fn(usize, [f32; 2]) -> [f32; 2], eye: usize, at: [f32; 2]| {
+            let k = &intrinsics[eye];
+            let [w, h] = [k.width as f32, k.height as f32];
+            let [x, y] = warp(eye, [at[0] / w, at[1] / h]);
+            [x * w, y * h]
+        };
+        for (index, &owner) in self.owner.iter().enumerate() {
+            let hand = usize::from(owner).checked_sub(1);
+            let Some((going, tracks)) = hand.and_then(|h| tracks.get(h)?.as_ref()) else {
+                continue;
+            };
+            let (eye, i) = (
+                index / shape.blocks_per_eye(),
+                index % shape.blocks_per_eye(),
+            );
+            let at = [i % gw, i / gw].map(|b| (b as f32 + 0.5) * block);
+            let seen = lens.map_or(at, |lens| warped(lens.to_linear, eye, at));
+            let Some(to) = tracks[eye].at(seen, going.inverse) else {
+                continue;
+            };
+            let to = if slip_ratio > 0.0 {
+                let slip = Slip {
+                    shift: going.shift,
+                    bend: going.bend,
+                };
+                let grip = going.grips[eye];
+                let adds = slip.at([seen[0] - grip[0], seen[1] - grip[1]]);
+                [to[0] + slip_ratio * adds[0], to[1] + slip_ratio * adds[1]]
+            } else {
+                to
+            };
+            let to = lens.map_or(to, |lens| warped(lens.to_encoded, eye, to));
+            put(index, [to[0] - at[0], to[1] - at[1]]);
+        }
+    }
+
     /// The vectors of `field` with the hands steered ([`Self::steer`]), in field order.
     pub fn steered(
         &self,

@@ -21,8 +21,8 @@ use std::io::Cursor;
 use ash::vk;
 use snail_core::FoveationParams;
 use snail_ssw::{
-    anchor_mask, EyeIntrinsics, EyeLens, HandField, MotionField, Quat, Rigid, WireDepth,
-    MAX_GRID_DIM, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE,
+    anchor_mask, EyeIntrinsics, EyeLens, FieldShape, HandField, MotionField, Quat, Rigid,
+    WireDepth, MAX_GRID_DIM, WIRE_DEPTH_TOP, WIRE_MAX_INVERSE,
 };
 
 const VERTEX_SPV: &[u8] = include_bytes!("../shaders/ssw_warp.vert.spv");
@@ -32,16 +32,48 @@ const PRESENT_VERTEX_SPV: &[u8] = include_bytes!("../shaders/present.vert.spv");
 const DEPTH_FORMAT: vk::Format = vk::Format::D16_UNORM;
 /// Largest field: two eyes of 160×160 blocks, one word each.
 const MAX_FIELD_WORDS: usize = 2 * MAX_GRID_DIM as usize * MAX_GRID_DIM as usize;
-const FIELD_BYTES: u64 = (MAX_FIELD_WORDS * 4) as u64;
+/// Packed 1-byte-per-block previous-frame depth for Tier 2 temporal inpainting.
+const MAX_PREV_DEPTH_WORDS: usize = MAX_FIELD_WORDS.div_ceil(4) + 4;
+const TOTAL_SSBO_WORDS: usize = MAX_FIELD_WORDS + MAX_PREV_DEPTH_WORDS;
+const FIELD_BYTES: u64 = (TOTAL_SSBO_WORDS * 4) as u64;
+/// Offset of the `WarpExtra` std140 UBO inside each slot buffer (256-byte aligned,
+/// meeting Vulkan's worst-case `minUniformBufferOffsetAlignment`).
+const EXTRA_OFFSET: u64 = FIELD_BYTES.div_ceil(256) * 256;
+const EXTRA_BYTES: u64 = std::mem::size_of::<WarpExtraGpu>() as u64;
+const SLOT_BUFFER_BYTES: u64 = EXTRA_OFFSET + EXTRA_BYTES;
 /// One range for both stages: the mesh block (bytes 0..48), `uint flags`
 /// (48), the eye's `vec4 fov` (64), its tangents (80) and how it moved (96).
 const PUSH_BYTES: usize = 112;
 const FLAGS_OFFSET: usize = 48;
-/// `flags`: dither the final write, sample with Catmull-Rom.
+/// `flags`: dither the final write, sample with Catmull-Rom, V3 depth-cut +
+/// 3-tier inpainting, and valid temporal ¼-res history cache.
 const FLAG_DITHER: u32 = 1;
 const FLAG_SHARP: u32 = 2;
+const FLAG_INPAINT: u32 = 4;
+const FLAG_HIST_VALID: u32 = 8;
 const FOV_OFFSET: usize = 64;
 const HEAD_OFFSET: usize = 80;
+
+/// Per-eye std140 payload matching `struct EyeExtra` in `ssw_warp.{vert,frag}`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct EyeExtraGpu {
+    other_src_rect: [f32; 4],
+    other_fov: [f32; 4],
+    other_tan_lrud: [f32; 4],
+    other_shift: [f32; 4],
+    hist_src_rect: [f32; 4],
+    hist_shift: [f32; 4],
+    stick_rot: [f32; 4],
+    meta: [u32; 4],
+}
+
+/// std140 uniform block matching `WarpExtra` in `ssw_warp.{vert,frag}` (256 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct WarpExtraGpu {
+    eye: [EyeExtraGpu; 2],
+}
 /// Centre and edge ratios that leave the eye linear.
 const LINEAR_FOV: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
 const COLOR_LAYER_RANGE: fn(u32) -> vk::ImageSubresourceRange = |layer| vk::ImageSubresourceRange {
@@ -93,6 +125,26 @@ pub(crate) struct WarpSource {
     pub(crate) foveation: Option<FoveationParams>,
 }
 
+/// V3 depth-cut, stereo/temporal disocclusion inpainting, and Reflex-2
+/// local stick-turn rotation options.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct V3Shift {
+    /// Inter-pupillary distance in metres (for Tier 1 other-eye reprojection).
+    pub(crate) ipd_m: f32,
+    /// Inverse-depth discontinuity threshold in `1/m` (`0.0` disables depth-cut/inpaint).
+    pub(crate) depth_cut_threshold: f32,
+    /// Occlusion gate tolerance in `1/m` for other-eye and temporal history.
+    pub(crate) depth_gate_tolerance: f32,
+    /// Per-eye Rodrigues axis*angle rotation in frame view axes (Reflex-2 stick-turn).
+    pub(crate) stick_rotation: [[f32; 3]; 2],
+    /// World-space eye positions and orientations of the source frame (enables
+    /// Tier 2 ¼-res temporal history cache across frames).
+    pub(crate) source_eyes: Option<([[f32; 3]; 2], [Quat; 2])>,
+    /// When `true` and `ratio <= 0.0` (Reflex-2 real-frame warp), steers hand
+    /// blocks directly to live controller poses while zeroing scene flow vectors.
+    pub(crate) direct_hands: bool,
+}
+
 /// Depth of the frame on screen and how the eyes moved since it appeared.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadShift<'a> {
@@ -102,6 +154,7 @@ pub(crate) struct HeadShift<'a> {
     /// Metres, in the view axes of the frame.
     pub(crate) moved: [[f32; 3]; 2],
     pub(crate) hands: Option<HandShift<'a>>,
+    pub(crate) v3: Option<V3Shift>,
 }
 
 /// The hands of the frame on screen and where their controllers went.
@@ -136,6 +189,10 @@ fn depth_word(level: u8, attached: bool) -> u32 {
 
 /// Rewrites the blocks of the hands: they go where the controllers went, in front
 /// at their own depth, and pull the blocks around like any that moves.
+///
+/// When `direct` is `true` (Reflex-2 real-frame warp with `ratio = 0`), writes
+/// the raw pixel displacement (`slip_ratio = 0.0`) so the shader runs with
+/// `effective_ratio = 1.0` over zeroed scene vectors.
 fn steer_words(
     words: &mut [u32],
     hands: &HandShift<'_>,
@@ -143,6 +200,7 @@ fn steer_words(
     eye_px: [usize; 2],
     foveation: Option<FoveationParams>,
     (quant, ratio): (u8, f32),
+    direct: bool,
 ) {
     let eyes = tan.map(|t| EyeIntrinsics {
         tan_left: t[0],
@@ -170,24 +228,22 @@ fn steer_words(
             *word = *word & !depth_word(WIRE_DEPTH_TOP, true) | depth_word(level, false);
         }
     }
-    field.steer(
-        &eyes,
-        hands.head,
-        &hands.grips,
-        ratio,
-        lens,
-        |block, vector| {
-            let vector = vector.map(|v| {
-                (v * f32::from(quant))
-                    .round()
-                    .clamp(-WORD_REACH, WORD_REACH) as i32
-            });
-            if let Some(word) = words.get_mut(block) {
-                let depth = *word & depth_word(WIRE_DEPTH_TOP, true);
-                *word = field_word(vector, 3, false) | depth;
-            }
-        },
-    );
+    let put = |block: usize, vector: [f32; 2]| {
+        let vector = vector.map(|v| {
+            (v * f32::from(quant))
+                .round()
+                .clamp(-WORD_REACH, WORD_REACH) as i32
+        });
+        if let Some(word) = words.get_mut(block) {
+            let depth = *word & depth_word(WIRE_DEPTH_TOP, true);
+            *word = field_word(vector, 3, false) | depth;
+        }
+    };
+    if direct {
+        field.steer_direct(&eyes, hands.head, &hands.grips, 0.0, lens, put);
+    } else {
+        field.steer(&eyes, hands.head, &hands.grips, ratio, lens, put);
+    }
 }
 
 /// Longest believable step of an eye between two refreshes, metres. Beyond it
@@ -284,6 +340,38 @@ pub(crate) fn eye_fov(foveation: Option<FoveationParams>, eye: usize) -> [f32; 4
     })
 }
 
+/// Metadata of one quarter-resolution temporal history frame.
+#[derive(Clone, Debug)]
+struct HistoryMeta {
+    source_id: u64,
+    shape: FieldShape,
+    /// Packed `level (7 bits) | (attached << 7)` per block for both eyes.
+    depth_bytes: Vec<u8>,
+    eye_pos: [[f32; 3]; 2],
+    eye_quat: [Quat; 2],
+}
+
+/// One ping-pong quarter-resolution side-by-side history texture.
+struct HistorySlot {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+    meta: Option<HistoryMeta>,
+}
+
+impl Default for HistorySlot {
+    fn default() -> Self {
+        Self {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            layout: vk::ImageLayout::UNDEFINED,
+            meta: None,
+        }
+    }
+}
+
 /// One swapchain image: its two eye layers and the per-image field buffer.
 struct Slot {
     color_views: [vk::ImageView; 2],
@@ -291,9 +379,12 @@ struct Slot {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u32,
+    mapped_extra: *mut WarpExtraGpu,
     descriptor_set: vk::DescriptorSet,
     /// Allocation ID of the source image view currently bound in `descriptor_set`.
     source_id: Option<u64>,
+    /// Index (`0` or `1`) of the history image currently bound at binding 2.
+    history_bound: Option<usize>,
     /// Timestamps were written by the last recording of this slot.
     timing_pending: bool,
 }
@@ -313,6 +404,10 @@ pub(crate) struct SswWarpProgram {
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    /// Ping-pong quarter-resolution side-by-side temporal history cache (V3 Tier 2).
+    history: [HistorySlot; 2],
+    history_extent: vk::Extent2D,
+    history_write_idx: usize,
     extent: vk::Extent2D,
     slots: Vec<Slot>,
     query_pool: vk::QueryPool,
@@ -378,6 +473,12 @@ impl SswWarpProgram {
             depth_image: vk::Image::null(),
             depth_memory: vk::DeviceMemory::null(),
             depth_view: vk::ImageView::null(),
+            history: [HistorySlot::default(), HistorySlot::default()],
+            history_extent: vk::Extent2D {
+                width: (extent.width / 2).max(64),
+                height: (extent.height / 4).max(64),
+            },
+            history_write_idx: 0,
             extent,
             slots: Vec::with_capacity(images.len()),
             query_pool: vk::QueryPool::null(),
@@ -389,6 +490,7 @@ impl SswWarpProgram {
         unsafe {
             program.create_pipeline(format, filter)?;
             program.create_depth(memory)?;
+            program.create_history(memory, format)?;
             program.create_slots(memory, format, images)?;
         }
         Ok(program)
@@ -473,7 +575,17 @@ impl SswWarpProgram {
                     .binding(1)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             ];
             self.set_layout = device
                 .create_descriptor_set_layout(
@@ -684,6 +796,76 @@ impl SswWarpProgram {
         Ok(())
     }
 
+    unsafe fn create_history(
+        &mut self,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        format: vk::Format,
+    ) -> Result<(), WarpError> {
+        let device = &self.device;
+        let extent = self.history_extent;
+        // SAFETY: plain object creation on a live device; Drop destroys created handles.
+        unsafe {
+            for slot in &mut self.history {
+                slot.image = device
+                    .create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(format)
+                            .extent(vk::Extent3D {
+                                width: extent.width,
+                                height: extent.height,
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                            .initial_layout(vk::ImageLayout::UNDEFINED),
+                        None,
+                    )
+                    .map_err(|e| WarpError::new("create history image", e))?;
+                let req = device.get_image_memory_requirements(slot.image);
+                let index = memory_type(
+                    memory,
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .or_else(|| {
+                    memory_type(
+                        memory,
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                })
+                .ok_or_else(|| WarpError::new("select history memory", "no compatible type"))?;
+                slot.memory = device
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(index),
+                        None,
+                    )
+                    .map_err(|e| WarpError::new("allocate history memory", e))?;
+                device
+                    .bind_image_memory(slot.image, slot.memory, 0)
+                    .map_err(|e| WarpError::new("bind history memory", e))?;
+                slot.view = device
+                    .create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(slot.image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(format)
+                            .subresource_range(COLOR_LAYER_RANGE(0)),
+                        None,
+                    )
+                    .map_err(|e| WarpError::new("create history view", e))?;
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn create_slots(
         &mut self,
         memory: &vk::PhysicalDeviceMemoryProperties,
@@ -698,9 +880,12 @@ impl SswWarpProgram {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(count),
+                    .descriptor_count(count * 2),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(count),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(count),
             ];
             self.descriptor_pool = device
@@ -728,8 +913,10 @@ impl SswWarpProgram {
                     buffer: vk::Buffer::null(),
                     memory: vk::DeviceMemory::null(),
                     mapped: std::ptr::null_mut(),
+                    mapped_extra: std::ptr::null_mut(),
                     descriptor_set: vk::DescriptorSet::null(),
                     source_id: None,
+                    history_bound: None,
                     timing_pending: false,
                 });
                 let slot = self.slots.last_mut().expect("pushed above");
@@ -760,8 +947,11 @@ impl SswWarpProgram {
                 slot.buffer = device
                     .create_buffer(
                         &vk::BufferCreateInfo::default()
-                            .size(FIELD_BYTES)
-                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                            .size(SLOT_BUFFER_BYTES)
+                            .usage(
+                                vk::BufferUsageFlags::STORAGE_BUFFER
+                                    | vk::BufferUsageFlags::UNIFORM_BUFFER,
+                            )
                             .sharing_mode(vk::SharingMode::EXCLUSIVE),
                         None,
                     )
@@ -784,10 +974,17 @@ impl SswWarpProgram {
                 device
                     .bind_buffer_memory(slot.buffer, slot.memory, 0)
                     .map_err(|e| WarpError::new("bind field memory", e))?;
-                slot.mapped = device
-                    .map_memory(slot.memory, 0, FIELD_BYTES, vk::MemoryMapFlags::empty())
-                    .map_err(|e| WarpError::new("map field memory", e))?
-                    .cast();
+                let raw_mapped = device
+                    .map_memory(
+                        slot.memory,
+                        0,
+                        SLOT_BUFFER_BYTES,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                    .map_err(|e| WarpError::new("map field memory", e))?;
+                slot.mapped = raw_mapped.cast();
+                slot.mapped_extra = raw_mapped.cast::<u8>().add(EXTRA_OFFSET as usize).cast();
+                *slot.mapped_extra = WarpExtraGpu::default();
                 let layouts = [self.set_layout];
                 slot.descriptor_set = device
                     .allocate_descriptor_sets(
@@ -800,14 +997,35 @@ impl SswWarpProgram {
                     .buffer(slot.buffer)
                     .offset(0)
                     .range(FIELD_BYTES)];
+                let extra_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(slot.buffer)
+                    .offset(EXTRA_OFFSET)
+                    .range(EXTRA_BYTES)];
+                let hist_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(self.history[0].view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(slot.descriptor_set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&buffer_info)],
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(slot.descriptor_set)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&buffer_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(slot.descriptor_set)
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&hist_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(slot.descriptor_set)
+                            .dst_binding(3)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(&extra_info),
+                    ],
                     &[],
                 );
+                slot.history_bound = Some(0);
             }
         }
         Ok(())
@@ -842,10 +1060,52 @@ impl SswWarpProgram {
             return Err(WarpError::new("check depth", "not the grid of the field"));
         }
         let extent = self.extent;
+        let history_extent = self.history_extent;
         let query_pool = self.query_pool;
         let timestamp_timing = self.timestamp_timing;
         let device = self.device.clone();
         let sampler = self.sampler;
+        let width = source.extent.width as f32;
+        let height = source.extent.height as f32;
+        let quads = u32::from(shape.grid_w()) * u32::from(shape.grid_h());
+
+        // Select the ping-pong history image holding the *previous* frame (not
+        // `source.source_id`).
+        let write_already_has_source = self.history[self.history_write_idx]
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.source_id == source.source_id);
+        let read_idx = if write_already_has_source {
+            1 - self.history_write_idx
+        } else {
+            self.history_write_idx
+        };
+        let read_hist_view = self.history[read_idx].view;
+        let read_hist_image = self.history[read_idx].image;
+        let read_hist_needs_init = self.history[read_idx].layout == vk::ImageLayout::UNDEFINED;
+
+        // Check if temporal history matches this frame's grid and head rotation.
+        let v3_opt = head.and_then(|h| h.v3);
+        let hist_valid = match (head, v3_opt, self.history[read_idx].meta.as_ref()) {
+            (Some(_), Some(v3), Some(meta))
+                if meta.source_id != source.source_id
+                    && meta.shape == shape
+                    && v3.depth_cut_threshold > 0.0 =>
+            {
+                v3.source_eyes.is_some_and(|(_, cur_q)| {
+                    let dot = |a: Quat, b: Quat| {
+                        (a.0[0] * b.0[0] + a.0[1] * b.0[1] + a.0[2] * b.0[2] + a.0[3] * b.0[3])
+                            .abs()
+                    };
+                    // Translation-only temporal reprojection is valid while head
+                    // rotation between consecutive frames stays under ~10°.
+                    dot(meta.eye_quat[0], cur_q[0]) >= 0.996
+                        && dot(meta.eye_quat[1], cur_q[1]) >= 0.996
+                })
+            }
+            _ => false,
+        };
+
         let slot = self
             .slots
             .get_mut(slot_index)
@@ -856,27 +1116,135 @@ impl SswWarpProgram {
             let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
 
             // Field: one word per block ([`field_word`], [`depth_word`]).
+            // On a Reflex-2 real-frame warp (`ratio <= 0` with `direct_hands`),
+            // non-hand scene vectors are zeroed so only measured controller
+            // displacement moves hand blocks (effective shader ratio = 1.0).
+            let direct_hands = ratio <= 0.0
+                && v3_opt.is_some_and(|v| v.direct_hands)
+                && head
+                    .and_then(|h| h.hands)
+                    .is_some_and(|h| h.field.shape() == shape);
+            let shader_ratio = if direct_hands { 1.0 } else { ratio };
             let anchors = anchor_mask(field);
-            let words = std::slice::from_raw_parts_mut(slot.mapped, shape.blocks());
-            for (((word, vector), confidence), anchor) in words
+            let words = std::slice::from_raw_parts_mut(slot.mapped, TOTAL_SSBO_WORDS);
+            for (((word, vector), confidence), anchor) in words[..shape.blocks()]
                 .iter_mut()
                 .zip(field.vectors())
                 .zip(field.confidence())
                 .zip(anchors)
             {
-                *word = field_word(vector.map(i32::from), *confidence, anchor);
+                let v = if direct_hands {
+                    [0, 0]
+                } else {
+                    vector.map(i32::from)
+                };
+                *word = field_word(v, *confidence, anchor);
             }
             if let Some(head) = head {
-                for (word, (level, attached)) in words.iter_mut().zip(head.depth.blocks()) {
+                for (word, (level, attached)) in
+                    words[..shape.blocks()].iter_mut().zip(head.depth.blocks())
+                {
                     *word |= depth_word(level, attached);
                 }
                 if let Some(hands) = head.hands.filter(|h| h.field.shape() == shape) {
                     let (x0, x1) = source.eye_x[0];
                     let eye_px = [(x1 - x0).max(1) as usize, source.extent.height as usize];
-                    let step = (shape.quant(), ratio);
-                    steer_words(words, &hands, &head.tan, eye_px, source.foveation, step);
+                    let step = (shape.quant(), shader_ratio);
+                    steer_words(
+                        &mut words[..shape.blocks()],
+                        &hands,
+                        &head.tan,
+                        eye_px,
+                        source.foveation,
+                        step,
+                        direct_hands,
+                    );
                 }
             }
+
+            // Pack previous-frame depth bytes right after the current field for Tier 2.
+            let prev_depth_word_offset = (shape.blocks().div_ceil(4) * 4).min(MAX_FIELD_WORDS);
+            if hist_valid {
+                if let Some(meta) = self.history[read_idx].meta.as_ref() {
+                    let dst_words = &mut words[prev_depth_word_offset..];
+                    for (wi, chunk) in meta.depth_bytes.chunks(4).enumerate() {
+                        if wi >= dst_words.len() {
+                            break;
+                        }
+                        let mut packed = 0u32;
+                        for (bi, &b) in chunk.iter().enumerate() {
+                            packed |= u32::from(b) << (bi * 8);
+                        }
+                        dst_words[wi] = packed;
+                    }
+                }
+            }
+
+            // Populate WarpExtra UBO for both eyes.
+            let mut extra = WarpExtraGpu::default();
+            if let (Some(head), Some(v3)) = (head, v3_opt) {
+                let rects = [0, 1].map(|e| {
+                    let (x0, x1) = source.eye_x[e];
+                    let eye_w = (x1 - x0).max(1) as f32;
+                    [x0 as f32 / width, 0.0, eye_w / width, 1.0]
+                });
+                let fovs = [0, 1].map(|e| eye_fov(source.foveation, e));
+                let hist_meta = hist_valid
+                    .then(|| self.history[read_idx].meta.as_ref())
+                    .flatten();
+                for eye in 0..2 {
+                    let other = 1 - eye;
+                    let ipd_sign = if eye == 0 { 1.0 } else { -1.0 };
+                    let other_shift = [
+                        ipd_sign * v3.ipd_m - head.moved[eye][0],
+                        -head.moved[eye][1],
+                        -head.moved[eye][2],
+                        v3.depth_cut_threshold.max(0.0),
+                    ];
+                    let (hist_src_rect, hist_shift) = match (hist_meta, v3.source_eyes) {
+                        (Some(meta), Some((cur_pos, cur_quat))) => {
+                            let step_world = between(cur_pos[eye], meta.eye_pos[eye]);
+                            let hist_to_cur = cur_quat[eye].conjugate().rotate(step_world);
+                            let shift = [
+                                hist_to_cur[0] - head.moved[eye][0],
+                                hist_to_cur[1] - head.moved[eye][1],
+                                hist_to_cur[2] - head.moved[eye][2],
+                                v3.depth_gate_tolerance.max(0.01),
+                            ];
+                            let hrect = if eye == 0 {
+                                [0.0, 0.0, 0.5, 1.0]
+                            } else {
+                                [0.5, 0.0, 0.5, 1.0]
+                            };
+                            (hrect, shift)
+                        }
+                        _ => ([0.0; 4], [0.0, 0.0, 0.0, v3.depth_gate_tolerance.max(0.01)]),
+                    };
+                    let r = v3.stick_rotation[eye];
+                    let r_len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                    extra.eye[eye] = EyeExtraGpu {
+                        other_src_rect: rects[other],
+                        other_fov: fovs[other],
+                        other_tan_lrud: head.tan[other],
+                        other_shift,
+                        hist_src_rect,
+                        hist_shift,
+                        stick_rot: [
+                            r[0],
+                            r[1],
+                            r[2],
+                            if r_len.is_finite() { r_len } else { 0.0 },
+                        ],
+                        meta: [
+                            other as u32 * quads,
+                            prev_depth_word_offset as u32,
+                            eye as u32 * quads,
+                            0,
+                        ],
+                    };
+                }
+            }
+            *slot.mapped_extra = extra;
 
             if slot.source_id != Some(source.source_id) {
                 let image_info = [vk::DescriptorImageInfo::default()
@@ -892,6 +1260,32 @@ impl SswWarpProgram {
                     &[],
                 );
                 slot.source_id = Some(source.source_id);
+            }
+            if slot.history_bound != Some(read_idx) {
+                let hist_info = [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(read_hist_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(slot.descriptor_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&hist_info)],
+                    &[],
+                );
+                slot.history_bound = Some(read_idx);
+            }
+
+            if read_hist_needs_init {
+                image_barrier(
+                    &device,
+                    command,
+                    read_hist_image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+                self.history[read_idx].layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             }
 
             source_barrier(
@@ -924,9 +1318,12 @@ impl SswWarpProgram {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent,
             };
-            let quads = u32::from(shape.grid_w()) * u32::from(shape.grid_h());
-            let width = source.extent.width as f32;
-            let height = source.extent.height as f32;
+            let v3_flags = match v3_opt {
+                Some(v3) if head.is_some() && v3.depth_cut_threshold > 0.0 => {
+                    FLAG_INPAINT | if hist_valid { FLAG_HIST_VALID } else { 0 }
+                }
+                _ => 0,
+            };
             for eye in 0..2 {
                 let (x0, x1) = source.eye_x[eye];
                 let eye_w = (x1 - x0).max(1) as f32;
@@ -940,7 +1337,7 @@ impl SswWarpProgram {
                 let push = push_constants(
                     [x0 as f32 / width, 0.0, eye_w / width, 1.0],
                     [eye_w, height],
-                    ratio,
+                    shader_ratio,
                     1.0 / f32::from(shape.quant()),
                     [
                         u32::from(shape.grid_w()),
@@ -948,7 +1345,7 @@ impl SswWarpProgram {
                         u32::from(shape.block_px()),
                         eye as u32 * quads,
                     ],
-                    sharp | if self.dither { FLAG_DITHER } else { 0 },
+                    sharp | v3_flags | if self.dither { FLAG_DITHER } else { 0 },
                     head_push(eye_fov(source.foveation, eye), head, eye),
                 );
                 device.cmd_begin_render_pass(
@@ -1010,6 +1407,94 @@ impl SswWarpProgram {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             );
+
+            // Capture this real frame once into the ping-pong ¼-res history cache
+            // so the *next* real frame has it ready for Tier 2 vertical inpainting.
+            if let (Some(head), Some(v3)) = (head, v3_opt) {
+                if let Some((eye_pos, eye_quat)) = v3.source_eyes {
+                    if v3.depth_cut_threshold > 0.0 && !write_already_has_source {
+                        if self.history[self.history_write_idx].meta.is_some() {
+                            self.history_write_idx = 1 - self.history_write_idx;
+                        }
+                        let dst = &mut self.history[self.history_write_idx];
+                        image_barrier(
+                            &device,
+                            command,
+                            dst.image,
+                            dst.layout,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        );
+                        let subresource = vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        };
+                        let half_w = (history_extent.width / 2) as i32;
+                        let dst_h = history_extent.height as i32;
+                        let regions = [0usize, 1].map(|eye| {
+                            let (sx0, sx1) = source.eye_x[eye];
+                            let dx0 = if eye == 0 { 0 } else { half_w };
+                            let dx1 = if eye == 0 {
+                                half_w
+                            } else {
+                                history_extent.width as i32
+                            };
+                            vk::ImageBlit {
+                                src_subresource: subresource,
+                                src_offsets: [
+                                    vk::Offset3D { x: sx0, y: 0, z: 0 },
+                                    vk::Offset3D {
+                                        x: sx1,
+                                        y: source.extent.height as i32,
+                                        z: 1,
+                                    },
+                                ],
+                                dst_subresource: subresource,
+                                dst_offsets: [
+                                    vk::Offset3D { x: dx0, y: 0, z: 0 },
+                                    vk::Offset3D {
+                                        x: dx1,
+                                        y: dst_h,
+                                        z: 1,
+                                    },
+                                ],
+                            }
+                        });
+                        device.cmd_blit_image(
+                            command,
+                            source.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            dst.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &regions,
+                            vk::Filter::LINEAR,
+                        );
+                        image_barrier(
+                            &device,
+                            command,
+                            dst.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        );
+                        dst.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                        let depth_bytes: Vec<u8> = head
+                            .depth
+                            .blocks()
+                            .map(|(level, attached)| {
+                                (level & 0x7f) | if attached { 0x80 } else { 0 }
+                            })
+                            .collect();
+                        dst.meta = Some(HistoryMeta {
+                            source_id: source.source_id,
+                            shape,
+                            depth_bytes,
+                            eye_pos,
+                            eye_quat,
+                        });
+                    }
+                }
+            }
             Ok(previous_us)
         }
     }
@@ -1044,9 +1529,21 @@ impl SswWarpProgram {
             .slots
             .get_mut(slot_index)
             .ok_or_else(|| WarpError::new("select slot", "index out of range"))?;
+        let hist0_needs_init = self.history[0].layout == vk::ImageLayout::UNDEFINED;
+        let hist0_image = self.history[0].image;
         // SAFETY: see the function contract.
         unsafe {
             let previous_us = take_timing(&device, query_pool, timestamp_timing, slot_index, slot);
+            if hist0_needs_init {
+                image_barrier(
+                    &device,
+                    command,
+                    hist0_image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+                self.history[0].layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            }
             if slot.source_id != Some(source.source_id) {
                 let image_info = [vk::DescriptorImageInfo::default()
                     .sampler(sampler)
@@ -1265,6 +1762,64 @@ unsafe fn source_barrier(
     }
 }
 
+/// Transitions a single-layer 2D history image between layouts.
+///
+/// # Safety
+/// `command` is recording and `image` is in `old` (layer 0, mip 0).
+unsafe fn image_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+) {
+    let (src_access, src_stage) = match old {
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+        ),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        ),
+        _ => (
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+        ),
+    };
+    let (dst_access, dst_stage) = match new {
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+        ),
+        _ => (
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        ),
+    };
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(COLOR_LAYER_RANGE(0));
+    // SAFETY: see contract.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
 /// Whether writes through a view of `format` are sRGB-encoded by the hardware.
 pub(crate) fn is_srgb(format: vk::Format) -> bool {
     matches!(
@@ -1331,6 +1886,13 @@ impl Drop for SswWarpProgram {
             }
             device.destroy_query_pool(self.query_pool, None);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
+            for hist in &self.history {
+                device.destroy_image_view(hist.view, None);
+                device.destroy_image(hist.image, None);
+                if hist.memory != vk::DeviceMemory::null() {
+                    device.free_memory(hist.memory, None);
+                }
+            }
             device.destroy_image_view(self.depth_view, None);
             device.destroy_image(self.depth_image, None);
             if self.depth_memory != vk::DeviceMemory::null() {
@@ -1382,6 +1944,8 @@ mod gpu_tests {
         head: std::cell::RefCell<Option<EyeShift>>,
         /// Hands of the next recordings; they need `head`.
         hands: std::cell::RefCell<Option<Hands>>,
+        /// Optional V3 depth-cut/inpaint/stick-turn parameters.
+        v3: std::cell::Cell<Option<V3Shift>>,
         /// Format of the source and target images (UNORM unless a test sets it).
         format: std::cell::Cell<vk::Format>,
         timestamp_timing: Option<(f32, u32)>,
@@ -1440,6 +2004,7 @@ mod gpu_tests {
                     foveation: std::cell::Cell::new(None),
                     head: std::cell::RefCell::new(None),
                     hands: std::cell::RefCell::new(None),
+                    v3: std::cell::Cell::new(None),
                     timestamp_timing: (valid_bits > 0)
                         .then_some((properties.limits.timestamp_period, valid_bits)),
                     name: properties
@@ -1729,6 +2294,7 @@ mod gpu_tests {
                                 tan: [*tan; 2],
                                 moved: [*moved; 2],
                                 hands,
+                                v3: self.v3.get(),
                             });
                             program.record(command, 0, source_desc, field, ratio, head)
                         }
@@ -2418,6 +2984,565 @@ mod gpu_tests {
         assert!(
             dithered_error < plain_error / 2.0,
             "plain {plain_error}, dithered {dithered_error}"
+        );
+    }
+
+    #[test]
+    fn gpu_v3_depth_cut_and_other_eye_inpaint_matches_cpu_reference() {
+        let Some(host) = Host::new() else {
+            eprintln!("skipping GPU V3 test: no Vulkan graphics device");
+            return;
+        };
+        // 640x480 with 16-px motion blocks matches ssw-lab's room scale and
+        // WireDepth's 32-px depth grid (~20x15 depth blocks, stereo disparity > 1 depth block).
+        let (w, h) = (640usize, 480usize);
+        let block = 16usize;
+        let shape =
+            FieldShape::new(2, (w / block) as u8, (h / block) as u8, block as u8, 2).unwrap();
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        let tan = [k.tan_left, k.tan_right, k.tan_up, k.tan_down];
+        let ipd = 0.064_f32;
+        let bg_z = 3.0_f32;
+        let fg_z = 0.45_f32;
+
+        let render = |eye_pos: [f32; 3]| -> Plane {
+            Plane::from_fn(w, h, |x, y| {
+                let tx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                let ty = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
+                let fx = eye_pos[0] + tx * fg_z;
+                let fy = eye_pos[1] + ty * fg_z;
+                if (-0.12..=0.12).contains(&fx) && (-0.12..=0.12).contains(&fy) {
+                    230
+                } else {
+                    let bx = ((eye_pos[0] + tx * bg_z) * 10.0).floor() as i32;
+                    let by = ((eye_pos[1] + ty * bg_z) * 10.0).floor() as i32;
+                    if (bx + by).rem_euclid(2) == 0 {
+                        55
+                    } else {
+                        165
+                    }
+                }
+            })
+            .unwrap()
+        };
+
+        let left_src = render([-ipd * 0.5, 0.0, 0.0]);
+        let right_src = render([ipd * 0.5, 0.0, 0.0]);
+        let mut inv = vec![1.0 / bg_z; shape.blocks()];
+        for eye in 0..2 {
+            let ex = if eye == 0 { -ipd * 0.5 } else { ipd * 0.5 };
+            for by in 0..usize::from(shape.grid_h()) {
+                for bx in 0..usize::from(shape.grid_w()) {
+                    let tx = ((bx as f32 + 0.5) * block as f32) / w as f32 * 2.0 - 1.0;
+                    let ty = 1.0 - ((by as f32 + 0.5) * block as f32) / h as f32 * 2.0;
+                    let fx = ex + tx * fg_z;
+                    let fy = ty * fg_z;
+                    if (-0.12..=0.12).contains(&fx) && (-0.12..=0.12).contains(&fy) {
+                        inv[shape.index(eye, bx, by)] = 1.0 / fg_z;
+                    }
+                }
+            }
+        }
+        let depth = DepthField::from_parts(shape, inv).unwrap();
+        let wire = WireDepth::new(&depth, shape);
+        let qdepth = wire.field();
+        let field = MotionField::zeroed(shape);
+        let moved = [0.05, 0.0, 0.0];
+        let truth = render([-ipd * 0.5 + moved[0], 0.0, 0.0]);
+
+        // Run V2 on GPU (no inpaint)
+        *host.head.borrow_mut() = Some((wire.clone(), tan, moved));
+        host.v3.set(None);
+        let (gpu_v2, v2_us) = host.warp([&left_src, &right_src], &field, 0.0);
+
+        // Run V3 on GPU (depth-cut + stereo other-eye inpaint)
+        host.v3.set(Some(V3Shift {
+            ipd_m: ipd,
+            depth_cut_threshold: snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+            depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+            stick_rotation: [[0.0; 3]; 2],
+            source_eyes: Some((
+                [[-ipd * 0.5, 0.0, 0.0], [ipd * 0.5, 0.0, 0.0]],
+                [Quat::IDENTITY; 2],
+            )),
+            direct_hands: false,
+        }));
+        let (gpu_v3, v3_us) = host.warp([&left_src, &right_src], &field, 0.0);
+
+        // Compare GPU V3 with CPU V3 reference and ground truth
+        let head = HeadMotion {
+            depth: &qdepth,
+            intrinsics: k,
+            translation: moved,
+        };
+        let cpu_mesh = EyeMesh::new_v3(
+            &field,
+            0,
+            [w, h],
+            1.0,
+            0.0,
+            &head,
+            None,
+            snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+            [0.0; 3],
+        );
+        let (cpu_v3, stats) = snail_ssw::draw_mesh_inpainted(
+            left_src.view(),
+            &cpu_mesh,
+            &snail_ssw::InpaintContext {
+                depth: &qdepth,
+                eye: 0,
+                intrinsics: k,
+                head_moved: moved,
+                stick_rotation: [0.0; 3],
+                other_eye: Some((right_src.view(), k, [ipd - moved[0], 0.0, 0.0])),
+                history: None,
+                depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+            },
+        );
+        let diff = mean_abs_diff(gpu_v3[0].view(), cpu_v3.view());
+        let psnr_v2 = snail_ssw::psnr(truth.view(), gpu_v2[0].view(), 16);
+        let psnr_v3 = snail_ssw::psnr(truth.view(), gpu_v3[0].view(), 16);
+        eprintln!(
+            "{}: V3 GPU vs CPU mean diff={diff:.3} levels, GPU V2={psnr_v2:.2} dB ({v2_us:?} µs) -> V3={psnr_v3:.2} dB ({v3_us:?} µs), holes={stats:?}",
+            host.name
+        );
+        assert!(
+            diff < 2.0,
+            "GPU V3 diverged from CPU reference: mean diff {diff:.3}"
+        );
+        assert!(
+            stats.filled_other_eye > stats.holes / 2,
+            "expected stereo other-eye to fill majority of holes: {stats:?}"
+        );
+        assert!(
+            psnr_v3 > psnr_v2 + 0.8,
+            "GPU V3 should beat GPU V2 on disocclusion: v2={psnr_v2:.2} dB, v3={psnr_v3:.2} dB"
+        );
+    }
+
+    #[test]
+    fn gpu_v3_stick_turn_rotation_matches_cpu_reference() {
+        let Some(host) = Host::new() else {
+            eprintln!("skipping GPU stick-turn test: no Vulkan graphics device");
+            return;
+        };
+        let (w, h) = (192usize, 192usize);
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        let tan = [k.tan_left, k.tan_right, k.tan_up, k.tan_down];
+        let tex = textured(w, h, [0.0, 0.0], 7);
+        let depth = DepthField::from_parts(shape, vec![0.4; shape.blocks()]).unwrap();
+        let wire = WireDepth::new(&depth, shape);
+        let qdepth = wire.field();
+        let field = MotionField::zeroed(shape);
+        let stick_rot = [0.0, 0.08, 0.0]; // ~4.6 deg smooth-turn yaw
+        let ipd = 0.064_f32;
+
+        *host.head.borrow_mut() = Some((wire, tan, [0.0; 3]));
+        host.v3.set(Some(V3Shift {
+            ipd_m: ipd,
+            depth_cut_threshold: snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+            depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+            stick_rotation: [stick_rot; 2],
+            source_eyes: None,
+            direct_hands: false,
+        }));
+        let (gpu_out, gpu_us) = host.warp([&tex, &tex], &field, 0.0);
+
+        let head = HeadMotion {
+            depth: &qdepth,
+            intrinsics: k,
+            translation: [0.0; 3],
+        };
+        let cpu_mesh = EyeMesh::new_v3(
+            &field,
+            0,
+            [w, h],
+            1.0,
+            0.0,
+            &head,
+            None,
+            snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+            stick_rot,
+        );
+        let (cpu_out, _) = snail_ssw::draw_mesh_inpainted(
+            tex.view(),
+            &cpu_mesh,
+            &snail_ssw::InpaintContext {
+                depth: &qdepth,
+                eye: 0,
+                intrinsics: k,
+                head_moved: [0.0; 3],
+                stick_rotation: stick_rot,
+                other_eye: Some((tex.view(), k, [ipd, 0.0, 0.0])),
+                history: None,
+                depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+            },
+        );
+        let diff = mean_abs_diff(gpu_out[0].view(), cpu_out.view());
+        let unwarped_diff = mean_abs_diff(gpu_out[0].view(), tex.view());
+        eprintln!(
+            "{}: stick-turn GPU vs CPU mean diff={diff:.3} levels (vs unwarped {unwarped_diff:.2}), gpu={gpu_us:?} µs",
+            host.name
+        );
+        assert!(unwarped_diff > 10.0, "stick yaw did not warp image");
+        assert!(
+            diff < 2.0,
+            "GPU stick-turn diverged from CPU reference: mean diff {diff:.3}"
+        );
+    }
+
+    #[test]
+    fn gpu_v3_temporal_history_fills_vertical_disocclusion() {
+        let Some(host) = Host::new() else {
+            eprintln!("skipping GPU temporal history test: no Vulkan graphics device");
+            return;
+        };
+        // 640x480 with 16-px motion blocks -> 20x15 WireDepth (32-px) grid.
+        // An 8 cm vertical bob moves the foreground card by ~43 px (> 1 WireDepth block),
+        // opening a vertical disocclusion stripe that horizontal stereo IPD cannot see.
+        let (w, h) = (640usize, 480usize);
+        let block = 16usize;
+        let shape =
+            FieldShape::new(2, (w / block) as u8, (h / block) as u8, block as u8, 2).unwrap();
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        let tan = [k.tan_left, k.tan_right, k.tan_up, k.tan_down];
+        let ipd = 0.064_f32;
+        let bg_z = 3.0_f32;
+        let fg_z = 0.45_f32;
+        let bob_m = -0.08_f32;
+
+        let render = |eye_pos: [f32; 3]| -> Plane {
+            Plane::from_fn(w, h, |x, y| {
+                let tx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                let ty = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
+                let fx = eye_pos[0] + tx * fg_z;
+                let fy = eye_pos[1] + ty * fg_z;
+                // Wide horizontal bar so the other eye is ALSO occluded underneath!
+                if (-0.30..=0.30).contains(&fx) && (-0.08..=0.08).contains(&fy) {
+                    235
+                } else {
+                    // Horizontal stripes on the background so vertical reveal is unambiguous.
+                    let by = ((eye_pos[1] + ty * bg_z) * 6.0).floor() as i32;
+                    if by.rem_euclid(2) == 0 {
+                        45
+                    } else {
+                        175
+                    }
+                }
+            })
+            .unwrap()
+        };
+
+        let make_depth = |y_off: f32| -> WireDepth {
+            let mut inv = vec![1.0 / bg_z; shape.blocks()];
+            for eye in 0..2 {
+                let ex = if eye == 0 { -ipd * 0.5 } else { ipd * 0.5 };
+                for by in 0..usize::from(shape.grid_h()) {
+                    for bx in 0..usize::from(shape.grid_w()) {
+                        let tx = ((bx as f32 + 0.5) * block as f32) / w as f32 * 2.0 - 1.0;
+                        let ty = 1.0 - ((by as f32 + 0.5) * block as f32) / h as f32 * 2.0;
+                        let fx = ex + tx * fg_z;
+                        let fy = y_off + ty * fg_z;
+                        if (-0.30..=0.30).contains(&fx) && (-0.08..=0.08).contains(&fy) {
+                            inv[shape.index(eye, bx, by)] = 1.0 / fg_z;
+                        }
+                    }
+                }
+            }
+            let d = DepthField::from_parts(shape, inv).unwrap();
+            WireDepth::new(&d, shape)
+        };
+
+        // Frame 1 (lower head, y = -8 cm): sees the background stripes UNDER the bar.
+        // Frame 2 (head at y = 0) warped down by -8 cm: vertical hole opens underneath
+        // the wide bar where stereo IPD is also occluded, so Tier 2 temporal history
+        // blitted from Frame 1 fills it on the GPU!
+        let f1_l = render([-ipd * 0.5, bob_m, 0.0]);
+        let f1_r = render([ipd * 0.5, bob_m, 0.0]);
+        let f2_l = render([-ipd * 0.5, 0.0, 0.0]);
+        let f2_r = render([ipd * 0.5, 0.0, 0.0]);
+        let d1 = make_depth(bob_m);
+        let d2 = make_depth(0.0);
+        let field = MotionField::zeroed(shape);
+
+        let device = &host.device;
+        let (sw, sh) = (2 * w as u32, h as u32);
+        let layer = |l| vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: l,
+            layer_count: 1,
+        };
+        let barrier = |image, old, new, src, dst, layers| {
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src)
+                .dst_access_mask(dst)
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: layers,
+                })
+        };
+        // SAFETY: isolated test resources on live test device.
+        let (out_with_hist, out_no_hist) = unsafe {
+            let (source, source_mem) = host.image(
+                sw,
+                sh,
+                1,
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+            );
+            let source_view = device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(source)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(host.format.get())
+                        .subresource_range(COLOR_LAYER_RANGE(0)),
+                    None,
+                )
+                .unwrap();
+            let (target, target_mem) = host.image(
+                w as u32,
+                h as u32,
+                2,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            );
+            let bytes = u64::from(sw * sh * 4);
+            let (staging, staging_mem, mapped) = host.buffer(bytes);
+            let pixels = std::slice::from_raw_parts_mut(mapped, bytes as usize);
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(host.family),
+                    None,
+                )
+                .unwrap();
+            let cmd = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+
+            let mut run_step = |program: &mut SswWarpProgram,
+                                source_id: u64,
+                                eyes: [&Plane; 2],
+                                depth: &WireDepth,
+                                moved: [f32; 3],
+                                eye_y: f32|
+             -> Plane {
+                for y in 0..h {
+                    for x in 0..2 * w {
+                        let e = x / w;
+                        let v = eyes[e].view().at(x % w, y);
+                        let i = (y * 2 * w + x) * 4;
+                        pixels[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                    }
+                }
+                device
+                    .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .unwrap();
+                device
+                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                    .unwrap();
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(
+                        source,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        1,
+                    )],
+                );
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging,
+                    source,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layer(0))
+                        .image_extent(vk::Extent3D {
+                            width: sw,
+                            height: sh,
+                            depth: 1,
+                        })],
+                );
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(
+                        source,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        1,
+                    )],
+                );
+                let src = WarpSource {
+                    source_id,
+                    image: source,
+                    image_view: source_view,
+                    extent: vk::Extent2D {
+                        width: sw,
+                        height: sh,
+                    },
+                    eye_x: [(0, w as i32), (w as i32, sw as i32)],
+                    foveation: None,
+                };
+                let head = HeadShift {
+                    depth,
+                    tan: [tan; 2],
+                    moved: [moved; 2],
+                    hands: None,
+                    v3: Some(V3Shift {
+                        ipd_m: ipd,
+                        depth_cut_threshold: snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+                        depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+                        stick_rotation: [[0.0; 3]; 2],
+                        source_eyes: Some((
+                            [[-ipd * 0.5, eye_y, 0.0], [ipd * 0.5, eye_y, 0.0]],
+                            [Quat::IDENTITY; 2],
+                        )),
+                        direct_hands: false,
+                    }),
+                };
+                program
+                    .record(cmd, 0, src, &field, 0.0, Some(head))
+                    .unwrap();
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(
+                        target,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        2,
+                    )],
+                );
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    target,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layer(0))
+                        .image_extent(vk::Extent3D {
+                            width: w as u32,
+                            height: h as u32,
+                            depth: 1,
+                        })],
+                );
+                device.end_command_buffer(cmd).unwrap();
+                let cmds = [cmd];
+                device
+                    .queue_submit(
+                        host.queue,
+                        &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+                device.queue_wait_idle(host.queue).unwrap();
+                Plane::from_fn(w, h, |x, y| pixels[(y * w + x) * 4]).unwrap()
+            };
+
+            // Program A: Frame 1 populates history, then Frame 2 bobs down -6 cm using it.
+            let mut prog_hist = SswWarpProgram::new(
+                device,
+                &host.memory,
+                host.format.get(),
+                vk::Extent2D {
+                    width: w as u32,
+                    height: h as u32,
+                },
+                &[target],
+                vk::Filter::LINEAR,
+                None,
+            )
+            .unwrap();
+            let _ = run_step(&mut prog_hist, 1, [&f1_l, &f1_r], &d1, [0.0; 3], bob_m);
+            let with_hist = run_step(
+                &mut prog_hist,
+                2,
+                [&f2_l, &f2_r],
+                &d2,
+                [0.0, bob_m, 0.0],
+                0.0,
+            );
+
+            // Program B: Fresh program with NO history, Frame 2 bobs down.
+            let mut prog_cold = SswWarpProgram::new(
+                device,
+                &host.memory,
+                host.format.get(),
+                vk::Extent2D {
+                    width: w as u32,
+                    height: h as u32,
+                },
+                &[target],
+                vk::Filter::LINEAR,
+                None,
+            )
+            .unwrap();
+            let no_hist = run_step(
+                &mut prog_cold,
+                2,
+                [&f2_l, &f2_r],
+                &d2,
+                [0.0, bob_m, 0.0],
+                0.0,
+            );
+
+            drop(prog_hist);
+            drop(prog_cold);
+            device.destroy_command_pool(pool, None);
+            device.destroy_buffer(staging, None);
+            device.free_memory(staging_mem, None);
+            device.destroy_image(target, None);
+            device.free_memory(target_mem, None);
+            device.destroy_image_view(source_view, None);
+            device.destroy_image(source, None);
+            device.free_memory(source_mem, None);
+            (with_hist, no_hist)
+        };
+
+        let psnr_cold = snail_ssw::psnr(f1_l.view(), out_no_hist.view(), 16);
+        let psnr_hist = snail_ssw::psnr(f1_l.view(), out_with_hist.view(), 16);
+        eprintln!(
+            "{}: vertical bob GPU history PSNR: cold={psnr_cold:.2} dB -> with_history={psnr_hist:.2} dB",
+            host.name
+        );
+        assert!(
+            psnr_hist > psnr_cold + 0.5,
+            "GPU ¼-res ping-pong temporal history should improve vertical disocclusion: cold={psnr_cold:.2} dB vs hist={psnr_hist:.2} dB"
         );
     }
 }

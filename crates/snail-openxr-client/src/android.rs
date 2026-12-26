@@ -2545,8 +2545,13 @@ where
     let mut last_glass_blur_source = false;
     let mut last_ssw_warp: Option<Instant> = None;
     let mut shown_eyes = crate::ssw_warp::ShownEyes::default();
+    let mut reflex2_origin = snail_ssw::Reflex2EyeOrigin::default();
     // The controllers as the PC gets them, for the hands of the synthesized frames.
     let mut grip_path = (None, snail_ssw::ControllerPath::default());
+    // Local right-thumbstick history & online smooth-turn calibrator (Reflex-2 Phase R4).
+    let mut stick_history = snail_ssw::StickHistory::default();
+    let mut stick_calibrator = snail_ssw::StickTurnCalibrator::default();
+    let mut last_stick_cal_rev: Option<u64> = None;
     // Swapchains of the scenery that comes with the sky (the zen capsule,
     // the ribbons): made for one set of picture sizes, kept while it holds.
     let mut scenery_layers: Option<(Vec<crate::OverlayLayerSpec>, overlay_layers::OverlayLayers)> =
@@ -3073,6 +3078,10 @@ where
                     Ok(snapshot) => {
                         if grip_path.0 != Some(current_generation) {
                             grip_path = (Some(current_generation), Default::default());
+                            reflex2_origin.reset();
+                            stick_history.clear();
+                            stick_calibrator.reset();
+                            last_stick_cal_rev = None;
                         }
                         if let Ok(time) = u64::try_from(frame.predicted_display_time.as_nanos()) {
                             let grips = snapshot.controllers.map(|c| {
@@ -3081,6 +3090,11 @@ where
                                 Some((pose.position, snail_ssw::Quat(pose.orientation)))
                             });
                             grip_path.1.push(time, grips);
+                            stick_history.push(
+                                time,
+                                overlay_output.forwarded_inputs[1]
+                                    .map_or(0.0, |input| input.thumbstick[0]),
+                            );
                         }
                         let observed_time = snapshot.observed_time;
                         let pose_time = snapshot.pose_time;
@@ -3960,16 +3974,18 @@ where
                 }
             }
 
-            // Every refresh counts, warped or not: the parallax of a warp is
-            // measured from the first one that showed its frame.
+            // Every refresh counts, warped or not: track both legacy `first_shown`
+            // eye origin (V2) and true `render_pose` origin (Reflex-2 R3).
             let ssw_view = decoded.and_then(|(frame, revision)| {
-                let projection = frame.projection?;
-                let turned = [
-                    projection.eye_pose(0)?.orientation,
-                    projection.eye_pose(1)?.orientation,
-                ]
-                .map(snail_ssw::Quat);
-                let eyes = [0, 1].map(|eye| {
+                let mut projection = frame.projection?;
+                if let Some(optics) = current_optics {
+                    projection = projection.with_ipd_meters(optics.ipd_meters);
+                }
+                let eye_poses = [projection.eye_pose(0)?, projection.eye_pose(1)?];
+                let render_eyes = [eye_poses[0].position, eye_poses[1].position];
+                let turned =
+                    [eye_poses[0].orientation, eye_poses[1].orientation].map(snail_ssw::Quat);
+                let live_eyes = [0, 1].map(|eye| {
                     let at = located_views[eye].pose.position;
                     [at.x, at.y, at.z]
                 });
@@ -3987,7 +4003,9 @@ where
                     };
                     angles.map(f32::tan)
                 });
-                Some((tan, shown_eyes.moved(revision, eyes, turned)))
+                let legacy_moved = shown_eyes.moved(revision, live_eyes, turned);
+                let (_, ipd_m) = projection.head_and_ipd();
+                Some((tan, legacy_moved, render_eyes, live_eyes, turned, ipd_m))
             });
 
             // A synthetic pattern and a warped frame change with every refresh.
@@ -4026,39 +4044,122 @@ where
                         shown = None;
                     }
                 } else if let Some((decoded, revision)) = decoded {
-                    let warped =
-                        match ssw_warp.as_ref() {
-                            Some(warp) => {
-                                let hands = warp.hands.as_ref().and_then(|hands| {
-                                    let mut projection = decoded.projection?;
-                                    if let Some(optics) = current_optics {
-                                        projection = projection.with_ipd_meters(optics.ipd_meters);
-                                    }
-                                    let display = frame.predicted_display_time.as_nanos();
-                                    let grips = hands.grips_ago_ns.map(|ago| {
-                                        let time = u64::try_from(display - ago).ok();
-                                        [0, 1].map(|hand| grip_path.1.at(hand, time?))
-                                    });
-                                    Some(hand_shift(&hands.field, projection, grips))
+                    let warped = match ssw_warp.as_ref() {
+                        Some(warp) => {
+                            let hands = warp.hands.as_ref().and_then(|hands| {
+                                let mut projection = decoded.projection?;
+                                if let Some(optics) = current_optics {
+                                    projection = projection.with_ipd_meters(optics.ipd_meters);
+                                }
+                                let display = frame.predicted_display_time.as_nanos();
+                                let grips = hands.grips_ago_ns.map(|ago| {
+                                    let time = u64::try_from(display - ago).ok();
+                                    [0, 1].map(|hand| grip_path.1.at(hand, time?))
                                 });
-                                let head = warp.depth.as_deref().zip(ssw_view).map(
-                                    |(depth, (tan, moved))| crate::ssw_warp::HeadShift {
+                                Some(hand_shift(&hands.field, projection, grips))
+                            });
+                            let head =
+                                warp.depth.as_deref().zip(ssw_view).map(
+                                    |(
                                         depth,
-                                        tan,
-                                        moved,
-                                        hands,
+                                        (tan, legacy_moved, render_eyes, live_eyes, turned, ipd_m),
+                                    )| {
+                                        let display_ns =
+                                            u64::try_from(frame.predicted_display_time.as_nanos())
+                                                .unwrap_or(0);
+                                        let moved = if warp.reflex2_origin {
+                                            reflex2_origin.moved_from_render_pose(
+                                                revision,
+                                                render_eyes,
+                                                live_eyes,
+                                                turned,
+                                                warp.blend,
+                                                0.15,
+                                                0.12,
+                                            )
+                                        } else {
+                                            legacy_moved
+                                        };
+                                        // Calibrate smooth-turn rate once per real frame from the
+                                        // head-compensated motion field (Phase R4).
+                                        if warp.reflex2_origin
+                                            && warp.exact_field
+                                            && last_stick_cal_rev != Some(revision)
+                                        {
+                                            last_stick_cal_rev = Some(revision);
+                                            if let Some(prev_ns) = warp.prev_render_pose_ns {
+                                                let eye_k = snail_ssw::EyeIntrinsics {
+                                                    tan_left: tan[0][0],
+                                                    tan_right: tan[0][1],
+                                                    tan_up: tan[0][2],
+                                                    tan_down: tan[0][3],
+                                                    width: (decoded.extent.width / 2).max(1)
+                                                        as usize,
+                                                    height: decoded.extent.height.max(1) as usize,
+                                                };
+                                                if let Some(obs_yaw) =
+                                                    snail_ssw::estimate_field_yaw_rad(
+                                                        &warp.field,
+                                                        Some(depth),
+                                                        eye_k,
+                                                    )
+                                                {
+                                                    stick_calibrator.observe_frame(
+                                                        prev_ns,
+                                                        warp.render_pose_ns,
+                                                        obs_yaw,
+                                                        &stick_history,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let stick_rotation = if warp.reflex2_origin
+                                            && display_ns > warp.render_pose_ns
+                                        {
+                                            [0, 1].map(|eye| {
+                                                stick_calibrator.predict_view_rotation(
+                                                    warp.render_pose_ns,
+                                                    display_ns,
+                                                    turned[eye],
+                                                    &stick_history,
+                                                    warp.blend,
+                                                )
+                                            })
+                                        } else {
+                                            [[0.0; 3]; 2]
+                                        };
+                                        let v3 =
+                                            warp.v3_inpaint.then_some(crate::ssw_warp::V3Shift {
+                                                ipd_m,
+                                                depth_cut_threshold:
+                                                    snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+                                                depth_gate_tolerance:
+                                                    snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+                                                stick_rotation,
+                                                source_eyes: Some((render_eyes, turned)),
+                                                direct_hands: warp.reflex2_origin
+                                                    && warp.ratio <= 0.0
+                                                    && hands.is_some(),
+                                            });
+                                        crate::ssw_warp::HeadShift {
+                                            depth,
+                                            tan,
+                                            moved,
+                                            hands,
+                                            v3,
+                                        }
                                     },
                                 );
-                                renderer.submit_warped(
-                                    image_index as usize,
-                                    decoded,
-                                    revision,
-                                    warp,
-                                    head,
-                                )?
-                            }
-                            None => false,
-                        };
+                            renderer.submit_warped(
+                                image_index as usize,
+                                decoded,
+                                revision,
+                                warp,
+                                head,
+                            )?
+                        }
+                        None => false,
+                    };
                     // The present pass replaces the blit to undo the warp of
                     // a foveated stream.
                     let foveated = decoded.projection.is_some_and(|p| p.foveation().is_some());

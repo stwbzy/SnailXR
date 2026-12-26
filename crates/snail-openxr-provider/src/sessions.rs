@@ -171,6 +171,7 @@ pub(super) unsafe extern "system" fn create_session(
         phase: FramePhase::Idle,
         last_prediction: 0,
         frame_begin_ns: 0,
+        phase_pacer: snail_timing::PhaseSyncPacer::default(),
         graphics,
         vk_export,
         opengl_session,

@@ -485,6 +485,12 @@ pub fn android_main(app: AndroidApp) {
                                                 }
                                             }),
                                             ratio: plan.ratio,
+                                            v3_inpaint: plan.v3_inpaint,
+                                            reflex2_origin: plan.reflex2_origin,
+                                            blend: plan.blend,
+                                            exact_field: plan.exact_field,
+                                            render_pose_ns: plan.render_pose_ns,
+                                            prev_render_pose_ns: plan.prev_render_pose_ns,
                                             gpu_us: ssw_gpu_us.clone(),
                                         }),
                                     None => {
