@@ -3835,6 +3835,9 @@ fn sync_ssw_settings_from_message(ssw: &crate::ssw::SswLink, message: &Message<'
             (SettingId::SSW_REFLEX2, SettingValue::Bool(enabled)) => {
                 ssw.set_reflex2(enabled);
             }
+            (SettingId::SSW_REFLEX2_HANDS, SettingValue::U32(percent)) => {
+                ssw.set_live_hands(percent);
+            }
             _ => {}
         }
     }

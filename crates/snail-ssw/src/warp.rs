@@ -14,6 +14,7 @@
 use crate::depth::{reproject, DepthField};
 use crate::field::MotionField;
 use crate::geometry::EyeIntrinsics;
+use crate::hands::Steered;
 use crate::plane::{Plane, PlaneRef};
 
 /// One mesh vertex: where it samples the source and where it lands.
@@ -70,14 +71,20 @@ pub fn anchor_mask(field: &MotionField) -> Vec<bool> {
 struct Blocks<'a> {
     field: &'a MotionField,
     anchors: Vec<bool>,
-    hands: Option<&'a [[f32; 2]]>,
+    hands: Option<&'a Steered>,
 }
 
 impl<'a> Blocks<'a> {
-    fn new(field: &'a MotionField, hands: Option<&'a [[f32; 2]]>) -> Self {
+    fn new(field: &'a MotionField, hands: Option<&'a Steered>) -> Self {
+        let mut anchors = anchor_mask(field);
+        if let Some(hands) = hands {
+            for (anchor, front) in anchors.iter_mut().zip(&hands.front) {
+                *anchor &= !front;
+            }
+        }
         Self {
             field,
-            anchors: anchor_mask(field),
+            anchors,
             hands,
         }
     }
@@ -88,8 +95,31 @@ impl<'a> Blocks<'a> {
         if self.anchors[index] {
             return None;
         }
-        let v = self.hands?[index];
-        (v != self.field.effective_px(eye, bx, by)).then_some(v)
+        let hands = self.hands?;
+        let v = hands.vectors[index];
+        (hands.front[index] || v != self.field.effective_px(eye, bx, by)).then_some(v)
+    }
+
+    /// How much nearer corner `(cx, cy)` counts for the hands around it.
+    fn nearer(&self, eye: usize, depth: &DepthField, cx: usize, cy: usize) -> f32 {
+        let shape = depth.shape();
+        let Some(hands) = self.hands.filter(|h| h.front.len() == shape.blocks()) else {
+            return 1.0;
+        };
+        let (gw, gh) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+        let (mut sum, mut near) = (0.0, 0.0);
+        for by in cy.saturating_sub(1)..(cy + 1).min(gh) {
+            for bx in cx.saturating_sub(1)..(cx + 1).min(gw) {
+                let i = shape.index(eye, bx, by);
+                sum += depth.inverse()[i];
+                near += depth.inverse()[i] * if hands.front[i] { HAND_NEARER } else { 1.0 };
+            }
+        }
+        if sum > 0.0 {
+            near / sum
+        } else {
+            1.0
+        }
     }
 
     /// Vector of a block in encoded pixels, if it is trusted.
@@ -266,6 +296,10 @@ pub fn reproject_with_rotation(
     to_k.project(ray)
 }
 
+/// How much nearer than it is a hand counts when choosing what is in front, as
+/// in `ssw_warp.vert`. What is really over it is usually much nearer.
+pub const HAND_NEARER: f32 = 1.5;
+
 /// Mesh of one eye, ready to draw.
 #[derive(Clone, Debug)]
 pub struct EyeMesh {
@@ -293,7 +327,7 @@ impl EyeMesh {
         pixels_per_encoded: f32,
         ratio: f32,
         head: Option<&HeadMotion<'_>>,
-        hands: Option<&[[f32; 2]]>,
+        hands: Option<&Steered>,
     ) -> Self {
         let shape = field.shape();
         let blocks = Blocks::new(field, hands);
@@ -320,7 +354,8 @@ impl EyeMesh {
                 let to = reproject(&k, &k, m.src, parallax, head.translation).unwrap_or(m.src);
                 m.dst = [m.dst[0] + to[0] - m.src[0], m.dst[1] + to[1] - m.src[1]];
                 s.dst = to;
-                (m.depth, s.depth) = (inverse, inverse);
+                let front = inverse * blocks.nearer(eye, head.depth, cx, cy);
+                (m.depth, s.depth) = (front, front);
             }
         }
         let first = shape.index(eye, 0, 0);
@@ -351,7 +386,7 @@ impl EyeMesh {
         pixels_per_encoded: f32,
         ratio: f32,
         head: &HeadMotion<'_>,
-        hands: Option<&[[f32; 2]]>,
+        hands: Option<&Steered>,
         depth_cut_threshold: f32,
         stick_rotation: [f32; 3],
     ) -> Self {
@@ -407,6 +442,7 @@ impl EyeMesh {
                     let self_near = d_self >= d_mid;
 
                     let mut d_sum = 0.0_f32;
+                    let mut near_sum = 0.0_f32;
                     let mut d_n = 0.0_f32;
                     let mut mv_sum = [0.0_f32; 2];
                     let mut mv_n = 0.0_f32;
@@ -420,6 +456,11 @@ impl EyeMesh {
                         d_sum += d;
                         d_n += 1.0;
                         let ni = shape.index(eye, nbx, nby);
+                        near_sum += d * if hands.is_some_and(|h| h.front[ni]) {
+                            HAND_NEARER
+                        } else {
+                            1.0
+                        };
                         if blocks.anchors[ni] {
                             has_anchors = true;
                             toward[0] += if nbx == cx { 1.0 } else { -1.0 };
@@ -465,7 +506,7 @@ impl EyeMesh {
                     MeshVertex {
                         src,
                         dst,
-                        depth: inverse,
+                        depth: if d_n > 0.0 { near_sum / d_n } else { d_self },
                     }
                 });
                 cut_quads.push(quad);

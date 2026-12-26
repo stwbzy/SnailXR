@@ -175,6 +175,9 @@ impl SettingId {
     /// Listed alongside the other SSW settings (`SSW_V1`); older headsets ignore
     /// it safely as `Unsupported`.
     pub const SSW_REFLEX2: Self = Self(52);
+    /// How much the hands follow their controllers with [`Self::SSW_REFLEX2`]:
+    /// `U32` per cent, 0..=100; `Live`. 53 is used by the PC alone.
+    pub const SSW_REFLEX2_HANDS: Self = Self(54);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {

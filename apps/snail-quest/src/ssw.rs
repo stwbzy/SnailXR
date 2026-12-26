@@ -282,6 +282,9 @@ struct LinkInner {
     /// Reflex-2 Unified Late-Warp + V3 Inpainting + Local Stick-Turn toggle
     /// (controlled by `SettingId::SSW_REFLEX2`, enabled by default when SSW is negotiated).
     reflex2: AtomicBool,
+    /// How much the hands follow their controllers, per cent
+    /// (`SettingId::SSW_REFLEX2_HANDS`).
+    live_hands: AtomicU8,
     current_config_revision: AtomicU32,
     assembler: Mutex<FieldAssembler>,
     shared: Mutex<Shared>,
@@ -328,6 +331,8 @@ impl SswLink {
         // Reflex-2 turns on when the server advertises SettingId::SSW_REFLEX2 = true
         // (ServerSettings::default() enables it automatically on new servers, while
         // older servers stay on legacy V2/V4 synthesis).
+        // A PC that does not know about it cuts the objects in the hands.
+        self.inner.live_hands.store(0, Ordering::Release);
         self.inner.reflex2.store(false, Ordering::Release);
         self.inner.negotiated.store(negotiated, Ordering::Release);
     }
@@ -363,6 +368,18 @@ impl SswLink {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn set_reflex2(&self, enabled: bool) {
         self.inner.reflex2.store(enabled, Ordering::Release);
+    }
+
+    /// How much the hands follow their controllers, per cent.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_live_hands(&self, percent: u32) {
+        let percent = percent.min(100) as u8;
+        self.inner.live_hands.store(percent, Ordering::Release);
+    }
+
+    /// The same, `[0..1]`.
+    pub(crate) fn live_hands(&self) -> f32 {
+        f32::from(self.inner.live_hands.load(Ordering::Acquire)) / 100.0
     }
 
     /// Whether Reflex-2 mode is active for this session.
@@ -698,6 +715,7 @@ impl SswPresenter {
             current_reference_space_generation,
             predicted_display_time_ns: display_ns,
         };
+        self.unified.set_live_hands(link.live_hands());
         let late = self
             .unified
             .decide_refresh(&ctx, reflex2, fallback.as_ref().map(|c| c.info));
@@ -713,9 +731,9 @@ impl SswPresenter {
             Some(FieldChoice::FallbackDepthOnly) => (fallback?, false),
             None => return None,
         };
-        // On real frames (`ratio == 0.0`) with `live_hand_target == false`,
-        // omit local hand steering so hand-attached menus (e.g. VRChat Quick
-        // Menu) are never sheared in half and static UI menus never twist.
+        // Real frames (`ratio == 0.0`) without live hands show them as they are.
+        self.unified
+            .note_hands(exact_field && completed.hands.is_some());
         let hands = if exact_field && (late.ratio > 0.0 || late.live_hand_target) {
             completed.hands.map(|hands| {
                 let interval = f64::from(completed.info.source_interval_ns);

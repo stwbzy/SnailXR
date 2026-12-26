@@ -34,7 +34,8 @@ const uint FLAG_INPAINT = 4u;
 
 // One word per block: dx | dy << 8 (low 8 bits) | confidence << 16 | anchor << 18
 // (snail_ssw::anchor_mask) | depth level << 19 | goes with the head << 26 |
-// high 2 bits of dx << 27 | of dy << 29 (both are signed, 10 bits).
+// high 2 bits of dx << 27 | of dy << 29 (both are signed, 10 bits) |
+// of a hand << 31.
 layout(std430, set = 0, binding = 1) readonly buffer Field {
     uint blocks[];
 };
@@ -66,6 +67,8 @@ const uvec2 CORNERS[6] = uvec2[](
 // Mesh depth stays in front of the background quad.
 const float MESH_FAR = 0.99;
 const float BACKGROUND = 0.995;
+// snail_ssw::HAND_NEARER: the depth measured around a hand is often its own.
+const float HAND_NEARER = 1.5;
 
 // snail_core::unwarp_axis (encoded to linear), continued as a straight line
 // past the image edge, where a moved corner may land.
@@ -152,8 +155,12 @@ vec2 corner_motion(uvec2 corner) {
     return mv * clamp(0.5 + dot(mv, toward) / len, 0.0, 1.0);
 }
 
-// Inverse depth at a corner, the mean of the blocks around
-// (snail_ssw::DepthField::corner), the one its parallax takes (what goes with
+float hand_nearer(uint word) {
+    return (word & 0x80000000u) != 0u ? HAND_NEARER : 1.0;
+}
+
+// Inverse depth at a corner that decides what is in front, the mean of the blocks
+// around (snail_ssw::DepthField::corner, with the hands nearer), the one its parallax takes (what goes with
 // the head counts as infinitely far), and the world weight (fraction of
 // non-attached neighbors) for smooth watertight stick-turn rotation.
 vec3 corner_depth(uvec2 corner) {
@@ -169,7 +176,7 @@ vec3 corner_depth(uvec2 corner) {
             uint word = blocks[pc.eye_offset + uint(by) * pc.grid_w + uint(bx)];
             float level = float((word >> 19) & 127u);
             float world = is_attached(word) ? 0.0 : 1.0;
-            sum += vec3(level, level * world, world);
+            sum += vec3(level * hand_nearer(word), level * world, world);
             n += 1.0;
         }
     }
@@ -186,6 +193,7 @@ void corner_v3(
     bool anchor_self,
     float cut_thresh,
     out float out_inverse,
+    out float out_front,
     out vec2 out_mv
 ) {
     uint nb_words[4];
@@ -222,6 +230,7 @@ void corner_v3(
     bool self_near = d_self >= d_mid;
 
     float d_sum = 0.0;
+    float front_sum = 0.0;
     float d_n = 0.0;
     vec2 mv_sum = vec2(0.0);
     float mv_n = 0.0;
@@ -232,9 +241,10 @@ void corner_v3(
         if (split && ((nb_d[i] >= d_mid) != self_near)) {
             continue;
         }
-        d_sum += nb_d[i];
-        d_n += 1.0;
         uint word = nb_words[i];
+        d_sum += nb_d[i];
+        front_sum += nb_d[i] * hand_nearer(word);
+        d_n += 1.0;
         if (is_anchor(word)) {
             has_anchors = true;
             toward += vec2(nb_dx[i] == 0 ? 1.0 : -1.0, nb_dy[i] == 0 ? 1.0 : -1.0);
@@ -245,6 +255,7 @@ void corner_v3(
     }
 
     out_inverse = d_n > 0.0 ? d_sum / d_n : d_self;
+    out_front = d_n > 0.0 ? front_sum / d_n : d_self;
     if (anchor_self || mv_n == 0.0) {
         out_mv = vec2(0.0);
         return;
@@ -304,15 +315,16 @@ void main() {
         bool att_self = is_attached(self_word);
         float cut_thresh = (pc.flags & FLAG_INPAINT) != 0u ? ex.eye[eye_idx].other_shift.w : 0.0;
         float inverse;
+        float front;
         vec2 mv_wire;
-        corner_v3(corner, d_self, att_self, is_anchor(self_word), cut_thresh, inverse, mv_wire);
+        corner_v3(corner, d_self, att_self, is_anchor(self_word), cut_thresh, inverse, front, mv_wire);
         vec2 mv = mv_wire * pc.inv_quant;
         vec2 dst = src + pc.ratio * mv;
         vec2 to = unwarp(dst / pc.eye_px);
         float parallax = att_self ? 0.0 : inverse;
         vec4 rot = att_self ? vec4(0.0) : ex.eye[eye_idx].stick_rot;
         to += reproject_rot(from, parallax, rot) - from;
-        float nearness = inverse / (128.0 * pc.head.w);
+        float nearness = front / (128.0 * pc.head.w);
         float depth = MESH_FAR * (1.0 - clamp(nearness, 0.0, 0.99));
         gl_Position = vec4(to * 2.0 - 1.0, depth, 1.0);
         return;

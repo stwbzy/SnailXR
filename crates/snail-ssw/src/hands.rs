@@ -19,6 +19,7 @@ use crate::depth_wire::WireDepth;
 use crate::field::{FieldShape, MotionField};
 use crate::geometry::{EyeIntrinsics, Quat};
 use crate::plane::{Plane, PlaneRef};
+use crate::warp::anchor_mask;
 
 /// Position and orientation in tracking space.
 pub type Rigid = ([f32; 3], Quat);
@@ -36,8 +37,11 @@ pub fn between(a: Rigid, b: Rigid, k: f32) -> Option<Rigid> {
 /// Tunables of [`HandTracker`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandConfig {
-    /// Farther than this from the grip nothing is the hand, metres.
+    /// The hand is looked for up to this far from the grip, metres.
     pub reach_m: f32,
+    /// What goes with the hand and is joined to it belongs to it up to this far:
+    /// a menu, a tool, the forearm. Cutting them where the hand ends tears them.
+    pub grow_m: f32,
     /// How far from where the controller says the hand is searched, input pixels.
     pub search: f32,
     /// Mean difference below which two blocks look the same.
@@ -57,6 +61,7 @@ impl Default for HandConfig {
     fn default() -> Self {
         Self {
             reach_m: 0.22,
+            grow_m: 0.45,
             search: 40.0,
             grain: 3.0,
             gain: 0.15,
@@ -139,6 +144,16 @@ pub struct HandField {
     pub(crate) moves: [Option<HandMove>; 2],
     /// Milliseconds the hands are behind the controllers.
     pub(crate) lag_ms: f32,
+}
+
+/// The vectors a mesh is drawn with when hands are steered, in field order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steered {
+    /// Encoded pixels per interval, of every block.
+    pub vectors: Vec<[f32; 2]>,
+    /// Which ones are of a hand: drawn over what is about as near, whose measured
+    /// depth is often that of the hand it surrounds.
+    pub front: Vec<bool>,
 }
 
 /// How the hand of the avatar follows the controller. An avatar has other arms
@@ -353,6 +368,8 @@ struct Candidate {
     /// True when the motion field proved this block is sharp static detail
     /// (menus, text, static walls) — never a moving hand.
     anchor: bool,
+    /// Beyond [`HandConfig::reach_m`]: only if it is joined to the hand.
+    far: bool,
 }
 
 /// What the picture says that the controller does not, for a whole hand: the game
@@ -591,8 +608,9 @@ struct Grip {
     inverse: f32,
     /// Where each eye sees it now.
     at: [[f32; 2]; 2],
-    /// Pixels around it that the hand may cover.
+    /// Pixels around it that the hand may cover, and what it carries.
     reach_px: f32,
+    grow_px: f32,
 }
 
 /// What was found of one hand.
@@ -661,7 +679,7 @@ impl Scene<'_> {
         apart / now.len() as f32
     }
 
-    fn grip(&self, heads: &[Rigid; 2], poses: [Rigid; 2], reach_m: f32) -> Option<Grip> {
+    fn grip(&self, heads: &[Rigid; 2], poses: [Rigid; 2], config: &HandConfig) -> Option<Grip> {
         let (head, turn) = heads[1];
         let from_head = std::array::from_fn(|i| poses[1].0[i] - head[i]);
         let deep = -turn.conjugate().rotate(from_head)[2];
@@ -669,11 +687,13 @@ impl Scene<'_> {
             return None;
         }
         let k = self.now[0].k;
+        let per_m = k.width as f32 / (k.tan_right - k.tan_left) / deep;
         Some(Grip {
             poses,
             inverse: 1.0 / deep,
             at: [self.now[0].see(poses[1].0)?, self.now[1].see(poses[1].0)?],
-            reach_px: reach_m / deep * k.width as f32 / (k.tan_right - k.tan_left),
+            reach_px: config.reach_m * per_m,
+            grow_px: config.grow_m.max(config.reach_m) * per_m,
         })
     }
 
@@ -705,10 +725,10 @@ impl Scene<'_> {
                     let [x, y] = grip.at[eye];
                     let away = (seen[0] - x).hypot((seen[1] - y) * squash);
                     // In metres, as far as the comparison goes.
-                    (away <= grip.reach_px).then_some((h, away / grip.reach_px))
+                    (away <= grip.grow_px).then_some((h, away / grip.reach_px))
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((hand, _)) = nearest else {
+            let Some((hand, away)) = nearest else {
                 continue;
             };
             let now = self.shown(eye, at);
@@ -725,6 +745,7 @@ impl Scene<'_> {
                     deep,
                     tone: now.iter().sum::<f32>() / now.len() as f32,
                     anchor,
+                    far: away > 1.0,
                 });
             }
         }
@@ -753,7 +774,7 @@ impl Scene<'_> {
         let mut spots = Vec::new();
         for b in blocks
             .iter()
-            .filter(|b| !b.anchor && b.still > config.grain)
+            .filter(|b| !b.anchor && !b.far && b.still > config.grain)
         {
             for c in 0..4 {
                 let at = [
@@ -812,15 +833,20 @@ impl Scene<'_> {
                     let from = carried[b.eye].at(p, grip.inverse)?;
                     Some([from[0] - adds[0], from[1] - adds[1]])
                 });
+                let doubt = if b.far { FAR_DOUBT } else { 0.0 };
                 let vote = if cost.is_finite() {
-                    (b.still - cost).clamp(-TELLING, TELLING)
+                    (b.still - cost - doubt).clamp(-TELLING, TELLING)
                 } else {
                     0.0
                 };
                 (b.index, vote, b.tone)
             })
             .collect();
-        let blocks = agree(&votes, self.shape, config);
+        let near: Vec<usize> = blocks.iter().filter(|b| !b.far).map(|b| b.index).collect();
+        let mut blocks = agree(&votes, self.shape, config);
+        if near.len() < votes.len() {
+            blocks = joined(&blocks, &near, &votes, self.shape);
+        }
         let was = [0, 1].map(|eye: usize| {
             let [x, y] = carried[eye].at(grip.at[eye], grip.inverse)?;
             Some([x - slip.shift[0], y - slip.shift[1]])
@@ -985,8 +1011,10 @@ impl HandTracker {
                     .find_in(frames, &depth, coarse_anchors.as_deref(), controller)?
                     .on(shape);
                 if let Some(fine_anchors) = anchors {
-                    for (owner, &is_anchor) in found.owner.iter_mut().zip(fine_anchors) {
-                        if is_anchor {
+                    let carried = found.carried_anchors(fine_anchors);
+                    let anchors = fine_anchors.iter().zip(carried);
+                    for (owner, (&is_anchor, carried)) in found.owner.iter_mut().zip(anchors) {
+                        if is_anchor && !carried {
                             *owner = 0;
                         }
                     }
@@ -1036,8 +1064,7 @@ impl HandTracker {
         let poses = |hand: usize, lag_ms: f32| {
             Some([controller(hand, 0, lag_ms)?, controller(hand, 1, lag_ms)?])
         };
-        let grips =
-            [0, 1].map(|hand| scene.grip(&frames.heads, poses(hand, lag_ms)?, config.reach_m));
+        let grips = [0, 1].map(|hand| scene.grip(&frames.heads, poses(hand, lag_ms)?, config));
         // An eye each, then a hand each.
         let [mut around, others] = both(|eye| scene.candidates(eye, &grips, depth, anchors));
         for (blocks, others) in around.iter_mut().zip(others) {
@@ -1147,6 +1174,78 @@ fn agree(votes: &[(usize, f32, f32)], shape: FieldShape, config: &HandConfig) ->
     votes.iter().enumerate().filter_map(on_hand).collect()
 }
 
+/// The blocks beside `index` in its eye.
+fn neighbors(index: usize, shape: FieldShape) -> [Option<usize>; 4] {
+    let (gw, per_eye) = (usize::from(shape.grid_w()), shape.blocks_per_eye());
+    let i = index % per_eye;
+    [
+        (!i.is_multiple_of(gw)).then(|| index - 1),
+        (i % gw + 1 < gw).then(|| index + 1),
+        (i >= gw).then(|| index - gw),
+        (i + gw < per_eye).then(|| index + gw),
+    ]
+}
+
+/// The part of `blocks` joined to some of the ones `near` the grip, without the
+/// holes inside it, or on its edge if they do not clearly stay behind: they are what has nothing to
+/// match, like the background of a menu. In field order.
+fn joined(
+    blocks: &[usize],
+    near: &[usize],
+    votes: &[(usize, f32, f32)],
+    shape: FieldShape,
+) -> Vec<usize> {
+    let around = |index: usize| neighbors(index, shape);
+    let mut owned = vec![false; shape.blocks()];
+    blocks.iter().for_each(|&b| owned[b] = true);
+    let mut out = vec![false; shape.blocks()];
+    let mut next: Vec<usize> = near.iter().copied().filter(|&b| owned[b]).collect();
+    next.iter().for_each(|&b| out[b] = true);
+    while let Some(index) = next.pop() {
+        for other in around(index).into_iter().flatten() {
+            if owned[other] && !out[other] {
+                out[other] = true;
+                next.push(other);
+            }
+        }
+    }
+    for _ in 0..3 {
+        let holes: Vec<usize> = votes
+            .iter()
+            .filter(|(index, vote, _)| {
+                let held = around(*index).into_iter().flatten().filter(|&o| out[o]);
+                !out[*index] && held.count() >= if *vote > -STAYS { 3 } else { 4 }
+            })
+            .map(|(index, ..)| *index)
+            .collect();
+        if holes.is_empty() {
+            break;
+        }
+        holes.iter().for_each(|&b| out[b] = true);
+    }
+    // A finger may end just past the last block that is sure.
+    let rim: Vec<usize> = votes
+        .iter()
+        .filter(|(index, vote, _)| {
+            !out[*index]
+                && *vote > -SILENT
+                && neighbors(*index, shape)
+                    .into_iter()
+                    .flatten()
+                    .any(|o| out[o])
+        })
+        .map(|(index, ..)| *index)
+        .collect();
+    rim.iter().for_each(|&b| out[b] = true);
+    (0..out.len()).filter(|&b| out[b]).collect()
+}
+
+/// A block with a vote over minus this says nothing against the hand.
+const SILENT: f32 = 0.5;
+/// What a block beyond the hand must explain on top, in grey levels.
+const FAR_DOUBT: f32 = 4.0;
+/// A block with a vote under this clearly stays where it is, in grey levels.
+const STAYS: f32 = 3.0;
 /// Weight of a block that says nothing, in grey levels.
 const DOUBT: f32 = 1.0;
 /// Most a block can say, for or against.
@@ -1200,6 +1299,40 @@ fn coarsen_anchors(fine: &[bool], from: FieldShape, to: FieldShape) -> Vec<bool>
     out
 }
 
+/// Most anchors together that may be part of a hand; menus have many more.
+const FEW_ANCHORS: usize = 8;
+
+/// Which `anchors` are in groups of up to [`FEW_ANCHORS`] with at least three of
+/// every four blocks around `like` wanted.
+fn few_together(anchors: &[bool], shape: FieldShape, like: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut seen = vec![false; anchors.len()];
+    let mut out = vec![false; anchors.len()];
+    for first in 0..anchors.len() {
+        if !anchors[first] || seen[first] {
+            continue;
+        }
+        seen[first] = true;
+        let mut group = vec![first];
+        let (mut next, mut wanted, mut around) = (0, 0, 0);
+        while let Some(&index) = group.get(next) {
+            next += 1;
+            for other in neighbors(index, shape).into_iter().flatten() {
+                if !anchors[other] {
+                    around += 1;
+                    wanted += usize::from(like(other));
+                } else if !seen[other] {
+                    seen[other] = true;
+                    group.push(other);
+                }
+            }
+        }
+        if group.len() <= FEW_ANCHORS && wanted * 4 >= around * 3 {
+            group.iter().for_each(|&index| out[index] = true);
+        }
+    }
+    out
+}
+
 /// Rejects impossible controller tracking jumps/teleports between `first` and `now`.
 fn hand_step_sane(first: Rigid, now: Rigid) -> bool {
     let d = std::array::from_fn::<f32, 3, _>(|i| now.0[i] - first.0[i]);
@@ -1239,6 +1372,19 @@ impl HandField {
     /// Milliseconds the hands are behind the controllers.
     pub const fn lag_ms(&self) -> f32 {
         self.lag_ms
+    }
+
+    /// The `anchors` that go with a hand even so: a few alone in the middle of one,
+    /// whose skin happened to match in place. Left behind they cut the fingers.
+    pub fn carried_anchors(&self, anchors: &[bool]) -> Vec<bool> {
+        if anchors.len() != self.owner.len() {
+            return vec![false; anchors.len()];
+        }
+        let mut carried = few_together(anchors, self.shape, |i| self.owner[i] > 0);
+        for (carried, &owner) in carried.iter_mut().zip(&self.owner) {
+            *carried &= owner > 0;
+        }
+        carried
     }
 
     /// Puts the hands where they are in a measured `depth`.
@@ -1388,10 +1534,10 @@ impl HandField {
         head: (Rigid, f32),
         hands: &[Option<[Rigid; 2]>; 2],
         ratio: f32,
-    ) -> Vec<[f32; 2]> {
+    ) -> Steered {
         let shape = field.shape();
         let gw = usize::from(shape.grid_w());
-        let mut vectors: Vec<[f32; 2]> = (0..shape.blocks())
+        let vectors = (0..shape.blocks())
             .map(|index| {
                 let (eye, i) = (
                     index / shape.blocks_per_eye(),
@@ -1400,12 +1546,51 @@ impl HandField {
                 field.effective_px(eye, i % gw, i / gw)
             })
             .collect();
+        let mut out = Steered {
+            vectors,
+            front: vec![false; shape.blocks()],
+        };
         if shape == self.shape {
+            let free = self.free(field);
             self.steer(intrinsics, head, hands, ratio, None, |index, vector| {
-                vectors[index] = vector;
+                if free[index] {
+                    (out.vectors[index], out.front[index]) = (vector, true);
+                }
             });
         }
-        vectors
+        out
+    }
+
+    /// Everything still but the hands, whole displacements ([`Self::steer_direct`]).
+    pub fn steered_alone(
+        &self,
+        field: &MotionField,
+        intrinsics: &[EyeIntrinsics; 2],
+        head: (Rigid, f32),
+        hands: &[Option<[Rigid; 2]>; 2],
+    ) -> Steered {
+        let blocks = field.shape().blocks();
+        let mut out = Steered {
+            vectors: vec![[0.0; 2]; blocks],
+            front: vec![false; blocks],
+        };
+        if field.shape() == self.shape {
+            let free = self.free(field);
+            self.steer_direct(intrinsics, head, hands, 0.0, None, |index, vector| {
+                if free[index] {
+                    (out.vectors[index], out.front[index]) = (vector, true);
+                }
+            });
+        }
+        out
+    }
+
+    /// Blocks of `field` that nothing keeps in place.
+    fn free(&self, field: &MotionField) -> Vec<bool> {
+        let anchors = anchor_mask(field);
+        let carried = self.carried_anchors(&anchors);
+        let both = anchors.iter().zip(carried);
+        both.map(|(anchor, carried)| !anchor || carried).collect()
     }
 }
 
@@ -1504,7 +1689,7 @@ mod tests {
         let eye = Eye::new(eye_k(), HEAD, IPD, 0);
         let point = eye.point(at, 1.0 / 0.4);
         let truth = eye.see(carry([0.0; 4], path[0], path[1], point)).unwrap();
-        let [dx, dy] = steered[index];
+        let [dx, dy] = steered.vectors[index];
         (at[0] + 0.5 * dx - truth[0]).hypot(at[1] + 0.5 * dy - truth[1])
     }
 
@@ -1698,5 +1883,60 @@ mod tests {
                 "anchor block {i} was falsely claimed by hand {owner}"
             );
         }
+    }
+
+    #[test]
+    fn what_is_joined_to_the_hand_goes_with_it_and_nothing_else() {
+        let shape = FieldShape::new(2, 12, 8, 32, 2).unwrap();
+        // Two columns near the grip, a menu beside them with a hole and a patch
+        // that stays in the middle, and something alone at the other side.
+        let at = |x: usize, y: usize| shape.index(0, x, y);
+        let near = [at(1, 3), at(2, 3), at(1, 4), at(2, 4)];
+        let mut owned = near.to_vec();
+        let mut votes: Vec<(usize, f32, f32)> = (0..shape.blocks_per_eye())
+            .map(|i| (i, -20.0, 90.0))
+            .collect();
+        for y in 2..7 {
+            owned.extend((3..8).map(|x| at(x, y)));
+        }
+        owned.retain(|&b| b != at(5, 4) && b != at(7, 4));
+        votes[at(5, 4)].1 = -20.0;
+        votes[at(7, 4)].1 = -2.0;
+        votes[at(8, 3)].1 = 0.0;
+        owned.push(at(10, 3));
+        let got = joined(&owned, &near, &votes, shape);
+        for (x, y) in [(1, 3), (3, 2), (6, 6), (5, 4), (7, 4), (8, 3)] {
+            assert!(got.contains(&at(x, y)), "{x} {y}");
+        }
+        for (x, y) in [(10, 3), (8, 5), (0, 3)] {
+            assert!(!got.contains(&at(x, y)), "{x} {y}");
+        }
+        assert!(got.is_sorted());
+    }
+
+    #[test]
+    fn only_a_few_anchors_inside_a_hand_are_carried() {
+        let shape = FieldShape::new(2, 12, 8, 16, 2).unwrap();
+        let mut field = HandField {
+            shape,
+            owner: vec![0; shape.blocks()],
+            moves: [None; 2],
+            lag_ms: 0.0,
+        };
+        let at = |x: usize, y: usize| shape.index(0, x, y);
+        for y in 0..8 {
+            (0..6).for_each(|x| field.owner[at(x, y)] = 1);
+        }
+        let mut anchors = vec![false; shape.blocks()];
+        // A fingertip, the edge of the hand, and a menu bigger than any.
+        for (x, y) in [(2, 2), (3, 2), (6, 5)] {
+            anchors[at(x, y)] = true;
+        }
+        let carried = field.carried_anchors(&anchors);
+        assert!(carried[at(2, 2)] && carried[at(3, 2)] && !carried[at(6, 5)]);
+        for y in 3..6 {
+            (1..5).for_each(|x| anchors[at(x, y)] = true);
+        }
+        assert!(!field.carried_anchors(&anchors).contains(&true));
     }
 }

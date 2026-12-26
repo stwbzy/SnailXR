@@ -1,7 +1,7 @@
 # Reflex2 v2: recuperar la respuesta sin volver a las anomalías
 
 2026-12-26 · Base revisada: `main` @ `436e470` (commits `0b438cb`, `7af7f2b`, `d8c1fcd`, `f7908d7`).
-**R0 y R1 hechas en `feat/reflex2-v2` (local, sin instalar).** Resultados al final. Siguiente: R2.
+**R0, R1 y R2 hechas en `feat/reflex2-v2` (local, sin instalar).** Resultados al final. Siguiente: prueba en el visor.
 
 ## Qué cambió entre las dos pruebas
 
@@ -152,3 +152,41 @@ R0 → R1 → R2 → R3, con el diagnóstico de R4 en paralelo a R0. R5 solo si 
 
 - Lo importante es no perder fps; alinear gana solo 1–2 ms cuando el juego llega al ritmo.
 - Pendiente: A/B en el visor. Requiere servidor y `vrclient.so` nuevos, y APK para los contadores.
+
+### R2
+Causas de las anomalías de la 1ª iteración, vistas en las tomas y corregidas:
+
+1. **El menú se cortaba al acabar la mano.** Ahora lo que se mueve con la mano y está unido a ella le
+   pertenece hasta 45 cm (`HandConfig::grow_m`); los huecos interiores se rellenan.
+2. **El fondo tapaba los dedos.** El fondo liso junto a la mano recibe su misma profundidad y se
+   dibujaba encima. Las manos cuentan como 1,5 veces más cercanas al decidir qué va delante
+   (`HAND_NEARER`, bit 31 de la palabra en `ssw_warp.vert`).
+3. **Anclas sueltas dentro de la mano** (hasta 8 bloques) partían dedos: ahora van con ella. Los
+   grupos grandes (menús y texto fijos) siguen quietos.
+
+- Las manos se mueven igual en frames reales y sintéticos, y entran en 3 refrescos.
+- Ajuste 54 `ssw-reflex2-hands 0..100` (se guarda, 100 por defecto, en vivo). 0 = 2ª iteración. Un
+  visor nuevo con un servidor viejo se queda en 0; hacen falta servidor y APK nuevos.
+- Escenas nuevas `room-menu-wave` y `room-menu-jerk`: una mano que sostiene un menú de 42 × 28 cm.
+  Métrica nueva `tear`: diferencia de error entre puntos vecinos de lo que se mueve.
+
+A 56 ms, menú sostenido que oscila (px codificados, por frame, sin contar el primero):
+
+| | Solo cabeza | 22 cm (antes) | Objeto entero |
+|---|---|---|---|
+| Error en el segundo frame medido | 33,0 | 24,6 | 4,1 |
+
+Alrededor de los mandos, mejora sobre girar solo la imagen (22 frames por
+tramo; «antes» es la búsqueda a 22 cm):
+
+| Toma | Antes | R2 |
+|---|---|---|
+| 4-saludo (desde 300) | +2,35 | +2,37 |
+| 5-frenar (desde 120) | +2,94 | +3,15 |
+| 5-frenar (desde 400) | +1,65 | +1,75 |
+
+- `1-menu` y `3-stick`: idénticas con y sin manos; ningún bloque de menú se mueve.
+- **Límites:** con movimientos muy rápidos aún se corta algún dedo (`4-saludo` 136, delante de otro
+  avatar). El fondo pegado al objeto se estira algo más: el error del fondo fijo sube de ~1 a 2–3 px
+  en los cuartos con menú. Cuando se deja de encontrar la mano no hay salida gradual.
+- Falta: el visor, y una toma real con el Quick Menu en la mano.

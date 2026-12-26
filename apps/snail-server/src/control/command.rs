@@ -117,8 +117,9 @@ commands:
                             (on by default; not saved; needs an SSW_HANDS_V1 headset)
   ssw-reflex2 on|off        Reflex-2 SSW: V3 depth-cut/inpainting, unified late-warp on real
                             & SSW frames, and local stick-turn warp (on by default)
+  ssw-reflex2-hands <0..100>  how much your hands follow the controllers with it, in per cent
+                            (saved; 0 = only the head, 100 by default)
   phase-sync on|off         have frames ready just before the headset picks one (saved; off by default)
-                            (on by default; not saved)
   late-frames on|off        send the frames of a lagging game even when they are late
                             (on by default; not saved)
   audio on|off|<0..150>     PC -> headset audio streaming or volume percent (snailXR (Audio))
@@ -280,6 +281,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("ssw-hands", ["on"]) => Ok(Some(ControlCommand::SswHands(true))),
         ("ssw-hands", ["off"]) => Ok(Some(ControlCommand::SswHands(false))),
         ("ssw-reflex2", [_]) => one(SettingKey::SswReflex2, args.first()),
+        ("ssw-reflex2-hands", [_]) => one(SettingKey::SswReflex2Hands, args.first()),
         ("phase-sync", [_]) => one(SettingKey::PhaseSync, args.first()),
         ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
         ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
@@ -336,10 +338,10 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         }
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
-            | "codec" | "ssw" | "ssw-depth" | "ssw-hands" | "ssw-reflex2" | "phase-sync"
-            | "late-frames" | "audio" | "mic" | "set" | "settings" | "status" | "save" | "help"
-            | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking" | "body"
-            | "clips" | "clip" | "mirror" | "games" | "launch",
+            | "codec" | "ssw" | "ssw-depth" | "ssw-hands" | "ssw-reflex2" | "ssw-reflex2-hands"
+            | "phase-sync" | "late-frames" | "audio" | "mic" | "set" | "settings" | "status"
+            | "save" | "help" | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking"
+            | "body" | "clips" | "clip" | "mirror" | "games" | "launch",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -382,6 +384,7 @@ fn invalid(key: SettingKey, text: &str) -> String {
         SettingKey::ClipCodec => super::settings::CLIP_CODEC_OPTIONS.join(", "),
         SettingKey::Codec => CodecPreference::OPTIONS.join(", "),
         SettingKey::Resample => "lanczos, hsaa".to_owned(),
+        SettingKey::SswReflex2Hands => "0 to 100 %, in steps of 5".to_owned(),
         SettingKey::FoveationPercent => "0 (off) to 80 %, in steps of 5".to_owned(),
         SettingKey::BodyTracking => BODY_TRACKING_OPTIONS.join(", "),
         SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS.join(", "),
@@ -531,6 +534,12 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             .parse()
             .ok()
             .map(SettingValue::U32),
+        SettingKey::SswReflex2Hands => text
+            .trim_end_matches('%')
+            .trim()
+            .parse()
+            .ok()
+            .map(SettingValue::U32),
         SettingKey::FoveationPercent => {
             super::settings::parse_foveation(text).map(SettingValue::U32)
         }
@@ -569,6 +578,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::SswEstimator => settings.ssw_estimator.name().to_owned(),
         SettingKey::SswReflex2 => super::settings::on_off(settings.ssw_reflex2).to_owned(),
         SettingKey::PhaseSync => super::settings::on_off(settings.phase_sync).to_owned(),
+        SettingKey::SswReflex2Hands => settings.ssw_reflex2_hands.to_string(),
         SettingKey::AudioEnabled => super::settings::on_off(settings.audio_enabled).to_owned(),
         SettingKey::AudioVolumePercent => settings.audio_volume_percent.to_string(),
         SettingKey::MicEnabled => super::settings::on_off(settings.mic_enabled).to_owned(),
@@ -744,6 +754,11 @@ mod tests {
             );
         }
         assert!(parse_command("ssw-reflex2").is_err());
+        assert_eq!(
+            parse_command("ssw-reflex2-hands 50"),
+            Ok(set(&[(SettingKey::SswReflex2Hands, SettingValue::U32(50))]))
+        );
+        assert!(parse_command("ssw-reflex2-hands a").is_err());
         let settings = ServerSettings::default();
         for key in [
             SettingKey::SswMode,
