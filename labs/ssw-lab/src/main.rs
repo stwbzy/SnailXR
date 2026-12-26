@@ -23,6 +23,9 @@ usage:
 flat scenes default to --size 192x208 --frames 48 --eyes 1, rooms to 640x720, 24 and 2
 
 options:
+  --late N                late warp (Reflex2): real frames two apart, shown N refreshes later;
+                          with --hands they follow the controllers, without only the head moves
+  --window FROM:COUNT     only that stretch of the frames
   --cadence half|drop:N|every:N|stall:N
                           half = locked_half (r≈0.5); drop:N = last of every N missing (r≈1);
                           every:N = one real frame out of N (long intervals);
@@ -111,6 +114,16 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                         ))
                     }
                 };
+            }
+            "--late" => args.lab.late = Some(parse(&arg, it.next())?),
+            "--window" => {
+                let value: String = parse(&arg, it.next())?;
+                args.lab.window = value
+                    .split_once(':')
+                    .and_then(|(from, count)| Some((from.parse().ok()?, count.parse().ok()?)));
+                if args.lab.window.is_none() {
+                    return Err(LabError::Usage("--window expects FROM:COUNT".into()));
+                }
             }
             "--block" => est.block_px = parse(&arg, it.next())?,
             "--quant" => est.quant = parse(&arg, it.next())?,
@@ -309,6 +322,9 @@ fn synthetic(name: &str, args: &Args) -> Result<Box<dyn Sequence>, LabError> {
 fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabError> {
     let lab = &args.lab;
     let e = &lab.estimator;
+    if let Some(late) = lab.late {
+        println!("late warp: real frames shown {late} refreshes after they were drawn");
+    }
     println!(
         "cadence {}  block {}  quant {}  levels {}  passes {}  radius {}  budget {} kbps  temporal {}",
         lab.cadence,

@@ -41,6 +41,9 @@ pub const DEFAULT_BUDGET_KBPS: u32 = 2_000;
 /// Per-frame ΔPSNR (SSW − ATW) below which a frame counts as made worse.
 pub const WORSE_DB: f64 = -0.5;
 
+/// Refreshes between the real frames of a late warp: a game at half rate.
+const LATE_STEP: usize = 2;
+
 /// Which frames the game produces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cadence {
@@ -85,6 +88,12 @@ impl fmt::Display for Cadence {
 pub struct LabConfig {
     /// Estimator tunables (`plane_scale` is taken from the sequence).
     pub estimator: EstimatorConfig,
+    /// Late warp (Reflex2) instead of missing frames: every other frame is real, and
+    /// is drawn as if shown this many refreshes later. Objects stay where they were
+    /// drawn; the head moves, and with `hands` the controllers move theirs.
+    pub late: Option<usize>,
+    /// Only this stretch of the sequence: first frame and how many.
+    pub window: Option<(usize, usize)>,
     /// Which frames are dropped.
     pub cadence: Cadence,
     /// Setting 16, kbps.
@@ -112,6 +121,8 @@ impl Default for LabConfig {
     fn default() -> Self {
         Self {
             estimator: EstimatorConfig::default(),
+            late: None,
+            window: None,
             cadence: Cadence::Half,
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
@@ -344,8 +355,34 @@ pub fn run_sequence(
     let mut tracker = config.hands.map(HandTracker::new);
     let mut hands: Option<HandField> = None;
 
-    for index in 0..frames.len() {
-        if config.cadence.is_real(index) {
+    let (first, count) = config.window.unwrap_or((0, frames.len()));
+    for index in first..frames.len().min(first.saturating_add(count)) {
+        let late_pair = match config.late {
+            // Real frames two apart, `late` refreshes before this one.
+            Some(late) => match index.checked_sub(late + LATE_STEP) {
+                Some(previous) if previous >= first && previous.is_multiple_of(LATE_STEP) => {
+                    Some([previous, previous + LATE_STEP])
+                }
+                _ => continue,
+            },
+            None => None,
+        };
+        if let Some(pair) = late_pair {
+            field = estimate_pair(
+                sequence,
+                &mut load,
+                &estimator,
+                config,
+                gpu.as_mut(),
+                pair,
+                field.take(),
+            )?;
+            hands = match (tracker.as_mut(), &field) {
+                (Some(tracker), Some(f)) => find_hands(sequence, &mut load, f, tracker)?,
+                _ => None,
+            };
+            reals = pair.to_vec();
+        } else if config.cadence.is_real(index) {
             // The PC estimates a field for every new real frame.
             if let Some(&previous) = reals.last() {
                 field = estimate_pair(
@@ -374,6 +411,12 @@ pub fn run_sequence(
         let ratio = u32::try_from(interval)
             .ok()
             .and_then(|i| extrapolation_ratio(truth_meta.render_ns, cur_meta.render_ns, i));
+        // The vectors of a late warp are whole displacements.
+        let ratio = if late_pair.is_some() {
+            Some(1.0)
+        } else {
+            ratio
+        };
 
         let usable = field.as_ref().filter(|f| {
             f.previous == previous && f.current == current && same_space(&prev_meta, &cur_meta)
@@ -423,8 +466,19 @@ pub fn run_sequence(
                     hands.place(depth);
                 }
                 let head = (cur_meta.position, cur_meta.orientation);
+                if late_pair.is_some() {
+                    let mut vectors = vec![[0.0; 2]; shape.blocks()];
+                    hands.steer_direct(&encoded, (head, ipd), &paths, 0.0, None, |block, v| {
+                        vectors[block] = v;
+                    });
+                    return vectors;
+                }
                 hands.steered(field, &encoded, (head, ipd), &paths, r)
             });
+            let steered = match late_pair {
+                Some(_) => steered.or_else(|| Some(vec![[0.0; 2]; field.shape().blocks()])),
+                None => steered,
+            };
             let depth = depth.as_ref().zip(ipd);
             let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
                 let head = depth.map(|(depth, ipd)| HeadMotion {
