@@ -16,8 +16,8 @@ use std::time::Instant;
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
     decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldChoice, FieldInfo,
-    FieldShape, HandField, MotionField, SswCounters, UnifiedLateWarp, WireDepth, MAX_MOTION_CHUNKS,
-    MOTION_CHUNK_BYTES,
+    FieldShape, HandField, MotionField, Reflex2Counters, SswCounters, UnifiedLateWarp, WireDepth,
+    MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -256,6 +256,8 @@ struct Shared {
     lead_us: VecDeque<i32>,
     fields_completed: u64,
     warp_gpu_us: VecDeque<u32>,
+    reflex2: Reflex2Counters,
+    hands_moved: u32,
 }
 
 impl Shared {
@@ -303,6 +305,9 @@ pub(crate) struct SswReceiveSummary {
     pub(crate) synth_extended: u32,
     pub(crate) synth_head_only: u32,
     pub(crate) lead_us_p50: Option<i32>,
+    pub(crate) reflex2: Reflex2Counters,
+    /// Refreshes drawn with hands that follow the controllers.
+    pub(crate) hands_moved: u32,
 }
 
 impl SswLink {
@@ -512,6 +517,14 @@ impl SswLink {
         shared.warp_gpu_us.push_back(us);
     }
 
+    /// Render thread: what the late warp has done so far, and whether this refresh
+    /// moves hands.
+    pub(crate) fn record_late_warp(&self, counters: Reflex2Counters, hands: bool) {
+        let mut shared = lock(&self.inner.shared);
+        shared.reflex2 = counters;
+        shared.hands_moved = shared.hands_moved.saturating_add(u32::from(hands));
+    }
+
     /// The cumulative counters for the 1 Hz `SswTelemetry` datagram.
     pub(crate) fn telemetry(&self) -> SswTelemetry {
         let shared = lock(&self.inner.shared);
@@ -546,6 +559,8 @@ impl SswLink {
             synth_extended: shared.counters.synth_extended,
             synth_head_only: shared.counters.synth_head_only,
             lead_us_p50: median_i32(&shared.lead_us),
+            reflex2: shared.reflex2,
+            hands_moved: shared.hands_moved,
         }
     }
 }
@@ -690,6 +705,7 @@ impl SswPresenter {
             link.record_decision(late.base_decision);
         }
         if !late.should_warp {
+            link.record_late_warp(self.unified.counters(), false);
             return None;
         }
         let (completed, exact_field) = match late.field_choice {
@@ -722,6 +738,7 @@ impl SswPresenter {
         // mesh with live 6DoF parallax, direct hands, and smooth stick-turn),
         // while keeping V3 inpainting available for fine depth / ssw-lab.
         let v3_inpaint = false;
+        link.record_late_warp(self.unified.counters(), hands.is_some());
         Some(WarpPlan {
             field: completed.field,
             depth: completed.depth,

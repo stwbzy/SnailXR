@@ -3092,7 +3092,7 @@ where
                     let summary = ssw.summary();
                     let telemetry = ssw.telemetry();
                     log::info!(
-                        "SSW fields: chunks={} completed={} incomplete={} late={} rejected={} lead_p50_us={:?} synth={} synth_extended={} head_only={} real={} skip_no_field={} skip_cut={} skip_prev={} skip_revision={} skip_ratio={} warp_us_p50={} p95={}",
+                        "SSW fields: chunks={} completed={} incomplete={} late={} rejected={} lead_p50_us={:?} synth={} synth_extended={} head_only={} real={} skip_no_field={} skip_cut={} skip_prev={} skip_revision={} skip_ratio={} warp_us_p50={} p95={} reflex2={} real_warped={} real_old_depth={} real_unwarped={} repeats_warped={} hands={}",
                         report.ssw_chunks_received,
                         summary.fields_completed,
                         summary.fields_incomplete,
@@ -3109,7 +3109,13 @@ where
                         telemetry.skip_revision,
                         telemetry.skip_ratio,
                         telemetry.warp_gpu_us_p50,
-                        telemetry.warp_gpu_us_p95
+                        telemetry.warp_gpu_us_p95,
+                        ssw.reflex2(),
+                        summary.reflex2.real_warped_exact,
+                        summary.reflex2.real_warped_fallback,
+                        summary.reflex2.real_unwarped,
+                        summary.reflex2.ssw_warped_unified,
+                        summary.hands_moved
                     );
                 }
             }

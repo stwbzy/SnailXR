@@ -3475,7 +3475,8 @@ impl M7SyntheticServer {
                     settings: settings
                         .iter()
                         .filter(|d| {
-                            (ssw_ok || !crate::control::is_ssw_setting(d.id))
+                            d.id.get() != crate::control::SettingKey::PhaseSync as u16
+                                && (ssw_ok || !crate::control::is_ssw_setting(d.id))
                                 && (audio_ok || !crate::control::is_audio_setting(d.id))
                                 && (mic_ok || !crate::control::is_mic_setting(d.id))
                                 && (layer_ok || !crate::control::is_desktop_layer_setting(d.id))

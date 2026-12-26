@@ -466,6 +466,10 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_phase_sync(&mut self, on: bool) {
+        self.mailbox.set_phase_sync(on);
+    }
+
     fn set_resting(&mut self, resting: bool) {
         if let Some(desktop) = self.desktop {
             desktop.set_resting(resting);
@@ -1413,6 +1417,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let mailbox = LiveVideoMailbox::default();
     mailbox.set_ssw_mode(settings.ssw_mode);
     mailbox.set_ssw_budget_kbps(settings.ssw_budget_kbps);
+    mailbox.set_phase_sync(settings.phase_sync);
     if settings.ssw_estimator == SswEstimator::Headset {
         eprintln!(
             "warning: ssw_estimator=headset is not available yet (SSW plan PR-12); the PC estimates"
@@ -2227,12 +2232,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     println!("{line}");
                     Ok(line)
                 }
-                ControlCommand::PhaseSync(on) => {
-                    mailbox.set_phase_sync(on);
-                    let line = format!("PHASE-SYNC {}", if on { "on" } else { "off" });
-                    println!("{line}");
-                    Ok(line)
-                }
                 ControlCommand::FineChroma(on) => match frame_host.set_fine_chroma(on) {
                     Ok(()) => {
                         let line = format!("CHROMA {}", if on { "fine" } else { "off" });
@@ -2582,7 +2581,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     },
                 );
                 println!(
-                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} real={:.1}M {}",
+                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} phase_sync={} tail={:.1}ms real={:.1}M {}",
                     codec_label(active.codec),
                     f64::from(active.bitrate_bps) / 1_000_000.0,
                     rep.encoded_frames,
@@ -2593,6 +2592,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     rep.pose_history_fallbacks,
                     fb_str,
                     rep.e2e_latency.format_stage_summary(),
+                    if mailbox.phase_sync() { "on" } else { "off" },
+                    rep.e2e_latency.pipeline_tail_ns() as f64 / 1e6,
                     frame_rates.effective_bitrate_mbps(),
                     rep.video.summary(),
                 );

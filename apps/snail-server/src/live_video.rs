@@ -59,8 +59,8 @@ struct Inner {
     last_spatial_revision: AtomicU64,
     /// Console switch `late-frames off`, never saved.
     drop_late_frames: AtomicBool,
-    /// Console switch `phase-sync off`, never saved.
-    disable_phase_sync: AtomicBool,
+    /// Setting 53.
+    phase_sync: AtomicBool,
     ssw: SswShared,
 }
 
@@ -161,15 +161,14 @@ impl LiveVideoMailbox {
         !self.0.drop_late_frames.load(Ordering::Acquire)
     }
 
-    /// Switches Reflex-1 Phase Sync on or off, live, to compare.
+    /// Switches Phase Sync on or off, live.
     pub fn set_phase_sync(&self, on: bool) {
-        self.0.disable_phase_sync.store(!on, Ordering::Release);
+        self.0.phase_sync.store(on, Ordering::Release);
     }
 
-    /// Whether Reflex-1 Phase Sync aligns `WaitGetPoses` / `xrWaitFrame` to
-    /// the headset VSync lattice.
+    /// Whether the game's frames are lined up with the headset.
     pub fn phase_sync(&self) -> bool {
-        !self.0.disable_phase_sync.load(Ordering::Acquire)
+        self.0.phase_sync.load(Ordering::Acquire)
     }
 
     /// Requests the live encoder to emit an IDR frame at the next encode opportunity.

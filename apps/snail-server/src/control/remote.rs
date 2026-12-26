@@ -602,6 +602,7 @@ mod tests {
             ),
             (SettingKey::SswEstimator, wire::SettingId::SSW_ESTIMATOR),
             (SettingKey::SswReflex2, wire::SettingId::SSW_REFLEX2),
+            (SettingKey::PhaseSync, wire::SettingId::new(53).unwrap()),
             (SettingKey::AudioEnabled, wire::SettingId::AUDIO_ENABLED),
             (
                 SettingKey::AudioVolumePercent,

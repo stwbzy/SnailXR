@@ -1075,11 +1075,9 @@ impl VrClientState {
         game_out: &mut [TrackedDevicePose_t],
     ) -> EVRCompositorError {
         let origin = self.tracking_origin.load(Ordering::Acquire) as ETrackingUniverseOrigin;
-        // Pace frame cadence without holding locks across sleep. When live
-        // headset VSync timing is available, Reflex-1 Phase Sync aligns wake-up
-        // to `target_vsync - lead` (respecting `pace_divisor` for SSW
-        // `locked_half` and sleep mode); otherwise it falls back to fixed-period
-        // pacing.
+        // Pace frame cadence without holding locks across sleep, one frame every
+        // `pace_divisor` refreshes. With Phase Sync the phase also moves, a little
+        // per frame, until frames are ready just before the headset picks one.
         let refresh_mhz = self
             .feedback
             .refresh_millihz
@@ -1105,7 +1103,7 @@ impl VrClientState {
                 refresh_period_ns,
                 pace_divisor: u8::try_from(pace_divisor).unwrap_or(u8::MAX),
                 phase_sync_enabled,
-                vsync_anchor_pc_ns: vsync_anchor,
+                pick_anchor_pc_ns: vsync_anchor,
                 mapping_uncertainty_ns: mapping_unc_ns,
                 safety_margin_override_ns: margin_ns,
             });
@@ -1369,8 +1367,7 @@ impl VrClientState {
         if eye_u8 == 1 && render_work_ns > 0 {
             self.feedback
                 .record_render_timing(render_work_ns, deadline_missed);
-            comp.phase_pacer
-                .observe_render(render_work_ns, deadline_missed);
+            comp.phase_pacer.observe_render(render_work_ns);
         }
 
         let eye_w = ((uv_bounds[2] - uv_bounds[0]).abs() * tex.m_nWidth as f32).round() as u32;

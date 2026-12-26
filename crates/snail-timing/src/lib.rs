@@ -17,8 +17,7 @@ pub use drs::{
 pub use mapper::{ClockMapper, ClockMappingError};
 pub use phase_sync::{
     PhaseSyncConfig, PhaseSyncDecision, PhaseSyncInput, PhaseSyncPacer, PhaseSyncSnapshot,
-    DEFAULT_INITIAL_RENDER_NS, DEFAULT_INITIAL_TAIL_NS, DEFAULT_SAFETY_MARGIN_NS,
-    DEFAULT_STALL_THRESHOLD_NS, MAX_LEAD_NS, MIN_LEAD_NS,
+    DEFAULT_SAFETY_MARGIN_NS, DEFAULT_STALL_THRESHOLD_NS, MAX_DELAY_PPM,
 };
 pub use sync::{
     ClockOffsetNs, ClockSyncConfig, ClockSyncError, ClockSyncEstimate, ClockSyncEstimator,

@@ -4104,12 +4104,20 @@ where
                                                         eye_k,
                                                     )
                                                 {
+                                                    let was_locked = stick_calibrator.is_locked();
                                                     stick_calibrator.observe_frame(
                                                         prev_ns,
                                                         warp.render_pose_ns,
                                                         obs_yaw,
                                                         &stick_history,
                                                     );
+                                                    let locked = stick_calibrator.is_locked();
+                                                    if locked != was_locked {
+                                                        log::info!(
+                                                            "Reflex2 stick turn locked={locked} rate_deg_s={:.0}",
+                                                            stick_calibrator.omega_rad_s().to_degrees()
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }

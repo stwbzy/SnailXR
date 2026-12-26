@@ -53,8 +53,6 @@ pub enum ControlCommand {
     SswHands(bool),
     /// `late-frames on|off`: send game frames after their display time.
     LateFrames(bool),
-    /// `phase-sync on|off`: Reflex-1 VSync-aligned WaitGetPoses / xrWaitFrame pacing.
-    PhaseSync(bool),
     /// Inspect or toggle HSAA-1 sub-pixel jitter (`off | projection | rotation`).
     Jitter(JitterAction),
     /// Write the clip replay buffer to a file (RFC-0010).
@@ -119,7 +117,7 @@ commands:
                             (on by default; not saved; needs an SSW_HANDS_V1 headset)
   ssw-reflex2 on|off        Reflex-2 SSW: V3 depth-cut/inpainting, unified late-warp on real
                             & SSW frames, and local stick-turn warp (on by default)
-  phase-sync on|off         Reflex-1 Phase Sync: align WaitGetPoses/xrWaitFrame to Quest VSync
+  phase-sync on|off         have frames ready just before the headset picks one (saved; off by default)
                             (on by default; not saved)
   late-frames on|off        send the frames of a lagging game even when they are late
                             (on by default; not saved)
@@ -282,8 +280,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("ssw-hands", ["on"]) => Ok(Some(ControlCommand::SswHands(true))),
         ("ssw-hands", ["off"]) => Ok(Some(ControlCommand::SswHands(false))),
         ("ssw-reflex2", [_]) => one(SettingKey::SswReflex2, args.first()),
-        ("phase-sync", ["on"]) => Ok(Some(ControlCommand::PhaseSync(true))),
-        ("phase-sync", ["off"]) => Ok(Some(ControlCommand::PhaseSync(false))),
+        ("phase-sync", [_]) => one(SettingKey::PhaseSync, args.first()),
         ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
         ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
         ("chroma", ["off"]) => Ok(Some(ControlCommand::FineChroma(false))),
@@ -369,7 +366,8 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::BodyAutoReal
         | SettingKey::HandTracking
         | SettingKey::BodyMetaFidelity
-        | SettingKey::SswReflex2 => "on or off".to_owned(),
+        | SettingKey::SswReflex2
+        | SettingKey::PhaseSync => "on or off".to_owned(),
         SettingKey::BodyMetaSupervisor => super::settings::BODY_META_SUPERVISOR_OPTIONS.join(", "),
         SettingKey::BodyMetaLegLock => super::settings::BODY_META_LEG_LOCK_OPTIONS.join(", "),
         SettingKey::BodyProfile => super::settings::BODY_PROFILE_OPTIONS.join(", "),
@@ -482,7 +480,8 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::BodyAutoReal
         | SettingKey::HandTracking
         | SettingKey::BodyMetaFidelity
-        | SettingKey::SswReflex2 => match text {
+        | SettingKey::SswReflex2
+        | SettingKey::PhaseSync => match text {
             "on" | "true" | "yes" | "1" => Some(SettingValue::Bool(true)),
             "off" | "false" | "no" | "0" => Some(SettingValue::Bool(false)),
             _ => None,
@@ -569,6 +568,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::SswMotionBudgetKbps => settings.ssw_budget_kbps.to_string(),
         SettingKey::SswEstimator => settings.ssw_estimator.name().to_owned(),
         SettingKey::SswReflex2 => super::settings::on_off(settings.ssw_reflex2).to_owned(),
+        SettingKey::PhaseSync => super::settings::on_off(settings.phase_sync).to_owned(),
         SettingKey::AudioEnabled => super::settings::on_off(settings.audio_enabled).to_owned(),
         SettingKey::AudioVolumePercent => settings.audio_volume_percent.to_string(),
         SettingKey::MicEnabled => super::settings::on_off(settings.mic_enabled).to_owned(),
@@ -731,7 +731,10 @@ mod tests {
         }
         assert!(parse_command("late-frames").is_err());
         for (text, on) in [("phase-sync on", true), ("phase-sync off", false)] {
-            assert_eq!(parse_command(text), Ok(Some(ControlCommand::PhaseSync(on))));
+            assert_eq!(
+                parse_command(text),
+                Ok(set(&[(SettingKey::PhaseSync, SettingValue::Bool(on))]))
+            );
         }
         assert!(parse_command("phase-sync").is_err());
         for (text, on) in [("ssw-reflex2 on", true), ("ssw-reflex2 off", false)] {

@@ -269,10 +269,10 @@ pub struct ServerPacingMsg {
     pub phase_sync_enabled: bool,
     /// Active headset display refresh rate in milli-Hz.
     pub refresh_millihz: u32,
-    /// Recent Quest `predicted_display_time` mapped onto the PC monotonic clock (ns),
-    /// or `0` when clock sync has no anchor yet.
+    /// A recent time at which the headset picked a frame to show, on the PC monotonic
+    /// clock (ns), or `0` when clock sync has no anchor yet.
     pub vsync_anchor_pc_ns: u64,
-    /// Measured PC compose+encode + downlink + headset decode+convert tail (ns),
+    /// Measured time from the game's submit to a decoded frame on the headset (ns),
     /// or `0` when unmeasured.
     pub pipeline_tail_ns: u64,
     /// Clock-mapping uncertainty bound (ns).
