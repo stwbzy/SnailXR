@@ -64,3 +64,18 @@ float edge_boost(vec3 c, vec3 ring_mean, float sharpness) {
     float over = clamp(sharpness - 1.0, 0.0, 1.0);
     return EDGE_BOOST * over * (sqrt(luma_approx(c)) - sqrt(luma_approx(ring_mean)));
 }
+
+// CAS nobody asked for: what makes up for a game drawn below the size of the
+// stream. It only moves the brightness, by the same step in every channel of
+// the sRGB-coded result, so colours stay as they were; and never past the
+// darkest and brightest of the cross, so edges get no halo. sRGB-coded.
+vec3 cas_automatic(vec3 c, vec3 n, vec3 s, vec3 w, vec3 e, float sharpness, uint need_oetf) {
+    vec3 base = cas_store(c, need_oetf);
+    float lc = luma_approx(base);
+    vec4 around = vec4(luma_approx(cas_store(n, need_oetf)), luma_approx(cas_store(s, need_oetf)),
+                       luma_approx(cas_store(w, need_oetf)), luma_approx(cas_store(e, need_oetf)));
+    float lowest = min(lc, min(min(around.x, around.y), min(around.z, around.w)));
+    float highest = max(lc, max(max(around.x, around.y), max(around.z, around.w)));
+    float wanted = luma_approx(cas_store(cas_resolve(c, n, s, w, e, sharpness), need_oetf));
+    return clamp(base + (clamp(wanted, lowest, highest) - lc), 0.0, 1.0);
+}
