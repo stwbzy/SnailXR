@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Fine colour is on by default** (`chroma fine|off`; `SNAILXR_CHROMA=off` at start turns it off): previously opt-in and reset on every restart.
+
+### Fixed
+
+- **Automatic sharpening keeps colours**: with the game below the size of the stream (render scale under 100 %) the server sharpens the picture without being asked. Since the change to CAS in `0.3.0`, that drew bright and dark halos around every edge and shifted colours. It now moves only the brightness and never past the pixels around it. The «Sharpness» slider works as before.
+
 ## [0.3.0] - 2026-12-25
 
 Protocol: `v0.30` (up from `v0.25` in `0.2.0`) · Android: `versionCode 46` (up from `45`, `io.github.stwbzy.snailxr`).

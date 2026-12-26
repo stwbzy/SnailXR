@@ -101,7 +101,7 @@ commands:
   set foveated_encoding 0..80 (percent, in steps of 5)
   budget [on|off]           bytes per frame from the game's real fps, capped by the headset's
                             decode time (on by default; not saved)
-  chroma fine|off           small coloured lights and edges closer to the game (off by
+  chroma fine|off           small coloured lights and edges closer to the game (on by
                             default; not saved)
   jitter [off|projection|rotation]   HSAA sub-pixel jitter mode (default off)
   hsaa_jitter <on|off>      same, on = projection (also `hsaa_jitter=` in server.conf)

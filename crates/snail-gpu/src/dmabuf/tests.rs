@@ -1524,6 +1524,64 @@ fn sharpness_slider_visibly_sharpens_edges() {
     }
 }
 
+/// A game below the size of the stream is sharpened without being asked. That
+/// must not push edges past the colours they join, nor change any colour, with
+/// and without foveation; the slider still may.
+#[test]
+fn automatic_sharpening_makes_no_halos() {
+    let render_node = Path::new("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+        && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+    {
+        return;
+    }
+    let mut session =
+        ZeroCopyVideoSession::open(&gpu, render_node, 640, 360, 72, 4_000_000).unwrap();
+    // 60 % of the stream each way; soft-edged bars, where CAS works the most.
+    let bars = |x: u32, _| match x % 16 {
+        0..=6 => 90,
+        7 | 15 => 125,
+        _ => 160,
+    };
+    let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+    let _images: Vec<_> = formats
+        .iter()
+        .zip(1..)
+        .map(|(format, id)| register_gray(&gpu, &mut session, id, (384, 216), *format, bars))
+        .collect();
+    let foveation = FoveationParams {
+        center_left: [0.5; 2],
+        center_right: [0.5; 2],
+        edge_ratio: [0.7; 2],
+    };
+    let mut frame = 0;
+    for params in [None, Some(foveation)] {
+        session.set_foveation(params);
+        for image_id in [1, 2] {
+            let mut range = |percent, quality| {
+                session.set_explicit_sharpness(percent);
+                frame += 1;
+                let bounds = [0.0, 0.0, 0.5, 1.0];
+                let (luma, _) = left_eye_luma(&mut session, image_id, bounds, quality, frame);
+                let row = &luma[180 * 320 + 20..180 * 320 + 300];
+                (*row.iter().min().unwrap(), *row.iter().max().unwrap())
+            };
+            let plain = range(0, ResampleQuality::Bilinear);
+            let automatic = range(0, ResampleQuality::BilinearCas);
+            let slider = range(50, ResampleQuality::BilinearCas);
+            println!("plain {plain:?} automatic {automatic:?} slider {slider:?}");
+            assert!(automatic.0 + 2 >= plain.0 && automatic.1 <= plain.1 + 2);
+            assert!(slider.1 >= plain.1 + 4, "the slider keeps its overshoot");
+        }
+    }
+}
+
 /// A one-pixel ramp between black and white, as the edge of a letter: CAS
 /// leaves it alone, the upper half of the slider must not. And detail fades
 /// towards the edges as foveation grows, but not in the centre.

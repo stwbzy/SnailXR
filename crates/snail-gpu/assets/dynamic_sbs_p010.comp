@@ -48,6 +48,7 @@ layout(push_constant) uniform Params {
     uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1, 5=hsaa_confidence_CAS
     float sharpness;      // 0..1 CAS strength, up to 2 with the edge boost (unused by SGSR)
     uint chroma_mode;     // 0 = 2x2 mean of sRGB, 1 = linear-light mean + luma correction
+    uint automatic_sharpness; // 1 if nobody asked for `sharpness`: cas_automatic
     vec4 cursor_rect;     // desktop mode / overlay: cursor [uMin, vMin, uMax, vMax] in source UV
     uint cursor_enabled;  // 0 = disabled, 1..=10 = extra_textures[cursor_enabled - 1]
     uint cursor_linear;   // 1 if the cursor sampler returns linear values
@@ -226,13 +227,14 @@ vec3 sample_eye_filtered(
     vec2 dx = vec2(spacing.x / tex_dim.x, 0.0);
     vec2 dy = vec2(0.0, spacing.y / tex_dim.y);
     vec3 c = cas_load(raw.rgb, need_oetf);
-    vec3 sharpened = cas_resolve(
-        c,
-        cas_tap(is_right, src_uv - dy, uv_lo, uv_hi, need_oetf),
-        cas_tap(is_right, src_uv + dy, uv_lo, uv_hi, need_oetf),
-        cas_tap(is_right, src_uv - dx, uv_lo, uv_hi, need_oetf),
-        cas_tap(is_right, src_uv + dx, uv_lo, uv_hi, need_oetf),
-        sharp);
+    vec3 n = cas_tap(is_right, src_uv - dy, uv_lo, uv_hi, need_oetf);
+    vec3 s = cas_tap(is_right, src_uv + dy, uv_lo, uv_hi, need_oetf);
+    vec3 w = cas_tap(is_right, src_uv - dx, uv_lo, uv_hi, need_oetf);
+    vec3 e = cas_tap(is_right, src_uv + dx, uv_lo, uv_hi, need_oetf);
+    if (pc.automatic_sharpness != 0u) {
+        return cas_automatic(c, n, s, w, e, sharp, need_oetf);
+    }
+    vec3 sharpened = cas_resolve(c, n, s, w, e, sharp);
     vec3 srgb = cas_store(sharpened, need_oetf);
     if (sharp > 1.0) {
         vec2 d = 1.5 * (dx + dy);
@@ -343,14 +345,14 @@ vec3 sample_scene(bool is_right, vec2 src_uv, vec2 local_uv, bool warped, vec2 t
     }
     vec2 dx = vec2(spacing.x / tex_dim.x, 0.0);
     vec2 dy = vec2(0.0, spacing.y / tex_dim.y);
-    vec3 sharpened = cas_resolve(
-        c,
-        sample_box(is_right, src_uv - dy, texels, tex_dim, uv_lo, uv_hi, need_oetf),
-        sample_box(is_right, src_uv + dy, texels, tex_dim, uv_lo, uv_hi, need_oetf),
-        sample_box(is_right, src_uv - dx, texels, tex_dim, uv_lo, uv_hi, need_oetf),
-        sample_box(is_right, src_uv + dx, texels, tex_dim, uv_lo, uv_hi, need_oetf),
-        sharpness);
-    return cas_store(sharpened, need_oetf);
+    vec3 n = sample_box(is_right, src_uv - dy, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+    vec3 s = sample_box(is_right, src_uv + dy, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+    vec3 w = sample_box(is_right, src_uv - dx, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+    vec3 e = sample_box(is_right, src_uv + dx, texels, tex_dim, uv_lo, uv_hi, need_oetf);
+    if (pc.automatic_sharpness != 0u) {
+        return cas_automatic(c, n, s, w, e, sharpness, need_oetf);
+    }
+    return cas_store(cas_resolve(c, n, s, w, e, sharpness), need_oetf);
 }
 
 vec3 rotate_quat(vec4 q, vec3 v) {

@@ -2461,6 +2461,10 @@ fn run_frame_host_worker(
             return;
         }
     };
+    // Fine colour unless `SNAILXR_CHROMA` says otherwise; `chroma off` is live.
+    if std::env::var_os("SNAILXR_CHROMA").is_none() {
+        session.set_fine_chroma(true);
+    }
     let initial_scale = drs.controller.current_scale();
     let initial_rec = drs.controller.sampling_recommendation();
     drs.apply_scale(

@@ -1317,8 +1317,9 @@ struct DynamicSbsPushConstants {
     sharpness: f32,
     /// [`CHROMA_MEAN`] or [`CHROMA_SHARP`]; the fine pipeline ignores it.
     chroma_mode: u32,
-    /// Keeps `cursor_rect` on the 16-byte boundary GLSL gives a `vec4`.
-    _pad: u32,
+    /// 1 if `sharpness` was not asked for with the slider: it then leaves
+    /// colours alone and makes no halos (`cas_automatic` in `cas.glsl`).
+    automatic_sharpness: u32,
     cursor_rect: [f32; 4],
     cursor_enabled: u32,
     cursor_linear: u32,
@@ -2552,7 +2553,7 @@ impl DynamicSbsNv12Pipeline {
             filter_mode,
             sharpness,
             chroma_mode: self.chroma_mode.min(CHROMA_SHARP),
-            _pad: 0,
+            automatic_sharpness: u32::from(self.explicit_sharpness_percent == 0),
             cursor_rect,
             cursor_enabled: cursor_slot,
             cursor_linear: u32::from(cursor_linear),
@@ -2594,8 +2595,8 @@ impl DynamicSbsNv12Pipeline {
             chroma_mode: self.chroma_mode,
         });
         let push_bytes = unsafe {
-            // SAFETY: DynamicSbsPushConstants is #[repr(C)] POD with only f32/u32 fields; its
-            // only padding is the explicit, initialized `_pad` field.
+            // SAFETY: DynamicSbsPushConstants is #[repr(C)] POD with only f32/u32 fields and
+            // no padding.
             std::slice::from_raw_parts(
                 (&push as *const DynamicSbsPushConstants).cast::<u8>(),
                 std::mem::size_of::<DynamicSbsPushConstants>(),
