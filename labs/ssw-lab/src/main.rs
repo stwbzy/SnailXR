@@ -37,6 +37,7 @@ options:
   --depth                 stereo depth and the real head pose under the field (V2)
   --inpaint               --depth, plus V3 depth-cut + stereo/temporal disocclusion inpainting
   --hands                 --depth, and hands that follow the controllers (V4)
+  --panels                --depth, and flat things that move go as one piece
   --hands-lag MS          how late the game draws the hands, until they show it
   --hands-gain F  --hands-reach M  --hands-grow M  --hands-search PX  --hands-cling N   see HandConfig
   --gpu                   the estimator of the server (needs --features gpu)
@@ -114,6 +115,10 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                         ))
                     }
                 };
+            }
+            "--panels" => {
+                args.lab.depth.get_or_insert_default();
+                args.lab.panels = true;
             }
             "--late" => args.lab.late = Some(parse(&arg, it.next())?),
             "--window" => {
@@ -350,7 +355,7 @@ fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabErr
             let mut w = BufWriter::new(file);
             writeln!(
                 w,
-                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms,text_sharpness{}",
+                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms,text_sharpness,bent,broken{}",
                 ["atw", "ssw"]
                     .iter()
                     .flat_map(|m| Geometry::NAMES.map(|n| format!(",{n}_{m}")))
@@ -422,6 +427,12 @@ fn print_summary(s: &Summary) {
             ssw - atw
         );
     }
+    if let Some([little, clearly]) = s.bent {
+        println!(
+            "{:<16} out of shape, per thousand detailed blocks: a little {little:.1}  clearly {clearly:.1}",
+            ""
+        );
+    }
     if let Some(sharpness) = s.text_sharpness {
         println!(
             "{:<16} static text detail in synthesized frames: {:.0}% of the real ones",
@@ -455,7 +466,7 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
     for r in results {
         writeln!(
             w,
-            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3},{}{}",
+            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3},{},{}{}",
             r.index,
             r.current,
             r.ratio,
@@ -473,6 +484,8 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
             r.warp_ms,
             r.text_sharpness
                 .map_or_else(String::new, |v| format!("{v:.4}")),
+            r.bent
+                .map_or_else(|| ",".to_owned(), |[a, b]| format!("{a:.2},{b:.2}")),
             match &r.geometry {
                 Some(g) => g
                     .iter()

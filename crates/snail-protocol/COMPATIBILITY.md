@@ -122,6 +122,7 @@ top of negotiation (RFC-0006):
 | `1<<31` | `SSW_DEPTH_V1` (depth inside `MotionFieldChunk`) | v0.28 |
 | `1<<32` | `SSW_HANDS_V1` (hands inside `MotionFieldChunk`) | v0.29 |
 | `1<<33` | `GAME_LAUNCHER_V1` (`GameList`, `GameIcon`, `GameRequest`, `GameLaunchStatus`) | v0.30 |
+| `1<<34` | `SSW_PANELS_V1` (panels inside `MotionFieldChunk`) | v0.31 |
 
 ## Matrix
 
@@ -220,6 +221,9 @@ and rejects the flag.
 
 Motion fields with hands (v0.29) also set `HAS_HANDS` and append a hands
 section after the depth, only after negotiating `SSW_HANDS_V1` (`1<<32`).
+
+Motion fields with panels (v0.31) also set `HAS_PANELS` and append a panels
+section after the hands, only after negotiating `SSW_PANELS_V1` (`1<<34`).
 
 The VR game launcher (v0.30) adds tags 55 to 58 gated behind
 `GAME_LAUNCHER_V1` (`1<<33`). Headsets that did not pair never get it.

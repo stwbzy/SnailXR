@@ -77,6 +77,8 @@ struct SswShared {
     depth: AtomicBool,
     /// The headset moves hands with its controllers (`SSW_HANDS_V1`).
     hands_peer: AtomicBool,
+    /// It moves panels as one too (`SSW_PANELS_V1`).
+    panels_peer: AtomicBool,
     /// Console switch `ssw-hands`, on by default and never saved.
     hands: AtomicBool,
     motion: Mutex<Option<LiveMotionField>>,
@@ -94,6 +96,7 @@ impl Default for SswShared {
             depth_peer: AtomicBool::new(false),
             depth: AtomicBool::new(true),
             hands_peer: AtomicBool::new(false),
+            panels_peer: AtomicBool::new(false),
             hands: AtomicBool::new(true),
             motion: Mutex::new(None),
             telemetry: Mutex::new(None),
@@ -370,6 +373,16 @@ impl LiveVideoMailbox {
     /// negotiated on a v0.29 session.
     pub fn set_ssw_hands_peer(&self, negotiated: bool) {
         self.0.ssw.hands_peer.store(negotiated, Ordering::Release);
+    }
+
+    /// Set as [`Self::set_ssw_hands_peer`]: `SSW_PANELS_V1`.
+    pub fn set_ssw_panels_peer(&self, negotiated: bool) {
+        self.0.ssw.panels_peer.store(negotiated, Ordering::Release);
+    }
+
+    /// Whether to look for the panels when looking for the hands.
+    pub fn ssw_panels_active(&self) -> bool {
+        self.0.ssw.panels_peer.load(Ordering::Acquire)
     }
 
     /// Switches the hands of the fields (V4) on or off, live.

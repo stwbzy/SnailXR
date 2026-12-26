@@ -297,6 +297,9 @@ impl CapabilityFlags {
     /// Server lists the last VR games and opens the one the headset picks
     /// (`GameList`, `GameIcon`, `GameRequest`, `GameLaunchStatus`; `v0.30`).
     pub const GAME_LAUNCHER_V1: Self = Self(1 << 33);
+    /// Endpoint sends (server) or draws (headset) the flat pieces of a motion field,
+    /// each moving as one (`v0.31`, RFC-0007 §2.5). Needs `SSW_HANDS_V1` too.
+    pub const SSW_PANELS_V1: Self = Self(1 << 34);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

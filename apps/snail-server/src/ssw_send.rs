@@ -391,7 +391,7 @@ impl SswChain {
             budget_kbps,
             spatial_revision,
         )?
-        .build(|_, _, _| None)
+        .build(|_, _, _, _| None)
     }
 
     /// As [`Self::complete`], leaving the work for later.
@@ -449,7 +449,7 @@ impl FieldJob {
     /// The field, with the hands that `find` sees in a field with depth.
     pub fn build(
         self,
-        find: impl FnOnce([&SswFrame; 2], &SeenDepth, &[bool]) -> Option<HandField>,
+        find: impl FnOnce([&SswFrame; 2], &MotionField, &SeenDepth, &[bool]) -> Option<HandField>,
     ) -> Result<LiveMotionField, SswSkip> {
         build_with_hands(
             [&self.previous, &self.current],
@@ -477,7 +477,7 @@ pub fn build_field(
         depth,
         budget_kbps,
         spatial_revision,
-        |_, _, _| None,
+        |_, _, _, _| None,
     )
 }
 
@@ -487,7 +487,7 @@ fn build_with_hands(
     depth: Option<SeenDepth>,
     budget_kbps: u32,
     spatial_revision: u64,
-    find: impl FnOnce([&SswFrame; 2], &SeenDepth, &[bool]) -> Option<HandField>,
+    find: impl FnOnce([&SswFrame; 2], &MotionField, &SeenDepth, &[bool]) -> Option<HandField>,
 ) -> Result<LiveMotionField, SswSkip> {
     let interval = current
         .render_ns
@@ -506,7 +506,7 @@ fn build_with_hands(
             seen.attach(&mut field, previous, current);
             let anchors = anchor_mask(&field);
             let hands = (!estimate.scene_cut)
-                .then(|| find([previous, current], &seen, &anchors))
+                .then(|| find([previous, current], &field, &seen, &anchors))
                 .flatten();
             if let Some(hands) = &hands {
                 hands.make_room(&mut seen.depth);
@@ -525,6 +525,9 @@ fn build_with_hands(
     }
     if fitted.hands.is_some() {
         flags = flags.union(MotionFieldFlags::HAS_HANDS);
+    }
+    if fitted.hands.as_ref().is_some_and(HandField::has_panels) {
+        flags = flags.union(MotionFieldFlags::HAS_PANELS);
     }
     Ok(LiveMotionField {
         spatial_revision,

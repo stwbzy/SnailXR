@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 30;
+pub const PROTOCOL_MINOR: u16 = 31;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -119,6 +119,10 @@ pub const SSW_DEPTH_MINOR: u16 = 28;
 /// First minor where a motion field with depth may carry hands
 /// ([`crate::MotionFieldFlags::HAS_HANDS`], `SSW_HANDS_V1`).
 pub const SSW_HANDS_MINOR: u16 = 29;
+
+/// First minor where a motion field with hands may carry panels
+/// ([`crate::MotionFieldFlags::HAS_PANELS`], `SSW_PANELS_V1`).
+pub const SSW_PANELS_MINOR: u16 = 31;
 
 /// First minor with the VR game launcher (`GAME_LAUNCHER_V1`).
 pub const GAME_LAUNCHER_MINOR: u16 = 30;

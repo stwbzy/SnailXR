@@ -1035,6 +1035,7 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::SSW_V1)
             .union(CapabilityFlags::SSW_DEPTH_V1)
             .union(CapabilityFlags::SSW_HANDS_V1)
+            .union(CapabilityFlags::SSW_PANELS_V1)
             .union(CapabilityFlags::SPACE_DRAG_V1)
             .union(CapabilityFlags::OPTICS_V1)
             .union(CapabilityFlags::OVERLAY_EX_V1)
@@ -1333,6 +1334,12 @@ impl M7SyntheticServer {
                     version,
                     features,
                     CapabilityFlags::SSW_HANDS_V1,
+                ));
+            run.mailbox
+                .set_ssw_panels_peer(snail_protocol::capability_negotiated(
+                    version,
+                    features,
+                    CapabilityFlags::SSW_PANELS_V1,
                 ));
             run.mailbox.set_ssw_peer(ssw.negotiated);
         }
@@ -4199,6 +4206,7 @@ fn field_fits_session(
     [
         (MotionFieldFlags::HAS_DEPTH, CapabilityFlags::SSW_DEPTH_V1),
         (MotionFieldFlags::HAS_HANDS, CapabilityFlags::SSW_HANDS_V1),
+        (MotionFieldFlags::HAS_PANELS, CapabilityFlags::SSW_PANELS_V1),
     ]
     .into_iter()
     .all(|(flag, needed)| {

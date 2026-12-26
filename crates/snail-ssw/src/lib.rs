@@ -11,6 +11,7 @@ pub mod hand_path;
 mod hands;
 mod hands_wire;
 pub mod pacing;
+mod panels;
 pub mod plane;
 pub mod reflex;
 pub mod settle;
@@ -42,7 +43,8 @@ pub use field::{
 pub use geometry::{prewarp_rotation, EyeIntrinsics, Quat};
 pub use hand_path::ControllerPath;
 pub use hands::{
-    between, HandConfig, HandField, HandFrames, HandMove, HandPicture, HandTracker, Rigid, Steered,
+    between, HandConfig, HandField, HandFrames, HandMove, HandPicture, HandTracker, PanelMove,
+    Rigid, Steered,
 };
 pub use pacing::{LadderConfig, LadderStage, PacingController, PacingTarget, SswMode, WindowLoad};
 pub use plane::{mean_abs_diff, psnr, Plane, PlaneError, PlaneRef};

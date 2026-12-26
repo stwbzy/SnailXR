@@ -4330,10 +4330,10 @@ impl HostSsw {
                     (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
                         match self.find_hands(job, halves, mailbox) {
                             Ok(()) => return None,
-                            Err(job) => job.build(|_, _, _| None),
+                            Err(job) => job.build(|_, _, _, _| None),
                         }
                     }
-                    (Ok(job), ..) => job.build(|_, _, _| None),
+                    (Ok(job), ..) => job.build(|_, _, _, _| None),
                 };
                 let facts = result.as_ref().map(LiveMotionField::facts);
                 self.stats.record(&facts.map_err(|skip| *skip), scene_cut);
@@ -4355,9 +4355,9 @@ impl HostSsw {
         mailbox: &LiveVideoMailbox,
     ) -> Result<(), Box<FieldJob>> {
         if self.hands.is_none() && !self.hands_failed {
-            let mailbox = mailbox.clone();
+            let publisher = mailbox.clone();
             match HandWorker::start(move |field| {
-                mailbox.try_publish_motion(field);
+                publisher.try_publish_motion(field);
             }) {
                 Ok(worker) => self.hands = Some(worker),
                 Err(error) => {
@@ -4369,8 +4369,12 @@ impl HostSsw {
         let Some(worker) = &self.hands else {
             return Err(Box::new(job));
         };
-        let path = self.path.clone();
-        let sent = worker.send(job, HandInput { halves, path });
+        let input = HandInput {
+            halves,
+            path: self.path.clone(),
+            panels: mailbox.ssw_panels_active(),
+        };
+        let sent = worker.send(job, input);
         self.stats.hands_busy += u64::from(sent.is_err());
         sent
     }

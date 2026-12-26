@@ -5,12 +5,19 @@ use crate::codec::CodecError;
 use crate::depth::DepthField;
 use crate::depth_wire::WIRE_DEPTH_BLOCK_PX;
 use crate::field::FieldShape;
-use crate::hands::{HandField, HandMove};
+use crate::hands::{HandField, HandMove, PanelMove, MOST_PANELS, PANELS};
+use crate::panels::Map;
 
 /// `inverse`, `arm`, `shift`, `bend` and `grips`.
 const MOVE_FLOATS: usize = 15;
+/// `own`, `plane`, `arm` and the hand that carries it.
+const PANEL_FLOATS: usize = 18;
 /// Milliseconds the hands lag, then both hands.
 const HEADER: usize = 1 + 2 * 4 * MOVE_FLOATS;
+/// All the panels.
+const PANELS_HEADER: usize = 4 * MOST_PANELS * PANEL_FLOATS;
+/// Bits of the panel of a block.
+const PANEL_BITS: usize = 3;
 /// Largest value of each [`HandMove`] float: nothing real comes near.
 const LIMITS: [f32; MOVE_FLOATS] = [
     20.0, 1.0, 1.0, 1.0, 2.0, 2_000.0, 2_000.0, 4.0, 4.0, 4.0, 4.0, 20_000.0, 20_000.0, 20_000.0,
@@ -23,14 +30,62 @@ fn floats(m: &HandMove) -> [f32; MOVE_FLOATS] {
     [m.inverse, a, b, c, d, sx, sy, e, f, g, h, lx, ly, rx, ry]
 }
 
+fn panel_floats(p: &PanelMove) -> [f32; PANEL_FLOATS] {
+    let mut out = [0.0; PANEL_FLOATS];
+    out[..8].copy_from_slice(&p.own.h);
+    out[8..10].copy_from_slice(&p.own.center);
+    out[10..13].copy_from_slice(&p.plane);
+    out[13..17].copy_from_slice(&p.arm);
+    out[17] = f32::from(p.hand);
+    out
+}
+
+/// A panel as [`panel_floats`] wrote it, if it can be one.
+fn panel(v: [f32; PANEL_FLOATS]) -> Option<PanelMove> {
+    let within = |v: &[f32], limit: f32| v.iter().all(|v| v.abs() <= limit);
+    let sane = within(&v[..6], 4_000.0)
+        && within(&v[6..8], 1.0)
+        && within(&v[8..10], 20_000.0)
+        && within(&v[10..13], 100.0)
+        && within(&v[13..17], 2.0)
+        && [0.0, 1.0, 2.0].contains(&v[17]);
+    let part = |from: usize| std::array::from_fn(|i| v[from + i]);
+    sane.then(|| PanelMove {
+        own: Map {
+            h: std::array::from_fn(|i| v[i]),
+            center: [v[8], v[9]],
+        },
+        plane: [v[10], v[11], v[12]],
+        arm: part(13),
+        hand: v[17] as u8,
+    })
+}
+
+impl PanelMove {
+    /// Whether it can travel: nothing real comes near the limits.
+    pub(crate) fn is_sane(&self) -> bool {
+        panel(panel_floats(self)).is_some()
+    }
+}
+
 impl HandField {
     /// Bytes of the section before compression.
     pub fn decoded_len(shape: FieldShape) -> usize {
         HEADER + 2 * shape.blocks().div_ceil(8)
     }
 
+    /// Bytes of the section of the panels, which goes behind if there are any.
+    pub fn panels_len(shape: FieldShape) -> usize {
+        PANELS_HEADER + PANEL_BITS * shape.blocks().div_ceil(8)
+    }
+
+    /// Whether any panel moves.
+    pub fn has_panels(&self) -> bool {
+        self.panels.iter().any(Option::is_some)
+    }
+
     /// The same hands on another grid (the field may have been coarsened): a block
-    /// goes with a hand when half of it does.
+    /// goes with a hand or a panel when half of it does.
     pub(crate) fn on(&self, shape: FieldShape) -> Self {
         let ratio = usize::from(shape.block_px() / self.shape.block_px()).max(1);
         let finer = usize::from(self.shape.block_px() / shape.block_px()).max(1);
@@ -45,15 +100,16 @@ impl HandField {
                 index % shape.blocks_per_eye(),
             );
             let (x, y) = (i % gw * ratio / finer, i / gw * ratio / finer);
-            let mut count = [0usize; 3];
+            let mut count = [0usize; PANELS as usize + MOST_PANELS];
             for by in y..(y + ratio).min(fh) {
                 for bx in x..(x + ratio).min(fw) {
                     count[usize::from(self.owner[self.shape.index(eye, bx, by)])] += 1;
                 }
             }
-            let hand = if count[1] >= count[2] { 1 } else { 2 };
-            if count[hand] > 0 && 2 * count[hand] >= count.iter().sum() {
-                hand as u8
+            let most = (1..count.len()).max_by_key(|&o| (count[o], count.len() - o));
+            let most = most.unwrap_or(1);
+            if count[most] > 0 && 2 * count[most] >= count.iter().sum() {
+                most as u8
             } else {
                 0
             }
@@ -62,6 +118,7 @@ impl HandField {
             shape,
             owner: (0..shape.blocks()).map(owner).collect(),
             moves: self.moves,
+            panels: self.panels,
             lag_ms: self.lag_ms,
         }
     }
@@ -89,8 +146,7 @@ impl HandField {
                     n += 1.0;
                 }
                 for index in blocks().filter(|&i| self.owner[i] > 0) {
-                    let hand = self.moves[usize::from(self.owner[index]) - 1];
-                    let own = hand.map_or(0.0, |hand| hand.inverse);
+                    let own = depth.inverse()[index];
                     depth.put(index, if n > 0.0 { sum / n } else { own });
                 }
             }
@@ -105,12 +161,27 @@ impl HandField {
             let values = hand.as_ref().map_or([0.0; MOVE_FLOATS], floats);
             out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         }
-        for wanted in [|o: u8| o > 0, |o: u8| o == 2] {
-            let start = out.len();
-            out.resize(start + self.owner.len().div_ceil(8), 0);
-            for (i, _) in self.owner.iter().enumerate().filter(|(_, &o)| wanted(o)) {
-                out[start + i / 8] |= 1 << (i % 8);
-            }
+        self.write_bits(out, |o| o > 0 && o < PANELS);
+        self.write_bits(out, |o| o == 2);
+    }
+
+    /// Appends the panels (zeros for a missing one), then the panel of every block plus
+    /// one, a plane of bits after another from the lowest.
+    pub(crate) fn write_panels(&self, out: &mut Vec<u8>) {
+        for panel in &self.panels {
+            let values = panel.as_ref().map_or([0.0; PANEL_FLOATS], panel_floats);
+            out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        for bit in 0..PANEL_BITS {
+            self.write_bits(out, |o| o >= PANELS && (o - PANELS + 1) >> bit & 1 == 1);
+        }
+    }
+
+    fn write_bits(&self, out: &mut Vec<u8>, wanted: impl Fn(u8) -> bool) {
+        let start = out.len();
+        out.resize(start + self.owner.len().div_ceil(8), 0);
+        for (i, _) in self.owner.iter().enumerate().filter(|(_, &o)| wanted(o)) {
+            out[start + i / 8] |= 1 << (i % 8);
         }
     }
 
@@ -139,33 +210,64 @@ impl HandField {
                 grips: [[v[11], v[12]], [v[13], v[14]]],
             });
         }
-        let n = shape.blocks();
-        let (any, right) = blocks.split_at(n.div_ceil(8));
-        for bits in [any, right] {
-            if !n.is_multiple_of(8) && bits[bits.len() - 1] >> (n % 8) != 0 {
-                return Err(CodecError::NonZeroPadding);
-            }
-        }
-        let owner = (0..n)
-            .map(|i| {
-                let bit = |bits: &[u8]| bits[i / 8] >> (i % 8) & 1;
-                let hand = match (bit(any), bit(right)) {
-                    (0, 0) => return Ok(0),
-                    (0, _) => return Err(CodecError::HandRange),
-                    (_, right) => right,
-                };
-                // A block of a hand that is not there.
-                moves[usize::from(hand)].ok_or(CodecError::HandRange)?;
-                Ok(hand + 1)
+        let bits = planes(shape, blocks)?;
+        let owner = (0..shape.blocks())
+            .map(|i| match (bits(0, i), bits(1, i)) {
+                (false, false) => Ok(0),
+                (true, right) if moves[usize::from(right)].is_some() => Ok(1 + u8::from(right)),
+                _ => Err(CodecError::HandRange),
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             shape,
             owner,
             moves,
+            panels: [None; MOST_PANELS],
             lag_ms: f32::from(header[0]),
         })
     }
+
+    /// Reads what [`Self::write_panels`] appended; `bytes` is exactly the section.
+    pub(crate) fn read_panels(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        if bytes.len() != Self::panels_len(self.shape) {
+            return Err(CodecError::WrongSize);
+        }
+        let (header, blocks) = bytes.split_at(PANELS_HEADER);
+        let (values, _) = header.as_chunks::<4>();
+        for (out, values) in self.panels.iter_mut().zip(values.chunks(PANEL_FLOATS)) {
+            let v: [f32; PANEL_FLOATS] = std::array::from_fn(|i| f32::from_le_bytes(values[i]));
+            if v != [0.0; PANEL_FLOATS] {
+                *out = Some(panel(v).ok_or(CodecError::HandRange)?);
+            }
+        }
+        let bits = planes(self.shape, blocks)?;
+        for (i, owner) in self.owner.iter_mut().enumerate() {
+            let slot = (0..PANEL_BITS).map(|b| usize::from(bits(b, i)) << b).sum();
+            let Some(slot) = usize::checked_sub(slot, 1) else {
+                continue;
+            };
+            // One that is there, on a block that no hand has.
+            if *owner != 0 || !self.panels.get(slot).is_some_and(Option::is_some) {
+                return Err(CodecError::HandRange);
+            }
+            *owner = PANELS + slot as u8;
+        }
+        Ok(())
+    }
+}
+
+/// Bit of a block in one of several planes, whose padding must be zero.
+fn planes(
+    shape: FieldShape,
+    bytes: &[u8],
+) -> Result<impl Fn(usize, usize) -> bool + '_, CodecError> {
+    let n = shape.blocks();
+    let len = n.div_ceil(8);
+    let padded = |plane: &[u8]| !n.is_multiple_of(8) && plane[len - 1] >> (n % 8) != 0;
+    if bytes.chunks(len).any(padded) {
+        return Err(CodecError::NonZeroPadding);
+    }
+    Ok(move |plane: usize, i: usize| bytes[plane * len + i / 8] >> (i % 8) & 1 == 1)
 }
 
 #[cfg(test)]
@@ -202,6 +304,7 @@ mod tests {
             shape,
             owner,
             moves,
+            panels: [None; MOST_PANELS],
             lag_ms: 14.0,
         }
     }
@@ -217,12 +320,84 @@ mod tests {
             let sent = fit_to_budget(&field, Some(&depth), Some(&hands), 100_000).unwrap();
             assert!(sent.payload.len() < alone.payload.len() + 200);
             let encoding = Encoding::DeltaZeroRun;
-            let (got, far, read) = decode_with_hands(shape, encoding, &sent.payload).unwrap();
+            let (got, far, read) =
+                decode_with_hands(shape, encoding, &sent.payload, false).unwrap();
             assert_eq!((&got, Some(&far)), (&field, sent.depth.as_ref()));
             assert_eq!(read, hands);
             assert!(decode_with_depth(shape, encoding, &sent.payload).is_err());
-            assert!(decode_with_hands(shape, encoding, &alone.payload).is_err());
+            assert!(decode_with_hands(shape, encoding, &alone.payload, false).is_err());
         }
+    }
+
+    const BOARD: PanelMove = PanelMove {
+        own: Map {
+            h: [0.01, 0.0, 12.0, -0.02, 0.0, -300.5, 0.001, 0.0],
+            center: [800.0, 700.0],
+        },
+        plane: [0.1, -0.2, -1.5],
+        hand: 2,
+        arm: [0.0; 4],
+    };
+
+    #[test]
+    fn panels_travel_behind_the_hands() {
+        let shape = FieldShape::new(2, 101, 113, 16, 2).unwrap();
+        let field = MotionField::zeroed(shape);
+        let depth = DepthField::from_parts(shape, vec![0.5; shape.blocks()]).unwrap();
+        let mut hands = hands(shape, 1);
+        let alone = fit_to_budget(&field, Some(&depth), Some(&hands), 100_000).unwrap();
+        for slot in [0, 3] {
+            hands.panels[slot] = Some(BOARD);
+            let first = shape.index(slot / 2, 40, 30 + slot);
+            hands.owner[first..first + 20].fill(PANELS + slot as u8);
+        }
+        assert!(hands.has_panels());
+        let sent = fit_to_budget(&field, Some(&depth), Some(&hands), 100_000).unwrap();
+        assert!(sent.payload.len() < alone.payload.len() + 400);
+        let encoding = Encoding::DeltaZeroRun;
+        let (.., read) = decode_with_hands(shape, encoding, &sent.payload, true).unwrap();
+        assert_eq!(read, hands);
+        // Each says what it carries: neither can be taken for the other.
+        assert!(decode_with_hands(shape, encoding, &sent.payload, false).is_err());
+        assert!(decode_with_hands(shape, encoding, &alone.payload, true).is_err());
+    }
+
+    #[test]
+    fn malformed_panels_are_rejected() {
+        let shape = FieldShape::new(2, 13, 13, 16, 2).unwrap();
+        let bare = hands(shape, 1);
+        let mut hands = bare.clone();
+        hands.panels[1] = Some(BOARD);
+        hands.owner[0] = PANELS + 1;
+        let mut good = Vec::new();
+        hands.write_panels(&mut good);
+        let read = |bytes: &[u8]| bare.clone().read_panels(bytes);
+        assert_eq!(read(&good), Ok(()));
+        assert_eq!(read(&good[1..]), Err(CodecError::WrongSize));
+        let with = |at: usize, bytes: &[u8]| {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            read(&bad)
+        };
+        let second = 4 * PANEL_FLOATS;
+        let nan = f32::NAN.to_le_bytes();
+        assert_eq!(with(second, &nan), Err(CodecError::HandRange));
+        assert_eq!(
+            with(second + 17 * 4, &3f32.to_le_bytes()),
+            Err(CodecError::HandRange)
+        );
+        // A block of the first panel, which is not there, and one of a hand.
+        assert_eq!(with(PANELS_HEADER, &[2]), Err(CodecError::HandRange));
+        let plane = shape.blocks().div_ceil(8);
+        let of_hand = 5 * 13 + 4;
+        assert_eq!(
+            with(PANELS_HEADER + plane + of_hand / 8, &[1 << (of_hand % 8)]),
+            Err(CodecError::HandRange)
+        );
+        assert_eq!(
+            with(good.len() - 1, &[0x80]),
+            Err(CodecError::NonZeroPadding)
+        );
     }
 
     #[test]
@@ -255,7 +430,7 @@ mod tests {
         hands.make_room(&mut depth);
         // The row of 32 px blocks that is half hand and half wall is wall.
         assert_eq!(depth.inverse()[5 * 20 + 6], 0.5);
-        assert_eq!(depth.inverse()[7 * 20 + 6], GOING.inverse);
+        assert_eq!(depth.inverse()[7 * 20 + 6], 3.0);
         assert_eq!(depth.inverse()[0], 0.5);
     }
 

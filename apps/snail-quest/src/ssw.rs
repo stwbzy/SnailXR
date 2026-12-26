@@ -216,7 +216,13 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         MotionFieldEncoding::DeltaZeroRun => Encoding::DeltaZeroRun,
     };
     let (field, depth, hands) = if header.flags.contains(MotionFieldFlags::HAS_HANDS) {
-        let (field, depth, hands) = decode_with_hands(shape, encoding, payload).ok()?;
+        let (field, depth, hands) = decode_with_hands(
+            shape,
+            encoding,
+            payload,
+            header.flags.contains(MotionFieldFlags::HAS_PANELS),
+        )
+        .ok()?;
         (field, Some(Arc::new(depth)), Some(Arc::new(hands)))
     } else if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
         let (field, depth) = decode_with_depth(shape, encoding, payload).ok()?;

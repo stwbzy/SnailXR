@@ -73,6 +73,9 @@ fn encode(
         depth.write(&mut decoded);
         if let Some(hands) = hands {
             hands.write(&mut decoded);
+            if hands.has_panels() {
+                hands.write_panels(&mut decoded);
+            }
         }
     }
     match encoding {
@@ -108,18 +111,29 @@ pub fn decode_with_depth(
     Ok((motion(shape, encoding, decoded)?, depth))
 }
 
-/// Decodes the payload of a field that carries depth and hands.
+/// Decodes the payload of a field that carries depth and hands, and `panels` too if the
+/// header says so.
 pub fn decode_with_hands(
     shape: FieldShape,
     encoding: Encoding,
     payload: &[u8],
+    panels: bool,
 ) -> Result<(MotionField, WireDepth, HandField), CodecError> {
     let depth_at = shape.decoded_len();
     let hands_at = depth_at + WireDepth::decoded_len(shape);
-    let total = hands_at + HandField::decoded_len(shape);
+    let panels_at = hands_at + HandField::decoded_len(shape);
+    let total = panels_at
+        + if panels {
+            HandField::panels_len(shape)
+        } else {
+            0
+        };
     let mut decoded = expand(encoding, payload, total)?;
     let depth = WireDepth::read(shape, &decoded[depth_at..hands_at])?;
-    let hands = HandField::read(shape, &decoded[hands_at..])?;
+    let mut hands = HandField::read(shape, &decoded[hands_at..panels_at])?;
+    if panels {
+        hands.read_panels(&decoded[panels_at..])?;
+    }
     decoded.truncate(depth_at);
     Ok((motion(shape, encoding, decoded)?, depth, hands))
 }

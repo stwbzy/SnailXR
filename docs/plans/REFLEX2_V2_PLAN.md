@@ -190,3 +190,41 @@ tramo; «antes» es la búsqueda a 22 cm):
   avatar). El fondo pegado al objeto se estira algo más: el error del fondo fijo sube de ~1 a 2–3 px
   en los cuartos con menú. Cuando se deja de encontrar la mano no hay salida gradual.
 - Falta: el visor, y una toma real con el Quick Menu en la mano.
+
+### Prueba en el visor de R2 y paneles rígidos
+
+Con `ssw-reflex2-hands 100` la respuesta fue muy buena, pero los menús se partían; con 0 los menús
+seguían ondulando al moverse. La sala sintética no lo predijo. Las tomas nuevas `7-quickmenu` y
+`8-menu-grande` (menús reales, 720 frames cada una) enseñan dos causas:
+
+1. La mano se queda solo con los bloques que su única profundidad explica: un menú grande e
+   inclinado se corta.
+2. Los vectores por bloque son ruido en un panel oscuro que va deprisa, y además no pasan de
+   63,5 px. Por eso ondulan los frames sintetizados, también con las manos a 0.
+
+Ahora un menú viaja como **una sola transformación** (`panels.rs`, RFC-0007 §2.5, v0.31,
+`SSW_PANELS_V1`):
+
+- Su movimiento se mide en la imagen, de lejos a cerca, desde lo que hizo antes, lo que dicen los
+  mandos y los vectores del campo. Si se pierde un panel conocido, se busca más lejos (±96 px).
+- Es de una mano entero o no lo es, con memoria: el mando tiene que explicar su movimiento.
+- Las gafas lo mueven con la profundidad de su plano. Una mano suelta (sin panel) sigue como en R2.
+
+Medida nueva: bloques con detalle deformados más de un 25 % («rotos», por mil). También cuentan
+los bordes que se destapan, así que no llega a 0. Presupuesto real (7,6 Mbps), media por toma:
+
+| Toma | Sintetizados, R2 | Sintetizados, paneles | Reales a +1 refresco, R2 | Reales, paneles |
+|---|---|---|---|---|
+| 7-quickmenu (380, 420, 470) | 142 | 59 | 21 | 20 |
+| 8-menu-grande (200, 410) | 148 | 62 | 2 | 1 |
+| 4-saludo (300) | 123 | 107 | 86 | 80 |
+| 5-frenar (120) | 123 | 107 | 110 | 99 |
+| 6-laser (120) | 80 | 54 | 38 | 35 |
+
+- Cerca de los mandos (dB sobre girar solo la imagen, sintetizados): `4-saludo` igual (+2,24);
+  `5-frenar` 120 baja de +7,52 a +6,81.
+- En los frames reales a 100 la media apenas cambia, pero la rotura es otra: antes el menú se partía por
+  dentro; ahora va entero y lo que queda está en su borde (`7-quickmenu` 395, borde izquierdo).
+- Coste: buscar manos y paneles sube de ~8 a ~11 ms por frame (picos de 16), en su propio hilo.
+- **Límites:** hasta dos paneles por ojo; el láser y los iconos que flotan junto al menú siguen
+  aparte.

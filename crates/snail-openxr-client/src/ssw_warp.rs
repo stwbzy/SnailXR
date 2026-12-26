@@ -226,11 +226,6 @@ fn steer_words(
         to_encoded: &to_encoded,
     });
     let field = hands.field;
-    let levels = field.moves().map(|hand| {
-        let inverse = hand.map_or(0.0, |hand| hand.inverse);
-        let top = f32::from(WIRE_DEPTH_TOP);
-        (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8
-    });
     // A few anchors alone in a hand go with it.
     let anchors: Vec<bool> = words.iter().map(|word| word & ANCHOR != 0).collect();
     for (word, carried) in words.iter_mut().zip(field.carried_anchors(&anchors)) {
@@ -241,11 +236,13 @@ fn steer_words(
     // The depth of the field is what is behind them. Never stamp hand depth or
     // hand motion onto sharp static anchors (`anchor == true`: menus, text,
     // static walls) so a hand moving in front of UI never twists static menus.
-    for (word, owner) in words.iter_mut().zip(field.owner()) {
+    for (index, word) in words.iter_mut().enumerate() {
         if *word & ANCHOR != 0 {
             continue;
         }
-        if let Some(level) = usize::from(*owner).checked_sub(1).map(|h| levels[h]) {
+        if let Some(inverse) = field.inverse_of(index, &eyes, hands.head.1, lens) {
+            let top = f32::from(WIRE_DEPTH_TOP);
+            let level = (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8;
             *word = *word & !depth_word(WIRE_DEPTH_TOP, true) | depth_word(level, false);
         }
     }
@@ -2708,7 +2705,7 @@ mod gpu_tests {
             }
         }
         bytes.extend(masks.concat());
-        snail_ssw::decode_with_hands(shape, snail_ssw::Encoding::Raw, &bytes).unwrap()
+        snail_ssw::decode_with_hands(shape, snail_ssw::Encoding::Raw, &bytes, false).unwrap()
     }
 
     /// The hands go where the controllers went, also farther than a byte reaches,
@@ -2745,7 +2742,7 @@ mod gpu_tests {
             let (gpu, _) = host.warp([&eyes[0], &eyes[1]], &field, ratio);
             let steered = hands.steered(&field, &[k; 2], head, &grips, ratio);
             let mut placed = depth.field();
-            hands.place(&mut placed);
+            hands.place(&mut placed, &[k; 2], head.1);
             let longest = steered
                 .vectors
                 .iter()

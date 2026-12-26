@@ -5,7 +5,7 @@
 //! interpreting the motion field belongs to `snail-ssw`.
 
 use crate::settings::SettingRange;
-use crate::wire::{MAX_MOTION_FIELD_DECODED, SSW_DEPTH_MINOR, SSW_HANDS_MINOR};
+use crate::wire::{MAX_MOTION_FIELD_DECODED, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_PANELS_MINOR};
 
 /// Processing bits of a motion field.
 ///
@@ -31,8 +31,11 @@ impl MotionFieldFlags {
     /// After the depth, which it needs, the payload says which blocks go with a
     /// controller and how (RFC-0007 §2.4). `v0.29`, `SSW_HANDS_V1`.
     pub const HAS_HANDS: Self = Self(1 << 3);
+    /// After the hands, which it needs, the payload says which blocks are of a flat
+    /// piece and how it moves whole (RFC-0007 §2.5). `v0.31`, `SSW_PANELS_V1`.
+    pub const HAS_PANELS: Self = Self(1 << 4);
 
-    pub(crate) const KNOWN_BITS: u8 = (1 << 4) - 1;
+    pub(crate) const KNOWN_BITS: u8 = (1 << 5) - 1;
 
     /// Creates flags only when all bits are defined through v0.8.
     pub const fn from_bits(bits: u8) -> Option<Self> {
@@ -59,13 +62,15 @@ impl MotionFieldFlags {
     }
 
     /// Whether a sender may emit these flags in a session of `minor`:
-    /// `HEAD_COMPENSATED` always, `HAS_DEPTH` from v0.28, and `HAS_HANDS` with it
-    /// from v0.29.
+    /// `HEAD_COMPENSATED` always, `HAS_DEPTH` from v0.28, `HAS_HANDS` with it
+    /// from v0.29, and `HAS_PANELS` with both from v0.31.
     pub(crate) const fn is_valid_for(self, minor: u16) -> bool {
         self.contains(Self::HEAD_COMPENSATED)
             && (minor >= SSW_DEPTH_MINOR || !self.contains(Self::HAS_DEPTH))
             && (minor >= SSW_HANDS_MINOR && self.contains(Self::HAS_DEPTH)
                 || !self.contains(Self::HAS_HANDS))
+            && (minor >= SSW_PANELS_MINOR && self.contains(Self::HAS_HANDS)
+                || !self.contains(Self::HAS_PANELS))
     }
 }
 
@@ -128,6 +133,13 @@ pub const fn motion_field_hands_len(eyes: u8, grid_w: u8, grid_h: u8) -> usize {
     1 + 2 * 15 * 4 + 2 * blocks.div_ceil(8)
 }
 
+/// Bytes of the panels section of a field with `HAS_PANELS`, before compression
+/// (RFC-0007 §2.5): 18 `f32` for each of four panels and three bitmaps.
+pub const fn motion_field_panels_len(eyes: u8, grid_w: u8, grid_h: u8) -> usize {
+    let blocks = eyes as usize * grid_w as usize * grid_h as usize;
+    4 * 18 * 4 + 3 * blocks.div_ceil(8)
+}
+
 /// Range of setting 15, SSW mode: 0 off, 1 auto, 2 locked half, 3 adaptive.
 pub const SSW_MODE_RANGE: SettingRange = SettingRange::Enum { options: 4 };
 
@@ -177,7 +189,7 @@ mod tests {
 
     #[test]
     fn flags_reject_unknown_bits_and_need_head_compensation() {
-        assert_eq!(MotionFieldFlags::from_bits(1 << 4), None);
+        assert_eq!(MotionFieldFlags::from_bits(1 << 5), None);
         let head = MotionFieldFlags::HEAD_COMPENSATED;
         assert!(head.is_valid_for(8));
         assert!(head.union(MotionFieldFlags::SCENE_CUT).is_valid_for(8));
@@ -192,6 +204,12 @@ mod tests {
         assert!(!head
             .union(MotionFieldFlags::HAS_HANDS)
             .is_valid_for(SSW_HANDS_MINOR));
+        let panels = hands.union(MotionFieldFlags::HAS_PANELS);
+        assert!(!panels.is_valid_for(SSW_PANELS_MINOR - 1));
+        assert!(panels.is_valid_for(SSW_PANELS_MINOR));
+        assert!(!depth
+            .union(MotionFieldFlags::HAS_PANELS)
+            .is_valid_for(SSW_PANELS_MINOR));
     }
 
     #[test]
