@@ -18,7 +18,7 @@ use snail_local_ipc::{
     BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
     HapticPulseCmd, InvalidationReason, JitterMode, OverlayLayerMsg, PoseCursor, PoseReplyState,
     PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
-    ServerOpticsMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
+    ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
@@ -212,6 +212,17 @@ pub struct SharedRuntimeFeedback {
     pub hand_input_mode: [AtomicU8; 2],
     /// [`crate::hand_mode::OpticalProfile`] declared by the loaded action manifest (0 = none).
     pub optical_profile: AtomicU8,
+    /// Reflex-1 Phase Sync enabled flag (controlled by `ServerPacingMsg` or `SNAILXR_PHASE_SYNC`).
+    pub phase_sync_enabled: AtomicBool,
+    phase_sync_env_override: bool,
+    /// Recent Quest `predicted_display_time` mapped to PC monotonic ns (`0` = none).
+    pub vsync_anchor_pc_ns: AtomicU64,
+    /// Measured PC compose+encode + downlink + Quest decode tail in ns (`0` = unmeasured).
+    pub pipeline_tail_ns: AtomicU64,
+    /// Clock-mapping uncertainty bound in ns.
+    pub mapping_uncertainty_ns: AtomicU32,
+    /// Safety margin override in ns (`0` = pacer default).
+    pub safety_margin_ns: AtomicU32,
 }
 
 impl SharedRuntimeFeedback {
@@ -242,6 +253,16 @@ impl Default for SharedRuntimeFeedback {
             Some(mode) => (mode, true),
             None => (JitterMode::Off, false),
         };
+        let (phase_sync_enabled, phase_sync_env_override) =
+            match std::env::var("SNAILXR_PHASE_SYNC")
+                .ok()
+                .map(|raw| raw.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("0" | "false" | "off") => (false, true),
+                Some("1" | "true" | "on") => (true, true),
+                _ => (true, false),
+            };
         Self {
             base_eye_width: AtomicU32::new(w),
             base_eye_height: AtomicU32::new(h),
@@ -271,6 +292,12 @@ impl Default for SharedRuntimeFeedback {
             body_trackers_seen: AtomicU32::new(0),
             hand_input_mode: [AtomicU8::new(0), AtomicU8::new(0)],
             optical_profile: AtomicU8::new(0),
+            phase_sync_enabled: AtomicBool::new(phase_sync_enabled),
+            phase_sync_env_override,
+            vsync_anchor_pc_ns: AtomicU64::new(0),
+            pipeline_tail_ns: AtomicU64::new(0),
+            mapping_uncertainty_ns: AtomicU32::new(0),
+            safety_margin_ns: AtomicU32::new(0),
         }
     }
 }
@@ -352,6 +379,38 @@ impl SharedRuntimeFeedback {
     /// sleeps).
     pub fn pace_divisor(&self) -> u32 {
         u32::from(self.pace_divisor.load(Ordering::Acquire).max(1))
+    }
+
+    /// Applies live Reflex-1 Phase Sync pacing inputs from `snail-server`.
+    pub fn apply_pacing(&self, msg: ServerPacingMsg) {
+        if !msg.is_well_formed() {
+            return;
+        }
+        if !self.phase_sync_env_override {
+            self.phase_sync_enabled
+                .store(msg.phase_sync_enabled, Ordering::Release);
+        }
+        self.vsync_anchor_pc_ns
+            .store(msg.vsync_anchor_pc_ns, Ordering::Release);
+        if msg.pipeline_tail_ns > 0 {
+            self.pipeline_tail_ns
+                .store(msg.pipeline_tail_ns, Ordering::Release);
+        }
+        self.mapping_uncertainty_ns
+            .store(msg.mapping_uncertainty_ns, Ordering::Release);
+        self.safety_margin_ns
+            .store(msg.safety_margin_ns, Ordering::Release);
+    }
+
+    /// Returns `(phase_sync_enabled, vsync_anchor_pc_ns, pipeline_tail_ns,
+    /// mapping_uncertainty_ns, safety_margin_ns)`.
+    pub fn phase_sync_state(&self) -> (bool, Option<u64>, u64, u64, u64) {
+        let enabled = self.phase_sync_enabled.load(Ordering::Acquire);
+        let anchor = self.vsync_anchor_pc_ns.load(Ordering::Acquire);
+        let tail = self.pipeline_tail_ns.load(Ordering::Acquire);
+        let unc = u64::from(self.mapping_uncertainty_ns.load(Ordering::Acquire));
+        let margin = u64::from(self.safety_margin_ns.load(Ordering::Acquire));
+        (enabled, (anchor > 0).then_some(anchor), tail, unc, margin)
     }
 
     pub fn ipd_meters(&self) -> f32 {
@@ -1277,6 +1336,9 @@ fn run_frame_worker(
                                 );
                             }
                         }
+                    }
+                    Ok(Some(FrameServerMessage::Pacing(msg))) => {
+                        feedback.apply_pacing(msg);
                     }
                     Ok(None) => break,
                     Err(_) => {

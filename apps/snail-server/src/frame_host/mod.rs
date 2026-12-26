@@ -31,7 +31,7 @@ use snail_gpu::{
 use snail_local_ipc::{
     CompositorVisualsMsg, FrameClientMessage, FrameIpcListener, FrameIpcServerConn, JitterMode,
     LatestPoseInputSlot, OverlayLayerMsg, PoseUpdate, ServerFrameFeedbackMsg, ServerOpticsMsg,
-    SlotSnapshot, SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState,
+    ServerPacingMsg, SlotSnapshot, SubmitEyeMsg, SystemMonotonicClock, TouchPlusControllerState,
     MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_PACE_DIVISOR, MAX_RAW_UPLOAD_BYTES,
     OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_HEAD_RELATIVE,
     OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
@@ -2493,6 +2493,8 @@ fn run_frame_host_worker(
     let mut conn: Option<FrameIpcServerConn> = None;
     let mut sent_optics_revision = 0_u64;
     let mut last_optics_send_attempt: Option<(u64, Instant)> = None;
+    let mut last_phase_sync = mailbox.phase_sync();
+    let mut sent_initial_pacing = false;
     let mut pending_left: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pending_right: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
@@ -3512,6 +3514,7 @@ fn run_frame_host_worker(
                     );
                     let fb = controller.current_feedback(0, dropped_late_frames);
                     let _ = send_feedback_with_retry(&c, fb);
+                    sent_initial_pacing = false;
                     sent_optics_revision = 0;
                     last_optics_send_attempt = None;
                     if let Some((rev, optics)) = controller.headset_optics() {
@@ -3550,6 +3553,20 @@ fn run_frame_host_worker(
             continue;
         };
 
+        let cur_phase_sync = mailbox.phase_sync();
+        if active_conn.peer_supports_pacing()
+            && (!sent_initial_pacing || cur_phase_sync != last_phase_sync)
+        {
+            sent_initial_pacing = true;
+            last_phase_sync = cur_phase_sync;
+            let pacing = build_server_pacing(
+                &mailbox,
+                &controller,
+                latest_pose_in_history(&pose_history).as_ref(),
+                &latency,
+            );
+            let _ = active_conn.send_pacing(pacing, true);
+        }
         if drs.set_ssw_mode(
             mailbox.ssw_mode().index(),
             mailbox.ssw_active(),
@@ -3557,6 +3574,16 @@ fn run_frame_host_worker(
         ) {
             let fb = controller.current_feedback(0, dropped_late_frames);
             let _ = send_feedback_with_retry(active_conn, fb);
+            if active_conn.peer_supports_pacing() {
+                let pacing = build_server_pacing(
+                    &mailbox,
+                    &controller,
+                    latest_pose_in_history(&pose_history).as_ref(),
+                    &latency,
+                );
+                let _ = active_conn.send_pacing(pacing, true);
+                sent_initial_pacing = true;
+            }
         }
         if let Some((rev, optics)) = controller.headset_optics() {
             let cooldown_active = last_optics_send_attempt.is_some_and(|(attempted_rev, at)| {
@@ -3892,6 +3919,18 @@ fn run_frame_host_worker(
                         }
                         let fb = controller.current_feedback(r_msg.image_id, dropped_late_frames);
                         let _ = send_feedback_with_retry(active_conn, fb);
+                        if active_conn.peer_supports_pacing() {
+                            let pacing = build_server_pacing(
+                                &mailbox,
+                                &controller,
+                                latest_pose_in_history(&pose_history)
+                                    .as_ref()
+                                    .or(Some(&prepared.pose)),
+                                &latency,
+                            );
+                            let _ = active_conn.send_pacing(pacing, true);
+                            sent_initial_pacing = true;
+                        }
                         if let Some(estimating) = ssw_submitted {
                             let field = if estimating {
                                 ssw.collect(
@@ -4291,10 +4330,10 @@ impl HostSsw {
                     (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
                         match self.find_hands(job, halves, mailbox) {
                             Ok(()) => return None,
-                            Err(job) => job.build(|_, _| None),
+                            Err(job) => job.build(|_, _, _| None),
                         }
                     }
-                    (Ok(job), ..) => job.build(|_, _| None),
+                    (Ok(job), ..) => job.build(|_, _, _| None),
                 };
                 let facts = result.as_ref().map(LiveMotionField::facts);
                 self.stats.record(&facts.map_err(|skip| *skip), scene_cut);
@@ -4776,6 +4815,45 @@ fn send_optics_with_retry(conn: &FrameIpcServerConn, msg: ServerOpticsMsg) -> bo
             }
             Err(_) => return false,
         }
+    }
+}
+
+fn build_server_pacing(
+    mailbox: &LiveVideoMailbox,
+    controller: &DynamicStreamController,
+    latest_pose: Option<&PoseUpdate>,
+    latency: &Arc<Mutex<E2eLatencyHooks>>,
+) -> ServerPacingMsg {
+    let refresh_millihz = controller.active_config().refresh_millihz.max(30_000);
+    // `pose_time_pc` is Quest's true `predicted_display_time` mapped onto the
+    // PC monotonic clock without PCVR_DISPLAY_HORIZON_EXTENSION_NS.
+    let (vsync_anchor_pc_ns, pose_uncertainty_ns) = match latest_pose {
+        Some(pose) => (
+            pose.pose_time_pc.as_nanos(),
+            u32::try_from(pose.mapping_uncertainty.as_nanos()).unwrap_or(u32::MAX),
+        ),
+        None => (0, 0),
+    };
+    let (pipeline_tail_ns, clock_unc_ns) = latency
+        .lock()
+        .ok()
+        .map(|lat| {
+            let snap = lat.snapshot();
+            (
+                snap.pipeline_tail_ns(),
+                snap.clock_uncertainty_ns
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+    ServerPacingMsg {
+        phase_sync_enabled: mailbox.phase_sync(),
+        refresh_millihz,
+        vsync_anchor_pc_ns,
+        pipeline_tail_ns,
+        mapping_uncertainty_ns: pose_uncertainty_ns.max(clock_unc_ns),
+        safety_margin_ns: 0,
     }
 }
 

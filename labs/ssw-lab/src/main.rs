@@ -32,6 +32,7 @@ options:
   --no-settle  --settle-margin F  --settle-grain F  --settle-texture F  --settle-gradient F  --settle-reach N
                           proof a block needs before it moves
   --depth                 stereo depth and the real head pose under the field (V2)
+  --inpaint               --depth, plus V3 depth-cut + stereo/temporal disocclusion inpainting
   --hands                 --depth, and hands that follow the controllers (V4)
   --hands-lag MS          how late the game draws the hands, until they show it
   --hands-gain F  --hands-reach M  --hands-search PX  --hands-cling N   see HandConfig
@@ -129,6 +130,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             "--settle-reach" => est.settle.reach = parse(&arg, it.next())?,
             "--depth" => {
                 args.lab.depth.get_or_insert_default();
+                est.settle = est.settle.over_depth();
+            }
+            "--inpaint" => {
+                args.lab.depth.get_or_insert_default();
+                args.lab.inpaint = true;
                 est.settle = est.settle.over_depth();
             }
             "--hands" => {

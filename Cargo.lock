@@ -742,6 +742,7 @@ dependencies = [
  "snail-gpu",
  "snail-local-ipc",
  "snail-runtime",
+ "snail-timing",
 ]
 
 [[package]]
@@ -883,6 +884,7 @@ dependencies = [
  "snail-hsaa",
  "snail-local-ipc",
  "snail-runtime",
+ "snail-timing",
 ]
 
 [[package]]

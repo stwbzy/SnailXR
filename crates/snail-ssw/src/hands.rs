@@ -56,7 +56,7 @@ pub struct HandConfig {
 impl Default for HandConfig {
     fn default() -> Self {
         Self {
-            reach_m: 0.3,
+            reach_m: 0.22,
             search: 40.0,
             grain: 3.0,
             gain: 0.15,
@@ -350,6 +350,9 @@ struct Candidate {
     deep: f32,
     /// Mean brightness.
     tone: f32,
+    /// True when the motion field proved this block is sharp static detail
+    /// (menus, text, static walls) — never a moving hand.
+    anchor: bool,
 }
 
 /// What the picture says that the controller does not, for a whole hand: the game
@@ -680,6 +683,7 @@ impl Scene<'_> {
         eye: usize,
         grips: &[Option<Grip>; 2],
         depth: &DepthField,
+        anchors: Option<&[bool]>,
     ) -> [Vec<Candidate>; 2] {
         let shape = self.shape;
         let gw = usize::from(shape.grid_w());
@@ -711,6 +715,7 @@ impl Scene<'_> {
             let deep = depth.inverse()[index].max(0.01);
             let still = self.mismatch(eye, at, &now, |p| self.still[eye].at(p, deep));
             if still.is_finite() {
+                let anchor = anchors.is_some_and(|a| a.get(index).copied().unwrap_or(false));
                 out[hand].push(Candidate {
                     index,
                     eye,
@@ -719,6 +724,7 @@ impl Scene<'_> {
                     still,
                     deep,
                     tone: now.iter().sum::<f32>() / now.len() as f32,
+                    anchor,
                 });
             }
         }
@@ -743,9 +749,12 @@ impl Scene<'_> {
             let [x, y] = grip.at[eye];
             [at[0] - x, at[1] - y]
         };
-        // Two by two in every block that changed.
+        // Two by two in every non-anchor block that changed.
         let mut spots = Vec::new();
-        for b in blocks.iter().filter(|b| b.still > config.grain) {
+        for b in blocks
+            .iter()
+            .filter(|b| !b.anchor && b.still > config.grain)
+        {
             for c in 0..4 {
                 let at = [
                     b.at[0] + CORNER[c % 2] * self.block,
@@ -772,10 +781,32 @@ impl Scene<'_> {
         if gain < config.gain {
             return None;
         }
-        // For or against the hand, by what each block shows.
+        // Verify the winning motion actually follows the controller rather than
+        // letting `slip` cancel out controller motion to latch onto a static
+        // menu or scene behind the hand (which has tiny depth/head mismatch).
+        let (mut ctrl_energy, mut ctrl_dot_net) = (0.0_f32, 0.0_f32);
+        for s in &spots {
+            let still_lin = self.linear(s.eye, s.still);
+            let v_ctrl = [s.carried[0] - still_lin[0], s.carried[1] - still_lin[1]];
+            let v_slip = slip.at(s.from_grip);
+            let v_net = [v_ctrl[0] - v_slip[0], v_ctrl[1] - v_slip[1]];
+            ctrl_energy += v_ctrl[0] * v_ctrl[0] + v_ctrl[1] * v_ctrl[1];
+            ctrl_dot_net += v_ctrl[0] * v_net[0] + v_ctrl[1] * v_net[1];
+        }
+        let mean_ctrl_sq = ctrl_energy / spots.len() as f32;
+        if mean_ctrl_sq < MIN_CTRL_MOTION_PX * MIN_CTRL_MOTION_PX
+            || ctrl_dot_net < MIN_CTRL_AGREEMENT * ctrl_energy
+        {
+            return None;
+        }
+        // For or against the hand, by what each block shows. Sharp static
+        // anchors act as hard barriers so `agree` cannot flood-fill onto menus.
         let votes: Vec<(usize, f32, f32)> = blocks
             .iter()
             .map(|b| {
+                if b.anchor {
+                    return (b.index, -TELLING, b.tone);
+                }
                 let adds = slip.at(from_grip(b.eye, self.linear(b.eye, b.at)));
                 let cost = self.mismatch(b.eye, b.at, &b.now, |p| {
                     let from = carried[b.eye].at(p, grip.inverse)?;
@@ -926,6 +957,21 @@ impl HandTracker {
         depth: &DepthField,
         controller: &dyn Fn(usize, usize, f32) -> Option<Rigid>,
     ) -> Option<HandField> {
+        self.find_with_anchors(frames, depth, None, controller)
+    }
+
+    /// Like [`Self::find`], additionally accepting a per-block static-anchor
+    /// mask (`crate::anchor_mask` on `depth.shape()`) so sharp static UI menus
+    /// and text blocks are excluded from hand search and act as barriers in
+    /// region growing.
+    pub fn find_with_anchors(
+        &mut self,
+        frames: &HandFrames<'_>,
+        depth: &DepthField,
+        anchors: Option<&[bool]>,
+        controller: &dyn Fn(usize, usize, f32) -> Option<Rigid>,
+    ) -> Option<HandField> {
+        let anchors = anchors.filter(|a| a.len() == depth.shape().blocks());
         // Blocks of 16 px see too little of a hand each: with 32 it is found better
         // (0.4 dB) and in half the time.
         let shape = depth.shape();
@@ -934,10 +980,23 @@ impl HandTracker {
         match wide {
             Ok(wide) if shape.block_px() == 16 => {
                 let depth = WireDepth::new(depth, wide).field();
-                let found = self.find_in(frames, &depth, controller)?;
-                Some(found.on(shape))
+                let coarse_anchors = anchors.map(|a| coarsen_anchors(a, shape, wide));
+                let mut found = self
+                    .find_in(frames, &depth, coarse_anchors.as_deref(), controller)?
+                    .on(shape);
+                if let Some(fine_anchors) = anchors {
+                    for (owner, &is_anchor) in found.owner.iter_mut().zip(fine_anchors) {
+                        if is_anchor {
+                            *owner = 0;
+                        }
+                    }
+                    if !found.owner.iter().any(|&o| o > 0) {
+                        return None;
+                    }
+                }
+                Some(found)
             }
-            _ => self.find_in(frames, depth, controller),
+            _ => self.find_in(frames, depth, anchors, controller),
         }
     }
 
@@ -945,6 +1004,7 @@ impl HandTracker {
         &mut self,
         frames: &HandFrames<'_>,
         depth: &DepthField,
+        anchors: Option<&[bool]>,
         controller: &dyn Fn(usize, usize, f32) -> Option<Rigid>,
     ) -> Option<HandField> {
         let shape = depth.shape();
@@ -979,7 +1039,7 @@ impl HandTracker {
         let grips =
             [0, 1].map(|hand| scene.grip(&frames.heads, poses(hand, lag_ms)?, config.reach_m));
         // An eye each, then a hand each.
-        let [mut around, others] = both(|eye| scene.candidates(eye, &grips, depth));
+        let [mut around, others] = both(|eye| scene.candidates(eye, &grips, depth, anchors));
         for (blocks, others) in around.iter_mut().zip(others) {
             blocks.extend(others);
         }
@@ -1093,6 +1153,72 @@ const DOUBT: f32 = 1.0;
 const TELLING: f32 = 20.0;
 /// Blocks this different in brightness hardly listen to each other.
 const ALIKE: f32 = 15.0;
+/// Minimum RMS pixel motion the controller must induce across changed spots
+/// before `HandTracker` accepts a hand match.
+const MIN_CTRL_MOTION_PX: f32 = 1.5;
+/// Minimum directional agreement `dot(v_ctrl, v_net) / |v_ctrl|^2` required so
+/// `Slip` cannot cancel out controller motion to latch onto a static menu.
+const MIN_CTRL_AGREEMENT: f32 = 0.35;
+/// Maximum believable controller step in one SSW interval (metres and radians)
+/// before treating it as a tracking jump/teleport.
+const MAX_HAND_STEP_M: f32 = 0.35;
+const MAX_HAND_STEP_RAD: f32 = 0.785; // ~45 deg
+
+/// Coarsens a 16-px anchor mask to a 32-px grid: a coarse block is an anchor
+/// when at least half of its sub-blocks are sharp static anchors.
+fn coarsen_anchors(fine: &[bool], from: FieldShape, to: FieldShape) -> Vec<bool> {
+    let (fw, fh) = (usize::from(from.grid_w()), usize::from(from.grid_h()));
+    let (tw, th) = (usize::from(to.grid_w()), usize::from(to.grid_h()));
+    let mut out = vec![false; to.blocks()];
+    for eye in 0..usize::from(to.eyes()) {
+        for ty in 0..th {
+            for tx in 0..tw {
+                let mut total = 0usize;
+                let mut anchored = 0usize;
+                for dy in 0..2 {
+                    let fy = ty * 2 + dy;
+                    if fy >= fh {
+                        continue;
+                    }
+                    for dx in 0..2 {
+                        let fx = tx * 2 + dx;
+                        if fx >= fw {
+                            continue;
+                        }
+                        total += 1;
+                        if fine[from.index(eye, fx, fy)] {
+                            anchored += 1;
+                        }
+                    }
+                }
+                if total > 0 && anchored * 2 >= total {
+                    out[to.index(eye, tx, ty)] = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rejects impossible controller tracking jumps/teleports between `first` and `now`.
+fn hand_step_sane(first: Rigid, now: Rigid) -> bool {
+    let d = std::array::from_fn::<f32, 3, _>(|i| now.0[i] - first.0[i]);
+    let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if !dist_sq.is_finite() || dist_sq > MAX_HAND_STEP_M * MAX_HAND_STEP_M {
+        return false;
+    }
+    let dot: f32 = first
+        .1
+         .0
+        .iter()
+        .zip(&now.1 .0)
+        .map(|(a, b)| a * b)
+        .sum::<f32>()
+        .abs()
+        .min(1.0);
+    let angle = 2.0 * dot.acos();
+    angle.is_finite() && angle <= MAX_HAND_STEP_RAD
+}
 
 impl HandField {
     /// Grid of the field.
@@ -1155,6 +1281,9 @@ impl HandField {
         let eyes = [0, 1].map(|eye| Eye::new(intrinsics[eye], head, ipd_m, eye));
         let tracks = [0, 1].map(|hand: usize| {
             let (going, [first, now]) = (self.moves[hand]?, hands[hand]?);
+            if !hand_step_sane(first, now) {
+                return None;
+            }
             let along = |eye: &Eye| Track::new(eye, eye, |p| carry(going.arm, first, now, p));
             Some((going, [along(&eyes[0]), along(&eyes[1])]))
         });
@@ -1187,6 +1316,67 @@ impl HandField {
             let to = [to[0] + ratio * adds[0], to[1] + ratio * adds[1]];
             let to = lens.map_or(to, |lens| warped(lens.to_encoded, eye, to));
             put(index, [(to[0] - at[0]) / ratio, (to[1] - at[1]) / ratio]);
+        }
+    }
+
+    /// Direct displacement `to - at` in encoded pixels for each hand block,
+    /// without dividing by `ratio`. Used by Reflex-2 Unified Late-Warp on real
+    /// frames (`ratio = 0`) where `slip_ratio = 0.0` so only measured
+    /// controller motion is applied with zero blind slip extrapolation.
+    pub fn steer_direct(
+        &self,
+        intrinsics: &[EyeIntrinsics; 2],
+        (head, ipd_m): (Rigid, f32),
+        hands: &[Option<[Rigid; 2]>; 2],
+        slip_ratio: f32,
+        lens: Option<EyeLens<'_>>,
+        mut put: impl FnMut(usize, [f32; 2]),
+    ) {
+        let shape = self.shape;
+        let gw = usize::from(shape.grid_w());
+        let block = f32::from(shape.block_px());
+        let eyes = [0, 1].map(|eye| Eye::new(intrinsics[eye], head, ipd_m, eye));
+        let tracks = [0, 1].map(|hand: usize| {
+            let (going, [first, now]) = (self.moves[hand]?, hands[hand]?);
+            if !hand_step_sane(first, now) {
+                return None;
+            }
+            let along = |eye: &Eye| Track::new(eye, eye, |p| carry(going.arm, first, now, p));
+            Some((going, [along(&eyes[0]), along(&eyes[1])]))
+        });
+        let warped = |warp: &dyn Fn(usize, [f32; 2]) -> [f32; 2], eye: usize, at: [f32; 2]| {
+            let k = &intrinsics[eye];
+            let [w, h] = [k.width as f32, k.height as f32];
+            let [x, y] = warp(eye, [at[0] / w, at[1] / h]);
+            [x * w, y * h]
+        };
+        for (index, &owner) in self.owner.iter().enumerate() {
+            let hand = usize::from(owner).checked_sub(1);
+            let Some((going, tracks)) = hand.and_then(|h| tracks.get(h)?.as_ref()) else {
+                continue;
+            };
+            let (eye, i) = (
+                index / shape.blocks_per_eye(),
+                index % shape.blocks_per_eye(),
+            );
+            let at = [i % gw, i / gw].map(|b| (b as f32 + 0.5) * block);
+            let seen = lens.map_or(at, |lens| warped(lens.to_linear, eye, at));
+            let Some(to) = tracks[eye].at(seen, going.inverse) else {
+                continue;
+            };
+            let to = if slip_ratio > 0.0 {
+                let slip = Slip {
+                    shift: going.shift,
+                    bend: going.bend,
+                };
+                let grip = going.grips[eye];
+                let adds = slip.at([seen[0] - grip[0], seen[1] - grip[1]]);
+                [to[0] + slip_ratio * adds[0], to[1] + slip_ratio * adds[1]]
+            } else {
+                to
+            };
+            let to = lens.map_or(to, |lens| warped(lens.to_encoded, eye, to));
+            put(index, [to[0] - at[0], to[1] - at[1]]);
         }
     }
 
@@ -1421,6 +1611,92 @@ mod tests {
         }
         for i in 0..4 {
             assert!((arm.is[i] - real.is[i]).abs() < 0.03, "{:?}", arm.is);
+        }
+    }
+
+    #[test]
+    fn a_static_menu_with_noisy_depth_is_never_claimed_when_wrist_rotates() {
+        // Reproduces VRChat Main Menu + wrist twist: high-contrast static menu
+        // cards at z = -0.8 m with slight head bob and slightly noisy stereo
+        // depth (`b.still > grain` on sharp menu edges) while the controller
+        // rotates 18 deg in front of the menu. `Slip` must not cancel out the
+        // controller rotation to falsely claim static menu blocks.
+        let head_a = ([0.0, 0.0, 0.0], Quat::IDENTITY);
+        let head_b = ([0.015, 0.0, 0.0], Quat::IDENTITY);
+        let render_menu = |head: Rigid| -> [Plane; 2] {
+            [0, 1].map(|index| {
+                let eye = Eye::new(eye_k(), head, IPD, index);
+                Plane::from_fn(SIDE, SIDE, |x, y| {
+                    let p = eye.point([x as f32 + 0.5, y as f32 + 0.5], 1.0 / 0.8);
+                    // High-contrast grid of UI cards floating at z = -0.8 m.
+                    let cx = (p[0] * 40.0).floor() as i32;
+                    let cy = (p[1] * 40.0).floor() as i32;
+                    if (cx + cy).rem_euclid(2) == 0 {
+                        220
+                    } else {
+                        30
+                    }
+                })
+                .unwrap()
+            })
+        };
+        let prev = HandPicture::new(render_menu(head_a).each_ref().map(Plane::view));
+        let cur = HandPicture::new(render_menu(head_b).each_ref().map(Plane::view));
+        let frames = HandFrames {
+            previous: &prev,
+            current: &cur,
+            intrinsics: [eye_k(); 2],
+            heads: [head_a, head_b],
+            ipd_m: IPD,
+            lens: None,
+        };
+        // Noisy stereo depth (0.2 1/m instead of true 1.25 1/m) makes `b.still`
+        // exceed `grain` across the static menu when the head moves 1.5 cm.
+        let depth = DepthField::from_parts(shape(), vec![0.2; shape().blocks()]).unwrap();
+        let ctrl = [pose(0.0, -0.05, 0.0), pose(0.0, -0.05, 0.32)];
+        let controller = |hand, frame: usize, _| (hand == 1).then_some(ctrl[frame]);
+        assert_eq!(
+            HandTracker::default().find(&frames, &depth, &controller),
+            None,
+            "rotating wrist in front of a static menu must never claim menu blocks"
+        );
+    }
+
+    #[test]
+    fn anchor_blocks_wall_off_static_menus_even_next_to_a_moving_hand() {
+        let path = [pose(-0.05, 0.0, 0.0), pose(0.05, 0.02, 0.25)];
+        let [previous, current] =
+            path.map(|hand| HandPicture::new(draw(hand).each_ref().map(Plane::view)));
+        let frames = HandFrames {
+            previous: &previous,
+            current: &current,
+            intrinsics: [eye_k(); 2],
+            heads: [HEAD; 2],
+            ipd_m: IPD,
+            lens: None,
+        };
+        let depth = DepthField::from_parts(shape(), vec![0.1; shape().blocks()]).unwrap();
+        // Mark the upper half of the eye (e.g. a static menu above the hand) as
+        // sharp static anchors.
+        let mut anchors = vec![false; shape().blocks()];
+        let gw = usize::from(shape().grid_w());
+        for eye in 0..2 {
+            for by in 0..14 {
+                for bx in 0..gw {
+                    anchors[shape().index(eye, bx, by)] = true;
+                }
+            }
+        }
+        let controller = |hand, frame: usize, _| (hand == 1).then_some(path[frame]);
+        let field = HandTracker::default()
+            .find_with_anchors(&frames, &depth, Some(&anchors), &controller)
+            .expect("moving hand below anchors must still be detected");
+        // Zero anchored blocks may ever be claimed as hand.
+        for (i, (&owner, &is_anchor)) in field.owner().iter().zip(&anchors).enumerate() {
+            assert!(
+                !(is_anchor && owner != 0),
+                "anchor block {i} was falsely claimed by hand {owner}"
+            );
         }
     }
 }

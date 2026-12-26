@@ -2227,6 +2227,12 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     println!("{line}");
                     Ok(line)
                 }
+                ControlCommand::PhaseSync(on) => {
+                    mailbox.set_phase_sync(on);
+                    let line = format!("PHASE-SYNC {}", if on { "on" } else { "off" });
+                    println!("{line}");
+                    Ok(line)
+                }
                 ControlCommand::FineChroma(on) => match frame_host.set_fine_chroma(on) {
                     Ok(()) => {
                         let line = format!("CHROMA {}", if on { "fine" } else { "off" });

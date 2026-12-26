@@ -169,6 +169,12 @@ impl SettingId {
     /// Like [`Self::BODY_FLOOR_STANDING`] for the seated profile: the bed or
     /// the seat.
     pub const BODY_FLOOR_SEATED: Self = Self(51);
+    /// Reflex-2 low-latency SSW on the headset: V3 depth-cut + stereo/temporal
+    /// disocclusion inpainting, Unified Late-Warp on real & synthesized frames,
+    /// and auto-calibrated local stick-turn warp (`Bool`, default on; `Live`).
+    /// Listed alongside the other SSW settings (`SSW_V1`); older headsets ignore
+    /// it safely as `Unsupported`.
+    pub const SSW_REFLEX2: Self = Self(52);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {

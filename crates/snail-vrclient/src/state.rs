@@ -484,6 +484,7 @@ struct CompositorFrameState {
     last_wait_end_ns: u64,
     last_wait_pace_divisor: u32,
     last_wait_overrun: bool,
+    phase_pacer: snail_timing::PhaseSyncPacer,
     controller_packet_num: u32,
     resize_settle: ResizeSettle,
 }
@@ -1074,37 +1075,42 @@ impl VrClientState {
         game_out: &mut [TrackedDevicePose_t],
     ) -> EVRCompositorError {
         let origin = self.tracking_origin.load(Ordering::Acquire) as ETrackingUniverseOrigin;
-        // Pace frame cadence lightly up to 1 vsync period without holding locks across sleep.
-        // In SSW `locked_half` the period is two refreshes: the headset
-        // synthesizes the refresh in between (RFC-0007 §4).
-        let hz = self.feedback.refresh_hz().max(30.0);
+        // Pace frame cadence without holding locks across sleep. When live
+        // headset VSync timing is available, Reflex-1 Phase Sync aligns wake-up
+        // to `target_vsync - lead` (respecting `pace_divisor` for SSW
+        // `locked_half` and sleep mode); otherwise it falls back to fixed-period
+        // pacing.
+        let refresh_mhz = self
+            .feedback
+            .refresh_millihz
+            .load(Ordering::Acquire)
+            .max(30_000);
+        let refresh_period_ns = 1_000_000_000_000_u64 / u64::from(refresh_mhz);
         let pace_divisor = self.feedback.pace_divisor();
-        let period = Duration::from_secs_f64(f64::from(pace_divisor) / f64::from(hz));
-        let mut wait_overrun = false;
-        let sleep_dur = {
+        let (phase_sync_enabled, vsync_anchor, pipeline_tail_ns, mapping_unc_ns, margin_ns) =
+            self.feedback.phase_sync_state();
+        let now_pc_ns = monotonic_now_ns();
+        let (sleep_dur, wait_overrun) = {
             let Ok(mut comp) = self.compositor.lock() else {
                 return VRCompositorError_RequestFailed;
             };
-            let now = Instant::now();
             comp.submitted_eye_mask = 0;
             comp.pending_left = None;
             comp.pending_right = None;
-            match comp.last_wait_instant {
-                Some(prev) => {
-                    let target = prev + period;
-                    if target > now {
-                        Some((target - now).min(period))
-                    } else {
-                        let late = now.saturating_duration_since(target);
-                        // Flag real missed-vsync overruns (1.5 ms..2x period) without
-                        // blaming the upcoming frame for multi-frame loading pauses.
-                        wait_overrun =
-                            late > Duration::from_micros(1_500) && late <= period.saturating_mul(2);
-                        None
-                    }
-                }
-                None => None,
+            if pipeline_tail_ns > 0 {
+                comp.phase_pacer.observe_pipeline_tail(pipeline_tail_ns);
             }
+            let decision = comp.phase_pacer.plan_wake(snail_timing::PhaseSyncInput {
+                now_pc_ns,
+                refresh_period_ns,
+                pace_divisor: u8::try_from(pace_divisor).unwrap_or(u8::MAX),
+                phase_sync_enabled,
+                vsync_anchor_pc_ns: vsync_anchor,
+                mapping_uncertainty_ns: mapping_unc_ns,
+                safety_margin_override_ns: margin_ns,
+            });
+            let sleep = (decision.sleep_ns > 0).then(|| Duration::from_nanos(decision.sleep_ns));
+            (sleep, decision.overrun)
         };
         if let Some(d) = sleep_dur {
             std::thread::sleep(d);
@@ -1174,6 +1180,7 @@ impl VrClientState {
             comp.last_wait_end_ns = wait_end_ns;
             comp.last_wait_pace_divisor = pace_divisor;
             comp.last_wait_overrun = wait_overrun;
+            comp.phase_pacer.record_wake(wait_end_ns);
             comp.last_render_poses = render_poses;
             comp.last_game_poses = poses;
             comp.last_wait_pose_seq = seq;
@@ -1362,6 +1369,8 @@ impl VrClientState {
         if eye_u8 == 1 && render_work_ns > 0 {
             self.feedback
                 .record_render_timing(render_work_ns, deadline_missed);
+            comp.phase_pacer
+                .observe_render(render_work_ns, deadline_missed);
         }
 
         let eye_w = ((uv_bounds[2] - uv_bounds[0]).abs() * tex.m_nWidth as f32).round() as u32;

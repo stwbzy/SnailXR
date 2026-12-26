@@ -3820,11 +3820,16 @@ fn sync_ssw_settings_from_message(ssw: &crate::ssw::SswLink, message: &Message<'
         return;
     };
     for descriptor in snapshot.settings.iter() {
-        if let (SettingId::SSW_MODE, SettingValue::Enum(index)) = (descriptor.id, descriptor.value)
-        {
-            ssw.set_mode(
-                snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off),
-            );
+        match (descriptor.id, descriptor.value) {
+            (SettingId::SSW_MODE, SettingValue::Enum(index)) => {
+                ssw.set_mode(
+                    snail_ssw::SswMode::from_setting(index).unwrap_or(snail_ssw::SswMode::Off),
+                );
+            }
+            (SettingId::SSW_REFLEX2, SettingValue::Bool(enabled)) => {
+                ssw.set_reflex2(enabled);
+            }
+            _ => {}
         }
     }
 }

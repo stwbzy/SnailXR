@@ -22,11 +22,12 @@ use std::time::Instant;
 
 use snail_ssw::{
     attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
-    decode_with_depth, decode_with_hands, draw_mesh, estimate, estimate_compensated,
-    estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget, prewarp_rotation,
-    CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate, EstimatorConfig,
-    EyeInput, EyeMesh, FieldShape, HandConfig, HandField, HandFrames, HandPicture, HandTracker,
-    HeadMotion, MotionField, Plane, PlaneRef, Rigid,
+    decode_with_depth, decode_with_hands, draw_mesh, draw_mesh_inpainted, estimate,
+    estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
+    prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
+    EstimatorConfig, EyeInput, EyeMesh, FieldShape, HandConfig, HandField, HandFrames, HandPicture,
+    HandTracker, HeadMotion, InpaintContext, MotionField, Plane, PlaneRef, Rigid,
+    DEFAULT_DEPTH_CUT_THRESHOLD, DEFAULT_DEPTH_GATE_TOLERANCE,
 };
 
 use crate::gpu::Gpu;
@@ -93,6 +94,8 @@ pub struct LabConfig {
     pub depth: Option<DepthConfig>,
     /// Hands that follow the controllers (V4); needs `depth`.
     pub hands: Option<HandConfig>,
+    /// V3 depth-cut + stereo/temporal disocclusion inpainting; needs `depth`.
+    pub inpaint: bool,
     /// Estimate on the GPU, like the server.
     pub gpu: bool,
     /// Feed the previous field to the estimator as temporal candidate.
@@ -113,6 +116,7 @@ impl Default for LabConfig {
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
             hands: None,
+            inpaint: false,
             gpu: false,
             temporal: true,
             margin: 4,
@@ -428,15 +432,28 @@ pub fn run_sequence(
                     intrinsics: *k,
                     translation: moved(&cur_meta, &truth_meta, eye, ipd),
                 });
-                EyeMesh::new(
-                    field,
-                    eye,
-                    [k.width, k.height],
-                    ppe,
-                    r,
-                    head.as_ref(),
-                    steered.as_deref(),
-                )
+                match (config.inpaint, head.as_ref()) {
+                    (true, Some(head)) => EyeMesh::new_v3(
+                        field,
+                        eye,
+                        [k.width, k.height],
+                        ppe,
+                        r,
+                        head,
+                        steered.as_deref(),
+                        DEFAULT_DEPTH_CUT_THRESHOLD,
+                        [0.0; 3],
+                    ),
+                    _ => EyeMesh::new(
+                        field,
+                        eye,
+                        [k.width, k.height],
+                        ppe,
+                        r,
+                        head.as_ref(),
+                        steered.as_deref(),
+                    ),
+                }
             };
             eyes.iter().enumerate().map(mesh).collect()
         });
@@ -448,6 +465,17 @@ pub fn run_sequence(
         let dump_this = config.dump.is_some()
             && sent.is_some()
             && synthesized.is_multiple_of(config.dump_every.max(1));
+        let sent_depth = sent.as_ref().and_then(|(_, d, ..)| d.as_ref());
+        let prev_hist = if config.inpaint && sent_depth.is_some() {
+            usable.and_then(|f| {
+                let prev_idx = f.previous;
+                let prev_planes = load(prev_idx).ok()?;
+                let prev_meta = frames[prev_idx];
+                Some((prev_planes, prev_meta))
+            })
+        } else {
+            None
+        };
         for (eye, k) in eyes.iter().enumerate() {
             let cur = current_planes[eye].view();
             let truth = truth_planes[eye].view();
@@ -456,7 +484,60 @@ pub fn run_sequence(
             let ssw = match &meshes {
                 Some(meshes) => {
                     let start = Instant::now();
-                    let warped = draw_mesh(cur, &meshes[eye]);
+                    let warped = match (config.inpaint, sent_depth, sequence.ipd_m()) {
+                        (true, Some(depth), Some(ipd_m)) => {
+                            let head_moved = moved(&cur_meta, &truth_meta, eye, ipd_m);
+                            let other_eye = (eyes.len() == 2).then(|| {
+                                let other = 1 - eye;
+                                let ipd_sign = if eye == 0 { 1.0 } else { -1.0 };
+                                (
+                                    current_planes[other].view(),
+                                    eyes[other],
+                                    [
+                                        ipd_sign * ipd_m - head_moved[0],
+                                        -head_moved[1],
+                                        -head_moved[2],
+                                    ],
+                                )
+                            });
+                            let history = prev_hist.as_ref().and_then(|(pplanes, pmeta)| {
+                                // Translation-only history valid while head rotation < ~10 deg.
+                                let q0 = cur_meta.orientation.0;
+                                let q1 = pmeta.orientation.0;
+                                let dot =
+                                    (q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3])
+                                        .abs();
+                                (dot >= 0.996).then(|| {
+                                    let hist_to_cur = moved(&cur_meta, pmeta, eye, ipd_m);
+                                    (
+                                        pplanes[eye].view(),
+                                        depth,
+                                        [
+                                            hist_to_cur[0] - head_moved[0],
+                                            hist_to_cur[1] - head_moved[1],
+                                            hist_to_cur[2] - head_moved[2],
+                                        ],
+                                    )
+                                })
+                            });
+                            draw_mesh_inpainted(
+                                cur,
+                                &meshes[eye],
+                                &InpaintContext {
+                                    depth,
+                                    eye,
+                                    intrinsics: *k,
+                                    head_moved,
+                                    stick_rotation: [0.0; 3],
+                                    other_eye,
+                                    history,
+                                    depth_gate_tolerance: DEFAULT_DEPTH_GATE_TOLERANCE,
+                                },
+                            )
+                            .0
+                        }
+                        _ => draw_mesh(cur, &meshes[eye]),
+                    };
                     warp_ms += start.elapsed().as_secs_f64() * 1e3;
                     sharpness.extend(
                         text_before_atw

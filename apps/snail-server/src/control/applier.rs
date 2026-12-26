@@ -565,6 +565,14 @@ impl ControlApplier {
                 &mut current,
             );
         }
+        if accepted(SettingKey::SswReflex2, &outcomes).is_some() {
+            finish(
+                &[SettingKey::SswReflex2],
+                Ok(SettingOutcome::Applied),
+                &mut outcomes,
+                &mut current,
+            );
+        }
         let audio = [
             SettingKey::AudioEnabled,
             SettingKey::AudioVolumePercent,

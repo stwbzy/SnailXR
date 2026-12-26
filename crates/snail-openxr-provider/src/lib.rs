@@ -177,6 +177,7 @@ pub(crate) struct SessionData {
     pub phase: FramePhase,
     pub last_prediction: i64,
     pub frame_begin_ns: i64,
+    pub phase_pacer: snail_timing::PhaseSyncPacer,
     pub graphics: Option<GpuDevice>,
     pub vk_export: Option<VulkanSwapchainContext>,
     pub opengl_session: bool,
