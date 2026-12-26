@@ -38,7 +38,7 @@ options:
   --inpaint               --depth, plus V3 depth-cut + stereo/temporal disocclusion inpainting
   --hands                 --depth, and hands that follow the controllers (V4)
   --hands-lag MS          how late the game draws the hands, until they show it
-  --hands-gain F  --hands-reach M  --hands-search PX  --hands-cling N   see HandConfig
+  --hands-gain F  --hands-reach M  --hands-grow M  --hands-search PX  --hands-cling N   see HandConfig
   --gpu                   the estimator of the server (needs --features gpu)
   --depth-refine N        steps of the depth refinement
   --depth-rounds N        rounds of the plane fit
@@ -163,6 +163,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             }
             "--hands-reach" => {
                 args.lab.hands.get_or_insert_default().reach_m = parse(&arg, it.next())?;
+            }
+            "--hands-grow" => {
+                args.lab.hands.get_or_insert_default().grow_m = parse(&arg, it.next())?;
             }
             "--hands-search" => {
                 args.lab.hands.get_or_insert_default().search = parse(&arg, it.next())?;

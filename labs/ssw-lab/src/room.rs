@@ -145,6 +145,8 @@ pub struct RoomSpec {
     pub plain: bool,
     /// A hand-sized and a person-sized object move in front of the world.
     pub objects: bool,
+    /// The hand holds a menu wider than itself.
+    pub holds_menu: bool,
     hand: Hand,
 }
 
@@ -172,6 +174,7 @@ pub fn rooms() -> Vec<RoomSpec> {
         motion,
         plain: false,
         objects: false,
+        holds_menu: false,
         hand: Hand::Slow,
     };
     vec![
@@ -238,6 +241,24 @@ pub fn rooms() -> Vec<RoomSpec> {
             )
         },
         RoomSpec {
+            holds_menu: true,
+            hand: Hand::Alone(Swing::Sine([0.12, 0.05, 0.0], 0.8)),
+            ..room(
+                "room-menu-wave",
+                "a hand that holds a menu and sways it at up to 0.65 m/s",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
+            holds_menu: true,
+            hand: Hand::Alone(Swing::Jerk([0.15, 0.04, 0.0], 0.6)),
+            ..room(
+                "room-menu-jerk",
+                "a hand that holds a menu, stops and turns at once",
+                Motion::Sway,
+            )
+        },
+        RoomSpec {
             plain: true,
             ..room(
                 "room-flat",
@@ -294,6 +315,14 @@ fn surfaces(spec: &RoomSpec) -> Vec<Surface> {
         swing: alone,
         ..s(HAND_AT, X, Y, HAND_SIZE, Paint::Cloth)
     });
+    if spec.holds_menu {
+        // Up and to the left of the hand, like the ones games put there.
+        let at = add(HAND_AT, [-0.30, 0.04, -0.02]);
+        list.push(Surface {
+            swing: alone,
+            ..s(at, X, Y, [0.42, 0.28], Paint::Text)
+        });
+    }
     list
 }
 

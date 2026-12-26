@@ -21,12 +21,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
+    anchor_mask, attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
     decode_with_depth, decode_with_hands, draw_mesh, draw_mesh_inpainted, estimate,
     estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
     prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
     EstimatorConfig, EyeInput, EyeMesh, FieldShape, HandConfig, HandField, HandFrames, HandPicture,
-    HandTracker, HeadMotion, InpaintContext, MotionField, Plane, PlaneRef, Rigid,
+    HandTracker, HeadMotion, InpaintContext, MotionField, Plane, PlaneRef, Rigid, Steered,
     DEFAULT_DEPTH_CUT_THRESHOLD, DEFAULT_DEPTH_GATE_TOLERANCE,
 };
 
@@ -467,16 +467,18 @@ pub fn run_sequence(
                 }
                 let head = (cur_meta.position, cur_meta.orientation);
                 if late_pair.is_some() {
-                    let mut vectors = vec![[0.0; 2]; shape.blocks()];
-                    hands.steer_direct(&encoded, (head, ipd), &paths, 0.0, None, |block, v| {
-                        vectors[block] = v;
-                    });
-                    return vectors;
+                    return hands.steered_alone(field, &encoded, (head, ipd), &paths);
                 }
                 hands.steered(field, &encoded, (head, ipd), &paths, r)
             });
             let steered = match late_pair {
-                Some(_) => steered.or_else(|| Some(vec![[0.0; 2]; field.shape().blocks()])),
+                Some(_) => steered.or_else(|| {
+                    let blocks = field.shape().blocks();
+                    Some(Steered {
+                        vectors: vec![[0.0; 2]; blocks],
+                        front: vec![false; blocks],
+                    })
+                }),
                 None => steered,
             };
             let depth = depth.as_ref().zip(ipd);
@@ -494,7 +496,7 @@ pub fn run_sequence(
                         ppe,
                         r,
                         head,
-                        steered.as_deref(),
+                        steered.as_ref(),
                         DEFAULT_DEPTH_CUT_THRESHOLD,
                         [0.0; 3],
                     ),
@@ -505,7 +507,7 @@ pub fn run_sequence(
                         ppe,
                         r,
                         head.as_ref(),
-                        steered.as_deref(),
+                        steered.as_ref(),
                     ),
                 }
             };
@@ -776,8 +778,25 @@ fn find_hands(
         let time = drawn[frame] - (f64::from(lag_ms) * 1e6) as i64;
         controller_at(all, hand, time)
     };
-    let found = tracker.find(&frames, depth, &controller);
+    let found = {
+        // What the server does.
+        let anchors = anchor_mask(&field.estimate.field);
+        tracker.find_with_anchors(&frames, depth, Some(&anchors), &controller)
+    };
     if let (Some(found), true) = (&found, std::env::var_os("SSW_LAB_HANDS").is_some()) {
+        if let Some(dir) = std::env::var_os("SSW_LAB_OWNERS") {
+            let shape = found.shape();
+            let (w, h) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+            let anchors = anchor_mask(&field.estimate.field);
+            let grey = |i: usize| match (found.owner()[i], anchors[i]) {
+                (0, false) => 0,
+                (0, true) => 90,
+                (o, _) => 150 + 50 * o,
+            };
+            let bytes: Vec<u8> = (0..w * h).map(grey).collect();
+            let path = std::path::Path::new(&dir).join(format!("owner-{}.pgm", field.current));
+            write_pgm(&path, w, h, &bytes)?;
+        }
         let n = found.owner().iter().filter(|&&o| o > 0).count();
         let ms = started.elapsed().as_secs_f32() * 1e3;
         let (id, lag) = (current.frame_id, found.lag_ms());

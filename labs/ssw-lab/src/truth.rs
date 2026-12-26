@@ -13,7 +13,8 @@
 //!   (trembling depth).
 //!
 //! Cells across two surfaces count in **edge** and the ones on moving objects
-//! in **moving**, both errors.
+//! in **moving**, both errors. **tear** is the bend of the moving ones: how much
+//! an object is torn when only part of it follows.
 
 use snail_ssw::{EyeMesh, MeshVertex};
 
@@ -66,6 +67,8 @@ pub struct Geometry {
     pub edge: Rms,
     /// Error on moving objects.
     pub moving: Rms,
+    /// Difference between neighbors of the same moving object.
+    pub tear: Rms,
 }
 
 impl Geometry {
@@ -78,15 +81,16 @@ impl Geometry {
         self.stereo.merge(o.stereo);
         self.edge.merge(o.edge);
         self.moving.merge(o.moving);
+        self.tear.merge(o.tear);
     }
 
     /// Names of [`Self::values`].
-    pub const NAMES: [&'static str; 7] = [
-        "error", "p95", "bend", "flicker", "stereo", "edge", "moving",
+    pub const NAMES: [&'static str; 8] = [
+        "error", "p95", "bend", "flicker", "stereo", "edge", "moving", "tear",
     ];
 
     /// Every value, in [`Self::NAMES`] order.
-    pub fn values(&self) -> [f64; 7] {
+    pub fn values(&self) -> [f64; 8] {
         [
             self.error,
             self.error_p95,
@@ -95,6 +99,7 @@ impl Geometry {
             self.stereo,
             self.edge,
             self.moving,
+            self.tear,
         ]
         .map(Rms::value)
     }
@@ -204,6 +209,7 @@ impl Samples {
         let mut g = Geometry::default();
         let mut sizes = Vec::new();
         let mut errors: Errors = vec![None; self.list.len()];
+        let mut moving: Errors = vec![None; self.list.len()];
         for (i, sample) in self.list.iter().enumerate() {
             let Some(s) = sample else { continue };
             let got = motion(i / per_eye, s.at);
@@ -212,7 +218,10 @@ impl Samples {
             let size = e[0].hypot(e[1]);
             match s.kind {
                 Kind::Edge => g.edge.push(size),
-                Kind::Moving => g.moving.push(size),
+                Kind::Moving => {
+                    g.moving.push(size);
+                    moving[i] = Some((s.truth.surface, e));
+                }
                 Kind::Static => {
                     g.error.push(size);
                     sizes.push(size);
@@ -231,6 +240,14 @@ impl Samples {
                 .map(|(_, e)| e)
         };
         let distance = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        for (i, error) in moving.iter().enumerate() {
+            let Some((surface, e)) = *error else { continue };
+            for neighbor in [i + 1, i + self.columns] {
+                if let Some(n) = on(&moving, neighbor, surface) {
+                    g.tear.push(distance(e, n));
+                }
+            }
+        }
         for (i, error) in errors.iter().enumerate() {
             let Some((surface, e)) = *error else { continue };
             // The empty border keeps neighbors in the same row and eye.
