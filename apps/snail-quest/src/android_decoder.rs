@@ -32,6 +32,10 @@ const fn mime_for(codec: VideoCodec) -> &'static CStr {
 /// `c2.qti.av1.decoder`, which holds one extra frame back (Quest 3S logs:
 /// p95 60.7 ms with `.low_latency` against 71.6 ms without).
 const AV1_LOW_LATENCY_DECODER: &CStr = c"c2.qti.av1.decoder.low_latency";
+/// The same variant for HEVC. Opening `video/hevc` by type gives the plain
+/// decoder, 0.5 to 3.1 ms slower from 69 to 269 kB per frame (Quest 3S, VQ-0
+/// bench of 2026-12-23, outside the app).
+const HEVC_LOW_LATENCY_DECODER: &CStr = c"c2.qti.hevc.decoder.low_latency";
 const KEY_WIDTH: &CStr = c"width";
 const KEY_HEIGHT: &CStr = c"height";
 const KEY_MAX_INPUT_SIZE: &CStr = c"max-input-size";
@@ -172,22 +176,28 @@ fn codec_name(codec: NonNull<ndk_sys::AMediaCodec>) -> Option<String> {
     Some(text)
 }
 
-/// Opens the decoder component for `codec`. AV1 prefers the hardware
-/// `.low_latency` component by name and falls back to the default hardware
-/// decoder; it never settles for a software one. Other codecs keep the
-/// system's default choice.
-fn create_decoder(codec: VideoCodec) -> Result<NonNull<ndk_sys::AMediaCodec>, AndroidDecoderError> {
-    if codec == VideoCodec::Av1 {
+/// Opens the decoder component for `codec`. AV1 and HEVC prefer the hardware
+/// `.low_latency` component by name and fall back to the default decoder; AV1
+/// never settles for a software one. HEVC asks for the named one only with
+/// `low_latency`, so the retry after a failed `configure` gets the default.
+/// AVC keeps the system's default choice.
+fn create_decoder(
+    codec: VideoCodec,
+    low_latency: bool,
+) -> Result<NonNull<ndk_sys::AMediaCodec>, AndroidDecoderError> {
+    let preferred = match codec {
+        VideoCodec::Av1 => Some(AV1_LOW_LATENCY_DECODER),
+        VideoCodec::Hevc if low_latency => Some(HEVC_LOW_LATENCY_DECODER),
+        VideoCodec::Hevc | VideoCodec::Avc => None,
+    };
+    if let Some(name) = preferred {
         // SAFETY: permanent C string; a missing component returns null.
-        let named =
-            unsafe { ndk_sys::AMediaCodec_createCodecByName(AV1_LOW_LATENCY_DECODER.as_ptr()) };
+        let named = unsafe { ndk_sys::AMediaCodec_createCodecByName(name.as_ptr()) };
         if let Some(named) = NonNull::new(named) {
-            log::info!("MediaCodec AV1 decoder {AV1_LOW_LATENCY_DECODER:?} selected by name");
+            log::info!("MediaCodec {codec:?} decoder {name:?} selected by name");
             return Ok(named);
         }
-        log::info!(
-            "MediaCodec AV1 {AV1_LOW_LATENCY_DECODER:?} unavailable; using the default decoder"
-        );
+        log::info!("MediaCodec {codec:?} {name:?} unavailable; using the default decoder");
     }
     let mime = mime_for(codec);
     // SAFETY: permanent MIME string; returned pointer is checked.
@@ -209,7 +219,7 @@ fn create_decoder(codec: VideoCodec) -> Result<NonNull<ndk_sys::AMediaCodec>, An
 /// software decoders) can be created on this device.
 pub(crate) fn probe_hardware_av1_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| match create_decoder(VideoCodec::Av1) {
+    *SUPPORTED.get_or_init(|| match create_decoder(VideoCodec::Av1, true) {
         Ok(codec) => {
             let name = codec_name(codec).unwrap_or_else(|| "<unknown>".to_owned());
             // SAFETY: the codec has not been configured or shared.
@@ -264,7 +274,7 @@ fn create_configured_codec(
     window: *mut ndk_sys::ANativeWindow,
 ) -> Result<NonNull<ndk_sys::AMediaCodec>, AndroidDecoderError> {
     let format = Format::new(configuration, low_latency)?;
-    let codec = create_decoder(configuration.codec())?;
+    let codec = create_decoder(configuration.codec(), low_latency)?;
     // SAFETY: codec/format are live; the optional window belongs to the
     // retained reader. A null window retains the byte-buffer probe path.
     let configure_status = unsafe {

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **HEVC uses the headset's low-latency decoder** (`c2.qti.hevc.decoder.low_latency`), as AV1 already did, and goes back to the default one if it does not open. 0.5 to 3.1 ms faster per frame in a bench on a Quest 3S; not measured inside the app yet. Needs the new APK.
 - **Automatic bitrate notices a full network before it loses packets**: it now also lowers the bitrate when the packets of a frame take more than 80 % of the time between frames to arrive, straight to what fits. In a simulated network that fills up, frames that arrive late or never drop from 613 to 230 of 2160 at the same average bitrate. No new APK needed.
 - **Fine colour is on by default** (`chroma fine|off`; `SNAILXR_CHROMA=off` at start turns it off): previously opt-in and reset on every restart.
 
