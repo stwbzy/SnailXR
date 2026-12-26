@@ -111,6 +111,7 @@ pub struct E2eLatencyHooks {
     vrclient_render_work: LatencyWindow,
     ipc_queue_to_encode: LatencyWindow,
     gpu_vk_compose: LatencyWindow,
+    vk_compose_wall: LatencyWindow,
     vaapi_encode: LatencyWindow,
     capture_encode: LatencyWindow,
     udp_tx_burst: LatencyWindow,
@@ -161,6 +162,9 @@ pub struct E2eLatencySnapshot {
     pub vrclient_render_work: Option<LatencySummary>,
     pub ipc_queue_to_encode: Option<LatencySummary>,
     pub gpu_vk_compose: Option<LatencySummary>,
+    /// The same step seen from the CPU: what it takes over `gpu_vk_compose`
+    /// is waiting for the game's image and for a turn on the GPU.
+    pub vk_compose_wall: Option<LatencySummary>,
     pub vaapi_encode: Option<LatencySummary>,
     pub capture_encode: Option<LatencySummary>,
     pub udp_tx_burst: Option<LatencySummary>,
@@ -278,6 +282,7 @@ impl E2eLatencySnapshot {
             fmt_opt("game", self.vrclient_render_work),
             fmt_opt("ipc", self.ipc_queue_to_encode),
             fmt_opt("vk", self.gpu_vk_compose),
+            fmt_opt("vk_wall", self.vk_compose_wall),
             fmt_opt("vaapi", self.vaapi_encode),
             fmt_opt("cap_enc", self.capture_encode),
             fmt_opt("udp_tx", self.udp_tx_burst),
@@ -309,6 +314,11 @@ impl E2eLatencyHooks {
     /// Records Vulkan `dynamic_sbs_nv12.comp` compose execution duration in nanoseconds.
     pub fn observe_gpu_vk_compose(&mut self, duration_ns: i64) {
         self.gpu_vk_compose.observe(duration_ns);
+    }
+
+    /// Records the wall time of the same step, queueing included.
+    pub fn observe_vk_compose_wall(&mut self, duration_ns: i64) {
+        self.vk_compose_wall.observe(duration_ns);
     }
 
     /// Records VA-API hardware encode + bitstream map duration in nanoseconds.
@@ -513,6 +523,7 @@ impl E2eLatencyHooks {
             vrclient_render_work: self.vrclient_render_work.summary(),
             ipc_queue_to_encode: self.ipc_queue_to_encode.summary(),
             gpu_vk_compose: self.gpu_vk_compose.summary(),
+            vk_compose_wall: self.vk_compose_wall.summary(),
             vaapi_encode: self.vaapi_encode.summary(),
             capture_encode: self.capture_encode.summary(),
             udp_tx_burst: self.udp_tx_burst.summary(),

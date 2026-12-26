@@ -5006,6 +5006,7 @@ fn observe_encode_timings(
             )
             .unwrap_or(i64::MAX),
         );
+        lat.observe_vk_compose_wall(i64::try_from(timings.vk_compose_wall_ns).unwrap_or(i64::MAX));
         lat.observe_vaapi_encode(i64::try_from(timings.vaapi_encode_ns).unwrap_or(i64::MAX));
         lat.observe_capture_encode(i64::try_from(encode_wall_ns).unwrap_or(i64::MAX));
     }

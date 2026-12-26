@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Latency up to the display** (protocol `v0.31`): the `TELEM` and `STAGES` lines of the server end with `wait` (a decoded frame waiting for a refresh of the headset) and `disp` (from there to the moment it is shown). `e2e` keeps its meaning, so `e2e + disp` is the whole way. Needs the new server and APK; older ones work together without it.
 
+- **Where encoding time goes**: `TELEM` adds `vk_wall`, the composing step seen from the CPU. What it takes over `vk` is waiting for the game's image or for a turn on the GPU. `SNAILXR_GPU_PRIORITY=high` asks the driver to run the server's work first; off by default, and usually refused without `CAP_SYS_NICE`.
+
 ### Changed
 
 - **HEVC uses the headset's low-latency decoder** (`c2.qti.hevc.decoder.low_latency`), as AV1 already did, and goes back to the default one if it does not open. 0.5 to 3.1 ms faster per frame in a bench on a Quest 3S; not measured inside the app yet. Needs the new APK.

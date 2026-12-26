@@ -114,6 +114,12 @@ impl Drop for DeviceInner {
 #[derive(Clone)]
 pub struct GpuDevice(pub(crate) Arc<DeviceInner>);
 
+/// `SNAILXR_GPU_PRIORITY=high` asks the driver to run our work before the
+/// game's. Off by default: its effect with a game has not been measured.
+fn high_priority_requested() -> bool {
+    std::env::var("SNAILXR_GPU_PRIORITY").is_ok_and(|value| value.trim() == "high")
+}
+
 impl GpuDevice {
     /// Creates a hardware Vulkan context for an explicitly requested local lab.
     /// Software/CPU Vulkan devices are rejected, never silently substituted.
@@ -217,6 +223,13 @@ impl GpuDevice {
                 enabled_exts.push(ash::khr::vulkan_memory_model::NAME.as_ptr());
             }
 
+            let wants_priority = !device_extensions.is_empty()
+                && high_priority_requested()
+                && has_ext(ash::khr::global_priority::NAME);
+            if wants_priority {
+                enabled_exts.push(ash::khr::global_priority::NAME.as_ptr());
+            }
+
             // Optional Vulkan Video encode queue & extensions (RFC-0012).
             let video_encode_family = families
                 .iter()
@@ -269,21 +282,47 @@ impl GpuDevice {
                 }
             }
 
+            let global_priority = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+
             let mut memory_model =
                 vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
             let mut sync2_features =
                 vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
-            let mut create_info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .enabled_extension_names(&enabled_exts);
+            let mut create_info =
+                vk::DeviceCreateInfo::default().enabled_extension_names(&enabled_exts);
             if has_vulkan_memory_model {
                 create_info = create_info.push_next(&mut memory_model);
             }
             if enable_vk_video {
                 create_info = create_info.push_next(&mut sync2_features);
             }
-            // SAFETY: selected families expose queue zero; priorities & extensions live during creation.
-            let device = unsafe { instance.create_device(physical, &create_info, None) }?;
+            let mut device = None;
+            if wants_priority {
+                let mut urgent = queues.clone();
+                urgent[0].p_next = std::ptr::from_ref(&global_priority).cast();
+                // SAFETY: as below; `global_priority` outlives the call and its
+                // extension is enabled.
+                match unsafe {
+                    instance.create_device(physical, &create_info.queue_create_infos(&urgent), None)
+                } {
+                    Ok(created) => {
+                        eprintln!("GPU: high priority queue (SNAILXR_GPU_PRIORITY)");
+                        device = Some(created);
+                    }
+                    // Usually NOT_PERMITTED: the driver wants CAP_SYS_NICE.
+                    Err(error) => {
+                        eprintln!("GPU: no high priority queue ({error}); using a normal one");
+                    }
+                }
+            }
+            let device = match device {
+                Some(device) => device,
+                // SAFETY: selected families expose queue zero; priorities & extensions live during creation.
+                None => unsafe {
+                    instance.create_device(physical, &create_info.queue_create_infos(&queues), None)
+                }?,
+            };
             Ok((
                 physical,
                 family,
