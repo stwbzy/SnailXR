@@ -424,6 +424,9 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
         Arc::clone(&controller),
     )
     .map_err(|e| format!("FrameIpcHostService::start: {e}"))?;
+    // The decoded planes are compared with a plain conversion; fine colour, on
+    // by default, changes the chroma next to edges on purpose.
+    frame_host.set_fine_chroma(false)?;
 
     let mut srv_cfg =
         SyntheticServerConfig::m7(control_addr, realtime_addr, Duration::from_secs(4), 800);
