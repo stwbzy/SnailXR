@@ -13,6 +13,18 @@ With no arguments it runs an automated localhost server and client:
 cargo run -p network-lab
 ```
 
+`link` shows bad networks that repeat exactly, without sockets or waiting. The
+same profile and seed always print the same line, ending in a fingerprint of
+every arrival. Other crates use the same model from `network_lab::link` to try
+loss recovery and bitrate control:
+
+```sh
+cargo run -p network-lab -- link            # every profile
+cargo run -p network-lab -- link rafagas 7 100   # one, with seed and Mbps
+```
+
+The profiles are models written by hand, not recordings of a real radio.
+
 For two machines, start the server first and use the same numeric TCP and UDP
 port through the firewall:
 

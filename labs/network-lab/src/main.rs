@@ -16,6 +16,7 @@ use baseline::{
     run_impairment_self_test, run_self_test, run_server, run_soak_client, run_soak_self_test,
     run_soak_server, ClientReport, LabResult, ServerReport, SoakConfig, SYNC_PROBES,
 };
+use network_lab::link;
 use traffic::CompetingTrafficConfig;
 
 const DEFAULT_COMPETING_PORT: u16 = 39_452;
@@ -74,6 +75,7 @@ fn main() -> LabResult<()> {
                 traffic_duration,
             )?,
         ),
+        [command, options @ ..] if command == "link" => run_link_command(options),
         [command] if command == "server" => run_server_command(default_address()),
         [command, address] if command == "server" => run_server_command(address.parse()?),
         [command] if command == "client" => {
@@ -388,10 +390,36 @@ fn main() -> LabResult<()> {
         ),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "usage: network-lab [self-test | server [IP:PORT] | client [IP:PORT] | soak [FRAMES FRAME_BYTES PACING_US] | soak-{server,client} [IP:PORT [FRAMES FRAME_BYTES PACING_US]] | adaptive [FRAMES FRAME_BYTES INITIAL_PACING_US] | adaptive-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US]] | impairment [FRAMES FRAME_BYTES INITIAL_PACING_US] | impairment-{fixed,adaptive}-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US]] | competition [FRAMES FRAME_BYTES INITIAL_PACING_US TRAFFIC_PORT TRAFFIC_BYTES TRAFFIC_PACING_US TRAFFIC_DURATION_MS] | competition-{fixed,adaptive}-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US TRAFFIC_PORT TRAFFIC_BYTES TRAFFIC_PACING_US TRAFFIC_DURATION_MS]]]",
+            "usage: network-lab [self-test | link [PROFILE|all [SEED [MBPS]]] | server [IP:PORT] | client [IP:PORT] | soak [FRAMES FRAME_BYTES PACING_US] | soak-{server,client} [IP:PORT [FRAMES FRAME_BYTES PACING_US]] | adaptive [FRAMES FRAME_BYTES INITIAL_PACING_US] | adaptive-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US]] | impairment [FRAMES FRAME_BYTES INITIAL_PACING_US] | impairment-{fixed,adaptive}-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US]] | competition [FRAMES FRAME_BYTES INITIAL_PACING_US TRAFFIC_PORT TRAFFIC_BYTES TRAFFIC_PACING_US TRAFFIC_DURATION_MS] | competition-{fixed,adaptive}-{server,client} [IP:PORT [FRAMES FRAME_BYTES INITIAL_PACING_US TRAFFIC_PORT TRAFFIC_BYTES TRAFFIC_PACING_US TRAFFIC_DURATION_MS]]]",
         )
         .into()),
     }
+}
+
+/// Prints what each bad network does to a video stream; no sockets involved.
+fn run_link_command(options: &[String]) -> LabResult<()> {
+    let name = options.first().map_or("all", String::as_str);
+    let seed = options.get(1).map_or(Ok(7), |value| value.parse())?;
+    let mbps = options.get(2).map_or(Ok(55), |value| value.parse())?;
+    if !(1..=1_000).contains(&mbps) {
+        return Err("MBPS goes from 1 to 1000".into());
+    }
+    if name == "all" {
+        for profile in link::PROFILES {
+            println!("{}", link::describe(*profile, seed, mbps));
+        }
+        return Ok(());
+    }
+    let profile = link::profile(name).ok_or_else(|| {
+        let names: Vec<_> = link::PROFILES.iter().map(|profile| profile.name).collect();
+        format!("unknown profile {name}; there are: {}", names.join(", "))
+    })?;
+    println!(
+        "{}\n{}",
+        profile.description,
+        link::describe(profile, seed, mbps)
+    );
+    Ok(())
 }
 
 fn run_impairment_server_command(
