@@ -5,6 +5,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use snail_core::HeadsetOptics;
@@ -48,6 +49,13 @@ const MSG_COMPOSITOR_VISUALS: u8 = 6;
 const MSG_SERVER_FEEDBACK: u8 = 10;
 const MSG_SERVER_OPTICS: u8 = 11;
 const MSG_SERVER_PACING: u8 = 12;
+
+/// Capability bit carried in unused padding bytes of client Canal B messages
+/// (`RegisterImage[10]`, `SubmitEye[66]`, `UploadRawImage[10]`,
+/// `CompositorVisuals[11]`). Older servers ignore those bytes; newer servers
+/// use it to avoid sending `MSG_SERVER_PACING` to an older `vrclient.so` still
+/// loaded in an already-running VR application.
+const CLIENT_CAP_PACING: u8 = 1 << 0;
 
 /// GPU backing registration sent once per `VkImage` creation or resize (`+ 1 dmabuf_fd` via `SCM_RIGHTS`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -565,7 +573,10 @@ impl FrameIpcListener {
     pub fn accept(&self) -> io::Result<FrameIpcServerConn> {
         let fd = accept_seqpacket(&self.fd)?;
         verify_same_user(&fd)?;
-        Ok(FrameIpcServerConn { fd })
+        Ok(FrameIpcServerConn {
+            fd,
+            peer_supports_pacing: AtomicBool::new(false),
+        })
     }
 }
 
@@ -584,12 +595,22 @@ impl Drop for FrameIpcListener {
 /// Server-side `SOCK_SEQPACKET` connection receiving frames and returning resolution feedback.
 pub struct FrameIpcServerConn {
     fd: OwnedFd,
+    peer_supports_pacing: AtomicBool,
 }
 
 impl FrameIpcServerConn {
     pub fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
         verify_same_user(&fd)?;
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            peer_supports_pacing: AtomicBool::new(false),
+        })
+    }
+
+    /// True once the connected client has advertised `CLIENT_CAP_PACING`,
+    /// meaning it understands `ServerPacingMsg` (`MSG_SERVER_PACING`).
+    pub fn peer_supports_pacing(&self) -> bool {
+        self.peer_supports_pacing.load(Ordering::Acquire)
     }
 
     /// The game's process, or `None` if it is in a PID namespace of its own.
@@ -615,7 +636,11 @@ impl FrameIpcServerConn {
                 if len != FRAME_CLIENT_MSG_LEN {
                     return Err(invalid_data("truncated FrameIpc client message"));
                 }
-                decode_client_message(&buf, fd).map(Some)
+                let decoded = decode_client_message(&buf, fd)?;
+                if client_advertises_pacing(&buf) {
+                    self.peer_supports_pacing.store(true, Ordering::Release);
+                }
+                Ok(Some(decoded))
             }
         }
     }
@@ -883,8 +908,20 @@ pub fn seqpacket_pair() -> io::Result<(FrameIpcClient, FrameIpcServerConn)> {
     let (client_fd, server_fd) = create_seqpacket_pair()?;
     Ok((
         FrameIpcClient { fd: client_fd },
-        FrameIpcServerConn { fd: server_fd },
+        FrameIpcServerConn {
+            fd: server_fd,
+            peer_supports_pacing: AtomicBool::new(false),
+        },
     ))
+}
+
+fn client_advertises_pacing(bytes: &[u8; FRAME_CLIENT_MSG_LEN]) -> bool {
+    match bytes[8] {
+        MSG_REGISTER_IMAGE | MSG_UPLOAD_RAW_IMAGE => (bytes[10] & CLIENT_CAP_PACING) != 0,
+        MSG_SUBMIT_EYE => (bytes[66] & CLIENT_CAP_PACING) != 0,
+        MSG_COMPOSITOR_VISUALS => (bytes[11] & CLIENT_CAP_PACING) != 0,
+        _ => false,
+    }
 }
 
 fn encode_register_image(msg: RegisterImageMsg) -> [u8; FRAME_CLIENT_MSG_LEN] {
@@ -894,6 +931,7 @@ fn encode_register_image(msg: RegisterImageMsg) -> [u8; FRAME_CLIENT_MSG_LEN] {
     put_u16(&mut out, 6, FRAME_CLIENT_MSG_LEN as u16);
     out[8] = MSG_REGISTER_IMAGE;
     out[9] = msg.plane_count;
+    out[10] = CLIENT_CAP_PACING;
     put_u64(&mut out, 12, msg.image_id);
     put_u32(&mut out, 20, msg.width);
     put_u32(&mut out, 24, msg.height);
@@ -937,6 +975,7 @@ fn encode_submit_eye(msg: SubmitEyeMsg) -> [u8; FRAME_CLIENT_MSG_LEN] {
     put_u64(&mut out, 56, msg.render_work_ns);
     out[64] = u8::from(msg.deadline_missed);
     out[65] = msg.jitter_mode as u8;
+    out[66] = CLIENT_CAP_PACING;
     for idx in 0..4 {
         put_u32(&mut out, 68 + idx * 4, msg.jitter_data[idx].to_bits());
     }
@@ -949,6 +988,7 @@ fn encode_upload_raw_image(msg: UploadRawImageMsg) -> [u8; FRAME_CLIENT_MSG_LEN]
     put_u16(&mut out, 4, FRAME_IPC_VERSION);
     put_u16(&mut out, 6, FRAME_CLIENT_MSG_LEN as u16);
     out[8] = MSG_UPLOAD_RAW_IMAGE;
+    out[10] = CLIENT_CAP_PACING;
     put_u64(&mut out, 12, msg.image_id);
     put_u32(&mut out, 20, msg.width);
     put_u32(&mut out, 24, msg.height);
@@ -989,6 +1029,7 @@ fn encode_compositor_visuals(msg: CompositorVisualsMsg) -> [u8; FRAME_CLIENT_MSG
     out[8] = MSG_COMPOSITOR_VISUALS;
     out[9] = msg.skybox_count;
     out[10] = u8::from(msg.rendering_suspended);
+    out[11] = CLIENT_CAP_PACING;
     for i in 0..4 {
         put_u32(&mut out, 12 + i * 4, msg.scene_fade_rgba[i].to_bits());
         put_u32(&mut out, 28 + i * 4, msg.bg_fade_rgba[i].to_bits());
@@ -1730,5 +1771,39 @@ mod tests {
             ..pacing
         }
         .is_well_formed());
+    }
+
+    #[test]
+    fn server_tracks_client_pacing_capability_from_wire_padding() {
+        let (client, server) = seqpacket_pair().unwrap();
+        assert!(!server.peer_supports_pacing());
+
+        // Legacy client: zero padding byte does not set peer_supports_pacing.
+        let base_eye = SubmitEyeMsg {
+            frame_id: 1,
+            eye: 0,
+            image_id: 10,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
+            pose_sequence: 1,
+            submitted_at_pc_ns: 1_000,
+            has_acquire_sync_fd: false,
+            render_work_ns: 0,
+            deadline_missed: false,
+            jitter_mode: JitterMode::Off,
+            jitter_data: [0.0; 4],
+            color_space: ColorSpace::Auto,
+        };
+        let mut legacy = encode_submit_eye(base_eye);
+        legacy[66] = 0;
+        client
+            .send_client_payload(&legacy, None, false, "legacy submit")
+            .unwrap();
+        assert!(server.recv_message(false).unwrap().is_some());
+        assert!(!server.peer_supports_pacing());
+
+        // Current client: submit_eye advertises CLIENT_CAP_PACING.
+        client.submit_eye(base_eye, None, false).unwrap();
+        assert!(server.recv_message(false).unwrap().is_some());
+        assert!(server.peer_supports_pacing());
     }
 }

@@ -2490,6 +2490,7 @@ fn run_frame_host_worker(
     let mut sent_optics_revision = 0_u64;
     let mut last_optics_send_attempt: Option<(u64, Instant)> = None;
     let mut last_phase_sync = mailbox.phase_sync();
+    let mut sent_initial_pacing = false;
     let mut pending_left: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pending_right: Option<(SubmitEyeMsg, Option<OwnedFd>)> = None;
     let mut pose_history: [Option<PoseUpdate>; POSE_HISTORY_LEN] = [None; POSE_HISTORY_LEN];
@@ -3509,13 +3510,7 @@ fn run_frame_host_worker(
                     );
                     let fb = controller.current_feedback(0, dropped_late_frames);
                     let _ = send_feedback_with_retry(&c, fb);
-                    let pacing = build_server_pacing(
-                        &mailbox,
-                        &controller,
-                        latest_pose_in_history(&pose_history).as_ref(),
-                        &latency,
-                    );
-                    let _ = c.send_pacing(pacing, true);
+                    sent_initial_pacing = false;
                     sent_optics_revision = 0;
                     last_optics_send_attempt = None;
                     if let Some((rev, optics)) = controller.headset_optics() {
@@ -3555,7 +3550,10 @@ fn run_frame_host_worker(
         };
 
         let cur_phase_sync = mailbox.phase_sync();
-        if cur_phase_sync != last_phase_sync {
+        if active_conn.peer_supports_pacing()
+            && (!sent_initial_pacing || cur_phase_sync != last_phase_sync)
+        {
+            sent_initial_pacing = true;
             last_phase_sync = cur_phase_sync;
             let pacing = build_server_pacing(
                 &mailbox,
@@ -3572,13 +3570,16 @@ fn run_frame_host_worker(
         ) {
             let fb = controller.current_feedback(0, dropped_late_frames);
             let _ = send_feedback_with_retry(active_conn, fb);
-            let pacing = build_server_pacing(
-                &mailbox,
-                &controller,
-                latest_pose_in_history(&pose_history).as_ref(),
-                &latency,
-            );
-            let _ = active_conn.send_pacing(pacing, true);
+            if active_conn.peer_supports_pacing() {
+                let pacing = build_server_pacing(
+                    &mailbox,
+                    &controller,
+                    latest_pose_in_history(&pose_history).as_ref(),
+                    &latency,
+                );
+                let _ = active_conn.send_pacing(pacing, true);
+                sent_initial_pacing = true;
+            }
         }
         if let Some((rev, optics)) = controller.headset_optics() {
             let cooldown_active = last_optics_send_attempt.is_some_and(|(attempted_rev, at)| {
@@ -3914,15 +3915,18 @@ fn run_frame_host_worker(
                         }
                         let fb = controller.current_feedback(r_msg.image_id, dropped_late_frames);
                         let _ = send_feedback_with_retry(active_conn, fb);
-                        let pacing = build_server_pacing(
-                            &mailbox,
-                            &controller,
-                            latest_pose_in_history(&pose_history)
-                                .as_ref()
-                                .or(Some(&prepared.pose)),
-                            &latency,
-                        );
-                        let _ = active_conn.send_pacing(pacing, true);
+                        if active_conn.peer_supports_pacing() {
+                            let pacing = build_server_pacing(
+                                &mailbox,
+                                &controller,
+                                latest_pose_in_history(&pose_history)
+                                    .as_ref()
+                                    .or(Some(&prepared.pose)),
+                                &latency,
+                            );
+                            let _ = active_conn.send_pacing(pacing, true);
+                            sent_initial_pacing = true;
+                        }
                         if let Some(estimating) = ssw_submitted {
                             let field = if estimating {
                                 ssw.collect(
