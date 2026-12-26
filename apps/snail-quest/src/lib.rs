@@ -33,6 +33,8 @@ mod interop_tests;
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 mod layer_decoder;
+#[cfg(all(test, target_os = "linux"))]
+mod link_sim_tests;
 #[cfg(any(target_os = "android", test))]
 mod menu;
 #[cfg(any(target_os = "android", test))]
