@@ -46,6 +46,7 @@ struct EyeExtra {
     vec4 other_shift;   // xyz = E_other_src - E_target, w = depth_cut_threshold (1/m)
     vec4 hist_src_rect;
     vec4 hist_shift;    // xyz = E_hist_src - E_target, w = depth_gate_tolerance (1/m)
+    vec4 hist_rot;      // xyz = Rodrigues q_hist^-1 * q_cur, w = |angle|
     vec4 stick_rot;     // xyz = Rodrigues axis*angle in view axes, w = |angle|
     uvec4 meta;         // x = other_eye_offset, y = prev_depth_word_offset, z = prev_depth_eye_offset
 };
@@ -152,10 +153,11 @@ vec2 corner_motion(uvec2 corner) {
 }
 
 // Inverse depth at a corner, the mean of the blocks around
-// (snail_ssw::DepthField::corner), and the one its parallax takes: what goes
-// with the head counts as infinitely far.
-vec2 corner_depth(uvec2 corner) {
-    vec2 sum = vec2(0.0);
+// (snail_ssw::DepthField::corner), the one its parallax takes (what goes with
+// the head counts as infinitely far), and the world weight (fraction of
+// non-attached neighbors) for smooth watertight stick-turn rotation.
+vec3 corner_depth(uvec2 corner) {
+    vec3 sum = vec3(0.0);
     float n = 0.0;
     for (int dy = -1; dy <= 0; ++dy) {
         for (int dx = -1; dx <= 0; ++dx) {
@@ -166,11 +168,12 @@ vec2 corner_depth(uvec2 corner) {
             }
             uint word = blocks[pc.eye_offset + uint(by) * pc.grid_w + uint(bx)];
             float level = float((word >> 19) & 127u);
-            sum += vec2(level, is_attached(word) ? 0.0 : level);
+            float world = is_attached(word) ? 0.0 : 1.0;
+            sum += vec3(level, level * world, world);
             n += 1.0;
         }
     }
-    return sum / n * pc.head.w;
+    return vec3(sum.xy / n * pc.head.w, sum.z / n);
 }
 
 // V3 watertight 2-cluster corner evaluation (matches snail_ssw::EyeMesh::new_v3):
@@ -213,7 +216,8 @@ void corner_v3(
         }
     }
 
-    bool split = cut_thresh > 0.0 && (d_max - d_min) > cut_thresh;
+    float effective_thresh = max(cut_thresh, 0.35 * d_max);
+    bool split = cut_thresh > 0.0 && (d_max - d_min) > effective_thresh;
     float d_mid = 0.5 * (d_min + d_max);
     bool self_near = d_self >= d_mid;
 
@@ -289,7 +293,7 @@ void main() {
     uvec2 corner = uvec2(quad % pc.grid_w, quad / pc.grid_w) + local;
     uint self_word = blocks[pc.eye_offset + quad];
     uint eye_idx = pc.eye_offset == 0u ? 0u : 1u;
-    bool use_v3 = pc.head.w > 0.0 && ((pc.flags & FLAG_INPAINT) != 0u || ex.eye[eye_idx].stick_rot.w > 1e-6);
+    bool use_v3 = pc.head.w > 0.0 && (pc.flags & FLAG_INPAINT) != 0u;
 
     vec2 src = min(vec2(corner) * float(pc.block_px), pc.eye_px);
     vec2 from = unwarp(src / pc.eye_px);
@@ -324,9 +328,10 @@ void main() {
     vec2 to = unwarp(dst / pc.eye_px);
     float nearness = length(mv) / 256.0;
     if (pc.head.w > 0.0) {
-        vec2 inverse = corner_depth(corner);
-        to += reproject_rot(from, inverse.y, vec4(0.0)) - from;
-        nearness = inverse.x / (128.0 * pc.head.w);
+        vec3 cd = corner_depth(corner);
+        vec4 rot = ex.eye[eye_idx].stick_rot * cd.z;
+        to += reproject_rot(from, cd.y, rot) - from;
+        nearness = cd.x / (128.0 * pc.head.w);
     }
     float depth = MESH_FAR * (1.0 - clamp(nearness, 0.0, 0.99));
     gl_Position = vec4(to * 2.0 - 1.0, depth, 1.0);

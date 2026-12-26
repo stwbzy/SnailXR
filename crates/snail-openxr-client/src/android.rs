@@ -4075,7 +4075,7 @@ where
                                                 turned,
                                                 warp.blend,
                                                 0.15,
-                                                0.12,
+                                                0.08,
                                             )
                                         } else {
                                             legacy_moved
@@ -4128,15 +4128,20 @@ where
                                         } else {
                                             [[0.0; 3]; 2]
                                         };
-                                        let v3 =
-                                            warp.v3_inpaint.then_some(crate::ssw_warp::V3Shift {
+                                        let v3 = (warp.v3_inpaint || warp.reflex2_origin)
+                                            .then_some(crate::ssw_warp::V3Shift {
                                                 ipd_m,
-                                                depth_cut_threshold:
-                                                    snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD,
+                                                depth_cut_threshold: if warp.v3_inpaint {
+                                                    snail_ssw::DEFAULT_DEPTH_CUT_THRESHOLD
+                                                } else {
+                                                    0.0
+                                                },
                                                 depth_gate_tolerance:
                                                     snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
                                                 stick_rotation,
-                                                source_eyes: Some((render_eyes, turned)),
+                                                source_eyes: warp
+                                                    .v3_inpaint
+                                                    .then_some((render_eyes, turned)),
                                                 direct_hands: warp.reflex2_origin
                                                     && warp.ratio <= 0.0
                                                     && hands.is_some(),
@@ -8183,6 +8188,7 @@ impl SyntheticRenderer {
                 image_index,
                 crate::ssw_warp::WarpSource {
                     source_id: decoded.allocation_id,
+                    frame_revision: source_revision,
                     image: decoded.image,
                     image_view: decoded.view,
                     extent: decoded.extent,
@@ -8271,6 +8277,7 @@ impl SyntheticRenderer {
                 image_index,
                 crate::ssw_warp::WarpSource {
                     source_id: decoded.allocation_id,
+                    frame_revision: source_revision,
                     image: decoded.image,
                     image_view: decoded.view,
                     extent: decoded.extent,

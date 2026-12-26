@@ -406,7 +406,8 @@ impl EyeMesh {
                             }
                         }
                     }
-                    let split = depth_cut_threshold > 0.0 && (d_max - d_min) > depth_cut_threshold;
+                    let effective_thresh = depth_cut_threshold.max(0.35 * d_max);
+                    let split = depth_cut_threshold > 0.0 && (d_max - d_min) > effective_thresh;
                     let d_mid = 0.5 * (d_min + d_max);
                     let self_near = d_self >= d_mid;
 
@@ -722,11 +723,13 @@ pub fn draw_mesh_inpainted(
                 }
             }
 
-            // Tier 3: Background-only pull from the farthest neighbor block
-            // (never stretches foreground objects into the gap).
+            // Tier 3: Background-only pull preserving local sub-block texture
+            // continuity (never collapses a hole to a single constant pixel).
             let src_shift = ctx.head_moved.map(|c| -c);
-            let mut sx = unrot_px[0];
-            let mut sy = unrot_px[1];
+            let bg_shift_x = (bg_block.0 as f32 - cbx as f32) / inv_block_x;
+            let bg_shift_y = (bg_block.1 as f32 - cby as f32) / inv_block_y;
+            let mut sx = (px + bg_shift_x).clamp(0.5, width.saturating_sub(1) as f32);
+            let mut sy = (py + bg_shift_y).clamp(0.5, height.saturating_sub(1) as f32);
             if let Some([rx, ry]) =
                 reproject_with_rotation(&k, &k, unrot_px, d_bg, src_shift, [0.0; 3])
             {
@@ -734,11 +737,6 @@ pub fn draw_mesh_inpainted(
                 if !att_here && d_here <= d_bg + ctx.depth_gate_tolerance {
                     sx = rx;
                     sy = ry;
-                } else {
-                    sx = ((bg_block.0 as f32 + 0.5) / inv_block_x)
-                        .clamp(0.5, width.saturating_sub(1) as f32);
-                    sy = ((bg_block.1 as f32 + 0.5) / inv_block_y)
-                        .clamp(0.5, height.saturating_sub(1) as f32);
                 }
             }
             *out.at_mut(x, y) = frame.sample_sharp(sx, sy).round().clamp(0.0, 255.0) as u8;

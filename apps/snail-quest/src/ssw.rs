@@ -713,7 +713,12 @@ impl SswPresenter {
         } else {
             None
         };
-        let v3_inpaint = reflex2 && completed.depth.is_some();
+        // Coarse stereo block depth (16–64 px blocks) cannot cut object
+        // silhouettes without creating block-aligned stair-step squares on
+        // close-up objects. Keep live Reflex-2 warp watertight (continuous
+        // mesh with live 6DoF parallax, direct hands, and smooth stick-turn),
+        // while keeping V3 inpainting available for fine depth / ssw-lab.
+        let v3_inpaint = false;
         Some(WarpPlan {
             field: completed.field,
             depth: completed.depth,
@@ -1302,7 +1307,7 @@ mod tests {
             .on_refresh(&link, 4, Some(shown(4)), 1, 1_000_000_000, t0)
             .expect("Reflex-2 warps real frame 4 when depth is ready");
         assert_eq!(w4_real.ratio, 0.0);
-        assert!(w4_real.reflex2_origin && w4_real.v3_inpaint && w4_real.exact_field);
+        assert!(w4_real.reflex2_origin && !w4_real.v3_inpaint && w4_real.exact_field);
 
         // Frame 5 real arrives BEFORE field(5): falls back to field(4) depth smoothly!
         let w5_real = presenter
@@ -1316,7 +1321,7 @@ mod tests {
             )
             .expect("Reflex-2 falls back to N-1 depth when field(N) is late");
         assert_eq!(w5_real.ratio, 0.0);
-        assert!(w5_real.reflex2_origin && w5_real.v3_inpaint && !w5_real.exact_field);
+        assert!(w5_real.reflex2_origin && !w5_real.v3_inpaint && !w5_real.exact_field);
         assert!(w5_real.hands.is_none(), "never apply N-1 hands to N");
 
         // Now field(5) completes before the SSW refresh of frame 5!
@@ -1332,7 +1337,7 @@ mod tests {
             )
             .expect("SSW refresh uses exact field(5)");
         assert!(w5_ssw.ratio > 0.4 && w5_ssw.ratio < 0.6);
-        assert!(w5_ssw.reflex2_origin && w5_ssw.v3_inpaint && w5_ssw.exact_field);
+        assert!(w5_ssw.reflex2_origin && !w5_ssw.v3_inpaint && w5_ssw.exact_field);
 
         // Turning Reflex-2 off returns to legacy real-unwarped behavior.
         link.set_reflex2(false);

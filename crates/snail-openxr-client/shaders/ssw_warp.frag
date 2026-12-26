@@ -13,6 +13,9 @@
 // The swapchain view is _SRGB: the hardware encodes what we return, so the
 // dither is added in the encoded domain and decoded back here.
 layout(constant_id = 0) const bool SRGB_TARGET = true;
+// Compiled false on the watertight warp and present pipelines so drivers
+// dead-code-eliminate inpaint_hole and its SSBO/history registers.
+layout(constant_id = 1) const bool ENABLE_INPAINT = false;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(std430, set = 0, binding = 1) readonly buffer Field {
@@ -27,6 +30,7 @@ struct EyeExtra {
     vec4 other_shift;   // xyz = E_other_src - E_target, w = depth_cut_threshold (1/m)
     vec4 hist_src_rect;
     vec4 hist_shift;    // xyz = E_hist_src - E_target, w = depth_gate_tolerance (1/m)
+    vec4 hist_rot;      // xyz = Rodrigues q_hist^-1 * q_cur, w = |angle|
     vec4 stick_rot;     // xyz = Rodrigues axis*angle in view axes, w = |angle|
     uvec4 meta;         // x = other_eye_offset, y = prev_depth_word_offset, z = prev_depth_eye_offset
 };
@@ -225,10 +229,15 @@ vec3 inpaint_hole(vec2 target_linear, bool sharp) {
         }
     }
 
-    // Tier 2: Quarter-resolution temporal history cache with occlusion gate.
+    // Tier 2: Quarter-resolution temporal history cache with occlusion gate
+    // and exact orientation reprojection (q_hist^-1 * q_cur).
     if ((fp.flags & HIST_VALID) != 0u && ee.hist_src_rect.z > 0.0) {
         vec2 hist_linear;
-        if (project_ray(ray - ee.hist_shift.xyz * d_bg, fp.tan_lrud, hist_linear)
+        vec3 hist_ray = ray - ee.hist_shift.xyz * d_bg;
+        if (ee.hist_rot.w > 1e-6) {
+            hist_ray = rotate_rodrigues(hist_ray, ee.hist_rot.xyz, ee.hist_rot.w);
+        }
+        if (project_ray(hist_ray, fp.tan_lrud, hist_linear)
             && all(greaterThanEqual(hist_linear, margin))
             && all(lessThanEqual(hist_linear, vec2(1.0) - margin))) {
             vec2 hist_enc = warp_fov(hist_linear, fp.fov);
@@ -246,9 +255,12 @@ vec3 inpaint_hole(vec2 target_linear, bool sharp) {
         }
     }
 
-    // Tier 3: Background-only neighbor pull (never stretches foreground objects).
+    // Tier 3: Background-only neighbor pull preserving local sub-block texture
+    // continuity (never collapses a hole to one constant texel).
     vec2 src_linear;
-    vec2 fallback_enc = (vec2(bg_block) + vec2(0.5)) / vec2(float(fp.grid_w), float(fp.grid_h));
+    vec2 bg_center = (vec2(bg_block) + vec2(0.5)) / vec2(float(fp.grid_w), float(fp.grid_h));
+    vec2 hole_center = (vec2(cbx, cby) + vec2(0.5)) / vec2(float(fp.grid_w), float(fp.grid_h));
+    vec2 fallback_enc = clamp(target_enc + (bg_center - hole_center), vec2(0.0), vec2(1.0));
     if (project_ray(ray + fp.head.xyz * d_bg, fp.tan_lrud, src_linear)) {
         vec2 clamped = clamp(src_linear, vec2(0.0), vec2(1.0));
         vec2 src_enc = warp_fov(clamped, fp.fov);
@@ -266,7 +278,7 @@ vec3 inpaint_hole(vec2 target_linear, bool sharp) {
 void main() {
     bool sharp = (fp.flags & SHARP) != 0u;
     vec3 rgb;
-    if ((fp.flags & INPAINT) != 0u && gl_FragCoord.z > 0.992 && fp.head.w > 0.0) {
+    if (ENABLE_INPAINT && (fp.flags & INPAINT) != 0u && gl_FragCoord.z > 0.992 && fp.head.w > 0.0) {
         vec2 target_linear = (v_uv - v_src_rect.xy) / v_src_rect.zw;
         rgb = inpaint_hole(target_linear, sharp);
     } else {

@@ -64,11 +64,12 @@ struct EyeExtraGpu {
     other_shift: [f32; 4],
     hist_src_rect: [f32; 4],
     hist_shift: [f32; 4],
+    hist_rot: [f32; 4],
     stick_rot: [f32; 4],
     meta: [u32; 4],
 }
 
-/// std140 uniform block matching `WarpExtra` in `ssw_warp.{vert,frag}` (256 bytes).
+/// std140 uniform block matching `WarpExtra` in `ssw_warp.{vert,frag}` (288 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct WarpExtraGpu {
@@ -113,6 +114,9 @@ impl std::error::Error for WarpError {}
 pub(crate) struct WarpSource {
     /// Monotonic allocation ID of `image` (prevents `vk::Image` handle ABA).
     pub(crate) source_id: u64,
+    /// Monotonic per-frame revision (distinguishes new frames even when `image`
+    /// is recycled from a buffer pool with the same `source_id`).
+    pub(crate) frame_revision: u64,
     /// Side-by-side image in `TRANSFER_SRC_OPTIMAL`; it is left that way.
     pub(crate) image: vk::Image,
     /// 2D color view of `image`, owned by the caller for the submission's lifetime.
@@ -340,10 +344,30 @@ pub(crate) fn eye_fov(foveation: Option<FoveationParams>, eye: usize) -> [f32; 4
     })
 }
 
+/// Converts a unit quaternion to a Rodrigues axis-angle vector `[ax, ay, az, angle]`.
+fn quat_to_rodrigues(q: Quat) -> [f32; 4] {
+    let Some(Quat([mut x, mut y, mut z, mut w])) = q.normalized() else {
+        return [0.0; 4];
+    };
+    if w < 0.0 {
+        x = -x;
+        y = -y;
+        z = -z;
+        w = -w;
+    }
+    let sin_half = (x * x + y * y + z * z).sqrt();
+    if sin_half < 1e-6 {
+        return [0.0; 4];
+    }
+    let angle = 2.0 * sin_half.atan2(w);
+    let scale = angle / sin_half;
+    [x * scale, y * scale, z * scale, angle]
+}
+
 /// Metadata of one quarter-resolution temporal history frame.
 #[derive(Clone, Debug)]
 struct HistoryMeta {
-    source_id: u64,
+    frame_revision: u64,
     shape: FieldShape,
     /// Packed `level (7 bits) | (attached << 7)` per block for both eyes.
     depth_bytes: Vec<u8>,
@@ -395,7 +419,11 @@ pub(crate) struct SswWarpProgram {
     render_pass: vk::RenderPass,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
+    /// Watertight warp pipeline (`ENABLE_INPAINT = false`): fast Adreno register
+    /// footprint with zero hole-inpainting overhead.
     pipeline: vk::Pipeline,
+    /// V3 depth-cut + 3-tier disocclusion inpainting pipeline (`ENABLE_INPAINT = true`).
+    inpaint_pipeline: vk::Pipeline,
     /// Same render pass and fragment shader, one full-eye quad, no depth test.
     present_pipeline: vk::Pipeline,
     shaders: [vk::ShaderModule; 3],
@@ -466,6 +494,7 @@ impl SswWarpProgram {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            inpaint_pipeline: vk::Pipeline::null(),
             present_pipeline: vk::Pipeline::null(),
             shaders: [vk::ShaderModule::null(); 3],
             sampler: vk::Sampler::null(),
@@ -618,28 +647,49 @@ impl SswWarpProgram {
             }
             // SRGB_TARGET (constant_id 0): the view encodes on write, so
             // the shader dithers in the encoded domain.
+            // ENABLE_INPAINT (constant_id 1): false on the watertight warp and
+            // present pipelines so the driver dead-code-eliminates inpaint_hole.
             let srgb_target = u32::from(is_srgb(format));
-            let spec_entries = [vk::SpecializationMapEntry {
-                constant_id: 0,
-                offset: 0,
-                size: 4,
-            }];
-            let spec_data = srgb_target.to_le_bytes();
-            let spec = vk::SpecializationInfo::default()
+            let spec_entries = [
+                vk::SpecializationMapEntry {
+                    constant_id: 0,
+                    offset: 0,
+                    size: 4,
+                },
+                vk::SpecializationMapEntry {
+                    constant_id: 1,
+                    offset: 4,
+                    size: 4,
+                },
+            ];
+            let mut spec_data_watertight = [0u8; 8];
+            spec_data_watertight[0..4].copy_from_slice(&srgb_target.to_le_bytes());
+            spec_data_watertight[4..8].copy_from_slice(&0u32.to_le_bytes());
+            let spec_watertight = vk::SpecializationInfo::default()
                 .map_entries(&spec_entries)
-                .data(&spec_data);
+                .data(&spec_data_watertight);
+            let mut spec_data_inpaint = [0u8; 8];
+            spec_data_inpaint[0..4].copy_from_slice(&srgb_target.to_le_bytes());
+            spec_data_inpaint[4..8].copy_from_slice(&1u32.to_le_bytes());
+            let spec_inpaint = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(&spec_data_inpaint);
             let fragment_stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.shaders[1])
                 .name(c"main")
-                .specialization_info(&spec);
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(self.shaders[0])
-                    .name(c"main"),
-                fragment_stage,
-            ];
+                .specialization_info(&spec_watertight);
+            let inpaint_fragment_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(self.shaders[1])
+                .name(c"main")
+                .specialization_info(&spec_inpaint);
+            let vertex_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.shaders[0])
+                .name(c"main");
+            let stages = [vertex_stage, fragment_stage];
+            let inpaint_stages = [vertex_stage, inpaint_fragment_stage];
             let present_stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -700,12 +750,26 @@ impl SswWarpProgram {
                     .layout(self.pipeline_layout)
                     .render_pass(self.render_pass)
                     .subpass(0),
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&inpaint_stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&depth_state)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(self.pipeline_layout)
+                    .render_pass(self.render_pass)
+                    .subpass(0),
             ];
             let pipelines = device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
                 .map_err(|(_, e)| WarpError::new("create graphics pipelines", e))?;
             self.pipeline = pipelines[0];
             self.present_pipeline = pipelines[1];
+            self.inpaint_pipeline = pipelines[2];
 
             self.sampler = device
                 .create_sampler(
@@ -1070,11 +1134,12 @@ impl SswWarpProgram {
         let quads = u32::from(shape.grid_w()) * u32::from(shape.grid_h());
 
         // Select the ping-pong history image holding the *previous* frame (not
-        // `source.source_id`).
+        // `source.frame_revision`, which changes on every new decoded frame even
+        // when `source.source_id` is recycled from the converted-image pool).
         let write_already_has_source = self.history[self.history_write_idx]
             .meta
             .as_ref()
-            .is_some_and(|m| m.source_id == source.source_id);
+            .is_some_and(|m| m.frame_revision == source.frame_revision);
         let read_idx = if write_already_has_source {
             1 - self.history_write_idx
         } else {
@@ -1084,11 +1149,13 @@ impl SswWarpProgram {
         let read_hist_image = self.history[read_idx].image;
         let read_hist_needs_init = self.history[read_idx].layout == vk::ImageLayout::UNDEFINED;
 
-        // Check if temporal history matches this frame's grid and head rotation.
+        // Check if temporal history matches this frame's grid and has enough
+        // angular overlap (exact ray rotation q_hist^-1 * q_cur is applied in
+        // the fragment shader).
         let v3_opt = head.and_then(|h| h.v3);
         let hist_valid = match (head, v3_opt, self.history[read_idx].meta.as_ref()) {
             (Some(_), Some(v3), Some(meta))
-                if meta.source_id != source.source_id
+                if meta.frame_revision != source.frame_revision
                     && meta.shape == shape
                     && v3.depth_cut_threshold > 0.0 =>
             {
@@ -1097,10 +1164,9 @@ impl SswWarpProgram {
                         (a.0[0] * b.0[0] + a.0[1] * b.0[1] + a.0[2] * b.0[2] + a.0[3] * b.0[3])
                             .abs()
                     };
-                    // Translation-only temporal reprojection is valid while head
-                    // rotation between consecutive frames stays under ~10°.
-                    dot(meta.eye_quat[0], cur_q[0]) >= 0.996
-                        && dot(meta.eye_quat[1], cur_q[1]) >= 0.996
+                    // Require strong view overlap (~<= 16° between consecutive frames).
+                    dot(meta.eye_quat[0], cur_q[0]) >= 0.99
+                        && dot(meta.eye_quat[1], cur_q[1]) >= 0.99
                 })
             }
             _ => false,
@@ -1201,7 +1267,7 @@ impl SswWarpProgram {
                         -head.moved[eye][2],
                         v3.depth_cut_threshold.max(0.0),
                     ];
-                    let (hist_src_rect, hist_shift) = match (hist_meta, v3.source_eyes) {
+                    let (hist_src_rect, hist_shift, hist_rot) = match (hist_meta, v3.source_eyes) {
                         (Some(meta), Some((cur_pos, cur_quat))) => {
                             let step_world = between(cur_pos[eye], meta.eye_pos[eye]);
                             let hist_to_cur = cur_quat[eye].conjugate().rotate(step_world);
@@ -1211,14 +1277,21 @@ impl SswWarpProgram {
                                 hist_to_cur[2] - head.moved[eye][2],
                                 v3.depth_gate_tolerance.max(0.01),
                             ];
+                            let hrot = quat_to_rodrigues(
+                                meta.eye_quat[eye].conjugate() * cur_quat[eye],
+                            );
                             let hrect = if eye == 0 {
                                 [0.0, 0.0, 0.5, 1.0]
                             } else {
                                 [0.5, 0.0, 0.5, 1.0]
                             };
-                            (hrect, shift)
+                            (hrect, shift, hrot)
                         }
-                        _ => ([0.0; 4], [0.0, 0.0, 0.0, v3.depth_gate_tolerance.max(0.01)]),
+                        _ => (
+                            [0.0; 4],
+                            [0.0, 0.0, 0.0, v3.depth_gate_tolerance.max(0.01)],
+                            [0.0; 4],
+                        ),
                     };
                     let r = v3.stick_rotation[eye];
                     let r_len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
@@ -1229,6 +1302,7 @@ impl SswWarpProgram {
                         other_shift,
                         hist_src_rect,
                         hist_shift,
+                        hist_rot,
                         stick_rot: [
                             r[0],
                             r[1],
@@ -1357,7 +1431,12 @@ impl SswWarpProgram {
                         .clear_values(&clear),
                     vk::SubpassContents::INLINE,
                 );
-                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                let active_pipeline = if (v3_flags & FLAG_INPAINT) != 0 {
+                    self.inpaint_pipeline
+                } else {
+                    self.pipeline
+                };
+                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, active_pipeline);
                 device.cmd_bind_descriptor_sets(
                     command,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1486,7 +1565,7 @@ impl SswWarpProgram {
                             })
                             .collect();
                         dst.meta = Some(HistoryMeta {
-                            source_id: source.source_id,
+                            frame_revision: source.frame_revision,
                             shape,
                             depth_bytes,
                             eye_pos,
@@ -1900,6 +1979,7 @@ impl Drop for SswWarpProgram {
             }
             device.destroy_sampler(self.sampler, None);
             device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline(self.inpaint_pipeline, None);
             device.destroy_pipeline(self.present_pipeline, None);
             for shader in self.shaders {
                 device.destroy_shader_module(shader, None);
@@ -2267,6 +2347,7 @@ mod gpu_tests {
                     );
                     let source_desc = WarpSource {
                         source_id: 1,
+                        frame_revision: 1,
                         image: source,
                         image_view: source_view,
                         extent: vk::Extent2D {
@@ -3402,7 +3483,8 @@ mod gpu_tests {
                     )],
                 );
                 let src = WarpSource {
-                    source_id,
+                    source_id: 1,
+                    frame_revision: source_id,
                     image: source,
                     image_view: source_view,
                     extent: vk::Extent2D {
@@ -3543,6 +3625,87 @@ mod gpu_tests {
         assert!(
             psnr_hist > psnr_cold + 0.5,
             "GPU ¼-res ping-pong temporal history should improve vertical disocclusion: cold={psnr_cold:.2} dB vs hist={psnr_hist:.2} dB"
+        );
+    }
+
+    #[test]
+    fn gpu_watertight_reflex2_never_tears_on_closeup_depth_or_stick_turn() {
+        let Some(host) = Host::new() else {
+            eprintln!("skipping GPU watertight Reflex-2 test: no Vulkan graphics device");
+            return;
+        };
+        // Smooth close-up object (0.33 m -> 0.5 m) with a steep depth gradient
+        // plus noisy single-block `attached` flags and smooth-turn stick rotation.
+        // With `depth_cut_threshold: 0.0` (live Quest Reflex-2 default), the mesh
+        // must remain 100% watertight with zero background hole leakage.
+        let (w, h) = (320usize, 240usize);
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        let k = EyeIntrinsics::symmetric(1.0, w, h);
+        let tan = [k.tan_left, k.tan_right, k.tan_up, k.tan_down];
+        let raw_tex = textured(w, h, [0.0, 0.0], 19);
+        // Remap to [40..167] so any zero/black tear or out-of-range pixel is unmistakable.
+        let tex = Plane::from_fn(w, h, |x, y| 40 + raw_tex.view().at(x, y) / 2).unwrap();
+        let (gw, gh) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+        let mut inv = vec![0.35_f32; shape.blocks()];
+        for eye in 0..2 {
+            for by in 0..gh {
+                for bx in 0..gw {
+                    let idx = shape.index(eye, bx, by);
+                    if (4..12).contains(&bx) && (3..12).contains(&by) {
+                        // Sloping close-up surface (2.0..3.4 1/m, >0.28 per block).
+                        inv[idx] = 2.0 + (bx - 4) as f32 * 0.2;
+                    }
+                }
+            }
+        }
+        let depth = DepthField::from_parts(shape, inv).unwrap();
+        let field = MotionField::zeroed(shape);
+        let wire_base = WireDepth::new(&depth, shape);
+        let mut wire_bytes = snail_ssw::encode_with_depth(
+            &field,
+            &wire_base,
+            snail_ssw::Encoding::Raw,
+        );
+        // Flip scattered head-attached bits in the wire tail to ensure single
+        // noisy attached blocks never detach into floating squares.
+        let tail = wire_bytes.len();
+        wire_bytes[tail - 3] = 0x55;
+        let (_, wire) =
+            snail_ssw::decode_with_depth(shape, snail_ssw::Encoding::Raw, &wire_bytes).unwrap();
+        assert!(wire.blocks().any(|(_, attached)| attached));
+        let moved = [0.04, -0.01, 0.0];
+        let stick_rot = [0.0, 0.06, 0.0];
+        *host.head.borrow_mut() = Some((wire, tan, moved));
+        host.v3.set(Some(V3Shift {
+            ipd_m: 0.064,
+            depth_cut_threshold: 0.0,
+            depth_gate_tolerance: snail_ssw::DEFAULT_DEPTH_GATE_TOLERANCE,
+            stick_rotation: [stick_rot; 2],
+            source_eyes: None,
+            direct_hands: false,
+        }));
+        let (gpu_out, gpu_us) = host.warp([&tex, &tex], &field, 0.0);
+        // Verify warp actually displaced pixels (parallax + stick rotation) and
+        // stayed strictly within source intensity bounds with zero tear holes.
+        let diff_from_src = mean_abs_diff(gpu_out[0].view(), tex.view());
+        assert!(
+            diff_from_src > 5.0,
+            "watertight Reflex-2 warp must move image: diff={diff_from_src:.2}"
+        );
+        let out_of_range = (24..h - 24)
+            .flat_map(|y| (24..w - 24).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let v = gpu_out[0].view().at(x, y);
+                !(30..=180).contains(&v)
+            })
+            .count();
+        eprintln!(
+            "{}: watertight Reflex-2 GPU: diff={diff_from_src:.2}, out_of_range={out_of_range}, gpu={gpu_us:?} µs",
+            host.name
+        );
+        assert_eq!(
+            out_of_range, 0,
+            "unexpected tear/hole pixels in watertight warp: {out_of_range}"
         );
     }
 }
