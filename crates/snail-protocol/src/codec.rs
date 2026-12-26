@@ -39,9 +39,9 @@ use crate::wire::{
     MessageType, FLAG_REQUIRES_NEWER_MINOR, FOVEATION_MINOR, FRAME_METADATA_LEN, HEADER_LEN,
     INTERLEAVED_FEC_MINOR, KNOWN_HEADER_FLAGS, MAX_CLIENT_NAME_BYTES, MAX_ENCODED_FRAME_BYTES,
     MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_SHARDS_PER_FRAME,
-    MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAGIC,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, TEN_BIT_MINOR, USER_PRESENCE_MINOR,
-    VIDEO_SHARD_FIXED_PAYLOAD_LEN,
+    MAX_VIDEO_SHARD_BYTES, MIN_PROTOCOL_MINOR, PERF_TELEMETRY_MINOR, PRESENT_TELEMETRY_MINOR,
+    PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, TEN_BIT_MINOR,
+    USER_PRESENCE_MINOR, VIDEO_SHARD_FIXED_PAYLOAD_LEN,
 };
 
 const CAPABILITIES_LEN: usize = 36;
@@ -63,6 +63,7 @@ const TELEMETRY_QUANTILES_LEN: usize = 8 + 2 + 8 + 8 + 8 + 8;
 const CLIENT_TELEMETRY_PAYLOAD_LEN: usize =
     4 + 4 + TIMESTAMP_LEN + 8 + 8 + 8 + 6 * TELEMETRY_QUANTILES_LEN;
 const CLIENT_TELEMETRY_BATTERY_SUFFIX_LEN: usize = 2;
+const CLIENT_TELEMETRY_PRESENT_SUFFIX_LEN: usize = 2 * TELEMETRY_QUANTILES_LEN;
 const UNKNOWN_BATTERY_PERCENT: u8 = 255;
 const ORIENTATION_TOLERANCE: f32 = 0.01;
 const TRACKING_GENERATION_MINOR: u16 = 4;
@@ -503,7 +504,9 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::ClientTelemetry(message) => {
             validate_client_telemetry(*message, envelope.version)?;
             let suffix = usize::from(envelope.version.minor >= PERF_TELEMETRY_MINOR)
-                * CLIENT_TELEMETRY_BATTERY_SUFFIX_LEN;
+                * CLIENT_TELEMETRY_BATTERY_SUFFIX_LEN
+                + usize::from(envelope.version.minor >= PRESENT_TELEMETRY_MINOR)
+                    * CLIENT_TELEMETRY_PRESENT_SUFFIX_LEN;
             (
                 MessageType::ClientTelemetry,
                 CLIENT_TELEMETRY_PAYLOAD_LEN + suffix,
@@ -990,8 +993,17 @@ fn validate_client_telemetry(
         message.pose_age_at_present,
         message.source_mapped_to_present,
         message.lan_source_to_receive,
+        message.decoded_to_selected,
+        message.selected_to_display,
     ] {
         validate_telemetry_quantiles(q)?;
+    }
+    if version.minor < PRESENT_TELEMETRY_MINOR
+        && [message.decoded_to_selected, message.selected_to_display]
+            .iter()
+            .any(|q| *q != TelemetryQuantiles::default())
+    {
+        return Err(EncodeError::InvalidField("client_telemetry.present"));
     }
     if version.minor < PERF_TELEMETRY_MINOR {
         if message.battery_percent.is_some() || message.battery_charging {
@@ -1152,6 +1164,10 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
                 } else {
                     0
                 });
+            }
+            if version.minor >= PRESENT_TELEMETRY_MINOR {
+                write_telemetry_quantiles(writer, value.decoded_to_selected);
+                write_telemetry_quantiles(writer, value.selected_to_display);
             }
         }
         Message::VideoShard(value) => write_video_shard(writer, value),
@@ -1607,6 +1623,15 @@ fn read_message<'a>(
                 } else {
                     (None, false)
                 };
+            let (decoded_to_selected, selected_to_display) =
+                if envelope_version.minor >= PRESENT_TELEMETRY_MINOR {
+                    (
+                        read_telemetry_quantiles(reader)?,
+                        read_telemetry_quantiles(reader)?,
+                    )
+                } else {
+                    Default::default()
+                };
             Ok(Message::ClientTelemetry(ClientTelemetry {
                 sequence,
                 stream_id,
@@ -1622,6 +1647,8 @@ fn read_message<'a>(
                 lan_source_to_receive,
                 battery_percent,
                 battery_charging,
+                decoded_to_selected,
+                selected_to_display,
             }))
         }
         MessageType::VideoShard => Ok(Message::VideoShard(read_video_shard(

@@ -95,6 +95,9 @@ pub fn same_domain_latency_ns(later: TimestampNs, earlier: TimestampNs) -> Optio
     later_ns.checked_sub(earlier_ns)
 }
 
+/// Decoded frames that can still be waiting for a refresh.
+const DECODED_KEPT: usize = 8;
+
 /// M10 PCVR end-to-end latency hooks (bounded, non-blocking).
 ///
 /// Clock domains stay strictly separated:
@@ -117,6 +120,13 @@ pub struct E2eLatencyHooks {
     pose_age_at_present: LatencyWindow,
     source_mapped_to_present: LatencyWindow,
     lan_source_to_receive: LatencyWindow,
+    decoded_to_selected: LatencyWindow,
+    selected_to_display: LatencyWindow,
+    /// Source time (its name here) and end of decoding of the last frames.
+    decoded: [Option<(TimestampNs, TimestampNs)>; DECODED_KEPT],
+    next_decoded: usize,
+    remote_decoded_to_selected: Option<LatencySummary>,
+    remote_selected_to_display: Option<LatencySummary>,
     remote_quest_reassembly: Option<LatencySummary>,
     remote_quest_decode: Option<LatencySummary>,
     remote_quest_ahb_convert: Option<LatencySummary>,
@@ -160,6 +170,10 @@ pub struct E2eLatencySnapshot {
     pub pose_age_at_present: Option<LatencySummary>,
     pub source_mapped_to_present: Option<LatencySummary>,
     pub lan_source_to_receive: Option<LatencySummary>,
+    /// From the end of decoding to the refresh that chose the frame.
+    pub decoded_to_selected: Option<LatencySummary>,
+    /// From that choice to the predicted display time.
+    pub selected_to_display: Option<LatencySummary>,
     pub rtt_ns: Option<u64>,
     pub clock_uncertainty_ns: Option<u64>,
     pub presentation_late_drops: Option<u64>,
@@ -273,6 +287,8 @@ impl E2eLatencySnapshot {
             fmt_opt("ahb", self.quest_ahb_convert),
             fmt_opt("pose_age", self.pose_age_at_present),
             fmt_opt("e2e", self.source_mapped_to_present),
+            fmt_opt("wait", self.decoded_to_selected),
+            fmt_opt("disp", self.selected_to_display),
             rtt,
         ]
         .join(" ")
@@ -350,6 +366,45 @@ impl E2eLatencyHooks {
         self.remote_presentation_late_drops = presentation_late_drops;
     }
 
+    /// Remembers when the frame made at `source_time` came out of the decoder.
+    pub fn observe_decoded(&mut self, source_time: TimestampNs, decoded_at: TimestampNs) {
+        self.decoded[self.next_decoded] = Some((source_time, decoded_at));
+        self.next_decoded = (self.next_decoded + 1) % DECODED_KEPT;
+    }
+
+    /// A refresh chose the frame made at `source_time`: records how long it
+    /// waited since it was decoded, and how far its display time is.
+    pub fn observe_selected(
+        &mut self,
+        source_time: TimestampNs,
+        now: TimestampNs,
+        predicted_display: Option<TimestampNs>,
+    ) {
+        let decoded = self
+            .decoded
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|(source, _)| source == source_time))
+            .and_then(Option::take);
+        if let Some(wait) = decoded.and_then(|(_, at)| same_domain_latency_ns(now, at)) {
+            self.decoded_to_selected.observe(wait);
+        }
+        if let Some(ahead) =
+            predicted_display.and_then(|display| same_domain_latency_ns(display, now))
+        {
+            self.selected_to_display.observe(ahead);
+        }
+    }
+
+    /// Records the headset's presentation summaries (`v0.31`).
+    pub fn update_remote_present(
+        &mut self,
+        decoded_to_selected: Option<LatencySummary>,
+        selected_to_display: Option<LatencySummary>,
+    ) {
+        self.remote_decoded_to_selected = decoded_to_selected;
+        self.remote_selected_to_display = selected_to_display;
+    }
+
     /// Records the latest headset battery percentage (`0..=100`) and charging state.
     pub fn update_remote_headset_battery(&mut self, percent: Option<u8>, charging: Option<bool>) {
         self.remote_battery_percent = percent.filter(|&p| p <= 100);
@@ -358,6 +413,7 @@ impl E2eLatencyHooks {
 
     /// Clears headset-reported telemetry when a session ends.
     pub fn clear_remote_quest_telemetry(&mut self) {
+        self.update_remote_present(None, None);
         self.remote_quest_reassembly = None;
         self.remote_quest_decode = None;
         self.remote_quest_ahb_convert = None;
@@ -481,6 +537,14 @@ impl E2eLatencyHooks {
                 .lan_source_to_receive
                 .summary()
                 .or(self.remote_lan_source_to_receive),
+            decoded_to_selected: self
+                .decoded_to_selected
+                .summary()
+                .or(self.remote_decoded_to_selected),
+            selected_to_display: self
+                .selected_to_display
+                .summary()
+                .or(self.remote_selected_to_display),
             rtt_ns: self.remote_rtt_ns,
             clock_uncertainty_ns: self.remote_clock_uncertainty_ns,
             presentation_late_drops: self.remote_presentation_late_drops,
@@ -655,6 +719,40 @@ mod tests {
         assert_eq!(lan.p50_ns, 5_000_000);
         let encode = snap.capture_encode.expect("encode");
         assert_eq!(encode.p50_ns, 8_000_000);
+    }
+
+    #[test]
+    fn the_parts_of_a_frame_add_up_to_the_display() {
+        let hs = |ms: u64| TimestampNs::new(ClockDomain::Headset, ms * 1_000_000);
+        let pc = |ms: u64| TimestampNs::new(ClockDomain::Pc, ms * 1_000_000);
+        let mut hooks = E2eLatencyHooks::default();
+        // Captured at 100 (headset clock), received at 113, decoded at 118,
+        // chosen at 125 for the display at 146.
+        hooks.observe_headset_lan_source_to_receive(hs(113), hs(100));
+        hooks.observe_quest_decode(5_000_000);
+        hooks.observe_decoded(pc(1), hs(118));
+        hooks.observe_source_mapped_to_present(hs(125), hs(100));
+        hooks.observe_selected(pc(1), hs(125), Some(hs(146)));
+        let snap = hooks.snapshot();
+        let ms = |s: Option<LatencySummary>| s.unwrap().p50_ns / 1_000_000;
+        assert_eq!(ms(snap.decoded_to_selected), 7);
+        assert_eq!(ms(snap.selected_to_display), 21);
+        assert_eq!(
+            ms(snap.lan_source_to_receive)
+                + ms(snap.quest_decode)
+                + ms(snap.decoded_to_selected)
+                + ms(snap.selected_to_display),
+            ms(snap.source_mapped_to_present) + ms(snap.selected_to_display),
+        );
+        assert!(snap
+            .format_stage_summary()
+            .contains("wait=7.00/7.00/7.00ms disp=21.00"));
+        // The same frame shown again, or one nobody saw decoded, adds no wait.
+        hooks.observe_selected(pc(1), hs(139), None);
+        hooks.observe_selected(pc(2), hs(139), None);
+        let again = hooks.snapshot();
+        assert_eq!(again.decoded_to_selected, snap.decoded_to_selected);
+        assert_eq!(again.selected_to_display, snap.selected_to_display);
     }
 
     #[test]

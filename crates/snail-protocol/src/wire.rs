@@ -130,6 +130,10 @@ pub const GAME_LAUNCHER_MINOR: u16 = 30;
 /// First minor with authenticated transport encryption (`TRANSPORT_AEAD_V1`, ADR-0015).
 pub const TRANSPORT_AEAD_MINOR: u16 = 31;
 
+/// First minor where `ClientTelemetry` ends with the wait of a decoded frame
+/// and the time from its choice to the display.
+pub const PRESENT_TELEMETRY_MINOR: u16 = 31;
+
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
 

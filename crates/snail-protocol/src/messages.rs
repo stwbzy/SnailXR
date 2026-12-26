@@ -442,6 +442,10 @@ pub struct ClientTelemetry {
     pub battery_percent: Option<u8>,
     /// Whether the headset battery is currently charging (`false` when unknown or `< v0.24`).
     pub battery_charging: bool,
+    /// From the end of decoding to the refresh that chose the frame (empty `< v0.31`).
+    pub decoded_to_selected: TelemetryQuantiles,
+    /// From that choice to the predicted display time (empty `< v0.31`).
+    pub selected_to_display: TelemetryQuantiles,
 }
 
 /// Request for the peer's current settings (`v0.7`, `SETTINGS_V1`).

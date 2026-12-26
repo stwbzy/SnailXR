@@ -2571,6 +2571,10 @@ impl M7SyntheticServer {
                                                 .then_some(tel.clock_uncertainty_ns),
                                             Some(tel.presentation_late_drops),
                                         );
+                                        lat.update_remote_present(
+                                            quantiles_to_summary(tel.decoded_to_selected),
+                                            quantiles_to_summary(tel.selected_to_display),
+                                        );
                                         lat.update_remote_headset_battery(
                                             tel.battery_percent,
                                             tel.battery_percent.map(|_| tel.battery_charging),

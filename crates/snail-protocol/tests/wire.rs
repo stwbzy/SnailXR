@@ -22,6 +22,17 @@ const SESSION: SessionId = SessionId::new(0x0011_2233_4455_6677_8899_aabb_ccdd_e
 const VERSION: ProtocolVersion = ProtocolVersion::new(PROTOCOL_MAJOR, PROTOCOL_MINOR);
 const VIDEO_BYTES: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
+fn quantiles(p50_ns: i64) -> TelemetryQuantiles {
+    TelemetryQuantiles {
+        total_observations: 20,
+        retained_observations: 20,
+        minimum_ns: p50_ns / 2,
+        p50_ns,
+        p95_ns: p50_ns * 2,
+        maximum_ns: p50_ns * 3,
+    }
+}
+
 fn codec() -> CodecId {
     CodecId::new(1).expect("codec ID one is defined")
 }
@@ -237,6 +248,8 @@ fn messages() -> [Message<'static>; 17] {
             lan_source_to_receive: TelemetryQuantiles::default(),
             battery_percent: Some(82),
             battery_charging: true,
+            decoded_to_selected: quantiles(6_900_000),
+            selected_to_display: quantiles(21_000_000),
         }),
         Message::VideoShard(VideoShardPacket {
             sequence: Sequence::new(15),

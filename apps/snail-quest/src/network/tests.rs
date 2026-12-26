@@ -1593,9 +1593,12 @@ fn m10_clock_mapper_and_latency_hooks_record_pose_age_and_mapped_e2e() {
         TimestampNs::new(ClockDomain::Headset, 30_000_000),
         TimestampNs::new(ClockDomain::Headset, 10_000_000),
         TimestampNs::new(ClockDomain::Pc, 1_000),
+        Some(TimestampNs::new(ClockDomain::Headset, 51_000_000)),
     );
 
     let report = handoff.report();
+    let ahead = report.e2e_latency.selected_to_display.expect("display");
+    assert_eq!(ahead.p50_ns, 21_000_000);
     let pose = report
         .e2e_latency
         .pose_age_at_present

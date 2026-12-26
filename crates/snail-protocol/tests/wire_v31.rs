@@ -1,12 +1,14 @@
-//! Fixed byte vector and version gating of v0.31 `SSW_PANELS_V1`: the panels
-//! section of `MotionFieldChunk` (RFC-0007 §2.5).
+//! Fixed byte vectors and version gating of v0.31:
+//! - `SSW_PANELS_V1`: the panels section of `MotionFieldChunk` (RFC-0007 §2.5).
+//! - `PRESENT_TELEMETRY_MINOR`: the presentation suffix of `ClientTelemetry`.
 
-use snail_core::{FrameId, SessionId};
+use snail_core::{ClockDomain, FrameId, SessionId, TimestampNs};
 use snail_protocol::{
     capability_negotiated, decode_message, encode_message, motion_field_hands_len,
-    motion_field_panels_len, CapabilityFlags, DecodeError, EncodeError, Envelope, Message,
-    MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, ProtocolVersion, HEADER_LEN,
-    MOTION_FIELD_CHUNK_HEADER_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR, SSW_PANELS_MINOR,
+    motion_field_panels_len, CapabilityFlags, ClientTelemetry, DecodeError, EncodeError, Envelope,
+    Message, MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, ProtocolVersion, Sequence,
+    StreamId, TelemetryQuantiles, HEADER_LEN, MOTION_FIELD_CHUNK_HEADER_LEN,
+    PRESENT_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, SSW_PANELS_MINOR,
 };
 
 /// One block per eye: two vectors, a confidence byte, two depths, a byte of head
@@ -112,4 +114,73 @@ fn older_sessions_refuse_panels() {
         capability_negotiated(version, panels, panels)
     };
     assert!(negotiated(31) && !negotiated(30));
+}
+
+const WAIT: TelemetryQuantiles = TelemetryQuantiles {
+    total_observations: 3,
+    retained_observations: 3,
+    minimum_ns: 1,
+    p50_ns: 2,
+    p95_ns: 3,
+    maximum_ns: 4,
+};
+
+fn telemetry(wait: TelemetryQuantiles) -> Message<'static> {
+    let none = TelemetryQuantiles::default();
+    Message::ClientTelemetry(ClientTelemetry {
+        sequence: Sequence::new(7),
+        stream_id: StreamId::new(2).unwrap(),
+        observed_time: TimestampNs::new(ClockDomain::Headset, 123_456),
+        rtt_ns: 0,
+        clock_uncertainty_ns: 0,
+        presentation_late_drops: 0,
+        reassembly: none,
+        decode: none,
+        ahb_convert: none,
+        pose_age_at_present: none,
+        source_mapped_to_present: none,
+        lan_source_to_receive: none,
+        battery_percent: None,
+        battery_charging: false,
+        decoded_to_selected: wait,
+        selected_to_display: none,
+    })
+}
+
+fn encode(minor: u16, message: Message<'_>) -> Result<Vec<u8>, EncodeError> {
+    let envelope = Envelope {
+        version: ProtocolVersion::new(PROTOCOL_MAJOR, minor),
+        session_id: SessionId::new(42),
+        message,
+    };
+    let mut buffer = [0_u8; 512];
+    let length = encode_message(&envelope, &mut buffer)?;
+    Ok(buffer[..length].to_vec())
+}
+
+#[test]
+fn the_suffix_is_appended_and_older_sessions_keep_their_bytes() {
+    assert_eq!(PRESENT_TELEMETRY_MINOR, 31);
+    let empty = telemetry(TelemetryQuantiles::default());
+    let old = encode(30, empty.clone()).unwrap();
+    let new = encode(31, telemetry(WAIT)).unwrap();
+    assert_eq!(new.len(), old.len() + 2 * 42);
+    assert_eq!(new[HEADER_LEN..old.len()], old[HEADER_LEN..]);
+    // total u64, retained u16, then minimum, p50, p95 and maximum as i64.
+    assert_eq!(new[old.len()], 3);
+    assert_eq!(new[old.len() + 8], 3);
+    assert_eq!(new[old.len() + 18], 2);
+    assert!(new[old.len() + 42..].iter().all(|byte| *byte == 0));
+    assert_eq!(decode_message(&new).unwrap().message, telemetry(WAIT));
+    assert_eq!(decode_message(&old).unwrap().message, empty);
+}
+
+#[test]
+fn an_older_session_refuses_to_drop_it_silently_and_a_cut_message_fails() {
+    assert_eq!(
+        encode(30, telemetry(WAIT)),
+        Err(EncodeError::InvalidField("client_telemetry.present"))
+    );
+    let bytes = encode(31, telemetry(WAIT)).unwrap();
+    assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
 }

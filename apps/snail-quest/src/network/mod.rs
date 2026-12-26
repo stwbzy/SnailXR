@@ -722,6 +722,7 @@ impl VideoHandoff {
         present_now: TimestampNs,
         render_pose_time: TimestampNs,
         source_time: TimestampNs,
+        predicted_display: Option<TimestampNs>,
     ) {
         let mapped_source = if source_time.domain() == ClockDomain::Pc {
             self.shared.clock_mapping.try_lock().ok().and_then(|slot| {
@@ -748,6 +749,7 @@ impl VideoHandoff {
             if let Some(mapped) = mapped_source {
                 let _ = latency.observe_source_mapped_to_present(present_now, mapped);
             }
+            latency.observe_selected(source_time, present_now, predicted_display);
         }
     }
 
@@ -758,9 +760,15 @@ impl VideoHandoff {
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn observe_quest_decode_ns(&self, decode_ns: i64) {
+    pub(crate) fn observe_quest_decode_ns(
+        &self,
+        decode_ns: i64,
+        source_time: TimestampNs,
+        decoded_at: TimestampNs,
+    ) {
         if let Ok(mut latency) = self.shared.latency.try_lock() {
             latency.observe_quest_decode(decode_ns);
+            latency.observe_decoded(source_time, decoded_at);
         }
     }
 
@@ -1009,6 +1017,7 @@ impl VideoHandoff {
             now,
             queued.frame.metadata.render_pose_time,
             queued.frame.metadata.source_time,
+            None,
         );
         VideoPresentationSelection::Remote {
             frame_id: queued.frame.metadata.frame_id,
@@ -3159,6 +3168,15 @@ where
                     } else {
                         (None, false)
                     };
+                let (decoded_to_selected, selected_to_display) =
+                    if session.version.minor >= snail_protocol::PRESENT_TELEMETRY_MINOR {
+                        (
+                            quantiles_from_summary(lat_snap.decoded_to_selected),
+                            quantiles_from_summary(lat_snap.selected_to_display),
+                        )
+                    } else {
+                        Default::default()
+                    };
                 let tel = ClientTelemetry {
                     sequence: tel_seq,
                     stream_id: active.start.stream_id,
@@ -3176,6 +3194,8 @@ where
                     lan_source_to_receive: quantiles_from_summary(lat_snap.lan_source_to_receive),
                     battery_percent,
                     battery_charging,
+                    decoded_to_selected,
+                    selected_to_display,
                 };
                 if let Ok(SendOutcome::Sent { .. }) = send_realtime(
                     session,

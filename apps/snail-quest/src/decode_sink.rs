@@ -747,7 +747,11 @@ mod android {
                             report.maximum_admission_to_output_ns =
                                 report.maximum_admission_to_output_ns.max(age);
                             report.late_outputs += u64::from(late);
-                            handoff.observe_quest_decode_ns(i64::try_from(age).unwrap_or(i64::MAX));
+                            handoff.observe_quest_decode_ns(
+                                i64::try_from(age).unwrap_or(i64::MAX),
+                                original.metadata.source_time,
+                                now,
+                            );
                             if !original.present {
                                 report.late_keyframes_not_presented =
                                     report.late_keyframes_not_presented.saturating_add(1);

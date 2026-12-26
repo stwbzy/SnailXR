@@ -448,6 +448,7 @@ pub fn android_main(app: AndroidApp) {
                                                     now,
                                                     meta.render_pose_time,
                                                     meta.source_time,
+                                                    times.predicted_display,
                                                 );
                                             }
                                             shown = Some(ssw::ShownFrame::from_metadata(&meta));

@@ -36,6 +36,8 @@ fn client_telemetry(battery_percent: Option<u8>, battery_charging: bool) -> Mess
         lan_source_to_receive: TelemetryQuantiles::default(),
         battery_percent,
         battery_charging,
+        decoded_to_selected: TelemetryQuantiles::default(),
+        selected_to_display: TelemetryQuantiles::default(),
     })
 }
 

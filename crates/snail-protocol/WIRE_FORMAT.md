@@ -913,6 +913,20 @@ request: sequence `u32`, state `u8` (0 idle, 1 opening, 2 open in VR, 3 failed),
 app id `u32` (0 only when idle), reason `u8` (0 unless failed: 1 Steam did not
 run, 2 not started, 3 not in VR, 4 another game is open, 5 not listed).
 
+## v0.31 Presentation telemetry
+
+`ClientTelemetry` (tag 16) grows by two `TelemetryQuantiles` (42 bytes each),
+after the battery suffix of v0.24. No capability: the negotiated minor decides.
+
+| Field | Meaning |
+| --- | --- |
+| decoded to selected | from the end of decoding to the refresh that chose the frame |
+| selected to display | from that choice to the `predictedDisplayTime` of the refresh |
+
+`source-mapped-to-present` still ends when the frame is chosen; adding the
+second field gives the latency up to the display. Both are empty when unknown,
+and encoding a non-empty one in a session below v0.31 is an error.
+
 ## LAN discovery (UX-6)
 
 Discovery datagrams are not session messages: they have their own magic and
