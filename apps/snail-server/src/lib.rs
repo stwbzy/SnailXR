@@ -52,7 +52,7 @@ pub mod tracking;
 pub mod vrchat_log;
 mod workspaces;
 
-pub use abr::{AbrConfig, AbrController, AbrDecision};
+pub use abr::{AbrConfig, AbrController, AbrDecision, Arrival};
 pub use body::{BodyControl, BodyService, BodyStatus, GESTURE_HOLD_S};
 pub use calibration_ipc::{
     CalibrationIpcService, CalibrationServiceReport, CalibrationTrackingReport,

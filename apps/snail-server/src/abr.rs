@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use snail_protocol::VideoFeedback;
+use snail_telemetry::{LatencySummary, MAX_LATENCY_SAMPLES};
 
 /// Bounded ABR thresholds and step sizes for PCVR LAN streaming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +47,32 @@ impl AbrConfig {
 /// Loss alone that lowers the bitrate once fast NACK repairs small gaps.
 const FAST_NACK_STEP_DOWN_LOSS_PPM: u32 = 30_000;
 
+/// Share of a frame's interval that its packets may take to arrive (p95)
+/// before the network counts as full. On a clean Wi-Fi link 5,516 samples of
+/// one evening stayed at 0.25 (median) and under 0.72 in 99.9 % of them.
+const FULL_OCCUPANCY: f32 = 0.8;
+/// Where a cut aims, leaving room for the other traffic.
+const GOAL_OCCUPANCY: f32 = 0.6;
+/// Most that one cut may keep out, whatever the measure says.
+const MIN_KEEP: f32 = 0.5;
+
+/// How long the packets of a frame take to arrive, against the time between
+/// frames. When a network fills up, this grows well before it loses packets.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival {
+    /// First to last packet of the recent frames, from the headset.
+    pub reassembly: LatencySummary,
+    pub frame_interval_ns: u64,
+    /// What is really being sent; often less than the bitrate asked for.
+    pub sent_bps: u32,
+}
+
+impl Arrival {
+    fn occupancy(&self) -> f32 {
+        self.reassembly.p95_ns.max(0) as f32 / self.frame_interval_ns.max(1) as f32
+    }
+}
+
 /// Outcome of observing one [`VideoFeedback`] window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbrDecision {
@@ -61,6 +88,12 @@ pub enum AbrDecision {
         to_bps: u32,
         window_loss_ppm: u32,
     },
+    /// Frames take most of their interval to arrive ([`Arrival`]).
+    Full {
+        from_bps: u32,
+        to_bps: u32,
+        occupancy_pct: u32,
+    },
 }
 
 /// Stateful AIMD-style bitrate controller reacting to cumulative [`VideoFeedback`] deltas.
@@ -74,6 +107,10 @@ pub struct AbrController {
     clean_streak: u8,
     last_adjustment: Option<Instant>,
     fast_nack: bool,
+    /// Occupancy last measured, while it holds only frames of this bitrate.
+    occupancy: Option<f32>,
+    /// Headset frame count from which its window has forgotten the last cut.
+    fresh_at: u64,
 }
 
 impl AbrController {
@@ -88,6 +125,8 @@ impl AbrController {
             clean_streak: 0,
             last_adjustment: None,
             fast_nack: false,
+            occupancy: None,
+            fresh_at: 0,
         }
     }
 
@@ -142,7 +181,6 @@ impl AbrController {
         self.clean_streak = 0;
     }
 
-    /// Evaluates one [`VideoFeedback`] snapshot using deltas from the previous snapshot.
     /// With `FAST_NACK_V1`, shards sent again are no longer missing from the
     /// feedback and isolated loss costs little, so only a dropped frame or
     /// heavy loss lowers the bitrate.
@@ -150,6 +188,45 @@ impl AbrController {
         self.fast_nack = fast_nack;
     }
 
+    /// Lowers the bitrate when frames take most of their interval to arrive,
+    /// before packets are lost. The headset's numbers cover its last frames,
+    /// so after a cut they are ignored until those frames are gone; loss still
+    /// counts meanwhile.
+    pub fn observe_arrival(&mut self, arrival: Arrival, now: Instant) -> AbrDecision {
+        let total = arrival.reassembly.total_observations;
+        let retained = u64::from(arrival.reassembly.retained_observations);
+        if total < retained.max(1) || self.fresh_at > total + MAX_LATENCY_SAMPLES as u64 {
+            // The headset started counting again.
+            self.fresh_at = 0;
+        }
+        self.occupancy = None;
+        if !self.enabled || total < self.fresh_at || arrival.sent_bps == 0 {
+            return AbrDecision::Hold;
+        }
+        let occupancy = arrival.occupancy();
+        self.occupancy = Some(occupancy);
+        let from_bps = self.current_bitrate_bps;
+        if occupancy < FULL_OCCUPANCY || from_bps <= self.config.min_bitrate_bps {
+            return AbrDecision::Hold;
+        }
+        self.clean_streak = 0;
+        let keep = (GOAL_OCCUPANCY / occupancy).max(MIN_KEEP);
+        let to_bps = ((from_bps.min(arrival.sent_bps) as f32 * keep) as u32)
+            .max(self.config.min_bitrate_bps);
+        if to_bps >= from_bps {
+            return AbrDecision::Hold;
+        }
+        self.current_bitrate_bps = to_bps;
+        self.last_adjustment = Some(now);
+        self.fresh_at = total + MAX_LATENCY_SAMPLES as u64;
+        AbrDecision::Full {
+            from_bps,
+            to_bps,
+            occupancy_pct: (occupancy * 100.0) as u32,
+        }
+    }
+
+    /// Evaluates one [`VideoFeedback`] snapshot using deltas from the previous snapshot.
     pub fn observe(&mut self, feedback: VideoFeedback, now: Instant) -> AbrDecision {
         let Some(prev) = self.last_feedback else {
             self.last_feedback = Some(feedback);
@@ -230,6 +307,7 @@ impl AbrController {
             if self.clean_streak >= self.config.clean_windows_for_recovery
                 && !in_cooldown
                 && self.current_bitrate_bps < self.config.max_bitrate_bps
+                && self.occupancy.is_none_or(|share| share < GOAL_OCCUPANCY)
             {
                 self.clean_streak = 0;
                 let from_bps = self.current_bitrate_bps;
@@ -378,6 +456,54 @@ mod tests {
             AbrDecision::Hold
         );
         assert_eq!(abr.current_bitrate_bps(), 40_000_000);
+    }
+
+    fn arrival(total: u64, p95_ms: f32) -> Arrival {
+        let p95_ns = (p95_ms * 1e6) as i64;
+        Arrival {
+            reassembly: LatencySummary {
+                total_observations: total,
+                retained_observations: total.min(MAX_LATENCY_SAMPLES as u64) as u16,
+                minimum_ns: 0,
+                p50_ns: p95_ns / 2,
+                p95_ns,
+                maximum_ns: p95_ns * 2,
+            },
+            frame_interval_ns: 13_888_889,
+            sent_bps: 50_000_000,
+        }
+    }
+
+    #[test]
+    fn a_full_network_lowers_the_bitrate_before_any_loss() {
+        let mut abr = AbrController::for_initial_bitrate(80_000_000, true);
+        let now = Instant::now();
+        // The worst of an evening on a clean link: 0.72 of the interval.
+        assert_eq!(
+            abr.observe_arrival(arrival(1_000, 10.0), now),
+            AbrDecision::Hold
+        );
+        // 15 ms of 13.9: aims at 0.6 of the interval, from what is sent.
+        assert!(matches!(
+            abr.observe_arrival(arrival(1_100, 15.0), now),
+            AbrDecision::Full { from_bps: 80_000_000, to_bps, occupancy_pct: 108 }
+                if (27_000_000..28_500_000).contains(&to_bps)
+        ));
+        // The same frames are still in the headset's window: no second cut.
+        assert_eq!(
+            abr.observe_arrival(arrival(1_500, 15.0), now),
+            AbrDecision::Hold
+        );
+        assert!(matches!(
+            abr.observe_arrival(arrival(1_612, 15.0), now),
+            AbrDecision::Full { .. }
+        ));
+        // A new session counts from zero.
+        assert_eq!(
+            abr.observe_arrival(arrival(10, 3.0), now),
+            AbrDecision::Hold
+        );
+        assert_eq!(abr.fresh_at, 0);
     }
 
     #[test]

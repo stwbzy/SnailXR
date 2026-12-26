@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::time::{Duration, Instant};
 
 use network_lab::link::{profile, Link};
 use snail_core::{ClockDomain, DurationNs, FrameId, Pose, TimestampNs};
@@ -14,7 +15,8 @@ use snail_protocol::{
     encode_frame_metadata, fec, FrameFlags, FrameMetadata, Sequence, StreamId, VideoFeedback,
     VideoShardPacket, FRAME_METADATA_LEN, MAX_VIDEO_SHARD_BYTES,
 };
-use snail_server::FecPolicy;
+use snail_server::{AbrController, Arrival, FecPolicy};
+use snail_telemetry::LatencyWindow;
 
 use crate::video::{AssemblerConfig, SyntheticAssembler};
 
@@ -35,6 +37,17 @@ struct Scenario {
     /// Parity floor of 1 % instead of 5 %, trusting the resends. Tried and
     /// rejected: runs of losses break more frames than today, to save 4 %.
     lean_parity: bool,
+    bitrate: Bitrate,
+}
+
+/// Who chooses the size of the frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Bitrate {
+    Fixed,
+    /// The server's controller, looking at losses alone.
+    Losses,
+    /// And at how long the frames take to arrive (N2).
+    Arrival,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +58,9 @@ struct Outcome {
     sent_mb: f64,
     p50_ms: f64,
     p99_ms: f64,
+    /// Missing, or whole after the time they were meant to be shown.
+    late: u64,
+    mean_mbps: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -102,10 +118,15 @@ fn run(scenario: Scenario) -> Outcome {
         0
     };
 
-    let total = FRAME_METADATA_LEN + scenario.frame_bytes;
-    let data_shards = total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
+    let bps_of = |bytes: usize| (bytes * 8 * 72) as u32;
+    let mut abr = AbrController::for_initial_bitrate(bps_of(scenario.frame_bytes), true);
+    let mut reassembly = LatencyWindow::default();
+    let epoch = Instant::now();
+    let mut bytes_sum = 0_u64;
+    let mut size_of = vec![0_usize; scenario.frames as usize + 1];
+    let shards_of = |total: usize| total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
     let start_of = |frame: u64| 5 * MS + (frame - 1) * FRAME_NS;
-    let logical = |frame: u64| {
+    let logical = |frame: u64, total: usize| {
         let mut bytes = vec![(frame % 251) as u8; total];
         let metadata = FrameMetadata {
             frame_id: FrameId::new(frame),
@@ -149,9 +170,18 @@ fn run(scenario: Scenario) -> Outcome {
     while let Some(Reverse((now, _, event))) = events.pop() {
         match event {
             Event::StartFrame { frame } => {
+                let bytes = if scenario.bitrate == Bitrate::Fixed {
+                    scenario.frame_bytes
+                } else {
+                    abr.current_bitrate_bps() as usize / 8 / 72
+                };
+                let total = FRAME_METADATA_LEN + bytes;
+                let data_shards = shards_of(total);
                 let parity =
                     fec::parity_count_for(data_shards, policy.ratio_permille() - parity_cut);
                 parity_of[frame as usize] = parity;
+                size_of[frame as usize] = total;
+                bytes_sum += total as u64;
                 let count = data_shards + parity;
                 // As the server's pacer: batches of 8 over at most 2 ms.
                 let batches = u64::from((count - 1) / 8).max(1);
@@ -224,8 +254,10 @@ fn run(scenario: Scenario) -> Outcome {
                 if again && unresolved.remove(&(frame, shard)) {
                     lost -= 1;
                 }
+                let total = size_of[frame as usize];
+                let data_shards = shards_of(total);
                 if current.0 != frame {
-                    current = (frame, logical(frame));
+                    current = (frame, logical(frame, total));
                 }
                 let bytes = &current.1;
                 let parity = parity_of[frame as usize];
@@ -262,6 +294,9 @@ fn run(scenario: Scenario) -> Outcome {
                         headset(now),
                     )
                     .expect("valid shard");
+                if let Some(ns) = update.reassembly_ns {
+                    reassembly.observe(ns as i64);
+                }
                 if let Some(done) = update.completed {
                     let id = done.metadata.frame_id.get();
                     assert_eq!(done.bytes.last(), Some(&((id % 251) as u8)));
@@ -276,7 +311,7 @@ fn run(scenario: Scenario) -> Outcome {
             }
             Event::Feedback => {
                 feedbacks += 1;
-                policy.observe(VideoFeedback {
+                let feedback = VideoFeedback {
                     sequence: Sequence::new(feedbacks),
                     stream_id: stream,
                     observed_time: headset(now),
@@ -286,9 +321,24 @@ fn run(scenario: Scenario) -> Outcome {
                     duplicate_packets: 0,
                     reordered_packets: 0,
                     completed_frames: 0,
-                    dropped_frames: 0,
+                    dropped_frames: assembler.report().reference_loss_events,
                     maximum_sequence_gap: 0,
-                });
+                };
+                policy.observe(feedback);
+                let clock = epoch + Duration::from_nanos(now);
+                if scenario.bitrate == Bitrate::Arrival {
+                    if let Some(summary) = reassembly.summary() {
+                        abr.observe_arrival(
+                            Arrival {
+                                reassembly: summary,
+                                frame_interval_ns: FRAME_NS,
+                                sent_bps: abr.current_bitrate_bps(),
+                            },
+                            clock,
+                        );
+                    }
+                }
+                abr.observe(feedback, clock);
                 if now < end {
                     push(&mut events, &mut order, now + FEEDBACK_NS, Event::Feedback);
                 }
@@ -297,6 +347,9 @@ fn run(scenario: Scenario) -> Outcome {
         if scenario.nack && matches!(event, Event::Tick | Event::Arrive { .. }) {
             assembler.set_nack_rtt(rtt_ns);
             while let Some(update) = assembler.take_released(headset(now), true) {
+                if let Some(ns) = update.reassembly_ns {
+                    reassembly.observe(ns as i64);
+                }
                 if let Some(done) = update.completed {
                     latencies.push(now - start_of(done.metadata.frame_id.get()));
                 }
@@ -326,6 +379,12 @@ fn run(scenario: Scenario) -> Outcome {
         sent_mb: down.report().sent_bytes as f64 / 1e6,
         p50_ms: at(50),
         p99_ms: at(99),
+        late: scenario.frames
+            - latencies
+                .iter()
+                .filter(|&&latency| latency <= LEAD_NS)
+                .count() as u64,
+        mean_mbps: bytes_sum as f64 * 8.0 * 72.0 / scenario.frames as f64 / 1e6,
     }
 }
 
@@ -339,6 +398,7 @@ fn resending_saves_frames_that_parity_loses_and_costs_nothing_when_clean() {
             frames: 288,
             nack,
             lean_parity: false,
+            bitrate: Bitrate::Fixed,
         })
     };
     let (parity, resend) = (try_one("perdida-1", false), try_one("perdida-1", true));
@@ -348,6 +408,27 @@ fn resending_saves_frames_that_parity_loses_and_costs_nothing_when_clean() {
     assert_eq!((parity.whole, resend.whole), (288, 288));
     assert_eq!(parity.p99_ms, resend.p99_ms);
     assert_eq!(parity.sent_mb, resend.sent_mb);
+}
+
+#[test]
+fn watching_arrivals_cuts_the_late_frames_when_the_network_fills_up() {
+    let try_one = |network, bitrate| {
+        run(Scenario {
+            network,
+            seed: 7,
+            frame_bytes: 95_000,
+            frames: 1_440,
+            nack: false,
+            lean_parity: false,
+            bitrate,
+        })
+    };
+    let losses = try_one("congestion", Bitrate::Losses);
+    let arrival = try_one("congestion", Bitrate::Arrival);
+    assert!(losses.late > 100, "{losses:?}");
+    assert!(arrival.late * 3 < losses.late * 2, "{losses:?} {arrival:?}");
+    let clean = try_one("limpia", Bitrate::Arrival);
+    assert_eq!((clean.late, clean.mean_mbps.round()), (0, 55.0));
 }
 
 #[test]
@@ -371,6 +452,7 @@ fn table() {
                         frames: FRAMES / 3,
                         nack,
                         lean_parity,
+                        bitrate: Bitrate::Fixed,
                     });
                     sum.whole += one.whole;
                     sum.breaks += one.breaks;
@@ -388,6 +470,44 @@ fn table() {
                     sum.p99_ms
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "prints a table; takes half a minute"]
+fn bitrate_table() {
+    const FRAMES: u64 = 2_160;
+    println!("network     Mbps control   late/{FRAMES} breaks  mean_Mbps   p50    p99 ms");
+    for (network, frame_bytes) in [
+        ("limpia", 95_000),
+        ("perdida-1", 95_000),
+        ("rafagas", 95_000),
+        ("lejos", 95_000),
+        ("congestion", 60_000),
+        ("congestion", 95_000),
+        ("congestion", 170_000),
+    ] {
+        for bitrate in [Bitrate::Fixed, Bitrate::Losses, Bitrate::Arrival] {
+            let one = run(Scenario {
+                network,
+                seed: 7,
+                frame_bytes,
+                frames: FRAMES,
+                nack: false,
+                lean_parity: false,
+                bitrate,
+            });
+            println!(
+                "{network:<11} {:<4} {:<8} {:>6}       {:>5}  {:>7.1} {:>7.2} {:>7.2}",
+                frame_bytes * 8 * 72 / 1_000_000,
+                format!("{bitrate:?}"),
+                one.late,
+                one.breaks,
+                one.mean_mbps,
+                one.p50_ms,
+                one.p99_ms
+            );
         }
     }
 }

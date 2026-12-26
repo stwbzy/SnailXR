@@ -25,7 +25,7 @@ use snail_server::{
     format_server_id, lan_ipv4, load_or_create_server_id, luma_edge_contrast_score,
     prepare_private_dir, publish_pose_fixture, supports_zero_copy_codec,
     supports_zero_copy_codec_with_format, ten_bit_requested_from_env, AbrController, AbrDecision,
-    BeaconConfig, BeaconService, BodyControl, CalibrationIpcService, CalibrationObserver,
+    Arrival, BeaconConfig, BeaconService, BodyControl, CalibrationIpcService, CalibrationObserver,
     CalibrationTrackingSink, DesktopHostConfig, DynamicStreamController, FrameHostConfig,
     FrameIpcHostService, FrameRates, HsaaRecordAction, HsaaRecordRequest, I420Frame, I420Geometry,
     I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer, PairingGate,
@@ -1998,6 +1998,35 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 mailbox.ssw_telemetry().map(|t| t.synth_frames),
             );
             frame_rates.observe_bytes(now, rep.encoded_bytes);
+            // Below 20 fps (desktop, loading, sleep) an interval says nothing
+            // about the network.
+            let game_fps = frame_rates.game_fps();
+            if let Some(reassembly) = rep
+                .e2e_latency
+                .quest_reassembly
+                .filter(|_| game_fps >= 20.0)
+            {
+                let arrival = Arrival {
+                    reassembly,
+                    frame_interval_ns: (1e9 / game_fps) as u64,
+                    sent_bps: (frame_rates.effective_bitrate_mbps() * 1e6) as u32,
+                };
+                if let AbrDecision::Full {
+                    from_bps,
+                    to_bps,
+                    occupancy_pct,
+                } = abr.observe_arrival(arrival, now)
+                {
+                    match frame_host.set_bitrate_bps(to_bps) {
+                        Ok(applied) => println!(
+                            "ABR step-down: {:.1}Mbps -> {:.1}Mbps (network full: frames take {occupancy_pct}% of their interval)",
+                            f64::from(from_bps) / 1_000_000.0,
+                            f64::from(applied) / 1_000_000.0,
+                        ),
+                        Err(err) => eprintln!("ABR step-down failed: {err}"),
+                    }
+                }
+            }
         }
         if let Some(games) = &mut games {
             games.set_client(frame_host.active_client_pid());
@@ -2554,7 +2583,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         if let Some((fb, fast_nack)) = latest_fb {
             abr.set_fast_nack(fast_nack);
             match abr.observe(fb, Instant::now()) {
-                AbrDecision::Hold => {}
+                AbrDecision::Hold | AbrDecision::Full { .. } => {}
                 AbrDecision::StepDown {
                     from_bps,
                     to_bps,
