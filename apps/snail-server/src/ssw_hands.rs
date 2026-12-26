@@ -43,6 +43,7 @@ impl HandSearch {
         path: &ControllerPath,
         [previous, current]: [&SswFrame; 2],
         seen: &SeenDepth,
+        anchors: &[bool],
     ) -> Option<HandField> {
         let (id, before) = pictures.before.as_ref()?;
         if *id != previous.frame_id {
@@ -63,7 +64,8 @@ impl HandSearch {
                 let lag = (f64::from(lag_ms) * 1e6) as u64;
                 path.at(hand, drawn[frame].checked_sub(lag)?)
             };
-            self.tracker.find(&frames, &seen.depth, &controller)
+            self.tracker
+                .find_with_anchors(&frames, &seen.depth, Some(anchors), &controller)
         })
     }
 }
@@ -102,8 +104,8 @@ impl HandWorker {
                 let pictures = job
                     .depth()
                     .map(|seen| search.picture(job.frame_id(), seen, input.halves));
-                let result = job.build(|frames, seen| {
-                    search.find(pictures.as_ref()?, &input.path, frames, seen)
+                let result = job.build(|frames, seen, anchors| {
+                    search.find(pictures.as_ref()?, &input.path, frames, seen, anchors)
                 });
                 let report = HandReport {
                     result: result.as_ref().map(LiveMotionField::facts).map_err(|e| *e),

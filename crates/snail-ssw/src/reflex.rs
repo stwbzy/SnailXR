@@ -33,6 +33,18 @@ pub struct UnifiedLateWarpConfig {
     pub head_reach_m: f32,
     /// Maximum hand age (ns) allowed when targeting live `ControllerPath`.
     pub max_live_hand_age_ns: i64,
+    /// Whether Reflex-2 should warp `HandField` blocks all the way to the live
+    /// `display_ns` controller pose (`[raw_age, 0]`) on real and SSW frames.
+    ///
+    /// Disabled by default: warping a coarse block-segmented hand subset
+    /// 50–150 ms ahead of the rest of the frame tears objects larger than
+    /// `HandConfig::reach_m` (such as hand-attached UI menus or avatar
+    /// forearms) in half and amplifies any hand-segmentation spill near static
+    /// menus into severe rotational distortion. Keeping this `false` preserves
+    /// full Reflex-2 6DoF head parallax, stick-turn warp, and Phase Sync while
+    /// keeping real frames free of local hand warps and SSW frames on matched
+    /// frame-interval bridging (`[raw_age, raw_age - moved_ns]`).
+    pub live_hand_warp: bool,
 }
 
 impl Default for UnifiedLateWarpConfig {
@@ -43,6 +55,7 @@ impl Default for UnifiedLateWarpConfig {
             max_eye_step_m: 0.15,
             head_reach_m: 0.12,
             max_live_hand_age_ns: 150_000_000,
+            live_hand_warp: false,
         }
     }
 }
@@ -219,7 +232,7 @@ impl UnifiedLateWarp {
                     should_warp: true,
                     field_choice: Some(FieldChoice::Exact),
                     use_render_pose_origin: true,
-                    live_hand_target: true,
+                    live_hand_target: self.config.live_hand_warp,
                     blend,
                 };
             }
@@ -282,7 +295,7 @@ impl UnifiedLateWarp {
                     should_warp: ctx.field.is_some(),
                     field_choice: ctx.field.map(|_| FieldChoice::Exact),
                     use_render_pose_origin: exact_depth,
-                    live_hand_target: exact_depth,
+                    live_hand_target: exact_depth && self.config.live_hand_warp,
                     blend: if exact_depth { blend } else { 1.0 },
                 }
             }
@@ -296,7 +309,7 @@ impl UnifiedLateWarp {
                     should_warp: ctx.field.is_some(),
                     field_choice: ctx.field.map(|_| FieldChoice::Exact),
                     use_render_pose_origin: exact_depth,
-                    live_hand_target: exact_depth,
+                    live_hand_target: exact_depth && self.config.live_hand_warp,
                     blend,
                 }
             }
@@ -509,7 +522,10 @@ mod tests {
             );
             assert!(decision.should_warp, "step {step} must warp");
             assert!(decision.use_render_pose_origin);
-            assert!(decision.live_hand_target);
+            assert!(
+                !decision.live_hand_target,
+                "default Reflex-2 disables aggressive live-hand extrapolation to protect UI menus"
+            );
             if is_real {
                 assert_eq!(decision.ratio, 0.0);
             } else {
@@ -615,7 +631,24 @@ mod tests {
 
     #[test]
     fn live_hand_grips_target_zero_age_on_reflex2() {
-        let planner = UnifiedLateWarp::default();
+        let mut planner = UnifiedLateWarp::new(UnifiedLateWarpConfig {
+            live_hand_warp: true,
+            ..UnifiedLateWarpConfig::default()
+        });
+        let dec = planner.decide_refresh(
+            &RefreshContext {
+                mode: SswMode::LockedHalf,
+                new_real_frame_ready: true,
+                presented: Some(mk_frame(3, Some(2), 1_000_000_000)),
+                field: Some(mk_field(3, 2, true)),
+                current_config_revision: 1,
+                current_reference_space_generation: 1,
+                predicted_display_time_ns: 1_045_000_000,
+            },
+            true,
+            None,
+        );
+        assert!(dec.live_hand_target);
         let ago = planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, true);
         assert_eq!(ago, [59_000_000, 0]);
         let legacy = planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, false);

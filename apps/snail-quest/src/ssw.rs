@@ -697,7 +697,10 @@ impl SswPresenter {
             Some(FieldChoice::FallbackDepthOnly) => (fallback?, false),
             None => return None,
         };
-        let hands = if exact_field {
+        // On real frames (`ratio == 0.0`) with `live_hand_target == false`,
+        // omit local hand steering so hand-attached menus (e.g. VRChat Quick
+        // Menu) are never sheared in half and static UI menus never twist.
+        let hands = if exact_field && (late.ratio > 0.0 || late.live_hand_target) {
             completed.hands.map(|hands| {
                 let interval = f64::from(completed.info.source_interval_ns);
                 let moved = (interval * f64::from(late.ratio)) as i64;
@@ -1354,6 +1357,76 @@ mod tests {
                 )
                 .is_none(),
             "legacy mode must not warp real frame 6"
+        );
+    }
+
+    #[test]
+    fn reflex2_omits_hands_on_real_frames_and_bridges_ssw_by_interval() {
+        let link = SswLink::default();
+        link.begin_session(true);
+        link.set_reflex2(true);
+        let mut presenter = SswPresenter::default();
+        let t0 = Instant::now();
+
+        let source = field(7);
+        let depth_field =
+            snail_ssw::DepthField::from_parts(source.shape(), vec![0.5; source.shape().blocks()])
+                .unwrap();
+        let wire = WireDepth::new(&depth_field, source.shape());
+        let mut payload = snail_ssw::encode_with_depth(&source, &wire, Encoding::Raw);
+        // Append a valid HandField (lag=14 ms, left hand owning block 0, no right hand).
+        payload.push(14);
+        payload.extend(
+            [2.5_f32, 0.0, 0.0, 0.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        payload.extend([0u8; 4 * 26]);
+        let mask_bytes = source.shape().blocks().div_ceil(8);
+        payload.push(1);
+        payload.resize(payload.len() + 2 * mask_bytes - 1, 0);
+
+        let parts: Vec<Vec<u8>> = payload
+            .chunks(MOTION_CHUNK_BYTES)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let count = parts.len() as u8;
+        let total = payload.len() as u16;
+        // Prime frame 3 so frame 4's prev_frame_id matches cleanly.
+        presenter.on_refresh(&link, 3, Some(shown(3)), 1, 972_000_000, t0);
+        for (idx, part) in parts.iter().enumerate() {
+            let mut c = chunk(4, 3, idx as u8, count, total, part);
+            c.flags = MotionFieldFlags::HEAD_COMPENSATED
+                .union(MotionFieldFlags::HAS_DEPTH)
+                .union(MotionFieldFlags::HAS_HANDS);
+            assert!(link.push_chunk(&c, t0));
+        }
+
+        let mut frame4 = shown(4);
+        frame4.render_pose_ns = 960_000_000; // 40 ms pose age at display_ns=1_000_000_000
+        let w_real = presenter
+            .on_refresh(&link, 4, Some(frame4), 1, 1_000_000_000, t0)
+            .expect("Reflex-2 warps real frame head parallax");
+        assert_eq!(w_real.ratio, 0.0);
+        assert!(w_real.reflex2_origin);
+        assert!(
+            w_real.hands.is_none(),
+            "real frames must not run local hand warp (protects Quick Menu and static UI)"
+        );
+
+        let w_ssw = presenter
+            .on_refresh(&link, 4, Some(frame4), 1, 1_000_000_000 + REFRESH_NS, t0)
+            .expect("SSW refresh synthesizes");
+        assert!(w_ssw.ratio > 0.4 && w_ssw.ratio < 0.6);
+        let (_, ago) = w_ssw.hands.expect("SSW refresh bridges hands smoothly");
+        assert!(
+            ago[1] > 20_000_000,
+            "SSW hands must bridge one interval [raw_age, raw_age - moved_ns], not target 0: {ago:?}"
+        );
+        let span_ns = ago[0] - ago[1];
+        assert!(
+            (span_ns - REFRESH_NS as i64).abs() < 2_000_000,
+            "expected ~1 refresh hand bridge span, got {span_ns} ns ({ago:?})"
         );
     }
 }

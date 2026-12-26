@@ -21,8 +21,8 @@ use snail_protocol::{
     MIN_MOTION_SOURCE_INTERVAL_NS, MOTION_CHUNK_BYTES, SSW_MOTION_BUDGET_DEFAULT_KBPS,
 };
 use snail_ssw::{
-    attach_to_head, budget_bytes_per_field, eye_translation, fit_to_budget, DepthField, Estimate,
-    EyeIntrinsics, EyeLens, HandField, MotionField, Quat,
+    anchor_mask, attach_to_head, budget_bytes_per_field, eye_translation, fit_to_budget,
+    DepthField, Estimate, EyeIntrinsics, EyeLens, HandField, MotionField, Quat,
 };
 
 /// Setting 15, SSW mode.
@@ -391,7 +391,7 @@ impl SswChain {
             budget_kbps,
             spatial_revision,
         )?
-        .build(|_, _| None)
+        .build(|_, _, _| None)
     }
 
     /// As [`Self::complete`], leaving the work for later.
@@ -449,7 +449,7 @@ impl FieldJob {
     /// The field, with the hands that `find` sees in a field with depth.
     pub fn build(
         self,
-        find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
+        find: impl FnOnce([&SswFrame; 2], &SeenDepth, &[bool]) -> Option<HandField>,
     ) -> Result<LiveMotionField, SswSkip> {
         build_with_hands(
             [&self.previous, &self.current],
@@ -477,7 +477,7 @@ pub fn build_field(
         depth,
         budget_kbps,
         spatial_revision,
-        |_, _| None,
+        |_, _, _| None,
     )
 }
 
@@ -487,7 +487,7 @@ fn build_with_hands(
     depth: Option<SeenDepth>,
     budget_kbps: u32,
     spatial_revision: u64,
-    find: impl FnOnce([&SswFrame; 2], &SeenDepth) -> Option<HandField>,
+    find: impl FnOnce([&SswFrame; 2], &SeenDepth, &[bool]) -> Option<HandField>,
 ) -> Result<LiveMotionField, SswSkip> {
     let interval = current
         .render_ns
@@ -504,8 +504,9 @@ fn build_with_hands(
         Some(mut seen) => {
             let mut field = estimate.field.clone();
             seen.attach(&mut field, previous, current);
+            let anchors = anchor_mask(&field);
             let hands = (!estimate.scene_cut)
-                .then(|| find([previous, current], &seen))
+                .then(|| find([previous, current], &seen, &anchors))
                 .flatten();
             if let Some(hands) = &hands {
                 hands.make_room(&mut seen.depth);

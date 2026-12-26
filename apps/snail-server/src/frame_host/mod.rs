@@ -4330,10 +4330,10 @@ impl HostSsw {
                     (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
                         match self.find_hands(job, halves, mailbox) {
                             Ok(()) => return None,
-                            Err(job) => job.build(|_, _| None),
+                            Err(job) => job.build(|_, _, _| None),
                         }
                     }
-                    (Ok(job), ..) => job.build(|_, _| None),
+                    (Ok(job), ..) => job.build(|_, _, _| None),
                 };
                 let facts = result.as_ref().map(LiveMotionField::facts);
                 self.stats.record(&facts.map_err(|skip| *skip), scene_cut);

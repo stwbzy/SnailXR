@@ -226,8 +226,13 @@ fn steer_words(
         let top = f32::from(WIRE_DEPTH_TOP);
         (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8
     });
-    // The depth of the field is what is behind them.
+    // The depth of the field is what is behind them. Never stamp hand depth or
+    // hand motion onto sharp static anchors (`anchor == true`: menus, text,
+    // static walls) so a hand moving in front of UI never twists static menus.
     for (word, owner) in words.iter_mut().zip(field.owner()) {
+        if (*word & 0x40000) != 0 {
+            continue;
+        }
         if let Some(level) = usize::from(*owner).checked_sub(1).map(|h| levels[h]) {
             *word = *word & !depth_word(WIRE_DEPTH_TOP, true) | depth_word(level, false);
         }
@@ -239,6 +244,9 @@ fn steer_words(
                 .clamp(-WORD_REACH, WORD_REACH) as i32
         });
         if let Some(word) = words.get_mut(block) {
+            if (*word & 0x40000) != 0 {
+                return;
+            }
             let depth = *word & depth_word(WIRE_DEPTH_TOP, true);
             *word = field_word(vector, 3, false) | depth;
         }
@@ -1277,9 +1285,8 @@ impl SswWarpProgram {
                                 hist_to_cur[2] - head.moved[eye][2],
                                 v3.depth_gate_tolerance.max(0.01),
                             ];
-                            let hrot = quat_to_rodrigues(
-                                meta.eye_quat[eye].conjugate() * cur_quat[eye],
-                            );
+                            let hrot =
+                                quat_to_rodrigues(meta.eye_quat[eye].conjugate() * cur_quat[eye]);
                             let hrect = if eye == 0 {
                                 [0.0, 0.0, 0.5, 1.0]
                             } else {
@@ -3661,11 +3668,8 @@ mod gpu_tests {
         let depth = DepthField::from_parts(shape, inv).unwrap();
         let field = MotionField::zeroed(shape);
         let wire_base = WireDepth::new(&depth, shape);
-        let mut wire_bytes = snail_ssw::encode_with_depth(
-            &field,
-            &wire_base,
-            snail_ssw::Encoding::Raw,
-        );
+        let mut wire_bytes =
+            snail_ssw::encode_with_depth(&field, &wire_base, snail_ssw::Encoding::Raw);
         // Flip scattered head-attached bits in the wire tail to ensure single
         // noisy attached blocks never detach into floating squares.
         let tail = wire_bytes.len();
@@ -3707,6 +3711,53 @@ mod gpu_tests {
             out_of_range, 0,
             "unexpected tear/hole pixels in watertight warp: {out_of_range}"
         );
+    }
+
+    #[test]
+    fn gpu_hands_never_overwrite_static_menu_anchors() {
+        let Some(host) = Host::new() else {
+            eprintln!("skipping GPU static menu anchor protection test: no Vulkan graphics device");
+            return;
+        };
+        let (w, h) = (256, 176);
+        let eyes = [
+            textured(w, h, [0.0, 0.0], 31),
+            textured(w, h, [0.0, 0.0], 32),
+        ];
+        let shape = FieldShape::covering(2, w, h, 16, 2).unwrap();
+        // Every block is a sharp static menu anchor ([0, 0], confidence 3).
+        let mut field = MotionField::zeroed(shape);
+        let (gw, gh) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+        for eye in 0..2 {
+            for by in 0..gh {
+                for bx in 0..gw {
+                    field.set(eye, bx, by, [0, 0], 3);
+                }
+            }
+        }
+        // Build a HandField that erroneously claims blocks in the middle of the
+        // static menu and tries to twist them by 25 deg.
+        let (_, depth, hands) = field_with_hands(shape);
+        let head = (([0.0, 1.6, 0.0], Quat::IDENTITY), 0.064);
+        let twist = Quat::from_axis_angle([0.0, 0.0, 1.0], 25.0_f32.to_radians());
+        let grip = |x: f32, y: f32, q| ([x, y, -0.4], q);
+        let grips = [
+            Some([grip(-0.15, 1.5, Quat::IDENTITY), grip(-0.08, 1.55, twist)]),
+            Some([grip(0.15, 1.5, Quat::IDENTITY), grip(0.08, 1.55, twist)]),
+        ];
+        host.head.replace(Some((depth, TAN, [0.0; 3])));
+        host.hands.replace(Some((hands, head, grips)));
+        host.v3.set(None);
+        let (gpu, _) = host.warp([&eyes[0], &eyes[1]], &field, 0.5);
+        host.hands.replace(None);
+        host.head.replace(None);
+        for eye in 0..2 {
+            let mad = mean_abs_diff(gpu[eye].view(), eyes[eye].view());
+            assert!(
+                mad < 0.05,
+                "static menu anchors must never be twisted by HandField: eye {eye} mad={mad:.3}"
+            );
+        }
     }
 }
 

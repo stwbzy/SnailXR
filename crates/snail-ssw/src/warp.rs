@@ -75,25 +75,20 @@ struct Blocks<'a> {
 
 impl<'a> Blocks<'a> {
     fn new(field: &'a MotionField, hands: Option<&'a [[f32; 2]]>) -> Self {
-        let mut blocks = Self {
+        Self {
             field,
             anchors: anchor_mask(field),
             hands,
-        };
-        let s = field.shape();
-        let grid_w = usize::from(s.grid_w());
-        for i in 0..s.blocks() {
-            let (eye, at) = (i / s.blocks_per_eye(), i % s.blocks_per_eye());
-            if blocks.hand(eye, at % grid_w, at / grid_w).is_some() {
-                blocks.anchors[i] = false;
-            }
         }
-        blocks
     }
 
-    /// Vector of a block that follows a hand.
+    /// Vector of a block that follows a hand (never overrides a sharp static anchor).
     fn hand(&self, eye: usize, bx: usize, by: usize) -> Option<[f32; 2]> {
-        let v = self.hands?[self.field.shape().index(eye, bx, by)];
+        let index = self.field.shape().index(eye, bx, by);
+        if self.anchors[index] {
+            return None;
+        }
+        let v = self.hands?[index];
         (v != self.field.effective_px(eye, bx, by)).then_some(v)
     }
 
