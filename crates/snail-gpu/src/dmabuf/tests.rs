@@ -547,6 +547,7 @@ fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
             slices: 3,
             chroma_qp_boost: 3,
             ref_history: 0,
+            center_boost: 2,
         };
         let mut session =
             ZeroCopyVideoSession::open_vaapi_tuned(&gpu, node, codec, w, h, 72, 8_000_000, tuning)

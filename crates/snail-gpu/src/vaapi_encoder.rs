@@ -347,6 +347,9 @@ pub struct VaapiTuning {
     /// Non-zero: AV1 keeps the last eight pictures instead of one, so
     /// [`VaapiDmaBufEncoder::recover_from`] can do without a keyframe (E4).
     pub ref_history: u32,
+    /// QP steps that the middle third of each eye is quantised finer; the
+    /// middle half gets half of them (E5). Not on AV1: the driver has no zones.
+    pub center_boost: u32,
 }
 
 impl VaapiTuning {
@@ -384,6 +387,7 @@ impl VaapiTuning {
                 steps => steps,
             },
             ref_history: number("SNAILXR_ENC_REF_HISTORY", 1, 1),
+            center_boost: number("SNAILXR_ENC_CENTER_BOOST", 1, 12),
         }
     }
 }
@@ -950,6 +954,7 @@ mod tuning_tests {
                 slices: 4,
                 chroma_qp_boost: 8,
                 ref_history: 1,
+                center_boost: 8,
             }
         );
     }

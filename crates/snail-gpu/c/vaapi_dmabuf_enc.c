@@ -28,6 +28,9 @@
 #define SNAIL_MAX_SURFACE_RING 4
 #define SNAIL_QP_DEFAULT 24
 #define SNAIL_MAX_SLICES 4
+/* Two zones per eye of SnailVaTuning.center_boost. */
+#define SNAIL_CENTER_ZONES 4
+
 /* Pictures an AV1 decoder can keep to predict from. */
 #define SNAIL_AV1_REFS 8
 #define SNAIL_AV1_REF_BROKEN UINT64_MAX
@@ -120,6 +123,7 @@ struct SnailVaEnc {
     uint32_t quality_level;     /* 0 = driver default */
     uint32_t num_slices;        /* >= 1 */
     uint32_t slice_rows;        /* coding unit rows per slice */
+    uint32_t center_boost;      /* 0 = the same quality everywhere */
 };
 
 static int av1_keeps_history(const SnailVaEnc *enc) {
@@ -985,17 +989,19 @@ static void apply_tuning(SnailVaEnc *enc) {
     enc->quality_level = 0;
     enc->num_slices = 1;
     enc->slice_rows = 0;
+    enc->center_boost = 0;
 
-    VAConfigAttrib q[4] = {
+    VAConfigAttrib q[5] = {
         {.type = VAConfigAttribEncIntraRefresh},
         {.type = VAConfigAttribMaxFrameSize},
         {.type = VAConfigAttribEncQualityRange},
         {.type = VAConfigAttribEncMaxSlices},
+        {.type = VAConfigAttribEncROI},
     };
-    if (vaGetConfigAttributes(enc->dpy, enc->profile, enc->entrypoint, q, 4) != VA_STATUS_SUCCESS) {
+    if (vaGetConfigAttributes(enc->dpy, enc->profile, enc->entrypoint, q, 5) != VA_STATUS_SUCCESS) {
         return;
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (q[i].value == VA_ATTRIB_NOT_SUPPORTED) q[i].value = 0;
     }
 
@@ -1023,6 +1029,14 @@ static void apply_tuning(SnailVaEnc *enc) {
             enc->quality_level = t->quality_level < q[2].value ? t->quality_level : q[2].value;
         } else {
             fprintf(stderr, "snail-va: quality levels unsupported\n");
+        }
+    }
+    if (t->center_boost > 0 && enc->rc_mode != VA_RC_CQP) {
+        VAConfigAttribValEncROI roi = {.value = q[4].value};
+        if (roi.bits.num_roi_regions >= SNAIL_CENTER_ZONES && roi.bits.roi_rc_qp_delta_support) {
+            enc->center_boost = t->center_boost;
+        } else {
+            fprintf(stderr, "snail-va: zones of different quality unsupported\n");
         }
     }
     if (t->slices > 1 && enc->codec != SNAIL_VA_CODEC_AV1) {
@@ -2658,6 +2672,32 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
         uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
+    }
+    if (enc->center_boost) {
+        /* First the middle third of each eye, then the middle half around it
+         * with half the boost: where they overlap the first one wins. */
+        VAEncROI zones[SNAIL_CENTER_ZONES];
+        memset(zones, 0, sizeof(zones));
+        uint32_t eye_w = enc->width / 2u;
+        for (uint32_t i = 0; i < SNAIL_CENTER_ZONES; ++i) {
+            uint32_t part = i < 2u ? 3u : 2u;
+            uint32_t w = eye_w / part;
+            uint32_t h = enc->height / part;
+            zones[i].roi_rectangle.x = (int16_t)((i & 1u) * eye_w + (eye_w - w) / 2u);
+            zones[i].roi_rectangle.y = (int16_t)((enc->height - h) / 2u);
+            zones[i].roi_rectangle.width = (uint16_t)w;
+            zones[i].roi_rectangle.height = (uint16_t)h;
+            zones[i].roi_value = (int8_t)-(int32_t)(i < 2u ? enc->center_boost
+                                                          : (enc->center_boost + 1u) / 2u);
+        }
+        VAEncMiscParameterBufferROI roi;
+        memset(&roi, 0, sizeof(roi));
+        roi.num_roi = SNAIL_CENTER_ZONES;
+        roi.max_delta_qp = 0;
+        roi.min_delta_qp = (int8_t)-(int32_t)enc->center_boost;
+        roi.roi = zones;
+        roi.roi_flags.bits.roi_value_is_qp_delta = 1;
+        submit_misc(enc, VAEncMiscParameterTypeROI, &roi, sizeof(roi));
     }
     if (enc->rir_frames) {
         uint32_t unit = rir_unit(enc);

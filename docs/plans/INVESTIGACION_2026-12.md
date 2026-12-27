@@ -16,6 +16,8 @@ Rama `feat/investigacion-sin-vrchat`, sobre `main` @ `b93e6dd`. Nada instalado.
 | D1 | Un decoder por ojo en el visor | Medido: no gana nada; solo sirve para permitir E2 |
 | E4 | Recuperarse sin keyframe | Demostrado en banco con AV1, PC y visor; falta llevarlo a la app |
 | E3 | Enviar por franjas | Aparcado: el decoder del visor no anuncia que acepte frames a trozos |
+| E5 | Más calidad en el centro | En pausa: mejora el centro, pero codificar tarda unos 4 ms más |
+| E6 | Frames de tamaño más parejo | Pendiente, sin medir nada |
 | M1 | Manos adelantadas | Hecho, apagado (`SNAILXR_HAND_PREDICT_MS=28`) |
 
 ## N3 · Reenvío frente a paridad
@@ -136,6 +138,32 @@ una red sin pérdidas no se nota: ayuda a quien tenga peor Wi-Fi. Solo AV1 por V
 `low-latency`, pero no `partial-frame`, en `media_codecs.xml` del Quest 3S. No se ha
 probado a la fuerza. Con D1 (dos decoders no ganan tiempo) no queda un camino claro.
 
+## E5 · Más calidad en el centro (en pausa)
+
+`SNAILXR_ENC_CENTER_BOOST=1..12`, apagado: en HEVC el tercio central de cada ojo se
+codifica con esos pasos de QP menos, y la mitad central con la mitad de pasos. AV1 no
+tiene zonas en este driver. A750, 3200x1792, 55 Mbps, nieve; PSNR en dB:
+
+| Caso | kB | Codificar p50 | Imagen entera | Tercio central |
+| --- | --- | --- | --- | --- |
+| AV1 (hoy) | 97 | 5,8 ms | 29,81 | 31,68 |
+| HEVC | 97 | 6,0 ms | 29,74 | 31,75 |
+| HEVC, refuerzo 4 | 100 | 10,0 ms | 30,22 | 33,29 |
+| HEVC, refuerzo 8 | 99 | 10,0 ms | 29,82 | 34,15 |
+
+En una toma real de VR (2144x1072, 22 Mbps) pasa lo mismo: +0,9 y +1,7 dB en el centro
+y de 2,8 a 4,1 ms. El coste aparece con cualquier refuerzo (9,9 ms con 1). CBR no lo
+quita, y el nivel de calidad 7 lo deja en 8,2 ms, pero pierde casi toda la mejora.
+Tal como está no compensa. Falta mirar si el driver tiene un camino sin ese coste, como
+un mapa de QP por bloque, y hacer una prueba a ciegas.
+
+## E6 · Tamaño más parejo (pendiente)
+
+Solo se ha leído el código: `FrameBudget` reparte según los fps del juego, no según lo
+difícil que sea el frame. Primer paso: una pasada con los tamaños ya conocidos,
+ajustando el bitrate de cada frame (`vq_bench` admite el calendario). Si ni así el p95
+baja de 1,3 veces la mediana, se descarta.
+
 ## M1 · Manos
 
 23 grabaciones de movimiento real, 545.000 muestras. Error medio de una mano a más
@@ -154,7 +182,7 @@ Con SSW activo no hace nada, porque el visor ya lleva las manos a su sitio.
 ## Lo que queda fuera
 
 - Hace falta medir en VRChat o verlo en el visor: P2, P3, P4, P5, N1, S3.
-- Se pueden hacer sin VRChat, con el Quest conectado o la GPU libre: E5, E6.
+- Se pueden hacer sin VRChat, con el Quest conectado o la GPU libre: E6 y lo que falta de E5.
 - Hacen falta varias personas: I4. Son grandes y dependen de otras: I2, I3.
 - S1 y S2 son de la rama de SSW, que ya tiene su propio trabajo.
 
