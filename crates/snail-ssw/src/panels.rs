@@ -137,8 +137,10 @@ struct Mark {
 
 /// Most maps tried in an eye: there is little time.
 const TRIES: usize = 5;
-/// Blocks looked at in each step.
-const LOOKS: usize = 200;
+/// Blocks looked at in each step from afar, and in the last one, which decides where the
+/// corners go.
+const LOOKS: usize = 120;
+const LAST_LOOKS: usize = 200;
 /// Side of what is compared around a block, in the pixels of its level.
 const SIDE: usize = 8;
 
@@ -174,13 +176,13 @@ fn in_eye(
         .filter_map(|i| {
             let index = shape.index(eye, i % gw, i / gw);
             let at = scene.center(index);
-            let detail = scene.detail(eye, at);
+            let shows = scene.around(&scene.current.levels[0][eye], at, 2.0);
+            let detail = contrast(&shows);
             if detail < DETAIL {
                 return None;
             }
             let seen = scene.linear(eye, at);
             let was = scene.still[eye].at(seen, depth.inverse()[index].max(0.01))?;
-            let shows = scene.around(&scene.current.levels[0][eye], at, 2.0);
             let still = scene.off(eye, &shows, scene.encoded(eye, was));
             Some(Mark {
                 index,
@@ -361,7 +363,7 @@ fn settle(
         }
     }
     let mut group = Vec::new();
-    for round in 0..3 {
+    for round in 0..2 {
         let mut on = vec![false; shape.blocks_per_eye()];
         for m in marks.iter().filter(|m| !taken[m.index]) {
             on[m.index - first] = goes(scene, eye, m, &map);
@@ -370,7 +372,7 @@ fn settle(
         if group.len() < FEWEST / 2 {
             return None;
         }
-        if round == 2 {
+        if round == 1 {
             break;
         }
         // Again with its own blocks only, up to its ends.
@@ -387,7 +389,7 @@ fn settle(
             .collect();
         let pairs: Vec<_> = own
             .iter()
-            .step_by(own.len() / LOOKS + 1)
+            .step_by(own.len() / LAST_LOOKS + 1)
             .filter_map(|m| {
                 let says = scene.encoded(eye, map.at(m.seen));
                 let was = scene.look_around(eye, 0, m.at, says)?;
@@ -737,14 +739,6 @@ pub(crate) fn plane_of(
 }
 
 impl Scene<'_> {
-    /// Contrast around a pixel.
-    fn detail(&self, eye: usize, at: [f32; 2]) -> f32 {
-        let v = self.around(&self.current.levels[0][eye], at, 2.0);
-        let n = v.len() as f32;
-        let mean = v.iter().sum::<f32>() / n;
-        (v.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt()
-    }
-
     /// What `plane`, of `scale` input pixels each, shows around `at`.
     fn around(&self, plane: &Plane, at: [f32; 2], scale: f32) -> [f32; SIDE * SIDE] {
         let half = (SIDE as f32 - 1.0) / 2.0;
@@ -784,7 +778,7 @@ impl Scene<'_> {
                 .map(|row| {
                     let was = &wide[(y + row) * WIDE + x..][..SIDE];
                     let is = &now[row * SIDE..][..SIDE];
-                    was.iter().zip(is).map(|(a, b)| (a - b).abs()).sum::<f32>()
+                    SIDE as f32 * apart(was, is)
                 })
                 .sum();
             *cost = sum / (SIDE * SIDE) as f32;
@@ -828,6 +822,21 @@ fn square<const N: usize>(plane: &Plane, corner: [f32; 2]) -> [f32; N] {
     let at =
         |x: isize, y: isize| f32::from(data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize]);
     let mut out = [0.0; N];
+    let reach = side as isize + 1;
+    if x0 >= 0 && y0 >= 0 && x0 + reach <= w && y0 + reach <= h {
+        // All inside: whole rows at once.
+        let start = (y0 * w + x0) as usize;
+        for (row, out) in out.chunks_exact_mut(side).enumerate() {
+            let above = &data[start + row * w as usize..][..=side];
+            let below = &data[start + (row + 1) * w as usize..][..=side];
+            for (x, out) in out.iter_mut().enumerate() {
+                let [a, c, b, d] = [above[x], above[x + 1], below[x], below[x + 1]].map(f32::from);
+                let (left, right) = (a + (b - a) * fy, c + (d - c) * fy);
+                *out = left + (right - left) * fx;
+            }
+        }
+        return out;
+    }
     for row in 0..side {
         let y = y0 + row as isize;
         let (mut a, mut b) = (at(x0, y), at(x0, y + 1));
@@ -842,8 +851,30 @@ fn square<const N: usize>(plane: &Plane, corner: [f32; 2]) -> [f32; N] {
     out
 }
 
+/// Mean difference, by whole rows of [`SIDE`]: added one by one, no processor can do
+/// several at a time.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32
+    let mut sums = [0f32; SIDE];
+    for (a, b) in a.as_chunks::<SIDE>().0.iter().zip(b.as_chunks::<SIDE>().0) {
+        for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+            *sum += (a - b).abs();
+        }
+    }
+    sums.iter().sum::<f32>() / a.len() as f32
+}
+
+/// How much a block varies.
+fn contrast(shows: &[f32; SIDE * SIDE]) -> f32 {
+    let n = shows.len() as f32;
+    let total = |of: &dyn Fn(f32) -> f32| {
+        let mut sums = [0f32; SIDE];
+        for row in shows.as_chunks::<SIDE>().0 {
+            sums.iter_mut().zip(row).for_each(|(s, v)| *s += of(*v));
+        }
+        sums.iter().sum::<f32>() / n
+    };
+    let mean = total(&|v| v);
+    total(&|v| (v - mean).powi(2)).sqrt()
 }
 
 /// Inverse depth of `plane` at the undistorted pixel `at` of an eye, never far from
