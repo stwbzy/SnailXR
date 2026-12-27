@@ -12,7 +12,8 @@ Rama `feat/investigacion-sin-vrchat`, sobre `main` @ `b93e6dd`. Nada instalado.
 | P1 | Medir hasta la pantalla | Hecho, protocolo v0.31 (APK y servidor) |
 | D2 | HEVC con el decoder de baja latencia | Hecho, sin probar en el visor |
 | E1 | Prioridad en la GPU | Solo medición (`vk_wall`) y opción apagada |
-| E2 | Un ojo por motor de vídeo | Banco escrito; falta pasarlo sin juegos abiertos |
+| E2 | Un ojo por motor de vídeo | Medido: 5,9 → 3,3 ms en el PC, sin juego abierto |
+| D1 | Un decoder por ojo en el visor | Medido: no gana nada; solo sirve para permitir E2 |
 | M1 | Manos adelantadas | Hecho, apagado (`SNAILXR_HAND_PREDICT_MS=28`) |
 
 ## N3 · Reenvío frente a paridad
@@ -62,9 +63,40 @@ se sabe si merece la pena pedir el permiso al instalar.
 cargo run --release -p snail-gpu --example dual_engine_bench -- av1 55
 ```
 
-Tarda unos 20 s y hay que cerrar los juegos. Primer indicio, de 2 frames y con VRChat
-abierto, así que no vale como resultado: los dos ojos juntos 15,8 ms, uno solo 8,1 y
-los dos a la vez 8,0. Si se confirma, hay dos motores trabajando.
+Tarda unos 20 s y hay que cerrar los juegos. Medido el 27-12-2026 en la A750, AV1,
+1600x1792 por ojo, 55 Mbps en total, 360 frames por caso y dos pasadas:
+
+| Caso | p50 | p95 |
+| --- | --- | --- |
+| Los dos ojos en una imagen (hoy) | 5,91 / 5,95 ms | 6,35 / 6,32 ms |
+| Un ojo solo | 3,20 / 3,16 ms | 3,64 / 3,43 ms |
+| Los dos ojos a la vez, uno por motor | 3,31 / 3,28 ms | 4,57 / 3,54 ms |
+
+Los dos motores trabajan a la vez y se ahorran unos 2,6 ms. Falta saber cuánto queda
+con un juego cargando la GPU: el banco no lo mide.
+
+## D1 · Dos decoders en el visor
+
+```sh
+python3 tools/video_quality/decode_bench.py encode snow.rgb streams --codecs av1 --mbps 40,70,110 --eyes
+python3 tools/video_quality/decode_bench.py run streams --rounds 3
+```
+
+Quest 3S, `c2.qti.av1.decoder.low_latency`, 72 fps, 432 frames por caso, ninguno
+perdido. Tiempo hasta tener decodificado el frame (con dos ojos, el último), p50 / p95:
+
+| kB por frame (dos ojos) | Un decoder, dos ojos (hoy) | Dos decoders | Un ojo solo |
+| --- | --- | --- | --- |
+| 81 | 5,27 / 5,59 ms | 5,75 / 6,55 ms | 4,66 / 4,95 ms |
+| 140 | 7,69 / 8,78 ms | 7,60 / 8,58 ms | 4,74 / 5,56 ms |
+| 229 | 8,89 / 9,28 ms | 9,15 / 10,07 ms | 5,37 / 5,74 ms |
+
+Dos decoders tardan casi lo mismo que uno (entre −0,1 y +0,5 ms) y bastante más que
+un ojo solo: parece que se reparten el mismo hardware. D1 no se hace por sí mismo.
+
+Junto con E2 la cuenta sí sale: unos 2,6 ms menos en el PC y hasta 0,5 ms más en el
+visor, unos 2 ms menos en total. Es una suma de dos bancos, no una medida del camino
+entero. Antes de tocar el protocolo hay que pasar el banco de E2 con un juego abierto.
 
 ## M1 · Manos
 
@@ -84,7 +116,7 @@ Con SSW activo no hace nada, porque el visor ya lleva las manos a su sitio.
 ## Lo que queda fuera
 
 - Hace falta medir en VRChat o verlo en el visor: P2, P3, P4, P5, N1, S3.
-- Hace falta el Quest conectado, o la GPU libre: D1, E3, E4, E5.
+- Hace falta el Quest conectado, o la GPU libre: E3, E4, E5.
 - Hacen falta varias personas: I4. Son grandes y dependen de otras: I2, I3.
 - S1 y S2 son de la rama de SSW, que ya tiene su propio trabajo.
 
