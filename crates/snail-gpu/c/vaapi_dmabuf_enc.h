@@ -30,6 +30,7 @@ typedef struct SnailVaTuning {
     uint32_t quality_level;
     uint32_t slices;               /* horizontal slices per picture */
     uint32_t chroma_qp_boost;      /* QP steps U and V are finer than Y (AV1, HEVC) */
+    uint32_t ref_history;          /* AV1: keep older pictures to recover from */
 } SnailVaTuning;
 
 typedef struct SnailVaSurfaceExport {
@@ -186,6 +187,12 @@ int snail_va_enc_encode_surface_gop(
     char *err_buf,
     size_t err_cap
 );
+
+/* With SnailVaTuning.ref_history: the next P frame predicts from the newest
+ * picture up to last_good_seq (a frame_seq) instead of the previous one, so a
+ * decoder that lost what came after needs no IDR. Returns 0 when no such
+ * picture is left: ask for an IDR. */
+int snail_va_enc_recover_from(SnailVaEnc *enc, uint64_t last_good_seq);
 
 void snail_va_enc_close(SnailVaEnc *enc);
 

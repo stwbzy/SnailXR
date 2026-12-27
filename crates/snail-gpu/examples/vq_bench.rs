@@ -13,7 +13,12 @@
 //! `SNAILXR_ENC_*` tuning applies as in the server. `VQ_FOVEATE=<edge ratio>`
 //! encodes a foveated picture and `VQ_EYE=<width>x<height>` sets the encoded eye
 //! (that of the clip by default). The header line then ends with the encoded
-//! eye and its optical centres. `VQ_SHARPNESS=<percent>` is the slider.
+//! eye and its optical centres. `VQ_LOSE=<frame>:<delay>,...` leaves that frame
+//! and the ones after it out of the output, as if the headset had not shown
+//! them, and recovers `delay` frames later: from the last good picture with
+//! `SNAILXR_ENC_REF_HISTORY=1`, with a keyframe otherwise. `<out>.whole` has
+//! every frame: after a recovery both must decode to the same pictures.
+//! `VQ_SHARPNESS=<percent>` is the slider.
 
 use std::io::Read;
 use std::path::Path;
@@ -82,6 +87,19 @@ fn main() -> Result<(), Error> {
         Err(_) => (width / 2, height),
     };
 
+    let lost = std::env::var("VQ_LOSE")
+        .ok()
+        .map(|text| {
+            text.split(',')
+                .map(|loss| {
+                    let (frame, delay) = loss.split_once(':').ok_or("VQ_LOSE: frame:delay")?;
+                    Ok((frame.parse::<usize>()?, delay.parse::<usize>()?))
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+
     let gpu = GpuDevice::create_external()?;
     let node = Path::new(snail_gpu::DEFAULT_RENDER_NODE);
     let mut session = ZeroCopyVideoSession::open_with_codec_and_format(
@@ -105,6 +123,8 @@ fn main() -> Result<(), Error> {
     let mut file = std::fs::File::open(input)?;
     let mut rgb = vec![0_u8; (width * height * 3) as usize];
     let mut stream = Vec::new();
+    // With losses, also the stream of a headset that got every frame.
+    let mut whole = Vec::new();
     print!("frame,source,key,bytes,encode_ms,compose_ms");
     let (l, r) = foveation.map_or(([0.5; 2], [0.5; 2]), |f| (f.center_left, f.center_right));
     print!(
@@ -139,6 +159,11 @@ fn main() -> Result<(), Error> {
         if let Some((_, rate)) = schedule.iter().find(|(frame, _)| *frame == index) {
             session.set_rc_bitrate_bps(*rate)?;
         }
+        // Frame ids start at 1, so the last good one is the lost index itself.
+        let recovery = lost.iter().find(|(frame, delay)| frame + delay == index);
+        let key = recovery.is_some_and(|(frame, _)| {
+            *frame == 0 || !session.recover_from(FrameId::new(*frame as u64))
+        });
         let left = SubmitEyeMsg {
             frame_id: index as u64 + 1,
             eye: 0,
@@ -167,7 +192,7 @@ fn main() -> Result<(), Error> {
             TimestampNs::new(ClockDomain::Pc, (index as u64 + 1) * 13_888_888),
             &params,
             true,
-            false,
+            key,
         )?;
         println!(
             "{index},{source},{},{},{:.3},{:.3}",
@@ -176,13 +201,24 @@ fn main() -> Result<(), Error> {
             timings.vaapi_encode_ns as f64 / 1e6,
             timings.vk_shader_gpu_ns.unwrap_or_default() as f64 / 1e6,
         );
-        if codec == VaapiCodec::Av1 {
-            // The headset does not need temporal delimiters; ffmpeg does.
-            stream.extend_from_slice(&[0x12, 0x00]);
-        }
-        stream.extend_from_slice(&au.bytes);
         session.unregister_images_batch(&[base, base + 1])?;
+        let missing = lost
+            .iter()
+            .any(|(frame, delay)| (*frame..frame + delay).contains(&index));
+        for (output, skip) in [(&mut stream, missing), (&mut whole, lost.is_empty())] {
+            if skip {
+                continue;
+            }
+            if codec == VaapiCodec::Av1 {
+                // The headset does not need temporal delimiters; ffmpeg does.
+                output.extend_from_slice(&[0x12, 0x00]);
+            }
+            output.extend_from_slice(&au.bytes);
+        }
     }
     std::fs::write(out, stream)?;
+    if !lost.is_empty() {
+        std::fs::write(format!("{out}.whole"), whole)?;
+    }
     Ok(())
 }

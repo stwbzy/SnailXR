@@ -311,6 +311,8 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        pub fn snail_va_enc_recover_from(enc: *mut SnailVaEnc, last_good_seq: u64) -> c_int;
+
         pub fn snail_va_enc_close(enc: *mut SnailVaEnc);
     }
 }
@@ -342,6 +344,9 @@ pub struct VaapiTuning {
     /// QP steps that U and V are quantised finer than Y (AV1 and HEVC).
     /// `SNAILXR_CHROMA=fine` asks for [`FINE_CHROMA_QP_BOOST`].
     pub chroma_qp_boost: u32,
+    /// Non-zero: AV1 keeps the last eight pictures instead of one, so
+    /// [`VaapiDmaBufEncoder::recover_from`] can do without a keyframe (E4).
+    pub ref_history: u32,
 }
 
 impl VaapiTuning {
@@ -378,6 +383,7 @@ impl VaapiTuning {
                 }
                 steps => steps,
             },
+            ref_history: number("SNAILXR_ENC_REF_HISTORY", 1, 1),
         }
     }
 }
@@ -626,6 +632,22 @@ impl VaapiDmaBufEncoder {
                 return Err(c_err_string(&err));
             }
             Ok(())
+        }
+    }
+
+    /// The decoder has every frame up to `last_good` but lost a later one: the
+    /// next P frame predicts from the newest picture it does have. `false` when
+    /// none is left (or without [`VaapiTuning::ref_history`]): send a keyframe.
+    pub fn recover_from(&mut self, last_good: FrameId) -> bool {
+        #[cfg(not(snail_has_vaapi))]
+        {
+            let _ = last_good;
+            false
+        }
+        #[cfg(snail_has_vaapi)]
+        // SAFETY: self.raw is live and exclusively borrowed.
+        unsafe {
+            ffi::snail_va_enc_recover_from(self.raw, last_good.get()) != 0
         }
     }
 
@@ -927,6 +949,7 @@ mod tuning_tests {
                 quality_level: 7,
                 slices: 4,
                 chroma_qp_boost: 8,
+                ref_history: 1,
             }
         );
     }

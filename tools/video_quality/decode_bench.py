@@ -75,13 +75,18 @@ def adb(*command, check=True):
     return subprocess.run(["adb", *command], check=check, capture_output=True, text=True).stdout
 
 
+def build(folder):
+    binary = os.path.join(folder, "decode_bench")
+    subprocess.run([f"{NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android32-clang", "-O2", "-Wall",
+                    os.path.join(HERE, "decode_bench.c"), "-o", binary, "-lmediandk", "-landroid", "-lnativewindow", "-lz"],
+                   check=True)
+    return binary
+
+
 def run(args):
     if adb("shell", "pidof", PACKAGE, check=False).strip() and not args.force:
         sys.exit("SnailXR is open on the headset: close it first (or --force)")
-    binary = os.path.join(args.streams, "decode_bench")
-    subprocess.run([f"{NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android32-clang", "-O2", "-Wall",
-                    os.path.join(HERE, "decode_bench.c"), "-o", binary, "-lmediandk", "-landroid", "-lnativewindow"],
-                   check=True)
+    binary = build(args.streams)
     names = sorted(name for name in os.listdir(args.streams) if name.endswith(".au"))
     names.sort(key=lambda name: int(name.split("_")[1]))
     # The right eye goes with the left one.

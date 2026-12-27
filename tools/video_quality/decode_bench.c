@@ -13,6 +13,11 @@
 //
 // With a second stream (D1) two decoders work at once, one eye each, both of
 // <width>x<height>. A frame then counts from the first copy to the later eye.
+//
+// With DECODE_CRC=1 in the environment it checks pictures instead of times:
+// the decoder writes to memory and it prints "frame,crc32" of the 8-bit NV12
+// picture, -1 if it never came out. AV1 and HEVC decode to exact values, so
+// they must be those of any other decoder.
 
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
@@ -23,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <zlib.h>
 
 #define MAX_FRAMES 4096
 #define STEP_US 8333
@@ -35,9 +41,12 @@ typedef struct {
     AImageReader *reader;
     AMediaCodec *codec;
     pthread_t thread;
+    int width, height;
+    int64_t crc[MAX_FRAMES]; // plus one: 0 is a picture that never came out
 } Decoder;
 
 static Decoder decoders[2];
+static int check_pictures;
 
 static int64_t now_ns(void) {
     struct timespec t;
@@ -66,6 +75,24 @@ static void on_image(void *context, AImageReader *reader) {
     AImage_delete(image);
 }
 
+static int64_t picture_crc(Decoder *d, size_t slot, const AMediaCodecBufferInfo *info) {
+    int32_t stride = d->width, rows = d->height;
+    AMediaFormat *format = AMediaCodec_getOutputFormat(d->codec);
+    AMediaFormat_getInt32(format, "stride", &stride);
+    AMediaFormat_getInt32(format, "slice-height", &rows);
+    AMediaFormat_delete(format);
+    size_t capacity;
+    const uint8_t *data = AMediaCodec_getOutputBuffer(d->codec, slot, &capacity);
+    if (!data || info->offset + (size_t)stride * (rows + d->height / 2 - 1) + d->width > capacity)
+        die("picture layout", stride);
+    data += info->offset;
+    uLong crc = crc32(0, NULL, 0);
+    for (int y = 0; y < d->height; y++) crc = crc32(crc, data + (size_t)y * stride, d->width);
+    data += (size_t)stride * rows;
+    for (int y = 0; y < d->height / 2; y++) crc = crc32(crc, data + (size_t)y * stride, d->width);
+    return (int64_t)crc;
+}
+
 static void *drain(void *argument) {
     Decoder *d = argument;
     for (;;) {
@@ -78,8 +105,11 @@ static void *drain(void *argument) {
         }
         if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) return NULL;
         int64_t frame = info.presentationTimeUs / STEP_US - 1;
-        if (frame >= 0 && frame < MAX_FRAMES) d->decoded[frame] = at;
-        AMediaCodec_releaseOutputBuffer(d->codec, slot, true);
+        if (frame >= 0 && frame < MAX_FRAMES) {
+            d->decoded[frame] = at;
+            if (check_pictures) d->crc[frame] = picture_crc(d, slot, &info) + 1;
+        }
+        AMediaCodec_releaseOutputBuffer(d->codec, slot, !check_pictures);
     }
 }
 
@@ -98,6 +128,8 @@ static void load(Decoder *d, const char *path) {
 
 static void open_decoder(Decoder *d, const char *kind, int width, int height, int rate) {
     int av1 = !strcmp(kind, "av1");
+    d->width = width;
+    d->height = height;
     int status = AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_PRIVATE,
                                            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 6, &d->reader);
     if (status) die("reader", status);
@@ -120,7 +152,8 @@ static void open_decoder(Decoder *d, const char *kind, int width, int height, in
     AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
     AMediaFormat_setInt32(format, "priority", 0);
     AMediaFormat_setInt32(format, "operating-rate", rate);
-    if ((status = AMediaCodec_configure(d->codec, format, window, NULL, 0))) die("configure", status);
+    if (check_pictures) AMediaFormat_setInt32(format, "color-format", 21); // NV12
+    if ((status = AMediaCodec_configure(d->codec, format, check_pictures ? NULL : window, NULL, 0))) die("configure", status);
     if ((status = AMediaCodec_start(d->codec))) die("start", status);
     AMediaFormat_delete(format);
 }
@@ -146,6 +179,7 @@ int main(int argc, char **argv) {
     if (argc != 7 && argc != 8)
         die("usage: decode_bench <stream> <av1|hevc|hevc-ll> <width> <height> <fps> <operating rate> [second stream]", argc);
     int eyes = argc - 6;
+    check_pictures = getenv("DECODE_CRC") != NULL;
     double fps = atof(argv[5]);
     load(&decoders[0], argv[1]);
     if (eyes == 2) load(&decoders[1], argv[7]);
@@ -165,6 +199,10 @@ int main(int argc, char **argv) {
     }
     for (int e = 0; e < eyes; e++) pthread_join(decoders[e].thread, NULL);
     sleep_until(now_ns() + 100000000);
+    if (check_pictures) {
+        for (int i = 0; i < count; i++) printf("%d,%lld\n", i, (long long)decoders[0].crc[i] - 1);
+        return 0;
+    }
     for (int i = 0; i < count; i++) {
         int64_t sent = INT64_MAX, decoded = 0, image = 0;
         uint32_t size = 0;

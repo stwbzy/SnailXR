@@ -14,6 +14,8 @@ Rama `feat/investigacion-sin-vrchat`, sobre `main` @ `b93e6dd`. Nada instalado.
 | E1 | Prioridad en la GPU | Solo medición (`vk_wall`) y opción apagada |
 | E2 | Un ojo por motor de vídeo | Medido: 5,9 → 3,3 ms en el PC, sin juego abierto |
 | D1 | Un decoder por ojo en el visor | Medido: no gana nada; solo sirve para permitir E2 |
+| E4 | Recuperarse sin keyframe | Demostrado en banco con AV1, PC y visor; falta llevarlo a la app |
+| E3 | Enviar por franjas | Aparcado: el decoder del visor no anuncia que acepte frames a trozos |
 | M1 | Manos adelantadas | Hecho, apagado (`SNAILXR_HAND_PREDICT_MS=28`) |
 
 ## N3 · Reenvío frente a paridad
@@ -98,6 +100,42 @@ Junto con E2 la cuenta sí sale: unos 2,6 ms menos en el PC y hasta 0,5 ms más 
 visor, unos 2 ms menos en total. Es una suma de dos bancos, no una medida del camino
 entero. Antes de tocar el protocolo hay que pasar el banco de E2 con un juego abierto.
 
+## E4 · Recuperarse sin keyframe
+
+```sh
+python3 tools/video_quality/scene.py fast.rgb 40 2.4
+python3 tools/video_quality/recovery_bench.py fast.rgb out --quest
+```
+
+Hoy cada frame AV1 ocupa las ocho referencias del decoder: si uno se pierde no queda
+ninguna buena y hace falta un keyframe. Con `SNAILXR_ENC_REF_HISTORY=1` el encoder
+guarda los ocho últimos y codifica desde el último que llegó. AV1, 55 Mbps, 110 frames,
+nieve en movimiento; kB del frame que recupera:
+
+| Frames hasta recuperar | Con keyframe (hoy) | Con referencia antigua |
+| --- | --- | --- |
+| 4 | 470 | **147** |
+| 4 | 259 | **118** |
+| 6 | 259 | **115** |
+| 8 | 346 | 430, keyframe: ya no guarda el bueno |
+
+Un frame normal pesa 110 kB. Lo que llega se decodifica con los mismos píxeles que sin
+pérdidas, en el PC (dav1d, 88 de 88) y en el Quest 3S (96 de 96, sin la pérdida de 8).
+Decodificar un frame normal pasa de 5,82 a 6,01 ms, menos que la variación entre rondas
+(de 5,6 a 6,2). Los kilobytes se pueden comparar solo dentro de una fila: tras un
+keyframe el control de bitrate aprieta los frames siguientes.
+
+En la app no hace nada todavía. `KeyframeRequest` ya lleva `last_good_frame`; faltan una
+marca en el frame que diga desde cuál se recupera (protocolo nuevo, APK y servidor), que
+el visor la acepte en `ChainRecoveryState` y que el servidor llame a `recover_from`. Con
+una red sin pérdidas no se nota: ayuda a quien tenga peor Wi-Fi. Solo AV1 por VA-API.
+
+## E3 · Franjas
+
+`c2.qti.av1.decoder.low_latency` y el de HEVC anuncian `adaptive-playback` y
+`low-latency`, pero no `partial-frame`, en `media_codecs.xml` del Quest 3S. No se ha
+probado a la fuerza. Con D1 (dos decoders no ganan tiempo) no queda un camino claro.
+
 ## M1 · Manos
 
 23 grabaciones de movimiento real, 545.000 muestras. Error medio de una mano a más
@@ -116,7 +154,7 @@ Con SSW activo no hace nada, porque el visor ya lleva las manos a su sitio.
 ## Lo que queda fuera
 
 - Hace falta medir en VRChat o verlo en el visor: P2, P3, P4, P5, N1, S3.
-- Hace falta el Quest conectado, o la GPU libre: E3, E4, E5.
+- Se pueden hacer sin VRChat, con el Quest conectado o la GPU libre: E5, E6.
 - Hacen falta varias personas: I4. Son grandes y dependen de otras: I2, I3.
 - S1 y S2 son de la rama de SSW, que ya tiene su propio trabajo.
 

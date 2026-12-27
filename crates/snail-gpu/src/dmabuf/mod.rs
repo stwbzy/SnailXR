@@ -3815,6 +3815,14 @@ impl ZeroCopyVideoSession {
         Ok(())
     }
 
+    /// See [`crate::VaapiDmaBufEncoder::recover_from`]. VA-API only.
+    pub fn recover_from(&mut self, last_good: FrameId) -> bool {
+        match self.backend.as_mut() {
+            Some(VideoEncodeBackend::Vaapi { encoder, .. }) => encoder.recover_from(last_good),
+            _ => false,
+        }
+    }
+
     pub fn profile_name(&self) -> &'static str {
         self.meta.profile_name
     }

@@ -546,6 +546,7 @@ fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
             quality_level: 4,
             slices: 3,
             chroma_qp_boost: 3,
+            ref_history: 0,
         };
         let mut session =
             ZeroCopyVideoSession::open_vaapi_tuned(&gpu, node, codec, w, h, 72, 8_000_000, tuning)
@@ -2866,4 +2867,90 @@ fn eye_readback_roundtrips_srgb_crop_and_vflip() {
             && (i16::from(row7_right[2]) - 230).abs() <= 2,
         "unexpected V-flipped right bottom row: {row7_right:?}"
     );
+}
+
+/// E4: with a reference history, a loss the encoder hears of within eight
+/// frames costs a P frame. Later, or without the history, a keyframe.
+#[test]
+fn av1_recovers_from_a_loss_with_a_p_frame() {
+    let node = Path::new(crate::DEFAULT_RENDER_NODE);
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(node, crate::VaapiCodec::Av1) {
+        return;
+    }
+    let (w, h) = (640_u32, 360_u32);
+    let eye: Vec<u8> = (0..w / 2 * h)
+        .flat_map(|i| [(i % 251) as u8, (i / 640) as u8, (i % 83) as u8, 255])
+        .collect();
+    for ref_history in [0, 1] {
+        let tuning = crate::VaapiTuning {
+            ref_history,
+            ..crate::VaapiTuning::default()
+        };
+        let codec = crate::VaapiCodec::Av1;
+        let mut session =
+            ZeroCopyVideoSession::open_vaapi_tuned(&gpu, node, codec, w, h, 72, 8_000_000, tuning)
+                .unwrap();
+        let picture = ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &eye).unwrap();
+        let (register, fd) = picture.export_dmabuf(1).unwrap();
+        session.register_image(&register, fd).unwrap();
+        assert!(
+            !session.recover_from(FrameId::new(1)),
+            "nothing encoded yet"
+        );
+        for seq in 1..=40_u64 {
+            // (last good frame, whether the encoder still has something)
+            let loss = match seq {
+                10 => Some((7, true)),
+                // 8 and 9 came after that loss: it must go back to 7.
+                12 => Some((9, true)),
+                30 => Some((22, true)),
+                40 => Some((31, false)),
+                _ => None,
+            };
+            let recovered = loss.map(|(good, kept)| {
+                let recovered = session.recover_from(FrameId::new(good));
+                assert_eq!(recovered, kept && ref_history == 1, "frame {seq}");
+                recovered
+            });
+            let left = SubmitEyeMsg {
+                frame_id: seq,
+                eye: 0,
+                image_id: 1,
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_sequence: 1,
+                submitted_at_pc_ns: 1_000_000,
+                has_acquire_sync_fd: false,
+                render_work_ns: 0,
+                deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
+            };
+            let right = SubmitEyeMsg { eye: 1, ..left };
+            let force_idr = recovered == Some(false);
+            let (au, _) = session
+                .compose_and_encode_composited_gop(
+                    Some(&left),
+                    Some(&right),
+                    None,
+                    None,
+                    FrameId::new(seq),
+                    TimestampNs::new(ClockDomain::Pc, seq * 13_888_888),
+                    &CompositorRenderParams {
+                        has_scene_eyes: true,
+                        ..CompositorRenderParams::default()
+                    },
+                    true,
+                    force_idr,
+                )
+                .unwrap();
+            let keyframe = au.dependency == snail_codec::AccessUnitDependency::Independent;
+            assert_eq!(keyframe, seq == 1 || force_idr, "frame {seq}");
+            snail_codec::validate_access_unit(snail_codec::VideoCodec::Av1, keyframe, &au.bytes)
+                .unwrap_or_else(|error| panic!("frame {seq}: {error}"));
+        }
+    }
 }

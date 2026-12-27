@@ -28,6 +28,10 @@
 #define SNAIL_MAX_SURFACE_RING 4
 #define SNAIL_QP_DEFAULT 24
 #define SNAIL_MAX_SLICES 4
+/* Pictures an AV1 decoder can keep to predict from. */
+#define SNAIL_AV1_REFS 8
+#define SNAIL_AV1_REF_BROKEN UINT64_MAX
+
 /* rc_window_ms and the cycle limits of the optional tuning. */
 #define SNAIL_RC_WINDOW_MS 500
 #define SNAIL_GOP_INFINITE_HINT 0x7fffu
@@ -59,7 +63,10 @@ struct SnailVaEnc {
     VAConfigID config_id;
     VAContextID context_id;
     VABufferID coded_buf;
-    VASurfaceID recon_surfaces[2];
+    /* Two take turns; with a reference history (AV1), one per place of the
+     * decoder's reference memory and one more to write to. */
+    VASurfaceID recon_surfaces[SNAIL_AV1_REFS + 1];
+    uint32_t recon_count;
     VASurfaceID input_surfaces[SNAIL_MAX_SURFACE_RING];
     uint32_t ring_len;
 
@@ -77,6 +84,11 @@ struct SnailVaEnc {
 
     /* AV1: order_hint of the last encoded frame. */
     uint8_t av1_order_hint;
+    /* Reference history: what the decoder keeps in each of its places. */
+    uint8_t av1_ref_recon[SNAIL_AV1_REFS]; /* index in recon_surfaces */
+    uint64_t av1_ref_seq[SNAIL_AV1_REFS];  /* frame, or SNAIL_AV1_REF_BROKEN */
+    uint8_t av1_ref_from; /* place the next picture predicts from */
+    uint8_t av1_ref_to;   /* place the next picture is kept in */
     /* AV1 tiling: driver caps and the uniform grid chosen for this stream. */
     uint8_t av1_tile_size_bytes_minus1;
     uint16_t av1_max_tiles;
@@ -109,6 +121,10 @@ struct SnailVaEnc {
     uint32_t num_slices;        /* >= 1 */
     uint32_t slice_rows;        /* coding unit rows per slice */
 };
+
+static int av1_keeps_history(const SnailVaEnc *enc) {
+    return enc->codec == SNAIL_VA_CODEC_AV1 && enc->tuning.ref_history;
+}
 
 static void set_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf && err_cap > 0) {
@@ -648,12 +664,13 @@ static void destroy_stream_resources(SnailVaEnc *enc) {
         vaDestroyConfig(enc->dpy, enc->config_id);
         enc->config_id = VA_INVALID_ID;
     }
-    for (int i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < enc->recon_count; ++i) {
         if (enc->recon_surfaces[i] != VA_INVALID_SURFACE) {
             vaDestroySurfaces(enc->dpy, &enc->recon_surfaces[i], 1);
             enc->recon_surfaces[i] = VA_INVALID_SURFACE;
         }
     }
+    enc->recon_count = 0;
     enc->has_ref = 0;
     enc->ref_slot = 0;
     enc->gop_pos = 0;
@@ -1208,13 +1225,15 @@ static int init_stream_resources(
         enc->use_8x8 = 0u;
     }
 
+    uint32_t recon_count = av1_keeps_history(enc) ? SNAIL_AV1_REFS + 1u : 2u;
     st = vaCreateSurfaces(enc->dpy, rt_format, enc->aligned_w, enc->aligned_h,
-                          enc->recon_surfaces, 2, &surf_attrib, 1);
+                          enc->recon_surfaces, recon_count, &surf_attrib, 1);
     if (st != VA_STATUS_SUCCESS) {
         set_err(err_buf, err_cap, "vaCreateSurfaces (recon) failed");
         destroy_stream_resources(enc);
         return -1;
     }
+    enc->recon_count = recon_count;
     enc->has_ref = 0;
     enc->ref_slot = 0;
     enc->gop_pos = 0;
@@ -1310,8 +1329,9 @@ int snail_va_enc_open_tuned_fmt(
     enc->config_id = VA_INVALID_ID;
     enc->context_id = VA_INVALID_ID;
     enc->coded_buf = VA_INVALID_ID;
-    enc->recon_surfaces[0] = VA_INVALID_SURFACE;
-    enc->recon_surfaces[1] = VA_INVALID_SURFACE;
+    for (uint32_t i = 0; i < SNAIL_AV1_REFS + 1u; ++i) {
+        enc->recon_surfaces[i] = VA_INVALID_SURFACE;
+    }
     for (uint32_t i = 0; i < SNAIL_MAX_SURFACE_RING; ++i) {
         enc->input_surfaces[i] = VA_INVALID_SURFACE;
     }
@@ -2240,6 +2260,11 @@ static int8_t av1_uv_delta_q(const SnailVaEnc *enc) {
     return (int8_t)-(int32_t)(4u * (boost < 12u ? boost : 12u));
 }
 
+/* Places of the decoder's reference memory that a P frame overwrites. */
+static uint8_t av1_refresh_flags(const SnailVaEnc *enc) {
+    return av1_keeps_history(enc) ? (uint8_t)(1u << enc->av1_ref_to) : 0xFFu;
+}
+
 /* OBU_FRAME_HEADER with a fixed 4-byte obu_size the driver can patch. */
 static size_t build_av1_frame_header(
     const SnailVaEnc *enc,
@@ -2266,10 +2291,11 @@ static size_t build_av1_frame_header(
     bw_put_bits(&bw, order_hint, 8); /* order_hint */
     if (!is_key) {
         bw_put_bits(&bw, av1_p_uses_primary_ref() ? 0u : AV1_PRIMARY_REF_NONE, 3); /* primary_ref_frame */
-        bw_put_bits(&bw, 0xFFu, 8);                /* refresh_frame_flags */
+        bw_put_bits(&bw, av1_refresh_flags(enc), 8); /* refresh_frame_flags */
         bw_put_bit(&bw, 0);                        /* frame_refs_short_signaling */
         for (int i = 0; i < 7; ++i) {
-            bw_put_bits(&bw, 0, 3); /* ref_frame_idx[i]: the previous frame */
+            /* ref_frame_idx[i]: the previous frame, or the one to recover from */
+            bw_put_bits(&bw, enc->av1_ref_from, 3);
         }
         bw_put_bit(&bw, 0); /* render_and_frame_size_different */
         bw_put_bit(&bw, 0); /* allow_high_precision_mv */
@@ -2483,14 +2509,15 @@ static int encode_av1_picture(
     pic.reconstructed_frame = enc->recon_surfaces[curr_slot];
     pic.coded_buf = enc->coded_buf;
     for (int i = 0; i < 8; ++i) {
-        pic.reference_frames[i] = is_idr ? VA_INVALID_SURFACE : enc->recon_surfaces[enc->ref_slot];
+        uint32_t slot = av1_keeps_history(enc) ? enc->av1_ref_recon[i] : enc->ref_slot;
+        pic.reference_frames[i] = is_idr ? VA_INVALID_SURFACE : enc->recon_surfaces[slot];
     }
     for (int i = 0; i < 7; ++i) {
-        pic.ref_frame_idx[i] = 0;
+        pic.ref_frame_idx[i] = is_idr ? 0u : enc->av1_ref_from;
     }
     pic.primary_ref_frame = (!is_idr && av1_p_uses_primary_ref()) ? 0u : AV1_PRIMARY_REF_NONE;
     pic.order_hint = order_hint;
-    pic.refresh_frame_flags = 0xFF;
+    pic.refresh_frame_flags = is_idr ? 0xFFu : av1_refresh_flags(enc);
     if (!is_idr) {
         pic.ref_frame_ctrl_l0.fields.search_idx0 = 1; /* LAST_FRAME */
     }
@@ -2654,6 +2681,46 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
     }
 }
 
+/* A surface no place of the reference memory holds: there is always one. */
+static uint32_t av1_free_recon(const SnailVaEnc *enc) {
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < SNAIL_AV1_REFS; ++i) used |= 1u << enc->av1_ref_recon[i];
+    uint32_t slot = 0;
+    while (used & (1u << slot)) ++slot;
+    return slot;
+}
+
+/* Notes what the decoder holds after this picture and plans the next one. */
+static void av1_history_advance(SnailVaEnc *enc, int is_idr, uint32_t slot, uint64_t seq) {
+    for (uint32_t i = 0; i < SNAIL_AV1_REFS; ++i) {
+        if (is_idr || i == enc->av1_ref_to) {
+            enc->av1_ref_recon[i] = (uint8_t)slot;
+            enc->av1_ref_seq[i] = seq;
+        }
+    }
+    enc->av1_ref_from = is_idr ? 0u : enc->av1_ref_to;
+    enc->av1_ref_to = (uint8_t)((enc->av1_ref_from + 1u) % SNAIL_AV1_REFS);
+}
+
+int snail_va_enc_recover_from(SnailVaEnc *enc, uint64_t last_good_seq) {
+    if (!enc || !av1_keeps_history(enc) || !enc->has_ref) return 0;
+    int best = -1;
+    for (int i = 0; i < SNAIL_AV1_REFS; ++i) {
+        /* What came after may predict from a picture the decoder lacks. */
+        if (enc->av1_ref_seq[i] > last_good_seq) {
+            enc->av1_ref_seq[i] = SNAIL_AV1_REF_BROKEN;
+        } else if (best < 0 || enc->av1_ref_seq[i] > enc->av1_ref_seq[best]) {
+            best = i;
+        }
+    }
+    if (best < 0) return 0;
+    enc->av1_ref_from = (uint8_t)best;
+    if (enc->av1_ref_to == best) {
+        enc->av1_ref_to = (uint8_t)((best + 1) % SNAIL_AV1_REFS);
+    }
+    return 1;
+}
+
 int snail_va_enc_encode_surface_gop(
     SnailVaEnc *enc,
     uint32_t index,
@@ -2678,6 +2745,9 @@ int snail_va_enc_encode_surface_gop(
                      ? 1
                      : 0;
     uint32_t curr_slot = (enc->has_ref && !is_idr) ? (enc->ref_slot ^ 1u) : 0u;
+    if (av1_keeps_history(enc) && !is_idr) {
+        curr_slot = av1_free_recon(enc);
+    }
     if (out_is_idr) {
         *out_is_idr = is_idr;
     }
@@ -2767,6 +2837,9 @@ int snail_va_enc_encode_surface_gop(
     /* Advance reference chain only after bitstream extraction succeeded. */
     enc->has_ref = 1;
     enc->ref_slot = curr_slot;
+    if (av1_keeps_history(enc)) {
+        av1_history_advance(enc, is_idr, curr_slot, frame_seq);
+    }
     enc->gop_pos = is_idr ? 1u : (enc->gop_pos + 1u);
     return 0;
 }
