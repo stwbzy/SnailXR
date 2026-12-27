@@ -39,6 +39,7 @@ pub use capture_ipc::{
     FRAME_FLAG_CURSOR_CHANGED, MAX_CAPTURE_OUTPUTS, MAX_OUTPUT_NAME_BYTES,
 };
 pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
+pub use connect::{effective_uid, verify_same_user};
 pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, ColorSpace, CompositorVisualsMsg, FrameClientMessage,
     FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,

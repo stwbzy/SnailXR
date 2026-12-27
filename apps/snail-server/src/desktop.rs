@@ -312,6 +312,7 @@ impl DesktopLink {
             state.last_overlay_sequence = None;
             state.session_layer = false;
             state.session_layer_av1 = false;
+            state.resting = false;
         }
     }
 

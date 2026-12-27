@@ -129,20 +129,25 @@ impl UdpTransport {
             }
         }
 
-        match self.socket.send_to(packet.bytes, target) {
-            Ok(sent) if sent == packet.bytes.len() => {
-                self.metrics.record_sent(packet.channel, sent);
-                Ok(SendOutcome::Sent { bytes: sent })
+        loop {
+            match self.socket.send_to(packet.bytes, target) {
+                Ok(sent) if sent == packet.bytes.len() => {
+                    self.metrics.record_sent(packet.channel, sent);
+                    return Ok(SendOutcome::Sent { bytes: sent });
+                }
+                Ok(sent) => {
+                    return Err(TransportError::PartialDatagram {
+                        sent,
+                        expected: packet.bytes.len(),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.metrics.record_would_block(packet.channel);
+                    return Ok(SendOutcome::WouldBlock);
+                }
+                Err(error) => return Err(TransportError::Io(error)),
             }
-            Ok(sent) => Err(TransportError::PartialDatagram {
-                sent,
-                expected: packet.bytes.len(),
-            }),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.metrics.record_would_block(packet.channel);
-                Ok(SendOutcome::WouldBlock)
-            }
-            Err(error) => Err(TransportError::Io(error)),
         }
     }
 
@@ -160,20 +165,23 @@ impl UdpTransport {
                 required: self.maximum_datagram_bytes,
             });
         }
-        match self.socket.recv_from(output) {
-            Ok((bytes, peer)) => {
-                self.metrics.raw_received_datagrams =
-                    self.metrics.raw_received_datagrams.saturating_add(1);
-                self.metrics.raw_received_bytes = self
-                    .metrics
-                    .raw_received_bytes
-                    .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-                Ok(ReceiveOutcome::Received { bytes, peer })
+        loop {
+            match self.socket.recv_from(output) {
+                Ok((bytes, peer)) => {
+                    self.metrics.raw_received_datagrams =
+                        self.metrics.raw_received_datagrams.saturating_add(1);
+                    self.metrics.raw_received_bytes = self
+                        .metrics
+                        .raw_received_bytes
+                        .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+                    return Ok(ReceiveOutcome::Received { bytes, peer });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(ReceiveOutcome::WouldBlock);
+                }
+                Err(error) => return Err(TransportError::Io(error)),
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                Ok(ReceiveOutcome::WouldBlock)
-            }
-            Err(error) => Err(TransportError::Io(error)),
         }
     }
 
@@ -270,16 +278,57 @@ impl UdpTransport {
     pub fn poll_readable(&self, timeout: std::time::Duration) -> bool {
         socket_opts::poll_readable(&self.socket, timeout)
     }
+
+    #[cfg(unix)]
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.socket.as_raw_fd()
+    }
 }
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) mod socket_opts {
     use std::net::{TcpStream, UdpSocket};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
 
-    pub fn poll_any_readable(streams: &[&TcpStream], timeout: Duration) -> bool {
+    /// Enables aggressive TCP keepalive and Linux `TCP_USER_TIMEOUT` so
+    /// half-open links (Wi-Fi drop, USB yank, peer crash) are detected quickly
+    /// by the kernel. Best-effort: unsupported options are ignored.
+    pub fn configure_tcp_keepalive(stream: &TcpStream) {
+        let sock = socket2::SockRef::from(stream);
+        let _ = sock.set_keepalive(true);
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(3))
+            .with_interval(Duration::from_secs(1));
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        let ka = ka.with_retries(3);
+        let _ = sock.set_tcp_keepalive(&ka);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let timeout_ms: libc::c_int = 5_000;
+            // SAFETY: `stream` owns a valid TCP socket fd and `timeout_ms` is a
+            // valid `c_int` pointer of length `size_of::<c_int>()`.
+            let _ = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    (&raw const timeout_ms).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+    }
+
+    pub fn poll_any_fds(raw_fds: &[RawFd], timeout: Duration) -> bool {
+        if raw_fds.is_empty() {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
+            return false;
+        }
         let timeout_ms = if timeout.is_zero() {
             0
         } else {
@@ -287,10 +336,10 @@ pub(crate) mod socket_opts {
                 .unwrap_or(i32::MAX)
                 .max(1)
         };
-        let mut fds: Vec<libc::pollfd> = streams
+        let mut fds: Vec<libc::pollfd> = raw_fds
             .iter()
-            .map(|stream| libc::pollfd {
-                fd: stream.as_raw_fd(),
+            .map(|&fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             })
@@ -325,11 +374,13 @@ pub(crate) mod socket_opts {
     use std::net::{TcpStream, UdpSocket};
     use std::time::Duration;
 
-    pub fn poll_any_readable(_streams: &[&TcpStream], timeout: Duration) -> bool {
-        if !timeout.is_zero() {
-            std::thread::sleep(timeout);
-        }
-        false
+    pub fn configure_tcp_keepalive(stream: &TcpStream) {
+        let sock = socket2::SockRef::from(stream);
+        let _ = sock.set_keepalive(true);
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(3))
+            .with_interval(Duration::from_secs(1));
+        let _ = sock.set_tcp_keepalive(&ka);
     }
 
     pub fn poll_readable(_socket: &UdpSocket, timeout: Duration) -> bool {

@@ -485,6 +485,8 @@ impl Events {
     pub fn listen(&self, path: PathBuf) -> io::Result<EventsSocketGuard> {
         validate_private_socket_parent(&path, "events socket")?;
         let listener = UnixListener::bind(&path)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let socket = OwnedSocketPath::from_bound(&path)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -496,6 +498,9 @@ impl Events {
                 while !thread_stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if snail_local_ipc::verify_same_user(&stream).is_err() {
+                                continue;
+                            }
                             if active_socket_readers.load(Ordering::Acquire) >= MAX_SOCKET_READERS {
                                 continue; // dropping the stream closes it
                             }

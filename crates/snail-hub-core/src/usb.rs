@@ -261,7 +261,11 @@ pub fn check(system: &dyn System) -> Option<UsbInfo> {
             Ok(()) => UsbState::Ready,
             Err(reason) => UsbState::Failed(reason),
         },
-        // Not listed at all: developer mode is off, or udev hides it from adb.
+        Some((_, state)) if state.starts_with("no permissions") => UsbState::Failed(
+            "USB permission denied: install udev rule for Meta Quest (idVendor 2833) and replug"
+                .into(),
+        ),
+        // Not listed at all or `unauthorized`: developer mode is off or USB debugging not accepted.
         Some(_) | None => UsbState::Unauthorized,
     }))
 }

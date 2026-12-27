@@ -19,6 +19,7 @@ license=('MIT OR Apache-2.0')
 depends=('glibc' 'gcc-libs' 'bash' 'diffutils' 'libva' 'libpulse' 'vulkan-icd-loader')
 optdepends=(
     'intel-media-driver: VA-API encoding on Intel GPUs'
+    'mesa: VA-API encoding on AMD GPUs (radeonsi)'
     'vulkan-driver: Vulkan driver of your GPU'
     'libva-utils: let snailxr-doctor check the video encoder (vainfo)'
     'nvidia-utils: NVENC encoding and Vulkan driver on NVIDIA GPUs'
@@ -53,6 +54,9 @@ package() {
     for file in install.sh uninstall.sh snailxr-doctor; do
         install -m755 "$file" "$dest/$file"
     done
+    if [ -f snailxr-zink ]; then
+        install -m755 snailxr-zink "$dest/snailxr-zink"
+    fi
     for file in snailxr.service snailxr-capture.service \
         snailxr-server.desktop snailxr-server.svg snailxr-server.png \
         VERSION release-info INSTALL.md INSTALL.es.md; do

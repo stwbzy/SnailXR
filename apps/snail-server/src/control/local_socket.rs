@@ -73,6 +73,8 @@ pub fn spawn_control_socket(
 ) -> io::Result<ControlSocketGuard> {
     validate_private_socket_parent(&path, "control socket")?;
     let listener = UnixListener::bind(&path)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let owned_socket = OwnedSocketPath::from_bound(&path)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -104,6 +106,9 @@ pub fn spawn_control_socket(
 
 /// Handles one connection; `false` once the server stopped listening.
 fn serve_one(mut stream: UnixStream, commands: &SyncSender<ControlRequest>) -> bool {
+    if snail_local_ipc::verify_same_user(&stream).is_err() {
+        return true;
+    }
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));

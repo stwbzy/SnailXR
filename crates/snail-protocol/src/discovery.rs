@@ -155,9 +155,19 @@ impl core::fmt::Display for DiscoveryError {
 
 impl std::error::Error for DiscoveryError {}
 
+fn is_disallowed_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Whether `name` may be sent as a server name.
 pub fn valid_server_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_SERVER_NAME_BYTES && !name.chars().any(char::is_control)
+    !name.is_empty()
+        && name.len() <= MAX_SERVER_NAME_BYTES
+        && !name.chars().any(is_disallowed_name_char)
 }
 
 /// `name` cut to [`MAX_SERVER_NAME_BYTES`] at a character boundary, with
@@ -167,7 +177,7 @@ pub fn truncate_server_name(name: &str) -> &str {
     let mut end = 0;
     for (index, character) in name.char_indices() {
         let next = index + character.len_utf8();
-        if character.is_control() || next > MAX_SERVER_NAME_BYTES {
+        if is_disallowed_name_char(character) || next > MAX_SERVER_NAME_BYTES {
             break;
         }
         end = next;

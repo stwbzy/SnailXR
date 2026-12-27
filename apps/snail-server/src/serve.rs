@@ -30,6 +30,21 @@ pub fn default_ipc_dir() -> Option<PathBuf> {
         .or_else(|| absolute("XDG_RUNTIME_DIR").map(|runtime| runtime.join("snailxr")))
 }
 
+/// Private directory for administrative sockets (`control.sock`, `events.sock`,
+/// `capture.sock`, `hub.sock`) kept outside `~/.local/share/snailxr/run` so
+/// Steam `pressure-vessel` / Proton games cannot reach server administration.
+pub fn default_admin_ipc_dir() -> Option<PathBuf> {
+    let absolute = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_RUNTIME_DIR")
+        .map(|runtime| runtime.join("snailxr"))
+        .or_else(|| absolute("XDG_STATE_HOME").map(|state| state.join("snailxr/admin")))
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state/snailxr/admin")))
+}
+
 /// Creates `directory` if needed and makes it owner-only (`0700`), which the
 /// IPC services require. Fails rather than touch a directory of another user.
 pub fn prepare_private_dir(directory: &Path) -> io::Result<()> {

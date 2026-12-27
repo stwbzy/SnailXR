@@ -96,6 +96,9 @@ pub struct HostReply {
     /// Oldest entry dropped from a full secrets file, only set by
     /// [`PairingHost::respond_with_store`].
     pub evicted: Option<PairedHeadset>,
+    /// Shared secret for deriving post-pairing AEAD session keys (`v0.31`),
+    /// present whenever [`Self::grants_session`] is true.
+    pub session_secret: Option<Secret>,
 }
 
 impl HostReply {
@@ -399,14 +402,21 @@ fn authenticate(
     }
     let mut result = PairingResult::bare(sequence, PairingStatus::Authenticated);
     result.server_proof = exchange.auth_server_proof(secret);
-    reply(result, HostEvent::Authenticated)
+    let mut r = reply(result, HostEvent::Authenticated);
+    r.session_secret = Some(*secret);
+    r
 }
 
 const fn reply(result: PairingResult, event: HostEvent) -> HostReply {
+    let session_secret = match event {
+        HostEvent::Paired { secret } => Some(secret),
+        _ => None,
+    };
     HostReply {
         result,
         event,
         evicted: None,
+        session_secret,
     }
 }
 

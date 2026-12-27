@@ -59,7 +59,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 34] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 35] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -97,6 +97,10 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 34] = [
     (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
     (CapabilityFlags::SSW_HANDS_V1, SSW_HANDS_MINOR),
     (CapabilityFlags::GAME_LAUNCHER_V1, GAME_LAUNCHER_MINOR),
+    (
+        CapabilityFlags::TRANSPORT_AEAD_V1,
+        snail_protocol::TRANSPORT_AEAD_MINOR,
+    ),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {

@@ -1521,6 +1521,8 @@ where
 {
     let mut report = NetworkWorkerReport::default();
     let mut proposal = current_version();
+    let mut last_negotiated_version: Option<ProtocolVersion> = None;
+    let mut consecutive_failures: u32 = 0;
     let mut aimed_revision = None;
     let mut last_target: Option<(IpAddr, Option<[u8; 16]>)> = None;
     let mut gate = PairingGate::new(pairing.clone());
@@ -1535,6 +1537,8 @@ where
             aimed_revision = Some(target_revision);
             last_target = endpoints.map(|e| (e.control.ip(), target.server_id()));
             proposal = current_version();
+            last_negotiated_version = None;
+            consecutive_failures = 0;
             gate.reset();
             connection.update(|status| {
                 status.server = endpoints.map(|endpoints| endpoints.control);
@@ -1582,6 +1586,8 @@ where
         ) {
             Ok(mut session) => {
                 gate.succeeded(&attempt_pairing);
+                last_negotiated_version = Some(session.version);
+                consecutive_failures = 0;
                 // A downgraded session re-probes the newest version next time so
                 // an updated PC is used without restarting the app.
                 proposal = current_version();
@@ -1707,6 +1713,11 @@ where
                 overlay_ex.begin_session(false);
                 video_handoff.set_desktop_source(None);
                 video_handoff.set_foveation(None);
+                video_handoff
+                    .shared
+                    .hand_tracking_negotiated
+                    .store(false, Ordering::Release);
+                video_handoff.meta_body().set_negotiated(false);
                 match result {
                     Ok(()) => log::info!("SnailXR session closed by the headset"),
                     Err(error) => {
@@ -1730,6 +1741,7 @@ where
             Err(NetworkWorkerError::Pairing(stop)) => {
                 // The PC was reached: neither a failure nor an old protocol.
                 proposal = current_version();
+                consecutive_failures = 0;
                 gate.stopped(&attempt_pairing, stop, Instant::now());
                 connection.update(|status| {
                     status.phase = ConnectionPhase::AwaitingPairing;
@@ -1753,23 +1765,30 @@ where
                     gate.failed(&attempt_pairing);
                 }
                 report.handshake_failures = report.handshake_failures.saturating_add(1);
+                consecutive_failures = consecutive_failures.saturating_add(1);
                 let mut issue = ConnectionIssue::from_error(&error);
                 if matches!(error, NetworkWorkerError::HandshakeClosedByPeer) {
                     let rejected = proposal;
-                    proposal = match next_older_proposal(proposal) {
-                        Some(older) => {
-                            report.version_downgrades = report.version_downgrades.saturating_add(1);
-                            issue = ConnectionIssue::ServerRejectedVersion { proposed: rejected };
-                            older
-                        }
-                        None => {
-                            issue = ConnectionIssue::ServerProtocolUnsupported {
-                                newest: current_version(),
-                                oldest: rejected,
-                            };
-                            current_version()
-                        }
-                    };
+                    // Never silently downgrade below a version this PC already
+                    // negotiated (e.g. during a brief server restart).
+                    if last_negotiated_version.is_none() {
+                        proposal = match next_older_proposal(proposal) {
+                            Some(older) => {
+                                report.version_downgrades =
+                                    report.version_downgrades.saturating_add(1);
+                                issue =
+                                    ConnectionIssue::ServerRejectedVersion { proposed: rejected };
+                                older
+                            }
+                            None => {
+                                issue = ConnectionIssue::ServerProtocolUnsupported {
+                                    newest: current_version(),
+                                    oldest: rejected,
+                                };
+                                current_version()
+                            }
+                        };
+                    }
                 }
                 let message = error.to_string();
                 // Every retry fails alike; say it once.
@@ -1787,7 +1806,28 @@ where
         }
         if !handoff.should_stop() && target.revision() == target_revision && !pairing.ends_session()
         {
-            handoff.wait_for_stop_or_timeout(config.reconnect_backoff);
+            // Exponential backoff with bounded jitter, capped at max(base, 5s).
+            // Fast test configs (base < 100ms) stay proportional to base so
+            // multi-step negotiation tests remain snappy.
+            let base = config.reconnect_backoff;
+            let shift = consecutive_failures.saturating_sub(1).min(4);
+            let max_backoff = if base >= Duration::from_millis(100) {
+                Duration::from_secs(5).max(base)
+            } else {
+                base.saturating_mul(4)
+            };
+            let scaled = base.saturating_mul(1_u32 << shift).min(max_backoff);
+            let jitter_pct = 90_u32
+                + (report
+                    .connection_attempts
+                    .wrapping_mul(1_103_515_245)
+                    .wrapping_add(12_345)
+                    % 21) as u32;
+            let delay = scaled
+                .saturating_mul(jitter_pct)
+                .checked_div(100)
+                .unwrap_or(scaled);
+            handoff.wait_for_stop_or_timeout(delay);
         }
     }
     connection.update(|status| status.phase = ConnectionPhase::Stopped);
@@ -1957,7 +1997,10 @@ fn connect_session(
         av1_enabled,
     );
     // Always announced: this app has no unpaired mode.
-    client_caps.features = client_caps.features.union(CapabilityFlags::PAIRING_V1);
+    client_caps.features = client_caps
+        .features
+        .union(CapabilityFlags::PAIRING_V1)
+        .union(CapabilityFlags::TRANSPORT_AEAD_V1);
     // A PC at a loopback address is at the other end of `adb reverse`.
     if config.pcvr_avc_sbs && config.control_address.ip().is_loopback() {
         client_caps.features = client_caps.features.union(CapabilityFlags::WIRED_TCP_V1);
@@ -2073,6 +2116,34 @@ fn connect_session(
     report.udp_socket_tuning =
         Some(udp.apply_tuning(snail_transport::SocketTuning::pcvr_headset()));
     report.negotiated_minor = Some(server_hello.accepted_version.minor);
+    if capability_negotiated(
+        server_hello.accepted_version,
+        negotiated_features,
+        CapabilityFlags::TRANSPORT_AEAD_V1,
+    ) {
+        if let Some(mat) = pairing.take_session_material() {
+            let keys = snail_transport::SessionKeys::derive(
+                mat.secret.as_bytes(),
+                &mat.server_id,
+                &mat.client_id,
+                server_hello.session_id,
+                &mat.server_nonce,
+                &mat.client_nonce,
+            );
+            control.enable_aead(
+                &keys.c2s_control,
+                &keys.s2c_control,
+                server_hello.session_id,
+            );
+            udp.enable_aead(
+                &keys.c2s_realtime,
+                &keys.s2c_realtime,
+                server_hello.session_id,
+                keys.session_tag,
+            );
+            log::info!("SnailXR v0.31 TRANSPORT_AEAD_V1 enabled (ChaCha20-Poly1305)");
+        }
+    }
     let wired = capability_negotiated(
         server_hello.accepted_version,
         negotiated_features,
@@ -2085,6 +2156,12 @@ fn connect_session(
             config.connect_timeout,
         )?;
         log::info!("SnailXR USB (wired) session: realtime over TCP");
+    } else if cfg!(target_os = "android") && config.realtime_address.ip().is_loopback() {
+        log::warn!(
+            "SnailXR USB target {} did not negotiate WIRED_TCP_V1; refusing loopback UDP",
+            config.realtime_address
+        );
+        return Err(NetworkWorkerError::WiredLinkLost);
     }
     Ok(NetworkSession {
         version: server_hello.accepted_version,
@@ -2253,6 +2330,8 @@ where
     let mut receive_buffer = [0_u8; DATAGRAM_LIMIT];
     let mut last_generation = None;
     let mut last_peer_response = Instant::now();
+    let mut last_realtime_rx = Instant::now();
+    let mut realtime_probe_sent: Option<Instant> = None;
     let mut active_stream: Option<ActiveSyntheticStream> = None;
     let mut active_layer: Option<ActiveLayer> = None;
     let sync_config =
@@ -2335,8 +2414,17 @@ where
 
         match session.control.try_receive() {
             Ok(ControlReceiveOutcome::Frame(frame)) => {
-                let envelope = decode_message(frame)?;
-                if envelope.session_id != session.session_id {
+                let envelope = match decode_message(frame) {
+                    Ok(envelope) => envelope,
+                    Err(err) => {
+                        log::warn!("ignoring malformed control frame: {err}");
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                        continue;
+                    }
+                };
+                if envelope.session_id != session.session_id || envelope.version != session.version
+                {
                     report.invalid_control_frames = report.invalid_control_frames.saturating_add(1);
                 } else if matches!(envelope.message, Message::Disconnect(_)) {
                     finish_stream(&mut active_stream, video_handoff, report);
@@ -2740,8 +2828,8 @@ where
         }
 
         for _ in 0..MAX_DATAGRAMS_PER_TICK {
-            match session.udp.try_receive_from(&mut receive_buffer)? {
-                ReceiveOutcome::Received { bytes, peer } => {
+            match session.udp.try_receive_from(&mut receive_buffer) {
+                Ok(ReceiveOutcome::Received { bytes, peer }) => {
                     let t4 = read_clock(clock)?;
                     if peer != config.realtime_address {
                         report.invalid_datagrams = report.invalid_datagrams.saturating_add(1);
@@ -2762,10 +2850,18 @@ where
                         haptic_handoff,
                         &audio_runtime,
                     )? {
-                        last_peer_response = Instant::now();
+                        let now_rx = Instant::now();
+                        last_peer_response = now_rx;
+                        last_realtime_rx = now_rx;
+                        realtime_probe_sent = None;
                     }
                 }
-                ReceiveOutcome::WouldBlock => break,
+                Ok(ReceiveOutcome::WouldBlock) => break,
+                Err(err) if err.is_transient_udp() => {
+                    log::debug!("ignoring transient UDP receive error: {err}");
+                    break;
+                }
+                Err(err) => return Err(err.into()),
             }
         }
         if mic_negotiated {
@@ -2943,6 +3039,34 @@ where
             finish_stream(&mut active_stream, video_handoff, report);
             video_handoff.clear_clock_mapper();
             return Err(NetworkWorkerError::PeerTimedOut);
+        }
+
+        // TCP HostTelemetry (1 Hz) refreshes `last_peer_response`, which would
+        // otherwise mask a one-way PC->Quest UDP blackhole forever. Probe once
+        // and reconnect if realtime datagrams do not resume.
+        if last_realtime_rx.elapsed() >= config.peer_timeout {
+            let probe_grace = Duration::from_millis(1_500).min(config.peer_timeout);
+            match realtime_probe_sent {
+                None => {
+                    realtime_probe_sent = Some(Instant::now());
+                    next_sync = Instant::now();
+                    if let Some(active) = active_stream.as_mut() {
+                        let _ = request_recovery_after_drop(
+                            0, 1, config, handoff, session, report, active,
+                        );
+                    }
+                    log::warn!(
+                        "realtime channel silent for {:?} while control is alive; probing",
+                        last_realtime_rx.elapsed()
+                    );
+                }
+                Some(sent_at) if sent_at.elapsed() >= probe_grace => {
+                    finish_stream(&mut active_stream, video_handoff, report);
+                    video_handoff.clear_clock_mapper();
+                    return Err(NetworkWorkerError::RealtimeChannelLost);
+                }
+                Some(_) => {}
+            }
         }
 
         let now_instant = Instant::now();
@@ -4622,7 +4746,7 @@ fn send_realtime(
         },
         &mut bytes,
     )?;
-    Ok(session.udp.try_send_to(
+    match session.udp.try_send_to(
         RealtimePacket {
             channel,
             session_id: session.session_id,
@@ -4633,7 +4757,11 @@ fn send_realtime(
         },
         target,
         now,
-    )?)
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if err.is_transient_udp() => Ok(SendOutcome::WouldBlock),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn send_control(

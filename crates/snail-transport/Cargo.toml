@@ -7,9 +7,13 @@ description = "SnailXR message delivery and transport boundary."
 readme = "README.md"
 
 [dependencies]
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
 libc = "0.2"
+sha2 = "0.10"
 snail-core = { path = "../snail-core" }
 socket2 = { version = "0.5", features = ["all"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [lints.rust]
 # Unix poll(2) call is isolated in one small module.

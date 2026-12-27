@@ -1284,8 +1284,8 @@ impl DbusSession {
                 append_dict_bool(self.lib, &mut dict, c"multiple", false)?;
                 // cursor_mode = 2 (EMBEDDED, universally supported across compositors)
                 append_dict_u32(self.lib, &mut dict, c"cursor_mode", 2)?;
-                // persist_mode = 1 (persist while server runs so reopen skips picker)
-                append_dict_u32(self.lib, &mut dict, c"persist_mode", 1)?;
+                // persist_mode = 2 (persist across server restarts via restore_token)
+                append_dict_u32(self.lib, &mut dict, c"persist_mode", 2)?;
                 if let Some(token) = restore_token.filter(|t| !t.is_empty()) {
                     append_dict_str(self.lib, &mut dict, c"restore_token", token)?;
                 }
@@ -2547,6 +2547,43 @@ impl Drop for PortalCaptureHandle {
     }
 }
 
+fn portal_restore_token_path() -> Option<std::path::PathBuf> {
+    let absolute = |var: &str| {
+        std::env::var_os(var)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .map(|s| s.join("snailxr/portal_restore_token"))
+        .or_else(|| absolute("HOME").map(|h| h.join(".local/state/snailxr/portal_restore_token")))
+}
+
+fn load_persisted_restore_token() -> Option<String> {
+    let path = portal_restore_token_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 512).then(|| trimmed.to_owned())
+}
+
+fn save_persisted_restore_token(token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return;
+    }
+    let Some(path) = portal_restore_token_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    if std::fs::write(&path, trimmed).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 fn run_portal_worker(
     config: PortalCaptureConfig,
     stop: &AtomicBool,
@@ -2556,8 +2593,15 @@ fn run_portal_worker(
     let pw = pipewire_lib()?;
     let mut dbus = DbusSession::connect()?;
     let session_handle = dbus.create_session(stop)?;
-    dbus.select_sources(&session_handle, config.restore_token.as_deref(), stop)?;
+    let effective_token = config
+        .restore_token
+        .clone()
+        .or_else(load_persisted_restore_token);
+    dbus.select_sources(&session_handle, effective_token.as_deref(), stop)?;
     let start_reply = dbus.start_session(&session_handle, stop)?;
+    if let Some(ref token) = start_reply.restore_token {
+        save_persisted_restore_token(token);
+    }
     let pw_fd = dbus.open_pipewire_remote(&session_handle)?;
 
     let outputs: Vec<OutputInfo> = start_reply

@@ -126,7 +126,22 @@ impl GamesHandle {
         if !state.available {
             return;
         }
+        // Only accept icon chunks for hashes present in the current game list
+        // so unsolicited `GameIcon` messages cannot grow `state.icons` without bound.
+        if piece.icon == 0
+            || !state
+                .view
+                .games
+                .iter()
+                .any(|game| game.icon_hash == piece.icon)
+        {
+            return;
+        }
         let total = piece.total_bytes as usize;
+        if total == 0 || total > snail_protocol::MAX_GAME_ICON_BYTES {
+            state.incoming = None;
+            return;
+        }
         if piece.offset == 0 {
             state.incoming = Some((piece.icon, total, Vec::with_capacity(total)));
         }
@@ -134,6 +149,10 @@ impl GamesHandle {
             Some((hash, size, png))
                 if (*hash, *size, png.len()) == (piece.icon, total, piece.offset as usize) =>
             {
+                if png.len().saturating_add(piece.data.len()) > *size {
+                    state.incoming = None;
+                    return;
+                }
                 png.extend_from_slice(piece.data);
                 png.len() == total
             }
@@ -147,6 +166,11 @@ impl GamesHandle {
         }
         if let Some((hash, _, png)) = state.incoming.take() {
             if game_icon_hash(&png) == hash {
+                if state.icons.len() >= KEPT_ICONS && !state.icons.contains_key(&hash) {
+                    let active_hashes: Vec<u64> =
+                        state.view.games.iter().map(|g| g.icon_hash).collect();
+                    state.icons.retain(|h, _| active_hashes.contains(h));
+                }
                 state.icons.insert(hash, png.into());
                 state.fill_icons();
             }
@@ -306,5 +330,17 @@ mod tests {
         active.vr_active = true;
         handle.set_list(&active);
         assert!(!handle.launch(1), "a VR game is open");
+    }
+
+    #[test]
+    fn unsolicited_icons_are_ignored() {
+        let handle = GamesHandle::default();
+        handle.begin_session(true);
+        handle.set_list(&list(&[(1, 111)]));
+        let rogue_png = vec![9_u8; 64];
+        let rogue_hash = game_icon_hash(&rogue_png);
+        assert_ne!(rogue_hash, 111);
+        send(&handle, rogue_hash, &rogue_png);
+        assert!(handle.lock().icons.is_empty());
     }
 }

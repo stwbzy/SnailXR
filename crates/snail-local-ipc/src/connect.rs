@@ -60,6 +60,28 @@ pub(crate) fn poll_fd_readable(fd: RawFd, timeout_ms: i32) -> bool {
     }
 }
 
+pub(crate) fn set_send_timeout_fd(raw_fd: libc::c_int, timeout: Duration) -> io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX) as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: `raw_fd` is a valid socket owned by caller and `tv` is a properly
+    // initialized `libc::timeval`.
+    let rc = unsafe {
+        libc::setsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn set_nonblocking_fd(raw_fd: libc::c_int, nonblocking: bool) -> io::Result<()> {
     // SAFETY: F_GETFL/F_SETFL operate on an open socket descriptor owned by the caller.
     let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
@@ -203,7 +225,7 @@ fn wait_connected(fd: &OwnedFd, timeout: Duration) -> io::Result<()> {
     }
 }
 
-pub(crate) fn effective_uid() -> u32 {
+pub fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and only reads process credentials.
     unsafe { libc::geteuid() }
 }
@@ -569,7 +591,7 @@ pub(crate) fn create_memfd_file(name: &std::ffi::CStr) -> std::fs::File {
     create_memfd_result(name).expect("create memfd file")
 }
 
-pub(crate) fn verify_same_user(fd: &impl AsRawFd) -> io::Result<()> {
+pub fn verify_same_user(fd: &impl AsRawFd) -> io::Result<()> {
     let peer = peer_credentials(fd)?;
     if peer.uid != effective_uid() {
         return Err(io::Error::new(

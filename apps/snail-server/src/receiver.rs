@@ -384,10 +384,23 @@ impl TrackingReceiver {
             }
             Ok(_) | Err(_) => return Ok(self.reject()),
         };
-        if peer.ip() != self.control_peer_ip
-            || self.udp_peer.is_some_and(|established| established != peer)
-        {
+        let aead_roaming = snail_protocol::capability_negotiated(
+            self.version,
+            self.negotiated_features,
+            CapabilityFlags::TRANSPORT_AEAD_V1,
+        );
+        if !aead_roaming && peer.ip() != self.control_peer_ip {
             return Ok(self.reject());
+        }
+        if self.udp_peer.is_some_and(|established| established != peer) {
+            // Allow NAT port rebind / IP roaming ONLY once the datagram passed
+            // TRANSPORT_AEAD_V1 authentication. Unauthenticated sessions keep
+            // strict IP+port pinning.
+            if aead_roaming {
+                self.udp_peer = Some(peer);
+            } else {
+                return Ok(self.reject());
+            }
         }
 
         let outcome = match envelope.message {

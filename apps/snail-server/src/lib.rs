@@ -99,8 +99,8 @@ pub use receiver::{
 };
 pub use runtime_bridge::{LiveTrackingSink, RuntimeBridgeReport, RuntimeTrackingBridge};
 pub use serve::{
-    clear_stale_socket, default_ipc_dir, lan_ipv4, prepare_private_dir, SERVE_CONTROL_PORT,
-    SERVE_REALTIME_PORT,
+    clear_stale_socket, default_admin_ipc_dir, default_ipc_dir, lan_ipv4, prepare_private_dir,
+    SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
 };
 pub use server::{
     format_bind_io_error, format_operator_error, BoundEndpoints, CompletedSessionReport, M6Server,

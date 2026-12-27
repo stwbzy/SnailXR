@@ -4,10 +4,12 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use crate::aead::{ControlAead, AEAD_TAG_BYTES};
 use crate::{Channel, TransportError, TransportMetrics};
 
-/// Compile-time ceiling for one reliable control frame.
+/// Compile-time ceiling for one reliable control frame (plaintext).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4_096;
+const MAX_WIRE_CONTROL_FRAME_BYTES: usize = MAX_CONTROL_FRAME_BYTES + AEAD_TAG_BYTES;
 const LENGTH_PREFIX_BYTES: usize = 2;
 
 /// Result of attempting or polling one bounded control send.
@@ -37,15 +39,16 @@ pub enum ControlReceiveOutcome<'a> {
 pub struct TcpControlStream {
     stream: TcpStream,
     maximum_frame_bytes: usize,
-    write_buffer: [u8; MAX_CONTROL_FRAME_BYTES + LENGTH_PREFIX_BYTES],
+    write_buffer: [u8; MAX_WIRE_CONTROL_FRAME_BYTES + LENGTH_PREFIX_BYTES],
     write_length: usize,
     write_position: usize,
     read_prefix: [u8; LENGTH_PREFIX_BYTES],
     read_prefix_position: usize,
-    read_buffer: [u8; MAX_CONTROL_FRAME_BYTES],
+    read_buffer: [u8; MAX_WIRE_CONTROL_FRAME_BYTES],
     read_expected: Option<usize>,
     read_position: usize,
     metrics: TransportMetrics,
+    aead: Option<ControlAead>,
 }
 
 impl TcpControlStream {
@@ -89,19 +92,37 @@ impl TcpControlStream {
         }
         stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
+        crate::udp::socket_opts::configure_tcp_keepalive(&stream);
         Ok(Self {
             stream,
             maximum_frame_bytes,
-            write_buffer: [0; MAX_CONTROL_FRAME_BYTES + LENGTH_PREFIX_BYTES],
+            write_buffer: [0; MAX_WIRE_CONTROL_FRAME_BYTES + LENGTH_PREFIX_BYTES],
             write_length: 0,
             write_position: 0,
             read_prefix: [0; LENGTH_PREFIX_BYTES],
             read_prefix_position: 0,
-            read_buffer: [0; MAX_CONTROL_FRAME_BYTES],
+            read_buffer: [0; MAX_WIRE_CONTROL_FRAME_BYTES],
             read_expected: None,
             read_position: 0,
             metrics: TransportMetrics::default(),
+            aead: None,
         })
+    }
+
+    /// Enables ChaCha20-Poly1305 AEAD (`TRANSPORT_AEAD_V1`) for all subsequent
+    /// frames sent and received on this control stream.
+    pub fn enable_aead(
+        &mut self,
+        tx_key: &[u8; 32],
+        rx_key: &[u8; 32],
+        session_id: snail_core::SessionId,
+    ) {
+        self.aead = Some(ControlAead::new(tx_key, rx_key, session_id));
+    }
+
+    /// Whether AEAD encryption/authentication is active on this stream.
+    pub const fn aead_enabled(&self) -> bool {
+        self.aead.is_some()
     }
 
     /// Copies one frame into the only pending slot and tries to flush it.
@@ -121,11 +142,16 @@ impl TcpControlStream {
             });
         }
 
-        let length = u16::try_from(frame.len()).expect("validated control length fits in u16");
+        let wire_len = if let Some(aead) = &mut self.aead {
+            aead.seal(frame, &mut self.write_buffer[LENGTH_PREFIX_BYTES..])?
+        } else {
+            self.write_buffer[LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + frame.len()]
+                .copy_from_slice(frame);
+            frame.len()
+        };
+        let length = u16::try_from(wire_len).expect("validated control length fits in u16");
         self.write_buffer[..LENGTH_PREFIX_BYTES].copy_from_slice(&length.to_le_bytes());
-        self.write_buffer[LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + frame.len()]
-            .copy_from_slice(frame);
-        self.write_length = LENGTH_PREFIX_BYTES + frame.len();
+        self.write_length = LENGTH_PREFIX_BYTES + wire_len;
         self.write_position = 0;
         self.poll_flush()
     }
@@ -139,6 +165,7 @@ impl TcpControlStream {
             {
                 Ok(0) => return Err(TransportError::ConnectionClosed),
                 Ok(written) => self.write_position += written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.metrics.record_would_block(Channel::Control);
                     return Ok(ControlSendOutcome::Pending);
@@ -166,6 +193,7 @@ impl TcpControlStream {
                 {
                     Ok(0) => return Err(TransportError::ConnectionClosed),
                     Ok(read) => self.read_prefix_position += read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         return Ok(ControlReceiveOutcome::WouldBlock);
                     }
@@ -175,10 +203,15 @@ impl TcpControlStream {
                     continue;
                 }
                 let expected = usize::from(u16::from_le_bytes(self.read_prefix));
-                if expected == 0 || expected > self.maximum_frame_bytes {
+                let max_wire = if self.aead.is_some() {
+                    self.maximum_frame_bytes + AEAD_TAG_BYTES
+                } else {
+                    self.maximum_frame_bytes
+                };
+                if expected == 0 || expected > max_wire {
                     return Err(TransportError::PacketTooLarge {
                         actual: expected,
-                        maximum: self.maximum_frame_bytes,
+                        maximum: max_wire,
                     });
                 }
                 self.read_expected = Some(expected);
@@ -194,6 +227,7 @@ impl TcpControlStream {
             {
                 Ok(0) => return Err(TransportError::ConnectionClosed),
                 Ok(read) => self.read_position += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(ControlReceiveOutcome::WouldBlock);
                 }
@@ -203,8 +237,16 @@ impl TcpControlStream {
                 self.read_expected = None;
                 self.read_prefix_position = 0;
                 self.read_position = 0;
-                self.metrics.record_received(Channel::Control, expected);
-                return Ok(ControlReceiveOutcome::Frame(&self.read_buffer[..expected]));
+                let plaintext_len = if let Some(aead) = &mut self.aead {
+                    aead.open_in_place(&mut self.read_buffer, expected)?
+                } else {
+                    expected
+                };
+                self.metrics
+                    .record_received(Channel::Control, plaintext_len);
+                return Ok(ControlReceiveOutcome::Frame(
+                    &self.read_buffer[..plaintext_len],
+                ));
             }
         }
     }

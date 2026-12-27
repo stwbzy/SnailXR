@@ -297,6 +297,9 @@ impl CapabilityFlags {
     /// Server lists the last VR games and opens the one the headset picks
     /// (`GameList`, `GameIcon`, `GameRequest`, `GameLaunchStatus`; `v0.30`).
     pub const GAME_LAUNCHER_V1: Self = Self(1 << 33);
+    /// Both endpoints wrap post-pairing TCP control and UDP/wired realtime
+    /// traffic in ChaCha20-Poly1305 AEAD (`v0.31`, ADR-0015). Needs `PAIRING_V1`.
+    pub const TRANSPORT_AEAD_V1: Self = Self(1 << 34);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

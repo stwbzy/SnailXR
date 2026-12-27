@@ -38,6 +38,14 @@ pub fn read_procs() -> Vec<Proc> {
 }
 
 fn find_tool(name: &str) -> Result<PathBuf, String> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
     ["/usr/bin", "/bin", "/usr/sbin"]
         .iter()
         .map(|d| Path::new(d).join(name))

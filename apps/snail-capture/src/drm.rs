@@ -358,11 +358,40 @@ impl Card {
     /// planes are listed with the overlays).
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
+        // Because `snail-capture` holds `CAP_SYS_ADMIN` for DRM `GETFB2`,
+        // strictly restrict opened paths to real `/dev/dri/card<N>` character
+        // devices (major 226) and refuse symlinks.
+        let valid_name = path.parent() == Some(Path::new("/dev/dri"))
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("card"))
+                .is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                });
+        if !valid_name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing non-DRM card path: {}", path.display()),
+            ));
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)?;
+        let meta = file.metadata()?;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let major = libc::major(meta.rdev());
+        if !meta.file_type().is_char_device() || major != 226 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a DRM character device (major 226)",
+                    path.display()
+                ),
+            ));
+        }
         let card = Self {
             file,
             path: path.to_owned(),

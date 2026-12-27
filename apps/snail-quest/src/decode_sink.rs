@@ -422,8 +422,11 @@ mod android {
                     (width, height),
                 );
                 if let Err(error) = result {
+                    log::error!(
+                        "M8 network AVC decode sink stopped with error (keeping network session alive for recovery): {error}"
+                    );
                     report.terminal_error = Some(error);
-                    tracking.request_stop();
+                    let _ = &tracking;
                 }
                 if let Err(error) = decoder.stop() {
                     report.terminal_error = Some(error.to_string());

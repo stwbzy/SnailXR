@@ -92,15 +92,13 @@ if [ -n "$GROUP" ]; then
 fi
 
 find_sbin_tool() {
-    if command -v "$1" >/dev/null 2>&1; then
-        command -v "$1"
-    elif [ -x "/usr/sbin/$1" ]; then
-        printf '/usr/sbin/%s\n' "$1"
-    elif [ -x "/sbin/$1" ]; then
-        printf '/sbin/%s\n' "$1"
-    else
-        return 1
-    fi
+    for dir in /usr/sbin /sbin /usr/bin /bin; do
+        if [ -x "$dir/$1" ]; then
+            printf '%s/%s\n' "$dir" "$1"
+            return 0
+        fi
+    done
+    return 1
 }
 
 BUILT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/snail-capture"

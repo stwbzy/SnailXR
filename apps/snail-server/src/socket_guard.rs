@@ -17,10 +17,13 @@ pub fn validate_private_socket_parent(path: &Path, label: &str) -> io::Result<()
             )
         })?;
     let metadata = fs::symlink_metadata(parent)?;
-    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir()
+        || metadata.uid() != snail_local_ipc::effective_uid()
+        || metadata.mode() & 0o077 != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{label} parent must be a private directory (mode 0700)"),
+            format!("{label} parent must be an owner-only private directory (mode 0700)"),
         ));
     }
     Ok(())

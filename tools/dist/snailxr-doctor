@@ -368,6 +368,10 @@ check_openvr() {
         fix "run install.sh again"
     fi
     check_vrpath "$SX_OPENVR_FILE" "Steam/Proton"
+    if [ -d "$HOME/snap/steam" ]; then
+        warn "Snap Steam detected ($HOME/snap/steam): Snap confinement blocks SnailXR's OpenVR runtime and IPC sockets"
+        fix "Install Steam from the official .deb package (or Flathub) instead of the Ubuntu Snap"
+    fi
     if sx_flatpak_steam_present; then
         warn "Steam from Flathub detected: experimental, never tested with SnailXR"
         check_vrpath "$SX_FLATPAK_HOME/.config/openvr/openvrpaths.vrpath" "Flatpak Steam"
@@ -998,7 +1002,7 @@ check_network() {
 
 check_standable() {
     local steam found=0 owner
-    for steam in "$SX_XDG_DATA/Steam" "$HOME/.steam/steam" "$SX_FLATPAK_HOME/.local/share/Steam"; do
+    for steam in "$SX_XDG_DATA/Steam" "$HOME/.steam/steam" "$SX_FLATPAK_HOME/.local/share/Steam" "$SX_FLATPAK_HOME/data/Steam"; do
         if [ -f "$steam/steamapps/common/Standable Full Body Estimation/bin/linux64/driver_standable.so" ]; then
             found=1
         fi

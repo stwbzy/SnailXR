@@ -28,8 +28,12 @@ fn dbus_tool() -> Option<DbusTool> {
         Some(DbusTool::Gdbus)
     } else if command_exists("qdbus6") {
         Some(DbusTool::Qdbus("qdbus6"))
+    } else if command_exists("qdbus-qt6") {
+        Some(DbusTool::Qdbus("qdbus-qt6"))
     } else if command_exists("qdbus") {
         Some(DbusTool::Qdbus("qdbus"))
+    } else if command_exists("qdbus-qt5") {
+        Some(DbusTool::Qdbus("qdbus-qt5"))
     } else {
         None
     }

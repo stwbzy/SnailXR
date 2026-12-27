@@ -20,19 +20,20 @@ use snail_server::control::{
     SettingChange, SettingKey, SettingValue, SswEstimator, StreamControl, COMMAND_HELP,
 };
 use snail_server::{
-    clear_stale_socket, default_ipc_dir, default_paired_headsets_path, default_server_id_path,
-    default_server_name, format_bind_io_error, format_operator_error, format_server_id, lan_ipv4,
-    load_or_create_server_id, luma_edge_contrast_score, prepare_private_dir, publish_pose_fixture,
-    supports_zero_copy_codec, supports_zero_copy_codec_with_format, ten_bit_requested_from_env,
-    AbrController, AbrDecision, BeaconConfig, BeaconService, BodyControl, CalibrationIpcService,
-    CalibrationObserver, CalibrationTrackingSink, DesktopHostConfig, DynamicStreamController,
-    FrameHostConfig, FrameIpcHostService, FrameRates, HsaaRecordAction, HsaaRecordRequest,
-    I420Frame, I420Geometry, I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server,
-    M7SyntheticServer, PairingGate, PoseInputIpcService, PoseInputTrackingSink, PoseIpcService,
-    PoseSourceBinding, ReceiverConfig, ResampleQuality, ServerConfig, SswMode, SswRecordAction,
-    SswRecordRequest, SswSendStats, SyntheticImpairment, SyntheticServerConfig, VaapiCodec,
-    VideoSourceProfile, DEFAULT_HSAA_RECORD_SECONDS, DEFAULT_SSW_RECORD_SECONDS,
-    SERVE_CONTROL_PORT, SERVE_REALTIME_PORT,
+    clear_stale_socket, default_admin_ipc_dir, default_ipc_dir, default_paired_headsets_path,
+    default_server_id_path, default_server_name, format_bind_io_error, format_operator_error,
+    format_server_id, lan_ipv4, load_or_create_server_id, luma_edge_contrast_score,
+    prepare_private_dir, publish_pose_fixture, supports_zero_copy_codec,
+    supports_zero_copy_codec_with_format, ten_bit_requested_from_env, AbrController, AbrDecision,
+    BeaconConfig, BeaconService, BodyControl, CalibrationIpcService, CalibrationObserver,
+    CalibrationTrackingSink, DesktopHostConfig, DynamicStreamController, FrameHostConfig,
+    FrameIpcHostService, FrameRates, HsaaRecordAction, HsaaRecordRequest, I420Frame, I420Geometry,
+    I420Resampler, IpcTrackingSink, LiveVideoMailbox, M6Server, M7SyntheticServer, PairingGate,
+    PoseInputIpcService, PoseInputTrackingSink, PoseIpcService, PoseSourceBinding, ReceiverConfig,
+    ResampleQuality, ServerConfig, SswMode, SswRecordAction, SswRecordRequest, SswSendStats,
+    SyntheticImpairment, SyntheticServerConfig, VaapiCodec, VideoSourceProfile,
+    DEFAULT_HSAA_RECORD_SECONDS, DEFAULT_SSW_RECORD_SECONDS, SERVE_CONTROL_PORT,
+    SERVE_REALTIME_PORT,
 };
 use snail_timing::{
     AutoDrsConfig, AutoDrsController, DrsBudgetSample, RenderScaleMille, SamplingRecommendation,
@@ -927,6 +928,7 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
         options.config_path = default_server_conf_path();
     }
 
+    let explicit_ipc_dir = ipc_dir.is_some();
     let ipc_dir = match ipc_dir {
         Some(directory) => directory,
         None => default_ipc_dir()
@@ -942,7 +944,15 @@ fn run_serve(arguments: &mut impl Iterator<Item = String>, executable: &str) -> 
         clear_stale_socket(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         *field = path.to_string_lossy().into_owned();
     }
-    let control_socket = ipc_dir.join(snail_server::control::CONTROL_SOCKET_NAME);
+    let admin_ipc_dir = if explicit_ipc_dir {
+        ipc_dir.clone()
+    } else {
+        let dir = default_admin_ipc_dir().unwrap_or_else(|| ipc_dir.clone());
+        prepare_private_dir(&dir)
+            .map_err(|e| format!("admin IPC directory {}: {e}", dir.display()))?;
+        dir
+    };
+    let control_socket = admin_ipc_dir.join(snail_server::control::CONTROL_SOCKET_NAME);
     clear_stale_socket(&control_socket)
         .map_err(|e| format!("{}: {e}", control_socket.display()))?;
     options.control_socket = Some(control_socket);
@@ -1097,13 +1107,26 @@ fn run_ctl(arguments: &mut impl Iterator<Item = String>, executable: &str) -> Re
             "usage: {executable} ctl [--ipc-dir DIR] <command>   (e.g. '{executable} ctl clip save')"
         ));
     }
-    let dir = match ipc_dir {
-        Some(dir) => dir,
+    let path = match ipc_dir {
+        Some(dir) => dir.join(snail_server::control::CONTROL_SOCKET_NAME),
         None => {
-            default_ipc_dir().ok_or("cannot find the IPC directory: set HOME or XDG_RUNTIME_DIR")?
+            let admin = default_admin_ipc_dir()
+                .map(|dir| dir.join(snail_server::control::CONTROL_SOCKET_NAME));
+            let legacy =
+                default_ipc_dir().map(|dir| dir.join(snail_server::control::CONTROL_SOCKET_NAME));
+            match (admin, legacy) {
+                (Some(a), _) if a.exists() => a,
+                (_, Some(l)) if l.exists() => l,
+                (Some(a), _) => a,
+                (None, Some(l)) => l,
+                (None, None) => {
+                    return Err(
+                        "cannot find the IPC directory: set HOME or XDG_RUNTIME_DIR".to_owned()
+                    );
+                }
+            }
         }
     };
-    let path = dir.join(snail_server::control::CONTROL_SOCKET_NAME);
     let reply = snail_server::control::send_control_line(&path, &line)
         .map_err(|e| format!("{}: {e} (is 'snail-server serve' running?)", path.display()))?;
     if let Some(error) = reply.strip_prefix("ERROR ") {

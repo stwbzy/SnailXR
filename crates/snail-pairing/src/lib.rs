@@ -11,7 +11,7 @@ pub use crypto::{
     constant_time_eq, hmac_sha256, CodeKey, Exchange, PairingCode, Secret, CODE_LEN, SECRET_LEN,
     TRANSCRIPT_LEN,
 };
-pub use headset::{HeadsetExchange, HeadsetIntent, HeadsetOutcome};
+pub use headset::{HeadsetExchange, HeadsetIntent, HeadsetOutcome, SessionMaterial};
 pub use host::{
     HostEvent, HostReply, IssuedChallenge, PairingError, PairingHost, CODE_LIFETIME, FIRST_LOCKOUT,
     MAX_CODE_ATTEMPTS, MAX_LOCKOUT, MAX_TOTAL_FAILURES, PAIRING_DISABLED_RETRY_SECS,

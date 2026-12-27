@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 30;
+pub const PROTOCOL_MINOR: u16 = 31;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -122,6 +122,9 @@ pub const SSW_HANDS_MINOR: u16 = 29;
 
 /// First minor with the VR game launcher (`GAME_LAUNCHER_V1`).
 pub const GAME_LAUNCHER_MINOR: u16 = 30;
+
+/// First minor with authenticated transport encryption (`TRANSPORT_AEAD_V1`, ADR-0015).
+pub const TRANSPORT_AEAD_MINOR: u16 = 31;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;

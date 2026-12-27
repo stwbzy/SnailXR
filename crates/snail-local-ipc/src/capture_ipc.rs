@@ -25,7 +25,7 @@ use std::time::Duration;
 use crate::connect::{
     accept_seqpacket, bind_seqpacket, connect_seqpacket_timeout, create_seqpacket_pair,
     listen_seqpacket, poll_fd_readable, recv_seqpacket_with_fd, send_seqpacket_with_fd,
-    set_nonblocking_fd, validate_private_parent, verify_same_user,
+    set_nonblocking_fd, set_send_timeout_fd, validate_private_parent, verify_same_user,
 };
 use crate::wire::{get_u16, get_u32, get_u64, invalid_data, put_u16, put_u32, put_u64};
 
@@ -454,8 +454,8 @@ pub fn decode_event(bytes: &[u8], fd: Option<OwnedFd>) -> io::Result<CaptureEven
     Ok(event)
 }
 
-/// `capture.sock` in the SnailXR IPC directory: `$XDG_RUNTIME_DIR/snailxr`,
-/// else `~/.local/share/snailxr/run`.
+/// `capture.sock` in the SnailXR admin IPC directory: `$XDG_RUNTIME_DIR/snailxr`,
+/// else `$XDG_STATE_HOME/snailxr/admin` (or `~/.local/state/snailxr/admin`).
 pub fn default_capture_socket() -> Option<PathBuf> {
     let absolute = |name: &str| {
         std::env::var_os(name)
@@ -464,7 +464,8 @@ pub fn default_capture_socket() -> Option<PathBuf> {
     };
     absolute("XDG_RUNTIME_DIR")
         .map(|runtime| runtime.join("snailxr"))
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/share/snailxr/run")))
+        .or_else(|| absolute("XDG_STATE_HOME").map(|state| state.join("snailxr/admin")))
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state/snailxr/admin")))
         .map(|directory| directory.join(CAPTURE_SOCKET_NAME))
 }
 
@@ -496,7 +497,20 @@ impl CaptureListener {
                         "another snail-capture is running",
                     ))
                 }
-                Err(_) => fs::remove_file(path)?,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    fs::remove_file(path)?;
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "existing snail-capture socket did not refuse connection",
+                    ));
+                }
             }
         }
         let fd = bind_seqpacket(path)?;
@@ -523,6 +537,7 @@ impl CaptureListener {
     pub fn accept(&self) -> io::Result<CaptureConn> {
         let fd = accept_seqpacket(&self.fd)?;
         verify_same_user(&fd)?;
+        let _ = set_send_timeout_fd(fd.as_raw_fd(), Duration::from_secs(2));
         Ok(CaptureConn { fd })
     }
 }
@@ -598,6 +613,7 @@ impl CaptureClient {
         let fd = connect_seqpacket_timeout(path.as_ref(), timeout)?;
         set_nonblocking_fd(fd.as_raw_fd(), false)?;
         verify_same_user(&fd)?;
+        let _ = set_send_timeout_fd(fd.as_raw_fd(), Duration::from_secs(2));
         Ok(Self { fd })
     }
 

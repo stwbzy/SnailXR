@@ -357,6 +357,44 @@ impl From<io::Error> for TransportError {
     }
 }
 
+impl TransportError {
+    /// Returns true when the error is a transient UDP/network blip (e.g.
+    /// `ENOBUFS`, `ENETUNREACH`, `EHOSTUNREACH`, `ECONNREFUSED`, `EINTR`) that
+    /// should drop or skip the current datagram rather than terminating the
+    /// session or server process.
+    pub fn is_transient_udp(&self) -> bool {
+        let Self::Io(error) = self else {
+            return false;
+        };
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkDown
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(code) = error.raw_os_error() {
+            return matches!(
+                code,
+                libc::ENOBUFS
+                    | libc::EAGAIN
+                    | libc::ENETUNREACH
+                    | libc::EHOSTUNREACH
+                    | libc::ECONNREFUSED
+                    | libc::ENETDOWN
+                    | libc::EHOSTDOWN
+                    | libc::EINTR
+            );
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{channel_policy, Channel, OrderingPolicy, PressurePolicy};

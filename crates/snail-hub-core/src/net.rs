@@ -115,31 +115,78 @@ fn field<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
         .copied()
 }
 
-/// Picks the private connected network of the default route's interface; falls back to the
-/// first private connected network. Returns `None` when there is none (never guesses).
+fn is_virtual_or_tunnel_iface(name: &str) -> bool {
+    name == "lo"
+        || [
+            "docker",
+            "br-",
+            "veth",
+            "virbr",
+            "podman",
+            "waydroid",
+            "wg",
+            "tun",
+            "tap",
+            "tailscale",
+            "zt",
+            "cni",
+            "flannel",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Picks the private connected network of the lowest-metric non-virtual default
+/// route's interface; falls back to the first non-virtual private connected
+/// network (ignoring `linkdown`, VPN tunnels, Docker/Podman/libvirt bridges).
+/// Returns `None` when there is none (never guesses).
 pub fn lan_from_ip_route(output: &str) -> Option<Lan> {
     let lines: Vec<Vec<&str>> = output
         .lines()
-        .map(|l| l.split_whitespace().collect())
+        .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+        .filter(|w| !w.is_empty() && !w.contains(&"linkdown"))
         .collect();
     let default_dev = lines
         .iter()
-        .find(|w| w.first() == Some(&"default"))
-        .and_then(|w| field(w, "dev"));
-    let mut candidates = lines.iter().filter_map(|words| {
-        let network: Ipv4Cidr = words.first()?.parse().ok()?;
-        (network.is_private() && words.contains(&"scope") && field(words, "scope") == Some("link"))
+        .filter(|w| w.first() == Some(&"default"))
+        .filter_map(|w| {
+            let dev = field(w, "dev")?;
+            if is_virtual_or_tunnel_iface(dev) {
+                return None;
+            }
+            let metric = field(w, "metric")
+                .and_then(|m| m.parse::<u32>().ok())
+                .unwrap_or(0);
+            Some((metric, dev))
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, dev)| dev);
+    let all: Vec<Lan> = lines
+        .iter()
+        .filter_map(|words| {
+            let network: Ipv4Cidr = words.first()?.parse().ok()?;
+            let iface = field(words, "dev").unwrap_or("");
+            if iface == "lo" {
+                return None;
+            }
+            (network.is_private()
+                && words.contains(&"scope")
+                && field(words, "scope") == Some("link"))
             .then(|| Lan {
                 network,
                 address: field(words, "src")
                     .filter(|a| parse_octets(a).is_some())
                     .map(str::to_owned),
-                interface: field(words, "dev").unwrap_or("").to_owned(),
+                interface: iface.to_owned(),
             })
-    });
-    let all: Vec<Lan> = candidates.by_ref().collect();
+        })
+        .collect();
     all.iter()
         .find(|lan| Some(lan.interface.as_str()) == default_dev)
+        .or_else(|| {
+            all.iter()
+                .find(|lan| !is_virtual_or_tunnel_iface(&lan.interface))
+        })
         .or_else(|| all.first())
         .cloned()
 }
@@ -158,6 +205,21 @@ mod tests {
             "10.0.0.0/8"
         );
         assert_eq!("0.0.0.0/0".parse::<Ipv4Cidr>().unwrap().prefix(), 0);
+    }
+
+    #[test]
+    fn ignores_vpn_docker_and_linkdown_and_picks_lowest_metric() {
+        let routes = "\
+default dev wg0 scope link metric 10\n\
+default via 192.168.50.1 dev wlan0 proto dhcp src 192.168.50.22 metric 600\n\
+default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.44 metric 100\n\
+172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1\n\
+192.168.122.0/24 dev virbr0 proto kernel scope link src 192.168.122.1 linkdown\n\
+192.168.50.0/24 dev wlan0 proto kernel scope link src 192.168.50.22 metric 600\n\
+192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.44 metric 100\n";
+        let lan = lan_from_ip_route(routes).expect("physical LAN must be chosen");
+        assert_eq!(lan.interface, "eth0");
+        assert_eq!(lan.network.to_string(), "192.168.1.0/24");
     }
 
     #[test]

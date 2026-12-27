@@ -6,6 +6,8 @@ pub(super) struct SyntheticHandshake {
     pub(super) control: TcpControlStream,
     pub(super) control_peer: SocketAddr,
     pub(super) client_name: String,
+    pub(super) client_id: Option<[u8; 16]>,
+    pub(super) session_keys: Option<snail_transport::SessionKeys>,
     pub(super) session_id: SessionId,
     pub(super) receiver: TrackingReceiver,
 }
@@ -17,6 +19,16 @@ pub(super) struct OwnedClientHello {
     pub(super) capabilities: EndpointCapabilities,
 }
 
+pub(super) enum PostFlushAction {
+    None,
+    CompleteSession {
+        accepted: Box<AcceptedHello>,
+        client_id: Option<[u8; 16]>,
+        session_keys: Option<snail_transport::SessionKeys>,
+    },
+    Reject,
+}
+
 /// A connection that is not a session yet. It can only send `ClientHello`
 /// and, with pairing, `PairingResponse`.
 pub(super) struct PendingHandshake {
@@ -25,6 +37,54 @@ pub(super) struct PendingHandshake {
     /// When the message now expected started to be waited for.
     pub(super) since: Instant,
     pub(super) pairing: Option<Box<PairingExchange>>,
+    /// Bounded nonblocking TX queue so a Slowloris peer with a zero TCP window
+    /// never blocks the main server loop.
+    pub(super) tx_queue: std::collections::VecDeque<Vec<u8>>,
+    pub(super) post_flush: PostFlushAction,
+}
+
+impl PendingHandshake {
+    pub(super) fn enqueue_frame(&mut self, envelope: Envelope<'_>) -> Result<(), HandshakeError> {
+        let mut bytes = [0_u8; CONTROL_FRAME_LIMIT];
+        let written =
+            encode_message(&envelope, &mut bytes).map_err(|_| HandshakeError::Rejected)?;
+        if !self.control.has_pending_send() && self.tx_queue.is_empty() {
+            self.control
+                .try_send(&bytes[..written])
+                .map_err(|_| HandshakeError::Rejected)?;
+        } else {
+            self.tx_queue.push_back(bytes[..written].to_vec());
+        }
+        Ok(())
+    }
+
+    /// Drives any queued handshake frames without blocking. Returns `Ok(true)`
+    /// once all frames have been flushed to the kernel socket buffer.
+    pub(super) fn poll_tx(&mut self) -> Result<bool, HandshakeError> {
+        loop {
+            if self.control.has_pending_send() {
+                match self
+                    .control
+                    .poll_flush()
+                    .map_err(|_| HandshakeError::Rejected)?
+                {
+                    ControlSendOutcome::Pending => return Ok(false),
+                    ControlSendOutcome::Sent => {}
+                }
+            }
+            if let Some(next) = self.tx_queue.pop_front() {
+                match self
+                    .control
+                    .try_send(&next)
+                    .map_err(|_| HandshakeError::Rejected)?
+                {
+                    ControlSendOutcome::Pending => return Ok(false),
+                    ControlSendOutcome::Sent => continue,
+                }
+            }
+            return Ok(true);
+        }
+    }
 }
 
 /// A hello that was answered with a challenge.
@@ -118,40 +178,25 @@ pub(super) struct FrameSendReport {
 }
 
 /// Session IDs are random: a host that does not see the traffic cannot guess
-/// the one a UDP datagram must carry. The seed and counter are the fallback
-/// when the kernel generator fails.
-pub(super) struct SessionIdGenerator {
-    pub(super) seed: u128,
-    pub(super) counter: u64,
-}
+/// the one a UDP datagram must carry. Fails closed if the OS CSPRNG fails.
+pub(super) struct SessionIdGenerator;
 
 impl SessionIdGenerator {
     pub(super) fn new() -> Self {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let process = u128::from(std::process::id()) << 96;
-        Self {
-            seed: (time ^ process).max(1),
-            counter: 0,
-        }
+        Self
     }
 
     pub(super) fn next(&mut self) -> Result<SessionId, ServerError> {
-        let mut random = [0_u8; 16];
-        if SystemRandom.fill(&mut random).is_ok() && random != [0; 16] {
-            return Ok(SessionId::new(u128::from_le_bytes(random)));
-        }
-        loop {
-            self.counter = self
-                .counter
-                .checked_add(1)
-                .ok_or(ServerError::SessionIdExhausted)?;
-            let candidate = self.seed ^ u128::from(self.counter);
-            if candidate != 0 {
-                return Ok(SessionId::new(candidate));
+        for _ in 0..8 {
+            let mut random = [0_u8; 16];
+            SystemRandom
+                .fill(&mut random)
+                .map_err(|_| ServerError::SessionIdExhausted)?;
+            if random != [0; 16] {
+                return Ok(SessionId::new(u128::from_le_bytes(random)));
             }
         }
+        Err(ServerError::SessionIdExhausted)
     }
 }
 

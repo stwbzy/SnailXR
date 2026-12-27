@@ -95,6 +95,12 @@ impl BeaconService {
                 "server name must be 1-64 UTF-8 bytes without control characters",
             ));
         }
+        if config.server_id == [0; 16] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beacon needs a nonzero server_id",
+            ));
+        }
         if config.control_port == 0 || config.realtime_port == 0 || config.interval.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -175,7 +181,7 @@ fn run(
         };
         match decode_discovery(&input[..received]) {
             Ok(DiscoveryPacket::Probe(_)) => {
-                if budget.take(Instant::now()) {
+                if budget.take_for(peer.ip(), Instant::now()) {
                     let length = encode_beacon(config, busy.load(Ordering::Acquire), &mut beacon);
                     if count_send(&mut report, socket.send_to(&beacon[..length], peer)) {
                         report.probes_answered += 1;
@@ -212,25 +218,52 @@ fn count_send(report: &mut BeaconReport, result: io::Result<usize>) -> bool {
     result.is_ok()
 }
 
-/// Fixed one-second window of probe replies.
+/// Fixed one-second window of probe replies with bounded per-IP fair share.
 #[derive(Default)]
 struct ReplyBudget {
     window_start: Option<Instant>,
     used: u32,
+    per_ip: std::collections::HashMap<std::net::IpAddr, u32>,
 }
 
+const MAX_PROBE_REPLIES_PER_IP_PER_SECOND: u32 = 8;
+const MAX_TRACKED_PROBE_IPS: usize = 64;
+
 impl ReplyBudget {
-    fn take(&mut self, now: Instant) -> bool {
+    fn reset_if_stale(&mut self, now: Instant) {
         let fresh = self
             .window_start
             .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1));
         if fresh {
             self.window_start = Some(now);
             self.used = 0;
+            self.per_ip.clear();
         }
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, now: Instant) -> bool {
+        self.reset_if_stale(now);
         if self.used >= MAX_PROBE_REPLIES_PER_SECOND {
             return false;
         }
+        self.used += 1;
+        true
+    }
+
+    fn take_for(&mut self, ip: std::net::IpAddr, now: Instant) -> bool {
+        self.reset_if_stale(now);
+        if self.used >= MAX_PROBE_REPLIES_PER_SECOND {
+            return false;
+        }
+        if !self.per_ip.contains_key(&ip) && self.per_ip.len() >= MAX_TRACKED_PROBE_IPS {
+            return false;
+        }
+        let ip_used = self.per_ip.entry(ip).or_insert(0);
+        if *ip_used >= MAX_PROBE_REPLIES_PER_IP_PER_SECOND {
+            return false;
+        }
+        *ip_used += 1;
         self.used += 1;
         true
     }

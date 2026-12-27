@@ -426,7 +426,12 @@ fn resolve_ipc_socket(env_vars: &[&str], filename: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
         candidates.push(PathBuf::from(xdg).join("snailxr").join(filename));
     }
-    candidates.into_iter().find(|p| p.exists())
+    if let Some(existing) = candidates.iter().find(|p| p.exists()) {
+        return Some(existing.clone());
+    }
+    // Return the primary candidate lazily even if `snail-server` has not
+    // started yet so the background reconnect loop picks it up automatically.
+    candidates.into_iter().next()
 }
 
 fn monotonic_now_ns() -> u64 {

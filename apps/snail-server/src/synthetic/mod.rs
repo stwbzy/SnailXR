@@ -4,7 +4,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use snail_core::{
     Capabilities, ClockDomain, ControllerId, FrameId, SessionId, StreamConfiguration, TimestampNs,
@@ -563,21 +563,27 @@ impl M7SyntheticServer {
             1
         };
         let mut pending: Vec<PendingHandshake> = Vec::new();
+        let mut preempting_session: Option<SyntheticHandshake> = None;
         while started.elapsed() < self.config.run_duration && !live_stopped(&live) {
-            self.drain_idle_datagrams(&mut report)?;
-            self.accept_pending(&mut pending, capacity, &mut report)?;
-            let dyn_ctrl = live.as_ref().and_then(|run| run.controller.clone());
-            let Some(session) =
-                self.advance_pending(&mut pending, dyn_ctrl.as_deref(), &mut report)?
-            else {
-                std::thread::sleep(self.config.poll_interval);
-                continue;
+            let session = if let Some(next_session) = preempting_session.take() {
+                next_session
+            } else {
+                self.drain_idle_datagrams(&mut report)?;
+                self.accept_pending(&mut pending, capacity, &mut report)?;
+                let dyn_ctrl = live.as_ref().and_then(|run| run.controller.clone());
+                let Some(session) =
+                    self.advance_pending(&mut pending, dyn_ctrl.as_deref(), &mut report)?
+                else {
+                    std::thread::sleep(self.config.poll_interval);
+                    continue;
+                };
+                // The others start over once this session ends.
+                report.handshake_rejections = report
+                    .handshake_rejections
+                    .saturating_add(pending.len() as u64);
+                pending.clear();
+                session
             };
-            // The others start over once this session ends.
-            report.handshake_rejections = report
-                .handshake_rejections
-                .saturating_add(pending.len() as u64);
-            pending.clear();
 
             report.sessions_established = report.sessions_established.saturating_add(1);
             if let Some(run) = live.as_mut() {
@@ -601,8 +607,17 @@ impl M7SyntheticServer {
                 name: headset.clone(),
             });
             self.mark_session_active(true, audio_neg, mic_neg);
-            let result = self.run_session(session, started, &mut live);
+            let result = self.run_session(
+                session,
+                started,
+                &mut live,
+                &mut pending,
+                capacity,
+                &mut preempting_session,
+                &mut report,
+            );
             self.udp.expect_wired(None);
+            self.udp.disable_aead();
             self.wired_session = false;
             self.keep_for_nack = false;
             self.nack_ring.clear();
@@ -617,13 +632,30 @@ impl M7SyntheticServer {
                 desktop.set_session_layer(false);
             }
             if let Some(run) = live.as_mut() {
+                if let Some(ref fb_slot) = run.link_feedback {
+                    if let Ok(mut guard) = fb_slot.lock() {
+                        *guard = None;
+                    }
+                }
                 if let Some(ctrl) = run.controller.as_ref() {
                     ctrl.clear_headset_session();
                 }
                 run.mailbox.set_ssw_peer(false);
                 run.bridge.end(run.sink.as_tracking_sink_mut());
             }
-            report.last_session = Some(result?);
+            match result {
+                Ok(summary) => report.last_session = Some(summary),
+                Err(
+                    err @ (ServerError::Transport(_)
+                    | ServerError::Io(_)
+                    | ServerError::ControlSendTimeout),
+                ) => {
+                    eprintln!(
+                        "snail-server: session ended with transport error (continuing to listen): {err}"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
         report.handshake_rejections = report
             .handshake_rejections
@@ -759,6 +791,8 @@ impl M7SyntheticServer {
             peer,
             since: Instant::now(),
             pairing: None,
+            tx_queue: std::collections::VecDeque::new(),
+            post_flush: PostFlushAction::None,
         })
     }
 
@@ -772,6 +806,21 @@ impl M7SyntheticServer {
     ) -> Result<HandshakeStep, HandshakeError> {
         if pending.since.elapsed() >= self.config.handshake_timeout {
             return Err(HandshakeError::Rejected);
+        }
+        if !pending.poll_tx()? {
+            return Ok(HandshakeStep::Waiting(Box::new(pending)));
+        }
+        match std::mem::replace(&mut pending.post_flush, PostFlushAction::None) {
+            PostFlushAction::None => {}
+            PostFlushAction::Reject => return Err(HandshakeError::Rejected),
+            PostFlushAction::CompleteSession {
+                accepted,
+                client_id,
+                session_keys,
+            } => {
+                apply_headset(controller, &accepted);
+                return self.accept_session(pending, *accepted, client_id, session_keys);
+            }
         }
         let frame = match pending.control.try_receive() {
             Ok(ControlReceiveOutcome::Frame(frame)) => frame,
@@ -881,7 +930,10 @@ impl M7SyntheticServer {
             capabilities.features = capabilities.features.union(CapabilityFlags::WIRED_TCP_V1);
         }
         if must_pair {
-            capabilities.features = capabilities.features.union(CapabilityFlags::PAIRING_V1);
+            capabilities.features = capabilities
+                .features
+                .union(CapabilityFlags::PAIRING_V1)
+                .union(CapabilityFlags::TRANSPORT_AEAD_V1);
         } else if restricted {
             capabilities.features = PairingGate::restrict_unpaired(capabilities.features);
         }
@@ -895,44 +947,54 @@ impl M7SyntheticServer {
             hello,
         };
         if !must_pair {
-            self.send_handshake(
-                &mut pending.control,
-                &accepted,
-                Message::ServerHello(ServerHello {
+            pending.enqueue_frame(Envelope {
+                version: accepted.hello.version,
+                session_id: accepted.session_id,
+                message: Message::ServerHello(ServerHello {
                     sequence: accepted.hello.sequence,
                     accepted_version: accepted.hello.version,
                     session_id: accepted.session_id,
                     capabilities,
                 }),
-            )?;
+            })?;
             if restricted {
                 if let Some(gate) = &self.pairing {
                     gate.log_legacy_admitted(&accepted.hello.client_name, pending.peer.ip());
                 }
             }
-            apply_headset(controller, &accepted);
-            return self.accept_session(pending, accepted);
+            if pending.poll_tx()? {
+                apply_headset(controller, &accepted);
+                return self.accept_session(pending, accepted, None, None);
+            }
+            pending.since = Instant::now();
+            pending.post_flush = PostFlushAction::CompleteSession {
+                accepted: Box::new(accepted),
+                client_id: None,
+                session_keys: None,
+            };
+            return Ok(HandshakeStep::Waiting(Box::new(pending)));
         }
         let issued = self
             .pairing
             .as_mut()
             .and_then(|gate| gate.challenge(accepted.session_id, accepted.hello.sequence.next()))
             .ok_or(HandshakeError::Rejected)?;
-        self.send_handshake(
-            &mut pending.control,
-            &accepted,
-            Message::ServerHello(ServerHello {
+        pending.enqueue_frame(Envelope {
+            version: accepted.hello.version,
+            session_id: accepted.session_id,
+            message: Message::ServerHello(ServerHello {
                 sequence: accepted.hello.sequence,
                 accepted_version: accepted.hello.version,
                 session_id: accepted.session_id,
                 capabilities,
             }),
-        )?;
-        self.send_handshake(
-            &mut pending.control,
-            &accepted,
-            Message::PairingChallenge(issued.message()),
-        )?;
+        })?;
+        pending.enqueue_frame(Envelope {
+            version: accepted.hello.version,
+            session_id: accepted.session_id,
+            message: Message::PairingChallenge(issued.message()),
+        })?;
+        let _ = pending.poll_tx()?;
         pending.since = Instant::now();
         pending.pairing = Some(Box::new(PairingExchange { accepted, issued }));
         Ok(HandshakeStep::Waiting(Box::new(pending)))
@@ -948,6 +1010,8 @@ impl M7SyntheticServer {
         controller: Option<&crate::frame_host::DynamicStreamController>,
     ) -> Result<HandshakeStep, HandshakeError> {
         let PairingExchange { accepted, issued } = exchange;
+        let client_id = Some(response.client_id);
+        let challenge_msg = issued.message();
         let reply = self
             .pairing
             .as_mut()
@@ -960,43 +1024,68 @@ impl M7SyntheticServer {
                 )
             })
             .ok_or(HandshakeError::Rejected)?;
-        self.send_handshake(
-            &mut pending.control,
-            &accepted,
-            Message::PairingResult(reply.result),
-        )?;
+        pending.enqueue_frame(Envelope {
+            version: accepted.hello.version,
+            session_id: accepted.session_id,
+            message: Message::PairingResult(reply.result),
+        })?;
+        let flushed = pending.poll_tx()?;
         if !reply.grants_session() {
-            return Err(HandshakeError::Rejected);
+            if flushed {
+                return Err(HandshakeError::Rejected);
+            }
+            pending.since = Instant::now();
+            pending.post_flush = PostFlushAction::Reject;
+            return Ok(HandshakeStep::Waiting(Box::new(pending)));
         }
-        apply_headset(controller, &accepted);
-        self.accept_session(pending, accepted)
-    }
-
-    fn send_handshake(
-        &self,
-        control: &mut TcpControlStream,
-        accepted: &AcceptedHello,
-        message: Message<'_>,
-    ) -> Result<(), HandshakeError> {
-        send_control(
-            control,
-            Envelope {
-                version: accepted.hello.version,
-                session_id: accepted.session_id,
-                message,
-            },
-            self.config.handshake_timeout,
-            self.config.poll_interval,
-        )
-        // A peer that closes or stops reading only loses its connection.
-        .map_err(|_| HandshakeError::Rejected)
+        let negotiated_features = accepted
+            .hello
+            .capabilities
+            .features
+            .intersection(accepted.capabilities.features);
+        let session_keys = if snail_protocol::capability_negotiated(
+            accepted.hello.version,
+            negotiated_features,
+            CapabilityFlags::TRANSPORT_AEAD_V1,
+        ) {
+            reply.session_secret.map(|secret| {
+                snail_transport::SessionKeys::derive(
+                    secret.as_bytes(),
+                    &challenge_msg.server_id,
+                    &response.client_id,
+                    accepted.session_id,
+                    &challenge_msg.nonce,
+                    &response.client_nonce,
+                )
+            })
+        } else {
+            None
+        };
+        if flushed {
+            apply_headset(controller, &accepted);
+            return self.accept_session(pending, accepted, client_id, session_keys);
+        }
+        pending.since = Instant::now();
+        pending.post_flush = PostFlushAction::CompleteSession {
+            accepted: Box::new(accepted),
+            client_id,
+            session_keys,
+        };
+        Ok(HandshakeStep::Waiting(Box::new(pending)))
     }
 
     fn accept_session(
         &self,
-        pending: PendingHandshake,
+        mut pending: PendingHandshake,
         accepted: AcceptedHello,
+        client_id: Option<[u8; 16]>,
+        session_keys: Option<snail_transport::SessionKeys>,
     ) -> Result<HandshakeStep, HandshakeError> {
+        if let Some(keys) = &session_keys {
+            pending
+                .control
+                .enable_aead(&keys.s2c_control, &keys.c2s_control, accepted.session_id);
+        }
         let negotiated_features = accepted
             .hello
             .capabilities
@@ -1015,6 +1104,8 @@ impl M7SyntheticServer {
             control: pending.control,
             control_peer: pending.peer,
             client_name: accepted.hello.client_name,
+            client_id,
+            session_keys,
             session_id: accepted.session_id,
             receiver,
         })))
@@ -1098,13 +1189,31 @@ impl M7SyntheticServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_session(
         &mut self,
         mut session: SyntheticHandshake,
         server_started: Instant,
         live: &mut Option<LiveRun<'_>>,
+        pending: &mut Vec<PendingHandshake>,
+        pending_capacity: usize,
+        preempting_session: &mut Option<SyntheticHandshake>,
+        server_report: &mut SyntheticServerReport,
     ) -> Result<SyntheticSessionReport, ServerError> {
+        let mut last_listener_poll = Instant::now();
+        let mut last_revocation_check = Instant::now();
         let version = session.receiver.version();
+        if let Some(keys) = &session.session_keys {
+            self.udp.enable_aead(
+                &keys.s2c_realtime,
+                &keys.c2s_realtime,
+                session.session_id,
+                keys.session_tag,
+            );
+            println!("SnailXR v0.31 TRANSPORT_AEAD_V1 enabled (ChaCha20-Poly1305)");
+        } else {
+            self.udp.disable_aead();
+        }
         self.session_version = version;
         self.nack_ring.clear();
         self.nack_resent = 0;
@@ -2270,18 +2379,27 @@ impl M7SyntheticServer {
                     }
                 }
                 if let Some(command) = body_command {
-                    self.answer_body_command(&mut session, command)?;
+                    if let Err(err) = self.answer_body_command(&mut session, command) {
+                        eprintln!("snail-server: control closed answering body command: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
                 }
                 if let Some(command) = tracking_command {
-                    self.answer_tracking_command(&mut session, command)?;
+                    if let Err(err) = self.answer_tracking_command(&mut session, command) {
+                        eprintln!("snail-server: control closed answering tracking command: {err}");
+                        break SessionEndReason::ControlClosed;
+                    }
                 }
 
                 let now = self.clock.now()?;
                 session.receiver.tick(now)?;
                 for _ in 0..MAX_DATAGRAMS_PER_TICK {
-                    let ReceiveOutcome::Received { bytes, peer } =
-                        self.udp.try_receive_from(&mut receive_buffer)?
-                    else {
+                    let outcome = match self.udp.try_receive_from(&mut receive_buffer) {
+                        Ok(outcome) => outcome,
+                        Err(err) if err.is_transient_udp() => break,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let ReceiveOutcome::Received { bytes, peer } = outcome else {
                         break;
                     };
                     let received_at = self.clock.now()?;
@@ -2921,6 +3039,56 @@ impl M7SyntheticServer {
                 if self.wired_session && self.udp.wired_failed() {
                     break SessionEndReason::WiredLinkLost;
                 }
+                // Enforce immediate disconnect if the operator runs `pairings forget`/`reset`.
+                if let (Some(client_id), Some(gate)) = (session.client_id, self.pairing.as_ref()) {
+                    if last_revocation_check.elapsed() >= Duration::from_secs(1) {
+                        last_revocation_check = Instant::now();
+                        if !gate.is_client_still_paired(&client_id) {
+                            eprintln!(
+                                "snail-server: paired headset was revoked; disconnecting active session"
+                            );
+                            let _ = send_disconnect_with_reason(
+                                &mut session.control,
+                                version,
+                                session.session_id,
+                                DisconnectReason::Requested,
+                            );
+                            break SessionEndReason::ControlClosed;
+                        }
+                    }
+                }
+                // Poll listener nonblockingly only once the active peer has gone
+                // silent (zombie session) so a reconnecting headset replaces it
+                // quickly without exposing the listener while a healthy session runs.
+                if last_valid_peer_activity.elapsed() >= Duration::from_millis(1_000)
+                    && last_listener_poll.elapsed() >= Duration::from_millis(25)
+                {
+                    last_listener_poll = Instant::now();
+                    let _ = self.accept_pending(pending, pending_capacity, server_report);
+                    let dyn_ctrl = live.as_ref().and_then(|run| run.controller.clone());
+                    if let Ok(Some(new_session)) =
+                        self.advance_pending(pending, dyn_ctrl.as_deref(), server_report)
+                    {
+                        let same_paired_client = session.client_id.is_some()
+                            && new_session.client_id == session.client_id;
+                        let stale_unpaired = session.client_id.is_none()
+                            && last_valid_peer_activity.elapsed() >= Duration::from_millis(1_500);
+                        if same_paired_client || stale_unpaired {
+                            eprintln!(
+                                "snail-server: preempting stale session for reconnecting headset"
+                            );
+                            *preempting_session = Some(new_session);
+                            break SessionEndReason::ControlClosed;
+                        }
+                        let mut rejected = new_session;
+                        let _ = send_disconnect_with_reason(
+                            &mut rejected.control,
+                            rejected.receiver.version(),
+                            rejected.session_id,
+                            DisconnectReason::Requested,
+                        );
+                    }
+                }
                 if last_valid_peer_activity.elapsed() >= self.config.peer_timeout {
                     let _ = send_stream_stop_once(
                         &mut session.control,
@@ -2929,8 +3097,8 @@ impl M7SyntheticServer {
                         active_stream_id,
                         &mut next_control_sequence,
                         &mut stop_sent,
-                        self.config.handshake_timeout,
-                        self.config.poll_interval,
+                        Duration::from_millis(25),
+                        Duration::from_millis(1),
                     );
                     let _ = send_disconnect_with_reason(
                         &mut session.control,
@@ -2966,9 +3134,18 @@ impl M7SyntheticServer {
         }
         eprintln!("snail-server: session ended: {end_reason:?}");
 
-        // Backstop: peer disconnect or TCP close before frame budget still tries to flush
-        // a StreamStop so Quest releases video leases before session shutdown.
-        if stream_ready && !stop_sent {
+        // Backstop: peer disconnect before frame budget still tries to flush
+        // a StreamStop so Quest releases video leases before session shutdown,
+        // bounded to 50ms and skipped when the peer socket is already dead.
+        if stream_ready
+            && !stop_sent
+            && !matches!(
+                end_reason,
+                SessionEndReason::ControlClosed
+                    | SessionEndReason::PeerTimedOut
+                    | SessionEndReason::WiredLinkLost
+            )
+        {
             let _ = send_stream_stop_once(
                 &mut session.control,
                 version,
@@ -2976,8 +3153,8 @@ impl M7SyntheticServer {
                 active_stream_id,
                 &mut next_control_sequence,
                 &mut stop_sent,
-                self.config.handshake_timeout,
-                self.config.poll_interval,
+                Duration::from_millis(50),
+                Duration::from_millis(1),
             );
         }
 
@@ -3052,7 +3229,7 @@ impl M7SyntheticServer {
                 &mut datagram,
             )?;
             *next_sequence = next_sequence.wrapping_add(1);
-            let outcome = self.udp.try_send_to(
+            let outcome = match self.udp.try_send_to(
                 RealtimePacket {
                     channel: Channel::Telemetry,
                     session_id,
@@ -3063,7 +3240,11 @@ impl M7SyntheticServer {
                 },
                 peer,
                 self.clock.now()?,
-            )?;
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) if err.is_transient_udp() => SendOutcome::WouldBlock,
+                Err(err) => return Err(err.into()),
+            };
             match outcome {
                 SendOutcome::Sent { .. } => report.chunks_sent += 1,
                 SendOutcome::WouldBlock | SendOutcome::DroppedExpired => {
@@ -3554,9 +3735,9 @@ impl M7SyntheticServer {
         let mut retries = 0_u64;
         let wait_started = Instant::now();
         loop {
-            match self.udp.try_send_to(packet, peer, self.clock.now()?)? {
-                SendOutcome::Sent { .. } => return Ok(LiveDatagramOutcome::Sent { retries }),
-                SendOutcome::WouldBlock => {
+            match self.udp.try_send_to(packet, peer, self.clock.now()?) {
+                Ok(SendOutcome::Sent { .. }) => return Ok(LiveDatagramOutcome::Sent { retries }),
+                Ok(SendOutcome::WouldBlock) => {
                     if (self.wired_session && self.udp.wired_failed())
                         || wait_started.elapsed() >= block_budget
                     {
@@ -3565,7 +3746,13 @@ impl M7SyntheticServer {
                     retries += 1;
                     std::thread::sleep(LIVE_SEND_BLOCK_BACKOFF);
                 }
-                SendOutcome::DroppedExpired => return Ok(LiveDatagramOutcome::Expired { retries }),
+                Ok(SendOutcome::DroppedExpired) => {
+                    return Ok(LiveDatagramOutcome::Expired { retries });
+                }
+                Err(err) if err.is_transient_udp() => {
+                    return Ok(LiveDatagramOutcome::TimedOut { retries });
+                }
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -4147,13 +4334,15 @@ impl M7SyntheticServer {
     ) -> Result<(), ServerError> {
         let mut receive_buffer = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
         for _ in 0..MAX_DATAGRAMS_PER_TICK {
-            match self.udp.try_receive_from(&mut receive_buffer)? {
-                ReceiveOutcome::Received { .. } => {
+            match self.udp.try_receive_from(&mut receive_buffer) {
+                Ok(ReceiveOutcome::Received { .. }) => {
                     self.udp.record_invalid();
                     report.datagrams_without_active_session =
                         report.datagrams_without_active_session.saturating_add(1);
                 }
-                ReceiveOutcome::WouldBlock => break,
+                Ok(ReceiveOutcome::WouldBlock) => break,
+                Err(err) if err.is_transient_udp() => break,
+                Err(err) => return Err(err.into()),
             }
         }
         Ok(())
@@ -4279,7 +4468,7 @@ fn send_realtime(
         },
         &mut bytes,
     )?;
-    Ok(udp.try_send_to(
+    match udp.try_send_to(
         RealtimePacket {
             channel,
             session_id,
@@ -4293,7 +4482,11 @@ fn send_realtime(
         },
         peer,
         now,
-    )?)
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if err.is_transient_udp() => Ok(SendOutcome::WouldBlock),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]

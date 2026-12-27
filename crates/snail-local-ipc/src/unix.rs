@@ -27,10 +27,11 @@ impl PoseIpcListener {
         Ok(Self { listener })
     }
 
-    /// Accepts one local client. A client connection should be served by its
-    /// own bounded worker, not by the Quest UDP receive loop.
+    /// Accepts one local client from the same OS user (`SO_PEERCRED`).
     pub fn accept(&self) -> io::Result<UnixStream> {
-        self.listener.accept().map(|(stream, _address)| stream)
+        let (stream, _address) = self.listener.accept()?;
+        crate::connect::verify_same_user(&stream)?;
+        Ok(stream)
     }
 }
 

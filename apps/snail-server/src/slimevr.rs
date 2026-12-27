@@ -380,6 +380,14 @@ fn run_slimevr_worker(
                 continue;
             }
         };
+        if let Err(err) = snail_local_ipc::verify_same_user(&stream) {
+            eprintln!(
+                "snail-server: refusing SlimeVR socket {} owned by another user: {err}",
+                socket_path.display()
+            );
+            next_connect = Instant::now() + RECONNECT_BACKOFF;
+            continue;
+        }
         if stream.set_nonblocking(true).is_err() {
             next_connect = Instant::now() + RECONNECT_BACKOFF;
             continue;
@@ -716,12 +724,17 @@ fn flush_write_queue(stream: &mut UnixStream, queue: &mut VecDeque<u8>) -> io::R
     Ok(wrote_any)
 }
 
+const MAX_REMOTE_TRACKERS: usize = 64;
+
 fn apply_incoming_message(
     msg: SlimeIncomingMsg,
     trackers: &mut BTreeMap<i32, RemoteTracker>,
 ) -> bool {
     match msg {
         SlimeIncomingMsg::TrackerAdded(added) => {
+            if !trackers.contains_key(&added.tracker_id) && trackers.len() >= MAX_REMOTE_TRACKERS {
+                return false;
+            }
             let body_role = map_slimevr_role(added.tracker_role);
             let entry = trackers
                 .entry(added.tracker_id)

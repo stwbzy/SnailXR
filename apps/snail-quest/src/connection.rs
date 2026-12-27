@@ -94,6 +94,7 @@ impl ConnectionIssue {
             | NetworkWorkerError::InvalidPairingMessage
             | NetworkWorkerError::MissingServerTrackingCapability => Self::IncompatibleServer,
             NetworkWorkerError::PeerTimedOut
+            | NetworkWorkerError::RealtimeChannelLost
             | NetworkWorkerError::WiredLinkLost
             | NetworkWorkerError::SessionPanicked => Self::ConnectionLost,
             NetworkWorkerError::PeerDisconnected

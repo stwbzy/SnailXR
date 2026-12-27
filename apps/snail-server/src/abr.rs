@@ -67,6 +67,7 @@ pub enum AbrDecision {
 #[derive(Clone, Debug)]
 pub struct AbrController {
     config: AbrConfig,
+    initial_bitrate_bps: u32,
     current_bitrate_bps: u32,
     enabled: bool,
     last_feedback: Option<VideoFeedback>,
@@ -80,6 +81,7 @@ impl AbrController {
         let clamped = initial_bitrate_bps.clamp(config.min_bitrate_bps, config.max_bitrate_bps);
         Self {
             config,
+            initial_bitrate_bps: clamped,
             current_bitrate_bps: clamped,
             enabled,
             last_feedback: None,
@@ -114,8 +116,21 @@ impl AbrController {
     /// Re-anchors the controller after an explicit operator bitrate or resolution reconfigure.
     pub fn rebase(&mut self, new_ceiling_bps: u32) {
         self.config = AbrConfig::for_ceiling(new_ceiling_bps);
-        self.current_bitrate_bps =
+        let clamped =
             new_ceiling_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+        self.initial_bitrate_bps = clamped;
+        self.current_bitrate_bps = clamped;
+        self.clean_streak = 0;
+        self.last_adjustment = None;
+    }
+
+    /// Resets transient session state on disconnect/reconnect so a previous
+    /// congested link does not cap a fresh session (e.g. switching Wi-Fi -> USB).
+    pub fn reset_for_session(&mut self) {
+        self.current_bitrate_bps = self
+            .initial_bitrate_bps
+            .clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+        self.last_feedback = None;
         self.clean_streak = 0;
         self.last_adjustment = None;
     }

@@ -27,6 +27,8 @@ pub(crate) enum NetworkWorkerError {
     TrackingDeadlineOverflow,
     PeerDisconnected,
     PeerTimedOut,
+    /// Realtime UDP/wired traffic stopped even though TCP control remained alive.
+    RealtimeChannelLost,
     /// A TCP lane of a USB session closed or broke.
     WiredLinkLost,
     /// The session panicked; the worker reconnects.
@@ -79,6 +81,9 @@ impl fmt::Display for NetworkWorkerError {
             Self::TrackingDeadlineOverflow => formatter.write_str("tracking deadline overflowed"),
             Self::PeerDisconnected => formatter.write_str("M6 peer disconnected"),
             Self::PeerTimedOut => formatter.write_str("M6 peer liveness timed out"),
+            Self::RealtimeChannelLost => {
+                formatter.write_str("realtime video/tracking channel timed out")
+            }
             Self::WiredLinkLost => formatter.write_str("USB link lost"),
             Self::SessionPanicked => formatter.write_str("session panicked"),
             Self::ShutdownTimeout => formatter.write_str("M6 worker shutdown timed out"),

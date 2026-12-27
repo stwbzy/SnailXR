@@ -146,20 +146,22 @@ impl Paths {
         self.config.join("hub.conf")
     }
 
-    /// Where the helper listens: `$XDG_RUNTIME_DIR/snailxr/capture.sock`, else the IPC directory.
+    /// Where the helper listens: `$XDG_RUNTIME_DIR/snailxr/capture.sock`, else the admin dir.
     pub fn capture_socket(&self) -> PathBuf {
-        match &self.runtime_dir {
-            Some(dir) => dir.join("snailxr/capture.sock"),
-            None => self.ipc_dir.join("capture.sock"),
-        }
+        self.hub_dir().join("capture.sock")
     }
 
-    /// Private directory (`0700`) of the daemon's sockets: `$XDG_RUNTIME_DIR/snailxr`, else the
-    /// IPC directory.
+    /// Private directory (`0700`) of administrative sockets (`control.sock`, `hub.sock`,
+    /// `capture.sock`, `server-events.sock`): `$XDG_RUNTIME_DIR/snailxr`, else
+    /// `$XDG_STATE_HOME/snailxr/admin` (never `~/.local/share/snailxr/run` which is exposed to
+    /// Steam `pressure-vessel` containers).
     pub fn hub_dir(&self) -> PathBuf {
         match &self.runtime_dir {
             Some(dir) => dir.join("snailxr"),
-            None => self.ipc_dir.clone(),
+            None => self
+                .state
+                .parent()
+                .map_or_else(|| self.state.join("admin"), |p| p.join("admin")),
         }
     }
 
@@ -173,9 +175,9 @@ impl Paths {
         self.hub_dir().join("server-events.sock")
     }
 
-    /// Control socket of a running server.
+    /// Control socket of a running server (kept out of the Proton-shared game IPC dir).
     pub fn control_socket(&self) -> PathBuf {
-        self.ipc_dir.join("control.sock")
+        self.hub_dir().join("control.sock")
     }
 
     /// `/dev/uinput`.
@@ -257,7 +259,11 @@ mod tests {
         assert_eq!(paths.state, Path::new("/home/ana/.local/state/snailxr/hub"));
         assert_eq!(
             paths.capture_socket(),
-            Path::new("/home/ana/.local/share/snailxr/run/capture.sock")
+            Path::new("/home/ana/.local/state/snailxr/admin/capture.sock")
+        );
+        assert_eq!(
+            paths.control_socket(),
+            Path::new("/home/ana/.local/state/snailxr/admin/control.sock")
         );
         assert_eq!(
             paths.capture_helper(),

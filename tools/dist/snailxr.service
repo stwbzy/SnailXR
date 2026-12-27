@@ -3,7 +3,8 @@
 [Unit]
 Description=SnailXR PC streaming server
 Documentation=https://github.com/stwbzy/SnailXR
-After=pipewire-pulse.socket pipewire-pulse.service pulseaudio.socket
+After=graphical-session.target pipewire-pulse.socket pipewire-pulse.service wireplumber.service pulseaudio.socket pulseaudio.service
+PartOf=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -20,4 +21,4 @@ RestartSec=3
 TimeoutStopSec=15
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

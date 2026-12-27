@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use snail_core::{SessionId, TimestampNs};
 
+use crate::aead::{RealtimeAead, AEAD_UDP_OVERHEAD_BYTES};
 use crate::udp::socket_opts;
 use crate::{
     AppliedSocketTuning, Channel, RealtimePacket, ReceiveOutcome, SendOutcome, SocketTuning,
@@ -58,6 +59,7 @@ impl Lane {
     fn new(stream: TcpStream) -> io::Result<Self> {
         stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
+        socket_opts::configure_tcp_keepalive(&stream);
         Ok(Self {
             stream,
             unsent: Vec::new(),
@@ -122,14 +124,28 @@ impl Lane {
         true
     }
 
-    fn buffered_length(&self) -> Option<usize> {
+    fn peek_prefix_length(&self) -> Option<usize> {
         let pending = &self.received[self.consumed..];
         let prefix = pending.get(..PREFIX_BYTES)?;
-        let length = usize::from(u16::from_le_bytes([prefix[0], prefix[1]]));
+        Some(usize::from(u16::from_le_bytes([prefix[0], prefix[1]])))
+    }
+
+    fn buffered_length(&self) -> Option<usize> {
+        let pending = &self.received[self.consumed..];
+        let length = self.peek_prefix_length()?;
         (pending.len() >= PREFIX_BYTES + length).then_some(length)
     }
 
     fn receive(&mut self, output: &mut [u8], maximum: usize) -> Option<usize> {
+        let limit = maximum.min(output.len());
+        if let Some(length) = self.peek_prefix_length() {
+            if length == 0 || length > limit {
+                self.dead = true;
+                self.received.clear();
+                self.consumed = 0;
+                return None;
+            }
+        }
         if self.buffered_length().is_none() && !self.dead {
             self.received.drain(..self.consumed);
             self.consumed = 0;
@@ -156,14 +172,17 @@ impl Lane {
             };
             self.received.truncate(filled + read);
         }
-        let length = self.buffered_length()?;
-        if length == 0 || length > maximum.min(output.len()) {
-            // The stream lost its framing; nothing after this can be trusted.
-            self.dead = true;
-            self.received.clear();
-            self.consumed = 0;
-            return None;
+        if let Some(length) = self.peek_prefix_length() {
+            if length == 0 || length > limit {
+                // Reject invalid length prefixes immediately instead of
+                // buffering up to 64 KiB on a corrupt or hostile lane.
+                self.dead = true;
+                self.received.clear();
+                self.consumed = 0;
+                return None;
+            }
         }
+        let length = self.buffered_length()?;
         let start = self.consumed + PREFIX_BYTES;
         output[..length].copy_from_slice(&self.received[start..start + length]);
         self.consumed = start + length;
@@ -215,6 +234,9 @@ pub struct RealtimeTransport {
     priority: Option<Lane>,
     /// Remote address of the priority lane: the peer callers address.
     peer: Option<SocketAddr>,
+    /// Optional ChaCha20-Poly1305 AEAD (`TRANSPORT_AEAD_V1`) wrapping every
+    /// UDP datagram and wired TCP frame.
+    aead: Option<RealtimeAead>,
 }
 
 impl RealtimeTransport {
@@ -223,8 +245,11 @@ impl RealtimeTransport {
         local_address: SocketAddr,
         maximum_datagram_bytes: usize,
     ) -> Result<Self, TransportError> {
+        let wire_bound = maximum_datagram_bytes
+            .saturating_add(AEAD_UDP_OVERHEAD_BYTES)
+            .min(usize::from(u16::MAX));
         Ok(Self {
-            udp: UdpTransport::bind(local_address, maximum_datagram_bytes)?,
+            udp: UdpTransport::bind(local_address, wire_bound)?,
             maximum_datagram_bytes: maximum_datagram_bytes.min(usize::from(u16::MAX)),
             listener: None,
             expected: None,
@@ -232,7 +257,30 @@ impl RealtimeTransport {
             bulk: None,
             priority: None,
             peer: None,
+            aead: None,
         })
+    }
+
+    /// Enables ChaCha20-Poly1305 AEAD (`TRANSPORT_AEAD_V1`) on both UDP and
+    /// wired TCP realtime channels.
+    pub fn enable_aead(
+        &mut self,
+        tx_key: &[u8; 32],
+        rx_key: &[u8; 32],
+        session_id: SessionId,
+        session_tag: [u8; 4],
+    ) {
+        self.aead = Some(RealtimeAead::new(tx_key, rx_key, session_id, session_tag));
+    }
+
+    /// Disables AEAD when returning to idle between sessions.
+    pub fn disable_aead(&mut self) {
+        self.aead = None;
+    }
+
+    /// Whether AEAD encryption/authentication is active.
+    pub const fn aead_enabled(&self) -> bool {
+        self.aead.is_some()
     }
 
     /// Accepts lanes on the loopback TCP port with the UDP socket's number,
@@ -280,8 +328,10 @@ impl RealtimeTransport {
             stream.write_all(&preamble(session_id, lane))?;
             Lane::new(stream)
         };
-        self.bulk = Some(connect(BULK_LANE)?);
-        self.priority = Some(connect(PRIORITY_LANE)?);
+        let bulk = connect(BULK_LANE)?;
+        let priority = connect(PRIORITY_LANE)?;
+        self.bulk = Some(bulk);
+        self.priority = Some(priority);
         self.peer = Some(server);
         Ok(())
     }
@@ -349,6 +399,9 @@ impl RealtimeTransport {
         if self.bulk.is_some() {
             if let Some(priority) = &self.priority {
                 self.peer = priority.stream.peer_addr().ok();
+                if self.peer.is_some() {
+                    self.pending.clear();
+                }
             }
         }
     }
@@ -361,9 +414,6 @@ impl RealtimeTransport {
         target: SocketAddr,
         now: TimestampNs,
     ) -> Result<SendOutcome, TransportError> {
-        if self.peer != Some(target) {
-            return self.udp.try_send_to(packet, target, now);
-        }
         if packet.bytes.is_empty() {
             return Err(TransportError::EmptyPacket);
         }
@@ -382,6 +432,28 @@ impl RealtimeTransport {
                 return Ok(SendOutcome::DroppedExpired);
             }
         }
+
+        let mut sealed_stack = [0_u8; 2_048];
+        let mut sealed_heap = Vec::new();
+        let wire_bytes: &[u8] = if let Some(aead) = &mut self.aead {
+            let needed = packet.bytes.len() + AEAD_UDP_OVERHEAD_BYTES;
+            if needed <= sealed_stack.len() {
+                let n = aead.seal(packet.bytes, &mut sealed_stack)?;
+                &sealed_stack[..n]
+            } else {
+                sealed_heap.resize(needed, 0);
+                let n = aead.seal(packet.bytes, &mut sealed_heap)?;
+                &sealed_heap[..n]
+            }
+        } else {
+            packet.bytes
+        };
+
+        if self.peer != Some(target) {
+            let mut wire_packet = packet;
+            wire_packet.bytes = wire_bytes;
+            return self.udp.try_send_to(wire_packet, target, now);
+        }
         let lane = if packet.channel == Channel::Video {
             self.bulk.as_mut()
         } else {
@@ -390,8 +462,8 @@ impl RealtimeTransport {
         let Some(lane) = lane else {
             return Ok(SendOutcome::WouldBlock);
         };
-        if lane.send(packet.bytes) {
-            let bytes = packet.bytes.len();
+        if lane.send(wire_bytes) {
+            let bytes = wire_bytes.len();
             self.udp.metrics_mut().record_sent(packet.channel, bytes);
             Ok(SendOutcome::Sent { bytes })
         } else {
@@ -406,6 +478,51 @@ impl RealtimeTransport {
         output: &mut [u8],
     ) -> Result<ReceiveOutcome, TransportError> {
         self.accept_lanes();
+        let max_wire = self.udp.maximum_datagram_bytes();
+        if let Some(aead) = &mut self.aead {
+            let mut wire_buf = [0_u8; 2_048];
+            let mut wire_heap = Vec::new();
+            let wire_slice: &mut [u8] = if max_wire <= wire_buf.len() {
+                &mut wire_buf[..max_wire]
+            } else {
+                wire_heap.resize(max_wire, 0);
+                &mut wire_heap
+            };
+            if let Some(peer) = self.peer {
+                for lane in [&mut self.priority, &mut self.bulk].into_iter().flatten() {
+                    lane.flush();
+                    if let Some(bytes) = lane.receive(wire_slice, max_wire) {
+                        self.udp.record_raw(bytes);
+                        return match aead.open(&wire_slice[..bytes], output) {
+                            Some(pt_len) => Ok(ReceiveOutcome::Received {
+                                bytes: pt_len,
+                                peer,
+                            }),
+                            None => {
+                                self.udp.record_invalid();
+                                Ok(ReceiveOutcome::WouldBlock)
+                            }
+                        };
+                    }
+                }
+            }
+            return match self.udp.try_receive_from(wire_slice)? {
+                ReceiveOutcome::Received { bytes, peer } => {
+                    match aead.open(&wire_slice[..bytes], output) {
+                        Some(pt_len) => Ok(ReceiveOutcome::Received {
+                            bytes: pt_len,
+                            peer,
+                        }),
+                        None => {
+                            self.udp.record_invalid();
+                            Ok(ReceiveOutcome::WouldBlock)
+                        }
+                    }
+                }
+                ReceiveOutcome::WouldBlock => Ok(ReceiveOutcome::WouldBlock),
+            };
+        }
+
         if let Some(peer) = self.peer {
             let maximum = self.maximum_datagram_bytes;
             // Priority first: clock sync and tracking must not queue behind
@@ -418,21 +535,66 @@ impl RealtimeTransport {
                 }
             }
         }
-        self.udp.try_receive_from(output)
+        // In cleartext mode, callers may pass a buffer of size `maximum_datagram_bytes`
+        // (without AEAD overhead), so avoid failing `ReceiveBufferTooSmall` on the
+        // slightly larger internal UDP ceiling.
+        if output.len() < self.maximum_datagram_bytes {
+            return Err(TransportError::ReceiveBufferTooSmall {
+                actual: output.len(),
+                required: self.maximum_datagram_bytes,
+            });
+        }
+        let mut wire_buf = [0_u8; 2_048];
+        if output.len() >= max_wire {
+            self.udp.try_receive_from(output)
+        } else if max_wire <= wire_buf.len() {
+            match self.udp.try_receive_from(&mut wire_buf[..max_wire])? {
+                ReceiveOutcome::Received { bytes, peer } => {
+                    if bytes > output.len() {
+                        self.udp.record_invalid();
+                        Ok(ReceiveOutcome::WouldBlock)
+                    } else {
+                        output[..bytes].copy_from_slice(&wire_buf[..bytes]);
+                        Ok(ReceiveOutcome::Received { bytes, peer })
+                    }
+                }
+                ReceiveOutcome::WouldBlock => Ok(ReceiveOutcome::WouldBlock),
+            }
+        } else {
+            self.udp.try_receive_from(output)
+        }
     }
 
-    /// As [`UdpTransport::poll_readable`], waking for the lanes too.
+    /// As [`UdpTransport::poll_readable`], waking for the lanes, UDP, and
+    /// pending wired handshakes too.
     pub fn poll_readable(&self, timeout: Duration) -> bool {
         let lanes = [&self.priority, &self.bulk];
         let live = lanes.into_iter().flatten().filter(|lane| !lane.dead);
         if live.clone().any(|lane| lane.buffered_length().is_some()) {
             return true;
         }
-        let streams: Vec<&TcpStream> = live.map(|lane| &lane.stream).collect();
-        if streams.is_empty() {
-            return self.udp.poll_readable(timeout);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fds = Vec::with_capacity(4 + self.pending.len());
+            for lane in live {
+                fds.push(lane.stream.as_raw_fd());
+            }
+            if self.expected.is_some() && self.peer.is_none() {
+                if let Some(listener) = &self.listener {
+                    fds.push(listener.as_raw_fd());
+                }
+                for pending in &self.pending {
+                    fds.push(pending.stream.as_raw_fd());
+                }
+            }
+            fds.push(self.udp.raw_fd());
+            socket_opts::poll_any_fds(&fds, timeout)
         }
-        socket_opts::poll_any_readable(&streams, timeout)
+        #[cfg(not(unix))]
+        {
+            self.udp.poll_readable(timeout)
+        }
     }
 
     /// See [`UdpTransport::local_address`].
@@ -616,5 +778,44 @@ mod tests {
         assert_eq!(bytes.len(), LANE_PREAMBLE_BYTES);
         assert_eq!(&bytes[..6], b"SNWL\x02\x01");
         assert_eq!(bytes[20], 1);
+    }
+
+    #[test]
+    fn invalid_length_prefix_kills_lane_immediately_without_waiting_for_payload() {
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let loopback = "127.0.0.1:0".parse().unwrap();
+        let mut server = RealtimeTransport::bind(loopback, LIMIT).unwrap();
+        let address = server.listen_wired().unwrap();
+        server.expect_wired(Some(SessionId::from(9_u128)));
+
+        let mut bulk = TcpStream::connect(address).unwrap();
+        bulk.write_all(&super::preamble(SessionId::from(9_u128), 0))
+            .unwrap();
+        let mut prio = TcpStream::connect(address).unwrap();
+        prio.write_all(&super::preamble(SessionId::from(9_u128), 1))
+            .unwrap();
+
+        let mut buffer = [0_u8; LIMIT];
+        let started = Instant::now();
+        while !server.wired_connected() {
+            let _ = server.try_receive_from(&mut buffer).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Send only a 2-byte oversized length prefix (60000 > LIMIT) with zero body bytes.
+        prio.write_all(&60_000_u16.to_le_bytes()).unwrap();
+        let started = Instant::now();
+        while !server.wired_failed() {
+            let _ = server.try_receive_from(&mut buffer).unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "invalid prefix should immediately kill lane"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!server.wired_connected());
     }
 }

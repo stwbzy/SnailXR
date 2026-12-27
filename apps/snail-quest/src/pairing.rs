@@ -403,6 +403,7 @@ impl PairingGate {
             server_id: None,
             stored: false,
             exchange: None,
+            session_material: None,
         }
     }
 
@@ -498,9 +499,15 @@ pub(crate) struct PairingAttempt {
     /// A secret is stored for this PC.
     stored: bool,
     exchange: Option<HeadsetExchange>,
+    session_material: Option<snail_pairing::SessionMaterial>,
 }
 
 impl PairingAttempt {
+    /// Returns the pairing transcript/secret material for `TRANSPORT_AEAD_V1`
+    /// key derivation after [`Self::conclude`] succeeded.
+    pub(crate) fn take_session_material(&mut self) -> Option<snail_pairing::SessionMaterial> {
+        self.session_material.take()
+    }
     /// The server does not pair: refused when this headset holds a secret for
     /// the destination (anti-downgrade).
     pub(crate) fn without_pairing(&mut self) -> Result<(), PairingStop> {
@@ -563,8 +570,10 @@ impl PairingAttempt {
             return Err(PairingStop::Untrusted);
         };
         let path = directory.join(PAIRED_SERVERS_FILE_NAME);
-        match exchange.finish(result) {
+        let (outcome, material) = exchange.finish_with_session(result);
+        match outcome {
             HeadsetOutcome::Authenticated => {
+                self.session_material = material;
                 let mut servers = load_servers(directory)?;
                 if servers.note_address(&server_id, self.address) {
                     // The pairing itself is intact if this fails.
@@ -575,6 +584,7 @@ impl PairingAttempt {
                 Ok(())
             }
             HeadsetOutcome::Paired { secret } => {
+                self.session_material = material;
                 let mut servers = load_servers(directory)?;
                 servers.insert(server_id, secret, Some(self.address));
                 servers

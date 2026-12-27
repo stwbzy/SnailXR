@@ -47,16 +47,13 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; DIGEST_LEN] {
 ///
 /// Only the lengths, which are public here, can end the comparison early.
 /// `black_box` is a best effort against the optimizer, as strong as safe Rust
-/// without dependencies allows.
+/// Constant-time byte-slice equality backed by `subtle::ConstantTimeEq`.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
     if left.len() != right.len() {
         return false;
     }
-    let mut difference = 0_u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= core::hint::black_box(a ^ b);
-    }
-    core::hint::black_box(difference) == 0
+    bool::from(left.ct_eq(right))
 }
 
 /// Long-term secret shared by one headset and one PC.

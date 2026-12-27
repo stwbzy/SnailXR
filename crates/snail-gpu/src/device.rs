@@ -1154,15 +1154,48 @@ fn supports_vulkan_memory_model(instance: &ash::Instance, physical: vk::Physical
 
 pub fn select_hardware(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuError> {
     // SAFETY: caller supplies a live instance (ash's enumeration ABI).
-    unsafe { instance.enumerate_physical_devices() }?
+    let devices = unsafe { instance.enumerate_physical_devices() }?;
+    let mut hw: Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> = devices
         .into_iter()
-        .find(|device| {
+        .filter_map(|device| {
             // SAFETY: enumerated devices belong to the live supplied instance.
+            let props = unsafe { instance.get_physical_device_properties(device) };
             matches!(
-                unsafe { instance.get_physical_device_properties(*device) }.device_type,
+                props.device_type,
                 vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
             )
+            .then_some((device, props))
         })
+        .collect();
+    if let Some(idx) = std::env::var("SNAILXR_GPU_INDEX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if let Some((dev, _)) = hw.get(idx) {
+            return Ok(*dev);
+        }
+    }
+    if let Ok(vendor_str) = std::env::var("SNAILXR_GPU_VENDOR") {
+        let trimmed = vendor_str
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if let Ok(vendor_id) = u32::from_str_radix(trimmed, 16) {
+            if let Some((dev, _)) = hw.iter().find(|(_, p)| p.vendor_id == vendor_id) {
+                return Ok(*dev);
+            }
+        }
+    }
+    // Prefer discrete GPUs over integrated GPUs on hybrid-graphics laptops so
+    // alphabetical ICD order does not accidentally pick the iGPU.
+    hw.sort_by_key(|(_, props)| match props.device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0_u8,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1_u8,
+        _ => 2_u8,
+    });
+    hw.into_iter()
+        .map(|(dev, _)| dev)
+        .next()
         .ok_or(GpuError::Invalid(
             "no hardware Vulkan device; software fallback disabled",
         ))

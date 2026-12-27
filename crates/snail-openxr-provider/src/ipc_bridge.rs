@@ -99,7 +99,10 @@ fn default_socket_path(filename: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
         candidates.push(PathBuf::from(xdg).join("snailxr").join(filename));
     }
-    candidates.into_iter().find(|p| p.exists())
+    if let Some(existing) = candidates.iter().find(|p| p.exists()) {
+        return Some(existing.clone());
+    }
+    candidates.into_iter().next()
 }
 
 /// Resolves socket paths for a newly created session.

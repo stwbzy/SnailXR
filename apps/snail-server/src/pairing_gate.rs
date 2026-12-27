@@ -31,7 +31,13 @@ const UNPAIRED_BLOCKED: CapabilityFlags = CapabilityFlags::DESKTOP_V1
     .union(CapabilityFlags::SETTINGS_V1)
     .union(CapabilityFlags::STREAMERS_V1)
     .union(CapabilityFlags::OVERLAY_EX_V1)
-    .union(CapabilityFlags::GAME_LAUNCHER_V1);
+    .union(CapabilityFlags::GAME_LAUNCHER_V1)
+    .union(CapabilityFlags::BODY_V1)
+    .union(CapabilityFlags::TRACKING_V1)
+    .union(CapabilityFlags::META_BODY_V1)
+    .union(CapabilityFlags::HAND_TRACKING_V1)
+    .union(CapabilityFlags::GAMEPAD_V1)
+    .union(CapabilityFlags::WORKSPACES_V1);
 
 /// A repeated refusal is printed at most this often.
 const REPEAT_LOG_PERIOD: Duration = Duration::from_secs(10);
@@ -103,6 +109,17 @@ impl PairingGate {
     pub fn allow_unpaired(mut self, allow: bool) -> Self {
         self.allow_unpaired = allow;
         self
+    }
+
+    /// Returns `false` if `client_id` has been forgotten/revoked in the
+    /// persisted `paired_headsets` file, so an active session disconnects at once.
+    pub fn is_client_still_paired(&self, client_id: &[u8; 16]) -> bool {
+        match PairedHeadsets::load(&self.secrets_path) {
+            Ok(store) => store.secret(client_id).is_some(),
+            // Keep session alive on transient read error; fail-closed only when
+            // the store was read cleanly and no longer contains the client.
+            Err(_) => true,
+        }
     }
 
     /// Replaces how a new code reaches the person at the PC (stderr and
