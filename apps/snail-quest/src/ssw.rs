@@ -286,7 +286,7 @@ struct LinkInner {
     negotiated: AtomicBool,
     mode: AtomicU8,
     /// Reflex-2 Unified Late-Warp + V3 Inpainting + Local Stick-Turn toggle
-    /// (controlled by `SettingId::SSW_REFLEX2`, enabled by default when SSW is negotiated).
+    /// (controlled by `SettingId::SSW_REFLEX2`, off by default).
     reflex2: AtomicBool,
     /// How much the hands follow their controllers, per cent
     /// (`SettingId::SSW_REFLEX2_HANDS`).

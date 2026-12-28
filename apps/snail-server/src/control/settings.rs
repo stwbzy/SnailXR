@@ -101,7 +101,7 @@ pub enum SettingKey {
     /// Frame cap of VR games while the headset sleeps; 0 is off. Same life as
     /// [`Self::SleepScalePercent`].
     SleepFpsCap = 42,
-    /// Forward optical hand tracking (XR_EXT_hand_tracking) into SteamVR, on
+    /// Forward optical hand tracking (XR_EXT_hand_tracking) into SteamVR, off
     /// by default.
     HandTracking = 43,
     /// Ask the headset for Meta's high-fidelity body tracking. Listed only to
@@ -703,7 +703,7 @@ pub struct ServerSettings {
     pub ssw_mode: SswMode,
     pub ssw_budget_kbps: u32,
     pub ssw_estimator: SswEstimator,
-    /// Reflex-2 low-latency SSW on the headset (setting 52), on by default.
+    /// Reflex-2 low-latency SSW on the headset (setting 52), off by default.
     pub ssw_reflex2: bool,
     /// Phase Sync (off until it has been compared on the headset).
     pub phase_sync: bool,
@@ -753,7 +753,7 @@ pub struct ServerSettings {
     pub sleep_scale_percent: u16,
     /// Frame cap asked for by a sleeping headset (setting 42); 0 is off.
     pub sleep_fps_cap: u16,
-    /// Forward optical hand tracking into SteamVR (setting 43), on by default.
+    /// Forward optical hand tracking into SteamVR (setting 43), off by default.
     pub hand_tracking: bool,
     /// Foveated encoding in percent; 0 is off.
     pub foveation_percent: u8,
@@ -774,12 +774,12 @@ impl Default for ServerSettings {
             resample: ResampleQuality::Lanczos2Cas,
             sharpness_percent: 0,
             codec: CodecPreference::Auto,
-            // RFC-0007 §3 / decision S1: `auto` now that the headset
-            // synthesizes (PR-8). It only covers late and lost frames.
-            ssw_mode: SswMode::Auto,
+            // Off by default so lower-spec GPUs/CPUs and Quest 2 keep
+            // zero-copy direct present until the user opts into SSW/Reflex-2.
+            ssw_mode: SswMode::Off,
             ssw_budget_kbps: SSW_BUDGET_KBPS_DEFAULT,
             ssw_estimator: SswEstimator::Pc,
-            ssw_reflex2: true,
+            ssw_reflex2: false,
             phase_sync: false,
             ssw_reflex2_hands: 100,
             audio_enabled: true,
@@ -805,7 +805,7 @@ impl Default for ServerSettings {
             body_proportions: crate::body_proportions::BodyProportionsMm([0; 11]),
             sleep_scale_percent: 0,
             sleep_fps_cap: 0,
-            hand_tracking: true,
+            hand_tracking: false,
             foveation_percent: FOVEATION_PERCENT_DEFAULT,
         }
     }
@@ -1784,5 +1784,15 @@ mod tests {
         assert_eq!(default_bitrate_kbps_for_eye(640, 360), 8_000);
         assert_eq!(default_bitrate_kbps_for_eye(1_600, 1_792), 70_000);
         assert_eq!(default_bitrate_kbps_for_eye(1_832, 1_920), 80_000);
+    }
+
+    #[test]
+    fn release_defaults_disable_ssw_reflex2_and_hand_tracking() {
+        let defaults = ServerSettings::default();
+        assert_eq!(defaults.ssw_mode, SswMode::Off);
+        assert!(!defaults.ssw_reflex2);
+        assert!(!defaults.hand_tracking);
+        assert_eq!(defaults.resample, ResampleQuality::Lanczos2Cas);
+        assert!(!defaults.phase_sync);
     }
 }

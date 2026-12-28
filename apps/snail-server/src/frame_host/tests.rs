@@ -746,9 +746,16 @@ fn without_a_vr_app_a_desktop_session_streams_the_captured_monitor() {
         ctrl.active_config().content == StreamContent::Desktop { source_id: 42 }
     });
 
-    // Changing the immersive settings meanwhile is kept for later.
-    let start = host.reconfigure(400, 300, 72_000, 6_000_000).unwrap();
-    assert_eq!(start.content, StreamContent::Desktop { source_id: 42 });
+    // Changing the immersive settings meanwhile is kept for later without
+    // restarting the desktop stream.
+    let start = host
+        .reconfigure_with_codec(400, 300, 72_000, 6_000_000, CodecPreference::Auto)
+        .unwrap();
+    assert!(start.is_none());
+    assert_eq!(
+        ctrl.active_config().content,
+        StreamContent::Desktop { source_id: 42 }
+    );
     assert_eq!(ctrl.active_config().refresh_millihz, 60_000);
 
     // The session ends: back to the immersive stream it asked for.

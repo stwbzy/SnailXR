@@ -3239,7 +3239,15 @@ mod tests {
             "{json}"
         );
         assert!(
-            json.contains(r#""name":"ssw_mode","value":"auto""#),
+            json.contains(r#""name":"ssw_mode","value":"off""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""name":"ssw_reflex2","value":"off""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""name":"hand_tracking","value":"off""#),
             "{json}"
         );
         assert!(!path.exists(), "reading writes nothing");

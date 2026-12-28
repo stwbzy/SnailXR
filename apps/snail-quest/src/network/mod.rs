@@ -417,7 +417,7 @@ struct VideoHandoffShared {
     av1_runtime_disabled: AtomicBool,
     /// Requests the network loop to drop and reconnect so the next `Hello` omits AV1.
     av1_fallback_reconnect: AtomicBool,
-    /// Controlled by PC `SettingId::HAND_TRACKING` (`true` by default).
+    /// Controlled by PC `SettingId::HAND_TRACKING` (`false` by default).
     hand_tracking_enabled: AtomicBool,
     /// The current session negotiated `HAND_TRACKING_V1`.
     hand_tracking_negotiated: AtomicBool,
@@ -486,7 +486,7 @@ impl VideoHandoff {
                 av1_decode_supported: AtomicBool::new(false),
                 av1_runtime_disabled: AtomicBool::new(false),
                 av1_fallback_reconnect: AtomicBool::new(false),
-                hand_tracking_enabled: AtomicBool::new(true),
+                hand_tracking_enabled: AtomicBool::new(false),
                 hand_tracking_negotiated: AtomicBool::new(false),
                 hand_slot: Mutex::new(None),
                 meta_body: crate::meta_body::MetaBodyLink::default(),
@@ -2360,7 +2360,7 @@ where
         CapabilityFlags::FAST_NACK_V1,
     );
     let mut sent_hands_active = false;
-    video_handoff.set_hand_tracking_enabled(true);
+    video_handoff.set_hand_tracking_enabled(false);
     let hand_tracking_negotiated = capability_negotiated(
         session.version,
         session.negotiated_features,

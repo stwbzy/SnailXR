@@ -907,7 +907,8 @@ mod tests {
     #[test]
     fn ssw_mode_and_budget_apply_together_and_headset_is_refused() {
         let mut applier = ControlApplier::new(ServerSettings::default());
-        assert_eq!(applier.settings().ssw_mode, SswMode::Auto);
+        assert_eq!(applier.settings().ssw_mode, SswMode::Off);
+        assert!(!applier.settings().ssw_reflex2);
         let mut stream = Recorder::default();
         let report = applier.apply(
             &[
@@ -1160,21 +1161,10 @@ mod tests {
     }
 
     #[test]
-    fn hand_tracking_is_on_by_default_and_applies_live() {
+    fn hand_tracking_is_off_by_default_and_applies_live() {
         let mut applier = ControlApplier::new(ServerSettings::default());
-        assert!(applier.settings().hand_tracking);
-        let mut stream = Recorder::default();
-        let report = applier.apply(
-            &[change(SettingKey::HandTracking, SettingValue::Bool(false))],
-            &mut stream,
-        );
-        assert_eq!(
-            report.outcome(SettingKey::HandTracking),
-            Some(SettingOutcome::Applied)
-        );
-        assert_eq!(stream.calls, ["hand_tracking false"]);
         assert!(!applier.settings().hand_tracking);
-
+        let mut stream = Recorder::default();
         let report = applier.apply(
             &[change(SettingKey::HandTracking, SettingValue::Bool(true))],
             &mut stream,
@@ -1183,8 +1173,19 @@ mod tests {
             report.outcome(SettingKey::HandTracking),
             Some(SettingOutcome::Applied)
         );
-        assert_eq!(stream.calls, ["hand_tracking false", "hand_tracking true"]);
+        assert_eq!(stream.calls, ["hand_tracking true"]);
         assert!(applier.settings().hand_tracking);
+
+        let report = applier.apply(
+            &[change(SettingKey::HandTracking, SettingValue::Bool(false))],
+            &mut stream,
+        );
+        assert_eq!(
+            report.outcome(SettingKey::HandTracking),
+            Some(SettingOutcome::Applied)
+        );
+        assert_eq!(stream.calls, ["hand_tracking true", "hand_tracking false"]);
+        assert!(!applier.settings().hand_tracking);
     }
 
     #[test]

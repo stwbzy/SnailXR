@@ -102,7 +102,15 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains(r#""name":"ssw_mode","value":"auto","apply":"live","options":["off","auto","locked-half","adaptive"]"#),
+            line.contains(r#""name":"ssw_mode","value":"off","apply":"live","options":["off","auto","locked-half","adaptive"]"#),
+            "{line}"
+        );
+        assert!(
+            line.contains(r#""name":"ssw_reflex2","value":"off""#),
+            "{line}"
+        );
+        assert!(
+            line.contains(r#""name":"hand_tracking","value":"off""#),
             "{line}"
         );
         assert!(
