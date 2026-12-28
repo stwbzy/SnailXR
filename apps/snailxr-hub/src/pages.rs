@@ -378,11 +378,7 @@ fn toggles(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Act
 const NAME: crate::glyphs::Type = crate::glyphs::Type::new(crate::glyphs::Face::Text, 13.0, 16.0);
 
 fn is_on(model: &Model, name: &str) -> bool {
-    match name {
-        // Servers from before this setting always track the hands.
-        "hand_tracking" => model.setting(name) != Some("off"),
-        _ => model.setting(name) == Some("on"),
-    }
+    model.setting(name) == Some("on")
 }
 
 fn flip(model: &mut Model, name: &str, actions: &mut Vec<Action>) {
@@ -1358,7 +1354,7 @@ fn autostart_help(
 }
 
 /// The OBS source: what OBS this PC has, and the button that installs the plugin in it.
-fn obs_plugin(kit: &mut Kit<'_>, model: &Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+fn obs_plugin(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     let l = model.language;
     let Some(status) = model.obs.as_ref() else {
         return at.y;
@@ -1433,16 +1429,26 @@ fn obs_plugin(kit: &mut Kit<'_>, model: &Model, at: Rect, actions: &mut Vec<Acti
             " Restart OBS to load it, then add the source «SnailXR (VR view)».",
             " Reinicia OBS para cargarlo y añade la fuente «SnailXR (vista VR)».",
         )
+    } else if model.setting("mirror").is_some() {
+        t(
+            l,
+            " In OBS, add «SnailXR (VR view)» and turn on «OBS mirror» below (or in the headset: Settings → OBS).",
+            " En OBS, añade «SnailXR (vista VR)» y activa «Espejo para OBS» abajo (o en el visor: Ajustes → OBS).",
+        )
     } else {
         t(
             l,
-            " In OBS, add the source «SnailXR (VR view)» and turn on «OBS mirror» in the headset.",
-            " En OBS, añade la fuente «SnailXR (vista VR)» y activa «Espejo para OBS» en el visor.",
+            " In OBS, add «SnailXR (VR view)» and turn on «OBS mirror» in the headset (Settings → OBS).",
+            " En OBS, añade «SnailXR (vista VR)» y activa «Espejo para OBS» en el visor (Ajustes → OBS).",
         )
     };
     let camera = &status.camera;
     let camera = match &camera.bridge {
-        None => "",
+        None => t(
+            l,
+            " «VRChat camera (SnailXR)» needs snail-spout-bridge and snail-spout-helper.exe (not included in this build).",
+            " «Cámara de VRChat (SnailXR)» necesita snail-spout-bridge y snail-spout-helper.exe (no incluidos en esta versión).",
+        ),
         Some(_) if !camera.systemd => t(
             l,
             " For «VRChat camera (SnailXR)», start snail-spout-bridge serve yourself: this session has no systemd.",
@@ -1460,7 +1466,10 @@ fn obs_plugin(kit: &mut Kit<'_>, model: &Model, at: Rect, actions: &mut Vec<Acti
         ),
     };
     let text = format!("{place}{then}{camera}");
-    kit.group(at, |kit, inside| {
+    let has_mirror = model.setting("mirror").is_some();
+    let mirror_on = is_on(model, "mirror");
+    let mut toggled_mirror = false;
+    let bottom = kit.group(at, |kit, inside| {
         let label = t(l, "Remove", "Quitar");
         let w = kit.button_width(label);
         let button = Rect::new(inside.right() - w, inside.y + 12.0, w, BUTTON);
@@ -1470,8 +1479,26 @@ fn obs_plugin(kit: &mut Kit<'_>, model: &Model, at: Rect, actions: &mut Vec<Acti
         let line = Rect::new(inside.x, button.y, inside.w - w - 12.0, BUTTON);
         kit.line(line, 0.0, name, BODY, kit.inks.ink);
         let under = inside.from(button.bottom() + 4.0);
-        under.y + kit.words(under, 0.0, &text, SMALL, kit.inks.dim) + 13.0
-    }) + GAP
+        let y = under.y + kit.words(under, 0.0, &text, SMALL, kit.inks.dim) + 13.0;
+        if has_mirror {
+            kit.hair(inside.x, y, inside.w);
+            let m_label = t(l, "OBS mirror", "Espejo para OBS");
+            let m_note = t(
+                l,
+                "Opens spectator.sock for «SnailXR (VR view)» while a VR game runs.",
+                "Abre spectator.sock para «SnailXR (vista VR)» mientras corre un juego VR.",
+            );
+            let (clicked, y) = flips(kit, "mirror", inside.from(y), m_label, m_note, mirror_on);
+            toggled_mirror = clicked;
+            y
+        } else {
+            y
+        }
+    });
+    if toggled_mirror {
+        flip(model, "mirror", actions);
+    }
+    bottom + GAP
 }
 
 /// Name, address and monitor: what one needs to find this PC from the headset.

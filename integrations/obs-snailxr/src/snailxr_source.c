@@ -56,6 +56,15 @@ struct pending {
 	uint32_t buffers;
 };
 
+enum snailxr_status {
+	SX_WAITING_MIRROR = 0,
+	SX_WAITING_GAME,
+	SX_RECEIVING,
+	SX_BUSY,
+	SX_UNSUPPORTED,
+	SX_CONNECT_ERROR,
+};
+
 struct snailxr_source {
 	obs_source_t *source;
 	pthread_t thread;
@@ -70,6 +79,10 @@ struct snailxr_source {
 	bool reconnect;
 	bool dmabuf_failed;
 	bool clear_textures;
+	enum snailxr_status status;
+	uint32_t status_width;
+	uint32_t status_height;
+	uint32_t status_mode;
 	struct pending pending; /* setup received, not yet imported */
 	int latest_slot;        /* newest frame not yet shown, or -1 */
 	uint32_t latest_generation;
@@ -190,13 +203,14 @@ static bool send_releases(struct snailxr_source *s, int sock)
 	return true;
 }
 
-static void forget_connection(struct snailxr_source *s)
+static void forget_connection(struct snailxr_source *s, enum snailxr_status status)
 {
 	pthread_mutex_lock(&s->lock);
 	close_pending(&s->pending);
 	s->latest_slot = -1;
 	s->release_mask = 0;
 	s->clear_textures = true;
+	s->status = status;
 	pthread_mutex_unlock(&s->lock);
 }
 
@@ -206,6 +220,7 @@ static void *worker(void *data)
 	int sock = -1;
 	uint64_t next_attempt = 0;
 	bool logged_connect_error = false;
+	bool logged_waiting = false;
 	struct pending incoming;
 	memset(&incoming, 0, sizeof(incoming));
 	for (int i = 0; i < SXMR_MAX_SLOTS; i++)
@@ -224,13 +239,15 @@ static void *worker(void *data)
 		s->path_changed = false;
 		s->reconnect = false;
 		pthread_mutex_unlock(&s->lock);
-		if (changed)
+		if (changed) {
 			logged_connect_error = false;
+			logged_waiting = false;
+		}
 		if ((changed || reconnect) && sock >= 0) {
 			close(sock);
 			sock = -1;
 			close_pending(&incoming);
-			forget_connection(s);
+			forget_connection(s, SX_WAITING_MIRROR);
 			next_attempt = 0;
 		}
 
@@ -240,14 +257,31 @@ static void *worker(void *data)
 				next_attempt = now + (uint64_t)RECONNECT_MS * 1000000ull;
 				sock = sxmr_connect(path);
 				if (sock < 0) {
-					if (!logged_connect_error && errno != ENOENT &&
-					    errno != ECONNREFUSED) {
-						blog(LOG_WARNING, "[snailxr] connect %s failed: %s",
-						     path, strerror(errno));
-						logged_connect_error = true;
+					if (errno == ENOENT || errno == ECONNREFUSED) {
+						pthread_mutex_lock(&s->lock);
+						if (s->status != SX_BUSY && s->status != SX_UNSUPPORTED)
+							s->status = SX_WAITING_MIRROR;
+						pthread_mutex_unlock(&s->lock);
+						if (!logged_waiting) {
+							blog(LOG_INFO,
+							     "[snailxr] waiting for %s (turn on «OBS mirror» "
+							     "in SnailXR Server or in the headset: Settings -> OBS)",
+							     path);
+							logged_waiting = true;
+						}
+					} else {
+						pthread_mutex_lock(&s->lock);
+						s->status = SX_CONNECT_ERROR;
+						pthread_mutex_unlock(&s->lock);
+						if (!logged_connect_error) {
+							blog(LOG_WARNING, "[snailxr] connect %s failed: %s",
+							     path, strerror(errno));
+							logged_connect_error = true;
+						}
 					}
 				} else {
 					logged_connect_error = false;
+					logged_waiting = false;
 					struct sxmr_msg hello = {.type = SXMR_HELLO};
 					hello.u.caps = dmabuf_failed ? SXMR_CAP_SHM
 								     : (SXMR_CAP_DMABUF | SXMR_CAP_SHM);
@@ -255,6 +289,9 @@ static void *worker(void *data)
 						close(sock);
 						sock = -1;
 					} else {
+						pthread_mutex_lock(&s->lock);
+						s->status = SX_WAITING_GAME;
+						pthread_mutex_unlock(&s->lock);
 						blog(LOG_INFO, "[snailxr] connected to %s (%s)",
 						     path, dmabuf_failed ? "SHM fallback" : "DMA-BUF/SHM");
 					}
@@ -268,7 +305,7 @@ static void *worker(void *data)
 				close(sock);
 				sock = -1;
 				close_pending(&incoming);
-				forget_connection(s);
+				forget_connection(s, SX_WAITING_MIRROR);
 				continue;
 			}
 			while (sock >= 0 && !atomic_load(&s->stop)) {
@@ -282,7 +319,7 @@ static void *worker(void *data)
 					close(sock);
 					sock = -1;
 					close_pending(&incoming);
-					forget_connection(s);
+					forget_connection(s, SX_WAITING_MIRROR);
 					break;
 				}
 				switch (msg.type) {
@@ -343,16 +380,22 @@ static void *worker(void *data)
 					pthread_mutex_unlock(&s->lock);
 					break;
 				}
-				case SXMR_BYE:
+				case SXMR_BYE: {
+					enum snailxr_status bye_status = SX_WAITING_MIRROR;
+					if (msg.u.reason == SXMR_BYE_BUSY)
+						bye_status = SX_BUSY;
+					else if (msg.u.reason == SXMR_BYE_UNSUPPORTED)
+						bye_status = SX_UNSUPPORTED;
 					blog(LOG_INFO, "[snailxr] server said goodbye: %s",
 					     sxmr_bye_text(msg.u.reason));
 					close(sock);
 					sock = -1;
 					close_pending(&incoming);
-					forget_connection(s);
+					forget_connection(s, bye_status);
 					next_attempt = os_gettime_ns() +
 						       2ull * RECONNECT_MS * 1000000ull;
 					break;
+				}
 				default:
 					break;
 				}
@@ -363,7 +406,7 @@ static void *worker(void *data)
 				close(sock);
 				sock = -1;
 				close_pending(&incoming);
-				forget_connection(s);
+				forget_connection(s, SX_WAITING_MIRROR);
 				continue;
 			}
 		}
@@ -456,6 +499,10 @@ static bool import_setup(struct snailxr_source *s, struct pending *p)
 	pthread_mutex_lock(&s->lock);
 	s->have_textures = true;
 	s->current_slot = -1;
+	s->status = SX_RECEIVING;
+	s->status_width = c->width;
+	s->status_height = c->height;
+	s->status_mode = c->mode;
 	pthread_mutex_unlock(&s->lock);
 	atomic_store(&s->width, c->width);
 	atomic_store(&s->height, c->height);
@@ -495,6 +542,10 @@ static void snailxr_render(void *data, gs_effect_t *unused)
 			s->reconnect = true;
 			pthread_mutex_unlock(&s->lock);
 			wake_worker(s);
+		} else {
+			pthread_mutex_lock(&s->lock);
+			s->status = SX_UNSUPPORTED;
+			pthread_mutex_unlock(&s->lock);
 		}
 		return;
 	}
@@ -634,20 +685,72 @@ static void snailxr_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "socket", path);
 }
 
-static obs_properties_t *snailxr_properties(void *unused)
+static obs_properties_t *snailxr_properties(void *data)
 {
-	UNUSED_PARAMETER(unused);
+	enum snailxr_status st = SX_WAITING_MIRROR;
+	uint32_t sw = 0, sh = 0, sm = 0;
+	if (data) {
+		struct snailxr_source *s = data;
+		pthread_mutex_lock(&s->lock);
+		st = s->status;
+		sw = s->status_width;
+		sh = s->status_height;
+		sm = s->status_mode;
+		pthread_mutex_unlock(&s->lock);
+	}
+	char status_buf[256];
+	switch (st) {
+	case SX_WAITING_GAME:
+		snprintf(status_buf, sizeof(status_buf), "%s",
+			 loc("Status: connected to SnailXR; waiting for a VR game to render.",
+			     "Estado: conectado a SnailXR; esperando a que un juego VR dibuje fotogramas."));
+		break;
+	case SX_RECEIVING:
+		if (is_spanish_locale()) {
+			snprintf(status_buf, sizeof(status_buf),
+				 "Estado: recibiendo %ux%u (%s).",
+				 sw, sh, mode_name(sm));
+		} else {
+			snprintf(status_buf, sizeof(status_buf),
+				 "Status: receiving %ux%u (%s).",
+				 sw, sh, mode_name(sm));
+		}
+		break;
+	case SX_BUSY:
+		snprintf(status_buf, sizeof(status_buf), "%s",
+			 loc("Status: another OBS source is already connected to spectator.sock.",
+			     "Estado: otra fuente de OBS ya está conectada a spectator.sock."));
+		break;
+	case SX_UNSUPPORTED:
+		snprintf(status_buf, sizeof(status_buf), "%s",
+			 loc("Status: OBS could not import the mirror buffers; see the OBS log.",
+			     "Estado: OBS no pudo importar los búferes del espejo; revisa el log de OBS."));
+		break;
+	case SX_CONNECT_ERROR:
+		snprintf(status_buf, sizeof(status_buf), "%s",
+			 loc("Status: cannot connect to spectator.sock (check permissions and the OBS log).",
+			     "Estado: no se puede conectar a spectator.sock (revisa permisos y el log de OBS)."));
+		break;
+	case SX_WAITING_MIRROR:
+	default:
+		snprintf(status_buf, sizeof(status_buf), "%s",
+			 loc("Status: waiting for «OBS mirror» to be turned on in SnailXR (spectator.sock not found).",
+			     "Estado: esperando a que actives «Espejo para OBS» en SnailXR (no existe spectator.sock)."));
+		break;
+	}
+
 	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_text(props, "status", status_buf, OBS_TEXT_INFO);
 	obs_properties_add_text(props, "socket",
 				loc("SnailXR socket (spectator.sock)",
 				    "Socket de SnailXR (spectator.sock)"),
 				OBS_TEXT_DEFAULT);
 	obs_properties_add_text(
 		props, "help",
-		loc("Turn on «OBS mirror» in the SnailXR menu (Streamers bubble). "
-		    "The image appears here while a game runs.",
-		    "Activa «Espejo para OBS» en el menú de SnailXR (burbuja Streamers). "
-		    "La imagen aparece aquí mientras haya un juego abierto."),
+		loc("Turn on «OBS mirror» in SnailXR Server or in the headset (Settings → OBS). "
+		    "The image appears here while a VR game runs.",
+		    "Activa «Espejo para OBS» en SnailXR Server o en el visor (Ajustes → OBS). "
+		    "La imagen aparece aquí mientras haya un juego VR abierto."),
 		OBS_TEXT_INFO);
 	return props;
 }

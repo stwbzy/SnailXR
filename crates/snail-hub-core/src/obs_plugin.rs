@@ -286,12 +286,21 @@ pub struct Camera {
     pub enabled: bool,
     /// A unit with our name that SnailXR did not write: it is never replaced.
     pub foreign: bool,
+    /// SnailXR's own camera units exist on disk, but point at a missing bridge/helper
+    /// while this build carries no bridge to replace them.
+    pub broken: bool,
 }
 
 impl Camera {
     /// Nothing for the app to do: set up, or nothing it can set up.
     pub fn settled(&self) -> bool {
-        self.bridge.is_none() || !self.systemd || self.foreign || (self.units && self.enabled)
+        if !self.systemd || self.foreign {
+            return true;
+        }
+        if self.bridge.is_none() {
+            return !self.broken;
+        }
+        self.units && self.enabled
     }
 }
 
@@ -412,23 +421,52 @@ fn ours(path: &Path) -> bool {
     read_text(path).is_some_and(|t| t.contains(MARKER))
 }
 
+/// Checks that every quoted path on `ExecStart=` in our generated service unit exists.
+fn service_exec_exists(service_text: &str) -> bool {
+    let Some(line) = service_text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ExecStart="))
+    else {
+        return false;
+    };
+    let mut parts = line.split('"');
+    let _before = parts.next();
+    let mut found = false;
+    while let Some(quoted) = parts.next() {
+        found = true;
+        if !Path::new(quoted).is_file() {
+            return false;
+        }
+        // Skip the unquoted segment between quoted paths.
+        let _ = parts.next();
+    }
+    found
+}
+
 fn camera(places: &Places) -> Camera {
     let bridge = places.bridge().cloned();
-    let units = [places.socket_unit(), places.service_unit()];
-    let foreign = units
+    let socket_unit = places.socket_unit();
+    let service_unit = places.service_unit();
+    let foreign = [&socket_unit, &service_unit]
         .iter()
         .any(|u| u.symlink_metadata().is_ok() && !ours(u));
     let expected = bridge.as_ref().and_then(|b| render_units(places, b).ok());
     let units = expected.is_some_and(|(socket, service)| {
-        read_text(&places.socket_unit()).as_deref() == Some(socket.as_str())
-            && read_text(&places.service_unit()).as_deref() == Some(service.as_str())
+        read_text(&socket_unit).as_deref() == Some(socket.as_str())
+            && read_text(&service_unit).as_deref() == Some(service.as_str())
     });
+    let ours_exist = ours(&socket_unit) || ours(&service_unit);
+    let broken = bridge.is_none()
+        && !foreign
+        && ours_exist
+        && !read_text(&service_unit).is_some_and(|text| service_exec_exists(&text));
     Camera {
         bridge,
         systemd: places.systemd_user.as_ref().is_some_and(|p| p.exists()),
         units,
         enabled: places.socket_wanted().symlink_metadata().is_ok(),
         foreign,
+        broken,
     }
 }
 
@@ -485,9 +523,13 @@ fn systemctl(system: &dyn System, args: &[&str]) -> Result<(), String> {
 }
 
 /// Writes the units and turns the socket on. Without a bridge or a systemd user manager it
-/// does nothing; a unit of another program in the way is an error.
+/// does nothing (except cleaning up broken SnailXR camera units left behind by an older build);
+/// a unit of another program in the way is an error.
 fn install_camera(system: &dyn System, places: &Places, camera: &Camera) -> Result<(), String> {
     let Some(bridge) = &camera.bridge else {
+        if camera.broken {
+            uninstall_camera(system, places)?;
+        }
         return Ok(());
     };
     if !camera.systemd {
@@ -643,7 +685,13 @@ pub fn describe(status: &Status) -> String {
     }
     let camera = &status.camera;
     let service = match (&camera.bridge, camera.systemd) {
-        (None, _) => "not included in this build".to_owned(),
+        (None, _) if camera.broken => {
+            "not included in this build (stale units point to a missing bridge; reinstall to clean up)".to_owned()
+        }
+        (None, _) => {
+            "not included in this build (missing snail-spout-bridge / snail-spout-helper.exe)"
+                .to_owned()
+        }
         (Some(_), _) if camera.foreign => {
             "a unit of another program has its name; not set up".to_owned()
         }
@@ -1033,8 +1081,41 @@ mod tests {
         with_camera(&mut m);
         std::fs::remove_file(Bridge::in_release(&m.paths.current()).helper).unwrap();
         let status = install(&FakeSystem::new(), &m.places, Some(&m.source)).unwrap();
-        assert!(status.camera.bridge.is_none() && status.ready());
+        assert!(status.camera.bridge.is_none() && !status.camera.broken && status.ready());
         assert!(describe(&status).contains("not included"));
+    }
+
+    #[test]
+    fn stale_camera_units_without_a_bridge_are_detected_and_cleaned() {
+        let mut m = machine("camera-broken");
+        with_native(&m);
+        let bridge = with_camera(&mut m);
+        let on = systemctl_ok(
+            FakeSystem::new(),
+            &["daemon-reload", "enable --now snail-spout.socket"],
+        );
+        install(&on, &m.places, Some(&m.source)).unwrap();
+        enable_link(&m);
+        // Simulate deleting the old checkout/build that the unit ExecStart points to.
+        std::fs::remove_file(&bridge.bin).unwrap();
+        std::fs::remove_file(&bridge.helper).unwrap();
+        let before = status(&m.places, Some(&m.source));
+        assert!(before.camera.bridge.is_none());
+        assert!(before.camera.broken);
+        assert!(!before.ready() && before.stale());
+        assert!(describe(&before).contains("stale units"));
+
+        let off = systemctl_ok(
+            FakeSystem::new(),
+            &[
+                "disable --now snail-spout.socket",
+                "stop snail-spout.service",
+                "daemon-reload",
+            ],
+        );
+        let after = install(&off, &m.places, Some(&m.source)).unwrap();
+        assert!(!after.camera.broken && after.ready());
+        assert!(!m.places.socket_unit().exists() && !m.places.service_unit().exists());
     }
 
     #[test]

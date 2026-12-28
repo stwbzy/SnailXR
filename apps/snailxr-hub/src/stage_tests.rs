@@ -721,6 +721,48 @@ fn an_older_obs_plugin_offers_an_update() {
 }
 
 #[test]
+fn obs_plugin_card_shows_mirror_toggle_and_missing_bridge_notice() {
+    use snail_hub_core::server_link::{Apply, Setting};
+
+    for language in [Language::English, Language::Spanish] {
+        let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+        desk.model.language = language;
+        desk.model.obs = Some(samples::obs(true));
+        desk.model
+            .settings
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .list
+            .push(Setting {
+                name: "mirror".into(),
+                value: "off".into(),
+                apply: Apply::Live,
+            });
+        desk.look();
+        desk.reach("mirror");
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "obs-card-with-mirror");
+        let joined = scene.words().join(" ");
+        assert!(
+            joined.contains("snail-spout-bridge") && joined.contains("snail-spout-helper.exe"),
+            "missing bridge notice ({language:?}): {joined}"
+        );
+        assert_eq!(desk.click("mirror"), set("mirror", "on"));
+        assert_eq!(desk.click("mirror"), set("mirror", "off"));
+
+        // Stale/broken Spout camera units without a bridge must offer Update/Repair.
+        let mut broken = samples::obs(true);
+        broken.camera.systemd = true;
+        broken.camera.broken = true;
+        desk.model.obs = Some(broken);
+        desk.look();
+        assert_eq!(desk.click("obs-install"), [Action::ObsPlugin(true)]);
+    }
+}
+
+#[test]
 fn usb_ready_offers_one_click_connect_button() {
     use snail_hub_core::usb::{UsbInfo, UsbState};
 

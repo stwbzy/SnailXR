@@ -71,4 +71,10 @@ if [ "$installed" = 0 ]; then
     echo "OBS was not found (neither native nor Flatpak $flatpak_app)" >&2
     exit 1
 fi
-echo "Restart OBS, then: Sources > + > SnailXR (VR view). Turn on «OBS mirror» in the SnailXR menu."
+echo "Restart OBS, then:"
+echo "  - POV: Sources > + > SnailXR (VR view), and turn on «OBS mirror» in SnailXR Server or the headset (Settings -> OBS)."
+if systemctl --user is-active --quiet snail-spout.socket 2>/dev/null; then
+    echo "  - VRChat Spout camera: Sources > + > VRChat camera (SnailXR) (snail-spout.socket is active)."
+else
+    echo "  - VRChat Spout camera: install/enable snail-spout.socket via 'snailxr-hub obs install' (requires snail-spout-bridge + snail-spout-helper.exe), or run 'snail-spout-bridge serve' by hand."
+fi
