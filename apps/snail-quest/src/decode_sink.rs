@@ -330,8 +330,7 @@ mod android {
     };
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
-        mpsc,
+        mpsc, Arc,
     };
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -1091,7 +1090,7 @@ mod android {
     }
 }
 #[cfg(target_os = "android")]
-pub(crate) use android::{SinkHandle, spawn};
+pub(crate) use android::{spawn, SinkHandle};
 
 #[cfg(test)]
 mod tests {
@@ -1155,11 +1154,9 @@ mod tests {
             present: true,
         };
         table.insert(1, 1000, pending).unwrap();
-        assert!(
-            table
-                .take(1, pending.metadata.frame_id.get() as i64)
-                .is_none()
-        );
+        assert!(table
+            .take(1, pending.metadata.frame_id.get() as i64)
+            .is_none());
         let found = table.take(1, 1000).unwrap();
         assert_eq!(found.metadata.config_revision, 3);
         assert_eq!(found.metadata.source_time, pending.metadata.source_time);
@@ -1321,15 +1318,13 @@ mod tests {
         );
         // Keyframe flag on P-frame NAL must be rejected.
         p.metadata.flags = FrameFlags::KEYFRAME;
-        assert!(
-            input_metadata_with_limit(
-                &p,
-                TimestampNs::new(ClockDomain::Headset, 1),
-                VideoCodec::Hevc,
-                64 * 1024
-            )
-            .is_none()
-        );
+        assert!(input_metadata_with_limit(
+            &p,
+            TimestampNs::new(ClockDomain::Headset, 1),
+            VideoCodec::Hevc,
+            64 * 1024
+        )
+        .is_none());
     }
 
     #[test]

@@ -162,7 +162,7 @@ fn encode(minor: u16, message: Message<'_>) -> Result<Vec<u8>, EncodeError> {
 fn the_suffix_is_appended_and_older_sessions_keep_their_bytes() {
     assert_eq!(PRESENT_TELEMETRY_MINOR, 31);
     let empty = telemetry(TelemetryQuantiles::default());
-    let old = encode(30, empty.clone()).unwrap();
+    let old = encode(30, empty).unwrap();
     let new = encode(31, telemetry(WAIT)).unwrap();
     assert_eq!(new.len(), old.len() + 2 * 42);
     assert_eq!(new[HEADER_LEN..old.len()], old[HEADER_LEN..]);
