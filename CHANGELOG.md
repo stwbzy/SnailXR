@@ -7,23 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+Protocol: `v0.31` (up from `v0.30` in `0.3.0`) · Android: `versionCode 47` (up from `46`, `io.github.stwbzy.snailxr`).
+
+> **Note:** Protocol `v0.31` adds end-to-end AEAD transport encryption (`TRANSPORT_AEAD_V1`), display-side latency telemetry, and rigid VR menu panels for Reflex-2 (`SSW_PANELS_V1`). Install the `0.4.0` Linux host and Quest APK together for full functionality; older peers remain interoperable without `v0.31` features.
+
+### Highlights vs. 0.3.0
+
+- **Reflex-2 low-latency pipeline (opt-in)**: portable OpenXR + Vulkan late-warp pipeline (`ssw-reflex2 on|off`) with V3 watertight depth-cut & 3-tier inpainting, stick-turn yaw prediction, rigid VR menu panel tracking (`SSW_PANELS_V1`), unified hand warping without tearing menus or cutting fingers, and opt-in Phase Sync (`phase_sync`, off by default).
+- **Transport security & multi-distro hardening (`v0.31`)**: ChaCha20-Poly1305 AEAD encryption for TCP control and realtime UDP/wired datagrams with HKDF-SHA256 session keys and replay protection (`TRANSPORT_AEAD_V1`), admin socket segregation with `SO_PEERCRED` checks, authenticated UDP roaming, hybrid/multi-GPU Vulkan & VA-API compatibility across AMD/Intel/NVIDIA, and NixOS flake support.
+- **Safer out-of-the-box defaults**: SSW, Reflex-2, and optical hand tracking now start disabled by default (`off`), while fine colour chroma (`chroma fine`) is now enabled by default with halo-free automatic sharpening.
+- **Lower latency & better congestion control**: Quest low-latency HEVC decoder (`c2.qti.hevc.decoder.low_latency`), full display-side latency telemetry (`wait` and `disp` in `TELEM`/`STAGES`), GPU queueing telemetry (`vk_wall`), and congestion-aware automatic bitrate before packet loss occurs.
+- **OBS Studio plugin reliability**: live connection status and updated setup hints inside OBS, a direct **OBS mirror** switch in SnailXR Server, and automatic detection/cleanup of stale VRChat Spout camera systemd units.
+
 ### Added
 
+- **Reflex-2 low-latency pipeline** (opt-in, `ssw-reflex2 on|off`, setting 52; off by default):
+  - **V3 watertight mesh & 3-tier inpainting**: corner-split stereo depth mesh (`ssw_warp.vert`/`.frag`) with other-eye depth-gated fill, 1/4-resolution ping-pong temporal history fill, and background-only pull.
+  - **Rigid VR menu panels** (`SSW_PANELS_V1`, protocol `v0.31`): tracks VR menus (such as the VRChat Quick/Main Menu) as rigid projective planes so neither SSW nor Reflex-2 bends or tears UI text.
+  - **Whole-object live hand warp** (`ssw_reflex2_hands`, setting 54): moves held objects together with the hand without cutting fingers, while keeping static menus in place.
+  - **Stick-turn late-warp**: online RLS-calibrated smooth-turn yaw prediction with snap-turn and menu-scroll rejection.
+  - **Phase Sync** (`phase-sync on|off`, setting 53, `SNAILXR_PHASE_SYNC=0|1`; off by default): VSync-aligned PC frame pacing that adjusts phase gently without costing frame rate.
+- **End-to-end transport encryption & security hardening** (`TRANSPORT_AEAD_V1`, protocol `v0.31`, ADR-0015):
+  - ChaCha20-Poly1305 AEAD over TCP control and realtime datagrams with HKDF-SHA256 directional session keys and a 256-packet replay window.
+  - Admin sockets (`control.sock`, `capture.sock`, `server-events.sock`) segregated out of the Steam-visible run directory with `SO_PEERCRED` and `0600`/`0700` permission enforcement.
+  - Active pairing revocation, per-IP discovery rate limiting, fail-closed session IDs, BiDi text sanitization, hardened capture DRM card validation, and authenticated UDP roaming.
 - **Latency up to the display** (protocol `v0.31`): the `TELEM` and `STAGES` lines of the server end with `wait` (a decoded frame waiting for a refresh of the headset) and `disp` (from there to the moment it is shown). `e2e` keeps its meaning, so `e2e + disp` is the whole way. Needs the new server and APK; older ones work together without it.
-
 - **Where encoding time goes**: `TELEM` adds `vk_wall`, the composing step seen from the CPU. What it takes over `vk` is waiting for the game's image or for a turn on the GPU. `SNAILXR_GPU_PRIORITY=high` asks the driver to run the server's work first; off by default, and usually refused without `CAP_SYS_NICE`.
-
-- **Hands ahead** (experiment, `SNAILXR_HAND_PREDICT_MS=28` on the PC, off by default): the game gets each controller where it will be when its picture is seen. Over recorded movement a fast hand goes from 24 mm behind to about 6 mm off after 28 ms, and some 4 cm too far when it stops dead. Does nothing while SSW is on.
+- **Opt-in encoder & tracking experiments** (all off by default):
+  - **HEVC centre-of-eye quality boost** (`SNAILXR_ENC_CENTER_BOOST=1..12`): finer quantization in the centre third of each eye for HEVC.
+  - **AV1 reference-history recovery** (`SNAILXR_ENC_REF_HISTORY=1`): recovers from lost AV1 frames without forcing a full keyframe.
+  - **Hands ahead** (`SNAILXR_HAND_PREDICT_MS=28` on the PC): predicts each controller forward to display time; does nothing while SSW is on.
+- **Multi-GPU & multi-distro Linux support**:
+  - `SNAILXR_GPU_INDEX` and `SNAILXR_GPU_VENDOR` overrides alongside automatic discrete-GPU preference on hybrid laptops, mirrored in `snailxr-doctor` (with `nvidia-drm.modeset=1` check and synthetic regression suite `test_doctor_gpu.sh`).
+  - `flake.nix` dev/build definition for NixOS, `pkg-config`/`C_INCLUDE_PATH` GPU build probing, `PATH`-based `nsenter` lookup, KDE `qdbus-qt6`/`qdbus` fallback, smart LAN route selection, persisted Wayland portal `restore_token`, and `graphical-session.target` systemd ordering.
+- **OBS mirror toggle & live status**: SnailXR Server now exposes an **OBS mirror** switch directly inside the OBS plugin card, and the OBS plugin shows live connection/setup status in its source properties and warns explicitly when a build lacks the Spout camera bridge.
 
 ### Changed
 
-- **HEVC uses the headset's low-latency decoder** (`c2.qti.hevc.decoder.low_latency`), as AV1 already did, and goes back to the default one if it does not open. 0.5 to 3.1 ms faster per frame in a bench on a Quest 3S; not measured inside the app yet. Needs the new APK.
-- **Automatic bitrate notices a full network before it loses packets**: it now also lowers the bitrate when the packets of a frame take more than 80 % of the time between frames to arrive, straight to what fits. In a simulated network that fills up, frames that arrive late or never drop from 613 to 230 of 2160 at the same average bitrate. No new APK needed.
+- **Safer default toggles**: SSW (`ssw off`), Reflex-2 (`ssw-reflex2 off`), and optical hand tracking (`hand_tracking off`) now default to disabled on fresh configurations so new setups start with the lowest risk of visual artifacts or unexpected controller/hand switching; all three can be enabled live at any time.
+- **HEVC uses the headset's low-latency decoder** (`c2.qti.hevc.decoder.low_latency`), as AV1 already did, and falls back to the default decoder if unavailable. Needs the new APK.
+- **Automatic bitrate notices a full network before it loses packets**: lowers the bitrate directly to what fits when frame packets take more than 80 % of the frame interval to arrive. No new APK needed.
 - **Fine colour is on by default** (`chroma fine|off`; `SNAILXR_CHROMA=off` at start turns it off): previously opt-in and reset on every restart.
+- **Security & dependency maintenance**: updated `zbus` to `5.19.1` in `snailxr-hub` (fixes `RUSTSEC-2026-0724`), updated `serde` to `1.0.230`, and updated `THIRD_PARTY_NOTICES.md` with all `TRANSPORT_AEAD_V1` cryptography crates.
 
 ### Fixed
 
-- **Automatic sharpening keeps colours**: with the game below the size of the stream (render scale under 100 %) the server sharpens the picture without being asked. Since the change to CAS in `0.3.0`, that drew bright and dark halos around every edge and shifted colours. It now moves only the brightness and never past the pixels around it. The «Sharpness» slider works as before.
+- **Cross-GPU & cross-distro Vulkan/HSAA/SSW/VA-API compatibility**:
+  - Enabled `shaderStorageImageExtendedFormats`, `vulkanMemoryModelDeviceScope` (VUID 06265), and `VK_KHR_image_format_list` (required alongside `VK_EXT_image_drm_format_modifier` on Vulkan 1.1) across `snail-gpu`, `snail-vrclient`, and `snail-openxr-provider`.
+  - Validated per-format storage image and DRM modifier support before enabling HSAA, SSW motion/depth, fine chroma, and multi-plane VA-API DMA-BUF targets; fixed VA-API surface export/import modifier handling (`DRM_FORMAT_MOD_INVALID` / multi-plane fd cleanup) and Vulkan external-image initial layout transitions (`UNDEFINED` → `GENERAL`, VUID 01443).
+  - Expanded Lavapipe Vulkan validation & sync-hazard smoke coverage (`VK_LAYER_KHRONOS_validation`, zero validation errors).
+- **OBS Studio plugin (POV mirror & VRChat Spout camera)**:
+  - Detected and cleaned up stale/broken `snail-spout.service` / `snail-spout.socket` systemd units pointing to removed binaries, added missing-bridge warnings in SnailXR Server, logged missing `spectator.sock` clearly instead of failing silently, and updated OBS plugin/installer instructions to `Settings → OBS`.
+- **Automatic sharpening keeps colours**: with the game below stream resolution (render scale under 100 %) the automatic CAS pass introduced in `0.3.0` drew bright/dark halos and shifted colours; it now adjusts luma only within the neighbour cross range. The «Sharpness» slider works as before.
+- **Transport, reconnection & hot-swap stability**: added TCP keepalive/user-timeout, `EINTR` and transient UDP error isolation, wired lane leak/framing fixes, separate realtime RX watchdog on Quest, zombie session preemption, exponential reconnect backoff, and `CLIENT_CAP_PACING` negotiation so older `vrclient.so` instances in running games no longer drop Canal B during server updates.
 
 ## [0.3.0] - 2026-12-25
 
@@ -181,7 +219,9 @@ Initial public alpha release. Protocol: `v0.17` · Android: `versionCode 42`.
 
 - Accepted V2/V3 `apksigner` digest prefixes in `.github/scripts/verify-apk.sh` (`bde06f1`).
 
-[Unreleased]: https://github.com/stwbzy/SnailXR/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/stwbzy/SnailXR/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/stwbzy/SnailXR/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/stwbzy/SnailXR/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/stwbzy/SnailXR/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/stwbzy/SnailXR/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/stwbzy/SnailXR/compare/v0.1.0-alpha.1...v0.1.0
