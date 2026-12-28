@@ -214,6 +214,11 @@ impl HsaaKernel {
                 "HSAA: device lacks VK_KHR_vulkan_memory_model (needed by rust-gpu shaders)",
             ));
         }
+        if !gpu.has_storage_image_extended_formats() {
+            return Err(GpuError::Invalid(
+                "HSAA: device lacks shaderStorageImageExtendedFormats",
+            ));
+        }
         let mut this = Self {
             gpu: gpu.clone(),
             history_sampler: vk::Sampler::null(),

@@ -154,6 +154,7 @@ jobs:
           cargo run --release --locked -- --selftest
       - run: bash tools/dist/test_install.sh
       - run: bash tools/dist/test_doctor_firewall.sh
+      - run: bash tools/dist/test_doctor_gpu.sh
       - name: Empaquetado y AppImage
         run: |
           MAX_GLIBC=2.34 bash tools/dist/test_packaging.sh \

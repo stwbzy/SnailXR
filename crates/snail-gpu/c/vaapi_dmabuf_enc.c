@@ -1563,21 +1563,47 @@ int snail_va_enc_export_surface(
         set_err(err_buf, err_cap, "vaExportSurfaceHandle(DRM_PRIME_2) failed");
         return -1;
     }
-    if (desc.num_objects != 1 || desc.num_layers != 2 || desc.objects[0].fd < 0) {
+    if (desc.num_objects < 1 || desc.num_objects > 2 || desc.num_layers != 2
+        || desc.layers[0].num_planes != 1 || desc.layers[1].num_planes != 1) {
         for (uint32_t i = 0; i < desc.num_objects; ++i) {
             if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
         }
         set_err(err_buf, err_cap, "unexpected VA surface DRM PRIME layout");
         return -1;
     }
+    uint32_t y_obj = desc.layers[0].object_index[0];
+    uint32_t uv_obj = desc.layers[1].object_index[0];
+    if (y_obj >= desc.num_objects || uv_obj >= desc.num_objects
+        || desc.objects[y_obj].fd < 0 || desc.objects[uv_obj].fd < 0) {
+        for (uint32_t i = 0; i < desc.num_objects; ++i) {
+            if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
+        }
+        set_err(err_buf, err_cap, "invalid VA surface DRM PRIME object index");
+        return -1;
+    }
+    int y_fd = desc.objects[y_obj].fd;
+    int uv_fd = (uv_obj == y_obj) ? fcntl(y_fd, F_DUPFD_CLOEXEC, 0) : desc.objects[uv_obj].fd;
+    for (uint32_t i = 0; i < desc.num_objects; ++i) {
+        if (i != y_obj && i != uv_obj && desc.objects[i].fd >= 0) {
+            close(desc.objects[i].fd);
+        }
+    }
+    if (uv_fd < 0) {
+        close(y_fd);
+        set_err(err_buf, err_cap, "dup VA surface DRM PRIME fd failed");
+        return -1;
+    }
     memset(out_surface, 0, sizeof(*out_surface));
-    out_surface->dmabuf_fd = desc.objects[0].fd;
+    out_surface->dmabuf_fd = y_fd;
+    out_surface->uv_dmabuf_fd = uv_fd;
     out_surface->width = enc->width;
     out_surface->height = enc->height;
     out_surface->aligned_width = enc->aligned_w;
     out_surface->aligned_height = enc->aligned_h;
-    out_surface->object_size = desc.objects[0].size;
-    out_surface->drm_modifier = desc.objects[0].drm_format_modifier;
+    out_surface->object_size = desc.objects[y_obj].size;
+    out_surface->uv_object_size = desc.objects[uv_obj].size;
+    out_surface->drm_modifier = desc.objects[y_obj].drm_format_modifier;
+    out_surface->uv_drm_modifier = desc.objects[uv_obj].drm_format_modifier;
     out_surface->y_offset = desc.layers[0].offset[0];
     out_surface->y_pitch = desc.layers[0].pitch[0];
     out_surface->uv_offset = desc.layers[1].offset[0];

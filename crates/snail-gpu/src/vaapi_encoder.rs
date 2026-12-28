@@ -130,12 +130,15 @@ pub fn supports_vaapi_codec_with_format(
 #[derive(Debug)]
 pub struct VaapiSurfaceDescriptor {
     pub dmabuf_fd: OwnedFd,
+    pub uv_dmabuf_fd: OwnedFd,
     pub width: u32,
     pub height: u32,
     pub aligned_width: u32,
     pub aligned_height: u32,
     pub object_size: u32,
+    pub uv_object_size: u32,
     pub drm_modifier: u64,
+    pub uv_drm_modifier: u64,
     pub y_offset: u32,
     pub y_pitch: u32,
     pub uv_offset: u32,
@@ -156,12 +159,15 @@ mod ffi {
     #[derive(Default)]
     pub struct SnailVaSurfaceExport {
         pub dmabuf_fd: c_int,
+        pub uv_dmabuf_fd: c_int,
         pub width: u32,
         pub height: u32,
         pub aligned_width: u32,
         pub aligned_height: u32,
         pub object_size: u32,
+        pub uv_object_size: u32,
         pub drm_modifier: u64,
+        pub uv_drm_modifier: u64,
         pub y_offset: u32,
         pub y_pitch: u32,
         pub uv_offset: u32,
@@ -785,19 +791,31 @@ impl VaapiDmaBufEncoder {
                     err.len(),
                 )
             };
-            if rc != 0 || out.dmabuf_fd < 0 {
+            if rc != 0 || out.dmabuf_fd < 0 || out.uv_dmabuf_fd < 0 {
+                if out.dmabuf_fd >= 0 {
+                    // SAFETY: close partially exported fd on unexpected failure.
+                    let _ = unsafe { OwnedFd::from_raw_fd(out.dmabuf_fd) };
+                }
+                if out.uv_dmabuf_fd >= 0 {
+                    // SAFETY: close partially exported fd on unexpected failure.
+                    let _ = unsafe { OwnedFd::from_raw_fd(out.uv_dmabuf_fd) };
+                }
                 return Err(c_err_string(&err));
             }
-            // SAFETY: C returned an owned DRM PRIME fd exclusively for the caller.
+            // SAFETY: C returned owned DRM PRIME fds exclusively for the caller.
             let dmabuf_fd = unsafe { OwnedFd::from_raw_fd(out.dmabuf_fd) };
+            let uv_dmabuf_fd = unsafe { OwnedFd::from_raw_fd(out.uv_dmabuf_fd) };
             Ok(VaapiSurfaceDescriptor {
                 dmabuf_fd,
+                uv_dmabuf_fd,
                 width: out.width,
                 height: out.height,
                 aligned_width: out.aligned_width,
                 aligned_height: out.aligned_height,
                 object_size: out.object_size,
+                uv_object_size: out.uv_object_size,
                 drm_modifier: out.drm_modifier,
+                uv_drm_modifier: out.uv_drm_modifier,
                 y_offset: out.y_offset,
                 y_pitch: out.y_pitch,
                 uv_offset: out.uv_offset,

@@ -81,6 +81,10 @@ pub(crate) struct DeviceInner {
     /// `VK_KHR_vulkan_memory_model` is enabled: shaders compiled with
     /// rust-gpu (HSAA) declare the Vulkan memory model and need it.
     pub has_vulkan_memory_model: bool,
+    /// `VkPhysicalDeviceFeatures::shaderStorageImageExtendedFormats` is enabled:
+    /// required by SPIR-V `StorageImageExtendedFormats` (`r8`/`rg8`/`r16`/`rg16`
+    /// storage images in the compositor, SSW, fine chroma, and fused HSAA).
+    pub has_storage_image_extended_formats: bool,
     /// Dedicated `VK_QUEUE_VIDEO_ENCODE_BIT_KHR` queue & extensions (RFC-0012).
     pub(crate) video_encode_queue: Option<vk::Queue>,
     pub(crate) video_encode_queue_family: Option<u32>,
@@ -133,6 +137,7 @@ impl GpuDevice {
         let exts = [
             ash::khr::external_memory_fd::NAME.as_ptr(),
             ash::ext::external_memory_dma_buf::NAME.as_ptr(),
+            ash::khr::image_format_list::NAME.as_ptr(),
             ash::ext::image_drm_format_modifier::NAME.as_ptr(),
             ash::khr::external_semaphore_fd::NAME.as_ptr(),
         ];
@@ -211,13 +216,39 @@ impl GpuDevice {
             };
 
             let mut enabled_exts = device_extensions.to_vec();
+            // SAFETY: physical belongs to this live instance.
+            let phys_props = unsafe { instance.get_physical_device_properties(physical) };
+            for &ext_ptr in device_extensions {
+                // SAFETY: caller supplies NUL-terminated extension names.
+                let wanted = unsafe { CStr::from_ptr(ext_ptr) };
+                if !has_ext(wanted) {
+                    if wanted == ash::ext::image_drm_format_modifier::NAME
+                        && phys_props.vendor_id == 0x10DE
+                    {
+                        eprintln!(
+                            "GPU: NVIDIA device lacks VK_EXT_image_drm_format_modifier; \
+                             enable kernel parameter nvidia-drm.modeset=1"
+                        );
+                        return Err(GpuError::Invalid(
+                            "NVIDIA GPU lacks VK_EXT_image_drm_format_modifier (enable nvidia-drm.modeset=1)",
+                        ));
+                    }
+                    return Err(GpuError::Vulkan(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+                }
+            }
             let mut has_queue_family_foreign = false;
             if !device_extensions.is_empty() && has_ext(ash::ext::queue_family_foreign::NAME) {
                 enabled_exts.push(ash::ext::queue_family_foreign::NAME.as_ptr());
                 has_queue_family_foreign = true;
             }
-            // Enabled whenever supported (an extra feature changes nothing
-            // for the GLSL shaders): rust-gpu kernels need it.
+            // SAFETY: physical belongs to this live instance.
+            let supported_features = unsafe { instance.get_physical_device_features(physical) };
+            let has_storage_image_extended_formats =
+                supported_features.shader_storage_image_extended_formats == vk::TRUE;
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(has_storage_image_extended_formats);
+            // Enabled whenever supported (with Device scope too so GLSL atomics
+            // in SSW stay spec-valid): rust-gpu kernels (HSAA) need it.
             let has_vulkan_memory_model = supports_vulkan_memory_model(&instance, physical);
             if has_vulkan_memory_model {
                 enabled_exts.push(ash::khr::vulkan_memory_model::NAME.as_ptr());
@@ -285,12 +316,14 @@ impl GpuDevice {
             let global_priority = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
                 .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
 
-            let mut memory_model =
-                vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+            let mut memory_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+                .vulkan_memory_model(true)
+                .vulkan_memory_model_device_scope(true);
             let mut sync2_features =
                 vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
-            let mut create_info =
-                vk::DeviceCreateInfo::default().enabled_extension_names(&enabled_exts);
+            let mut create_info = vk::DeviceCreateInfo::default()
+                .enabled_extension_names(&enabled_exts)
+                .enabled_features(&enabled_features);
             if has_vulkan_memory_model {
                 create_info = create_info.push_next(&mut memory_model);
             }
@@ -329,6 +362,7 @@ impl GpuDevice {
                 device,
                 has_queue_family_foreign,
                 has_vulkan_memory_model,
+                has_storage_image_extended_formats,
                 active_video_family,
                 has_video_encode_h264,
                 has_video_encode_h265,
@@ -341,6 +375,7 @@ impl GpuDevice {
             device,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            has_storage_image_extended_formats,
             video_encode_family,
             has_video_encode_h264,
             has_video_encode_h265,
@@ -366,6 +401,7 @@ impl GpuDevice {
             allow_software,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            has_storage_image_extended_formats,
             video_encode_family,
             has_video_encode_h264,
             has_video_encode_h265,
@@ -411,6 +447,7 @@ impl GpuDevice {
             false,
             false,
             false,
+            false,
             None,
             false,
             false,
@@ -430,6 +467,7 @@ impl GpuDevice {
         allow_software: bool,
         has_queue_family_foreign: bool,
         has_vulkan_memory_model: bool,
+        has_storage_image_extended_formats: bool,
         video_encode_queue_family: Option<u32>,
         has_video_encode_h264: bool,
         has_video_encode_h265: bool,
@@ -528,6 +566,7 @@ impl GpuDevice {
             buffer_copy_row_pitch_alignment,
             has_queue_family_foreign,
             has_vulkan_memory_model,
+            has_storage_image_extended_formats,
             video_encode_queue,
             video_encode_queue_family,
             video_encode_queue_lock: Mutex::new(()),
@@ -548,6 +587,26 @@ impl GpuDevice {
     /// run on this device.
     pub fn has_vulkan_memory_model(&self) -> bool {
         self.0.has_vulkan_memory_model
+    }
+
+    /// Whether `shaderStorageImageExtendedFormats` was enabled on this device
+    /// (needed for `r8`/`rg8`/`r16`/`rg16` storage images).
+    pub fn has_storage_image_extended_formats(&self) -> bool {
+        self.0.has_storage_image_extended_formats
+    }
+
+    /// Whether this physical device supports `STORAGE_IMAGE` on `format` with
+    /// optimal tiling.
+    pub fn supports_storage_image_format(&self, format: vk::Format) -> bool {
+        // SAFETY: physical device belongs to this live instance.
+        let props = unsafe {
+            self.0
+                .instance
+                .get_physical_device_format_properties(self.0.physical, format)
+        };
+        props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 
     /// Whether `VK_KHR_video_encode_queue` + a dedicated video encode queue
@@ -696,6 +755,21 @@ impl GpuDevice {
     /// Scanout buffers of Intel DG2 use CCS modifiers that some drivers only
     /// scan out, so the desktop capture asks before importing one.
     pub fn sampled_modifier_planes(&self, format: vk::Format, modifier: u64) -> Option<u32> {
+        self.modifier_planes_with_features(format, modifier, vk::FormatFeatureFlags::SAMPLED_IMAGE)
+    }
+
+    /// Memory planes Vulkan expects for `format` with this DRM `modifier` when
+    /// it can import and bind such an image as a `STORAGE_IMAGE`; `None` otherwise.
+    pub fn storage_modifier_planes(&self, format: vk::Format, modifier: u64) -> Option<u32> {
+        self.modifier_planes_with_features(format, modifier, vk::FormatFeatureFlags::STORAGE_IMAGE)
+    }
+
+    fn modifier_planes_with_features(
+        &self,
+        format: vk::Format,
+        modifier: u64,
+        required: vk::FormatFeatureFlags,
+    ) -> Option<u32> {
         let instance = &self.0.instance;
         let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
         let mut properties = vk::FormatProperties2::default().push_next(&mut list);
@@ -729,9 +803,7 @@ impl GpuDevice {
             .iter()
             .find(|entry| {
                 entry.drm_format_modifier == modifier
-                    && entry
-                        .drm_format_modifier_tiling_features
-                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    && entry.drm_format_modifier_tiling_features.contains(required)
             })
             .map(|entry| entry.drm_format_modifier_plane_count)
     }
@@ -1169,7 +1241,9 @@ fn select_software(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuEr
         ))
 }
 
-/// `VK_KHR_vulkan_memory_model` with its `vulkanMemoryModel` feature.
+/// `VK_KHR_vulkan_memory_model` with both `vulkanMemoryModel` and
+/// `vulkanMemoryModelDeviceScope` (enabling the memory model without device
+/// scope makes Device-scope GLSL atomics in SSW invalid: VUID 06265).
 fn supports_vulkan_memory_model(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     // SAFETY: physical belongs to this live instance.
     let Ok(available) = (unsafe { instance.enumerate_device_extension_properties(physical) })
@@ -1189,52 +1263,70 @@ fn supports_vulkan_memory_model(instance: &ash::Instance, physical: vk::Physical
     // SAFETY: the instance is Vulkan 1.1, which has vkGetPhysicalDeviceFeatures2.
     unsafe { instance.get_physical_device_features2(physical, &mut features2) };
     features.vulkan_memory_model == vk::TRUE
+        && features.vulkan_memory_model_device_scope == vk::TRUE
 }
 
-pub fn select_hardware(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuError> {
-    // SAFETY: caller supplies a live instance (ash's enumeration ABI).
-    let devices = unsafe { instance.enumerate_physical_devices() }?;
-    let mut hw: Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> = devices
-        .into_iter()
-        .filter_map(|device| {
-            // SAFETY: enumerated devices belong to the live supplied instance.
-            let props = unsafe { instance.get_physical_device_properties(device) };
+/// Pure GPU selection policy shared by hardware enumeration and unit tests.
+/// Filters to hardware (`DISCRETE_GPU` / `INTEGRATED_GPU`), honors
+/// `SNAILXR_GPU_INDEX` (into the hardware list), then `SNAILXR_GPU_VENDOR`
+/// (hex vendor ID), and otherwise prefers discrete GPUs over integrated ones.
+pub(crate) fn select_hardware_index(
+    devices: &[(vk::PhysicalDeviceType, u32)],
+    gpu_index_env: Option<&str>,
+    gpu_vendor_env: Option<&str>,
+) -> Option<usize> {
+    let mut hw: Vec<(usize, vk::PhysicalDeviceType, u32)> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(orig_idx, &(device_type, vendor_id))| {
             matches!(
-                props.device_type,
+                device_type,
                 vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
             )
-            .then_some((device, props))
+            .then_some((orig_idx, device_type, vendor_id))
         })
         .collect();
-    if let Some(idx) = std::env::var("SNAILXR_GPU_INDEX")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        if let Some((dev, _)) = hw.get(idx) {
-            return Ok(*dev);
+    if let Some(idx) = gpu_index_env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        if let Some(&(orig_idx, _, _)) = hw.get(idx) {
+            return Some(orig_idx);
         }
     }
-    if let Ok(vendor_str) = std::env::var("SNAILXR_GPU_VENDOR") {
+    if let Some(vendor_str) = gpu_vendor_env {
         let trimmed = vendor_str
             .trim()
             .trim_start_matches("0x")
             .trim_start_matches("0X");
         if let Ok(vendor_id) = u32::from_str_radix(trimmed, 16) {
-            if let Some((dev, _)) = hw.iter().find(|(_, p)| p.vendor_id == vendor_id) {
-                return Ok(*dev);
+            if let Some(&(orig_idx, _, _)) = hw.iter().find(|&&(_, _, v)| v == vendor_id) {
+                return Some(orig_idx);
             }
         }
     }
     // Prefer discrete GPUs over integrated GPUs on hybrid-graphics laptops so
     // alphabetical ICD order does not accidentally pick the iGPU.
-    hw.sort_by_key(|(_, props)| match props.device_type {
+    hw.sort_by_key(|&(_, device_type, _)| match device_type {
         vk::PhysicalDeviceType::DISCRETE_GPU => 0_u8,
         vk::PhysicalDeviceType::INTEGRATED_GPU => 1_u8,
         _ => 2_u8,
     });
-    hw.into_iter()
-        .map(|(dev, _)| dev)
-        .next()
+    hw.into_iter().map(|(orig_idx, _, _)| orig_idx).next()
+}
+
+pub fn select_hardware(instance: &ash::Instance) -> Result<vk::PhysicalDevice, GpuError> {
+    // SAFETY: caller supplies a live instance (ash's enumeration ABI).
+    let devices = unsafe { instance.enumerate_physical_devices() }?;
+    let meta: Vec<(vk::PhysicalDeviceType, u32)> = devices
+        .iter()
+        .map(|&device| {
+            // SAFETY: enumerated devices belong to the live supplied instance.
+            let props = unsafe { instance.get_physical_device_properties(device) };
+            (props.device_type, props.vendor_id)
+        })
+        .collect();
+    let idx_env = std::env::var("SNAILXR_GPU_INDEX").ok();
+    let vendor_env = std::env::var("SNAILXR_GPU_VENDOR").ok();
+    select_hardware_index(&meta, idx_env.as_deref(), vendor_env.as_deref())
+        .map(|i| devices[i])
         .ok_or(GpuError::Invalid(
             "no hardware Vulkan device; software fallback disabled",
         ))
@@ -1677,5 +1769,50 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn select_hardware_prefers_discrete_and_honors_env_overrides() {
+        use ash::vk::PhysicalDeviceType as T;
+        // Hybrid laptop: CPU (lavapipe), Intel iGPU, NVIDIA dGPU.
+        let hybrid = [
+            (T::CPU, 0x10005),
+            (T::INTEGRATED_GPU, 0x8086),
+            (T::DISCRETE_GPU, 0x10DE),
+        ];
+        // Default skips CPU and prefers discrete over integrated regardless of ICD order.
+        assert_eq!(super::select_hardware_index(&hybrid, None, None), Some(2));
+        // SNAILXR_GPU_INDEX indexes into the hardware-only list (0=Intel iGPU, 1=NVIDIA dGPU).
+        assert_eq!(
+            super::select_hardware_index(&hybrid, Some("0"), None),
+            Some(1)
+        );
+        assert_eq!(
+            super::select_hardware_index(&hybrid, Some("1"), None),
+            Some(2)
+        );
+        // Out-of-range index falls back to vendor / discrete preference.
+        assert_eq!(
+            super::select_hardware_index(&hybrid, Some("9"), Some("0x8086")),
+            Some(1)
+        );
+        // SNAILXR_GPU_VENDOR accepts hex with or without 0x, any case.
+        assert_eq!(
+            super::select_hardware_index(&hybrid, None, Some("8086")),
+            Some(1)
+        );
+        assert_eq!(
+            super::select_hardware_index(&hybrid, None, Some("0X10de")),
+            Some(2)
+        );
+        // AMD APU + discrete AMD dGPU.
+        let amd_hybrid = [(T::INTEGRATED_GPU, 0x1002), (T::DISCRETE_GPU, 0x1002)];
+        assert_eq!(
+            super::select_hardware_index(&amd_hybrid, None, None),
+            Some(1)
+        );
+        // Software-only system returns None (never silently picks CPU).
+        let cpu_only = [(T::CPU, 0x10005)];
+        assert_eq!(super::select_hardware_index(&cpu_only, None, None), None);
     }
 }

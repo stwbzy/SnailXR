@@ -19,8 +19,9 @@ pub(crate) const REQUIRED_INSTANCE_EXTENSIONS: &str =
     "VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities";
 
 /// Required Vulkan device extensions on native Linux (zero-copy DMA-BUF + DRM modifiers + sync_fd).
+/// `VK_EXT_image_drm_format_modifier` requires `VK_KHR_image_format_list` on Vulkan 1.1.
 pub(crate) const REQUIRED_DEVICE_EXTENSIONS_NATIVE: &str =
-    "VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore_fd";
+    "VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_KHR_image_format_list VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore_fd";
 
 /// Proton/Wine-safe device extensions (`winevulkan.dll` rejects Linux-only DMA-BUF/DRM names).
 pub(crate) const REQUIRED_DEVICE_EXTENSIONS_PROTON: &str =
@@ -694,7 +695,9 @@ impl VulkanSwapchainContext {
                 .src_access_mask(
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE,
                 )
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .subresource_range(sub);
             self.device.cmd_pipeline_barrier(
                 img.cmd,
@@ -862,6 +865,8 @@ impl VulkanSwapchainContext {
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                     .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .subresource_range(src_sub),
                 vk::ImageMemoryBarrier::default()
                     .image(slot.image)
@@ -869,6 +874,8 @@ impl VulkanSwapchainContext {
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .subresource_range(dst_sub),
             ];
             self.device.cmd_pipeline_barrier(
@@ -924,22 +931,33 @@ impl VulkanSwapchainContext {
                 );
             }
 
-            let post_barriers = [
-                vk::ImageMemoryBarrier::default()
-                    .image(src_image)
-                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .subresource_range(src_sub),
-                vk::ImageMemoryBarrier::default()
-                    .image(slot.image)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                    .subresource_range(dst_sub),
-            ];
+            let src_restore = vk::ImageMemoryBarrier::default()
+                .image(src_image)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(src_sub);
+            self.device.cmd_pipeline_barrier(
+                slot.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[src_restore],
+            );
+            let dst_ready = vk::ImageMemoryBarrier::default()
+                .image(slot.image)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(dst_sub);
             self.device.cmd_pipeline_barrier(
                 slot.cmd,
                 vk::PipelineStageFlags::TRANSFER,
@@ -947,7 +965,7 @@ impl VulkanSwapchainContext {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &post_barriers,
+                &[dst_ready],
             );
             self.device
                 .end_command_buffer(slot.cmd)

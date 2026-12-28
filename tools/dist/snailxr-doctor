@@ -158,14 +158,15 @@ vulkan_drm_gpus() {
             drm = (has_render && rmaj != "" && rmin != "") ? (rmaj ":" rmin) : "-"
             pci = (pdom != "" && pbus != "" && pdev != "" && pfun != "") \
                 ? sprintf("%04x:%02x:%02x.%x", pdom + 0, pbus + 0, pdev + 0, pfun + 0) : "-"
-            printf "%s|%s|%s|%s|%s\n", gpu_idx, dev_type, dev_name, drm, pci
+            ven = (vendor_id != "") ? vendor_id : "-"
+            printf "%s|%s|%s|%s|%s|%s\n", gpu_idx, dev_type, dev_name, drm, pci, ven
         }
         /^GPU[0-9]+:[[:space:]]*$/ {
             flush()
             have_gpu = 1
             gpu_idx = $1
             sub(/:$/, "", gpu_idx)
-            dev_type = ""; dev_name = ""
+            dev_type = ""; dev_name = ""; vendor_id = ""
             section = ""
             has_render = 0; rmaj = ""; rmin = ""
             pdom = ""; pbus = ""; pdev = ""; pfun = ""
@@ -175,6 +176,10 @@ vulkan_drm_gpus() {
         /^VkPhysicalDeviceDrmPropertiesEXT:/ { section = "drm"; next }
         /^VkPhysicalDevicePCIBusInfoPropertiesEXT:/ { section = "pci"; next }
         /^VkPhysicalDevice/ { section = "other"; next }
+        /^[[:space:]]+vendorID[[:space:]]*=/ {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v)
+            vendor_id = tolower(v); next
+        }
         /^[[:space:]]+deviceType[[:space:]]*=/ {
             v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v)
             dev_type = v; next
@@ -231,11 +236,20 @@ check_gpu() {
         return
     fi
 
-    local auto_node="" vk_lines idx dev_type dev_name drm_pair pci_slot matched desc
+    # Match snail_gpu::select_hardware: filter to hardware GPUs, honor
+    # SNAILXR_GPU_INDEX / SNAILXR_GPU_VENDOR, otherwise prefer DISCRETE_GPU
+    # over INTEGRATED_GPU.
+    local auto_node="" discrete_node="" integrated_node="" env_idx_node="" env_vendor_node=""
+    local vk_lines idx dev_type dev_name drm_pair pci_slot vendor_id matched desc hw_idx=0
+    local wanted_idx="${SNAILXR_GPU_INDEX:-}" wanted_vendor=""
+    if [ -n "${SNAILXR_GPU_VENDOR:-}" ]; then
+        wanted_vendor=$(printf '%s' "$SNAILXR_GPU_VENDOR" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^0x//')
+    fi
     if vk_lines=$(vulkan_drm_gpus) && [ -n "$vk_lines" ]; then
-        while IFS='|' read -r idx dev_type dev_name drm_pair pci_slot; do
+        while IFS='|' read -r idx dev_type dev_name drm_pair pci_slot vendor_id; do
             [ "$drm_pair" = "-" ] && drm_pair=""
             [ "$pci_slot" = "-" ] && pci_slot=""
+            [ "$vendor_id" = "-" ] && vendor_id=""
             matched=""
             if [ -n "$drm_pair" ]; then
                 matched=$(render_node_for_dev_pair "${drm_pair%:*}" "${drm_pair#*:}" || true)
@@ -251,13 +265,34 @@ check_gpu() {
             else
                 note "$desc -> (no matched renderD* node)"
             fi
-            if [ -z "$auto_node" ] && [ -n "$matched" ]; then
-                case "$dev_type" in
-                    *DISCRETE_GPU* | *INTEGRATED_GPU*) auto_node=$matched ;;
-                esac
-            fi
+            case "$dev_type" in
+                *DISCRETE_GPU* | *INTEGRATED_GPU*)
+                    if [ -n "$matched" ]; then
+                        if [ -z "$env_idx_node" ] && [[ $wanted_idx =~ ^[0-9]+$ ]] && [ "$hw_idx" -eq "$wanted_idx" ]; then
+                            env_idx_node=$matched
+                        fi
+                        local norm_ven=""
+                        if [ -n "$vendor_id" ]; then
+                            norm_ven=$(printf '%s' "$vendor_id" | sed 's/^0x//;s/^0*//')
+                        fi
+                        local norm_wanted=""
+                        if [ -n "$wanted_vendor" ]; then
+                            norm_wanted=$(printf '%s' "$wanted_vendor" | sed 's/^0*//')
+                        fi
+                        if [ -z "$env_vendor_node" ] && [ -n "$norm_wanted" ] && [ "$norm_ven" = "$norm_wanted" ]; then
+                            env_vendor_node=$matched
+                        fi
+                        case "$dev_type" in
+                            *DISCRETE_GPU*) [ -z "$discrete_node" ] && discrete_node=$matched ;;
+                            *INTEGRATED_GPU*) [ -z "$integrated_node" ] && integrated_node=$matched ;;
+                        esac
+                    fi
+                    hw_idx=$((hw_idx + 1))
+                    ;;
+            esac
         done <<<"$vk_lines"
     fi
+    auto_node=${env_idx_node:-${env_vendor_node:-${discrete_node:-$integrated_node}}}
     if [ "$RENDER_NODE_EXPLICIT" -eq 0 ] && [ -n "$auto_node" ]; then
         RENDER_NODE=$auto_node
     fi
@@ -283,6 +318,18 @@ check_encoder() {
         return
     }
     if [ "$(vendor_name "$RENDER_NODE")" = NVIDIA ]; then
+        local sys_root=${SNAILXR_SYS_DIR:-/sys} modeset_file modeset_val
+        modeset_file="$sys_root/module/nvidia_drm/parameters/modeset"
+        if [ -r "$modeset_file" ]; then
+            modeset_val=$(tr -d '[:space:]' <"$modeset_file" 2>/dev/null || true)
+            case "$modeset_val" in
+                Y | y | 1) ok "nvidia-drm.modeset=1 is enabled (required for DMA-BUF modifiers)" ;;
+                N | n | 0)
+                    fail "nvidia-drm.modeset=0: NVIDIA Vulkan will not expose VK_EXT_image_drm_format_modifier"
+                    fix "add nvidia-drm.modeset=1 to your kernel command line and reboot"
+                    ;;
+            esac
+        fi
         if [ "$(sx_release_value "$CURRENT/release-info" nvenc)" = no ]; then
             fail "this build was made without NVENC support"
             fix "use a build with NVENC or build from source with ffnvcodec-headers"

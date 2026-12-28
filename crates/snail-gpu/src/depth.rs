@@ -118,6 +118,13 @@ impl GpuDepth {
         config: DepthConfig,
         ipd_m: f32,
     ) -> Result<Self, GpuError> {
+        if !gpu.has_storage_image_extended_formats()
+            || !gpu.supports_storage_image_format(vk::Format::R8_UNORM)
+        {
+            return Err(GpuError::Invalid(
+                "SSW depth: device lacks R8_UNORM storage image support",
+            ));
+        }
         if config.levels != LEVELS
             || config.window > 8
             || !size.block.is_multiple_of(2)

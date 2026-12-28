@@ -58,6 +58,19 @@ impl Drop for FineChroma {
 impl FineChroma {
     /// For a stream of `extent` pixels, 10-bit when `p010`.
     pub(super) fn new(gpu: &GpuDevice, extent: (u32, u32), p010: bool) -> Result<Self, GpuError> {
+        let (y_fmt, uv_fmt) = if p010 {
+            (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+        } else {
+            (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+        };
+        if !gpu.has_storage_image_extended_formats()
+            || !gpu.supports_storage_image_format(y_fmt)
+            || !gpu.supports_storage_image_format(uv_fmt)
+        {
+            return Err(GpuError::Invalid(
+                "fine chroma: device lacks required storage image format support",
+            ));
+        }
         let (width, height) = (extent.0 / 2, extent.1 / 2);
         let mut this = Self {
             gpu: gpu.clone(),
@@ -183,6 +196,8 @@ impl FineChroma {
                 .new_layout(vk::ImageLayout::GENERAL)
                 .src_access_mask(src)
                 .dst_access_mask(dst)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)

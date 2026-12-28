@@ -654,6 +654,13 @@ impl GpuMotionEstimator {
 
     fn init_pipelines(&mut self) -> Result<(), GpuError> {
         let gpu = self.gpu.clone();
+        if !gpu.has_storage_image_extended_formats()
+            || !gpu.supports_storage_image_format(vk::Format::R8_UNORM)
+        {
+            return Err(GpuError::Invalid(
+                "SSW estimator: device lacks R8_UNORM storage image support",
+            ));
+        }
         let dev = &gpu.0.device;
         let storage = |binding: u32| {
             vk::DescriptorSetLayoutBinding::default()
@@ -712,8 +719,11 @@ impl GpuMotionEstimator {
             self.pipeline = compute_pipeline(&gpu, MOTION_SPV, self.pipeline_layout, None)?;
             self.halve_pipeline =
                 compute_pipeline(&gpu, HALVE_SPV, self.halve_pipeline_layout, None)?;
-            self.halve_r16_pipeline =
-                compute_pipeline(&gpu, HALVE_R16_SPV, self.halve_pipeline_layout, None)?;
+            self.halve_r16_pipeline = if gpu.supports_storage_image_format(vk::Format::R16_UNORM) {
+                compute_pipeline(&gpu, HALVE_R16_SPV, self.halve_pipeline_layout, None)?
+            } else {
+                vk::Pipeline::null()
+            };
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -1138,6 +1148,11 @@ impl GpuMotionEstimator {
         height: u32,
         is_r16: bool,
     ) -> Result<HalveRecord, GpuError> {
+        if is_r16 && self.halve_r16_pipeline == vk::Pipeline::null() {
+            return Err(GpuError::Invalid(
+                "SSW estimator: device lacks R16_UNORM storage image support for P010",
+            ));
+        }
         let l = &self.layout;
         if l.eyes != 2 || width / 4 != l.lw[0] || height / 2 != l.lh[0] {
             return Err(GpuError::Invalid(

@@ -18,8 +18,10 @@ const MAX_AUX_EXPORT_SLOTS: usize = 8;
 /// Must be non-empty because Proton/DXVK splits the instance extension registry string.
 pub const REQUIRED_INSTANCE_EXTENSIONS: &str =
     "VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities";
+/// Required Vulkan device extensions on native Linux.
+/// `VK_EXT_image_drm_format_modifier` requires `VK_KHR_image_format_list` on Vulkan 1.1.
 pub const REQUIRED_DEVICE_EXTENSIONS: &str =
-    "VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore_fd";
+    "VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_KHR_image_format_list VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore_fd";
 /// Proton's `vrclient` only translates `VK_KHR_external_*_fd` -> `_win32`; Linux-only DMA-BUF/DRM
 /// names break `winevulkan.dll::vkCreateDevice` (`VK_ERROR_EXTENSION_NOT_PRESENT`).
 pub const REQUIRED_DEVICE_EXTENSIONS_PROTON: &str =
@@ -36,6 +38,51 @@ pub fn required_device_extensions() -> &'static str {
     }
 }
 
+/// Pure physical-device selection policy aligned with `snail_gpu::select_hardware`.
+/// Filters to hardware (`DISCRETE_GPU` / `INTEGRATED_GPU`), honors `SNAILXR_GPU_INDEX`
+/// (into the hardware list) and `SNAILXR_GPU_VENDOR` (hex vendor ID), and otherwise
+/// prefers discrete GPUs over integrated ones so games and `snail-server` agree on
+/// the same GPU on hybrid laptops.
+pub(crate) fn pick_physical_device_index(
+    devices: &[(vk::PhysicalDeviceType, u32)],
+    gpu_index_env: Option<&str>,
+    gpu_vendor_env: Option<&str>,
+) -> Option<usize> {
+    let mut hw: Vec<(usize, vk::PhysicalDeviceType, u32)> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(orig_idx, &(device_type, vendor_id))| {
+            matches!(
+                device_type,
+                vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
+            )
+            .then_some((orig_idx, device_type, vendor_id))
+        })
+        .collect();
+    if let Some(idx) = gpu_index_env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        if let Some(&(orig_idx, _, _)) = hw.get(idx) {
+            return Some(orig_idx);
+        }
+    }
+    if let Some(vendor_str) = gpu_vendor_env {
+        let trimmed = vendor_str
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if let Ok(vendor_id) = u32::from_str_radix(trimmed, 16) {
+            if let Some(&(orig_idx, _, _)) = hw.iter().find(|&&(_, _, v)| v == vendor_id) {
+                return Some(orig_idx);
+            }
+        }
+    }
+    hw.sort_by_key(|&(_, device_type, _)| match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0_u8,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1_u8,
+        _ => 2_u8,
+    });
+    hw.into_iter().map(|(orig_idx, _, _)| orig_idx).next()
+}
+
 pub fn select_vulkan_physical_device(instance_raw: usize) -> Option<u64> {
     if instance_raw == 0 {
         return None;
@@ -48,15 +95,17 @@ pub fn select_vulkan_physical_device(instance_raw: usize) -> Option<u64> {
             vk::Instance::from_raw(instance_raw as u64),
         );
         let devices = instance.enumerate_physical_devices().ok()?;
-        let pick_type = |wanted: vk::PhysicalDeviceType| {
-            devices
-                .iter()
-                .copied()
-                .find(|&pd| instance.get_physical_device_properties(pd).device_type == wanted)
-        };
-        pick_type(vk::PhysicalDeviceType::DISCRETE_GPU)
-            .or_else(|| pick_type(vk::PhysicalDeviceType::INTEGRATED_GPU))
-            .map(|pd| pd.as_raw())
+        let meta: Vec<(vk::PhysicalDeviceType, u32)> = devices
+            .iter()
+            .map(|&pd| {
+                let props = instance.get_physical_device_properties(pd);
+                (props.device_type, props.vendor_id)
+            })
+            .collect();
+        let idx_env = std::env::var("SNAILXR_GPU_INDEX").ok();
+        let vendor_env = std::env::var("SNAILXR_GPU_VENDOR").ok();
+        pick_physical_device_index(&meta, idx_env.as_deref(), vendor_env.as_deref())
+            .map(|i| devices[i].as_raw())
     }
 }
 
@@ -325,6 +374,8 @@ impl VulkanExportBridge {
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .src_access_mask(vk::AccessFlags::empty())
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .subresource_range(sub);
             self.device.cmd_pipeline_barrier(
                 slot.cmd,
@@ -412,7 +463,9 @@ impl VulkanExportBridge {
                 .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .subresource_range(sub);
             self.device.cmd_pipeline_barrier(
                 slot.cmd,
@@ -849,5 +902,52 @@ impl VulkanExportBridge {
             },
             dmabuf_fd,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk::PhysicalDeviceType as T;
+
+    use super::{
+        pick_physical_device_index, REQUIRED_DEVICE_EXTENSIONS, REQUIRED_DEVICE_EXTENSIONS_PROTON,
+    };
+
+    #[test]
+    fn physical_device_selection_matches_snail_server_policy() {
+        let hybrid = [
+            (T::CPU, 0x10005),
+            (T::INTEGRATED_GPU, 0x8086),
+            (T::DISCRETE_GPU, 0x10DE),
+        ];
+        assert_eq!(pick_physical_device_index(&hybrid, None, None), Some(2));
+        assert_eq!(
+            pick_physical_device_index(&hybrid, Some("0"), None),
+            Some(1)
+        );
+        assert_eq!(
+            pick_physical_device_index(&hybrid, Some("1"), None),
+            Some(2)
+        );
+        assert_eq!(
+            pick_physical_device_index(&hybrid, None, Some("0x8086")),
+            Some(1)
+        );
+        assert_eq!(
+            pick_physical_device_index(&hybrid, None, Some("10de")),
+            Some(2)
+        );
+        assert_eq!(
+            pick_physical_device_index(&[(T::CPU, 0x10005)], None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn native_device_extensions_include_image_format_list_but_proton_does_not() {
+        assert!(REQUIRED_DEVICE_EXTENSIONS.contains("VK_KHR_image_format_list"));
+        assert!(REQUIRED_DEVICE_EXTENSIONS.contains("VK_EXT_image_drm_format_modifier"));
+        assert!(!REQUIRED_DEVICE_EXTENSIONS_PROTON.contains("VK_EXT_image_drm_format_modifier"));
+        assert!(!REQUIRED_DEVICE_EXTENSIONS_PROTON.contains("VK_KHR_image_format_list"));
     }
 }

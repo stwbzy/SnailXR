@@ -13,7 +13,7 @@
     {
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "snailxr";
-        version = "0.2.0";
+        version = "0.3.0";
         src = self;
         cargoLock.lockFile = ./Cargo.lock;
 
@@ -26,6 +26,7 @@
         buildInputs = with pkgs; [
           libva
           libdrm
+          nv-codec-headers-12
           vulkan-loader
           libpulseaudio
           dbus
@@ -38,11 +39,17 @@
           "-p" "snail-server"
           "-p" "snail-capture"
           "-p" "snail-spout-bridge"
+          "-p" "snail-vrclient"
+          "-p" "snail-openxr-provider"
         ];
 
         doCheck = false;
 
         postInstall = ''
+          if [ -f "$out/lib/libsnail_vrclient.so" ]; then
+            install -Dm755 "$out/lib/libsnail_vrclient.so" \
+              "$out/lib/snailxr/openvr/bin/linux64/vrclient.so"
+          fi
           wrapProgram $out/bin/snail-spout-bridge \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.util-linux ]}
         '';

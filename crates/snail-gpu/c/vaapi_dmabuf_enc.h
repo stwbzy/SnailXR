@@ -36,12 +36,15 @@ typedef struct SnailVaTuning {
 
 typedef struct SnailVaSurfaceExport {
     int dmabuf_fd;
+    int uv_dmabuf_fd;
     uint32_t width;
     uint32_t height;
     uint32_t aligned_width;
     uint32_t aligned_height;
     uint32_t object_size;
+    uint32_t uv_object_size;
     uint64_t drm_modifier;
+    uint64_t uv_drm_modifier;
     uint32_t y_offset;
     uint32_t y_pitch;
     uint32_t uv_offset;

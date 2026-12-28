@@ -96,7 +96,15 @@ impl ExportedDmaBufRgba {
         height: u32,
         rgba: &[u8],
     ) -> Result<Self, GpuError> {
-        Self::create_and_upload_raw(gpu, width, height, vk::Format::R8G8B8A8_UNORM, 4, rgba)
+        Self::create_and_upload_raw(
+            gpu,
+            width,
+            height,
+            vk::Format::R8G8B8A8_UNORM,
+            4,
+            rgba,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     /// Creates an exportable DMA-BUF `R8G8B8A8_SRGB` image (`DRM_FORMAT_MOD_LINEAR`),
@@ -107,7 +115,15 @@ impl ExportedDmaBufRgba {
         height: u32,
         rgba: &[u8],
     ) -> Result<Self, GpuError> {
-        Self::create_and_upload_raw(gpu, width, height, vk::Format::R8G8B8A8_SRGB, 4, rgba)
+        Self::create_and_upload_raw(
+            gpu,
+            width,
+            height,
+            vk::Format::R8G8B8A8_SRGB,
+            4,
+            rgba,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     #[cfg(test)]
@@ -128,6 +144,7 @@ impl ExportedDmaBufRgba {
             vk::Format::R16G16B16A16_SFLOAT,
             8,
             &pixels,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )
     }
 
@@ -138,6 +155,7 @@ impl ExportedDmaBufRgba {
         vk_format: vk::Format,
         bytes_per_pixel: usize,
         pixels: &[u8],
+        final_layout: vk::ImageLayout,
     ) -> Result<Self, GpuError> {
         let expected = (width as usize)
             .checked_mul(height as usize)
@@ -163,7 +181,9 @@ impl ExportedDmaBufRgba {
             .tiling(vk::ImageTiling::LINEAR)
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::PREINITIALIZED)
+            // Vulkan requires UNDEFINED when VkExternalMemoryImageCreateInfo.handleTypes != 0
+            // (VUID-VkImageCreateInfo-pNext-01443).
+            .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut ext_mem);
         // SAFETY: info pointers stay valid across create_image.
         let image = unsafe { gpu.0.device.create_image(&info, None) }?;
@@ -218,6 +238,30 @@ impl ExportedDmaBufRgba {
             )
         };
 
+        let out = Self {
+            gpu: gpu.clone(),
+            image,
+            memory,
+            width,
+            height,
+            stride: layout.row_pitch as u32,
+            offset: layout.offset as u32,
+            mem_size: req.size,
+            drm_modifier,
+            vk_format,
+            host_visible,
+        };
+        // Transition UNDEFINED -> GENERAL before host linear writes so the GPU
+        // never discards host-written texels on a subsequent layout transition.
+        out.transition_layout(
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::empty(),
+            vk::AccessFlags::HOST_WRITE,
+        )?;
+
         // Write host-visible RGBA pixels directly into linear image rows.
         // SAFETY: memory is HOST_VISIBLE | HOST_COHERENT and unreferenced by GPU.
         let mapped = unsafe {
@@ -241,21 +285,16 @@ impl ExportedDmaBufRgba {
         // SAFETY: finished CPU writes; memory was mapped above.
         unsafe { gpu.0.device.unmap_memory(memory) };
 
-        // Transition PREINITIALIZED -> SHADER_READ_ONLY_OPTIMAL once on GPU queue.
-        let out = Self {
-            gpu: gpu.clone(),
-            image,
-            memory,
-            width,
-            height,
-            stride: layout.row_pitch as u32,
-            offset: layout.offset as u32,
-            mem_size: req.size,
-            drm_modifier,
-            vk_format,
-            host_visible,
-        };
-        out.transition_to_shader_read()?;
+        if final_layout != vk::ImageLayout::GENERAL {
+            out.transition_layout(
+                vk::ImageLayout::GENERAL,
+                final_layout,
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::HOST_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )?;
+        }
         Ok(out)
     }
 
@@ -458,7 +497,15 @@ impl ExportedDmaBufRgba {
             .and_then(|n| n.checked_mul(4))
             .ok_or(GpuError::Invalid("SHM extent overflow"))?;
         let blank = vec![0_u8; zero_len];
-        let img = Self::create_and_upload_raw(gpu, width, height, vk_format, 4, &blank)?;
+        let img = Self::create_and_upload_raw(
+            gpu,
+            width,
+            height,
+            vk_format,
+            4,
+            &blank,
+            vk::ImageLayout::GENERAL,
+        )?;
         if !img.host_visible {
             return Err(GpuError::Invalid("SHM upload image is not host visible"));
         }
@@ -567,7 +614,15 @@ impl ExportedDmaBufRgba {
         Ok(())
     }
 
-    fn transition_to_shader_read(&self) -> Result<(), GpuError> {
+    fn transition_layout(
+        &self,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+    ) -> Result<(), GpuError> {
         let _guard = self
             .gpu
             .0
@@ -594,10 +649,10 @@ impl ExportedDmaBufRgba {
                 )?;
                 let barrier = vk::ImageMemoryBarrier::default()
                     .image(self.image)
-                    .old_layout(vk::ImageLayout::PREINITIALIZED)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .subresource_range(
@@ -608,8 +663,8 @@ impl ExportedDmaBufRgba {
                     );
                 self.gpu.0.device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::HOST,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    src_stage,
+                    dst_stage,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -889,16 +944,28 @@ impl VaapiNv12Target {
         gpu: &GpuDevice,
         va: VaapiSurfaceDescriptor,
     ) -> Result<Self, GpuError> {
-        let uv_fd = va
-            .dmabuf_fd
-            .try_clone()
-            .map_err(|_| GpuError::Invalid("dup VA-API DMA-BUF fd failed"))?;
         let aligned_width = va.aligned_width.max(va.width);
         let aligned_height = va.aligned_height.max(va.height);
         let (y_vk_format, uv_vk_format) = match va.pixel_format {
             PixelFormat::Nv12 => (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM),
             PixelFormat::P010 => (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM),
         };
+        let check_plane_mod = |format: vk::Format, modifier: u64| -> Result<(), GpuError> {
+            if modifier == DRM_FORMAT_MOD_INVALID {
+                return Ok(());
+            }
+            match gpu.storage_modifier_planes(format, modifier) {
+                Some(1) => Ok(()),
+                Some(_) => Err(GpuError::Invalid(
+                    "VA-API DRM format modifier requires multi-plane Vulkan storage import",
+                )),
+                None => Err(GpuError::Invalid(
+                    "VA-API DRM format modifier does not support Vulkan STORAGE_IMAGE",
+                )),
+            }
+        };
+        check_plane_mod(y_vk_format, va.drm_modifier)?;
+        check_plane_mod(uv_vk_format, va.uv_drm_modifier)?;
         let y_desc = ExternalDmaBufPlaneDesc {
             width: aligned_width,
             height: aligned_height,
@@ -915,17 +982,17 @@ impl VaapiNv12Target {
             height: aligned_height / 2,
             vk_format: uv_vk_format,
             sample_count: vk::SampleCountFlags::TYPE_1,
-            drm_modifier: va.drm_modifier,
+            drm_modifier: va.uv_drm_modifier,
             plane_count: 1,
             offsets: [u64::from(va.uv_offset), 0, 0, 0],
             strides: [u64::from(va.uv_pitch), 0, 0, 0],
-            mem_size: u64::from(va.object_size),
+            mem_size: u64::from(va.uv_object_size),
         };
         let usage = vk::ImageUsageFlags::STORAGE
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST;
         let mut y_plane = import_dmabuf_image(gpu, &y_desc, usage, va.dmabuf_fd)?;
-        let mut uv_plane = import_dmabuf_image(gpu, &uv_desc, usage, uv_fd)?;
+        let mut uv_plane = import_dmabuf_image(gpu, &uv_desc, usage, va.uv_dmabuf_fd)?;
         y_plane.width = va.width;
         y_plane.height = va.height;
         uv_plane.width = va.width / 2;
@@ -1535,6 +1602,14 @@ impl Drop for DynamicSbsNv12Pipeline {
 
 impl DynamicSbsNv12Pipeline {
     pub fn new(gpu: &GpuDevice) -> Result<Self, GpuError> {
+        if !gpu.has_storage_image_extended_formats()
+            || !gpu.supports_storage_image_format(vk::Format::R8_UNORM)
+            || !gpu.supports_storage_image_format(vk::Format::R8G8_UNORM)
+        {
+            return Err(GpuError::Invalid(
+                "compositor: GPU lacks R8_UNORM/R8G8_UNORM storage image support",
+            ));
+        }
         let dev = &gpu.0.device;
         let fallback_rgba = ExportedDmaBufRgba::create_and_upload(gpu, 1, 1, &[0, 0, 0, 0])?;
         let fallback_view_info = vk::ImageViewCreateInfo::default()
@@ -1686,7 +1761,13 @@ impl DynamicSbsNv12Pipeline {
             Ok(built)
         };
         let pipeline = compile_spv(DYNAMIC_SBS_NV12_SPV)?;
-        let pipeline_p010 = compile_spv(DYNAMIC_SBS_P010_SPV)?;
+        let pipeline_p010 = if gpu.supports_storage_image_format(vk::Format::R16_UNORM)
+            && gpu.supports_storage_image_format(vk::Format::R16G16_UNORM)
+        {
+            compile_spv(DYNAMIC_SBS_P010_SPV)?
+        } else {
+            vk::Pipeline::null()
+        };
         let pipeline_fine = compile_spv(DYNAMIC_SBS_FINE_SPV)?;
         let pipeline_shrink = compile_spv(SHRINK_EYES_SPV)?;
 
@@ -2563,6 +2644,11 @@ impl DynamicSbsNv12Pipeline {
         };
         let is_p010 = y_plane.format == vk::Format::R16_UNORM;
         self.prepare_fine_chroma((w, h), is_p010);
+        if is_p010 && self.fine_chroma.is_none() && self.pipeline_p010 == vk::Pipeline::null() {
+            return Err(GpuError::Invalid(
+                "compositor: GPU lacks R16_UNORM/R16G16_UNORM storage image support for P010",
+            ));
+        }
         let foveated = has_scene != 0 && foveation.edge_ratio.iter().any(|r| *r < 1.0);
         self.prepare_shrunk_eyes(foveated.then(|| {
             let [u0, v0, u1, v1] = bounds_left;
@@ -2787,6 +2873,8 @@ impl DynamicSbsNv12Pipeline {
                         .new_layout(vk::ImageLayout::GENERAL)
                         .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .subresource_range(sub),
                     vk::ImageMemoryBarrier::default()
                         .image(uv_plane.image)
@@ -2794,6 +2882,8 @@ impl DynamicSbsNv12Pipeline {
                         .new_layout(vk::ImageLayout::GENERAL)
                         .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .subresource_range(sub),
                 ];
                 dev.cmd_pipeline_barrier(
@@ -2899,6 +2989,8 @@ impl DynamicSbsNv12Pipeline {
                                     .new_layout(vk::ImageLayout::GENERAL)
                                     .src_access_mask(src)
                                     .dst_access_mask(dst)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                                     .subresource_range(sub)],
                             );
                         };
@@ -2947,6 +3039,8 @@ impl DynamicSbsNv12Pipeline {
                             .new_layout(vk::ImageLayout::GENERAL)
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .subresource_range(sub),
                         vk::ImageMemoryBarrier::default()
                             .image(uv_plane.image)
@@ -2954,6 +3048,8 @@ impl DynamicSbsNv12Pipeline {
                             .new_layout(vk::ImageLayout::GENERAL)
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .subresource_range(sub),
                     ];
                     dev.cmd_pipeline_barrier(
@@ -3011,28 +3107,14 @@ impl DynamicSbsNv12Pipeline {
                         copy_buf,
                         &uv_copy,
                     );
-                    let post_img = [
-                        vk::ImageMemoryBarrier::default()
-                            .image(y_plane.image)
-                            .old_layout(vk::ImageLayout::GENERAL)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                            .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                            .subresource_range(sub),
-                        vk::ImageMemoryBarrier::default()
-                            .image(uv_plane.image)
-                            .old_layout(vk::ImageLayout::GENERAL)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                            .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                            .subresource_range(sub),
-                    ];
                     let post_buf = [vk::BufferMemoryBarrier::default()
                         .buffer(copy_buf)
                         .offset(0)
                         .size(vk::WHOLE_SIZE)
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::MEMORY_READ)];
+                        .dst_access_mask(vk::AccessFlags::empty())
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
                     dev.cmd_pipeline_barrier(
                         self.cmd,
                         vk::PipelineStageFlags::TRANSFER,
@@ -3040,7 +3122,7 @@ impl DynamicSbsNv12Pipeline {
                         vk::DependencyFlags::empty(),
                         &[],
                         &post_buf,
-                        &post_img,
+                        &[],
                     );
                 } else {
                     // Replicate bottom/right visible edge into VA-API alignment padding
@@ -3062,6 +3144,8 @@ impl DynamicSbsNv12Pipeline {
                                     vk::AccessFlags::TRANSFER_READ
                                         | vk::AccessFlags::TRANSFER_WRITE,
                                 )
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                                 .subresource_range(sub),
                             vk::ImageMemoryBarrier::default()
                                 .image(uv_plane.image)
@@ -3072,6 +3156,8 @@ impl DynamicSbsNv12Pipeline {
                                     vk::AccessFlags::TRANSFER_READ
                                         | vk::AccessFlags::TRANSFER_WRITE,
                                 )
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                                 .subresource_range(sub),
                         ];
                         dev.cmd_pipeline_barrier(
@@ -3124,14 +3210,18 @@ impl DynamicSbsNv12Pipeline {
                             .old_layout(vk::ImageLayout::GENERAL)
                             .new_layout(vk::ImageLayout::GENERAL)
                             .src_access_mask(post_src_access)
-                            .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                            .dst_access_mask(vk::AccessFlags::empty())
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .subresource_range(sub),
                         vk::ImageMemoryBarrier::default()
                             .image(uv_plane.image)
                             .old_layout(vk::ImageLayout::GENERAL)
                             .new_layout(vk::ImageLayout::GENERAL)
                             .src_access_mask(post_src_access)
-                            .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                            .dst_access_mask(vk::AccessFlags::empty())
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .subresource_range(sub),
                     ];
                     dev.cmd_pipeline_barrier(
