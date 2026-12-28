@@ -120,6 +120,10 @@ pub const SSW_DEPTH_MINOR: u16 = 28;
 /// ([`crate::MotionFieldFlags::HAS_HANDS`], `SSW_HANDS_V1`).
 pub const SSW_HANDS_MINOR: u16 = 29;
 
+/// First minor where a motion field with hands may carry panels
+/// ([`crate::MotionFieldFlags::HAS_PANELS`], `SSW_PANELS_V1`).
+pub const SSW_PANELS_MINOR: u16 = 31;
+
 /// First minor with the VR game launcher (`GAME_LAUNCHER_V1`).
 pub const GAME_LAUNCHER_MINOR: u16 = 30;
 

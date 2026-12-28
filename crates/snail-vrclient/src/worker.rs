@@ -215,9 +215,9 @@ pub struct SharedRuntimeFeedback {
     /// Reflex-1 Phase Sync enabled flag (controlled by `ServerPacingMsg` or `SNAILXR_PHASE_SYNC`).
     pub phase_sync_enabled: AtomicBool,
     phase_sync_env_override: bool,
-    /// Recent Quest `predicted_display_time` mapped to PC monotonic ns (`0` = none).
+    /// Recent time the headset picked a frame, in PC monotonic ns (`0` = none).
     pub vsync_anchor_pc_ns: AtomicU64,
-    /// Measured PC compose+encode + downlink + Quest decode tail in ns (`0` = unmeasured).
+    /// Measured time from submit to a decoded frame on the headset in ns (`0` = unmeasured).
     pub pipeline_tail_ns: AtomicU64,
     /// Clock-mapping uncertainty bound in ns.
     pub mapping_uncertainty_ns: AtomicU32,
@@ -261,7 +261,7 @@ impl Default for SharedRuntimeFeedback {
             {
                 Some("0" | "false" | "off") => (false, true),
                 Some("1" | "true" | "on") => (true, true),
-                _ => (true, false),
+                _ => (false, false),
             };
         Self {
             base_eye_width: AtomicU32::new(w),

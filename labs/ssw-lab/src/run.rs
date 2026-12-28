@@ -21,12 +21,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use snail_ssw::{
-    attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
+    anchor_mask, attach_to_head, between, budget_bytes_per_field, compensate_head, decode_payload,
     decode_with_depth, decode_with_hands, draw_mesh, draw_mesh_inpainted, estimate,
     estimate_compensated, estimate_depth, extrapolation_ratio, eye_translation, fit_to_budget,
     prewarp_rotation, CompensatedEye, DepthConfig, DepthField, DepthInput, Encoding, Estimate,
     EstimatorConfig, EyeInput, EyeMesh, FieldShape, HandConfig, HandField, HandFrames, HandPicture,
-    HandTracker, HeadMotion, InpaintContext, MotionField, Plane, PlaneRef, Rigid,
+    HandTracker, HeadMotion, InpaintContext, MotionField, Plane, PlaneRef, Rigid, Steered,
     DEFAULT_DEPTH_CUT_THRESHOLD, DEFAULT_DEPTH_GATE_TOLERANCE,
 };
 
@@ -40,6 +40,9 @@ use crate::truth::{mesh_motion, Errors, Geometry, Samples};
 pub const DEFAULT_BUDGET_KBPS: u32 = 2_000;
 /// Per-frame ΔPSNR (SSW − ATW) below which a frame counts as made worse.
 pub const WORSE_DB: f64 = -0.5;
+
+/// Refreshes between the real frames of a late warp: a game at half rate.
+const LATE_STEP: usize = 2;
 
 /// Which frames the game produces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +88,12 @@ impl fmt::Display for Cadence {
 pub struct LabConfig {
     /// Estimator tunables (`plane_scale` is taken from the sequence).
     pub estimator: EstimatorConfig,
+    /// Late warp (Reflex2) instead of missing frames: every other frame is real, and
+    /// is drawn as if shown this many refreshes later. Objects stay where they were
+    /// drawn; the head moves, and with `hands` the controllers move theirs.
+    pub late: Option<usize>,
+    /// Only this stretch of the sequence: first frame and how many.
+    pub window: Option<(usize, usize)>,
     /// Which frames are dropped.
     pub cadence: Cadence,
     /// Setting 16, kbps.
@@ -94,6 +103,8 @@ pub struct LabConfig {
     pub depth: Option<DepthConfig>,
     /// Hands that follow the controllers (V4); needs `depth`.
     pub hands: Option<HandConfig>,
+    /// Panels that move go as one piece ([`HandTracker::find_with_panels`]); needs `depth`.
+    pub panels: bool,
     /// V3 depth-cut + stereo/temporal disocclusion inpainting; needs `depth`.
     pub inpaint: bool,
     /// Estimate on the GPU, like the server.
@@ -112,10 +123,13 @@ impl Default for LabConfig {
     fn default() -> Self {
         Self {
             estimator: EstimatorConfig::default(),
+            late: None,
+            window: None,
             cadence: Cadence::Half,
             budget_kbps: DEFAULT_BUDGET_KBPS,
             depth: None,
             hands: None,
+            panels: false,
             inpaint: false,
             gpu: false,
             temporal: true,
@@ -193,6 +207,9 @@ pub struct FrameResult {
     /// frame it was made from, both before ATW (mean over eyes): below 1 the
     /// text turns blurry and sharp again on every other refresh.
     pub text_sharpness: Option<f64>,
+    /// Share of the detailed blocks drawn `[a little, clearly]` out of shape, per
+    /// thousand ([`out_of_shape`]): text that ripples, menus that break.
+    pub bent: Option<[f64; 2]>,
     /// Geometric score of `[ATW, SSW]`, if the sequence knows its geometry.
     pub geometry: Option<[Geometry; 2]>,
     /// Encoded field bytes on the wire (0 without field).
@@ -240,6 +257,9 @@ pub struct Summary {
     pub hands_psnr: Option<[f64; 2]>,
     /// Mean of [`FrameResult::text_sharpness`].
     pub text_sharpness: Option<f64>,
+    /// Share of the detailed blocks drawn `[a little, clearly]` out of shape, per
+    /// thousand ([`out_of_shape`]): text that ripples, menus that break.
+    pub bent: Option<[f64; 2]>,
     /// [`FrameResult::geometry`] pooled over the frames.
     pub geometry: Option<[Geometry; 2]>,
     /// 5th percentile of per-frame PSNR(SSW) − PSNR(ATW).
@@ -341,11 +361,38 @@ pub fn run_sequence(
     let mut synthesized = 0usize;
     let mut last_errors: Option<[Errors; 2]> = None;
     // What each hand turns around: it belongs to the avatar.
-    let mut tracker = config.hands.map(HandTracker::new);
+    let mut tracker = (config.hands.is_some() || config.panels)
+        .then(|| HandTracker::new(config.hands.unwrap_or_default()));
     let mut hands: Option<HandField> = None;
 
-    for index in 0..frames.len() {
-        if config.cadence.is_real(index) {
+    let (first, count) = config.window.unwrap_or((0, frames.len()));
+    for index in first..frames.len().min(first.saturating_add(count)) {
+        let late_pair = match config.late {
+            // Real frames two apart, `late` refreshes before this one.
+            Some(late) => match index.checked_sub(late + LATE_STEP) {
+                Some(previous) if previous >= first && previous.is_multiple_of(LATE_STEP) => {
+                    Some([previous, previous + LATE_STEP])
+                }
+                _ => continue,
+            },
+            None => None,
+        };
+        if let Some(pair) = late_pair {
+            field = estimate_pair(
+                sequence,
+                &mut load,
+                &estimator,
+                config,
+                gpu.as_mut(),
+                pair,
+                field.take(),
+            )?;
+            hands = match &field {
+                Some(f) => find_hands(sequence, &mut load, f, tracker.as_mut(), config)?,
+                None => None,
+            };
+            reals = pair.to_vec();
+        } else if config.cadence.is_real(index) {
             // The PC estimates a field for every new real frame.
             if let Some(&previous) = reals.last() {
                 field = estimate_pair(
@@ -359,8 +406,8 @@ pub fn run_sequence(
                 )?;
             }
             hands = None;
-            if let (Some(tracker), Some(f)) = (tracker.as_mut(), &field) {
-                hands = find_hands(sequence, &mut load, f, tracker)?;
+            if let Some(f) = &field {
+                hands = find_hands(sequence, &mut load, f, tracker.as_mut(), config)?;
             }
             reals.push(index);
             continue;
@@ -374,6 +421,12 @@ pub fn run_sequence(
         let ratio = u32::try_from(interval)
             .ok()
             .and_then(|i| extrapolation_ratio(truth_meta.render_ns, cur_meta.render_ns, i));
+        // The vectors of a late warp are whole displacements.
+        let ratio = if late_pair.is_some() {
+            Some(1.0)
+        } else {
+            ratio
+        };
 
         let usable = field.as_ref().filter(|f| {
             f.previous == previous && f.current == current && same_space(&prev_meta, &cur_meta)
@@ -420,11 +473,24 @@ pub fn run_sequence(
                     k.scaled_to(k.width * scale, k.height * scale)
                 });
                 if let Some(depth) = depth.as_mut() {
-                    hands.place(depth);
+                    hands.place(depth, &encoded, ipd);
                 }
                 let head = (cur_meta.position, cur_meta.orientation);
+                if late_pair.is_some() {
+                    return hands.steered_alone(field, &encoded, (head, ipd), &paths);
+                }
                 hands.steered(field, &encoded, (head, ipd), &paths, r)
             });
+            let steered = match late_pair {
+                Some(_) => steered.or_else(|| {
+                    let blocks = field.shape().blocks();
+                    Some(Steered {
+                        vectors: vec![[0.0; 2]; blocks],
+                        front: vec![false; blocks],
+                    })
+                }),
+                None => steered,
+            };
             let depth = depth.as_ref().zip(ipd);
             let mesh = |(eye, k): (usize, &snail_ssw::EyeIntrinsics)| {
                 let head = depth.map(|(depth, ipd)| HeadMotion {
@@ -440,7 +506,7 @@ pub fn run_sequence(
                         ppe,
                         r,
                         head,
-                        steered.as_deref(),
+                        steered.as_ref(),
                         DEFAULT_DEPTH_CUT_THRESHOLD,
                         [0.0; 3],
                     ),
@@ -451,7 +517,7 @@ pub fn run_sequence(
                         ppe,
                         r,
                         head.as_ref(),
-                        steered.as_deref(),
+                        steered.as_ref(),
                     ),
                 }
             };
@@ -462,6 +528,7 @@ pub fn run_sequence(
         let mut around_hands: Vec<[f64; 2]> = Vec::new();
         let text_before_atw = sequence.static_text(current, current);
         let mut sharpness: Vec<f64> = Vec::new();
+        let mut bent: Vec<[f64; 2]> = Vec::new();
         let dump_this = config.dump.is_some()
             && sent.is_some()
             && synthesized.is_multiple_of(config.dump_every.max(1));
@@ -483,6 +550,13 @@ pub fn run_sequence(
                 prewarp_rotation(cur, *k, cur_meta.orientation, truth_meta.orientation);
             let ssw = match &meshes {
                 Some(meshes) => {
+                    let (w, h) = (meshes[eye].grid_w(), meshes[eye].grid_h());
+                    let mut map = vec![0u8; w * h];
+                    bent.extend(out_of_shape(&meshes[eye], cur, |i, level| map[i] = level));
+                    if let (true, 0, Some(dir)) = (dump_this, eye, &config.dump) {
+                        let file = format!("{}-{index:05}-bent.pgm", sequence.name());
+                        write_pgm(&dir.join(file), w, h, &map)?;
+                    }
                     let start = Instant::now();
                     let warped = match (config.inpaint, sent_depth, sequence.ipd_m()) {
                         (true, Some(depth), Some(ipd_m)) => {
@@ -618,6 +692,7 @@ pub fn run_sequence(
             text_psnr: mean_pair(&text),
             hands_psnr: mean_pair(&around_hands),
             text_sharpness: mean_of(&sharpness),
+            bent: mean_pair(&bent),
             geometry,
             field_bytes: sent.as_ref().map_or(0, |(.., b)| *b),
             confident: sent.as_ref().map_or(0.0, |(f, ..)| f.confident_fraction()),
@@ -628,6 +703,53 @@ pub fn run_sequence(
         });
     }
     Ok(results)
+}
+
+/// Of the blocks of `frame` with detail, how many per thousand `mesh` draws with a
+/// side `[4 %, 25 %]` longer, shorter or more turned than it was. Next to nothing of a
+/// room or a menu gets there in a refresh or two unless it is drawn wrong; the edges of
+/// what moves over something else do.
+fn out_of_shape(
+    mesh: &EyeMesh,
+    frame: PlaneRef<'_>,
+    mut each: impl FnMut(usize, u8),
+) -> Option<[f64; 2]> {
+    const DETAIL: f32 = 8.0;
+    let (mut detailed, mut bent) = (0usize, [0usize; 2]);
+    for by in 0..mesh.grid_h() {
+        for bx in 0..mesh.grid_w() {
+            let quad = mesh.quad(bx, by);
+            let [x0, y0] = quad[0].src.map(|c| c as usize);
+            let [x1, y1] = quad[2].src.map(|c| c as usize);
+            let (mut sum, mut squares, mut n) = (0f32, 0f32, 0f32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let v = f32::from(frame.at(x, y));
+                    sum += v;
+                    squares += v * v;
+                    n += 1.0;
+                }
+            }
+            if n < 16.0 || (squares / n - (sum / n).powi(2)).max(0.0).sqrt() < DETAIL {
+                continue;
+            }
+            detailed += 1;
+            let worst = (0..4)
+                .map(|i| {
+                    let (a, b) = (&quad[i], &quad[(i + 1) % 4]);
+                    let was = [b.src[0] - a.src[0], b.src[1] - a.src[1]];
+                    let is = [b.dst[0] - a.dst[0], b.dst[1] - a.dst[1]];
+                    (is[0] - was[0]).hypot(is[1] - was[1]) / was[0].hypot(was[1])
+                })
+                .fold(0.0, f32::max);
+            for (count, limit) in bent.iter_mut().zip([0.04, 0.25]) {
+                *count += usize::from(worst > limit);
+            }
+            let level = 60 + 60 * u8::from(worst > 0.04) + 120 * u8::from(worst > 0.25);
+            each(by * mesh.grid_w() + bx, level);
+        }
+    }
+    (detailed > 0).then(|| bent.map(|n| 1000.0 * n as f64 / detailed as f64))
 }
 
 /// Pixels of `eye` within 20 cm of a controller, among the `valid` ones.
@@ -689,7 +811,8 @@ fn find_hands(
     sequence: &dyn Sequence,
     load: &mut impl FnMut(usize) -> Result<std::rc::Rc<Vec<Plane>>, LabError>,
     field: &Field,
-    tracker: &mut HandTracker,
+    tracker: Option<&mut HandTracker>,
+    config: &LabConfig,
 ) -> Result<Option<HandField>, LabError> {
     let all = sequence.frames();
     let [previous, current] = [field.previous, field.current].map(|i| all[i]);
@@ -700,7 +823,6 @@ fn find_hands(
         return Ok(None);
     }
     let (before, now) = (load(field.previous)?, load(field.current)?);
-    let started = Instant::now();
     let picture = |planes: &[Plane]| match planes {
         [left, right] => Some(HandPicture::new([left.view(), right.view()])),
         _ => None,
@@ -717,13 +839,39 @@ fn find_hands(
         ipd_m,
         lens: None,
     };
+    let started = Instant::now();
+    let Some(tracker) = tracker else {
+        return Ok(None);
+    };
     let drawn = [previous, current].map(|m| m.render_ns as i64);
     let controller = |hand: usize, frame: usize, lag_ms: f32| {
         let time = drawn[frame] - (f64::from(lag_ms) * 1e6) as i64;
-        controller_at(all, hand, time)
+        config.hands.and_then(|_| controller_at(all, hand, time))
     };
-    let found = tracker.find(&frames, depth, &controller);
+    let found = {
+        // What the server does.
+        let anchors = anchor_mask(&field.estimate.field);
+        if config.panels {
+            let field = &field.estimate.field;
+            tracker.find_with_panels(&frames, field, depth, &anchors, &controller)
+        } else {
+            tracker.find_with_anchors(&frames, depth, Some(&anchors), &controller)
+        }
+    };
     if let (Some(found), true) = (&found, std::env::var_os("SSW_LAB_HANDS").is_some()) {
+        if let Some(dir) = std::env::var_os("SSW_LAB_OWNERS") {
+            let shape = found.shape();
+            let (w, h) = (usize::from(shape.grid_w()), usize::from(shape.grid_h()));
+            let anchors = anchor_mask(&field.estimate.field);
+            let grey = |i: usize| match (found.owner()[i], anchors[i]) {
+                (0, false) => 0,
+                (0, true) => 90,
+                (o, _) => 125 + 25 * o,
+            };
+            let bytes: Vec<u8> = (0..w * h).map(grey).collect();
+            let path = std::path::Path::new(&dir).join(format!("owner-{}.pgm", field.current));
+            write_pgm(&path, w, h, &bytes)?;
+        }
         let n = found.owner().iter().filter(|&&o| o > 0).count();
         let ms = started.elapsed().as_secs_f32() * 1e3;
         let (id, lag) = (current.frame_id, found.lag_ms());
@@ -958,7 +1106,7 @@ fn send(
     // What the headset decodes, not what the PC holds.
     let encoding = Encoding::DeltaZeroRun;
     let decoded = match (&fitted.depth, &fitted.hands) {
-        (Some(_), Some(_)) => decode_with_hands(shape, encoding, wire)
+        (Some(_), Some(hands)) => decode_with_hands(shape, encoding, wire, hands.has_panels())
             .map(|(field, depth, hands)| (field, Some(depth), Some(hands))),
         (Some(_), None) => decode_with_depth(shape, encoding, wire)
             .map(|(field, depth)| (field, Some(depth), None)),
@@ -1063,6 +1211,7 @@ pub fn summarize(name: &str, results: &[FrameResult]) -> Summary {
                 .filter_map(|r| r.text_sharpness)
                 .collect::<Vec<_>>(),
         ),
+        bent: mean_pair(&results.iter().filter_map(|r| r.bent).collect::<Vec<_>>()),
         geometry: results
             .iter()
             .filter_map(|r| r.geometry)

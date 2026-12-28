@@ -7,8 +7,8 @@ use crate::desktop::{PointerButtonId, Source, StreamContent};
 use crate::list::WireList;
 use crate::settings::{SettingDescriptor, SettingEntry, SettingResult};
 use crate::ssw::{
-    motion_field_decoded_len, motion_field_depth_len, motion_field_hands_len, MotionFieldEncoding,
-    MotionFieldFlags,
+    motion_field_decoded_len, motion_field_depth_len, motion_field_hands_len,
+    motion_field_panels_len, MotionFieldEncoding, MotionFieldFlags,
 };
 use crate::types::{
     CodecId, ColorDepth, ControllerState, DisconnectReason, EndpointCapabilities, FrameFlags,
@@ -680,7 +680,7 @@ pub struct MotionFieldChunk<'a> {
 
 impl MotionFieldChunk<'_> {
     /// Exact decompressed size of the whole field: `2B + ceil(B / 4)` with
-    /// `B = eyes * grid_w * grid_h`, plus its depth and hands if it
+    /// `B = eyes * grid_w * grid_h`, plus its depth, hands and panels if it
     /// carries them.
     pub const fn decoded_len(&self) -> usize {
         let mut len = motion_field_decoded_len(self.eyes, self.grid_w, self.grid_h);
@@ -689,6 +689,9 @@ impl MotionFieldChunk<'_> {
         }
         if self.flags.contains(MotionFieldFlags::HAS_HANDS) {
             len += motion_field_hands_len(self.eyes, self.grid_w, self.grid_h);
+        }
+        if self.flags.contains(MotionFieldFlags::HAS_PANELS) {
+            len += motion_field_panels_len(self.eyes, self.grid_w, self.grid_h);
         }
         len
     }

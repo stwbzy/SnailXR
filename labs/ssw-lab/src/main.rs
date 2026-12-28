@@ -23,6 +23,9 @@ usage:
 flat scenes default to --size 192x208 --frames 48 --eyes 1, rooms to 640x720, 24 and 2
 
 options:
+  --late N                late warp (Reflex2): real frames two apart, shown N refreshes later;
+                          with --hands they follow the controllers, without only the head moves
+  --window FROM:COUNT     only that stretch of the frames
   --cadence half|drop:N|every:N|stall:N
                           half = locked_half (r≈0.5); drop:N = last of every N missing (r≈1);
                           every:N = one real frame out of N (long intervals);
@@ -34,8 +37,9 @@ options:
   --depth                 stereo depth and the real head pose under the field (V2)
   --inpaint               --depth, plus V3 depth-cut + stereo/temporal disocclusion inpainting
   --hands                 --depth, and hands that follow the controllers (V4)
+  --panels                --depth, and flat things that move go as one piece
   --hands-lag MS          how late the game draws the hands, until they show it
-  --hands-gain F  --hands-reach M  --hands-search PX  --hands-cling N   see HandConfig
+  --hands-gain F  --hands-reach M  --hands-grow M  --hands-search PX  --hands-cling N   see HandConfig
   --gpu                   the estimator of the server (needs --features gpu)
   --depth-refine N        steps of the depth refinement
   --depth-rounds N        rounds of the plane fit
@@ -112,6 +116,20 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
                     }
                 };
             }
+            "--panels" => {
+                args.lab.depth.get_or_insert_default();
+                args.lab.panels = true;
+            }
+            "--late" => args.lab.late = Some(parse(&arg, it.next())?),
+            "--window" => {
+                let value: String = parse(&arg, it.next())?;
+                args.lab.window = value
+                    .split_once(':')
+                    .and_then(|(from, count)| Some((from.parse().ok()?, count.parse().ok()?)));
+                if args.lab.window.is_none() {
+                    return Err(LabError::Usage("--window expects FROM:COUNT".into()));
+                }
+            }
             "--block" => est.block_px = parse(&arg, it.next())?,
             "--quant" => est.quant = parse(&arg, it.next())?,
             "--levels" => est.levels = parse(&arg, it.next())?,
@@ -150,6 +168,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, LabError> {
             }
             "--hands-reach" => {
                 args.lab.hands.get_or_insert_default().reach_m = parse(&arg, it.next())?;
+            }
+            "--hands-grow" => {
+                args.lab.hands.get_or_insert_default().grow_m = parse(&arg, it.next())?;
             }
             "--hands-search" => {
                 args.lab.hands.get_or_insert_default().search = parse(&arg, it.next())?;
@@ -309,6 +330,9 @@ fn synthetic(name: &str, args: &Args) -> Result<Box<dyn Sequence>, LabError> {
 fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabError> {
     let lab = &args.lab;
     let e = &lab.estimator;
+    if let Some(late) = lab.late {
+        println!("late warp: real frames shown {late} refreshes after they were drawn");
+    }
     println!(
         "cadence {}  block {}  quant {}  levels {}  passes {}  radius {}  budget {} kbps  temporal {}",
         lab.cadence,
@@ -331,7 +355,7 @@ fn evaluate(sequences: &[&dyn Sequence], args: &Args) -> Result<ExitCode, LabErr
             let mut w = BufWriter::new(file);
             writeln!(
                 w,
-                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms,text_sharpness{}",
+                "sequence,index,current,ratio,outcome,psnr_repeat,psnr_atw,psnr_ssw,ssim_repeat,ssim_atw,ssim_ssw,field_bytes,confident,residual,estimate_ms,warp_ms,text_sharpness,bent,broken{}",
                 ["atw", "ssw"]
                     .iter()
                     .flat_map(|m| Geometry::NAMES.map(|n| format!(",{n}_{m}")))
@@ -403,6 +427,12 @@ fn print_summary(s: &Summary) {
             ssw - atw
         );
     }
+    if let Some([little, clearly]) = s.bent {
+        println!(
+            "{:<16} out of shape, per thousand detailed blocks: a little {little:.1}  clearly {clearly:.1}",
+            ""
+        );
+    }
     if let Some(sharpness) = s.text_sharpness {
         println!(
             "{:<16} static text detail in synthesized frames: {:.0}% of the real ones",
@@ -436,7 +466,7 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
     for r in results {
         writeln!(
             w,
-            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3},{}{}",
+            "{name},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{},{:.4},{:.2},{:.3},{:.3},{},{}{}",
             r.index,
             r.current,
             r.ratio,
@@ -454,6 +484,8 @@ fn write_csv(w: &mut impl Write, name: &str, results: &[FrameResult]) -> std::io
             r.warp_ms,
             r.text_sharpness
                 .map_or_else(String::new, |v| format!("{v:.4}")),
+            r.bent
+                .map_or_else(|| ",".to_owned(), |[a, b]| format!("{a:.2},{b:.2}")),
             match &r.geometry {
                 Some(g) => g
                     .iter()

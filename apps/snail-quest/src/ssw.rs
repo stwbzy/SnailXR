@@ -16,8 +16,8 @@ use std::time::Instant;
 use snail_protocol::{MotionFieldChunk, MotionFieldEncoding, MotionFieldFlags, SswTelemetry};
 use snail_ssw::{
     decode_payload, decode_with_depth, decode_with_hands, Encoding, FieldChoice, FieldInfo,
-    FieldShape, HandField, MotionField, SswCounters, UnifiedLateWarp, WireDepth, MAX_MOTION_CHUNKS,
-    MOTION_CHUNK_BYTES,
+    FieldShape, HandField, MotionField, Reflex2Counters, SswCounters, UnifiedLateWarp, WireDepth,
+    MAX_MOTION_CHUNKS, MOTION_CHUNK_BYTES,
 };
 
 /// Fields assembled at once. The server sends one per frame in order, so
@@ -216,7 +216,13 @@ fn decode_field(header: &ChunkHeader, payload: &[u8]) -> Option<CompletedField> 
         MotionFieldEncoding::DeltaZeroRun => Encoding::DeltaZeroRun,
     };
     let (field, depth, hands) = if header.flags.contains(MotionFieldFlags::HAS_HANDS) {
-        let (field, depth, hands) = decode_with_hands(shape, encoding, payload).ok()?;
+        let (field, depth, hands) = decode_with_hands(
+            shape,
+            encoding,
+            payload,
+            header.flags.contains(MotionFieldFlags::HAS_PANELS),
+        )
+        .ok()?;
         (field, Some(Arc::new(depth)), Some(Arc::new(hands)))
     } else if header.flags.contains(MotionFieldFlags::HAS_DEPTH) {
         let (field, depth) = decode_with_depth(shape, encoding, payload).ok()?;
@@ -256,6 +262,8 @@ struct Shared {
     lead_us: VecDeque<i32>,
     fields_completed: u64,
     warp_gpu_us: VecDeque<u32>,
+    reflex2: Reflex2Counters,
+    hands_moved: u32,
 }
 
 impl Shared {
@@ -280,6 +288,9 @@ struct LinkInner {
     /// Reflex-2 Unified Late-Warp + V3 Inpainting + Local Stick-Turn toggle
     /// (controlled by `SettingId::SSW_REFLEX2`, enabled by default when SSW is negotiated).
     reflex2: AtomicBool,
+    /// How much the hands follow their controllers, per cent
+    /// (`SettingId::SSW_REFLEX2_HANDS`).
+    live_hands: AtomicU8,
     current_config_revision: AtomicU32,
     assembler: Mutex<FieldAssembler>,
     shared: Mutex<Shared>,
@@ -303,6 +314,9 @@ pub(crate) struct SswReceiveSummary {
     pub(crate) synth_extended: u32,
     pub(crate) synth_head_only: u32,
     pub(crate) lead_us_p50: Option<i32>,
+    pub(crate) reflex2: Reflex2Counters,
+    /// Refreshes drawn with hands that follow the controllers.
+    pub(crate) hands_moved: u32,
 }
 
 impl SswLink {
@@ -323,6 +337,8 @@ impl SswLink {
         // Reflex-2 turns on when the server advertises SettingId::SSW_REFLEX2 = true
         // (ServerSettings::default() enables it automatically on new servers, while
         // older servers stay on legacy V2/V4 synthesis).
+        // A PC that does not know about it cuts the objects in the hands.
+        self.inner.live_hands.store(0, Ordering::Release);
         self.inner.reflex2.store(false, Ordering::Release);
         self.inner.negotiated.store(negotiated, Ordering::Release);
     }
@@ -358,6 +374,18 @@ impl SswLink {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn set_reflex2(&self, enabled: bool) {
         self.inner.reflex2.store(enabled, Ordering::Release);
+    }
+
+    /// How much the hands follow their controllers, per cent.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_live_hands(&self, percent: u32) {
+        let percent = percent.min(100) as u8;
+        self.inner.live_hands.store(percent, Ordering::Release);
+    }
+
+    /// The same, `[0..1]`.
+    pub(crate) fn live_hands(&self) -> f32 {
+        f32::from(self.inner.live_hands.load(Ordering::Acquire)) / 100.0
     }
 
     /// Whether Reflex-2 mode is active for this session.
@@ -512,6 +540,14 @@ impl SswLink {
         shared.warp_gpu_us.push_back(us);
     }
 
+    /// Render thread: what the late warp has done so far, and whether this refresh
+    /// moves hands.
+    pub(crate) fn record_late_warp(&self, counters: Reflex2Counters, hands: bool) {
+        let mut shared = lock(&self.inner.shared);
+        shared.reflex2 = counters;
+        shared.hands_moved = shared.hands_moved.saturating_add(u32::from(hands));
+    }
+
     /// The cumulative counters for the 1 Hz `SswTelemetry` datagram.
     pub(crate) fn telemetry(&self) -> SswTelemetry {
         let shared = lock(&self.inner.shared);
@@ -546,6 +582,8 @@ impl SswLink {
             synth_extended: shared.counters.synth_extended,
             synth_head_only: shared.counters.synth_head_only,
             lead_us_p50: median_i32(&shared.lead_us),
+            reflex2: shared.reflex2,
+            hands_moved: shared.hands_moved,
         }
     }
 }
@@ -683,6 +721,7 @@ impl SswPresenter {
             current_reference_space_generation,
             predicted_display_time_ns: display_ns,
         };
+        self.unified.set_live_hands(link.live_hands());
         let late = self
             .unified
             .decide_refresh(&ctx, reflex2, fallback.as_ref().map(|c| c.info));
@@ -690,6 +729,7 @@ impl SswPresenter {
             link.record_decision(late.base_decision);
         }
         if !late.should_warp {
+            link.record_late_warp(self.unified.counters(), false);
             return None;
         }
         let (completed, exact_field) = match late.field_choice {
@@ -697,9 +737,9 @@ impl SswPresenter {
             Some(FieldChoice::FallbackDepthOnly) => (fallback?, false),
             None => return None,
         };
-        // On real frames (`ratio == 0.0`) with `live_hand_target == false`,
-        // omit local hand steering so hand-attached menus (e.g. VRChat Quick
-        // Menu) are never sheared in half and static UI menus never twist.
+        // Real frames (`ratio == 0.0`) without live hands show them as they are.
+        self.unified
+            .note_hands(exact_field && completed.hands.is_some());
         let hands = if exact_field && (late.ratio > 0.0 || late.live_hand_target) {
             completed.hands.map(|hands| {
                 let interval = f64::from(completed.info.source_interval_ns);
@@ -722,6 +762,7 @@ impl SswPresenter {
         // mesh with live 6DoF parallax, direct hands, and smooth stick-turn),
         // while keeping V3 inpainting available for fine depth / ssw-lab.
         let v3_inpaint = false;
+        link.record_late_warp(self.unified.counters(), hands.is_some());
         Some(WarpPlan {
             field: completed.field,
             depth: completed.depth,

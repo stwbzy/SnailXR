@@ -73,7 +73,7 @@ el resto del protocolo:
 | 26 | 1 | `grid_h u8` | `1..=160` |
 | 27 | 1 | `block_px u8` | `8`, `16` o `32` |
 | 28 | 1 | `quant u8` | subdivisiones por píxel: `1`, `2` o `4` |
-| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DEPTH` (desde v0.28, §2.3; antes debe ser 0), bit3 `HAS_HANDS` (desde v0.29, §2.4; exige `HAS_DEPTH`) |
+| 29 | 1 | `flags u8` | bit0 `HEAD_COMPENSATED` (obligatorio), bit1 `SCENE_CUT`, bit2 `HAS_DEPTH` (desde v0.28, §2.3; antes debe ser 0), bit3 `HAS_HANDS` (desde v0.29, §2.4; exige `HAS_DEPTH`), bit4 `HAS_PANELS` (desde v0.31, §2.5; exige `HAS_HANDS`) |
 | 30 | 1 | `encoding u8` | `0` crudo, `1` delta + zero-run v1 |
 | 31 | 1 | `chunk_index u8` | `< chunk_count` |
 | 32 | 1 | `chunk_count u8` | `1..=48` |
@@ -188,6 +188,23 @@ sus bloques usan los vectores del campo.
 La profundidad de §2.3 lleva, en los bloques de las manos, la del fondo; la de la mano va en 2.
 Se rechaza un número no finito o fuera de rango, un bloque de una mano que no está o un relleno
 distinto de 0.
+
+### 2.5 Paneles (v0.31, `SSW_PANELS_V1 = 1 << 35`)
+
+Un menú es una tabla plana: se mueve de una pieza, aunque la mayoría de sus bloques sean fondo
+oscuro sin nada que reconocer. Con `HAS_PANELS`, el campo dice qué bloques son de cada panel y
+cómo se mueve entero, y el visor no usa los vectores de esos bloques. Detrás de las manos (que
+van aunque no haya ninguna), hasta cuatro paneles, contando los de los dos ojos:
+
+1. Por panel, 18 `f32` little-endian: su movimiento propio por intervalo, lo que no explica la
+   cabeza, como transformación proyectiva de píxeles codificados sin foveación (8 coeficientes
+   y centro x, y); su plano (3 valores `n` con `n · p = 1` en metros y ejes de la cabeza); el
+   brazo de §2.4; y la mano que lo lleva (0 ninguna, 1 izquierda, 2 derecha). Todo ceros: no hay.
+2. Tres mapas de `ceil(B / 8)` bytes, del bit bajo al alto: panel del bloque más uno, o 0.
+
+El panel que lleva una mano va con el mando, como en §2.4, con la profundidad de su plano en cada
+bloque. El que no lleva ninguna sigue `r` veces su movimiento propio. Se rechaza lo mismo que en
+§2.4, y un bloque que sea de una mano y de un panel.
 
 ## 3. Ajustes (registro de RFC-0006, IDs nuevos estables)
 

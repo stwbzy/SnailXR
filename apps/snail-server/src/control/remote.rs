@@ -339,6 +339,7 @@ pub fn is_ssw_setting(id: wire::SettingId) -> bool {
         wire::SettingId::SSW_MOTION_BUDGET_KBPS,
         wire::SettingId::SSW_ESTIMATOR,
         wire::SettingId::SSW_REFLEX2,
+        wire::SettingId::SSW_REFLEX2_HANDS,
     ]
     .contains(&id)
 }
@@ -571,7 +572,7 @@ mod tests {
             .filter(|id| is_ssw_setting(*id))
             .map(wire::SettingId::get)
             .collect();
-        assert_eq!(ids, [15, 16, 17, 52]);
+        assert_eq!(ids, [15, 16, 17, 52, 54]);
     }
 
     #[test]
@@ -602,6 +603,11 @@ mod tests {
             ),
             (SettingKey::SswEstimator, wire::SettingId::SSW_ESTIMATOR),
             (SettingKey::SswReflex2, wire::SettingId::SSW_REFLEX2),
+            (SettingKey::PhaseSync, wire::SettingId::new(53).unwrap()),
+            (
+                SettingKey::SswReflex2Hands,
+                wire::SettingId::SSW_REFLEX2_HANDS,
+            ),
             (SettingKey::AudioEnabled, wire::SettingId::AUDIO_ENABLED),
             (
                 SettingKey::AudioVolumePercent,

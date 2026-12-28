@@ -186,6 +186,11 @@ fn field_word(vector: [i32; 2], confidence: u8, anchor: bool) -> u32 {
         | (dy >> 8) << 29
 }
 
+/// Bit of the blocks that stay in place.
+const ANCHOR: u32 = 1 << 18;
+/// Bit of the blocks of a hand, drawn over what is about as near.
+const HAND: u32 = 1 << 31;
+
 /// ... and its depth.
 fn depth_word(level: u8, attached: bool) -> u32 {
     u32::from(level) << 19 | u32::from(attached) << 26
@@ -221,19 +226,23 @@ fn steer_words(
         to_encoded: &to_encoded,
     });
     let field = hands.field;
-    let levels = field.moves().map(|hand| {
-        let inverse = hand.map_or(0.0, |hand| hand.inverse);
-        let top = f32::from(WIRE_DEPTH_TOP);
-        (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8
-    });
+    // A few anchors alone in a hand go with it.
+    let anchors: Vec<bool> = words.iter().map(|word| word & ANCHOR != 0).collect();
+    for (word, carried) in words.iter_mut().zip(field.carried_anchors(&anchors)) {
+        if carried {
+            *word &= !ANCHOR;
+        }
+    }
     // The depth of the field is what is behind them. Never stamp hand depth or
     // hand motion onto sharp static anchors (`anchor == true`: menus, text,
     // static walls) so a hand moving in front of UI never twists static menus.
-    for (word, owner) in words.iter_mut().zip(field.owner()) {
-        if (*word & 0x40000) != 0 {
+    for (index, word) in words.iter_mut().enumerate() {
+        if *word & ANCHOR != 0 {
             continue;
         }
-        if let Some(level) = usize::from(*owner).checked_sub(1).map(|h| levels[h]) {
+        if let Some(inverse) = field.inverse_of(index, &eyes, hands.head.1, lens) {
+            let top = f32::from(WIRE_DEPTH_TOP);
+            let level = (inverse / WIRE_MAX_INVERSE * top).round().clamp(0.0, top) as u8;
             *word = *word & !depth_word(WIRE_DEPTH_TOP, true) | depth_word(level, false);
         }
     }
@@ -244,11 +253,11 @@ fn steer_words(
                 .clamp(-WORD_REACH, WORD_REACH) as i32
         });
         if let Some(word) = words.get_mut(block) {
-            if (*word & 0x40000) != 0 {
+            if *word & ANCHOR != 0 {
                 return;
             }
             let depth = *word & depth_word(WIRE_DEPTH_TOP, true);
-            *word = field_word(vector, 3, false) | depth;
+            *word = field_word(vector, 3, false) | depth | HAND;
         }
     };
     if direct {
@@ -2696,7 +2705,7 @@ mod gpu_tests {
             }
         }
         bytes.extend(masks.concat());
-        snail_ssw::decode_with_hands(shape, snail_ssw::Encoding::Raw, &bytes).unwrap()
+        snail_ssw::decode_with_hands(shape, snail_ssw::Encoding::Raw, &bytes, false).unwrap()
     }
 
     /// The hands go where the controllers went, also farther than a byte reaches,
@@ -2733,8 +2742,12 @@ mod gpu_tests {
             let (gpu, _) = host.warp([&eyes[0], &eyes[1]], &field, ratio);
             let steered = hands.steered(&field, &[k; 2], head, &grips, ratio);
             let mut placed = depth.field();
-            hands.place(&mut placed);
-            let longest = steered.iter().map(|v| v[0].abs()).fold(0.0, f32::max);
+            hands.place(&mut placed, &[k; 2], head.1);
+            let longest = steered
+                .vectors
+                .iter()
+                .map(|v| v[0].abs())
+                .fold(0.0, f32::max);
             assert_eq!(
                 longest > 64.0,
                 grips[1].is_some() && ratio > 0.0,

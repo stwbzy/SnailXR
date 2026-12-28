@@ -49,9 +49,9 @@ use snail_protocol::{
     MAX_TRACKING_ENTRIES, MAX_WORKSPACES, MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT,
     META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR,
-    SSW_HANDS_MINOR, SSW_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR,
-    USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED,
-    WORKSPACE_FLAG_VISIBLE,
+    SSW_HANDS_MINOR, SSW_MINOR, SSW_PANELS_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR, TRACKING_MINOR,
+    TRANSPORT_AEAD_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR,
+    WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
 };
 
 const fn v(minor: u16) -> ProtocolVersion {
@@ -59,7 +59,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 35] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 36] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -97,10 +97,8 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 35] = [
     (CapabilityFlags::SSW_DEPTH_V1, SSW_DEPTH_MINOR),
     (CapabilityFlags::SSW_HANDS_V1, SSW_HANDS_MINOR),
     (CapabilityFlags::GAME_LAUNCHER_V1, GAME_LAUNCHER_MINOR),
-    (
-        CapabilityFlags::TRANSPORT_AEAD_V1,
-        snail_protocol::TRANSPORT_AEAD_MINOR,
-    ),
+    (CapabilityFlags::TRANSPORT_AEAD_V1, TRANSPORT_AEAD_MINOR),
+    (CapabilityFlags::SSW_PANELS_V1, SSW_PANELS_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {

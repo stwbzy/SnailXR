@@ -41,6 +41,10 @@ pub trait StreamControl {
     /// SSW mode and motion-field budget (settings 15 and 16), read by the
     /// frame thread on its next frame.
     fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String>;
+    /// Phase Sync (setting 53).
+    fn set_phase_sync(&mut self, on: bool) {
+        let _ = on;
+    }
     /// Frame cap of VR games (setting 42); `None` lifts it.
     fn set_vr_fps_cap(&mut self, fps: Option<u16>) -> Result<(), String> {
         let _ = fps;
@@ -565,9 +569,21 @@ impl ControlApplier {
                 &mut current,
             );
         }
-        if accepted(SettingKey::SswReflex2, &outcomes).is_some() {
+        // The headset does these.
+        for key in [SettingKey::SswReflex2, SettingKey::SswReflex2Hands] {
+            if accepted(key, &outcomes).is_some() {
+                finish(
+                    &[key],
+                    Ok(SettingOutcome::Applied),
+                    &mut outcomes,
+                    &mut current,
+                );
+            }
+        }
+        if accepted(SettingKey::PhaseSync, &outcomes).is_some() {
+            stream.set_phase_sync(proposed.phase_sync);
             finish(
-                &[SettingKey::SswReflex2],
+                &[SettingKey::PhaseSync],
                 Ok(SettingOutcome::Applied),
                 &mut outcomes,
                 &mut current,

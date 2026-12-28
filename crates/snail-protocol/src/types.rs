@@ -300,6 +300,9 @@ impl CapabilityFlags {
     /// Both endpoints wrap post-pairing TCP control and UDP/wired realtime
     /// traffic in ChaCha20-Poly1305 AEAD (`v0.31`, ADR-0015). Needs `PAIRING_V1`.
     pub const TRANSPORT_AEAD_V1: Self = Self(1 << 34);
+    /// Endpoint sends (server) or draws (headset) the flat pieces of a motion field,
+    /// each moving as one (`v0.31`, RFC-0007 §2.5). Needs `SSW_HANDS_V1` too.
+    pub const SSW_PANELS_V1: Self = Self(1 << 35);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

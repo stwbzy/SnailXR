@@ -64,7 +64,7 @@ pub(super) unsafe extern "system" fn wait_frame(
             refresh_period_ns,
             pace_divisor,
             phase_sync_enabled,
-            vsync_anchor_pc_ns: vsync_anchor,
+            pick_anchor_pc_ns: vsync_anchor,
             mapping_uncertainty_ns: mapping_unc_ns,
             safety_margin_override_ns: margin_ns,
         });
@@ -817,10 +817,7 @@ pub(super) unsafe extern "system" fn end_frame(
         .saturating_sub(session.frame_begin_ns)
         .max(0) as u64;
     if render_work_ns > 0 {
-        let budget_ns = session.ipc.feedback().display_period_ns().max(1) as u64;
-        session
-            .phase_pacer
-            .observe_render(render_work_ns, render_work_ns > budget_ns);
+        session.phase_pacer.observe_render(render_work_ns);
     }
 
     // Check if both eyes are LabGpu (legacy CapturePool path) vs live IPC path.

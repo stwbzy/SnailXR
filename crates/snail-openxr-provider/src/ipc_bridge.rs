@@ -230,7 +230,7 @@ impl Default for LiveOpticsAndFeedback {
             {
                 Some("0" | "false" | "off") => (false, true),
                 Some("1" | "true" | "on") => (true, true),
-                _ => (true, false),
+                _ => (false, false),
             };
         Self {
             eye_width: AtomicU32::new(width),

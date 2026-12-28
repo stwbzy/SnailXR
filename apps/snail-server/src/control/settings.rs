@@ -126,11 +126,16 @@ pub enum SettingKey {
     /// Reflex-2 SSW (V3 depth-cut/inpainting, Unified Late-Warp on real & SSW
     /// frames, local stick-turn warp). Listed with SSW settings (`SSW_V1`).
     SswReflex2 = 52,
+    /// Line the game's frames up with the headset. Paces the PC only: never
+    /// listed to a headset.
+    PhaseSync = 53,
+    /// How much the hands follow their controllers with Reflex-2, per cent.
+    SswReflex2Hands = 54,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 50] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -179,6 +184,8 @@ impl SettingKey {
         Self::BodyFloorStanding,
         Self::BodyFloorSeated,
         Self::SswReflex2,
+        Self::PhaseSync,
+        Self::SswReflex2Hands,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -249,6 +256,8 @@ impl SettingKey {
             Self::BodyFloorStanding => "body_floor_standing",
             Self::BodyFloorSeated => "body_floor_seated",
             Self::SswReflex2 => "ssw_reflex2",
+            Self::PhaseSync => "phase_sync",
+            Self::SswReflex2Hands => "ssw_reflex2_hands",
         }
     }
 
@@ -302,7 +311,9 @@ impl SettingKey {
             | Self::BodyProfile
             | Self::BodyFloorStanding
             | Self::BodyFloorSeated
-            | Self::SswReflex2 => ApplyClass::Live,
+            | Self::SswReflex2
+            | Self::PhaseSync
+            | Self::SswReflex2Hands => ApplyClass::Live,
             Self::EyeWidth
             | Self::EyeHeight
             | Self::RefreshHz
@@ -694,6 +705,10 @@ pub struct ServerSettings {
     pub ssw_estimator: SswEstimator,
     /// Reflex-2 low-latency SSW on the headset (setting 52), on by default.
     pub ssw_reflex2: bool,
+    /// Phase Sync (off until it has been compared on the headset).
+    pub phase_sync: bool,
+    /// Setting 54.
+    pub ssw_reflex2_hands: u8,
     pub audio_enabled: bool,
     pub audio_volume_percent: u16,
     pub mic_enabled: bool,
@@ -765,6 +780,8 @@ impl Default for ServerSettings {
             ssw_budget_kbps: SSW_BUDGET_KBPS_DEFAULT,
             ssw_estimator: SswEstimator::Pc,
             ssw_reflex2: true,
+            phase_sync: false,
+            ssw_reflex2_hands: 100,
             audio_enabled: true,
             audio_volume_percent: 100,
             mic_enabled: true,
@@ -945,6 +962,8 @@ impl ServerSettings {
             SettingKey::SswMotionBudgetKbps => SettingValue::U32(self.ssw_budget_kbps),
             SettingKey::SswEstimator => SettingValue::Choice(self.ssw_estimator.index()),
             SettingKey::SswReflex2 => SettingValue::Bool(self.ssw_reflex2),
+            SettingKey::PhaseSync => SettingValue::Bool(self.phase_sync),
+            SettingKey::SswReflex2Hands => SettingValue::U32(u32::from(self.ssw_reflex2_hands)),
             SettingKey::AudioEnabled => SettingValue::Bool(self.audio_enabled),
             SettingKey::AudioVolumePercent => {
                 SettingValue::U32(u32::from(self.audio_volume_percent))
@@ -1021,7 +1040,9 @@ impl ServerSettings {
             | SettingKey::BodyAutoReal
             | SettingKey::HandTracking
             | SettingKey::BodyMetaFidelity
-            | SettingKey::SswReflex2 => SettingRange::Bool,
+            | SettingKey::SswReflex2
+            | SettingKey::PhaseSync => SettingRange::Bool,
+            SettingKey::SswReflex2Hands => u32_range(0, 100, 5),
             SettingKey::BodyMetaSupervisor => SettingRange::Choice {
                 options: BODY_META_SUPERVISOR_OPTIONS,
             },
@@ -1173,6 +1194,10 @@ impl ServerSettings {
             }
             (SettingKey::SswReflex2, SettingValue::Bool(value)) => {
                 self.ssw_reflex2 = value;
+            }
+            (SettingKey::PhaseSync, SettingValue::Bool(value)) => self.phase_sync = value,
+            (SettingKey::SswReflex2Hands, SettingValue::U32(value)) => {
+                self.ssw_reflex2_hands = value.min(100) as u8;
             }
             (SettingKey::AudioEnabled, SettingValue::Bool(value)) => self.audio_enabled = value,
             (SettingKey::AudioVolumePercent, SettingValue::U32(value)) => {
@@ -1343,6 +1368,8 @@ impl ServerSettings {
             SettingKey::SswMotionBudgetKbps => format!("{} kbps", self.ssw_budget_kbps),
             SettingKey::SswEstimator => self.ssw_estimator.name().to_owned(),
             SettingKey::SswReflex2 => on_off(self.ssw_reflex2).to_owned(),
+            SettingKey::PhaseSync => on_off(self.phase_sync).to_owned(),
+            SettingKey::SswReflex2Hands => format!("{} %", self.ssw_reflex2_hands),
             SettingKey::AudioEnabled => on_off(self.audio_enabled).to_owned(),
             SettingKey::AudioVolumePercent => format!("{} %", self.audio_volume_percent),
             SettingKey::MicEnabled => on_off(self.mic_enabled).to_owned(),
@@ -1499,7 +1526,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=52).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=54).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1529,7 +1556,9 @@ mod tests {
         assert_eq!(SettingKey::from_id(50), Some(SettingKey::BodyFloorStanding));
         assert_eq!(SettingKey::from_id(51), Some(SettingKey::BodyFloorSeated));
         assert_eq!(SettingKey::from_id(52), Some(SettingKey::SswReflex2));
-        assert_eq!(SettingKey::from_id(53), None);
+        assert_eq!(SettingKey::from_id(53), Some(SettingKey::PhaseSync));
+        assert_eq!(SettingKey::from_id(54), Some(SettingKey::SswReflex2Hands));
+        assert_eq!(SettingKey::from_id(55), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));

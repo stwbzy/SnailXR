@@ -11,7 +11,9 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use snail_core::FrameId;
-use snail_ssw::{ControllerPath, HandField, HandFrames, HandPicture, HandTracker, Plane};
+use snail_ssw::{
+    ControllerPath, HandField, HandFrames, HandPicture, HandTracker, MotionField, Plane,
+};
 
 use crate::ssw_send::{FieldFacts, FieldJob, LiveMotionField, SeenDepth, SswFrame, SswSkip};
 
@@ -21,6 +23,8 @@ pub struct HandInput {
     pub halves: [Plane; 2],
     /// Until that frame at least.
     pub path: ControllerPath,
+    /// Whether the headset moves panels too.
+    pub panels: bool,
 }
 
 /// Looks for the hands, field after field.
@@ -40,8 +44,9 @@ impl HandSearch {
     fn find(
         &mut self,
         pictures: &HandPictures,
-        path: &ControllerPath,
+        input: &HandInput,
         [previous, current]: [&SswFrame; 2],
+        field: &MotionField,
         seen: &SeenDepth,
         anchors: &[bool],
     ) -> Option<HandField> {
@@ -62,10 +67,16 @@ impl HandSearch {
             let drawn = [previous.render_ns, current.render_ns];
             let controller = |hand: usize, frame: usize, lag_ms: f32| {
                 let lag = (f64::from(lag_ms) * 1e6) as u64;
-                path.at(hand, drawn[frame].checked_sub(lag)?)
+                input.path.at(hand, drawn[frame].checked_sub(lag)?)
             };
-            self.tracker
-                .find_with_anchors(&frames, &seen.depth, Some(anchors), &controller)
+            let depth = &seen.depth;
+            if input.panels {
+                self.tracker
+                    .find_with_panels(&frames, field, depth, anchors, &controller)
+            } else {
+                self.tracker
+                    .find_with_anchors(&frames, depth, Some(anchors), &controller)
+            }
         })
     }
 }
@@ -103,9 +114,9 @@ impl HandWorker {
                 let scene_cut = job.scene_cut();
                 let pictures = job
                     .depth()
-                    .map(|seen| search.picture(job.frame_id(), seen, input.halves));
-                let result = job.build(|frames, seen, anchors| {
-                    search.find(pictures.as_ref()?, &input.path, frames, seen, anchors)
+                    .map(|seen| search.picture(job.frame_id(), seen, input.halves.clone()));
+                let result = job.build(|frames, field, seen, anchors| {
+                    search.find(pictures.as_ref()?, &input, frames, field, seen, anchors)
                 });
                 let report = HandReport {
                     result: result.as_ref().map(LiveMotionField::facts).map_err(|e| *e),
@@ -158,7 +169,7 @@ impl Drop for HandWorker {
 
 #[cfg(test)]
 mod tests {
-    use snail_ssw::{DepthField, Estimate, EyeIntrinsics, FieldShape, MotionField, Quat};
+    use snail_ssw::{DepthField, Estimate, EyeIntrinsics, FieldShape, Quat};
 
     use super::*;
     use crate::ssw_send::SswChain;
@@ -194,7 +205,11 @@ mod tests {
             chain
                 .prepare(estimate, Some(seen), false, 8_000, 1)
                 .unwrap(),
-            HandInput { halves, path },
+            HandInput {
+                halves,
+                path,
+                panels: true,
+            },
         )
     }
 

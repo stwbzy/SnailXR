@@ -31,20 +31,15 @@ pub struct UnifiedLateWarpConfig {
     /// Distance (m) up to which head translation follows 1:1 before soft-clamping
     /// smoothly toward `2 * head_reach_m`.
     pub head_reach_m: f32,
-    /// Maximum hand age (ns) allowed when targeting live `ControllerPath`.
+    /// Farthest in time (ns) a hand is moved to where its controller is.
     pub max_live_hand_age_ns: i64,
-    /// Whether Reflex-2 should warp `HandField` blocks all the way to the live
-    /// `display_ns` controller pose (`[raw_age, 0]`) on real and SSW frames.
+    /// How much of the way from where the frame shows a hand to where its
+    /// controller is now it goes, `[0..1]`: 0 leaves the hands of real frames
+    /// as they are and moves the ones of synthesized frames one interval.
     ///
-    /// Disabled by default: warping a coarse block-segmented hand subset
-    /// 50–150 ms ahead of the rest of the frame tears objects larger than
-    /// `HandConfig::reach_m` (such as hand-attached UI menus or avatar
-    /// forearms) in half and amplifies any hand-segmentation spill near static
-    /// menus into severe rotational distortion. Keeping this `false` preserves
-    /// full Reflex-2 6DoF head parallax, stick-turn warp, and Phase Sync while
-    /// keeping real frames free of local hand warps and SSW frames on matched
-    /// frame-interval bridging (`[raw_age, raw_age - moved_ns]`).
-    pub live_hand_warp: bool,
+    /// The whole object moves ([`crate::HandConfig::grow_m`]), and equally in
+    /// real and synthesized frames, so nothing tears nor trembles between them.
+    pub live_hands: f32,
 }
 
 impl Default for UnifiedLateWarpConfig {
@@ -55,7 +50,7 @@ impl Default for UnifiedLateWarpConfig {
             max_eye_step_m: 0.15,
             head_reach_m: 0.12,
             max_live_hand_age_ns: 150_000_000,
-            live_hand_warp: false,
+            live_hands: 1.0,
         }
     }
 }
@@ -112,6 +107,8 @@ pub struct Reflex2Counters {
 pub struct UnifiedLateWarp {
     config: UnifiedLateWarpConfig,
     blend: f32,
+    /// Like `blend`, for the hands.
+    hand_blend: f32,
     counters: Reflex2Counters,
 }
 
@@ -127,6 +124,7 @@ impl UnifiedLateWarp {
         Self {
             config,
             blend: 0.0,
+            hand_blend: 0.0,
             counters: Reflex2Counters::default(),
         }
     }
@@ -134,6 +132,19 @@ impl UnifiedLateWarp {
     /// Resets slew state (stream / session / reference-space change).
     pub fn reset(&mut self) {
         self.blend = 0.0;
+        self.hand_blend = 0.0;
+    }
+
+    /// Sets [`UnifiedLateWarpConfig::live_hands`].
+    pub fn set_live_hands(&mut self, strength: f32) {
+        self.config.live_hands = strength.clamp(0.0, 1.0);
+    }
+
+    /// Notes whether this refresh has hands to move: they come in little by little.
+    pub fn note_hands(&mut self, any: bool) {
+        let step = self.config.slew_rate_per_refresh.clamp(0.05, 1.0);
+        let step = if any { step } else { -step };
+        self.hand_blend = (self.hand_blend + step).clamp(0.0, 1.0);
     }
 
     /// Cumulative Reflex-2 counters.
@@ -232,7 +243,7 @@ impl UnifiedLateWarp {
                     should_warp: true,
                     field_choice: Some(FieldChoice::Exact),
                     use_render_pose_origin: true,
-                    live_hand_target: self.config.live_hand_warp,
+                    live_hand_target: self.config.live_hands > 0.0,
                     blend,
                 };
             }
@@ -295,7 +306,7 @@ impl UnifiedLateWarp {
                     should_warp: ctx.field.is_some(),
                     field_choice: ctx.field.map(|_| FieldChoice::Exact),
                     use_render_pose_origin: exact_depth,
-                    live_hand_target: exact_depth && self.config.live_hand_warp,
+                    live_hand_target: exact_depth && self.config.live_hands > 0.0,
                     blend: if exact_depth { blend } else { 1.0 },
                 }
             }
@@ -309,7 +320,7 @@ impl UnifiedLateWarp {
                     should_warp: ctx.field.is_some(),
                     field_choice: ctx.field.map(|_| FieldChoice::Exact),
                     use_render_pose_origin: exact_depth,
-                    live_hand_target: exact_depth && self.config.live_hand_warp,
+                    live_hand_target: exact_depth && self.config.live_hands > 0.0,
                     blend,
                 }
             }
@@ -356,8 +367,9 @@ impl UnifiedLateWarp {
 
     /// Computes `[from_ago_ns, to_ago_ns]` for `WarpHands` (subtracted from `display_ns`).
     ///
-    /// In Reflex-2 live-hand mode (`live_hand_target == true`), `to_ago_ns = 0` so
-    /// hands steer straight to the already-measured controller pose at `display_ns`.
+    /// The frame shows the hands `raw_age` ago. Without live hands they go on for
+    /// `moved_ns`; with them, on towards where the controllers are now, as far as
+    /// [`UnifiedLateWarpConfig::live_hands`] and how long there have been hands say.
     pub fn hand_grips_ago(
         &self,
         render_pose_ns: u64,
@@ -369,8 +381,10 @@ impl UnifiedLateWarp {
         let lag = (f64::from(lag_ms) * 1e6) as i64;
         let raw_age = display_ns.wrapping_sub(render_pose_ns) as i64 + lag;
         if live_hand_target {
-            let clamped_age = raw_age.clamp(0, self.config.max_live_hand_age_ns);
-            [clamped_age, 0]
+            let strength = f64::from(self.config.live_hands * self.hand_blend);
+            let rest = raw_age - moved_ns;
+            let to = rest - (rest as f64 * strength) as i64;
+            [raw_age, to.max(raw_age - self.config.max_live_hand_age_ns)]
         } else {
             [raw_age, raw_age - moved_ns]
         }
@@ -523,8 +537,8 @@ mod tests {
             assert!(decision.should_warp, "step {step} must warp");
             assert!(decision.use_render_pose_origin);
             assert!(
-                !decision.live_hand_target,
-                "default Reflex-2 disables aggressive live-hand extrapolation to protect UI menus"
+                decision.live_hand_target,
+                "the hands go alike in real and synthesized frames"
             );
             if is_real {
                 assert_eq!(decision.ratio, 0.0);
@@ -632,7 +646,7 @@ mod tests {
     #[test]
     fn live_hand_grips_target_zero_age_on_reflex2() {
         let mut planner = UnifiedLateWarp::new(UnifiedLateWarpConfig {
-            live_hand_warp: true,
+            live_hands: 1.0,
             ..UnifiedLateWarpConfig::default()
         });
         let dec = planner.decide_refresh(
@@ -649,9 +663,43 @@ mod tests {
             None,
         );
         assert!(dec.live_hand_target);
-        let ago = planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, true);
-        assert_eq!(ago, [59_000_000, 0]);
-        let legacy = planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, false);
-        assert_eq!(legacy, [59_000_000, 45_000_000]);
+        let mut ago = |any: bool, target: bool| {
+            planner.note_hands(any);
+            planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, target)
+        };
+        // Little by little, never backwards, and to the controller itself.
+        let steps = [(); 4].map(|()| ago(true, true));
+        assert!(steps.iter().all(|a| a[0] == 59_000_000));
+        assert!(steps[0][1] < 45_000_000 && steps[0][1] > steps[1][1]);
+        assert_eq!(steps[3][1], 0);
+        assert_eq!(ago(true, false), [59_000_000, 45_000_000]);
+        // Half way: from where one interval leaves them.
+        planner.set_live_hands(0.5);
+        let half = planner.hand_grips_ago(1_000_000_000, 1_045_000_000, 14_000_000, 14.0, true);
+        assert_eq!(half, [59_000_000, 22_500_000]);
+        // An old frame: not farther than what may be believed.
+        planner.set_live_hands(1.0);
+        let old = planner.hand_grips_ago(1_000_000_000, 1_300_000_000, 0, 0.0, true);
+        assert_eq!(old, [300_000_000, 150_000_000]);
+    }
+
+    #[test]
+    fn without_strength_the_hands_of_real_frames_stay() {
+        let mut planner = UnifiedLateWarp::default();
+        planner.set_live_hands(0.0);
+        let dec = planner.decide_refresh(
+            &RefreshContext {
+                mode: SswMode::LockedHalf,
+                new_real_frame_ready: true,
+                presented: Some(mk_frame(3, Some(2), 1_000_000_000)),
+                field: Some(mk_field(3, 2, true)),
+                current_config_revision: 1,
+                current_reference_space_generation: 1,
+                predicted_display_time_ns: 1_045_000_000,
+            },
+            true,
+            None,
+        );
+        assert!(dec.should_warp && !dec.live_hand_target);
     }
 }

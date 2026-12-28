@@ -4330,10 +4330,10 @@ impl HostSsw {
                     (Ok(job), Some(halves), Some(mailbox)) if job.depth().is_some() => {
                         match self.find_hands(job, halves, mailbox) {
                             Ok(()) => return None,
-                            Err(job) => job.build(|_, _, _| None),
+                            Err(job) => job.build(|_, _, _, _| None),
                         }
                     }
-                    (Ok(job), ..) => job.build(|_, _, _| None),
+                    (Ok(job), ..) => job.build(|_, _, _, _| None),
                 };
                 let facts = result.as_ref().map(LiveMotionField::facts);
                 self.stats.record(&facts.map_err(|skip| *skip), scene_cut);
@@ -4355,9 +4355,9 @@ impl HostSsw {
         mailbox: &LiveVideoMailbox,
     ) -> Result<(), Box<FieldJob>> {
         if self.hands.is_none() && !self.hands_failed {
-            let mailbox = mailbox.clone();
+            let publisher = mailbox.clone();
             match HandWorker::start(move |field| {
-                mailbox.try_publish_motion(field);
+                publisher.try_publish_motion(field);
             }) {
                 Ok(worker) => self.hands = Some(worker),
                 Err(error) => {
@@ -4369,8 +4369,12 @@ impl HostSsw {
         let Some(worker) = &self.hands else {
             return Err(Box::new(job));
         };
-        let path = self.path.clone();
-        let sent = worker.send(job, HandInput { halves, path });
+        let input = HandInput {
+            halves,
+            path: self.path.clone(),
+            panels: mailbox.ssw_panels_active(),
+        };
+        let sent = worker.send(job, input);
         self.stats.hands_busy += u64::from(sent.is_err());
         sent
     }
@@ -4825,35 +4829,38 @@ fn build_server_pacing(
     latency: &Arc<Mutex<E2eLatencyHooks>>,
 ) -> ServerPacingMsg {
     let refresh_millihz = controller.active_config().refresh_millihz.max(30_000);
-    // `pose_time_pc` is Quest's true `predicted_display_time` mapped onto the
-    // PC monotonic clock without PCVR_DISPLAY_HORIZON_EXTENSION_NS.
+    // The headset samples its poses and then picks a decoded frame in the same
+    // pass of its loop: that is when a frame has to be ready, well before the
+    // display time the poses are for.
     let (vsync_anchor_pc_ns, pose_uncertainty_ns) = match latest_pose {
         Some(pose) => (
-            pose.pose_time_pc.as_nanos(),
+            pose.observed_at_pc.as_nanos(),
             u32::try_from(pose.mapping_uncertainty.as_nanos()).unwrap_or(u32::MAX),
         ),
         None => (0, 0),
     };
-    let (pipeline_tail_ns, clock_unc_ns) = latency
+    let (pipeline_tail_ns, spread_ns, clock_unc_ns) = latency
         .lock()
         .ok()
         .map(|lat| {
             let snap = lat.snapshot();
             (
-                snap.pipeline_tail_ns(),
+                snap.pipeline_tail_ns().min(250_000_000),
+                snap.pipeline_spread_ns(),
                 snap.clock_uncertainty_ns
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0),
             )
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
     ServerPacingMsg {
         phase_sync_enabled: mailbox.phase_sync(),
         refresh_millihz,
         vsync_anchor_pc_ns,
         pipeline_tail_ns,
         mapping_uncertainty_ns: pose_uncertainty_ns.max(clock_unc_ns),
-        safety_margin_ns: 0,
+        safety_margin_ns: u32::try_from(snail_timing::DEFAULT_SAFETY_MARGIN_NS + spread_ns)
+            .unwrap_or(u32::MAX),
     }
 }
 

@@ -218,29 +218,29 @@ impl E2eLatencySnapshot {
         }
     }
 
-    /// Estimated post-submit pipeline tail in nanoseconds
-    /// (`ipc_queue + vk_compose + encode + one-way network + quest reassembly +
-    /// quest decode + AHB convert`) for Reflex-1 Phase Sync lead budgeting.
-    /// Returns `0` when no stage has reported yet.
+    /// Median time from the game's submit to a decoded frame on the headset, for
+    /// Phase Sync. `0` until the headset has reported its share.
+    ///
+    /// `lan_source_to_receive` runs from before the compose to the complete frame
+    /// on the headset, so it already holds compose, encode, network and reassembly.
     pub fn pipeline_tail_ns(&self) -> u64 {
-        let p50 = |s: Option<LatencySummary>| -> u64 {
-            s.map_or(0, |v| u64::try_from(v.p50_ns.max(0)).unwrap_or(0))
+        let p50 = |s: LatencySummary| u64::try_from(s.p50_ns).unwrap_or(0);
+        let or_zero = |s: Option<LatencySummary>| s.map_or(0, p50);
+        let (Some(to_headset), Some(decode)) = (self.lan_source_to_receive, self.quest_decode)
+        else {
+            return 0;
         };
-        let queue = p50(self.ipc_queue_to_encode);
-        let compose = p50(self.gpu_vk_compose);
-        let encode = p50(self.vaapi_encode.or(self.capture_encode));
-        let downlink = p50(self.lan_source_to_receive).max(self.rtt_ns.map_or(0, |rtt| rtt / 2));
-        let reassembly = p50(self.quest_reassembly);
-        let decode = p50(self.quest_decode);
-        let convert = p50(self.quest_ahb_convert);
-        queue
-            .saturating_add(compose)
-            .saturating_add(encode)
-            .saturating_add(downlink)
-            .saturating_add(reassembly)
-            .saturating_add(decode)
-            .saturating_add(convert)
-            .min(120_000_000)
+        or_zero(self.ipc_queue_to_encode)
+            + p50(to_headset)
+            + p50(decode)
+            + or_zero(self.quest_ahb_convert)
+    }
+
+    /// Half of what the way to the headset varies over its median (p95 - p50), the
+    /// room Phase Sync leaves for it.
+    pub fn pipeline_spread_ns(&self) -> u64 {
+        self.lan_source_to_receive
+            .map_or(0, |s| u64::try_from(s.p95_ns - s.p50_ns).unwrap_or(0) / 2)
     }
 
     /// Formats one concise multi-stage `ms` breakdown (`p50/p95/max`) for operator logs.
@@ -598,6 +598,32 @@ mod tests {
         assert_eq!(summary.maximum_ns, 520);
         assert!(summary.p50_ns <= summary.p95_ns);
         assert!(summary.p95_ns <= summary.maximum_ns);
+    }
+
+    #[test]
+    fn the_pipeline_tail_counts_every_stage_once() {
+        let ms = |p50: i64, p95: i64| {
+            Some(LatencySummary {
+                p50_ns: p50 * 1_000_000,
+                p95_ns: p95 * 1_000_000,
+                ..LatencySummary::default()
+            })
+        };
+        // Medians of a real session (2026-12-26).
+        let mut snap = E2eLatencySnapshot {
+            ipc_queue_to_encode: ms(2, 26),
+            gpu_vk_compose: ms(8, 9),
+            vaapi_encode: ms(20, 20),
+            capture_encode: ms(48, 50),
+            lan_source_to_receive: ms(50, 54),
+            quest_reassembly: ms(1, 3),
+            quest_decode: ms(5, 5),
+            ..E2eLatencySnapshot::default()
+        };
+        assert_eq!(snap.pipeline_tail_ns(), 57_000_000);
+        assert_eq!(snap.pipeline_spread_ns(), 2_000_000);
+        snap.lan_source_to_receive = None;
+        assert_eq!(snap.pipeline_tail_ns(), 0, "unknown, not a guess");
     }
 
     #[test]
