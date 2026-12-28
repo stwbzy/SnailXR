@@ -9,12 +9,14 @@ from other projects. This file lists that material and its licences.
 "Linux" means `snail-server`, `snail-capture`, `vrclient.so`, `snail-spout-bridge` or
 `snailxr-source.so`; "Quest" means the APK.
 Where a crate offers a choice of licences, SnailXR uses it under the MIT licence
-(see [MIT licence](#mit-licence)); `libloading` is under the [ISC licence](#isc-licence).
+(see [MIT licence](#mit-licence)); `libloading` is under the [ISC licence](#isc-licence),
+and `subtle` is under the [BSD 3-Clause licence](#bsd-3-clause-licence).
 Sources are available from <https://crates.io> under the same names and versions.
 
 | Crate | Version | Licence | Linux | Quest | Copyright |
 | --- | --- | --- | --- | --- | --- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | yes | - | Jonas Schievink |
+| aead | 0.5.2 | MIT OR Apache-2.0 | yes | yes | 2019 The RustCrypto Project Developers; 2019 MobileCoin, LLC |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | - | yes | 2015 Andrew Gallant |
 | android-activity | 0.6.2 | MIT OR Apache-2.0 | - | yes | The android-activity authors |
 | android_log-sys | 0.3.2 | MIT OR Apache-2.0 | - | yes | 2016 The android_log_sys Developers |
@@ -22,13 +24,24 @@ Sources are available from <https://crates.io> under the same names and versions
 | android_system_properties | 0.1.7 | MIT OR Apache-2.0 | - | yes | 2020 The android_system_properties Developers |
 | ash | 0.38.0 | MIT OR Apache-2.0 | yes | yes | 2016 Maik Klein; 2016 ASH |
 | bitflags | 2.13.1 | MIT OR Apache-2.0 | yes | yes | 2014 The Rust Project Developers |
+| block-buffer | 0.10.4 | MIT OR Apache-2.0 | yes | yes | 2018-2019 The RustCrypto Project Developers |
 | bytes | 1.12.1 | MIT | - | yes | 2018 Carl Lerche |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | yes | yes | 2014 Alex Crichton |
+| chacha20 | 0.9.1 | Apache-2.0 OR MIT | yes | yes | 2019-2023 The RustCrypto Project Developers |
+| chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | yes | yes | 2019 The RustCrypto Project Developers |
+| cipher | 0.4.4 | MIT OR Apache-2.0 | yes | yes | 2016-2020 RustCrypto Developers |
 | combine | 4.6.8 | MIT | - | yes | 2015 Markus Westerlind |
+| cpufeatures | 0.2.17 | MIT OR Apache-2.0 | yes | yes | 2020-2025 The RustCrypto Project Developers |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 | yes | - | 2018 Sam Rijs, Alex Crichton and contributors |
+| crypto-common | 0.1.7 | MIT OR Apache-2.0 | yes | yes | 2021 RustCrypto Developers |
+| digest | 0.10.7 | MIT OR Apache-2.0 | yes | yes | 2017 Artyom Pavlov |
 | env_filter | 0.1.4 | MIT OR Apache-2.0 | - | yes | Individual contributors |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | yes | - | The image-rs Developers |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 | yes | - | 2014-2026 Alex Crichton |
+| generic-array | 0.14.7 | MIT | yes | yes | 2015 Bartłomiej Kamiński |
+| hkdf | 0.12.4 | MIT OR Apache-2.0 | yes | yes | 2015-2018 Vlad Filippov; 2018-2021 RustCrypto Developers |
+| hmac | 0.12.1 | MIT OR Apache-2.0 | yes | yes | 2017 Artyom Pavlov |
+| inout | 0.1.4 | MIT OR Apache-2.0 | yes | yes | 2022 The RustCrypto Project Developers; 2022 Artyom Pavlov |
 | jni | 0.22.4 | MIT OR Apache-2.0 | - | yes | The jni-rs authors |
 | jni-sys | 0.3.1, 0.4.1 | MIT OR Apache-2.0 | - | yes | 2015 The rust-jni-sys Developers |
 | libc | 0.2.191 | MIT OR Apache-2.0 | yes | yes | The Rust Project Developers |
@@ -40,17 +53,25 @@ Sources are available from <https://crates.io> under the same names and versions
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | - | yes | The android-ndk-rs authors |
 | ndk-sys | 0.6.0 | MIT OR Apache-2.0 | - | yes | The rust-mobile/ndk authors |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | - | yes | 2018 Daniel Wagner-Hall |
+| opaque-debug | 0.3.1 | MIT OR Apache-2.0 | yes | yes | 2018-2024 The RustCrypto Project Developers |
 | openxr | 0.21.1 | MIT OR Apache-2.0 | - | yes | The openxrs authors |
 | openxr-sys | 0.13.1 | MIT OR Apache-2.0 | - | yes | The openxrs authors |
 | png | 0.18.1 | MIT OR Apache-2.0 | yes | - | 2015 nwin |
+| poly1305 | 0.8.0 | Apache-2.0 OR MIT | yes | yes | 2015-2019 RustCrypto Developers |
+| rand_core | 0.6.4 | MIT OR Apache-2.0 | yes | yes | 2018 Developers of the Rand project; 2014 The Rust Project Developers |
 | regex | 1.13.1 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 | - | yes | 2014 The Rust Project Developers |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 | yes | yes | 2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation; 2016 Artyom Pavlov |
 | simd-adler32 | 0.3.10 | MIT | yes | - | 2021 Marvin Countryman |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT | - | yes | The simd_cesu8 authors |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | - | yes | The simdutf8 authors |
 | socket2 | 0.5.10 | MIT OR Apache-2.0 | yes | yes | 2014 Alex Crichton |
+| subtle | 2.6.1 | BSD-3-Clause | yes | yes | 2016-2017 Isis Agora Lovecruft, Henry de Valence; 2016-2024 Isis Agora Lovecruft |
 | thiserror | 1.0.69, 2.0.20 | MIT OR Apache-2.0 | - | yes | The thiserror authors |
+| typenum | 1.20.1 | MIT OR Apache-2.0 | yes | yes | 2014 Paho Lurie-Gregg |
+| universal-hash | 0.5.1 | MIT OR Apache-2.0 | yes | yes | 2019-2020 RustCrypto Developers |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT | yes | yes | 2018-2026 The RustCrypto Project Developers |
 
 ## Rust crates in SnailXR Server (Linux host)
 
@@ -139,8 +160,8 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | rustix | 0.38.44, 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Dan Gohman, Jakub Konka |
 | scoped-tls | 1.0.1 | MIT OR Apache-2.0 | 2014 Alex Crichton |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
-| serde | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde | 1.0.230 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 | 2017 tokio-jsonrpc developers |
 | slab | 0.4.12 | MIT | 2019 Carl Lerche |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | 2018 The Servo Project Developers |
@@ -173,7 +194,7 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | xcursor | 0.3.11 | MIT | 2020 Samuele Esposito |
 | xkbcommon-dl | 0.4.2 | MIT | 2023 Kirill Chibisov |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | 2022-2023 John Nunley |
-| zbus | 5.19.0 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zbus | 5.19.1 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
 | zbus_names | 4.3.5 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
 | zcheapstr | 1.4.0 | MIT | 2026 Zeeshan Ali Khan & zcheapstr contributors |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2019-2023 The Fuchsia Authors |
