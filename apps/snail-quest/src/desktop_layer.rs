@@ -70,6 +70,26 @@ pub(crate) struct DecoderTarget {
     pub window_generation: u64,
 }
 
+/// Consecutive openings that time out waiting for the first native desktop
+/// layer frame before assuming the runtime/decoder cannot present it at all.
+/// Once at least one frame has rendered in the current session, a first-frame
+/// timeout is always treated as a transient PC stall (e.g. GPU/VRAM hitch) and
+/// recovers automatically on the next opening.
+const MAX_INITIAL_WATCHDOG_FALLBACKS: u32 = 3;
+
+/// Why the native desktop layer is currently disabled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum LayerFallback {
+    #[default]
+    None,
+    /// Transient stall during the current opening; falls back to PC
+    /// compositing until the desktop closes, then asks the PC to restore the
+    /// native layer stream (`DesktopLayerState::Ready`).
+    Temporary,
+    /// Hard runtime or codec failure for the remainder of the session.
+    Permanent,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// The session negotiated `DESKTOP_LAYER_V1`.
@@ -91,10 +111,16 @@ struct State {
     keyframe_wanted: bool,
     /// Revision whose frames reached the surface, if any.
     rendered_revision: Option<u32>,
-    /// Native layer failed to initialize or decode; fall back to PC compositing.
-    unavailable: bool,
-    /// Pending fallback notification (`Some(stream_id)`) to send to the PC.
-    fallback_report_pending: Option<u32>,
+    /// True once at least one native layer frame rendered in this session.
+    rendered_in_session: bool,
+    /// Native layer fallback state (none, transient for this opening, or
+    /// permanent for the remainder of the session).
+    fallback: LayerFallback,
+    /// Consecutive first-frame watchdog timeouts before any frame rendered in
+    /// this session.
+    watchdog_fallbacks_without_frame: u32,
+    /// Pending status notification `(stream_id, state)` to send to the PC.
+    status_report_pending: Option<(u32, snail_protocol::DesktopLayerState)>,
     stopping: bool,
     report: LayerReport,
 }
@@ -132,32 +158,78 @@ impl DesktopLayerLink {
         state.frames.clear();
         state.keyframe_wanted = false;
         state.rendered_revision = None;
-        state.unavailable = false;
-        state.fallback_report_pending = None;
+        state.rendered_in_session = false;
+        state.fallback = LayerFallback::None;
+        state.watchdog_fallbacks_without_frame = 0;
+        state.status_report_pending = None;
         self.changed(state);
     }
 
     /// Marks the native layer as unusable for the remainder of the session and
-    /// schedules a `UnavailableFallback` status report to the PC.
+    /// schedules an `UnavailableFallback` status report to the PC.
     pub(crate) fn mark_unavailable(&self) {
         let mut state = self.lock();
-        if state.unavailable {
+        if state.fallback == LayerFallback::Permanent {
             return;
         }
-        state.unavailable = true;
+        let was_active = state.fallback == LayerFallback::None;
+        state.fallback = LayerFallback::Permanent;
         state.frames.clear();
         state.keyframe_wanted = false;
         state.rendered_revision = None;
-        state.fallback_report_pending = Some(state.stream.map_or(0, |stream| stream.stream_id));
+        if was_active
+            || matches!(
+                state.status_report_pending,
+                Some((_, snail_protocol::DesktopLayerState::Ready))
+            )
+        {
+            state.status_report_pending = Some((
+                state.stream.map_or(0, |stream| stream.stream_id),
+                snail_protocol::DesktopLayerState::UnavailableFallback,
+            ));
+        }
         self.changed(state);
     }
 
-    pub(crate) fn is_unavailable(&self) -> bool {
-        self.lock().unavailable
+    /// Handles a first-frame watchdog timeout (no frame rendered after opening
+    /// the desktop). Falls back to PC compositing for this opening and recovers
+    /// once the desktop closes unless repeated openings never rendered a single
+    /// frame in this session. Returns `true` when escalated to permanent
+    /// session fallback.
+    pub(crate) fn mark_watchdog_timeout(&self) -> bool {
+        let mut state = self.lock();
+        if state.fallback != LayerFallback::None {
+            return state.fallback == LayerFallback::Permanent;
+        }
+        let permanent = if state.rendered_in_session {
+            false
+        } else {
+            state.watchdog_fallbacks_without_frame =
+                state.watchdog_fallbacks_without_frame.saturating_add(1);
+            state.watchdog_fallbacks_without_frame >= MAX_INITIAL_WATCHDOG_FALLBACKS
+        };
+        state.fallback = if permanent {
+            LayerFallback::Permanent
+        } else {
+            LayerFallback::Temporary
+        };
+        state.frames.clear();
+        state.keyframe_wanted = false;
+        state.rendered_revision = None;
+        state.status_report_pending = Some((
+            state.stream.map_or(0, |stream| stream.stream_id),
+            snail_protocol::DesktopLayerState::UnavailableFallback,
+        ));
+        self.changed(state);
+        permanent
     }
 
-    pub(crate) fn take_fallback_report(&self) -> Option<u32> {
-        self.lock().fallback_report_pending.take()
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.lock().fallback != LayerFallback::None
+    }
+
+    pub(crate) fn take_status_report(&self) -> Option<(u32, snail_protocol::DesktopLayerState)> {
+        self.lock().status_report_pending.take()
     }
 
     pub(crate) fn available(&self) -> bool {
@@ -223,7 +295,9 @@ impl DesktopLayerLink {
     // XR thread (menu) ----------------------------------------------------
 
     /// The in-VR desktop opened or closed. Closing hides the layer at once and
-    /// forgets every frame; the stream, surface and decoder stay ready.
+    /// forgets every frame; the stream, surface and decoder stay ready. A
+    /// transient watchdog fallback clears on close so the next opening can use
+    /// the native layer again.
     pub(crate) fn set_open(&self, open: bool) {
         let mut state = self.lock();
         if state.open_since.is_some() == open {
@@ -235,6 +309,23 @@ impl DesktopLayerLink {
         state.rendered_revision = None;
         if !open {
             state.epoch = state.epoch.wrapping_add(1);
+            if state.fallback == LayerFallback::Temporary {
+                state.fallback = LayerFallback::None;
+                if matches!(
+                    state.status_report_pending,
+                    Some((_, snail_protocol::DesktopLayerState::UnavailableFallback))
+                ) {
+                    // Fallback notice never left for the PC: keep the current
+                    // layer stream and let the decoder resume on it.
+                    state.status_report_pending = None;
+                } else {
+                    // The PC already received UnavailableFallback and tore down
+                    // the old stream; ask it to open a fresh native layer.
+                    state.stream = None;
+                    state.status_report_pending =
+                        Some((0, snail_protocol::DesktopLayerState::Ready));
+                }
+            }
         }
         self.changed(state);
     }
@@ -242,7 +333,7 @@ impl DesktopLayerLink {
     /// Size of the surface the layer stream needs, while one runs.
     pub(crate) fn wanted_surface(&self) -> Option<(u32, u32)> {
         let state = self.lock();
-        if state.unavailable {
+        if state.fallback != LayerFallback::None {
             return None;
         }
         state.stream.map(|stream| (stream.width, stream.height))
@@ -296,7 +387,7 @@ impl DesktopLayerLink {
     /// shown.
     pub(crate) fn showing(&self) -> bool {
         let state = self.lock();
-        if state.unavailable {
+        if state.fallback != LayerFallback::None {
             return false;
         }
         match (state.stream, state.rendered_revision) {
@@ -451,6 +542,8 @@ impl DesktopLayerLink {
                 .is_some_and(|stream| stream.config_revision == revision)
         {
             state.rendered_revision = Some(revision);
+            state.rendered_in_session = true;
+            state.watchdog_fallbacks_without_frame = 0;
         }
     }
 
@@ -477,7 +570,7 @@ impl DesktopLayerLink {
 }
 
 fn target_of(state: &State) -> Option<DecoderTarget> {
-    if state.unavailable {
+    if state.fallback != LayerFallback::None {
         return None;
     }
     let stream = state.stream?;
@@ -653,10 +746,114 @@ mod tests {
         assert!(link.is_unavailable());
         assert!(!link.showing());
         assert_eq!(link.wanted_surface(), None);
-        assert_eq!(link.take_fallback_report(), Some(7));
-        assert_eq!(link.take_fallback_report(), None);
+        assert_eq!(
+            link.take_status_report(),
+            Some((7, snail_protocol::DesktopLayerState::UnavailableFallback))
+        );
+        assert_eq!(link.take_status_report(), None);
+        // Permanent failures do not clear when closing the desktop.
+        link.set_open(false);
+        assert!(link.is_unavailable());
+        assert_eq!(link.take_status_report(), None);
         link.begin_session(true);
         assert!(!link.is_unavailable());
+    }
+
+    #[test]
+    fn watchdog_timeout_recovers_on_close_and_requests_ready() {
+        let link = opened_link();
+        link.begin_session(true);
+        link.set_stream(Some(stream(1)));
+        link.rendered(1);
+        assert!(link.showing());
+
+        // Simulate a transient PC GPU/VRAM stall while the desktop is open.
+        assert!(!link.mark_watchdog_timeout());
+        assert!(link.is_unavailable());
+        assert!(!link.showing());
+        assert_eq!(link.wanted_surface(), None);
+        assert_eq!(
+            link.take_status_report(),
+            Some((7, snail_protocol::DesktopLayerState::UnavailableFallback))
+        );
+
+        // Closing the desktop clears the transient fallback and asks the PC to
+        // restore the native layer stream.
+        link.set_open(false);
+        assert!(!link.is_unavailable());
+        assert_eq!(link.wanted_surface(), None, "waits for fresh PC stream");
+        assert_eq!(
+            link.take_status_report(),
+            Some((0, snail_protocol::DesktopLayerState::Ready))
+        );
+        link.set_stream(Some(stream(2)));
+        assert_eq!(link.wanted_surface(), Some((1920, 1080)));
+
+        // Because the layer already rendered earlier in this session, repeated
+        // transient PC stalls never permanently disable it.
+        for rev in 3..=6 {
+            link.set_open(true);
+            assert!(!link.mark_watchdog_timeout());
+            assert_eq!(
+                link.take_status_report(),
+                Some((7, snail_protocol::DesktopLayerState::UnavailableFallback))
+            );
+            link.set_open(false);
+            assert!(!link.is_unavailable());
+            assert_eq!(
+                link.take_status_report(),
+                Some((0, snail_protocol::DesktopLayerState::Ready))
+            );
+            link.set_stream(Some(stream(rev)));
+        }
+    }
+
+    #[test]
+    fn watchdog_timeout_cancels_unsent_fallback_if_closed_immediately() {
+        let link = opened_link();
+        link.begin_session(true);
+        link.set_stream(Some(stream(1)));
+        assert!(!link.mark_watchdog_timeout());
+        // Desktop closes before the network thread drained UnavailableFallback.
+        link.set_open(false);
+        assert!(!link.is_unavailable());
+        assert_eq!(link.take_status_report(), None);
+        assert_eq!(
+            link.wanted_surface(),
+            Some((1920, 1080)),
+            "existing stream stays intact when PC was never told to stop it"
+        );
+    }
+
+    #[test]
+    fn repeated_initial_watchdog_timeouts_without_any_frame_escalate_to_permanent() {
+        let link = opened_link();
+        link.begin_session(true);
+        for attempt in 1..MAX_INITIAL_WATCHDOG_FALLBACKS {
+            link.set_stream(Some(stream(attempt)));
+            link.set_open(true);
+            assert!(!link.mark_watchdog_timeout());
+            assert_eq!(
+                link.take_status_report(),
+                Some((7, snail_protocol::DesktopLayerState::UnavailableFallback))
+            );
+            link.set_open(false);
+            assert!(!link.is_unavailable());
+            assert_eq!(
+                link.take_status_report(),
+                Some((0, snail_protocol::DesktopLayerState::Ready))
+            );
+        }
+        link.set_stream(Some(stream(MAX_INITIAL_WATCHDOG_FALLBACKS)));
+        link.set_open(true);
+        assert!(link.mark_watchdog_timeout());
+        assert_eq!(
+            link.take_status_report(),
+            Some((7, snail_protocol::DesktopLayerState::UnavailableFallback))
+        );
+        link.set_open(false);
+        assert!(link.is_unavailable(), "stays permanent until next session");
+        assert_eq!(link.take_status_report(), None);
     }
 
     #[test]

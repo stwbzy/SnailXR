@@ -175,11 +175,17 @@ fn decode(link: &DesktopLayerLink, target: &DecoderTarget, mut codec: Codec) -> 
         let open_for = link.open_for();
         let waited = open_for.map(|open_for| open_for.min(opened_at.elapsed()));
         if !rendered_any && waited.is_some_and(|waited| waited >= FIRST_FRAME_WATCHDOG) {
-            log::warn!(
-                "SnailXR desktop layer rendered no frame within {} ms; falling back to PC compositing",
-                FIRST_FRAME_WATCHDOG.as_millis()
-            );
-            link.mark_unavailable();
+            if link.mark_watchdog_timeout() {
+                log::warn!(
+                    "SnailXR desktop layer rendered no frame within {} ms across repeated openings; disabling native layer for this session",
+                    FIRST_FRAME_WATCHDOG.as_millis()
+                );
+            } else {
+                log::warn!(
+                    "SnailXR desktop layer rendered no frame within {} ms; falling back to PC compositing for this opening (will retry on next open)",
+                    FIRST_FRAME_WATCHDOG.as_millis()
+                );
+            }
             return false;
         }
         let wait = if in_flight > 0 || last_input_at.elapsed() < ACTIVE_TAIL {

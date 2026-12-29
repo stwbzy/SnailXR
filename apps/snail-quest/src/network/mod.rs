@@ -2962,12 +2962,12 @@ where
             }
             request_layer_keyframe(layer, config, handoff, session)?;
         }
-        if let Some(stream_id) = desktop.layer().take_fallback_report() {
+        if let Some((stream_id, state)) = desktop.layer().take_status_report() {
             let next = Sequence::new(settings_sequence.get().wrapping_add(1));
             let message = Message::DesktopLayerStatus(snail_protocol::DesktopLayerStatus {
                 sequence: next,
                 stream_id,
-                state: snail_protocol::DesktopLayerState::UnavailableFallback,
+                state,
             });
             if message_permitted(session.version, session.negotiated_features, &message) {
                 settings_sequence = next;

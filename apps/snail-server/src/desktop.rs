@@ -344,8 +344,9 @@ impl DesktopLink {
         state.session_layer && state.session_layer_av1
     }
 
-    /// Marks the native desktop layer unavailable for the remainder of the
-    /// session so the server composites the desktop quad into the eyes.
+    /// Marks the native desktop layer unavailable until the session ends or
+    /// the headset reports `DesktopLayerState::Ready`, so the server composites
+    /// the desktop quad into the eyes.
     pub fn disable_layer_for_session(&self) {
         let mut state = self.lock();
         if state.layer_disabled_by_client {
@@ -357,6 +358,22 @@ impl DesktopLink {
         }
         drop(state);
         self.layer_frames.clear();
+    }
+
+    /// Re-enables the native desktop layer after a transient client fallback
+    /// once the headset reports `DesktopLayerState::Ready`. Returns `true`
+    /// when the layer transitioned from disabled back to usable.
+    pub fn restore_layer_for_session(&self) -> bool {
+        let mut state = self.lock();
+        if !state.session_layer || !state.layer_disabled_by_client {
+            return false;
+        }
+        state.layer_disabled_by_client = false;
+        state.layer_session_generation = state.layer_session_generation.wrapping_add(1);
+        state.layer = None;
+        drop(state);
+        self.layer_frames.clear();
+        true
     }
 
     /// Generation incremented whenever the layer-capable session changes.
@@ -1731,6 +1748,14 @@ mod tests {
         assert_eq!(link.overlay_openings(), before + 2);
         link.disable_layer_for_session();
         assert!(!link.layer_usable());
+        let gen_before = link.layer_session_generation();
+        assert!(link.restore_layer_for_session());
+        assert!(link.layer_usable());
+        assert_ne!(link.layer_session_generation(), gen_before);
+        assert!(
+            !link.restore_layer_for_session(),
+            "restoring an already-usable layer is a no-op"
+        );
     }
 
     #[test]

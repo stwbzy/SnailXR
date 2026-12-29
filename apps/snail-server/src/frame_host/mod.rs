@@ -3096,6 +3096,7 @@ fn run_frame_host_worker(
             if layer_seen_gen != current_layer_gen {
                 layer_seen_gen = current_layer_gen;
                 layer_failed = false;
+                layer_retry_after = None;
             }
             let keep_layer = layer_usable && (want_vr_overlay || !layer_failed);
             let layer_target = keep_layer

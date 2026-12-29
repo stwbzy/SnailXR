@@ -1957,15 +1957,25 @@ impl M7SyntheticServer {
                                 },
                                 Message::DesktopLayerStatus(status) => {
                                     if overlay_ex_session {
-                                        if status.state
-                                            == snail_protocol::DesktopLayerState::UnavailableFallback
-                                        {
-                                            if let Some(desktop) = &self.desktop {
-                                                eprintln!(
-                                                    "snail-server: desktop layer fallback to PC compositing (stream_id={})",
-                                                    status.stream_id
-                                                );
-                                                desktop.disable_layer_for_session();
+                                        match status.state {
+                                            snail_protocol::DesktopLayerState::UnavailableFallback => {
+                                                if let Some(desktop) = &self.desktop {
+                                                    eprintln!(
+                                                        "snail-server: desktop layer fallback to PC compositing (stream_id={})",
+                                                        status.stream_id
+                                                    );
+                                                    desktop.disable_layer_for_session();
+                                                }
+                                            }
+                                            snail_protocol::DesktopLayerState::Ready => {
+                                                if let Some(desktop) = &self.desktop {
+                                                    if desktop.restore_layer_for_session() {
+                                                        eprintln!(
+                                                            "snail-server: desktop layer restored to native stream (stream_id={})",
+                                                            status.stream_id
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     } else {
