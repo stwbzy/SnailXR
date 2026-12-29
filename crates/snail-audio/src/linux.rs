@@ -1,6 +1,7 @@
 //! Linux PipeWire / PulseAudio virtual audio drivers (`snailXR (Audio)` and
 //! `snailXR (Microphone)`), automatic default sink/source switching, and
-//! runtime `libpulse-simple.so.0` 5 ms PCM streaming (ADR-0012, RFC-0008 §5).
+//! runtime `libpulse.so.0` 5 ms PCM streaming pinned with `PA_STREAM_DONT_MOVE`
+//! (ADR-0012, RFC-0008 §5).
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -66,6 +67,10 @@ pub const SNAILXR_MIC_SOURCE_NAME: &str = "snailxr_microphone";
 
 /// User-facing description shown in desktop sound settings, Proton/Wine, and VRChat.
 pub const SNAILXR_MIC_DESCRIPTION: &str = "snailXR (Microphone)";
+
+const SNAILXR_DOWNLINK_STREAM_NAME: &str = "snailXR Downlink Capture";
+const SNAILXR_MIC_UPLINK_STREAM_NAME: &str = "snailXR Microphone Uplink";
+const SNAILXR_SHUTDOWN_WAKE_STREAM_NAME: &str = "snailXR Shutdown Wake";
 
 const MAX_DOWNLINK_QUEUE_FRAMES: usize = 16;
 
@@ -144,6 +149,78 @@ fn parse_device_has_streams(output: &str, device_index: &str) -> bool {
     })
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SinkInputInfo {
+    id: String,
+    sink_idx: Option<String>,
+    media_name: Option<String>,
+    target_object: Option<String>,
+}
+
+impl SinkInputInfo {
+    fn is_mic_uplink(&self, mic_bridge_idx: Option<&str>) -> bool {
+        self.media_name.as_deref() == Some(SNAILXR_MIC_UPLINK_STREAM_NAME)
+            || self.target_object.as_deref() == Some(SNAILXR_MIC_BRIDGE_SINK_NAME)
+            || matches!(
+                (self.sink_idx.as_deref(), mic_bridge_idx),
+                (Some(cur), Some(bridge)) if cur == bridge
+            )
+    }
+
+    fn is_internal_snail_stream(&self, mic_bridge_idx: Option<&str>) -> bool {
+        self.is_mic_uplink(mic_bridge_idx)
+            || self.media_name.as_deref() == Some(SNAILXR_SHUTDOWN_WAKE_STREAM_NAME)
+    }
+}
+
+fn parse_quoted_prop_value(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(key)?;
+    let rest = rest.trim_start().strip_prefix('=')?;
+    let rest = rest.trim();
+    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+fn parse_sink_inputs_info(output: &str) -> Vec<SinkInputInfo> {
+    let mut entries = Vec::new();
+    let mut current: Option<SinkInputInfo> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(id_raw) = trimmed.strip_prefix("Sink Input #") {
+            if let Some(prev) = current.take() {
+                entries.push(prev);
+            }
+            let id = id_raw.trim();
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                current = Some(SinkInputInfo {
+                    id: id.to_string(),
+                    ..SinkInputInfo::default()
+                });
+            }
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if let Some(sink_raw) = trimmed.strip_prefix("Sink:") {
+            let sink = sink_raw.trim();
+            if !sink.is_empty() {
+                entry.sink_idx = Some(sink.to_string());
+            }
+        } else if let Some(val) = parse_quoted_prop_value(trimmed, "media.name") {
+            entry.media_name = Some(val);
+        } else if let Some(val) = parse_quoted_prop_value(trimmed, "target.object") {
+            entry.target_object = Some(val);
+        }
+    }
+    if let Some(prev) = current {
+        entries.push(prev);
+    }
+    entries
+}
+
 /// Owns the PipeWire / PulseAudio virtual modules for `snailXR (Audio)` and
 /// `snailXR (Microphone)` and restores the user's previous default sink/source
 /// on disconnect or [`Drop`].
@@ -200,7 +277,7 @@ impl LinuxVirtualAudioDevices {
                 "format=s16le",
                 "channel_map=front-left,front-right",
                 &format!(
-                    "sink_properties=\"device.description='{SNAILXR_AUDIO_DESCRIPTION}' node.description='{SNAILXR_AUDIO_DESCRIPTION}' media.class='Audio/Sink' device.icon_name='audio-headset'\""
+                    "sink_properties=\"device.description='{SNAILXR_AUDIO_DESCRIPTION}' node.description='{SNAILXR_AUDIO_DESCRIPTION}' media.class='Audio/Sink' device.icon_name='audio-headset' priority.session='100'\""
                 ),
             ])?;
             (id, true)
@@ -264,7 +341,7 @@ impl LinuxVirtualAudioDevices {
                 "channels=1",
                 "format=s16le",
                 "channel_map=mono",
-                "sink_properties=\"device.description='snailXR Mic Bridge (Internal)' node.description='snailXR Mic Bridge (Internal)'\"",
+                "sink_properties=\"device.description='snailXR Mic Bridge (Internal)' node.description='snailXR Mic Bridge (Internal)' priority.session='0'\"",
             ]) {
                 Ok(id) => id,
                 Err(err) => {
@@ -351,6 +428,8 @@ impl LinuxVirtualAudioDevices {
             self.sink_switched = true;
             if move_existing_streams {
                 Self::move_active_sink_inputs_to(SNAILXR_AUDIO_SINK_NAME);
+            } else {
+                Self::ensure_mic_bridge_streams_pinned();
             }
         }
         if switch_source {
@@ -363,6 +442,9 @@ impl LinuxVirtualAudioDevices {
             }
             Self::run_pactl(&["set-default-source", SNAILXR_MIC_SOURCE_NAME])?;
             self.source_switched = true;
+            if !switch_sink {
+                Self::ensure_mic_bridge_streams_pinned();
+            }
         }
         Ok(())
     }
@@ -476,9 +558,54 @@ impl LinuxVirtualAudioDevices {
         parse_device_index(&sources, source_name).map(str::to_string)
     }
 
+    fn ensure_mic_bridge_streams_pinned() {
+        let Some(mic_bridge_idx) = Self::find_sink_index(SNAILXR_MIC_BRIDGE_SINK_NAME) else {
+            return;
+        };
+        let Ok(verbose) = Self::run_pactl(&["list", "sink-inputs"]) else {
+            return;
+        };
+        for input in parse_sink_inputs_info(&verbose) {
+            if input.is_mic_uplink(Some(&mic_bridge_idx))
+                && input.sink_idx.as_deref() != Some(mic_bridge_idx.as_str())
+            {
+                let _ =
+                    Self::run_pactl(&["move-sink-input", &input.id, SNAILXR_MIC_BRIDGE_SINK_NAME]);
+            }
+        }
+    }
+
     fn move_active_sink_inputs_to(target_sink: &str) {
         let mic_bridge_idx = Self::find_sink_index(SNAILXR_MIC_BRIDGE_SINK_NAME);
         let target_idx = Self::find_sink_index(target_sink);
+        if let Ok(verbose) = Self::run_pactl(&["list", "sink-inputs"]) {
+            for input in parse_sink_inputs_info(&verbose) {
+                // Never relocate internal SnailXR microphone bridge or shutdown-wake streams
+                // onto `snailxr_audio` or the user's speakers (prevents mic silence & feedback loop).
+                if input.is_mic_uplink(mic_bridge_idx.as_deref()) {
+                    if let Some(ref bridge) = mic_bridge_idx {
+                        if input.sink_idx.as_deref() != Some(bridge.as_str()) {
+                            let _ = Self::run_pactl(&[
+                                "move-sink-input",
+                                &input.id,
+                                SNAILXR_MIC_BRIDGE_SINK_NAME,
+                            ]);
+                        }
+                    }
+                    continue;
+                }
+                if input.is_internal_snail_stream(mic_bridge_idx.as_deref()) {
+                    continue;
+                }
+                if let (Some(cur), Some(dst)) = (input.sink_idx.as_deref(), target_idx.as_deref()) {
+                    if cur == dst {
+                        continue;
+                    }
+                }
+                let _ = Self::run_pactl(&["move-sink-input", &input.id, target_sink]);
+            }
+            return;
+        }
         let Ok(list) = Self::run_pactl(&["list", "short", "sink-inputs"]) else {
             return;
         };
@@ -491,8 +618,6 @@ impl LinuxVirtualAudioDevices {
             if !id_str.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            // Never relocate internal SnailXR microphone bridge streams onto
-            // `snailxr_audio` or the user's speakers (prevents mic silence & feedback loop).
             if let (Some(cur), Some(bridge)) = (sink_idx, mic_bridge_idx.as_deref()) {
                 if cur == bridge {
                     continue;
@@ -556,11 +681,29 @@ impl Drop for LinuxVirtualAudioDevices {
     }
 }
 
-// --- Runtime dynamic FFI for libpulse-simple.so.0 ---
+// --- Runtime dynamic FFI for libpulse.so.0 (async API wrapped synchronously) ---
+//
+// Using `libpulse.so.0` directly (rather than `libpulse-simple.so.0`) lets us pass
+// `PA_STREAM_DONT_MOVE`, PipeWire `node.dont-move` / `node.dont-reconnect` /
+// `node.dont-fallback` / `state.restore-target=false` properties, and a moved-device
+// watchdog so WirePlumber / PulseAudio can never silently reroute `snailXR Microphone
+// Uplink` onto `snailxr_audio` (which causes mic silence + self-echo in the headset).
 
 const PA_SAMPLE_S16LE: c_int = 3;
-const PA_STREAM_PLAYBACK: c_int = 1;
-const PA_STREAM_RECORD: c_int = 2;
+const PA_CONTEXT_READY: c_int = 4;
+const PA_CONTEXT_FAILED: c_int = 5;
+const PA_CONTEXT_TERMINATED: c_int = 6;
+const PA_STREAM_READY: c_int = 2;
+const PA_STREAM_FAILED: c_int = 3;
+const PA_STREAM_TERMINATED: c_int = 4;
+const PA_OPERATION_RUNNING: c_int = 0;
+const PA_SEEK_RELATIVE: c_int = 0;
+
+const PA_STREAM_INTERPOLATE_TIMING: u32 = 0x0002;
+const PA_STREAM_AUTO_TIMING_UPDATE: u32 = 0x0008;
+const PA_STREAM_DONT_MOVE: u32 = 0x0200;
+const PA_STREAM_ADJUST_LATENCY: u32 = 0x2000;
+const PA_STREAM_START_UNMUTED: u32 = 0x1_0000;
 
 #[repr(C)]
 struct PaSampleSpec {
@@ -578,60 +721,156 @@ struct PaBufferAttr {
     fragsize: u32,
 }
 
-type PaSimpleNewFn = unsafe extern "C" fn(
-    server: *const c_char,
+type PaContextNotifyCb = unsafe extern "C" fn(c: *mut c_void, userdata: *mut c_void);
+type PaStreamNotifyCb = unsafe extern "C" fn(s: *mut c_void, userdata: *mut c_void);
+type PaStreamRequestCb = unsafe extern "C" fn(s: *mut c_void, nbytes: usize, userdata: *mut c_void);
+type PaStreamSuccessCb =
+    unsafe extern "C" fn(s: *mut c_void, success: c_int, userdata: *mut c_void);
+
+type PaThreadedMainloopNewFn = unsafe extern "C" fn() -> *mut c_void;
+type PaThreadedMainloopFreeFn = unsafe extern "C" fn(m: *mut c_void);
+type PaThreadedMainloopStartFn = unsafe extern "C" fn(m: *mut c_void) -> c_int;
+type PaThreadedMainloopStopFn = unsafe extern "C" fn(m: *mut c_void);
+type PaThreadedMainloopLockFn = unsafe extern "C" fn(m: *mut c_void);
+type PaThreadedMainloopUnlockFn = unsafe extern "C" fn(m: *mut c_void);
+type PaThreadedMainloopWaitFn = unsafe extern "C" fn(m: *mut c_void);
+type PaThreadedMainloopSignalFn = unsafe extern "C" fn(m: *mut c_void, wait_for_accept: c_int);
+type PaThreadedMainloopGetApiFn = unsafe extern "C" fn(m: *mut c_void) -> *mut c_void;
+
+type PaProplistNewFn = unsafe extern "C" fn() -> *mut c_void;
+type PaProplistFreeFn = unsafe extern "C" fn(p: *mut c_void);
+type PaProplistSetsFn =
+    unsafe extern "C" fn(p: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
+
+type PaContextNewWithProplistFn = unsafe extern "C" fn(
+    mainloop: *mut c_void,
     name: *const c_char,
-    dir: c_int,
-    dev: *const c_char,
-    stream_name: *const c_char,
+    proplist: *const c_void,
+) -> *mut c_void;
+type PaContextUnrefFn = unsafe extern "C" fn(c: *mut c_void);
+type PaContextConnectFn = unsafe extern "C" fn(
+    c: *mut c_void,
+    server: *const c_char,
+    flags: u32,
+    api: *const c_void,
+) -> c_int;
+type PaContextDisconnectFn = unsafe extern "C" fn(c: *mut c_void);
+type PaContextGetStateFn = unsafe extern "C" fn(c: *const c_void) -> c_int;
+type PaContextSetStateCallbackFn =
+    unsafe extern "C" fn(c: *mut c_void, cb: Option<PaContextNotifyCb>, userdata: *mut c_void);
+type PaContextErrnoFn = unsafe extern "C" fn(c: *const c_void) -> c_int;
+
+type PaStreamNewWithProplistFn = unsafe extern "C" fn(
+    c: *mut c_void,
+    name: *const c_char,
     ss: *const PaSampleSpec,
     map: *const c_void,
-    attr: *const PaBufferAttr,
-    error: *mut c_int,
+    proplist: *mut c_void,
 ) -> *mut c_void;
-
-type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
-type PaSimpleReadFn = unsafe extern "C" fn(
+type PaStreamUnrefFn = unsafe extern "C" fn(s: *mut c_void);
+type PaStreamGetStateFn = unsafe extern "C" fn(s: *const c_void) -> c_int;
+type PaStreamGetDeviceNameFn = unsafe extern "C" fn(s: *const c_void) -> *const c_char;
+type PaStreamConnectPlaybackFn = unsafe extern "C" fn(
     s: *mut c_void,
-    data: *mut c_void,
-    bytes: usize,
-    error: *mut c_int,
+    dev: *const c_char,
+    attr: *const PaBufferAttr,
+    flags: u32,
+    volume: *const c_void,
+    sync_stream: *mut c_void,
 ) -> c_int;
-type PaSimpleWriteFn = unsafe extern "C" fn(
+type PaStreamConnectRecordFn = unsafe extern "C" fn(
+    s: *mut c_void,
+    dev: *const c_char,
+    attr: *const PaBufferAttr,
+    flags: u32,
+) -> c_int;
+type PaStreamDisconnectFn = unsafe extern "C" fn(s: *mut c_void) -> c_int;
+type PaStreamWriteFn = unsafe extern "C" fn(
     s: *mut c_void,
     data: *const c_void,
-    bytes: usize,
-    error: *mut c_int,
+    nbytes: usize,
+    free_cb: *const c_void,
+    offset: i64,
+    seek: c_int,
 ) -> c_int;
-type PaSimpleFlushFn = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> c_int;
+type PaStreamPeekFn =
+    unsafe extern "C" fn(s: *mut c_void, data: *mut *const c_void, nbytes: *mut usize) -> c_int;
+type PaStreamDropFn = unsafe extern "C" fn(s: *mut c_void) -> c_int;
+type PaStreamWritableSizeFn = unsafe extern "C" fn(s: *const c_void) -> usize;
+type PaStreamFlushFn = unsafe extern "C" fn(
+    s: *mut c_void,
+    cb: Option<PaStreamSuccessCb>,
+    userdata: *mut c_void,
+) -> *mut c_void;
+type PaStreamSetStateCallbackFn =
+    unsafe extern "C" fn(s: *mut c_void, cb: Option<PaStreamNotifyCb>, userdata: *mut c_void);
+type PaStreamSetWriteCallbackFn =
+    unsafe extern "C" fn(s: *mut c_void, cb: Option<PaStreamRequestCb>, userdata: *mut c_void);
+type PaStreamSetReadCallbackFn =
+    unsafe extern "C" fn(s: *mut c_void, cb: Option<PaStreamRequestCb>, userdata: *mut c_void);
+type PaStreamSetMovedCallbackFn =
+    unsafe extern "C" fn(s: *mut c_void, cb: Option<PaStreamNotifyCb>, userdata: *mut c_void);
+
+type PaOperationGetStateFn = unsafe extern "C" fn(o: *const c_void) -> c_int;
+type PaOperationUnrefFn = unsafe extern "C" fn(o: *mut c_void);
 type PaStrerrorFn = unsafe extern "C" fn(error: c_int) -> *const c_char;
 
-struct PulseSimpleApi {
+struct PulseApi {
     _handle: *mut c_void,
-    _pulse_handle: *mut c_void,
-    pa_simple_new: PaSimpleNewFn,
-    pa_simple_free: PaSimpleFreeFn,
-    pa_simple_read: PaSimpleReadFn,
-    pa_simple_write: PaSimpleWriteFn,
-    pa_simple_flush: PaSimpleFlushFn,
+    pa_threaded_mainloop_new: PaThreadedMainloopNewFn,
+    pa_threaded_mainloop_free: PaThreadedMainloopFreeFn,
+    pa_threaded_mainloop_start: PaThreadedMainloopStartFn,
+    pa_threaded_mainloop_stop: PaThreadedMainloopStopFn,
+    pa_threaded_mainloop_lock: PaThreadedMainloopLockFn,
+    pa_threaded_mainloop_unlock: PaThreadedMainloopUnlockFn,
+    pa_threaded_mainloop_wait: PaThreadedMainloopWaitFn,
+    pa_threaded_mainloop_signal: PaThreadedMainloopSignalFn,
+    pa_threaded_mainloop_get_api: PaThreadedMainloopGetApiFn,
+    pa_proplist_new: PaProplistNewFn,
+    pa_proplist_free: PaProplistFreeFn,
+    pa_proplist_sets: PaProplistSetsFn,
+    pa_context_new_with_proplist: PaContextNewWithProplistFn,
+    pa_context_unref: PaContextUnrefFn,
+    pa_context_connect: PaContextConnectFn,
+    pa_context_disconnect: PaContextDisconnectFn,
+    pa_context_get_state: PaContextGetStateFn,
+    pa_context_set_state_callback: PaContextSetStateCallbackFn,
+    pa_context_errno: PaContextErrnoFn,
+    pa_stream_new_with_proplist: PaStreamNewWithProplistFn,
+    pa_stream_unref: PaStreamUnrefFn,
+    pa_stream_get_state: PaStreamGetStateFn,
+    pa_stream_get_device_name: PaStreamGetDeviceNameFn,
+    pa_stream_connect_playback: PaStreamConnectPlaybackFn,
+    pa_stream_connect_record: PaStreamConnectRecordFn,
+    pa_stream_disconnect: PaStreamDisconnectFn,
+    pa_stream_write: PaStreamWriteFn,
+    pa_stream_peek: PaStreamPeekFn,
+    pa_stream_drop: PaStreamDropFn,
+    pa_stream_writable_size: PaStreamWritableSizeFn,
+    pa_stream_flush: PaStreamFlushFn,
+    pa_stream_set_state_callback: PaStreamSetStateCallbackFn,
+    pa_stream_set_write_callback: PaStreamSetWriteCallbackFn,
+    pa_stream_set_read_callback: PaStreamSetReadCallbackFn,
+    pa_stream_set_moved_callback: PaStreamSetMovedCallbackFn,
+    pa_operation_get_state: PaOperationGetStateFn,
+    pa_operation_unref: PaOperationUnrefFn,
     pa_strerror: Option<PaStrerrorFn>,
 }
 
-// SAFETY: The dynamically loaded function pointers and dlopen handles are immutable
-// after initialization and thread-safe per PulseAudio's `pa_simple` specification
-// as long as each `pa_simple*` stream instance is used by one thread at a time.
-unsafe impl Send for PulseSimpleApi {}
-// SAFETY: Function pointers are read-only after `PulseSimpleApi::load`.
-unsafe impl Sync for PulseSimpleApi {}
+// SAFETY: The dynamically loaded function pointers and dlopen handle are immutable
+// after initialization; each `PulseStream` owns its own mainloop/context/stream.
+unsafe impl Send for PulseApi {}
+// SAFETY: Function pointers are read-only after `PulseApi::load`.
+unsafe impl Sync for PulseApi {}
 
-impl PulseSimpleApi {
+impl PulseApi {
     fn load() -> Result<Arc<Self>, String> {
-        static CACHED: OnceLock<Result<Arc<PulseSimpleApi>, String>> = OnceLock::new();
+        static CACHED: OnceLock<Result<Arc<PulseApi>, String>> = OnceLock::new();
         CACHED.get_or_init(Self::load_uncached).clone()
     }
 
     fn load_uncached() -> Result<Arc<Self>, String> {
-        let lib_names = [c"libpulse-simple.so.0", c"libpulse-simple.so"];
+        let lib_names = [c"libpulse.so.0", c"libpulse.so"];
         let mut handle = std::ptr::null_mut();
         for name in lib_names {
             // SAFETY: `name` is a valid NUL-terminated C string literal.
@@ -642,66 +881,94 @@ impl PulseSimpleApi {
             }
         }
         if handle.is_null() {
-            return Err("could not dlopen libpulse-simple.so.0".to_string());
+            return Err("could not dlopen libpulse.so.0".to_string());
         }
-
-        // SAFETY: Valid NUL-terminated C string literal for optional error string lookup.
-        let pulse_handle = unsafe { libc::dlopen(c"libpulse.so.0".as_ptr(), libc::RTLD_NOW) };
 
         unsafe fn load_sym<T>(handle: *mut c_void, sym: &CStr) -> Result<T, String> {
             // SAFETY: `handle` is a valid non-null dlopen handle and `sym` is NUL-terminated.
             let ptr = unsafe { libc::dlsym(handle, sym.as_ptr()) };
             if ptr.is_null() {
-                return Err(format!("missing symbol {:?} in libpulse-simple", sym));
+                return Err(format!("missing symbol {:?} in libpulse", sym));
             }
             // SAFETY: Caller specifies the exact C ABI function pointer type `T`.
             Ok(unsafe { std::mem::transmute_copy(&ptr) })
         }
 
-        let load_all = || -> Result<_, String> {
-            // SAFETY: Loading documented `pa_simple_*` C ABI entry points from `libpulse-simple.so.0`.
+        let load_all = || -> Result<Self, String> {
+            // SAFETY: Loading documented `pa_*` C ABI entry points from `libpulse.so.0`.
             unsafe {
-                Ok((
-                    load_sym::<PaSimpleNewFn>(handle, c"pa_simple_new")?,
-                    load_sym::<PaSimpleFreeFn>(handle, c"pa_simple_free")?,
-                    load_sym::<PaSimpleReadFn>(handle, c"pa_simple_read")?,
-                    load_sym::<PaSimpleWriteFn>(handle, c"pa_simple_write")?,
-                    load_sym::<PaSimpleFlushFn>(handle, c"pa_simple_flush")?,
-                ))
+                Ok(Self {
+                    _handle: handle,
+                    pa_threaded_mainloop_new: load_sym(handle, c"pa_threaded_mainloop_new")?,
+                    pa_threaded_mainloop_free: load_sym(handle, c"pa_threaded_mainloop_free")?,
+                    pa_threaded_mainloop_start: load_sym(handle, c"pa_threaded_mainloop_start")?,
+                    pa_threaded_mainloop_stop: load_sym(handle, c"pa_threaded_mainloop_stop")?,
+                    pa_threaded_mainloop_lock: load_sym(handle, c"pa_threaded_mainloop_lock")?,
+                    pa_threaded_mainloop_unlock: load_sym(handle, c"pa_threaded_mainloop_unlock")?,
+                    pa_threaded_mainloop_wait: load_sym(handle, c"pa_threaded_mainloop_wait")?,
+                    pa_threaded_mainloop_signal: load_sym(handle, c"pa_threaded_mainloop_signal")?,
+                    pa_threaded_mainloop_get_api: load_sym(
+                        handle,
+                        c"pa_threaded_mainloop_get_api",
+                    )?,
+                    pa_proplist_new: load_sym(handle, c"pa_proplist_new")?,
+                    pa_proplist_free: load_sym(handle, c"pa_proplist_free")?,
+                    pa_proplist_sets: load_sym(handle, c"pa_proplist_sets")?,
+                    pa_context_new_with_proplist: load_sym(
+                        handle,
+                        c"pa_context_new_with_proplist",
+                    )?,
+                    pa_context_unref: load_sym(handle, c"pa_context_unref")?,
+                    pa_context_connect: load_sym(handle, c"pa_context_connect")?,
+                    pa_context_disconnect: load_sym(handle, c"pa_context_disconnect")?,
+                    pa_context_get_state: load_sym(handle, c"pa_context_get_state")?,
+                    pa_context_set_state_callback: load_sym(
+                        handle,
+                        c"pa_context_set_state_callback",
+                    )?,
+                    pa_context_errno: load_sym(handle, c"pa_context_errno")?,
+                    pa_stream_new_with_proplist: load_sym(handle, c"pa_stream_new_with_proplist")?,
+                    pa_stream_unref: load_sym(handle, c"pa_stream_unref")?,
+                    pa_stream_get_state: load_sym(handle, c"pa_stream_get_state")?,
+                    pa_stream_get_device_name: load_sym(handle, c"pa_stream_get_device_name")?,
+                    pa_stream_connect_playback: load_sym(handle, c"pa_stream_connect_playback")?,
+                    pa_stream_connect_record: load_sym(handle, c"pa_stream_connect_record")?,
+                    pa_stream_disconnect: load_sym(handle, c"pa_stream_disconnect")?,
+                    pa_stream_write: load_sym(handle, c"pa_stream_write")?,
+                    pa_stream_peek: load_sym(handle, c"pa_stream_peek")?,
+                    pa_stream_drop: load_sym(handle, c"pa_stream_drop")?,
+                    pa_stream_writable_size: load_sym(handle, c"pa_stream_writable_size")?,
+                    pa_stream_flush: load_sym(handle, c"pa_stream_flush")?,
+                    pa_stream_set_state_callback: load_sym(
+                        handle,
+                        c"pa_stream_set_state_callback",
+                    )?,
+                    pa_stream_set_write_callback: load_sym(
+                        handle,
+                        c"pa_stream_set_write_callback",
+                    )?,
+                    pa_stream_set_read_callback: load_sym(handle, c"pa_stream_set_read_callback")?,
+                    pa_stream_set_moved_callback: load_sym(
+                        handle,
+                        c"pa_stream_set_moved_callback",
+                    )?,
+                    pa_operation_get_state: load_sym(handle, c"pa_operation_get_state")?,
+                    pa_operation_unref: load_sym(handle, c"pa_operation_unref")?,
+                    pa_strerror: load_sym(handle, c"pa_strerror").ok(),
+                })
             }
         };
-        let (pa_simple_new, pa_simple_free, pa_simple_read, pa_simple_write, pa_simple_flush) =
-            match load_all() {
-                Ok(syms) => syms,
-                Err(err) => {
-                    // SAFETY: Clean up dlopen handles on symbol-resolution failure.
-                    unsafe {
-                        if !pulse_handle.is_null() {
-                            libc::dlclose(pulse_handle);
-                        }
-                        libc::dlclose(handle);
-                    }
-                    return Err(err);
+
+        match load_all() {
+            Ok(api) => Ok(Arc::new(api)),
+            Err(err) => {
+                // SAFETY: Clean up dlopen handle on symbol-resolution failure.
+                unsafe {
+                    libc::dlclose(handle);
                 }
-            };
-
-        let pa_strerror = if !pulse_handle.is_null() {
-            // SAFETY: Loading `pa_strerror` from `libpulse.so.0`.
-            unsafe { load_sym::<PaStrerrorFn>(pulse_handle, c"pa_strerror").ok() }
-        } else {
-            None
-        };
-
-        Ok(Arc::new(Self {
-            _handle: handle,
-            _pulse_handle: pulse_handle,
-            pa_simple_new,
-            pa_simple_free,
-            pa_simple_read,
-            pa_simple_write,
-            pa_simple_flush,
-            pa_strerror,
-        }))
+                Err(err)
+            }
+        }
     }
 
     fn strerror(&self, err: c_int) -> String {
@@ -719,31 +986,97 @@ impl PulseSimpleApi {
     }
 }
 
-struct PulseSimpleStream {
-    api: Arc<PulseSimpleApi>,
-    raw: *mut c_void,
+fn device_name_matches(expected: &str, actual: &str) -> bool {
+    actual == expected
 }
 
-// SAFETY: A `PulseSimpleStream` is owned and accessed by a single worker thread at a time.
-unsafe impl Send for PulseSimpleStream {}
+struct StreamCallbackState {
+    api: Arc<PulseApi>,
+    mainloop: *mut c_void,
+    expected_device: String,
+    moved_away: AtomicBool,
+}
 
-impl PulseSimpleStream {
+unsafe extern "C" fn context_state_cb(_c: *mut c_void, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` stays valid until `pa_threaded_mainloop_stop` joins the loop thread.
+    let state = unsafe { &*userdata.cast::<StreamCallbackState>() };
+    // SAFETY: Called from the mainloop thread with the mainloop lock held.
+    unsafe { (state.api.pa_threaded_mainloop_signal)(state.mainloop, 0) };
+}
+
+unsafe extern "C" fn stream_state_cb(_s: *mut c_void, userdata: *mut c_void) {
+    // SAFETY: Identical signaling contract to `context_state_cb`.
+    unsafe { context_state_cb(_s, userdata) };
+}
+
+unsafe extern "C" fn stream_request_cb(_s: *mut c_void, _nbytes: usize, userdata: *mut c_void) {
+    // SAFETY: Identical signaling contract to `context_state_cb`.
+    unsafe { context_state_cb(_s, userdata) };
+}
+
+unsafe extern "C" fn stream_success_cb(_s: *mut c_void, _success: c_int, userdata: *mut c_void) {
+    // SAFETY: Identical signaling contract to `context_state_cb`.
+    unsafe { context_state_cb(_s, userdata) };
+}
+
+unsafe extern "C" fn stream_moved_cb(s: *mut c_void, userdata: *mut c_void) {
+    if s.is_null() || userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` stays valid until `pa_threaded_mainloop_stop` joins the loop thread.
+    let state = unsafe { &*userdata.cast::<StreamCallbackState>() };
+    // SAFETY: `s` is the live `pa_stream` passed into the callback under the mainloop lock.
+    let dev_ptr = unsafe { (state.api.pa_stream_get_device_name)(s) };
+    let matches = if dev_ptr.is_null() {
+        false
+    } else {
+        // SAFETY: PulseAudio returns a NUL-terminated C string valid during the locked callback.
+        let actual = unsafe { CStr::from_ptr(dev_ptr) }.to_string_lossy();
+        device_name_matches(&state.expected_device, &actual)
+    };
+    if !matches {
+        state.moved_away.store(true, Ordering::Release);
+    }
+    // SAFETY: Wake any blocked read/write immediately if the stream moved away.
+    unsafe { (state.api.pa_threaded_mainloop_signal)(state.mainloop, 0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamDirection {
+    Record,
+    Playback,
+}
+
+struct PulseStream {
+    api: Arc<PulseApi>,
+    mainloop: *mut c_void,
+    mainloop_started: bool,
+    context: *mut c_void,
+    context_connected: bool,
+    stream: *mut c_void,
+    stream_connected: bool,
+    cb_state: *mut StreamCallbackState,
+    sample_frame_bytes: usize,
+    read_stash: Vec<u8>,
+    read_stash_pos: usize,
+}
+
+// SAFETY: A `PulseStream` is owned and accessed by a single worker thread at a time;
+// PulseAudio's internal threaded mainloop synchronizes via `pa_threaded_mainloop_lock`.
+unsafe impl Send for PulseStream {}
+
+impl PulseStream {
     fn open_record(
-        api: Arc<PulseSimpleApi>,
+        api: Arc<PulseApi>,
         app_name: &str,
         stream_name: &str,
         source_device: &str,
         channels: u8,
         frame_bytes: u32,
     ) -> Result<Self, String> {
-        let app_c = CString::new(app_name).map_err(|e| e.to_string())?;
-        let stream_c = CString::new(stream_name).map_err(|e| e.to_string())?;
-        let dev_c = CString::new(source_device).map_err(|e| e.to_string())?;
-        let spec = PaSampleSpec {
-            format: PA_SAMPLE_S16LE,
-            rate: u32::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ),
-            channels,
-        };
         let attr = PaBufferAttr {
             maxlength: frame_bytes * 4,
             tlength: u32::MAX,
@@ -751,46 +1084,25 @@ impl PulseSimpleStream {
             minreq: u32::MAX,
             fragsize: frame_bytes,
         };
-        let mut err: c_int = 0;
-        // SAFETY: All pointers are valid NUL-terminated C strings or stack structs for the duration of `pa_simple_new`.
-        let raw = unsafe {
-            (api.pa_simple_new)(
-                std::ptr::null(),
-                app_c.as_ptr(),
-                PA_STREAM_RECORD,
-                dev_c.as_ptr(),
-                stream_c.as_ptr(),
-                &spec,
-                std::ptr::null(),
-                &attr,
-                &mut err,
-            )
-        };
-        if raw.is_null() {
-            return Err(format!(
-                "pa_simple_new(RECORD, {source_device}) failed: {}",
-                api.strerror(err)
-            ));
-        }
-        Ok(Self { api, raw })
+        Self::open(
+            api,
+            StreamDirection::Record,
+            app_name,
+            stream_name,
+            source_device,
+            channels,
+            &attr,
+        )
     }
 
     fn open_playback(
-        api: Arc<PulseSimpleApi>,
+        api: Arc<PulseApi>,
         app_name: &str,
         stream_name: &str,
         sink_device: &str,
         channels: u8,
         frame_bytes: u32,
     ) -> Result<Self, String> {
-        let app_c = CString::new(app_name).map_err(|e| e.to_string())?;
-        let stream_c = CString::new(stream_name).map_err(|e| e.to_string())?;
-        let dev_c = CString::new(sink_device).map_err(|e| e.to_string())?;
-        let spec = PaSampleSpec {
-            format: PA_SAMPLE_S16LE,
-            rate: u32::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ),
-            channels,
-        };
         let attr = PaBufferAttr {
             maxlength: frame_bytes * 6,
             tlength: frame_bytes * 2,
@@ -798,80 +1110,481 @@ impl PulseSimpleStream {
             minreq: frame_bytes,
             fragsize: u32::MAX,
         };
-        let mut err: c_int = 0;
-        // SAFETY: All pointers are valid NUL-terminated C strings or stack structs for the duration of `pa_simple_new`.
-        let raw = unsafe {
-            (api.pa_simple_new)(
-                std::ptr::null(),
-                app_c.as_ptr(),
-                PA_STREAM_PLAYBACK,
-                dev_c.as_ptr(),
-                stream_c.as_ptr(),
-                &spec,
-                std::ptr::null(),
-                &attr,
-                &mut err,
-            )
-        };
-        if raw.is_null() {
-            return Err(format!(
-                "pa_simple_new(PLAYBACK, {sink_device}) failed: {}",
-                api.strerror(err)
-            ));
+        Self::open(
+            api,
+            StreamDirection::Playback,
+            app_name,
+            stream_name,
+            sink_device,
+            channels,
+            &attr,
+        )
+    }
+
+    fn open(
+        api: Arc<PulseApi>,
+        direction: StreamDirection,
+        app_name: &str,
+        stream_name: &str,
+        target_device: &str,
+        channels: u8,
+        attr: &PaBufferAttr,
+    ) -> Result<Self, String> {
+        let app_c = CString::new(app_name).map_err(|e| e.to_string())?;
+        let stream_c = CString::new(stream_name).map_err(|e| e.to_string())?;
+        let dev_c = CString::new(target_device).map_err(|e| e.to_string())?;
+
+        // SAFETY: `pa_threaded_mainloop_new` takes no arguments and returns NULL on OOM.
+        let mainloop = unsafe { (api.pa_threaded_mainloop_new)() };
+        if mainloop.is_null() {
+            return Err("pa_threaded_mainloop_new failed".to_string());
         }
-        Ok(Self { api, raw })
+
+        let cb_state = Box::into_raw(Box::new(StreamCallbackState {
+            api: Arc::clone(&api),
+            mainloop,
+            expected_device: target_device.to_string(),
+            moved_away: AtomicBool::new(false),
+        }));
+
+        let mut this = Self {
+            api: Arc::clone(&api),
+            mainloop,
+            mainloop_started: false,
+            context: std::ptr::null_mut(),
+            context_connected: false,
+            stream: std::ptr::null_mut(),
+            stream_connected: false,
+            cb_state,
+            sample_frame_bytes: usize::from(channels).max(1) * 2,
+            read_stash: Vec::new(),
+            read_stash_pos: 0,
+        };
+
+        // SAFETY: `mainloop` is non-null.
+        let ml_api = unsafe { (api.pa_threaded_mainloop_get_api)(mainloop) };
+        if ml_api.is_null() {
+            return Err("pa_threaded_mainloop_get_api returned null".to_string());
+        }
+
+        // SAFETY: Creating a client context with our NUL-terminated application name.
+        let context =
+            unsafe { (api.pa_context_new_with_proplist)(ml_api, app_c.as_ptr(), std::ptr::null()) };
+        if context.is_null() {
+            return Err("pa_context_new_with_proplist failed".to_string());
+        }
+        this.context = context;
+
+        // SAFETY: Registering context state callback before connecting.
+        unsafe {
+            (api.pa_context_set_state_callback)(
+                context,
+                Some(context_state_cb),
+                cb_state.cast::<c_void>(),
+            );
+        }
+
+        // SAFETY: Starting the threaded mainloop before locking and connecting.
+        if unsafe { (api.pa_threaded_mainloop_start)(mainloop) } < 0 {
+            return Err("pa_threaded_mainloop_start failed".to_string());
+        }
+        this.mainloop_started = true;
+
+        // SAFETY: Holding the mainloop lock for all context/stream setup calls.
+        unsafe { (api.pa_threaded_mainloop_lock)(mainloop) };
+        let setup_res = (|| -> Result<(), String> {
+            // SAFETY: Connecting to the default PulseAudio / PipeWire server.
+            let rc =
+                unsafe { (api.pa_context_connect)(context, std::ptr::null(), 0, std::ptr::null()) };
+            if rc < 0 {
+                return Err(this.context_error_locked("pa_context_connect failed"));
+            }
+            this.context_connected = true;
+
+            loop {
+                // SAFETY: Reading context state under the mainloop lock.
+                let st = unsafe { (api.pa_context_get_state)(context) };
+                match st {
+                    PA_CONTEXT_READY => break,
+                    PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => {
+                        return Err(this.context_error_locked("PulseAudio context failed"));
+                    }
+                    _ => {
+                        // SAFETY: Wait releases and re-acquires the mainloop lock.
+                        unsafe { (api.pa_threaded_mainloop_wait)(mainloop) };
+                    }
+                }
+            }
+
+            let spec = PaSampleSpec {
+                format: PA_SAMPLE_S16LE,
+                rate: u32::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ),
+                channels,
+            };
+
+            // SAFETY: Creating a temporary stream property list freed right after stream creation.
+            let proplist = unsafe { (api.pa_proplist_new)() };
+            if proplist.is_null() {
+                return Err("pa_proplist_new failed".to_string());
+            }
+            // Pin internal SnailXR streams strictly to their requested virtual devices:
+            // prevents WirePlumber `checkFollowDefault` and stream-restore from moving
+            // `snailXR Microphone Uplink` onto `snailxr_audio` (speakers).
+            for (k, v) in [
+                (c"node.dont-move", c"true"),
+                (c"node.dont-reconnect", c"true"),
+                (c"node.dont-fallback", c"true"),
+                (c"state.restore-target", c"false"),
+            ] {
+                // SAFETY: `proplist` is valid and both `k` and `v` are NUL-terminated literals.
+                unsafe {
+                    let _ = (api.pa_proplist_sets)(proplist, k.as_ptr(), v.as_ptr());
+                }
+            }
+
+            // SAFETY: `pa_stream_new_with_proplist` copies `proplist`.
+            let stream = unsafe {
+                (api.pa_stream_new_with_proplist)(
+                    context,
+                    stream_c.as_ptr(),
+                    &spec,
+                    std::ptr::null(),
+                    proplist,
+                )
+            };
+            // SAFETY: Free our temporary proplist after `pa_stream_new_with_proplist`.
+            unsafe { (api.pa_proplist_free)(proplist) };
+            if stream.is_null() {
+                return Err(this.context_error_locked("pa_stream_new_with_proplist failed"));
+            }
+            this.stream = stream;
+
+            // SAFETY: Installing stream callbacks under the mainloop lock.
+            unsafe {
+                (api.pa_stream_set_state_callback)(
+                    stream,
+                    Some(stream_state_cb),
+                    cb_state.cast::<c_void>(),
+                );
+                (api.pa_stream_set_moved_callback)(
+                    stream,
+                    Some(stream_moved_cb),
+                    cb_state.cast::<c_void>(),
+                );
+                match direction {
+                    StreamDirection::Record => {
+                        (api.pa_stream_set_read_callback)(
+                            stream,
+                            Some(stream_request_cb),
+                            cb_state.cast::<c_void>(),
+                        );
+                    }
+                    StreamDirection::Playback => {
+                        (api.pa_stream_set_write_callback)(
+                            stream,
+                            Some(stream_request_cb),
+                            cb_state.cast::<c_void>(),
+                        );
+                    }
+                }
+            }
+
+            let base_flags = PA_STREAM_INTERPOLATE_TIMING
+                | PA_STREAM_AUTO_TIMING_UPDATE
+                | PA_STREAM_DONT_MOVE
+                | PA_STREAM_ADJUST_LATENCY;
+
+            let connect_rc = match direction {
+                StreamDirection::Record => {
+                    // SAFETY: Connecting record stream pinned to `dev_c` with `PA_STREAM_DONT_MOVE`.
+                    unsafe {
+                        (api.pa_stream_connect_record)(stream, dev_c.as_ptr(), attr, base_flags)
+                    }
+                }
+                StreamDirection::Playback => {
+                    // SAFETY: Connecting playback stream pinned to `dev_c` with `PA_STREAM_DONT_MOVE`.
+                    unsafe {
+                        (api.pa_stream_connect_playback)(
+                            stream,
+                            dev_c.as_ptr(),
+                            attr,
+                            base_flags | PA_STREAM_START_UNMUTED,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                        )
+                    }
+                }
+            };
+            if connect_rc < 0 {
+                return Err(this
+                    .context_error_locked(&format!("pa_stream_connect({target_device}) failed")));
+            }
+            this.stream_connected = true;
+
+            loop {
+                // SAFETY: Polling context & stream state under the mainloop lock.
+                let ctx_st = unsafe { (api.pa_context_get_state)(context) };
+                if ctx_st != PA_CONTEXT_READY {
+                    return Err(this.context_error_locked("PulseAudio context disconnected"));
+                }
+                let st = unsafe { (api.pa_stream_get_state)(stream) };
+                match st {
+                    PA_STREAM_READY => break,
+                    PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
+                        return Err(this.context_error_locked(&format!(
+                            "stream({target_device}) failed to connect"
+                        )));
+                    }
+                    _ => {
+                        // SAFETY: Wait releases and re-acquires the mainloop lock.
+                        unsafe { (api.pa_threaded_mainloop_wait)(mainloop) };
+                    }
+                }
+            }
+
+            // Verify that the audio server actually attached us to the requested virtual device
+            // rather than silently falling back to another sink/source.
+            // SAFETY: Stream is `PA_STREAM_READY` and mainloop lock is held.
+            let dev_ptr = unsafe { (api.pa_stream_get_device_name)(stream) };
+            if !dev_ptr.is_null() {
+                // SAFETY: Non-null NUL-terminated C string from PulseAudio.
+                let actual = unsafe { CStr::from_ptr(dev_ptr) }.to_string_lossy();
+                if !device_name_matches(target_device, &actual) {
+                    return Err(format!(
+                        "stream({stream_name}) attached to unexpected device {actual:?} instead of {target_device:?}"
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: Always unlock the mainloop before returning or dropping on error.
+        unsafe { (api.pa_threaded_mainloop_unlock)(mainloop) };
+
+        setup_res?;
+        Ok(this)
+    }
+
+    fn context_error_locked(&self, prefix: &str) -> String {
+        if self.context.is_null() {
+            return prefix.to_string();
+        }
+        // SAFETY: Mainloop lock is held and `self.context` is valid.
+        let err = unsafe { (self.api.pa_context_errno)(self.context) };
+        format!("{prefix}: {}", self.api.strerror(err))
+    }
+
+    fn check_healthy_locked(&self) -> Result<(), String> {
+        // SAFETY: `self.cb_state` is valid for the lifetime of `self`.
+        let moved = unsafe { &*self.cb_state }
+            .moved_away
+            .load(Ordering::Acquire);
+        if moved {
+            return Err("stream was moved away from its pinned SnailXR device".to_string());
+        }
+        // SAFETY: Mainloop lock is held and pointers are valid.
+        let ctx_st = unsafe { (self.api.pa_context_get_state)(self.context) };
+        if ctx_st != PA_CONTEXT_READY {
+            return Err(self.context_error_locked("PulseAudio context no longer ready"));
+        }
+        let st = unsafe { (self.api.pa_stream_get_state)(self.stream) };
+        if st != PA_STREAM_READY {
+            return Err(self.context_error_locked("PulseAudio stream no longer ready"));
+        }
+        Ok(())
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        let mut err: c_int = 0;
-        // SAFETY: `self.raw` is a valid open `pa_simple` record stream and `buf` is valid writable memory of `buf.len()` bytes.
-        let rc = unsafe {
-            (self.api.pa_simple_read)(
-                self.raw,
-                buf.as_mut_ptr().cast::<c_void>(),
-                buf.len(),
-                &mut err,
-            )
-        };
-        if rc < 0 {
-            Err(format!("pa_simple_read failed: {}", self.api.strerror(err)))
-        } else {
-            Ok(())
+        let mut offset = 0;
+        if self.read_stash_pos < self.read_stash.len() {
+            let avail = self.read_stash.len() - self.read_stash_pos;
+            let to_copy = avail.min(buf.len());
+            buf[..to_copy].copy_from_slice(
+                &self.read_stash[self.read_stash_pos..self.read_stash_pos + to_copy],
+            );
+            self.read_stash_pos += to_copy;
+            offset += to_copy;
+            if self.read_stash_pos == self.read_stash.len() {
+                self.read_stash.clear();
+                self.read_stash_pos = 0;
+            }
         }
+        if offset == buf.len() {
+            return Ok(());
+        }
+
+        // SAFETY: Locking the mainloop while reading from the PulseAudio stream.
+        unsafe { (self.api.pa_threaded_mainloop_lock)(self.mainloop) };
+        let res = (|| -> Result<(), String> {
+            while offset < buf.len() {
+                self.check_healthy_locked()?;
+                let mut data: *const c_void = std::ptr::null();
+                let mut nbytes: usize = 0;
+                // SAFETY: Mainloop lock held, valid out-pointers.
+                let rc = unsafe { (self.api.pa_stream_peek)(self.stream, &mut data, &mut nbytes) };
+                if rc < 0 {
+                    return Err(self.context_error_locked("pa_stream_peek failed"));
+                }
+                if data.is_null() && nbytes == 0 {
+                    // SAFETY: Wait releases and re-acquires the mainloop lock.
+                    unsafe { (self.api.pa_threaded_mainloop_wait)(self.mainloop) };
+                    continue;
+                }
+                let needed = buf.len() - offset;
+                let to_take = nbytes.min(needed);
+                if data.is_null() {
+                    // PulseAudio capture hole: fill with silence and drop the hole fragment.
+                    buf[offset..offset + to_take].fill(0);
+                    if nbytes > to_take {
+                        self.read_stash.clear();
+                        self.read_stash_pos = 0;
+                        self.read_stash.resize(nbytes - to_take, 0);
+                    }
+                } else {
+                    // SAFETY: `data` points to `nbytes` readable bytes until `pa_stream_drop`.
+                    let chunk = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), nbytes) };
+                    buf[offset..offset + to_take].copy_from_slice(&chunk[..to_take]);
+                    if nbytes > to_take {
+                        self.read_stash.clear();
+                        self.read_stash_pos = 0;
+                        self.read_stash.extend_from_slice(&chunk[to_take..]);
+                    }
+                }
+                offset += to_take;
+                // SAFETY: Drop the peeked fragment now that all its bytes were copied or stashed.
+                let drop_rc = unsafe { (self.api.pa_stream_drop)(self.stream) };
+                if drop_rc < 0 {
+                    return Err(self.context_error_locked("pa_stream_drop failed"));
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: Always release the mainloop lock before returning.
+        unsafe { (self.api.pa_threaded_mainloop_unlock)(self.mainloop) };
+        res
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
-        let mut err: c_int = 0;
-        // SAFETY: `self.raw` is a valid open `pa_simple` playback stream and `buf` is valid readable memory of `buf.len()` bytes.
-        let rc = unsafe {
-            (self.api.pa_simple_write)(self.raw, buf.as_ptr().cast::<c_void>(), buf.len(), &mut err)
-        };
-        if rc < 0 {
-            Err(format!(
-                "pa_simple_write failed: {}",
-                self.api.strerror(err)
-            ))
-        } else {
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), String> {
+        // SAFETY: Locking the mainloop while writing to the PulseAudio stream.
+        unsafe { (self.api.pa_threaded_mainloop_lock)(self.mainloop) };
+        let res = (|| -> Result<(), String> {
+            while !buf.is_empty() {
+                self.check_healthy_locked()?;
+                // SAFETY: Mainloop lock is held and stream is ready.
+                let writable = unsafe { (self.api.pa_stream_writable_size)(self.stream) };
+                if writable == usize::MAX {
+                    return Err(self.context_error_locked("pa_stream_writable_size failed"));
+                }
+                let raw_take = writable.min(buf.len());
+                let to_write = raw_take - (raw_take % self.sample_frame_bytes);
+                if to_write == 0 {
+                    // SAFETY: Wait releases and re-acquires the mainloop lock.
+                    unsafe { (self.api.pa_threaded_mainloop_wait)(self.mainloop) };
+                    continue;
+                }
+                // SAFETY: `buf` has at least `to_write` readable bytes; NULL free_cb copies internally.
+                let rc = unsafe {
+                    (self.api.pa_stream_write)(
+                        self.stream,
+                        buf.as_ptr().cast::<c_void>(),
+                        to_write,
+                        std::ptr::null(),
+                        0,
+                        PA_SEEK_RELATIVE,
+                    )
+                };
+                if rc < 0 {
+                    return Err(self.context_error_locked("pa_stream_write failed"));
+                }
+                buf = &buf[to_write..];
+            }
             Ok(())
-        }
+        })();
+        // SAFETY: Always release the mainloop lock before returning.
+        unsafe { (self.api.pa_threaded_mainloop_unlock)(self.mainloop) };
+        res
     }
 
     fn flush(&mut self) {
-        let mut err: c_int = 0;
-        // SAFETY: `self.raw` is a valid open `pa_simple` stream.
-        unsafe {
-            let _ = (self.api.pa_simple_flush)(self.raw, &mut err);
+        self.read_stash.clear();
+        self.read_stash_pos = 0;
+        // SAFETY: Locking the mainloop to issue a synchronous flush operation.
+        unsafe { (self.api.pa_threaded_mainloop_lock)(self.mainloop) };
+        if self.check_healthy_locked().is_ok() {
+            // SAFETY: Stream is ready and callback userdata remains valid until Drop stops mainloop.
+            let op = unsafe {
+                (self.api.pa_stream_flush)(
+                    self.stream,
+                    Some(stream_success_cb),
+                    self.cb_state.cast::<c_void>(),
+                )
+            };
+            if !op.is_null() {
+                while unsafe { (self.api.pa_operation_get_state)(op) } == PA_OPERATION_RUNNING {
+                    if self.check_healthy_locked().is_err() {
+                        break;
+                    }
+                    // SAFETY: Wait releases and re-acquires the mainloop lock.
+                    unsafe { (self.api.pa_threaded_mainloop_wait)(self.mainloop) };
+                }
+                // SAFETY: Unref the completed or cancelled flush operation.
+                unsafe { (self.api.pa_operation_unref)(op) };
+            }
         }
+        // SAFETY: Always release the mainloop lock.
+        unsafe { (self.api.pa_threaded_mainloop_unlock)(self.mainloop) };
     }
 }
 
-impl Drop for PulseSimpleStream {
+impl Drop for PulseStream {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `self.raw` was allocated by `pa_simple_new` and is freed exactly once on Drop.
+        if self.mainloop_started {
+            // SAFETY: Lock before clearing callbacks and disconnecting stream/context.
+            unsafe { (self.api.pa_threaded_mainloop_lock)(self.mainloop) };
+        }
+        if !self.stream.is_null() {
+            // SAFETY: Clear all callbacks before disconnecting/unreffing so none can fire later.
             unsafe {
-                (self.api.pa_simple_free)(self.raw);
+                (self.api.pa_stream_set_state_callback)(self.stream, None, std::ptr::null_mut());
+                (self.api.pa_stream_set_read_callback)(self.stream, None, std::ptr::null_mut());
+                (self.api.pa_stream_set_write_callback)(self.stream, None, std::ptr::null_mut());
+                (self.api.pa_stream_set_moved_callback)(self.stream, None, std::ptr::null_mut());
+                if self.stream_connected {
+                    let _ = (self.api.pa_stream_disconnect)(self.stream);
+                }
+                (self.api.pa_stream_unref)(self.stream);
             }
+            self.stream = std::ptr::null_mut();
+        }
+        if !self.context.is_null() {
+            // SAFETY: Clear context callback before disconnecting/unreffing.
+            unsafe {
+                (self.api.pa_context_set_state_callback)(self.context, None, std::ptr::null_mut());
+                if self.context_connected {
+                    (self.api.pa_context_disconnect)(self.context);
+                }
+                (self.api.pa_context_unref)(self.context);
+            }
+            self.context = std::ptr::null_mut();
+        }
+        if self.mainloop_started {
+            // SAFETY: Unlock before stopping the threaded mainloop (stop joins the loop thread).
+            unsafe {
+                (self.api.pa_threaded_mainloop_unlock)(self.mainloop);
+                (self.api.pa_threaded_mainloop_stop)(self.mainloop);
+            }
+            self.mainloop_started = false;
+        }
+        if !self.mainloop.is_null() {
+            // SAFETY: Loop thread is stopped and all context/stream refs have been dropped.
+            unsafe { (self.api.pa_threaded_mainloop_free)(self.mainloop) };
+            self.mainloop = std::ptr::null_mut();
+        }
+        if !self.cb_state.is_null() {
+            // SAFETY: Loop thread has joined so no callback can ever access `cb_state` again.
+            unsafe {
+                drop(Box::from_raw(self.cb_state));
+            }
+            self.cb_state = std::ptr::null_mut();
         }
     }
 }
@@ -933,7 +1646,7 @@ impl Drop for ExitFlag<'_> {
 /// Real-time Linux audio runtime managing `snailXR (Audio)` capture,
 /// `snailXR (Microphone)` injection, and automatic default device routing.
 pub struct LinuxAudioRuntime {
-    api: Arc<PulseSimpleApi>,
+    api: Arc<PulseApi>,
     devices: Mutex<LinuxVirtualAudioDevices>,
     auto_switch_on_session: bool,
     shared: Arc<SharedState>,
@@ -946,21 +1659,21 @@ impl LinuxAudioRuntime {
     /// and starts the 5 ms capture and microphone injection threads.
     pub fn start(auto_switch_on_session: bool) -> Result<Self, String> {
         let devices = LinuxVirtualAudioDevices::create(false)?;
-        let api = PulseSimpleApi::load()?;
+        let api = PulseApi::load()?;
 
-        let record_stream = PulseSimpleStream::open_record(
+        let record_stream = PulseStream::open_record(
             Arc::clone(&api),
             "SnailXR Server",
-            "snailXR Downlink Capture",
+            SNAILXR_DOWNLINK_STREAM_NAME,
             SNAILXR_AUDIO_MONITOR_SOURCE,
             DOWNLINK_CHANNELS,
             DOWNLINK_FRAME_BYTES as u32,
         )?;
 
-        let mic_playback_stream = PulseSimpleStream::open_playback(
+        let mic_playback_stream = PulseStream::open_playback(
             Arc::clone(&api),
             "SnailXR Server",
-            "snailXR Microphone Uplink",
+            SNAILXR_MIC_UPLINK_STREAM_NAME,
             SNAILXR_MIC_BRIDGE_SINK_NAME,
             UPLINK_MIC_CHANNELS,
             UPLINK_MIC_FRAME_BYTES as u32,
@@ -1026,14 +1739,14 @@ impl LinuxAudioRuntime {
             .store(preserve, Ordering::Release);
     }
 
-    fn wake_audio_monitor(api: &Arc<PulseSimpleApi>, shared: &SharedState) {
+    fn wake_audio_monitor(api: &Arc<PulseApi>, shared: &SharedState) {
         if shared.capture_exited.load(Ordering::Acquire) {
             return;
         }
-        let Ok(mut wake) = PulseSimpleStream::open_playback(
+        let Ok(mut wake) = PulseStream::open_playback(
             Arc::clone(api),
-            "SnailXR Server",
-            "snailXR Shutdown Wake",
+            "SnailXR Server Wake",
+            SNAILXR_SHUTDOWN_WAKE_STREAM_NAME,
             SNAILXR_AUDIO_SINK_NAME,
             DOWNLINK_CHANNELS,
             DOWNLINK_FRAME_BYTES as u32,
@@ -1052,17 +1765,17 @@ impl LinuxAudioRuntime {
         wake.flush();
     }
 
-    fn capture_loop(api: Arc<PulseSimpleApi>, stream: PulseSimpleStream, shared: Arc<SharedState>) {
+    fn capture_loop(api: Arc<PulseApi>, stream: PulseStream, shared: Arc<SharedState>) {
         let _exited = ExitFlag(&shared.capture_exited);
         let mut stream = Some(stream);
         let mut frame = [0_u8; DOWNLINK_FRAME_BYTES];
         while !shared.stop.load(Ordering::Acquire) {
             let active_stream = match stream.as_mut() {
                 Some(s) => s,
-                None => match PulseSimpleStream::open_record(
+                None => match PulseStream::open_record(
                     Arc::clone(&api),
                     "SnailXR Server",
-                    "snailXR Downlink Capture",
+                    SNAILXR_DOWNLINK_STREAM_NAME,
                     SNAILXR_AUDIO_MONITOR_SOURCE,
                     DOWNLINK_CHANNELS,
                     DOWNLINK_FRAME_BYTES as u32,
@@ -1105,21 +1818,17 @@ impl LinuxAudioRuntime {
         }
     }
 
-    fn mic_playback_loop(
-        api: Arc<PulseSimpleApi>,
-        stream: PulseSimpleStream,
-        shared: Arc<SharedState>,
-    ) {
+    fn mic_playback_loop(api: Arc<PulseApi>, stream: PulseStream, shared: Arc<SharedState>) {
         let mut stream = Some(stream);
         // Room for ±1 sample drift compensation (241 mono i16 samples = 482 bytes).
         let mut pcm_bytes = [0_u8; UPLINK_MIC_FRAME_BYTES + 4];
 
         while !shared.stop.load(Ordering::Acquire) {
             if stream.is_none() {
-                match PulseSimpleStream::open_playback(
+                match PulseStream::open_playback(
                     Arc::clone(&api),
                     "SnailXR Server",
-                    "snailXR Microphone Uplink",
+                    SNAILXR_MIC_UPLINK_STREAM_NAME,
                     SNAILXR_MIC_BRIDGE_SINK_NAME,
                     UPLINK_MIC_CHANNELS,
                     UPLINK_MIC_FRAME_BYTES as u32,
@@ -1304,11 +2013,11 @@ impl LinuxAudioRuntime {
         // Verify default sink/source switch & restore without relocating active desktop streams.
         devices.activate_default_routing_for(true, true, false)?;
         let (audio_sink, mic_source) = devices.verify_devices_present()?;
-        let api = PulseSimpleApi::load()?;
+        let api = PulseApi::load()?;
 
         // 1. Test `snailXR (Audio)`: play 440 Hz stereo into `snailxr_audio` and
         //    record from `snailxr_audio.monitor`.
-        let mut audio_play = PulseSimpleStream::open_playback(
+        let mut audio_play = PulseStream::open_playback(
             Arc::clone(&api),
             "SnailXR Audio Check",
             "440Hz Speaker Test",
@@ -1316,7 +2025,7 @@ impl LinuxAudioRuntime {
             DOWNLINK_CHANNELS,
             DOWNLINK_FRAME_BYTES as u32,
         )?;
-        let mut audio_rec = PulseSimpleStream::open_record(
+        let mut audio_rec = PulseStream::open_record(
             Arc::clone(&api),
             "SnailXR Audio Check",
             "Speaker Monitor Capture",
@@ -1343,7 +2052,7 @@ impl LinuxAudioRuntime {
 
         // 2. Test `snailXR (Microphone)`: play 440 Hz mono into `snailxr_mic_bridge`
         //    and record from `snailxr_microphone`.
-        let mut mic_play = PulseSimpleStream::open_playback(
+        let mut mic_play = PulseStream::open_playback(
             Arc::clone(&api),
             "SnailXR Audio Check",
             "440Hz Mic Uplink Test",
@@ -1351,7 +2060,7 @@ impl LinuxAudioRuntime {
             UPLINK_MIC_CHANNELS,
             UPLINK_MIC_FRAME_BYTES as u32,
         )?;
-        let mut mic_rec = PulseSimpleStream::open_record(
+        let mut mic_rec = PulseStream::open_record(
             api,
             "SnailXR Audio Check",
             "Virtual Mic Capture",
@@ -1498,5 +2207,179 @@ mod tests {
 10367\t10298\t9587\tPipeWire\ts16le 2ch 48000Hz\n";
         assert!(parse_device_has_streams(sink_inputs, "10298"));
         assert!(!parse_device_has_streams(sink_inputs, "62"));
+    }
+
+    #[test]
+    fn parse_sink_inputs_info_identifies_misrouted_mic_uplink_and_internal_streams() {
+        let pactl_out = "\
+Sink Input #116\n\
+\tDriver: PipeWire\n\
+\tSink: 83\n\
+\tProperties:\n\
+\t\tapplication.name = \"SnailXR Server\"\n\
+\t\tmedia.name = \"snailXR Microphone Uplink\"\n\
+\t\ttarget.object = \"snailxr_mic_bridge\"\n\
+Sink Input #311\n\
+\tDriver: PipeWire\n\
+\tSink: 83\n\
+\tProperties:\n\
+\t\tapplication.name = \"VRChat.exe\"\n\
+\t\tmedia.name = \"audio stream #1\"\n\
+Sink Input #500\n\
+\tDriver: PipeWire\n\
+\tSink: 83\n\
+\tProperties:\n\
+\t\tapplication.name = \"SnailXR Server Wake\"\n\
+\t\tmedia.name = \"snailXR Shutdown Wake\"\n";
+
+        let parsed = parse_sink_inputs_info(pactl_out);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "116");
+        assert_eq!(parsed[0].sink_idx.as_deref(), Some("83"));
+        assert!(parsed[0].is_mic_uplink(Some("90")));
+        assert!(parsed[0].is_internal_snail_stream(Some("90")));
+
+        assert_eq!(parsed[1].id, "311");
+        assert!(!parsed[1].is_mic_uplink(Some("90")));
+        assert!(!parsed[1].is_internal_snail_stream(Some("90")));
+
+        assert_eq!(parsed[2].id, "500");
+        assert!(!parsed[2].is_mic_uplink(Some("90")));
+        assert!(parsed[2].is_internal_snail_stream(Some("90")));
+    }
+
+    #[test]
+    fn device_name_matches_rejects_cross_routed_devices() {
+        assert!(device_name_matches(
+            SNAILXR_MIC_BRIDGE_SINK_NAME,
+            "snailxr_mic_bridge"
+        ));
+        assert!(!device_name_matches(
+            SNAILXR_MIC_BRIDGE_SINK_NAME,
+            "snailxr_audio"
+        ));
+        assert!(device_name_matches(
+            SNAILXR_AUDIO_MONITOR_SOURCE,
+            "snailxr_audio.monitor"
+        ));
+        assert!(!device_name_matches(
+            SNAILXR_AUDIO_MONITOR_SOURCE,
+            "snailxr_microphone"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a live PipeWire/PulseAudio daemon; creates temporary isolated null sinks"]
+    fn live_pulse_stream_loopback_and_dont_move_pinning() {
+        struct ModuleGuard(Vec<u32>);
+        impl Drop for ModuleGuard {
+            fn drop(&mut self) {
+                for id in self.0.drain(..).rev() {
+                    let _ = LinuxVirtualAudioDevices::unload_module(id);
+                }
+            }
+        }
+
+        let sink_a = "snailxr_test_pin_a";
+        let sink_b = "snailxr_test_pin_b";
+        let mut guard = ModuleGuard(Vec::new());
+        let mod_a = LinuxVirtualAudioDevices::load_module(&[
+            "load-module",
+            "module-null-sink",
+            &format!("sink_name={sink_a}"),
+            "rate=48000",
+            "channels=1",
+            "format=s16le",
+            "channel_map=mono",
+            "sink_properties=\"device.description='snailXR Pin Test A' priority.session='0'\"",
+        ])
+        .expect("load temp null sink A");
+        guard.0.push(mod_a);
+        let mod_b = LinuxVirtualAudioDevices::load_module(&[
+            "load-module",
+            "module-null-sink",
+            &format!("sink_name={sink_b}"),
+            "rate=48000",
+            "channels=1",
+            "format=s16le",
+            "channel_map=mono",
+            "sink_properties=\"device.description='snailXR Pin Test B' priority.session='0'\"",
+        ])
+        .expect("load temp null sink B");
+        guard.0.push(mod_b);
+
+        let api = PulseApi::load().expect("load libpulse.so.0");
+        let mut play = PulseStream::open_playback(
+            Arc::clone(&api),
+            "SnailXR Pin Test",
+            "snailXR Pin Test Play",
+            sink_a,
+            UPLINK_MIC_CHANNELS,
+            UPLINK_MIC_FRAME_BYTES as u32,
+        )
+        .expect("open pinned playback stream");
+        let mut rec = PulseStream::open_record(
+            Arc::clone(&api),
+            "SnailXR Pin Test",
+            "snailXR Pin Test Rec",
+            &format!("{sink_a}.monitor"),
+            UPLINK_MIC_CHANNELS,
+            UPLINK_MIC_FRAME_BYTES as u32,
+        )
+        .expect("open pinned record stream");
+
+        let mut sine = SineGenerator::new(440.0, 0.5);
+        let mut tx = [0_u8; UPLINK_MIC_FRAME_BYTES];
+        let mut captured = Vec::new();
+        for _ in 0..10 {
+            sine.fill_le_bytes(&mut tx, UPLINK_MIC_CHANNELS);
+            play.write_all(&tx).expect("write playback frame");
+            let mut rx = [0_u8; UPLINK_MIC_FRAME_BYTES];
+            rec.read_exact(&mut rx).expect("read monitor frame");
+            let mut samples = [0_i16; DEFAULT_AUDIO_FRAME_SAMPLES as usize];
+            decode_pcm16_le(&rx, &mut samples);
+            captured.extend_from_slice(&samples);
+        }
+        let (peak, _rms) = peak_and_rms_dbfs(&captured);
+        assert!(
+            peak > -20.0,
+            "expected audible loopback on temp sink A, got peak={peak:.2} dBFS"
+        );
+
+        let sink_a_idx =
+            LinuxVirtualAudioDevices::find_sink_index(sink_a).expect("sink A index present");
+        let verbose = LinuxVirtualAudioDevices::run_pactl(&["list", "sink-inputs"])
+            .expect("list sink-inputs");
+        let stream_info = parse_sink_inputs_info(&verbose)
+            .into_iter()
+            .find(|i| i.media_name.as_deref() == Some("snailXR Pin Test Play"))
+            .expect("find test playback sink-input");
+        assert_eq!(stream_info.sink_idx.as_deref(), Some(sink_a_idx.as_str()));
+
+        // Attempt to forcibly move the pinned playback stream onto sink B.
+        let _ = LinuxVirtualAudioDevices::run_pactl(&["move-sink-input", &stream_info.id, sink_b]);
+        thread::sleep(Duration::from_millis(50));
+
+        let verbose_after = LinuxVirtualAudioDevices::run_pactl(&["list", "sink-inputs"])
+            .expect("list sink-inputs after move attempt");
+        let after = parse_sink_inputs_info(&verbose_after)
+            .into_iter()
+            .find(|i| i.id == stream_info.id);
+        let stayed_on_a = after
+            .as_ref()
+            .is_some_and(|i| i.sink_idx.as_deref() == Some(sink_a_idx.as_str()));
+        if !stayed_on_a {
+            // If the server forced a move despite `PA_STREAM_DONT_MOVE`, our moved watchdog
+            // must immediately fail the next write so we never leak audio to the wrong sink.
+            let write_res = play.write_all(&tx);
+            assert!(
+                write_res.is_err(),
+                "stream moved off sink A without triggering moved_away error"
+            );
+        }
+
+        play.flush();
+        drop(rec);
+        drop(play);
     }
 }
