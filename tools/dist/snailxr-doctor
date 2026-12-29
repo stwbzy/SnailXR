@@ -1150,10 +1150,11 @@ check_audio() {
 
 check_service() {
     section "Service"
-    local has_srv=0 has_hub_unit=0 has_hub_desktop=0
+    local has_srv=0 has_hub_unit=0 has_hub_desktop=0 has_legacy_default=0
     local srv_active="" srv_enabled="" hub_active="" hub_enabled=""
     local srv_on=0 hub_unit_on=0 hub_desktop_on=0
     local -a hub_list=()
+    local legacy_unit
 
     if [ -f "$SX_UNIT_DIR/snailxr.service" ] ||
         { sx_have systemctl && systemctl --user cat snailxr.service >/dev/null 2>&1; }; then
@@ -1162,13 +1163,17 @@ check_service() {
     if [ -f "$SX_UNIT_DIR/snailxr-hub.service" ] || [ -f "$SX_SYSCONF/systemd/user/snailxr-hub.service" ]; then
         has_hub_unit=1
     fi
+    if [ -L "$SX_UNIT_DIR/default.target.wants/snailxr-hub.service" ] ||
+        [ -L "$SX_UNIT_DIR/default.target.wants/snailxr.service" ]; then
+        has_legacy_default=1
+    fi
     if sx_hub_desktop_autostart_enabled; then
         has_hub_desktop=1
         hub_desktop_on=1
         hub_list+=("snailxr-hub.desktop")
     fi
 
-    if [ "$has_srv" -eq 0 ] && [ "$has_hub_unit" -eq 0 ] && [ "$has_hub_desktop" -eq 0 ]; then
+    if [ "$has_srv" -eq 0 ] && [ "$has_hub_unit" -eq 0 ] && [ "$has_hub_desktop" -eq 0 ] && [ "$has_legacy_default" -eq 0 ]; then
         note "no snailxr.service or Hub autostart; start the server via SnailXR Server or: $CURRENT/bin/snail-server serve"
         return
     fi
@@ -1204,6 +1209,17 @@ check_service() {
         warn "both snailxr-hub.service and snailxr-hub.desktop are enabled; keep only one autostart method"
         fix "$CURRENT/bin/snailxr-hub autostart enable"
     fi
+
+    for legacy_unit in snailxr-hub.service snailxr.service; do
+        if [ -L "$SX_UNIT_DIR/default.target.wants/$legacy_unit" ]; then
+            warn "$legacy_unit is still enabled under default.target (with loginctl linger it can start before the display manager)"
+            if [ "$legacy_unit" = "snailxr-hub.service" ]; then
+                fix "$CURRENT/bin/snailxr-hub autostart enable   (or: systemctl --user reenable snailxr-hub.service)"
+            else
+                fix "systemctl --user reenable snailxr.service"
+            fi
+        fi
+    done
 
     if [ "$has_srv" -eq 1 ] && sx_have systemctl; then
         case "$srv_active" in

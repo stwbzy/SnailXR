@@ -10,10 +10,12 @@
 //!
 //! * [`Method::Xdg`]: a `.desktop` in `~/.config/autostart/`. KDE, GNOME, Xfce, Cinnamon, MATE,
 //!   LXQt and friends run it themselves, with the full session environment.
-//! * [`Method::Systemd`]: a user unit wanted by `default.target`. It starts at login whatever the
-//!   compositor is, so Hyprland, Sway or niri need nothing in their configuration.
-//! * [`Method::Manual`]: neither works (no systemd user manager, no desktop autostart). The app
-//!   shows the exact line for the user's compositor; it never edits somebody else's config.
+//! * [`Method::Systemd`]: a user unit wanted by `graphical-session.target` when the session brings
+//!   it up. It starts after the compositor and audio stack are ready — never before the display
+//!   manager even when `loginctl enable-linger` is enabled.
+//! * [`Method::Manual`]: neither works (no desktop autostart, and no active
+//!   `graphical-session.target` in systemd). The app shows the exact line for the user's
+//!   compositor; it never edits somebody else's config.
 //!
 //! Files are written for real (tests use a temporary `$HOME`); commands go through [`System`].
 //! Both files carry the installer marker so `uninstall.sh` and this module only ever remove what
@@ -28,7 +30,8 @@ use crate::system::System;
 /// The user unit written by the systemd method.
 pub const UNIT: &str = "snailxr-hub.service";
 /// Unit of the tarball install that starts a second server at login. (`snailxr-capture.service`
-/// is wanted by `snailxr.service`, never by `default.target` on its own.)
+/// is wanted by `snailxr.service`, never by `graphical-session.target` or `default.target` on its
+/// own.)
 pub const LEGACY_UNIT: &str = "snailxr.service";
 /// First words of the line `uninstall.sh` looks for before removing a file.
 pub const MARKER: &str = "Installed by SnailXR";
@@ -158,14 +161,30 @@ pub fn systemd_available(system: &dyn System) -> bool {
         })
 }
 
+/// Does this session bring up `graphical-session.target`?
+///
+/// A unit wanted by `graphical-session.target` never runs on bare window managers that do not
+/// activate it (for example Sway or i3 started without UWSM); those sessions fall back to
+/// [`Method::Manual`] instead of silently installing a unit that never starts. Targeting
+/// `default.target` is avoided because with `loginctl enable-linger` it starts before the display
+/// manager.
+pub fn graphical_session_active(system: &dyn System) -> bool {
+    system
+        .run(
+            "systemctl",
+            &["--user", "is-active", "graphical-session.target"],
+        )
+        .is_some_and(|out| matches!(out.stdout.trim(), "active" | "activating"))
+}
+
 /// The method for this session. The desktop's own autostart wins where it exists (full session
 /// environment: monitors are detected with `kscreen-doctor`/`xrandr`, which a unit started before
-/// the desktop imported its variables may not find); the user unit covers the compositors with
-/// no autostart of their own.
-pub fn choose(env: &Env, systemd: bool) -> Method {
+/// the desktop imported its variables may not find); the user unit covers compositors whose
+/// session brings up `graphical-session.target`.
+pub fn choose(env: &Env, systemd: bool, graphical_session: bool) -> Method {
     if env.has_native_autostart() {
         Method::Xdg
-    } else if systemd {
+    } else if systemd && graphical_session {
         Method::Systemd
     } else {
         Method::Manual
@@ -256,7 +275,8 @@ fn render_unit(hub: &Path) -> Result<String, String> {
          [Unit]\n\
          Description=SnailXR Server: desktop capture helper and streaming server\n\
          Documentation=https://github.com/stwbzy/SnailXR\n\
-         After=pipewire-pulse.socket pipewire-pulse.service pulseaudio.socket\n\
+         After=graphical-session.target pipewire-pulse.socket pipewire-pulse.service wireplumber.service pulseaudio.socket pulseaudio.service\n\
+         PartOf=graphical-session.target\n\
          StartLimitIntervalSec=60\n\
          StartLimitBurst=3\n\
          \n\
@@ -269,7 +289,7 @@ fn render_unit(hub: &Path) -> Result<String, String> {
          TimeoutStopSec=20\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n"
+         WantedBy=graphical-session.target\n"
     ))
 }
 
@@ -340,10 +360,18 @@ fn desktop_disabled(text: &str) -> bool {
     })
 }
 
+fn legacy_default_wants_link(paths: &Paths) -> PathBuf {
+    paths
+        .config_home()
+        .join("systemd/user/default.target.wants")
+        .join(UNIT)
+}
+
 /// Reads the machine; changes nothing.
 pub fn status(system: &dyn System, paths: &Paths, env: &Env) -> Status {
     let systemd = systemd_available(system);
-    let method = choose(env, systemd);
+    let graphical = systemd && graphical_session_active(system);
+    let method = choose(env, systemd, graphical);
     let hub = paths.hub_bin();
     let unit_path = paths.autostart_unit();
     let desktop_path = paths.autostart_desktop();
@@ -373,7 +401,12 @@ pub fn status(system: &dyn System, paths: &Paths, env: &Env) -> Status {
         Method::Xdg => unit_ours,
         Method::Manual => unit_ours || desktop_ours,
     };
-    let stale = enabled && (other_present || expected.as_deref() != current.as_deref());
+    // Older releases linked the unit into `default.target.wants/`; mark stale
+    // even if the unit file was already updated so `enable()` runs `reenable`.
+    let stale_default_wants =
+        method == Method::Systemd && legacy_default_wants_link(paths).symlink_metadata().is_ok();
+    let stale = enabled
+        && (other_present || stale_default_wants || expected.as_deref() != current.as_deref());
     let foreign = match method {
         Method::Systemd => unit_exists && !unit_ours,
         Method::Xdg => desktop_exists && !desktop_ours,
@@ -450,7 +483,10 @@ pub fn enable(system: &dyn System, paths: &Paths, env: &Env) -> Result<Status, S
             write_atomic(&unit, render_unit(&before.hub)?.as_bytes(), 0o644)
                 .map_err(|e| format!("{}: {e}", unit.display()))?;
             systemctl(system, &["daemon-reload"])?;
-            systemctl(system, &["enable", UNIT])?;
+            // `reenable` removes stale symlinks from older `[Install]` targets
+            // (such as `default.target.wants/`) and recreates only the current
+            // `graphical-session.target.wants/` link.
+            systemctl(system, &["reenable", UNIT])?;
             remove_ours(&paths.autostart_desktop())?;
         }
         Method::Xdg => {
@@ -469,7 +505,10 @@ fn drop_unit(system: &dyn System, paths: &Paths) -> Result<(), String> {
     if !ours(&read(&unit)) {
         return Ok(());
     }
-    if systemd_available(system) && unit_enabled(system, UNIT) {
+    if systemd_available(system)
+        && (unit_enabled(system, UNIT)
+            || legacy_default_wants_link(paths).symlink_metadata().is_ok())
+    {
         systemctl(system, &["disable", UNIT])?;
     }
     match std::fs::remove_file(&unit) {
@@ -566,21 +605,34 @@ mod tests {
         FakeSystem::new().command("systemctl --user is-system-running", false, "degraded\n")
     }
 
+    fn with_graphical_systemd() -> FakeSystem {
+        with_systemd().command(
+            "systemctl --user is-active graphical-session.target",
+            true,
+            "active\n",
+        )
+    }
+
     #[test]
     fn the_method_follows_what_the_session_can_do() {
-        assert_eq!(choose(&env("KDE"), true), Method::Xdg);
-        assert_eq!(choose(&env("KDE"), false), Method::Xdg);
-        assert_eq!(choose(&env("GNOME"), true), Method::Xdg);
-        assert_eq!(choose(&env("ubuntu:GNOME"), true), Method::Xdg);
-        assert_eq!(choose(&env("X-Cinnamon"), true), Method::Xdg);
+        assert_eq!(choose(&env("KDE"), true, true), Method::Xdg);
+        assert_eq!(choose(&env("KDE"), true, false), Method::Xdg);
+        assert_eq!(choose(&env("KDE"), false, false), Method::Xdg);
+        assert_eq!(choose(&env("GNOME"), true, true), Method::Xdg);
+        assert_eq!(choose(&env("ubuntu:GNOME"), true, true), Method::Xdg);
+        assert_eq!(choose(&env("X-Cinnamon"), true, true), Method::Xdg);
         let plasma_session =
             Env::from_lookup(|k| (k == "XDG_SESSION_DESKTOP").then(|| "plasma".into()));
-        assert_eq!(choose(&plasma_session, true), Method::Xdg);
-        assert_eq!(choose(&env("Hyprland"), true), Method::Systemd);
-        assert_eq!(choose(&env("sway"), true), Method::Systemd);
-        assert_eq!(choose(&Env::default(), true), Method::Systemd);
-        assert_eq!(choose(&env("Hyprland"), false), Method::Manual);
-        assert_eq!(choose(&Env::default(), false), Method::Manual);
+        assert_eq!(choose(&plasma_session, true, true), Method::Xdg);
+        assert_eq!(choose(&env("Hyprland"), true, true), Method::Systemd);
+        assert_eq!(choose(&env("sway"), true, true), Method::Systemd);
+        assert_eq!(choose(&Env::default(), true, true), Method::Systemd);
+        // Bare window managers without graphical-session.target fall back to manual.
+        assert_eq!(choose(&env("Hyprland"), true, false), Method::Manual);
+        assert_eq!(choose(&env("sway"), true, false), Method::Manual);
+        assert_eq!(choose(&Env::default(), true, false), Method::Manual);
+        assert_eq!(choose(&env("Hyprland"), false, false), Method::Manual);
+        assert_eq!(choose(&Env::default(), false, false), Method::Manual);
     }
 
     #[test]
@@ -607,11 +659,34 @@ mod tests {
     }
 
     #[test]
+    fn graphical_session_counts_only_when_active_or_activating() {
+        assert!(graphical_session_active(&with_graphical_systemd()));
+        let activating = FakeSystem::new().command(
+            "systemctl --user is-active graphical-session.target",
+            false,
+            "activating\n",
+        );
+        assert!(graphical_session_active(&activating));
+        let inactive = FakeSystem::new().command(
+            "systemctl --user is-active graphical-session.target",
+            false,
+            "inactive\n",
+        );
+        assert!(!graphical_session_active(&inactive));
+        assert!(!graphical_session_active(&FakeSystem::new()));
+    }
+
+    #[test]
     fn rendered_files_point_to_the_daemon_and_carry_the_marker() {
         let hub = Path::new("/home/ana/.local/share/snailxr/current/bin/snailxr-hub");
         let unit = render_unit(hub).unwrap();
         assert!(unit.contains("ExecStart=\"/home/ana/.local/share/snailxr/current/bin/snailxr-hub\" --daemon --idle-exit 0\n"));
-        assert!(unit.contains("WantedBy=default.target") && unit.contains(MARKER));
+        assert!(
+            unit.contains("After=graphical-session.target ")
+                && unit.contains("wireplumber.service")
+        );
+        assert!(unit.contains("PartOf=graphical-session.target"));
+        assert!(unit.contains("WantedBy=graphical-session.target") && unit.contains(MARKER));
         let desktop = render_desktop(hub).unwrap();
         assert!(desktop.starts_with("[Desktop Entry]\n") && desktop.contains(MARKER));
         assert!(desktop.contains("Exec=\"/home/ana/.local/share/snailxr/current/bin/snailxr-hub\" --daemon --idle-exit 0\n"));
@@ -640,9 +715,9 @@ mod tests {
     fn enabling_on_hyprland_writes_the_unit_and_enables_it() {
         let (paths, root) = temp_paths("systemd");
         install(&paths);
-        let system = with_systemd()
+        let system = with_graphical_systemd()
             .command("systemctl --user daemon-reload", true, "")
-            .command("systemctl --user enable snailxr-hub.service", true, "")
+            .command("systemctl --user reenable snailxr-hub.service", true, "")
             .command(
                 "systemctl --user is-enabled snailxr-hub.service",
                 true,
@@ -653,7 +728,51 @@ mod tests {
         assert!(status.enabled && !status.stale && status.installed);
         let text = std::fs::read_to_string(paths.autostart_unit()).unwrap();
         assert!(text.contains(&paths.hub_bin().display().to_string()));
+        assert!(text.contains("WantedBy=graphical-session.target"));
         assert!(!paths.autostart_desktop().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_default_target_symlink_marks_unit_stale_and_reenables() {
+        let (paths, root) = temp_paths("legacy-default-wants");
+        install(&paths);
+        let unit = paths.autostart_unit();
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, render_unit(&paths.hub_bin()).unwrap()).unwrap();
+        let legacy_link = legacy_default_wants_link(&paths);
+        std::fs::create_dir_all(legacy_link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&unit, &legacy_link).unwrap();
+
+        let system = with_graphical_systemd()
+            .command("systemctl --user daemon-reload", true, "")
+            .command("systemctl --user reenable snailxr-hub.service", true, "")
+            .command(
+                "systemctl --user is-enabled snailxr-hub.service",
+                true,
+                "enabled\n",
+            );
+        let before = status(&system, &paths, &env("Hyprland"));
+        assert!(before.enabled && before.stale);
+        assert!(enable(&system, &paths, &env("Hyprland")).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn systemd_without_graphical_session_falls_back_to_manual() {
+        let (paths, root) = temp_paths("no-graphical-session");
+        install(&paths);
+        let system = with_systemd().command(
+            "systemctl --user is-active graphical-session.target",
+            false,
+            "inactive\n",
+        );
+        let current = status(&system, &paths, &env("sway"));
+        assert_eq!(current.method, Method::Manual);
+        assert!(!current.enabled);
+        assert_eq!(current.manual.len(), 1);
+        assert!(current.manual[0].line.starts_with("exec "));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -661,9 +780,9 @@ mod tests {
     fn a_failing_systemctl_is_an_error_not_a_silent_success() {
         let (paths, root) = temp_paths("systemd-fails");
         install(&paths);
-        let system = with_systemd().command("systemctl --user daemon-reload", true, "");
+        let system = with_graphical_systemd().command("systemctl --user daemon-reload", true, "");
         let error = enable(&system, &paths, &env("Hyprland")).unwrap_err();
-        assert!(error.contains("enable"), "{error}");
+        assert!(error.contains("reenable"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

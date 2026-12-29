@@ -744,6 +744,25 @@ printf 'Hidden=true\n' >>"$H/.config/autostart/snailxr-hub.desktop"
 check "install --enable proceeds when desktop autostart is Hidden" install_p "$P1" --enable
 check "systemctl enable runs without conflict" grep -q 'enable --now snailxr.service' "$LOG"
 
+scenario "systemd default.target migration and capture unit ordering"
+new_sandbox svc_migration
+check "install with capture writes capture unit" install_p "$P1" --with-capture --yes
+check "capture unit orders after graphical-session.target" grep -qx 'After=graphical-session.target' "$H/.config/systemd/user/snailxr-capture.service"
+mkdir -p "$H/.config/systemd/user/default.target.wants"
+ln -s "../snailxr.service" "$H/.config/systemd/user/default.target.wants/snailxr.service"
+ln -s "../snailxr-hub.service" "$H/.config/systemd/user/default.target.wants/snailxr-hub.service"
+doctor
+check "doctor warns on snailxr.service under default.target" grep -q 'snailxr.service is still enabled under default.target' "$BOX/doctor.out"
+check "doctor warns on snailxr-hub.service under default.target" grep -q 'snailxr-hub.service is still enabled under default.target' "$BOX/doctor.out"
+: >"$LOG"
+check "upgrade migrates snailxr.service off default.target" install_p "$P2"
+check "install runs reenable to drop default.target link" grep -q 'systemctl --user reenable snailxr.service' "$LOG"
+check "install logs default.target migration" grep -q 'Migrated snailxr.service from default.target to graphical-session.target' "$BOX/install.out"
+: >"$LOG"
+check "install --enable also migrates via reenable + start" install_p "$P2" --enable
+check "install --enable runs reenable" grep -q 'systemctl --user reenable snailxr.service' "$LOG"
+check "install --enable starts migrated service" grep -q 'systemctl --user start snailxr.service' "$LOG"
+
 scenario "competing VR runtimes detection (ALVR, WiVRn, Envision, SteamVR)"
 new_sandbox competing_vr
 for pair in "ALVR:/opt/alvr/runtime" "WiVRn:/usr/share/wivrn/openvr" "Envision:/opt/envision/runtime" "SteamVR:/opt/SteamVR"; do

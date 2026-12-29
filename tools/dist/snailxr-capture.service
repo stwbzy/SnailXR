@@ -3,6 +3,7 @@
 [Unit]
 Description=SnailXR desktop capture helper
 Documentation=https://github.com/stwbzy/SnailXR
+After=graphical-session.target
 PartOf=snailxr.service
 Before=snailxr.service
 StartLimitIntervalSec=60

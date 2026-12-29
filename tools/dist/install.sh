@@ -294,7 +294,10 @@ reload_units() {
 }
 
 install_service() {
-    local hub_sources hub_list
+    local hub_sources hub_list had_default_wants=0
+    if [ -L "$SX_UNIT_DIR/default.target.wants/snailxr.service" ]; then
+        had_default_wants=1
+    fi
     write_unit snailxr.service "$SX_DATA/current/bin/snail-server" || return 0
     reload_units
     sx_info "Installed the user unit snailxr.service"
@@ -306,15 +309,33 @@ install_service() {
             sx_warn "skipping 'systemctl --user enable --now snailxr.service' so both are not enabled at once"
             sx_info "  for headless snailxr.service: disable Hub autostart ($SX_DATA/current/bin/snailxr-hub autostart disable), then run: systemctl --user enable --now snailxr.service"
             sx_info "  for desktop SnailXR Server: keep snailxr.service disabled"
+        elif [ "$had_default_wants" -eq 1 ] || sx_systemd_unit_enabled snailxr.service; then
+            if systemd_user reenable snailxr.service && systemd_user start snailxr.service; then
+                sx_info "Server enabled and started (logs: journalctl --user -u snailxr -f)"
+            else
+                sx_warn "could not enable snailxr.service"
+            fi
         elif systemd_user enable --now snailxr.service; then
             sx_info "Server enabled and started (logs: journalctl --user -u snailxr -f)"
         else
             sx_warn "could not enable snailxr.service"
         fi
-    elif [ -n "$hub_list" ] && { sx_systemd_unit_enabled snailxr.service || sx_systemd_unit_active snailxr.service; }; then
-        sx_warn "conflict: both snailxr.service and SnailXR Server autostart ($hub_list) are enabled/active and will fight over UDP/TCP ports 39450-39452"
-        sx_info "  for desktop SnailXR Server: systemctl --user disable --now snailxr.service   (or: $SX_DATA/current/bin/snailxr-hub autostart fix-conflicts)"
-        sx_info "  for headless snailxr.service: $SX_DATA/current/bin/snailxr-hub autostart disable"
+    else
+        if [ "$had_default_wants" -eq 1 ]; then
+            # Older releases installed snailxr.service under default.target;
+            # reenable drops that symlink so linger never starts it before the
+            # display manager.
+            if systemd_user reenable snailxr.service >/dev/null 2>&1; then
+                sx_info "Migrated snailxr.service from default.target to graphical-session.target"
+            else
+                sx_warn "could not migrate snailxr.service off default.target; run: systemctl --user reenable snailxr.service"
+            fi
+        fi
+        if [ -n "$hub_list" ] && { sx_systemd_unit_enabled snailxr.service || sx_systemd_unit_active snailxr.service; }; then
+            sx_warn "conflict: both snailxr.service and SnailXR Server autostart ($hub_list) are enabled/active and will fight over UDP/TCP ports 39450-39452"
+            sx_info "  for desktop SnailXR Server: systemctl --user disable --now snailxr.service   (or: $SX_DATA/current/bin/snailxr-hub autostart fix-conflicts)"
+            sx_info "  for headless snailxr.service: $SX_DATA/current/bin/snailxr-hub autostart disable"
+        fi
     fi
     if systemd_user is-active --quiet snailxr.service 2>/dev/null; then
         sx_info "If the server was already running, restart it to use this version: systemctl --user restart snailxr"
