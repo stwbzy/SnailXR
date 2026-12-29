@@ -25,6 +25,8 @@ use crate::slimevr::{
 };
 
 const START_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const AUDIO_SINK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const AUDIO_SINK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 const STANDABLE_FOLDER: &str = "Standable Full Body Estimation";
@@ -207,6 +209,38 @@ fn loopback_port_in_use(port: u16) -> bool {
     )
 }
 
+/// Whether `pactl list short sinks` reports at least one sink with a nonzero
+/// channel count. `driver_standable.so` initializes miniaudio against
+/// PulseAudio/PipeWire-Pulse and aborts in `pa_channel_map_init_extend` when
+/// the server is reachable yet exposes no usable sinks.
+fn pulse_sinks_ready(short_sinks_stdout: &str) -> bool {
+    short_sinks_stdout.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(_idx), Some(name)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        !name.is_empty() && !fields.any(|token| token == "0ch")
+    })
+}
+
+/// Returns `true` only when PulseAudio/PipeWire-Pulse responds to `pactl list
+/// short sinks` successfully yet lists no usable sink. If `pactl` is missing
+/// or the daemon is unreachable, returns `false` so startup is never blocked.
+fn pulse_audio_missing_sinks() -> bool {
+    let Ok(output) = Command::new("pactl")
+        .args(["list", "short", "sinks"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    !pulse_sinks_ready(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Socket inodes bound to local `port` in the contents of `/proc/net/tcp`.
 fn tcp_inodes_for_port(table: &str, port: u16) -> Vec<u64> {
     table
@@ -369,12 +403,16 @@ fn run_standable_worker(
     let mut next_attempt = Instant::now();
     let mut warned_missing = false;
     let mut warned_port = false;
+    let mut warned_audio = false;
+    let mut audio_wait_since: Option<Instant> = None;
     let mut body_revision = 0_u32;
 
     while !stop.load(Ordering::Acquire) {
         if gate.active() != BodySource::Standable {
             warned_missing = false;
             warned_port = false;
+            warned_audio = false;
+            audio_wait_since = None;
             thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -422,6 +460,35 @@ fn run_standable_worker(
         if warned_port {
             println!("STANDABLE port {DRIVER_PORT} is free again; starting host");
             warned_port = false;
+        }
+
+        // `driver_standable.so` aborts inside `pa_channel_map_init_extend` if
+        // PipeWire-Pulse is reachable before WirePlumber registers any sinks.
+        if pulse_audio_missing_sinks() {
+            let started = *audio_wait_since.get_or_insert_with(Instant::now);
+            if started.elapsed() < AUDIO_SINK_WAIT_TIMEOUT {
+                if !warned_audio {
+                    eprintln!(
+                        "snail-server: Standable waiting for a PulseAudio/PipeWire audio sink before starting host..."
+                    );
+                    warned_audio = true;
+                }
+                next_attempt = Instant::now() + AUDIO_SINK_POLL_INTERVAL;
+                continue;
+            }
+            if warned_audio {
+                eprintln!(
+                    "snail-server: Standable audio sink wait timed out after {}s; starting host anyway",
+                    AUDIO_SINK_WAIT_TIMEOUT.as_secs()
+                );
+                warned_audio = false;
+            }
+        } else {
+            if warned_audio {
+                println!("STANDABLE audio sink is ready; starting host");
+                warned_audio = false;
+            }
+            audio_wait_since = None;
         }
 
         let sock_path = standable_socket_path();
@@ -608,6 +675,22 @@ mod tests {
    3: 0100007F:9B3E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0
 ";
         assert_eq!(tcp_inodes_for_port(table, DRIVER_PORT), vec![111]);
+    }
+
+    #[test]
+    fn pulse_sinks_ready_requires_a_sink_with_nonzero_channels() {
+        assert!(!pulse_sinks_ready(""));
+        assert!(!pulse_sinks_ready("   \n\n"));
+        assert!(!pulse_sinks_ready(
+            "0\tauto_null\tPipeWire\ts16le 0ch 48000Hz\tSUSPENDED\n"
+        ));
+        assert!(pulse_sinks_ready(
+            "101\tsnailxr_audio\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n"
+        ));
+        assert!(pulse_sinks_ready(
+            "0\tauto_null\tPipeWire\ts16le 0ch 48000Hz\tSUSPENDED\n\
+             65\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n"
+        ));
     }
 
     #[test]

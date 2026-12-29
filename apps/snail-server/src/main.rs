@@ -1490,12 +1490,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
             Arc::clone(&body_gate),
         )
     });
-    let standable_bridge = snail_server::standable::standable_enabled().then(|| {
-        snail_server::standable::StandableBridge::start_gated(
-            Arc::clone(&pose_slot),
-            Arc::clone(&body_gate),
-        )
-    });
     let slimevr_trackers = slimevr_bridge
         .as_ref()
         .map(snail_server::slimevr::SlimeVrBridge::tracker_count);
@@ -1529,9 +1523,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     }
     if let Some(bridge) = &slimevr_bridge {
         sink = sink.with_slimevr(bridge.input_handle());
-    }
-    if let Some(bridge) = &standable_bridge {
-        sink = sink.with_standable(bridge.input_handle());
     }
     // «Calibrate FBT» in VRChat: the estimated trackers strike the T-pose.
     // Its log is only read while they are the active source.
@@ -1707,6 +1698,18 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         println!("AUDIO virtual drivers disabled (--no-audio --no-mic)");
         None
     };
+    // Start Standable after the virtual audio runtime is up so PipeWire/PulseAudio
+    // already exposes a sink before `driver_standable.so` initializes miniaudio
+    // (otherwise `pa_channel_map_init_extend` aborts with 0 channels).
+    let standable_bridge = snail_server::standable::standable_enabled().then(|| {
+        snail_server::standable::StandableBridge::start_gated(
+            Arc::clone(&pose_slot),
+            Arc::clone(&body_gate),
+        )
+    });
+    if let Some(bridge) = &standable_bridge {
+        sink = sink.with_standable(bridge.input_handle());
+    }
     let mut server = M7SyntheticServer::bind(srv_cfg)
         .map_err(|e| format_operator_error(&e))?
         .with_settings(session_settings)
