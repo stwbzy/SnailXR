@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-28
+## [0.4.0] - 2026-12-29
 
 Protocol: `v0.31` (up from `v0.30` in `0.3.0`) · Android: `versionCode 47` (up from `46`, `io.github.stwbzy.snailxr`).
 
@@ -62,6 +62,8 @@ Protocol: `v0.31` (up from `v0.30` in `0.3.0`) · Android: `versionCode 47` (up 
   - Detected and cleaned up stale/broken `snail-spout.service` / `snail-spout.socket` systemd units pointing to removed binaries, added missing-bridge warnings in SnailXR Server, logged missing `spectator.sock` clearly instead of failing silently, and updated OBS plugin/installer instructions to `Settings → OBS`.
 - **Automatic sharpening keeps colours**: with the game below stream resolution (render scale under 100 %) the automatic CAS pass introduced in `0.3.0` drew bright/dark halos and shifted colours; it now adjusts luma only within the neighbour cross range. The «Sharpness» slider works as before.
 - **Transport, reconnection & hot-swap stability**: added TCP keepalive/user-timeout, `EINTR` and transient UDP error isolation, wired lane leak/framing fixes, separate realtime RX watchdog on Quest, zombie session preemption, exponential reconnect backoff, and `CLIENT_CAP_PACING` negotiation so older `vrclient.so` instances in running games no longer drop Canal B during server updates.
+- **Native in-VR desktop layer recovery after transient stalls**: a first-frame watchdog timeout (for example during a temporary PC GPU/VRAM stall) no longer latches eye-compositing fallback for the rest of the session; closing the in-VR desktop now cancels any unsent fallback or sends `DesktopLayerState::Ready` so the server resets the desktop layer and the next open restores the native 72 Hz OpenXR quad layer (permanent fallback still triggers on real decoder errors or after 3 consecutive frameless timeouts before any frame has rendered).
+- **Linux PulseAudio/PipeWire microphone stream pinning**: switched `snail-audio` from `libpulse-simple.so.0` to `libpulse.so.0` with `PA_STREAM_DONT_MOVE`, PipeWire `node.dont-move` / `node.dont-reconnect` / `node.dont-fallback` / `state.restore-target=false` properties, and a moved-device watchdog so WirePlumber/PulseAudio cannot silently reroute `snailXR Microphone Uplink` onto `snailxr_audio` (preventing mic silence and headset self-echo).
 
 ## [0.3.0] - 2026-12-25
 
