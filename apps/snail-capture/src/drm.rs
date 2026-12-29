@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 
 const DRM_IOCTL_BASE: u64 = b'd' as u64;
 
+const fn io(nr: u64) -> u64 {
+    (DRM_IOCTL_BASE << 8) | nr
+}
+
 const fn iowr(nr: u64, size: usize) -> u64 {
     (3 << 30) | ((size as u64) << 16) | (DRM_IOCTL_BASE << 8) | nr
 }
@@ -195,6 +199,7 @@ struct DrmModeGetProperty {
 
 const DRM_IOCTL_GEM_CLOSE: u64 = iow(0x09, size_of::<DrmGemClose>());
 const DRM_IOCTL_SET_CLIENT_CAP: u64 = iow(0x0d, size_of::<DrmSetClientCap>());
+const DRM_IOCTL_DROP_MASTER: u64 = io(0x1f);
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = iowr(0x2d, size_of::<DrmPrimeHandle>());
 const DRM_IOCTL_WAIT_VBLANK: u64 = iowr(0x3a, size_of::<DrmWaitVblank>());
 const DRM_IOCTL_MODE_GETRESOURCES: u64 = iowr(0xa0, size_of::<DrmModeCardRes>());
@@ -397,6 +402,12 @@ impl Card {
             path: path.to_owned(),
             property_names: HashMap::new(),
         };
+        // Opening `/dev/dri/cardN` implicitly grants DRM master when no
+        // compositor or display manager currently holds it (e.g. during early
+        // boot right after Plymouth quits). Drop master immediately so we
+        // never block Xorg/Wayland from taking the display; `GETFB2` still
+        // returns buffer handles via `CAP_SYS_ADMIN`.
+        card.drop_master()?;
         let mut cap = DrmSetClientCap {
             capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
             value: 1,
@@ -414,6 +425,37 @@ impl Card {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Relinquishes DRM master if opening this card implicitly acquired it.
+    fn drop_master(&self) -> io::Result<()> {
+        match self.ioctl_none(DRM_IOCTL_DROP_MASTER) {
+            Ok(()) => {
+                eprintln!(
+                    "snail-capture: dropped DRM master on {}",
+                    self.path.display()
+                );
+                Ok(())
+            }
+            Err(error) if is_not_master_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ioctl_none(&self, request: u64) -> io::Result<()> {
+        loop {
+            // SAFETY: `request` is an `_IO` ioctl that takes no argument.
+            let result =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, 0 as libc::c_ulong) };
+            if result == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR | libc::EAGAIN) => continue,
+                _ => return Err(error),
+            }
+        }
     }
 
     fn ioctl<T>(&self, request: u64, argument: &mut T) -> io::Result<()> {
@@ -635,6 +677,17 @@ impl Card {
     }
 }
 
+/// Expected kernel errors from `DRM_IOCTL_DROP_MASTER` when this fd is not the
+/// current DRM master:
+/// - `EINVAL`: caller has `CAP_SYS_ADMIN` (or was previously master), not master now.
+/// - `EACCES` / `EPERM`: unprivileged caller (`probe` without `CAP_SYS_ADMIN`), not master.
+fn is_not_master_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::EACCES | libc::EPERM)
+    )
+}
+
 fn mode_of(mode: &DrmModeModeInfo) -> Mode {
     let total = u64::from(mode.htotal) * u64::from(mode.vtotal);
     let refresh_millihz = (u64::from(mode.clock) * 1_000_000)
@@ -734,6 +787,26 @@ mod tests {
         assert_eq!(DRM_IOCTL_WAIT_VBLANK, 0xc018_643a);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640d);
+        assert_eq!(DRM_IOCTL_DROP_MASTER, 0x641f);
+    }
+
+    #[test]
+    fn drop_master_ignores_only_not_master_errnos() {
+        assert!(is_not_master_error(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+        assert!(is_not_master_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(is_not_master_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!is_not_master_error(&io::Error::from_raw_os_error(
+            libc::ENODEV
+        )));
+        assert!(!is_not_master_error(&io::Error::from_raw_os_error(
+            libc::EBADF
+        )));
     }
 
     #[test]

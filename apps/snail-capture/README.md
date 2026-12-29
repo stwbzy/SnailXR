@@ -27,10 +27,11 @@ the capability.
 
 What the helper does with it, and nothing else:
 
-- Opens one `/dev/dri/cardN` and uses read-only KMS ioctls: resources,
-  CRTCs, connectors, encoders, planes, plane properties, `GETFB2`, vblank
-  waits. It never sets modes, never becomes DRM master and never maps
-  buffers.
+- Opens one `/dev/dri/cardN`, immediately calls `DRM_IOCTL_DROP_MASTER` so it
+  never holds DRM master (even if started before a compositor or display
+  manager), and uses read-only KMS ioctls: resources, CRTCs, connectors,
+  encoders, planes, plane properties, `GETFB2`, vblank waits. It never sets
+  modes and never maps buffers.
 - Exports only the primary and cursor plane framebuffers of the CRTC the
   server picked (`PRIME_HANDLE_TO_FD`, read-only, close-on-exec) and closes
   every handle `GETFB2` gave right away.
