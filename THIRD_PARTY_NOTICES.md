@@ -194,12 +194,12 @@ and: `gethostname`, `glutin`, `glutin_egl_sys` and `winit` are under the
 | xcursor | 0.3.11 | MIT | 2020 Samuele Esposito |
 | xkbcommon-dl | 0.4.2 | MIT | 2023 Kirill Chibisov |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | 2022-2023 John Nunley |
-| zbus | 5.19.1 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zbus | 5.19.2 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
 | zbus_names | 4.3.5 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
 | zcheapstr | 1.4.0 | MIT | 2026 Zeeshan Ali Khan & zcheapstr contributors |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2019-2023 The Fuchsia Authors |
-| zvariant | 5.15.1 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
-| zvariant_utils | 4.2.0 | MIT | Zeeshan Ali Khan, turbocooler |
+| zvariant | 5.15.2 | MIT | 2024 Zeeshan Ali Khan & zbus contributors |
+| zvariant_utils | 4.2.1 | MIT | Zeeshan Ali Khan, turbocooler |
 
 ## AppImage runtime (AppImage only)
 
