@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+Protocol: `v0.31` (unchanged from `0.4.0`) · Android: `versionCode 48` (up from `47`, `io.github.stwbzy.snailxr`).
+
+> **Note:** This is a Linux host hotfix release. No Quest or protocol changes were made — users already on the `0.4.0` Quest APK do not need to reinstall it. Users who previously installed the privileged desktop capture helper (`/usr/local/libexec/snailxr/snail-capture`) should update it as well (`./install.sh --with-capture` or `tools/install_capture_helper.sh`) so it picks up the DRM master fix.
+
+### Fixed
+
+- **Boot-time black screen / DRM master starvation (`snail-capture`)**: `snail-capture` now calls `DRM_IOCTL_DROP_MASTER` immediately after opening `/dev/dri/cardN` (ignoring non-master `EINVAL`/`EACCES`/`EPERM` while still relying on `CAP_SYS_ADMIN` for `GETFB2`). Previously, starting `snail-capture` before the display manager or compositor took the display could implicitly acquire DRM master and block Xorg/Wayland (`drmSetMaster failed: Device or resource busy`).
+- **Systemd autostart ordering & migration (`snailxr-hub`, `install.sh`, `snailxr-doctor`)**: moved `snailxr-hub.service` from `default.target` to `WantedBy=graphical-session.target` / `PartOf=graphical-session.target` with `After=graphical-session.target ... wireplumber.service`, ordered `snailxr-capture.service` `After=graphical-session.target`, and migrated lingering `default.target.wants/` symlinks automatically via `systemctl --user reenable` (with `snailxr-doctor` warning if any legacy `default.target.wants/` link remains). Bare window managers without an active `graphical-session.target` now fall back to manual autostart instead of installing a unit that starts before login under `loginctl enable-linger`.
+- **Early-boot Standable crash (`snail-server`)**: `StandableBridge` now starts after `LinuxAudioRuntime` registers `snailxr_audio` (and shuts down before it) and runs a bounded `pactl list short sinks` preflight wait before spawning `snail-standable-host`, preventing `driver_standable.so` from aborting (`SIGABRT` in `pa_channel_map_init_extend`) when PipeWire-Pulse is reachable before any audio sink exists.
+
 ## [0.4.0] - 2026-12-29
 
 Protocol: `v0.31` (up from `v0.30` in `0.3.0`) · Android: `versionCode 47` (up from `46`, `io.github.stwbzy.snailxr`).
@@ -221,7 +233,8 @@ Initial public alpha release. Protocol: `v0.17` · Android: `versionCode 42`.
 
 - Accepted V2/V3 `apksigner` digest prefixes in `.github/scripts/verify-apk.sh` (`bde06f1`).
 
-[Unreleased]: https://github.com/stwbzy/SnailXR/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/stwbzy/SnailXR/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/stwbzy/SnailXR/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/stwbzy/SnailXR/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/stwbzy/SnailXR/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/stwbzy/SnailXR/compare/v0.1.1...v0.2.0
