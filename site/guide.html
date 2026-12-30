@@ -296,8 +296,7 @@ sudo firewall-cmd --reload</code></pre>
               <line x1="12" y1="17" x2="12.01" y2="17"/>
             </svg>
             <div>
-              <strong>Trusted LAN only:</strong> 4-digit pairing prevents unauthorized devices from connecting,
-              but it does <em>not</em> encrypt the video or audio stream. Never expose ports <span class="mono num">39450&ndash;39452</span> to the public internet.
+              <strong>Encrypted on trusted LAN / USB:</strong> Paired sessions on SnailXR <span class="num">0.4.0+</span> (<code class="inline-code">v0.31</code>) encrypt both TCP control and realtime video/audio/tracking with <strong>ChaCha20-Poly1305 AEAD</strong>. Still perform initial 4-digit pairing on a trusted local network or USB, and never expose ports <span class="mono num">39450&ndash;39452</span> to the public internet.
             </div>
           </div>
         </section>

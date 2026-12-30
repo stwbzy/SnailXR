@@ -8,7 +8,7 @@ that speaks it. Background: [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIA
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
-| `PROTOCOL_MINOR` | 30 | Newest minor this build speaks |
+| `PROTOCOL_MINOR` | 31 | Newest minor this build speaks |
 | `OLDEST_NEGOTIATED_MINOR` | 5 | Oldest minor applications negotiate |
 | `MIN_PROTOCOL_MINOR` | 1 | Oldest minor the codec can still decode (tools/fixtures) |
 
@@ -150,9 +150,9 @@ top of negotiation (RFC-0006):
 | 0.23 | 0.5 (18r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
 
 `Nr` = after `N` retries against a pre-RFC-0006 exact-version `0.5` server.
-`version::tests::compatibility_matrix_v05_to_v29` and
-`tests/compatibility_matrix.rs` check all 625 `(0.5..=0.29) × (0.5..=0.29)`
-pairs, all 54 message types, and all 33 capability flags automatically. The
+`version::tests::compatibility_matrix_v05_to_v31` and
+`tests/compatibility_matrix.rs` check all 729 `(0.5..=0.31) × (0.5..=0.31)`
+pairs, all message types, and all 36 capability flags automatically. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
 `apps/snail-quest/src/network.rs` (exact 0.5 server, negotiating 0.6 server,

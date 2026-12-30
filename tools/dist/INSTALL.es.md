@@ -154,7 +154,7 @@ conectarse.
 
 1. Arranca el servidor en el PC (SnailXR Server lo arranca al abrirse).
 2. En el visor, el menú de SnailXR se abre solo cuando no hay ningún PC conectado (después: mantén
-   **B** del mando derecho 3 segundos). Elige tu PC en *PCs en tu red*, usa *IP manual*, o conecta
+   pulsado el **clic del joystick derecho** 1 segundo). Elige tu PC en *PCs en tu red*, usa *IP manual*, o conecta
    un cable USB-C de datos (con `adb` instalado y depuración USB permitida) y pulsa **Conectar por
    cable USB** en SnailXR Server (o elige *Cable USB* en el visor).
 3. El visor muestra *Emparejar con este PC* y el **PC muestra un código de 4 dígitos**: en
@@ -176,9 +176,15 @@ snail-server pairings forget <client_id o prefijo>
 snail-server pairings reset
 ```
 
-**Límites del emparejamiento:** no cifra el tráfico. Quien capture el tráfico de tu red mientras
-emparejas puede obtener el secreto, y no protege de un atacante que intercepte o suplante el tráfico.
-Usa SnailXR en redes de confianza y no expongas nunca sus puertos a internet.
+**Cifrado y límites del emparejamiento:** desde SnailXR `0.4.0` (protocolo `v0.31`,
+`TRANSPORT_AEAD_V1`), una vez emparejado, **ChaCha20-Poly1305 AEAD** con claves de sesión derivadas
+con **HKDF-SHA256** cifra y autentica automáticamente tanto el canal de control TCP (`39451/tcp`:
+ajustes, ratón/teclado, gamepad, lanzamiento de juegos) como el tráfico en tiempo real (`39452/udp`
+o TCP por USB: vídeo, audio, micrófono, tracking, háptica) con ventana anti-replay de 256 paquetes y
+roaming UDP autenticado. Aun así, el **intercambio inicial del código de 4 dígitos** podría atacarse
+por fuerza bruta offline si alguien lo captura, y versiones anteriores (`<= v0.30`) no negocian
+cifrado. Empareja siempre en una red local de confianza o por USB y no expongas los puertos a
+internet.
 
 El idioma del menú (inglés o español) es la opción *Idioma* (*Language*) de los ajustes del menú.
 

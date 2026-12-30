@@ -2,19 +2,28 @@
 
 Pairing between a headset and a PC (`PAIRING_V1`,
 [RFC-0006](../../docs/rfcs/RFC-0006-PROTOCOL-NEGOTIATION-SETTINGS-DESKTOP.md)):
-SHA-256 and HMAC-SHA256, the exact MACs of the exchange, the state machines of
-both ends and their secrets files. No external dependencies; the same code runs
-in the PC server and in the headset app. The message bytes live in
-`snail-protocol`; sockets, UI and policy belong to the applications.
+SHA-256 and HMAC-SHA256, constant-time checks (`subtle`), the exact MACs of the
+exchange, the state machines of both ends, and their secrets files. The same
+code runs in the PC server and in the headset app. The message bytes live in
+`snail-protocol`; sockets, AEAD session encryption (`snail-transport`), UI, and
+policy belong to the applications.
 
 ## What it protects
 
-It stops other devices on the LAN from connecting without permission. It does
-**not** encrypt any traffic. Whoever captures a pairing can brute-force the
-4-digit code offline and obtain the secret, and nothing here stops a
-man-in-the-middle or IP spoofing against the UDP session. A fake PC that
-receives `SubmitCode` can brute-force the code too and answer with a valid
-`Paired`: only the proof of `Authenticated` needs the stored secret.
+It stops other devices on the LAN from connecting without permission, and on
+protocol `v0.31+` ([ADR-0015](../../docs/decisions/ADR-0015-TRANSPORT-AEAD-AND-PAIRING-CRYPTO.md))
+the authenticated shared secret and handshake nonces (`SessionMaterial`) are
+handed to `snail-transport` to derive per-session **ChaCha20-Poly1305 AEAD**
+keys (`TRANSPORT_AEAD_V1`) for both TCP control and realtime UDP/wired-TCP
+traffic.
+
+The pairing crate itself does not encrypt packets on the wire, and the
+**initial 4-digit pairing exchange** remains bounded by the 4-digit code:
+whoever captures that first pairing exchange can brute-force the 4-digit code
+offline and obtain the secret, and a fake PC receiving `SubmitCode` can
+brute-force the code too (only the proof of `Authenticated` requires the stored
+secret). Perform initial pairing on a trusted LAN or over USB; legacy peers
+(`<= v0.30`) without `TRANSPORT_AEAD_V1` run unencrypted after authentication.
 
 ## One connection, one exchange
 

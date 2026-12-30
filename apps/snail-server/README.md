@@ -2,7 +2,7 @@
 
 `snail-server` is SnailXR's Linux PCVR streaming server and composition root. In production (`serve`), it binds the session control/realtime sockets, discovers headsets on the LAN, pairs them with a 4-digit code, coordinates local OpenVR tracking (`pose.sock`) and Vulkan DMA-BUF frame capture (`frame.sock`), encodes video on the GPU (VA-API on Intel/AMD or CUDA/NVENC on NVIDIA), estimates SSW motion fields, streams bidirectional audio, forwards desktop capture and input, hosts 4-in-1 full-body tracking (Meta XR FBT-E, SlimeVR, Standable, estimated FBT), and serves RAM replay clips and the OBS Studio mirror.
 
-See the [root README](../../README.md) for quick-start instructions, [`WIRE_FORMAT.md`](../../crates/snail-protocol/WIRE_FORMAT.md) for protocol `v0.23`, and [`COMPATIBILITY.md`](../../crates/snail-protocol/COMPATIBILITY.md) for version negotiation rules.
+See the [root README](../../README.md) for quick-start instructions, [`COMPATIBILITY.md`](../../crates/snail-protocol/COMPATIBILITY.md) for protocol `v0.31` version negotiation rules, [`WIRE_FORMAT.md`](../../crates/snail-protocol/WIRE_FORMAT.md) for wire layouts, and [`ADR-0015`](../../docs/decisions/ADR-0015-TRANSPORT-AEAD-AND-PAIRING-CRYPTO.md) for transport encryption.
 
 ## Long-running server (`serve`)
 
@@ -78,7 +78,7 @@ A damaged file is never overwritten: nobody can pair or authenticate until it is
 `--allow-unpaired` admits only legacy headsets (and `headset-sim`) that do not advertise `PAIRING_V1`, without desktop, pointer, keyboard, desktop overlay/layer, microphone, settings, or streamers capabilities. A headset advertising `PAIRING_V1` must always pair. **Any device on the LAN can impersonate an unpaired legacy headset**, so use `--allow-unpaired` only on trusted networks.
 
 > [!NOTE]
-> Pairing prevents unauthorized devices on your LAN from opening a session, **but it does not encrypt the stream**.
+> On protocol `v0.31+` (SnailXR `0.4.0+`), paired sessions automatically negotiate `TRANSPORT_AEAD_V1` ([ADR-0015](../../docs/decisions/ADR-0015-TRANSPORT-AEAD-AND-PAIRING-CRYPTO.md)): **ChaCha20-Poly1305 AEAD** with per-session **HKDF-SHA256** directional keys encrypts and authenticates both the TCP control stream (`39451/tcp`) and realtime video/audio/tracking traffic (`39452/udp` or wired USB TCP lanes) with anti-replay protection and authenticated UDP roaming. Initial 4-digit pairing should still be done on a trusted LAN or USB, and legacy (`<= v0.30`) or `--allow-unpaired` sessions run unencrypted.
 
 ### Events & control for apps (`--events-fd`, `--events-socket`, `ctl`)
 

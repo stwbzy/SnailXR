@@ -152,8 +152,8 @@ The first time, the headset has to be paired with the PC. This stops other devic
 from connecting.
 
 1. Start the server on the PC (SnailXR Server does when it opens).
-2. In the headset, the SnailXR menu opens by itself when no PC is connected (later: hold **B** on the
-   right controller for 3 seconds). Choose your PC under *PCs on your network*, use *Manual IP*, or
+2. In the headset, the SnailXR menu opens by itself when no PC is connected (later: hold the
+   **right thumbstick click** for 1 second). Choose your PC under *PCs on your network*, use *Manual IP*, or
    plug in a USB-C data cable (with `adb` installed and USB debugging allowed) and click **Connect
    via USB cable** in SnailXR Server (or pick *USB cable* in the headset).
 3. The headset shows *Pair with this PC* and the **PC shows a 4-digit code**: in the
@@ -175,9 +175,14 @@ snail-server pairings forget <client_id or prefix>
 snail-server pairings reset
 ```
 
-**Limits of pairing:** it does not encrypt the stream. Someone who records your network traffic while
-you pair can recover the secret, and it does not protect against an attacker who intercepts or
-spoofs traffic. Use SnailXR on networks you trust and never expose its ports to the internet.
+**Encryption & limits of pairing:** on SnailXR `0.4.0+` (protocol `v0.31`, `TRANSPORT_AEAD_V1`),
+once paired, **ChaCha20-Poly1305 AEAD** with per-session **HKDF-SHA256** keys automatically encrypts
+and authenticates both the TCP control channel (`39451/tcp`: settings, desktop mouse/keyboard,
+gamepad, game launches) and realtime traffic (`39452/udp` or wired USB TCP: video, audio, mic,
+tracking, haptics) with a 256-packet anti-replay window and authenticated UDP roaming. However, the
+**initial 4-digit pairing exchange** can still be brute-forced offline if recorded, and older peers
+(`<= v0.30`) fall back to unencrypted transport. Pair on a trusted LAN or USB, and never expose
+SnailXR's ports to the internet.
 
 The menu language (English or Spanish) is the *Language* option in the menu's settings.
 
