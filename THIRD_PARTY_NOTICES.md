@@ -340,11 +340,13 @@ for Mocktail's own submodules and runtime library notes.
 
 ## Fonts (Quest APK and Linux host)
 
-Latin-1 subsets of these fonts are embedded in the user interface. All of them are
+Subsets of these fonts are embedded in the user interface. All of them are
 under the [SIL Open Font License 1.1](#sil-open-font-license-11).
 
 - Noto Sans and Noto Sans Mono: Copyright 2022 The Noto Project Authors
   (https://github.com/notofonts/latin-greek-cyrillic)
+- Noto Sans KR, Noto Sans SC and Noto Sans TC: Copyright 2014-2021 Adobe
+  (http://www.adobe.com/), with Reserved Font Name "Source"
 - Baloo 2: Copyright 2019 The Baloo 2 Project Authors (https://github.com/EkType/Baloo2)
 - Fredoka: Copyright 2016 The Fredoka Project Authors
   (https://github.com/hafontia/Fredoka-One)

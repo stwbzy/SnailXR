@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PICO headsets, experimental and not yet tried on a real one** (`snail-openxr-client`, `snail-quest`): the client suggests bindings for the PICO Neo3, PICO 4 and PICO 4 Ultra controllers where the runtime lacks the Meta ones, and `tools/build_quest_apk.sh --release --headset pico` builds an APK with the manifest PICO OS needs. The Quest APK keeps its manifest and bindings. Meta body tracking is not available on PICO, nor is the measured wireframe room on headsets without `XR_META_environment_depth` (only the camera outlines are left).
 - **Full body on PICO, tested only on the PC** (`snail-openxr-client`, `snail-quest`): the client reads the PICO Motion Trackers through `XR_BD_body_tracking` and sends them as `META_BODY_V1`, so the supervisor and leg lock of the PC work as on Quest. Without calibrated trackers nothing reaches the game. The menu shows the source as **PICO**, with **Calibrate trackers** in place of the calibration reset.
 - **10-bit color as a normal setting** (`ten_bit_color`, setting 55; off by default): a switch in the headset menu (*Image › Advanced*) and in SnailXR Server (*Video*). Both say whether the video being sent really has 10 bits: with H.264, or when the GPU or the headset cannot do it, it stays at 8. `SNAILXR_10BIT=1` still turns it on at start.
+- **36 languages (Quest menu and SnailXR Server)**: the language of the headset and of the PC is detected the first time, and **Language** (globe icon) opens a panel that lists every language by its own name. The choice can also stay on **Automatic**. Everything but English and Spanish is an automatic translation: corrections are welcome, see [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md).
+
+### Changed
+
+- **Notifications and media titles** in Greek, Cyrillic, Vietnamese and Central European letters are now shown in the headset instead of being dropped.
+- The summary of missed notifications follows the language of the PC.
 
 ### Fixed
 
