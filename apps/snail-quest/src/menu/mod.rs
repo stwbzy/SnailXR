@@ -47,6 +47,7 @@ mod streamers_face;
 mod tests;
 mod theme_wave;
 mod toast;
+mod tour;
 mod tracking;
 mod tracking_face;
 mod vision_keyboard;
@@ -280,6 +281,8 @@ pub(crate) struct MenuOverlay {
     vr_desktop_session_gen: Option<u64>,
     vr_desktop_grab: Option<VrDesktopGrab>,
     prev_grip_pressed: [bool; 2],
+    /// The controller guide.
+    tour: tour::client::TourSlot,
     vr_was_aiming: [bool; 2],
     vr_entry_blocked_mask: [u8; 2],
     last_published_vr_overlay: Option<DesktopOverlayUpdate>,
@@ -978,6 +981,7 @@ impl MenuOverlay {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0x5EED, |elapsed| elapsed.subsec_nanos()),
             ),
+            tour: tour::client::TourSlot::new(setup.settings.controller_tour_pending),
             menu_button: MenuButton::new(false),
             monitor_pinch: hand_gestures::MonitorPinch::default(),
             space_drag: SpaceDragSignal::default(),
@@ -3544,6 +3548,7 @@ impl MenuOverlay {
         output.sky = Some(SkyRequest {
             cube: scenery.sky.clone(),
             orientation: self.zen_stage.orientation(),
+            light: 1.0,
             opacity,
             hide_projection,
             scenery_images: scenery.images.clone(),
@@ -3911,7 +3916,7 @@ impl MenuOverlay {
         game_launcher::LauncherInput {
             head: input.head,
             worn: input.focused,
-            free: input.desktop_shape.is_some() && !self.open,
+            free: input.desktop_shape.is_some() && !self.open && !self.tour.comes_first(),
             taken: self.open || self.alarm.ringing,
             skip: asleep,
             distance: game_launcher::distance_for(screen),

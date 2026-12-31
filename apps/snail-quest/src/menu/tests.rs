@@ -1687,9 +1687,9 @@ fn a_pairing_request_opens_the_menu_once() {
 fn static_layers_upload_once() {
     let mut menu = overlay(3.0);
     let specs = menu.layer_specs();
-    assert_eq!(specs.len(), STROKES + 3);
+    assert_eq!(specs.len(), STROKES + 4);
     let previous = overlay_with(3.0, QuestSettings::with_rocio());
-    assert_eq!(previous.layer_specs().len(), STROKES);
+    assert_eq!(previous.layer_specs().len(), STROKES + 1);
     assert!(specs.len() <= snail_openxr_client::MAX_OVERLAY_LAYERS);
     for layer in [BEAM, CURSOR, BEAM_2, CURSOR_2] {
         let image = menu.latest_image(layer, 0).unwrap();

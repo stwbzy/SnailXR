@@ -93,6 +93,8 @@ pub(crate) enum MenuEvent {
     WorkspaceDock(bool),
     /// The panel with the last VR games (`games_on_connect`) toggled.
     GamesOnConnect(bool),
+    /// «Controller guide» was pressed in System.
+    ControllerTour,
     /// Hover-to-switch (`workspace_dock_dwell`) toggled in Desktop.
     WorkspaceDockDwell(bool),
     /// Gamepad Mode («Modo mando») toggled in Desktop.
@@ -188,6 +190,10 @@ struct Inbox {
     bubble: Option<Bubble>,
     /// The «Space drag» switch of the Streamers bubble (MB-2), to persist.
     space_drag: Option<bool>,
+    /// The controller guide taught the workspace dwell: keep it on.
+    workspace_dock_dwell: Option<bool>,
+    /// The controller guide came up: it is not offered again.
+    tour_seen: bool,
     /// Zen mode took the screen: the PC may go almost still (`zen` plan).
     zen_rest: Option<bool>,
     /// The scene whose sky the zen layer shows (`None`: free the cube).
@@ -423,6 +429,16 @@ impl MenuRenderer {
         self.send(|inbox| inbox.space_drag = Some(on));
     }
 
+    /// Keeps the workspace dwell on or off (`workspace_dock_dwell=`).
+    pub(crate) fn set_workspace_dock_dwell(&self, on: bool) {
+        self.send(|inbox| inbox.workspace_dock_dwell = Some(on));
+    }
+
+    /// The controller guide is not offered again by itself.
+    pub(crate) fn set_tour_seen(&self) {
+        self.send(|inbox| inbox.tour_seen = true);
+    }
+
     /// Zen mode is on or off: while on, the PC game is asked for the lowest
     /// frame rate and scale, since nothing of it is on view.
     pub(crate) fn set_zen_rest(&self, on: bool) {
@@ -649,6 +665,13 @@ fn to_settings_language(index: usize) -> settings::Language {
         Some(snail_ui::Language::Spanish) => settings::Language::Spanish,
         _ => settings::Language::English,
     }
+}
+
+/// Revision for a sky cube and its scenery. One count for everybody who paints
+/// them: they share swapchains, which only take newer revisions.
+pub(crate) fn next_sky_revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Publishes `pixels` as the next image in `slot`, reusing the previous
@@ -1211,6 +1234,9 @@ impl Effects<'_> {
             let _ = self.events.send(MenuEvent::Compositor(model.compositor));
             save = true;
         }
+        if actions.controller_tour {
+            let _ = self.events.send(MenuEvent::ControllerTour);
+        }
         if actions.desktop_recenter {
             let _ = self.events.send(MenuEvent::DesktopRecenter);
         }
@@ -1625,7 +1651,6 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut game_icons = super::game_launcher::IconCache::default();
     let mut zen_scene_wanted: Option<crate::settings::ZenScene> = None;
     let mut painted_zen_sky: Option<(crate::settings::ZenScene, Appearance)> = None;
-    let mut zen_sky_revision = 0_u64;
     let mut painted_ring = None;
     let mut painted_keyboard = super::keyboard::KeyboardVisualState {
         layout: setup.settings.keyboard_layout,
@@ -1707,6 +1732,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             layout_rocio,
             bubble,
             space_drag,
+            workspace_dock_dwell,
+            tour_seen,
             zen_rest,
             zen_scene,
             zen_bubble_state,
@@ -1791,6 +1818,8 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                 inbox.rocio.take(),
                 inbox.bubble.take(),
                 inbox.space_drag.take(),
+                inbox.workspace_dock_dwell.take(),
+                std::mem::take(&mut inbox.tour_seen),
                 inbox.zen_rest.take(),
                 inbox.zen_scene.take(),
                 inbox.zen_bubble.take(),
@@ -1865,8 +1894,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             // on a single serialized worker thread so the menu keeps answering
             // meanwhile and rapid appearance/scene switches coalesce instead of
             // spawning concurrent 30+ MB paint jobs.
-            zen_sky_revision += 1;
-            let revision = zen_sky_revision;
+            let revision = next_sky_revision();
             {
                 let mut mailbox = lock(&shared.zen_scenery);
                 mailbox.wanted = revision;
@@ -2016,6 +2044,17 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             effects.settings.space_drag = on;
             model.space_drag = on;
             log::info!("SnailXR menu: space drag {}", if on { "on" } else { "off" });
+            effects.save();
+        }
+        if let Some(on) =
+            workspace_dock_dwell.filter(|on| *on != effects.settings.workspace_dock_dwell)
+        {
+            effects.settings.workspace_dock_dwell = on;
+            model.workspace_dock_dwell = on;
+            model_changed = true;
+            effects.save();
+        }
+        if tour_seen && std::mem::take(&mut effects.settings.controller_tour_pending) {
             effects.save();
         }
         if let Some(scene) = zen_saved_scene.filter(|scene| *scene != effects.settings.zen.scene) {

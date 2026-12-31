@@ -36,6 +36,8 @@ snail-server = { path = "../snail-server" }
 snail-runtime = { path = "../../crates/snail-runtime" }
 # Reproducible bad networks for `src/link_sim_tests.rs`.
 network-lab = { path = "../../labs/network-lab" }
+# The controllers in the pictures of the guide (`SNAILXR_TOUR_PREVIEW`).
+snail-rendermodel = { path = "../../crates/snail-rendermodel" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", default-features = false, features = ["native-activity"] }

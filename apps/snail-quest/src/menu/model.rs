@@ -835,6 +835,8 @@ pub(crate) struct ScreenActions {
     /// The compositor settings changed (NQ-1a).
     pub compositor_changed: bool,
     pub desktop_recenter: bool,
+    /// «Controller guide» was pressed.
+    pub controller_tour: bool,
     /// Toggle the in-VR virtual desktop overlay (`DESKTOP_OVERLAY_V1`).
     pub toggle_vr_desktop: bool,
     /// Start (or cancel) the countdown before a body calibration.

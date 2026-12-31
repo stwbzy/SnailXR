@@ -201,6 +201,7 @@ pub(crate) enum RowId {
     WorkspaceDockDwell,
     GamesOnConnect,
     GamepadMode,
+    ControllerTour,
     Version,
 }
 
@@ -553,14 +554,12 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 ],
             ),
             page(
+                TextId::ArpaPageControllers,
+                &[R::ControllerTour, R::SpaceDrag, R::Safeguards],
+            ),
+            page(
                 TextId::ArpaPageHeadset,
-                &[
-                    R::GamesOnConnect,
-                    R::Safeguards,
-                    R::SpaceDrag,
-                    R::ZenMode,
-                    R::Version,
-                ],
+                &[R::GamesOnConnect, R::ZenMode, R::Version],
             ),
         ],
     }
@@ -2176,6 +2175,10 @@ impl RowId {
                     T::ArpaGamepadModeHelp,
                 )
             }
+            Self::ControllerTour => {
+                view.control = action(tr(T::ArpaTourStart));
+                name(T::ArpaTour, T::ArpaTourSub, T::ArpaTourHelp)
+            }
             Self::Version => {
                 view.control = Control::Fact {
                     value: env!("CARGO_PKG_VERSION").to_owned(),
@@ -3023,6 +3026,7 @@ fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActio
             actions.close = true;
         }
         RowId::Recenter => actions.desktop_recenter = true,
+        RowId::ControllerTour => actions.controller_tour = true,
         RowId::Keyboard => {
             actions.toggle_keyboard = true;
             actions.close = true;

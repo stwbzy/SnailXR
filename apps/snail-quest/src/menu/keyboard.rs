@@ -855,6 +855,14 @@ fn chatbox_char_for_key(
     }
 }
 
+/// What the key `code` of the compact keyboard writes on its own, if anything.
+pub(crate) fn plain_text(layout: KeyboardLayout, code: u16) -> Option<&'static str> {
+    build_layout_for(false)
+        .iter()
+        .find(|spec| spec.kind == KeyKind::Normal(code))
+        .and_then(|spec| chatbox_char_for_key(spec, layout, false, false, false))
+}
+
 /// Stack-allocated reference counter for held evdev keycodes (at most 2 hands
 /// can hold keys simultaneously, so 4 slots never overflow and avoid heap work).
 #[derive(Clone, Copy, Debug, Default)]

@@ -36,6 +36,7 @@
 //! workspace_dock=on            # on | off: laser cards on the screen's right edge switch
 //!                              # the PC's workspaces (WS-3); local, never sent to the PC
 //! games_on_connect=on          # on | off: offer the PC's last VR games on every connection
+//! controller_tour=pending      # pending | seen: the controller guide, once, on the first connection
 //! menu=arpa                    # arpa | rocio: rocio goes back to the previous menu
 //! space_drag=on                # on | off: hold Menu and move the controller to drag the
 //!                              # VR world (MB-2); local, the PC never sees the switch
@@ -967,6 +968,9 @@ pub(crate) struct QuestSettings {
     pub workspace_dock: bool,
     /// Offer the PC's last VR games on every connection (`GAME_LAUNCHER_V1`).
     pub games_on_connect: bool,
+    /// The controller guide still has to be offered. Only a headset without a
+    /// settings file starts like this: whoever updates knows the way.
+    pub controller_tour_pending: bool,
     /// Hovering the laser over a workspace circle switches automatically (off by default).
     pub workspace_dock_dwell: bool,
     /// Which menu opens with B.
@@ -1032,6 +1036,7 @@ impl Default for QuestSettings {
             menu_haptics: true,
             workspace_dock: true,
             games_on_connect: true,
+            controller_tour_pending: false,
             workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1202,6 +1207,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut menu_haptics = None;
     let mut workspace_dock = None;
     let mut games_on_connect = None;
+    let mut controller_tour_pending = None;
     let mut workspace_dock_dwell = None;
     let mut menu = None;
     let mut brightness = None;
@@ -1584,6 +1590,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 };
                 set_once(&mut games_on_connect, "games_on_connect", value)?;
             }
+            "controller_tour" => {
+                let value = match value {
+                    "pending" => true,
+                    "seen" => false,
+                    _ => return Err(invalid("controller_tour")),
+                };
+                set_once(&mut controller_tour_pending, "controller_tour", value)?;
+            }
             "workspace_dock_dwell" => {
                 let value = match value {
                     "on" => true,
@@ -1663,6 +1677,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         menu_haptics: menu_haptics.unwrap_or(true),
         workspace_dock: workspace_dock.unwrap_or(true),
         games_on_connect: games_on_connect.unwrap_or(true),
+        controller_tour_pending: controller_tour_pending.unwrap_or(false),
         workspace_dock_dwell: workspace_dock_dwell.unwrap_or(false),
         menu: menu.unwrap_or_default(),
         brightness: brightness.unwrap_or_default(),
@@ -1777,6 +1792,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
             menu_haptics: true,
             workspace_dock: true,
             games_on_connect: true,
+            controller_tour_pending: false,
             workspace_dock_dwell: false,
             menu: MenuKind::default(),
             brightness: Brightness::default(),
@@ -1939,6 +1955,11 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
     if !settings.games_on_connect {
         output.push_str("games_on_connect=off\n");
     }
+    // Written only while it waits: an app from before the guide would stop
+    // saving over a key it does not know.
+    if settings.controller_tour_pending {
+        output.push_str("controller_tour=pending\n");
+    }
     if settings.workspace_dock_dwell {
         output.push_str("workspace_dock_dwell=on\n");
     }
@@ -2038,6 +2059,7 @@ pub(crate) fn load_settings_with_locale(
             parsed.settings.menu_haptics = preferences.settings.menu_haptics;
             parsed.settings.workspace_dock = preferences.settings.workspace_dock;
             parsed.settings.games_on_connect = preferences.settings.games_on_connect;
+            parsed.settings.controller_tour_pending = preferences.settings.controller_tour_pending;
             parsed.settings.workspace_dock_dwell = preferences.settings.workspace_dock_dwell;
             parsed.settings.menu = preferences.settings.menu;
             parsed.settings.brightness = preferences.settings.brightness;
@@ -2074,6 +2096,7 @@ pub(crate) fn load_settings_with_locale(
         parsed: ParsedSettings {
             settings: QuestSettings {
                 language: fallback_language,
+                controller_tour_pending: true,
                 ..QuestSettings::default()
             },
             file_version: SETTINGS_FORMAT_VERSION,
@@ -2288,6 +2311,33 @@ mod tests {
         assert!(parsed.settings.worker_config().unwrap().is_none());
     }
 
+    /// A new headset gets the controller guide once; whoever updates does not,
+    /// and once seen the key is gone for good.
+    #[test]
+    fn only_a_new_headset_waits_for_the_controller_guide() {
+        let directory = temp_dir("controller_tour");
+        let new = load_settings(&directory).unwrap().parsed.settings;
+        assert!(new.controller_tour_pending);
+        save_settings(&directory, &new).unwrap();
+        let again = load_settings(&directory).unwrap().parsed.settings;
+        assert!(again.controller_tour_pending, "waits across restarts");
+        let seen = QuestSettings {
+            controller_tour_pending: false,
+            ..again
+        };
+        assert!(!serialize_settings(&seen).contains("controller_tour"));
+        for (file, pending) in [
+            ("version=1\nserver=10.0.0.2\n", false),
+            ("version=1\ncontroller_tour=seen\n", false),
+            ("version=1\ncontroller_tour=pending\n", true),
+        ] {
+            let read = parse_settings(file).unwrap().settings;
+            assert_eq!(read.controller_tour_pending, pending, "{file:?}");
+        }
+        assert!(parse_settings("version=1\ncontroller_tour=maybe\n").is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn games_on_connect_is_on_by_default_and_only_written_when_off() {
         let defaults = QuestSettings::default();
@@ -2383,6 +2433,7 @@ mod tests {
                 }),
                 video: VideoProfile::AvcFixtureSink,
                 optics: Optics::Nominal,
+                controller_tour_pending: true,
                 language: Language::Spanish,
                 menu_hold: MenuHold::from_seconds(2.5).unwrap(),
                 debug: DebugFlags {

@@ -120,6 +120,8 @@ impl OverlayClient for MenuOverlay {
                 spec(width, height)
             }));
         }
+        debug_assert_eq!(specs.len(), self.tag_layer());
+        specs.push(spec(tour::TAG_PX[0], tour::TAG_PX[1]));
         specs
     }
 
@@ -366,6 +368,7 @@ impl OverlayClient for MenuOverlay {
                     }
                 }
                 MenuEvent::BodySource(source) => self.streamers.tracking.picked_source(source),
+                MenuEvent::ControllerTour => self.tour.request(),
                 MenuEvent::Language(language) => {
                     self.ui_language = language;
                     self.streamers.language = language;
@@ -427,6 +430,9 @@ impl OverlayClient for MenuOverlay {
         }
         self.follow_pairing(input, output);
         self.follow_alarm(input, output);
+        if self.frame_tour(now, dt, input, output) {
+            return;
+        }
         if self.alarm.ringing && (gesture.fired || gesture.short_press || b_pressed) {
             // The stick or B turns the alarm off, which closes what the alarm
             // opened.
@@ -1756,6 +1762,7 @@ impl OverlayClient for MenuOverlay {
                 .map(|games| games.image.clone())
                 .and_then(newer),
             DOCK => self.renderer.workspace_dock_image().and_then(newer),
+            layer if layer == self.tag_layer() => self.tag_image().and_then(newer),
             _ => {
                 let images = self.arpa.as_ref()?.strokes.images()?;
                 let image = images.get(layer.checked_sub(STROKES)?)?;

@@ -651,6 +651,11 @@ texts! {
     ArpaCurvedSub => "Wraps around your view", "Envuelve tu campo de visión";
     ArpaCurvedHelp => "Edges read as cleanly as the center.", "Los bordes se leen igual que el centro.";
     ArpaRecenter => "Recenter", "Recentrar";
+    ArpaPageControllers => "Controllers", "Mandos";
+    ArpaTour => "Controller guide", "Guía de mandos";
+    ArpaTourSub => "7 functions, 1 minute", "7 funciones, 1 minuto";
+    ArpaTourHelp => "Shows each gesture for you to repeat. A skips it.", "Muestra cada gesto para que lo repitas. A lo omite.";
+    ArpaTourStart => "Start", "Empezar";
     ArpaRecenterSub => "Brings it to where you look", "La trae adonde miras";
     ArpaRecenterHelp => "It also works lying down.", "Sirve también tumbado.";
     ArpaMonitorSub => "Monitor shown in VR", "Monitor mostrado en VR";

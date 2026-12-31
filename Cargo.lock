@@ -955,6 +955,7 @@ dependencies = [
  "snail-openxr-client",
  "snail-pairing",
  "snail-protocol",
+ "snail-rendermodel",
  "snail-runtime",
  "snail-server",
  "snail-sleep",

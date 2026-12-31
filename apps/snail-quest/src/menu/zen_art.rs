@@ -505,7 +505,7 @@ pub(crate) fn cube_lookup(d: [f32; 3], size: u32) -> (usize, f32, f32) {
     (face, (sc + 1.0) * 0.5 * s, (tc + 1.0) * 0.5 * s)
 }
 
-fn pixel_noise(face: usize, x: u32, y: u32) -> f32 {
+pub(crate) fn pixel_noise(face: usize, x: u32, y: u32) -> f32 {
     h2(x as f32 + face as f32 * 1031.0, y as f32 + 0.5)
 }
 

@@ -2270,9 +2270,17 @@ fn games_repaint_all_that_changes_and_their_texts_fit() {
 }
 
 #[test]
-fn games_on_connect_has_a_switch() {
+fn the_controller_guide_starts_from_its_row() {
     let mut menu = Menu::new(session(1));
     menu.open(Section::Settings, 5);
+    let done = menu.click(menu.action(RowId::ControllerTour));
+    assert_eq!(done.iter().filter(|a| a.controller_tour).count(), 1);
+}
+
+#[test]
+fn games_on_connect_has_a_switch() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 6);
     let done = menu.click(menu.switch(RowId::GamesOnConnect));
     assert!(done.iter().any(|a| a.games_on_connect_changed));
     assert!(!menu.model.games_on_connect);
@@ -2281,7 +2289,7 @@ fn games_on_connect_has_a_switch() {
 #[test]
 fn zen_mode_has_a_switch_in_headset_settings() {
     let mut menu = Menu::new(session(1));
-    menu.open(Section::Settings, 5);
+    menu.open(Section::Settings, 6);
     assert!(menu.model.zen_enabled);
     let done = menu.click(menu.switch(RowId::ZenMode));
     assert!(done.iter().any(|a| a.zen_enabled_changed));
