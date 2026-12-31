@@ -176,4 +176,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_headset_draws_its_controllers_with_the_same_aim() {
+        for (side, left) in [(HandSide::Left, true), (HandSide::Right, false)] {
+            let shared = HmdMatrix34_t {
+                m: snail_rendermodel::aim_in_raw(left),
+            };
+            assert_close(&hand(side).openxr_aim.in_raw(), &shared, 1e-6);
+        }
+    }
 }

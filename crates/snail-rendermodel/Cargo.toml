@@ -1,0 +1,12 @@
+[package]
+name = "snail-rendermodel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Animated Touch Plus render model: the .snailrm reader, its WebXR button motions and where OpenXR poses sit in it."
+
+# Deliberately no dependencies: this crate ships in the APK and in vrclient.so.
+[dependencies]
+
+[lints]
+workspace = true

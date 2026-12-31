@@ -313,11 +313,13 @@ The NVIDIA driver libraries are loaded from the user's system and are not distri
 Corporation; [MIT licence](#mit-licence)). The libva libraries are linked
 dynamically from the user's system and are not distributed.
 
-## Meta Quest Touch Plus controller models (Linux host)
+## Meta Quest Touch Plus controller models (Quest APK and Linux host)
 
 The controller render models served by `vrclient.so` are converted from
 `@webxr-input-profiles/assets` 1.0.20, profile `meta-quest-touch-plus-v2`
-(<https://github.com/immersive-web/webxr-input-profiles>).
+(<https://github.com/immersive-web/webxr-input-profiles>). The controller guide in the
+headset draws the same meshes with the picture of the white one, profile
+`meta-quest-touch-plus` of the same package.
 
 Copyright (c) 2019 Amazon. [MIT licence](#mit-licence).
 

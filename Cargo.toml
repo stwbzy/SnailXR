@@ -27,6 +27,7 @@ members = [
     "crates/snail-transport",
     "crates/snail-ui",
     "crates/snail-ssw",
+    "crates/snail-rendermodel",
     "crates/snail-hsaa",
     "crates/snail-hsaa-kernel",
     "crates/snail-vk-export",

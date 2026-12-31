@@ -15,13 +15,14 @@ fit   Development only (needs numpy and a local SteamVR install). Rigid ICP of t
         python3 tools/rendermodels/touch_plus_model.py fit \\
             --steamvr ~/.local/share/Steam/steamapps/common/SteamVR
 
-bake  Stdlib only, deterministic. Writes `touch_plus_<side>.snailrm` next to the GLBs:
+bake  Stdlib only, deterministic. Writes `touch_plus_<side>.snailrm` (and
+      `guide_<side>.snailrm`, the same without its picture) next to the GLBs:
       one mesh per component in the raw frame at rest, the animation pivots taken from
       the WebXR `*_pressed_{min,max,value}` nodes, and the base color texture as RGBA8.
 
         python3 tools/rendermodels/touch_plus_model.py bake
 
-`.snailrm` v1 layout (little-endian), parsed by `crates/snail-vrclient/src/render_models.rs`:
+`.snailrm` v1 layout (little-endian), parsed by `crates/snail-rendermodel`:
 
     header     magic b"SNRM", version u32, tex_w u16, tex_h u16, component_count u32
     component  name [u8; 32] (NUL padded), vertex_count u32, index_count u32,
@@ -58,7 +59,7 @@ SIDES = ("left", "right")
 MAGIC = b"SNRM"
 VERSION = 1
 
-# Response sources (mirrored by `render_models::ResponseSource` in snail-vrclient).
+# Response sources (mirrored by `snail_rendermodel::ResponseSource`).
 SRC_TRIGGER = 1  # trigger value 0..1
 SRC_SQUEEZE = 2  # grip value 0..1
 SRC_THUMBSTICK_CLICK = 3  # thumbstick click 0/1
@@ -445,18 +446,24 @@ def bake(args):
         texels[3::4] = b"\xff" * (tex_w * tex_h)
         texels = bytes(texels)
         comps = COMPONENTS[side]
-        blob = bytearray(struct.pack("<4sIHHI", MAGIC, VERSION, tex_w, tex_h, len(comps)))
+        parts = bytearray()
         summary = []
         for comp_name, node_name in comps:
             verts, idx, responses = bake_component(glb, to_raw, node_name)
-            blob += pack_component(comp_name, verts, idx, responses)
+            parts += pack_component(comp_name, verts, idx, responses)
             summary.append(f"{comp_name}: {len(verts)} v / {len(idx) // 3} t / {len(responses)} resp")
-        blob += texels
-        out = ASSET_DIR / f"touch_plus_{side}.snailrm"
-        out.write_bytes(blob)
-        digest = hashlib.sha256(blob).hexdigest()
-        print(f"{out.relative_to(REPO)}: {len(blob)} bytes, sha256 {digest}")
-        print(f"  texture {tex_w}x{tex_h}; " + "; ".join(summary))
+        # The headset's controller guide draws the same meshes with `white_<side>.png`,
+        # so its copy carries a single white texel instead of the picture.
+        for name, (w, h, picture) in {
+            f"touch_plus_{side}": (tex_w, tex_h, texels),
+            f"guide_{side}": (1, 1, b"\xff" * 4),
+        }.items():
+            blob = struct.pack("<4sIHHI", MAGIC, VERSION, w, h, len(comps)) + bytes(parts) + picture
+            out = ASSET_DIR / f"{name}.snailrm"
+            out.write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            print(f"{out.relative_to(REPO)}: {len(blob)} bytes, sha256 {digest}, texture {w}x{h}")
+        print("  " + "; ".join(summary))
 
 
 # --------------------------------------------------------------------------- fit

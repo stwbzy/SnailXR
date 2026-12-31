@@ -964,6 +964,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "snail-rendermodel"
+version = "0.1.0"
+
+[[package]]
 name = "snail-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1072,6 +1076,7 @@ dependencies = [
  "snail-core",
  "snail-hsaa",
  "snail-local-ipc",
+ "snail-rendermodel",
  "snail-runtime",
  "snail-timing",
  "snail-vk-export",
