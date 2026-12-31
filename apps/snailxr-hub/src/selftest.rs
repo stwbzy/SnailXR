@@ -1,5 +1,5 @@
-//! `snailxr-hub --selftest`: draws every page in both languages and both looks, and the first page
-//! in every state, without a display. It checks that something was drawn and says how long the
+//! `snailxr-hub --selftest`: draws every page in English and Spanish and both looks, and the first
+//! page in every state, without a display. It checks that something was drawn and says how long the
 //! slowest frame took; with `--dir D` it writes the pictures, over a flat desktop, and `--gpu`
 //! draws them with OpenGL exactly as the window does.
 
@@ -137,7 +137,12 @@ fn shots() -> Vec<Shot> {
     let both = [(Theme::Dark, "dark"), (Theme::Light, "light")];
     for (theme, look) in both {
         for language in Language::ALL {
+            // The tests check every page of the others: here, the look of each alphabet.
+            let written = matches!(language, Language::English | Language::Spanish);
             for page in Page::ALL {
+                if !written && !matches!((page, theme), (Page::Home, Theme::Dark)) {
+                    continue;
+                }
                 let status = samples::playing(70.0, 2.0);
                 let name = format!("{page:?}-{}-{look}", language.code());
                 add(name, usual, model(language, theme, page, status));

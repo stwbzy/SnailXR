@@ -4,13 +4,18 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use snail_ui::{Canvas, Color, Fonts, TextStyle, Weight};
+use snail_ui::{pieces, Canvas, Color, Fonts, Language, TextStyle, Weight};
 
 /// The window's own fonts: Inter at the optical size each use has, and a monospace for commands
 /// and the log.
 const TEXT: &[u8] = include_bytes!("../assets/Inter-Text-Medium-Latin1.ttf");
 const BOLD: &[u8] = include_bytes!("../assets/Inter-Text-SemiBold-Latin1.ttf");
 const TITLE: &[u8] = include_bytes!("../assets/Inter-Display-SemiBold-Latin1.ttf");
+/// What each lacks of the Latin, Greek and Cyrillic of the other languages. Japanese, Korean and
+/// Chinese come from the fonts of the menu.
+const TEXT_WIDE: &[u8] = include_bytes!("../assets/Inter-Text-Medium-Wide.ttf");
+const BOLD_WIDE: &[u8] = include_bytes!("../assets/Inter-Text-SemiBold-Wide.ttf");
+const TITLE_WIDE: &[u8] = include_bytes!("../assets/Inter-Display-SemiBold-Wide.ttf");
 const MONO: &[u8] = include_bytes!("../assets/NotoSansMono-Regular-Latin1.ttf");
 /// Small text is drawn this many times bigger and averaged down: `Fonts` puts every letter on a
 /// whole pixel, which at 15 pixels leaves uneven gaps. Above 48 px the rounding error is small and
@@ -100,8 +105,12 @@ pub enum Icon {
     Tower,
     /// Log.
     Lines,
+    /// Language.
+    Globe,
     /// Back.
     Back,
+    /// Opens another page.
+    Next,
     /// Close.
     Close,
     /// Right.
@@ -170,6 +179,7 @@ pub struct Glyphs {
     masks: HashMap<Run, Rc<Mask>>,
     wraps: HashMap<(Run, u32), Rc<[Rc<str>]>>,
     widths: HashMap<Run, f32>,
+    language: Language,
 }
 
 fn quarters(size: f32) -> u32 {
@@ -179,16 +189,36 @@ fn quarters(size: f32) -> u32 {
 impl Glyphs {
     /// Loads the fonts.
     pub fn new() -> Result<Self, String> {
-        let load = |bytes| Fonts::from_ttf(bytes).map_err(|e| format!("fonts: {e:?}"));
+        let load = |bytes, more| Fonts::from_ttf(bytes, more).map_err(|e| format!("fonts: {e:?}"));
         Ok(Self {
-            text: load(TEXT)?,
-            bold: load(BOLD)?,
-            title: load(TITLE)?,
-            mono: load(MONO)?,
+            text: load(TEXT, Some(TEXT_WIDE))?,
+            bold: load(BOLD, Some(BOLD_WIDE))?,
+            title: load(TITLE, Some(TITLE_WIDE))?,
+            mono: load(MONO, None)?,
             masks: HashMap::new(),
             wraps: HashMap::new(),
             widths: HashMap::new(),
+            language: Language::default(),
         })
+    }
+
+    /// The characters that Japanese, Korean and Chinese share are drawn as `language` does.
+    pub fn set_language(&mut self, language: Language) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        for fonts in [
+            &mut self.text,
+            &mut self.bold,
+            &mut self.title,
+            &mut self.mono,
+        ] {
+            fonts.set_language(language);
+        }
+        self.masks.clear();
+        self.wraps.clear();
+        self.widths.clear();
     }
 
     /// The run that shows `text` in `style`, for a window drawn at `scale`.
@@ -349,14 +379,17 @@ pub fn icon_run(icon: Icon, size: f32, scale: f32) -> Run {
     }
 }
 
-/// Greedy line breaking. `fits` says whether a piece fits in a line.
+/// Greedy line breaking: between words, and in Japanese and Chinese between characters. `fits` says whether a piece fits in a line.
 fn break_lines(text: &str, mut fits: impl FnMut(&str) -> bool, lines: &mut Vec<Rc<str>>) {
     let mut line = String::new();
-    for word in text.split(' ') {
-        let longer = if line.is_empty() {
-            word.to_owned()
-        } else {
+    // Spaces at the start indent (the script to read).
+    let indent = &text[..text.len() - text.trim_start_matches(' ').len()];
+    line.push_str(indent);
+    for (spaced, word) in pieces(text) {
+        let longer = if spaced && line.len() > indent.len() {
             format!("{line} {word}")
+        } else {
+            format!("{line}{word}")
         };
         if fits(&longer) {
             line = longer;
@@ -452,7 +485,11 @@ const fn shape(icon: Icon) -> &'static str {
             "M9 3h6a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 15 21H9a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 9 3ZM10 7h4M10 10.5h4M12 16.5v.1"
         }
         Icon::Lines => "M4 7h16M4 12h16M4 17h10",
+        Icon::Globe => {
+            "M3.5 12a8.5 8.5 0 0 0 17 0a8.5 8.5 0 0 0-17 0ZM3.5 12h17M12 3.5c-5 5-5 12 0 17M12 3.5c5 5 5 12 0 17"
+        }
         Icon::Back => "M14.5 5.5L8 12l6.5 6.5",
+        Icon::Next => "M9.5 5.5L16 12l-6.5 6.5",
         Icon::Close => "M6.5 6.5l11 11M17.5 6.5l-11 11",
         Icon::Check => "M5.5 12.5l4.2 4.2l8.8-9.4",
         Icon::Alert => "M12 5.5v8M12 18v.1",

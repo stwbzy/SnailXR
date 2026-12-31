@@ -179,6 +179,7 @@ impl Stage {
         now: Instant,
     ) -> Outcome {
         let dt = dt.clamp(0.0, MAX_DT);
+        self.glyphs.set_language(model.language);
         let first = self.page.is_none();
         let nothing = Input::default();
         // On its way in it no longer listens.
@@ -187,8 +188,8 @@ impl Stage {
         if input.keys.contains(&Key::Escape) && !self.memory.focused() {
             if model.reading_script {
                 model.reading_script = false;
-            } else if model.page != Page::Home {
-                model.page = Page::Home;
+            } else if let Some(parent) = model.page.parent() {
+                model.page = parent;
             } else {
                 hide = true;
             }
@@ -208,8 +209,7 @@ impl Stage {
         // A page comes from the side it is on: the ones behind from the right.
         let page = (model.page, model.reading_script);
         if self.page != Some(page) {
-            let depth =
-                |(page, reading): (Page, bool)| u8::from(page != Page::Home) + u8::from(reading);
+            let depth = |(page, reading): (Page, bool)| page.depth() + u8::from(reading);
             self.enter.x = f32::from(u8::from(first));
             self.enter.v = 0.0;
             let deeper = self.page.is_none_or(|was| depth(page) >= depth(was));
@@ -408,5 +408,6 @@ fn scroll_name(page: (Page, bool)) -> &'static str {
         (Page::Headsets, _) => "headsets",
         (Page::Pc, _) => "pc",
         (Page::Log, _) => "log",
+        (Page::Language, _) => "languages",
     }
 }

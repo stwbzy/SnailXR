@@ -34,11 +34,38 @@ pub enum Page {
     Pc,
     /// What the server says.
     Log,
+    /// The languages of the window, behind This PC.
+    Language,
 }
 
 impl Page {
     /// In order.
-    pub const ALL: [Self; 5] = [Self::Home, Self::Video, Self::Headsets, Self::Pc, Self::Log];
+    pub const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Video,
+        Self::Headsets,
+        Self::Pc,
+        Self::Log,
+        Self::Language,
+    ];
+
+    /// Where the way back leads.
+    pub const fn parent(self) -> Option<Self> {
+        match self {
+            Self::Home => None,
+            Self::Language => Some(Self::Pc),
+            _ => Some(Self::Home),
+        }
+    }
+
+    /// How many pages it is behind the first one.
+    pub const fn depth(self) -> u8 {
+        match self {
+            Self::Home => 0,
+            Self::Language => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// The SSW modes the window offers. The server's fourth one, `adaptive`, switches between the
@@ -142,6 +169,10 @@ pub enum Copied {
 pub struct Model {
     /// Language of the window.
     pub language: Language,
+    /// It follows the desktop instead of being chosen.
+    pub language_auto: bool,
+    /// The language of the desktop.
+    pub desktop_language: Language,
     /// Light, dark or like the desktop.
     pub theme: Theme,
     /// The desktop is dark, as far as it says.
@@ -214,6 +245,8 @@ impl Model {
     pub fn new(language: Language, theme: Theme, background_on_close: bool) -> Self {
         Self {
             language,
+            language_auto: false,
+            desktop_language: language,
             theme,
             desktop_dark: true,
             background_on_close,

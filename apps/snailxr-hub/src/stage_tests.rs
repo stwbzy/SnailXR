@@ -54,7 +54,7 @@ impl Desk {
 
     /// Opens a page as a person does.
     fn go(&mut self, page: Page) -> Vec<Action> {
-        if self.model.page != Page::Home {
+        while self.model.page != Page::Home {
             self.click("back");
         }
         if page == Page::Home {
@@ -524,8 +524,12 @@ fn the_log_is_filtered_and_copied() {
 #[test]
 fn the_pc_page_changes_the_language_and_closes() {
     let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
-    assert_eq!(desk.click_at("language", 0.2), [Action::SaveSettings]);
+    assert!(desk.click("language").is_empty());
+    assert_eq!(desk.model.page, Page::Language);
+    assert_eq!(desk.click("language-en"), [Action::SaveSettings]);
     assert_eq!(desk.model.language, Language::English);
+    desk.click("back");
+    assert_eq!(desk.model.page, Page::Pc);
     assert!(desk.look().words().contains(&"This PC".to_owned()));
     assert_eq!(desk.click("copy-report"), [Action::CopyReport]);
     let asked = desk.click("recheck");
@@ -533,6 +537,39 @@ fn the_pc_page_changes_the_language_and_closes() {
     assert_eq!(desk.click("quit"), [Action::QuitAndStop]);
     assert!(desk.model.leaving);
     assert!(desk.look().words().contains(&"Closing".to_owned()));
+}
+
+#[test]
+fn every_language_is_in_the_list_by_its_own_name_and_can_be_chosen() {
+    let mut desk = Desk::new(Page::Language, samples::playing(70.0, 2.0));
+    desk.model.desktop_language = Language::German;
+    let words = desk.look().words();
+    for language in Language::ALL {
+        let name = language.native_name().to_owned();
+        assert!(words.contains(&name), "{name}");
+    }
+    assert!(desk.click("language-es").is_empty(), "already chosen");
+    assert_eq!(desk.click("language-ja"), [Action::SaveSettings]);
+    assert_eq!(desk.model.language, Language::Japanese);
+    assert!(!desk.model.language_auto);
+    assert_eq!(desk.click("language-auto"), [Action::SaveSettings]);
+    assert_eq!(desk.model.language, Language::German);
+    assert!(desk.model.language_auto);
+    desk.key(Key::Escape);
+    assert_eq!(desk.model.page, Page::Pc);
+}
+
+#[test]
+fn the_list_opens_with_the_chosen_language_in_sight() {
+    let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+    desk.model.language = Language::ChineseTraditional;
+    desk.click("language");
+    let panel = desk.look().panel;
+    let place = desk.place("language-zh-Hant");
+    assert!(
+        place.y > panel.y && place.bottom() < panel.bottom(),
+        "{place:?} in {panel:?}"
+    );
 }
 
 #[test]
@@ -992,7 +1029,7 @@ fn pc_checks_and_info_collapse_behind_show_more_bar() {
         let collapsed_words = collapsed.words().join(" ");
         let show_more = match language {
             Language::Spanish => "Ver más",
-            Language::English => "Show more",
+            _ => "Show more",
         };
         assert!(collapsed_words.contains(show_more), "{collapsed_words}");
         // Roblox VR should now sit right in the first viewport instead of ~600px lower.
@@ -1009,7 +1046,7 @@ fn pc_checks_and_info_collapse_behind_show_more_bar() {
         let expanded_words = expanded.words().join(" ");
         let show_less = match language {
             Language::Spanish => "Ver menos",
-            Language::English => "Show less",
+            _ => "Show less",
         };
         assert!(expanded_words.contains(show_less), "{expanded_words}");
         assert!(expanded_words.contains("DP-1"), "{expanded_words}");
@@ -1021,6 +1058,16 @@ fn pc_checks_and_info_collapse_behind_show_more_bar() {
 
         desk.click("pc-checks-more");
         assert!(!desk.model.show_pc_checks);
+    }
+}
+
+/// Stops the test at the first text that does not fit; with `SNAIL_LIST_TEXTS` set it only prints
+/// them, to see at once those of every language.
+fn check_or_list(good: bool, what: impl Fn() -> String) {
+    if !good && std::env::var_os("SNAIL_LIST_TEXTS").is_some() {
+        println!("TEXT {}", what());
+    } else {
+        assert!(good, "{}", what());
     }
 }
 
@@ -1038,20 +1085,18 @@ fn check_texts(stage: &mut Stage, scene: &Scene, what: &str) {
         if ink.is_empty() || words.trim().is_empty() {
             continue;
         }
-        assert!(
-            !words.ends_with('…') || words.contains("repar"),
-            "{what}: {words}"
-        );
+        let whole =
+            !words.ends_with('…') || words.contains("repar") || crate::lang::ends_a_text(words);
+        check_or_list(whole, || format!("{what}: {words}"));
         let panel = scene.panel;
-        assert!(
+        check_or_list(
             ink.x >= panel.x + 14.0 && ink.right() <= panel.right() - 14.0,
-            "{what}: «{words}» leaves the panel: {ink:?}"
+            || format!("{what}: «{words}» leaves the panel: {ink:?}"),
         );
         for (other, at) in &seen {
-            assert!(
-                ink.intersect(*at).is_empty(),
-                "{what}: «{words}» on «{other}»"
-            );
+            check_or_list(ink.intersect(*at).is_empty(), || {
+                format!("{what}: «{words}» on «{other}»")
+            });
         }
         seen.push((words.to_owned(), ink));
     }

@@ -111,7 +111,7 @@ pub fn head(
         if model.reading_script {
             model.reading_script = false;
         } else {
-            model.page = Page::Home;
+            model.page = model.page.parent().unwrap_or(Page::Home);
         }
     }
     let y = bar.bottom();
@@ -153,6 +153,7 @@ pub fn body(
         Page::Headsets => headsets(kit, model, at.down(8.0), now, actions),
         Page::Pc => pc(kit, model, at.down(8.0), now, actions),
         Page::Log => log(kit, model, at.down(6.0), seen),
+        Page::Language => languages(kit, model, at.down(8.0), actions),
     };
     y + 14.0
 }
@@ -815,6 +816,7 @@ pub fn tile_name(page: Page) -> &'static str {
         Page::Headsets => "open-headsets",
         Page::Pc => "open-pc",
         Page::Log => "open-log",
+        Page::Language => "language",
     }
 }
 
@@ -1153,10 +1155,12 @@ fn headsets(
         .and_then(|s| s.ready.as_ref())
         .and_then(|r| r.name.clone())
         .unwrap_or_else(|| t(l, "this PC", "este PC").to_owned());
-    let text = match l {
-        Language::English => format!("Put it on, open SnailXR and choose {pc}. A four-digit code will appear here to type there."),
-        Language::Spanish => format!("Póntelo, abre SnailXR y elige {pc}. Aquí aparecerá un código de cuatro cifras para escribirlo allí."),
-    };
+    let text = t(
+        l,
+        "Put it on, open SnailXR and choose {pc}. A four-digit code will appear here to type there.",
+        "Póntelo, abre SnailXR y elige {pc}. Aquí aparecerá un código de cuatro cifras para escribirlo allí.",
+    );
+    let text = says::fill(text, &[("pc", &pc)]);
     y = kit.group(at.from(y), |kit, inside| {
         let line = Rect::new(inside.x, inside.y + 12.0, inside.w, BODY.line);
         let name = t(l, "Add another", "Añadir otro");
@@ -1649,13 +1653,12 @@ fn pc(
         }
         let y = row.bottom() + 14.0;
         kit.hair(inside.x, y, inside.w);
-        let index = Language::ALL.iter().position(|&one| one == l);
-        let row = place(named(kit, inside.from(y), t(l, "Language", "Idioma"), ""));
-        if let Some(i) = kit.select("language", row, &["English", "Español"], index) {
-            model.language = Language::ALL[i];
-            actions.push(Action::SaveSettings);
+        let row = Rect::new(inside.x, y, inside.w, 50.0);
+        let name = t(l, "Language", "Idioma");
+        if kit.opens("language", row, Icon::Globe, name, l.native_name()) {
+            model.page = Page::Language;
         }
-        row.bottom() + 14.0
+        row.bottom()
     }) + GAP;
 
     // This PC: what needs attention first.
@@ -1723,10 +1726,52 @@ fn pc(
     quit.bottom()
 }
 
+/// Every language by its own name, after that of the desktop.
+fn languages(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    let l = model.language;
+    // It opens with the chosen one in sight.
+    let opening = !kit.scrolled("languages");
+    let automatic = t(l, "Automatic", "Automático");
+    let row = |inside: Rect, y: f32| Rect::new(inside.x, y, inside.w, 42.0);
+    let mut chosen = None;
+    let y = kit.group(at, |kit, inside| {
+        let note = model.desktop_language.native_name();
+        let place = row(inside, inside.y);
+        if kit.option("language-auto", place, automatic, note, model.language_auto) {
+            chosen = Some((model.desktop_language, true));
+        }
+        place.bottom()
+    }) + GAP;
+    let y = kit.group(at.from(y), |kit, inside| {
+        let mut y = inside.y;
+        for (i, one) in Language::ALL.into_iter().enumerate() {
+            if i > 0 {
+                kit.hair(inside.x, y, inside.w);
+            }
+            let place = row(inside, y);
+            y = place.bottom();
+            let on = !model.language_auto && one == l;
+            let name = format!("language-{}", one.code());
+            if kit.option(&name, place, one.native_name(), "", on) {
+                chosen = Some((one, false));
+            }
+            if on && opening {
+                kit.bring(place);
+            }
+        }
+        y
+    });
+    if let Some((language, auto)) = chosen {
+        model.language = language;
+        model.language_auto = auto;
+        actions.push(Action::SaveSettings);
+    }
+    y
+}
+
 /// Optional Roblox VR companion bridge: one-click setup and launch right from SnailXR Server.
 fn roblox_vr(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     use snail_hub_core::roblox_vr::SetupStage;
-
     let l = model.language;
     let Some(status) = model.roblox.as_ref() else {
         return at.y;

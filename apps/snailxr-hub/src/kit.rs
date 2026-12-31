@@ -681,6 +681,52 @@ impl<'a> Kit<'a> {
         response.clicked
     }
 
+    /// A row of a card that opens another page, with what is chosen there. True when pressed.
+    pub fn opens(&mut self, name: &str, rect: Rect, icon: Icon, label: &str, value: &str) -> bool {
+        let id = id(name);
+        let response = self.touch(id, rect, false);
+        let hot = self.hot(id, response);
+        let i = self.inks;
+        let around = rect.inset_xy(-8.0, 4.0);
+        self.plate(around, 12.0, Finish::Fill(i.quiet), hot);
+        let middle = rect.center().y;
+        self.icon(icon, 21.0, Point::new(rect.x + 11.0, middle), i.ink);
+        self.icon(
+            Icon::Next,
+            16.0,
+            Point::new(rect.right() - 7.0, middle),
+            i.dim,
+        );
+        let words = Rect::new(rect.x + 32.0, rect.y, rect.w - 52.0, rect.h);
+        let used = self.line(words, 0.0, label, BODY, i.ink);
+        let rest = Rect::new(words.x + used + 12.0, rect.y, words.w - used - 12.0, rect.h);
+        self.line(rest, 1.0, value, BODY, i.dim);
+        self.ring(around, 12.0, response);
+        response.clicked
+    }
+
+    /// A row of a list where one is chosen, with a mark. True when another one is pressed.
+    pub fn option(&mut self, name: &str, rect: Rect, label: &str, note: &str, on: bool) -> bool {
+        let id = id(name);
+        let response = self.touch(id, rect, false);
+        let hot = self.hot(id, response);
+        let i = self.inks;
+        let around = rect.inset_xy(-8.0, 3.0);
+        self.plate(around, 12.0, Finish::Fill(i.quiet), hot);
+        let words = Rect::new(rect.x, rect.y, rect.w - 26.0, rect.h);
+        let style = if on { BODY.bold() } else { BODY };
+        let used = self.line(words, 0.0, label, style, i.ink);
+        let rest = Rect::new(words.x + used + 12.0, rect.y, words.w - used - 12.0, rect.h);
+        self.line(rest, 1.0, note, BODY, i.dim);
+        let mark = self.follow(child(id, "mark"), f32::from(u8::from(on)), MOVE, 1.0);
+        if mark > 0.004 {
+            let at = Point::new(rect.right() - 9.0, rect.center().y);
+            let ink = i.blue.with_alpha((255.0 * mark.clamp(0.0, 1.0)) as u8);
+            self.icon(Icon::Check, 18.0, at, ink);
+        }
+        self.ring(around, 12.0, response);
+        response.clicked && !on
+    }
     /// Width of a button that says `label`.
     pub fn button_width(&mut self, label: &str) -> f32 {
         (self.width(label, BODY.bold()) + 36.0).ceil()
@@ -1101,6 +1147,16 @@ impl<'a> Kit<'a> {
         self.plate(above, 0.0, fade, (at / SOFT).clamp(0.0, 1.0));
         let fade = Finish::Fade(bottom.with_alpha(0), bottom);
         self.plate(below, 0.0, fade, ((most - at) / SOFT).clamp(0.0, 1.0));
+    }
+
+    /// Whether a scroller has been on screen since the panel came out.
+    pub fn scrolled(&self, name: &str) -> bool {
+        self.mem.scrolls.contains_key(&id(name))
+    }
+
+    /// Moves what is around `rect` until it can be seen.
+    pub fn bring(&mut self, rect: Rect) {
+        self.mem.reveal = Some(rect);
     }
 
     /// Forgets where a scroller was, so it starts at the top.

@@ -18,12 +18,44 @@ use crate::worker::{
     UPDATED_LATER, USB_CONNECTED, USB_READY,
 };
 
-/// English or Spanish.
+/// A text of the window. English and Spanish are next to the code that shows them; the other
+/// languages are looked up by the English text ([`crate::lang`]), which stays when it is missing.
 pub fn t<'a>(language: Language, en: &'a str, es: &'a str) -> &'a str {
     match language {
         Language::English => en,
         Language::Spanish => es,
+        other => {
+            let text = crate::lang::translated(other, en);
+            #[cfg(test)]
+            assert!(text.is_some() || en == es, "{en} is not in {language:?}");
+            text.unwrap_or(en)
+        }
     }
+}
+
+/// `text` with each `{name}` replaced by its value: the order changes with the language.
+pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        let known = after.split_once('}').and_then(|(name, after)| {
+            let (_, value) = values.iter().find(|(key, _)| *key == name)?;
+            Some((value, after))
+        });
+        match known {
+            Some((value, after)) => {
+                out.push_str(value);
+                rest = after;
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Name of a page.
@@ -34,6 +66,7 @@ pub fn page(language: Language, page: Page) -> &'static str {
         Page::Headsets => ("Headsets", "Visores"),
         Page::Pc => ("This PC", "Este PC"),
         Page::Log => ("Log", "Registro"),
+        Page::Language => ("Language", "Idioma"),
     };
     t(language, en, es)
 }
@@ -279,14 +312,14 @@ pub fn face(model: &Model, now: Instant) -> Face {
                 "Another server is running",
                 "Ya hay otro servidor en marcha",
             ),
-            &match l {
-                Language::English => format!(
-                    "Another SnailXR is using port {CONTROL_PORT}. Close it to start this one."
+            &fill(
+                t(
+                    l,
+                    "Another SnailXR is using port {port}. Close it to start this one.",
+                    "Otro SnailXR usa el puerto {port}. Ciérralo para iniciar este.",
                 ),
-                Language::Spanish => format!(
-                    "Otro SnailXR usa el puerto {CONTROL_PORT}. Ciérralo para iniciar este."
-                ),
-            },
+                &[("port", &CONTROL_PORT.to_string())],
+            ),
             Pose::Asleep,
             Main::None,
         ),
@@ -403,14 +436,14 @@ fn permits(l: Language, missing: Selection) -> Face {
     .filter_map(|(wanted, text)| wanted.then_some(text))
     .collect();
     let uses = join(l, &uses);
-    let body = match l {
-        Language::English => format!(
-            "They are needed {uses}. Copy the command and paste it in a terminal; it is run only once."
+    let body = fill(
+        t(
+            l,
+            "They are needed {uses}. Copy the command and paste it in a terminal; it is run only once.",
+            "Hacen falta {uses}. Copia la orden y pégala en una terminal; se hace una sola vez.",
         ),
-        Language::Spanish => format!(
-            "Hacen falta {uses}. Copia la orden y pégala en una terminal; se hace una sola vez."
-        ),
-    };
+        &[("uses", &uses)],
+    );
     Face {
         fix: true,
         step: Some(2),
@@ -426,19 +459,18 @@ fn permits(l: Language, missing: Selection) -> Face {
 /// "a, b y c".
 fn join(language: Language, parts: &[&str]) -> String {
     let and = t(language, " and ", " y ");
+    let comma = t(language, ", ", ", ");
     match parts {
         [] => String::new(),
         [one] => (*one).to_owned(),
-        [first @ .., last] => format!("{}{and}{last}", first.join(", ")),
+        [first @ .., last] => format!("{}{and}{last}", first.join(comma)),
     }
 }
 
 /// "Step 1 of 3".
 pub fn step(language: Language, step: u8) -> String {
-    match language {
-        Language::English => format!("Step {step} of 3"),
-        Language::Spanish => format!("Paso {step} de 3"),
-    }
+    let text = t(language, "Step {n} of 3", "Paso {n} de 3");
+    fill(text, &[("n", &step.to_string())])
 }
 
 /// What a headset on a USB cable adds to «waiting for the headset»; empty without one.
@@ -482,14 +514,14 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
         let seconds = left.as_secs();
         let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
         let who = headset(l, &pairing.headset);
-        let mut body = match l {
-            Language::English => {
-                format!("{who} wants to connect for the first time. Expires in {clock}.")
-            }
-            Language::Spanish => {
-                format!("{who} quiere conectarse por primera vez. Caduca en {clock}.")
-            }
-        };
+        let mut body = fill(
+            t(
+                l,
+                "{headset} wants to connect for the first time. Expires in {time}.",
+                "{headset} quiere conectarse por primera vez. Caduca en {time}.",
+            ),
+            &[("headset", &who), ("time", &clock)],
+        );
         if let Some(tries) = status.outcome.as_ref().and_then(|o| wrong_code(l, o)) {
             body = format!("{tries} {body}");
         }
@@ -554,10 +586,14 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
             .unwrap_or("SnailXR");
         let body = match status.outcome.as_ref().and_then(|o| blocked(l, o)) {
             Some(text) => text,
-            None => match l {
-                Language::English => format!("Open SnailXR in the headset and choose {pc}."),
-                Language::Spanish => format!("Abre SnailXR en el visor y elige {pc}."),
-            },
+            None => fill(
+                t(
+                    l,
+                    "Open SnailXR in the headset and choose {pc}.",
+                    "Abre SnailXR en el visor y elige {pc}.",
+                ),
+                &[("pc", pc)],
+            ),
         };
         let body = format!("{body}{}{blind}", usb_note(l, status.usb.as_ref()));
         return Face {
@@ -571,10 +607,8 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
         };
     };
     let name = headset(l, name);
-    let title = match l {
-        Language::English => format!("{name} connected"),
-        Language::Spanish => format!("{name} conectado"),
-    };
+    let title = t(l, "{headset} connected", "{headset} conectado");
+    let title = fill(title, &[("headset", &name)]);
     let body = match &status.video {
         Some(video) if video.game => since(l, video.uptime_s),
         _ if model.taken() => t(
@@ -595,24 +629,22 @@ fn running(model: &Model, status: &DaemonStatus, now: Instant) -> Face {
 }
 
 /// The server's uptime in words.
-fn since(language: Language, seconds: u64) -> String {
+fn since(l: Language, seconds: u64) -> String {
     let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
-    let spanish = language == Language::Spanish;
-    let count = |n: u64, en: &str, es: &str| {
-        let word = if spanish { es } else { en };
-        format!("{n} {word}{}", if n == 1 { "" } else { "s" })
-    };
     let time = match (hours, minutes) {
-        (0, 0) => t(language, "less than a minute", "menos de un minuto").to_owned(),
-        (0, m) => count(m, "minute", "minuto"),
-        (h, 0) => count(h, "hour", "hora"),
-        (h, m) => format!("{h} h {m} min"),
+        (0, 0) => t(l, "less than a minute", "menos de un minuto"),
+        (0, 1) => t(l, "1 minute", "1 minuto"),
+        (0, _) => t(l, "{m} minutes", "{m} minutos"),
+        (1, 0) => t(l, "1 hour", "1 hora"),
+        (_, 0) => t(l, "{h} hours", "{h} horas"),
+        _ => t(l, "{h} h {m} min", "{h} h {m} min"),
     };
-    if spanish {
-        format!("En marcha desde hace {time}.")
-    } else {
-        format!("Running for {time}.")
-    }
+    let time = fill(
+        time,
+        &[("h", &hours.to_string()), ("m", &minutes.to_string())],
+    );
+    let text = t(l, "Running for {time}.", "En marcha desde hace {time}.");
+    fill(text, &[("time", &time)])
 }
 
 fn headset(language: Language, name: &str) -> String {
@@ -622,68 +654,79 @@ fn headset(language: Language, name: &str) -> String {
     }
 }
 
-fn wrong_code(language: Language, outcome: &PairingOutcome) -> Option<String> {
+fn wrong_code(l: Language, outcome: &PairingOutcome) -> Option<String> {
     if outcome.result != "wrong_code" {
         return None;
     }
-    Some(match (language, outcome.attempts_left) {
-        (Language::English, Some(1)) => "Wrong code, one try left.".into(),
-        (Language::English, Some(n)) => format!("Wrong code, {n} tries left."),
-        (Language::English, None) => "Wrong code.".into(),
-        (Language::Spanish, Some(1)) => "Código incorrecto, queda un intento.".into(),
-        (Language::Spanish, Some(n)) => format!("Código incorrecto, quedan {n} intentos."),
-        (Language::Spanish, None) => "Código incorrecto.".into(),
+    Some(match outcome.attempts_left {
+        Some(1) => t(
+            l,
+            "Wrong code, one try left.",
+            "Código incorrecto, queda un intento.",
+        )
+        .to_owned(),
+        Some(n) => fill(
+            t(
+                l,
+                "Wrong code, {n} tries left.",
+                "Código incorrecto, quedan {n} intentos.",
+            ),
+            &[("n", &n.to_string())],
+        ),
+        None => t(l, "Wrong code.", "Código incorrecto.").to_owned(),
     })
 }
 
 /// A headset that may not try again yet.
-fn blocked(language: Language, outcome: &PairingOutcome) -> Option<String> {
+fn blocked(l: Language, outcome: &PairingOutcome) -> Option<String> {
     if !matches!(outcome.result.as_str(), "locked" | "rate_limited") {
         return None;
     }
-    Some(match (language, outcome.retry_after_s) {
-        (Language::English, Some(s)) => {
-            format!("Too many wrong codes. The headset can try again in {s} s.")
-        }
-        (Language::English, None) => "Too many wrong codes. Wait a little.".into(),
-        (Language::Spanish, Some(s)) => {
-            format!("Demasiados códigos incorrectos. El visor puede reintentar en {s} s.")
-        }
-        (Language::Spanish, None) => "Demasiados códigos incorrectos. Espera un poco.".into(),
+    Some(match outcome.retry_after_s {
+        Some(s) => fill(
+            t(
+                l,
+                "Too many wrong codes. The headset can try again in {s} s.",
+                "Demasiados códigos incorrectos. El visor puede reintentar en {s} s.",
+            ),
+            &[("s", &s.to_string())],
+        ),
+        None => t(
+            l,
+            "Too many wrong codes. Wait a little.",
+            "Demasiados códigos incorrectos. Espera un poco.",
+        )
+        .to_owned(),
     })
 }
 
 /// What an SSW mode does, for the refresh rate in use.
-pub fn why(language: Language, mode: Option<&str>, hz: u32) -> String {
-    let half = hz / 2;
-    match (language, mode) {
-        (Language::English, Some("off")) => {
-            "If a frame is missing, the headset repeats the last one and motion jumps.".into()
-        }
-        (Language::Spanish, Some("off")) => {
-            "Si falta un frame, el visor repite el anterior y el movimiento da un salto.".into()
-        }
-        (Language::English, Some("locked-half")) => {
-            format!("The game runs at a steady {half} fps and the headset makes the other {half}. For heavy worlds.")
-        }
-        (Language::Spanish, Some("locked-half")) => {
-            format!("El juego va a {half} fps fijos y el visor genera los otros {half}. Para mundos pesados.")
-        }
-        (Language::English, Some("auto")) => {
-            format!("The game runs at {hz} fps and the headset makes only the frames that do not arrive.")
-        }
-        (Language::Spanish, Some("auto")) => {
-            format!("El juego va a {hz} fps y el visor genera solo los frames que no llegan.")
-        }
-        (Language::English, Some("adaptive")) => {
-            "Set to Adaptive from the headset: it switches between Auto and Half with the load."
-                .into()
-        }
-        (Language::Spanish, Some("adaptive")) => {
-            "Está en Adaptativo desde el visor: cambia entre Auto y Mitad según la carga.".into()
-        }
-        _ => String::new(),
-    }
+pub fn why(l: Language, mode: Option<&str>, hz: u32) -> String {
+    let text = match mode {
+        Some("off") => t(
+            l,
+            "If a frame is missing, the headset repeats the last one and motion jumps.",
+            "Si falta un frame, el visor repite el anterior y el movimiento da un salto.",
+        ),
+        Some("locked-half") => t(
+            l,
+            "The game runs at a steady {half} fps and the headset makes the other {half}. For heavy worlds.",
+            "El juego va a {half} fps fijos y el visor genera los otros {half}. Para mundos pesados.",
+        ),
+        Some("auto") => t(
+            l,
+            "The game runs at {hz} fps and the headset makes only the frames that do not arrive.",
+            "El juego va a {hz} fps y el visor genera solo los frames que no llegan.",
+        ),
+        Some("adaptive") => t(
+            l,
+            "Set to Adaptive from the headset: it switches between Auto and Half with the load.",
+            "Está en Adaptativo desde el visor: cambia entre Auto y Mitad según la carga.",
+        ),
+        _ => "",
+    };
+    let half = (hz / 2).to_string();
+    fill(text, &[("half", &half), ("hz", &hz.to_string())])
 }
 
 /// First letter up, full stop at the end.
@@ -789,119 +832,177 @@ pub fn reason(language: Language, text: &str) -> String {
     if language == Language::English {
         return text.to_owned();
     }
-    match text {
-        "Headset forgotten" => return "Visor olvidado".to_owned(),
-        "All headsets forgotten" => return "Todos los visores olvidados".to_owned(),
-        REGISTERED => return "Los juegos de Steam usan SnailXR".to_owned(),
-        OBS_INSTALLED => {
-            return "Plugin de OBS instalado. Reinicia OBS y añade la fuente SnailXR (vista VR)"
-                .to_owned()
+    known(language, text).unwrap_or_else(|| text.to_owned())
+}
+
+/// What a program underneath says in English, in another language. The English texts here are
+/// only the keys of the translations.
+fn known(l: Language, text: &str) -> Option<String> {
+    let whole = match text {
+        "Headset forgotten" => t(l, "Headset forgotten", "Visor olvidado"),
+        "All headsets forgotten" => {
+            t(l, "All headsets forgotten", "Todos los visores olvidados")
         }
-        OBS_REMOVED => return "Plugin de OBS quitado".to_owned(),
-        ROBLOX_LAUNCHED => return "Abriendo Roblox VR".to_owned(),
-        ROBLOX_READY => return "Roblox VR está listo para jugar".to_owned(),
-        ROBLOX_REMOVED => return "Roblox VR quitado".to_owned(),
-        "Roblox updated to a newer build not supported yet" => {
-            return "Roblox se actualizó a una versión nueva aún no compatible. Espera a la próxima actualización del perfil".to_owned();
-        }
-        "Sober Roblox APKs were not found; launch Sober once first" => {
-            return "No se encontraron los archivos de Roblox en Sober. Ábrelo una vez para descargar Roblox".to_owned();
-        }
-        "bubblewrap (bwrap) is required for the Roblox VR sandbox" => {
-            return "Instala bubblewrap (bwrap) para aislar Roblox VR de forma segura".to_owned();
-        }
-        "python3 is required to run the Roblox VR launcher" => {
-            return "Instala python3 para preparar y abrir Roblox VR".to_owned();
-        }
-        "SnailXR OpenXR runtime is missing; reinstall SnailXR first" => {
-            return "Falta el runtime OpenXR de SnailXR. Reinstala SnailXR primero".to_owned();
-        }
-        "curl is required to download Roblox VR" => {
-            return "Instala curl para descargar Roblox VR automáticamente".to_owned();
-        }
-        "tar is required to unpack Roblox VR" => {
-            return "Instala tar para descomprimir Roblox VR".to_owned();
-        }
-        "download verification failed (SHA-256 mismatch)" => {
-            return "La verificación de la descarga falló (SHA-256 no coincide). Inténtalo de nuevo".to_owned();
-        }
-        "could not download the Roblox VR package" => {
-            return "No se pudo descargar el paquete de Roblox VR. Comprueba tu conexión o inténtalo más tarde".to_owned();
-        }
-        "another Roblox VR setup is already running" => {
-            return "Ya hay una instalación de Roblox VR en curso".to_owned();
-        }
-        "could not open browser" => return "No se pudo abrir el navegador".to_owned(),
-        "could not launch Sober" => return "No se pudo abrir Sober".to_owned(),
-        "no clipboard available" => return "No se puede usar el portapapeles".to_owned(),
-        "Connect this PC to the headset's local network so the firewall rule knows which network to allow" => {
-            return "Conecta este PC a la red local del visor para que el cortafuegos sepa qué red permitir"
-                .to_owned();
-        }
-        "nothing selected" => return "No hay ningún paso seleccionado".to_owned(),
-        "this SnailXR build does not include the OBS plugin" => {
-            return "Esta versión de SnailXR no incluye el plugin de OBS".to_owned();
-        }
-        "the server closed the connection without an answer" => {
-            return "El servidor cerró la conexión sin responder".to_owned();
-        }
-        "not a setting" => return "Ajuste desconocido".to_owned(),
-        "SnailXR Server is already running (its daemon answers)" => {
-            return "SnailXR Server ya está en marcha".to_owned();
-        }
-        "the installer failed and did not say why" => {
-            return "El instalador falló sin indicar el motivo".to_owned();
-        }
-        _ => {}
+        REGISTERED => t(l, REGISTERED, "Los juegos de Steam usan SnailXR"),
+        OBS_INSTALLED => t(
+            l,
+            OBS_INSTALLED,
+            "Plugin de OBS instalado. Reinicia OBS y añade la fuente SnailXR (vista VR)",
+        ),
+        OBS_REMOVED => t(l, OBS_REMOVED, "Plugin de OBS quitado"),
+        ROBLOX_LAUNCHED => t(l, ROBLOX_LAUNCHED, "Abriendo Roblox VR"),
+        ROBLOX_READY => t(l, ROBLOX_READY, "Roblox VR está listo para jugar"),
+        ROBLOX_REMOVED => t(l, ROBLOX_REMOVED, "Roblox VR quitado"),
+        "Roblox updated to a newer build not supported yet" => t(
+            l,
+            "Roblox updated to a newer build not supported yet",
+            "Roblox se actualizó a una versión nueva aún no compatible. Espera a la próxima actualización del perfil",
+        ),
+        "Sober Roblox APKs were not found; launch Sober once first" => t(
+            l,
+            "Sober Roblox APKs were not found; launch Sober once first",
+            "No se encontraron los archivos de Roblox en Sober. Ábrelo una vez para descargar Roblox",
+        ),
+        "bubblewrap (bwrap) is required for the Roblox VR sandbox" => t(
+            l,
+            "bubblewrap (bwrap) is required for the Roblox VR sandbox",
+            "Instala bubblewrap (bwrap) para aislar Roblox VR de forma segura",
+        ),
+        "python3 is required to run the Roblox VR launcher" => t(
+            l,
+            "python3 is required to run the Roblox VR launcher",
+            "Instala python3 para preparar y abrir Roblox VR",
+        ),
+        "SnailXR OpenXR runtime is missing; reinstall SnailXR first" => t(
+            l,
+            "SnailXR OpenXR runtime is missing; reinstall SnailXR first",
+            "Falta el runtime OpenXR de SnailXR. Reinstala SnailXR primero",
+        ),
+        "curl is required to download Roblox VR" => t(
+            l,
+            "curl is required to download Roblox VR",
+            "Instala curl para descargar Roblox VR automáticamente",
+        ),
+        "tar is required to unpack Roblox VR" => t(
+            l,
+            "tar is required to unpack Roblox VR",
+            "Instala tar para descomprimir Roblox VR",
+        ),
+        "download verification failed (SHA-256 mismatch)" => t(
+            l,
+            "download verification failed (SHA-256 mismatch)",
+            "La verificación de la descarga falló (SHA-256 no coincide). Inténtalo de nuevo",
+        ),
+        "could not download the Roblox VR package" => t(
+            l,
+            "could not download the Roblox VR package",
+            "No se pudo descargar el paquete de Roblox VR. Comprueba tu conexión o inténtalo más tarde",
+        ),
+        "another Roblox VR setup is already running" => t(
+            l,
+            "another Roblox VR setup is already running",
+            "Ya hay una instalación de Roblox VR en curso",
+        ),
+        "could not open browser" => t(l, "Could not open browser", "No se pudo abrir el navegador"),
+        "could not launch Sober" => t(l, "Could not launch Sober", "No se pudo abrir Sober"),
+        "no clipboard available" => t(
+            l,
+            "The clipboard cannot be used",
+            "No se puede usar el portapapeles",
+        ),
+        "Connect this PC to the headset's local network so the firewall rule knows which network to allow" => t(
+            l,
+            "Connect this PC to the headset's local network so the firewall rule knows which network to allow",
+            "Conecta este PC a la red local del visor para que el cortafuegos sepa qué red permitir",
+        ),
+        "nothing selected" => t(l, "No step is selected", "No hay ningún paso seleccionado"),
+        "this SnailXR build does not include the OBS plugin" => t(
+            l,
+            "This build of SnailXR does not carry the OBS plugin.",
+            "Esta versión de SnailXR no trae el plugin de OBS.",
+        ),
+        "the server closed the connection without an answer" => t(
+            l,
+            "The server closed the connection without an answer",
+            "El servidor cerró la conexión sin responder",
+        ),
+        "not a setting" => t(l, "Unknown setting", "Ajuste desconocido"),
+        "SnailXR Server is already running (its daemon answers)" => t(
+            l,
+            "SnailXR Server is already running",
+            "SnailXR Server ya está en marcha",
+        ),
+        "the installer failed and did not say why" => t(
+            l,
+            "The installer failed and did not say why",
+            "El instalador falló sin indicar el motivo",
+        ),
+        _ => "",
+    };
+    if !whole.is_empty() {
+        return Some(whole.to_owned());
     }
     if let Some(what) = text.strip_suffix(UPDATED) {
-        return format!("{what} instalado");
+        let text = t(l, "{what} installed", "{what} instalado");
+        return Some(fill(text, &[("what", what)]));
     }
     if let Some(what) = text.strip_suffix(UPDATED_LATER) {
-        return format!("{what} instalado. Detén el servidor e inícialo para usarlo");
+        let text = t(
+            l,
+            "{what} installed. Stop the server and start it to use it",
+            "{what} instalado. Detén el servidor e inícialo para usarlo",
+        );
+        return Some(fill(text, &[("what", what)]));
     }
     if text.contains("cannot load: libva") {
-        return "Falta libva. Instálala y vuelve a intentarlo: «libva» en Arch y Fedora, «libva2 libva-drm2» en Debian y Ubuntu".to_owned();
+        let text = t(
+            l,
+            "libva is missing. Install it and try again: «libva» in Arch and Fedora, «libva2 libva-drm2» in Debian and Ubuntu",
+            "Falta libva. Instálala y vuelve a intentarlo: «libva» en Arch y Fedora, «libva2 libva-drm2» en Debian y Ubuntu",
+        );
+        return Some(text.to_owned());
     }
     if let Some((_, rest)) = text.split_once("cannot load: ") {
         let libs = rest.split(';').next().unwrap_or(rest).trim();
-        return format!("Faltan bibliotecas del sistema para ejecutar SnailXR ({libs})");
+        let text = t(
+            l,
+            "System libraries are missing to run SnailXR ({libs})",
+            "Faltan bibliotecas del sistema para ejecutar SnailXR ({libs})",
+        );
+        return Some(fill(text, &[("libs", libs)]));
     }
     if text.contains("cannot detect glibc") {
-        return "No se detectó glibc (las distribuciones con musl no son compatibles)".to_owned();
+        let text = t(
+            l,
+            "glibc was not found (distributions with musl are not supported)",
+            "No se detectó glibc (las distribuciones con musl no son compatibles)",
+        );
+        return Some(text.to_owned());
     }
-    if let Some((_, rest)) = text.split_once("needs glibc ") {
-        let needed = rest
+    let needed = match text.split_once("needs glibc ") {
+        Some((_, rest)) => rest
             .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .next()
-            .filter(|v| !v.is_empty());
-        return match needed {
-            Some(ver) => {
-                format!("Este sistema es demasiado antiguo para SnailXR: necesita glibc {ver} o posterior")
-            }
-            None => "Este sistema es demasiado antiguo para SnailXR: necesita una versión más reciente de glibc"
-                .to_owned(),
-        };
+            .filter(|v| !v.is_empty()),
+        None => None,
+    };
+    if let Some(version) = needed {
+        let text = t(
+            l,
+            "This system is too old for SnailXR: it needs glibc {version} or later",
+            "Este sistema es demasiado antiguo para SnailXR: necesita glibc {version} o posterior",
+        );
+        return Some(fill(text, &[("version", version)]));
     }
-    if text.contains("this build needs glibc") {
-        return "Este sistema es demasiado antiguo para SnailXR: necesita glibc 2.31 o posterior"
-            .to_owned();
-    }
-    if text.contains("conflict:") && text.contains("39450-39452") {
-        return "Conflicto de autoarranque: snailxr.service y SnailXR Server pelearían por los puertos 39450-39452"
-            .to_owned();
-    }
-    if text.starts_with("the capture helper is not staged yet") {
-        return "El asistente de captura aún no está preparado".to_owned();
-    }
-    if text.contains("OBS Studio is not installed") {
-        return "OBS Studio no está instalado".to_owned();
-    }
-    if text.contains("flatpak override ") {
-        return "No se pudo actualizar el permiso de Flatpak para OBS".to_owned();
-    }
-    if text.starts_with("settings: ") {
-        return "No se pudieron guardar los ajustes".to_owned();
+    if let Some(rest) = text.strip_prefix("systemctl --user ") {
+        if let Some(cmd) = rest.strip_suffix(" failed") {
+            let text = t(
+                l,
+                "«systemctl --user {command}» failed",
+                "Falló «systemctl --user {command}»",
+            );
+            return Some(fill(text, &[("command", cmd)]));
+        }
     }
     let missing = text.contains("No such file") || text.contains("os error 2");
     if text.starts_with("cannot start ") && missing {
@@ -910,149 +1011,320 @@ pub fn reason(language: Language, text: &str) -> String {
             .split(':')
             .next()
             .unwrap_or_default();
-        return format!("Falta un programa: {program}");
+        let text = t(
+            l,
+            "A program is missing: {program}",
+            "Falta un programa: {program}",
+        );
+        return Some(fill(text, &[("program", program)]));
     }
     if let Some((who, rest)) = text.split_once(" failed ") {
         if let Some((times, last)) = rest.split_once(" times in a row (last: ") {
+            let code = t(l, "code", "código");
+            let signal = t(l, "signal", "señal");
             let last = last
                 .trim_end_matches(')')
-                .replace("exit", "código")
-                .replace("signal", "señal");
+                .replace("exit", code)
+                .replace("signal", signal);
             let who = match who {
-                "server" => "El servidor",
-                "capture" => "La captura",
+                "server" => t(l, "The server", "El servidor"),
+                "capture" => t(l, "The capture", "La captura"),
                 who => who,
             };
-            return format!("{who} ha fallado {times} veces seguidas ({last}). Mira el registro");
+            let text = t(
+                l,
+                "{who} failed {times} times in a row ({last}). See the Log",
+                "{who} ha fallado {times} veces seguidas ({last}). Mira el registro",
+            );
+            let values = [("who", who), ("times", times), ("last", last.as_str())];
+            return Some(fill(text, &values));
         }
     }
     if text.contains("another server already listens") {
-        return format!("Otro servidor ya usa el puerto {CONTROL_PORT}");
+        let text = t(
+            l,
+            "Another server already uses port {port}",
+            "Otro servidor ya usa el puerto {port}",
+        );
+        return Some(fill(text, &[("port", &CONTROL_PORT.to_string())]));
     }
-    if text.contains("daemon is not running") {
-        return "El gestor no está en marcha".to_owned();
-    }
-    if text.contains("did not come up") {
-        return "El gestor no ha arrancado".to_owned();
-    }
-    if text.contains("local network") && text.contains("unknown") {
-        return "El cortafuegos necesita conocer tu red local: conecta el PC a la red del visor e inténtalo otra vez".to_owned();
-    }
-    if text.contains("not installed for this user yet") {
-        return "SnailXR Server aún no está instalado para este usuario: termina primero la instalación"
-            .to_owned();
-    }
-    if text.contains("a file of another program is in the way") {
-        return "Un archivo de otro programa estorba; bórralo a mano primero".to_owned();
-    }
-    if text.contains("no autostart the app can set up") {
-        return "Esta sesión no tiene autoarranque automático: añade la línea mostrada a su configuración"
-            .to_owned();
-    }
-    if text.contains("cannot be quoted safely") || text.contains("not valid UTF-8") {
-        return "La ruta donde está instalado SnailXR contiene caracteres no compatibles con el autoarranque"
-            .to_owned();
-    }
-    if text.contains("systemctl --user") && text.contains("could not run") {
-        return "No se pudo ejecutar «systemctl --user»".to_owned();
-    }
-    if let Some(rest) = text.strip_prefix("systemctl --user ") {
-        if let Some(cmd) = rest.strip_suffix(" failed") {
-            return format!("Falló «systemctl --user {cmd}»");
-        }
-    }
-    text.to_owned()
+    let text = if text.contains("conflict:") && text.contains("39450-39452") {
+        t(
+            l,
+            "Two would start with the PC: snailxr.service and SnailXR Server would fight for ports 39450-39452",
+            "Conflicto de autoarranque: snailxr.service y SnailXR Server pelearían por los puertos 39450-39452",
+        )
+    } else if text.starts_with("the capture helper is not staged yet") {
+        t(
+            l,
+            "The capture program is not ready yet",
+            "El asistente de captura aún no está preparado",
+        )
+    } else if text.contains("OBS Studio is not installed") {
+        t(
+            l,
+            "OBS Studio is not installed",
+            "OBS Studio no está instalado",
+        )
+    } else if text.contains("flatpak override ") {
+        t(
+            l,
+            "The Flatpak permission for OBS could not be changed",
+            "No se pudo actualizar el permiso de Flatpak para OBS",
+        )
+    } else if text.starts_with("settings: ") {
+        t(
+            l,
+            "The settings could not be saved",
+            "No se pudieron guardar los ajustes",
+        )
+    } else if text.contains("daemon is not running") {
+        t(
+            l,
+            "The server manager is not running",
+            "El gestor no está en marcha",
+        )
+    } else if text.contains("did not come up") {
+        t(
+            l,
+            "The server manager did not start",
+            "El gestor no ha arrancado",
+        )
+    } else if text.contains("local network") && text.contains("unknown") {
+        t(
+            l,
+            "The firewall needs to know your local network: connect the PC to the headset's network and try again",
+            "El cortafuegos necesita conocer tu red local: conecta el PC a la red del visor e inténtalo otra vez",
+        )
+    } else if text.contains("not installed for this user yet") {
+        t(
+            l,
+            "SnailXR Server is not installed for this user yet: finish the setup first",
+            "SnailXR Server aún no está instalado para este usuario: termina primero la instalación",
+        )
+    } else if text.contains("a file of another program is in the way") {
+        t(
+            l,
+            "A file of another program is in the way; delete it by hand first",
+            "Un archivo de otro programa estorba; bórralo a mano primero",
+        )
+    } else if text.contains("no autostart the app can set up") {
+        t(
+            l,
+            "This session starts nothing by itself: add the line shown to its configuration",
+            "Esta sesión no tiene autoarranque automático: añade la línea mostrada a su configuración",
+        )
+    } else if text.contains("cannot be quoted safely") || text.contains("not valid UTF-8") {
+        t(
+            l,
+            "The folder of SnailXR has characters that do not work to start with the PC",
+            "La ruta donde está instalado SnailXR contiene caracteres no compatibles con el autoarranque",
+        )
+    } else if text.contains("systemctl --user") && text.contains("could not run") {
+        t(
+            l,
+            "«systemctl --user» could not be run",
+            "No se pudo ejecutar «systemctl --user»",
+        )
+    } else {
+        return None;
+    };
+    Some(text.to_owned())
 }
 
 /// A check of the PC in two short texts: what was looked at and how it is.
 pub fn check(language: Language, check: &Check) -> (String, String) {
     let ok = matches!(check.status, Status::Ok | Status::Note);
+    let l = language;
     let name = match check.id {
-        "runtime" => ("SnailXR", "SnailXR"),
-        "openvr" => ("Steam VR games", "Juegos de VR de Steam"),
-        "gpu" => ("Graphics card", "Tarjeta gráfica"),
-        "encoder" => ("Video encoder", "Codificador de vídeo"),
-        "vulkan" => ("Vulkan", "Vulkan"),
-        "audio" => ("Sound", "Sonido"),
-        "lan" => ("Local network", "Red local"),
-        "server_running" | "ports" => ("Ports", "Puertos"),
-        "firewall" => ("Firewall", "Cortafuegos"),
-        "uinput" => ("Mouse and keyboard from VR", "Ratón y teclado desde VR"),
-        "capture" | "capture_probe" | "capture_version" => ("Desktop in VR", "Escritorio en VR"),
-        "standable_ports" => ("Standable FBE ports", "Puertos de Standable FBE"),
-        "service" => ("System service", "Servicio del sistema"),
-        other => (other, other),
-    };
-    let name = t(language, name.0, name.1).to_owned();
-    let spanish = match (check.id, ok) {
-        ("openvr", true) => "Se abren con SnailXR.",
-        ("openvr", false) => "Se abren con otro programa de VR.",
-        ("runtime", false) => "SnailXR no está instalado para este usuario.",
-        ("gpu", true) => "Se puede usar.",
-        ("gpu", false) => {
-            "Tu usuario no puede usarla. Añádelo al grupo «render» y vuelve a entrar."
+        "runtime" => "SnailXR",
+        "openvr" => t(l, "Steam VR games", "Juegos de VR de Steam"),
+        "gpu" => t(l, "Graphics card", "Tarjeta gráfica"),
+        "encoder" => t(l, "Video encoder", "Codificador de vídeo"),
+        "vulkan" => "Vulkan",
+        "audio" => t(l, "Sound", "Sonido"),
+        "lan" => t(l, "Local network", "Red local"),
+        "server_running" | "ports" => t(l, "Ports", "Puertos"),
+        "firewall" => t(l, "Firewall", "Cortafuegos"),
+        "uinput" => t(l, "Mouse and keyboard from VR", "Ratón y teclado desde VR"),
+        "capture" | "capture_probe" | "capture_version" => {
+            t(l, "Desktop in VR", "Escritorio en VR")
         }
-        ("encoder", true) if check.message.starts_with("NVENC") => "Codifica con NVENC de NVIDIA.",
-        ("encoder", true) => "Puede codificar HEVC.",
-        ("encoder", false) if check.message.contains("not HEVC") => {
-            "Solo codifica H.264. Funciona, con algo menos de calidad."
+        "standable_ports" => t(l, "Standable FBE ports", "Puertos de Standable FBE"),
+        "service" => t(l, "System service", "Servicio del sistema"),
+        other => other,
+    }
+    .to_owned();
+    // What the core says is already good English.
+    let message = if language == Language::English {
+        check.message.clone()
+    } else {
+        match (check.id, check_text(l, check, ok)) {
+            ("lan", _) if ok => {
+                // "local network 192.168.1.0/24 on wlan0, this PC is 192.168.1.5"
+                let known = check
+                    .message
+                    .strip_prefix("local network ")
+                    .and_then(|rest| {
+                        let (network, rest) = rest.split_once(" on ")?;
+                        let (link, address) = rest.split_once(", this PC is ")?;
+                        let text = t(
+                            l,
+                            "Network {network} on {link}, this PC is {address}",
+                            "Red {network} por {link}, este PC es {address}",
+                        );
+                        let values = [("network", network), ("link", link), ("address", address)];
+                        Some(fill(text, &values))
+                    });
+                known.unwrap_or_else(|| check.message.clone())
+            }
+            ("runtime", _) if ok => {
+                let version = check
+                    .message
+                    .replace("version ", "")
+                    .replace(" installed", "");
+                let text = t(
+                    l,
+                    "Version {version} installed",
+                    "Versión {version} instalada",
+                );
+                fill(text, &[("version", &version)])
+            }
+            ("service", _) => {
+                let what = " is running and would conflict with this app";
+                let who = check.message.replace(what, "");
+                if who == check.message {
+                    who
+                } else {
+                    let text = t(
+                        l,
+                        "{service} is running and would conflict with this app",
+                        "{service} está en marcha y choca con esta app",
+                    );
+                    fill(text, &[("service", &who)])
+                }
+            }
+            (_, Some(text)) => return (name, text.to_owned()),
+            (_, None) => check.message.clone(),
         }
-        ("encoder", false) if check.message.contains("vainfo is not") => {
-            "No se puede comprobar: falta vainfo (libva-utils)."
-        }
-        ("encoder", false) => "No hay ningún codificador de vídeo que funcione.",
-        ("vulkan", true) => "Está instalado.",
-        ("vulkan", false) => "Falta libvulkan.so.1. Instala vulkan-icd-loader o libvulkan1.",
-        ("audio", true) => "El servidor de sonido responde.",
-        ("audio", false) if check.status == Status::Fail => {
-            "Falta pactl. Instala pipewire-pulse o pulseaudio-utils."
-        }
-        ("audio", false) => "El servidor de sonido no responde.",
-        ("lan", false) => "Conecta el PC a la misma red que el visor.",
-        ("server_running", true) => "Los puertos de SnailXR están libres.",
-        ("server_running", false) => "Los usa un servidor SnailXR en marcha.",
-        ("ports", _) => "Otro programa usa los puertos 39450 o 39452.",
-        ("firewall", true) if check.message.starts_with("no active") => "No hay ninguno activo.",
-        ("firewall", true) => "Deja pasar a SnailXR.",
-        ("firewall", false) if check.message.contains("cannot be read") => {
-            "No se puede leer. Si el visor no encuentra este PC, abre los puertos 39450 a 39452."
-        }
-        ("firewall", false) => "Cierra los puertos de SnailXR: el visor no encontrará este PC.",
-        ("uinput", true) => "El permiso está dado.",
-        ("uinput", false) => "Falta un permiso para controlar el PC desde el visor.",
-        ("capture", true) => "El permiso está dado.",
-        ("capture", false) => "Falta un permiso para ver el monitor desde el visor.",
-        ("capture_probe", true) => "Se puede leer el monitor.",
-        ("capture_probe", false) => "Tiene permiso, pero no consigue leer el monitor.",
-        ("capture_version", _) => "El programa de captura instalado es de otra versión.",
-        ("standable_ports", true) => "Los puertos 39741-39742 están reservados.",
-        ("standable_ports", false) => {
-            "Los puertos 39741-39742 no están reservados: otro programa puede ocuparlos antes que Standable."
-        }
-        _ => "",
-    };
-    let message = match (language, check.id) {
-        (Language::Spanish, "lan") if ok => check
-            .message
-            .replace("local network ", "Red ")
-            .replace(" on ", " por ")
-            .replace(", this PC is ", ", este PC es "),
-        (Language::Spanish, "runtime") if ok => check
-            .message
-            .replace("version ", "Versión ")
-            .replace(" installed", " instalada"),
-        (Language::Spanish, "service") => check.message.replace(
-            " is running and would conflict with this app",
-            " está en marcha y choca con esta app",
-        ),
-        (Language::Spanish, _) if !spanish.is_empty() => return (name, spanish.to_owned()),
-        _ => check.message.clone(),
     };
     let mut body = sentence(&message);
     if let Some(fix) = check.fix.as_deref().filter(|_| !ok) {
         body = format!("{body} {}", sentence(fix));
     }
     (name, body)
+}
+
+/// How a check is, in another language than that of the core.
+fn check_text(l: Language, check: &Check, ok: bool) -> Option<&'static str> {
+    let (en, es) = match (check.id, ok) {
+        ("openvr", true) => ("They open with SnailXR.", "Se abren con SnailXR."),
+        ("openvr", false) => (
+            "They open with another VR program.",
+            "Se abren con otro programa de VR.",
+        ),
+        ("runtime", false) => (
+            "SnailXR is not installed for this user.",
+            "SnailXR no está instalado para este usuario.",
+        ),
+        ("gpu", true) => ("It can be used.", "Se puede usar."),
+        ("gpu", false) => (
+            "Your user cannot use it. Add it to the «render» group and log in again.",
+            "Tu usuario no puede usarla. Añádelo al grupo «render» y vuelve a entrar.",
+        ),
+        ("encoder", true) if check.message.starts_with("NVENC") => (
+            "It encodes with NVENC of NVIDIA.",
+            "Codifica con NVENC de NVIDIA.",
+        ),
+        ("encoder", true) => ("It can encode HEVC.", "Puede codificar HEVC."),
+        ("encoder", false) if check.message.contains("not HEVC") => (
+            "It encodes only H.264. It works, with a little less quality.",
+            "Solo codifica H.264. Funciona, con algo menos de calidad.",
+        ),
+        ("encoder", false) if check.message.contains("vainfo is not") => (
+            "It cannot be checked: vainfo is missing (libva-utils).",
+            "No se puede comprobar: falta vainfo (libva-utils).",
+        ),
+        ("encoder", false) => (
+            "No video encoder works.",
+            "No hay ningún codificador de vídeo que funcione.",
+        ),
+        ("vulkan", true) => ("It is installed.", "Está instalado."),
+        ("vulkan", false) => (
+            "libvulkan.so.1 is missing. Install vulkan-icd-loader or libvulkan1.",
+            "Falta libvulkan.so.1. Instala vulkan-icd-loader o libvulkan1.",
+        ),
+        ("audio", true) => (
+            "The sound server answers.",
+            "El servidor de sonido responde.",
+        ),
+        ("audio", false) if check.status == Status::Fail => (
+            "pactl is missing. Install pipewire-pulse or pulseaudio-utils.",
+            "Falta pactl. Instala pipewire-pulse o pulseaudio-utils.",
+        ),
+        ("audio", false) => (
+            "The sound server does not answer.",
+            "El servidor de sonido no responde.",
+        ),
+        ("lan", false) => (
+            "Connect the PC to the same network as the headset.",
+            "Conecta el PC a la misma red que el visor.",
+        ),
+        ("server_running", true) => (
+            "The ports of SnailXR are free.",
+            "Los puertos de SnailXR están libres.",
+        ),
+        ("server_running", false) => (
+            "A running SnailXR server uses them.",
+            "Los usa un servidor SnailXR en marcha.",
+        ),
+        ("ports", _) => (
+            "Another program uses ports 39450 or 39452.",
+            "Otro programa usa los puertos 39450 o 39452.",
+        ),
+        ("firewall", true) if check.message.starts_with("no active") => {
+            ("None is active.", "No hay ninguno activo.")
+        }
+        ("firewall", true) => ("It lets SnailXR through.", "Deja pasar a SnailXR."),
+        ("firewall", false) if check.message.contains("cannot be read") => (
+            "It cannot be read. If the headset does not find this PC, open ports 39450 to 39452.",
+            "No se puede leer. Si el visor no encuentra este PC, abre los puertos 39450 a 39452.",
+        ),
+        ("firewall", false) => (
+            "It closes the ports of SnailXR: the headset will not find this PC.",
+            "Cierra los puertos de SnailXR: el visor no encontrará este PC.",
+        ),
+        ("uinput", true) | ("capture", true) => {
+            ("The permission is given.", "El permiso está dado.")
+        }
+        ("uinput", false) => (
+            "A permission is missing to control the PC from the headset.",
+            "Falta un permiso para controlar el PC desde el visor.",
+        ),
+        ("capture", false) => (
+            "A permission is missing to see the monitor from the headset.",
+            "Falta un permiso para ver el monitor desde el visor.",
+        ),
+        ("capture_probe", true) => ("The monitor can be read.", "Se puede leer el monitor."),
+        ("capture_probe", false) => (
+            "It has permission, but cannot read the monitor.",
+            "Tiene permiso, pero no consigue leer el monitor.",
+        ),
+        ("capture_version", _) => (
+            "The capture program installed is of another version.",
+            "El programa de captura instalado es de otra versión.",
+        ),
+        ("standable_ports", true) => (
+            "Ports 39741-39742 are reserved.",
+            "Los puertos 39741-39742 están reservados.",
+        ),
+        ("standable_ports", false) => (
+            "Ports 39741-39742 are not reserved: another program can take them before Standable.",
+            "Los puertos 39741-39742 no están reservados: otro programa puede ocuparlos antes que Standable.",
+        ),
+        _ => return None,
+    };
+    Some(t(l, en, es))
 }
 
 /// Checks worth a row: what is fine and says nothing new is left out.

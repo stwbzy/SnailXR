@@ -20,6 +20,7 @@ mod gpu;
 mod hyprland;
 mod instance;
 mod kit;
+mod lang;
 mod look;
 mod model;
 mod pages;
@@ -128,14 +129,26 @@ fn copy_via_command(text: &str) -> bool {
     false
 }
 
-/// The language of the desktop, until the user chooses one.
-fn desktop_language(get: impl Fn(&str) -> Option<String>) -> Language {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .filter_map(get)
-        .find(|value| !value.is_empty())
-        .and_then(|value| Language::from_code(value.get(..2)?))
-        .unwrap_or_default()
+/// The language of the window for the settings in `config` and the language of the desktop, if the
+/// window speaks it; and whether it goes on following the desktop.
+fn first_language(config: &HubConfig, desktop: Option<Language>) -> (Language, bool) {
+    if let Some(choice) = config.ui_language.as_deref() {
+        // One of a newer version counts as none.
+        if let Some(chosen) = Language::from_code(choice) {
+            return (chosen, false);
+        }
+        return (desktop.unwrap_or_default(), true);
+    }
+    // Older versions had two languages and wrote one even if nobody chose it. English is what they
+    // fell back to on a desktop in any other.
+    let saved = config.language.as_deref().and_then(Language::from_code);
+    match (saved, desktop) {
+        (Some(Language::Spanish), desktop) if desktop != Some(Language::Spanish) => {
+            (Language::Spanish, false)
+        }
+        (Some(Language::English), Some(Language::Spanish)) => (Language::English, false),
+        (_, desktop) => (desktop.unwrap_or_default(), true),
+    }
 }
 
 /// Says why there is no window, also to somebody who opened the app with a click.
@@ -319,7 +332,19 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        self.config.language = self.model.language.code().to_owned();
+        let language = self.model.language;
+        self.config.ui_language = Some(if self.model.language_auto {
+            "auto".to_owned()
+        } else {
+            language.code().to_owned()
+        });
+        // For the versions that only have these two.
+        let older = if language == Language::Spanish {
+            language
+        } else {
+            Language::English
+        };
+        self.config.language = Some(older.code().to_owned());
         self.config.appearance = Some(self.model.theme.key().to_owned());
         self.config.background_on_close = self.model.background_on_close;
         self.config.wizard_done = self.model.permits_done;
@@ -977,11 +1002,8 @@ fn run_window() -> i32 {
     for problem in problems {
         eprintln!("snailxr-hub: settings: {problem}");
     }
-    let language = if paths.hub_conf().exists() {
-        Language::from_code(&config.language).unwrap_or_default()
-    } else {
-        desktop_language(|name| std::env::var(name).ok())
-    };
+    let desktop_language = Language::from_environment(|name| std::env::var(name).ok());
+    let (language, language_auto) = first_language(&config, desktop_language);
     // Only now that there is nothing else it could be: the one there is comes out instead.
     let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .into_iter()
@@ -993,6 +1015,8 @@ fn run_window() -> i32 {
     };
     let theme = Theme::from_key(config.appearance.as_deref().unwrap_or_default());
     let mut model = Model::new(language, theme, config.background_on_close);
+    model.language_auto = language_auto;
+    model.desktop_language = desktop_language.unwrap_or_default();
     model.permits_done = config.wizard_done;
     let desktop = Desktop::connect();
     let taste = desktop.taste();
@@ -1118,12 +1142,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_choice_stays_and_what_an_older_version_fell_back_to_does_not() {
+        use Language::{English, French, German, Spanish};
+        let first = |text: &str, desktop| first_language(&HubConfig::parse(text).0, desktop);
+        assert_eq!(first("", Some(German)), (German, true));
+        assert_eq!(first("", None), (English, true));
+        assert_eq!(first("ui_language = auto", Some(German)), (German, true));
+        assert_eq!(first("ui_language = fr", Some(German)), (French, false));
+        assert_eq!(first("ui_language = xx", Some(German)), (German, true));
+        // Of an older version.
+        assert_eq!(first("language = en", Some(German)), (German, true));
+        assert_eq!(first("language = en", Some(Spanish)), (English, false));
+        assert_eq!(first("language = es", Some(English)), (Spanish, false));
+        assert_eq!(first("language = es", Some(Spanish)), (Spanish, true));
+    }
+
+    #[test]
     fn the_first_language_is_that_of_the_desktop() {
         let with = |pairs: &[(&str, &str)]| {
-            desktop_language(|name| {
+            Language::from_environment(|name| {
                 let found = pairs.iter().find(|(key, _)| *key == name);
                 found.map(|(_, value)| (*value).to_owned())
             })
+            .unwrap_or_default()
         };
         assert_eq!(with(&[("LANG", "es_MX.UTF-8")]), Language::Spanish);
         assert_eq!(
@@ -1131,7 +1172,7 @@ mod tests {
             Language::English
         );
         assert_eq!(with(&[("LC_ALL", ""), ("LANG", "es")]), Language::Spanish);
-        assert_eq!(with(&[("LANG", "de_DE.UTF-8")]), Language::English);
+        assert_eq!(with(&[("LANG", "de_DE.UTF-8")]), Language::German);
         assert_eq!(with(&[]), Language::English);
     }
 }

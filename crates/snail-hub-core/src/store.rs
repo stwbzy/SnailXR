@@ -11,8 +11,11 @@ use crate::net::Ipv4Cidr;
 /// Settings of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubConfig {
-    /// `en` or `es`.
-    pub language: String,
+    /// `en` or `es`, for the versions that have no other. See [`Self::ui_language`].
+    pub language: Option<String>,
+    /// `auto`, to follow the desktop, or the code of the language chosen; `None` in the file of an
+    /// older version.
+    pub ui_language: Option<String>,
     /// Name of the look chosen in the UI.
     pub appearance: Option<String>,
     /// Name of the window's design chosen in the UI.
@@ -35,7 +38,8 @@ pub struct HubConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
-            language: "en".into(),
+            language: None,
+            ui_language: None,
             appearance: None,
             design: None,
             autostart: false,
@@ -55,6 +59,13 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
+}
+
+/// `auto`, `fr`, `zh-Hant`. Which languages there are is the window's business.
+fn is_language_code(value: &str) -> bool {
+    (2..=16).contains(&value.len())
+        && value.starts_with(|c: char| c.is_ascii_lowercase())
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// First words of the comment the app writes on top; dropped on read so it never doubles.
@@ -83,8 +94,14 @@ impl HubConfig {
                 problems.push(format!("line {number}: {key} {what}, using the default"))
             };
             match key {
-                "language" if matches!(value, "en" | "es") => config.language = value.to_owned(),
+                "language" if matches!(value, "en" | "es") => {
+                    config.language = Some(value.to_owned());
+                }
                 "language" => bad("must be en or es"),
+                "ui_language" if is_language_code(value) => {
+                    config.ui_language = Some(value.to_owned());
+                }
+                "ui_language" => bad("must be auto or a language code"),
                 "appearance" if !value.is_empty() && value.len() <= 64 => {
                     config.appearance = Some(value.to_owned());
                 }
@@ -125,7 +142,12 @@ impl HubConfig {
     /// The file text: known keys first, then whatever else was in the file.
     pub fn to_text(&self) -> String {
         let mut out = format!("{HEADER} Edited by the app; safe to edit by hand.\n");
-        out += &format!("language = {}\n", self.language);
+        if let Some(language) = &self.language {
+            out += &format!("language = {language}\n");
+        }
+        if let Some(language) = &self.ui_language {
+            out += &format!("ui_language = {language}\n");
+        }
         if let Some(appearance) = &self.appearance {
             out += &format!("appearance = {appearance}\n");
         }
@@ -225,7 +247,8 @@ mod tests {
     #[test]
     fn round_trip_keeps_every_value() {
         let config = HubConfig {
-            language: "es".into(),
+            language: Some("en".into()),
+            ui_language: Some("zh-Hant".into()),
             appearance: Some("Nácar".into()),
             design: Some("perla".into()),
             autostart: true,
@@ -242,12 +265,12 @@ mod tests {
     #[test]
     fn bad_values_fall_back_and_are_reported() {
         let (config, problems) = HubConfig::parse(
-            "language = fr\nautostart = maybe\nlan = 1.2.3.4/99\nserver_name =\nnonsense\n",
+            "language = fr\nui_language = ???\nautostart = maybe\nlan = 1.2.3.4/99\nserver_name =\nnonsense\n",
         );
-        assert_eq!(config.language, "en");
+        assert_eq!((config.language, config.ui_language), (None, None));
         assert!(!config.autostart);
         assert_eq!(config.lan, None);
-        assert_eq!(problems.len(), 5, "{problems:?}");
+        assert_eq!(problems.len(), 6, "{problems:?}");
     }
 
     #[test]
