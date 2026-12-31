@@ -11,6 +11,9 @@ mod body_meta;
 #[allow(unsafe_code)]
 mod body_pico;
 mod body_source;
+#[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
+mod controller_render;
 mod desktop;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
@@ -45,13 +48,14 @@ pub use desktop::{
 };
 pub use overlay::{
     copy_overlay_pixels, goo_quad_is_submittable, quad_color_scale, quad_is_submittable,
-    quad_should_submit, AndroidGamepadSnapshot, CompositorPrefs, ContentBrightness, DisplayRefresh,
-    GlassBlurQuad, GooLayerSpec, GooQuad, GooUniforms, NativeWindow, NoOverlay, OverlayClient,
-    OverlayFrameInput, OverlayFrameOutput, OverlayImage, OverlayLayerSpec, OverlayQuad,
-    PanelColorSpace, PassthroughRequest, PassthroughWindow, PcContent, RigidPose, RoomTones,
-    SceneryLayer, SceneryShape, SkyCube, SkyRequest, SurfaceLayerRequest, MAX_GLASS_BLUR_QUADS,
-    MAX_GOO_LAYERS, MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES,
-    MIN_OPAQUE_FALLBACK_OPACITY, SKY_FACE_RANGE,
+    quad_should_submit, AndroidGamepadSnapshot, CompositorPrefs, ContentBrightness,
+    ControllerModel, ControllerPart, DisplayRefresh, GlassBlurQuad, GooLayerSpec, GooQuad,
+    GooUniforms, NativeWindow, NoOverlay, OverlayClient, OverlayFrameInput, OverlayFrameOutput,
+    OverlayImage, OverlayLayerSpec, OverlayQuad, PanelColorSpace, PassthroughRequest,
+    PassthroughWindow, PcContent, RigidPose, RoomTones, SceneryLayer, SceneryShape, SkyCube,
+    SkyRequest, SurfaceLayerRequest, MAX_CONTROLLERS, MAX_GLASS_BLUR_QUADS, MAX_GOO_LAYERS,
+    MAX_OVERLAY_EXTENT, MAX_OVERLAY_LAYERS, MAX_SCENERY_IMAGES, MIN_OPAQUE_FALLBACK_OPACITY,
+    SKY_FACE_RANGE,
 };
 pub use projection::DecodedStereoProjection;
 #[cfg(any(target_os = "android", test))]

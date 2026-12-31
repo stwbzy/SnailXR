@@ -18,6 +18,10 @@ snail-ui = { path = "../snail-ui" }
 # Dependency-free (RFC-0007): motion fields and the SSW warp CPU reference.
 snail-ssw = { path = "../snail-ssw" }
 
+# The Touch Plus controller of the guide, and the reader of its picture.
+snail-rendermodel = { path = "../snail-rendermodel" }
+png = "0.18.1"
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", default-features = false, features = ["native-activity"] }
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }

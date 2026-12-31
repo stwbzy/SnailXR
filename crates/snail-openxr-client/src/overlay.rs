@@ -690,6 +690,49 @@ pub struct OverlayFrameOutput {
     pub passthrough: Option<PassthroughRequest>,
     /// The room as measured by the depth sensor (cleared each frame).
     pub room_tones: Option<RoomTones>,
+    /// 3D controllers, composed over the scenery and under every panel; at
+    /// most [`MAX_CONTROLLERS`] (cleared each frame).
+    pub controllers: Vec<ControllerModel>,
+    /// Leave the PC's desktop screen out of the frame (cleared each frame).
+    pub hide_desktop: bool,
+}
+
+/// Most [`ControllerModel`]s drawn in one frame.
+pub const MAX_CONTROLLERS: usize = 4;
+
+/// What of a controller can be lit, as an index into [`ControllerModel::lit`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControllerPart {
+    Trigger,
+    Grip,
+    Stick,
+    /// A, or X on the left.
+    Low,
+    /// B, or Y on the left.
+    High,
+    /// The ≡ button; only on the left.
+    Menu,
+}
+
+impl ControllerPart {
+    pub const COUNT: usize = 6;
+}
+
+/// A Touch Plus controller drawn in 3D.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControllerModel {
+    pub right: bool,
+    /// Its aim pose: origin at the tip, pointing -Z.
+    pub pose: RigidPose,
+    /// Around the aim origin; `1.0` is the real size.
+    pub scale: f32,
+    /// See-through, for a controller that is not the user's.
+    pub ghost: bool,
+    pub opacity: f32,
+    /// What its buttons do.
+    pub input: ControllerInputSnapshot,
+    /// How much each [`ControllerPart`] is lit, in `0.0..=1.0`.
+    pub lit: [f32; ControllerPart::COUNT],
 }
 
 /// The room around the user as black squares and straight lines, from the

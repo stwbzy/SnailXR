@@ -22,6 +22,7 @@ use snail_core::{
     TrackingSnapshot,
 };
 
+mod controller_layer;
 mod desktop_layer;
 mod goo_layers;
 mod hardware_buffer;
@@ -2597,6 +2598,7 @@ where
     );
     let mut room_layer =
         room_layer::RoomLayer::new(available.fb_passthrough && available.meta_environment_depth);
+    let mut controller_layer = controller_layer::ControllerLayer::default();
     log::info!(
         "passthrough extension={} window={} room depth={}",
         available.fb_passthrough,
@@ -2902,6 +2904,8 @@ where
             overlay_output.sky = None;
             overlay_output.passthrough = None;
             overlay_output.room_tones = None;
+            overlay_output.controllers.clear();
+            overlay_output.hide_desktop = false;
             let current_generation =
                 tracking_observer.generation_at(frame.predicted_display_time, &mut report)?;
             if current_generation != last_tracking_generation {
@@ -3640,6 +3644,22 @@ where
                     .views(views)
             });
 
+            controller_layer.update(
+                &session,
+                &vulkan,
+                format,
+                dimensions,
+                &overlay_output.controllers,
+                &located_views,
+            );
+            let controller_views = controller_layer.composition();
+            let controllers_xr = controller_views.as_ref().map(|views| {
+                xr::CompositionLayerProjection::new()
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                    .space(&local_space)
+                    .views(views)
+            });
+
             if presenting_desktop {
                 if let Some((frame, revision)) = decoded.filter(|(frame, _)| frame.desktop) {
                     desktop_layer.present(&session, frame, revision)?;
@@ -3759,7 +3779,7 @@ where
                 });
                 let mut cylinder = None;
                 let mut flat = None;
-                match shape {
+                match shape.filter(|_| !overlay_output.hide_desktop) {
                     Some((
                         crate::DesktopShape::Cylinder {
                             pose,
@@ -3835,7 +3855,7 @@ where
                     _ => Vec::new(),
                 };
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                    3 + scenery_xr.len()
+                    4 + scenery_xr.len()
                         + goo_quads.len()
                         + quads.len()
                         + fg_goo_quads.len()
@@ -3848,6 +3868,7 @@ where
                 let others = layers.len()
                     + usize::from(passthrough_xr.is_some())
                     + usize::from(room_xr.is_some())
+                    + usize::from(controllers_xr.is_some())
                     + usize::from(cylinder.is_some() || flat.is_some())
                     + goo_quads.len()
                     + quads.len()
@@ -3867,6 +3888,9 @@ where
                 }
                 if let Some(room) = &room_xr {
                     layers.push(room);
+                }
+                if let Some(controllers) = &controllers_xr {
+                    layers.push(controllers);
                 }
                 if let Some(layer) = &cylinder {
                     layers.push(layer);
@@ -4548,7 +4572,7 @@ where
                 _ => Vec::new(),
             };
             let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(
-                5 + scenery_xr.len()
+                6 + scenery_xr.len()
                     + goo_quads.len()
                     + quads.len()
                     + fg_goo_quads.len()
@@ -4563,6 +4587,7 @@ where
             let others = layers.len()
                 + usize::from(passthrough_xr.is_some())
                 + usize::from(room_xr.is_some())
+                + usize::from(controllers_xr.is_some())
                 + usize::from(surface_cylinder.is_some())
                 + usize::from(surface_quad.is_some())
                 + goo_quads.len()
@@ -4583,6 +4608,9 @@ where
             }
             if let Some(room) = &room_xr {
                 layers.push(room);
+            }
+            if let Some(controllers) = &controllers_xr {
+                layers.push(controllers);
             }
             if let Some(cyl) = &surface_cylinder {
                 layers.push(cyl);
