@@ -984,7 +984,12 @@ impl<'a> Ui<'a> {
         self.scopes.pop();
         self.canvas.set_clip(previous_clip);
         if max_scroll > 0.0 && self.is_painting() {
-            let track = Rect::new(rect.right() - 8.0, rect.y + 6.0, 4.0, (rect.h - 12.0).max(0.0));
+            let track = Rect::new(
+                rect.right() - 8.0,
+                rect.y + 6.0,
+                4.0,
+                (rect.h - 12.0).max(0.0),
+            );
             let thumb_h = (track.h * rect.h / content).max(24.0).min(track.h);
             let thumb_y = track.y + (track.h - thumb_h) * (offset / max_scroll);
             let color = self.theme.text_dim.with_alpha(160);
@@ -1162,7 +1167,11 @@ impl<'a> Ui<'a> {
                 self.state.scroll.insert(id, offset);
             }
         }
-        self.fill(rect, self.theme.small_radius, self.theme.surface.with_alpha(160));
+        self.fill(
+            rect,
+            self.theme.small_radius,
+            self.theme.surface.with_alpha(160),
+        );
         if self.is_painting() {
             let previous = self.canvas.set_clip(inner.intersect(self.canvas.clip()));
             let first = (offset / line_height).floor() as usize;
@@ -1176,12 +1185,20 @@ impl<'a> Ui<'a> {
             }
             self.canvas.set_clip(previous);
             if max_scroll > 0.0 {
-                let track = Rect::new(rect.right() - 8.0, rect.y + 6.0, 4.0, (rect.h - 12.0).max(0.0));
+                let track = Rect::new(
+                    rect.right() - 8.0,
+                    rect.y + 6.0,
+                    4.0,
+                    (rect.h - 12.0).max(0.0),
+                );
                 let thumb_h = (track.h * inner.h / content).max(24.0).min(track.h);
                 let thumb_y = track.y + (track.h - thumb_h) * (offset / max_scroll);
                 let color = self.theme.text_dim.with_alpha(160);
-                self.canvas
-                    .fill_rounded_rect(Rect::new(track.x, thumb_y, track.w, thumb_h), 2.0, color);
+                self.canvas.fill_rounded_rect(
+                    Rect::new(track.x, thumb_y, track.w, thumb_h),
+                    2.0,
+                    color,
+                );
             }
         }
         Response {
@@ -1196,6 +1213,7 @@ impl<'a> Ui<'a> {
         for (index, line) in lines.iter().take(visible).enumerate() {
             let truncated = index + 1 == visible && visible < lines.len();
             let text = if truncated {
+                crate::fonts::note_cut(line);
                 let mut text = self.fonts.ellipsize(style, &format!("{line} …"), rect.w);
                 if !text.ends_with('…') {
                     text.push('…');
@@ -1337,6 +1355,7 @@ impl Panel {
     pub fn set_language(&mut self, language: Language) {
         if language != self.language {
             self.language = language;
+            self.fonts.set_language(language);
             self.cancel_fade();
             self.dirty = true;
         }
@@ -1350,6 +1369,7 @@ impl Panel {
         let set = category.set();
         if set != self.fonts.set() {
             self.fonts = Fonts::with_set(set)?;
+            self.fonts.set_language(self.language);
             self.cancel_fade();
             self.dirty = true;
         }
@@ -1365,6 +1385,7 @@ impl Panel {
     pub fn set_font_category(&mut self, category: FontCategory) -> Result<(), FontError> {
         if category.set() != self.fonts.set() {
             self.fonts = Fonts::with_set(category.set())?;
+            self.fonts.set_language(self.language);
             self.cancel_fade();
             self.dirty = true;
         }
@@ -1525,9 +1546,10 @@ impl Panel {
         let regions = std::mem::take(&mut self.damage);
         let partial = !full && !regions.is_empty();
         let repaint = full || partial;
-        let fade_touched = self.fade.as_ref().is_some_and(|fade| {
-            full || regions.iter().any(|r| !r.intersect(fade.rect).is_empty())
-        });
+        let fade_touched = self
+            .fade
+            .as_ref()
+            .is_some_and(|fade| full || regions.iter().any(|r| !r.intersect(fade.rect).is_empty()));
         // Paint over the region as painted, not over the mix.
         if fade_touched {
             if let Some(Fade {
@@ -2079,8 +2101,15 @@ mod tests {
         let text = log_text(40);
         let at_end = log_pixels(&text, true, &[]);
         let at_top = log_pixels(&text, false, &[]);
-        assert_ne!(at_end, at_top, "following shows the last lines, not the first");
-        assert_eq!(log_pixels(&text, true, &[-1000.0]), at_top, "scroll up reaches the top");
+        assert_ne!(
+            at_end, at_top,
+            "following shows the last lines, not the first"
+        );
+        assert_eq!(
+            log_pixels(&text, true, &[-1000.0]),
+            at_top,
+            "scroll up reaches the top"
+        );
         assert_eq!(
             log_pixels(&text, true, &[-1000.0, 1000.0]),
             at_end,
@@ -2088,8 +2117,14 @@ mod tests {
         );
         // Text that fits does not scroll at all.
         let short = "one\ntwo".to_owned();
-        assert_eq!(log_pixels(&short, true, &[]), log_pixels(&short, false, &[]));
-        assert_eq!(log_pixels(&short, true, &[-5.0, 5.0]), log_pixels(&short, true, &[]));
+        assert_eq!(
+            log_pixels(&short, true, &[]),
+            log_pixels(&short, false, &[])
+        );
+        assert_eq!(
+            log_pixels(&short, true, &[-5.0, 5.0]),
+            log_pixels(&short, true, &[])
+        );
     }
 
     #[test]

@@ -39,6 +39,10 @@ fn render_themed(
     canvas_hash(panel.canvas())
 }
 
+/// The languages written by hand. The translated ones have no goldens: correcting a word would
+/// change them all.
+const WRITTEN: [Language; 2] = [Language::English, Language::Spanish];
+
 fn save(name: &str, canvas: &Canvas) {
     if let Some(directory) = std::env::var_os("SNAIL_UI_GOLDEN_DIR") {
         let directory = std::path::PathBuf::from(directory);
@@ -222,7 +226,7 @@ fn text_roles_in_every_appearance() {
 }
 
 #[test]
-fn lens_skeleton_in_every_appearance_and_language() {
+fn lens_skeleton_in_every_appearance_in_english_and_spanish() {
     let (width, height) = demo::LENS_SKELETON_SIZE;
     for (appearance, expected) in [
         (Appearance::Nacar, SKELETON_NACAR),
@@ -230,7 +234,7 @@ fn lens_skeleton_in_every_appearance_and_language() {
         (Appearance::CreamBubbles, SKELETON_CREAM_BUBBLES),
         (Appearance::PinkBubblegum, SKELETON_PINK_BUBBLEGUM),
     ] {
-        for (language, expected) in Language::ALL.into_iter().zip(expected) {
+        for (language, expected) in WRITTEN.into_iter().zip(expected) {
             let name = format!("skeleton_{}_{}", appearance.key(), language.code());
             let mut panel = Panel::with_appearance(width, height, appearance).unwrap();
             panel.set_language(language);
@@ -242,7 +246,7 @@ fn lens_skeleton_in_every_appearance_and_language() {
 }
 
 #[test]
-fn gota_controls_in_every_appearance_and_language() {
+fn gota_controls_in_every_appearance_in_english_and_spanish() {
     let (width, height) = demo::LENS_SKELETON_SIZE;
     for (appearance, expected) in [
         (Appearance::Nacar, GOTA_NACAR),
@@ -250,7 +254,7 @@ fn gota_controls_in_every_appearance_and_language() {
         (Appearance::CreamBubbles, GOTA_CREAM_BUBBLES),
         (Appearance::PinkBubblegum, GOTA_PINK_BUBBLEGUM),
     ] {
-        for (language, expected) in Language::ALL.into_iter().zip(expected) {
+        for (language, expected) in WRITTEN.into_iter().zip(expected) {
             let name = format!("gota_{}_{}", appearance.key(), language.code());
             let mut panel = Panel::with_appearance(width, height, appearance).unwrap();
             panel.set_language(language);
@@ -265,7 +269,7 @@ fn gota_controls_in_every_appearance_and_language() {
 }
 
 #[test]
-fn instrumento_controls_in_every_appearance_and_language() {
+fn instrumento_controls_in_every_appearance_in_english_and_spanish() {
     let (width, height) = demo::LENS_SKELETON_SIZE;
     for (appearance, expected) in [
         (Appearance::Nacar, INSTRUMENTO_NACAR),
@@ -273,7 +277,7 @@ fn instrumento_controls_in_every_appearance_and_language() {
         (Appearance::CreamBubbles, INSTRUMENTO_CREAM_BUBBLES),
         (Appearance::PinkBubblegum, INSTRUMENTO_PINK_BUBBLEGUM),
     ] {
-        for (language, expected) in Language::ALL.into_iter().zip(expected) {
+        for (language, expected) in WRITTEN.into_iter().zip(expected) {
             let name = format!("instrumento_{}_{}", appearance.key(), language.code());
             let mut panel = Panel::with_appearance(width, height, appearance).unwrap();
             panel.set_language(language);
@@ -288,7 +292,7 @@ fn instrumento_controls_in_every_appearance_and_language() {
 }
 
 #[test]
-fn pulso_live_in_every_appearance_and_language() {
+fn pulso_live_in_every_appearance_in_english_and_spanish() {
     let (width, height) = demo::LENS_SKELETON_SIZE;
     let samples = demo::demo_latency_samples();
     for (appearance, expected) in [
@@ -297,7 +301,7 @@ fn pulso_live_in_every_appearance_and_language() {
         (Appearance::CreamBubbles, PULSO_CREAM_BUBBLES),
         (Appearance::PinkBubblegum, PULSO_PINK_BUBBLEGUM),
     ] {
-        for (language, expected) in Language::ALL.into_iter().zip(expected) {
+        for (language, expected) in WRITTEN.into_iter().zip(expected) {
             let name = format!("pulso_{}_{}", appearance.key(), language.code());
             let mut panel = Panel::with_appearance(width, height, appearance).unwrap();
             panel.set_language(language);
@@ -327,10 +331,10 @@ const FONTS_NACAR: u64 = 0x058e_62d5_73b5_e137;
 const FONTS_FRUTIGER_AEREO: u64 = 0xa0a7_3e52_8a28_03dd;
 const FONTS_CREAM_BUBBLES: u64 = 0x1370_a762_def2_a131;
 const FONTS_PINK_BUBBLEGUM: u64 = 0xd0aa_aa7e_dd25_b9df;
-const ICONS_NACAR: u64 = 0x0eb2_a9eb_c766_1bbf;
-const ICONS_FRUTIGER_AEREO: u64 = 0x4ea1_a24a_b470_2ae1;
-const ICONS_CREAM_BUBBLES: u64 = 0x9466_f0a3_c8bb_a7ef;
-const ICONS_PINK_BUBBLEGUM: u64 = 0xa617_53b7_d196_8685;
+const ICONS_NACAR: u64 = 0x3694_179e_24f0_c323;
+const ICONS_FRUTIGER_AEREO: u64 = 0x8a1e_7fed_3ebb_74fd;
+const ICONS_CREAM_BUBBLES: u64 = 0xcc3b_a6ce_7fcb_a1a3;
+const ICONS_PINK_BUBBLEGUM: u64 = 0x3b7f_deb7_cb69_b6a5;
 const TYPE_NACAR: u64 = 0x7df0_1ce8_97a8_f96e;
 const TYPE_FRUTIGER_AEREO: u64 = 0xab1f_8308_37db_ebdc;
 const TYPE_CREAM_BUBBLES: u64 = 0xa03b_020a_52ea_07b1;

@@ -58,3 +58,21 @@ Las familias tienen alturas de mayúscula distintas (Baloo 2: 0,60 em; Noto: 0,7
 `Fonts` escala cada una para que su altura de mayúscula coincida con la de Noto Sans, así
 que cambiar de apariencia no mueve la maquetación. Los tests comprueban que cada familia
 carga, que cubre todos los `TextId` en los dos idiomas y que la altura de mayúscula coincide.
+
+## Fuentes de los idiomas
+
+Lo que no está en Latin-1 sale de una fuente de reserva: `Fonts` la busca carácter a carácter,
+así que todas las apariencias muestran todos los idiomas.
+
+| Archivos | Para | Origen (google/fonts) | Licencia |
+|---|---|---|---|
+| `NotoSans-{Medium,Bold}-Wide.ttf` | Latino ampliado, vietnamita, griego y cirílico | `ofl/notosans/NotoSans[wdth,wght].ttf` | OFL-1.1, `OFL.txt` |
+| `MPlus1-{Medium,Bold}-Wide.ttf` | Latino ampliado y japonés | `ofl/mplus1/MPLUS1[wght].ttf` | OFL-1.1, `OFL-MPlus1.txt` |
+| `NotoSansKR-{Medium,Bold}-Menu.ttf` | Coreano | `ofl/notosanskr/NotoSansKR[wght].ttf` | OFL-1.1, `OFL-NotoSansCJK.txt` |
+| `NotoSansSC-{Medium,Bold}-Menu.ttf` | Chino simplificado | `ofl/notosanssc/NotoSansSC[wght].ttf` | OFL-1.1, `OFL-NotoSansCJK.txt` |
+| `NotoSansTC-{Medium,Bold}-Menu.ttf` | Chino tradicional | `ofl/notosanstc/NotoSansTC[wght].ttf` | OFL-1.1, `OFL-NotoSansCJK.txt` |
+
+Ocupan 1,3 MB. Las genera `tools/subset_language_fonts.py`, que también hace las de la ventana de
+SnailXR Server. Del japonés, coreano y chino **solo se guardan los caracteres que usan los
+textos**: al cambiar uno hay que volver a pasar la herramienta (un test avisa si falta alguno).
+El nombre reservado de esta licencia es «Source», que no se usa.

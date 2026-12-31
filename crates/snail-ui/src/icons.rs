@@ -79,6 +79,8 @@ pub enum Icon {
     SkipPrev,
     /// Muted speaker with slash.
     VolumeMute,
+    /// Language setting: a globe with its equator, two parallels and meridians.
+    Globe,
     /// Notification bell.
     Bell,
     /// Chat bubble for VRChat OSC.
@@ -120,7 +122,8 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
+        Self::Globe,
         Self::Backspace,
         Self::Close,
         Self::ArrowLeft,
@@ -511,6 +514,21 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, center: Point, size: f32, colo
         }
         Icon::Minus => {
             canvas.line(p(-0.68, 0.0), p(0.68, 0.0), stroke * 1.15, color);
+        }
+        Icon::Globe => {
+            let around = |x: f32, y: f32, turns: f32| {
+                let (sin, cos) = math::sin_cos_turns(turns);
+                (x * cos, y * sin)
+            };
+            canvas.stroke_arc(center, 0.9 * s, stroke, 0.0, 1.0, color);
+            // The meridian that shows the sphere, and the straight one.
+            for step in 0..24 {
+                let (from, to) = (step as f32 / 24.0, (step + 1) as f32 / 24.0);
+                polyline(canvas, &[around(0.42, 0.9, from), around(0.42, 0.9, to)]);
+            }
+            polyline(canvas, &[(-0.9, 0.0), (0.9, 0.0)]);
+            polyline(canvas, &[(-0.78, -0.45), (0.78, -0.45)]);
+            polyline(canvas, &[(-0.78, 0.45), (0.78, 0.45)]);
         }
         Icon::Rotate => {
             canvas.stroke_arc(center, 0.70 * s, stroke, 0.22, 0.78, color);

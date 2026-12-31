@@ -1,25 +1,181 @@
-//! Menu strings in English (default, D7) and Spanish.
+//! Menu strings in 36 languages.
 //!
-//! Every [`TextId`] is declared once with both translations, so a missing
-//! translation does not compile; tests check that no string is empty and that
-//! the embedded fonts have every character.
+//! Every [`TextId`] is declared once here with its English (the default, D7)
+//! and Spanish texts, so a missing one does not compile. The other languages
+//! live in one file each (`i18n/fr.rs`): what a file does not have is shown in
+//! English, so a new text does not need 34 translations the same day. Tests
+//! list what is missing and check that the fonts have every character.
+//!
+//! A text may say where its figure goes with `{}` (see [`TextId::with`]).
+
+mod af;
+mod bg;
+mod ca;
+mod cs;
+mod da;
+mod de;
+mod el;
+mod et;
+mod fi;
+mod fil;
+mod fr;
+mod hr;
+mod hu;
+mod id;
+mod it;
+mod ja;
+mod ko;
+mod lt;
+mod lv;
+mod ms;
+mod nb;
+mod nl;
+mod pl;
+mod pt_br;
+mod pt_pt;
+mod ro;
+mod ru;
+mod sk;
+mod sv;
+mod tr;
+mod uk;
+mod vi;
+mod zh_hans;
+mod zh_hant;
 
 /// Menu language.
+///
+/// In the order of the selector: by their own name, the Latin alphabet first.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Language {
+    Afrikaans,
+    Indonesian,
+    Malay,
+    Catalan,
+    Czech,
+    Danish,
+    German,
+    Estonian,
     #[default]
     English,
     Spanish,
+    Filipino,
+    French,
+    Croatian,
+    Italian,
+    Latvian,
+    Lithuanian,
+    Hungarian,
+    Dutch,
+    Norwegian,
+    Polish,
+    PortugueseBrazil,
+    PortuguesePortugal,
+    Romanian,
+    Slovak,
+    Finnish,
+    Swedish,
+    Vietnamese,
+    Turkish,
+    Greek,
+    Bulgarian,
+    Russian,
+    Ukrainian,
+    Japanese,
+    Korean,
+    ChineseSimplified,
+    ChineseTraditional,
 }
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::English, Self::Spanish];
+    pub const ALL: [Self; 36] = [
+        Self::Afrikaans,
+        Self::Indonesian,
+        Self::Malay,
+        Self::Catalan,
+        Self::Czech,
+        Self::Danish,
+        Self::German,
+        Self::Estonian,
+        Self::English,
+        Self::Spanish,
+        Self::Filipino,
+        Self::French,
+        Self::Croatian,
+        Self::Italian,
+        Self::Latvian,
+        Self::Lithuanian,
+        Self::Hungarian,
+        Self::Dutch,
+        Self::Norwegian,
+        Self::Polish,
+        Self::PortugueseBrazil,
+        Self::PortuguesePortugal,
+        Self::Romanian,
+        Self::Slovak,
+        Self::Finnish,
+        Self::Swedish,
+        Self::Vietnamese,
+        Self::Turkish,
+        Self::Greek,
+        Self::Bulgarian,
+        Self::Russian,
+        Self::Ukrainian,
+        Self::Japanese,
+        Self::Korean,
+        Self::ChineseSimplified,
+        Self::ChineseTraditional,
+    ];
 
-    /// ISO 639-1 code used in `snailxr_settings.conf` (`language=`).
+    /// `first`, which is a whole sentence, and then `second`, which has no full stop.
+    pub fn sentences(self, first: &str, second: &str) -> String {
+        match self {
+            Self::Japanese | Self::ChineseSimplified | Self::ChineseTraditional => {
+                format!("{first}{second}。")
+            }
+            _ => format!("{first} {second}."),
+        }
+    }
+
+    /// BCP 47 code, used in the settings files.
     pub const fn code(self) -> &'static str {
         match self {
+            Self::Afrikaans => "af",
+            Self::Indonesian => "id",
+            Self::Malay => "ms",
+            Self::Catalan => "ca",
+            Self::Czech => "cs",
+            Self::Danish => "da",
+            Self::German => "de",
+            Self::Estonian => "et",
             Self::English => "en",
             Self::Spanish => "es",
+            Self::Filipino => "fil",
+            Self::French => "fr",
+            Self::Croatian => "hr",
+            Self::Italian => "it",
+            Self::Latvian => "lv",
+            Self::Lithuanian => "lt",
+            Self::Hungarian => "hu",
+            Self::Dutch => "nl",
+            Self::Norwegian => "nb",
+            Self::Polish => "pl",
+            Self::PortugueseBrazil => "pt-BR",
+            Self::PortuguesePortugal => "pt-PT",
+            Self::Romanian => "ro",
+            Self::Slovak => "sk",
+            Self::Finnish => "fi",
+            Self::Swedish => "sv",
+            Self::Vietnamese => "vi",
+            Self::Turkish => "tr",
+            Self::Greek => "el",
+            Self::Bulgarian => "bg",
+            Self::Russian => "ru",
+            Self::Ukrainian => "uk",
+            Self::Japanese => "ja",
+            Self::Korean => "ko",
+            Self::ChineseSimplified => "zh-Hans",
+            Self::ChineseTraditional => "zh-Hant",
         }
     }
 
@@ -32,11 +188,125 @@ impl Language {
     /// The language's own name, shown untranslated in the selector.
     pub const fn native_name(self) -> &'static str {
         match self {
+            Self::Afrikaans => "Afrikaans",
+            Self::Indonesian => "Bahasa Indonesia",
+            Self::Malay => "Bahasa Melayu",
+            Self::Catalan => "Català",
+            Self::Czech => "Čeština",
+            Self::Danish => "Dansk",
+            Self::German => "Deutsch",
+            Self::Estonian => "Eesti",
             Self::English => "English",
             Self::Spanish => "Español",
+            Self::Filipino => "Filipino",
+            Self::French => "Français",
+            Self::Croatian => "Hrvatski",
+            Self::Italian => "Italiano",
+            Self::Latvian => "Latviešu",
+            Self::Lithuanian => "Lietuvių",
+            Self::Hungarian => "Magyar",
+            Self::Dutch => "Nederlands",
+            Self::Norwegian => "Norsk bokmål",
+            Self::Polish => "Polski",
+            Self::PortugueseBrazil => "Português (Brasil)",
+            Self::PortuguesePortugal => "Português (Portugal)",
+            Self::Romanian => "Română",
+            Self::Slovak => "Slovenčina",
+            Self::Finnish => "Suomi",
+            Self::Swedish => "Svenska",
+            Self::Vietnamese => "Tiếng Việt",
+            Self::Turkish => "Türkçe",
+            Self::Greek => "Ελληνικά",
+            Self::Bulgarian => "Български",
+            Self::Russian => "Русский",
+            Self::Ukrainian => "Українська",
+            Self::Japanese => "日本語",
+            Self::Korean => "한국어",
+            Self::ChineseSimplified => "简体中文",
+            Self::ChineseTraditional => "繁體中文",
+        }
+    }
+
+    /// The language of one tag of the system, BCP 47 (`es-MX`, `zh-Hant-HK`)
+    /// or POSIX (`pt_BR.UTF-8`, `sr_RS@latin`), if the menu speaks it.
+    pub fn from_locale(tag: &str) -> Option<Self> {
+        let tag = tag.trim().split(['.', '@']).next()?.to_ascii_lowercase();
+        let mut parts = tag.split(['-', '_']);
+        let primary = parts.next()?;
+        let rest: Vec<&str> = parts.collect();
+        let has = |part: &str| rest.contains(&part);
+        Some(match primary {
+            // Written in two scripts: the script says it, or else the place.
+            "zh" => {
+                let traditional = ["tw", "hk", "mo"].into_iter().any(has);
+                if has("hant") || (traditional && !has("hans")) {
+                    Self::ChineseTraditional
+                } else {
+                    Self::ChineseSimplified
+                }
+            }
+            "yue" => Self::ChineseTraditional,
+            // The African countries and Asia write as in Portugal.
+            "pt" if rest.is_empty() || has("br") || has("419") => Self::PortugueseBrazil,
+            "pt" => Self::PortuguesePortugal,
+            "no" | "nn" => Self::Norwegian,
+            "tl" => Self::Filipino,
+            // The old code, which Java still gives.
+            "in" => Self::Indonesian,
+            other => return Self::from_code(other),
+        })
+    }
+
+    /// The first language of a list the user made on their system, best first
+    /// and separated by commas (Android) or colons (`LANGUAGE`), that the menu
+    /// speaks.
+    pub fn from_locales(tags: &str) -> Option<Self> {
+        tags.split([',', ':']).find_map(Self::from_locale)
+    }
+
+    /// The language of a Unix session, from its environment.
+    pub fn from_environment(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(&get)
+            .find(|value| !value.is_empty())?;
+        // As gettext: the list counts only when the session has a language.
+        let name = locale.split('.').next().unwrap_or_default();
+        if matches!(name, "C" | "POSIX") {
+            return None;
+        }
+        get("LANGUAGE")
+            .and_then(|list| Self::from_locales(&list))
+            .or_else(|| Self::from_locale(&locale))
+    }
+
+    /// `text`, a word that starts with a capital, inside a sentence.
+    pub fn mid_sentence(self, text: &str) -> String {
+        match self {
+            // Nouns keep their capital.
+            Self::German => text.to_owned(),
+            Self::Turkish => text.replace('İ', "i").replace('I', "ı").to_lowercase(),
+            _ => text.to_lowercase(),
         }
     }
 }
+
+/// One language: some of the texts, in any order.
+macro_rules! translation {
+    ($($id:ident => $text:literal;)*) => {
+        use super::TextId;
+
+        /// The text of `id`, unless it is still to be translated.
+        #[allow(unreachable_patterns, clippy::too_many_lines)]
+        pub(super) const fn text(id: TextId) -> Option<&'static str> {
+            match id {
+                $(TextId::$id => Some($text),)*
+                _ => None,
+            }
+        }
+    };
+}
+use translation;
 
 macro_rules! texts {
     ($($id:ident => $en:literal, $es:literal;)*) => {
@@ -50,15 +320,76 @@ macro_rules! texts {
             /// Every string, for coverage tests and tooling.
             pub const ALL: &'static [Self] = &[$(Self::$id,)*];
 
-            /// Text in `language`.
-            pub const fn text(self, language: Language) -> &'static str {
-                match language {
-                    Language::English => match self { $(Self::$id => $en,)* },
-                    Language::Spanish => match self { $(Self::$id => $es,)* },
-                }
+            const fn english(self) -> &'static str {
+                match self { $(Self::$id => $en,)* }
+            }
+
+            const fn spanish(self) -> &'static str {
+                match self { $(Self::$id => $es,)* }
             }
         }
     };
+}
+
+impl TextId {
+    /// Text in `language`, or in English while it has no translation.
+    pub const fn text(self, language: Language) -> &'static str {
+        match self.translated(language) {
+            Some(text) => text,
+            None => self.english(),
+        }
+    }
+
+    /// Text in `language`, if it has it.
+    pub const fn translated(self, language: Language) -> Option<&'static str> {
+        match language {
+            Language::English => Some(self.english()),
+            Language::Spanish => Some(self.spanish()),
+            Language::Afrikaans => af::text(self),
+            Language::Indonesian => id::text(self),
+            Language::Malay => ms::text(self),
+            Language::Catalan => ca::text(self),
+            Language::Czech => cs::text(self),
+            Language::Danish => da::text(self),
+            Language::German => de::text(self),
+            Language::Estonian => et::text(self),
+            Language::Filipino => fil::text(self),
+            Language::French => fr::text(self),
+            Language::Croatian => hr::text(self),
+            Language::Italian => it::text(self),
+            Language::Latvian => lv::text(self),
+            Language::Lithuanian => lt::text(self),
+            Language::Hungarian => hu::text(self),
+            Language::Dutch => nl::text(self),
+            Language::Norwegian => nb::text(self),
+            Language::Polish => pl::text(self),
+            Language::PortugueseBrazil => pt_br::text(self),
+            Language::PortuguesePortugal => pt_pt::text(self),
+            Language::Romanian => ro::text(self),
+            Language::Slovak => sk::text(self),
+            Language::Finnish => fi::text(self),
+            Language::Swedish => sv::text(self),
+            Language::Vietnamese => vi::text(self),
+            Language::Turkish => tr::text(self),
+            Language::Greek => el::text(self),
+            Language::Bulgarian => bg::text(self),
+            Language::Russian => ru::text(self),
+            Language::Ukrainian => uk::text(self),
+            Language::Japanese => ja::text(self),
+            Language::Korean => ko::text(self),
+            Language::ChineseSimplified => zh_hans::text(self),
+            Language::ChineseTraditional => zh_hant::text(self),
+        }
+    }
+
+    /// Text in `language` with `value` in the place of its `{}`, or after it.
+    pub fn with(self, language: Language, value: impl std::fmt::Display) -> String {
+        let text = self.text(language);
+        match text.split_once("{}") {
+            Some((before, after)) => format!("{before}{value}{after}"),
+            None => format!("{text} {value}"),
+        }
+    }
 }
 
 texts! {
@@ -785,6 +1116,8 @@ texts! {
     ArpaHoldHelp => "Shorter feels quicker. Longer prevents accidental opens.", "Más corto es más rápido. Más largo evita abrirlo sin querer.";
     ArpaLanguageSub => "Interface language", "Idioma de la interfaz";
     ArpaLanguageHelp => "Applies immediately.", "Cambia al instante.";
+    LanguageAuto => "Automatic", "Automático";
+    LanguageAutoSub => "Your headset: {}", "Tu visor: {}";
     ArpaSafeguards => "Protect controllers", "Proteger mandos";
     ArpaSafeguardsSub => "When tracking is lost", "Al perderlos de vista";
     ArpaSafeguardsHelp => "Keeps hands steady instead of drifting away.", "Mantiene la mano quieta en lugar de salir flotando.";
@@ -914,6 +1247,7 @@ texts! {
     KeyboardSpace => "Space", "Espacio";
     NotificationFallbackTitle => "Notification", "Notificación";
     GamesJustNow => "Just now", "Ahora mismo";
+    GamesAgo => "{} ago", "Hace {}";
     GamesDay => "day", "día";
     GamesDays => "days", "días";
     GamesClosesIn => "Closes in", "Se cierra en";
@@ -988,7 +1322,153 @@ mod tests {
         for language in Language::ALL {
             assert_eq!(Language::from_code(language.code()), Some(language));
         }
-        assert_eq!(Language::from_code("fr"), None);
+        assert_eq!(Language::from_code("ar"), None);
+        assert_eq!(Language::from_code(""), None);
         assert_eq!(Language::default(), Language::English);
+        assert!(Language::ALL.len() >= 30);
+    }
+
+    #[test]
+    fn locales_of_the_headset_and_of_the_desktop_are_understood() {
+        use Language as L;
+        for (locale, language) in [
+            ("es-419", Some(L::Spanish)),
+            ("es_MX.UTF-8", Some(L::Spanish)),
+            ("en-GB", Some(L::English)),
+            ("de_DE@euro", Some(L::German)),
+            ("pt-BR", Some(L::PortugueseBrazil)),
+            ("pt_PT.UTF-8", Some(L::PortuguesePortugal)),
+            ("no", Some(L::Norwegian)),
+            ("nb-NO", Some(L::Norwegian)),
+            ("nn_NO", Some(L::Norwegian)),
+            ("tl-PH", Some(L::Filipino)),
+            ("in-ID", Some(L::Indonesian)),
+            ("zh-CN", Some(L::ChineseSimplified)),
+            ("zh-Hans-SG", Some(L::ChineseSimplified)),
+            ("zh_TW.UTF-8", Some(L::ChineseTraditional)),
+            ("zh-Hant-HK", Some(L::ChineseTraditional)),
+            ("zh-HK", Some(L::ChineseTraditional)),
+            ("ar-EG", None),
+            ("C.UTF-8", None),
+            ("POSIX", None),
+            ("", None),
+        ] {
+            assert_eq!(L::from_locale(locale), language, "{locale}");
+        }
+    }
+
+    #[test]
+    fn every_language_is_translated_whole_and_keeps_the_gaps() {
+        // Names, the same in every language.
+        const SAME: [TextId; 9] = [
+            TextId::PresetUltra,
+            TextId::AutoDrs,
+            TextId::TrackingSlimeVr,
+            TextId::TrackingStandable,
+            TextId::TrackingMeta,
+            TextId::ClipFolder,
+            TextId::VramLabel,
+            TextId::ArpaPageObs,
+            TextId::PerfWifi,
+        ];
+        // Texts of the previous menu («Rocío») that «Arpa» does not have, and of screens that no
+        // longer exist: they stay in English.
+        const OLD: [TextId; 75] = [
+            TextId::AppTitle,
+            TextId::HoldStickToOpen,
+            TextId::HoldStickToToggle,
+            TextId::PairNeededOpenMenu,
+            TextId::DropPc,
+            TextId::DropSettings,
+            TextId::PcsOnNetwork,
+            TextId::LastServer,
+            TextId::StateSyncingClock,
+            TextId::StateWaitingForStream,
+            TextId::StateWaitingShort,
+            TextId::StateStreaming,
+            TextId::StateCannotConnect,
+            TextId::StateRetrying,
+            TextId::StateStopped,
+            TextId::NoServerConfigured,
+            TextId::Attempt,
+            TextId::PcAvailable,
+            TextId::ServerBusyShort,
+            TextId::PickAPc,
+            TextId::PresetCustom,
+            TextId::DynamicResolution,
+            TextId::AutoDrsMayLowerQuality,
+            TextId::AudioVolume,
+            TextId::AudioUnavailable,
+            TextId::ErrorCorrection,
+            TextId::AppliesNextAppStart,
+            TextId::StatsOverlay,
+            TextId::StatsCompact,
+            TextId::StatsFull,
+            TextId::DesktopVideo,
+            TextId::BodyTrackers,
+            TextId::BodyUnavailable,
+            TextId::BodyOffHint,
+            TextId::TrackingResetting,
+            TextId::WindowMustBeVisible,
+            TextId::Curvature,
+            TextId::CaptureRate,
+            TextId::ScrollSpeed,
+            TextId::DominantHand,
+            TextId::FrameRate,
+            TextId::PacketLoss,
+            TextId::NoVideoYet,
+            TextId::MsOfLatency,
+            TextId::FramesPerSecondShort,
+            TextId::RoundTripShort,
+            TextId::LateShort,
+            TextId::LastFortyFiveSeconds,
+            TextId::VideoSize,
+            TextId::DesktopUnavailableHint,
+            TextId::DesktopVrRunning,
+            TextId::ToggleVirtualKeyboard,
+            TextId::MenuHoldTime,
+            TextId::WatchHandAndFormat,
+            TextId::ReduceMotionHelp,
+            TextId::ControllerSafeguardsHelp,
+            TextId::ClipsHint,
+            TextId::ClipShort,
+            TextId::ToolbarLocked,
+            TextId::ToolbarUnlocked,
+            TextId::ToolbarCurved,
+            TextId::ToolbarFlat,
+            TextId::DesktopLoading,
+            TextId::ArpaPageStream,
+            TextId::ArpaPageCompositor,
+            TextId::ArpaPageQuality,
+            TextId::ArpaWorking,
+            TextId::ArpaColorSub,
+            TextId::ArpaColorHelp,
+            TextId::ArpaColorNacre,
+            TextId::ArpaColorDew,
+            TextId::ArpaColorBlue,
+            TextId::ArpaColorRed,
+            TextId::ArpaColorSilver,
+            TextId::PerfBudget,
+        ];
+        for language in Language::ALL {
+            if matches!(language, Language::English | Language::Spanish) {
+                continue;
+            }
+            for id in TextId::ALL {
+                let expected = !SAME.contains(id) && !OLD.contains(id);
+                assert_eq!(
+                    id.translated(language).is_some(),
+                    expected,
+                    "{id:?} {language:?}"
+                );
+            }
+            for id in TextId::ALL {
+                let gaps = id.text(language).matches("{}").count();
+                assert!(gaps <= 1, "{id:?} {language:?}");
+                if id.text(Language::English).contains("{}") {
+                    assert_eq!(gaps, 1, "{id:?} {language:?}");
+                }
+            }
+        }
     }
 }

@@ -7,12 +7,17 @@
 //!
 //! Glyphs are rasterized on first use per (face, weight, pixel size) and kept in a
 //! bounded cache. Pens snap to whole pixels: no subpixel positioning, so text
-//! is crisp and deterministic. No kerning (EN/ES UI text does not need it).
+//! is crisp and deterministic. No kerning and no shaping: one character is
+//! one glyph, left to right, which is all the languages of the menu need.
+//!
+//! The families only have Latin-1. A character they lack comes from the
+//! [`Backup`] fonts, so every family can show every language.
 
 use std::collections::BTreeMap;
 
 use crate::canvas::Canvas;
 use crate::color::Color;
+use crate::i18n::Language;
 use crate::raster::Rasterizer;
 use crate::ttf::{Font, FontError};
 
@@ -91,6 +96,110 @@ impl Family {
     }
 }
 
+/// Fonts that fill what a family lacks. Latin beyond Latin-1, Greek and
+/// Cyrillic whole; of Japanese, Korean and Chinese only the characters that
+/// the texts use (`tools/subset_language_fonts.py`), one font each because the
+/// same character is drawn differently in each.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Backup {
+    /// Noto Sans: Latin, Greek and Cyrillic.
+    Noto,
+    /// M PLUS 1: Latin and Japanese.
+    MPlus1,
+    Korean,
+    ChineseSimplified,
+    ChineseTraditional,
+}
+
+impl Backup {
+    const ALL: [Self; 5] = [
+        Self::Noto,
+        Self::MPlus1,
+        Self::Korean,
+        Self::ChineseSimplified,
+        Self::ChineseTraditional,
+    ];
+
+    const fn ttf(self, weight: Weight) -> &'static [u8] {
+        macro_rules! font {
+            ($name:literal) => {
+                include_bytes!(concat!("../assets/fonts/", $name)).as_slice()
+            };
+        }
+        match (self, weight) {
+            (Self::Noto, Weight::Medium) => font!("NotoSans-Medium-Wide.ttf"),
+            (Self::Noto, Weight::Bold) => font!("NotoSans-Bold-Wide.ttf"),
+            (Self::MPlus1, Weight::Medium) => font!("MPlus1-Medium-Wide.ttf"),
+            (Self::MPlus1, Weight::Bold) => font!("MPlus1-Bold-Wide.ttf"),
+            (Self::Korean, Weight::Medium) => font!("NotoSansKR-Medium-Menu.ttf"),
+            (Self::Korean, Weight::Bold) => font!("NotoSansKR-Bold-Menu.ttf"),
+            (Self::ChineseSimplified, Weight::Medium) => font!("NotoSansSC-Medium-Menu.ttf"),
+            (Self::ChineseSimplified, Weight::Bold) => font!("NotoSansSC-Bold-Menu.ttf"),
+            (Self::ChineseTraditional, Weight::Medium) => font!("NotoSansTC-Medium-Menu.ttf"),
+            (Self::ChineseTraditional, Weight::Bold) => font!("NotoSansTC-Bold-Menu.ttf"),
+        }
+    }
+
+    /// The one that goes first for the characters of `language`.
+    const fn of(language: Language) -> Option<Self> {
+        match language {
+            Language::Japanese => Some(Self::MPlus1),
+            Language::Korean => Some(Self::Korean),
+            Language::ChineseSimplified => Some(Self::ChineseSimplified),
+            Language::ChineseTraditional => Some(Self::ChineseTraditional),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `ch` is written without spaces between words, so a line may break
+/// beside it: kana, Chinese characters and their punctuation. Not hangul:
+/// Korean has spaces.
+fn is_unspaced(ch: char) -> bool {
+    matches!(ch, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+/// Marks that never start a line, and those that never end one.
+fn sticks_back(ch: char) -> bool {
+    "、。，．！？：；）」』】〉》”’…％ー・々ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ,.!?:;)%»"
+        .contains(ch)
+}
+
+fn sticks_forward(ch: char) -> bool {
+    "（「『【〈《“‘(«".contains(ch)
+}
+
+/// The parts of `paragraph` that stay in one line: its words, and in Japanese
+/// and Chinese each character with its punctuation. With each, whether there
+/// is a space before it.
+pub fn pieces(paragraph: &str) -> impl Iterator<Item = (bool, &str)> {
+    paragraph.split_whitespace().flat_map(|word| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let mut previous: Option<char> = None;
+            let end = rest
+                .char_indices()
+                .find(|&(_, ch)| {
+                    let breaks = previous.is_some_and(|before| {
+                        (is_unspaced(before) || is_unspaced(ch))
+                            && !sticks_back(ch)
+                            && !sticks_forward(before)
+                    });
+                    previous = Some(ch);
+                    breaks
+                })
+                .map_or(rest.len(), |(at, _)| at);
+            let first = rest.len() == word.len();
+            let (piece, after) = rest.split_at(end);
+            rest = after;
+            Some((first, piece))
+        })
+    })
+}
+
 /// Font category of an appearance: which family draws titles and which
 /// draws the rest (plan §4).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -133,20 +242,19 @@ impl FontCategory {
     }
 
     /// Category name for a future «Font» setting.
-    pub const fn name(self, language: crate::i18n::Language) -> &'static str {
-        use crate::i18n::Language;
+    pub const fn name(self, language: Language) -> &'static str {
         match (self, language) {
             (Self::Plain, _) => "Noto Sans",
-            (Self::GeometricTech, Language::English) => "Geometric tech",
             (Self::GeometricTech, Language::Spanish) => "Técnica geométrica",
-            (Self::BrightHumanist, Language::English) => "Bright humanist",
+            (Self::GeometricTech, _) => "Geometric tech",
             (Self::BrightHumanist, Language::Spanish) => "Humanista brillante",
-            (Self::SoftRounded, Language::English) => "Soft rounded",
+            (Self::BrightHumanist, _) => "Bright humanist",
             (Self::SoftRounded, Language::Spanish) => "Redonda suave",
-            (Self::Bubblegum, Language::English) => "Bubblegum",
+            (Self::SoftRounded, _) => "Soft rounded",
             (Self::Bubblegum, Language::Spanish) => "Chicle",
-            (Self::Console, Language::English) => "Console",
+            (Self::Bubblegum, _) => "Bubblegum",
             (Self::Console, Language::Spanish) => "Consola",
+            (Self::Console, _) => "Console",
         }
     }
 }
@@ -302,13 +410,40 @@ struct CachedGlyph {
     advance: f32,
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)] // It is; seen only for Android.
+    static CUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The texts this thread had to cut with `…` since the last call: for the tests that look for
+/// translations that are too long. Always empty in release builds.
+pub fn take_cut_texts() -> Vec<String> {
+    #[cfg(debug_assertions)]
+    return CUT.take();
+    #[cfg(not(debug_assertions))]
+    Vec::new()
+}
+
+/// Remembers a text that did not fit whole, for [`take_cut_texts`].
+pub(crate) fn note_cut(text: &str) {
+    #[cfg(debug_assertions)]
+    CUT.with_borrow_mut(|cut| cut.push(text.to_owned()));
+    #[cfg(not(debug_assertions))]
+    let _ = text;
+}
+
 /// The faces of one [`FontSet`] and the glyph cache.
 #[derive(Clone, Debug)]
 pub struct Fonts {
     set: FontSet,
     /// Text Medium, Text Bold, Display Medium, Display Bold.
     faces: [Face; 4],
-    cache: BTreeMap<(Typeface, Weight, u32, char), CachedGlyph>,
+    /// What the faces lack: [`Backup::ALL`] in Medium and then in Bold.
+    backups: Vec<Face>,
+    /// Which backup goes first ([`Self::set_language`]).
+    first: Option<Backup>,
+    cache: BTreeMap<(Typeface, Weight, u32, char, Option<Backup>), CachedGlyph>,
     /// Advance of the widest digit per (typeface, weight, size bucket).
     digit_cells: BTreeMap<(Typeface, Weight, u32), f32>,
 }
@@ -340,25 +475,79 @@ impl Fonts {
                 Face::parse(set.display, Weight::Medium)?,
                 Face::parse(set.display, Weight::Bold)?,
             ],
+            backups: Self::parse_backups()?,
+            first: None,
             cache: BTreeMap::new(),
             digit_cells: BTreeMap::new(),
         })
     }
 
     /// One font for every weight and typeface, for a program that brings its own (the desktop
-    /// app's monospace). [`Self::set`] keeps the default.
-    pub fn from_ttf(bytes: &'static [u8]) -> Result<Self, FontError> {
+    /// app's monospace). [`Self::set`] keeps the default. What it lacks comes from `more`, and
+    /// then from the fonts of the menu.
+    pub fn from_ttf(bytes: &'static [u8], more: Option<&'static [u8]>) -> Result<Self, FontError> {
         let face = Face::from_ttf(bytes)?;
+        let mut backups = Self::parse_backups()?;
+        if let Some(more) = more {
+            let more = Face::from_ttf(more)?;
+            for weight in 0..2 {
+                backups[weight * Backup::ALL.len()] = more.clone();
+            }
+        }
         Ok(Self {
             set: FontSet::default(),
             faces: [face.clone(), face.clone(), face.clone(), face],
+            backups,
+            first: None,
             cache: BTreeMap::new(),
             digit_cells: BTreeMap::new(),
         })
     }
 
+    fn parse_backups() -> Result<Vec<Face>, FontError> {
+        [Weight::Medium, Weight::Bold]
+            .into_iter()
+            .flat_map(|weight| Backup::ALL.map(|backup| Face::from_ttf(backup.ttf(weight))))
+            .collect()
+    }
+
     pub fn set(&self) -> FontSet {
         self.set
+    }
+
+    /// Draws the characters that Japanese, Korean and Chinese share as
+    /// `language` does. Everything else looks the same in every language.
+    pub fn set_language(&mut self, language: Language) {
+        self.first = Backup::of(language);
+    }
+
+    fn backup(&self, backup: Backup, weight: Weight) -> &Face {
+        let from = match weight {
+            Weight::Medium => 0,
+            Weight::Bold => Backup::ALL.len(),
+        };
+        &self.backups[from + backup as usize]
+    }
+
+    /// The face that draws `ch`: its own if it has it, or else a backup.
+    fn face_for(&self, typeface: Typeface, weight: Weight, ch: char) -> Option<&Face> {
+        let own = self.face_entry(typeface, weight);
+        let has = |face: &&Face| face.font.glyph_index(ch).is_some();
+        if has(&own) {
+            return Some(own);
+        }
+        let family = match typeface {
+            Typeface::Text => self.set.text,
+            Typeface::Display => self.set.display,
+        };
+        // The rest of M PLUS 1 before another family.
+        let own_rest = (family == Family::MPlus1).then_some(Backup::MPlus1);
+        self.first
+            .into_iter()
+            .chain(own_rest)
+            .chain(Backup::ALL)
+            .map(|backup| self.backup(backup, weight))
+            .find(has)
     }
 
     fn face_entry(&self, typeface: Typeface, weight: Weight) -> &Face {
@@ -385,10 +574,11 @@ impl Fonts {
         self.covers_in(Typeface::Text, weight, text)
     }
 
-    /// True when every character of `text` has a glyph in that face.
+    /// True when every character of `text` has a glyph in that face or in a
+    /// backup.
     pub fn covers_in(&self, typeface: Typeface, weight: Weight, text: &str) -> bool {
-        let font = self.face_of(typeface, weight);
-        text.chars().all(|ch| font.glyph_index(ch).is_some())
+        text.chars()
+            .all(|ch| self.face_for(typeface, weight, ch).is_some())
     }
 
     /// Pixel ascent (positive), descent (negative) and cap height.
@@ -411,13 +601,17 @@ impl Fonts {
 
     fn glyph(&mut self, style: TextStyle, ch: char) -> &CachedGlyph {
         let size_key = size_key(style);
-        let key = (style.typeface, style.weight, size_key, ch);
+        // Only what the languages share depends on the one that goes first.
+        let first = self.first.filter(|_| is_unspaced(ch));
+        let key = (style.typeface, style.weight, size_key, ch, first);
         if !self.cache.contains_key(&key) {
             if self.cache.len() >= MAX_CACHED_GLYPHS {
                 self.cache.clear();
                 self.digit_cells.clear();
             }
-            let face = self.face_entry(style.typeface, style.weight);
+            let face = self
+                .face_for(style.typeface, style.weight, ch)
+                .unwrap_or_else(|| self.face_entry(style.typeface, style.weight));
             let glyph = rasterize(&face.font, size_key as f32 / 4.0 * face.scale, ch);
             self.cache.insert(key, glyph);
         }
@@ -459,14 +653,13 @@ impl Fonts {
     }
 
     /// The single-character capital of `ch` when the face has it, else `ch`
-    /// (`ß` stays `ß`, `ÿ` stays `ÿ`: Latin-1 has no `Ÿ`).
+    /// (`ß` stays `ß`).
     fn capital(&self, style: TextStyle, ch: char) -> char {
         let mut upper = ch.to_uppercase();
         match (upper.next(), upper.next()) {
             (Some(capital), None)
                 if self
-                    .face_of(style.typeface, style.weight)
-                    .glyph_index(capital)
+                    .face_for(style.typeface, style.weight, capital)
                     .is_some() =>
             {
                 capital
@@ -529,6 +722,25 @@ impl Fonts {
         pen
     }
 
+    /// The style and the text that go in `max_width`: the text whole, up to a sixth smaller than
+    /// `style`, because the same label is longer in some languages. If that is not enough it is
+    /// [`Self::ellipsize`]d at its size.
+    pub fn shrink_to_fit(
+        &mut self,
+        style: TextStyle,
+        text: &str,
+        max_width: f32,
+    ) -> (TextStyle, String) {
+        for step in 0..=4_u8 {
+            let mut smaller = style;
+            smaller.size *= 1.0 - f32::from(step) / 24.0;
+            if self.measure(smaller, text) <= max_width {
+                return (smaller, text.to_owned());
+            }
+        }
+        (style, self.ellipsize(style, text, max_width))
+    }
+
     /// `text` shortened with `…` to fit `max_width` (unchanged if it fits).
     pub fn ellipsize(&mut self, style: TextStyle, text: &str, max_width: f32) -> String {
         if text.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
@@ -537,6 +749,7 @@ impl Fonts {
         if self.measure(style, text) <= max_width {
             return text.to_owned();
         }
+        note_cut(text);
         // `advance` from `step` already includes trailing tracking after each
         // character, so adding `run_width("…")` (without extra tracking) gives
         // the exact unrounded advance of `prefix + "…"`.
@@ -559,54 +772,67 @@ impl Fonts {
 
     /// Greedy word wrap of `text` into lines no wider than `max_width`.
     /// Explicit `\n` starts a new line; a single word wider than the line
-    /// is kept whole (drawing ellipsizes it).
+    /// is kept whole (drawing ellipsizes it). Japanese and Chinese break
+    /// between characters (see [`pieces`]).
     pub fn wrap(&mut self, style: TextStyle, text: &str, max_width: f32) -> Vec<String> {
-        let space = self.step(style, ' ').advance + style.tracking_px();
         let mut lines = Vec::new();
-        for paragraph in text.split('\n') {
-            let mut line = String::new();
-            let mut line_pen = 0.0_f32;
-            for word in paragraph.split_whitespace() {
-                let word_pen = self.run_width(style, word);
-                if line.is_empty() {
-                    line.push_str(word);
-                    line_pen = word_pen;
-                } else if (line_pen + space + word_pen).round() <= max_width {
+        self.wrap_with(style, text, max_width, |start, spaced, piece| {
+            if start {
+                lines.push(piece.to_owned());
+            } else if let Some(line) = lines.last_mut() {
+                if spaced {
                     line.push(' ');
-                    line.push_str(word);
-                    line_pen += space + word_pen;
-                } else {
-                    lines.push(std::mem::replace(&mut line, word.to_owned()));
-                    line_pen = word_pen;
                 }
+                line.push_str(piece);
             }
-            lines.push(line);
-        }
+        });
         lines
     }
 
     /// Number of lines [`Self::wrap`] would produce, without allocating.
-    pub(crate) fn wrapped_line_count(&mut self, style: TextStyle, text: &str, max_width: f32) -> usize {
+    pub(crate) fn wrapped_line_count(
+        &mut self,
+        style: TextStyle,
+        text: &str,
+        max_width: f32,
+    ) -> usize {
+        let mut count = 0;
+        self.wrap_with(style, text, max_width, |start, _, _| {
+            count += usize::from(start);
+        });
+        count
+    }
+
+    /// Calls `place` with each piece of `text`: whether it starts a line,
+    /// whether a space goes before it, and the piece.
+    fn wrap_with(
+        &mut self,
+        style: TextStyle,
+        text: &str,
+        max_width: f32,
+        mut place: impl FnMut(bool, bool, &str),
+    ) {
         let space = self.step(style, ' ').advance + style.tracking_px();
-        let mut count = 0usize;
         for paragraph in text.split('\n') {
-            let mut has_word = false;
-            let mut line_pen = 0.0_f32;
-            for word in paragraph.split_whitespace() {
-                let word_pen = self.run_width(style, word);
-                if !has_word {
-                    has_word = true;
-                    line_pen = word_pen;
-                } else if (line_pen + space + word_pen).round() <= max_width {
-                    line_pen += space + word_pen;
-                } else {
-                    count += 1;
-                    line_pen = word_pen;
+            let mut line_pen: Option<f32> = None;
+            for (spaced, piece) in pieces(paragraph) {
+                let piece_pen = self.run_width(style, piece);
+                let gap = if spaced { space } else { style.tracking_px() };
+                match line_pen {
+                    Some(pen) if (pen + gap + piece_pen).round() <= max_width => {
+                        place(false, spaced, piece);
+                        line_pen = Some(pen + gap + piece_pen);
+                    }
+                    _ => {
+                        place(true, false, piece);
+                        line_pen = Some(piece_pen);
+                    }
                 }
             }
-            count += 1;
+            if line_pen.is_none() {
+                place(true, false, "");
+            }
         }
-        count
     }
 
     /// Draws `text` in `rect`, vertically centered on the cap height and
@@ -793,8 +1019,50 @@ mod tests {
     }
 
     #[test]
+    fn japanese_and_chinese_break_between_characters() {
+        let all = |text| pieces(text).collect::<Vec<_>>();
+        assert_eq!(all("a bc"), [(true, "a"), (true, "bc")]);
+        assert_eq!(
+            all("新しいPC「A」。"),
+            [
+                (true, "新"),
+                (false, "し"),
+                (false, "い"),
+                (false, "PC"),
+                (false, "「A」。"),
+            ]
+        );
+        assert_eq!(all("한국어 메뉴"), [(true, "한국어"), (true, "메뉴")]);
+        let mut fonts = Fonts::embedded().unwrap();
+        let text = "日本語日本語日本語日本語";
+        let lines = fonts.wrap(style(20.0), text, 100.0);
+        assert!(lines.len() >= 2, "{lines:?}");
+        assert_eq!(lines.concat(), text);
+        assert_eq!(
+            fonts.wrapped_line_count(style(20.0), text, 100.0),
+            lines.len()
+        );
+    }
+
+    #[test]
+    fn shared_characters_follow_the_language() {
+        let mut fonts = Fonts::embedded().unwrap();
+        let mut draw = |language, text: &str| {
+            fonts.set_language(language);
+            let mut canvas = Canvas::new(120, 60);
+            fonts.draw(&mut canvas, style(40.0), 4.0, 48.0, text);
+            canvas.pixels().to_vec()
+        };
+        assert_ne!(
+            draw(Language::ChineseSimplified, "骨"),
+            draw(Language::ChineseTraditional, "骨")
+        );
+        assert_eq!(draw(Language::French, "É"), draw(Language::Japanese, "É"));
+    }
+
+    #[test]
     fn every_family_parses_covers_the_ui_and_matches_noto_cap_height() {
-        use crate::i18n::{Language, TextId};
+        use crate::i18n::TextId;
         let reference = Fonts::embedded().unwrap();
         let reference_cap = reference.line_metrics(style(24.0)).cap_height;
         for family in Family::ALL {
@@ -854,7 +1122,7 @@ mod tests {
         plain.draw(&mut b, style(30.0).display(), 2.0, 40.0, "Hola");
         assert_eq!(a.pixels(), b.pixels());
         assert_eq!(
-            FontCategory::GeometricTech.name(crate::i18n::Language::Spanish),
+            FontCategory::GeometricTech.name(Language::Spanish),
             "Técnica geométrica"
         );
     }
@@ -962,12 +1230,13 @@ mod tests {
         assert_eq!(a.pixels(), b.pixels());
         // No single Latin-1 capital: drawn as is instead of a .notdef box.
         assert_eq!(fonts.measure(caps, "ß"), fonts.measure(style(24.0), "ß"));
-        assert_eq!(fonts.measure(caps, "ÿ"), fonts.measure(style(24.0), "ÿ"));
+        // `Ÿ` is not in Latin-1: it comes from the backup fonts.
+        assert_eq!(fonts.measure(caps, "ÿ"), fonts.measure(style(24.0), "Ÿ"));
     }
 
     #[test]
     fn every_family_covers_figures_and_capitals_of_the_ui() {
-        use crate::i18n::{Language, TextId};
+        use crate::i18n::TextId;
         let figures = "0123456789 .,:%×/-+ ms Mbps Hz px";
         for family in Family::ALL {
             let fonts = Fonts::with_set(FontSet {

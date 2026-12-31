@@ -24,6 +24,10 @@ los mismos caracteres que la monoespaciada. Salen de la fuente variable, fijada 
 | `Inter-Text-SemiBold-Latin1.ttf` | Botones, cifras y nombres de módulo |
 | `Inter-Display-SemiBold-Latin1.ttf` | Títulos |
 
+Las tres `Inter-…-Wide.ttf` tienen lo que falta para los otros idiomas: latino ampliado, vietnamita, griego y
+cirílico. Las genera `tools/subset_language_fonts.py`, en la raíz del repositorio. El japonés, el coreano y el
+chino salen de las fuentes del menú (`crates/snail-ui/assets/fonts`).
+
 ## Imágenes
 
 Píxeles sin cabecera, para no necesitar un decodificador:

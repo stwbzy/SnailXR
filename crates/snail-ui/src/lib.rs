@@ -31,8 +31,8 @@ pub use canvas::goo_scene::{
 pub use canvas::Canvas;
 pub use color::Color;
 pub use fonts::{
-    Align, Family, FontCategory, FontSet, Fonts, GlyphMask, LineMetrics, TextStyle, Typeface,
-    Weight, BOLD_TTF, MEDIUM_TTF,
+    pieces, take_cut_texts, Align, Family, FontCategory, FontSet, Fonts, GlyphMask, LineMetrics,
+    TextStyle, Typeface, Weight, BOLD_TTF, MEDIUM_TTF,
 };
 pub use geom::{Point, Rect};
 pub use i18n::{Language, TextId};
