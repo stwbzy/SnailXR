@@ -2955,3 +2955,121 @@ fn av1_recovers_from_a_loss_with_a_p_frame() {
         }
     }
 }
+
+/// A game's six-face sky shows each picture where OpenVR says, upright and not mirrored, with no
+/// floor grid over it, and hides the scene once the game fades to it.
+#[test]
+fn six_face_sky_is_upright_in_openvr_order_and_replaces_the_grid() {
+    let render_node = Path::new("/dev/dri/renderD128");
+    if !render_node.exists() {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if !crate::supports_vaapi_codec(render_node, crate::VaapiCodec::H264)
+        && !crate::supports_nvenc_codec(&gpu, crate::VaapiCodec::H264)
+    {
+        return;
+    }
+    let (w, h) = (640_u32, 320_u32);
+    let mut session = ZeroCopyVideoSession::open(&gpu, render_node, w, h, 72, 4_000_000).unwrap();
+
+    // Quadrants as the viewer sees them; the first row of memory is the bottom of the picture.
+    let (top_left, top_right, bottom_left, bottom_right) = (150_u8, 220_u8, 40_u8, 90_u8);
+    let marked: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| {
+            let (left, bottom) = (i % 64 < 32, i / 64 < 32);
+            let v = match (left, bottom) {
+                (true, false) => top_left,
+                (false, false) => top_right,
+                (true, true) => bottom_left,
+                (false, true) => bottom_right,
+            };
+            [v, v, v, 255]
+        })
+        .collect();
+    let plain = solid_rgba(64, 64, [0, 0, 0, 255]);
+    let scene = solid_rgba(64, 64, [255, 255, 255, 255]);
+    let id = |n: u64| 0x8000_0000_0000_0000_u64 | n;
+    session.upload_raw_rgba(id(1), 64, 64, &marked).unwrap();
+    for face in 0..6 {
+        session
+            .upload_raw_rgba(id(10 + face), 64, 64, &plain)
+            .unwrap();
+    }
+    session.upload_raw_rgba(id(2), 64, 64, &scene).unwrap();
+
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let views: [(&str, [f32; 4]); 6] = [
+        ("front", [0.0, 0.0, 0.0, 1.0]),
+        ("back", [0.0, 1.0, 0.0, 0.0]),
+        ("left", [0.0, s, 0.0, s]),
+        ("right", [0.0, -s, 0.0, s]),
+        ("top", [s, 0.0, 0.0, s]),
+        ("bottom", [-s, 0.0, 0.0, s]),
+    ];
+    let mut frame = 0;
+    for (face, (name, hmd_quat)) in views.into_iter().enumerate() {
+        for with_scene in [false, true] {
+            frame += 1;
+            let mut skybox_image_ids: [u64; 6] = std::array::from_fn(|i| id(10 + i as u64));
+            skybox_image_ids[face] = id(1);
+            let params = CompositorRenderParams {
+                has_scene_eyes: with_scene,
+                grid_alpha: 1.0,
+                skybox_image_ids,
+                skybox_count: 6,
+                hmd_quat,
+                left_fov_tan: [-0.9, 0.9, 0.9, -0.9],
+                right_fov_tan: [-0.9, 0.9, 0.9, -0.9],
+                ..CompositorRenderParams::default()
+            };
+            let eye = |eye| SubmitEyeMsg {
+                frame_id: frame,
+                eye,
+                image_id: id(2),
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_sequence: 1,
+                submitted_at_pc_ns: 1_000_000,
+                has_acquire_sync_fd: false,
+                render_work_ns: 0,
+                deadline_missed: false,
+                jitter_mode: snail_local_ipc::JitterMode::Off,
+                jitter_data: [0.0; 4],
+                color_space: snail_local_ipc::ColorSpace::Auto,
+            };
+            let (l, r) = (eye(0), eye(1));
+            session
+                .compose_and_encode_composited_timed(
+                    with_scene.then_some(&l),
+                    with_scene.then_some(&r),
+                    None,
+                    None,
+                    FrameId::new(frame),
+                    TimestampNs::new(ClockDomain::Pc, 4_000_000 + frame),
+                    &params,
+                )
+                .unwrap();
+            let mut luma = Vec::new();
+            let (lw, lh) = session.read_last_luma(&mut luma).unwrap();
+            let at = |x: f32, y: f32| {
+                let (x, y) = ((x * lw as f32 * 0.5) as u32, (y * lh as f32) as u32);
+                luma[(y * lw + x) as usize]
+            };
+            let seen = [
+                at(0.25, 0.25),
+                at(0.75, 0.25),
+                at(0.25, 0.75),
+                at(0.75, 0.75),
+            ];
+            // Limited-range luma of a grey.
+            let want = [top_left, top_right, bottom_left, bottom_right]
+                .map(|v| (16.0 + f32::from(v) * 219.0 / 255.0).round() as u8);
+            assert!(
+                seen.iter().zip(want).all(|(s, w)| s.abs_diff(w) <= 3),
+                "{name} (scene submitted: {with_scene}): saw {seen:?}, want {want:?}"
+            );
+        }
+    }
+}

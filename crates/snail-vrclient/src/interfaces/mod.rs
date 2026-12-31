@@ -120,6 +120,7 @@ macro_rules! vr_methods {
                     let Some($state) = $crate::state::peek_global_state() else {
                         return $crate::interfaces::ZeroDefault::zero();
                     };
+                    $crate::loadtrace::call(stringify!($name));
                     impls::$name(&$state $(, $arg)*)
                 }
             )*
@@ -132,6 +133,7 @@ macro_rules! vr_methods {
                     let Some($state) = $crate::state::peek_global_state() else {
                         return $crate::interfaces::ZeroDefault::zero();
                     };
+                    $crate::loadtrace::call(stringify!($name));
                     impls::$name(&$state $(, $arg)*)
                 }
             )*

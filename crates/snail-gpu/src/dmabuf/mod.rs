@@ -1518,6 +1518,8 @@ pub struct DynamicSbsNv12Pipeline {
     /// Both eyes at a quarter each way while frames are foveated, what the
     /// blurred edges are read from.
     shrunk_eyes: Option<ImportedDmaBufImage>,
+    /// The game's loading sky lacks some texture; logged when it changes.
+    sky_incomplete: bool,
     /// HSAA state while `resample_quality` is [`ResampleQuality::Hsaa`].
     hsaa: Option<StereoHsaa>,
     hsaa_status: HsaaStatus,
@@ -1833,6 +1835,7 @@ impl DynamicSbsNv12Pipeline {
             chroma_mode: chroma_mode(std::env::var("SNAILXR_CHROMA").ok().as_deref()),
             fine_chroma: None,
             shrunk_eyes: None,
+            sky_incomplete: false,
             hsaa: None,
             hsaa_status: HsaaStatus::Untried,
             hsaa_nv12: std::env::var("SNAIL_HSAA_NV12").is_ok_and(|v| v.trim() == "1"),
@@ -2400,7 +2403,17 @@ impl DynamicSbsNv12Pipeline {
                     }
                 }
             }
-            if valid_faces == u32::from(params.skybox_count) {
+            let complete = valid_faces == u32::from(params.skybox_count);
+            if complete == self.sky_incomplete {
+                self.sky_incomplete = !complete;
+                if !complete {
+                    eprintln!(
+                        "loading sky not drawn: only {valid_faces} of {} textures arrived",
+                        params.skybox_count
+                    );
+                }
+            }
+            if complete {
                 valid_faces
             } else {
                 0

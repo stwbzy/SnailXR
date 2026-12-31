@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::abi::*;
 use crate::interfaces::{write_c_str_out, CxxObject};
+use crate::loadtrace;
 use crate::state::VrClientState;
 use crate::vk_export::{required_device_extensions, REQUIRED_INSTANCE_EXTENSIONS};
 use crate::{def_dual_vtables, vr_methods};
@@ -19,6 +20,7 @@ vr_methods! {
             _ => TrackingUniverseStanding,
         };
         state.tracking_origin.store(clamped as u32, Ordering::Release);
+        loadtrace::state("space", || format!("SetTrackingSpace origin={eOrigin}"));
     }
 
     fn GetTrackingSpace(state: &VrClientState) -> ETrackingUniverseOrigin {
@@ -136,6 +138,7 @@ vr_methods! {
     }
 
     fn ClearLastSubmittedFrame(state: &VrClientState) -> () {
+        loadtrace::event(|| "ClearLastSubmittedFrame".to_owned());
         state.clear_last_submitted_frame();
     }
 
@@ -219,6 +222,9 @@ vr_methods! {
         fAlpha: f32,
         bBackground: bool
     ) -> () {
+        loadtrace::state(&format!("fade{bBackground}"), || {
+            format!("FadeToColor background={bBackground} seconds={fSeconds:.2} rgba=[{fRed:.3},{fGreen:.3},{fBlue:.3},{fAlpha:.3}]")
+        });
         state.fade_to_color(fSeconds, fRed, fGreen, fBlue, fAlpha, bBackground);
     }
 
@@ -227,6 +233,7 @@ vr_methods! {
     }
 
     fn FadeGrid(state: &VrClientState, fSeconds: f32, bFadeGridIn: bool) -> () {
+        loadtrace::state("grid", || format!("FadeGrid in={bFadeGridIn} seconds={fSeconds:.2}"));
         state.fade_grid(fSeconds, bFadeGridIn);
     }
 
@@ -240,14 +247,21 @@ vr_methods! {
         unTextureCount: u32
     ) -> EVRCompositorError {
         if pTextures.is_null() || !matches!(unTextureCount, 1 | 2 | 6) {
+            loadtrace::event(|| format!("SetSkyboxOverride rejected count={unTextureCount}"));
             return VRCompositorError_InvalidTexture;
         }
         // SAFETY: caller provides `unTextureCount` readable `Texture_t` entries.
         let textures = unsafe { std::slice::from_raw_parts(pTextures, unTextureCount as usize) };
-        state.set_skybox_override(textures)
+        let err = state.set_skybox_override(textures);
+        loadtrace::event(|| {
+            let types: Vec<_> = textures.iter().map(|t| (t.eType, t.eColorSpace)).collect();
+            format!("SetSkyboxOverride count={unTextureCount} type_space={types:?} -> {err}")
+        });
+        err
     }
 
     fn ClearSkyboxOverride(state: &VrClientState) -> () {
+        loadtrace::event(|| "ClearSkyboxOverride".to_owned());
         state.clear_skybox_override();
     }
     fn CompositorBringToFront(_state: &VrClientState) -> () {}
@@ -286,6 +300,7 @@ vr_methods! {
     fn ForceInterleavedReprojectionOn(_state: &VrClientState, _bOverride: bool) -> () {}
     fn ForceReconnectProcess(_state: &VrClientState) -> () {}
     fn SuspendRendering(state: &VrClientState, bSuspend: bool) -> () {
+        loadtrace::event(|| format!("SuspendRendering {bSuspend}"));
         state.suspend_rendering(bSuspend);
     }
 

@@ -6,13 +6,13 @@ use std::path::Path;
 
 use snail_local_ipc::{
     OverlayLayerMsg, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM,
-    OVERLAY_TRANSFORM_ABSOLUTE_SEATED, OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
-    OVERLAY_TRANSFORM_HEAD_RELATIVE, OVERLAY_TRANSFORM_LEFT_CONTROLLER,
-    OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
+    OVERLAY_TRANSFORM_ABSOLUTE_STANDING, OVERLAY_TRANSFORM_HEAD_RELATIVE,
+    OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 
 use crate::abi::*;
 use crate::actions_json::resolve_manifest_path;
+use crate::math::{identity_matrix34, mul_mat34};
 
 pub const MAX_OVERLAYS: usize = 32;
 pub const AUX_OWNER_SKYBOX_BASE: u64 = 10;
@@ -352,6 +352,15 @@ fn decode_tga_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, out))
 }
 
+/// How the space the game sees differs from the one the server draws in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OverlaySpace {
+    /// Added to every tracked position before the game reads it (floor height and space drag).
+    pub world_offset: [f32; 3],
+    /// Height of the seated origin over the standing one.
+    pub seated_zero_y: f32,
+}
+
 pub struct OverlayStore {
     next_handle: u64,
     next_raw_seq: u64,
@@ -437,7 +446,10 @@ impl OverlayStore {
         Ok(removed.image_id)
     }
 
-    pub fn active_layer_messages(&self) -> [OverlayLayerMsg; MAX_COMPOSITOR_OVERLAY_SLOTS] {
+    pub fn active_layer_messages(
+        &self,
+        space: &OverlaySpace,
+    ) -> [OverlayLayerMsg; MAX_COMPOSITOR_OVERLAY_SLOTS] {
         let mut active: Vec<&OverlayRecord> = self
             .by_handle
             .values()
@@ -470,7 +482,7 @@ impl OverlayStore {
             let Some(ov) = active.get(slot_idx) else {
                 continue;
             };
-            let (mode, pos, quat) = self.resolve_transform_for_msg(ov);
+            let (mode, pos, quat) = self.resolve_transform_for_msg(ov, space);
             let tex_aspect = if ov.tex_width > 0 && ov.tex_height > 0 {
                 (ov.tex_height as f32 / ov.tex_width as f32) / ov.texel_aspect.max(0.05)
             } else {
@@ -504,43 +516,61 @@ impl OverlayStore {
         out
     }
 
-    fn resolve_transform_for_msg(&self, ov: &OverlayRecord) -> (u8, [f32; 3], [f32; 4]) {
+    /// Transform mode of `ov` and its matrix in that mode's space, following parent overlays.
+    fn resolve_transform(
+        &self,
+        ov: &OverlayRecord,
+        space: &OverlaySpace,
+        depth: usize,
+    ) -> (u8, HmdMatrix34_t) {
         match &ov.transform {
             OverlayTransform::Absolute { origin, matrix } => {
-                let (pos, quat) = matrix34_to_pos_quat(matrix);
-                let mode = if *origin == TrackingUniverseSeated {
-                    OVERLAY_TRANSFORM_ABSOLUTE_SEATED
-                } else {
-                    OVERLAY_TRANSFORM_ABSOLUTE_STANDING
-                };
-                (mode, pos, quat)
+                let mut m = *matrix;
+                if *origin == TrackingUniverseSeated {
+                    m.m[1][3] += space.seated_zero_y;
+                }
+                (OVERLAY_TRANSFORM_ABSOLUTE_STANDING, m)
             }
             OverlayTransform::TrackedDeviceRelative { device, matrix } => {
-                let (pos, quat) = matrix34_to_pos_quat(matrix);
                 let mode = match *device {
                     K_TRACKED_DEVICE_INDEX_HMD => OVERLAY_TRANSFORM_HEAD_RELATIVE,
                     1 => OVERLAY_TRANSFORM_LEFT_CONTROLLER,
                     2 => OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
                     _ => OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
                 };
-                (mode, pos, quat)
+                (mode, *matrix)
             }
             OverlayTransform::OverlayRelative { parent, matrix } => {
-                if let Some(p) = self.by_handle.get(parent) {
-                    let (mode, _, _) = self.resolve_transform_for_msg(p);
-                    let (pos, quat) = matrix34_to_pos_quat(matrix);
-                    (mode, pos, quat)
-                } else {
-                    let (pos, quat) = matrix34_to_pos_quat(matrix);
-                    (OVERLAY_TRANSFORM_ABSOLUTE_STANDING, pos, quat)
+                // The depth bound also ends a cycle of parents.
+                match self.by_handle.get(parent).filter(|_| depth < MAX_OVERLAYS) {
+                    Some(p) => {
+                        let (mode, parent_matrix) = self.resolve_transform(p, space, depth + 1);
+                        (mode, mul_mat34(&parent_matrix, matrix))
+                    }
+                    None => (OVERLAY_TRANSFORM_ABSOLUTE_STANDING, *matrix),
                 }
             }
-            _ => (
-                OVERLAY_TRANSFORM_HEAD_RELATIVE,
-                [0.0, 0.0, -1.5],
-                [0.0, 0.0, 0.0, 1.0],
-            ),
+            _ => {
+                let mut m = identity_matrix34();
+                m.m[2][3] = -1.5;
+                (OVERLAY_TRANSFORM_HEAD_RELATIVE, m)
+            }
         }
+    }
+
+    fn resolve_transform_for_msg(
+        &self,
+        ov: &OverlayRecord,
+        space: &OverlaySpace,
+    ) -> (u8, [f32; 3], [f32; 4]) {
+        let (mode, matrix) = self.resolve_transform(ov, space, 0);
+        let (mut pos, quat) = matrix34_to_pos_quat(&matrix);
+        if mode == OVERLAY_TRANSFORM_ABSOLUTE_STANDING {
+            for (p, offset) in pos.iter_mut().zip(space.world_offset) {
+                *p -= offset;
+            }
+        }
+        (mode, pos, quat)
     }
 }
 
@@ -585,7 +615,7 @@ mod tests {
             },
         };
 
-        let layers = store.active_layer_messages();
+        let layers = store.active_layer_messages(&OverlaySpace::default());
         assert!(layers[0].visible && layers[1].visible);
         assert!(!layers[2].visible);
         assert_eq!(layers[0].sort_order, 5);
@@ -607,6 +637,86 @@ mod tests {
         let released = store.destroy(h1).unwrap();
         assert!(released.is_some());
         assert_eq!(store.find("vrchat.loading"), None);
+    }
+
+    #[test]
+    fn overlays_land_where_the_game_placed_them() {
+        let at = |x: f32, y: f32, z: f32| HmdMatrix34_t {
+            m: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]],
+        };
+        // Turned 90 degrees to the left: its -Z looks along -X.
+        let turned = HmdMatrix34_t {
+            m: [
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [-1.0, 0.0, 0.0, 0.0],
+            ],
+        };
+        let mut store = OverlayStore::new();
+        let mut add = |key: &str, transform: OverlayTransform| {
+            let h = store.create(0, key, key).unwrap();
+            let ov = store.get_mut(h).unwrap();
+            ov.visible = true;
+            ov.image_id = Some(h);
+            ov.transform = transform;
+            h
+        };
+        let photo = add(
+            "photo",
+            OverlayTransform::Absolute {
+                origin: TrackingUniverseStanding,
+                matrix: turned,
+            },
+        );
+        add(
+            "text",
+            OverlayTransform::OverlayRelative {
+                parent: photo,
+                matrix: at(0.0, -1.0, -2.0),
+            },
+        );
+        add(
+            "seated",
+            OverlayTransform::Absolute {
+                origin: TrackingUniverseSeated,
+                matrix: at(0.0, 0.0, -1.0),
+            },
+        );
+        add(
+            "hud",
+            OverlayTransform::TrackedDeviceRelative {
+                device: K_TRACKED_DEVICE_INDEX_HMD,
+                matrix: at(0.0, 0.0, -1.0),
+            },
+        );
+        let space = OverlaySpace {
+            world_offset: [0.0, -0.476, 0.0],
+            seated_zero_y: 1.2,
+        };
+        let layers = store.active_layer_messages(&space);
+        let near = |got: [f32; 3], want: [f32; 3]| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+                "{got:?} != {want:?}"
+            );
+        };
+        near(layers[0].position, [1.0, 2.476, 0.0]);
+        near(layers[1].position, [-1.0, 1.476, 0.0]);
+        assert_eq!(layers[1].orientation, layers[0].orientation);
+        near(layers[2].position, [0.0, 1.676, -1.0]);
+        assert_eq!(
+            layers[2].transform_mode,
+            OVERLAY_TRANSFORM_ABSOLUTE_STANDING
+        );
+        // Attached to the head: the world offset does not concern it.
+        near(layers[3].position, [0.0, 0.0, -1.0]);
+
+        // Overlays that name each other as parent must not hang the game.
+        store.get_mut(photo).unwrap().transform = OverlayTransform::OverlayRelative {
+            parent: photo,
+            matrix: at(0.0, 0.0, 0.0),
+        };
+        store.active_layer_messages(&space);
     }
 
     #[test]

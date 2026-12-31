@@ -16,7 +16,31 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
 
 const MAX_MAIN_EXPORT_SLOTS: usize = 8;
-const MAX_AUX_EXPORT_SLOTS: usize = 8;
+/// A loading screen holds a six-face sky plus its panels (VRChat: four) at the same time. The
+/// server keeps 32 images, eyes included.
+pub const MAX_AUX_EXPORT_SLOTS: usize = 16;
+/// Auxiliary `owner_key` threshold separating protected skybox faces (`< 100`) from overlays.
+pub const AUX_OWNER_OVERLAY_BASE: u64 = 100;
+
+/// Slot to drop from a full pool, given `(owner_key, last_used_tick)` of each. Losing one sky
+/// face loses the whole sky, so auxiliary slots go in this order: copies their owner has already
+/// replaced, then overlays, then sky faces; the least recently used first.
+fn eviction_victim(slots: &[(u64, u64)], aux: bool) -> usize {
+    let rank = |&(owner, tick): &(u64, u64)| {
+        if !aux || slots.iter().any(|&(o, t)| o == owner && t > tick) {
+            0
+        } else if owner >= AUX_OWNER_OVERLAY_BASE {
+            1
+        } else {
+            2
+        }
+    };
+    slots
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, s)| (rank(s), s.1))
+        .map_or(0, |(i, _)| i)
+}
 
 /// Required Vulkan instance extensions advertised to both OpenVR and OpenXR applications.
 /// Must be non-empty because Proton/DXVK splits the instance extension registry string.
@@ -1207,13 +1231,11 @@ impl VulkanExportContext {
                 &mut self.main_slots
             };
             if pool.len() >= cap {
-                let lru = pool
+                let used: Vec<_> = pool
                     .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.last_used_tick)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                Some(pool.swap_remove(lru))
+                    .map(|s| (s.owner_key, s.last_used_tick))
+                    .collect();
+                Some(pool.swap_remove(eviction_victim(&used, into_aux)))
             } else {
                 None
             }
@@ -1263,9 +1285,36 @@ mod tests {
     use ash::vk::{self, PhysicalDeviceType as T};
 
     use super::{
-        bytes_per_pixel, pick_physical_device_index, REQUIRED_DEVICE_EXTENSIONS_NATIVE,
-        REQUIRED_DEVICE_EXTENSIONS_PROTON,
+        bytes_per_pixel, eviction_victim, pick_physical_device_index, AUX_OWNER_OVERLAY_BASE,
+        MAX_AUX_EXPORT_SLOTS, REQUIRED_DEVICE_EXTENSIONS_NATIVE, REQUIRED_DEVICE_EXTENSIONS_PROTON,
     };
+
+    #[test]
+    fn overlays_never_push_out_a_sky_face() {
+        const SKY: u64 = 10;
+        const OV: u64 = AUX_OWNER_OVERLAY_BASE;
+        let mut slots: Vec<(u64, u64)> = (0..6).map(|i| (SKY + i, 1 + i)).collect();
+        slots.extend([(OV + 1, 10), (OV + 2, 11)]);
+        assert_eq!(
+            eviction_victim(&slots, true),
+            6,
+            "oldest overlay, not the older sky"
+        );
+        slots.push((OV + 2, 12));
+        assert_eq!(
+            eviction_victim(&slots, true),
+            7,
+            "a replaced copy goes first"
+        );
+        assert_eq!(eviction_victim(&slots[..6], true), 0);
+        assert_eq!(
+            eviction_victim(&[(1, 5), (0, 4)], false),
+            1,
+            "eyes: plain LRU"
+        );
+        // VRChat's loading screen fits whole: six faces and four panels, one of each replaced.
+        const { assert!(MAX_AUX_EXPORT_SLOTS >= 6 + 4 * 2) };
+    }
 
     #[test]
     fn physical_device_selection_matches_snail_server_policy() {

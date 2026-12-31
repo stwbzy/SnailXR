@@ -16,6 +16,7 @@ pub mod hand_mode;
 pub mod hand_skeleton;
 pub mod hidden_area;
 pub mod interfaces;
+pub mod loadtrace;
 pub mod math;
 pub mod overlays;
 pub mod render_models;

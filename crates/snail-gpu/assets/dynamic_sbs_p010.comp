@@ -392,32 +392,36 @@ vec3 sample_skybox(vec3 dir, bool is_right) {
     if (count == 0u) {
         return vec3(0.0);
     }
+    // OpenVR hands over the textures as Unity and Valve's plugin store them: v = 0 is the
+    // bottom of the picture.
     if (count <= 2u) {
         uint slot = (is_right && count == 2u) ? 1u : 0u;
         float theta = atan(dir.x, -dir.z);
         float phi = acos(clamp(dir.y, -1.0, 1.0));
-        vec2 uv = vec2(theta / (2.0 * PI) + 0.5, phi / PI);
+        vec2 uv = vec2(theta / (2.0 * PI) + 0.5, 1.0 - phi / PI);
         uint oetf = (ubo.mode_counts.w >> slot) & 1u;
         return sample_extra(slot, uv, oetf).rgb;
     }
+    // Six pictures seen from inside, in IVRCompositor::SetSkyboxOverride order: front (-Z),
+    // back, left (-X), right, top (its upper edge towards the back), bottom (towards the front).
     vec3 ad = abs(dir);
-    uint face = 0u;
-    vec2 sc = vec2(0.0);
-    float ma = 1.0;
+    uint face;
+    vec2 at; // right and up in the picture, -1..1 once divided by `ma`
+    float ma;
     if (ad.x >= ad.y && ad.x >= ad.z) {
         ma = ad.x;
-        if (dir.x >= 0.0) { face = 0u; sc = vec2(-dir.z, -dir.y); }
-        else              { face = 1u; sc = vec2( dir.z, -dir.y); }
-    } else if (ad.y >= ad.x && ad.y >= ad.z) {
+        if (dir.x < 0.0) { face = 2u; at = vec2(-dir.z, dir.y); }
+        else             { face = 3u; at = vec2( dir.z, dir.y); }
+    } else if (ad.y >= ad.z) {
         ma = ad.y;
-        if (dir.y >= 0.0) { face = 2u; sc = vec2(dir.x,  dir.z); }
-        else              { face = 3u; sc = vec2(dir.x, -dir.z); }
+        if (dir.y >= 0.0) { face = 4u; at = vec2(dir.x,  dir.z); }
+        else              { face = 5u; at = vec2(dir.x, -dir.z); }
     } else {
         ma = ad.z;
-        if (dir.z >= 0.0) { face = 4u; sc = vec2( dir.x, -dir.y); }
-        else              { face = 5u; sc = vec2(-dir.x, -dir.y); }
+        if (dir.z < 0.0) { face = 0u; at = vec2( dir.x, dir.y); }
+        else             { face = 1u; at = vec2(-dir.x, dir.y); }
     }
-    vec2 uv = 0.5 * (sc / max(ma, 1.0e-5) + 1.0);
+    vec2 uv = 0.5 * (at / max(ma, 1.0e-5) + 1.0);
     uint oetf = (ubo.mode_counts.w >> face) & 1u;
     return sample_extra(face, uv, oetf).rgb;
 }
@@ -436,6 +440,13 @@ vec3 apply_grid(vec3 base_rgb, vec3 ray_origin, vec3 ray_dir, float grid_alpha) 
     float dist_fade = exp(-t * 0.10);
     vec3 grid_col = vec3(0.10, 0.42, 0.72) * line * dist_fade;
     return mix(base_rgb, grid_col, clamp(grid_alpha, 0.0, 1.0) * 0.85 * dist_fade);
+}
+
+// What a game fades to with FadeGrid: its own sky when it sent one, else our floor grid.
+vec3 sample_backdrop(vec3 ray_origin, vec3 ray_dir, bool is_right, float grid_alpha) {
+    vec3 rgb = sample_skybox(ray_dir, is_right);
+    rgb = mix(rgb, clamp(ubo.bg_fade.rgb, 0.0, 1.0), clamp(ubo.bg_fade.a, 0.0, 1.0));
+    return ubo.mode_counts.y == 0u ? apply_grid(rgb, ray_origin, ray_dir, grid_alpha) : rgb;
 }
 
 vec3 composite_overlays(vec3 rgb, vec3 ray_origin, vec3 ray_dir) {
@@ -541,16 +552,19 @@ void main() {
                 float tan_y = mix(fov.z, fov.w, local_uv.y);
                 vec3 ray_dir = normalize(rotate_quat(ubo.hmd_quat, normalize(vec3(tan_x, tan_y, -1.0))));
 
-                if (ubo.mode_counts.x != 0u) {
+                bool has_scene = ubo.mode_counts.x != 0u;
+                float grid_alpha = clamp(ubo.grid_params.x, 0.0, 1.0);
+                srgb = vec3(0.0);
+                if (has_scene) {
                     vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
                     srgb = sample_scene(is_right, src_uv, local_uv, warped, texels, blur, eye_texels, tex_dim,
                                     uv_lo, uv_hi, need_oetf);
-                } else {
-                    srgb = sample_skybox(ray_dir, is_right);
-                    srgb = mix(srgb, clamp(ubo.bg_fade.rgb, 0.0, 1.0), clamp(ubo.bg_fade.a, 0.0, 1.0));
+                }
+                if (!has_scene || grid_alpha > 0.0001) {
+                    vec3 backdrop = sample_backdrop(ray_origin, ray_dir, is_right, has_scene ? 1.0 : grid_alpha);
+                    srgb = mix(srgb, backdrop, has_scene ? grid_alpha : 1.0);
                 }
 
-                srgb = apply_grid(srgb, ray_origin, ray_dir, ubo.grid_params.x);
                 if (ubo.scene_fade.a > 0.0001) {
                     srgb = mix(srgb, clamp(ubo.scene_fade.rgb, 0.0, 1.0), clamp(ubo.scene_fade.a, 0.0, 1.0));
                 }

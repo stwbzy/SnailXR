@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::abi::*;
 use crate::actions_json::HandSide;
 use crate::interfaces::{c_str_opt, write_c_str_out, CxxObject};
+use crate::loadtrace;
 use crate::math::identity_matrix34;
 use crate::overlays::{OverlayRecord, OverlayTransform};
 use crate::render_models;
@@ -42,12 +43,56 @@ fn with_overlay_mut(
         let Ok(ov) = store.get_mut(h) else {
             return VROverlayError_InvalidHandle;
         };
-        f(ov)
+        let err = f(ov);
+        if err == VROverlayError_None {
+            trace_overlay(ov);
+        }
+        err
     };
     if err == VROverlayError_None && sync {
         state.sync_overlays_to_ipc();
     }
     err
+}
+
+fn trace_overlay(ov: &OverlayRecord) {
+    if !loadtrace::enabled() {
+        return;
+    }
+    loadtrace::state(&format!("overlay{}", ov.handle), || {
+        let place = match &ov.transform {
+            OverlayTransform::Absolute { origin, matrix } => {
+                format!("absolute origin={origin} m={:.3?}", matrix.m)
+            }
+            OverlayTransform::TrackedDeviceRelative { device, matrix } => {
+                format!("device={device} m={:.3?}", matrix.m)
+            }
+            OverlayTransform::OverlayRelative { parent, matrix } => {
+                format!("parent={parent} m={:.3?}", matrix.m)
+            }
+            other => format!("{other:?}"),
+        };
+        format!(
+            "overlay h={} key={:?} visible={} alpha={:.2} color={:.2?} width={:.3} curve={:.3} sort={} flags={:#x} tex={}x{} image={:?} aspect={:.3} uv=[{:.2},{:.2},{:.2},{:.2}] {place}",
+            ov.handle,
+            ov.key,
+            ov.visible,
+            ov.alpha,
+            ov.color,
+            ov.width_meters,
+            ov.curvature,
+            ov.sort_order,
+            ov.flags,
+            ov.tex_width,
+            ov.tex_height,
+            ov.image_id,
+            ov.texel_aspect,
+            ov.tex_bounds.uMin,
+            ov.tex_bounds.vMin,
+            ov.tex_bounds.uMax,
+            ov.tex_bounds.vMax,
+        )
+    });
 }
 
 /// Backing of a `RenderModel_t` handed out by `LoadRenderModel_Async`. Empty for the
@@ -445,7 +490,9 @@ vr_methods! {
     }
 
     fn ForceBoundsVisible(_state: &VrClientState, _bForce: bool) -> () {}
-    fn ResetZeroPose(_state: &VrClientState, _eTrackingUniverseOrigin: ETrackingUniverseOrigin) -> () {}
+    fn ResetZeroPose(_state: &VrClientState, eTrackingUniverseOrigin: ETrackingUniverseOrigin) -> () {
+        loadtrace::event(|| format!("ResetZeroPose origin={eTrackingUniverseOrigin}"));
+    }
 
     // --- IVRChaperoneSetup_006 / 007 ---
     fn CommitWorkingCopy(state: &VrClientState, _configFile: EChaperoneConfigFile) -> bool {
@@ -691,6 +738,7 @@ vr_methods! {
         }
     }
     fn DestroyOverlay(state: &VrClientState, h: VROverlayHandle_t) -> EVROverlayError {
+        loadtrace::event(|| format!("DestroyOverlay h={h}"));
         state.destroy_overlay(h)
     }
     fn GetOverlayKey(state: &VrClientState, h: VROverlayHandle_t, buf: *mut c_char, len: u32, pe: *mut EVROverlayError) -> u32 {
@@ -1137,7 +1185,11 @@ vr_methods! {
         }
         // SAFETY: caller passes valid `Texture_t` pointer.
         let tex = unsafe { &*t };
-        state.set_overlay_texture(h, tex)
+        let err = state.set_overlay_texture(h, tex);
+        loadtrace::state(&format!("texture{h}"), || {
+            format!("SetOverlayTexture h={h} type={} space={} -> {err}", tex.eType, tex.eColorSpace)
+        });
+        err
     }
     fn ClearOverlayTexture(state: &VrClientState, h: VROverlayHandle_t) -> EVROverlayError {
         state.clear_overlay_texture(h)
@@ -1154,14 +1206,18 @@ vr_methods! {
         }
         // SAFETY: caller provides `w * ht * 4` readable RGBA bytes when `SetOverlayRaw` is called.
         let rgba = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
-        state.set_overlay_raw_rgba(h, w, ht, rgba)
+        let err = state.set_overlay_raw_rgba(h, w, ht, rgba);
+        loadtrace::state(&format!("raw{h}"), || format!("SetOverlayRaw h={h} {w}x{ht} -> {err}"));
+        err
     }
     fn SetOverlayFromFile(state: &VrClientState, h: VROverlayHandle_t, pchFilePath: *const c_char) -> EVROverlayError {
         // SAFETY: `pchFilePath` is NUL-terminated when non-null.
         let Some(path) = (unsafe { c_str_opt(pchFilePath) }) else {
             return VROverlayError_InvalidParameter;
         };
-        state.set_overlay_from_file(h, std::path::Path::new(path))
+        let err = state.set_overlay_from_file(h, std::path::Path::new(path));
+        loadtrace::event(|| format!("SetOverlayFromFile h={h} -> {err}"));
+        err
     }
     fn GetOverlayTexture(state: &VrClientState, h: VROverlayHandle_t, _n: *mut *mut c_void, _r: *mut c_void, w: *mut u32, ht: *mut u32, _f: *mut u32, api: *mut ETextureType, cs: *mut EColorSpace, tb: *mut VRTextureBounds_t) -> EVROverlayError {
         match with_overlay(state, h, |ov| {

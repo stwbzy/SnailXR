@@ -30,7 +30,7 @@ use crate::math::{
     sample_to_tracked_pose_with_fallback,
 };
 use crate::overlays::{
-    load_overlay_image_rgba, OverlayStore, SavedVulkanTex, AUX_OWNER_OVERLAY_BASE,
+    load_overlay_image_rgba, OverlaySpace, OverlayStore, SavedVulkanTex, AUX_OWNER_OVERLAY_BASE,
     AUX_OWNER_SKYBOX_BASE,
 };
 use crate::resize_settle::{ResizeSettle, SettleDecision};
@@ -557,6 +557,10 @@ pub struct VrClientState {
     last_good_pose: Mutex<Option<CachedGoodPose>>,
     controller_cal: Mutex<LiveControllerCal>,
     seated_zero_y: Mutex<f32>,
+    /// What `snapshot_poses` last added to the headset's positions.
+    world_offset: Mutex<[f32; 3]>,
+    /// Space the visible overlays were last sent in.
+    overlay_space: Mutex<OverlaySpace>,
     space_drag: Mutex<SpaceDrag>,
     chaperone_live_standing: Mutex<HmdMatrix34_t>,
     chaperone_working_standing: Mutex<HmdMatrix34_t>,
@@ -635,6 +639,8 @@ impl VrClientState {
             last_good_pose: Mutex::new(None),
             controller_cal: Mutex::new(LiveControllerCal::new()),
             seated_zero_y: Mutex::new(SEATED_TO_STANDING_Y_METERS),
+            world_offset: Mutex::new([0.0; 3]),
+            overlay_space: Mutex::new(OverlaySpace::default()),
             space_drag: Mutex::new(SpaceDrag::default()),
             chaperone_live_standing: Mutex::new(identity_matrix34()),
             chaperone_working_standing: Mutex::new(identity_matrix34()),
@@ -957,15 +963,23 @@ impl VrClientState {
                     seated_offset,
                     body_held,
                 ));
+                let mut world_offset = [0.0; 3];
                 if body.world_y_offset_m.is_finite() && body.world_y_offset_m != 0.0 {
+                    world_offset[1] = body.world_y_offset_m;
                     for pose in &mut poses[..3] {
                         translate_pose(pose, [0.0, body.world_y_offset_m, 0.0]);
                     }
                 }
                 let ctrls = {
                     let mut drag = self.space_drag.lock().unwrap_or_else(|e| e.into_inner());
-                    apply_space_drag(&mut drag, space_key, &mut poses, [left_ctrl, right_ctrl])
+                    let ctrls =
+                        apply_space_drag(&mut drag, space_key, &mut poses, [left_ctrl, right_ctrl]);
+                    for (sum, drag) in world_offset.iter_mut().zip(drag.offset()) {
+                        *sum += drag;
+                    }
+                    ctrls
                 };
+                *self.world_offset.lock().unwrap_or_else(|e| e.into_inner()) = world_offset;
                 (poses, ctrls, seq)
             }
             None => {
@@ -1121,6 +1135,8 @@ impl VrClientState {
 
         let (poses, _, seq) = self.snapshot_poses(origin);
         self.log_pose_sample_periodic("WaitGetPoses", seq, origin, &poses);
+        self.trace_space(origin, &poses);
+        self.follow_space_with_overlays();
         let frame_idx = self.frame_index.fetch_add(1, Ordering::AcqRel) + 1;
         let mode = self.feedback.jitter_mode();
         let (rec_w, rec_h) = self.feedback.recommended_eye_size();
@@ -1959,6 +1975,31 @@ impl VrClientState {
     }
 
     /// Periodic 1 Hz HMD + controller pose logger under `SNAILXR_LOG=1`.
+    /// Head as the headset sent it next to the head the game received, so a panel drawn in the
+    /// wrong space shows up as a constant difference between both.
+    fn trace_space(&self, origin: ETrackingUniverseOrigin, poses: &DevicePoses) {
+        if !crate::loadtrace::enabled() {
+            return;
+        }
+        let snapshot = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().and_then(IpcWorkers::latest_pose_snapshot));
+        let raw = snapshot.as_ref().and_then(|r| match r.v3.v2.head.state {
+            PoseReplyState::Updated(u) | PoseReplyState::Unchanged(u) => Some(u.head.pose.position),
+            _ => None,
+        });
+        let world_y = snapshot.as_ref().map(|r| r.v3.body.world_y_offset_m);
+        let m = &poses[0].mDeviceToAbsoluteTracking.m;
+        crate::loadtrace::state("head", || {
+            format!(
+                "head origin={origin} game=[{:.1},{:.1},{:.1}] raw={raw:.1?} world_y={world_y:?} seated_zero={:.2} fwd=[{:.1},{:.1},{:.1}]",
+                m[0][3], m[1][3], m[2][3], self.seated_zero_y(), -m[0][2], -m[1][2], -m[2][2],
+            )
+        });
+    }
+
     pub fn log_pose_sample_periodic(
         &self,
         source: &str,
@@ -2613,8 +2654,27 @@ impl VrClientState {
             // SAFETY: caller certified `TextureType_Vulkan` points to live `VRVulkanTextureData_t`.
             let vk_tex = unsafe { &*(tex.handle.cast::<VRVulkanTextureData_t>()) };
             match self.export_aux_vulkan_texture(AUX_OWNER_SKYBOX_BASE + idx as u64, vk_tex) {
-                Ok(id) => ids[idx] = id,
-                Err(_) => return VRCompositorError_InvalidTexture,
+                Ok(id) => {
+                    ids[idx] = id;
+                    crate::loadtrace::event(|| {
+                        format!(
+                            "skybox face {idx} {}x{} format={} image={id}",
+                            vk_tex.m_nWidth, vk_tex.m_nHeight, vk_tex.m_nFormat
+                        )
+                    });
+                }
+                Err(e) => {
+                    crate::loadtrace::event(|| {
+                        format!(
+                            "skybox face {idx} {}x{} format={} samples={} failed: {e}",
+                            vk_tex.m_nWidth,
+                            vk_tex.m_nHeight,
+                            vk_tex.m_nFormat,
+                            vk_tex.m_nSampleCount
+                        )
+                    });
+                    return VRCompositorError_InvalidTexture;
+                }
             }
         }
         if let Ok(mut v) = self.feedback.visuals.lock() {
@@ -2640,12 +2700,30 @@ impl VrClientState {
         }
     }
 
+    fn current_overlay_space(&self) -> OverlaySpace {
+        OverlaySpace {
+            world_offset: *self.world_offset.lock().unwrap_or_else(|e| e.into_inner()),
+            seated_zero_y: self.seated_zero_y(),
+        }
+    }
+
+    /// Resends overlays fixed to the world when the space under them moved (space drag, floor
+    /// height, seated recenter), so they stay put for the game.
+    fn follow_space_with_overlays(&self) {
+        let sent = *self.overlay_space.lock().unwrap_or_else(|e| e.into_inner());
+        if self.current_overlay_space() != sent {
+            self.sync_overlays_to_ipc();
+        }
+    }
+
     pub fn sync_overlays_to_ipc(&self) {
+        let space = self.current_overlay_space();
+        *self.overlay_space.lock().unwrap_or_else(|e| e.into_inner()) = space;
         let layers = {
             let Ok(store) = self.overlays.lock() else {
                 return;
             };
-            store.active_layer_messages()
+            store.active_layer_messages(&space)
         };
         let to_send = {
             let Ok(mut last) = self.last_sent_overlays.lock() else {
@@ -2683,10 +2761,22 @@ impl VrClientState {
         }
         // SAFETY: `TextureType_Vulkan` handle points to live `VRVulkanTextureData_t`.
         let vk_tex = unsafe { &*(tex.handle.cast::<VRVulkanTextureData_t>()) };
-        let Ok(image_id) = self.export_aux_vulkan_texture(AUX_OWNER_OVERLAY_BASE + handle, vk_tex)
-        else {
-            return VROverlayError_InvalidTexture;
+        let image_id = match self.export_aux_vulkan_texture(AUX_OWNER_OVERLAY_BASE + handle, vk_tex)
+        {
+            Ok(id) => id,
+            Err(e) => {
+                crate::loadtrace::state(&format!("export{handle}"), || {
+                    format!("overlay h={handle} export failed: {e}")
+                });
+                return VROverlayError_InvalidTexture;
+            }
         };
+        crate::loadtrace::state(&format!("export{handle}"), || {
+            format!(
+                "overlay h={handle} texture {}x{} format={} image={image_id}",
+                vk_tex.m_nWidth, vk_tex.m_nHeight, vk_tex.m_nFormat
+            )
+        });
         {
             let Ok(mut store) = self.overlays.lock() else {
                 return VROverlayError_InvalidHandle;

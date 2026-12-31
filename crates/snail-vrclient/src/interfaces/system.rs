@@ -145,6 +145,7 @@ vr_methods! {
     }
 
     fn ResetSeatedZeroPose(state: &VrClientState) -> () {
+        crate::loadtrace::event(|| "ResetSeatedZeroPose".to_owned());
         state.reset_seated_zero_pose();
     }
 
