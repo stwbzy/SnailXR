@@ -91,15 +91,11 @@ impl Missed {
 
     /// The notification that stands for all of them, when there are too many
     /// to show one by one.
-    fn summary(&mut self, id: u32, spanish: bool) -> Option<QueuedNotification> {
+    fn summary(&mut self, id: u32, unread: &str) -> Option<QueuedNotification> {
         if self.total <= MAX_MISSED_SHOWN {
             return None;
         }
-        let title = if spanish {
-            format!("Tienes {} notificaciones sin leer.", self.total)
-        } else {
-            format!("You have {} unread notifications.", self.total)
-        };
+        let title = unread.replace("{}", &self.total.to_string());
         // Stable: apps with as many keep the order they came in.
         self.by_app
             .sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -155,11 +151,11 @@ impl Inbox {
         self.pending.push_back(item);
     }
 
-    fn connect(&mut self, spanish: bool) {
+    fn connect(&mut self, unread: &str) {
         self.connected = true;
         let mut missed = std::mem::take(&mut self.missed);
         let id = self.next_id();
-        self.pending.extend(missed.summary(id, spanish));
+        self.pending.extend(missed.summary(id, unread));
         self.pending.extend(missed.recent);
     }
 
@@ -171,14 +167,65 @@ impl Inbox {
     }
 }
 
-/// Whether this PC speaks Spanish, by its locale. Notifications come in the
-/// language of the PC, and so does their summary.
-fn pc_speaks_spanish(var: impl Fn(&str) -> Option<String>) -> bool {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
+/// How many notifications were missed, by the language of the locale; the first is for the others.
+/// Those of the headset menu, whose texts this program does not carry.
+const UNREAD: &[(&str, &str)] = &[
+    ("en", "You have {} unread notifications."),
+    ("es", "Tienes {} notificaciones sin leer."),
+    ("af", "Jy het {} ongeleesde kennisgewings."),
+    ("bg", "Имаш {} непрочетени известия."),
+    ("ca", "Tens {} notificacions sense llegir."),
+    ("cs", "Nepřečtená oznámení: {}."),
+    ("da", "Du har {} ulæste notifikationer."),
+    ("de", "Du hast {} ungelesene Benachrichtigungen."),
+    ("el", "Έχεις {} μη αναγνωσμένες ειδοποιήσεις."),
+    ("et", "Sul on {} lugemata teavitust."),
+    ("fi", "Sinulla on {} lukematonta ilmoitusta."),
+    ("fil", "May {} kang hindi nababasang notification."),
+    ("fr", "Vous avez {} notifications non lues."),
+    ("hr", "Nepročitane obavijesti: {}."),
+    ("hu", "{} olvasatlan értesítésed van."),
+    ("id", "Ada {} notifikasi yang belum dibaca."),
+    ("it", "Hai {} notifiche non lette."),
+    ("ja", "未読の通知が{}件あります。"),
+    ("ko", "읽지 않은 알림이 {}개 있습니다."),
+    ("lt", "Neskaityti pranešimai: {}."),
+    ("lv", "Nelasīti paziņojumi: {}."),
+    ("ms", "Ada {} pemberitahuan belum dibaca."),
+    ("nb", "Du har {} uleste varsler."),
+    ("nl", "Je hebt {} ongelezen meldingen."),
+    ("pl", "Nieprzeczytane powiadomienia: {}."),
+    ("pt", "Você tem {} notificações não lidas."),
+    ("pt_PT", "Tem {} notificações por ler."),
+    ("ro", "Notificări necitite: {}."),
+    ("ru", "Непрочитанные уведомления: {}."),
+    ("sk", "Neprečítané oznámenia: {}."),
+    ("sv", "Du har {} olästa aviseringar."),
+    ("tr", "{} okunmamış bildirimin var."),
+    ("uk", "Непрочитані сповіщення: {}."),
+    ("vi", "Bạn có {} thông báo chưa đọc."),
+    ("zh", "有 {} 条未读通知。"),
+    ("zh_TW", "有 {} 則未讀通知。"),
+];
+
+/// The summary of what was missed, in the language of this PC by its locale: notifications come in
+/// it too.
+fn unread_text(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(var)
         .find(|value| !value.is_empty())
-        .is_some_and(|locale| locale == "es" || locale.starts_with("es_"))
+        .unwrap_or_default();
+    let locale = locale.split(['.', '@']).next().unwrap_or_default();
+    let language = match locale.split('_').next().unwrap_or_default() {
+        "nn" | "no" => "nb",
+        "tl" => "fil",
+        "zh" if matches!(locale, "zh_TW" | "zh_HK" | "zh_MO") => "zh_TW",
+        "pt" if locale == "pt_PT" => "pt_PT",
+        language => language,
+    };
+    let text = UNREAD.iter().find(|(code, _)| *code == language);
+    text.unwrap_or(&UNREAD[0]).1
 }
 
 fn clamp_notification(
@@ -471,7 +518,7 @@ impl NotificationService {
     #[must_use]
     pub fn headset_connected(&self) -> HeadsetPresence {
         if let Ok(mut inbox) = self.inbox.lock() {
-            inbox.connect(pc_speaks_spanish(|name| std::env::var(name).ok()));
+            inbox.connect(unread_text(|name| std::env::var(name).ok()));
         }
         HeadsetPresence(Arc::clone(&self.inbox))
     }
@@ -767,7 +814,7 @@ mod tests {
         for n in 61..=67 {
             inbox.add(&from("Telegram", &format!("msg {n}")));
         }
-        inbox.connect(true);
+        inbox.connect("Tienes {} notificaciones sin leer.");
         let summary = inbox.pending.front().unwrap().clone();
         assert_eq!(summary.app_name, "SnailXR");
         assert_eq!(summary.body, "Discord: 60 · Telegram: 7");
@@ -787,20 +834,20 @@ mod tests {
         assert_eq!(titles(&mut inbox), ["live"]);
         // The count starts over at every absence.
         inbox.disconnect();
-        inbox.connect(true);
+        inbox.connect("Tienes {} notificaciones sin leer.");
         assert!(titles(&mut inbox).is_empty());
     }
 
     #[test]
     fn a_few_missed_notifications_need_no_summary() {
         let mut inbox = Inbox::default();
-        inbox.connect(false);
+        inbox.connect(UNREAD[0].1);
         inbox.add(&from("Discord", "not sent yet"));
         inbox.disconnect();
         for n in 1..=4 {
             inbox.add(&from("Discord", &format!("msg {n}")));
         }
-        inbox.connect(false);
+        inbox.connect(UNREAD[0].1);
         assert_eq!(
             titles(&mut inbox),
             ["not sent yet", "msg 1", "msg 2", "msg 3", "msg 4"]
@@ -817,7 +864,7 @@ mod tests {
                 ..from("Firefox", &format!("Downloading {percent} %"))
             });
         }
-        inbox.connect(false);
+        inbox.connect(UNREAD[0].1);
         assert_eq!(titles(&mut inbox), ["hello", "Downloading 99 %"]);
     }
 
@@ -838,15 +885,28 @@ mod tests {
     #[test]
     fn the_summary_speaks_the_language_of_the_pc() {
         let locale = |all: &'static str, lang: &'static str| {
-            pc_speaks_spanish(move |name| match name {
+            unread_text(move |name| match name {
                 "LC_ALL" => Some(all.to_owned()),
                 "LANG" => Some(lang.to_owned()),
                 _ => None,
             })
         };
-        assert!(locale("", "es_MX.UTF-8"));
-        assert!(!locale("en_US.UTF-8", "es_MX.UTF-8"));
-        assert!(!locale("", "et_EE.UTF-8"));
-        assert!(!locale("", "C"));
+        for (all, lang, start) in [
+            ("", "es_MX.UTF-8", "Tienes"),
+            ("en_US.UTF-8", "es_MX.UTF-8", "You"),
+            ("", "et_EE.UTF-8", "Sul"),
+            ("", "nn_NO.UTF-8", "Du har {} uleste"),
+            ("", "pt_BR.UTF-8", "Você"),
+            ("", "pt_PT@euro", "Tem"),
+            ("", "zh_CN.UTF-8", "有 {} 条"),
+            ("", "zh_HK.UTF-8", "有 {} 則"),
+            ("", "eo", "You"),
+            ("", "C", "You"),
+        ] {
+            assert!(locale(all, lang).starts_with(start), "{all} {lang}");
+        }
+        for (language, text) in UNREAD {
+            assert_eq!(text.matches("{}").count(), 1, "{language}");
+        }
     }
 }
