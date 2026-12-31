@@ -903,6 +903,7 @@ def_dual_vtables!(
 );
 
 // IVRInput_011 (v2.15.6: 34 methods, adds GetEyeTrackingDataRelativeToNow/ForNextFrame at 12,13)
+// IVRInput_012 (v2.18.4) has the same methods and structs.
 def_dual_vtables!(
     InputVTable011,
     InputFnTable011,
@@ -972,7 +973,7 @@ pub fn get_cxx(version: &str) -> Result<*mut c_void, EVRInitError> {
         "IVRInput_006" => &INPUT_CXX_006 as *const _ as *mut _,
         "IVRInput_007" => &INPUT_CXX_007 as *const _ as *mut _,
         "IVRInput_010" => &INPUT_CXX_010 as *const _ as *mut _,
-        "IVRInput_011" => &INPUT_CXX_011 as *const _ as *mut _,
+        "IVRInput_011" | "IVRInput_012" => &INPUT_CXX_011 as *const _ as *mut _,
         _ => return Err(VRInitError_Init_InterfaceNotFound),
     };
     Ok(ptr)
@@ -984,7 +985,7 @@ pub fn get_fn_table(version: &str) -> Result<*mut c_void, EVRInitError> {
         "IVRInput_006" => std::ptr::addr_of_mut!(INPUT_FNTBL_006).cast(),
         "IVRInput_007" => std::ptr::addr_of_mut!(INPUT_FNTBL_007).cast(),
         "IVRInput_010" => std::ptr::addr_of_mut!(INPUT_FNTBL_010).cast(),
-        "IVRInput_011" => std::ptr::addr_of_mut!(INPUT_FNTBL_011).cast(),
+        "IVRInput_011" | "IVRInput_012" => std::ptr::addr_of_mut!(INPUT_FNTBL_011).cast(),
         _ => return Err(VRInitError_Init_InterfaceNotFound),
     };
     Ok(ptr)

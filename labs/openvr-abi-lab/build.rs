@@ -5,6 +5,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=cpp/openvr_abi_probe.cpp");
     println!("cargo:rerun-if-changed=cpp/capi_probe.c");
+    println!("cargo:rerun-if-changed=cpp/loading_probe.cpp");
+    println!("cargo:rerun-if-changed=cpp/vk_probe.hpp");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let obj_c = out_dir.join("capi_probe.o");
@@ -34,4 +36,19 @@ fn main() {
     );
 
     println!("cargo:rustc-env=OPENVR_ABI_PROBE_BIN={}", bin.display());
+
+    let loading = out_dir.join("loading_probe");
+    let status = Command::new("g++")
+        .args(["-std=c++17", "-O2", "-Wall", "-Wextra"])
+        .arg("cpp/loading_probe.cpp")
+        .arg("-o")
+        .arg(&loading)
+        .args(["-lopenvr_api", "-lvulkan"])
+        .status()
+        .expect("failed to invoke g++ for loading_probe.cpp");
+    assert!(
+        status.success(),
+        "g++ failed building cpp/loading_probe.cpp"
+    );
+    println!("cargo:rustc-env=LOADING_PROBE_BIN={}", loading.display());
 }

@@ -555,6 +555,8 @@ dependencies = [
  "snail-core",
  "snail-gpu",
  "snail-local-ipc",
+ "snail-protocol",
+ "snail-server",
  "snail-vrclient",
 ]
 

@@ -1136,6 +1136,17 @@ vr_methods! {
         VROverlayError_None
     }
     fn WaitFrameSync(_state: &VrClientState, _ms: u32) -> EVROverlayError { VROverlayError_None }
+
+    // Latched textures exist only on Steam Frame: `WaitLatchSync` never hands one out.
+    fn WaitLatchSync(_state: &VrClientState, _ms: u32) -> EVROverlayError { VROverlayError_RequestFailed }
+
+    fn GetOverlayLatchedTexture(_state: &VrClientState, _h: VROverlayHandle_t, shared: *mut SharedTextureHandle_t) -> EVROverlayError {
+        if !shared.is_null() {
+            // SAFETY: OpenVR passes a writable handle or null.
+            unsafe { *shared = 0 };
+        }
+        VROverlayError_RequestFailed
+    }
     fn PollNextOverlayEvent(_state: &VrClientState, _h: VROverlayHandle_t, _e: *mut VREvent_t, _cb: u32) -> bool { false }
     fn GetOverlayInputMethod(state: &VrClientState, h: VROverlayHandle_t, m: *mut VROverlayInputMethod) -> EVROverlayError {
         if m.is_null() {
@@ -1898,7 +1909,7 @@ def_dual_vtables!(
     ]
 );
 
-// IVROverlay_024/025 (78), 026 (82), 027 (80), 028 (82)
+// IVROverlay_024/025 (78), 026 (82), 027 (80), 028 (82), 029 (84)
 def_dual_vtables!(
     OverlayVTable025, OverlayFnTable025,
     [
@@ -2244,6 +2255,95 @@ def_dual_vtables!(
         CloseMessageOverlay: fn() -> (),
     ]
 );
+def_dual_vtables!(
+    OverlayVTable029, OverlayFnTable029,
+    [
+        FindOverlay: fn(*const c_char, *mut VROverlayHandle_t) -> EVROverlayError,
+        CreateOverlay: fn(*const c_char, *const c_char, *mut VROverlayHandle_t) -> EVROverlayError,
+        CreateSubviewOverlay: fn(VROverlayHandle_t, *const c_char, *const c_char, *mut VROverlayHandle_t) -> EVROverlayError,
+        DestroyOverlay: fn(VROverlayHandle_t) -> EVROverlayError,
+        GetOverlayKey: fn(VROverlayHandle_t, *mut c_char, u32, *mut EVROverlayError) -> u32,
+        GetOverlayName: fn(VROverlayHandle_t, *mut c_char, u32, *mut EVROverlayError) -> u32,
+        SetOverlayName: fn(VROverlayHandle_t, *const c_char) -> EVROverlayError,
+        GetOverlayImageData: fn(VROverlayHandle_t, *mut c_void, u32, *mut u32, *mut u32) -> EVROverlayError,
+        GetOverlayErrorNameFromEnum: fn(EVROverlayError) -> *const c_char,
+        SetOverlayRenderingPid: fn(VROverlayHandle_t, u32) -> EVROverlayError,
+        GetOverlayRenderingPid: fn(VROverlayHandle_t) -> u32,
+        SetOverlayFlag: fn(VROverlayHandle_t, VROverlayFlags, bool) -> EVROverlayError,
+        GetOverlayFlag: fn(VROverlayHandle_t, VROverlayFlags, *mut bool) -> EVROverlayError,
+        GetOverlayFlags: fn(VROverlayHandle_t, *mut u32) -> EVROverlayError,
+        SetOverlayColor: fn(VROverlayHandle_t, f32, f32, f32) -> EVROverlayError,
+        GetOverlayColor: fn(VROverlayHandle_t, *mut f32, *mut f32, *mut f32) -> EVROverlayError,
+        SetOverlayAlpha: fn(VROverlayHandle_t, f32) -> EVROverlayError,
+        GetOverlayAlpha: fn(VROverlayHandle_t, *mut f32) -> EVROverlayError,
+        SetOverlayTexelAspect: fn(VROverlayHandle_t, f32) -> EVROverlayError,
+        GetOverlayTexelAspect: fn(VROverlayHandle_t, *mut f32) -> EVROverlayError,
+        SetOverlaySortOrder: fn(VROverlayHandle_t, u32) -> EVROverlayError,
+        GetOverlaySortOrder: fn(VROverlayHandle_t, *mut u32) -> EVROverlayError,
+        SetOverlayWidthInMeters: fn(VROverlayHandle_t, f32) -> EVROverlayError,
+        GetOverlayWidthInMeters: fn(VROverlayHandle_t, *mut f32) -> EVROverlayError,
+        SetOverlayCurvature: fn(VROverlayHandle_t, f32) -> EVROverlayError,
+        GetOverlayCurvature: fn(VROverlayHandle_t, *mut f32) -> EVROverlayError,
+        SetOverlayPreCurvePitch: fn(VROverlayHandle_t, f32) -> EVROverlayError,
+        GetOverlayPreCurvePitch: fn(VROverlayHandle_t, *mut f32) -> EVROverlayError,
+        SetOverlayTextureColorSpace: fn(VROverlayHandle_t, EColorSpace) -> EVROverlayError,
+        GetOverlayTextureColorSpace: fn(VROverlayHandle_t, *mut EColorSpace) -> EVROverlayError,
+        SetOverlayTextureBounds: fn(VROverlayHandle_t, *const VRTextureBounds_t) -> EVROverlayError,
+        GetOverlayTextureBounds: fn(VROverlayHandle_t, *mut VRTextureBounds_t) -> EVROverlayError,
+        GetOverlayTransformType: fn(VROverlayHandle_t, *mut VROverlayTransformType) -> EVROverlayError,
+        SetOverlayTransformAbsolute: fn(VROverlayHandle_t, ETrackingUniverseOrigin, *const HmdMatrix34_t) -> EVROverlayError,
+        GetOverlayTransformAbsolute: fn(VROverlayHandle_t, *mut ETrackingUniverseOrigin, *mut HmdMatrix34_t) -> EVROverlayError,
+        SetOverlayTransformTrackedDeviceRelative: fn(VROverlayHandle_t, TrackedDeviceIndex_t, *const HmdMatrix34_t) -> EVROverlayError,
+        GetOverlayTransformTrackedDeviceRelative: fn(VROverlayHandle_t, *mut TrackedDeviceIndex_t, *mut HmdMatrix34_t) -> EVROverlayError,
+        SetOverlayTransformTrackedDeviceComponent: fn(VROverlayHandle_t, TrackedDeviceIndex_t, *const c_char) -> EVROverlayError,
+        GetOverlayTransformTrackedDeviceComponent: fn(VROverlayHandle_t, *mut TrackedDeviceIndex_t, *mut c_char, u32) -> EVROverlayError,
+        SetOverlayTransformCursor: fn(VROverlayHandle_t, *const HmdVector2_t) -> EVROverlayError,
+        GetOverlayTransformCursor: fn(VROverlayHandle_t, *mut HmdVector2_t) -> EVROverlayError,
+        SetOverlayTransformProjection: fn(VROverlayHandle_t, ETrackingUniverseOrigin, *const HmdMatrix34_t, *const c_void, EVREye) -> EVROverlayError,
+        SetSubviewPosition: fn(VROverlayHandle_t, f32, f32) -> EVROverlayError,
+        ShowOverlay: fn(VROverlayHandle_t) -> EVROverlayError,
+        HideOverlay: fn(VROverlayHandle_t) -> EVROverlayError,
+        IsOverlayVisible: fn(VROverlayHandle_t) -> bool,
+        GetTransformForOverlayCoordinates: fn(VROverlayHandle_t, ETrackingUniverseOrigin, HmdVector2_t, *mut HmdMatrix34_t) -> EVROverlayError,
+        WaitFrameSync: fn(u32) -> EVROverlayError,
+        WaitLatchSync: fn(u32) -> EVROverlayError,
+        PollNextOverlayEvent: fn(VROverlayHandle_t, *mut VREvent_t, u32) -> bool,
+        GetOverlayInputMethod: fn(VROverlayHandle_t, *mut VROverlayInputMethod) -> EVROverlayError,
+        SetOverlayInputMethod: fn(VROverlayHandle_t, VROverlayInputMethod) -> EVROverlayError,
+        GetOverlayMouseScale: fn(VROverlayHandle_t, *mut HmdVector2_t) -> EVROverlayError,
+        SetOverlayMouseScale: fn(VROverlayHandle_t, *const HmdVector2_t) -> EVROverlayError,
+        ComputeOverlayIntersection: fn(VROverlayHandle_t, *const c_void, *mut c_void) -> bool,
+        IsHoverTargetOverlay: fn(VROverlayHandle_t) -> bool,
+        SetOverlayIntersectionMask: fn(VROverlayHandle_t, *mut c_void, u32, u32) -> EVROverlayError,
+        TriggerLaserMouseHapticVibration: fn(VROverlayHandle_t, f32, f32, f32) -> EVROverlayError,
+        SetOverlayCursor: fn(VROverlayHandle_t, VROverlayHandle_t) -> EVROverlayError,
+        SetOverlayCursorPositionOverride: fn(VROverlayHandle_t, *const HmdVector2_t) -> EVROverlayError,
+        ClearOverlayCursorPositionOverride: fn(VROverlayHandle_t) -> EVROverlayError,
+        SetOverlayTexture: fn(VROverlayHandle_t, *const Texture_t) -> EVROverlayError,
+        ClearOverlayTexture: fn(VROverlayHandle_t) -> EVROverlayError,
+        SetOverlayRaw: fn(VROverlayHandle_t, *mut c_void, u32, u32, u32) -> EVROverlayError,
+        SetOverlayFromFile: fn(VROverlayHandle_t, *const c_char) -> EVROverlayError,
+        GetOverlayTexture: fn(VROverlayHandle_t, *mut *mut c_void, *mut c_void, *mut u32, *mut u32, *mut u32, *mut ETextureType, *mut EColorSpace, *mut VRTextureBounds_t) -> EVROverlayError,
+        ReleaseNativeOverlayHandle: fn(VROverlayHandle_t, *mut c_void) -> EVROverlayError,
+        GetOverlayTextureSize: fn(VROverlayHandle_t, *mut u32, *mut u32) -> EVROverlayError,
+        GetOverlayLatchedTexture: fn(VROverlayHandle_t, *mut SharedTextureHandle_t) -> EVROverlayError,
+        CreateDashboardOverlay: fn(*const c_char, *const c_char, *mut VROverlayHandle_t, *mut VROverlayHandle_t) -> EVROverlayError,
+        IsDashboardVisible: fn() -> bool,
+        IsActiveDashboardOverlay: fn(VROverlayHandle_t) -> bool,
+        SetDashboardOverlaySceneProcess: fn(VROverlayHandle_t, u32) -> EVROverlayError,
+        GetDashboardOverlaySceneProcess: fn(VROverlayHandle_t, *mut u32) -> EVROverlayError,
+        ShowDashboard: fn(*const c_char) -> (),
+        GetPrimaryDashboardDevice: fn() -> TrackedDeviceIndex_t,
+        ShowKeyboard: fn(i32, i32, u32, *const c_char, u32, *const c_char, u64) -> EVROverlayError,
+        ShowKeyboardForOverlay: fn(VROverlayHandle_t, i32, i32, u32, *const c_char, u32, *const c_char, u64) -> EVROverlayError,
+        GetKeyboardText: fn(*mut c_char, u32) -> u32,
+        HideKeyboard: fn() -> (),
+        SetKeyboardTransformAbsolute: fn(ETrackingUniverseOrigin, *const HmdMatrix34_t) -> (),
+        SetKeyboardPositionForOverlay: fn(VROverlayHandle_t, HmdRect2_t) -> (),
+        ShowMessageOverlay: fn(*const c_char, *const c_char, *const c_char, *const c_char, *const c_char, *const c_char) -> VRMessageOverlayResponse,
+        CloseMessageOverlay: fn() -> (),
+    ]
+);
 
 // IVROverlayView_003 (4 methods)
 def_dual_vtables!(
@@ -2353,10 +2453,14 @@ static OVERLAY_CXX_027: CxxObject<OverlayVTable027> = CxxObject {
 static OVERLAY_CXX_028: CxxObject<OverlayVTable028> = CxxObject {
     vtable: &OverlayVTable028::INIT,
 };
+static OVERLAY_CXX_029: CxxObject<OverlayVTable029> = CxxObject {
+    vtable: &OverlayVTable029::INIT,
+};
 static mut OVERLAY_FNTBL_025: OverlayFnTable025 = OverlayFnTable025::INIT;
 static mut OVERLAY_FNTBL_026: OverlayFnTable026 = OverlayFnTable026::INIT;
 static mut OVERLAY_FNTBL_027: OverlayFnTable027 = OverlayFnTable027::INIT;
 static mut OVERLAY_FNTBL_028: OverlayFnTable028 = OverlayFnTable028::INIT;
+static mut OVERLAY_FNTBL_029: OverlayFnTable029 = OverlayFnTable029::INIT;
 static OVERLAYVIEW_CXX_003: CxxObject<OverlayViewVTable003> = CxxObject {
     vtable: &OverlayViewVTable003::INIT,
 };
@@ -2443,6 +2547,7 @@ pub fn get_overlay_cxx(version: &str) -> Result<*mut c_void, EVRInitError> {
         "IVROverlay_026" => Ok(&OVERLAY_CXX_026 as *const _ as *mut _),
         "IVROverlay_027" => Ok(&OVERLAY_CXX_027 as *const _ as *mut _),
         "IVROverlay_028" => Ok(&OVERLAY_CXX_028 as *const _ as *mut _),
+        "IVROverlay_029" => Ok(&OVERLAY_CXX_029 as *const _ as *mut _),
         _ => Err(VRInitError_Init_InterfaceNotFound),
     }
 }
@@ -2452,6 +2557,7 @@ pub fn get_overlay_fn_table(version: &str) -> Result<*mut c_void, EVRInitError> 
         "IVROverlay_026" => Ok(std::ptr::addr_of_mut!(OVERLAY_FNTBL_026).cast()),
         "IVROverlay_027" => Ok(std::ptr::addr_of_mut!(OVERLAY_FNTBL_027).cast()),
         "IVROverlay_028" => Ok(std::ptr::addr_of_mut!(OVERLAY_FNTBL_028).cast()),
+        "IVROverlay_029" => Ok(std::ptr::addr_of_mut!(OVERLAY_FNTBL_029).cast()),
         _ => Err(VRInitError_Init_InterfaceNotFound),
     }
 }

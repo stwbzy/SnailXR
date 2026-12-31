@@ -11,5 +11,9 @@ snail-gpu = { path = "../../crates/snail-gpu" }
 snail-local-ipc = { path = "../../crates/snail-local-ipc" }
 snail-vrclient = { path = "../../crates/snail-vrclient" }
 
+[dev-dependencies]
+snail-protocol = { path = "../../crates/snail-protocol" }
+snail-server = { path = "../../apps/snail-server" }
+
 [lints]
 workspace = true

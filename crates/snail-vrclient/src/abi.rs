@@ -237,6 +237,7 @@ pub type EVRApplicationProperty = i32;
 pub type EVRSceneApplicationState = i32;
 pub const EVRSceneApplicationState_Running: EVRSceneApplicationState = 3;
 
+pub type SharedTextureHandle_t = u64;
 pub type EVROverlayError = i32;
 pub const VROverlayError_None: EVROverlayError = 0;
 pub const VROverlayError_UnknownOverlay: EVROverlayError = 10;
@@ -248,6 +249,7 @@ pub const VROverlayError_WrongTransformType: EVROverlayError = 18;
 pub const VROverlayError_InvalidTrackedDevice: EVROverlayError = 19;
 pub const VROverlayError_InvalidParameter: EVROverlayError = 20;
 pub const VROverlayError_ArrayTooSmall: EVROverlayError = 22;
+pub const VROverlayError_RequestFailed: EVROverlayError = 23;
 pub const VROverlayError_InvalidTexture: EVROverlayError = 24;
 pub const VROverlayError_UnableToLoadFile: EVROverlayError = 25;
 

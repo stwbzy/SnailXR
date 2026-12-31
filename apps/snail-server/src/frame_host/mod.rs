@@ -2190,6 +2190,13 @@ impl HostCompositorState {
                 .any(|o| o.visible && o.image_id != 0 && o.color_rgba[3] > 0.001)
     }
 
+    /// The game covered its whole picture, with its loading backdrop or with a colour.
+    fn scene_is_hidden(&self) -> bool {
+        self.visuals.rendering_suspended
+            || self.visuals.scene_fade_rgba[3] >= 0.99
+            || self.visuals.grid_alpha >= 0.99
+    }
+
     fn build_render_params(
         &self,
         hmd_pose: &Pose,
@@ -4088,8 +4095,8 @@ fn run_frame_host_worker(
                     .confirmed_stream()
                     .is_some_and(|(_, rev)| rev == active_cfg.config_revision)
                 {
-                    let reusable_eyes = (!comp_state.visuals.rendering_suspended
-                        && comp_state.visuals.scene_fade_rgba[3] < 0.99
+                    // Behind a finished fade the old eyes only make this frame late.
+                    let reusable_eyes = (!comp_state.scene_is_hidden()
                         && comp_state
                             .last_eye_at
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(200)))

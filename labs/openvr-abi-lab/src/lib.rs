@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 pub const OPENVR_ABI_PROBE_BIN: &str = env!("OPENVR_ABI_PROBE_BIN");
+/// Stand-in game that only loads a level (`cpp/loading_probe.cpp`).
+pub const LOADING_PROBE_BIN: &str = env!("LOADING_PROBE_BIN");
 
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
