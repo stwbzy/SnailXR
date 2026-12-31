@@ -3473,8 +3473,10 @@ where
                 }
             }
             let sky_alpha = sky_request.map_or(0.0, |request| request.opacity.clamp(0.0, 1.0));
-            let sky_scale = brightness.scale() * sky_alpha;
-            let sky_bias = (fade_available && (sky_alpha < 0.999 || brightness.scale() < 0.999))
+            let sky_light = sky_request.map_or(1.0, |request| request.light.clamp(0.0, 1.0));
+            let sky_scale = brightness.scale() * sky_light * sky_alpha;
+            let sky_bias = (fade_available
+                && (sky_alpha < 0.999 || brightness.scale() * sky_light < 0.999))
                 .then(|| scale_bias([sky_scale, sky_scale, sky_scale, sky_alpha]));
             let sky_next = sky_bias.as_ref().map_or(ptr::null(), |bias| {
                 (bias as *const xr::sys::CompositionLayerColorScaleBiasKHR).cast()
@@ -3889,9 +3891,6 @@ where
                 if let Some(room) = &room_xr {
                     layers.push(room);
                 }
-                if let Some(controllers) = &controllers_xr {
-                    layers.push(controllers);
-                }
                 if let Some(layer) = &cylinder {
                     layers.push(layer);
                 }
@@ -3906,6 +3905,9 @@ where
                 }
                 for quad in &quads {
                     layers.push(quad);
+                }
+                if let Some(controllers) = &controllers_xr {
+                    layers.push(controllers);
                 }
                 for quad in &fg_goo_quads {
                     layers.push(quad);
@@ -4609,9 +4611,6 @@ where
             if let Some(room) = &room_xr {
                 layers.push(room);
             }
-            if let Some(controllers) = &controllers_xr {
-                layers.push(controllers);
-            }
             if let Some(cyl) = &surface_cylinder {
                 layers.push(cyl);
             }
@@ -4626,6 +4625,9 @@ where
             }
             for quad in &quads {
                 layers.push(quad);
+            }
+            if let Some(controllers) = &controllers_xr {
+                layers.push(controllers);
             }
             for quad in &fg_goo_quads {
                 layers.push(quad);

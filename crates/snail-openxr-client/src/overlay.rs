@@ -28,7 +28,7 @@ pub use snail_ui::GooUniforms;
 /// layer this still keeps a margin: they are never all shown at once (the
 /// menu hides the keyboard, the toolbar, the workspace dock, the game
 /// launcher and the second laser).
-pub const MAX_OVERLAY_LAYERS: usize = 16;
+pub const MAX_OVERLAY_LAYERS: usize = 17;
 /// Most «Gota» layers an application may declare: the menu, the watch, the
 /// «Streamers» bubble (RFC-0010) and a debug scene. Worst case per frame:
 /// projection + 8 quads + 4 «Gota» + desktop layer = 14 of Quest's 16.
@@ -348,6 +348,9 @@ pub struct SkyRequest {
     pub cube: Arc<SkyCube>,
     /// Turn of the cube in the reference space.
     pub orientation: [f32; 4],
+    /// Brightness of the cube alone in `0.0..=1.0`: it darkens without letting
+    /// anything through, and the scenery keeps its light.
+    pub light: f32,
     /// Opacity in `0.0..=1.0`. While it is below `1.0` the PC projection
     /// still shows through (cross-fade in and out of zen).
     pub opacity: f32,
@@ -690,8 +693,9 @@ pub struct OverlayFrameOutput {
     pub passthrough: Option<PassthroughRequest>,
     /// The room as measured by the depth sensor (cleared each frame).
     pub room_tones: Option<RoomTones>,
-    /// 3D controllers, composed over the scenery and under every panel; at
-    /// most [`MAX_CONTROLLERS`] (cleared each frame).
+    /// 3D controllers, composed over [`Self::quads`] (a panel farther away must
+    /// not cover the user's hands) and under the foreground ones; at most
+    /// [`MAX_CONTROLLERS`] (cleared each frame).
     pub controllers: Vec<ControllerModel>,
     /// Leave the PC's desktop screen out of the frame (cleared each frame).
     pub hide_desktop: bool,
