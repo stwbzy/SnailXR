@@ -132,7 +132,7 @@ fn paint_rail_contents(
         let style = TextStyle::new(16.5, Weight::Bold, fg);
         let text = TextId::ToolbarKeyboard.text(state.language);
         let text_rect = Rect::new(r.x + 40.0, r.y, r.w - 48.0, r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
     }
 
@@ -158,7 +158,7 @@ fn paint_rail_contents(
         let style = TextStyle::new(16.0, Weight::Bold, fg);
         let text = TextId::ToolbarGamepad.text(state.language);
         let text_rect = Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
     }
 
@@ -191,7 +191,7 @@ fn paint_rail_contents(
         let style = TextStyle::new(16.5, Weight::Bold, fg);
         let text = state.anchor.label_id().text(state.language);
         let text_rect = Rect::new(r.x + 36.0, r.y, r.w - 60.0, r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
         let chev_x = r.right() - 16.0;
         let chev_y = r.center().y + 0.5;
@@ -237,7 +237,7 @@ fn paint_rail_contents(
         let style = TextStyle::new(16.5, Weight::Bold, fg);
         let text = TextId::ToolbarScreen.text(state.language);
         let text_rect = Rect::new(r.x + 36.0, r.y, r.w - 60.0, r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
         let chev_x = r.right() - 16.0;
         let chev_y = r.center().y + 0.5;
@@ -325,7 +325,7 @@ fn paint_anchor_drawer_contents(
         let style = TextStyle::new(15.0, Weight::Bold, fg);
         let text = mode.label_id().text(state.language);
         let text_rect = Rect::new(btn_r.x + 34.0, btn_r.y, btn_r.w - 40.0, btn_r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
     }
     canvas.set_clip(prev_clip);
@@ -349,13 +349,10 @@ fn paint_screen_drawer_contents(
 
     // Row 1: "Opacidad" + horizontal progress pill + "100%"
     let label_r = Rect::new(s_plate.x + 16.0, opacity_slider.y, 86.0, opacity_slider.h);
-    fonts.draw_in(
-        canvas,
-        TextStyle::new(16.0, Weight::Medium, vision::INK_1),
-        label_r,
-        Align::Start,
-        TextId::ToolbarOpacity.text(state.language),
-    );
+    let style = TextStyle::new(16.0, Weight::Medium, vision::INK_1);
+    let text = TextId::ToolbarOpacity.text(state.language);
+    let (style, fit) = fonts.shrink_to_fit(style, text, label_r.w);
+    fonts.draw_in(canvas, style, label_r, Align::Start, &fit);
 
     let track = Rect::new(
         opacity_slider.x,
@@ -428,7 +425,7 @@ fn paint_screen_drawer_contents(
         let style = TextStyle::new(15.0, Weight::Bold, fg);
         let text = label_id.text(state.language);
         let text_rect = Rect::new(btn_r.x + 34.0, btn_r.y, btn_r.w - 42.0, btn_r.h);
-        let fit = fonts.ellipsize(style, text, text_rect.w);
+        let (style, fit) = fonts.shrink_to_fit(style, text, text_rect.w);
         fonts.draw_in(canvas, style, text_rect, Align::Center, &fit);
     }
 

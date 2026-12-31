@@ -1,6 +1,8 @@
 //! Non-blocking top-center VR notification toast banner (`OVERLAY_EX_V1`) in
 //! pure visionOS dark spatial glass.
 
+use std::sync::OnceLock;
+
 use snail_ui::vision;
 use snail_ui::{
     draw_icon, Align, Appearance, Canvas, Fonts, Icon, Language, Point, Rect, TextId, TextStyle,
@@ -30,19 +32,30 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-/// Maps arbitrary UTF-8 strings into characters covered by the embedded Latin-1
-/// fonts so notification/media strings from Linux apps never drop or panic.
-pub(crate) fn sanitize_latin1(input: &str) -> String {
+/// What the embedded fonts can draw of a text that comes from the PC, so notification and media
+/// strings never leave holes. Of Chinese, Japanese and Korean they only have the characters of
+/// the menu: a text that needs others loses them all, rather than some in the middle of a word.
+pub(crate) fn drawable_text(input: &str) -> String {
+    static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| Fonts::embedded().ok());
+    let has = |ch: char| {
+        fonts
+            .as_ref()
+            .is_some_and(|fonts| fonts.covers(Weight::Medium, ch.encode_utf8(&mut [0; 4])))
+    };
+    let asian = |ch: char| ('\u{2E80}'..='\u{FFEF}').contains(&ch);
+    let whole = input.chars().filter(|ch| asian(*ch)).all(has);
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
             '\n' | '\r' | '\t' => out.push(' '),
-            '…' => out.push_str("..."),
-            '—' | '–' | '‐' => out.push('-'),
-            '‘' | '’' => out.push('\''),
-            '“' | '”' => out.push('"'),
-            '•' => out.push('·'),
-            c if ('\u{0020}'..='\u{00FF}').contains(&c) => out.push(c),
+            c if asian(c) => {
+                if whole {
+                    out.push(c);
+                }
+            }
+            c if has(c) => out.push(c),
+            '‐' | '‑' | '−' => out.push('-'),
             _ => {}
         }
     }
@@ -167,9 +180,9 @@ pub(crate) fn paint_vision(
     }
     draw_icon(&mut canvas, Icon::Bell, badge_center, 24.0, badge_fg);
 
-    let app = sanitize_latin1(&item.app_name);
-    let title = sanitize_latin1(&item.title);
-    let body = sanitize_latin1(&item.body);
+    let app = drawable_text(&item.app_name);
+    let title = drawable_text(&item.title);
+    let body = drawable_text(&item.body);
 
     let header = match (app.is_empty(), title.is_empty()) {
         (false, false) => format!("{app} · {title}"),
@@ -181,7 +194,7 @@ pub(crate) fn paint_vision(
     let text_x = card.x + 88.0;
     let text_w = card.right() - text_x - 24.0;
     let title_style = TextStyle::new(22.0, Weight::Bold, vision::INK_1).tracked(-0.015);
-    let header_fit = fonts.ellipsize(title_style, &header, text_w);
+    let (title_style, header_fit) = fonts.shrink_to_fit(title_style, &header, text_w);
     let title_rect = if body.is_empty() {
         Rect::new(text_x, card.y, text_w, card.h)
     } else {
@@ -228,12 +241,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_latin1_strips_emoji_and_keeps_accents() {
-        let cleaned = sanitize_latin1("Canción 🎵 en vivo… “Hola”");
-        assert_eq!(cleaned, "Canción en vivo... \"Hola\"");
+    fn text_of_the_pc_keeps_what_the_fonts_have() {
+        let cleaned = drawable_text("Canción 🎵 en vivo… “Hola”");
+        assert_eq!(cleaned, "Canción en vivo… “Hola”");
         let fonts = Fonts::embedded().unwrap();
         assert!(fonts.covers(Weight::Medium, &cleaned));
         assert!(fonts.covers(Weight::Bold, &cleaned));
+        for language in Language::ALL {
+            let own = TextId::GamepadModeOnBody.text(language);
+            assert_eq!(drawable_text(own), own, "{language:?}");
+        }
+        assert_eq!(drawable_text("Привет, Ωμέγα\n№ 5"), "Привет, Ωμέγα № 5");
+        assert_eq!(drawable_text("魑魅の歌 (Live)"), "(Live)");
     }
 
     #[test]

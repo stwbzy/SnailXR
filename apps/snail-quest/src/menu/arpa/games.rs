@@ -10,7 +10,7 @@ use snail_ui::{vision, Align, Canvas, Color, Language, Point, Rect, TextId, Ui};
 
 use super::super::game_launcher::{draw_game, failure_text, played_ago, Icon, WARNING};
 use super::super::model::MenuModel;
-use super::super::toast::sanitize_latin1;
+use super::super::toast::drawable_text;
 use super::vision_draw::{CONTENT_LEFT, CONTENT_RIGHT, CONTENT_W};
 use super::{bold, medium, rows, Hands, Scene, Section, Spot, Touch};
 
@@ -114,7 +114,7 @@ impl Strip {
             };
             GameCard {
                 app_id: game.app_id,
-                name: sanitize_latin1(&game.name),
+                name: drawable_text(&game.name),
                 line,
                 mood,
                 icon: model.games.icons.get(index).cloned().flatten(),
@@ -123,7 +123,7 @@ impl Strip {
         Some(Self {
             open: true,
             cards: cards.collect(),
-            title: format!("{} {pc}", TextId::GamesOnPc.text(language)),
+            title: TextId::GamesOnPc.with(language, pc),
             hint,
         })
     }

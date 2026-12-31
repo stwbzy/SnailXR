@@ -442,7 +442,7 @@ fn every_tab_renders_in_both_languages() {
     models.push(desktop_session(None));
     for model in &mut models {
         for language in [0, 1] {
-            model.language = language;
+            model.language = LANGUAGES[language];
             let mut seen = Vec::new();
             // Brightness is a lens sub-tab: flat, it shows General.
             for tab in 0..Tab::SIDEBAR {
@@ -611,7 +611,7 @@ fn stream_auto_drs_toggle_is_independent_and_visible_in_both_languages() {
     );
 
     for language in [0, 1] {
-        model.language = language;
+        model.language = LANGUAGES[language];
         panel.set_language(model.ui_language());
         assert_eq!(model.remote.bool(SettingId::AUTO_DRS), Some(false));
         frame(&mut panel, &mut model, PointerInput::default());
@@ -1093,7 +1093,7 @@ fn lens_header_texts_fit_in_every_appearance_and_language() {
         let theme = appearance.theme();
         let title = theme.text_style(TextRole::Title);
         let small = theme.text_style(TextRole::Small);
-        for language in Language::ALL {
+        for language in LANGUAGES {
             for bubble in Bubble::ALL {
                 let room = if bubble.tabs().len() > 1 {
                     with_tabs
@@ -1345,7 +1345,7 @@ fn settings_texts_fit_in_every_appearance_and_language() {
         let strong = theme.text_style(TextRole::BodyStrong);
         let dim = theme.text_style(TextRole::Dim);
         let eyebrow = theme.text_style(TextRole::Eyebrow);
-        for language in Language::ALL {
+        for language in LANGUAGES {
             let tr = |id: TextId| id.text(language);
             let mut fits = |style, text: &str, room: f32| {
                 let width = fonts.measure(style, text);
@@ -1429,7 +1429,7 @@ fn settings_preview_in_every_appearance() {
                     rocio: true,
                     tab: tab_index(tab),
                     appearance: index,
-                    language,
+                    language: LANGUAGES[language],
                     brightness: 60.0,
                     ..model(MenuStatus::NotConfigured)
                 };
@@ -1471,7 +1471,7 @@ fn lens_preview_in_every_appearance() {
                     rocio: true,
                     tab: tab_index(tab),
                     appearance: index,
-                    language,
+                    language: LANGUAGES[language],
                     ..imagen_lens(tab)
                 };
                 with_session(&mut model);
@@ -1493,7 +1493,7 @@ fn lens_preview_in_every_appearance() {
                 rocio: true,
                 tab: tab_index(Tab::Connect),
                 appearance: index,
-                language,
+                language: LANGUAGES[language],
                 ..model(MenuStatus::Connection(status))
             };
             with_session(&mut model);
@@ -1661,7 +1661,7 @@ fn pairing_preview_in_every_state() {
                 let mut panel = panel();
                 let mut model = pairing_model(Tab::Connect, phase, stored);
                 model.rocio = rocio;
-                model.language = language;
+                model.language = LANGUAGES[language];
                 model.pairing.dismissed = name == "dismissed";
                 if matches!(phase, P::Submitting) {
                     model.pairing.code = "4071".into();
@@ -1859,7 +1859,7 @@ fn pc_and_pulso_texts_fit_in_every_appearance_and_language() {
         let strong = theme.text_style(TextRole::BodyStrong);
         let body = theme.text_style(TextRole::Body);
         let dim = theme.text_style(TextRole::Dim);
-        for language in Language::ALL {
+        for language in LANGUAGES {
             for status in [
                 TextId::PcConnectedShort,
                 TextId::PcAvailable,
@@ -2094,7 +2094,7 @@ fn stream_screen_with_sharpness_stays_inside_the_lens() {
         for (auto_drs, resample) in [(false, 0), (true, 4)] {
             let mut panel = panel();
             let mut model = imagen_lens(Tab::Stream);
-            model.language = language;
+            model.language = LANGUAGES[language];
             panel.set_language(model.ui_language());
             if let Some(snapshot) = model.remote.settings.snapshot.as_mut() {
                 for entry in snapshot.settings.iter_mut() {
@@ -2273,7 +2273,7 @@ fn imagen_and_audio_texts_fit_in_every_appearance_and_language() {
         let body = theme.text_style(TextRole::Body);
         let dim = theme.text_style(TextRole::Dim);
         let hero = theme.text_style(TextRole::Hero).tabular();
-        for language in Language::ALL {
+        for language in LANGUAGES {
             let tr = |id: TextId| id.text(language);
             let mut fits = |style, text: &str, room: f32| {
                 let width = fonts.measure(style, text);

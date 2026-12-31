@@ -28,7 +28,7 @@ use super::battery::BatterySource;
 use super::clock::LocalTime;
 use super::model::{
     rates, BodyCountdown, ConnectRequest, GamesModel, MenuModel, ScreenActions, StatsSample,
-    StatsView, Tab, LANGUAGES,
+    StatsView, Tab,
 };
 use super::rocio::{self, AtlasLayout, Bubble};
 use super::screen::{self, MenuStatus};
@@ -653,27 +653,12 @@ pub(crate) fn coalesce(inputs: &[PointerInput]) -> Vec<PointerInput> {
     merged
 }
 
-fn to_ui_language(language: settings::Language) -> usize {
-    match language {
-        settings::Language::English => 0,
-        settings::Language::Spanish => 1,
-    }
-}
-
-fn to_settings_language(index: usize) -> settings::Language {
-    match LANGUAGES.get(index) {
-        Some(snail_ui::Language::Spanish) => settings::Language::Spanish,
-        _ => settings::Language::English,
-    }
-}
-
 /// Revision for a sky cube and its scenery. One count for everybody who paints
 /// them: they share swapchains, which only take newer revisions.
 pub(crate) fn next_sky_revision() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
-
 /// Publishes `pixels` as the next image in `slot`, reusing the previous
 /// buffer when the XR thread no longer holds it.
 fn next_image(previous: Option<Arc<OverlayImage>>, canvas: &Canvas, revision: u64) -> OverlayImage {
@@ -1026,7 +1011,9 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
         } else {
             MenuStatus::NotConfigured
         },
-        language: to_ui_language(settings.language),
+        language: settings.language,
+        language_auto: settings.language_auto,
+        system_language: settings::system_language(),
         hold_seconds: settings.menu_hold.seconds(),
         optics: optics_index(settings.optics),
         startup_optics: optics_index(settings.optics),
@@ -1052,6 +1039,11 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.keyboard_dwell_ms = settings.keyboard_dwell_ms;
     if settings.menu == settings::MenuKind::Arpa {
         model.arpa = Some(Box::default());
+    } else {
+        // The previous menu only has these two; half of its texts would stay in English.
+        let written = |language: &snail_ui::Language| super::model::LANGUAGES.contains(language);
+        model.language = Some(model.language).filter(written).unwrap_or_default();
+        model.system_language = model.system_language.filter(written);
     }
     model.brightness = settings.brightness.percent();
     model.passthrough = settings.passthrough;
@@ -1211,7 +1203,8 @@ impl Effects<'_> {
             save = true;
         }
         if actions.language_changed {
-            self.settings.language = to_settings_language(model.language);
+            self.settings.language = model.language;
+            self.settings.language_auto = model.language_auto;
             let _ = self.events.send(MenuEvent::Language(model.ui_language()));
             save = true;
         }
@@ -1613,6 +1606,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
     let mut settings = setup.settings;
     let mut live = setup.links.clone().map(Live::new);
     panel.set_language(model.ui_language());
+    atlas_fonts.set_language(model.ui_language());
     let mut atlas_revision = 0_u64;
     ring.set_appearance(appearance);
     let mut publish_atlas = |fonts: &mut Fonts, appearance, language| {
@@ -2246,6 +2240,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                     (Ok(()), Ok(fonts), Ok(painter)) => {
                         appearance = next;
                         atlas_fonts = fonts;
+                        atlas_fonts.set_language(model.ui_language());
                         keyboard = painter;
                         keyboard_bubble.set_appearance(next);
                         ring.set_appearance(next);
@@ -2352,6 +2347,7 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
             if relabel {
                 let lang = model.ui_language();
                 panel.set_language(lang);
+                atlas_fonts.set_language(lang);
                 painted_toolbar.language = lang;
                 painted_toolbar_atlas.language = lang;
                 painted_keyboard.language = lang;

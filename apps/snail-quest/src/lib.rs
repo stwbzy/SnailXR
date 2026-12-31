@@ -108,7 +108,8 @@ pub fn android_main(app: AndroidApp) {
     let system_locale = std::env::var("SNAILXR_LOCALE").ok();
     let fallback_language = system_locale
         .as_deref()
-        .map_or_else(settings::Language::default, settings::language_from_locale);
+        .and_then(snail_ui::Language::from_locales)
+        .unwrap_or_default();
     // Pairings live with the settings, even when those are not saved back.
     let pairing = pairing::PairingHandle::new(settings_directory.clone());
     let loaded = settings_directory

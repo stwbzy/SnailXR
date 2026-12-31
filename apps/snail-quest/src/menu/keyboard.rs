@@ -13,7 +13,7 @@ use snail_ui::{
 };
 
 use super::rocio::{paint_liquid, paint_pool};
-use super::toast::sanitize_latin1;
+use super::toast::drawable_text;
 use crate::settings::KeyboardLayout;
 
 /// Keyboard quad texture dimensions (`1408×540` window with symmetric 12 px vertical padding).
@@ -1809,6 +1809,7 @@ impl KeyboardPainter {
     }
 
     pub(crate) fn paint(&mut self, state: KeyboardVisualState) -> &Canvas {
+        self.fonts.set_language(state.language);
         let active_layout = if state.full_layout {
             &self.full_layout
         } else {
@@ -2143,7 +2144,7 @@ impl KeyboardPainter {
             } else if state.password_masked {
                 ("*".repeat(char_count), self.theme.text)
             } else {
-                (sanitize_latin1(&state.chat_buffer), self.theme.text)
+                (drawable_text(&state.chat_buffer), self.theme.text)
             };
             let style = TextStyle::new(19.0, Weight::Medium, color);
             let text_w = box_rect.w - 116.0;

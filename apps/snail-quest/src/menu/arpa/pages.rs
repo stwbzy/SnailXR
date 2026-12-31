@@ -105,7 +105,7 @@ impl Takeover {
         });
         let mut text = text.map_or_else(String::new, tr);
         if let PairingPhase::Locked { remaining_secs } = phase {
-            text = format!("{} {remaining_secs} s", tr(TextId::TryAgainIn));
+            text = TextId::TryAgainIn.with(language, format!("{remaining_secs} s"));
         }
         let mut buttons = Vec::new();
         if typing {

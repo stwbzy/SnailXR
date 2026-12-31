@@ -15,13 +15,13 @@ use snail_sleep::{AlarmTrigger, FpsCap, SleepPhase};
 use snail_ui::{Icon, Language, TextId};
 
 use super::super::model::{
-    resample_choice, ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, LANGUAGES,
-    PRESETS, RESAMPLE_VALUES,
+    resample_choice, ConnectRequest, MenuModel, RemoteAvailability, ScreenActions, PRESETS,
+    RESAMPLE_VALUES,
 };
 use super::super::screen::{describe, established, MenuStatus, Message, Tone};
 use super::super::streamers_face::estimated_ram_mb;
 use super::super::tracking_face::{part_text, place_text, RESET_DELAYS};
-use super::{games, ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
+use super::{games, languages, ArpaState, BAD_LATENCY_MS, BAD_ROUND_TRIP_MS, REFRESH_SLACK};
 use crate::pairing::PairingCommand;
 use crate::settings::{Brightness, MenuHold, PassthroughSettings, RoomMode, WireframeColor};
 use crate::sleep::SleepSettings;
@@ -277,6 +277,8 @@ pub(crate) struct RowView {
     pub control: Control,
     /// Its options are cards with a picture and a second line, not pills.
     pub cards: Vec<(Icon, String)>,
+    /// Before its name.
+    pub icon: Option<Icon>,
 }
 
 /// What the user did on a row.
@@ -1026,6 +1028,7 @@ impl RowId {
             enabled: true,
             control: Control::Toggle { on: false },
             cards: Vec::new(),
+            icon: None,
         };
         let name = |name, sub, help| (tr(name), tr(sub), tr(help));
 
@@ -1925,12 +1928,15 @@ impl RowId {
                 name(T::ArpaHoldName, T::ArpaHoldSub, T::ArpaHoldHelp)
             }
             Self::Language => {
-                view.control = Control::Options {
-                    names: LANGUAGES.map(|l| l.native_name().to_owned()).to_vec(),
-                    selected: Some(model.language),
-                    allowed: 0b11,
+                // Understood in any language, for who cannot read this one.
+                view.icon = Some(Icon::Globe);
+                view.control = action(format!("{} ›", model.language.native_name()));
+                let sub = if model.language_auto {
+                    T::LanguageAuto
+                } else {
+                    T::ArpaLanguageSub
                 };
-                name(T::Language, T::ArpaLanguageSub, T::ArpaLanguageHelp)
+                name(T::Language, sub, T::ArpaLanguageHelp)
             }
             Self::Safeguards => name(
                 T::ArpaSafeguards,
@@ -1983,11 +1989,9 @@ impl RowId {
                     texts.1 = match alarm.trigger {
                         AlarmTrigger::TimeOfDay { time, .. } => {
                             let time = clock_text(model, time.minute_of_day());
-                            format!("{time} · {} {left}", tr(T::ArpaAlarmIn))
+                            format!("{time} · {}", T::ArpaAlarmIn.with(language, left))
                         }
-                        AlarmTrigger::After { .. } => {
-                            format!("{} {left}", tr(T::ArpaAlarmAfter))
-                        }
+                        AlarmTrigger::After { .. } => T::ArpaAlarmAfter.with(language, left),
                     };
                 }
                 texts
@@ -2204,7 +2208,7 @@ impl RowId {
             .and_then(|id| remote.descriptor(id))
             .map(|descriptor| descriptor.apply);
         if view.enabled && applies == Some(SettingApply::RestartsStream) {
-            view.help = format!("{} {}.", view.help, tr(T::RestartsStream));
+            view.help = language.sentences(&view.help, T::RestartsStream.text(language));
         }
         view
     }
@@ -2864,10 +2868,6 @@ fn set_choice(
             actions.desktop_source = model.desktop.view.monitors.get(choice).map(|m| m.id);
         }
         RowId::ResetDelay => state.reset_delay = choice as u8,
-        RowId::Language => {
-            model.language = choice;
-            actions.language_changed = true;
-        }
         RowId::WatchMode => {
             model.watch_mode = choice;
             actions.watch_changed = true;
@@ -3059,6 +3059,7 @@ fn press(model: &mut MenuModel, state: &mut ArpaState, actions: &mut ScreenActio
             actions.close = !model.night.running();
         }
         RowId::Alarm => state.alarms_open = Some(0),
+        RowId::Language => state.languages_open = Some(languages::page_of(model.language)),
         _ => {}
     }
 }

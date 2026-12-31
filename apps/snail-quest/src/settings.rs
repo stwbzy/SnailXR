@@ -18,7 +18,8 @@
 //! server=192.168.1.20          # or control=IP:port + realtime=IP:port
 //! video=pcvr-avc-sbs           # synthetic | avc-fixture-sink | avc-native-sink | pcvr-avc-sbs
 //! optics=headset               # nominal | headset
-//! language=en                  # en | es
+//! ui_language=auto             # auto | en | es | fr | … (BCP 47)
+//! language=en                  # en | es: for older versions
 //! stick_hold=1.0               # seconds the right stick is held (clicked) to open/close the menu, 0.5-3.0
 //! autoconnect=on               # on | off: connect to server= at startup
 //! server_id=0123…cdef          # 32 hex digits: the PC's id from its beacon
@@ -59,7 +60,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use snail_ui::Appearance;
+use snail_ui::{Appearance, Language};
 
 use crate::network::{self, NetworkWorkerConfig, NetworkWorkerError};
 use crate::sleep::SleepSettings;
@@ -148,43 +149,19 @@ impl Optics {
     }
 }
 
-/// Menu language (D7: English by default).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Language {
-    #[default]
-    English,
-    Spanish,
+/// The language of the headset, if the menu speaks one of those the user
+/// listed there: `SNAILXR_LOCALE`, which `SnailActivity` sets.
+pub(crate) fn system_language() -> Option<Language> {
+    std::env::var("SNAILXR_LOCALE")
+        .ok()
+        .and_then(|tags| Language::from_locales(&tags))
 }
 
-impl Language {
-    const fn code(self) -> &'static str {
-        match self {
-            Self::English => "en",
-            Self::Spanish => "es",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "en" => Some(Self::English),
-            "es" => Some(Self::Spanish),
-            _ => None,
-        }
-    }
-}
-
-/// Maps a BCP-47 / POSIX locale tag (for example `"es"`, `"es-MX"`, `"es_ES"`,
-/// or `"ES"`) to [`Language`], defaulting to [`Language::English`].
-pub(crate) fn language_from_locale(tag: &str) -> Language {
-    let primary = tag
-        .trim()
-        .split(['-', '_', '.', '@'])
-        .next()
-        .unwrap_or_default();
-    if primary.eq_ignore_ascii_case("es") {
-        Language::Spanish
-    } else {
-        Language::English
+/// `language=` for the versions that only knew two and refuse any other.
+const fn older_language(language: Language) -> Language {
+    match language {
+        Language::Spanish => Language::Spanish,
+        _ => Language::English,
     }
 }
 
@@ -941,7 +918,10 @@ pub(crate) struct QuestSettings {
     pub server: Option<ServerEndpoints>,
     pub video: VideoProfile,
     pub optics: Optics,
+    /// The one shown: chosen, or that of the headset.
     pub language: Language,
+    /// Whether it follows the headset instead of being chosen.
+    pub language_auto: bool,
     pub menu_hold: MenuHold,
     pub debug: DebugFlags,
     pub autoconnect: AutoConnect,
@@ -1022,6 +1002,7 @@ impl Default for QuestSettings {
             video: VideoProfile::default(),
             optics: Optics::default(),
             language: Language::default(),
+            language_auto: true,
             menu_hold: MenuHold::default(),
             debug: DebugFlags::default(),
             autoconnect: AutoConnect::default(),
@@ -1100,13 +1081,39 @@ pub(crate) struct ParsedSettings {
     pub settings: QuestSettings,
     /// `version=` found in the file (may be newer than this build).
     pub file_version: u32,
-    /// Whether `language=` was explicitly present in the file.
+    /// Whether the file says a language, chosen in the menu or left there by
+    /// an older version (see [`Self::follow_system`]).
     pub language_explicit: bool,
+    /// It comes from a version that wrote its language with any change, also
+    /// when nobody had chosen it.
+    pub language_from_older: bool,
     /// First few unknown keys, for the startup log.
     pub ignored_keys: Vec<String>,
     pub ignored_key_count: usize,
     /// Unknown `debug=` flags, also ignored.
     pub ignored_debug_flags: usize,
+}
+
+impl ParsedSettings {
+    /// Decides between the language of the file and that of the headset.
+    fn follow_system(&mut self, system: Option<Language>) {
+        if self.language_from_older {
+            let saved = self.settings.language;
+            // Those versions only had English and Spanish: what they wrote on
+            // a headset in another language, or in the same, was no choice.
+            let chosen = match system {
+                Some(system) => saved != system && older_language(system) == system,
+                None => false,
+            };
+            // Spanish is never what they fell back to.
+            self.language_explicit =
+                chosen || (saved == Language::Spanish && system != Some(saved));
+        }
+        self.settings.language_auto = !self.language_explicit;
+        if self.settings.language_auto {
+            self.settings.language = system.unwrap_or_default();
+        }
+    }
 }
 
 /// Settings chosen at startup.
@@ -1188,6 +1195,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut video = None;
     let mut optics = None;
     let mut language = None;
+    let mut ui_language = None;
     let mut menu_hold = None;
     let mut debug = None;
     let mut autoconnect = None;
@@ -1285,8 +1293,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                 set_once(&mut optics, "optics", value)?;
             }
             "language" => {
-                let value = Language::parse(value).ok_or_else(|| invalid("language"))?;
+                let value = Language::from_code(value)
+                    .filter(|language| older_language(*language) == *language)
+                    .ok_or_else(|| invalid("language"))?;
                 set_once(&mut language, "language", value)?;
+            }
+            // One that this version does not have is as not having chosen.
+            "ui_language" => {
+                set_once(&mut ui_language, "ui_language", Language::from_code(value))?;
             }
             "stick_hold" => {
                 let value = MenuHold::parse(value).ok_or_else(|| invalid("stick_hold"))?;
@@ -1636,7 +1650,11 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         }
     }
     parsed.file_version = version.ok_or(SettingsError::MissingVersion)?;
-    parsed.language_explicit = language.is_some();
+    parsed.language_explicit = match ui_language {
+        Some(chosen) => chosen.is_some(),
+        None => language.is_some(),
+    };
+    parsed.language_from_older = ui_language.is_none() && language.is_some();
     let endpoints = match (server, control, realtime) {
         (None, None, None) => None,
         (Some(control), None, None) => Some(ServerEndpoints {
@@ -1650,7 +1668,8 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         server: endpoints,
         video: video.unwrap_or_default(),
         optics: optics.unwrap_or_default(),
-        language: language.unwrap_or_default(),
+        language: ui_language.flatten().or(language).unwrap_or_default(),
+        language_auto: !parsed.language_explicit,
         menu_hold: menu_hold.unwrap_or_default(),
         debug: debug.unwrap_or_default(),
         autoconnect: autoconnect.unwrap_or_default(),
@@ -1778,6 +1797,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
                 Optics::Nominal
             },
             language: Language::default(),
+            language_auto: true,
             menu_hold: MenuHold::default(),
             debug,
             autoconnect: AutoConnect::On,
@@ -1802,6 +1822,7 @@ pub(crate) fn parse_legacy_endpoints(input: &str) -> Result<ParsedSettings, Sett
         },
         file_version: 0,
         language_explicit: false,
+        language_from_older: false,
         ignored_keys: Vec::new(),
         ignored_key_count: 0,
         ignored_debug_flags,
@@ -1823,10 +1844,15 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
         }
     }
     output.push_str(&format!(
-        "video={}\noptics={}\nlanguage={}\nstick_hold={}\n",
+        "video={}\noptics={}\nlanguage={}\nui_language={}\nstick_hold={}\n",
         settings.video.name(),
         settings.optics.name(),
-        settings.language.code(),
+        older_language(settings.language).code(),
+        if settings.language_auto {
+            "auto"
+        } else {
+            settings.language.code()
+        },
         settings.menu_hold.name()
     ));
     output.push_str(&format!("autoconnect={}\n", settings.autoconnect.name()));
@@ -2027,27 +2053,27 @@ pub(crate) fn load_settings(directory: &Path) -> Result<LoadedSettings, Settings
     load_settings_with_locale(directory, None)
 }
 
-/// Like [`load_settings`], but initializes `language` from `system_locale` when
-/// no explicit `language=` entry is present in the persisted settings file.
+/// Like [`load_settings`], but the language is that of `system_locale` (the
+/// headset's list, best first) unless the settings file says one.
 pub(crate) fn load_settings_with_locale(
     directory: &Path,
     system_locale: Option<&str>,
 ) -> Result<LoadedSettings, SettingsError> {
-    let fallback_language = system_locale.map_or_else(Language::default, language_from_locale);
+    let system = system_locale.and_then(Language::from_locales);
     let legacy = directory.join(LEGACY_ENDPOINTS_FILE_NAME);
     let path = directory.join(SETTINGS_FILE_NAME);
     if let Some(input) = read_bounded(&legacy, network::MAX_DEBUG_CONFIG_BYTES)? {
         let mut parsed = parse_legacy_endpoints(&input)?;
-        parsed.settings.language = fallback_language;
+        parsed.follow_system(system);
         let preferences = read_bounded(&path, MAX_SETTINGS_BYTES)
             .ok()
             .flatten()
             .and_then(|input| parse_settings(&input).ok());
-        if let Some(preferences) = preferences {
-            if preferences.language_explicit {
-                parsed.settings.language = preferences.settings.language;
-                parsed.language_explicit = true;
-            }
+        if let Some(mut preferences) = preferences {
+            preferences.follow_system(system);
+            parsed.settings.language = preferences.settings.language;
+            parsed.settings.language_auto = preferences.settings.language_auto;
+            parsed.language_explicit = preferences.language_explicit;
             parsed.settings.menu_hold = preferences.settings.menu_hold;
             parsed.settings.refresh_hz = preferences.settings.refresh_hz;
             parsed.settings.desktop = preferences.settings.desktop;
@@ -2083,9 +2109,7 @@ pub(crate) fn load_settings_with_locale(
     }
     if let Some(input) = read_bounded(&path, MAX_SETTINGS_BYTES)? {
         let mut parsed = parse_settings(&input)?;
-        if !parsed.language_explicit {
-            parsed.settings.language = fallback_language;
-        }
+        parsed.follow_system(system);
         return Ok(LoadedSettings {
             parsed,
             source: SettingsSource::Settings(path),
@@ -2095,7 +2119,7 @@ pub(crate) fn load_settings_with_locale(
         source: SettingsSource::Defaults,
         parsed: ParsedSettings {
             settings: QuestSettings {
-                language: fallback_language,
+                language: system.unwrap_or_default(),
                 controller_tour_pending: true,
                 ..QuestSettings::default()
             },
@@ -2435,6 +2459,7 @@ mod tests {
                 optics: Optics::Nominal,
                 controller_tour_pending: true,
                 language: Language::Spanish,
+                language_auto: false,
                 menu_hold: MenuHold::from_seconds(2.5).unwrap(),
                 debug: DebugFlags {
                     probes: true,
@@ -2778,6 +2803,7 @@ mod tests {
             &directory,
             &QuestSettings {
                 language: Language::Spanish,
+                language_auto: false,
                 menu_hold: MenuHold::from_seconds(2.0).unwrap(),
                 appearance: Appearance::PinkBubblegum,
                 reduce_motion: true,
@@ -2813,13 +2839,65 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// What `ui_language=` and `language=` give on a headset in `system`.
+    fn language_of(input: &str, system: &str) -> (Language, bool) {
+        let mut parsed = parse_settings(&format!("version=1\n{input}")).unwrap();
+        parsed.follow_system(Language::from_locales(system));
+        (parsed.settings.language, parsed.settings.language_auto)
+    }
+
     #[test]
-    fn language_from_locale_maps_spanish_variants_and_defaults_to_english() {
-        for tag in ["es", "ES", "es-MX", "es_ES", "es-419", " es_AR.UTF-8 "] {
-            assert_eq!(language_from_locale(tag), Language::Spanish, "{tag:?}");
-        }
-        for tag in ["en", "en-US", "fr", "pt-BR", "ja", "esp", "esperanto", ""] {
-            assert_eq!(language_from_locale(tag), Language::English, "{tag:?}");
+    fn the_language_is_the_chosen_one_or_that_of_the_headset() {
+        use Language as L;
+        // Chosen: whatever the headset speaks.
+        assert_eq!(language_of("ui_language=fr", "ja-JP"), (L::French, false));
+        assert_eq!(
+            language_of("language=en\nui_language=zh-Hant", "es"),
+            (L::ChineseTraditional, false)
+        );
+        // Automatic: the first of the headset's list that the menu speaks.
+        assert_eq!(
+            language_of("ui_language=auto", "ja-JP"),
+            (L::Japanese, true)
+        );
+        assert_eq!(
+            language_of("ui_language=auto", "ar-EG,pt-BR,en"),
+            (L::PortugueseBrazil, true)
+        );
+        assert_eq!(language_of("ui_language=auto", "ar-EG"), (L::English, true));
+        assert_eq!(language_of("", "de-DE"), (L::German, true));
+        // One of a later version.
+        assert_eq!(language_of("ui_language=tlh", "de"), (L::German, true));
+    }
+
+    #[test]
+    fn what_an_older_version_saved_alone_is_not_a_choice() {
+        use Language as L;
+        assert_eq!(language_of("language=en", "fr-FR"), (L::French, true));
+        assert_eq!(language_of("language=es", "es-MX"), (L::Spanish, true));
+        assert_eq!(language_of("language=en", "en-US"), (L::English, true));
+        // These can only have been chosen.
+        assert_eq!(language_of("language=en", "es-MX"), (L::English, false));
+        assert_eq!(language_of("language=es", "en-US"), (L::Spanish, false));
+        assert_eq!(language_of("language=es", "fr-FR"), (L::Spanish, false));
+        assert_eq!(language_of("language=es", ""), (L::Spanish, false));
+    }
+
+    #[test]
+    fn saving_another_setting_does_not_choose_the_language() {
+        for (language, auto, older, chosen) in [
+            (Language::French, true, "language=en", "ui_language=auto"),
+            (Language::Spanish, true, "language=es", "ui_language=auto"),
+            (Language::Korean, false, "language=en", "ui_language=ko"),
+        ] {
+            let text = serialize_settings(&QuestSettings {
+                language,
+                language_auto: auto,
+                ..QuestSettings::default()
+            });
+            // The versions before this one read `language=` and only two.
+            assert!(text.lines().any(|line| line == older), "{text}");
+            assert!(text.lines().any(|line| line == chosen), "{text}");
         }
     }
 
@@ -2833,6 +2911,8 @@ mod tests {
         assert_eq!(loaded.parsed.settings.language, Language::Spanish);
 
         let loaded = load_settings_with_locale(&directory, Some("fr-FR")).unwrap();
+        assert_eq!(loaded.parsed.settings.language, Language::French);
+        let loaded = load_settings_with_locale(&directory, Some("ar-EG")).unwrap();
         assert_eq!(loaded.parsed.settings.language, Language::English);
 
         // Older settings file without `language=` -> follow system locale.

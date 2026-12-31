@@ -14,12 +14,12 @@ import android.media.MediaFormat;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.LocaleList;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** NativeActivity host plus low-latency Wi-Fi lock and bounded M8 runtime capability inventory. */
@@ -65,13 +65,13 @@ public final class SnailActivity extends NativeActivity {
         }
     }
 
-    /** Export the headset's system language before NativeActivity spawns android_main. */
+    /** Export the languages of the headset, best first, before NativeActivity spawns android_main. */
     private static void exportSystemLocale() {
         try {
-            Locale locale = Locale.getDefault();
-            String language = locale != null ? locale.getLanguage() : null;
-            if (language != null && !language.isEmpty()) {
-                Os.setenv("SNAILXR_LOCALE", language, true);
+            // With their region: "zh-Hant-TW,en-US" says which Chinese.
+            String languages = LocaleList.getDefault().toLanguageTags();
+            if (!languages.isEmpty()) {
+                Os.setenv("SNAILXR_LOCALE", languages, true);
             }
         } catch (ErrnoException | RuntimeException error) {
             Log.w(TAG, "Unable to export system locale: " + error.getMessage());

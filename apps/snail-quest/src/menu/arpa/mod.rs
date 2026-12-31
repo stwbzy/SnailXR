@@ -10,6 +10,7 @@
 
 mod alarm;
 mod games;
+mod languages;
 mod pages;
 mod rows;
 pub(crate) mod stage;
@@ -317,7 +318,7 @@ enum Spot {
     PageButton(usize),
     /// A VR game of the PC: its place and its `app_id`.
     Game(usize, u32),
-    /// Something on the card of the alarms.
+    /// Something on the card of the alarms or of the languages.
     Card(Part),
 }
 
@@ -426,6 +427,8 @@ pub(crate) struct ArpaState {
     undo: Option<Undo>,
     /// The card of the alarms is open over the menu, on one of them.
     alarms_open: Option<usize>,
+    /// The card of the languages is open, on this page.
+    languages_open: Option<usize>,
     /// A line that takes the place of the help for a while.
     notice: Option<(TextId, bool, f64)>,
     pub commands: Commands,
@@ -465,6 +468,7 @@ impl Default for ArpaState {
             held: None,
             undo: None,
             alarms_open: None,
+            languages_open: None,
             notice: None,
             commands: Commands::default(),
             history: Histories::default(),
@@ -485,6 +489,7 @@ impl ArpaState {
     pub(crate) fn opened(&mut self) {
         self.undo = None;
         self.alarms_open = None;
+        self.languages_open = None;
         self.notice = None;
         self.held = None;
         self.down = None;
@@ -592,10 +597,10 @@ impl Scene {
         };
         let undo = state.undo.as_ref().map(|undo| {
             if rows.get(focus).is_some_and(|row| row.id == undo.row) {
-                format!("{} {}", TextId::ArpaBackTo.text(language), undo.was)
+                TextId::ArpaBackTo.with(language, &undo.was)
             } else {
                 let name = undo.row.view(model, state, language).name;
-                format!("{} {name}", TextId::ArpaUndo.text(language))
+                TextId::ArpaUndo.with(language, name)
             }
         });
         Self {
@@ -924,6 +929,7 @@ fn interact(
     if model.night.ring.is_some() {
         // The alarm goes before whatever was open.
         state.alarms_open = None;
+        state.languages_open = None;
     }
     let mut hands = Hands {
         state,
@@ -1312,7 +1318,7 @@ fn value_text(view: &RowView, language: Language) -> String {
             .unwrap_or_default(),
         Control::Toggle { on } => {
             let text = if *on { TextId::ArpaOn } else { TextId::ArpaOff };
-            text.text(language).to_lowercase()
+            language.mid_sentence(text.text(language))
         }
         _ => String::new(),
     }

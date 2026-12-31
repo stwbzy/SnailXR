@@ -890,7 +890,7 @@ fn paint_estimated(p: &mut Painter<'_>, content: &TrackingContent) {
             parts.push(format!(
                 "{} {}",
                 body.publishing,
-                p.text(TextId::TrackingTrackers).to_lowercase()
+                p.language.mid_sentence(p.text(TextId::TrackingTrackers))
             ));
             parts.join(" · ")
         }
@@ -906,7 +906,7 @@ fn paint_estimated(p: &mut Painter<'_>, content: &TrackingContent) {
     );
 
     let calibrate = match (content.countdown, content.calibrating) {
-        (Some(seconds), _) => format!("{} {seconds}", p.text(TextId::BodyCalibrateIn)),
+        (Some(seconds), _) => TextId::BodyCalibrateIn.with(p.language, seconds),
         (None, Some(percent)) => format!("{} {percent} %", p.text(TextId::BodyCalibrating)),
         (None, None) => p.text(TextId::BodyCalibrate).to_owned(),
     };

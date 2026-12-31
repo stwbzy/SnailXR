@@ -209,6 +209,9 @@ fn run(shared: &Shared) {
         let Some((_, fonts)) = fonts.as_mut() else {
             return;
         };
+        let language = (content.tracking.as_ref().map(|content| content.language))
+            .or(content.streamers.as_ref().map(|content| content.language));
+        fonts.set_language(language.unwrap_or_default());
         let rgba = paint(fonts, appearance, &content);
         revision += 1;
         let image = Arc::new(OverlayImage {

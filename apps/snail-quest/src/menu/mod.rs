@@ -899,10 +899,7 @@ impl MenuOverlay {
             .links
             .as_ref()
             .and_then(|links| links.overlay_ex.clone());
-        let ui_language = match setup.settings.language {
-            crate::settings::Language::Spanish => snail_ui::Language::Spanish,
-            crate::settings::Language::English => snail_ui::Language::English,
-        };
+        let ui_language = setup.settings.language;
         let mut streamers = StreamersUi::new(
             setup.links.as_ref().map(|links| links.remote.clone()),
             appearance,

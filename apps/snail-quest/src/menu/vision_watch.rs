@@ -10,7 +10,7 @@ use snail_ui::{
     draw_icon, Align, Canvas, Color, Fonts, Icon, Point, Rect, TextId, TextStyle, Weight,
 };
 
-use super::toast::sanitize_latin1;
+use super::toast::drawable_text;
 use super::watch::{WatchDrop, COLLAPSED_SHELL, DASHBOARD_ORIGIN_PX};
 use super::watch_face::{
     effective_volume, FaceContent, FaceLayout, RoomBadge, WatchDashboardAction, ATLAS_SIZE,
@@ -620,7 +620,7 @@ fn draw_room_and_monitor_btns(
     );
     let room_lbl = TextId::ArpaPagePassthrough.text(content.language);
     let room_style = TextStyle::new(10.0, Weight::Medium, room_fg);
-    let room_fit = fonts.ellipsize(room_style, room_lbl, room_rect.w - 8.0);
+    let (room_style, room_fit) = fonts.shrink_to_fit(room_style, room_lbl, room_rect.w - 8.0);
     fonts.draw_in(
         canvas,
         room_style,
@@ -653,7 +653,7 @@ fn draw_room_and_monitor_btns(
     );
     let mon_lbl = TextId::WatchMonitor.text(content.language);
     let mon_style = TextStyle::new(10.0, Weight::Medium, mon_fg);
-    let mon_fit = fonts.ellipsize(mon_style, mon_lbl, mon_rect.w - 8.0);
+    let (mon_style, mon_fit) = fonts.shrink_to_fit(mon_style, mon_lbl, mon_rect.w - 8.0);
     fonts.draw_in(
         canvas,
         mon_style,
@@ -872,7 +872,7 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
                 );
             }
             let title_raw = if has_media {
-                let t = sanitize_latin1(&content.telemetry.media_title);
+                let t = drawable_text(&content.telemetry.media_title);
                 if t.is_empty() {
                     TextId::WatchNoMusicShort.text(content.language).to_owned()
                 } else {
@@ -897,11 +897,11 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             // Bottom row: artist (fallback to app) or date when nothing plays.
             let bot_y = capsule.y + 60.0;
             let artist_raw = if has_media {
-                let artist = sanitize_latin1(&content.telemetry.media_artist);
+                let artist = drawable_text(&content.telemetry.media_artist);
                 if !artist.is_empty() {
                     artist
                 } else {
-                    let app = sanitize_latin1(&content.telemetry.media_app);
+                    let app = drawable_text(&content.telemetry.media_app);
                     if !app.is_empty() {
                         app
                     } else {
@@ -1262,8 +1262,8 @@ fn paint_collapsed_watch(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         sub.fill_circle(disc_c, 14.5, Color::rgba(255, 255, 255, 28));
         draw_icon(&mut sub, Icon::Music, disc_c, 14.5, vision::INK_1);
 
-        let title = sanitize_latin1(&content.telemetry.media_title);
-        let artist = sanitize_latin1(&content.telemetry.media_artist);
+        let title = drawable_text(&content.telemetry.media_title);
+        let artist = drawable_text(&content.telemetry.media_artist);
         let np_play = Rect::new(
             ox + NP_PLAY_LOCAL.x - sub_x,
             oy + NP_PLAY_LOCAL.y - sub_y + dy,
@@ -1512,7 +1512,7 @@ fn paint_expanded_perf_card(
             TextId::PerfPin.text(lang)
         };
         let style = TextStyle::new(11.0, Weight::Bold, fg);
-        let fit = fonts.ellipsize(style, label, r.w - 8.0);
+        let (style, fit) = fonts.shrink_to_fit(style, label, r.w - 8.0);
         fonts.draw_in(canvas, style, r, Align::Center, &fit);
     }
 
@@ -1552,8 +1552,8 @@ fn paint_expanded_perf_card(
         canvas.fill_circle(Point::new(sx + 3.5, row_y + 13.0), 3.0, col);
         let text = format!("{name} {val}");
         let st = TextStyle::new(11.5, Weight::Medium, vision::INK_1).tabular();
-        let w = fonts.measure(st, &text).min(86.0);
-        let fit = fonts.ellipsize(st, &text, w);
+        let (st, fit) = fonts.shrink_to_fit(st, &text, 86.0);
+        let w = fonts.measure(st, &fit);
         fonts.draw_in(
             canvas,
             st,
@@ -1761,7 +1761,7 @@ fn paint_top_status_bar(
 
     let mut parts = Vec::with_capacity(3);
     if let Some(host) = &content.host_name {
-        parts.push(sanitize_latin1(host));
+        parts.push(drawable_text(host));
     } else if let Some(b) = content.battery {
         parts.push(format!("{}%", b.percent()));
     }
@@ -1806,7 +1806,7 @@ fn paint_top_status_bar(
         let perf_txt = TextId::WatchTelemetry.text(content.language);
         let label_r = Rect::new(r.x + 10.0, r.y, r.w - 28.0, r.h);
         let p_style = TextStyle::new(12.0, Weight::Bold, fg);
-        let fit = fonts.ellipsize(p_style, perf_txt, label_r.w);
+        let (p_style, fit) = fonts.shrink_to_fit(p_style, perf_txt, label_r.w);
         fonts.draw_in(canvas, p_style, label_r, Align::Center, &fit);
 
         let cx = r.right() - 13.0;
@@ -1924,19 +1924,16 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
 
         let has_media = content.telemetry.has_media() && !content.telemetry.media_title.is_empty();
         let title_text = if has_media {
-            sanitize_latin1(&content.telemetry.media_title)
+            drawable_text(&content.telemetry.media_title)
         } else {
             TextId::NoMediaPlaying.text(content.language).to_owned()
         };
         let artist_text = if has_media {
-            let artist = sanitize_latin1(&content.telemetry.media_artist);
+            let artist = drawable_text(&content.telemetry.media_artist);
             if artist.is_empty() {
-                sanitize_latin1(&content.telemetry.media_app)
+                drawable_text(&content.telemetry.media_app)
             } else if !content.telemetry.media_app.is_empty() {
-                format!(
-                    "{artist} · {}",
-                    sanitize_latin1(&content.telemetry.media_app)
-                )
+                format!("{artist} · {}", drawable_text(&content.telemetry.media_app))
             } else {
                 artist
             }
@@ -1955,7 +1952,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
                 vision::INK_2
             },
         );
-        let t_fit = fonts.ellipsize(t_style, &title_text, meta_w);
+        let (t_style, t_fit) = fonts.shrink_to_fit(t_style, &title_text, meta_w);
         if artist_text.is_empty() {
             fonts.draw_in(
                 canvas,
@@ -2143,7 +2140,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
         let text_w = (r.w - 66.0).max(40.0);
         let top_y = r.center().y - 16.0;
         let t_style = TextStyle::new(13.0, Weight::Bold, title_ink);
-        let t_fit = fonts.ellipsize(t_style, title, text_w);
+        let (t_style, t_fit) = fonts.shrink_to_fit(t_style, title, text_w);
         fonts.draw_in(
             canvas,
             t_style,
@@ -2152,7 +2149,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             &t_fit,
         );
         let s_style = TextStyle::new(11.5, Weight::Medium, sub_ink);
-        let s_fit = fonts.ellipsize(s_style, sub, text_w);
+        let (s_style, s_fit) = fonts.shrink_to_fit(s_style, sub, text_w);
         fonts.draw_in(
             canvas,
             s_style,
@@ -2190,8 +2187,8 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             r.w - 62.0
         };
         let preview = if let Some(first) = content.inbox.first() {
-            let title = sanitize_latin1(&first.title);
-            let app = sanitize_latin1(&first.app_name);
+            let title = drawable_text(&first.title);
+            let app = drawable_text(&first.app_name);
             if app.is_empty() {
                 title
             } else {
@@ -2201,7 +2198,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
             TextId::NotificationsEmpty.text(content.language).to_owned()
         };
         let p_style = TextStyle::new(12.5, Weight::Medium, vision::INK_2);
-        let p_fit = fonts.ellipsize(p_style, &preview, preview_w);
+        let (p_style, p_fit) = fonts.shrink_to_fit(p_style, &preview, preview_w);
         fonts.draw_in(
             canvas,
             p_style,
@@ -2362,7 +2359,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
                     icon_col,
                 );
                 let name_style = TextStyle::new(11.0, Weight::Medium, secondary);
-                let name_fit = fonts.ellipsize(name_style, name, lbl_r.w);
+                let (name_style, name_fit) = fonts.shrink_to_fit(name_style, name, lbl_r.w);
                 fonts.draw_in(
                     canvas,
                     name_style,
@@ -2371,7 +2368,7 @@ fn paint_dashboard_bento(canvas: &mut Canvas, fonts: &mut Fonts, content: &FaceC
                     &name_fit,
                 );
                 let sub_style = TextStyle::new(13.0, Weight::Bold, primary).tabular();
-                let sub_fit = fonts.ellipsize(sub_style, &sub, lbl_r.w);
+                let (sub_style, sub_fit) = fonts.shrink_to_fit(sub_style, &sub, lbl_r.w);
                 fonts.draw_in(
                     canvas,
                     sub_style,
@@ -2433,7 +2430,7 @@ fn paint_bento_inbox(
     };
     let title_style = TextStyle::new(17.0, Weight::Bold, vision::INK_1);
     let title_rect = Rect::new(card.x + 120.0, card.y + 12.0, card.w - 240.0, 34.0);
-    let title_fit = fonts.ellipsize(title_style, &title_str, title_rect.w);
+    let (title_style, title_fit) = fonts.shrink_to_fit(title_style, &title_str, title_rect.w);
     fonts.draw_in(canvas, title_style, title_rect, Align::Center, &title_fit);
 
     {
@@ -2448,13 +2445,11 @@ fn paint_bento_inbox(
             12.0,
             ink,
         );
-        fonts.draw_in(
-            canvas,
-            TextStyle::new(13.0, Weight::Bold, ink),
-            Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h),
-            Align::Center,
-            TextId::Back.text(content.language),
-        );
+        let style = TextStyle::new(13.0, Weight::Bold, ink);
+        let label_r = Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h);
+        let text = TextId::Back.text(content.language);
+        let (style, fit) = fonts.shrink_to_fit(style, text, label_r.w);
+        fonts.draw_in(canvas, style, label_r, Align::Center, &fit);
     }
     {
         let r = shift(BTN_INBOX_CLEAR_RECT);
@@ -2466,13 +2461,10 @@ fn paint_bento_inbox(
         };
         canvas.fill_rounded_rect(r, r.h * 0.5, fill);
         canvas.stroke_rounded_rect(r, r.h * 0.5, 1.0, vision::RED.with_alpha(72));
-        fonts.draw_in(
-            canvas,
-            TextStyle::new(13.0, Weight::Bold, vision::RED),
-            r,
-            Align::Center,
-            TextId::ClearAll.text(content.language),
-        );
+        let style = TextStyle::new(13.0, Weight::Bold, vision::RED);
+        let text = TextId::ClearAll.text(content.language);
+        let (style, fit) = fonts.shrink_to_fit(style, text, r.w - 12.0);
+        fonts.draw_in(canvas, style, r, Align::Center, &fit);
     }
 
     vision::hairline_h(canvas, card.x + 16.0, card.right() - 16.0, card.y + 56.0);
@@ -2529,9 +2521,9 @@ fn paint_bento_inbox(
             let item_card = Rect::new(base_row.x + swipe_dx, base_row.y, base_row.w, base_row.h);
             vision::glass_card(canvas, item_card, 16.0);
 
-            let app = sanitize_latin1(&item.app_name);
-            let title = sanitize_latin1(&item.title);
-            let body_txt = sanitize_latin1(&item.body);
+            let app = drawable_text(&item.app_name);
+            let title = drawable_text(&item.title);
+            let body_txt = drawable_text(&item.body);
 
             let app_style = TextStyle::new(11.5, Weight::Bold, vision::BLUE);
             let app_fit = fonts.ellipsize(app_style, &app, 100.0);

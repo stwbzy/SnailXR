@@ -20,7 +20,7 @@ use snail_ui::{
 
 use super::battery::{BatteryReader, BatterySource, HeadsetBattery};
 use super::clock::LocalTime;
-use super::toast::sanitize_latin1;
+use super::toast::drawable_text;
 use super::watch::WatchDrop;
 use crate::overlay_ex::{HostTelemetryState, VrNotificationItem};
 use crate::settings::{ClockFormat, WatchLayout};
@@ -538,7 +538,7 @@ pub(crate) fn paint(
         WatchLayout::Music => {
             let text = if content.telemetry.has_media() && !content.telemetry.media_title.is_empty()
             {
-                sanitize_latin1(&content.telemetry.media_title)
+                drawable_text(&content.telemetry.media_title)
             } else {
                 TextId::NoMediaPlaying.text(content.language).to_owned()
             };
@@ -1122,19 +1122,16 @@ fn paint_dashboard(
     {
         let has_media = content.telemetry.has_media() && !content.telemetry.media_title.is_empty();
         let title_text = if has_media {
-            sanitize_latin1(&content.telemetry.media_title)
+            drawable_text(&content.telemetry.media_title)
         } else {
             TextId::NoMediaPlaying.text(content.language).to_owned()
         };
         let artist_text = if content.telemetry.has_media() {
-            let artist = sanitize_latin1(&content.telemetry.media_artist);
+            let artist = drawable_text(&content.telemetry.media_artist);
             if artist.is_empty() {
-                sanitize_latin1(&content.telemetry.media_app)
+                drawable_text(&content.telemetry.media_app)
             } else if !content.telemetry.media_app.is_empty() {
-                format!(
-                    "{artist} · {}",
-                    sanitize_latin1(&content.telemetry.media_app)
-                )
+                format!("{artist} · {}", drawable_text(&content.telemetry.media_app))
             } else {
                 artist
             }
@@ -1541,9 +1538,9 @@ fn paint_inbox_bubble(
             let card = Rect::new(base_row.x + swipe_dx, base_row.y, base_row.w, base_row.h);
             canvas.fill_rounded_rect(card, 11.0, theme.surface);
             canvas.stroke_rounded_rect(card, 11.0, 1.0, theme.border.with_alpha(95));
-            let app = sanitize_latin1(&item.app_name);
-            let title = sanitize_latin1(&item.title);
-            let body_txt = sanitize_latin1(&item.body);
+            let app = drawable_text(&item.app_name);
+            let title = drawable_text(&item.title);
+            let body_txt = drawable_text(&item.body);
             let app_style = TextStyle::new(12.5, Weight::Bold, theme.accent_ink);
             let app_fit = fonts.ellipsize(app_style, &app, 86.0);
             let app_w = fonts.measure(app_style, &app_fit).min(88.0);
@@ -1933,6 +1930,7 @@ fn run(shared: &Shared, source: Option<BatterySource>) {
             }
         }
         style = wanted;
+        fonts.set_language(style.language);
         if Instant::now() >= next_battery {
             let read = reader.as_mut().and_then(BatteryReader::read);
             if let (None, Some(reading)) = (battery, read) {

@@ -5168,3 +5168,167 @@ fn the_game_launcher_comes_up_over_the_desktop_and_opens_a_game() {
         }
     }
 }
+
+/// Everything outside the panel that has texts of its own: the watch, the toolbar of the desktop,
+/// the keyboard, the last games and the warnings. What English also cuts is a name of the PC, not a text.
+#[test]
+fn watch_toolbar_and_keyboard_cut_no_text_in_any_language() {
+    use super::desktop_toolbar::{self, ToolbarState};
+    use super::game_launcher::{Face, FaceState, IconCache};
+    use super::keyboard::{
+        KeyboardBubblePainter, KeyboardBubbleVisualState, KeyboardMode, KeyboardPainter,
+        KeyboardVisualState, KEYBOARD_BUBBLE_MORPH_STEPS,
+    };
+    use super::watch_face::{FaceContent, RoomBadge};
+    use crate::overlay_ex::VrNotificationItem;
+    use snail_protocol::GameLaunchFailure;
+    use snail_ui::{take_cut_texts, Appearance, Fonts, Language, TextId};
+
+    let mut fonts = Fonts::with_set(Appearance::Nacar.font_category().set()).unwrap();
+    let mut keyboard = KeyboardPainter::new(Appearance::Nacar).unwrap();
+    let mut bubble = KeyboardBubblePainter::new(Appearance::Nacar);
+    let mut icons = IconCache::default();
+    let mut cuts_in = |language: Language| {
+        fonts.set_language(language);
+        take_cut_texts();
+        let notice = VrNotificationItem {
+            id: 1,
+            timeout_ms: 4000,
+            urgency: 1,
+            app_name: "SnailXR".to_owned(),
+            title: TextId::GamepadModeOnTitle.text(language).to_owned(),
+            body: TextId::GamepadModeOnBody.text(language).to_owned(),
+            received_at: std::time::Instant::now(),
+        };
+        let open = FaceContent {
+            expanded: true,
+            language,
+            mic_enabled: Some(true),
+            host_name: Some("PC".to_owned()),
+            latency_ms: Some(38),
+            room: Some(RoomBadge {
+                on: true,
+                mix_percent: 35,
+                window: false,
+            }),
+            ..FaceContent::sample()
+        };
+        for on in [false, true] {
+            for content in [
+                FaceContent {
+                    expanded: false,
+                    perf_pinned: on,
+                    ..open.clone()
+                },
+                FaceContent {
+                    mic_enabled: Some(on),
+                    desktop_open: on,
+                    keyboard_open: on,
+                    sleep_active: on,
+                    share_vrc_confirmed: on,
+                    ..open.clone()
+                },
+                FaceContent {
+                    room: Some(RoomBadge {
+                        on,
+                        mix_percent: 100,
+                        window: true,
+                    }),
+                    inbox_open: true,
+                    unread_notifications: usize::from(on),
+                    inbox: vec![notice.clone(); usize::from(on)],
+                    ..open.clone()
+                },
+                FaceContent {
+                    perf_open: true,
+                    perf_pinned: on,
+                    host_name: None,
+                    latency_ms: None,
+                    ..open.clone()
+                },
+            ] {
+                super::vision_watch::paint(&mut fonts, &content);
+            }
+            let bar = ToolbarState {
+                monitors: vec![(1, "DP-1".into()), (2, "DP-2".into())],
+                active_source: Some(1),
+                keyboard_visible: on,
+                gamepad_available: true,
+                gamepad_mode: on,
+                rotating: on,
+                locked: on,
+                curved: on,
+                loading: on,
+                language,
+                ..ToolbarState::default()
+            };
+            desktop_toolbar::paint_atlas(&mut fonts, &bar.atlas_state());
+            desktop_toolbar::paint(&mut fonts, &bar);
+            for mode in [KeyboardMode::Pc, KeyboardMode::VrcChat] {
+                keyboard.paint(KeyboardVisualState {
+                    mode,
+                    full_layout: on,
+                    language,
+                    ..KeyboardVisualState::default()
+                });
+            }
+        }
+        bubble.paint(
+            &mut fonts,
+            KeyboardBubbleVisualState {
+                hovered: true,
+                morph_step: KEYBOARD_BUBBLE_MORPH_STEPS,
+                language,
+                glass_blur: false,
+            },
+        );
+        super::toast::paint_vision(&mut fonts, &notice, false, language);
+        let game = crate::games::Game {
+            app_id: 1,
+            name: "VRChat".to_owned(),
+            minutes_ago: 0,
+            icon_hash: 0,
+            icon: None,
+        };
+        let failures = [
+            GameLaunchFailure::NotInVr,
+            GameLaunchFailure::Steam,
+            GameLaunchFailure::OtherGame,
+            GameLaunchFailure::NotListed,
+        ];
+        let states = failures.map(|reason| FaceState::Failed(0, reason));
+        for state in states
+            .into_iter()
+            .chain([FaceState::Idle, FaceState::Opening(0)])
+        {
+            for (minutes_ago, closes_in) in [(0, None), (1440, None), (57_600, None), (0, Some(9))]
+            {
+                let face = Face {
+                    games: vec![crate::games::Game {
+                        minutes_ago,
+                        ..game.clone()
+                    }],
+                    state,
+                    hovered: None,
+                    captioned: 0,
+                    closes_in,
+                    glass_blur: false,
+                    language,
+                };
+                super::game_launcher::paint(&mut fonts, &mut icons, &face);
+            }
+        }
+        take_cut_texts()
+    };
+    let names = cuts_in(Language::English);
+    let mut cut = Vec::new();
+    for language in Language::ALL {
+        for text in cuts_in(language) {
+            if !names.contains(&text) {
+                cut.push(format!("{language:?} «{text}»"));
+            }
+        }
+    }
+    cut.dedup();
+    assert!(cut.is_empty(), "{}: {}", names.len(), cut.join("\n"));
+}

@@ -884,7 +884,7 @@ fn pairing_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mu
     }
     if let PairingPhase::Locked { remaining_secs } = phase {
         let line = left.take_top(LABEL + 12.0);
-        let text = format!("{} {remaining_secs} s", ui.tr(TextId::TryAgainIn));
+        let text = TextId::TryAgainIn.with(ui.language(), format!("{remaining_secs} s"));
         ui.label(line, TextRole::BodyStrong, Align::Start, &text);
     }
     if let Some(text) = explanation {
@@ -2136,14 +2136,14 @@ fn settings_screen(
     let row = area.take_top(field_row);
     let slot = ui.field_row(row, ui.tr(TextId::Language), None, SETTINGS_CONTROL);
     let names = LANGUAGES.map(Language::native_name);
-    actions.language_changed |= ui
-        .liquid_select(
-            "language",
-            slot.inset_xy(0.0, inset),
-            &names,
-            &mut model.language,
-        )
-        .changed;
+    let mut language = usize::from(model.language == Language::Spanish);
+    if ui
+        .liquid_select("language", slot.inset_xy(0.0, inset), &names, &mut language)
+        .changed
+    {
+        model.choose_language(LANGUAGES.get(language).copied());
+        actions.language_changed = true;
+    }
 
     let row = area.take_top(field_row);
     let help = ui.tr(TextId::HoldStickToToggle);
@@ -2802,7 +2802,7 @@ fn body_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mut S
         .and_then(|status| status.calibrating_percent)
         .filter(|_| model.body_countdown.is_none());
     let calibrate_text = match (model.body_countdown, calibrating) {
-        (Some(countdown), _) => format!("{} {}", ui.tr(TextId::BodyCalibrateIn), countdown.shown),
+        (Some(countdown), _) => TextId::BodyCalibrateIn.with(ui.language(), countdown.shown),
         (None, Some(percent)) => format!("{} {percent} %", ui.tr(TextId::BodyCalibrating)),
         (None, None) => ui.tr(TextId::BodyCalibrate).to_owned(),
     };
@@ -3189,9 +3189,14 @@ fn general_page(ui: &mut Ui<'_>, rect: Rect, model: &mut MenuModel, actions: &mu
     let label = language.take_top(40.0);
     ui.label(label, TextRole::Body, Align::Start, ui.tr(TextId::Language));
     let names = LANGUAGES.map(Language::native_name);
-    actions.language_changed |= ui
-        .segmented("language", language, &names, &mut model.language)
-        .changed;
+    let mut chosen = usize::from(model.language == Language::Spanish);
+    if ui
+        .segmented("language", language, &names, &mut chosen)
+        .changed
+    {
+        model.choose_language(LANGUAGES.get(chosen).copied());
+        actions.language_changed = true;
+    }
     let hold_text = format!("{:.1} s", model.hold_seconds);
     let slider_height = theme.row_height * 1.3;
     let slider = Rect::new(top.x, top.bottom() - slider_height, top.w, slider_height);

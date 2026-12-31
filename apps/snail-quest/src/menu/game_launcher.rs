@@ -14,7 +14,7 @@ use snail_ui::vision;
 use snail_ui::{Align, Canvas, Color, Fonts, Language, Point, Rect, TextId, TextStyle, Weight};
 
 use super::geometry::{self, Vec3};
-use super::toast::sanitize_latin1;
+use super::toast::drawable_text;
 use crate::games::{Game, GamesView};
 
 // ------------------------------------------------------------------- Layout
@@ -170,14 +170,11 @@ pub(crate) fn played_ago(minutes: u32, language: Language) -> String {
             (days, unit.text(language))
         }
     };
-    match language {
-        Language::English => format!("{amount} {unit} ago"),
-        Language::Spanish => format!("Hace {amount} {unit}"),
-    }
+    TextId::GamesAgo.with(language, format!("{amount} {unit}"))
 }
 
 fn closes_in(seconds: u8, language: Language) -> String {
-    format!("{} {seconds} s", TextId::GamesClosesIn.text(language))
+    TextId::GamesClosesIn.with(language, format!("{seconds} s"))
 }
 
 // -------------------------------------------------------------------- Icons
@@ -357,7 +354,7 @@ pub(crate) fn draw_game(
         return;
     }
     canvas.fill_rounded_rect(rect, radius, LETTER_TILE);
-    let name = sanitize_latin1(name);
+    let name = drawable_text(name);
     let initial: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -466,9 +463,10 @@ fn draw_text(
     let bold = TextStyle::new(1.8 * PX, Weight::Bold, vision::INK_1).tracked(-0.01);
     let medium = TextStyle::new(1.45 * PX, Weight::Medium, ink).tabular();
     let line = |top: f32, height: f32| Rect::new(x, capsule.y + top * PX, width, height * PX);
-    let name = sanitize_latin1(name);
+    let name = drawable_text(name);
     fonts.draw_in(canvas, bold, line(1.6, 2.2), Align::Start, &name);
-    fonts.draw_in(canvas, medium, line(4.4, 1.9), Align::Start, second);
+    let (medium, second) = fonts.shrink_to_fit(medium, second, width);
+    fonts.draw_in(canvas, medium, line(4.4, 1.9), Align::Start, &second);
 }
 
 /// What happened to a game, after its name, and what to do about it.
@@ -505,7 +503,7 @@ fn paint_failure(
     let bold = TextStyle::new(1.8 * PX, Weight::Bold, vision::INK_1).tracked(-0.01);
     let ending = format!(" {}", title.text(face.language));
     let room = width - fonts.measure(bold, &ending) - 2.0;
-    let name = fonts.ellipsize(bold, &sanitize_latin1(&game.name), room);
+    let name = fonts.ellipsize(bold, &drawable_text(&game.name), room);
     let hint = match face.closes_in {
         Some(seconds) => closes_in(seconds, face.language),
         None => hint.text(face.language).to_owned(),
@@ -519,6 +517,7 @@ fn paint_failure(
         &format!("{name}{ending}"),
     );
     let warning = TextStyle::new(1.45 * PX, Weight::Medium, WARNING).tabular();
+    let (warning, hint) = fonts.shrink_to_fit(warning, &hint, width);
     fonts.draw_in(canvas, warning, line(4.4, 1.9), Align::Start, &hint);
 
     let hovered = face.hovered == Some(Button::Game(index));
@@ -530,13 +529,10 @@ fn paint_failure(
         );
     }
     let ink = vision::pill(canvas, retry, true, hovered);
-    fonts.draw_in(
-        canvas,
-        TextStyle::new(1.55 * PX, Weight::Bold, ink),
-        retry,
-        Align::Center,
-        TextId::GamesRetry.text(face.language),
-    );
+    let style = TextStyle::new(1.55 * PX, Weight::Bold, ink);
+    let text = TextId::GamesRetry.text(face.language);
+    let (style, text) = fonts.shrink_to_fit(style, text, retry.w - 16.0);
+    fonts.draw_in(canvas, style, retry, Align::Center, &text);
 }
 
 /// Orange light enough to read on the glass.

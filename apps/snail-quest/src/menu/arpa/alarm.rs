@@ -1,12 +1,14 @@
 //! The card that opens over the menu (sleep mode): the alarms and their time,
 //! and the one that rings. While it is open the menu stays behind, faded, and
-//! does not answer.
+//! does not answer. The card of the languages opens the same way; what is on
+//! it is in [`languages`].
 
 use snail_sleep::{Alarm, AlarmTrigger, Weekdays};
 use snail_ui::motion::SpringParams;
 use snail_ui::{arpa as art, Align, Canvas, Icon, Language, Point, Rect, Skin, TextId, Ui};
 
 use super::super::model::MenuModel;
+use super::languages::{self, Sheet};
 use super::rows::{clock_text, duration_text};
 use super::{
     area, bold, fitted, medium, over_liquid, step_due, ArpaState, Commands, Hands, Scene, Spot,
@@ -17,7 +19,7 @@ use crate::sleep::{timer, timer_minutes, ALARMS, TIMER_MAX_MINUTES};
 /// How much of the menu is left behind the card.
 const BEHIND: f32 = 0.20;
 const RADIUS: f32 = 58.0;
-const SHEET: Rect = area(-560.0, -336.0, 560.0, 336.0);
+pub(super) const SHEET: Rect = area(-560.0, -336.0, 560.0, 336.0);
 const RING_SHEET: Rect = area(-440.0, -250.0, 440.0, 250.0);
 
 const LIST_X: f32 = -510.0;
@@ -58,6 +60,11 @@ pub(super) enum Part {
     Done,
     Snooze,
     Off,
+    /// The languages: that of the headset, one of [`Language::ALL`], and the
+    /// page before (`false`) or after (`true`).
+    System,
+    Language(usize),
+    Page(bool),
     /// The card itself and the menu behind it.
     Sheet,
     Outside,
@@ -96,6 +103,7 @@ pub(super) enum Card {
         snooze: Option<String>,
         left: String,
     },
+    Languages(Sheet),
 }
 
 fn days_text(days: Weekdays, language: Language) -> String {
@@ -136,6 +144,9 @@ impl Card {
                     more => tr(TextId::ArpaAlarmSnoozeMore).replace("{}", &more.to_string()),
                 },
             });
+        }
+        if let Some(page) = state.languages_open {
+            return Some(Self::Languages(Sheet::of(model, page)));
         }
         let selected = state.alarms_open?;
         let slots: Vec<Slot> = model
@@ -185,7 +196,7 @@ impl Card {
 
     pub(super) const fn sheet(&self) -> Rect {
         match self {
-            Self::Alarms { .. } => SHEET,
+            Self::Alarms { .. } | Self::Languages(_) => SHEET,
             Self::Ring { .. } => RING_SHEET,
         }
     }
@@ -276,6 +287,7 @@ impl Card {
                     )),
                 }
             }
+            (Self::Languages(new), Self::Languages(old)) => return new.changes(old),
             _ => return whole(),
         }
         out
@@ -309,6 +321,7 @@ impl Card {
                 }
                 parts.extend([Part::Try, Part::Done]);
             }
+            Self::Languages(sheet) => parts.extend(sheet.parts()),
         }
         parts.extend([Part::Sheet, Part::Outside]);
         parts
@@ -336,7 +349,7 @@ impl Card {
             Part::Add => {
                 let place = match self {
                     Self::Alarms { slots, .. } => slots.len(),
-                    Self::Ring { .. } => 0,
+                    Self::Ring { .. } | Self::Languages(_) => 0,
                 };
                 slot(place).inset_xy(0.0, 10.0)
             }
@@ -360,6 +373,8 @@ impl Card {
             }
             Part::Try => button(EDIT_X, EDIT_X + 188.0, BUTTONS_Y),
             Part::Delete => button(EDIT_X + 204.0, EDIT_X + 392.0, BUTTONS_Y),
+            Part::System | Part::Language(_) | Part::Page(_) => languages::rect(part),
+            Part::Done if matches!(self, Self::Languages(_)) => languages::rect(part),
             Part::Done => button(EDIT_X + 408.0, EDIT_END, BUTTONS_Y),
             Part::Snooze => area(-390.0, 98.0, 80.0, 186.0),
             Part::Off => area(100.0, 98.0, 390.0, 186.0),
@@ -378,6 +393,8 @@ impl Card {
             Part::Slot(_) | Part::Add => rect.inset_xy(0.0, -6.0),
             Part::Kind(_) | Part::Try | Part::Delete | Part::Done => rect.inset_xy(-4.0, -8.0),
             Part::Snooze | Part::Off => rect.inset_xy(-9.0, -12.0),
+            Part::Page(_) => rect.inset_xy(-8.0, -8.0),
+            Part::System | Part::Language(_) => rect.inset_xy(-5.0, -4.0),
             Part::Sheet | Part::Outside => rect,
         }
     }
@@ -526,11 +543,27 @@ fn press(hands: &mut Hands<'_>, model: &mut MenuModel, part: Part) {
             hands.state.alarms_open = Some(selected.min(last));
             hands.actions.sleep_changed = true;
         }
-        Part::Done => hands.state.alarms_open = None,
+        Part::Done => {
+            hands.state.alarms_open = None;
+            hands.state.languages_open = None;
+        }
+        Part::System | Part::Language(_) => {
+            let chosen = match part {
+                Part::Language(index) => Language::ALL.get(index).copied(),
+                _ => None,
+            };
+            model.choose_language(chosen);
+            hands.actions.language_changed = true;
+        }
+        Part::Page(after) => {
+            let page = hands.state.languages_open.unwrap_or(0);
+            hands.state.languages_open = Some(languages::turn(page, after));
+        }
         Part::Outside => {
             // A ringing alarm does not go away by pressing beside it.
             if model.night.ring.is_none() {
                 hands.state.alarms_open = None;
+                hands.state.languages_open = None;
             }
         }
         Part::Snooze => hands.actions.alarm_snooze = true,
@@ -547,6 +580,7 @@ pub(super) fn draw(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, card: &Card) {
         art::sheet(canvas, skin, card.sheet(), RADIUS);
     });
     match card {
+        Card::Languages(sheet) => languages::draw(ui, scene, skin, card, sheet),
         Card::Ring { now, snooze, left } => {
             draw_ring(ui, scene, skin, card, now, snooze.as_deref(), left);
         }
@@ -594,11 +628,11 @@ pub(super) fn draw(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, card: &Card) {
 
 /// Whether anything of `rect` (and the glow around it) is inside the clip:
 /// what is painted by region skips what is outside it.
-fn seen(canvas: &Canvas, rect: Rect) -> bool {
+pub(super) fn seen(canvas: &Canvas, rect: Rect) -> bool {
     !rect.inset(-GLOW).intersect(canvas.clip()).is_empty()
 }
 
-fn hot(scene: &Scene, part: Part) -> f32 {
+pub(super) fn hot(scene: &Scene, part: Part) -> f32 {
     if scene.hover == Some(Spot::Card(part)) {
         1.0
     } else {
@@ -606,7 +640,7 @@ fn hot(scene: &Scene, part: Part) -> f32 {
     }
 }
 
-fn draw_button(
+pub(super) fn draw_button(
     ui: &mut Ui<'_>,
     scene: &Scene,
     skin: &Skin,

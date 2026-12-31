@@ -739,7 +739,15 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             }
         }
 
-        let name = area(TEXT_X, place.y - 34.0, CONTROL_X - 24.0, place.y - 2.0);
+        let text_x = match view.icon {
+            Some(icon) => {
+                let center = Point::new(ORIGIN.x + TEXT_X + 17.0, y);
+                draw_icon(canvas, icon, center, 34.0, ink);
+                TEXT_X + 52.0
+            }
+            None => TEXT_X,
+        };
+        let name = area(text_x, place.y - 34.0, CONTROL_X - 24.0, place.y - 2.0);
         fitted(
             canvas,
             fonts,
@@ -748,7 +756,7 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
             Align::Start,
             &view.name,
         );
-        let sub = area(TEXT_X, place.y + 4.0, CONTROL_X - 24.0, place.y + 32.0);
+        let sub = area(text_x, place.y + 4.0, CONTROL_X - 24.0, place.y + 32.0);
         fitted(
             canvas,
             fonts,

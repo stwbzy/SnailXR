@@ -75,6 +75,7 @@ impl Tab {
     }
 }
 
+/// Those of the previous menu, whose selector only has room for two.
 pub(crate) const LANGUAGES: [Language; 2] = [Language::English, Language::Spanish];
 
 /// One stream-quality preset.
@@ -507,8 +508,12 @@ pub(crate) fn rates(previous: StatsSample, now: StatsSample) -> (Option<f32>, u6
 pub(crate) struct MenuModel {
     pub tab: usize,
     pub status: MenuStatus,
-    /// Index into [`LANGUAGES`].
-    pub language: usize,
+    /// The language shown.
+    pub language: Language,
+    /// It follows the headset instead of being chosen.
+    pub language_auto: bool,
+    /// The language of the headset, if the menu speaks it.
+    pub system_language: Option<Language>,
     pub hold_seconds: f32,
     pub connect: ConnectModel,
     pub remote: RemoteControls,
@@ -682,7 +687,9 @@ impl Default for MenuModel {
         Self {
             tab: 0,
             status: MenuStatus::NotConfigured,
-            language: 0,
+            language: Language::English,
+            language_auto: true,
+            system_language: None,
             hold_seconds: MenuHold::default().seconds(),
             connect: ConnectModel {
                 autoconnect: true,
@@ -736,7 +743,13 @@ impl Default for MenuModel {
 
 impl MenuModel {
     pub(crate) fn ui_language(&self) -> Language {
-        LANGUAGES.get(self.language).copied().unwrap_or_default()
+        self.language
+    }
+
+    /// Shows the menu in `chosen`, or in the language of the headset.
+    pub(crate) fn choose_language(&mut self, chosen: Option<Language>) {
+        self.language_auto = chosen.is_none();
+        self.language = chosen.or(self.system_language).unwrap_or_default();
     }
 
     pub(crate) fn menu_hold(&self) -> MenuHold {

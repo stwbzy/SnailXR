@@ -19,7 +19,7 @@ use super::keyboard::{
     KEY_LEFTMETA, KEY_RIGHT, KEY_RIGHTALT, KEY_SPACE, KEY_UP, MOD_ALT, MOD_ALTGR, MOD_CTRL,
     MOD_META, MOD_SHIFT, TOP_BAR_HEIGHT, WINDOW_RECT,
 };
-use super::toast::sanitize_latin1;
+use super::toast::drawable_text;
 use crate::settings::KeyboardLayout;
 
 /// Master switch for the visionOS dark-mode keyboard aesthetic.
@@ -146,7 +146,7 @@ fn paint_top_button_face(
         }
     };
     let style = TextStyle::new(16.5, Weight::Bold, fg);
-    let fit = fonts.ellipsize(style, text, rect.w - 16.0);
+    let (style, fit) = fonts.shrink_to_fit(style, text, rect.w - 16.0);
     fonts.draw_in(canvas, style, rect, Align::Center, &fit);
 }
 
@@ -447,7 +447,7 @@ pub(crate) fn paint_keyboard(
         } else if state.password_masked {
             ("*".repeat(char_count), vision::INK_1)
         } else {
-            (sanitize_latin1(&state.chat_buffer), vision::INK_1)
+            (drawable_text(&state.chat_buffer), vision::INK_1)
         };
         let style = TextStyle::new(18.0, Weight::Medium, color);
         let text_w = box_rect.w - 110.0;

@@ -111,7 +111,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
 pub(super) fn session(source: u8) -> MenuModel {
     let mut model = MenuModel {
         arpa: Some(Box::default()),
-        language: 1,
+        language: Language::Spanish,
         status: MenuStatus::Connection(ConnectionStatus {
             phase: ConnectionPhase::Streaming,
             negotiated: Some(ProtocolVersion::new(0, 17)),
@@ -462,8 +462,18 @@ fn nothing_leaves_the_panel_and_targets_are_large() {
     assert!(FOOT.bottom() <= area(0.0, 388.0, 1.0, 400.0).y);
 }
 
+/// Stops the test at the first text that does not fit; with `SNAIL_LIST_TEXTS` set it only prints
+/// them, to see at once those of every language.
+fn fits_or_list(fits: bool, what: impl Fn() -> String) {
+    if !fits && std::env::var_os("SNAIL_LIST_TEXTS").is_some() {
+        println!("TEXT {}", what());
+    } else {
+        assert!(fits, "{}", what());
+    }
+}
+
 #[test]
-fn every_page_fits_its_five_rows_in_both_languages() {
+fn every_page_fits_its_five_rows_in_every_language() {
     every_page(|menu, section, page| {
         let name = format!("{section:?} {page}");
         let pages = rows::pages(&menu.model, menu.state(), section);
@@ -475,10 +485,9 @@ fn every_page_fits_its_five_rows_in_both_languages() {
             let style = TextStyle::new(size, weight, Color::WHITE);
             let width = fonts.measure(style, text);
             let at_least = if size > 24.0 { 0.80 } else { 0.86 };
-            assert!(
-                width * at_least <= room,
-                "{name} {what} «{text}»: {width:.0} in {room:.0}"
-            );
+            fits_or_list(width * at_least <= room, || {
+                format!("{name} {what} «{text}»: {width:.0} in {room:.0}")
+            });
         };
         let text_room = CONTROL_X - 28.0 - TEXT_X;
         let title_room = if super::vision_draw::ENABLED {
@@ -1412,14 +1421,16 @@ fn the_parts_of_the_card_are_large_and_do_not_overlap() {
 }
 
 #[test]
-fn the_texts_of_the_card_fit_in_both_languages() {
+fn the_texts_of_the_card_fit_in_every_language() {
     let mut fonts = Fonts::with_set(FontCategory::Console.set()).unwrap();
     let mut menu = Menu::new(session(1));
     alarms(&mut menu);
     let open = card(&menu);
     let mut fits = |style: TextStyle, text: &str, room: f32| {
         let width = fonts.measure(style, text);
-        assert!(width * 0.86 <= room, "«{text}»: {width:.0} in {room:.0}");
+        fits_or_list(width * 0.86 <= room, || {
+            format!("card of the clock «{text}»: {width:.0} in {room:.0}")
+        });
     };
     use TextId as T;
     for language in Language::ALL {
@@ -1737,6 +1748,119 @@ fn composed(menu: &Menu, pigments: &[Pigment; 3], world: [f32; 3]) -> Canvas {
         .collect();
     canvas.write_region(Rect::new(0.0, 0.0, W as f32, H as f32), &pixels);
     canvas
+}
+
+// ---------------------------------------------------------------- Languages
+
+/// Opens the card of the languages from its row.
+fn languages(menu: &mut Menu) {
+    menu.open(Section::Settings, 0);
+    menu.click(menu.action(RowId::Language));
+    menu.rest();
+}
+
+fn place_of(language: Language) -> Part {
+    Part::Language(Language::ALL.iter().position(|l| *l == language).unwrap())
+}
+
+#[test]
+fn the_languages_are_large_apart_and_all_there() {
+    let mut menu = Menu::new(session(1));
+    languages(&mut menu);
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        let card = card(&menu);
+        let parts: Vec<Part> = card
+            .parts()
+            .into_iter()
+            .filter(|part| !matches!(part, Part::Sheet | Part::Outside))
+            .collect();
+        for (index, part) in parts.iter().enumerate() {
+            let target = card.target(*part);
+            assert!(target.w >= 56.0 && target.h >= 56.0, "{part:?} {target:?}");
+            assert!(
+                card.sheet().inset(-0.5).union(target) == card.sheet().inset(-0.5),
+                "{part:?} inside the card"
+            );
+            for other in &parts[index + 1..] {
+                let both = target.intersect(card.target(*other));
+                assert!(both.is_empty(), "{part:?} {other:?}");
+            }
+            if let Part::Language(index) = part {
+                shown.push(Language::ALL[*index]);
+            }
+        }
+        menu.click(part_center(&menu, Part::Page(true)));
+        menu.rest();
+    }
+    assert!(shown.len() >= 30);
+    assert_eq!(shown, Language::ALL);
+}
+
+#[test]
+fn a_language_is_chosen_at_once_and_the_card_stays() {
+    let mut menu = Menu::new(session(1));
+    menu.model.system_language = Some(Language::French);
+    menu.model.choose_language(None);
+    menu.frame();
+    assert_eq!(menu.model.ui_language(), Language::French);
+    languages(&mut menu);
+    menu.click(part_center(&menu, Part::Page(true)));
+    menu.rest();
+    let actions = menu.click(part_center(&menu, place_of(Language::Japanese)));
+    assert!(actions.iter().any(|a| a.language_changed));
+    assert_eq!(menu.model.ui_language(), Language::Japanese);
+    assert!(!menu.model.language_auto);
+    let actions = menu.click(part_center(&menu, Part::System));
+    assert!(actions.iter().any(|a| a.language_changed) && menu.model.language_auto);
+    assert_eq!(menu.model.ui_language(), Language::French);
+    menu.click(part_center(&menu, Part::Done));
+    assert!(menu.state().painted.as_ref().unwrap().card.is_none());
+}
+
+#[test]
+fn the_card_opens_where_the_language_is() {
+    let mut menu = Menu::new(session(1));
+    menu.model.choose_language(Some(Language::Ukrainian));
+    menu.frame();
+    let row = RowId::Language.view(&menu.model, menu.state(), Language::Ukrainian);
+    assert_eq!(row.icon, Some(snail_ui::Icon::Globe));
+    assert!(
+        matches!(row.control, Control::Action { ref label, .. } if label.contains("Українська"))
+    );
+    languages(&mut menu);
+    assert!(card(&menu).parts().contains(&place_of(Language::Ukrainian)));
+}
+
+/// `SNAIL_LANGUAGES_PREVIEW=dir cargo test -p snail-quest --lib languages_preview`
+/// writes the card and the pages in every language, as PPM.
+#[test]
+fn languages_preview() {
+    let Some(dir) = std::env::var_os("SNAIL_LANGUAGES_PREVIEW") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pigments = Stroke::ALL.map(Pigment::new);
+    let write = |menu: &Menu, name: String| {
+        let canvas = composed(menu, &pigments, [0.10, 0.09, 0.16]);
+        let file = dir.join(format!("{name}.ppm"));
+        std::fs::write(file, encode_ppm(&canvas, Color::BLACK)).unwrap();
+    };
+    for language in Language::ALL {
+        let code = language.code();
+        let mut model = session(1);
+        model.system_language = Some(Language::Spanish);
+        model.choose_language(Some(language));
+        let mut menu = Menu::new(model);
+        menu.open(Section::Settings, 0);
+        write(&menu, format!("{code}_settings"));
+        languages(&mut menu);
+        write(&menu, format!("{code}_card"));
+        menu.click(part_center(&menu, Part::Done));
+        menu.open(Section::Image, 0);
+        write(&menu, format!("{code}_image"));
+    }
 }
 
 /// `SNAIL_ARPA_PREVIEW=dir cargo test -p snail-quest --lib arpa_preview`
@@ -2264,7 +2388,9 @@ fn games_repaint_all_that_changes_and_their_texts_fit() {
             TextId::GamesRetry,
         ] {
             let width = fonts.measure(medium(20.0, Color::WHITE), text.text(language));
-            assert!(width <= room, "{} {width}", text.text(language));
+            fits_or_list(width <= room, || {
+                format!("game «{}»: {width:.0} in {room:.0}", text.text(language))
+            });
         }
     }
 }
