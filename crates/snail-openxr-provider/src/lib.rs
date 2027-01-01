@@ -33,7 +33,8 @@ use std::ffi::{c_char, CStr};
 use std::mem::{size_of, transmute_copy};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use ash::{vk, vk::Handle as VkHandle};
 use openxr_sys::{self as xr, Handle};
@@ -320,10 +321,24 @@ impl State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 pub(crate) fn locked() -> Result<MutexGuard<'static, State>, xr::Result> {
-    STATE
-        .get_or_init(|| Mutex::new(State::default()))
-        .try_lock()
-        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
+    const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+
+    let mutex = STATE.get_or_init(|| Mutex::new(State::default()));
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+
+        if Instant::now() >= deadline {
+            return Err(xr::Result::ERROR_RUNTIME_FAILURE);
+        }
+
+        std::thread::yield_now();
+    }
 }
 
 /// Provider diagnostics; never a headset pose or frame channel.
@@ -918,7 +933,7 @@ unsafe extern "system" fn system_properties(
     }
     // SAFETY: caller supplies writable initialized system property storage.
     let output = unsafe { &mut *output };
-    if output.ty != xr::SystemProperties::TYPE || !output.next.is_null() {
+    if output.ty != xr::SystemProperties::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     output.system_id = id;
