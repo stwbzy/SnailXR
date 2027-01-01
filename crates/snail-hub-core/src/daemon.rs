@@ -1468,6 +1468,7 @@ mod tests {
             }),
             video: Some(VideoInfo {
                 codec: "hevc".into(),
+                color_bits: 10,
                 eye_width: 1600,
                 eye_height: 1792,
                 hz: 72,

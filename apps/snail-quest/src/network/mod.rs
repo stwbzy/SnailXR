@@ -669,7 +669,7 @@ impl VideoHandoff {
             .store(snail_protocol::ColorDepth::Bit8.bits(), Ordering::Release);
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     pub(crate) fn negotiated_color_depth(&self) -> snail_protocol::ColorDepth {
         snail_protocol::ColorDepth::from_wire(
             self.shared.negotiated_color_depth.load(Ordering::Acquire),

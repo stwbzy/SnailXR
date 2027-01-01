@@ -310,6 +310,13 @@ fn every_option_asks_the_server_for_its_value() {
     assert_eq!(desk.click_at("codec", 0.375), set("codec", "hevc"));
     assert_eq!(desk.click_at("codec", 0.625), set("codec", "avc"));
     assert_eq!(desk.click_at("codec", 0.875), set("codec", "av1"));
+    assert_eq!(desk.click("ten_bit_color"), set("ten_bit_color", "on"));
+    let words = desk.look().words().join(" ");
+    assert!(
+        words.contains("Sin efecto") || words.contains("No effect"),
+        "{words}"
+    );
+    assert_eq!(desk.click("ten_bit_color"), set("ten_bit_color", "off"));
     assert_eq!(
         desk.click_at("foveated_encoding", 0.5),
         set("foveated_encoding", "40")

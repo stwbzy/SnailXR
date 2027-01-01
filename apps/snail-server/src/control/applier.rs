@@ -127,6 +127,11 @@ pub trait StreamControl {
         let _ = percent;
         Ok(())
     }
+    /// 10-bit video (setting 55). Only stores the wish, like
+    /// [`Self::set_foveation`].
+    fn set_ten_bit_color(&mut self, on: bool) {
+        let _ = on;
+    }
 }
 
 /// What happened to one requested change.
@@ -367,6 +372,7 @@ impl ControlApplier {
             SettingKey::RefreshHz,
             SettingKey::Codec,
             SettingKey::FoveationPercent,
+            SettingKey::TenBitColor,
             SettingKey::DrsMinPercent,
             SettingKey::DrsMaxPercent,
             SettingKey::RenderScalePercent,
@@ -388,12 +394,17 @@ impl ControlApplier {
                 );
             }
         }
+        let ten_bit = accepted(SettingKey::TenBitColor, &outcomes).is_some();
+        if ten_bit {
+            stream.set_ten_bit_color(proposed.ten_bit_color);
+        }
         let restart_keys = [
             SettingKey::EyeWidth,
             SettingKey::EyeHeight,
             SettingKey::RefreshHz,
             SettingKey::Codec,
             SettingKey::FoveationPercent,
+            SettingKey::TenBitColor,
         ];
         if restart_keys
             .iter()
@@ -411,6 +422,9 @@ impl ControlApplier {
                         SettingOutcome::Applied
                     }
                 });
+            if ten_bit && result.is_err() {
+                stream.set_ten_bit_color(self.settings.ten_bit_color);
+            }
             if restarted {
                 let keys = [
                     SettingKey::EyeWidth,
@@ -419,11 +433,19 @@ impl ControlApplier {
                     SettingKey::Codec,
                     SettingKey::BitrateKbps,
                     SettingKey::FoveationPercent,
+                    SettingKey::TenBitColor,
                 ];
                 finish(&keys, result, &mut outcomes, &mut current);
-                // A new stream starts Auto-DRS over at 100 % (clamped).
-                current.render_scale_percent =
-                    100.clamp(current.drs_min_percent, current.drs_max_percent);
+                // A new stream starts Auto-DRS over at 100 % (clamped). With
+                // only another codec, warp or depth the game goes on at its
+                // manual scale.
+                let same_picture = proposed.eye() == self.settings.eye()
+                    && proposed.refresh_hz == self.settings.refresh_hz
+                    && proposed.bitrate_kbps == self.settings.bitrate_kbps;
+                if current.auto_drs || !same_picture {
+                    current.render_scale_percent =
+                        100.clamp(current.drs_min_percent, current.drs_max_percent);
+                }
             } else {
                 finish(&restart_keys, result, &mut outcomes, &mut current);
             }
@@ -877,6 +899,9 @@ mod tests {
         fn set_foveation(&mut self, percent: u8) -> Result<(), String> {
             self.call("foveation", percent.to_string())
         }
+        fn set_ten_bit_color(&mut self, on: bool) {
+            self.calls.push(format!("ten_bit {on}"));
+        }
         fn set_body_source(
             &mut self,
             source: crate::body_source::BodySource,
@@ -1163,6 +1188,44 @@ mod tests {
         assert_eq!(stream.calls[0], "foveation 80");
         assert!(stream.calls[1].starts_with("restart"));
         assert_eq!(applier.settings().foveation_percent, 80);
+    }
+
+    #[test]
+    fn ten_bit_color_restarts_the_stream_and_keeps_the_manual_scale() {
+        let mut applier = ControlApplier::new(ServerSettings {
+            auto_drs: false,
+            render_scale_percent: 60,
+            ..ServerSettings::default()
+        });
+        let mut stream = Recorder::default();
+        assert!(!applier.settings().ten_bit_color);
+        let on = [change(SettingKey::TenBitColor, SettingValue::Bool(true))];
+
+        let report = applier.apply(&on, &mut stream);
+
+        assert_eq!(
+            report.outcome(SettingKey::TenBitColor),
+            Some(SettingOutcome::RestartsStream)
+        );
+        assert_eq!(stream.calls[0], "ten_bit true");
+        assert!(stream.calls[1].starts_with("restart"));
+        assert!(applier.settings().ten_bit_color);
+        assert_eq!(applier.settings().render_scale_percent, 60);
+
+        // A refused restart leaves the wish as it was.
+        let mut failing = Recorder {
+            fail: vec!["restart"],
+            ..Recorder::default()
+        };
+        let off = [change(SettingKey::TenBitColor, SettingValue::Bool(false))];
+        let report = applier.apply(&off, &mut failing);
+        assert_eq!(
+            report.outcome(SettingKey::TenBitColor),
+            Some(SettingOutcome::Rejected(RejectReason::Failed))
+        );
+        assert_eq!(failing.calls.first().unwrap(), "ten_bit false");
+        assert_eq!(failing.calls.last().unwrap(), "ten_bit true");
+        assert!(applier.settings().ten_bit_color);
     }
 
     #[test]

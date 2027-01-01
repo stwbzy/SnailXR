@@ -75,6 +75,8 @@ impl CaptureMethod {
 pub struct VideoInfo {
     /// `hevc` or `avc`, as the server names it.
     pub codec: String,
+    /// Bits per color of the video (`0` on servers that do not say it).
+    pub color_bits: u32,
     /// Per-eye horizontal resolution in pixels (`0` when unknown).
     pub eye_width: u32,
     /// Per-eye vertical resolution in pixels (`0` when unknown).
@@ -165,6 +167,7 @@ impl VideoInfo {
             .and_then(CaptureMethod::from_wire);
         Some(Self {
             codec: stream.str_at("codec").unwrap_or_default().to_owned(),
+            color_bits: whole(number("color_bits")),
             eye_width,
             eye_height,
             hz: whole(number("fps")),
@@ -205,9 +208,10 @@ impl VideoInfo {
             .capture_method
             .map_or_else(|| "null".to_owned(), |m| quote(m.as_str()));
         format!(
-            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
+            "{{\"uptime_s\":{},\"stream\":{{\"codec\":{},\"color_bits\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
             self.uptime_s,
             quote(&self.codec),
+            self.color_bits,
             self.eye_width,
             self.eye_height,
             self.hz,

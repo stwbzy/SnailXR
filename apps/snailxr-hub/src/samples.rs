@@ -58,6 +58,7 @@ pub fn waiting() -> DaemonStatus {
 fn video(game: bool, game_fps: f64, ssw_fps: f64) -> VideoInfo {
     VideoInfo {
         codec: "hevc".into(),
+        color_bits: 8,
         eye_width: 1600,
         eye_height: 1792,
         hz: 72,
@@ -144,6 +145,7 @@ pub fn settings(ssw: &str) -> Settings {
             item("bitrate_mbps", "65", Apply::Live),
             item("refresh_hz", "72", Apply::Stream),
             item("codec", "auto", Apply::Stream),
+            item("ten_bit_color", "off", Apply::Stream),
             item("foveated_encoding", "0", Apply::Stream),
             item("abr", "on", Apply::Live),
             item("ssw_mode", ssw, Apply::Live),

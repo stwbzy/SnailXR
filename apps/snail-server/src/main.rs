@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use snail_core::{ReferenceSpaceGeneration, SessionId};
 use snail_local_ipc::default_capture_socket;
 use snail_pairing::{format_id, PairedHeadsets};
-use snail_protocol::{valid_server_name, CodecId, CodecSet, DISCOVERY_PORT, MAX_SERVER_NAME_BYTES};
+use snail_protocol::{
+    valid_server_name, CodecId, CodecSet, ColorDepth, DISCOVERY_PORT, MAX_SERVER_NAME_BYTES,
+};
 use snail_runtime::{CalibrationPolicy, MockRuntime};
 use snail_server::control::{
     default_server_conf_path, load_server_conf, parse_command, parse_resample, parse_value,
@@ -363,6 +365,13 @@ fn codec_label(codec: CodecId) -> &'static str {
     }
 }
 
+const fn color_bits(depth: ColorDepth) -> u8 {
+    match depth {
+        ColorDepth::Bit8 => 8,
+        ColorDepth::Bit10 => 10,
+    }
+}
+
 fn parse_resample_quality(arg: &str, executable: &str) -> Result<ResampleQuality, String> {
     parse_resample(arg).ok_or_else(|| usage(executable))
 }
@@ -467,6 +476,10 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_ten_bit_color(&mut self, on: bool) {
+        self.frame_host.set_ten_bit_color(on);
+    }
+
     fn set_phase_sync(&mut self, on: bool) {
         self.mailbox.set_phase_sync(on);
     }
@@ -534,10 +547,11 @@ impl StreamControl for ZeroCopyStream<'_> {
         };
         self.abr.rebase(bitrate_bps);
         println!(
-            "RECONFIGURED stream={} rev={} codec={} eye={}x{}@{}mHz bitrate={}Mbps",
+            "RECONFIGURED stream={} rev={} codec={} color={}bit eye={}x{}@{}mHz bitrate={}Mbps",
             start.stream_id.get(),
             start.config_revision,
             codec_label(start.configuration.codec),
+            color_bits(start.color_depth),
             eye_width,
             eye_height,
             start.configuration.stream.refresh_rate_millihz(),
@@ -1355,6 +1369,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     for warning in warnings {
         eprintln!("warning: {warning}");
     }
+    // The variable is older than the setting and still turns it on.
+    if ten_bit_requested_from_env() {
+        settings.ten_bit_color = true;
+    }
     let eye_width = settings.eye_width;
     let eye_height = settings.eye_height;
     let refresh_hz = settings.refresh_hz;
@@ -1397,7 +1415,6 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     if av1_10bit_hw {
         hardware_10bit_codecs = hardware_10bit_codecs.with(CodecId::AV1);
     }
-    let ten_bit_requested = ten_bit_requested_from_env();
     let mut hardware_codecs = if hevc_hw {
         CodecSet::EMPTY.with(CodecId::HEVC).with(CodecId::AVC)
     } else {
@@ -1464,10 +1481,10 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         hardware_codecs,
     )?;
     controller.set_hardware_10bit_codecs(hardware_10bit_codecs);
-    controller.set_ten_bit_requested(ten_bit_requested);
-    if ten_bit_requested {
+    controller.set_ten_bit_requested(settings.ten_bit_color);
+    if settings.ten_bit_color {
         eprintln!(
-            "snail-server: 10-bit pipeline requested (SNAILXR_10BIT=1; hw_hevc_10bit={hevc_10bit_hw}, hw_av1_10bit={av1_10bit_hw})"
+            "snail-server: 10-bit color wanted (this GPU: hevc={hevc_10bit_hw}, av1={av1_10bit_hw})"
         );
     }
     controller.set_codec_preference(settings.codec);
@@ -2351,6 +2368,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                         .saturating_add(rep.e2e_latency.presentation_late_drops.unwrap_or(0));
                     Ok(events.status_line(&snail_server::StreamStatus {
                         codec: codec_label(active.codec).to_owned(),
+                        color_bits: color_bits(active.color_depth),
                         eye_width: active.eye_width,
                         eye_height: active.eye_height,
                         fps: active.fps_num(),

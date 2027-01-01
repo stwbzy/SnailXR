@@ -1679,7 +1679,7 @@ fn ten_bit_policy_gates_hevc_and_av1_never_avc_and_supports_fallback() {
         v25,
         CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1.union(CapabilityFlags::COLOR_DEPTH_10BIT_AV1_V1),
     );
-    // Default (SNAILXR_10BIT unset): stays 8-bit.
+    // Setting 55 is off by default: stays 8-bit.
     assert_eq!(ctrl.color_depth_for(CodecId::HEVC), ColorDepth::Bit8);
     assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit8);
     assert_eq!(ctrl.color_depth_for(CodecId::AVC), ColorDepth::Bit8);
@@ -1689,7 +1689,20 @@ fn ten_bit_policy_gates_hevc_and_av1_never_avc_and_supports_fallback() {
     assert_eq!(ctrl.color_depth_for(CodecId::HEVC), ColorDepth::Bit10);
     assert_eq!(ctrl.color_depth_for(CodecId::AV1), ColorDepth::Bit10);
     assert_eq!(ctrl.color_depth_for(CodecId::AVC), ColorDepth::Bit8);
+    // The active revision keeps the depth its headset was told until the next.
+    assert_eq!(ctrl.active_config().color_depth, ColorDepth::Bit8);
+    assert!(ctrl.color_depth_stale());
+    let (_, start, _) = ctrl
+        .request_reconfigure(1600, 1792, 90_000, 100_000_000, FrameId::new(1), true)
+        .unwrap();
+    assert_eq!(start.color_depth, ColorDepth::Bit10);
     assert_eq!(ctrl.active_config().color_depth, ColorDepth::Bit10);
+    assert!(!ctrl.color_depth_stale());
+    // Off again: 8 bits with the next one.
+    ctrl.set_ten_bit_requested(false);
+    assert!(ctrl.color_depth_stale());
+    ctrl.set_ten_bit_requested(true);
+    assert!(!ctrl.color_depth_stale());
 
     // Runtime fallback disables only the failing codec.
     ctrl.force_eight_bit_fallback(CodecId::HEVC);
@@ -1855,6 +1868,49 @@ fn a_slow_game_fills_its_bitrate_through_the_whole_host() {
         let report = play(8);
         assert_eq!(report.encode_errors, 0);
         assert!(report.encoded_frames > before, "foveation {percent} %");
+    }
+
+    // And 10-bit color: on with a new stream, nothing when it is already so.
+    if crate::supports_zero_copy_codec_with_format(
+        "/dev/dri/renderD128",
+        crate::VaapiCodec::Hevc,
+        PixelFormat::P010,
+    ) {
+        // The fixture starts with H.264 alone.
+        ctrl.inner.lock().unwrap().supported_codecs =
+            CodecSet::EMPTY.with(CodecId::AVC).with(CodecId::HEVC);
+        ctrl.set_hardware_10bit_codecs(CodecSet::EMPTY.with(CodecId::HEVC));
+        ctrl.set_session_ten_bit_caps(
+            ProtocolVersion::new(
+                snail_protocol::PROTOCOL_MAJOR,
+                snail_protocol::TEN_BIT_MINOR,
+            ),
+            CapabilityFlags::COLOR_DEPTH_10BIT_HEVC_V1,
+        );
+        let reconfigure = || {
+            host.reconfigure_with_codec(
+                full.eye_width,
+                full.eye_height,
+                full.refresh_millihz,
+                full.bitrate_bps,
+                CodecPreference::Hevc,
+            )
+            .unwrap()
+        };
+        reconfigure();
+        for (on, depth) in [(true, ColorDepth::Bit10), (false, ColorDepth::Bit8)] {
+            let before = host.report().encoded_frames;
+            host.set_ten_bit_color(on);
+            let start = reconfigure().expect("a new stream");
+            assert_eq!(start.color_depth, depth);
+            assert!(reconfigure().is_none(), "already {depth:?}");
+            assert_eq!(ctrl.current_feedback(0, 0).recommended_eye_width, game);
+            let report = play(8);
+            assert_eq!(report.encode_errors, 0);
+            assert!(report.encoded_frames > before, "{depth:?}");
+            // No fallback on the way.
+            assert_eq!(ctrl.active_config().color_depth, depth);
+        }
     }
     drop(client);
     host.shutdown().unwrap();

@@ -634,6 +634,11 @@ texts! {
     ArpaResampleSub => "HSAA smooths the edges", "HSAA alisa los bordes";
     ArpaResampleHelp => "HSAA rebuilds each picture from several frames. The PC works more. Needs a render scale of 100 % or less.", "HSAA reconstruye cada imagen con varios fotogramas. El PC trabaja más. Necesita una escala de render de 100 % o menos.";
     ArpaCodecHelp => "«Auto» picks the best codec supported by your GPU and headset.", "«Auto» elige el mejor códec compatible con tu gráfica y el visor.";
+    TenBitColor => "10-bit color", "Color de 10 bits";
+    TenBitOffSub => "Smoother gradients", "Degradados más suaves";
+    TenBitActive => "Active: 10-bit video", "Activo: vídeo de 10 bits";
+    TenBitInactive => "No effect: still 8 bits", "Sin efecto: sigue en 8 bits";
+    ArpaTenBitHelp => "Fewer bands in skies, fog and dark areas. Needs HEVC or AV1.", "Menos bandas en cielos, niebla y zonas oscuras. Necesita HEVC o AV1.";
     ArpaDrsSub => "Adjusts resolution automatically", "Ajusta resolución automáticamente";
     ArpaDrsHelp => "Lowers resolution when the GPU saturates to keep motion smooth.", "Reduce la resolución si la GPU se satura para mantener fluidez.";
     ArpaInVr => "Screen in VR", "Pantalla en VR";

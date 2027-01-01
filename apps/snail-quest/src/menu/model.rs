@@ -419,6 +419,8 @@ pub(crate) struct ConnectRequest {
 pub(crate) struct StatsView {
     pub resolution: Option<(u32, u32)>,
     pub codec: Option<&'static str>,
+    /// The stream carries 10 bits per color.
+    pub ten_bit: bool,
     pub frames_per_second: Option<f32>,
     /// Head pose age when the frame is shown (render + network + decode).
     pub latency_ms: Option<(f32, f32)>,

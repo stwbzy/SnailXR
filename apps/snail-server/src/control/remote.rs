@@ -431,6 +431,12 @@ pub fn is_foveation_setting(id: wire::SettingId) -> bool {
     id == wire::SettingId::FOVEATION_PERCENT
 }
 
+/// Setting 55 (10-bit color): listed only to sessions that negotiated 10 bits
+/// with HEVC or AV1.
+pub fn is_ten_bit_setting(id: wire::SettingId) -> bool {
+    id == wire::SettingId::TEN_BIT_COLOR
+}
+
 /// Every snapshot entry as a wire descriptor.
 pub fn snapshot_to_wire(snapshot: &SettingsSnapshot) -> Vec<wire::SettingDescriptor> {
     snapshot
@@ -694,6 +700,7 @@ mod tests {
                 SettingKey::BodyFloorSeated,
                 wire::SettingId::BODY_FLOOR_SEATED,
             ),
+            (SettingKey::TenBitColor, wire::SettingId::TEN_BIT_COLOR),
         ];
         assert_eq!(registry.len(), SettingKey::ALL.len());
         for (key, wire_id) in registry {

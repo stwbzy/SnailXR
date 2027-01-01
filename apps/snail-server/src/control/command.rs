@@ -369,6 +369,7 @@ fn invalid(key: SettingKey, text: &str) -> String {
         | SettingKey::HandTracking
         | SettingKey::BodyMetaFidelity
         | SettingKey::SswReflex2
+        | SettingKey::TenBitColor
         | SettingKey::PhaseSync => "on or off".to_owned(),
         SettingKey::BodyMetaSupervisor => super::settings::BODY_META_SUPERVISOR_OPTIONS.join(", "),
         SettingKey::BodyMetaLegLock => super::settings::BODY_META_LEG_LOCK_OPTIONS.join(", "),
@@ -484,6 +485,7 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
         | SettingKey::HandTracking
         | SettingKey::BodyMetaFidelity
         | SettingKey::SswReflex2
+        | SettingKey::TenBitColor
         | SettingKey::PhaseSync => match text {
             "on" | "true" | "yes" | "1" => Some(SettingValue::Bool(true)),
             "off" | "false" | "no" | "0" => Some(SettingValue::Bool(false)),
@@ -579,6 +581,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::SswReflex2 => super::settings::on_off(settings.ssw_reflex2).to_owned(),
         SettingKey::PhaseSync => super::settings::on_off(settings.phase_sync).to_owned(),
         SettingKey::SswReflex2Hands => settings.ssw_reflex2_hands.to_string(),
+        SettingKey::TenBitColor => super::settings::on_off(settings.ten_bit_color).to_owned(),
         SettingKey::AudioEnabled => super::settings::on_off(settings.audio_enabled).to_owned(),
         SettingKey::AudioVolumePercent => settings.audio_volume_percent.to_string(),
         SettingKey::MicEnabled => super::settings::on_off(settings.mic_enabled).to_owned(),

@@ -178,6 +178,11 @@ impl SettingId {
     /// How much the hands follow their controllers with [`Self::SSW_REFLEX2`]:
     /// `U32` per cent, 0..=100; `Live`. 53 is used by the PC alone.
     pub const SSW_REFLEX2_HANDS: Self = Self(54);
+    /// 10-bit video with HEVC and AV1 (`Bool`, default off; `RestartsStream`).
+    /// Only listed after negotiating `COLOR_DEPTH_10BIT_HEVC_V1` or
+    /// `COLOR_DEPTH_10BIT_AV1_V1` (`v0.25`). [`crate::StreamStart`] says the
+    /// depth in use: with H.264 it stays at 8 bits.
+    pub const TEN_BIT_COLOR: Self = Self(55);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {

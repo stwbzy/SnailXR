@@ -211,6 +211,8 @@ fn json_opt(text: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamStatus {
     pub codec: String,
+    /// Bits per color of the video: 8 or 10.
+    pub color_bits: u8,
     pub eye_width: u32,
     pub eye_height: u32,
     pub fps: u32,
@@ -427,12 +429,13 @@ impl Events {
             stream.capture_method
         };
         format!(
-            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
+            "{{\"event\":\"status\",\"protocol\":{EVENTS_PROTOCOL},\"pid\":{},\"uptime_s\":{},\"ready\":{},\"headset\":{headset},\"desktop\":{},\"stream\":{{\"codec\":{},\"color_bits\":{},\"eye_width\":{},\"eye_height\":{},\"fps\":{},\"bitrate_mbps\":{:.1},\"effective_bitrate_mbps\":{:.1},\"abr\":{},\"settings_revision\":{},\"game\":{},\"game_fps\":{:.1},\"ssw_fps\":{:.1},\"ssw_mode\":{},\"ssw_active\":{},\"render_ms\":{},\"encode_ms\":{},\"network_rtt_ms\":{},\"decode_ms\":{},\"total_ms\":{},\"dropped_frames\":{},\"battery_pct\":{},\"battery_charging\":{},\"capture_method\":{}}}}}",
             std::process::id(),
             self.inner.started.elapsed().as_secs(),
             object(&state.sticky.ready),
             object(&state.sticky.desktop),
             json_str(&stream.codec),
+            stream.color_bits,
             stream.eye_width,
             stream.eye_height,
             stream.fps,
@@ -847,6 +850,7 @@ mod tests {
         let events = Events::new();
         let stream = StreamStatus {
             codec: "hevc".into(),
+            color_bits: 10,
             eye_width: 1600,
             eye_height: 1792,
             fps: 90,
@@ -890,7 +894,7 @@ mod tests {
             "{line}"
         );
         assert!(line.contains(r#""headset":{"name":"Quest"}"#), "{line}");
-        assert!(line.contains(r#""stream":{"codec":"hevc","eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":64.2,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":2,"battery_pct":84,"battery_charging":true,"capture_method":"portal_pipewire"}"#), "{line}");
+        assert!(line.contains(r#""stream":{"codec":"hevc","color_bits":10,"eye_width":1600,"eye_height":1792,"fps":90,"bitrate_mbps":70.0,"effective_bitrate_mbps":64.2,"abr":false,"settings_revision":3,"game":true,"game_fps":70.0,"ssw_fps":0.0,"ssw_mode":"auto","ssw_active":true,"render_ms":4.2,"encode_ms":2.6,"network_rtt_ms":3.1,"decode_ms":3.8,"total_ms":13.7,"dropped_frames":2,"battery_pct":84,"battery_charging":true,"capture_method":"portal_pipewire"}"#), "{line}");
         assert!(!line.contains("9876") && !line.contains('\n'), "{line}");
         // Default StreamStatus serializes capture_method as "none".
         let default_line = events.status_line(&StreamStatus::default());

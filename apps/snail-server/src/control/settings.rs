@@ -131,11 +131,14 @@ pub enum SettingKey {
     PhaseSync = 53,
     /// How much the hands follow their controllers with Reflex-2, per cent.
     SswReflex2Hands = 54,
+    /// 10-bit video when the codec, the GPU and the headset allow it. Listed
+    /// only to sessions that negotiated a 10-bit codec.
+    TenBitColor = 55,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -186,6 +189,7 @@ impl SettingKey {
         Self::SswReflex2,
         Self::PhaseSync,
         Self::SswReflex2Hands,
+        Self::TenBitColor,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -258,6 +262,7 @@ impl SettingKey {
             Self::SswReflex2 => "ssw_reflex2",
             Self::PhaseSync => "phase_sync",
             Self::SswReflex2Hands => "ssw_reflex2_hands",
+            Self::TenBitColor => "ten_bit_color",
         }
     }
 
@@ -318,7 +323,8 @@ impl SettingKey {
             | Self::EyeHeight
             | Self::RefreshHz
             | Self::Codec
-            | Self::FoveationPercent => ApplyClass::RestartsStream,
+            | Self::FoveationPercent
+            | Self::TenBitColor => ApplyClass::RestartsStream,
         }
     }
 }
@@ -757,6 +763,8 @@ pub struct ServerSettings {
     pub hand_tracking: bool,
     /// Foveated encoding in percent; 0 is off.
     pub foveation_percent: u8,
+    /// 10-bit video where the codec, the GPU and the headset allow it.
+    pub ten_bit_color: bool,
 }
 
 impl Default for ServerSettings {
@@ -807,6 +815,7 @@ impl Default for ServerSettings {
             sleep_fps_cap: 0,
             hand_tracking: false,
             foveation_percent: FOVEATION_PERCENT_DEFAULT,
+            ten_bit_color: false,
         }
     }
 }
@@ -996,6 +1005,7 @@ impl ServerSettings {
             SettingKey::SleepFpsCap => SettingValue::U32(u32::from(self.sleep_fps_cap)),
             SettingKey::HandTracking => SettingValue::Bool(self.hand_tracking),
             SettingKey::FoveationPercent => SettingValue::U32(u32::from(self.foveation_percent)),
+            SettingKey::TenBitColor => SettingValue::Bool(self.ten_bit_color),
             SettingKey::BodyMetaFidelity => SettingValue::Bool(self.body_meta_fidelity),
             SettingKey::BodyMetaSupervisor => SettingValue::Choice(self.body_meta_supervisor),
             SettingKey::BodyMetaLegLock => SettingValue::Choice(self.body_meta_leg_lock),
@@ -1041,6 +1051,7 @@ impl ServerSettings {
             | SettingKey::HandTracking
             | SettingKey::BodyMetaFidelity
             | SettingKey::SswReflex2
+            | SettingKey::TenBitColor
             | SettingKey::PhaseSync => SettingRange::Bool,
             SettingKey::SswReflex2Hands => u32_range(0, 100, 5),
             SettingKey::BodyMetaSupervisor => SettingRange::Choice {
@@ -1329,6 +1340,9 @@ impl ServerSettings {
             (SettingKey::FoveationPercent, SettingValue::U32(value)) => {
                 self.foveation_percent = u8::try_from(value).unwrap_or(FOVEATION_PERCENT_MAX);
             }
+            (SettingKey::TenBitColor, SettingValue::Bool(value)) => {
+                self.ten_bit_color = value;
+            }
             _ => {}
         }
     }
@@ -1429,6 +1443,7 @@ impl ServerSettings {
                 fps => format!("{fps} fps"),
             },
             SettingKey::HandTracking => on_off(self.hand_tracking).to_owned(),
+            SettingKey::TenBitColor => on_off(self.ten_bit_color).to_owned(),
             SettingKey::FoveationPercent => match self.foveation_percent {
                 0 => "off".to_owned(),
                 percent => format!("{percent} %"),
@@ -1526,7 +1541,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=54).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=55).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1558,7 +1573,8 @@ mod tests {
         assert_eq!(SettingKey::from_id(52), Some(SettingKey::SswReflex2));
         assert_eq!(SettingKey::from_id(53), Some(SettingKey::PhaseSync));
         assert_eq!(SettingKey::from_id(54), Some(SettingKey::SswReflex2Hands));
-        assert_eq!(SettingKey::from_id(55), None);
+        assert_eq!(SettingKey::from_id(55), Some(SettingKey::TenBitColor));
+        assert_eq!(SettingKey::from_id(56), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));

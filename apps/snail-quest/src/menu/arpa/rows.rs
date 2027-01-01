@@ -99,6 +99,7 @@ pub(crate) enum RowId {
     Bitrate,
     AdaptiveBitrate,
     Codec,
+    TenBit,
     RenderScale,
     AutoDrs,
     Resample,
@@ -429,7 +430,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                 ),
                 page(
                     TextId::ArpaPageAdvanced,
-                    &[R::ColorSpace, R::CompositorFilter, R::SinglePass],
+                    &[R::TenBit, R::ColorSpace, R::CompositorFilter, R::SinglePass],
                 ),
             ];
             if model.passthrough.mode == RoomMode::Window {
@@ -784,6 +785,7 @@ fn flag_of(row: RowId) -> Option<SettingId> {
     Some(match row {
         RowId::AdaptiveBitrate => SettingId::ABR,
         RowId::AutoDrs => SettingId::AUTO_DRS,
+        RowId::TenBit => SettingId::TEN_BIT_COLOR,
         RowId::Audio => SettingId::AUDIO_ENABLED,
         RowId::Microphone => SettingId::MIC_ENABLED,
         RowId::AutoReal => SettingId::BODY_AUTO_REAL,
@@ -1317,6 +1319,19 @@ impl RowId {
             Self::Resample => name(T::Resampling, T::ArpaResampleSub, T::ArpaResampleHelp),
             Self::Foveation => name(T::Foveation, T::ArpaFoveationSub, T::ArpaFoveationHelp),
             Self::Codec => name(T::Codec, T::OnServerRestart, T::ArpaCodecHelp),
+            Self::TenBit => {
+                // What the stream carries, not only what was asked for: with
+                // H.264 it stays at 8 bits.
+                let on = remote.bool(SettingId::TEN_BIT_COLOR) == Some(true);
+                let streaming = model.stats.codec.is_some();
+                view.sub_warn = on && streaming && !model.stats.ten_bit;
+                let sub = match (on && streaming, model.stats.ten_bit) {
+                    (true, true) => T::TenBitActive,
+                    (true, false) => T::TenBitInactive,
+                    _ => T::TenBitOffSub,
+                };
+                name(T::TenBitColor, sub, T::ArpaTenBitHelp)
+            }
             Self::AutoDrs => name(T::AutoDrs, T::ArpaDrsSub, T::ArpaDrsHelp),
             Self::InVr => {
                 let desktop = &model.desktop.view;
@@ -2523,6 +2538,9 @@ fn pulse_row(view: &mut RowView, model: &MenuModel, state: &ArpaState, language:
             if streaming {
                 if let Some(codec) = stats.codec {
                     parts.push(codec.to_owned());
+                    if stats.ten_bit {
+                        parts.push("10 bits".to_owned());
+                    }
                 }
                 if let Some(mbps) = stats.effective_bitrate_mbps.filter(|&v| v > 0.05) {
                     parts.push(format!("{mbps:.1} Mbps"));

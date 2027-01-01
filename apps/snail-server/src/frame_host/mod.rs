@@ -224,7 +224,7 @@ pub struct DynamicStreamConfig {
     /// Foveated encoding of this revision (`v0.20`, setting 44); `None` is a
     /// linear image and the only value for desktop content.
     pub foveation: Option<FoveationParams>,
-    /// Coded color bit depth of this revision (`v0.25`, opt-in via `SNAILXR_10BIT=1`).
+    /// Coded color bit depth of this revision (`v0.25`, setting 55).
     /// Never `Bit10` for AVC/H.264.
     pub color_depth: ColorDepth,
 }
@@ -318,7 +318,7 @@ struct ControllerState {
     supported_codecs: CodecSet,
     /// Hardware codecs that support 10-bit P010 zero-copy encoding on this GPU.
     hardware_10bit_codecs: CodecSet,
-    /// Opt-in 10-bit request (`SNAILXR_10BIT=1`).
+    /// Setting 55: 10-bit video is wanted.
     ten_bit_requested: bool,
     /// Codecs for which the active session negotiated 10-bit decode (`v0.25`).
     session_ten_bit_codecs: CodecSet,
@@ -361,7 +361,7 @@ impl ControllerState {
     }
 
     /// Resolves the coded color depth for `codec`: 10-bit only when explicitly
-    /// requested (`SNAILXR_10BIT=1`), allowed by `codec` (HEVC/AV1, never AVC),
+    /// requested (setting 55), allowed by `codec` (HEVC/AV1, never AVC),
     /// supported by the PC GPU encoder, and negotiated with the connected headset.
     fn color_depth_for(&self, codec: CodecId) -> ColorDepth {
         if self.ten_bit_requested
@@ -791,11 +791,28 @@ impl DynamicStreamController {
         guard.active.color_depth = guard.color_depth_for(guard.active.codec);
     }
 
-    /// Enables or disables the opt-in 10-bit pipeline (`SNAILXR_10BIT=1`).
+    /// Stores setting 55. The next revision carries it: the active one keeps
+    /// the depth its headset was told.
     pub fn set_ten_bit_requested(&self, requested: bool) {
-        let mut guard = self.inner.lock().expect("controller lock");
-        guard.ten_bit_requested = requested;
-        guard.active.color_depth = guard.color_depth_for(guard.active.codec);
+        self.inner
+            .lock()
+            .expect("controller lock")
+            .ten_bit_requested = requested;
+    }
+
+    /// Setting 55, as last stored.
+    pub fn ten_bit_requested(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("controller lock")
+            .ten_bit_requested
+    }
+
+    /// Whether the active revision no longer has the depth that setting 55
+    /// gives its codec, and has to be replaced.
+    pub fn color_depth_stale(&self) -> bool {
+        let guard = self.inner.lock().expect("controller lock");
+        guard.active.color_depth != guard.color_depth_for(guard.active.codec)
     }
 
     /// Capability bits to advertise in `ServerHello` for 10-bit hardware codecs.
@@ -1476,6 +1493,12 @@ impl FrameIpcHostService {
     /// stream if the warp changed.
     pub fn set_foveation(&self, percent: u8) {
         self.controller.set_foveation_percent(percent);
+    }
+
+    /// Setting 55. The next [`Self::reconfigure_with_codec`] replaces the
+    /// stream if its color depth changes.
+    pub fn set_ten_bit_color(&self, on: bool) {
+        self.controller.set_ten_bit_requested(on);
     }
 
     /// Updates VA-API encoder target bitrate dynamically without tearing down the stream or VA surfaces.
@@ -2686,8 +2709,10 @@ fn run_frame_host_worker(
                     // A new foveation preset changes the revision with the
                     // same eye size, rate and bitrate.
                     let same_warp = !controller.foveation_stale();
+                    let same_depth = !controller.color_depth_stale();
                     if same_immersive
                         && same_warp
+                        && same_depth
                         && target_codec == controller.active_config().codec
                         && session.codec() == target_vaapi
                     {
@@ -2715,7 +2740,7 @@ fn run_frame_host_worker(
                         let desktop_refresh_changed = refresh != current_desktop_refresh;
                         // Desktop frames are never warped, so a preset change
                         // waits for the next immersive revision.
-                        if !desktop_codec_changed && !desktop_refresh_changed {
+                        if !desktop_codec_changed && !desktop_refresh_changed && same_depth {
                             controller.set_codec_preference(codec);
                             immersive = ImmersiveTarget {
                                 eye_width,

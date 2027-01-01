@@ -596,6 +596,10 @@ fn perf_details(
         "av1" => "AV1",
         other => other,
     };
+    let codec = match video.color_bits {
+        10 if !codec.is_empty() => format!("{codec} 10 bits"),
+        _ => codec.to_owned(),
+    };
     let res_val = match (video.resolution(), video.hz > 0, !codec.is_empty()) {
         (Some((w, h)), true, true) => format!("{w} × {h} · {} Hz · {codec}", video.hz),
         (Some((w, h)), true, false) => format!("{w} × {h} · {} Hz", video.hz),
@@ -918,6 +922,34 @@ fn named(kit: &mut Kit<'_>, at: Rect, name: &str, note: &str) -> f32 {
     line.bottom() + 9.0
 }
 
+/// Bits per color of the video a headset is getting, if one is.
+fn sent_bits(model: &Model) -> Option<u32> {
+    let status = model.daemon()?;
+    status.headset.as_ref()?;
+    status.video.as_ref().map(|video| video.color_bits)
+}
+
+/// What 10-bit color is for, or whether the video being sent has it.
+fn ten_bit_note(l: Language, on: bool, sent: Option<u32>) -> &'static str {
+    match (on, sent) {
+        (true, Some(10)) => t(
+            l,
+            "Active: the video has 10 bits.",
+            "Activo: el vídeo va en 10 bits.",
+        ),
+        (true, Some(8)) => t(
+            l,
+            "No effect: the codec, the graphics card or the headset stays at 8 bits.",
+            "Sin efecto: el códec, la gráfica o el visor se quedan en 8 bits.",
+        ),
+        _ => t(
+            l,
+            "Fewer bands in skies, fog and dark areas. Needs HEVC or AV1. Restarts the video.",
+            "Menos bandas en cielos, niebla y zonas oscuras. Necesita HEVC o AV1. Reinicia el vídeo.",
+        ),
+    }
+}
+
 fn video(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
     let l = model.language;
     let Some(Ok(settings)) = model.settings.clone() else {
@@ -962,6 +994,18 @@ fn video(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Actio
             set(model, "codec", CODECS[i].0, actions);
         }
         let mut y = place.bottom() + 14.0;
+
+        if model.setting("ten_bit_color").is_some() {
+            kit.hair(inside.x, y, inside.w);
+            let on = is_on(model, "ten_bit_color");
+            let name = t(l, "10-bit color", "Color de 10 bits");
+            let why = ten_bit_note(l, on, sent_bits(model));
+            let (clicked, below) = flips(kit, "ten_bit_color", inside.from(y), name, why, on);
+            if clicked {
+                flip(model, "ten_bit_color", actions);
+            }
+            y = below;
+        }
 
         if let Some(percent) = model
             .setting("foveated_encoding")

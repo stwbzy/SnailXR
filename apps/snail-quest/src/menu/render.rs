@@ -880,6 +880,7 @@ impl Live {
                     snail_codec::VideoCodec::Hevc => "HEVC",
                     snail_codec::VideoCodec::Av1 => "AV1",
                 }),
+            ten_bit: video.negotiated_color_depth() == snail_protocol::ColorDepth::Bit10,
             frames_per_second: frames_per_second.filter(|_| resolution.is_some()),
             latency_ms: report
                 .e2e_latency
@@ -2070,7 +2071,11 @@ fn run(shared: &Shared, events: &Sender<MenuEvent>, setup: RendererSetup) {
                             && matches!(model.current_tab(), Tab::Connect | Tab::Connection)
                             && model.stats.round_trip_ms.map(|ms| format!("{ms:.1}"))
                                 != before.round_trip_ms.map(|ms| format!("{ms:.1}"));
-                        model_changed |= model.current_tab() == Tab::Stats || pc_rtt_changed;
+                        // The 10-bit row says what the stream carries.
+                        let depth_changed = (model.stats.ten_bit, model.stats.codec)
+                            != (before.ten_bit, before.codec);
+                        model_changed |=
+                            model.current_tab() == Tab::Stats || pc_rtt_changed || depth_changed;
                     }
                 }
             }

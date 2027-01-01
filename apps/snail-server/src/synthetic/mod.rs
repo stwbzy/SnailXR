@@ -1413,6 +1413,16 @@ impl M7SyntheticServer {
             ));
             ctrl.set_session_ten_bit_caps(version, session.receiver.negotiated_features());
             let active = ctrl.active_config();
+            if ctrl.ten_bit_requested() {
+                match active.color_depth {
+                    snail_protocol::ColorDepth::Bit10 => {
+                        eprintln!("snail-server: 10-bit color active")
+                    }
+                    snail_protocol::ColorDepth::Bit8 => eprintln!(
+                        "snail-server: 10-bit color not available with this codec, GPU or headset; sending 8 bits"
+                    ),
+                }
+            }
             let content = if desktop_session {
                 active.content
             } else {
@@ -3726,6 +3736,9 @@ impl M7SyntheticServer {
             features,
             CapabilityFlags::FOVEATED_ENCODING_V1,
         );
+        let ten_bit_ok = [snail_protocol::CodecId::HEVC, snail_protocol::CodecId::AV1]
+            .into_iter()
+            .any(|codec| snail_protocol::ten_bit_negotiated_for_codec(version, features, codec));
         let filtered;
         let reply = match reply {
             SettingsReply::Snapshot { revision, settings }
@@ -3738,6 +3751,7 @@ impl M7SyntheticServer {
                     || !meta_body_ok
                     || !hand_tracking_ok
                     || !foveation_ok
+                    || !ten_bit_ok
                     || !streamers_ok
                     || !av1_supported =>
             {
@@ -3764,6 +3778,7 @@ impl M7SyntheticServer {
                                 && (hand_tracking_ok
                                     || !crate::control::is_hand_tracking_setting(d.id))
                                 && (foveation_ok || !crate::control::is_foveation_setting(d.id))
+                                && (ten_bit_ok || !crate::control::is_ten_bit_setting(d.id))
                                 && (streamers_ok || !crate::control::is_streamers_setting(d.id))
                         })
                         .map(|d| {

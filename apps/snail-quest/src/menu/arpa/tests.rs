@@ -100,6 +100,10 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
         number(I::SLEEP_SCALE_PERCENT, 0, 0, 100, 1),
         number(I::SLEEP_FPS_CAP, 0, 0, 144, 1),
         number(I::FOVEATION_PERCENT, 0, 0, 80, 5),
+        SettingDescriptor {
+            apply: SettingApply::RestartsStream,
+            ..flag(I::TEN_BIT_COLOR, false)
+        },
     ]
 }
 
@@ -244,6 +248,7 @@ fn sample(model: &mut MenuModel, t: f32) {
     model.stats = StatsView {
         resolution: Some((3_200, 1_792)),
         codec: Some("HEVC"),
+        ten_bit: false,
         frames_per_second: Some(89.0 + wave - bump * 22.0),
         latency_ms: Some((38.0 + wave * 2.0 + bump * 30.0, 52.0)),
         late_frames: if bump > 0.0 { 2 } else { 0 },
@@ -883,6 +888,28 @@ fn an_older_pc_says_which_settings_it_does_not_have() {
     assert!(!sharpness.enabled && sharpness.sub_warn);
     assert_eq!(sharpness.sub, "Este PC no lo admite");
     assert!(menu.view(RowId::Bitrate).enabled);
+}
+
+#[test]
+fn ten_bit_color_says_whether_the_video_carries_it() {
+    let mut menu = Menu::new(session(1));
+    sample(&mut menu.model, 1.0);
+    let row = menu.view(RowId::TenBit);
+    assert!(row.enabled && !row.sub_warn, "off");
+    assert_eq!(row.sub, "Degradados más suaves");
+    assert!(row.help.ends_with("Reinicia el stream."), "{}", row.help);
+
+    menu.model
+        .remote
+        .edit(SettingId::TEN_BIT_COLOR, SettingValue::Bool(true));
+    let row = menu.view(RowId::TenBit);
+    assert!(row.sub_warn, "asked for, still 8 bits");
+    assert_eq!(row.sub, "Sin efecto: sigue en 8 bits");
+
+    menu.model.stats.ten_bit = true;
+    let row = menu.view(RowId::TenBit);
+    assert!(!row.sub_warn);
+    assert_eq!(row.sub, "Activo: vídeo de 10 bits");
 }
 
 #[test]
@@ -1963,6 +1990,7 @@ fn pulse_rows_show_per_stage_latency_bitrate_drops_and_battery_in_both_languages
     model.stats = StatsView {
         resolution: Some((1_600, 1_792)),
         codec: Some("HEVC"),
+        ten_bit: false,
         frames_per_second: Some(89.5),
         latency_ms: Some((13.7, 16.0)),
         late_frames: 1,
