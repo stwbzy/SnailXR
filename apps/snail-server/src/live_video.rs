@@ -552,12 +552,14 @@ pub(crate) fn game_frame_policy(late: bool) -> AdmissionPolicy {
 }
 
 /// Live Wi-Fi PCVR admission policy tolerating normal LAN clock-sync jitter
-/// (~2-3 ms on Wi-Fi vs the strict 2 ms calibration-anchor gate) and ~90 ms
+/// (~2-3 ms on good Wi-Fi vs the strict 2 ms calibration-anchor gate) and ~90 ms
 /// end-to-end streaming display horizons (`PCVR_DISPLAY_HORIZON_EXTENSION_NS = 70 ms`).
 pub(crate) fn live_pcvr_policy() -> CalibrationPolicy {
     CalibrationPolicy {
         max_sample_age: DurationNs::new(250_000_000),
-        max_mapping_uncertainty: DurationNs::new(15_000_000),
+        // A slow network makes the clocks less certain, and only shifts the
+        // display time a little; refusing the frames would stop the video.
+        max_mapping_uncertainty: DurationNs::new(100_000_000),
         max_future_observation: DurationNs::new(5_000_000),
         max_display_skew: DurationNs::new(200_000_000),
         max_anchor_skew: DurationNs::new(200_000_000),

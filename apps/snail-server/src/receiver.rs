@@ -1528,4 +1528,51 @@ mod tests {
         assert_eq!(rep.clock_samples_accepted, 5);
         assert_eq!(rep.clock_outliers_rejected, 0);
     }
+
+    /// Offers one exchange whose legs take `up` and `down`, with clocks that agree.
+    fn sync_over(receiver: &mut TrackingReceiver, sequence: u32, at: u64, up: u64, down: u64) {
+        let (arrived, back) = (at + up, at + up + down);
+        complete_sync(receiver, sequence, at, arrived, arrived, back, back + up);
+    }
+
+    /// Benchmark of 2026-12-31 ("variacion"): the network got slower and
+    /// stayed so, no datagram was lost, and 30 s later every frame was refused.
+    #[test]
+    fn a_network_that_becomes_slower_never_stops_the_video() {
+        const MS: u64 = 1_000_000;
+        let policy = crate::live_video::live_pcvr_policy();
+        for slow in [10 * MS, 20 * MS, 40 * MS] {
+            let mut receiver = receiver(ReceiverConfig::pcvr());
+            for sequence in 1..=1_200_u32 {
+                let at = u64::from(sequence) * 250 * MS;
+                // Four seconds of good network, then up to 2 * slow each way.
+                let wobble = u64::from(sequence * 7 % 5) * MS / 2;
+                let (up, down) = if sequence <= 16 {
+                    (1_500_000, 1_500_000)
+                } else {
+                    (2 * slow - wobble, 2 * slow - 2 * MS + wobble)
+                };
+                sync_over(&mut receiver, sequence, at, up, down);
+                let now = at + 245 * MS;
+                receive_tracking(&mut receiver, peer(4000), sequence, now - up, 1, now);
+                if sequence < 4 {
+                    continue;
+                }
+                let latest = receiver.latest().unwrap();
+                let second = at / (1_000 * MS);
+                let observed = latest
+                    .mapped_observed_at
+                    .unwrap_or_else(|| panic!("no clock at {second} s, delay {slow}"));
+                let uncertainty = latest.mapping_uncertainty.unwrap();
+                assert!(
+                    uncertainty <= policy.max_mapping_uncertainty,
+                    "frames refused at {second} s, delay {slow}: {uncertainty:?}"
+                );
+                assert!(
+                    observed.as_nanos().abs_diff(now - up) <= uncertainty.as_nanos(),
+                    "the clock moved more than it says at {second} s"
+                );
+            }
+        }
+    }
 }

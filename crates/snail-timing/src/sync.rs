@@ -130,11 +130,21 @@ impl ClockSyncConfig {
         self.minimum_samples
     }
 
+    fn slowest_accepted(self, minimum_rtt: DurationNs) -> DurationNs {
+        minimum_rtt
+            .checked_add(self.max_rtt_above_minimum)
+            .unwrap_or(DurationNs::new(u64::MAX))
+    }
+
     /// RTT slack above the best retained RTT before rejecting an outlier.
     pub const fn max_rtt_above_minimum(self) -> DurationNs {
         self.max_rtt_above_minimum
     }
 }
+
+/// Most two endpoint clocks are taken to drift apart. Both are ordinary
+/// crystals, usually steered by NTP.
+const MAX_CLOCK_DRIFT_PPM: u64 = 50;
 
 /// Immutable mapping snapshot published by the estimator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,9 +153,10 @@ pub struct ClockSyncEstimate {
     pub offset_pc_to_headset: ClockOffsetNs,
     /// Best RTT among the filtered samples.
     pub best_rtt: DurationNs,
-    /// Conservative basic bound: half best RTT plus observed offset spread.
+    /// Conservative basic bound: half best RTT plus observed offset spread,
+    /// plus the possible drift while only slower samples arrive.
     pub uncertainty: DurationNs,
-    /// Local time when the newest accepted sample was recorded.
+    /// Local time when the newest sample that agrees with it was recorded.
     pub updated_at: TimestampNs,
     /// Monotonically increasing estimate generation.
     pub revision: u64,
@@ -167,24 +178,121 @@ pub enum ObserveOutcome {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StoredObservation {
-    observation: ClockSyncObservation,
+/// The last few samples, up to the configured capacity.
+#[derive(Clone, Copy, Debug)]
+struct SampleRing {
+    samples: [Option<ClockSyncObservation>; MAX_SYNC_HISTORY],
+    next: usize,
+    count: usize,
+}
+
+impl SampleRing {
+    const EMPTY: Self = Self {
+        samples: [None; MAX_SYNC_HISTORY],
+        next: 0,
+        count: 0,
+    };
+
+    fn push(&mut self, observation: ClockSyncObservation, capacity: usize) {
+        self.samples[self.next] = Some(observation);
+        self.next = (self.next + 1) % capacity;
+        self.count = (self.count + 1).min(capacity);
+    }
+
+    fn minimum_rtt(&self) -> Option<DurationNs> {
+        self.samples.iter().flatten().map(|sample| sample.rtt).min()
+    }
+
+    /// Median offset of the fast samples, once there are enough of them.
+    fn measure(&self, config: ClockSyncConfig, at: TimestampNs) -> Option<Measured> {
+        let minimum_rtt = self.minimum_rtt()?;
+        let cutoff = config.slowest_accepted(minimum_rtt);
+        let mut offsets = [0_i64; MAX_SYNC_HISTORY];
+        let mut used = 0_usize;
+        for sample in self.samples.iter().flatten() {
+            if sample.rtt <= cutoff {
+                offsets[used] = sample.offset_pc_to_headset.as_nanos();
+                used += 1;
+            }
+        }
+        if used < config.minimum_samples {
+            return None;
+        }
+
+        offsets[..used].sort_unstable();
+        let median = if used.is_multiple_of(2) {
+            let lower = i128::from(offsets[used / 2 - 1]);
+            let upper = i128::from(offsets[used / 2]);
+            i64::try_from((lower + upper) / 2).ok()?
+        } else {
+            offsets[used / 2]
+        };
+        let maximum_spread = offsets[..used]
+            .iter()
+            .map(|offset| offset.abs_diff(median))
+            .max()
+            .unwrap_or(0);
+        Some(Measured {
+            offset_ns: median,
+            best_rtt: minimum_rtt,
+            uncertainty_ns: minimum_rtt
+                .as_nanos()
+                .div_ceil(2)
+                .saturating_add(maximum_spread),
+            samples_used: u8::try_from(used).ok()?,
+            at,
+        })
+    }
+}
+
+/// What a set of samples says about the clocks.
+#[derive(Clone, Copy, Debug)]
+struct Measured {
+    offset_ns: i64,
+    best_rtt: DurationNs,
+    uncertainty_ns: u64,
+    samples_used: u8,
+    at: TimestampNs,
+}
+
+impl Measured {
+    /// Its uncertainty at `now`, when the clocks may have drifted apart.
+    fn uncertainty_at(&self, now: TimestampNs) -> u64 {
+        let age = now.as_nanos().saturating_sub(self.at.as_nanos());
+        self.uncertainty_ns
+            .saturating_add(age / 1_000_000 * MAX_CLOCK_DRIFT_PPM)
+    }
+
+    /// Whether both can be true of the same pair of clocks at `now`.
+    fn agrees_with(&self, other: &Self, now: TimestampNs) -> bool {
+        self.offset_ns.abs_diff(other.offset_ns)
+            <= self
+                .uncertainty_at(now)
+                .saturating_add(other.uncertainty_at(now))
+    }
 }
 
 /// Bounded basic clock estimator with deterministic storage.
 ///
 /// It deliberately does not estimate drift. Recalibration replaces old samples
 /// through the fixed ring and publishes immutable snapshots.
+///
+/// When the network becomes slower, every new sample is an outlier against the
+/// fast ones kept. The estimate made with those is still the best there is, so
+/// it stays, less certain with time, until the slow samples alone do better or
+/// show that a clock jumped.
 #[derive(Clone, Debug)]
 pub struct ClockSyncEstimator {
     local_domain: ClockDomain,
     config: ClockSyncConfig,
-    samples: [Option<StoredObservation>; MAX_SYNC_HISTORY],
-    next_index: usize,
-    sample_count: usize,
+    samples: SampleRing,
+    /// Outliers in a row since the last accepted sample.
+    slow: SampleRing,
+    /// Result of the accepted samples.
+    measured: Option<Measured>,
     last_observed_at: Option<TimestampNs>,
-    last_accepted_at: Option<TimestampNs>,
+    /// Newest sample that agrees with `measured`.
+    confirmed_at: Option<TimestampNs>,
     revision: u64,
     accepted_samples: u64,
     rejected_outliers: u64,
@@ -196,11 +304,11 @@ impl ClockSyncEstimator {
         Self {
             local_domain,
             config,
-            samples: [None; MAX_SYNC_HISTORY],
-            next_index: 0,
-            sample_count: 0,
+            samples: SampleRing::EMPTY,
+            slow: SampleRing::EMPTY,
+            measured: None,
             last_observed_at: None,
-            last_accepted_at: None,
+            confirmed_at: None,
             revision: 0,
             accepted_samples: 0,
             rejected_outliers: 0,
@@ -223,30 +331,51 @@ impl ClockSyncEstimator {
         }
         self.last_observed_at = Some(recorded_at);
 
-        if let Some(minimum_rtt) = self.minimum_rtt() {
-            let maximum_accepted_rtt = minimum_rtt
-                .checked_add(self.config.max_rtt_above_minimum)
-                .unwrap_or(DurationNs::new(u64::MAX));
-            if observation.rtt > maximum_accepted_rtt {
+        let capacity = self.config.history_capacity;
+        let next_revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(ClockSyncError::RevisionExhausted)?;
+        let limit = self
+            .samples
+            .minimum_rtt()
+            .map(|minimum| self.config.slowest_accepted(minimum));
+        if let Some(maximum_accepted_rtt) = limit.filter(|limit| observation.rtt > *limit) {
+            self.slow.push(observation, capacity);
+            if !self.slow_samples_do_better(recorded_at) {
                 self.rejected_outliers = self.rejected_outliers.saturating_add(1);
+                self.confirmed_at = Some(recorded_at);
+                self.revision = next_revision;
                 return Ok(ObserveOutcome::RejectedOutlier {
                     rtt: observation.rtt,
                     maximum_accepted_rtt,
                 });
             }
+            self.samples = self.slow;
+        } else {
+            self.samples.push(observation, capacity);
         }
 
-        let next_revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(ClockSyncError::RevisionExhausted)?;
-        self.samples[self.next_index] = Some(StoredObservation { observation });
-        self.next_index = (self.next_index + 1) % self.config.history_capacity;
-        self.sample_count = (self.sample_count + 1).min(self.config.history_capacity);
-        self.last_accepted_at = Some(recorded_at);
+        self.slow = SampleRing::EMPTY;
+        // Right after a slow spell the fast samples may still be too few.
+        if let Some(measured) = self.samples.measure(self.config, recorded_at) {
+            self.measured = Some(measured);
+        }
+        self.confirmed_at = Some(recorded_at);
         self.revision = next_revision;
         self.accepted_samples = self.accepted_samples.saturating_add(1);
         Ok(ObserveOutcome::Accepted)
+    }
+
+    /// Whether the outliers now give a better estimate than the accepted
+    /// samples, grown old, or one that proves them wrong.
+    fn slow_samples_do_better(&self, now: TimestampNs) -> bool {
+        let Some(slow) = self.slow.measure(self.config, now) else {
+            return false;
+        };
+        self.measured.is_none_or(|kept| {
+            slow.uncertainty_ns <= kept.uncertainty_at(now) || !slow.agrees_with(&kept, now)
+        })
     }
 
     /// Clears retained samples while advancing the mapping generation.
@@ -259,65 +388,30 @@ impl ClockSyncEstimator {
             .revision
             .checked_add(1)
             .ok_or(ClockSyncError::RevisionExhausted)?;
-        self.samples = [None; MAX_SYNC_HISTORY];
-        self.next_index = 0;
-        self.sample_count = 0;
-        self.last_accepted_at = None;
+        self.samples = SampleRing::EMPTY;
+        self.slow = SampleRing::EMPTY;
+        self.measured = None;
+        self.confirmed_at = None;
         Ok(())
     }
 
     /// Returns a snapshot once enough low-RTT samples are available.
     pub fn estimate(&self) -> Option<ClockSyncEstimate> {
-        let minimum_rtt = self.minimum_rtt()?;
-        let cutoff = minimum_rtt
-            .checked_add(self.config.max_rtt_above_minimum)
-            .unwrap_or(DurationNs::new(u64::MAX));
-        let mut offsets = [0_i64; MAX_SYNC_HISTORY];
-        let mut used = 0_usize;
-
-        for stored in self.samples.iter().flatten() {
-            if stored.observation.rtt <= cutoff {
-                offsets[used] = stored.observation.offset_pc_to_headset.as_nanos();
-                used += 1;
-            }
-        }
-        if used < self.config.minimum_samples {
-            return None;
-        }
-
-        offsets[..used].sort_unstable();
-        let median = if used.is_multiple_of(2) {
-            let lower = i128::from(offsets[used / 2 - 1]);
-            let upper = i128::from(offsets[used / 2]);
-            i64::try_from((lower + upper) / 2).ok()?
-        } else {
-            offsets[used / 2]
-        };
-        let maximum_spread = offsets[..used]
-            .iter()
-            .map(|offset| i128::from(*offset).abs_diff(i128::from(median)))
-            .max()
-            .unwrap_or(0);
-        let maximum_spread = u64::try_from(maximum_spread).ok()?;
-        let half_rtt_rounded_up = minimum_rtt
-            .as_nanos()
-            .saturating_div(2)
-            .saturating_add(minimum_rtt.as_nanos() % 2);
-        let uncertainty = half_rtt_rounded_up.saturating_add(maximum_spread);
-
+        let measured = self.measured?;
+        let confirmed_at = self.confirmed_at?;
         Some(ClockSyncEstimate {
-            offset_pc_to_headset: ClockOffsetNs::new(median),
-            best_rtt: minimum_rtt,
-            uncertainty: DurationNs::new(uncertainty),
-            updated_at: self.last_accepted_at?,
+            offset_pc_to_headset: ClockOffsetNs::new(measured.offset_ns),
+            best_rtt: measured.best_rtt,
+            uncertainty: DurationNs::new(measured.uncertainty_at(confirmed_at)),
+            updated_at: confirmed_at,
             revision: self.revision,
-            samples_used: u8::try_from(used).ok()?,
+            samples_used: measured.samples_used,
         })
     }
 
     /// Current retained item count; never exceeds configured capacity.
     pub const fn retained_samples(&self) -> usize {
-        self.sample_count
+        self.samples.count
     }
 
     /// Number of samples accepted over the estimator lifetime.
@@ -328,14 +422,6 @@ impl ClockSyncEstimator {
     /// Number of valid samples rejected solely for excessive RTT.
     pub const fn rejected_outliers(&self) -> u64 {
         self.rejected_outliers
-    }
-
-    fn minimum_rtt(&self) -> Option<DurationNs> {
-        self.samples
-            .iter()
-            .flatten()
-            .map(|stored| stored.observation.rtt)
-            .min()
     }
 }
 
@@ -561,5 +647,87 @@ mod tests {
 
     fn pc_time(nanos: u64) -> TimestampNs {
         TimestampNs::new(ClockDomain::Pc, nanos)
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn pcvr() -> ClockSyncEstimator {
+        let config = ClockSyncConfig::new(16, 4, DurationNs::new(12 * MS)).unwrap();
+        ClockSyncEstimator::new(ClockDomain::Pc, config)
+    }
+
+    /// One exchange at `at` on the PC; the headset clock is ahead by `offset`.
+    fn exchange(
+        estimator: &mut ClockSyncEstimator,
+        at: u64,
+        offset: u64,
+        up: u64,
+        down: u64,
+    ) -> ObserveOutcome {
+        estimator
+            .observe(
+                sample(at + offset, at + up, at + up, at + up + down + offset),
+                pc_time(at + 2 * up + down),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn slow_samples_keep_the_good_offset_alive_until_they_do_better() {
+        let mut estimator = pcvr();
+        for step in 1..=16 {
+            exchange(&mut estimator, step * 250 * MS, 500 * MS, MS, MS);
+        }
+        let good = estimator.estimate().unwrap();
+        // 30 ms more one way only: taken at face value, 15 ms of error.
+        let mut last = good;
+        for step in 17..=400 {
+            exchange(&mut estimator, step * 250 * MS, 500 * MS, 31 * MS, MS);
+            let now = estimator.estimate().unwrap();
+            assert_eq!(now.offset_pc_to_headset, good.offset_pc_to_headset);
+            assert!(now.updated_at > last.updated_at && now.revision > last.revision);
+            assert!(now.uncertainty >= last.uncertainty);
+            last = now;
+        }
+        assert!(last.uncertainty < DurationNs::new(7 * MS));
+        // After several minutes the drift could be worse than a slow sample.
+        for step in 401..=2_400 {
+            exchange(&mut estimator, step * 250 * MS, 500 * MS, 16 * MS, 16 * MS);
+        }
+        let slow = estimator.estimate().unwrap();
+        assert_eq!(slow.best_rtt, DurationNs::new(32 * MS));
+        assert_eq!(slow.uncertainty, DurationNs::new(16 * MS));
+    }
+
+    #[test]
+    fn an_estimate_is_never_missing_while_the_network_changes() {
+        let mut estimator = pcvr();
+        for step in 1..=12_000_u64 {
+            // Ten minutes slow, ten fast, and so on.
+            let leg = if step / 2_400 % 2 == 0 { 25 * MS } else { MS };
+            exchange(&mut estimator, step * 250 * MS, 500 * MS, leg, leg);
+            if step >= 4 {
+                let estimate = estimator.estimate().unwrap();
+                let error = estimate
+                    .offset_pc_to_headset
+                    .as_nanos()
+                    .abs_diff(500_000_000);
+                assert!(error <= estimate.uncertainty.as_nanos());
+                assert!(estimate.uncertainty <= DurationNs::new(26 * MS));
+            }
+        }
+    }
+
+    #[test]
+    fn a_clock_that_jumped_is_followed_even_on_a_slow_network() {
+        let mut estimator = pcvr();
+        for step in 1..=16 {
+            exchange(&mut estimator, step * 250 * MS, 500 * MS, MS, MS);
+        }
+        for step in 17..=20 {
+            exchange(&mut estimator, step * 250 * MS, 900 * MS, 20 * MS, 20 * MS);
+        }
+        let estimate = estimator.estimate().unwrap();
+        assert_eq!(estimate.offset_pc_to_headset.as_nanos(), 900_000_000);
     }
 }
