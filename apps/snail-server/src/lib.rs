@@ -84,7 +84,9 @@ pub use hsaa_record::{
     HsaaRecordFrame, HsaaRecordPhase, HsaaRecordRequest, HsaaRecordStatus, HsaaRecorder,
     DEFAULT_HSAA_RECORD_SECONDS, HSAA_RECORDING_MAGIC, HSAA_RECORD_QUEUE, MAX_HSAA_RECORD_SECONDS,
 };
-pub use live_video::{LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport};
+pub use live_video::{
+    LinkHealth, LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport,
+};
 pub use metrics::NsSummary;
 pub use pairing_gate::{
     default_paired_headsets_path, printable as printable_name, PairingCodeNotice, PairingGate,

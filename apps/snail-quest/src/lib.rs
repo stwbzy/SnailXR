@@ -13,6 +13,8 @@ use android_activity::AndroidApp;
 mod android_decoder;
 #[cfg(any(target_os = "android", test))]
 mod avc_fixture;
+#[cfg(all(test, target_os = "linux"))]
+mod chain_sim_tests;
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 mod codec_probe;

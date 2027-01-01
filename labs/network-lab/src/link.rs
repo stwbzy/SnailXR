@@ -113,7 +113,31 @@ pub const PROFILES: &[LinkProfile] = &[
         repeat_ms: 10_000,
         ..CLEAN
     },
+    // The steps of the benchmark of 2026-12-31: good for 3 s, then the limit.
+    narrow("ancho-150", &[GOOD_START, step(150)]),
+    narrow("ancho-110", &[GOOD_START, step(110)]),
+    narrow("ancho-60", &[GOOD_START, step(60)]),
+    narrow("ancho-30", &[GOOD_START, step(30)]),
 ];
+
+const GOOD_START: RateStep = RateStep {
+    at_ms: 0,
+    mbps: 900,
+};
+
+const fn step(mbps: u32) -> RateStep {
+    RateStep { at_ms: 3_000, mbps }
+}
+
+const fn narrow(name: &'static str, rate: &'static [RateStep]) -> LinkProfile {
+    LinkProfile {
+        name,
+        description: "3 s of good network, then a limit with a long queue",
+        rate,
+        queue_ms: 120,
+        ..CLEAN
+    }
+}
 
 pub fn profile(name: &str) -> Option<LinkProfile> {
     PROFILES

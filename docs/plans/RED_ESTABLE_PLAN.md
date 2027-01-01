@@ -1,0 +1,149 @@
+# Red estable: plan
+
+2027-01-01 · Base revisada: `main` @ `cfa1421` (0.4.1, la versión medida). Rama `feat/red-estable` (local, sin instalar).
+**Hecho: RED-1 y el simulador de RED-0. Falta medir en el visor.** El freno de emergencia está aprobado (2027-01-01).
+Datos: `~/Documentos/SnailXR_comparativa/resultados/`, rondas 1 y 2 (HEVC, 100 Mbps, 72 Hz, `abr=off`).
+
+## Qué falla y por qué
+
+| Prueba (ronda 2, una toma) | SnailXR | WiVRn | Causa |
+|---|---|---|---|
+| Retraso variable 10 / 20 / 40 ms | 35 / 35 / 29 img/s, 15-19 s parado | 65-66, 0 s | **A.** Caduca el reloj |
+| Ancho 150 Mbps o menos | 0 img/s | 60 img/s a 150 | **B.** El keyframe no cabe en su plazo |
+| Pérdida 1 / 2 / 5 % | 29 / 10 / 0,2 img/s | 34 / 27 / 17 | **C.** La paridad no protege keyframes |
+
+### A. El reloj caduca a los 30 s (fallo, no congestión)
+- La telemetría muestra lo mismo tres veces: todo llega, 0 % de pérdida, y unos 30 s después de la última
+  muestra buena de RTT el servidor descarta los 144 fotogramas de cada 2 s (`late_drop`) y envía 0 Mbps.
+- `ClockSyncEstimator::observe` (`snail-timing/src/sync.rs`) rechaza toda muestra con un RTT mayor que
+  el mínimo + 12 ms. Las rechazadas no entran en el historial, así que el mínimo nunca sube: si la red
+  cambia de retraso, no acepta ninguna más. `reset()` existe, pero este caso no lo llama.
+- A los 30 s (`mapping_max_age`, `receiver.rs`) el mapa caduca y `check_tracking_deadline` lo rechaza todo.
+- Aceptar sin más las muestras lentas no basta: con 40 ms de RTT la incertidumbre pasa de 20 ms y el
+  límite (`max_mapping_uncertainty`) es de 15.
+
+### B. El keyframe pesa 7 veces más y no le da tiempo a llegar
+- Fotograma normal: ~170 kB. Keyframe: ~1190 kB, unos 67 ms de envío a 150 Mbps.
+- El visor lo tira a los 50 ms como mucho (`maximum_incomplete_age`), o a los 30 ms del primer paquete si
+  ya pasó su hora (`LATE_ASSEMBLY_NS`). Por debajo de ~200 Mbps **no puede completarse nunca**.
+- El visor pide otro cada 250 ms, y cada uno vuelve a llenar la cola (`lan` 18 → 120-140 ms).
+- El repartidor de paquetes (`BurstPacer`) se desactiva con fotogramas tan grandes: le salen menos de
+  40 µs por tanda. El keyframe sale de golpe.
+- No se sabe qué rompe el primer fotograma: hay 13 descartes antes de la primera pérdida. En el simulador, a
+  150 Mbps el vídeo aguanta hasta que se pierde uno cualquiera; desde ahí ya no vuelve.
+
+### C. Paridad XOR: una sola pérdida por grupo
+Probabilidad de perder un fotograma con el porcentaje de paridad de hoy. Es cálculo, con pérdidas
+sueltas e independientes, no medida:
+
+| Pérdida | Paridad | Normal 170 kB, XOR | Keyframe 1200 kB, XOR | Los dos con Reed-Solomon |
+|---|---|---|---|---|
+| 0,5 % | 6,5 % | 2,3 % | 16 % | < 0,01 % |
+| 1 % | 8 % | 7,2 % | 43 % | < 0,01 % |
+| 2 % | 11 % | 21 % | 80 % | < 0,01 % |
+| 5 % | 20 % | 57 % | 99,7 % | < 0,01 % |
+
+Mismos datos enviados. El reenvío (`FAST_NACK`) está apagado y pide como mucho 4 trozos por fotograma.
+Un keyframe pierde unos 9 con un 1 % de pérdida.
+
+## Fases
+
+Cada fase va en su commit local, en una worktree nueva `SnailXR_red` (`feat/red-estable`) desde `main`.
+Nada se instala ni se sube sin permiso.
+
+### RED-0 · Reproducir antes de tocar
+- Ampliar `link_sim_tests.rs`: keyframes de tamaño real, cadena de referencias, petición y reintento de
+  keyframe, y reloj. Redes nuevas al final de `link.rs`: `ancho-150`, `ancho-110`, `ancho-60`, `variable-20`.
+- `TELEM`: keyframes enviados, pedidos y caducados; edad del reloj y muestras rechazadas; motivo de cada descarte.
+- Medir la 0.4.1 tal cual con `abr=on`, con `SNAILXR_FAST_NACK=1` y con los dos (pérdida y ancho, unos
+  16 min por combinación). Dice cuánto arreglan las piezas que ya existen.
+- **Hecho cuando** el simulador se congela en A y en B igual que el visor.
+
+### RED-1 · Reloj que no caduca (A)
+- El mínimo de RTT sale de una ventana de tiempo, no de las muestras aceptadas.
+- Con red lenta se conserva el último desfase bueno y su incertidumbre crece con la edad (deriva de los
+  relojes). Se cambia por uno nuevo cuando sea mejor.
+- Un reloj viejo nunca para el vídeo: con la sesión viva se envía, y se avisa en `TELEM`.
+- Basta con el servidor para quitar el congelamiento. El visor usa el mismo código: entra en el siguiente APK.
+- **Meta:** 10 y 20 ms durante 120 s, sin paradas y al menos el 95 % de la base.
+
+### RED-2 · Salir del bucle de keyframes (B)
+1. Visor: mientras espera un keyframe no tiene nada mejor que enseñar, así que lo espera mientras sigan
+   llegando sus trozos, con tope de unos 250 ms.
+2. Servidor: un solo keyframe en camino. El plazo para repetirlo sale de su tamaño y de la velocidad
+   medida, no de 150 ms fijos, y crece si falla.
+3. Keyframe más ligero. Objetivo: lo que cabe en ~25 ms de red, unos 300 kB a 100 Mbps. Probar en
+   `vq_bench` un QP inicial más alto y un tope solo para keyframes. El tope en fotogramas normales ya se
+   descartó por lento (9 → 17 ms).
+4. Repartir también los keyframes, al ritmo de la red medida.
+- **Meta:** 150 Mbps como la base. A 110 y 60, ninguna parada de más de 1 s.
+
+### RED-3 · Bajar antes de llenar la cola
+- Detectar la cola por el aumento de `lan` sobre su mínimo reciente. Hoy `Arrival` solo ve fotogramas
+  completos y, tras bajar, espera 512 más (unos 7 s).
+- Bajar de una vez a lo que la red entrega de verdad, vaciar la cola y subir poco a poco.
+- Contar paridad, reenvíos y keyframes dentro del límite. Hoy 100 Mbps pedidos son unos 120 reales.
+- Suelo del bitrate automático: hoy es un cuarto del pedido (25 de 100). Bajarlo a 8 Mbps.
+- **Freno de emergencia** con `abr=off`: solo si la cola se dispara, y vuelve solo a tu bitrate.
+- **Meta:** 110, 90 y 60 Mbps sin paradas; 30 usable (36 img/s); 10 se recupera solo.
+
+### RED-4 · Paridad que aguanta varias pérdidas (C)
+- Reed-Solomon por bloques intercalados en lugar de XOR, con biblioteca probada y licencia compatible.
+  Medir antes su coste en el PC y en el Quest. Si pasa de 0,5 ms por fotograma en el visor, se replantea.
+- Reenvío con mapa de bits en vez de 4 trozos, con segunda petición si queda tiempo.
+  Encendido de fábrica solo si pasa las pruebas del visor.
+- Protocolo v0.32, negociado: un visor o servidor antiguo sigue con XOR.
+- **Meta:** 1 % como la base; 2 %, 50 img/s; 5 %, 36 img/s.
+
+### RED-5 · Recuperarse sin keyframe
+- Llevar E4 a la app: codificar desde el último fotograma que llegó. En el banco, con AV1, 115-147 kB en
+  vez de 259-470.
+- HEVC, el códec de estas pruebas, no lo tiene: primero un banco que demuestre que el driver y el Quest
+  aceptan varias referencias. Si no, se queda solo en AV1.
+
+### RED-6 · Repetir la comparación
+- Red completa (unos 30 min por programa), dos tomas de SnailXR y dos de WiVRn, misma imagen compleja e
+  igualando el bitrate real. Después, VRChat contigo dentro.
+- **No empeorar sin estrés:** misma latencia (±1 ms), mismas imágenes/s y cortes de 2, 5 y 15 s igual de rápidos.
+
+## Orden
+RED-0 → RED-1 → RED-2 → **prueba en el visor** → RED-3 → RED-4 → **prueba en el visor** → RED-5 → RED-6.
+RED-1 es el cambio más pequeño y quita un fallo entero. RED-4 va después de RED-2 porque, sin keyframes
+ligeros, la paridad extra llenaría más la cola.
+
+## Riesgos
+- Keyframe ligero: se puede ver borroso un instante. Comparar capturas antes de fijar el tamaño.
+- El simulador es un modelo: ninguna meta se da por cumplida sin el visor.
+- `feat/color-depth-setting` toca `synthetic/mod.rs`, `network/mod.rs`, `main.rs` y el protocolo;
+  `feat/pico-headsets`, `network/mod.rs`. Los cambios son pequeños, pero hay que coordinar la integración.
+
+## Fuera del plan
+RAM y VRAM, vatios, CPU al límite, cable USB y el tiempo de reconexión tras apagar la Wi-Fi (5,2 s; no investigado).
+
+## Resultados
+
+### RED-1 · Reloj
+- Las muestras lentas ya no matan el reloj: el último desfase bueno se conserva y su incertidumbre crece
+  50 µs por segundo, hasta que las lentas den uno mejor o demuestren que un reloj ha saltado.
+- El límite de incertidumbre para enviar sube de 15 a 100 ms.
+- Test `a_network_that_becomes_slower_never_stops_the_video`: 5 minutos con 10, 20 y 40 ms de retraso. Con el código
+  de antes se para a los 34 s (4 de red buena y 30 de caducidad), como en el visor. Ahora no se para.
+
+### RED-0 · Simulador
+`cargo test -p snail-quest --lib chain_sim_tests::table -- --ignored --nocapture`. Comportamiento de hoy, 72 fps,
+170 kB por fotograma, keyframe de 1190 kB, 7 s de medida tras el cambio de red:
+
+| Red | Imágenes/s | Parada más larga | Keyframes |
+|---|---|---|---|
+| Limpia | 71,9 | 14 ms | 0 |
+| 1 % de pérdida | 54,5 | 0,6 s | 22 |
+| Ráfagas | 60,4 | 0,3 s | 24 |
+| 150 Mbps | 71,9 | 16 ms | 0 |
+| 150 Mbps y un fotograma perdido | 11,9 | 5,8 s | 24 |
+| 110 Mbps | 26,7 | 4,3 s | 17 |
+| 60 Mbps | 1,1 | 6,8 s | 27 |
+| 30 Mbps | 0 | 7 s | 28 |
+
+`TELEM` añade `idr=(sent asked held)` y `clock=(unc slow)`. `unc=None` quiere decir que no hay reloj válido.
+
+Pendiente de RED-0, con el visor: la 0.4.1 con `abr=on` y con `SNAILXR_FAST_NACK=1`, y el motivo de cada descarte.

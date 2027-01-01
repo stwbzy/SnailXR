@@ -44,6 +44,36 @@ pub struct LiveMailboxReport {
     pub busy_drops: u64,
 }
 
+/// How the session's clock and keyframes are doing, for `TELEM`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LinkHealth {
+    pub keyframes_sent: u64,
+    /// Requests of the headset, and those left out because one was on its way.
+    pub keyframe_requests: u64,
+    pub keyframe_requests_held: u64,
+    /// `None` without a usable clock mapping: then no frame can be sent.
+    pub clock_uncertainty_ns: Option<u64>,
+    /// Clock samples too slow to improve the mapping.
+    pub clock_samples_slow: u64,
+}
+
+impl LinkHealth {
+    /// One short group for the telemetry line.
+    pub fn summary(&self) -> String {
+        let clock = self.clock_uncertainty_ns.map_or_else(
+            || "None".to_owned(),
+            |ns| format!("{:.1}ms", ns as f64 / 1e6),
+        );
+        format!(
+            "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={})",
+            self.keyframes_sent,
+            self.keyframe_requests,
+            self.keyframe_requests_held,
+            self.clock_samples_slow,
+        )
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     latest: Mutex<Option<LiveEncodedFrame>>,
@@ -61,6 +91,7 @@ struct Inner {
     drop_late_frames: AtomicBool,
     /// Setting 53.
     phase_sync: AtomicBool,
+    link_health: Mutex<LinkHealth>,
     ssw: SswShared,
 }
 
@@ -423,6 +454,21 @@ impl LiveVideoMailbox {
         let field = self.0.ssw.motion.try_lock().ok()?.take()?;
         self.is_spatial_revision_active(field.spatial_revision)
             .then_some(field)
+    }
+
+    /// Latest state of the link (network thread → console).
+    pub fn set_link_health(&self, health: LinkHealth) {
+        if let Ok(mut slot) = self.0.link_health.lock() {
+            *slot = health;
+        }
+    }
+
+    pub fn link_health(&self) -> LinkHealth {
+        self.0
+            .link_health
+            .lock()
+            .map(|slot| *slot)
+            .unwrap_or_default()
     }
 
     /// Latest `SswTelemetry` of the headset (network thread → console).

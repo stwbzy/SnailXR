@@ -1621,6 +1621,8 @@ impl M7SyntheticServer {
         let mut keyframe_requests_suppressed_in_flight = 0_u64;
         let mut recovery_keyframes_sent = 0_u64;
         let mut last_idr_sent: Option<(FrameId, Instant)> = None;
+        let mut live_keyframes_sent = 0_u64;
+        let mut next_link_health = Instant::now();
         let mut force_keyframe = false;
         let mut deferred_recovery_frames_remaining = 0_u8;
         let mut last_keyframe_request_sequence = None;
@@ -2366,6 +2368,24 @@ impl M7SyntheticServer {
                         break SessionEndReason::ControlClosed;
                     }
                 }
+                if let Some(run) = live
+                    .as_ref()
+                    .filter(|_| Instant::now() >= next_link_health)
+                {
+                    next_link_health = Instant::now() + Duration::from_secs(1);
+                    let receiver = session.receiver.report(self.clock.now()?)?;
+                    run.mailbox.set_link_health(crate::LinkHealth {
+                        keyframes_sent: live_keyframes_sent,
+                        keyframe_requests: keyframe_requests_received,
+                        keyframe_requests_held: keyframe_requests_suppressed_in_flight,
+                        clock_uncertainty_ns: receiver
+                            .mapping
+                            .valid
+                            .then_some(receiver.mapping.uncertainty_ns)
+                            .flatten(),
+                        clock_samples_slow: receiver.clock_outliers_rejected,
+                    });
+                }
                 if overlay_ex_session && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
                     let elapsed_secs = last_telemetry_at.elapsed().as_secs_f64().max(0.05);
                     let delta_frames = frames_sent_complete.saturating_sub(last_telemetry_frames);
@@ -3014,6 +3034,7 @@ impl M7SyntheticServer {
                                                 .get_or_insert(frame.metadata.frame_id.get());
                                             last_frame_id = Some(frame.metadata.frame_id.get());
                                             if frame.metadata.flags.contains(FrameFlags::KEYFRAME) {
+                                                live_keyframes_sent += 1;
                                                 last_idr_sent =
                                                     Some((frame.metadata.frame_id, Instant::now()));
                                             }

@@ -2687,7 +2687,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     },
                 );
                 println!(
-                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} phase_sync={} tail={:.1}ms real={:.1}M {}",
+                    "TELEM codec={} bps={:.1}M enc={} pub={} late_sent={} late_drop={} stale={} pose_fb={} {} {} phase_sync={} tail={:.1}ms real={:.1}M {} {}",
                     codec_label(active.codec),
                     f64::from(active.bitrate_bps) / 1_000_000.0,
                     rep.encoded_frames,
@@ -2702,6 +2702,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     rep.e2e_latency.pipeline_tail_ns() as f64 / 1e6,
                     frame_rates.effective_bitrate_mbps(),
                     rep.video.summary(),
+                    mailbox.link_health().summary(),
                 );
                 if mailbox.ssw_active() {
                     println!("{}", ssw_status_line(&mailbox, &rep.ssw));
