@@ -261,6 +261,8 @@ tools/run_pcvr_server.sh
 
 # Build (and optionally install via adb) the Quest APK
 tools/build_quest_apk.sh --release
+# The same client for PICO headsets (experimental)
+tools/build_quest_apk.sh --release --headset pico
 ```
 
 > [!IMPORTANT]

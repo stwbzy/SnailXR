@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Merged over src/main with -Pheadset=pico: what PICO OS needs to run the
+     app in VR, without the entries only Meta headsets read. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.HAND_TRACKING" tools:node="remove" />
+    <uses-permission android:name="com.oculus.permission.BODY_TRACKING" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.BODY_TRACKING" tools:node="remove" />
+    <uses-permission android:name="com.oculus.permission.USE_SCENE" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.USE_SCENE" tools:node="remove" />
+    <uses-feature android:name="com.oculus.software.body_tracking" tools:node="remove" />
+    <uses-feature android:name="oculus.software.handtracking" tools:node="remove" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" tools:node="remove" />
+
+    <application>
+        <meta-data android:name="com.oculus.intent.category.VR" tools:node="remove" />
+        <meta-data android:name="com.oculus.supportedDevices" tools:node="remove" />
+        <meta-data android:name="com.oculus.vr.focusaware" tools:node="remove" />
+        <meta-data android:name="com.oculus.handtracking.version" tools:node="remove" />
+        <meta-data android:name="com.oculus.handtracking.frequency" tools:node="remove" />
+
+        <!-- Without this PICO OS opens the app as a flat window. -->
+        <meta-data android:name="pvr.app.type" android:value="vr" />
+        <meta-data android:name="pvr.sdk.version" android:value="OpenXR" />
+        <meta-data android:name="pvr.display.orientation" android:value="180" />
+        <meta-data android:name="handtracking" android:value="1" />
+        <meta-data android:name="Hand_Tracking_HighFrequency" android:value="1" />
+    </application>
+</manifest>

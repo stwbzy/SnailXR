@@ -21,6 +21,8 @@ mod hands;
 mod headset;
 #[allow(unsafe_code)]
 mod overlay;
+#[cfg(any(target_os = "android", test))]
+mod pico;
 mod projection;
 #[cfg(any(target_os = "android", test))]
 mod room_edges;

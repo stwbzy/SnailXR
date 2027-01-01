@@ -8,6 +8,7 @@ export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk}"
 
 VARIANT="debug"
+HEADSET="quest"
 INSTALL_IP=""
 PROBES=0
 PACKAGE="io.github.stwbzy.snailxr"
@@ -23,6 +24,17 @@ while [ "$#" -gt 0 ]; do
         --probes)
             PROBES=1
             shift
+            ;;
+        --headset)
+            HEADSET="${2:-}"
+            case "$HEADSET" in
+                quest|pico) ;;
+                *)
+                    echo "--headset requires quest or pico" >&2
+                    exit 2
+                    ;;
+            esac
+            shift 2
             ;;
         --install)
             INSTALL_IP="${2:-}"
@@ -42,9 +54,11 @@ while [ "$#" -gt 0 ]; do
             ;;
         --help|-h)
             cat <<'EOF'
-Usage: tools/build_quest_apk.sh [--release] [--probes] [--install <pc-lan-ip> [control-port] [realtime-port]]
+Usage: tools/build_quest_apk.sh [--release] [--headset quest|pico] [--probes] [--install <pc-lan-ip> [control-port] [realtime-port]]
   Builds apps/snail-quest APK (libsnail_quest.so for arm64-v8a + Khronos OpenXR loader).
   --release   Build Rust in --release mode (with --install uses debuggable wrapper so adb run-as writes config).
+  --headset   Headset the APK is for (default: quest). pico uses the manifest of PICO OS and
+              leaves the result also in app/build/outputs/apk/snailxr-pico.apk.
   --install   Installs via adb, writes files/snailxr_settings.conf (version=1, video=pcvr-avc-sbs,
               optics=headset), removes the legacy snailxr_m6_endpoints.conf (it would take priority)
               and restarts the app.
@@ -74,14 +88,14 @@ fi
 
 cd "$ANDROID_DIR"
 if [ "$VARIANT" = "release" ] && [ -n "$INSTALL_IP" ]; then
-    "$GRADLE_BIN" assembleDebug -PrustRelease
+    "$GRADLE_BIN" assembleDebug -PrustRelease "-Pheadset=$HEADSET"
     APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 elif [ "$VARIANT" = "release" ]; then
     RELEASE_DIR="$ANDROID_DIR/app/build/outputs/apk/release"
     # Sin restos de una compilación anterior: así se sabe si esta salió firmada
     # (variables SNAILXR_KEYSTORE_*, ver app/build.gradle) o sin firmar.
     rm -f "$RELEASE_DIR"/app-release.apk "$RELEASE_DIR"/app-release-unsigned.apk "$RELEASE_DIR"/app-release-debugsigned.apk
-    "$GRADLE_BIN" assembleRelease
+    "$GRADLE_BIN" assembleRelease "-Pheadset=$HEADSET"
     APK_PATH="$RELEASE_DIR/app-release.apk"
     [ -f "$APK_PATH" ] || APK_PATH="$RELEASE_DIR/app-release-unsigned.apk"
     if [[ "$APK_PATH" == *-unsigned.apk ]]; then
@@ -94,11 +108,18 @@ elif [ "$VARIANT" = "release" ]; then
         fi
     fi
 else
-    "$GRADLE_BIN" assembleDebug
+    "$GRADLE_BIN" assembleDebug "-Pheadset=$HEADSET"
     APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 fi
 
-echo "Built Quest APK: $APK_PATH"
+if [ "$HEADSET" = "pico" ]; then
+    # Both headsets share Gradle's output names: this one cannot be mixed up.
+    PICO_APK="$ANDROID_DIR/app/build/outputs/apk/snailxr-pico.apk"
+    cp -f "$APK_PATH" "$PICO_APK"
+    APK_PATH="$PICO_APK"
+fi
+
+echo "Built APK for $HEADSET: $APK_PATH"
 
 if [ -n "$INSTALL_IP" ]; then
     adb install -r "$APK_PATH"

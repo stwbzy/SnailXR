@@ -25,6 +25,13 @@ if (releaseSigningRequested && !missingSigningVariables.isEmpty()) {
             + missingSigningVariables.join(", "))
 }
 
+// -Pheadset=pico: el mismo cliente con el manifiesto que pide PICO OS
+// (src/pico). Sin la propiedad, o con "quest", el APK de Meta Quest.
+def headset = (project.findProperty("headset") ?: "quest").toString()
+if (!(headset in ["quest", "pico"])) {
+    throw new GradleException("Unknown headset '${headset}': use quest or pico")
+}
+
 android {
     namespace "io.github.stwbzy.snailxr"
     compileSdk 34
@@ -77,6 +84,15 @@ android {
         main {
             manifest.srcFile "src/main/AndroidManifest.xml"
             res.srcDirs = ["src/main/res"]
+        }
+        if (headset == "pico") {
+            // Se fusiona sobre el de main en los dos tipos de compilación.
+            debug {
+                manifest.srcFile "src/pico/AndroidManifest.xml"
+            }
+            release {
+                manifest.srcFile "src/pico/AndroidManifest.xml"
+            }
         }
     }
 

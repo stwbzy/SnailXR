@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **PICO headsets, experimental and not yet tried on a real one** (`snail-openxr-client`, `snail-quest`): the client suggests bindings for the PICO Neo3, PICO 4 and PICO 4 Ultra controllers where the runtime lacks the Meta ones, and `tools/build_quest_apk.sh --release --headset pico` builds an APK with the manifest PICO OS needs. The Quest APK keeps its manifest and bindings. Meta body tracking is not available on PICO, nor is the wireframe room on headsets without `XR_META_environment_depth`.
+
 ## [0.4.1] - 2026-12-30
 
 Protocol: `v0.31` (unchanged from `0.4.0`) · Android: `versionCode 48` (up from `47`, `io.github.stwbzy.snailxr`).

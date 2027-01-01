@@ -110,6 +110,9 @@ pub struct BootstrapReport {
     pub native_time_conversion_error: Option<String>,
     pub touch_plus_extension_available: bool,
     pub touch_plus_bindings_suggested: bool,
+    pub pico_ultra_extension_available: bool,
+    /// PICO controller profiles the runtime took.
+    pub pico_bindings_suggested: u32,
     pub touch_bindings_suggested: bool,
     pub simple_bindings_suggested: bool,
     pub action_set_attached: bool,
@@ -203,6 +206,8 @@ impl BootstrapReport {
             native_time_conversion_error: None,
             touch_plus_extension_available: false,
             touch_plus_bindings_suggested: false,
+            pico_ultra_extension_available: false,
+            pico_bindings_suggested: 0,
             touch_bindings_suggested: false,
             simple_bindings_suggested: false,
             action_set_attached: false,
@@ -2322,6 +2327,8 @@ where
     extensions.khr_convert_timespec_time = available.khr_convert_timespec_time;
     extensions.ext_local_floor = available.ext_local_floor;
     extensions.meta_touch_controller_plus = available.meta_touch_controller_plus;
+    extensions.bd_controller_interaction = available.bd_controller_interaction;
+    extensions.bd_ultra_controller_interaction = available.bd_ultra_controller_interaction;
     extensions.fb_display_refresh_rate = available.fb_display_refresh_rate;
     extensions.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
     extensions.khr_composition_layer_cube = available.khr_composition_layer_cube;
@@ -2367,6 +2374,7 @@ where
     );
     report.native_time_conversion_available = available.khr_convert_timespec_time;
     report.touch_plus_extension_available = available.meta_touch_controller_plus;
+    report.pico_ultra_extension_available = available.bd_ultra_controller_interaction;
     log::info!(
         "OpenXR runtime={} version={}",
         report.runtime_name,
@@ -5165,6 +5173,8 @@ struct ActionProbe {
     right_hand: xr::Path,
     touch_profile: xr::Path,
     touch_plus_profile: Option<xr::Path>,
+    /// PICO controllers the runtime accepted bindings for.
+    pico_profiles: Vec<xr::Path>,
     left_space: xr::Space,
     right_space: xr::Space,
     left_aim_space: xr::Space,
@@ -5311,11 +5321,13 @@ impl ActionProbe {
             xr::Binding::new(&thumbstick_click, right_stick_click),
             xr::Binding::new(&thumbstick_touch, left_stick_touch),
             xr::Binding::new(&thumbstick_touch, right_stick_touch),
-            xr::Binding::new(&thumbrest_touch, left_thumbrest_touch),
-            xr::Binding::new(&thumbrest_touch, right_thumbrest_touch),
             xr::Binding::new(&haptic_out, left_haptic),
             xr::Binding::new(&haptic_out, right_haptic),
+            // Last, for the controllers without a thumb rest.
+            xr::Binding::new(&thumbrest_touch, left_thumbrest_touch),
+            xr::Binding::new(&thumbrest_touch, right_thumbrest_touch),
         ];
+        let without_thumbrest = &touch_bindings[..touch_bindings.len() - 2];
         let simple_bindings = [
             xr::Binding::new(&grip_pose, left_grip),
             xr::Binding::new(&grip_pose, right_grip),
@@ -5340,6 +5352,20 @@ impl ActionProbe {
             );
         } else {
             log::warn!("M6 XR_META_touch_controller_plus is unavailable");
+        }
+        let mut pico_profiles = Vec::new();
+        for pico in crate::pico::profiles_to_suggest(
+            report.touch_plus_extension_available,
+            report.pico_ultra_extension_available,
+        ) {
+            // A runtime may already refuse the name of a profile it lacks.
+            let Ok(profile) = xr_path(instance, pico.path) else {
+                continue;
+            };
+            if suggest_bindings(instance, profile, without_thumbrest, pico.label) {
+                pico_profiles.push(profile);
+                report.pico_bindings_suggested += 1;
+            }
         }
         report.simple_bindings_suggested = suggest_bindings(
             instance,
@@ -5393,6 +5419,7 @@ impl ActionProbe {
             right_hand,
             touch_profile,
             touch_plus_profile,
+            pico_profiles,
             left_space,
             right_space,
             left_aim_space,
@@ -5570,11 +5597,13 @@ impl ActionProbe {
         })
     }
 
-    /// `[left, right]`: a real Touch controller profile is bound (not the
+    /// `[left, right]`: a real Touch or PICO controller profile is bound (not the
     /// `simple_controller` the headset emulates from a bare hand).
     fn physical_controllers(&self) -> [bool; 2] {
         [self.left_profile, self.right_profile].map(|profile| {
-            profile == self.touch_profile || self.touch_plus_profile == Some(profile)
+            profile == self.touch_profile
+                || self.touch_plus_profile == Some(profile)
+                || self.pico_profiles.contains(&profile)
         })
     }
 
