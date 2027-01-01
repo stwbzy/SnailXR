@@ -87,7 +87,8 @@ pub(crate) struct NetworkWorkerConfig {
     /// Whether the OpenXR runtime supports `XR_KHR_android_surface_swapchain`
     /// for `DESKTOP_LAYER_V1`.
     pub desktop_layer_supported: bool,
-    /// Whether the OpenXR runtime has Meta full-body tracking (`META_BODY_V1`).
+    /// Whether the OpenXR runtime has full-body tracking, Meta's or PICO's
+    /// (`META_BODY_V1`).
     pub meta_body_supported: bool,
     /// Whether this device has a hardware `video/av01` MediaCodec decoder.
     pub av1_decode_supported: bool,

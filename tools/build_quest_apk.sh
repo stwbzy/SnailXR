@@ -59,6 +59,8 @@ Usage: tools/build_quest_apk.sh [--release] [--headset quest|pico] [--probes] [-
   --release   Build Rust in --release mode (with --install uses debuggable wrapper so adb run-as writes config).
   --headset   Headset the APK is for (default: quest). pico uses the manifest of PICO OS and
               leaves the result also in app/build/outputs/apk/snailxr-pico.apk.
+              Not on PICO: the measured wireframe room (Neo3, 4, 4 Ultra) and Meta body tracking;
+              full body comes from the PICO Motion Trackers. See apps/snail-quest/README.md, «PICO APK».
   --install   Installs via adb, writes files/snailxr_settings.conf (version=1, video=pcvr-avc-sbs,
               optics=headset), removes the legacy snailxr_m6_endpoints.conf (it would take priority)
               and restarts the app.

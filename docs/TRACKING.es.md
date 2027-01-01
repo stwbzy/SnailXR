@@ -21,6 +21,7 @@ En la primera fila eliges **quién da los trackers al juego**:
 - **SlimeVR:** los trackers físicos que SlimeVR ya conectó a SnailXR.
 - **Standable:** trackers virtuales de Standable v3.1+ alojados de forma nativa en Linux mediante `snail-standable-host`.
 - **Meta XR FBT-E** (protocolo v0.23, `META_BODY_V1`): seguimiento corporal completo desde el propio visor Meta Quest (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`), con supervisor de estabilidad, bloqueo de piernas y reinicio de calibración en el visor (**Reiniciar calibración**).
+- **PICO FBT-E** (experimental, sin probar en una PICO real): la misma fuente en unas gafas PICO, a partir de sus **PICO Motion Trackers** (`XR_BD_body_tracking`). Los trackers tienen que estar emparejados, puestos y calibrados (**Calibrar los trackers** abre la app de PICO); sin ellos, usa «Estimado». Tiene el mismo supervisor y bloqueo de piernas, y no usa el ajuste de altura.
 
 Solo la fuente elegida escribe los trackers, así que el estimado y SlimeVR no se pisan. Al
 cambiar de fuente, el juego pierde los trackers anteriores un instante y recibe los nuevos sin

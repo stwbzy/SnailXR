@@ -585,6 +585,8 @@ pub(crate) struct MenuModel {
     pub pairing: PairingModel,
     /// Whether the headset has a hardware AV1 decoder available in this session.
     pub av1_decode_supported: bool,
+    /// The headset tracks the body with PICO Motion Trackers, not Meta's way.
+    pub pico_body: bool,
 }
 
 /// The pairing flow of the current PC as the menu shows it.
@@ -724,6 +726,7 @@ impl Default for MenuModel {
             night: SleepView::default(),
             pairing: PairingModel::default(),
             av1_decode_supported: true,
+            pico_body: false,
         }
         .with_watch(WatchSettings::default())
     }

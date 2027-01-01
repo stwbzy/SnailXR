@@ -1103,6 +1103,36 @@ fn the_meta_source_has_its_own_page_and_older_pcs_do_not_offer_it() {
     assert!(waiting.help.contains("permiso"), "{}", waiting.help);
 }
 
+/// The same source on a PICO: its name, its calibration and no height, which
+/// PICO measures itself.
+#[test]
+fn a_pico_shows_its_own_body_tracking() {
+    let mut model = session(4);
+    model.pico_body = true;
+    model.remote.settings.tracking.status = None;
+    let mut menu = Menu::new(model);
+    menu.open(Section::Tracking, 0);
+    let Control::Options {
+        names, selected, ..
+    } = menu.view(RowId::Source).control
+    else {
+        panic!();
+    };
+    assert_eq!(names.last().unwrap(), "PICO");
+    assert_eq!(selected, Some(names.len() - 1));
+    let waiting = menu.view(RowId::Trackers);
+    assert!(waiting.help.contains("Motion Trackers"), "{}", waiting.help);
+    let pages = rows::pages(&menu.model, menu.state(), Section::Tracking);
+    assert_eq!(
+        pages[1].rows,
+        [RowId::LegLock, RowId::MetaSupervisor, RowId::MetaReset]
+    );
+    assert_eq!(menu.view(RowId::MetaReset).name, "Calibrar los trackers");
+    menu.open(Section::Tracking, 1);
+    let actions = menu.click(menu.action(RowId::MetaReset));
+    assert_eq!(actions.iter().filter(|a| a.meta_body_reset).count(), 1);
+}
+
 /// The regions the menu reports have to cover everything that changed: what
 /// is on the panel after using it is what a full repaint paints.
 #[test]

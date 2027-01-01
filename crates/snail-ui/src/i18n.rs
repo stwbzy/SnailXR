@@ -694,6 +694,12 @@ texts! {
     ArpaMetaResetAction => "Reset", "Reiniciar";
     ArpaMetaResetSub => "Clears Meta body calibration", "Borra la calibración corporal de Meta";
     ArpaMetaResetHelp => "Forgets the headset runtime's current body calibration so it measures again.", "Olvida la calibración actual del cuerpo en el visor para medirlo de nuevo.";
+    TrackingPico => "PICO", "PICO";
+    ArpaPicoCalibrate => "Calibrate trackers", "Calibrar los trackers";
+    ArpaPicoCalibrateAction => "Open", "Abrir";
+    ArpaPicoCalibrateSub => "Opens the PICO calibration", "Abre la calibración de PICO";
+    ArpaPicoCalibrateHelp => "PICO measures you again with its Motion Trackers on. Then come back here.", "PICO te mide otra vez con sus Motion Trackers puestos. Luego vuelve aquí.";
+    ArpaPicoWaiting => "No body yet. Put on and calibrate your PICO Motion Trackers, or use «Estimated».", "Aún no hay cuerpo. Ponte y calibra tus PICO Motion Trackers, o usa «Estimado».";
     LegLock => "Lock legs", "Bloquear piernas";
     LegLockLying => "Lying down", "Al tumbarme";
     LegLockAlways => "Always", "Siempre";

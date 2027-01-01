@@ -53,7 +53,10 @@ impl OverlayClient for MenuOverlay {
     fn meta_body_request(&self) -> snail_core::MetaBodyRequest {
         self.video.as_ref().map_or_else(Default::default, |video| {
             let link = video.meta_body();
-            link.request(crate::meta_body::permission::granted(link.wanted()))
+            // PICO has no permission for it: asking would wait forever.
+            let granted =
+                crate::meta_body::on_pico() || crate::meta_body::permission::granted(link.wanted());
+            link.request(granted)
         })
     }
 

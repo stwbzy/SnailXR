@@ -5,6 +5,9 @@
 //! `BodyJoints` (unreliable, latest wins) and, when the skeleton changes,
 //! `BodySkeleton` (reliable). Nothing runs unless the PC chose the Meta
 //! source (setting 38 = 4) in a session that negotiated `META_BODY_V1`.
+//!
+//! On a PICO the same setting selects its own body tracking ([`on_pico`]):
+//! the joints are the same by the time they get here.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +22,21 @@ use snail_protocol::{
     Message, PackedQuat, Sequence, SettingId, SettingValue,
 };
 
-/// Value of [`SettingId::BODY_SOURCE`] that selects Meta.
+/// Set once at startup, before the menu and the session.
+static ON_PICO: AtomicBool = AtomicBool::new(false);
+
+/// The body comes from PICO Motion Trackers and not from Meta.
+pub(crate) fn on_pico() -> bool {
+    ON_PICO.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_source(source: Option<snail_openxr_client::BodyTrackingSource>) {
+    let pico = source == Some(snail_openxr_client::BodyTrackingSource::Pico);
+    ON_PICO.store(pico, Ordering::Relaxed);
+}
+
+/// Value of [`SettingId::BODY_SOURCE`] that selects the headset.
 const BODY_SOURCE_META: u8 = 4;
 
 /// Shared between the render thread, the menu and the network worker.

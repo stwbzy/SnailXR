@@ -888,6 +888,7 @@ dependencies = [
  "log",
  "openxr",
  "openxr-sys",
+ "snail-body",
  "snail-core",
  "snail-ssw",
  "snail-ui",

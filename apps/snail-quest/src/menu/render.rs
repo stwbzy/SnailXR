@@ -1034,6 +1034,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.compositor = settings.compositor;
     model.sleep = settings.sleep;
     model.night.wall = LocalTime::now().wall_clock();
+    model.pico_body = crate::meta_body::on_pico();
     model.with_watch(settings.watch)
 }
 

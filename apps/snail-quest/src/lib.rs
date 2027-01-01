@@ -237,6 +237,9 @@ pub fn android_main(app: AndroidApp) {
         None
     };
 
+    let body_source = snail_openxr_client::body_tracking_source();
+    meta_body::set_source(body_source);
+
     // BUB-7: the watch reads the headset battery through the activity.
     let (java_vm, activity) = (app.vm_as_ptr(), app.activity_as_ptr());
     // SAFETY: as for the battery below.
@@ -297,7 +300,7 @@ pub fn android_main(app: AndroidApp) {
                 .map_or(72_000, |hz| u32::from(hz).saturating_mul(1_000));
             config.desktop_layer_supported =
                 snail_openxr_client::android_surface_swapchain_supported();
-            config.meta_body_supported = snail_openxr_client::meta_body_tracking_supported();
+            config.meta_body_supported = body_source.is_some();
             let hw_video_sink = config.pcvr_avc_sbs || config.avc_native_sink;
             config.av1_decode_supported =
                 hw_video_sink && android_decoder::probe_hardware_av1_decoder();

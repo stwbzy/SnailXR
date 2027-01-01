@@ -256,10 +256,10 @@ pub(crate) mod device {
         cost: LocateCost,
     }
 
-    /// CPU time of `xrLocateBodyJointsFB`, logged every [`LocateCost::EVERY`]
+    /// CPU time of the locate function, logged every [`LocateCost::EVERY`]
     /// calls.
-    #[derive(Default)]
-    struct LocateCost {
+    pub(crate) struct LocateCost {
+        function: &'static str,
         calls: u32,
         failures: u32,
         total: Duration,
@@ -269,25 +269,36 @@ pub(crate) mod device {
     impl LocateCost {
         const EVERY: u32 = 1_000;
 
-        fn add(&mut self, elapsed: Duration, result: sys::Result) {
+        pub(crate) const fn new(function: &'static str) -> Self {
+            Self {
+                function,
+                calls: 0,
+                failures: 0,
+                total: Duration::ZERO,
+                max: Duration::ZERO,
+            }
+        }
+
+        pub(crate) fn add(&mut self, elapsed: Duration, result: sys::Result) {
             self.calls += 1;
             self.total += elapsed;
             self.max = self.max.max(elapsed);
             if result != sys::Result::SUCCESS {
                 if self.failures == 0 {
-                    log::warn!("xrLocateBodyJointsFB returned {result:?}");
+                    log::warn!("{} returned {result:?}", self.function);
                 }
                 self.failures += 1;
             }
             if self.calls == Self::EVERY {
                 log::info!(
-                    "Meta body locate: {} calls, {} failed, mean {} us, max {} us",
+                    "{}: {} calls, {} failed, mean {} us, max {} us",
+                    self.function,
                     self.calls,
                     self.failures,
                     (self.total / self.calls).as_micros(),
                     self.max.as_micros()
                 );
-                *self = Self::default();
+                *self = Self::new(self.function);
             }
         }
     }
@@ -376,7 +387,7 @@ pub(crate) mod device {
                     };
                     FULL_BODY_JOINT_COUNT
                 ],
-                cost: LocateCost::default(),
+                cost: LocateCost::new("xrLocateBodyJointsFB"),
             })
         }
 

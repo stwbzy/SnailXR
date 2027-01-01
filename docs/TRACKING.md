@@ -19,6 +19,7 @@ The first row selects **which source provides trackers to the game**:
 - **SlimeVR:** physical trackers that SlimeVR has already connected to SnailXR.
 - **Standable:** Standable v3.1+ virtual trackers hosted natively on Linux via `snail-standable-host`.
 - **Meta XR FBT-E** (protocol v0.23, `META_BODY_V1`): Meta Quest inside-out full-body tracking streamed from the headset (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`), with stability supervisor, leg lock, and headset calibration reset (**Reset calibration**).
+- **PICO FBT-E** (experimental, never tried on a real PICO): the same source on a PICO headset, from its **PICO Motion Trackers** (`XR_BD_body_tracking`). The trackers must be paired, worn and calibrated (**Calibrate trackers** opens the PICO app); without them, use «Estimated». It has the same supervisor and leg lock, and no height setting.
 
 Only the selected source writes tracker poses, so estimated tracking and SlimeVR never overwrite each other. When you switch sources, the game briefly loses the previous trackers and picks up the new ones without restarting.
 

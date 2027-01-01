@@ -330,7 +330,7 @@ fn window_range(row: RowId, value: i16, unit: &'static str) -> Control {
 // -------------------------------------------------------------------- Pages
 
 /// The source the PC gives the game: 0 off, 1 estimated, 2 SlimeVR, 3 Standable,
-/// 4 Meta.
+/// 4 the headset (Meta or PICO).
 fn body_source(model: &MenuModel) -> u8 {
     model.remote.choice(SettingId::BODY_SOURCE).unwrap_or(0)
 }
@@ -496,7 +496,16 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
             TextId::TabAudio,
             &[R::Audio, R::Volume, R::Microphone, R::MicGain],
         )],
-        Section::Tracking => tracking_pages(body_source(model), state.part),
+        Section::Tracking => {
+            let mut pages = tracking_pages(body_source(model), state.part);
+            if model.pico_body && body_source(model) == 4 {
+                // PICO measures the user in its own calibration.
+                for page in &mut pages {
+                    page.rows.retain(|row| *row != RowId::Height);
+                }
+            }
+            pages
+        }
         Section::Settings => vec![
             page(
                 TextId::ArpaPageInterface,
@@ -1058,6 +1067,9 @@ impl RowId {
             };
             let mut allowed = (1_u16 << u16::from(options).min(15)) - 1;
             // A PC without the Meta source offers one option less.
+            if self == Self::Source && model.pico_body {
+                names[4] = tr(T::TrackingPico);
+            }
             if matches!(self, Self::Codec | Self::Source) {
                 names.truncate(usize::from(options).min(names.len()));
             }
@@ -1420,6 +1432,14 @@ impl RowId {
                 T::ArpaMetaSupervisorSub,
                 T::ArpaMetaSupervisorHelp,
             ),
+            Self::MetaReset if model.pico_body => {
+                view.control = action(tr(T::ArpaPicoCalibrateAction));
+                name(
+                    T::ArpaPicoCalibrate,
+                    T::ArpaPicoCalibrateSub,
+                    T::ArpaPicoCalibrateHelp,
+                )
+            }
             Self::MetaReset => {
                 view.control = action(tr(T::ArpaMetaResetAction));
                 name(T::ArpaMetaReset, T::ArpaMetaResetSub, T::ArpaMetaResetHelp)
@@ -1435,7 +1455,9 @@ impl RowId {
                     value: entries.len().to_string(),
                     warn: entries.is_empty() || held > 0,
                 };
-                let help = if entries.is_empty() {
+                let help = if entries.is_empty() && model.pico_body {
+                    tr(T::ArpaPicoWaiting)
+                } else if entries.is_empty() {
                     tr(T::ArpaMetaWaiting)
                 } else {
                     trackers_text(entries, language)

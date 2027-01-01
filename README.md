@@ -265,6 +265,9 @@ tools/build_quest_apk.sh --release
 tools/build_quest_apk.sh --release --headset pico
 ```
 
+> [!NOTE]
+> **PICO is experimental: no one has run this APK on a real PICO yet.** Two Meta features do not exist there: the **measured wireframe room** (no `XR_META_environment_depth` on the Neo3, PICO 4 and 4 Ultra; only the outlines of the cameras are left) and **Meta body tracking** (`XR_FB_body_tracking`). Full body comes from the PICO Motion Trackers instead. Details in [PICO APK](apps/snail-quest/README.md#pico-apk).
+
 > [!IMPORTANT]
 > `snail-server serve` requires a paired headset (4-digit code) and automatically enables `TRANSPORT_AEAD_V1` encryption on `v0.31+`. `tools/run_pcvr_server.sh` runs a development mode (`pcvr-zero-copy`) **without pairing or encryption** for trusted local networks only; a previously paired headset refuses unpaired connections unless you choose *Forget this PC* in the headset menu. See [Pairing](apps/snail-server/README.md#pairing).
 

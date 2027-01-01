@@ -26,5 +26,7 @@
         <meta-data android:name="pvr.display.orientation" android:value="180" />
         <meta-data android:name="handtracking" android:value="1" />
         <meta-data android:name="Hand_Tracking_HighFrequency" android:value="1" />
+        <!-- Body tracking with the PICO Motion Trackers («Swift» inside PICO OS). -->
+        <meta-data android:name="PICO.swift.feature" android:value="1" />
     </application>
 </manifest>

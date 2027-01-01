@@ -2,9 +2,15 @@
 
 #[cfg(any(target_os = "android", test))]
 mod android_math;
+#[cfg(target_os = "android")]
+mod body_device;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
 mod body_meta;
+#[cfg(any(target_os = "android", test))]
+#[allow(unsafe_code)]
+mod body_pico;
+mod body_source;
 mod desktop;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
@@ -32,6 +38,7 @@ mod sequencing;
 #[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
 mod ssw_warp;
+pub use body_source::BodyTrackingSource;
 pub use desktop::{
     desktop_anchor, desktop_shape, fade_scale, surface_layer_cylinder_shape, DesktopLayout,
     DesktopShape, DESKTOP_DISTANCE_RANGE, DESKTOP_FADE, DESKTOP_WIDTH_RANGE,
@@ -69,8 +76,8 @@ mod android;
 
 #[cfg(target_os = "android")]
 pub use android::{
-    android_surface_swapchain_supported, headset_monotonic_now, meta_body_tracking_supported,
-    run_android, run_android_with_pcvr_controls, run_android_with_tracking,
+    android_surface_swapchain_supported, body_tracking_source, headset_monotonic_now, run_android,
+    run_android_with_pcvr_controls, run_android_with_tracking,
     run_android_with_tracking_and_synthetic,
     run_android_with_tracking_and_synthetic_and_vulkan_probe,
     run_android_with_tracking_synthetic_and_live_vulkan, AndroidHardwareBufferFormatReport,

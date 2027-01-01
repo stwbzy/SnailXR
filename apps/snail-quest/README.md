@@ -141,6 +141,57 @@ adb shell monkey -p io.github.stwbzy.snailxr 1
 adb logcat -s SnailXR
 ```
 
+### PICO APK
+
+From the root of the repository:
+
+```sh
+tools/build_quest_apk.sh --release --headset pico
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-pico.apk
+```
+
+`--headset pico` only changes the manifest (`android/app/src/pico/AndroidManifest.xml`,
+merged over the main one): `pvr.app.type=vr`, without which PICO OS opens the app
+as a flat window, `PICO.swift.feature` for the Motion Trackers, and no Meta
+permissions. The native library is the same for both headsets and decides at
+run time from the OpenXR extensions it finds. Do not install the Quest APK on a
+PICO, nor the other way round.
+
+**Nobody has run it on a real PICO yet.** It was built from the OpenXR registry
+and from what other projects measured, and tested on the PC only.
+
+What a PICO does not have, from the
+[Khronos extension matrix](https://github.khronos.org/OpenXR-Inventory/runtime_extension_support.html):
+
+| Feature on Quest | Needs | Neo3 / PICO 4 | PICO 4 Ultra | On a PICO |
+|---|---|---|---|---|
+| Wireframe room, measured (walls, squares, «Nearby») | `XR_META_environment_depth` | No | No | «Wireframe» falls back to the outlines the cameras see (`XR_FB_passthrough`), as on a Quest without the sensor. Not checked on a PICO. |
+| Meta body tracking | `XR_FB_body_tracking` + `XR_META_body_tracking_full_body` | No | No | Replaced by PICO body tracking, below. |
+| Suggested height, high fidelity | `XR_META_body_tracking_calibration` / `_fidelity` | No | No | PICO measures the user in its own calibration app. |
+
+Project Swan does list `XR_META_environment_depth`, so the measured room
+could work there. These are limits of the headset: no build option turns them on.
+
+**PICO body tracking (FBT-E)** uses `XR_BD_body_tracking` (`src/body_pico.rs` in
+`snail-openxr-client`). The matrix lists it on the PICO 4 Ultra; others have
+measured it on a PICO 4 Pro with PICO OS 5.13 too.
+
+- It needs the **PICO Motion Trackers**, paired, worn and calibrated. Without
+  them the runtime still returns joints; the client drops them and the game gets
+  no trackers. «Estimated» works without trackers, from the headset and
+  controllers.
+- In the menu: **Tracking → Source → PICO**. «Calibrate trackers» opens the
+  calibration app of PICO.
+- The 24 joints become the 17 of `META_BODY_V1`, so the PC needs no update and
+  the supervisor and the leg lock are the same as on a Quest. The PC app and
+  console still call this source `meta`.
+
+Whoever tries it can help with two files: `adb logcat -s SnailXR` (lines that
+start with `PICO body:`) and, with `debug=meta_body` in the settings file, the
+recording `files/meta_body_probe.txt`.
+
+### Hardware evidence
+
 M5 hardware acceptance passed on a Quest 3S: the Oculus runtime reached a
 focused session, presented clear-color stereo frames, survived a power
 suspend/resume, and exited without a SnailXR OpenXR/Vulkan error. The exact

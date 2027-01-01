@@ -36,6 +36,8 @@ use hardware_buffer::{
     create_ycbcr_conversion, create_ycbcr_sampler, create_ycbcr_view, import_hardware_buffer,
 };
 
+use crate::body_device::{BodyExtensions, BodyTracker};
+use crate::body_source::BodyTrackingSource;
 use crate::headset::{
     performance_level, projection_reusable, projection_size, PerformanceLevel, ProjectionPicture,
     RefreshRequest,
@@ -2216,19 +2218,26 @@ fn meta_body_extensions_available(available: &xr::ExtensionSet) -> bool {
     available.fb_body_tracking && available.meta_body_tracking_full_body
 }
 
-/// The runtime has Meta full-body tracking (`META_BODY_V1` can be offered).
-/// Whether the headset model and the permission allow it is only known when
-/// the tracker is created.
-pub fn meta_body_tracking_supported() -> bool {
+fn body_source_of(available: &xr::ExtensionSet) -> Option<BodyTrackingSource> {
+    BodyTrackingSource::choose(
+        meta_body_extensions_available(available),
+        available.bd_body_tracking,
+    )
+}
+
+/// Who tracks the whole body here; with either, `META_BODY_V1` can be offered.
+/// Whether the headset model, the permission and the trackers allow it is only
+/// known when the body tracker runs.
+pub fn body_tracking_source() -> Option<BodyTrackingSource> {
     match load_android_entry().and_then(|entry| {
         entry
             .enumerate_extensions()
             .map_err(|error| BootstrapError::new("enumerate OpenXR extensions", error))
     }) {
-        Ok(available) => meta_body_extensions_available(&available),
+        Ok(available) => body_source_of(&available),
         Err(error) => {
-            log::warn!("OpenXR pre-check for Meta body tracking failed: {error}");
-            false
+            log::warn!("OpenXR pre-check for body tracking failed: {error}");
+            None
         }
     }
 }
@@ -2343,24 +2352,35 @@ where
     extensions.ext_hand_tracking = available.ext_hand_tracking;
     extensions.ext_user_presence = available.ext_user_presence;
     extensions.ext_performance_settings = available.ext_performance_settings;
-    let meta_body_available = meta_body_extensions_available(&available);
-    let meta_body_fidelity = meta_body_available
-        && available
-            .other
-            .iter()
-            .any(|name| name.as_slice() == crate::body_meta::device::FIDELITY_EXTENSION);
-    if meta_body_available {
+    let has_other = |name: &[u8]| available.other.iter().any(|other| other == name);
+    let body_source = body_source_of(&available);
+    let on_meta = body_source == Some(BodyTrackingSource::Meta);
+    let on_pico = body_source == Some(BodyTrackingSource::Pico);
+    let body_extensions = BodyExtensions {
+        source: body_source,
+        fidelity: on_meta && has_other(crate::body_meta::device::FIDELITY_EXTENSION),
+        metrics: on_pico && has_other(crate::body_pico::device::METRICS_EXTENSION),
+    };
+    if on_meta {
         extensions.fb_body_tracking = true;
         extensions.meta_body_tracking_full_body = true;
         extensions.meta_body_tracking_calibration = available.meta_body_tracking_calibration;
-        if meta_body_fidelity {
+        if body_extensions.fidelity {
             extensions
                 .other
                 .push(crate::body_meta::device::FIDELITY_EXTENSION.to_vec());
         }
     }
+    if on_pico {
+        extensions.bd_body_tracking = true;
+        if body_extensions.metrics {
+            extensions
+                .other
+                .push(crate::body_pico::device::METRICS_EXTENSION.to_vec());
+        }
+    }
     log::info!(
-        "Meta body tracking: available={meta_body_available} calibration={} fidelity={meta_body_fidelity}",
+        "Body tracking: {body_extensions:?} calibration={}",
         available.meta_body_tracking_calibration
     );
 
@@ -2468,9 +2488,9 @@ where
     };
     let mut hands_resting = false;
     let mut had_tracked_hands = false;
-    // Created only while the app asks for Meta body tracking.
+    // Created only while the app asks for body tracking.
     let mut meta_body_control = crate::body_meta::MetaBodyControl::default();
-    let mut meta_body_tracker: Option<crate::body_meta::device::MetaBodyTracker> = None;
+    let mut meta_body_tracker: Option<BodyTracker> = None;
     let mut meta_body_skeleton = crate::body_meta::SkeletonWatch::default();
     let mut free_fingers = [crate::hands::FreeFingers::default(); 2];
     let mut optical_hands = crate::hands::OpticalHands::default();
@@ -3039,38 +3059,27 @@ where
                 }
             }
 
-            let actions = meta_body_control.plan(overlay.meta_body_request(), meta_body_available);
+            let request = body_extensions.request(overlay.meta_body_request());
+            let actions = meta_body_control.plan(request, body_extensions.source.is_some());
             if actions.destroy {
                 meta_body_tracker = None;
                 meta_body_skeleton.reset();
-                log::info!("Meta body tracker destroyed");
+                log::info!("Body tracker destroyed");
             }
             if actions.create {
-                match crate::body_meta::device::MetaBodyTracker::create(
-                    &instance,
-                    &session,
-                    meta_body_fidelity,
-                ) {
+                match BodyTracker::create(body_extensions, &instance, system, &session) {
                     Ok(tracker) => {
-                        log::info!("Meta body tracker created");
+                        log::info!("Body tracker created");
                         meta_body_tracker = Some(tracker);
                     }
                     Err(error) => {
-                        log::warn!("Meta body tracker unavailable: {error}");
+                        log::warn!("Body tracker unavailable: {error}");
                         meta_body_control.creation_failed();
                     }
                 }
             }
             if let Some(tracker) = &meta_body_tracker {
-                if let Some(high) = actions.request_fidelity {
-                    tracker.request_fidelity(high);
-                }
-                if actions.reset_calibration {
-                    tracker.reset_calibration();
-                }
-                if let Some(height_cm) = actions.suggest_height_cm {
-                    tracker.suggest_height(height_cm);
-                }
+                tracker.apply(actions);
             }
 
             // Not gated on focus: without fresh tracking the PC drops every
