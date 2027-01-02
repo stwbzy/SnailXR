@@ -7,7 +7,7 @@ description = "SnailXR message delivery and transport boundary."
 readme = "README.md"
 
 [dependencies]
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hkdf = "0.12"
 libc = "0.2"
 sha2 = "0.10"
