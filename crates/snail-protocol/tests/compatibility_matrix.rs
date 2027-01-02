@@ -41,18 +41,19 @@ use snail_protocol::{
     StreamProtocolConfiguration, StreamReady, StreamStart, StreamStop, StreamStopReason,
     StreamersFlags, StreamersStatus, TelemetryQuantiles, TextInputAction, TextInputEvent,
     TextInputState, TrackedPose, TrackerEntry, TrackingCommand, TrackingPacket, TrackingRequest,
-    TrackingResult, TrackingStatus, VideoFeedback, VideoNack, VideoPacket, VideoShardPacket,
-    ViewLayout, VrNotification, WireList, WorkspaceEntry, WorkspaceList, AUDIO_MINOR, BODY_MINOR,
-    DESKTOP_LAYER_AV1_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR, GAMEPAD_BTN_A,
-    GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_START, GAMEPAD_MINOR, GAME_LAUNCHER_MINOR,
-    HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, MAX_NACK_SHARDS,
-    MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES, MEDIA_FLAG_HAS_MEDIA,
-    META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR,
-    OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, SETTINGS_DESKTOP_MINOR,
-    SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR, SSW_PANELS_MINOR,
-    STREAMERS_MINOR, TEN_BIT_MINOR, TEXT_INPUT_FLAG_OPEN, TEXT_INPUT_MINOR, TRACKING_MINOR,
-    TRANSPORT_AEAD_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR,
-    WORKSPACE_FLAG_FOCUSED, WORKSPACE_FLAG_VISIBLE,
+    TrackingResult, TrackingStatus, VideoFeedback, VideoNack, VideoNackMap, VideoPacket,
+    VideoShardPacket, ViewLayout, VrNotification, WireList, WorkspaceEntry, WorkspaceList,
+    AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_AV1_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR,
+    FOVEATION_MINOR, GAMEPAD_BTN_A, GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_START, GAMEPAD_MINOR,
+    GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
+    MAX_NACK_SHARDS, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES,
+    MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR,
+    OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    REED_SOLOMON_FEC_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR,
+    SSW_HANDS_MINOR, SSW_MINOR, SSW_PANELS_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
+    TEXT_INPUT_FLAG_OPEN, TEXT_INPUT_MINOR, TRACKING_MINOR, TRANSPORT_AEAD_MINOR,
+    USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR, WORKSPACE_FLAG_FOCUSED,
+    WORKSPACE_FLAG_VISIBLE,
 };
 
 const fn v(minor: u16) -> ProtocolVersion {
@@ -60,7 +61,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 37] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 39] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -101,6 +102,11 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 37] = [
     (CapabilityFlags::TRANSPORT_AEAD_V1, TRANSPORT_AEAD_MINOR),
     (CapabilityFlags::SSW_PANELS_V1, SSW_PANELS_MINOR),
     (CapabilityFlags::TEXT_INPUT_V1, TEXT_INPUT_MINOR),
+    (
+        CapabilityFlags::REED_SOLOMON_VIDEO_FEC,
+        REED_SOLOMON_FEC_MINOR,
+    ),
+    (CapabilityFlags::FAST_NACK_V2, REED_SOLOMON_FEC_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {
@@ -1027,6 +1033,19 @@ fn canonical_message_cases() -> Vec<MessageCase> {
                 text: "a",
             }),
         },
+        MessageCase {
+            tag: MessageType::VideoNackMap as u8,
+            name: "VideoNackMap",
+            introduced_minor: REED_SOLOMON_FEC_MINOR,
+            required_capability: CapabilityFlags::FAST_NACK_V2,
+            message: Message::VideoNackMap(VideoNackMap {
+                sequence: Sequence::new(61),
+                stream_id: sid,
+                frame_id: FrameId::new(4),
+                first_shard: 2,
+                map: &[0b101],
+            }),
+        },
     ]
 }
 
@@ -1035,7 +1054,7 @@ fn all_message_types_encode_decode_and_gate_across_v05_to_current() {
     let cases = canonical_message_cases();
     assert_eq!(
         cases.len(),
-        MessageType::TextInputEvent as usize,
+        MessageType::VideoNackMap as usize,
         "extend canonical_message_cases when adding a new MessageType"
     );
     let mut seen_tags = vec![false; cases.len() + 1];

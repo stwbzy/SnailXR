@@ -24,6 +24,7 @@ use crate::codec_v26;
 use crate::codec_v27;
 use crate::codec_v30;
 use crate::codec_v32;
+use crate::codec_v33;
 use crate::desktop::StreamContent;
 use crate::messages::{
     ClientHello, ClientTelemetry, ClockSyncComplete, ClockSyncRequest, ClockSyncResponse,
@@ -578,6 +579,10 @@ fn validate_message(envelope: &Envelope<'_>) -> Result<(MessageType, usize), Enc
         Message::HandTracking(_) => (
             MessageType::of(&envelope.message),
             codec_v18::payload_len(&envelope.message)?,
+        ),
+        Message::VideoNackMap(_) => (
+            MessageType::of(&envelope.message),
+            codec_v33::payload_len(&envelope.message)?,
         ),
         Message::VideoNack(_) => (
             MessageType::of(&envelope.message),
@@ -1209,6 +1214,7 @@ fn write_message(writer: &mut Writer<'_>, message: &Message<'_>, version: Protoc
         }
         Message::HandTracking(_) => codec_v18::write(writer, message),
         Message::VideoNack(_) => codec_v21::write(writer, message),
+        Message::VideoNackMap(_) => codec_v33::write(writer, message),
         Message::BodyJoints(_) | Message::BodySkeleton(_) => codec_v23::write(writer, message),
         Message::WorkspaceList(_) => codec_v26::write(writer, message),
         Message::GamepadState(_) => codec_v27::write(writer, message),
@@ -1700,6 +1706,7 @@ fn read_message<'a>(
         | MessageType::BodyProportions => codec_v17::read(reader, message_type),
         MessageType::HandTracking => codec_v18::read(reader),
         MessageType::VideoNack => codec_v21::read(reader),
+        MessageType::VideoNackMap => codec_v33::read(reader),
         MessageType::BodyJoints | MessageType::BodySkeleton => {
             codec_v23::read(reader, message_type)
         }

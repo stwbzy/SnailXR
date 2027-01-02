@@ -317,6 +317,52 @@ impl VideoNack {
     }
 }
 
+/// Longest [`VideoNackMap::map`].
+pub const MAX_NACK_MAP_BYTES: usize = 64;
+
+/// Headset request to resend any number of data shards of one recent frame
+/// (`v0.33`, `FAST_NACK_V2`). Best effort, like [`VideoNack`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoNackMap<'a> {
+    /// Request sequence number.
+    pub sequence: Sequence,
+    /// Video stream generation that owns the frame.
+    pub stream_id: StreamId,
+    /// Incomplete frame.
+    pub frame_id: FrameId,
+    /// The first shard asked for.
+    pub first_shard: u16,
+    /// Bit `b` of byte `n` asks for shard `first_shard + 8 * n + b`. Starts
+    /// with a set bit, ends with a nonzero byte, `1..=MAX_NACK_MAP_BYTES`.
+    pub map: &'a [u8],
+}
+
+impl<'a> VideoNackMap<'a> {
+    /// The map for these ascending shards, written in `map`: its first shard
+    /// and its length. Shards too far from the first one are left out.
+    pub fn fill(shards: &[u16], map: &mut [u8; MAX_NACK_MAP_BYTES]) -> Option<(u16, usize)> {
+        let first = *shards.first()?;
+        let mut length = 0;
+        *map = [0; MAX_NACK_MAP_BYTES];
+        for shard in shards {
+            let bit = usize::from(shard.checked_sub(first)?);
+            let Some(byte) = map.get_mut(bit / 8) else {
+                break;
+            };
+            *byte |= 1 << (bit % 8);
+            length = bit / 8 + 1;
+        }
+        Some((first, length))
+    }
+
+    /// The requested shard indices, ascending.
+    pub fn shards(self) -> impl Iterator<Item = u16> + 'a {
+        let bits =
+            (0..self.map.len() * 8).filter(move |bit| self.map[bit / 8] >> (bit % 8) & 1 != 0);
+        bits.filter_map(move |bit| self.first_shard.checked_add(bit as u16))
+    }
+}
+
 /// Replaceable cumulative observation of one unreliable video stream.
 ///
 /// Feedback is transport-neutral and does not request retransmission. A newer
@@ -1183,6 +1229,8 @@ pub enum Message<'a> {
     TextInputState(crate::text_input::TextInputState<'a>),
     /// Edit action from the headset's floating keyboard (`v0.32`, `TEXT_INPUT_V1`).
     TextInputEvent(crate::text_input::TextInputEvent<'a>),
+    /// Selective retransmission request (`v0.33`, `FAST_NACK_V2`).
+    VideoNackMap(VideoNackMap<'a>),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

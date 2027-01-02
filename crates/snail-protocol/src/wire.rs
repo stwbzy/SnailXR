@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 32;
+pub const PROTOCOL_MINOR: u16 = 33;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -136,6 +136,10 @@ pub const PRESENT_TELEMETRY_MINOR: u16 = 31;
 
 /// First minor with bidirectional in-VR text input (`TextInputState`, `TextInputEvent`, `TEXT_INPUT_V1`).
 pub const TEXT_INPUT_MINOR: u16 = 32;
+
+/// First minor with Reed-Solomon parity (`REED_SOLOMON_VIDEO_FEC`, [`crate::fec_rs`])
+/// and with `VideoNackMap` (`FAST_NACK_V2`).
+pub const REED_SOLOMON_FEC_MINOR: u16 = 33;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -488,6 +492,8 @@ pub enum MessageType {
     TextInputState = 59,
     /// [`crate::TextInputEvent`]
     TextInputEvent = 60,
+    /// [`crate::VideoNackMap`]
+    VideoNackMap = 61,
 }
 
 impl MessageType {
@@ -554,6 +560,7 @@ impl MessageType {
             Message::GameLaunchStatus(_) => Self::GameLaunchStatus,
             Message::TextInputState(_) => Self::TextInputState,
             Message::TextInputEvent(_) => Self::TextInputEvent,
+            Message::VideoNackMap(_) => Self::VideoNackMap,
         }
     }
 
@@ -619,6 +626,7 @@ impl MessageType {
             58 => Some(Self::GameLaunchStatus),
             59 => Some(Self::TextInputState),
             60 => Some(Self::TextInputEvent),
+            61 => Some(Self::VideoNackMap),
             _ => None,
         }
     }
@@ -670,6 +678,7 @@ impl MessageType {
                 GAME_LAUNCHER_MINOR
             }
             Self::TextInputState | Self::TextInputEvent => TEXT_INPUT_MINOR,
+            Self::VideoNackMap => REED_SOLOMON_FEC_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -714,6 +723,7 @@ impl MessageType {
                 CapabilityFlags::GAME_LAUNCHER_V1
             }
             Self::TextInputState | Self::TextInputEvent => CapabilityFlags::TEXT_INPUT_V1,
+            Self::VideoNackMap => CapabilityFlags::FAST_NACK_V2,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

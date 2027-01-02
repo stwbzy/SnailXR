@@ -20,9 +20,11 @@ mod codec_v26;
 mod codec_v27;
 mod codec_v30;
 mod codec_v32;
+mod codec_v33;
 mod desktop;
 mod discovery;
 pub mod fec;
+pub mod fec_rs;
 mod games;
 mod list;
 mod messages;
@@ -78,10 +80,10 @@ pub use messages::{
     PointerButton, PointerMotion, PointerScroll, ServerHello, SettingsQuery, SettingsResult,
     SettingsSnapshot, SettingsUpdate, SourceList, SourceSelect, SswTelemetry, StreamReady,
     StreamStart, StreamStop, StreamersStatus, TelemetryQuantiles, TrackingPacket, VideoFeedback,
-    VideoNack, VideoPacket, VideoShardPacket, VrNotification, BATTERY_FLAG_CHARGING,
+    VideoNack, VideoNackMap, VideoPacket, VideoShardPacket, VrNotification, BATTERY_FLAG_CHARGING,
     CHATBOX_FLAG_PLAY_SFX, CHATBOX_FLAG_SEND_IMMEDIATELY, CHATBOX_FLAG_TYPING_OFF,
-    CHATBOX_FLAG_TYPING_ON, MAX_NACK_SHARDS, MEDIA_FLAG_CAN_CONTROL, MEDIA_FLAG_HAS_MEDIA,
-    MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
+    CHATBOX_FLAG_TYPING_ON, MAX_NACK_MAP_BYTES, MAX_NACK_SHARDS, MEDIA_FLAG_CAN_CONTROL,
+    MEDIA_FLAG_HAS_MEDIA, MEDIA_FLAG_MUTED, MEDIA_FLAG_PLAYING,
 };
 pub use meta_body::{
     BodyCalibration, BodyFidelity, BodyJoint, BodyJointsPacket, BodySkeleton, BodySkeletonJoint,
@@ -173,6 +175,6 @@ pub use wire::{
     MOTION_FIELD_CHUNK_HEADER_LEN, SSW_MINOR, SSW_TELEMETRY_LEN,
 };
 pub use wire::{
-    GAME_LAUNCHER_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_PANELS_MINOR, TEXT_INPUT_MINOR,
-    TRANSPORT_AEAD_MINOR, WORKSPACES_MINOR,
+    GAME_LAUNCHER_MINOR, REED_SOLOMON_FEC_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR,
+    SSW_PANELS_MINOR, TEXT_INPUT_MINOR, TRANSPORT_AEAD_MINOR, WORKSPACES_MINOR,
 };

@@ -306,6 +306,13 @@ impl CapabilityFlags {
     /// Bidirectional in-VR text input (`TextInputState`, `TextInputEvent`; `v0.32`).
     /// Lets OpenXR/VR applications summon SnailXR's floating 3D keyboard directly.
     pub const TEXT_INPUT_V1: Self = Self(1 << 36);
+    /// The parity of video shards is Reed-Solomon ([`crate::fec_rs`]) and not
+    /// XOR (`v0.33`). Needs [`Self::INTERLEAVED_VIDEO_FEC`]; the header of a
+    /// shard is the same.
+    pub const REED_SOLOMON_VIDEO_FEC: Self = Self(1 << 37);
+    /// Missing video shards are asked for with `VideoNackMap`, up to twice per
+    /// frame (`v0.33`).
+    pub const FAST_NACK_V2: Self = Self(1 << 38);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
