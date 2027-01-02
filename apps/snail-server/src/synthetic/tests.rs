@@ -2494,7 +2494,9 @@ fn a_frame_crosses_the_wired_lanes_without_touching_udp() {
 
 #[test]
 fn keyframe_request_is_suppressed_only_while_newer_idr_is_in_flight() {
-    use super::{idr_already_in_flight, FrameId, LIVE_IDR_IN_FLIGHT_WINDOW};
+    use super::{FrameId, LIVE_IDR_IN_FLIGHT_WINDOW};
+    let idr_already_in_flight =
+        |sent, last_good| super::idr_already_in_flight(sent, last_good, LIVE_IDR_IN_FLIGHT_WINDOW);
     let now = Instant::now();
     // No IDR yet: always honour.
     assert!(!idr_already_in_flight(None, FrameId::new(9)));

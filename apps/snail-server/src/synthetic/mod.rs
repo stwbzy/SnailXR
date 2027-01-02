@@ -59,6 +59,9 @@ use handshake::*;
 pub use pacing::*;
 
 const LIVE_IDR_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(150);
+/// The same for a frame that recovers without being a keyframe: it is light and
+/// the headset asks again after 80 ms.
+const RECOVERY_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(60);
 
 /// What settings 24 and 38 look like to a headset that cannot feed the Meta
 /// source.
@@ -1155,6 +1158,9 @@ impl M7SyntheticServer {
         if reed_solomon_enabled() {
             features = features.union(CapabilityFlags::REED_SOLOMON_VIDEO_FEC);
         }
+        if frame_recovery_enabled() {
+            features = features.union(CapabilityFlags::FRAME_RECOVERY_V1);
+        }
         if self.settings.is_some() {
             features = features.union(CapabilityFlags::SETTINGS_V1);
         }
@@ -1269,6 +1275,11 @@ impl M7SyntheticServer {
                 session.receiver.negotiated_features(),
                 CapabilityFlags::REED_SOLOMON_VIDEO_FEC,
             );
+        let frame_recovery = snail_protocol::capability_negotiated(
+            version,
+            session.receiver.negotiated_features(),
+            CapabilityFlags::FRAME_RECOVERY_V1,
+        );
         let dynamic_ctrl = live.as_ref().and_then(|run| run.controller.clone());
         let desktop_session = self.desktop.is_some()
             && snail_protocol::capability_negotiated(
@@ -1642,6 +1653,8 @@ impl M7SyntheticServer {
         let mut keyframe_requests_suppressed_in_flight = 0_u64;
         let mut recovery_keyframes_sent = 0_u64;
         let mut last_idr_sent: Option<(FrameId, Instant)> = None;
+        let mut last_recovery_sent: Option<(FrameId, Instant)> = None;
+        let mut recovery_frames_sent = 0_u64;
         let mut live_keyframes_sent = 0_u64;
         let mut next_link_health = Instant::now();
         let mut force_keyframe = false;
@@ -1762,6 +1775,7 @@ impl M7SyntheticServer {
                             pending_live_frame = None;
                         }
                         last_idr_sent = None;
+                        last_recovery_sent = None;
                         if let Some(ref run) = *live {
                             run.mailbox.request_idr();
                         }
@@ -2265,6 +2279,7 @@ impl M7SyntheticServer {
                                         pending_live_frame = None;
                                     }
                                     last_idr_sent = None;
+                                    last_recovery_sent = None;
                                     last_live_frame_id = None;
                                     if let Some(ref run) = *live {
                                         run.mailbox.request_idr();
@@ -2299,10 +2314,21 @@ impl M7SyntheticServer {
                                         if idr_already_in_flight(
                                             last_idr_sent,
                                             request.last_good_frame,
-                                        ) {
+                                            LIVE_IDR_IN_FLIGHT_WINDOW,
+                                        ) || (request.last_good_frame.get() != 0
+                                            && idr_already_in_flight(
+                                                last_recovery_sent,
+                                                request.last_good_frame,
+                                                RECOVERY_IN_FLIGHT_WINDOW,
+                                            ))
+                                        {
                                             keyframe_requests_suppressed_in_flight =
                                                 keyframe_requests_suppressed_in_flight
                                                     .saturating_add(1);
+                                        } else if frame_recovery
+                                            && request.last_good_frame.get() != 0
+                                        {
+                                            run.mailbox.request_recovery(request.last_good_frame);
                                         } else {
                                             run.mailbox.request_idr();
                                             record_keyframe_request(
@@ -2402,6 +2428,7 @@ impl M7SyntheticServer {
                     let receiver = session.receiver.report(self.clock.now()?)?;
                     run.mailbox.set_link_health(crate::LinkHealth {
                         keyframes_sent: live_keyframes_sent,
+                        recovery_frames_sent,
                         keyframe_requests: keyframe_requests_received,
                         keyframe_requests_held: keyframe_requests_suppressed_in_flight,
                         clock_uncertainty_ns: receiver
@@ -3116,6 +3143,11 @@ impl M7SyntheticServer {
                                             if frame.metadata.flags.contains(FrameFlags::KEYFRAME) {
                                                 live_keyframes_sent += 1;
                                                 last_idr_sent =
+                                                    Some((frame.metadata.frame_id, Instant::now()));
+                                            }
+                                            if frame.metadata.flags.contains(FrameFlags::RECOVERY) {
+                                                recovery_frames_sent += 1;
+                                                last_recovery_sent =
                                                     Some((frame.metadata.frame_id, Instant::now()));
                                             }
                                             if force_keyframe {

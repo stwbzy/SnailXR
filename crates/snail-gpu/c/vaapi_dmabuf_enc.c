@@ -2856,7 +2856,9 @@ int snail_va_enc_encode_surface_gop(
     *out_len = 0;
 
     int is_idr = (!allow_p || force_idr || !enc->has_ref ||
-                  (enc->max_gop_frames > 0 && enc->gop_pos >= enc->max_gop_frames))
+                  /* A narrow network has no room for those nobody asked for. */
+                  (enc->max_gop_frames > 0 && !enc->narrow &&
+                   enc->gop_pos >= enc->max_gop_frames))
                      ? 1
                      : 0;
     uint32_t curr_slot = (enc->has_ref && !is_idr) ? (enc->ref_slot ^ 1u) : 0u;

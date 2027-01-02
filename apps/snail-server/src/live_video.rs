@@ -48,6 +48,8 @@ pub struct LiveMailboxReport {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LinkHealth {
     pub keyframes_sent: u64,
+    /// Frames that recovered from a loss without being keyframes.
+    pub recovery_frames_sent: u64,
     /// Requests of the headset, and those left out because one was on its way.
     pub keyframe_requests: u64,
     pub keyframe_requests_held: u64,
@@ -76,7 +78,7 @@ impl LinkHealth {
         );
         format!(
             "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={}) queue={}ms brake={brake} \
-             lost={:.1}% audio_copies={}",
+             lost={:.1}% audio_copies={} recovered={}",
             self.keyframes_sent,
             self.keyframe_requests,
             self.keyframe_requests_held,
@@ -84,6 +86,7 @@ impl LinkHealth {
             self.queue_ms,
             f32::from(self.loss_permille) / 10.0,
             self.audio_copies,
+            self.recovery_frames_sent,
         )
     }
 }
@@ -95,6 +98,8 @@ struct Inner {
     drained: Condvar,
     stopped: AtomicBool,
     force_idr: AtomicBool,
+    /// Last frame the headset could decode, when a loss waits for its answer.
+    recover_from: AtomicU64,
     published: AtomicU64,
     taken: AtomicU64,
     replaced: AtomicU64,
@@ -229,6 +234,23 @@ impl LiveVideoMailbox {
     /// Consumes a pending IDR request if set.
     pub fn take_idr_request(&self) -> bool {
         self.0.force_idr.swap(false, Ordering::AcqRel)
+    }
+
+    /// The headset has every frame up to `last_good` but lost a later one.
+    pub fn request_recovery(&self, last_good: FrameId) {
+        self.0
+            .recover_from
+            .store(last_good.get(), Ordering::Release);
+    }
+
+    pub fn wants_recovery(&self) -> bool {
+        self.0.recover_from.load(Ordering::Acquire) != 0
+    }
+
+    /// Consumes the newest [`Self::request_recovery`].
+    pub fn take_recovery(&self) -> Option<FrameId> {
+        let last_good = self.0.recover_from.swap(0, Ordering::AcqRel);
+        (last_good != 0).then(|| FrameId::new(last_good))
     }
 
     pub fn try_publish(&self, frame: LiveEncodedFrame) -> bool {

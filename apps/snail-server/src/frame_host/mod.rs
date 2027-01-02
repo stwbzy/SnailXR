@@ -2585,6 +2585,7 @@ fn run_frame_host_worker(
         codec: controller.codec_preference(),
     };
     let mut last_desktop: Option<DesktopFrame> = None;
+    let mut loss_answer = LossAnswer::default();
     let mut desktop_dirty = false;
     let mut desktop_bitrate_bps = config
         .desktop
@@ -3548,8 +3549,11 @@ fn run_frame_host_worker(
                 }
                 // A still desktop sends nothing, but a lost or new stream
                 // needs a keyframe of what is on screen now.
-                if last_published_frame.is_none() || mailbox.take_idr_request() {
-                    if last_published_frame.is_some() {
+                if last_published_frame.is_none()
+                    || mailbox.wants_recovery()
+                    || mailbox.take_idr_request()
+                {
+                    if last_published_frame.is_some() && !mailbox.wants_recovery() {
                         mailbox.request_idr();
                     }
                     desktop_dirty |= last_desktop.is_some();
@@ -3563,6 +3567,7 @@ fn run_frame_host_worker(
                         let encoded = encode_desktop_frame(
                             &frame,
                             &mut session,
+                            &mut loss_answer,
                             &controller,
                             &mailbox,
                             &pose_history,
@@ -3845,8 +3850,10 @@ fn run_frame_host_worker(
                 next_frame_num = next_frame_num.saturating_add(1);
                 let gen_changed = last_published_pose_gen
                     .is_some_and(|prev| prev != prepared.pose.reference_space_generation);
-                let force_idr =
-                    last_published_frame.is_none() || gen_changed || mailbox.take_idr_request();
+                if gen_changed {
+                    mailbox.request_idr();
+                }
+                let answer = loss_answer.next(&mut session, &mailbox, last_published_frame);
                 let live_optics_entry = controller.headset_optics();
                 let live_optics = live_optics_entry.map(|(_, o)| o);
                 let mut params = comp_state.build_render_params(
@@ -3896,7 +3903,7 @@ fn run_frame_host_worker(
                     source_time,
                     &params,
                     true,
-                    force_idr,
+                    answer == Answer::Keyframe,
                     // The estimator works on the GPU while the
                     // media engine encodes this frame.
                     |luma, hsaa_seed| {
@@ -3984,6 +3991,7 @@ fn run_frame_host_worker(
                             &prepared,
                             publish_codec,
                             au,
+                            answer,
                             &mut last_published_frame,
                             &mailbox,
                             publish_now,
@@ -4187,8 +4195,7 @@ fn run_frame_host_worker(
                         }
                         let fid = FrameId::new(next_frame_num);
                         next_frame_num = next_frame_num.saturating_add(1);
-                        let force_idr =
-                            last_published_frame.is_none() || mailbox.take_idr_request();
+                        let answer = loss_answer.next(&mut session, &mailbox, last_published_frame);
                         let idle_encode_started = Instant::now();
                         session.set_foveation(controller.active_config().foveation);
                         session.set_narrow(mailbox.is_limited());
@@ -4203,7 +4210,7 @@ fn run_frame_host_worker(
                             source_time,
                             &params,
                             true,
-                            force_idr,
+                            answer == Answer::Keyframe,
                         ) {
                             Ok((au, timings)) => {
                                 let idle_encode_u64 =
@@ -4228,6 +4235,7 @@ fn run_frame_host_worker(
                                     &prepared,
                                     publish_codec,
                                     au,
+                                    answer,
                                     &mut last_published_frame,
                                     &mailbox,
                                     publish_now,
@@ -4836,6 +4844,7 @@ fn follow_rate(session: &mut ZeroCopyVideoSession, rate_bps: u32) {
 fn encode_desktop_frame(
     frame: &DesktopFrame,
     session: &mut ZeroCopyVideoSession,
+    loss_answer: &mut LossAnswer,
     controller: &DynamicStreamController,
     mailbox: &LiveVideoMailbox,
     pose_history: &[Option<PoseUpdate>; POSE_HISTORY_LEN],
@@ -4869,7 +4878,7 @@ fn encode_desktop_frame(
     }
     let fid = FrameId::new(*next_frame_num);
     *next_frame_num = next_frame_num.saturating_add(1);
-    let force_idr = last_published_frame.is_none() || mailbox.take_idr_request();
+    let answer = loss_answer.next(session, mailbox, *last_published_frame);
     let params = CompositorRenderParams {
         desktop: Some(frame.compose),
         ..CompositorRenderParams::default()
@@ -4888,7 +4897,7 @@ fn encode_desktop_frame(
         source_time,
         &params,
         true,
-        force_idr,
+        answer == Answer::Keyframe,
     ) {
         Ok((au, timings)) => {
             let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -4904,6 +4913,7 @@ fn encode_desktop_frame(
                 &prepared,
                 session_video_codec(session),
                 au,
+                answer,
                 last_published_frame,
                 mailbox,
                 now,
@@ -5147,11 +5157,58 @@ fn observe_encode_timings(
     }
 }
 
+/// Frames in a row that predict from the last good one: any is enough, and a
+/// single one lost would cost another trip to the headset.
+const RECOVERY_FRAMES: u8 = 2;
+
+/// How the next frame answers a loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Answer {
+    None,
+    Recovery,
+    Keyframe,
+}
+
+/// The loss being answered: last good frame and frames left to send.
+#[derive(Debug, Default)]
+struct LossAnswer(Option<(FrameId, u8)>);
+
+impl LossAnswer {
+    fn next(
+        &mut self,
+        session: &mut ZeroCopyVideoSession,
+        mailbox: &LiveVideoMailbox,
+        last_published_frame: Option<FrameId>,
+    ) -> Answer {
+        if let Some(last_good) = mailbox.take_recovery() {
+            self.0 = Some((last_good, RECOVERY_FRAMES));
+        }
+        let keyframe = last_published_frame.is_none() || mailbox.take_idr_request();
+        self.step(keyframe, |last_good| session.recover_from(last_good))
+    }
+
+    fn step(&mut self, keyframe: bool, recover_from: impl FnOnce(FrameId) -> bool) -> Answer {
+        let waiting = self.0.take();
+        if keyframe {
+            return Answer::Keyframe;
+        }
+        let Some((last_good, left)) = waiting else {
+            return Answer::None;
+        };
+        if !recover_from(last_good) {
+            return Answer::Keyframe;
+        }
+        self.0 = (left > 1).then(|| (last_good, left - 1));
+        Answer::Recovery
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_publish_prepared(
     prepared: &PreparedFrame,
     codec: VideoCodec,
     au: EncodedAccessUnit,
+    answer: Answer,
     last_published_frame: &mut Option<FrameId>,
     mailbox: &LiveVideoMailbox,
     now_pc: TimestampNs,
@@ -5162,9 +5219,10 @@ fn finish_publish_prepared(
         AccessUnitDependency::Independent => {
             FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
         }
-        AccessUnitDependency::Reference | AccessUnitDependency::Discardable => {
-            FrameFlags::REFERENCE_FRAME
-        }
+        AccessUnitDependency::Reference | AccessUnitDependency::Discardable => match answer {
+            Answer::Recovery => FrameFlags::REFERENCE_FRAME.union(FrameFlags::RECOVERY),
+            Answer::None | Answer::Keyframe => FrameFlags::REFERENCE_FRAME,
+        },
     };
 
     let live_frame = LiveEncodedFrame {

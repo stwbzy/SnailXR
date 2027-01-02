@@ -34,6 +34,9 @@ const LIMIT_AT_NS: u64 = 3 * SECOND;
 /// As in the server and `network/mod.rs`.
 const IDR_IN_FLIGHT_NS: u64 = 150 * MS;
 const REQUEST_RETRY_NS: u64 = 250 * MS;
+/// The same two for frames that recover without being keyframes.
+const RECOVERY_IN_FLIGHT_NS: u64 = 60 * MS;
+const RECOVERY_RETRY_NS: u64 = 80 * MS;
 const MAXIMUM_INCOMPLETE_AGE_NS: u64 = 50 * MS;
 
 /// Against loss.
@@ -60,7 +63,22 @@ struct Scenario {
     protection: Protection,
     encoder: EncoderModel,
     desktop: Desktop,
+    recovery: Recovery,
 }
+
+/// What answers a lost frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Recovery {
+    /// A keyframe, and one every [`GOP_FRAMES`] besides.
+    Keyframe,
+    /// Those only without the brake.
+    NoPeriodic,
+    /// And this many frames in a row that predict from the last good one
+    /// (`FRAME_RECOVERY_V1`).
+    LastGood(u8),
+}
+
+const GOP_FRAMES: u64 = 240;
 
 /// The video of the desktop window, on the same network: 1080p AV1 at 8 Mbps
 /// (`vq_bench`), opened at [`DESKTOP_OPENED_NS`].
@@ -145,6 +163,7 @@ enum Event {
 #[derive(Clone, Copy, Debug, Default)]
 struct Sent {
     keyframe: bool,
+    recovery: bool,
     total: usize,
     data: u16,
     parity: u16,
@@ -214,6 +233,45 @@ impl Encoder {
     }
 }
 
+/// The reference pictures of AV1 (`av1_history_advance` in `snail-gpu`).
+#[derive(Debug, Default)]
+struct History {
+    frames: [u64; 8],
+    to: usize,
+}
+
+impl History {
+    fn encoded(&mut self, frame: u64, keyframe: bool) {
+        if keyframe {
+            (self.frames, self.to) = ([frame; 8], 1);
+        } else {
+            self.frames[self.to] = frame;
+            self.to = (self.to + 1) % 8;
+        }
+    }
+
+    /// Until the next frame, which no longer fits beside them.
+    fn can_recover_from(&self, last_good: u64) -> bool {
+        last_good > 0 && self.frames.iter().any(|frame| *frame <= last_good)
+    }
+
+    fn recover_from(&mut self, last_good: u64) -> bool {
+        for frame in &mut self.frames {
+            if *frame > last_good {
+                *frame = u64::MAX;
+            }
+        }
+        let known = (0..8).filter(|i| self.frames[*i] != u64::MAX);
+        let Some(best) = known.max_by_key(|i| self.frames[*i]) else {
+            return false;
+        };
+        if self.to == best {
+            self.to = (best + 1) % 8;
+        }
+        last_good > 0
+    }
+}
+
 /// The reference chain as the network thread of the headset follows it.
 #[derive(Debug, Default)]
 struct Decoder {
@@ -221,6 +279,7 @@ struct Decoder {
     awaiting_keyframe: bool,
     outstanding: bool,
     requested_at: u64,
+    retry_ns: u64,
     last_completed: u64,
     last_good: u64,
     shown_at: Vec<u64>,
@@ -240,7 +299,9 @@ impl Decoder {
         self.awaiting_keyframe |= lost_reference;
         if let Some(frame) = update.and_then(|update| update.completed) {
             let id = frame.metadata.frame_id.get();
-            let keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
+            let flags = frame.metadata.flags;
+            let keyframe =
+                flags.contains(FrameFlags::KEYFRAME) || flags.contains(FrameFlags::RECOVERY);
             if !keyframe && self.last_completed != 0 && id > self.last_completed + 1 {
                 self.awaiting_keyframe = true;
                 drops = true;
@@ -261,7 +322,7 @@ impl Decoder {
             }
         }
         let retry =
-            self.outstanding && now - self.requested_at >= REQUEST_RETRY_NS && !keyframe_arriving;
+            self.outstanding && now - self.requested_at >= self.retry_ns && !keyframe_arriving;
         if retry || (drops && !self.outstanding) {
             self.outstanding = true;
             self.requested_at = now;
@@ -279,7 +340,7 @@ fn start_of(frame: u64, frame_ns: u64) -> u64 {
     5 * MS + (frame - 1) * frame_ns
 }
 
-fn first_shard(frame: u64, started: u64, keyframe: bool) -> [u8; MAX_VIDEO_SHARD_BYTES] {
+fn first_shard(frame: u64, started: u64, flags: FrameFlags) -> [u8; MAX_VIDEO_SHARD_BYTES] {
     let mut shard = [0; MAX_VIDEO_SHARD_BYTES];
     let metadata = FrameMetadata {
         frame_id: FrameId::new(frame),
@@ -289,14 +350,16 @@ fn first_shard(frame: u64, started: u64, keyframe: bool) -> [u8; MAX_VIDEO_SHARD
         render_pose_time: headset(1),
         render_pose: Pose::IDENTITY,
         reference_space_generation: 1,
-        flags: flags_of(keyframe),
+        flags,
     };
     encode_frame_metadata(metadata, &mut shard[..FRAME_METADATA_LEN]).unwrap();
     shard
 }
 
-fn flags_of(keyframe: bool) -> FrameFlags {
-    if keyframe {
+fn flags_of(keyframe: bool, recovery: bool) -> FrameFlags {
+    if recovery {
+        FrameFlags::RECOVERY.union(FrameFlags::REFERENCE_FRAME)
+    } else if keyframe {
         FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
     } else {
         FrameFlags::REFERENCE_FRAME
@@ -335,10 +398,16 @@ fn run(scenario: Scenario) -> Outcome {
     let mut sent = vec![Sent::default(); frames as usize + 1];
     let mut decoder = Decoder {
         frame_ns,
+        retry_ns: match scenario.recovery {
+            Recovery::LastGood(_) => RECOVERY_RETRY_NS,
+            _ => REQUEST_RETRY_NS,
+        },
         ..Decoder::default()
     };
     let mut force_keyframe = true;
     let mut last_keyframe: Option<(u64, u64)> = None;
+    let mut history = History::default();
+    let (mut recover_from, mut gop_start) = (None, 0);
     let mut brake = LinkBrake::default();
     let mut encoder = Encoder {
         fps: scenario.fps,
@@ -378,19 +447,37 @@ fn run(scenario: Scenario) -> Outcome {
         let mut update = None;
         match event {
             Event::StartFrame(frame) => {
-                let keyframe = std::mem::take(&mut force_keyframe);
+                let braked = scenario.brake && brake.limit_bps().is_some();
+                let periodic = frame - gop_start >= GOP_FRAMES
+                    && (scenario.recovery == Recovery::Keyframe || !braked);
+                let recovery = recover_from
+                    .take_if(|(_, left)| {
+                        *left -= 1;
+                        *left == 0
+                    })
+                    .or(recover_from)
+                    .is_some_and(|(last_good, _)| history.recover_from(last_good));
+                let keyframe = std::mem::take(&mut force_keyframe) || periodic;
+                let recovery = recovery && !keyframe;
+                history.encoded(frame, keyframe);
                 if keyframe {
+                    gop_start = frame;
+                }
+                if keyframe || recovery {
                     last_keyframe = Some((frame, now));
                 }
                 let limit = brake.limit_bps().filter(|_| scenario.brake);
-                let total =
-                    FRAME_METADATA_LEN + encoder.next_bytes(&scenario, keyframe, limit, now);
+                let mut bytes = encoder.next_bytes(&scenario, keyframe, limit, now);
+                if recovery {
+                    bytes = bytes * 13 / 10;
+                }
+                let total = FRAME_METADATA_LEN + bytes;
                 let data = total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
                 let (parity, blocks) = policy
                     .plan(scenario.protection != Protection::Xor)
                     .for_frame(data, u16::MAX);
                 parities[frame as usize] = vec![0; usize::from(parity) * MAX_VIDEO_SHARD_BYTES];
-                let first = first_shard(frame, start_of(frame), keyframe);
+                let first = first_shard(frame, start_of(frame), flags_of(keyframe, recovery));
                 match blocks {
                     Some(blocks) => fec_rs::add_to_parity(
                         &mut parities[frame as usize],
@@ -403,6 +490,7 @@ fn run(scenario: Scenario) -> Outcome {
                 }
                 sent[frame as usize] = Sent {
                     keyframe,
+                    recovery,
                     total,
                     data,
                     parity,
@@ -440,6 +528,7 @@ fn run(scenario: Scenario) -> Outcome {
             }
             Event::Arrive { frame, shard } => {
                 let Sent {
+                    recovery,
                     keyframe,
                     total,
                     data,
@@ -450,11 +539,11 @@ fn run(scenario: Scenario) -> Outcome {
                 // As the headset does: a late one and its resend count once.
                 received += u64::from(seen.insert((frame, shard)));
                 let parity_from = usize::from(shard.saturating_sub(data)) * MAX_VIDEO_SHARD_BYTES;
-                let flags = flags_of(keyframe);
+                let flags = flags_of(keyframe, recovery);
                 let first;
                 let zeros = [0_u8; MAX_VIDEO_SHARD_BYTES];
                 let payload: &[u8] = if shard == 0 {
-                    first = first_shard(frame, start_of(frame), keyframe);
+                    first = first_shard(frame, start_of(frame), flags_of(keyframe, recovery));
                     &first
                 } else if shard >= data {
                     &parities[frame as usize][parity_from..][..MAX_VIDEO_SHARD_BYTES]
@@ -490,9 +579,22 @@ fn run(scenario: Scenario) -> Outcome {
                 );
             }
             Event::Request { last_good } => {
-                let in_flight = last_keyframe
-                    .is_some_and(|(id, at)| last_good < id && now - at < IDR_IN_FLIGHT_NS);
-                force_keyframe |= !in_flight;
+                let in_flight = last_keyframe.is_some_and(|(id, at)| {
+                    let window = if sent[id as usize].recovery {
+                        RECOVERY_IN_FLIGHT_NS
+                    } else {
+                        IDR_IN_FLIGHT_NS
+                    };
+                    last_good < id && now - at < window
+                });
+                match scenario.recovery {
+                    Recovery::LastGood(frames) if history.can_recover_from(last_good) => {
+                        if !in_flight {
+                            recover_from = Some((last_good, frames));
+                        }
+                    }
+                    _ => force_keyframe |= !in_flight,
+                }
             }
             Event::DesktopFrame => {
                 let limit = brake
@@ -662,6 +764,7 @@ fn benchmark(network: &'static str) -> Scenario {
         protection: Protection::Xor,
         encoder: EncoderModel::Even,
         desktop: Desktop::Closed,
+        recovery: Recovery::Keyframe,
     }
 }
 
@@ -672,7 +775,8 @@ fn a_clean_network_shows_every_frame() {
         ..benchmark("limpia")
     });
     assert!(outcome.shown_per_second > 71.0, "{outcome:?}");
-    assert_eq!(outcome.keyframes, 0, "{outcome:?}");
+    // The periodic one.
+    assert_eq!(outcome.keyframes, 1, "{outcome:?}");
 }
 
 /// A network narrower than the video recovers from a loss as soon as there is
@@ -686,7 +790,8 @@ fn a_lost_frame_on_a_narrow_network_is_a_blink() {
             ..benchmark("ancho-150")
         });
         assert!(outcome.longest_freeze_ms <= 120, "{outcome:?}");
-        assert_eq!(outcome.keyframes, 1, "{outcome:?}");
+        // The answer to the loss and two periodic ones.
+        assert_eq!(outcome.keyframes, 3, "{outcome:?}");
     }
 }
 
@@ -826,6 +931,70 @@ fn the_desktop_window_does_not_stop_the_game() {
     );
     assert!(braked.freezes <= closed.freezes + 1, "{braked:?}");
     assert_eq!(braked.desktop_losses, 0);
+}
+
+/// Answering a loss with a frame that predicts from the last good one (and not
+/// sending keyframes nobody asked for): shorter stops, hardly any keyframes.
+#[test]
+fn recovering_from_the_last_good_frame_is_quicker_than_a_keyframe() {
+    for seed in 1..=3 {
+        let [keyframe, light] = [Recovery::Keyframe, Recovery::LastGood(2)].map(|recovery| {
+            run(Scenario {
+                recovery,
+                ..slow_game_test(seed, EncoderModel::NarrowAv1)
+            })
+        });
+        assert!(
+            light.keyframes * 2 < keyframe.keyframes,
+            "{light:?} {keyframe:?}"
+        );
+        assert!(
+            light.longest_freeze_ms + 100 < keyframe.longest_freeze_ms,
+            "{light:?} {keyframe:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn recovery_table() {
+    let slow = slow_game_test(1, EncoderModel::NarrowAv1);
+    let fast = Scenario {
+        fps: 38,
+        frame_bytes: 98_000,
+        keyframe_bytes: 405_000,
+        ..slow
+    };
+    let wide = |network| Scenario {
+        protection: Protection::ReedSolomon,
+        keyframe_bytes: CAPPED_KEYFRAME,
+        ..benchmark(network)
+    };
+    let cases = [
+        ("24 img/s", slow),
+        ("38 img/s", fast),
+        ("rafagas", wide("rafagas")),
+        ("perdida-5", wide("perdida-5")),
+        ("lejos", wide("lejos")),
+    ];
+    for (name, scenario) in cases {
+        for recovery in [
+            Recovery::Keyframe,
+            Recovery::NoPeriodic,
+            Recovery::LastGood(2),
+        ] {
+            for seed in 1..=4 {
+                println!(
+                    "{name} {recovery:?} {:?}",
+                    run(Scenario {
+                        recovery,
+                        seed,
+                        ..scenario
+                    })
+                );
+            }
+        }
+    }
 }
 
 #[test]

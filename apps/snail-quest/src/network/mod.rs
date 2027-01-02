@@ -65,6 +65,8 @@ const DATAGRAM_LIMIT: usize = APPLICATION_DATAGRAM_BYTES;
 const MAX_DATAGRAMS_PER_TICK: usize = 256;
 const MAX_PENDING_HAPTICS: usize = 16;
 const RECOVERY_REQUEST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// The same when the answer weighs no more than any frame (`FRAME_RECOVERY_V1`).
+const LIGHT_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(80);
 pub(crate) const MAX_DEBUG_CONFIG_BYTES: u64 = 512;
 const CLIENT_NAME: &str = "snail-quest";
 /// Highest video bitrate the headset accepts in a `StreamStart`.
@@ -1968,6 +1970,9 @@ struct ActiveSyntheticStream {
     recovery_first_requested_at: Option<Instant>,
     last_good_frame: FrameId,
     awaiting_independent_frame: bool,
+    /// The PC may answer a loss with a frame that predicts from
+    /// `last_good_frame`, so the decoder keeps its pictures after one.
+    frame_recovery: bool,
     next_recovery_sequence: Sequence,
     packet_tracker: VideoPacketTracker,
     next_feedback_sequence: Sequence,
@@ -2945,13 +2950,14 @@ where
             if config.avc_fixture_sink
                 && active.assembler.report().reference_loss_events > reference_losses_before
             {
-                if !active.awaiting_independent_frame {
+                if !active.awaiting_independent_frame && !active.frame_recovery {
                     video_handoff.request_decoder_flush();
                 }
                 active.awaiting_independent_frame = true;
             }
             let sink_recovery = video_handoff.take_decoder_recovery_requests();
             if config.avc_fixture_sink && sink_recovery > 0 {
+                active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(sink_recovery);
             }
@@ -3533,6 +3539,13 @@ fn handle_session_control(
                 recovery_first_requested_at: None,
                 last_good_frame: FrameId::new(0),
                 awaiting_independent_frame: config.avc_fixture_sink,
+                // Only AV1 keeps several pictures; the others still start over.
+                frame_recovery: start.configuration.codec == CodecId::AV1
+                    && capability_negotiated(
+                        session.version,
+                        session.negotiated_features,
+                        CapabilityFlags::FRAME_RECOVERY_V1,
+                    ),
                 next_recovery_sequence: Sequence::new(2),
                 packet_tracker: VideoPacketTracker::default(),
                 next_feedback_sequence: Sequence::new(0),
@@ -4284,7 +4297,7 @@ fn deliver_assembly_update(
     if config.avc_fixture_sink
         && active.assembler.report().reference_loss_events > before.reference_loss_events
     {
-        if !was_awaiting {
+        if !was_awaiting && !active.frame_recovery {
             video_handoff.request_decoder_flush();
         }
         active.awaiting_independent_frame = true;
@@ -4293,7 +4306,8 @@ fn deliver_assembly_update(
     if let Some(frame) = update.completed {
         video_handoff.observe_lan_source_to_receive_hs(received_at, frame.metadata.source_time);
         let is_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
-        if config.avc_fixture_sink && !is_keyframe {
+        let stands_alone = active.stands_alone(frame.metadata.flags);
+        if config.avc_fixture_sink && !stands_alone {
             let missing = missing_frame_ids_since(
                 before.last_completed_frame_id,
                 frame.metadata.frame_id.get(),
@@ -4301,14 +4315,14 @@ fn deliver_assembly_update(
             if missing > 0 {
                 report.avc_frame_id_gap_events = report.avc_frame_id_gap_events.saturating_add(1);
                 report.avc_missing_frame_ids = report.avc_missing_frame_ids.saturating_add(missing);
-                if !active.awaiting_independent_frame {
+                if !active.awaiting_independent_frame && !active.frame_recovery {
                     video_handoff.request_decoder_flush();
                 }
                 active.awaiting_independent_frame = true;
                 continuity_losses = 1;
             }
         }
-        if !admit_independent_frame(&mut active.awaiting_independent_frame, frame.metadata.flags) {
+        if !admit_independent_frame(&mut active.awaiting_independent_frame, stands_alone) {
             report.dependent_frames_suppressed =
                 report.dependent_frames_suppressed.saturating_add(1);
             if config.avc_fixture_sink && !active.recovery_outstanding {
@@ -4326,14 +4340,16 @@ fn deliver_assembly_update(
                 if outcome == VideoPublishOutcome::Replaced {
                     video_handoff.request_decoder_flush();
                 }
+                active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(1);
             } else if config.avc_fixture_sink && is_keyframe && !published_ok {
+                active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(1);
             } else {
                 active.last_good_frame = frame_id;
-                if active.recovery_outstanding && is_keyframe {
+                if active.recovery_outstanding && stands_alone {
                     active.recovery_outstanding = false;
                     active.recovery_requested_at = None;
                     if let Some(first_requested_at) = active.recovery_first_requested_at.take() {
@@ -4651,8 +4667,31 @@ fn request_layer_keyframe(
     Ok(())
 }
 
-fn admit_independent_frame(awaiting: &mut bool, flags: FrameFlags) -> bool {
-    if flags.contains(FrameFlags::KEYFRAME) {
+impl ActiveSyntheticStream {
+    /// Whether a frame can be decoded whatever was lost before it: a keyframe,
+    /// or one that recovers while the decoder still has the last good frame.
+    fn stands_alone(&self, flags: FrameFlags) -> bool {
+        flags.contains(FrameFlags::KEYFRAME)
+            || (self.recovers_lightly() && flags.contains(FrameFlags::RECOVERY))
+    }
+
+    fn recovers_lightly(&self) -> bool {
+        self.frame_recovery && self.last_good_frame.get() != 0
+    }
+
+    /// The decoder lost its pictures: only a keyframe will do. A request that
+    /// named one of them no longer serves, so the next one need not wait.
+    fn forget_last_good(&mut self) {
+        if self.recovers_lightly() {
+            self.recovery_outstanding = false;
+            self.recovery_requested_at = None;
+        }
+        self.last_good_frame = FrameId::new(0);
+    }
+}
+
+fn admit_independent_frame(awaiting: &mut bool, stands_alone: bool) -> bool {
+    if stands_alone {
         *awaiting = false;
         true
     } else {
@@ -4687,10 +4726,15 @@ fn request_recovery_after_drop(
     let new_drops = drops_after
         .saturating_sub(drops_before)
         .saturating_add(continuity_losses);
+    let retry_interval = if active.recovers_lightly() {
+        LIGHT_RECOVERY_RETRY_INTERVAL
+    } else {
+        RECOVERY_REQUEST_RETRY_INTERVAL
+    };
     let retry_due = active.recovery_outstanding
         && active
             .recovery_requested_at
-            .is_some_and(|requested| requested.elapsed() >= RECOVERY_REQUEST_RETRY_INTERVAL)
+            .is_some_and(|requested| requested.elapsed() >= retry_interval)
         && !active.assembler.keyframe_arriving();
     if new_drops == 0 && !retry_due {
         return Ok(());

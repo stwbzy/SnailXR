@@ -312,3 +312,29 @@ la APK.
 Simulador (abrir la ventana dos veces con la red llena): parada más larga de 14-16 s antes, 0,87 s ahora, lo mismo que con
 la ventana cerrada. El modelo exagera (un vídeo siempre en marcha en la ventana); en el visor la parada fue de unos 5 s.
 Falta probarlo en el visor.
+
+**Prueba en el visor (red4e, 23:17):** al abrir la ventana, 7 imágenes completas pedidas y después ninguna en 24 s con la
+ventana abierta. El usuario vio 2 congelamientos en total y la ventana bien.
+
+### RED-5: recuperarse sin imagen completa (hecho, sin probar en el visor)
+Protocolo `v0.34`, `FRAME_RECOVERY_V1`, solo AV1. El visor pide ayuda diciendo cuál fue la última imagen buena y conserva su
+decodificador en vez de vaciarlo. El PC contesta con dos imágenes seguidas que parten de esa: basta con que llegue una. Si
+la pérdida tiene más de ocho imágenes, o el decodificador perdió las suyas, imagen completa como siempre. El visor vuelve
+a pedir a los 80 ms (antes 250). Con el freno puesto tampoco se mandan las imágenes completas periódicas (cada 240).
+Una pérdida dentro del propio PC y la ventana del escritorio siguen usando imágenes completas.
+
+Simulador, 4 semillas, `recovery_table`:
+
+| | Parada más larga, antes → ahora | Imágenes completas |
+|---|---|---|
+| Atasco a 20 Mbps, juego a 24 img/s | 874 → 553 ms | 15-19 → 2 |
+| Atasco a 20 Mbps, juego a 38 img/s | 647 → 573 ms | 11-12 → 6 |
+| Ráfagas | 57 ms (una semilla 293) → 126 ms (una semilla 56) | 15-20 → 2-3 |
+| Pérdida del 5 % | 16-43 → 16 ms | 2-3 → 2 |
+| Lejos del router | 62-63 → 58-62 ms (una semilla 143) | 12-18 → 2-3 |
+
+- A 24 img/s hay más paradas cortas (8-13 en vez de 6-8), aunque se muestran algo más de imágenes por segundo.
+- En ráfagas las paradas suelen ser más largas: la respuesta ligera también se pierde a veces y hay que volver a pedirla.
+- Probado: una sola imagen de respuesta para más, y tres ocupan demasiado. La respuesta necesita la misma paciencia que una
+  imagen completa al llegar; sin ella salía peor que antes (1,35 s).
+- `SNAILXR_RECOVERY=0` lo apaga, para comparar. En la línea de la red, `recovered=` cuenta las imágenes de respuesta.

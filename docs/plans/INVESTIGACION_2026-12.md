@@ -110,7 +110,7 @@ python3 tools/video_quality/recovery_bench.py fast.rgb out --quest
 ```
 
 Hoy cada frame AV1 ocupa las ocho referencias del decoder: si uno se pierde no queda
-ninguna buena y hace falta un keyframe. Con `SNAILXR_ENC_REF_HISTORY=1` el encoder
+ninguna buena y hace falta un keyframe. Con `SNAILXR_ENC_REF_HISTORY=1` (de serie desde RED-5) el encoder
 guarda los ocho últimos y codifica desde el último que llegó. AV1, 55 Mbps, 110 frames,
 nieve en movimiento; kB del frame que recupera:
 

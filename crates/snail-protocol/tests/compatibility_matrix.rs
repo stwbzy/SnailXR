@@ -44,8 +44,8 @@ use snail_protocol::{
     TrackingResult, TrackingStatus, VideoFeedback, VideoNack, VideoNackMap, VideoPacket,
     VideoShardPacket, ViewLayout, VrNotification, WireList, WorkspaceEntry, WorkspaceList,
     AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_AV1_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR,
-    FOVEATION_MINOR, GAMEPAD_BTN_A, GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_START, GAMEPAD_MINOR,
-    GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
+    FOVEATION_MINOR, FRAME_RECOVERY_MINOR, GAMEPAD_BTN_A, GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_START,
+    GAMEPAD_MINOR, GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
     MAX_NACK_SHARDS, MAX_PROPORTION_PARTS, MAX_TRACKING_ENTRIES, MAX_WORKSPACES,
     MEDIA_FLAG_HAS_MEDIA, META_BODY_JOINT_COUNT, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR,
     OPTICS_MINOR, OVERLAY_EX_MINOR, PERF_TELEMETRY_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR,
@@ -61,7 +61,7 @@ const fn v(minor: u16) -> ProtocolVersion {
 }
 
 /// Every known capability bit paired with the minor that introduced it.
-const CAPABILITY_TABLE: [(CapabilityFlags, u16); 39] = [
+const CAPABILITY_TABLE: [(CapabilityFlags, u16); 40] = [
     (CapabilityFlags::HEAD_POSE, 4),
     (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
     (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -107,6 +107,7 @@ const CAPABILITY_TABLE: [(CapabilityFlags, u16); 39] = [
         REED_SOLOMON_FEC_MINOR,
     ),
     (CapabilityFlags::FAST_NACK_V2, REED_SOLOMON_FEC_MINOR),
+    (CapabilityFlags::FRAME_RECOVERY_V1, FRAME_RECOVERY_MINOR),
 ];
 
 fn all_known_capabilities() -> CapabilityFlags {

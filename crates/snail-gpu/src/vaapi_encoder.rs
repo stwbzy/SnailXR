@@ -397,7 +397,10 @@ impl VaapiTuning {
                 steps => steps,
             },
             max_keyframe_percent: number("SNAILXR_ENC_MAX_KEYFRAME_PCT", 120, 2_000),
-            ref_history: number("SNAILXR_ENC_REF_HISTORY", 1, 1),
+            // On unless `0`: it is what recovers from a loss without a keyframe.
+            ref_history: u32::from(
+                var("SNAILXR_ENC_REF_HISTORY").is_none_or(|value| value.trim() != "0"),
+            ),
             center_boost: number("SNAILXR_ENC_CENTER_BOOST", 1, 12),
         }
     }
@@ -955,11 +958,20 @@ mod tuning_tests {
 
     #[test]
     fn tuning_is_off_unless_asked_and_out_of_range_values_are_clamped() {
-        assert_eq!(VaapiTuning::from_vars(|_| None), VaapiTuning::default());
-        for junk in ["", "0", "yes", "-3"] {
+        // Keeping several references is the one thing that is on by itself.
+        let unset = VaapiTuning {
+            ref_history: 1,
+            ..VaapiTuning::default()
+        };
+        assert_eq!(VaapiTuning::from_vars(|_| None), unset);
+        for junk in ["", "yes", "-3"] {
             let tuning = VaapiTuning::from_vars(|_| Some(junk.to_owned()));
-            assert_eq!(tuning, VaapiTuning::default(), "{junk:?}");
+            assert_eq!(tuning, unset, "{junk:?}");
         }
+        assert_eq!(
+            VaapiTuning::from_vars(|_| Some("0".to_owned())),
+            VaapiTuning::default()
+        );
         let fine = |name: &str| (name == "SNAILXR_CHROMA").then(|| " Fine".to_owned());
         assert_eq!(
             VaapiTuning::from_vars(fine).chroma_qp_boost,

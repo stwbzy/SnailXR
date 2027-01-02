@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 33;
+pub const PROTOCOL_MINOR: u16 = 34;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -140,6 +140,10 @@ pub const TEXT_INPUT_MINOR: u16 = 32;
 /// First minor with Reed-Solomon parity (`REED_SOLOMON_VIDEO_FEC`, [`crate::fec_rs`])
 /// and with `VideoNackMap` (`FAST_NACK_V2`).
 pub const REED_SOLOMON_FEC_MINOR: u16 = 33;
+
+/// First minor where a frame may predict from the last one the headset has
+/// ([`crate::FrameFlags::RECOVERY`], `FRAME_RECOVERY_V1`).
+pub const FRAME_RECOVERY_MINOR: u16 = 34;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;

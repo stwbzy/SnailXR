@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Protocol: `v0.33`. Older hosts and headsets keep working, without the changes below.
+Protocol: `v0.34`. Older hosts and headsets keep working, without the changes below.
 
 ### Added
 
@@ -17,6 +17,11 @@ Protocol: `v0.33`. Older hosts and headsets keep working, without the changes be
 - **36 languages (Quest menu and SnailXR Server)**: the language of the headset and of the PC is detected the first time, and **Language** (globe icon) opens a panel that lists every language by its own name. The choice can also stay on **Automatic**. Everything but English and Spanish is an automatic translation: corrections are welcome, see [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md).
 - **Reed-Solomon video parity** (`REED_SOLOMON_VIDEO_FEC`, `v0.33`): any parity packet replaces any lost packet of its block, so random packet loss no longer stops the picture. `SNAILXR_REED_SOLOMON=0` keeps XOR.
 - **Resend requests of any size** (`VideoNackMap`, `FAST_NACK_V2`, `v0.33`), with a second try. Still off unless `SNAILXR_FAST_NACK=1`.
+- **Recovery without a keyframe, AV1** (`FRAME_RECOVERY_V1`, `v0.34`): after a loss the PC sends two light frames built on the last one the headset has, instead of a full picture. Losses older than eight frames still need a keyframe. `SNAILXR_RECOVERY=0` turns it off, and `SNAILXR_ENC_REF_HISTORY=0` the encoder's part.
+
+### Changed
+
+- **Periodic keyframes wait while the emergency brake is on**, when there is no room for them.
 
 ### Changed
 

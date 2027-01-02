@@ -178,6 +178,15 @@ impl ChainRecoveryState {
             }
         } else if self.awaiting_keyframe {
             InputDecision::DropAwaitingKeyframe
+        } else if metadata.flags.contains(FrameFlags::RECOVERY)
+            && in_flight < capacity
+            && self
+                .last_submitted_frame_id
+                .is_some_and(|prev| metadata.frame_id.get() > prev)
+        {
+            // Predicts from a picture this decoder has, whatever was lost in
+            // between; like a keyframe, late it still restores the chain.
+            InputDecision::Admit { present: !is_late }
         } else if self
             .last_submitted_frame_id
             .is_some_and(|prev| metadata.frame_id.get() != prev.saturating_add(1))
@@ -1424,6 +1433,33 @@ mod tests {
             InputDecision::Admit { present: true }
         );
         chain.on_submitted(6, true, TimestampNs::new(ClockDomain::Headset, 120));
+
+        // A frame that recovers skips what was lost, even late, but only while
+        // the decoder has its pictures.
+        let at = TimestampNs::new(ClockDomain::Headset, 130);
+        let mut recovery = meta;
+        recovery.frame_id = FrameId::new(9);
+        recovery.flags = FrameFlags::REFERENCE_FRAME.union(FrameFlags::RECOVERY);
+        assert_eq!(
+            chain.clone().classify_input(recovery, at, 1, 4),
+            InputDecision::Admit { present: true }
+        );
+        assert_eq!(
+            chain
+                .clone()
+                .classify_input(recovery, too_late(&recovery), 1, 4),
+            InputDecision::Admit { present: false }
+        );
+        assert_eq!(
+            chain.clone().classify_input(recovery, at, 4, 4),
+            InputDecision::BreakChainGap
+        );
+        let mut flushed = chain.clone();
+        flushed.on_flush();
+        assert_eq!(
+            flushed.classify_input(recovery, at, 0, 4),
+            InputDecision::DropAwaitingKeyframe
+        );
 
         meta.frame_id = FrameId::new(8);
         meta.flags = FrameFlags::REFERENCE_FRAME;

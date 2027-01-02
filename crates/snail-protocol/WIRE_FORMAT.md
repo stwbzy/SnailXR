@@ -89,7 +89,7 @@ timestamp, render `Pose`, reference-space generation `u32`, and frame flags
 | Type | v0.1 value |
 | --- | --- |
 | `PoseFlags` | position valid=`1<<0`, orientation valid=`1<<1`, linear velocity valid=`1<<2`, angular velocity valid=`1<<3`, tracked=`1<<4`, predicted=`1<<5` |
-| `FrameFlags` | keyframe=`1<<0`, reference=`1<<1`, discardable=`1<<2`, config changed=`1<<3`, end of stream=`1<<4` |
+| `FrameFlags` | keyframe=`1<<0`, reference=`1<<1`, discardable=`1<<2`, config changed=`1<<3`, end of stream=`1<<4`, recovery=`1<<5` (v0.34) |
 | `DisconnectReason` | requested=0, protocol error=1, timeout=2, internal error=3 |
 | `KeyframeReason` | decoder desync=0, frame loss=1, codec reset=2, stream recovery=3 |
 | `StreamStopReason` | requested=0, runtime stopped=1, network failure=2, codec failure=3, reconfigure=4 |
@@ -950,6 +950,21 @@ effort), at most two per frame:
 | 16 | 2 | `first_shard u16` | first data shard asked for |
 | 18 | 1 | `length u8` | `1..=64` |
 | 19 | `length` | `map` | bit `b` of byte `n` is shard `first_shard + 8n + b`; the first bit is set and the last byte is nonzero |
+
+## v0.34 Recovery without a keyframe
+
+`FRAME_RECOVERY_V1 = 1<<39`. Only with it may the PC set `FrameFlags` bit
+`1<<5` (recovery) in a `VideoShard`, as an answer to a `KeyframeRequest` whose
+`last_good_frame` is not zero. The frame predicts from that frame or an older
+one and from nothing sent later, so the headset decodes it although frames
+before it are missing. To keep that promise:
+
+- The headset keeps the pictures of its decoder after a loss, and decodes
+  nothing between `last_good_frame` and the recovery frame or a keyframe.
+- When its decoder no longer has those pictures, it asks with
+  `last_good_frame = 0`, drops recovery frames and waits for a keyframe.
+
+Several frames in a row may carry the bit; any of them is enough.
 
 ## LAN discovery (UX-6)
 

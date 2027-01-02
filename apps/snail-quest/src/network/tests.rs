@@ -27,29 +27,14 @@ fn recovery_completion_duration_buckets_are_bounded_and_disjoint() {
 #[test]
 fn reference_gate_waits_for_independent_frame_then_allows_dependents() {
     let mut awaiting = true;
-    assert!(!admit_independent_frame(
-        &mut awaiting,
-        FrameFlags::REFERENCE_FRAME
-    ));
+    assert!(!admit_independent_frame(&mut awaiting, false));
     assert!(awaiting);
-    assert!(!admit_independent_frame(
-        &mut awaiting,
-        FrameFlags::DISCARDABLE
-    ));
-    assert!(admit_independent_frame(
-        &mut awaiting,
-        FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
-    ));
+    assert!(!admit_independent_frame(&mut awaiting, false));
+    assert!(admit_independent_frame(&mut awaiting, true));
     assert!(!awaiting);
-    assert!(admit_independent_frame(
-        &mut awaiting,
-        FrameFlags::REFERENCE_FRAME
-    ));
+    assert!(admit_independent_frame(&mut awaiting, false));
     awaiting = true;
-    assert!(!admit_independent_frame(
-        &mut awaiting,
-        FrameFlags::REFERENCE_FRAME
-    ));
+    assert!(!admit_independent_frame(&mut awaiting, false));
 }
 
 #[test]
@@ -189,6 +174,7 @@ fn frame_loss_sends_one_coalesced_keyframe_request() {
         recovery_first_requested_at: None,
         last_good_frame: FrameId::new(2),
         awaiting_independent_frame: false,
+        frame_recovery: false,
         next_recovery_sequence: Sequence::new(2),
         packet_tracker: VideoPacketTracker::default(),
         next_feedback_sequence: Sequence::new(0),
@@ -268,6 +254,35 @@ fn frame_loss_sends_one_coalesced_keyframe_request() {
         Message::KeyframeRequest(_)
     ));
     assert_eq!(report.keyframe_requests_sent, 3);
+
+    // A frame that recovers stands alone only while the decoder keeps the
+    // last good one, and then the next request goes out sooner.
+    assert!(!active.stands_alone(FrameFlags::RECOVERY));
+    active.frame_recovery = true;
+    assert!(active.stands_alone(FrameFlags::RECOVERY));
+    assert!(!active.stands_alone(FrameFlags::REFERENCE_FRAME));
+    active.recovery_requested_at = Some(Instant::now() - LIGHT_RECOVERY_RETRY_INTERVAL);
+    // With the decoder emptied, a keyframe is asked for at once, and then only
+    // as often as keyframes are.
+    for (sent, losses) in [(4, 0), (5, 1), (5, 0)] {
+        request_recovery_after_drop(
+            drops_before,
+            losses,
+            config,
+            &handoff,
+            &mut session,
+            &mut report,
+            &mut active,
+        )
+        .unwrap();
+        assert_eq!(report.keyframe_requests_sent, sent);
+        active.forget_last_good();
+        if active.recovery_outstanding {
+            active.recovery_requested_at = Some(Instant::now() - LIGHT_RECOVERY_RETRY_INTERVAL);
+        }
+    }
+    assert!(!active.stands_alone(FrameFlags::RECOVERY));
+    assert!(active.stands_alone(FrameFlags::KEYFRAME));
 }
 
 #[test]

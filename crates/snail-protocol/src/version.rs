@@ -11,12 +11,12 @@ use crate::messages::Message;
 use crate::types::{CapabilityFlags, CodecId, ColorDepth, ProtocolVersion};
 use crate::wire::{
     MessageType, AUDIO_MINOR, BODY_MINOR, DESKTOP_LAYER_MINOR, FAST_NACK_MINOR, FOVEATION_MINOR,
-    GAMEPAD_MINOR, GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR, INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR,
-    META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR, OVERLAY_EX_MINOR, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, REED_SOLOMON_FEC_MINOR, SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR,
-    SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR, SSW_PANELS_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR,
-    TEXT_INPUT_MINOR, TRACKING_MINOR, TRANSPORT_AEAD_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR,
-    WORKSPACES_MINOR,
+    FRAME_RECOVERY_MINOR, GAMEPAD_MINOR, GAME_LAUNCHER_MINOR, HAND_TRACKING_MINOR,
+    INTERLEAVED_FEC_MINOR, KEYBOARD_MINOR, META_BODY_MINOR, OLDEST_NEGOTIATED_MINOR, OPTICS_MINOR,
+    OVERLAY_EX_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR, REED_SOLOMON_FEC_MINOR,
+    SETTINGS_DESKTOP_MINOR, SPACE_DRAG_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_MINOR,
+    SSW_PANELS_MINOR, STREAMERS_MINOR, TEN_BIT_MINOR, TEXT_INPUT_MINOR, TRACKING_MINOR,
+    TRANSPORT_AEAD_MINOR, USER_PRESENCE_MINOR, WIRED_TCP_MINOR, WORKSPACES_MINOR,
 };
 
 /// Newest version spoken by this implementation.
@@ -180,7 +180,7 @@ pub fn message_permitted(
 
 /// Newest minor among the bits of `capability`, or `None` if a bit is unknown.
 const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
-    const KNOWN: [(CapabilityFlags, u16); 39] = [
+    const KNOWN: [(CapabilityFlags, u16); 40] = [
         (CapabilityFlags::HEAD_POSE, 4),
         (CapabilityFlags::PRIMARY_CONTROLLER_POSE, 4),
         (CapabilityFlags::CONTROLLER_INPUT_SNAPSHOT, 4),
@@ -226,6 +226,7 @@ const fn capability_minor(capability: CapabilityFlags) -> Option<u16> {
             REED_SOLOMON_FEC_MINOR,
         ),
         (CapabilityFlags::FAST_NACK_V2, REED_SOLOMON_FEC_MINOR),
+        (CapabilityFlags::FRAME_RECOVERY_V1, FRAME_RECOVERY_MINOR),
     ];
     let mut remaining = capability.bits();
     let mut minor = 1;
@@ -316,12 +317,12 @@ mod tests {
         }
     }
 
-    /// Client {0.5 … 0.33} × server {0.5 exact, 0.6 … 0.33}:
+    /// Client {0.5 … 0.34} × server {0.5 exact, 0.6 … 0.34}:
     /// every pair settles on the newest common minor; only exact servers cost retries.
     #[test]
-    fn compatibility_matrix_v05_to_v33() {
+    fn compatibility_matrix_v05_to_v34() {
         assert_eq!(
-            PROTOCOL_MINOR, REED_SOLOMON_FEC_MINOR,
+            PROTOCOL_MINOR, FRAME_RECOVERY_MINOR,
             "extend the matrix with the new minor"
         );
         let servers = [
@@ -354,6 +355,7 @@ mod tests {
             Server::Negotiating(31),
             Server::Negotiating(32),
             Server::Negotiating(33),
+            Server::Negotiating(34),
         ];
         let mut pairs = 0;
         for client in 5..=PROTOCOL_MINOR {
@@ -378,7 +380,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 841);
+        assert_eq!(pairs, 900);
     }
 
     #[test]

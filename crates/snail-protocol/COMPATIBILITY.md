@@ -127,6 +127,7 @@ top of negotiation (RFC-0006):
 | `1<<36` | `TEXT_INPUT_V1` (`TextInputState`, `TextInputEvent`) | v0.32 |
 | `1<<37` | `REED_SOLOMON_VIDEO_FEC` (parity of `VideoShard`, instead of XOR) | v0.33 |
 | `1<<38` | `FAST_NACK_V2` (`VideoNackMap`) | v0.33 |
+| `1<<39` | `FRAME_RECOVERY_V1` (`FrameFlags` bit `1<<5`) | v0.34 |
 
 ## Matrix
 
@@ -153,9 +154,9 @@ top of negotiation (RFC-0006):
 | 0.23 | 0.5 (18r) | 0.6 | 0.7 | 0.8 | 0.9 | 0.10 | 0.11 | 0.12 | 0.13 | 0.14 | 0.15 | 0.16 | 0.17 | 0.18 | 0.19 | 0.20 | 0.21 | 0.22 | 0.23 |
 
 `Nr` = after `N` retries against a pre-RFC-0006 exact-version `0.5` server.
-`version::tests::compatibility_matrix_v05_to_v33` and
-`tests/compatibility_matrix.rs` check all 841 `(0.5..=0.33) × (0.5..=0.33)`
-pairs, all message types, and all 39 capability flags automatically. The
+`version::tests::compatibility_matrix_v05_to_v34` and
+`tests/compatibility_matrix.rs` check all 900 `(0.5..=0.34) × (0.5..=0.34)`
+pairs, all message types, and all 40 capability flags automatically. The
 handshakes run against real sockets in `apps/snail-server/src/server.rs`
 (clients 0.5, 0.6, 0.7, 0.8, 0.9 and a future one) and
 `apps/snail-quest/src/network.rs` (exact 0.5 server, negotiating 0.6 server,

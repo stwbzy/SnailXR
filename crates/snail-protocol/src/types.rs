@@ -313,6 +313,9 @@ impl CapabilityFlags {
     /// Missing video shards are asked for with `VideoNackMap`, up to twice per
     /// frame (`v0.33`).
     pub const FAST_NACK_V2: Self = Self(1 << 38);
+    /// The answer to a `KeyframeRequest` may be a frame that predicts from its
+    /// `last_good_frame` or an older one ([`FrameFlags::RECOVERY`], `v0.34`).
+    pub const FRAME_RECOVERY_V1: Self = Self(1 << 39);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {
@@ -620,8 +623,11 @@ impl FrameFlags {
     pub const CONFIG_CHANGED: Self = Self(1 << 3);
     /// Last frame of the stream.
     pub const END_OF_STREAM: Self = Self(1 << 4);
+    /// Frame needs nothing sent after the `last_good_frame` of the newest
+    /// `KeyframeRequest` (`v0.34`, [`CapabilityFlags::FRAME_RECOVERY_V1`]).
+    pub const RECOVERY: Self = Self(1 << 5);
 
-    pub(crate) const KNOWN_BITS: u16 = (1 << 5) - 1;
+    pub(crate) const KNOWN_BITS: u16 = (1 << 6) - 1;
 
     /// Creates flags only when all bits are defined by v0.1.
     pub const fn from_bits(bits: u16) -> Option<Self> {

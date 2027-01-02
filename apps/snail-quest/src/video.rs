@@ -270,10 +270,12 @@ impl FrameSlot {
         self.blocks = None;
     }
 
-    /// A keyframe whose packets keep coming (see [`KEYFRAME_ASSEMBLY_NS`]).
+    /// A keyframe, or a frame that recovers like one, whose packets keep
+    /// coming (see [`KEYFRAME_ASSEMBLY_NS`]).
     fn awaits_keyframe(&self, now: TimestampNs) -> bool {
         let since = |then: TimestampNs| now.as_nanos().saturating_sub(then.as_nanos());
-        self.kind.flags().contains(FrameFlags::KEYFRAME)
+        let flags = self.kind.flags();
+        (flags.contains(FrameFlags::KEYFRAME) || flags.contains(FrameFlags::RECOVERY))
             && since(self.first_seen) <= KEYFRAME_ASSEMBLY_NS
             && since(self.last_packet_at) <= KEYFRAME_QUIET_NS
     }

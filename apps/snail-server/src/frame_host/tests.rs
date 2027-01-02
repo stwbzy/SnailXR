@@ -1915,3 +1915,26 @@ fn a_slow_game_fills_its_bitrate_through_the_whole_host() {
     drop(client);
     host.shutdown().unwrap();
 }
+
+/// Two frames answer a loss; a keyframe answers everything, and is what is left
+/// when the encoder no longer has the last good picture.
+#[test]
+fn a_loss_is_answered_twice_without_a_keyframe() {
+    let good = FrameId::new(7);
+    let mut answer = super::LossAnswer(Some((good, super::RECOVERY_FRAMES)));
+    let recovers = |last_good| {
+        assert_eq!(last_good, good);
+        true
+    };
+    assert_eq!(answer.step(false, recovers), super::Answer::Recovery);
+    assert_eq!(answer.step(false, recovers), super::Answer::Recovery);
+    assert_eq!(answer.step(false, recovers), super::Answer::None);
+
+    let mut answer = super::LossAnswer(Some((good, 2)));
+    assert_eq!(answer.step(true, recovers), super::Answer::Keyframe);
+    assert_eq!(answer.step(false, recovers), super::Answer::None);
+
+    let mut answer = super::LossAnswer(Some((good, 2)));
+    assert_eq!(answer.step(false, |_| false), super::Answer::Keyframe);
+    assert_eq!(answer.step(false, recovers), super::Answer::None);
+}

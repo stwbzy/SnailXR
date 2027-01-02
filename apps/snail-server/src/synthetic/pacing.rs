@@ -5,9 +5,10 @@ use super::*;
 pub(super) fn idr_already_in_flight(
     last_idr_sent: Option<(FrameId, Instant)>,
     last_good_frame: FrameId,
+    window: Duration,
 ) -> bool {
     last_idr_sent.is_some_and(|(idr_frame, sent_at)| {
-        last_good_frame < idr_frame && sent_at.elapsed() < LIVE_IDR_IN_FLIGHT_WINDOW
+        last_good_frame < idr_frame && sent_at.elapsed() < window
     })
 }
 
@@ -136,6 +137,11 @@ pub(super) fn fast_nack_enabled() -> bool {
 /// `SNAILXR_REED_SOLOMON=0` keeps the XOR parity, for comparisons.
 pub(super) fn reed_solomon_enabled() -> bool {
     std::env::var("SNAILXR_REED_SOLOMON").map_or(true, |value| value.trim() != "0")
+}
+
+/// `SNAILXR_RECOVERY=0` answers every loss with a keyframe, for comparisons.
+pub(super) fn frame_recovery_enabled() -> bool {
+    std::env::var("SNAILXR_RECOVERY").map_or(true, |value| value.trim() != "0")
 }
 
 pub(super) fn desktop_layer_enabled() -> bool {
