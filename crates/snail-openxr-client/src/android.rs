@@ -113,9 +113,15 @@ pub struct BootstrapReport {
     pub native_time_conversion_error: Option<String>,
     pub touch_plus_extension_available: bool,
     pub touch_plus_bindings_suggested: bool,
+    pub touch_pro_extension_available: bool,
+    pub vive_focus3_extension_available: bool,
+    pub yvr_extension_available: bool,
+    pub khr_generic_extension_available: bool,
     pub pico_ultra_extension_available: bool,
     /// PICO controller profiles the runtime took.
     pub pico_bindings_suggested: u32,
+    /// Non-Touch/non-PICO controller profiles (Touch Pro, Vive Focus 3, YVR, KHR generic) the runtime took.
+    pub extra_bindings_suggested: u32,
     pub touch_bindings_suggested: bool,
     pub simple_bindings_suggested: bool,
     pub action_set_attached: bool,
@@ -209,8 +215,13 @@ impl BootstrapReport {
             native_time_conversion_error: None,
             touch_plus_extension_available: false,
             touch_plus_bindings_suggested: false,
+            touch_pro_extension_available: false,
+            vive_focus3_extension_available: false,
+            yvr_extension_available: false,
+            khr_generic_extension_available: false,
             pico_ultra_extension_available: false,
             pico_bindings_suggested: 0,
+            extra_bindings_suggested: 0,
             touch_bindings_suggested: false,
             simple_bindings_suggested: false,
             action_set_attached: false,
@@ -2337,8 +2348,13 @@ where
     extensions.khr_convert_timespec_time = available.khr_convert_timespec_time;
     extensions.ext_local_floor = available.ext_local_floor;
     extensions.meta_touch_controller_plus = available.meta_touch_controller_plus;
+    extensions.fb_touch_controller_pro = available.fb_touch_controller_pro;
     extensions.bd_controller_interaction = available.bd_controller_interaction;
     extensions.bd_ultra_controller_interaction = available.bd_ultra_controller_interaction;
+    extensions.htc_vive_focus3_controller_interaction =
+        available.htc_vive_focus3_controller_interaction;
+    extensions.yvr_controller_interaction = available.yvr_controller_interaction;
+    extensions.khr_generic_controller = available.khr_generic_controller;
     extensions.fb_display_refresh_rate = available.fb_display_refresh_rate;
     extensions.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
     extensions.khr_composition_layer_cube = available.khr_composition_layer_cube;
@@ -2395,6 +2411,10 @@ where
     );
     report.native_time_conversion_available = available.khr_convert_timespec_time;
     report.touch_plus_extension_available = available.meta_touch_controller_plus;
+    report.touch_pro_extension_available = available.fb_touch_controller_pro;
+    report.vive_focus3_extension_available = available.htc_vive_focus3_controller_interaction;
+    report.yvr_extension_available = available.yvr_controller_interaction;
+    report.khr_generic_extension_available = available.khr_generic_controller;
     report.pico_ultra_extension_available = available.bd_ultra_controller_interaction;
     log::info!(
         "OpenXR runtime={} version={}",
@@ -2489,6 +2509,8 @@ where
     };
     let mut hands_resting = false;
     let mut had_tracked_hands = false;
+    // Android XR prompts for HAND_TRACKING at runtime; retry once focus returns.
+    let mut hand_tracker_focus_retries: u8 = 2;
     // Created only while the app asks for body tracking.
     let mut meta_body_control = crate::body_meta::MetaBodyControl::default();
     let mut meta_body_tracker: Option<BodyTracker> = None;
@@ -2687,6 +2709,15 @@ where
                         log::info!("OpenXR session state={state:?}");
                         session_focused = state == xr::SessionState::FOCUSED;
                         session_visible = session_focused || state == xr::SessionState::VISIBLE;
+                        if session_focused
+                            && hands_available
+                            && !hands_resting
+                            && hand_trackers.iter().all(Option::is_none)
+                            && hand_tracker_focus_retries > 0
+                        {
+                            hand_tracker_focus_retries -= 1;
+                            hand_trackers = create_hand_trackers(&session);
+                        }
                         let signal = map_session_state(state);
                         match lifecycle.apply(signal) {
                             SessionCommand::Begin => {
@@ -5203,6 +5234,7 @@ struct ActionProbe {
     trigger_value: xr::Action<f32>,
     trigger_touch: xr::Action<bool>,
     squeeze_value: xr::Action<f32>,
+    squeeze_click: xr::Action<bool>,
     thumbstick: xr::Action<xr::Vector2f>,
     thumbstick_click: xr::Action<bool>,
     thumbstick_touch: xr::Action<bool>,
@@ -5214,6 +5246,8 @@ struct ActionProbe {
     touch_plus_profile: Option<xr::Path>,
     /// PICO controllers the runtime accepted bindings for.
     pico_profiles: Vec<xr::Path>,
+    /// Additional real controller profiles (Touch Pro, Vive Focus 3, YVR, KHR generic).
+    extra_profiles: Vec<xr::Path>,
     left_space: xr::Space,
     right_space: xr::Space,
     left_aim_space: xr::Space,
@@ -5254,6 +5288,12 @@ impl ActionProbe {
         let right_trigger_touch = xr_path(instance, "/user/hand/right/input/trigger/touch")?;
         let left_squeeze_val = xr_path(instance, "/user/hand/left/input/squeeze/value")?;
         let right_squeeze_val = xr_path(instance, "/user/hand/right/input/squeeze/value")?;
+        let left_squeeze_click = xr_path(instance, "/user/hand/left/input/squeeze/click")?;
+        let right_squeeze_click = xr_path(instance, "/user/hand/right/input/squeeze/click")?;
+        let left_primary_click = xr_path(instance, "/user/hand/left/input/primary/click")?;
+        let left_secondary_click = xr_path(instance, "/user/hand/left/input/secondary/click")?;
+        let right_primary_click = xr_path(instance, "/user/hand/right/input/primary/click")?;
+        let right_secondary_click = xr_path(instance, "/user/hand/right/input/secondary/click")?;
         let left_thumbstick = xr_path(instance, "/user/hand/left/input/thumbstick")?;
         let right_thumbstick = xr_path(instance, "/user/hand/right/input/thumbstick")?;
         let left_stick_click = xr_path(instance, "/user/hand/left/input/thumbstick/click")?;
@@ -5318,6 +5358,9 @@ impl ActionProbe {
         let squeeze_value = action_set
             .create_action::<f32>("squeeze_value", "Squeeze pull", &hands)
             .map_err(|error| BootstrapError::new("create OpenXR squeeze_value action", error))?;
+        let squeeze_click = action_set
+            .create_action::<bool>("squeeze_click", "Squeeze click", &hands)
+            .map_err(|error| BootstrapError::new("create OpenXR squeeze_click action", error))?;
         let thumbstick = action_set
             .create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)
             .map_err(|error| BootstrapError::new("create OpenXR thumbstick action", error))?;
@@ -5367,6 +5410,85 @@ impl ActionProbe {
             xr::Binding::new(&thumbrest_touch, right_thumbrest_touch),
         ];
         let without_thumbrest = &touch_bindings[..touch_bindings.len() - 2];
+        // HTC Vive Focus 3 / XR Elite / Focus Vision: no capacitive touch on A/B/X/Y.
+        let vive_focus3_bindings = [
+            xr::Binding::new(&grip_pose, left_grip),
+            xr::Binding::new(&grip_pose, right_grip),
+            xr::Binding::new(&aim_pose, left_aim),
+            xr::Binding::new(&aim_pose, right_aim),
+            xr::Binding::new(&a_click, right_a_click),
+            xr::Binding::new(&b_click, right_b_click),
+            xr::Binding::new(&x_click, left_x_click),
+            xr::Binding::new(&y_click, left_y_click),
+            xr::Binding::new(&menu_click, left_menu_click),
+            xr::Binding::new(&trigger_value, left_trigger_val),
+            xr::Binding::new(&trigger_value, right_trigger_val),
+            xr::Binding::new(&trigger_touch, left_trigger_touch),
+            xr::Binding::new(&trigger_touch, right_trigger_touch),
+            xr::Binding::new(&squeeze_value, left_squeeze_val),
+            xr::Binding::new(&squeeze_value, right_squeeze_val),
+            xr::Binding::new(&thumbstick, left_thumbstick),
+            xr::Binding::new(&thumbstick, right_thumbstick),
+            xr::Binding::new(&thumbstick_click, left_stick_click),
+            xr::Binding::new(&thumbstick_click, right_stick_click),
+            xr::Binding::new(&thumbstick_touch, left_stick_touch),
+            xr::Binding::new(&thumbstick_touch, right_stick_touch),
+            xr::Binding::new(&thumbrest_touch, left_thumbrest_touch),
+            xr::Binding::new(&thumbrest_touch, right_thumbrest_touch),
+            xr::Binding::new(&haptic_out, left_haptic),
+            xr::Binding::new(&haptic_out, right_haptic),
+        ];
+        // Play For Dream / YVR Touch: boolean squeeze/click and no thumbrest.
+        let yvr_touch_bindings = [
+            xr::Binding::new(&grip_pose, left_grip),
+            xr::Binding::new(&grip_pose, right_grip),
+            xr::Binding::new(&aim_pose, left_aim),
+            xr::Binding::new(&aim_pose, right_aim),
+            xr::Binding::new(&a_click, right_a_click),
+            xr::Binding::new(&a_touch, right_a_touch),
+            xr::Binding::new(&b_click, right_b_click),
+            xr::Binding::new(&b_touch, right_b_touch),
+            xr::Binding::new(&x_click, left_x_click),
+            xr::Binding::new(&x_touch, left_x_touch),
+            xr::Binding::new(&y_click, left_y_click),
+            xr::Binding::new(&y_touch, left_y_touch),
+            xr::Binding::new(&menu_click, left_menu_click),
+            xr::Binding::new(&trigger_value, left_trigger_val),
+            xr::Binding::new(&trigger_value, right_trigger_val),
+            xr::Binding::new(&trigger_touch, left_trigger_touch),
+            xr::Binding::new(&trigger_touch, right_trigger_touch),
+            xr::Binding::new(&squeeze_click, left_squeeze_click),
+            xr::Binding::new(&squeeze_click, right_squeeze_click),
+            xr::Binding::new(&thumbstick, left_thumbstick),
+            xr::Binding::new(&thumbstick, right_thumbstick),
+            xr::Binding::new(&thumbstick_click, left_stick_click),
+            xr::Binding::new(&thumbstick_click, right_stick_click),
+            xr::Binding::new(&thumbstick_touch, left_stick_touch),
+            xr::Binding::new(&thumbstick_touch, right_stick_touch),
+            xr::Binding::new(&haptic_out, left_haptic),
+            xr::Binding::new(&haptic_out, right_haptic),
+        ];
+        // Khronos cross-vendor generic controller (OpenXR 1.1+, Steam Frame, Android XR, Swan).
+        let khr_generic_bindings = [
+            xr::Binding::new(&grip_pose, left_grip),
+            xr::Binding::new(&grip_pose, right_grip),
+            xr::Binding::new(&aim_pose, left_aim),
+            xr::Binding::new(&aim_pose, right_aim),
+            xr::Binding::new(&a_click, right_primary_click),
+            xr::Binding::new(&b_click, right_secondary_click),
+            xr::Binding::new(&x_click, left_primary_click),
+            xr::Binding::new(&y_click, left_secondary_click),
+            xr::Binding::new(&trigger_value, left_trigger_val),
+            xr::Binding::new(&trigger_value, right_trigger_val),
+            xr::Binding::new(&squeeze_value, left_squeeze_val),
+            xr::Binding::new(&squeeze_value, right_squeeze_val),
+            xr::Binding::new(&thumbstick, left_thumbstick),
+            xr::Binding::new(&thumbstick, right_thumbstick),
+            xr::Binding::new(&thumbstick_click, left_stick_click),
+            xr::Binding::new(&thumbstick_click, right_stick_click),
+            xr::Binding::new(&haptic_out, left_haptic),
+            xr::Binding::new(&haptic_out, right_haptic),
+        ];
         let simple_bindings = [
             xr::Binding::new(&grip_pose, left_grip),
             xr::Binding::new(&grip_pose, right_grip),
@@ -5404,6 +5526,30 @@ impl ActionProbe {
             if suggest_bindings(instance, profile, without_thumbrest, pico.label) {
                 pico_profiles.push(profile);
                 report.pico_bindings_suggested += 1;
+            }
+        }
+        let mut extra_profiles = Vec::new();
+        for extra in crate::controller_profiles::extra_profiles_to_suggest(
+            crate::controller_profiles::ExtraControllerExtensions {
+                meta_touch_plus: report.touch_plus_extension_available,
+                fb_touch_pro: report.touch_pro_extension_available,
+                htc_vive_focus3: report.vive_focus3_extension_available,
+                yvr_controller: report.yvr_extension_available,
+                khr_generic: report.khr_generic_extension_available,
+            },
+        ) {
+            let Ok(profile) = xr_path(instance, extra.path) else {
+                continue;
+            };
+            let bindings: &[xr::Binding<'_>] = match extra.layout {
+                crate::controller_profiles::BindingLayout::FullTouch => &touch_bindings,
+                crate::controller_profiles::BindingLayout::ViveFocus3 => &vive_focus3_bindings,
+                crate::controller_profiles::BindingLayout::YvrTouch => &yvr_touch_bindings,
+                crate::controller_profiles::BindingLayout::KhrGeneric => &khr_generic_bindings,
+            };
+            if suggest_bindings(instance, profile, bindings, extra.label) {
+                extra_profiles.push(profile);
+                report.extra_bindings_suggested += 1;
             }
         }
         report.simple_bindings_suggested = suggest_bindings(
@@ -5449,6 +5595,7 @@ impl ActionProbe {
             trigger_value,
             trigger_touch,
             squeeze_value,
+            squeeze_click,
             thumbstick,
             thumbstick_click,
             thumbstick_touch,
@@ -5459,6 +5606,7 @@ impl ActionProbe {
             touch_profile,
             touch_plus_profile,
             pico_profiles,
+            extra_profiles,
             left_space,
             right_space,
             left_aim_space,
@@ -5636,13 +5784,14 @@ impl ActionProbe {
         })
     }
 
-    /// `[left, right]`: a real Touch or PICO controller profile is bound (not the
+    /// `[left, right]`: a real controller profile is bound (not the
     /// `simple_controller` the headset emulates from a bare hand).
     fn physical_controllers(&self) -> [bool; 2] {
         [self.left_profile, self.right_profile].map(|profile| {
             profile == self.touch_profile
                 || self.touch_plus_profile == Some(profile)
                 || self.pico_profiles.contains(&profile)
+                || self.extra_profiles.contains(&profile)
         })
     }
 
@@ -5722,7 +5871,12 @@ impl ActionProbe {
         is_left: bool,
     ) -> ControllerInputSnapshot {
         let trigger = read_action_f32(&self.trigger_value, session, hand);
-        let grip = read_action_f32(&self.squeeze_value, session, hand);
+        let grip_analog = read_action_f32(&self.squeeze_value, session, hand);
+        let grip = if read_action_bool(&self.squeeze_click, session, hand) {
+            grip_analog.max(1.0)
+        } else {
+            grip_analog
+        };
         let thumbstick = read_action_vec2(&self.thumbstick, session, hand);
         let mut pressed = 0_u16;
         let mut touched = 0_u16;

@@ -28,9 +28,14 @@ while [ "$#" -gt 0 ]; do
         --headset)
             HEADSET="${2:-}"
             case "$HEADSET" in
-                quest|pico) ;;
+                quest|pico|openxr|vive|androidxr|yvr|generic) ;;
+                steamframe)
+                    # Steam Frame runs APKs inside Valve's Lepton Android OpenXR
+                    # container, which expects the clean Khronos OpenXR manifest.
+                    HEADSET="generic"
+                    ;;
                 *)
-                    echo "--headset requires quest or pico" >&2
+                    echo "--headset requires quest, pico, openxr, vive, androidxr, yvr, generic, or steamframe" >&2
                     exit 2
                     ;;
             esac
@@ -54,13 +59,20 @@ while [ "$#" -gt 0 ]; do
             ;;
         --help|-h)
             cat <<'EOF'
-Usage: tools/build_quest_apk.sh [--release] [--headset quest|pico] [--probes] [--install <pc-lan-ip> [control-port] [realtime-port]]
+Usage: tools/build_quest_apk.sh [--release] [--headset quest|pico|openxr|vive|androidxr|yvr|generic|steamframe] [--probes] [--install <pc-lan-ip> [control-port] [realtime-port]]
   Builds apps/snail-quest APK (libsnail_quest.so for arm64-v8a + Khronos OpenXR loader).
   --release   Build Rust in --release mode (with --install uses debuggable wrapper so adb run-as writes config).
-  --headset   Headset the APK is for (default: quest). pico uses the manifest of PICO OS and
-              leaves the result also in app/build/outputs/apk/snailxr-pico.apk.
-              Not on PICO: the measured wireframe room (Neo3, 4, 4 Ultra) and Meta body tracking;
-              full body comes from the PICO Motion Trackers. See apps/snail-quest/README.md, «PICO APK».
+  --headset   Headset manifest target (default: quest). Non-Quest targets merge src/<headset>/AndroidManifest.xml
+              and copy the result to app/build/outputs/apk/snailxr-<headset>.apk (or snailxr-openxr-experimental.apk):
+                quest       Meta Quest 2 / Pro / 3 / 3S (primary target)
+                pico        PICO Neo3 / 4 / 4 Pro / 4 Ultra / Project Swan (experimental, PICO Motion Trackers)
+                openxr      Unified experimental APK for Android XR (Galaxy XR), HTC Vive Focus/XR Elite/Vision,
+                            Play For Dream MR / YVR 2, Valve Steam Frame (via Lepton), and generic OpenXR HMDs
+                vive        Standalone manifest only for HTC Vive Focus 3 / XR Elite / Focus Vision
+                androidxr   Standalone manifest only for Samsung Galaxy XR & Android XR headsets
+                yvr         Standalone manifest only for Play For Dream MR / YVR 2
+                generic     Clean Khronos OpenXR Android manifest (alias: steamframe)
+              See apps/snail-quest/README.md, «Other headsets (experimental APKs)».
   --install   Installs via adb, writes files/snailxr_settings.conf (version=1, video=pcvr-avc-sbs,
               optics=headset), removes the legacy snailxr_m6_endpoints.conf (it would take priority)
               and restarts the app.
@@ -114,11 +126,15 @@ else
     APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 fi
 
-if [ "$HEADSET" = "pico" ]; then
-    # Both headsets share Gradle's output names: this one cannot be mixed up.
-    PICO_APK="$ANDROID_DIR/app/build/outputs/apk/snailxr-pico.apk"
-    cp -f "$APK_PATH" "$PICO_APK"
-    APK_PATH="$PICO_APK"
+if [ "$HEADSET" != "quest" ]; then
+    # Non-Quest builds share Gradle's output names: copy to an unmistakable filename.
+    if [ "$HEADSET" = "openxr" ]; then
+        NAMED_APK="$ANDROID_DIR/app/build/outputs/apk/snailxr-openxr-experimental.apk"
+    else
+        NAMED_APK="$ANDROID_DIR/app/build/outputs/apk/snailxr-${HEADSET}.apk"
+    fi
+    cp -f "$APK_PATH" "$NAMED_APK"
+    APK_PATH="$NAMED_APK"
 fi
 
 echo "Built APK for $HEADSET: $APK_PATH"

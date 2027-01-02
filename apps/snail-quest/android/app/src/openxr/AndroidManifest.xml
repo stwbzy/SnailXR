@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Merged over src/main with -Pheadset=openxr: unified experimental OpenXR
+     Android APK for Android XR (Samsung Galaxy XR), HTC Vive Focus 3 / XR Elite /
+     Focus Vision, Play For Dream MR / YVR 2, Valve Steam Frame (via Lepton),
+     Lynx R-1, Magic Leap 2 and other Khronos OpenXR headsets.
+     All vendor features/libraries stay required="false" so every target OS
+     accepts installation cleanly without Meta-only entries. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.HAND_TRACKING" tools:node="remove" />
+    <uses-permission android:name="com.oculus.permission.BODY_TRACKING" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.BODY_TRACKING" tools:node="remove" />
+    <uses-permission android:name="com.oculus.permission.USE_SCENE" tools:node="remove" />
+    <uses-permission android:name="horizonos.permission.USE_SCENE" tools:node="remove" />
+    <uses-feature android:name="com.oculus.software.body_tracking" tools:node="remove" />
+    <uses-feature android:name="oculus.software.handtracking" tools:node="remove" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" tools:node="remove" />
+
+    <!-- Android XR runtime hand-tracking permission (only requested when
+         android.software.xr.api.openxr is present). -->
+    <uses-permission android:name="android.permission.HAND_TRACKING" />
+    <uses-feature
+        android:name="android.software.xr.api.openxr"
+        android:required="false"
+        android:version="0x00010000" />
+    <uses-feature
+        android:name="android.hardware.xr.input.controller"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.xr.input.hand_tracking"
+        android:required="false" />
+    <!-- HTC Vive standalone hand tracking capability. -->
+    <uses-feature
+        android:name="wave.feature.handtracking"
+        android:required="false" />
+
+    <application>
+        <meta-data android:name="com.oculus.intent.category.VR" tools:node="remove" />
+        <meta-data android:name="com.oculus.supportedDevices" tools:node="remove" />
+        <meta-data android:name="com.oculus.vr.focusaware" tools:node="remove" />
+        <meta-data android:name="com.oculus.handtracking.version" tools:node="remove" />
+        <meta-data android:name="com.oculus.handtracking.frequency" tools:node="remove" />
+
+        <!-- Android XR (Samsung Galaxy XR & Android XR HMDs). -->
+        <uses-native-library
+            android:name="libopenxr.google.so"
+            android:required="false" />
+        <property
+            android:name="android.window.PROPERTY_XR_ACTIVITY_START_MODE"
+            android:value="XR_ACTIVITY_START_MODE_FULL_SPACE_UNMANAGED" />
+        <property
+            android:name="android.window.PROPERTY_XR_BOUNDARY_TYPE_RECOMMENDED"
+            android:value="XR_BOUNDARY_TYPE_LARGE" />
+
+        <!-- HTC Vive Focus 3 / XR Elite / Focus Vision. -->
+        <meta-data android:name="minWaveSDKVersion" android:value="1" />
+        <meta-data android:name="com.htc.vr.content.NumDoFHmd" android:value="6DoF" />
+        <meta-data android:name="com.htc.vr.content.NumDoFController" android:value="6DoF" />
+        <meta-data android:name="com.htc.vr.content.NumController" android:value="2" />
+
+        <!-- Play For Dream MR / YVR 2. -->
+        <meta-data android:name="com.yvr.intent.category.VR" android:value="vr_only" />
+
+        <!-- Single merged intent-filter so launchers never show duplicate icons. -->
+        <activity
+            android:name=".SnailActivity"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="false"
+            android:screenOrientation="landscape"
+            tools:node="replace">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="snail_quest" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.htc.intent.category.VRAPP" />
+                <category android:name="com.yvr.intent.category.VR" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

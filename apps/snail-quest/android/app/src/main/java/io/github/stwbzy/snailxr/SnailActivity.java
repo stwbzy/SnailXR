@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -19,7 +20,9 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** NativeActivity host plus low-latency Wi-Fi lock and bounded M8 runtime capability inventory. */
@@ -27,7 +30,9 @@ public final class SnailActivity extends NativeActivity {
     private static final String TAG = "SnailXR";
     private static final String AVC_MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
     private static final int REPORT_LIMIT = 32;
-    private static final int REQUEST_RECORD_AUDIO = 1001;
+    private static final int REQUEST_STARTUP_PERMISSIONS = 1001;
+    /** Runtime hand-tracking permission declared only on Android XR builds. */
+    private static final String ANDROID_XR_HAND_TRACKING = "android.permission.HAND_TRACKING";
     private static final int REQUEST_BODY_TRACKING = 1002;
     /** Older and newer names of the Meta body tracking permission. */
     private static final String[] BODY_TRACKING_PERMISSIONS = {
@@ -60,7 +65,7 @@ public final class SnailActivity extends NativeActivity {
         if (!finishDebugLabRun(getIntent())) {
             acquireLowLatencyWifiLock();
             listenToVolume();
-            ensureRecordAudioPermission();
+            ensureStartupPermissions();
             reportAvcDecoder();
         }
     }
@@ -97,17 +102,45 @@ public final class SnailActivity extends NativeActivity {
     public boolean takeVolumeChanged() {
         return volumeChanged.getAndSet(false);
     }
-    private void ensureRecordAudioPermission() {
+    private void ensureStartupPermissions() {
         try {
+            List<String> needed = new ArrayList<>();
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.RECORD_AUDIO);
+            }
+            if (manifestDeclaresPermission(ANDROID_XR_HAND_TRACKING)
+                    && getPackageManager().hasSystemFeature("android.software.xr.api.openxr")
+                    && checkSelfPermission(ANDROID_XR_HAND_TRACKING)
+                    != PackageManager.PERMISSION_GRANTED) {
+                needed.add(ANDROID_XR_HAND_TRACKING);
+            }
+            if (!needed.isEmpty()) {
                 requestPermissions(
-                        new String[]{Manifest.permission.RECORD_AUDIO},
-                        REQUEST_RECORD_AUDIO);
+                        needed.toArray(new String[0]),
+                        REQUEST_STARTUP_PERMISSIONS);
             }
         } catch (RuntimeException error) {
-            Log.w(TAG, "Unable to request RECORD_AUDIO permission: " + error.getMessage());
+            Log.w(TAG, "Unable to request startup permissions: " + error.getMessage());
         }
+    }
+
+    private boolean manifestDeclaresPermission(String permission) {
+        try {
+            PackageInfo info = getPackageManager()
+                    .getPackageInfo(getPackageName(), PackageManager.GET_PERMISSIONS);
+            if (info == null || info.requestedPermissions == null) {
+                return false;
+            }
+            for (String declared : info.requestedPermissions) {
+                if (permission.equals(declared)) {
+                    return true;
+                }
+            }
+        } catch (PackageManager.NameNotFoundException | RuntimeException error) {
+            Log.w(TAG, "Unable to inspect declared permissions: " + error.getMessage());
+        }
+        return false;
     }
 
     /** Called from native code (any thread): Meta body tracking may run. */
@@ -169,11 +202,13 @@ public final class SnailActivity extends NativeActivity {
     public void onRequestPermissionsResult(
             int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_RECORD_AUDIO) {
-            boolean granted = grantResults != null
-                    && grantResults.length > 0
-                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            Log.i(TAG, "RECORD_AUDIO permission result: granted=" + granted);
+        if (requestCode == REQUEST_STARTUP_PERMISSIONS) {
+            if (permissions != null && grantResults != null) {
+                for (int i = 0; i < Math.min(permissions.length, grantResults.length); i++) {
+                    boolean granted = grantResults[i] == PackageManager.PERMISSION_GRANTED;
+                    Log.i(TAG, permissions[i] + " permission result: granted=" + granted);
+                }
+            }
         } else if (requestCode == REQUEST_BODY_TRACKING) {
             Log.i(TAG, "BODY_TRACKING permission result: granted="
                     + bodyTrackingPermissionGranted());

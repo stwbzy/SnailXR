@@ -26,11 +26,13 @@ if (releaseSigningRequested && !missingSigningVariables.isEmpty()) {
             + missingSigningVariables.join(", "))
 }
 
-// -Pheadset=pico: el mismo cliente con el manifiesto que pide PICO OS
-// (src/pico). Sin la propiedad, o con "quest", el APK de Meta Quest.
+// -Pheadset=<target>: el mismo cliente nativo con el manifiesto que pide cada
+// visor (src/<target>/AndroidManifest.xml). Sin la propiedad, o con "quest", el
+// APK de Meta Quest.
+def supportedHeadsets = ["quest", "pico", "openxr", "vive", "androidxr", "yvr", "generic"]
 def headset = (project.findProperty("headset") ?: "quest").toString()
-if (!(headset in ["quest", "pico"])) {
-    throw new GradleException("Unknown headset '${headset}': use quest or pico")
+if (!(headset in supportedHeadsets)) {
+    throw new GradleException("Unknown headset '${headset}': use one of " + supportedHeadsets.join(", "))
 }
 
 android {
@@ -43,8 +45,16 @@ android {
         // app instalada sin tocarla ni sus ajustes. -PsideBySide=dev: «SnailXR Dev».
         def sideBySide = project.hasProperty("sideBySide")
         def isDev = sideBySide && project.property("sideBySide") == "dev"
+        def vrCategories = [
+            quest: "com.oculus.intent.category.VR",
+            vive: "com.htc.intent.category.VRAPP",
+            yvr: "com.yvr.intent.category.VR",
+        ]
         applicationId "io.github.stwbzy.snailxr" + (isDev ? ".dev" : sideBySide ? ".prueba" : "")
-        manifestPlaceholders = [appLabel: isDev ? "SnailXR Dev" : sideBySide ? "SnailXR prueba" : "@string/app_name"]
+        manifestPlaceholders = [
+            appLabel: isDev ? "SnailXR Dev" : sideBySide ? "SnailXR prueba" : "@string/app_name",
+            vrCategory: vrCategories.getOrDefault(headset, "android.intent.category.DEFAULT"),
+        ]
         minSdk 29
         targetSdk 34
         versionCode((envValue("SNAILXR_VERSION_CODE") ?: defaultVersionCode.toString()).toInteger())
@@ -87,13 +97,13 @@ android {
             manifest.srcFile "src/main/AndroidManifest.xml"
             res.srcDirs = ["src/main/res"]
         }
-        if (headset == "pico") {
+        if (headset != "quest") {
             // Se fusiona sobre el de main en los dos tipos de compilación.
             debug {
-                manifest.srcFile "src/pico/AndroidManifest.xml"
+                manifest.srcFile "src/${headset}/AndroidManifest.xml"
             }
             release {
-                manifest.srcFile "src/pico/AndroidManifest.xml"
+                manifest.srcFile "src/${headset}/AndroidManifest.xml"
             }
         }
     }

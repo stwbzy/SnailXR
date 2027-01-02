@@ -12,6 +12,8 @@ mod body_meta;
 mod body_pico;
 mod body_source;
 #[cfg(any(target_os = "android", test))]
+mod controller_profiles;
+#[cfg(any(target_os = "android", test))]
 #[allow(unsafe_code)]
 mod controller_render;
 mod desktop;

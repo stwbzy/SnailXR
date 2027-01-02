@@ -190,6 +190,31 @@ Whoever tries it can help with two files: `adb logcat -s SnailXR` (lines that
 start with `PICO body:`) and, with `debug=meta_body` in the settings file, the
 recording `files/meta_body_probe.txt`.
 
+### Other headsets (experimental APKs)
+
+The same native library (`libsnail_quest.so`) detects OpenXR extensions and
+controller profiles at runtime (including `XR_FB_touch_controller_pro`,
+`XR_BD_controller_interaction` / `XR_BD_ultra_controller_interaction`,
+`XR_HTC_vive_focus3_controller_interaction`, `XR_YVR_controller_interaction`,
+and `XR_KHR_generic_controller`). Passing `--headset <target>` to
+`tools/build_quest_apk.sh` merges the manifest that target OS requires and
+writes `apps/snail-quest/android/app/build/outputs/apk/snailxr-<target>.apk`:
+
+| Target (`--headset`) | Headsets | Manifest & controller profile notes | Tested on hardware? |
+| --- | --- | --- | --- |
+| `quest` (default, release APK) | Meta Quest 2 / Pro / 3 / 3S | Horizon OS manifest; Touch, Touch Plus, and Touch Pro (`XR_FB_touch_controller_pro`) | Quest 3S (author), Quest 2 (community) |
+| `pico` (release APK) | PICO Neo3 / 4 / 4 Pro / 4 Ultra / Project Swan | `pvr.app.type=vr`, `PICO.swift.feature`; PICO controllers + `XR_BD_body_tracking` | Untested |
+| `openxr` (release APK: `-openxr-experimental.apk`) | Unified experimental build for Android XR / Galaxy XR, HTC Vive Focus/XR Elite/Vision, Play For Dream MR / YVR 2, Valve Steam Frame (Lepton), and generic OpenXR HMDs | Single merged manifest combining Android XR (`libopenxr.google.so`, `FULL_SPACE_UNMANAGED`, gated `HAND_TRACKING`), Vive (`VRAPP`, 6DoF), YVR (`com.yvr.intent.category.VR`), and Khronos `IMMERSIVE_HMD`, all vendor features marked `required="false"` | Untested |
+| `androidxr` | Samsung Galaxy XR & Android XR headsets (isolated manifest) | `libopenxr.google.so`, `PROPERTY_XR_ACTIVITY_START_MODE=FULL_SPACE_UNMANAGED`, runtime `android.permission.HAND_TRACKING`; Touch & `XR_KHR_generic_controller` + `XR_EXT_hand_tracking` | Untested |
+| `vive` | HTC Vive Focus 3 / Vive XR Elite / Vive Focus Vision (isolated manifest) | `com.htc.intent.category.VRAPP`, 6DoF Wave metadata; `XR_HTC_vive_focus3_controller_interaction` (no face-button touch paths). No `XR_FB_passthrough`, `XR_FB_display_refresh_rate`, or `XR_KHR_android_surface_swapchain` | Untested |
+| `yvr` | Play For Dream MR / YVR 2 (isolated manifest) | `com.yvr.intent.category.VR`; `XR_YVR_controller_interaction` (boolean `squeeze/click` mapped to grip) | Untested |
+| `generic` (alias `steamframe`) | Valve Steam Frame (via Lepton Android container), Lynx R-1, Magic Leap 2, other Khronos OpenXR Android HMDs (isolated manifest) | Clean Khronos `IMMERSIVE_HMD` manifest (no vendor tags); `oculus/touch_controller` + `XR_KHR_generic_controller`. On Steam Frame, enable Developer Mode, launch *Lepton Development*, forward ADB (`adb forward tcp:5555 tcp:5555 && adb connect localhost:5555`), and install `snailxr-openxr-experimental.apk` or `snailxr-generic.apk` | Untested |
+
+**Headsets outside the Android APK architecture:**
+- **Valve Steam Frame (native SteamOS ARM64):** Steam Frame runs ARM64 SteamOS 3 natively and ships with Valve's own 6 GHz wireless Steam Link dongle. The `generic` / `steamframe` APK above targets Valve's **Lepton** Android OpenXR container; a future native Linux/SteamOS ARM64 client would bypass Lepton completely.
+- **Wired PCVR headsets (PlayStation VR / PSVR2, Valve Index, Bigscreen Beyond, Vive Pro):** These headsets have no standalone OS or video decoder and connect directly to the PC GPU over DisplayPort/HDMI. SnailXR is a PC-to-standalone-headset video streaming stack and does not drive wired DisplayPort HMDs; on Linux, use **Monado** / **Envision** / **PSVR2-DriverKit** instead.
+- **Apple Vision Pro (visionOS):** Does not run Android or OpenXR/Vulkan; would require a separate native visionOS client.
+
 ### Hardware evidence
 
 M5 hardware acceptance passed on a Quest 3S: the Oculus runtime reached a

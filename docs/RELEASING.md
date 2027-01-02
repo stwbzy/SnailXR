@@ -116,8 +116,12 @@ El workflow:
   binario sale sin VA-API o sin NVENC, o si exige una glibc posterior a 2.31;
 - empaqueta con `tools/dist/package.sh` y envuelve ese tarball en un AppImage con
   `tools/dist/appimage.sh` (solo hace falta `mksquashfs`);
-- compila el APK, lo firma con los secretos y comprueba paquete, versión y firma;
-- crea el borrador con el AppImage, el tarball, el APK, sus `.sha256` y `THIRD_PARTY_NOTICES.md`.
+- compila los 3 APKs firmados (reutilizando el mismo `libsnail_quest.so` compilado una sola vez):
+  - `snailxr-<versión>-quest.apk` (Meta Quest 2 / Pro / 3 / 3S — principal),
+  - `snailxr-<versión>-pico.apk` (PICO Neo3 / 4 / 4 Pro / 4 Ultra — experimental),
+  - `snailxr-<versión>-openxr-experimental.apk` (unificado experimental para Android XR / Galaxy XR, HTC Vive Focus / XR Elite / Vision, Play For Dream MR / YVR 2, Valve Steam Frame vía Lepton y genéricos OpenXR),
+  y comprueba paquete, versión y firma en los tres;
+- crea el borrador con el AppImage, el tarball, el companion de Roblox VR, los 3 APKs, sus `.sha256` y `THIRD_PARTY_NOTICES.md`.
 
 ## 6. Revisar el borrador y publicar
 
@@ -125,7 +129,7 @@ En *Releases* del repo público, descarga los ficheros del borrador en un direct
 vacío y comprueba:
 
 - `sha256sum -c *.sha256`
-- `apksigner verify --print-certs snailxr-*-quest.apk`: la huella es la de tu keystore.
+- `apksigner verify --print-certs snailxr-*-quest.apk` (y lo mismo para `-pico.apk` y `-openxr-experimental.apk`): la huella es la de tu keystore.
 - El tarball contiene `release-info` con `nvenc=yes` y las glibc no pasan de 2.31.
 - El AppImage se abre, instala y empareja en un PC sin SnailXR.
 - Instalación limpia en un PC siguiendo `INSTALL.md`, y el APK en el visor

@@ -121,7 +121,7 @@ jobs:
           if-no-files-found: error
 
   apk:
-    name: APK firmado
+    name: APKs firmados (Quest, PICO, OpenXR)
     needs: version
     runs-on: ubuntu-24.04
     environment: release
@@ -150,7 +150,7 @@ jobs:
             "platforms;android-34" "build-tools;35.0.0" "ndk;29.0.14206865" >/dev/null
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
           bash .github/scripts/install-gradle.sh
-      - name: Compilar y firmar
+      - name: Compilar y firmar (Quest, PICO y OpenXR experimental)
         env:
           KEYSTORE_BASE64: ${{ secrets.SNAILXR_KEYSTORE_BASE64 }}
           SNAILXR_KEYSTORE_PASSWORD: ${{ secrets.SNAILXR_KEYSTORE_PASSWORD }}
@@ -161,8 +161,18 @@ jobs:
           export SNAILXR_KEYSTORE_FILE="$RUNNER_TEMP/snailxr-release.keystore"
           export SNAILXR_VERSION_NAME="$VERSION" SNAILXR_VERSION_CODE="$VERSION_CODE"
           (umask 077; printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$SNAILXR_KEYSTORE_FILE")
+          mkdir -p "$RUNNER_TEMP/dist"
           cd apps/snail-quest/android
-          "$GRADLE_BIN" --no-daemon assembleRelease
+          # Rust (libsnail_quest.so) se compila una sola vez y se reutiliza en los 3 manifiestos.
+          for spec in \
+            "quest:snailxr-$VERSION-quest.apk" \
+            "pico:snailxr-$VERSION-pico.apk" \
+            "openxr:snailxr-$VERSION-openxr-experimental.apk"; do
+            headset="${spec%%:*}"
+            out_apk="${spec#*:}"
+            "$GRADLE_BIN" --no-daemon assembleRelease "-Pheadset=$headset"
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/dist/$out_apk"
+          done
       - name: Borrar el keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/snailxr-release.keystore"
@@ -170,19 +180,25 @@ jobs:
         env:
           SNAILXR_CERT_SHA256: ${{ vars.SNAILXR_CERT_SHA256 }}
         run: |
-          mkdir -p "$RUNNER_TEMP/dist"
-          apk="snailxr-$VERSION-quest.apk"
-          cp apps/snail-quest/android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/dist/$apk"
-          bash .github/scripts/verify-apk.sh "$RUNNER_TEMP/dist/$apk" "$VERSION" "$VERSION_CODE"
           cp THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/dist/"
           cd "$RUNNER_TEMP/dist"
-          sha256sum "$apk" > "$apk.sha256"
+          for apk in \
+            "snailxr-$VERSION-quest.apk" \
+            "snailxr-$VERSION-pico.apk" \
+            "snailxr-$VERSION-openxr-experimental.apk"; do
+            bash "$GITHUB_WORKSPACE/.github/scripts/verify-apk.sh" "$apk" "$VERSION" "$VERSION_CODE"
+            sha256sum "$apk" > "$apk.sha256"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: quest
+          name: apks
           path: |
             ${{ runner.temp }}/dist/snailxr-*-quest.apk
             ${{ runner.temp }}/dist/snailxr-*-quest.apk.sha256
+            ${{ runner.temp }}/dist/snailxr-*-pico.apk
+            ${{ runner.temp }}/dist/snailxr-*-pico.apk.sha256
+            ${{ runner.temp }}/dist/snailxr-*-openxr-experimental.apk
+            ${{ runner.temp }}/dist/snailxr-*-openxr-experimental.apk.sha256
             ${{ runner.temp }}/dist/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
 
@@ -290,6 +306,8 @@ jobs:
             dist/snailxr-*-linux-x86_64.tar.gz
             dist/snailxr-roblox-vr-*-linux-x86_64.tar.gz
             dist/snailxr-*-quest.apk
+            dist/snailxr-*-pico.apk
+            dist/snailxr-*-openxr-experimental.apk
       - name: Crear el borrador
         env:
           GH_TOKEN: ${{ github.token }}
@@ -316,7 +334,9 @@ jobs:
             See \`INSTALL.md\` inside.
           - \`snailxr-roblox-vr-$VERSION-linux-x86_64.tar.gz\`: optional Roblox VR companion
             bridge (native OpenXR, Quest microphone, floating VR keyboard, Bubblewrap sandbox).
-          - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.
+          - \`snailxr-$VERSION-quest.apk\`: Meta Quest 2 / Pro / 3 / 3S client, installed by sideloading.
+          - \`snailxr-$VERSION-pico.apk\`: experimental PICO Neo3 / 4 / 4 Pro / 4 Ultra client (untested on real hardware; includes PICO Motion Trackers).
+          - \`snailxr-$VERSION-openxr-experimental.apk\`: unified experimental OpenXR Android client (untested on real hardware) for Samsung Galaxy XR / Android XR, HTC Vive Focus 3 / XR Elite / Focus Vision, Play For Dream MR / YVR 2, Valve Steam Frame (via Lepton), and generic Khronos OpenXR HMDs.
 
           Check your downloads with \`sha256sum -c <file>.sha256\` or verify build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
           Third-party licences: \`THIRD_PARTY_NOTICES.md\`.
