@@ -55,9 +55,11 @@ pub use frame_ipc::{
 pub use input::{
     bind_v2_listener, serve_v2_connection_until, touch_plus_buttons, HandPoseSnapshot,
     HapticPulseCmd, LatestPoseInputSlot, PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply,
-    TouchPlusControllerState, HAND_BLOCK_LEN, HAND_STATE_WIRE_LEN, MAX_HAPTIC_COMMANDS,
-    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, PROTOCOL_VERSION_V4, REQUEST_V2_LEN, REQUEST_V3_LEN,
-    REQUEST_V4_LEN, RESPONSE_V2_LEN, RESPONSE_V3_LEN, RESPONSE_V4_LEN,
+    PoseV5Reply, TouchPlusControllerState, HAND_BLOCK_LEN, HAND_STATE_WIRE_LEN,
+    MAX_HAPTIC_COMMANDS, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, PROTOCOL_VERSION_V4,
+    PROTOCOL_VERSION_V5, REQUEST_V2_LEN, REQUEST_V3_LEN, REQUEST_V4_LEN, REQUEST_V5_LEN,
+    RESPONSE_V2_LEN, RESPONSE_V3_LEN, RESPONSE_V4_LEN, RESPONSE_V5_LEN, SPACE_DRAG_BLOCK_LEN,
+    SPACE_DRAG_SCALE_MAX, SPACE_DRAG_SCALE_MIN,
 };
 pub use model::{InvalidationReason, PoseSource, PoseUpdate};
 pub use slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot, SlotStats};

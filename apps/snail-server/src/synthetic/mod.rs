@@ -3739,6 +3739,11 @@ impl M7SyntheticServer {
         let ten_bit_ok = [snail_protocol::CodecId::HEVC, snail_protocol::CodecId::AV1]
             .into_iter()
             .any(|codec| snail_protocol::ten_bit_negotiated_for_codec(version, features, codec));
+        let space_drag_ok = snail_protocol::capability_negotiated(
+            version,
+            features,
+            CapabilityFlags::SPACE_DRAG_V1,
+        );
         let filtered;
         let reply = match reply {
             SettingsReply::Snapshot { revision, settings }
@@ -3752,6 +3757,7 @@ impl M7SyntheticServer {
                     || !hand_tracking_ok
                     || !foveation_ok
                     || !ten_bit_ok
+                    || !space_drag_ok
                     || !streamers_ok
                     || !av1_supported =>
             {
@@ -3779,6 +3785,7 @@ impl M7SyntheticServer {
                                     || !crate::control::is_hand_tracking_setting(d.id))
                                 && (foveation_ok || !crate::control::is_foveation_setting(d.id))
                                 && (ten_bit_ok || !crate::control::is_ten_bit_setting(d.id))
+                                && (space_drag_ok || !crate::control::is_space_drag_setting(d.id))
                                 && (streamers_ok || !crate::control::is_streamers_setting(d.id))
                         })
                         .map(|d| {

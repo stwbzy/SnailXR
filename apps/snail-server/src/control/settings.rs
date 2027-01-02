@@ -134,11 +134,13 @@ pub enum SettingKey {
     /// 10-bit video when the codec, the GPU and the headset allow it. Listed
     /// only to sessions that negotiated a 10-bit codec.
     TenBitColor = 55,
+    /// Space Drag movement speed multiplier in percent (`100..=1000`, step 50, default `100` = `1.0x`).
+    SpaceDragSpeedPercent = 56,
 }
 
 impl SettingKey {
     /// Every key this server implements, in snapshot order.
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::BitrateKbps,
         Self::RenderScalePercent,
         Self::EyeWidth,
@@ -190,6 +192,7 @@ impl SettingKey {
         Self::PhaseSync,
         Self::SswReflex2Hands,
         Self::TenBitColor,
+        Self::SpaceDragSpeedPercent,
     ];
 
     /// Belongs to the headset's session: never read from a file or saved, and
@@ -263,6 +266,7 @@ impl SettingKey {
             Self::PhaseSync => "phase_sync",
             Self::SswReflex2Hands => "ssw_reflex2_hands",
             Self::TenBitColor => "ten_bit_color",
+            Self::SpaceDragSpeedPercent => "space_drag_speed",
         }
     }
 
@@ -318,7 +322,8 @@ impl SettingKey {
             | Self::BodyFloorSeated
             | Self::SswReflex2
             | Self::PhaseSync
-            | Self::SswReflex2Hands => ApplyClass::Live,
+            | Self::SswReflex2Hands
+            | Self::SpaceDragSpeedPercent => ApplyClass::Live,
             Self::EyeWidth
             | Self::EyeHeight
             | Self::RefreshHz
@@ -765,6 +770,8 @@ pub struct ServerSettings {
     pub foveation_percent: u8,
     /// 10-bit video where the codec, the GPU and the headset allow it.
     pub ten_bit_color: bool,
+    /// Space Drag movement speed multiplier in percent (`100..=1000`, step 50; `100` = `1.0x`).
+    pub space_drag_speed_percent: u16,
 }
 
 impl Default for ServerSettings {
@@ -816,6 +823,7 @@ impl Default for ServerSettings {
             hand_tracking: false,
             foveation_percent: FOVEATION_PERCENT_DEFAULT,
             ten_bit_color: false,
+            space_drag_speed_percent: snail_protocol::SPACE_DRAG_SPEED_DEFAULT_PERCENT as u16,
         }
     }
 }
@@ -1014,6 +1022,9 @@ impl ServerSettings {
                 SettingValue::U32(floor_to_wire(self.body_floor_mm[0]))
             }
             SettingKey::BodyFloorSeated => SettingValue::U32(floor_to_wire(self.body_floor_mm[1])),
+            SettingKey::SpaceDragSpeedPercent => {
+                SettingValue::U32(u32::from(self.space_drag_speed_percent))
+            }
         }
     }
 
@@ -1054,6 +1065,11 @@ impl ServerSettings {
             | SettingKey::TenBitColor
             | SettingKey::PhaseSync => SettingRange::Bool,
             SettingKey::SswReflex2Hands => u32_range(0, 100, 5),
+            SettingKey::SpaceDragSpeedPercent => u32_range(
+                snail_runtime::SPACE_DRAG_SPEED_MIN_PERCENT,
+                snail_runtime::SPACE_DRAG_SPEED_MAX_PERCENT,
+                snail_runtime::SPACE_DRAG_SPEED_STEP_PERCENT,
+            ),
             SettingKey::BodyMetaSupervisor => SettingRange::Choice {
                 options: BODY_META_SUPERVISOR_OPTIONS,
             },
@@ -1343,6 +1359,9 @@ impl ServerSettings {
             (SettingKey::TenBitColor, SettingValue::Bool(value)) => {
                 self.ten_bit_color = value;
             }
+            (SettingKey::SpaceDragSpeedPercent, SettingValue::U32(value)) => {
+                self.space_drag_speed_percent = narrow(value);
+            }
             _ => {}
         }
     }
@@ -1384,6 +1403,9 @@ impl ServerSettings {
             SettingKey::SswReflex2 => on_off(self.ssw_reflex2).to_owned(),
             SettingKey::PhaseSync => on_off(self.phase_sync).to_owned(),
             SettingKey::SswReflex2Hands => format!("{} %", self.ssw_reflex2_hands),
+            SettingKey::SpaceDragSpeedPercent => {
+                format!("{:.1}x", f32::from(self.space_drag_speed_percent) / 100.0)
+            }
             SettingKey::AudioEnabled => on_off(self.audio_enabled).to_owned(),
             SettingKey::AudioVolumePercent => format!("{} %", self.audio_volume_percent),
             SettingKey::MicEnabled => on_off(self.mic_enabled).to_owned(),
@@ -1541,7 +1563,7 @@ mod tests {
     #[test]
     fn wire_ids_are_stable() {
         let ids: Vec<u16> = SettingKey::ALL.into_iter().map(SettingKey::id).collect();
-        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=55).collect();
+        let want: Vec<u16> = (1..=11).chain(15..=43).chain(45..=56).collect();
         assert_eq!(ids, want);
         assert_eq!(SettingKey::from_id(11), Some(SettingKey::Resample));
         assert_eq!(SettingKey::from_id(12), None, "FEC mode is reserved");
@@ -1574,7 +1596,11 @@ mod tests {
         assert_eq!(SettingKey::from_id(53), Some(SettingKey::PhaseSync));
         assert_eq!(SettingKey::from_id(54), Some(SettingKey::SswReflex2Hands));
         assert_eq!(SettingKey::from_id(55), Some(SettingKey::TenBitColor));
-        assert_eq!(SettingKey::from_id(56), None);
+        assert_eq!(
+            SettingKey::from_id(56),
+            Some(SettingKey::SpaceDragSpeedPercent)
+        );
+        assert_eq!(SettingKey::from_id(57), None);
         assert_eq!(SettingKey::from_id(15), Some(SettingKey::SswMode));
         assert_eq!(SettingKey::from_id(18), Some(SettingKey::AudioEnabled));
         assert_eq!(SettingKey::from_id(21), Some(SettingKey::MicGainPercent));

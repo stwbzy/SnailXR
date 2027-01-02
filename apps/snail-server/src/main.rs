@@ -470,6 +470,12 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn set_space_drag_speed(&mut self, percent: u16) -> Result<(), String> {
+        self.pose_slot
+            .set_space_drag_scale(f32::from(percent) / 100.0);
+        Ok(())
+    }
+
     fn set_ssw(&mut self, mode: SswMode, budget_kbps: u32) -> Result<(), String> {
         self.mailbox.set_ssw_mode(mode);
         self.mailbox.set_ssw_budget_kbps(budget_kbps);
@@ -1506,6 +1512,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     ));
     let controller_safeguards = Arc::new(AtomicBool::new(settings.controller_safeguards));
     let hand_tracking = Arc::new(AtomicBool::new(settings.hand_tracking));
+    pose_slot.set_space_drag_scale(f32::from(settings.space_drag_speed_percent) / 100.0);
     let slimevr_bridge = snail_server::slimevr::slimevr_enabled().then(|| {
         snail_server::slimevr::SlimeVrBridge::start_gated(
             Arc::clone(&pose_slot),

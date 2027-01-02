@@ -587,6 +587,17 @@ pub fn apple_switch(canvas: &mut Canvas, rect: Rect, on: bool, hovered: bool) {
 
 /// Horizontal slider track with optional factory-default marker and circular white thumb.
 pub fn slider_track(canvas: &mut Canvas, rect: Rect, value_01: f32, default_01: Option<f32>) {
+    slider_track_enabled(canvas, rect, value_01, default_01, true);
+}
+
+/// Horizontal visionOS slider track with active/disabled styling.
+pub fn slider_track_enabled(
+    canvas: &mut Canvas,
+    rect: Rect,
+    value_01: f32,
+    default_01: Option<f32>,
+    enabled: bool,
+) {
     if rect.is_empty() {
         return;
     }
@@ -594,22 +605,48 @@ pub fn slider_track(canvas: &mut Canvas, rect: Rect, value_01: f32, default_01: 
     let cy = rect.center().y;
     let rail_h = 6.0_f32.min(rect.h);
     let rail = Rect::new(rect.x, cy - rail_h * 0.5, rect.w, rail_h);
-    canvas.fill_rounded_rect(rail, rail_h * 0.5, Color::rgba(255, 255, 255, 36));
+    let rail_col = if enabled {
+        Color::rgba(255, 255, 255, 36)
+    } else {
+        Color::rgba(255, 255, 255, 18)
+    };
+    let fill_col = if enabled {
+        Color::rgba(255, 255, 255, 232)
+    } else {
+        Color::rgba(255, 255, 255, 68)
+    };
+    canvas.fill_rounded_rect(rail, rail_h * 0.5, rail_col);
     let fill_w = (rect.w * v).max(rail_h);
     let fill = Rect::new(rect.x, rail.y, fill_w.min(rect.w), rail_h);
-    canvas.fill_rounded_rect(fill, rail_h * 0.5, Color::rgba(255, 255, 255, 232));
+    canvas.fill_rounded_rect(fill, rail_h * 0.5, fill_col);
     if let Some(def) = default_01 {
         let dx = rect.x + rect.w * def.clamp(0.0, 1.0);
-        canvas.fill_circle(Point::new(dx, cy), 4.0, Color::rgba(20, 22, 27, 230));
-        canvas.fill_circle(Point::new(dx, cy), 2.5, Color::rgba(255, 255, 255, 160));
+        canvas.fill_circle(
+            Point::new(dx, cy),
+            4.0,
+            Color::rgba(20, 22, 27, if enabled { 230 } else { 150 }),
+        );
+        canvas.fill_circle(
+            Point::new(dx, cy),
+            2.5,
+            Color::rgba(255, 255, 255, if enabled { 160 } else { 64 }),
+        );
     }
     let thumb_x = rect.x + rect.w * v;
     canvas.fill_circle(
         Point::new(thumb_x, cy + 2.0),
         12.5,
-        Color::rgba(0, 0, 0, 72),
+        Color::rgba(0, 0, 0, if enabled { 72 } else { 36 }),
     );
-    canvas.fill_circle(Point::new(thumb_x, cy), 11.0, Color::WHITE);
+    canvas.fill_circle(
+        Point::new(thumb_x, cy),
+        11.0,
+        if enabled {
+            Color::WHITE
+        } else {
+            Color::rgba(235, 235, 245, 108)
+        },
+    );
 }
 
 /// Vertical Apple Control Center capsule slider filled from bottom up with backdrop mode.

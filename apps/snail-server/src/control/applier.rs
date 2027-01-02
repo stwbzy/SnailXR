@@ -132,6 +132,12 @@ pub trait StreamControl {
     fn set_ten_bit_color(&mut self, on: bool) {
         let _ = on;
     }
+    /// Space Drag movement speed multiplier in percent (`100..=1000`, setting 56),
+    /// published lock-free to the pose IPC slot so both OpenVR and OpenXR pick it up live.
+    fn set_space_drag_speed(&mut self, percent: u16) -> Result<(), String> {
+        let _ = percent;
+        Ok(())
+    }
 }
 
 /// What happened to one requested change.
@@ -706,6 +712,18 @@ impl ControlApplier {
                 .map(|()| SettingOutcome::Applied);
             finish(
                 &[SettingKey::HandTracking],
+                result,
+                &mut outcomes,
+                &mut current,
+            );
+        }
+
+        if accepted(SettingKey::SpaceDragSpeedPercent, &outcomes).is_some() {
+            let result = stream
+                .set_space_drag_speed(proposed.space_drag_speed_percent)
+                .map(|()| SettingOutcome::Applied);
+            finish(
+                &[SettingKey::SpaceDragSpeedPercent],
                 result,
                 &mut outcomes,
                 &mut current,

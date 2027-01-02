@@ -68,6 +68,10 @@ const BUBBLE_ACTIVE_R: f32 = 38.0;
 /// The track of «how much» from the start of the selector.
 pub(super) const TRACK: (f32, f32) = (62.0, 444.0);
 pub(super) const PLUS_X: f32 = 480.0;
+/// Inline slider geometry for a combined ToggleRange row (leaving room for the right-aligned switch).
+pub(super) const TOGGLE_RANGE_TRACK: (f32, f32) = (62.0, 368.0);
+pub(super) const TOGGLE_RANGE_PLUS_X: f32 = 406.0;
+pub(super) const TOGGLE_RANGE_VALUE_END: f32 = 544.0;
 pub(super) const ACTION_W: f32 = 240.0;
 const PILL_GAP: f32 = 10.0;
 /// How far the light of a selector reaches around it.
@@ -248,6 +252,24 @@ pub(super) fn toggle_hit_rect(place: Place) -> Rect {
     }
 }
 
+pub(super) fn toggle_range_switch_hit_rect(place: Place) -> Rect {
+    if vision_draw::ENABLED {
+        control_rect(
+            place,
+            (END_X - CONTROL_X) - 86.0,
+            (END_X - CONTROL_X) + 6.0,
+            44.0,
+        )
+    } else {
+        control_rect(
+            place,
+            (END_X - CONTROL_X) - art::TOGGLE - 8.0,
+            (END_X - CONTROL_X) + 8.0,
+            50.0,
+        )
+    }
+}
+
 pub(super) fn action_rect(place: Place) -> Rect {
     if vision_draw::ENABLED {
         control_rect(
@@ -293,6 +315,12 @@ pub(super) const fn close_center() -> Point {
 pub(super) fn stop_x(stop: u32, last: u32) -> f32 {
     let t = stop.min(last) as f32 / last.max(1) as f32;
     ORIGIN.x + CONTROL_X + TRACK.0 + (TRACK.1 - TRACK.0) * t
+}
+
+/// Where the drop of an inline ToggleRange slider sits at `stop`.
+pub(super) fn toggle_range_stop_x(stop: u32, last: u32) -> f32 {
+    let t = stop.min(last) as f32 / last.max(1) as f32;
+    ORIGIN.x + CONTROL_X + TOGGLE_RANGE_TRACK.0 + (TOGGLE_RANGE_TRACK.1 - TOGGLE_RANGE_TRACK.0) * t
 }
 
 // -------------------------------------------------------------------- State
@@ -640,7 +668,12 @@ impl Scene {
             return Rect::default();
         };
         match self.rows.get(row) {
-            Some(view) if !matches!(view.control, Control::Range { .. }) => {
+            Some(view)
+                if !matches!(
+                    view.control,
+                    Control::Range { .. } | Control::ToggleRange { .. }
+                ) =>
+            {
                 let y = place.y;
                 area(TEXT_X - 10.0, y - 10.0, thread_end(view) + 8.0, y + 10.0)
             }
@@ -657,6 +690,12 @@ impl Scene {
         let Some(place) = self.places.get(row).copied() else {
             return Rect::default();
         };
+        if matches!(
+            self.rows.get(row).map(|view| &view.control),
+            Some(Control::ToggleRange { .. })
+        ) {
+            return row_rect(place);
+        }
         let reach = |from: f32, to: f32, half: f32| {
             control_rect(place, from, to, half).inset(-CONTROL_GLOW)
         };
@@ -1244,6 +1283,85 @@ fn interact_row(
                 edit = view.enabled.then_some(Edit::Flip);
             }
         }
+        Control::ToggleRange {
+            range_enabled,
+            stop,
+            last,
+            nudge,
+            phase,
+            ..
+        } => {
+            let sw_rect = toggle_range_switch_hit_rect(place);
+            let (sw_pressed, _) = hands.spot(ui, Spot::Switch(index), sw_rect);
+            if sw_pressed {
+                refused |= !view.enabled;
+                edit = view.enabled.then_some(Edit::Flip);
+            }
+
+            let track = if vision_draw::ENABLED {
+                control_rect(place, 46.0, TOGGLE_RANGE_PLUS_X - 24.0, 44.0)
+            } else {
+                control_rect(place, 60.0, TOGGLE_RANGE_PLUS_X - 28.0, 52.0)
+            };
+            let (pressed, _) = hands.spot(ui, Spot::Track(index), track);
+            refused |= pressed && !*range_enabled;
+            let dragged = ui.drag(&format!("{:?}", Spot::Track(index)));
+            if let Some(point) = dragged.filter(|_| *range_enabled) {
+                let from = toggle_range_stop_x(0, *last);
+                let t = (point.x - from) / (toggle_range_stop_x(*last, *last) - from);
+                let next = (t.clamp(0.0, 1.0) * *last as f32).round() as u32;
+                if next != *stop {
+                    edit = Some(Edit::Stop(next));
+                    touch = if pressed { Touch::Press } else { Touch::Step };
+                }
+            }
+            for (spot, up, rect) in [
+                (
+                    Spot::Minus(index),
+                    false,
+                    if vision_draw::ENABLED {
+                        control_rect(place, -4.0, 44.0, 44.0)
+                    } else {
+                        control_rect(place, -10.0, 58.0, 52.0)
+                    },
+                ),
+                (
+                    Spot::Plus(index),
+                    true,
+                    if vision_draw::ENABLED {
+                        control_rect(
+                            place,
+                            TOGGLE_RANGE_PLUS_X - 24.0,
+                            TOGGLE_RANGE_PLUS_X + 24.0,
+                            44.0,
+                        )
+                    } else {
+                        control_rect(
+                            place,
+                            TOGGLE_RANGE_PLUS_X - 30.0,
+                            TOGGLE_RANGE_PLUS_X + 38.0,
+                            52.0,
+                        )
+                    },
+                ),
+            ] {
+                let (pressed, _) = hands.spot(ui, spot, rect);
+                refused |= pressed && !*range_enabled;
+                if *range_enabled && step_due(hands.state, index, up, pressed, ui.now()) {
+                    let round = stop + phase;
+                    let next = if up {
+                        (round / nudge + 1) * nudge
+                    } else {
+                        round.saturating_sub(1) / nudge * nudge
+                    };
+                    let next = next.saturating_sub(*phase).min(*last);
+                    if next != *stop {
+                        edit = Some(Edit::Stop(next));
+                        touch = if pressed { Touch::Press } else { Touch::Step };
+                    }
+                }
+            }
+        }
         Control::Action { done, .. } => {
             let rect = action_rect(place).inset_xy(-8.0, -12.0);
             let (pressed, clicked) = hands.spot(ui, Spot::Button(index), rect);
@@ -1288,7 +1406,10 @@ fn interact_row(
     match &mut hands.state.undo {
         // The same gesture: the value to go back to is the one it started from.
         Some(undo)
-            if undo.row == row && matches!(edit, Edit::Stop(_)) && now < undo.merge_until =>
+            if undo.row == row
+                && matches!(edit, Edit::Stop(_))
+                && matches!(undo.back, Back::Edit(Edit::Stop(_)))
+                && now < undo.merge_until =>
         {
             undo.merge_until = now + MERGE_S;
         }
@@ -1299,7 +1420,7 @@ fn interact_row(
                 page,
                 part,
                 back,
-                was: value_text(&view, language),
+                was: value_text(&view, edit, language),
                 merge_until: now + MERGE_S,
             });
         }
@@ -1307,7 +1428,7 @@ fn interact_row(
 }
 
 /// The value of a row in words.
-fn value_text(view: &RowView, language: Language) -> String {
+fn value_text(view: &RowView, edit: Edit, language: Language) -> String {
     match &view.control {
         Control::Range { value, unit, .. } => format!("{value} {unit}").trim().to_owned(),
         Control::Options {
@@ -1320,6 +1441,15 @@ fn value_text(view: &RowView, language: Language) -> String {
             let text = if *on { TextId::ArpaOn } else { TextId::ArpaOff };
             language.mid_sentence(text.text(language))
         }
+        Control::ToggleRange {
+            on, value, unit, ..
+        } => match edit {
+            Edit::Flip => {
+                let text = if *on { TextId::ArpaOn } else { TextId::ArpaOff };
+                text.text(language).to_lowercase()
+            }
+            _ => format!("{value}{unit}"),
+        },
         _ => String::new(),
     }
 }
@@ -1622,9 +1752,23 @@ fn draw_thread(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
 /// Where the moving part of a selector is.
 pub(super) enum Motion {
     None,
-    Drop { x: f32, stretch: f32 },
+    Drop {
+        x: f32,
+        stretch: f32,
+    },
     Liquid(Rect),
-    Knob { x: f32, fill: f32, stretch: f32 },
+    Knob {
+        x: f32,
+        fill: f32,
+        stretch: f32,
+    },
+    ToggleRange {
+        drop_x: f32,
+        drop_stretch: f32,
+        knob_x: f32,
+        knob_fill: f32,
+        knob_stretch: f32,
+    },
     Front(f32),
 }
 
@@ -1681,6 +1825,29 @@ pub(super) fn motion(ui: &mut Ui<'_>, place: Place, view: &RowView) -> Motion {
                 x,
                 fill: ((x - from) / (to - from)).clamp(0.0, 1.0),
                 stretch: (speed.abs() / 1800.0).min(0.3),
+            }
+        }
+        Control::ToggleRange { on, stop, last, .. } => {
+            let region = row_rect(place);
+            let (drop_x, drop_speed) = ui.glide(
+                &key("drop"),
+                drop_params,
+                toggle_range_stop_x(*stop, *last),
+                region,
+            );
+            let (from, to) = (art::TOGGLE_END, art::TOGGLE - art::TOGGLE_END);
+            let target = if *on { to } else { from };
+            let (knob_x, knob_speed) = ui.glide(&key("knob"), drop_params, target, region);
+            let knob_x = knob_x.clamp(from - 4.0, to + 4.0);
+            Motion::ToggleRange {
+                drop_x: drop_x.clamp(
+                    toggle_range_stop_x(0, *last) - 12.0,
+                    toggle_range_stop_x(*last, *last) + 12.0,
+                ),
+                drop_stretch: (drop_speed.abs() / 2600.0).min(0.35),
+                knob_x,
+                knob_fill: ((knob_x - from) / (to - from)).clamp(0.0, 1.0),
+                knob_stretch: (knob_speed.abs() / 1800.0).min(0.3),
             }
         }
         Control::Action { progress, done, .. } => {
@@ -1815,6 +1982,89 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, skin: &Skin, index: usize) {
                 let rect = control_rect(place, art::TOGGLE + 20.0, 400.0, 30.0);
                 let word = word.text(scene.language);
                 fonts.draw_in(canvas, medium(BUTTON_TEXT, ink), rect, Align::Start, word);
+            }
+            Control::ToggleRange {
+                range_enabled,
+                last,
+                usual,
+                value,
+                unit,
+                ..
+            } => {
+                let held = scene.down == Some(Spot::Track(index));
+                if let Motion::ToggleRange {
+                    drop_x,
+                    drop_stretch,
+                    knob_x,
+                    knob_fill,
+                    knob_stretch,
+                } = motion
+                {
+                    art::range(
+                        canvas,
+                        skin,
+                        y,
+                        &art::RangeLook {
+                            from: toggle_range_stop_x(0, *last),
+                            to: toggle_range_stop_x(*last, *last),
+                            x: drop_x,
+                            usual: usual.map(|u| toggle_range_stop_x(u, *last)),
+                            stretch: drop_stretch,
+                            focus: if index == scene.focus { 1.0 } else { 0.0 },
+                            held,
+                            enabled: *range_enabled,
+                        },
+                    );
+                    let sw_rect = control_rect(
+                        place,
+                        (END_X - CONTROL_X) - art::TOGGLE,
+                        END_X - CONTROL_X,
+                        art::PILL * 0.5,
+                    );
+                    art::toggle(
+                        canvas,
+                        skin,
+                        sw_rect,
+                        knob_x,
+                        knob_fill,
+                        knob_stretch,
+                        hot(Spot::Switch(index)),
+                        view.enabled,
+                    );
+                }
+                for (spot, x, icon) in [
+                    (Spot::Minus(index), art::STEP, Icon::Minus),
+                    (Spot::Plus(index), TOGGLE_RANGE_PLUS_X, Icon::Plus),
+                ] {
+                    let center = Point::new(ORIGIN.x + CONTROL_X + x, y);
+                    art::round_button(
+                        canvas,
+                        skin,
+                        center,
+                        art::STEP,
+                        icon,
+                        hot(spot),
+                        *range_enabled,
+                    );
+                }
+                let val_ink = if *range_enabled {
+                    skin.ink
+                } else {
+                    skin.ink.with_alpha(120)
+                };
+                let val_rect = Rect::new(
+                    ORIGIN.x + CONTROL_X + TOGGLE_RANGE_PLUS_X + art::STEP + 6.0,
+                    y - 20.0,
+                    TOGGLE_RANGE_VALUE_END - (TOGGLE_RANGE_PLUS_X + art::STEP + 6.0),
+                    40.0,
+                );
+                fonts.draw_in(
+                    canvas,
+                    bold(24.0, val_ink).tabular(),
+                    val_rect,
+                    Align::End,
+                    &format!("{value}{unit}"),
+                );
             }
             Control::Action { label, .. } => {
                 let rect = control_rect(place, 0.0, ACTION_W, art::PILL * 0.5);

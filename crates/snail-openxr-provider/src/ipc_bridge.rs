@@ -18,7 +18,7 @@ use snail_core::{HeadsetOptics, PoseSample, SessionId};
 use snail_local_ipc::{
     create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, FrameIpcClient, FrameServerMessage,
     HandPoseSnapshot, HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client,
-    PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
+    PoseV2Reply, PoseV3Reply, PoseV4Reply, PoseV5Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
     ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
 };
 use snail_runtime::{SpaceDrag, SpaceKey};
@@ -698,6 +698,7 @@ pub(crate) fn create_virtual_image_fd() -> io::Result<OwnedFd> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PoseProto {
+    V5,
     V4,
     V3,
     V2,
@@ -715,27 +716,38 @@ fn exchange_pose(
     proto: PoseProto,
     cursor: PoseCursor,
     haptic: Option<HapticPulseCmd>,
-) -> io::Result<PoseV4Reply> {
-    let lift_v2 = |v2: PoseV2Reply| PoseV4Reply {
-        v3: PoseV3Reply {
+) -> io::Result<PoseV5Reply> {
+    let lift_v4 = |v4: PoseV4Reply| PoseV5Reply {
+        v4,
+        space_drag_scale: snail_local_ipc::SPACE_DRAG_SCALE_MIN,
+    };
+    let lift_v3 = |v3: PoseV3Reply| {
+        lift_v4(PoseV4Reply {
+            v3,
+            hands: HandPoseSnapshot::EMPTY,
+        })
+    };
+    let lift_v2 = |v2: PoseV2Reply| {
+        lift_v3(PoseV3Reply {
             v2,
             body: BodySnapshot::EMPTY,
-        },
-        hands: HandPoseSnapshot::EMPTY,
-    };
-    let lift_v3 = |v3: PoseV3Reply| PoseV4Reply {
-        v3,
-        hands: HandPoseSnapshot::EMPTY,
+        })
     };
     match (haptic, proto) {
-        (Some(cmd), PoseProto::V4) => client.send_haptic_v4_timeout(cursor, cmd, POSE_IO_TIMEOUT),
+        (Some(cmd), PoseProto::V5) => client.send_haptic_v5_timeout(cursor, cmd, POSE_IO_TIMEOUT),
+        (Some(cmd), PoseProto::V4) => client
+            .send_haptic_v4_timeout(cursor, cmd, POSE_IO_TIMEOUT)
+            .map(lift_v4),
         (Some(cmd), PoseProto::V3) => client
             .send_haptic_v3_timeout(cursor, cmd, POSE_IO_TIMEOUT)
             .map(lift_v3),
         (Some(cmd), PoseProto::V2) => client
             .send_haptic_timeout(cursor, cmd, POSE_IO_TIMEOUT)
             .map(lift_v2),
-        (None, PoseProto::V4) => client.request_latest_v4_timeout(cursor, POSE_IO_TIMEOUT),
+        (None, PoseProto::V5) => client.request_latest_v5_timeout(cursor, POSE_IO_TIMEOUT),
+        (None, PoseProto::V4) => client
+            .request_latest_v4_timeout(cursor, POSE_IO_TIMEOUT)
+            .map(lift_v4),
         (None, PoseProto::V3) => client
             .request_latest_v3_timeout(cursor, POSE_IO_TIMEOUT)
             .map(lift_v3),
@@ -764,9 +776,10 @@ fn apply_pose_reply(
     latest: &Mutex<Option<LiveTrackingSnapshot>>,
     space_drag: &mut SpaceDrag,
     space_drag_reset_seq: &AtomicU64,
-    reply: PoseV4Reply,
+    reply: PoseV5Reply,
 ) {
-    let v2 = reply.v3.v2;
+    space_drag.set_scale(reply.space_drag_scale);
+    let v2 = reply.v4.v3.v2;
     match v2.head.state {
         PoseReplyState::Updated(update) | PoseReplyState::Unchanged(update) => {
             let key: SpaceKey = (update.session_id, update.reference_space_generation.get());
@@ -782,8 +795,8 @@ fn apply_pose_reply(
             if reset_edge {
                 space_drag_reset_seq.fetch_add(1, Ordering::AcqRel);
             }
-            let world_y = if reply.v3.body.world_y_offset_m.is_finite() {
-                reply.v3.body.world_y_offset_m
+            let world_y = if reply.v4.v3.body.world_y_offset_m.is_finite() {
+                reply.v4.v3.body.world_y_offset_m
             } else {
                 0.0
             };
@@ -838,8 +851,8 @@ fn run_pose_worker(
     let mut client: Option<PoseV2Client> = None;
     let mut cursor = PoseCursor::EMPTY;
     let mut next_connect = Instant::now();
-    let mut probe_proto = PoseProto::V4;
-    let mut conn_proto = PoseProto::V4;
+    let mut probe_proto = PoseProto::V5;
+    let mut conn_proto = PoseProto::V5;
     let mut conn_answered = false;
     let mut space_drag = SpaceDrag::default();
 
@@ -878,16 +891,17 @@ fn run_pose_worker(
         match exchange_pose(c, conn_proto, cursor, pending_haptics.pop_front()) {
             Ok(reply) => {
                 conn_answered = true;
-                if matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
+                if matches!(reply.v4.v3.v2.head.state, PoseReplyState::Busy) {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                cursor = cursor.after(reply.v3.v2.head);
+                cursor = cursor.after(reply.v4.v3.v2.head);
                 apply_pose_reply(&latest, &mut space_drag, &space_drag_reset_seq, reply);
             }
             Err(err) => {
                 let fallback = if !conn_answered && closed_by_peer(&err) {
                     match conn_proto {
+                        PoseProto::V5 => Some(PoseProto::V4),
                         PoseProto::V4 => Some(PoseProto::V3),
                         PoseProto::V3 => Some(PoseProto::V2),
                         PoseProto::V2 => None,
@@ -899,7 +913,7 @@ fn run_pose_worker(
                     probe_proto = next_proto;
                     next_connect = Instant::now();
                 } else {
-                    probe_proto = PoseProto::V4;
+                    probe_proto = PoseProto::V5;
                     next_connect = Instant::now() + Duration::from_millis(25);
                 }
                 client = None;
@@ -912,8 +926,8 @@ fn run_pose_worker(
         while let (Some(ref mut c), Some(cmd)) = (&mut client, pending_haptics.pop_front()) {
             match exchange_pose(c, conn_proto, cursor, Some(cmd)) {
                 Ok(reply) => {
-                    if !matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
-                        cursor = cursor.after(reply.v3.v2.head);
+                    if !matches!(reply.v4.v3.v2.head.state, PoseReplyState::Busy) {
+                        cursor = cursor.after(reply.v4.v3.v2.head);
                         apply_pose_reply(&latest, &mut space_drag, &space_drag_reset_seq, reply);
                     }
                 }

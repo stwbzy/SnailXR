@@ -18,7 +18,11 @@ pub use drs::{
     DynamicRenderTargetSink, NoopRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback,
 };
 pub use rigid::{RigidTransform, TransformError};
-pub use space_drag::{SpaceDrag, SpaceKey};
+pub use space_drag::{
+    SpaceDrag, SpaceKey, SPACE_DRAG_SCALE_MAX, SPACE_DRAG_SCALE_MIN,
+    SPACE_DRAG_SPEED_DEFAULT_PERCENT, SPACE_DRAG_SPEED_MAX_PERCENT, SPACE_DRAG_SPEED_MIN_PERCENT,
+    SPACE_DRAG_SPEED_STEP_PERCENT,
+};
 
 /// One receiver-validated tracking update for a PC runtime adapter.
 ///

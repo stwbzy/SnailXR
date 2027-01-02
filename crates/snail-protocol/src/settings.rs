@@ -183,6 +183,10 @@ impl SettingId {
     /// `COLOR_DEPTH_10BIT_AV1_V1` (`v0.25`). [`crate::StreamStart`] says the
     /// depth in use: with H.264 it stays at 8 bits.
     pub const TEN_BIT_COLOR: Self = Self(55);
+    /// Space Drag movement speed multiplier in percent (`U32`, 100..=1000 in
+    /// steps of 50, i.e. 1.0× to 10.0×, default 100 = 1.0×; `Live`). Only
+    /// listed after negotiating `SPACE_DRAG_V1`.
+    pub const SPACE_DRAG_SPEED_PERCENT: Self = Self(56);
 
     /// Creates a nonzero setting ID.
     pub const fn new(value: u16) -> Option<Self> {
@@ -243,6 +247,16 @@ pub const BODY_STEP_LENGTH_RANGE: SettingRange = SettingRange::U32 {
     minimum: 50,
     maximum: 150,
     step: 5,
+};
+
+/// Default Space Drag speed multiplier in percent (`100` = `1.0x`).
+pub const SPACE_DRAG_SPEED_DEFAULT_PERCENT: u32 = 100;
+
+/// Advertised range of [`SettingId::SPACE_DRAG_SPEED_PERCENT`] (`1.0x` to `10.0x` in `0.5x` steps).
+pub const SPACE_DRAG_SPEED_RANGE: SettingRange = SettingRange::U32 {
+    minimum: 100,
+    maximum: 1000,
+    step: 50,
 };
 
 /// Advertised range of [`SettingId::BODY_SIT_MODE`].

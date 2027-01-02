@@ -9,7 +9,7 @@
 use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,18 @@ pub const HAND_STATE_WIRE_LEN: usize = 1 + 4 + 12 + 16 + 4 + HAND_JOINT_COUNT * 
 pub const HAND_BLOCK_LEN: usize = 1 + 2 * HAND_STATE_WIRE_LEN;
 /// Fixed response length for Canal A v4: the v3 response plus the hand block.
 pub const RESPONSE_V4_LEN: usize = RESPONSE_V3_LEN + HAND_BLOCK_LEN;
+/// Canal A v5: v4 plus the Space Drag speed multiplier (`f32`, 4 B).
+pub const PROTOCOL_VERSION_V5: u16 = 5;
+/// Fixed request length for Canal A v5 (same layout as v2/v3/v4).
+pub const REQUEST_V5_LEN: usize = REQUEST_V2_LEN;
+/// Fixed byte length of the Space Drag tuning block in Canal A v5.
+pub const SPACE_DRAG_BLOCK_LEN: usize = 4;
+/// Fixed response length for Canal A v5: the v4 response plus the Space Drag block.
+pub const RESPONSE_V5_LEN: usize = RESPONSE_V4_LEN + SPACE_DRAG_BLOCK_LEN;
+/// Minimum valid Space Drag scale carried over Canal A v5.
+pub const SPACE_DRAG_SCALE_MIN: f32 = 1.0;
+/// Maximum valid Space Drag scale carried over Canal A v5.
+pub const SPACE_DRAG_SCALE_MAX: f32 = 10.0;
 /// Bounded nonblocking haptic command ring capacity.
 pub const MAX_HAPTIC_COMMANDS: usize = 16;
 
@@ -189,7 +201,6 @@ impl Default for HeadHistory {
 }
 
 /// Thread-safe, try-lock-only newest-state store for head pose, Touch Plus controllers, and haptics.
-#[derive(Default)]
 pub struct LatestPoseInputSlot {
     head: LatestPoseSlot,
     head_history: Mutex<HeadHistory>,
@@ -201,11 +212,48 @@ pub struct LatestPoseInputSlot {
     body: Mutex<(u64, BodySnapshot)>,
     /// `(head_history_generation, snapshot)` for optical OpenXR hands (Canal A v4).
     hands: Mutex<(u64, HandPoseSnapshot)>,
+    /// Lock-free `f32::to_bits` Space Drag speed multiplier (Canal A v5, default `1.0`).
+    space_drag_scale_bits: AtomicU32,
+}
+
+impl Default for LatestPoseInputSlot {
+    fn default() -> Self {
+        Self {
+            head: LatestPoseSlot::default(),
+            head_history: Mutex::new(HeadHistory::default()),
+            head_history_generation: AtomicU64::new(0),
+            controllers: Mutex::new([TouchPlusControllerState::DISCONNECTED; 2]),
+            haptics: Mutex::new(BoundedHapticRing::default()),
+            body: Mutex::new((0, BodySnapshot::EMPTY)),
+            hands: Mutex::new((0, HandPoseSnapshot::EMPTY)),
+            space_drag_scale_bits: AtomicU32::new(SPACE_DRAG_SCALE_MIN.to_bits()),
+        }
+    }
 }
 
 impl LatestPoseInputSlot {
     pub fn head_slot(&self) -> &LatestPoseSlot {
         &self.head
+    }
+
+    /// Sets the live Space Drag speed multiplier (`1.0..=10.0`, lock-free).
+    pub fn set_space_drag_scale(&self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let clamped = scale.clamp(SPACE_DRAG_SCALE_MIN, SPACE_DRAG_SCALE_MAX);
+        self.space_drag_scale_bits
+            .store(clamped.to_bits(), Ordering::Release);
+    }
+
+    /// Reads the current Space Drag speed multiplier (`1.0..=10.0`, lock-free).
+    pub fn space_drag_scale(&self) -> f32 {
+        let scale = f32::from_bits(self.space_drag_scale_bits.load(Ordering::Acquire));
+        if scale.is_finite() {
+            scale.clamp(SPACE_DRAG_SCALE_MIN, SPACE_DRAG_SCALE_MAX)
+        } else {
+            SPACE_DRAG_SCALE_MIN
+        }
     }
 
     pub fn try_publish_head(&self, update: PoseUpdate) -> Result<PublishResult, SlotError> {
@@ -440,6 +488,13 @@ pub struct PoseV4Reply {
     pub hands: HandPoseSnapshot,
 }
 
+/// Complete Canal A v5 reply: the v4 reply plus live Space Drag speed multiplier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseV5Reply {
+    pub v4: PoseV4Reply,
+    pub space_drag_scale: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PoseV2RequestKind {
     GetLatest(PoseCursor),
@@ -480,7 +535,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V2,
             timeout,
         )
-        .map(|reply| reply.v3.v2)
+        .map(|reply| reply.v4.v3.v2)
     }
 
     /// v3 request: like [`Self::request_latest_timeout`] plus the body block.
@@ -494,7 +549,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V3,
             timeout,
         )
-        .map(|reply| reply.v3)
+        .map(|reply| reply.v4.v3)
     }
 
     /// v4 request: like [`Self::request_latest_v3_timeout`] plus optical hands.
@@ -506,6 +561,20 @@ impl PoseV2Client {
         self.exchange(
             PoseV2RequestKind::GetLatest(cursor),
             PROTOCOL_VERSION_V4,
+            timeout,
+        )
+        .map(|reply| reply.v4)
+    }
+
+    /// v5 request: like [`Self::request_latest_v4_timeout`] plus live Space Drag scale.
+    pub fn request_latest_v5_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        timeout: Duration,
+    ) -> io::Result<PoseV5Reply> {
+        self.exchange(
+            PoseV2RequestKind::GetLatest(cursor),
+            PROTOCOL_VERSION_V5,
             timeout,
         )
     }
@@ -527,7 +596,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V2,
             timeout,
         )
-        .map(|reply| reply.v3.v2)
+        .map(|reply| reply.v4.v3.v2)
     }
 
     /// v3 haptic request: queues `cmd` and returns the latest state with the body.
@@ -548,7 +617,7 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V3,
             timeout,
         )
-        .map(|reply| reply.v3)
+        .map(|reply| reply.v4.v3)
     }
 
     /// v4 haptic request: queues `cmd` and returns the latest state with body and hands.
@@ -569,6 +638,27 @@ impl PoseV2Client {
             PROTOCOL_VERSION_V4,
             timeout,
         )
+        .map(|reply| reply.v4)
+    }
+
+    /// v5 haptic request: queues `cmd` and returns the latest state with body, hands, and Space Drag scale.
+    pub fn send_haptic_v5_timeout(
+        &mut self,
+        cursor: PoseCursor,
+        cmd: HapticPulseCmd,
+        timeout: Duration,
+    ) -> io::Result<PoseV5Reply> {
+        if !cmd.is_well_formed() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed haptic command",
+            ));
+        }
+        self.exchange(
+            PoseV2RequestKind::SendHaptic { cursor, cmd },
+            PROTOCOL_VERSION_V5,
+            timeout,
+        )
     }
 
     fn exchange(
@@ -576,7 +666,7 @@ impl PoseV2Client {
         request: PoseV2RequestKind,
         version: u16,
         timeout: Duration,
-    ) -> io::Result<PoseV4Reply> {
+    ) -> io::Result<PoseV5Reply> {
         if timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -589,8 +679,9 @@ impl PoseV2Client {
         let encoded = encode_request(request, version);
         let result = (|| {
             write_fixed(&mut self.stream, &encoded, started, Some(timeout))?;
-            let mut response = [0; RESPONSE_V4_LEN];
+            let mut response = [0; RESPONSE_V5_LEN];
             let len = match version {
+                PROTOCOL_VERSION_V5 => RESPONSE_V5_LEN,
                 PROTOCOL_VERSION_V4 => RESPONSE_V4_LEN,
                 PROTOCOL_VERSION_V3 => RESPONSE_V3_LEN,
                 _ => RESPONSE_V2_LEN,
@@ -732,8 +823,8 @@ pub fn serve_v2_connection_until(
             Err(SlotError::InvalidSample) => unreachable!(),
         };
 
-        let mut encoded = [0; RESPONSE_V4_LEN];
-        let len = if version == PROTOCOL_VERSION_V4 {
+        let mut encoded = [0; RESPONSE_V5_LEN];
+        let len = if version == PROTOCOL_VERSION_V5 || version == PROTOCOL_VERSION_V4 {
             let (head_state_out, controllers_out, body, hands) = match head_state {
                 PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => {
                     match (
@@ -776,8 +867,25 @@ pub fn serve_v2_connection_until(
                 },
                 body,
             };
-            encode_v4_response(&mut encoded, PoseV4Reply { v3, hands });
-            RESPONSE_V4_LEN
+            let v4 = PoseV4Reply { v3, hands };
+            if version == PROTOCOL_VERSION_V5 {
+                encode_v5_response(
+                    &mut encoded,
+                    PoseV5Reply {
+                        v4,
+                        space_drag_scale: slot.space_drag_scale(),
+                    },
+                );
+                RESPONSE_V5_LEN
+            } else {
+                encode_v4_response(
+                    (&mut encoded[..RESPONSE_V4_LEN])
+                        .try_into()
+                        .expect("RESPONSE_V4_LEN slice"),
+                    v4,
+                );
+                RESPONSE_V4_LEN
+            }
         } else if version == PROTOCOL_VERSION_V3 {
             let (head_state_out, controllers_out, body) = match head_state {
                 PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => {
@@ -868,7 +976,7 @@ fn decode_request(bytes: &[u8; REQUEST_V2_LEN]) -> io::Result<(PoseV2RequestKind
     if &bytes[..4] != MAGIC
         || !matches!(
             version,
-            PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3 | PROTOCOL_VERSION_V4
+            PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3 | PROTOCOL_VERSION_V4 | PROTOCOL_VERSION_V5
         )
         || usize::from(get_u16(bytes, 6)) != REQUEST_V2_LEN
         || !is_zero(&bytes[9..12])
@@ -946,6 +1054,37 @@ fn encode_v4_response(dst: &mut [u8; RESPONSE_V4_LEN], reply: PoseV4Reply) {
     );
     encode_body(&mut dst[RESPONSE_V2_LEN..RESPONSE_V3_LEN], &reply.v3.body);
     encode_hands(&mut dst[RESPONSE_V3_LEN..], &reply.hands);
+}
+
+/// The v4 layout with the v5 version/length in the prefix, then the Space Drag scale.
+fn encode_v5_response(dst: &mut [u8; RESPONSE_V5_LEN], reply: PoseV5Reply) {
+    let prefix = encode_response_with_version(
+        reply.v4.v3.v2.head,
+        PROTOCOL_VERSION_V5,
+        RESPONSE_V5_LEN as u16,
+    );
+    dst[..RESPONSE_LEN].copy_from_slice(&prefix);
+    encode_controller(
+        &mut dst[RESPONSE_LEN..RESPONSE_LEN + CONTROLLER_WIRE_LEN],
+        reply.v4.v3.v2.left,
+    );
+    encode_controller(
+        &mut dst[RESPONSE_LEN + CONTROLLER_WIRE_LEN..RESPONSE_V2_LEN],
+        reply.v4.v3.v2.right,
+    );
+    encode_body(
+        &mut dst[RESPONSE_V2_LEN..RESPONSE_V3_LEN],
+        &reply.v4.v3.body,
+    );
+    encode_hands(&mut dst[RESPONSE_V3_LEN..RESPONSE_V4_LEN], &reply.v4.hands);
+    let scale = if reply.space_drag_scale.is_finite() {
+        reply
+            .space_drag_scale
+            .clamp(SPACE_DRAG_SCALE_MIN, SPACE_DRAG_SCALE_MAX)
+    } else {
+        SPACE_DRAG_SCALE_MIN
+    };
+    put_u32(dst, RESPONSE_V4_LEN, scale.to_bits());
 }
 
 fn encode_hands(dst: &mut [u8], snapshot: &HandPoseSnapshot) {
@@ -1039,9 +1178,11 @@ fn decode_hands(src: &[u8]) -> io::Result<HandPoseSnapshot> {
     Ok(HandPoseSnapshot { hands })
 }
 
-/// Decodes a v2 (`RESPONSE_V2_LEN`), v3 (`RESPONSE_V3_LEN`), or v4 (`RESPONSE_V4_LEN`) response.
-fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV4Reply> {
+/// Decodes a v2 (`RESPONSE_V2_LEN`), v3 (`RESPONSE_V3_LEN`), v4 (`RESPONSE_V4_LEN`),
+/// or v5 (`RESPONSE_V5_LEN`) response.
+fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV5Reply> {
     let total = match version {
+        PROTOCOL_VERSION_V5 => RESPONSE_V5_LEN,
         PROTOCOL_VERSION_V4 => RESPONSE_V4_LEN,
         PROTOCOL_VERSION_V3 => RESPONSE_V3_LEN,
         _ => RESPONSE_V2_LEN,
@@ -1057,17 +1198,29 @@ fn decode_response(bytes: &[u8], version: u16) -> io::Result<PoseV4Reply> {
     } else {
         BodySnapshot::EMPTY
     };
-    let hands = if version == PROTOCOL_VERSION_V4 {
+    let hands = if version >= PROTOCOL_VERSION_V4 {
         decode_hands(&bytes[RESPONSE_V3_LEN..RESPONSE_V4_LEN])?
     } else {
         HandPoseSnapshot::EMPTY
     };
-    Ok(PoseV4Reply {
-        v3: PoseV3Reply {
-            v2: PoseV2Reply { head, left, right },
-            body,
+    let space_drag_scale = if version == PROTOCOL_VERSION_V5 {
+        let scale = f32::from_bits(get_u32(bytes, RESPONSE_V4_LEN));
+        if !scale.is_finite() || !(SPACE_DRAG_SCALE_MIN..=SPACE_DRAG_SCALE_MAX).contains(&scale) {
+            return Err(invalid_data("pose v5 IPC space_drag_scale out of range"));
+        }
+        scale
+    } else {
+        SPACE_DRAG_SCALE_MIN
+    };
+    Ok(PoseV5Reply {
+        v4: PoseV4Reply {
+            v3: PoseV3Reply {
+                v2: PoseV2Reply { head, left, right },
+                body,
+            },
+            hands,
         },
-        hands,
+        space_drag_scale,
     })
 }
 
@@ -1457,7 +1610,7 @@ mod tests {
 
     #[test]
     fn unknown_request_versions_are_rejected() {
-        for version in [1, 5, 0xffff] {
+        for version in [1, 6, 0xffff] {
             let mut req = encode_request(
                 PoseV2RequestKind::GetLatest(PoseCursor::EMPTY),
                 PROTOCOL_VERSION_V2,
@@ -1624,5 +1777,42 @@ mod tests {
         let report = srv.join().unwrap().unwrap();
         assert_eq!(report.requests, 2);
         drop(client);
+    }
+
+    #[test]
+    fn v5_round_trips_live_space_drag_scale_and_keeps_v4_compatible() {
+        let slot = Arc::new(LatestPoseInputSlot::default());
+        let epoch = ServerEpoch::from_u128(31);
+        slot.try_publish_head(sample_head_update(1)).unwrap();
+
+        let (mut client, srv) = spawn_server(slot.clone(), epoch);
+        let r1 = client
+            .request_latest_v5_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(r1.space_drag_scale, 1.0);
+
+        slot.set_space_drag_scale(4.5);
+        let r2 = client
+            .request_latest_v5_timeout(
+                PoseCursor::EMPTY.after(r1.v4.v3.v2.head),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(r2.space_drag_scale, 4.5);
+
+        // Clamped to 1.0..=10.0 and older v4 requests still succeed on the same socket.
+        slot.set_space_drag_scale(99.0);
+        let r3 = client
+            .request_latest_v5_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(r3.space_drag_scale, 10.0);
+
+        let r4 = client
+            .request_latest_v4_timeout(PoseCursor::EMPTY, Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(r4.v3.v2.head.state, PoseReplyState::Updated(_)));
+
+        drop(client);
+        srv.join().unwrap().unwrap();
     }
 }

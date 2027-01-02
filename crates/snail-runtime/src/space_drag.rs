@@ -14,22 +14,72 @@ use snail_core::SessionId;
 /// meaningless and drops back to zero.
 pub type SpaceKey = (SessionId, u32);
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Minimum Space Drag speed multiplier in percent (`1.0x`).
+pub const SPACE_DRAG_SPEED_MIN_PERCENT: u32 = 100;
+/// Maximum Space Drag speed multiplier in percent (`10.0x`).
+pub const SPACE_DRAG_SPEED_MAX_PERCENT: u32 = 1000;
+/// Step for Space Drag speed multiplier in percent (`0.5x`).
+pub const SPACE_DRAG_SPEED_STEP_PERCENT: u32 = 50;
+/// Default Space Drag speed multiplier in percent (`1.0x`).
+pub const SPACE_DRAG_SPEED_DEFAULT_PERCENT: u32 = 100;
+/// Minimum linear Space Drag scale factor (`1.0x`).
+pub const SPACE_DRAG_SCALE_MIN: f32 = 1.0;
+/// Maximum linear Space Drag scale factor (`10.0x`).
+pub const SPACE_DRAG_SCALE_MAX: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug)]
 pub struct SpaceDrag {
     offset: [f32; 3],
     anchor: [f32; 3],
     offset0: [f32; 3],
     key: Option<SpaceKey>,
+    scale: f32,
     holding: bool,
     swallow_hold: bool,
     reset_was_set: bool,
     hold_was_set: bool,
 }
 
+impl Default for SpaceDrag {
+    fn default() -> Self {
+        Self {
+            offset: [0.0; 3],
+            anchor: [0.0; 3],
+            offset0: [0.0; 3],
+            key: None,
+            scale: SPACE_DRAG_SCALE_MIN,
+            holding: false,
+            swallow_hold: false,
+            reset_was_set: false,
+            hold_was_set: false,
+        }
+    }
+}
+
 impl SpaceDrag {
     /// Current translation to add to every tracked position.
     pub fn offset(&self) -> [f32; 3] {
         self.offset
+    }
+
+    /// Current linear drag speed multiplier (`1.0..=10.0`).
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Updates the linear drag speed multiplier (clamped to `1.0..=10.0`).
+    /// Changing it mid-drag re-anchors cleanly on the next frame without jumping.
+    pub fn set_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let clamped = scale.clamp(SPACE_DRAG_SCALE_MIN, SPACE_DRAG_SCALE_MAX);
+        if (clamped - self.scale).abs() > 1e-6 {
+            self.scale = clamped;
+            if self.holding {
+                self.holding = false;
+            }
+        }
     }
 
     /// Back to zero and not dragging. The held button state is remembered so a
@@ -99,8 +149,9 @@ impl SpaceDrag {
             self.holding = true;
             return (self.offset, false);
         }
-        let next_offset =
-            std::array::from_fn(|axis| self.offset0[axis] - (pos[axis] - self.anchor[axis]));
+        let next_offset = std::array::from_fn(|axis| {
+            self.offset0[axis] - (pos[axis] - self.anchor[axis]) * self.scale
+        });
         if next_offset.iter().all(|v| v.is_finite()) {
             self.offset = next_offset;
         }
@@ -283,5 +334,42 @@ mod tests {
             d.update(Some(key2), true, false, Some([3.2, 0.0, 0.0])),
             [-0.2, 0.0, 0.0],
         );
+    }
+
+    #[test]
+    fn scale_multiplies_hand_delta_and_reanchors_cleanly_mid_drag() {
+        let mut d = SpaceDrag::default();
+        assert_eq!(d.scale(), 1.0);
+        d.set_scale(3.0);
+        assert_eq!(d.scale(), 3.0);
+
+        approx(
+            d.update(Some(KEY), true, false, Some([0.0, 1.0, 0.0])),
+            [0.0; 3],
+        );
+        // Hand moves +0.2 in X, -0.1 in Y -> world shifts -0.6 in X, +0.3 in Y.
+        approx(
+            d.update(Some(KEY), true, false, Some([0.2, 0.9, 0.0])),
+            [-0.6, 0.3, 0.0],
+        );
+
+        // Changing scale mid-drag re-anchors at the next sample without jumping.
+        d.set_scale(10.0);
+        approx(
+            d.update(Some(KEY), true, false, Some([0.2, 0.9, 0.0])),
+            [-0.6, 0.3, 0.0],
+        );
+        approx(
+            d.update(Some(KEY), true, false, Some([0.3, 0.9, 0.0])),
+            [-1.6, 0.3, 0.0],
+        );
+
+        // Out-of-range or non-finite values are clamped / ignored safely.
+        d.set_scale(f32::NAN);
+        assert_eq!(d.scale(), 10.0);
+        d.set_scale(0.1);
+        assert_eq!(d.scale(), 1.0);
+        d.set_scale(42.0);
+        assert_eq!(d.scale(), 10.0);
     }
 }

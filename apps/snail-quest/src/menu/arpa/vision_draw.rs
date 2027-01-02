@@ -16,8 +16,9 @@ use snail_ui::{
 use super::rows::{Control, RowId, RowView, Section};
 use super::{
     action_rect, area, bubble_center, bubble_paint, control_rect, motion, option_rect_for,
-    row_rect, stop_x, tab_rect, undo_rect, Motion, Place, Scene, Spot, BACK, CONTROL_X, END_X,
-    FOOT, FOOT_Y, HEADER, HISTORY_W, ORIGIN, PLUS_X, TEXT_X,
+    row_rect, stop_x, tab_rect, toggle_range_stop_x, undo_rect, Motion, Place, Scene, Spot, BACK,
+    CONTROL_X, END_X, FOOT, FOOT_Y, HEADER, HISTORY_W, ORIGIN, PLUS_X, TEXT_X, TOGGLE_RANGE_PLUS_X,
+    TOGGLE_RANGE_VALUE_END,
 };
 use crate::menu::model::PRESETS;
 use snail_ui::arpa as art;
@@ -931,6 +932,69 @@ fn draw_row(ui: &mut Ui<'_>, scene: &Scene, index: usize) {
                     word.text(scene.language),
                 );
             }
+            Control::ToggleRange {
+                on,
+                range_enabled,
+                last,
+                usual,
+                value,
+                unit,
+                ..
+            } => {
+                let range_active = *range_enabled;
+                if let Motion::ToggleRange {
+                    drop_x, knob_fill, ..
+                } = motion_state
+                {
+                    let from_x = toggle_range_stop_x(0, *last);
+                    let to_x = toggle_range_stop_x(*last, *last);
+                    let span = (to_x - from_x).max(1.0);
+                    let val_01 = ((drop_x - from_x) / span).clamp(0.0, 1.0);
+                    let def_01 = usual
+                        .map(|u| ((toggle_range_stop_x(u, *last) - from_x) / span).clamp(0.0, 1.0));
+                    let track_rect = Rect::new(from_x, y - 14.0, span, 28.0);
+                    vision::slider_track_enabled(canvas, track_rect, val_01, def_01, range_active);
+
+                    let right = ORIGIN.x + END_X;
+                    let sw_r = Rect::new(right - 68.0, y - 19.0, 68.0, 38.0);
+                    let hovered = view.enabled && scene.hover == Some(Spot::Switch(index));
+                    let pressed = view.enabled && scene.down == Some(Spot::Switch(index));
+                    let fill_01 = if view.enabled {
+                        knob_fill
+                    } else if *on {
+                        0.4
+                    } else {
+                        0.0
+                    };
+                    vision::apple_switch_animated(canvas, sw_r, fill_01, hovered, pressed);
+                }
+
+                for (spot, cx_off, icon) in [
+                    (Spot::Minus(index), art::STEP, Icon::Minus),
+                    (Spot::Plus(index), TOGGLE_RANGE_PLUS_X, Icon::Plus),
+                ] {
+                    let center = Point::new(ORIGIN.x + CONTROL_X + cx_off, y);
+                    let hovered = scene.hover == Some(spot);
+                    let pressed = scene.down == Some(spot);
+                    let rad = if pressed && range_active { 16.5 } else { 18.0 };
+                    let fg = if range_active {
+                        vision::circle_btn(canvas, center, rad, false, hovered || pressed)
+                    } else {
+                        canvas.fill_circle(center, 18.0, vision::CARD_BG);
+                        vision::INK_3
+                    };
+                    draw_icon(canvas, icon, center, 18.0, fg);
+                }
+
+                let val_ink = if range_active {
+                    vision::INK_1
+                } else {
+                    vision::INK_3
+                };
+                let right = ORIGIN.x + CONTROL_X + TOGGLE_RANGE_VALUE_END;
+                let room = TOGGLE_RANGE_VALUE_END - (TOGGLE_RANGE_PLUS_X + art::STEP + 8.0);
+                draw_figure_in(canvas, fonts, y, right, room, (value, unit), val_ink);
+            }
             Control::Action { label, .. } => {
                 let pressed = scene.down == Some(Spot::Button(index));
                 let btn_r = vision::press_inset(action_rect(place), pressed);
@@ -1029,17 +1093,29 @@ fn draw_figure(
     unit: &str,
     color: Color,
 ) {
-    let mut right = ORIGIN.x + END_X;
+    let right = ORIGIN.x + END_X;
+    let room = END_X - (CONTROL_X + PLUS_X + art::STEP + 10.0);
+    draw_figure_in(canvas, fonts, y, right, room, (value, unit), color);
+}
+
+fn draw_figure_in(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    y: f32,
+    mut right: f32,
+    room: f32,
+    (value, unit): (&str, &str),
+    color: Color,
+) {
     let mut style = bold(VALUE_SIZE, color).tabular().tracked(-0.02);
     let small = medium(
         VALUE_SIZE * 0.56,
-        if color == vision::ORANGE {
+        if color == vision::ORANGE || color == vision::INK_3 {
             color
         } else {
             vision::INK_2
         },
     );
-    let room = END_X - (CONTROL_X + PLUS_X + art::STEP + 10.0);
     let unit_width = if unit.is_empty() {
         0.0
     } else {
@@ -1208,6 +1284,21 @@ mod tests {
                 menu.rest();
                 write(&menu, &format!("body_part_{part}"));
             }
+            menu.open(Section::Settings, 5);
+            menu.model.remote.edit(
+                snail_protocol::SettingId::SPACE_DRAG_SPEED_PERCENT,
+                snail_protocol::SettingValue::U32(350),
+            );
+            menu.settle();
+            write(&menu, "settings_headset_on");
+            std::fs::write(
+                format!("{dir}/settings_headset_on_bright.ppm"),
+                encode_ppm(menu.panel.canvas(), bright),
+            )
+            .unwrap();
+            menu.model.space_drag = false;
+            menu.settle();
+            write(&menu, "settings_headset_off");
         }
 
         menu.open(Section::Pc, 2);

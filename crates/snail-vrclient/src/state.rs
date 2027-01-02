@@ -779,6 +779,8 @@ impl VrClientState {
 
         match reply {
             Some(r) => {
+                let space_drag_scale = r.space_drag_scale;
+                let r = r.v4;
                 let mut space_key: Option<SpaceKey> = None;
                 let (
                     head_sample,
@@ -972,6 +974,7 @@ impl VrClientState {
                 }
                 let ctrls = {
                     let mut drag = self.space_drag.lock().unwrap_or_else(|e| e.into_inner());
+                    drag.set_scale(space_drag_scale);
                     let ctrls =
                         apply_space_drag(&mut drag, space_key, &mut poses, [left_ctrl, right_ctrl]);
                     for (sum, drag) in world_offset.iter_mut().zip(drag.offset()) {
@@ -1986,11 +1989,11 @@ impl VrClientState {
             .lock()
             .ok()
             .and_then(|w| w.as_ref().and_then(IpcWorkers::latest_pose_snapshot));
-        let raw = snapshot.as_ref().and_then(|r| match r.v3.v2.head.state {
+        let raw = snapshot.as_ref().and_then(|r| match r.v4.v3.v2.head.state {
             PoseReplyState::Updated(u) | PoseReplyState::Unchanged(u) => Some(u.head.pose.position),
             _ => None,
         });
-        let world_y = snapshot.as_ref().map(|r| r.v3.body.world_y_offset_m);
+        let world_y = snapshot.as_ref().map(|r| r.v4.v3.body.world_y_offset_m);
         let m = &poses[0].mDeviceToAbsoluteTracking.m;
         crate::loadtrace::state("head", || {
             format!(
@@ -2369,7 +2372,8 @@ impl VrClientState {
             .lock()
             .ok()
             .and_then(|w| w.as_ref().map(IpcWorkers::latest_pose_snapshot))
-            .flatten()?;
+            .flatten()?
+            .v4;
         let (raw_ctrl, hand) = match reply.v3.v2.head.state {
             PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_) => (
                 [reply.v3.v2.left, reply.v3.v2.right][idx],
@@ -3466,8 +3470,8 @@ mod tests {
             });
             assert_eq!(
                 rejected.load(Ordering::Acquire),
-                2,
-                "one v4 probe, one v3 probe, then v2"
+                3,
+                "one v5 probe, one v4 probe, one v3 probe, then v2"
             );
             let (poses, _, _) = state.snapshot_poses(TrackingUniverseStanding);
             assert!(poses[0].bPoseIsValid);
@@ -3478,7 +3482,7 @@ mod tests {
             assert!(drain_device_events(&state).is_empty());
             // Still v2 a while later: no reconnect loop.
             std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(rejected.load(Ordering::Acquire), 2);
+            assert_eq!(rejected.load(Ordering::Acquire), 3);
 
             state.shutdown();
             stop.store(true, Ordering::Release);

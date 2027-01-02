@@ -240,6 +240,18 @@ pub(crate) enum Control {
     Toggle {
         on: bool,
     },
+    /// Inline slider paired with a toggle switch on the same row (e.g. Space Drag speed + enable).
+    ToggleRange {
+        on: bool,
+        range_enabled: bool,
+        stop: u32,
+        last: u32,
+        usual: Option<u32>,
+        nudge: u32,
+        phase: u32,
+        value: String,
+        unit: &'static str,
+    },
     /// Do it. `progress` fills the button while it works; `done` keeps it
     /// full (the PC in use).
     Action {
@@ -1945,9 +1957,35 @@ impl RowId {
             ),
             Self::SpaceDrag => {
                 view.enabled = remote.settings.streamers.space_drag;
-                view.control = Control::Toggle {
-                    on: model.space_drag,
-                };
+                if let Some((min, max, step)) =
+                    remote.u32_range(SettingId::SPACE_DRAG_SPEED_PERCENT)
+                {
+                    let step = step.max(1);
+                    let last = max.saturating_sub(min) / step;
+                    let pct = remote
+                        .u32(SettingId::SPACE_DRAG_SPEED_PERCENT)
+                        .unwrap_or(snail_protocol::SPACE_DRAG_SPEED_DEFAULT_PERCENT)
+                        .clamp(min, max);
+                    let stop = (pct.saturating_sub(min) / step).min(last);
+                    let usual_pct =
+                        snail_protocol::SPACE_DRAG_SPEED_DEFAULT_PERCENT.clamp(min, max);
+                    let usual = Some((usual_pct.saturating_sub(min) / step).min(last));
+                    view.control = Control::ToggleRange {
+                        on: model.space_drag,
+                        range_enabled: view.enabled && model.space_drag,
+                        stop,
+                        last,
+                        usual,
+                        nudge: 1,
+                        phase: 0,
+                        value: format!("{:.1}", pct as f32 / 100.0),
+                        unit: "×",
+                    };
+                } else {
+                    view.control = Control::Toggle {
+                        on: model.space_drag,
+                    };
+                }
                 let help = if view.enabled || remote_away(model).is_some() {
                     T::ArpaSpaceHelp
                 } else {
@@ -2653,6 +2691,26 @@ pub(crate) fn apply(
             set_flag(model, actions, row, !on);
             Some(Back::Edit(Edit::Flip))
         }
+        (Control::ToggleRange { on, .. }, Edit::Flip) => {
+            set_flag(model, actions, row, !on);
+            Some(Back::Edit(Edit::Flip))
+        }
+        (
+            Control::ToggleRange {
+                range_enabled: true,
+                stop,
+                last,
+                ..
+            },
+            Edit::Stop(next),
+        ) => {
+            let next = next.min(*last);
+            if next == *stop {
+                return None;
+            }
+            set_stop(model, state, actions, row, next);
+            Some(Back::Edit(Edit::Stop(*stop)))
+        }
         (Control::Action { progress, done, .. }, Edit::Press) => {
             // A second press on the countdown stops it.
             if row == RowId::Calibrate && model.body_countdown.is_some() {
@@ -2824,6 +2882,19 @@ fn set_stop(
         RowId::SleepScale => {
             model.sleep.scale_percent = (SLEEP_SCALE.0 + stop * 5) as u16;
             actions.sleep_changed = true;
+        }
+        RowId::SpaceDrag => {
+            let (min, max, step) = model
+                .remote
+                .u32_range(SettingId::SPACE_DRAG_SPEED_PERCENT)
+                .unwrap_or((100, 1000, 50));
+            let value = min
+                .saturating_add(stop.saturating_mul(step.max(1)))
+                .min(max);
+            model.remote.edit(
+                SettingId::SPACE_DRAG_SPEED_PERCENT,
+                SettingValue::U32(value),
+            );
         }
         _ => {}
     }

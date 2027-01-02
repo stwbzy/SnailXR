@@ -437,6 +437,12 @@ pub fn is_ten_bit_setting(id: wire::SettingId) -> bool {
     id == wire::SettingId::TEN_BIT_COLOR
 }
 
+/// Setting 56 (Space Drag speed multiplier): listed only to sessions that
+/// negotiated `SPACE_DRAG_V1`.
+pub fn is_space_drag_setting(id: wire::SettingId) -> bool {
+    id == wire::SettingId::SPACE_DRAG_SPEED_PERCENT
+}
+
 /// Every snapshot entry as a wire descriptor.
 pub fn snapshot_to_wire(snapshot: &SettingsSnapshot) -> Vec<wire::SettingDescriptor> {
     snapshot
@@ -622,6 +628,10 @@ mod tests {
             (
                 SettingKey::SswReflex2Hands,
                 wire::SettingId::SSW_REFLEX2_HANDS,
+            ),
+            (
+                SettingKey::SpaceDragSpeedPercent,
+                wire::SettingId::SPACE_DRAG_SPEED_PERCENT,
             ),
             (SettingKey::AudioEnabled, wire::SettingId::AUDIO_ENABLED),
             (

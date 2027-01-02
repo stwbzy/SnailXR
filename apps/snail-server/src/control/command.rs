@@ -282,6 +282,7 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         ("ssw-hands", ["off"]) => Ok(Some(ControlCommand::SswHands(false))),
         ("ssw-reflex2", [_]) => one(SettingKey::SswReflex2, args.first()),
         ("ssw-reflex2-hands", [_]) => one(SettingKey::SswReflex2Hands, args.first()),
+        ("space-drag-speed", [_]) => one(SettingKey::SpaceDragSpeedPercent, args.first()),
         ("phase-sync", [_]) => one(SettingKey::PhaseSync, args.first()),
         ("late-frames", ["on"]) => Ok(Some(ControlCommand::LateFrames(true))),
         ("late-frames", ["off"]) => Ok(Some(ControlCommand::LateFrames(false))),
@@ -339,9 +340,10 @@ pub fn parse_command(line: &str) -> Result<Option<ControlCommand>, String> {
         (
             "bitrate" | "abr" | "scale" | "drs" | "resample" | "budget" | "chroma" | "jitter"
             | "codec" | "ssw" | "ssw-depth" | "ssw-hands" | "ssw-reflex2" | "ssw-reflex2-hands"
-            | "phase-sync" | "late-frames" | "audio" | "mic" | "set" | "settings" | "status"
-            | "save" | "help" | "quit" | "exit" | "ssw-record" | "hsaa-record" | "fbt" | "tracking"
-            | "body" | "clips" | "clip" | "mirror" | "games" | "launch",
+            | "space-drag-speed" | "phase-sync" | "late-frames" | "audio" | "mic" | "set"
+            | "settings" | "status" | "save" | "help" | "quit" | "exit" | "ssw-record"
+            | "hsaa-record" | "fbt" | "tracking" | "body" | "clips" | "clip" | "mirror" | "games"
+            | "launch",
             _,
         ) => Err(format!("{verb}: wrong number of arguments (see 'help')")),
         _ => Err(format!("unknown command '{verb}' (see 'help')")),
@@ -386,6 +388,9 @@ fn invalid(key: SettingKey, text: &str) -> String {
         SettingKey::Codec => CodecPreference::OPTIONS.join(", "),
         SettingKey::Resample => "lanczos, hsaa".to_owned(),
         SettingKey::SswReflex2Hands => "0 to 100 %, in steps of 5".to_owned(),
+        SettingKey::SpaceDragSpeedPercent => {
+            "100 to 1000 % (1.0x to 10.0x), in steps of 50".to_owned()
+        }
         SettingKey::FoveationPercent => "0 (off) to 80 %, in steps of 5".to_owned(),
         SettingKey::BodyTracking => BODY_TRACKING_OPTIONS.join(", "),
         SettingKey::BodySitMode => BODY_SIT_MODE_OPTIONS.join(", "),
@@ -542,6 +547,27 @@ pub fn parse_value(key: SettingKey, text: &str) -> Option<SettingValue> {
             .parse()
             .ok()
             .map(SettingValue::U32),
+        SettingKey::SpaceDragSpeedPercent => {
+            let trimmed = text.trim();
+            if let Some(mult) = trimmed
+                .strip_suffix('x')
+                .or_else(|| trimmed.strip_suffix('X'))
+                .or_else(|| trimmed.strip_suffix('×'))
+            {
+                mult.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| SettingValue::U32((v * 100.0).round() as u32))
+            } else {
+                trimmed
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse()
+                    .ok()
+                    .map(SettingValue::U32)
+            }
+        }
         SettingKey::FoveationPercent => {
             super::settings::parse_foveation(text).map(SettingValue::U32)
         }
@@ -582,6 +608,7 @@ pub fn format_value(settings: &ServerSettings, key: SettingKey) -> String {
         SettingKey::PhaseSync => super::settings::on_off(settings.phase_sync).to_owned(),
         SettingKey::SswReflex2Hands => settings.ssw_reflex2_hands.to_string(),
         SettingKey::TenBitColor => super::settings::on_off(settings.ten_bit_color).to_owned(),
+        SettingKey::SpaceDragSpeedPercent => settings.space_drag_speed_percent.to_string(),
         SettingKey::AudioEnabled => super::settings::on_off(settings.audio_enabled).to_owned(),
         SettingKey::AudioVolumePercent => settings.audio_volume_percent.to_string(),
         SettingKey::MicEnabled => super::settings::on_off(settings.mic_enabled).to_owned(),

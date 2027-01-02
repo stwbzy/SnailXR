@@ -104,6 +104,7 @@ fn settings(source: u8) -> Vec<SettingDescriptor> {
             apply: SettingApply::RestartsStream,
             ..flag(I::TEN_BIT_COLOR, false)
         },
+        number(I::SPACE_DRAG_SPEED_PERCENT, 100, 100, 1000, 50),
     ]
 }
 
@@ -1297,7 +1298,7 @@ fn every_selector_repaints_all_that_its_laser_changes() {
         for row in 0..rows {
             let range = matches!(
                 menu.state().painted.as_ref().unwrap().rows[row].control,
-                Control::Range { .. }
+                Control::Range { .. } | Control::ToggleRange { .. }
             );
             let y = menu.state().painted.as_ref().unwrap().places[row].y;
             for x in [-8.0, 60.0, 300.0, 508.0, 640.0] {
@@ -2420,4 +2421,100 @@ fn zen_mode_has_a_switch_in_headset_settings() {
     let done = menu.click(menu.switch(RowId::ZenMode));
     assert!(done.iter().any(|a| a.zen_enabled_changed));
     assert!(!menu.model.zen_enabled);
+}
+
+#[test]
+fn space_drag_inline_speed_slider_and_switch_work_together() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 5);
+    assert!(menu.model.space_drag);
+
+    match menu.view(RowId::SpaceDrag).control {
+        Control::ToggleRange {
+            on,
+            range_enabled,
+            stop,
+            last,
+            value,
+            unit,
+            ..
+        } => {
+            assert!(on);
+            assert!(range_enabled);
+            assert_eq!(stop, 0);
+            assert_eq!(last, 18);
+            assert_eq!(value, "1.0");
+            assert_eq!(unit, "×");
+        }
+        other => panic!("expected ToggleRange for SpaceDrag, got {other:?}"),
+    }
+
+    // Plus button steps 1.0x -> 1.5x (150 %).
+    let plus = menu.control(RowId::SpaceDrag, TOGGLE_RANGE_PLUS_X);
+    menu.click(plus);
+    assert_eq!(
+        menu.model.remote.u32(SettingId::SPACE_DRAG_SPEED_PERCENT),
+        Some(150)
+    );
+    if let Control::ToggleRange { value, .. } = menu.view(RowId::SpaceDrag).control {
+        assert_eq!(value, "1.5");
+    }
+
+    // Dragging to the far right end of the inline track selects 10.0x (1000 %).
+    let track_end = Point::new(
+        toggle_range_stop_x(18, 18),
+        ORIGIN.y + menu.place(RowId::SpaceDrag).y,
+    );
+    menu.click(track_end);
+    assert_eq!(
+        menu.model.remote.u32(SettingId::SPACE_DRAG_SPEED_PERCENT),
+        Some(1000)
+    );
+    if let Control::ToggleRange { value, .. } = menu.view(RowId::SpaceDrag).control {
+        assert_eq!(value, "10.0");
+    }
+
+    // Undo restores 1.0x (the start of the merged slider gesture).
+    menu.model.arpa.as_mut().unwrap().commands.undo = true;
+    menu.frame();
+    assert_eq!(
+        menu.model.remote.u32(SettingId::SPACE_DRAG_SPEED_PERCENT),
+        Some(100)
+    );
+
+    // Clicking the right-aligned switch turns Space Drag off and disables the inline slider.
+    let sw = toggle_range_switch_hit_rect(menu.place(RowId::SpaceDrag)).center();
+    let done = menu.click(sw);
+    assert!(done.iter().any(|a| a.space_drag_changed));
+    assert!(!menu.model.space_drag);
+    assert!(matches!(
+        menu.view(RowId::SpaceDrag).control,
+        Control::ToggleRange {
+            on: false,
+            range_enabled: false,
+            ..
+        }
+    ));
+
+    // Clicking + while Space Drag is off is refused and leaves the speed untouched.
+    let refused = menu.click(plus);
+    assert!(refused.iter().any(|a| a.touch == Some(Touch::Refuse)));
+    assert_eq!(
+        menu.model.remote.u32(SettingId::SPACE_DRAG_SPEED_PERCENT),
+        Some(100)
+    );
+
+    // Older PC without SPACE_DRAG_SPEED_PERCENT falls back cleanly to plain Toggle.
+    menu.model
+        .remote
+        .settings
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .settings
+        .retain(|d| d.id != SettingId::SPACE_DRAG_SPEED_PERCENT);
+    assert!(matches!(
+        menu.view(RowId::SpaceDrag).control,
+        Control::Toggle { on: false }
+    ));
 }

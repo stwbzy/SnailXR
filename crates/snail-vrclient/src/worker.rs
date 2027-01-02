@@ -17,8 +17,9 @@ use snail_core::HeadsetOptics;
 use snail_local_ipc::{
     BodySnapshot, CompositorVisualsMsg, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
     HapticPulseCmd, InvalidationReason, JitterMode, OverlayLayerMsg, PoseCursor, PoseReplyState,
-    PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
-    ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, UnregisterImageMsg, UploadRawImageMsg,
+    PoseV2Client, PoseV2Reply, PoseV3Reply, PoseV4Reply, PoseV5Reply, RegisterImageMsg,
+    ServerFrameFeedbackMsg, ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, UnregisterImageMsg,
+    UploadRawImageMsg,
 };
 use snail_runtime::{DynamicRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback};
 
@@ -642,7 +643,7 @@ impl FrameQueue {
 pub struct IpcWorkers {
     stop: Arc<AtomicBool>,
     frame_enabled: Arc<AtomicBool>,
-    latest_pose: Arc<Mutex<Option<PoseV4Reply>>>,
+    latest_pose: Arc<Mutex<Option<PoseV5Reply>>>,
     haptic_tx: mpsc::SyncSender<HapticPulseCmd>,
     /// Single FIFO queue shared with the frame worker so `RegisterImage` / `UnregisterImage`
     /// preserve exact order relative to `SubmitEye` and wake the worker immediately.
@@ -733,8 +734,8 @@ impl IpcWorkers {
         }
     }
 
-    /// Latest reply; `body` and `hands` are empty when the server speaks older Canal A versions.
-    pub fn latest_pose_snapshot(&self) -> Option<PoseV4Reply> {
+    /// Latest reply; `body`, `hands`, and `space_drag_scale` fall back cleanly when the server speaks older Canal A versions.
+    pub fn latest_pose_snapshot(&self) -> Option<PoseV5Reply> {
         self.latest_pose.lock().ok().and_then(|g| *g)
     }
 
@@ -790,7 +791,7 @@ impl Drop for IpcWorkers {
 fn run_pose_worker(
     socket: Option<PathBuf>,
     stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<PoseV4Reply>>>,
+    latest: Arc<Mutex<Option<PoseV5Reply>>>,
     haptic_rx: mpsc::Receiver<HapticPulseCmd>,
     feedback: Arc<SharedRuntimeFeedback>,
     events: Arc<Mutex<VecDeque<VREvent_t>>>,
@@ -812,12 +813,12 @@ fn run_pose_worker(
     let mut logged_invalidated = false;
     let mut hand_modes = ModeDebouncer::default();
     let hand_policy = HandProfilePolicy::from_env();
-    // v4 unless disabled; probed again on every reconnect so an upgraded
+    // v5 unless disabled; probed again on every reconnect so an upgraded
     // server is picked up without restarting the game.
     let v3_wanted = v3_enabled();
     let v4_wanted = v4_enabled();
     let initial_proto = if v3_wanted && v4_wanted {
-        PoseProto::V4
+        PoseProto::V5
     } else if v3_wanted {
         PoseProto::V3
     } else {
@@ -884,15 +885,15 @@ fn run_pose_worker(
         match io_res {
             Ok(reply) => {
                 conn_answered = true;
-                if matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
+                if matches!(reply.v4.v3.v2.head.state, PoseReplyState::Busy) {
                     // Transient server slot contention: retain last valid pose and session state
                     // instead of clobbering `latest` with an invalid identity frame.
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                cursor = cursor.after(reply.v3.v2.head);
+                cursor = cursor.after(reply.v4.v3.v2.head);
                 if log_enabled {
-                    match reply.v3.v2.head.state {
+                    match reply.v4.v3.v2.head.state {
                         PoseReplyState::Updated(u) => {
                             logged_invalidated = false;
                             if !logged_first_updated {
@@ -901,11 +902,11 @@ fn run_pose_worker(
                                     u.sequence,
                                     u.head.pose.position,
                                     u.head.pose.orientation,
-                                    reply.v3.v2.left.connected,
-                                    reply.v3.v2.right.connected,
-                                    reply.v3.body.count,
-                                    is_hand_tracked(reply.hands.hands[0]),
-                                    is_hand_tracked(reply.hands.hands[1]),
+                                    reply.v4.v3.v2.left.connected,
+                                    reply.v4.v3.v2.right.connected,
+                                    reply.v4.v3.body.count,
+                                    is_hand_tracked(reply.v4.hands.hands[0]),
+                                    is_hand_tracked(reply.v4.hands.hands[1]),
                                 );
                                 logged_first_updated = true;
                             }
@@ -926,7 +927,7 @@ fn run_pose_worker(
                     }
                 }
                 let live = matches!(
-                    reply.v3.v2.head.state,
+                    reply.v4.v3.v2.head.state,
                     PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                 );
                 feedback.session_active.store(live, Ordering::Release);
@@ -938,14 +939,14 @@ fn run_pose_worker(
                     if !prev_live && prev_tracker_mask != 0 {
                         body_wake_until = Some(now + BODY_WAKE_GRACE);
                     }
-                    if crate::devices::tracker_mask(&reply.v3.body) != 0 {
+                    if crate::devices::tracker_mask(&reply.v4.v3.body) != 0 {
                         body_wake_until = None;
                     }
                     true
                 } else {
                     body_wake_until = None;
                     !(matches!(
-                        reply.v3.v2.head.state,
+                        reply.v4.v3.v2.head.state,
                         PoseReplyState::Invalidated(InvalidationReason::UserAbsent)
                     ) || !was_on_head
                         || (had_live_pose
@@ -974,13 +975,13 @@ fn run_pose_worker(
                 // inside its event handler sees the new hand/tracker immediately.
                 let raw_modes = if live {
                     Some([
-                        classify(&reply.v3.v2.left, reply.hands.hands[0]),
-                        classify(&reply.v3.v2.right, reply.hands.hands[1]),
+                        classify(&reply.v4.v3.v2.left, reply.v4.hands.hands[0]),
+                        classify(&reply.v4.v3.v2.right, reply.v4.hands.hands[1]),
                     ])
                 } else {
                     None
                 };
-                let body_snapshot = reply.v3.body;
+                let body_snapshot = reply.v4.v3.body;
                 if live {
                     let mask = crate::devices::tracker_mask(&body_snapshot);
                     if mask != 0 {
@@ -1050,6 +1051,7 @@ fn run_pose_worker(
             Err(err) => {
                 let fallback = if !conn_answered && closed_by_peer(&err) {
                     match conn_proto {
+                        PoseProto::V5 => Some(PoseProto::V4),
                         PoseProto::V4 if v3_wanted => Some(PoseProto::V3),
                         PoseProto::V4 | PoseProto::V3 => Some(PoseProto::V2),
                         PoseProto::V2 => None,
@@ -1100,12 +1102,12 @@ fn run_pose_worker(
         // Flush remaining burst haptics while socket is healthy.
         while let (Some(ref mut c), Some(cmd)) = (&mut client, pending_haptics.pop_front()) {
             if let Ok(reply) = exchange(c, conn_proto, cursor, Some(cmd)) {
-                if !matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
+                if !matches!(reply.v4.v3.v2.head.state, PoseReplyState::Busy) {
                     let live_haptic = matches!(
-                        reply.v3.v2.head.state,
+                        reply.v4.v3.v2.head.state,
                         PoseReplyState::Updated(_) | PoseReplyState::Unchanged(_)
                     );
-                    let body_snapshot = reply.v3.body;
+                    let body_snapshot = reply.v4.v3.body;
                     if live_haptic {
                         let mask = crate::devices::tracker_mask(&body_snapshot);
                         if mask != 0 {
@@ -1113,7 +1115,7 @@ fn run_pose_worker(
                             body_wake_until = None;
                         }
                     }
-                    cursor = cursor.after(reply.v3.v2.head);
+                    cursor = cursor.after(reply.v4.v3.v2.head);
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(reply);
                     }
@@ -1145,6 +1147,7 @@ fn run_pose_worker(
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PoseProto {
+    V5,
     V4,
     V3,
     V2,
@@ -1153,6 +1156,7 @@ enum PoseProto {
 impl PoseProto {
     const fn label(self) -> &'static str {
         match self {
+            Self::V5 => "v5",
             Self::V4 => "v4",
             Self::V3 => "v3",
             Self::V2 => "v2",
@@ -1190,24 +1194,31 @@ fn exchange(
     proto: PoseProto,
     cursor: PoseCursor,
     haptic: Option<HapticPulseCmd>,
-) -> std::io::Result<PoseV4Reply> {
+) -> std::io::Result<PoseV5Reply> {
     const TIMEOUT: Duration = Duration::from_millis(20);
-    let lift_v2 = |v2: PoseV2Reply| PoseV4Reply {
-        v3: PoseV3Reply {
+    let lift_v4 = |v4: PoseV4Reply| PoseV5Reply {
+        v4,
+        space_drag_scale: snail_local_ipc::SPACE_DRAG_SCALE_MIN,
+    };
+    let lift_v3 = |v3: PoseV3Reply| {
+        lift_v4(PoseV4Reply {
+            v3,
+            hands: HandPoseSnapshot::EMPTY,
+        })
+    };
+    let lift_v2 = |v2: PoseV2Reply| {
+        lift_v3(PoseV3Reply {
             v2,
             body: BodySnapshot::EMPTY,
-        },
-        hands: HandPoseSnapshot::EMPTY,
-    };
-    let lift_v3 = |v3: PoseV3Reply| PoseV4Reply {
-        v3,
-        hands: HandPoseSnapshot::EMPTY,
+        })
     };
     match (haptic, proto) {
-        (Some(cmd), PoseProto::V4) => c.send_haptic_v4_timeout(cursor, cmd, TIMEOUT),
+        (Some(cmd), PoseProto::V5) => c.send_haptic_v5_timeout(cursor, cmd, TIMEOUT),
+        (Some(cmd), PoseProto::V4) => c.send_haptic_v4_timeout(cursor, cmd, TIMEOUT).map(lift_v4),
         (Some(cmd), PoseProto::V3) => c.send_haptic_v3_timeout(cursor, cmd, TIMEOUT).map(lift_v3),
         (Some(cmd), PoseProto::V2) => c.send_haptic_timeout(cursor, cmd, TIMEOUT).map(lift_v2),
-        (None, PoseProto::V4) => c.request_latest_v4_timeout(cursor, TIMEOUT),
+        (None, PoseProto::V5) => c.request_latest_v5_timeout(cursor, TIMEOUT),
+        (None, PoseProto::V4) => c.request_latest_v4_timeout(cursor, TIMEOUT).map(lift_v4),
         (None, PoseProto::V3) => c.request_latest_v3_timeout(cursor, TIMEOUT).map(lift_v3),
         (None, PoseProto::V2) => c.request_latest_timeout(cursor, TIMEOUT).map(lift_v2),
     }
