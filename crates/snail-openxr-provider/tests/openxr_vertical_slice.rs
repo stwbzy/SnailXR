@@ -669,7 +669,7 @@ fn godot_unity_full_openxr_session_over_real_unix_sockets() {
             get_sys_props(instance, system_id, &mut sys_props),
             xr::Result::SUCCESS
         );
-        sys_props.next = ptr::null_mut();
+        assert_eq!(chained.supports_hand_tracking, xr::FALSE);
 
         let workers: Vec<_> = (0..4)
             .map(|_| {
