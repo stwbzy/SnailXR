@@ -138,6 +138,12 @@ restore_openvr() {
     done
 }
 
+restore_openxr() {
+    [ -d "$SX_STATE/openxr" ] || return 0
+    sx_info "OpenXR:"
+    sx_openxr_unregister || INCOMPLETE=1
+}
+
 confirm_root() {
     local answer
     [ "$ASSUME_YES" -eq 1 ] && return 0
@@ -251,6 +257,7 @@ main() {
     remove_units
     remove_desktop
     restore_openvr
+    restore_openxr
     restore_flatpak_override
     remove_root_parts
     remove_commands

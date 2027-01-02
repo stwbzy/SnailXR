@@ -20,8 +20,12 @@ to update: unpack the new release and run its install.sh.
   --no-desktop         do not add SnailXR Server to the applications menu
   --no-openvr          do not register the OpenVR runtime
   --no-flatpak-steam   leave Steam from Flathub alone
-  --register-only      only (re)register the OpenVR runtime, e.g. after SteamVR
-                       took it back
+  --register-openxr    also set SnailXR as the user's active OpenXR runtime
+                       (~/.config/openxr/1/active_runtime.json; reversible on
+                       uninstall). Without this flag, SnailXR still installs
+                       its OpenXR manifest for per-app use via XR_RUNTIME_JSON
+  --register-only      only (re)register the OpenVR runtime (and OpenXR with
+                       --register-openxr), e.g. after SteamVR took it back
 
 Optional parts that need root (sudo is used only for these, and the exact
 commands are shown first):
@@ -44,6 +48,7 @@ SERVICE=1
 DESKTOP=1
 OPENVR=1
 FLATPAK=1
+REGISTER_OPENXR=0
 REGISTER_ONLY=0
 WITH_CAPTURE=0
 WITH_UINPUT=0
@@ -60,6 +65,7 @@ parse_arguments() {
             --no-desktop) DESKTOP=0 ;;
             --no-openvr) OPENVR=0 ;;
             --no-flatpak-steam) FLATPAK=0 ;;
+            --register-openxr) REGISTER_OPENXR=1 ;;
             --register-only) REGISTER_ONLY=1 ;;
             --with-capture) WITH_CAPTURE=1 ;;
             --with-uinput-rule) WITH_UINPUT=1 ;;
@@ -107,7 +113,7 @@ check_system() {
         sx_warn "cannot detect glibc (musl distributions are not supported)"
         failed=1
     else
-        for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient; do
+        for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient glibc_openxr; do
             needed=$(sx_release_value "$SOURCE_DIR/release-info" "$key")
             [ -n "$needed" ] || continue
             if ! sx_version_ge "$glibc" "$needed"; then
@@ -118,7 +124,8 @@ check_system() {
     fi
 
     for binary in bin/snail-server bin/snail-capture bin/snailxr-hub \
-        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
+        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so \
+        openxr/libsnailxr_openxr.so; do
         [ -e "$SOURCE_DIR/$binary" ] || continue
         missing=$(sx_missing_libs "$SOURCE_DIR/$binary")
         if [ -n "$missing" ]; then
@@ -153,7 +160,7 @@ install_version() {
     mkdir -p "$versions" "$SX_STATE"
     rm -rf "$stage"
     mkdir -p "$stage"
-    for item in bin openvr lib obs install.sh uninstall.sh snailxr-doctor snailxr-zink snailxr.service \
+    for item in bin openvr openxr lib obs install.sh uninstall.sh snailxr-doctor snailxr-zink snailxr.service \
         snailxr-capture.service snailxr-server.desktop snailxr-server.svg snailxr-server.png \
         VERSION release-info LICENSE-MIT LICENSE-APACHE \
         THIRD_PARTY_NOTICES.md INSTALL.md INSTALL.es.md; do
@@ -170,6 +177,11 @@ install_version() {
     [ ! -e "$stage/bin/snail-standable-host" ] || chmod 0755 "$stage/bin/snail-standable-host"
     [ ! -e "$stage/openvr/bin/vrpathreg.sh" ] || chmod 0755 "$stage/openvr/bin/vrpathreg.sh"
     [ ! -e "$stage/bin/snail-spout-bridge" ] || chmod 0755 "$stage/bin/snail-spout-bridge"
+    if [ -e "$stage/openxr/libsnailxr_openxr.so" ]; then
+        chmod 0755 "$stage/openxr/libsnailxr_openxr.so"
+        sx_openxr_write_manifest "$stage/openxr/snailxr_openxr.json" "$SX_OPENXR_LIB" ||
+            sx_die "could not generate $stage/openxr/snailxr_openxr.json"
+    fi
 
     # A running server or game keeps the old files open; only names change.
     if [ -e "$versions/$VERSION" ]; then
@@ -395,6 +407,16 @@ register_openvr() {
     fi
 }
 
+register_openxr() {
+    if [ ! -f "$SX_OPENXR_MANIFEST" ]; then
+        sx_warn "OpenXR runtime manifest is not present in this installation ($SX_OPENXR_MANIFEST)"
+        OPENVR_FAILED=1
+        return 0
+    fi
+    sx_info "OpenXR runtime: $SX_OPENXR_MANIFEST"
+    sx_openxr_register "$SX_OPENXR_MANIFEST" || OPENVR_FAILED=1
+}
+
 # confirm_root DESCRIPTION: the commands were just printed.
 confirm_root() {
     local answer
@@ -580,7 +602,12 @@ main() {
     if [ "$REGISTER_ONLY" -eq 1 ]; then
         [ -e "$SX_RUNTIME_ENTRY/bin/linux64/vrclient.so" ] ||
             sx_die "SnailXR is not installed for this user; run install.sh first"
-        register_openvr
+        if [ "$OPENVR" -eq 1 ]; then
+            register_openvr
+        fi
+        if [ "$REGISTER_OPENXR" -eq 1 ]; then
+            register_openxr
+        fi
         [ "$OPENVR_FAILED" -eq 0 ] || exit 1
         exit 0
     fi
@@ -601,6 +628,11 @@ main() {
     fi
     if [ "$OPENVR" -eq 1 ]; then
         register_openvr
+    fi
+    if [ "$REGISTER_OPENXR" -eq 1 ]; then
+        register_openxr
+    elif [ -f "$SX_OPENXR_MANIFEST" ]; then
+        sx_info "OpenXR manifest: $SX_OPENXR_MANIFEST (per-app via XR_RUNTIME_JSON; pass --register-openxr to set as default)"
     fi
     if [ "$WITH_CAPTURE" -eq 1 ]; then
         install_capture || ROOT_FAILED=1

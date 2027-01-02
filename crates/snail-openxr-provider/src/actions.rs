@@ -782,9 +782,15 @@ pub(crate) fn locate_action_space_in_stage(
             if let Ok(base_xf) = RigidTransform::from_pose(base_sample.pose) {
                 if let Ok(composed) = base_xf.compose(action_space.pose_in_action_space) {
                     if let Ok(pose) = composed.to_pose() {
+                        let mut position = pose.position;
+                        if base_sample.validity.position.is_valid() {
+                            for (coord, delta) in position.iter_mut().zip(tracking.space_drag_offset) {
+                                *coord += delta;
+                            }
+                        }
                         return Some(PoseSample {
                             pose: Pose {
-                                position: pose.position,
+                                position,
                                 orientation: pose.orientation,
                                 linear_velocity: base_sample.pose.linear_velocity,
                                 angular_velocity: base_sample.pose.angular_velocity,

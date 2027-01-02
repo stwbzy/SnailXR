@@ -41,6 +41,11 @@ sx_init_paths() {
     # The path registered in OpenVR does not change between versions.
     SX_RUNTIME_ENTRY=$SX_DATA/current/openvr
     SX_OPENVR_FILE=$SX_XDG_CONFIG/openvr/openvrpaths.vrpath
+    # Native OpenXR runtime manifest (per-app via XR_RUNTIME_JSON, optional active_runtime.json).
+    SX_OPENXR_DIR=$SX_DATA/current/openxr
+    SX_OPENXR_LIB=$SX_OPENXR_DIR/libsnailxr_openxr.so
+    SX_OPENXR_MANIFEST=$SX_OPENXR_DIR/snailxr_openxr.json
+    SX_OPENXR_ACTIVE=$SX_XDG_CONFIG/openxr/1/active_runtime.json
     # Fixed by the server and vrclient: they do not follow XDG_DATA_HOME.
     SX_IPC_DIR=$HOME/.local/share/snailxr/run
     SX_FLATPAK_HOME=$HOME/.var/app/$SX_FLATPAK_STEAM
@@ -599,6 +604,106 @@ sx_vr_unregister() {
             sx_vr_set_list "$target" "${others[@]}" || return 1
             sx_info "  removed the SnailXR entry from $file (other changes kept)"
         fi
+    fi
+    rm -rf "$state"
+}
+
+# --- OpenXR active_runtime.json -----------------------------------------------
+
+# sx_openxr_write_manifest FILE LIB_PATH
+sx_openxr_write_manifest() {
+    local file=$1 lib_path=$2 encoded temporary
+    encoded=$(sx_json_encode "$lib_path")
+    mkdir -p "$(dirname "$file")" || return 1
+    temporary=$(mktemp) || return 1
+    cat >"$temporary" <<EOF
+{
+  "file_format_version": "1.0.0",
+  "runtime": {
+    "name": "SnailXR OpenXR Runtime",
+    "library_path": $encoded,
+    "functions": {
+      "xrNegotiateLoaderRuntimeInterface": "xrNegotiateLoaderRuntimeInterface"
+    }
+  }
+}
+EOF
+    if ! sx_replace_file "$temporary" "$file"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    rm -f "$temporary"
+}
+
+# Registers SnailXR as the user's active OpenXR runtime (opt-in via --register-openxr).
+# Preserves any existing file or symlink in $SX_STATE/openxr so uninstall restores it.
+sx_openxr_register() {
+    local manifest=${1:-$SX_OPENXR_MANIFEST} active=$SX_OPENXR_ACTIVE state=$SX_STATE/openxr
+    local active_dir
+    [ -f "$manifest" ] || {
+        sx_warn "OpenXR manifest $manifest is missing; cannot register active runtime"
+        return 1
+    }
+    mkdir -p "$state" || return 1
+    printf '%s\n' "$active" >"$state/path" || return 1
+
+    if [ ! -e "$state/original" ] && [ ! -e "$state/symlink" ] && [ ! -e "$state/absent" ]; then
+        if [ -L "$active" ]; then
+            readlink "$active" >"$state/symlink" || return 1
+        elif [ -e "$active" ]; then
+            cp "$active" "$state/original" || return 1
+        else
+            : >"$state/absent" || return 1
+            active_dir=$(dirname "$active")
+            [ -d "$active_dir" ] || : >"$state/made-dir"
+            [ -d "$(dirname "$active_dir")" ] || : >"$state/made-parent-dir"
+        fi
+    elif [ -e "$state/written" ] && { [ -L "$active" ] || [ -e "$active" ]; }; then
+        if [ -L "$active" ] || ! cmp -s "$active" "$state/written"; then
+            : >"$state/diverged"
+        fi
+    fi
+
+    mkdir -p "$(dirname "$active")" || return 1
+    # Never write through a symlink (Monado/WiVRn/SteamVR often symlink to /usr/share).
+    if [ -L "$active" ]; then
+        rm -f "$active" || return 1
+    fi
+    sx_replace_file "$manifest" "$active" || return 1
+    cp "$active" "$state/written" || return 1
+    sx_info "  registered OpenXR runtime in $active"
+}
+
+# Reverses sx_openxr_register when $SX_OPENXR_ACTIVE still matches what we wrote.
+sx_openxr_unregister() {
+    local state=$SX_STATE/openxr active active_dir
+    [ -f "$state/path" ] || return 0
+    active=$(cat "$state/path")
+
+    if [ ! -L "$active" ] && [ ! -e "$active" ]; then
+        sx_info "  $active no longer exists; nothing to restore"
+    elif [ ! -e "$state/diverged" ] && [ ! -L "$active" ] && [ -f "$state/written" ] &&
+        cmp -s "$active" "$state/written"; then
+        if [ -f "$state/symlink" ]; then
+            rm -f "$active" || return 1
+            ln -sfn "$(cat "$state/symlink")" "$active" || return 1
+            sx_info "  restored $active symlink"
+        elif [ -f "$state/original" ]; then
+            sx_replace_file "$state/original" "$active" || return 1
+            sx_info "  restored $active exactly as it was"
+        else
+            rm -f "$active" || return 1
+            active_dir=$(dirname "$active")
+            if [ -e "$state/made-dir" ]; then
+                rmdir "$active_dir" 2>/dev/null || true
+            fi
+            if [ -e "$state/made-parent-dir" ]; then
+                rmdir "$(dirname "$active_dir")" 2>/dev/null || true
+            fi
+            sx_info "  removed $active (it did not exist before SnailXR)"
+        fi
+    else
+        sx_info "  $active was changed by another runtime; left untouched"
     fi
     rm -rf "$state"
 }

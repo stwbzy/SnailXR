@@ -17,6 +17,7 @@ mod graphics;
 mod ipc_bridge;
 mod lifecycle;
 mod sessions;
+mod space_drag;
 mod spaces;
 mod tracking;
 
@@ -148,6 +149,11 @@ pub(crate) enum QueuedEvent {
         view_configuration_type: xr::ViewConfigurationType,
         view_index: u32,
     },
+    ReferenceSpaceChangePending {
+        session: u64,
+        reference_space_type: xr::ReferenceSpaceType,
+        change_time: i64,
+    },
 }
 
 impl QueuedEvent {
@@ -156,7 +162,8 @@ impl QueuedEvent {
             Self::SessionStateChanged { session, .. }
             | Self::InteractionProfileChanged { session }
             | Self::DisplayRefreshRateChanged { session, .. }
-            | Self::VisibilityMaskChanged { session, .. } => session,
+            | Self::VisibilityMaskChanged { session, .. }
+            | Self::ReferenceSpaceChangePending { session, .. } => session,
         }
     }
 }
@@ -191,6 +198,7 @@ pub(crate) struct SessionData {
     pub next_ipc_image_id: u64,
     pub active_overlay_slots: [bool; snail_local_ipc::MAX_COMPOSITOR_OVERLAY_SLOTS],
     pub last_reported_refresh_hz: f32,
+    pub last_space_drag_reset_seq: u64,
 }
 
 impl SessionData {
@@ -314,6 +322,24 @@ impl State {
                 session,
                 from_hz,
                 to_hz,
+            });
+        Ok(())
+    }
+
+    pub(crate) fn push_reference_space_change_pending(
+        &mut self,
+        session: u64,
+        reference_space_type: xr::ReferenceSpaceType,
+        change_time: i64,
+    ) -> Result<(), xr::Result> {
+        if self.events.len() >= MAX_EVENTS {
+            return Err(xr::Result::ERROR_LIMIT_REACHED);
+        }
+        self.events
+            .push_back(QueuedEvent::ReferenceSpaceChangePending {
+                session,
+                reference_space_type,
+                change_time,
             });
         Ok(())
     }

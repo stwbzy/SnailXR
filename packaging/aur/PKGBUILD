@@ -48,6 +48,9 @@ package() {
 
     install -d "$dest"
     cp -R --no-preserve=ownership bin openvr lib "$dest/"
+    if [ -d openxr ]; then
+        cp -R --no-preserve=ownership openxr "$dest/"
+    fi
     if [ -d obs ]; then
         cp -R --no-preserve=ownership obs "$dest/"
     fi

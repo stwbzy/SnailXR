@@ -284,10 +284,15 @@ pub(super) fn head_with_provenance(
     apply_pending_revocation(session);
     if !session.remote_input {
         if session.ipc.has_pose_source() {
-            return Ok(session
-                .ipc
-                .latest_tracking()
-                .map(|snap| (snap.head, None, snap.sequence)));
+            return Ok(session.ipc.latest_tracking().map(|snap| {
+                let mut head = snap.head;
+                if head.validity.position.is_valid() {
+                    for (coord, delta) in head.pose.position.iter_mut().zip(snap.space_drag_offset) {
+                        *coord += delta;
+                    }
+                }
+                (head, None, snap.sequence)
+            }));
         }
         return Ok(Some((
             PoseSample {

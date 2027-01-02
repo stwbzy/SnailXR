@@ -153,6 +153,7 @@ pub(super) unsafe extern "system" fn create_session(
 
     let ipc = IpcBridge::start(ipc_cfg.pose_socket, ipc_cfg.frame_socket);
     let initial_refresh_hz = ipc.feedback().active_refresh_hz();
+    let initial_space_drag_reset_seq = ipc.space_drag_reset_seq();
     let handle = xr_try!(state.handle());
     xr_try!(state.push_events(handle, &[xr::SessionState::IDLE, xr::SessionState::READY]));
     state.session = Some(SessionData {
@@ -184,6 +185,7 @@ pub(super) unsafe extern "system" fn create_session(
         next_ipc_image_id: 1,
         active_overlay_slots: [false; snail_local_ipc::MAX_COMPOSITOR_OVERLAY_SLOTS],
         last_reported_refresh_hz: initial_refresh_hz,
+        last_space_drag_reset_seq: initial_space_drag_reset_seq,
     });
     state.report.sessions_created = state.report.sessions_created.saturating_add(1);
     // SAFETY: output points to writable caller-owned handle storage.
@@ -312,6 +314,26 @@ pub(super) unsafe extern "system" fn poll_event(
             let _ = state.push_display_refresh_rate_changed(session_id, from_hz, to_hz);
         }
     }
+    let space_drag_reset = state.session.as_mut().and_then(|session| {
+        let seq = session.ipc.space_drag_reset_seq();
+        if seq != session.last_space_drag_reset_seq {
+            session.last_space_drag_reset_seq = seq;
+            Some(session.handle)
+        } else {
+            None
+        }
+    });
+    if let Some(session_id) = space_drag_reset {
+        let change_time = now()
+            .ok()
+            .and_then(|t| i64::try_from(t.as_nanos()).ok())
+            .unwrap_or(1);
+        let _ = state.push_reference_space_change_pending(
+            session_id,
+            xr::ReferenceSpaceType::LOCAL,
+            change_time,
+        );
+    }
     let Some(event) = state.events.pop_front() else {
         return xr::Result::EVENT_UNAVAILABLE;
     };
@@ -375,6 +397,26 @@ pub(super) unsafe extern "system" fn poll_event(
                         session: xr::Session::from_raw(session),
                         view_configuration_type,
                         view_index,
+                    });
+            }
+        }
+        QueuedEvent::ReferenceSpaceChangePending {
+            session,
+            reference_space_type,
+            change_time,
+        } => {
+            // SAFETY: EventDataBuffer has size/alignment for ReferenceSpaceChangePending.
+            unsafe {
+                output
+                    .cast::<xr::EventDataReferenceSpaceChangePending>()
+                    .write(xr::EventDataReferenceSpaceChangePending {
+                        ty: xr::EventDataReferenceSpaceChangePending::TYPE,
+                        next: ptr::null(),
+                        session: xr::Session::from_raw(session),
+                        reference_space_type,
+                        change_time: xr::Time::from_nanos(change_time),
+                        pose_valid: xr::FALSE,
+                        pose_in_previous_space: spaces::identity_pose([0.0; 3]),
                     });
             }
         }

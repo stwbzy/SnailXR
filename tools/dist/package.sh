@@ -15,10 +15,11 @@ Usage: tools/dist/package.sh --version <v> --bin-dir <dir> --out <dir> [options]
 
   --version <v>             release version without "v", e.g. 0.1.0-alpha.1
   --bin-dir <dir>           release builds of snail-server, snail-capture,
-                            snailxr-hub and libsnail_vrclient.so, and the OBS
-                            plugin snailxr-source.so, snail-spout-bridge and
-                            snail-spout-helper.exe (optional: the release
-                            workflow checks that they are there)
+                            snailxr-hub and libsnail_vrclient.so, plus
+                            libsnail_openxr_provider.so, snailxr-source.so,
+                            snail-spout-bridge and snail-spout-helper.exe
+                            (optional: the release workflow checks that they
+                            are there)
   --out <dir>               where the tarball and its .sha256 are written
   --allow-missing-notices   do not fail without THIRD_PARTY_NOTICES.md (testing)
   --allow-missing-vaapi     do not fail if snail-server was built without VA-API
@@ -119,8 +120,17 @@ fi
 # Paths of the building user end up in panic messages unless remapped.
 case "${HOME:-}" in
     /home/?*)
+        HOME_CHECK_FILES=(
+            "$BIN_DIR/snail-server"
+            "$BIN_DIR/snail-capture"
+            "$BIN_DIR/snail-standable-host"
+            "$BIN_DIR/snailxr-hub"
+            "$BIN_DIR/libsnail_vrclient.so"
+        )
+        [ -f "$BIN_DIR/libsnail_openxr_provider.so" ] &&
+            HOME_CHECK_FILES+=("$BIN_DIR/libsnail_openxr_provider.so")
         if [ "$HOME" != /home/runner ] &&
-            grep -aqF "$HOME/" "$BIN_DIR"/{snail-server,snail-capture,snail-standable-host,snailxr-hub,libsnail_vrclient.so}; then
+            grep -aqF "$HOME/" "${HOME_CHECK_FILES[@]}"; then
             warn "the binaries embed paths under your home directory; publish CI builds, or build with RUSTFLAGS=--remap-path-prefix=\$HOME=/build"
         fi
         ;;
@@ -148,6 +158,20 @@ put 0755 "$BIN_DIR/snail-standable-host" bin/snail-standable-host
 put 0755 "$BIN_DIR/snailxr-hub" bin/snailxr-hub
 put 0755 "$BIN_DIR/libsnail_vrclient.so" openvr/bin/linux64/vrclient.so
 put 0755 "$SCRIPT_DIR/vrpathreg.sh" openvr/bin/vrpathreg.sh
+# Native OpenXR runtime: install.sh generates openxr/snailxr_openxr.json with
+# the per-user absolute library_path.
+if [ -f "$BIN_DIR/libsnail_openxr_provider.so" ]; then
+    readelf -h "$BIN_DIR/libsnail_openxr_provider.so" 2>/dev/null | grep -q 'X86-64' ||
+        die "$BIN_DIR/libsnail_openxr_provider.so is not an x86_64 ELF file"
+    OPENXR_EXPORTS=$(nm -D --defined-only "$BIN_DIR/libsnail_openxr_provider.so")
+    grep -Eq ' xrNegotiateLoaderRuntimeInterface$' <<<"$OPENXR_EXPORTS" ||
+        die "libsnail_openxr_provider.so does not export xrNegotiateLoaderRuntimeInterface"
+    put 0755 "$BIN_DIR/libsnail_openxr_provider.so" openxr/libsnailxr_openxr.so
+    OPENXR=yes
+else
+    OPENXR=no
+    warn "no libsnail_openxr_provider.so in $BIN_DIR: the release will not carry the OpenXR runtime"
+fi
 # SnailXR Server copies it into OBS with one button (crates/snail-hub-core/src/obs_plugin.rs).
 if [ -f "$BIN_DIR/snailxr-source.so" ]; then
     readelf -h "$BIN_DIR/snailxr-source.so" 2>/dev/null | grep -q 'X86-64' ||
@@ -202,6 +226,9 @@ PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | 
     printf 'glibc_standable_host=%s\n' "$(max_glibc "$BIN_DIR/snail-standable-host")"
     printf 'glibc_hub=%s\n' "$(max_glibc "$BIN_DIR/snailxr-hub")"
     printf 'glibc_vrclient=%s\n' "$(max_glibc "$BIN_DIR/libsnail_vrclient.so")"
+    if [ "$OPENXR" = yes ]; then
+        printf 'glibc_openxr=%s\n' "$(max_glibc "$BIN_DIR/libsnail_openxr_provider.so")"
+    fi
     if [ "$OBS_PLUGIN" = yes ]; then
         printf 'glibc_obs_plugin=%s\n' "$(max_glibc "$BIN_DIR/snailxr-source.so")"
     fi
@@ -209,6 +236,7 @@ PAYLOAD=$(cd "$ROOT" && find . -type f -print0 | sort -z | xargs -0 sha256sum | 
         printf 'glibc_spout_bridge=%s\n' "$(max_glibc "$BIN_DIR/snail-spout-bridge")"
     fi
     printf 'nvenc=%s\n' "$NVENC"
+    printf 'openxr=%s\n' "$OPENXR"
     printf 'obs_plugin=%s\n' "$OBS_PLUGIN"
     printf 'spout_camera=%s\n' "$SPOUT_CAMERA"
 } >"$ROOT/release-info"

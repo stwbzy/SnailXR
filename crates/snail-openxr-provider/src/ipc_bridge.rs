@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 
 use snail_core::{HeadsetOptics, PoseSample};
 use snail_local_ipc::{
-    create_raw_rgba_memfd, BodySnapshot, FrameIpcClient, FrameServerMessage, HandPoseSnapshot,
-    HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client, PoseV2Reply,
-    PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg, ServerOpticsMsg,
-    ServerPacingMsg, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
+    create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, FrameIpcClient, FrameServerMessage,
+    HandPoseSnapshot, HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client,
+    PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
+    ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
 };
+
+use crate::space_drag::SpaceDrag;
 
 const MAX_HAPTIC_QUEUE: usize = 16;
 const MAX_FRAME_QUEUE: usize = 24;
@@ -177,6 +179,7 @@ pub(crate) struct LiveTrackingSnapshot {
     pub sequence: u32,
     pub left: TouchPlusControllerState,
     pub right: TouchPlusControllerState,
+    pub space_drag_offset: [f32; 3],
     #[allow(dead_code)]
     pub pose_time_pc_ns: u64,
 }
@@ -536,6 +539,7 @@ impl FrameQueue {
 pub(crate) struct IpcBridge {
     stop: Arc<AtomicBool>,
     latest_tracking: Arc<Mutex<Option<LiveTrackingSnapshot>>>,
+    space_drag_reset_seq: Arc<AtomicU64>,
     haptic_tx: mpsc::SyncSender<HapticPulseCmd>,
     frame_queue: Arc<(Mutex<FrameQueue>, Condvar)>,
     feedback: Arc<LiveOpticsAndFeedback>,
@@ -549,6 +553,7 @@ impl IpcBridge {
     pub(crate) fn start(pose_socket: Option<PathBuf>, frame_socket: Option<PathBuf>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let latest_tracking = Arc::new(Mutex::new(None));
+        let space_drag_reset_seq = Arc::new(AtomicU64::new(0));
         let (haptic_tx, haptic_rx) = mpsc::sync_channel(MAX_HAPTIC_QUEUE);
         let frame_queue = Arc::new((Mutex::new(FrameQueue::default()), Condvar::new()));
         let feedback = Arc::new(LiveOpticsAndFeedback::default());
@@ -559,10 +564,11 @@ impl IpcBridge {
         let pose_thread = pose_socket.and_then(|path| {
             let stop = stop.clone();
             let latest = latest_tracking.clone();
+            let reset_seq = space_drag_reset_seq.clone();
             let fb = feedback.clone();
             thread::Builder::new()
                 .name("snailxr-openxr-pose".into())
-                .spawn(move || run_pose_worker(path, stop, latest, haptic_rx, fb))
+                .spawn(move || run_pose_worker(path, stop, latest, reset_seq, haptic_rx, fb))
                 .ok()
         });
 
@@ -595,6 +601,7 @@ impl IpcBridge {
         Self {
             stop,
             latest_tracking,
+            space_drag_reset_seq,
             haptic_tx,
             frame_queue,
             feedback,
@@ -603,6 +610,10 @@ impl IpcBridge {
             pose_thread,
             frame_thread,
         }
+    }
+
+    pub(crate) fn space_drag_reset_seq(&self) -> u64 {
+        self.space_drag_reset_seq.load(Ordering::Acquire)
     }
 
     pub(crate) fn has_pose_source(&self) -> bool {
@@ -725,21 +736,44 @@ fn exchange_pose(
     }
 }
 
-fn apply_pose_reply(latest: &Mutex<Option<LiveTrackingSnapshot>>, reply: PoseV4Reply) {
+fn apply_pose_reply(
+    latest: &Mutex<Option<LiveTrackingSnapshot>>,
+    space_drag: &mut SpaceDrag,
+    space_drag_reset_seq: &AtomicU64,
+    reply: PoseV4Reply,
+) {
     let v2 = reply.v3.v2;
     match v2.head.state {
         PoseReplyState::Updated(update) | PoseReplyState::Unchanged(update) => {
+            let mut left = v2.left;
+            let hold =
+                left.connected && (left.buttons_pressed & touch_plus_buttons::SPACE_DRAG_HOLD != 0);
+            let reset = left.connected
+                && (left.buttons_pressed & touch_plus_buttons::SPACE_DRAG_RESET != 0);
+            let left_raw = (left.connected && left.sample.validity.position.is_tracked())
+                .then_some(left.sample.pose.position);
+            let key = Some((update.session_id, update.reference_space_generation));
+            let (space_drag_offset, reset_edge) = space_drag.update(key, hold, reset, left_raw);
+            if reset_edge {
+                space_drag_reset_seq.fetch_add(1, Ordering::AcqRel);
+            }
+            left.buttons_pressed &= !touch_plus_buttons::SPACE_DRAG_MASK;
+            if hold || reset {
+                left.buttons_pressed &= !touch_plus_buttons::MENU;
+            }
             if let Ok(mut guard) = latest.lock() {
                 *guard = Some(LiveTrackingSnapshot {
                     head: update.head,
                     sequence: update.sequence,
-                    left: v2.left,
+                    left,
                     right: v2.right,
+                    space_drag_offset,
                     pose_time_pc_ns: update.pose_time_pc.as_nanos(),
                 });
             }
         }
         PoseReplyState::Invalidated(_) | PoseReplyState::NoSample => {
+            space_drag.clear();
             if let Ok(mut guard) = latest.lock() {
                 *guard = None;
             }
@@ -752,11 +786,13 @@ fn run_pose_worker(
     path: PathBuf,
     stop: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<LiveTrackingSnapshot>>>,
+    space_drag_reset_seq: Arc<AtomicU64>,
     haptic_rx: mpsc::Receiver<HapticPulseCmd>,
     feedback: Arc<LiveOpticsAndFeedback>,
 ) {
     let mut client: Option<PoseV2Client> = None;
     let mut cursor = PoseCursor::EMPTY;
+    let mut space_drag = SpaceDrag::default();
     let mut next_connect = Instant::now();
     let mut probe_proto = PoseProto::V4;
     let mut conn_proto = PoseProto::V4;
@@ -769,6 +805,7 @@ fn run_pose_worker(
                     Ok(c) => {
                         client = Some(c);
                         cursor = PoseCursor::EMPTY;
+                        space_drag.clear();
                         conn_proto = probe_proto;
                         conn_answered = false;
                         feedback.pose_connected.store(true, Ordering::Release);
@@ -801,7 +838,7 @@ fn run_pose_worker(
                     continue;
                 }
                 cursor = cursor.after(reply.v3.v2.head);
-                apply_pose_reply(&latest, reply);
+                apply_pose_reply(&latest, &mut space_drag, &space_drag_reset_seq, reply);
             }
             Err(err) => {
                 let fallback = if !conn_answered && closed_by_peer(&err) {
@@ -832,7 +869,7 @@ fn run_pose_worker(
                 Ok(reply) => {
                     if !matches!(reply.v3.v2.head.state, PoseReplyState::Busy) {
                         cursor = cursor.after(reply.v3.v2.head);
-                        apply_pose_reply(&latest, reply);
+                        apply_pose_reply(&latest, &mut space_drag, &space_drag_reset_seq, reply);
                     }
                 }
                 Err(_) => {

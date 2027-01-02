@@ -167,13 +167,13 @@ EOF
 make_payload() { # DIR VERSION
     local dir=$1 binary
     rm -rf "$dir"
-    mkdir -p "$dir/bin" "$dir/openvr/bin/linux64" "$dir/lib"
+    mkdir -p "$dir/bin" "$dir/openvr/bin/linux64" "$dir/openxr" "$dir/lib"
     cp "$DIST/install.sh" "$DIST/uninstall.sh" "$DIST/snailxr-doctor" "$DIST/snailxr.service" \
         "$DIST/snailxr-capture.service" "$DIST/INSTALL.md" "$DIST/INSTALL.es.md" \
         "$DIST"/snailxr-server.{desktop,svg,png} "$dir/"
     cp "$DIST/lib/common.sh" "$dir/lib/"
     for binary in bin/snail-server bin/snail-capture bin/snail-standable-host \
-        bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
+        bin/snail-spout-bridge openvr/bin/linux64/vrclient.so openxr/libsnailxr_openxr.so; do
         printf '#!/bin/sh\necho "fake %s %s"\n' "${binary##*/}" "$2" >"$dir/$binary"
         chmod 755 "$dir/$binary"
     done
@@ -189,7 +189,7 @@ EOF
     chmod 755 "$dir/bin/snailxr-hub"
     : >"$dir/openvr/bin/version.txt"
     echo "$2" >"$dir/VERSION"
-    printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_hub=2.38\nglibc_standable_host=2.39\nglibc_spout_bridge=2.40\nglibc_vrclient=2.31\nnvenc=no\n' "$2" \
+    printf 'version=%s\nglibc_server=2.43\nglibc_capture=2.34\nglibc_hub=2.38\nglibc_standable_host=2.39\nglibc_spout_bridge=2.40\nglibc_vrclient=2.31\nglibc_openxr=2.31\nopenxr=yes\nnvenc=no\n' "$2" \
         >"$dir/release-info"
 }
 P1=$T/payload1/snailxr-0.1.0-alpha.1
@@ -780,16 +780,16 @@ for pair in "ALVR:/opt/alvr/runtime" "WiVRn:/usr/share/wivrn/openvr" "Envision:/
     check "doctor fails when $rt_name is active" grep -q "competing VR runtime $rt_name is active" "$BOX/doctor.out"
 done
 
-scenario "ldd and glibc checks for hub, standable-host, and spout-bridge"
+scenario "ldd and glibc checks for hub, standable-host, spout-bridge, and openxr"
 new_sandbox bin_checks
-for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge; do
+for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge openxr/libsnailxr_openxr.so; do
     EXTRA=(FAKE_LDD_TARGET="$bin" FAKE_LDD_MISSING="libmissing_test.so.1")
     check_not "install rejects missing lib in $bin" install_p "$P1"
     check "install names $bin on missing lib" grep -q "$bin cannot load: libmissing_test.so.1" "$BOX/install.out"
 done
 EXTRA=()
 check "install healthy payload for doctor bin checks" install_p "$P1"
-for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge; do
+for bin in bin/snailxr-hub bin/snail-standable-host bin/snail-spout-bridge openxr/libsnailxr_openxr.so; do
     EXTRA=(FAKE_LDD_TARGET="$bin" FAKE_LDD_MISSING="libmissing_test.so.1")
     doctor
     check "doctor fails on missing lib in $bin" grep -q "$bin cannot load: libmissing_test.so.1" "$BOX/doctor.out"
@@ -801,6 +801,46 @@ check "doctor flags hub glibc" grep -q 'hub needs glibc 2.38' "$BOX/doctor.out"
 check "doctor flags standable_host glibc" grep -q 'standable_host needs glibc 2.39' "$BOX/doctor.out"
 check "doctor flags spout_bridge glibc" grep -q 'spout_bridge needs glibc 2.40' "$BOX/doctor.out"
 EXTRA=()
+
+scenario "OpenXR runtime manifest and --register-openxr"
+new_sandbox openxr "home of openxr"
+OXR_MANIFEST=$DATA/current/openxr/snailxr_openxr.json
+OXR_LIB=$DATA/current/openxr/libsnailxr_openxr.so
+OXR_ACTIVE=$H/.config/openxr/1/active_runtime.json
+check "default install succeeds" install_p "$P1"
+check "openxr library installed" test -x "$OXR_LIB"
+check "openxr manifest generated" test -f "$OXR_MANIFEST"
+check "openxr manifest is valid JSON" json_ok "$OXR_MANIFEST"
+check "openxr manifest points to current lib" python3 -I -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if d["runtime"]["library_path"] == sys.argv[2] else 1)' "$OXR_MANIFEST" "$OXR_LIB"
+check_not "default install does not touch active_runtime.json" test -e "$OXR_ACTIVE"
+doctor
+check "doctor reports openxr manifest ready" grep -q '\[ OK \] OpenXR manifest ready:' "$BOX/doctor.out"
+check "uninstall succeeds" uninstall
+check_not "data removed" test -e "$DATA"
+# Opt-in --register-openxr over an existing symlink preserves target and restores symlink.
+mkdir -p "$BOX/sys-openxr" "$(dirname "$OXR_ACTIVE")"
+printf '{"runtime":{"name":"OtherXR"}}\n' >"$BOX/sys-openxr/other.json"
+cp "$BOX/sys-openxr/other.json" "$BOX/other.orig"
+ln -s "$BOX/sys-openxr/other.json" "$OXR_ACTIVE"
+check "install --register-openxr succeeds" install_p "$P1" --register-openxr
+check "active_runtime is no longer symlink" test ! -L "$OXR_ACTIVE"
+check "active_runtime is valid JSON" json_ok "$OXR_ACTIVE"
+check "symlink target was not overwritten" cmp "$BOX/sys-openxr/other.json" "$BOX/other.orig"
+doctor
+check "doctor reports SnailXR active OpenXR" grep -q '\[ OK \] active user OpenXR runtime: SnailXR' "$BOX/doctor.out"
+check "uninstall restores symlink" uninstall
+check "active_runtime is symlink again" test -L "$OXR_ACTIVE"
+check "symlink target matches original" test "$(readlink "$OXR_ACTIVE")" = "$BOX/sys-openxr/other.json"
+# If another runtime overwrites active_runtime.json after install, uninstall leaves it alone.
+rm -f "$OXR_ACTIVE"
+check "install --register-openxr fresh" install_p "$P1" --register-openxr
+check "active_runtime created" test -f "$OXR_ACTIVE"
+printf '{"runtime":{"name":"WiVRn"}}\n' >"$OXR_ACTIVE"
+cp "$OXR_ACTIVE" "$BOX/wivrn.json"
+check "uninstall succeeds" uninstall
+check "other runtime left untouched" cmp "$OXR_ACTIVE" "$BOX/wivrn.json"
 
 # --- real tarball -------------------------------------------------------------
 

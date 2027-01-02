@@ -14,6 +14,7 @@ capture="$release/snail-capture"
 standable_host="$release/snail-standable-host"
 hub="$release/snailxr-hub"
 vrclient="$release/libsnail_vrclient.so"
+openxr="$release/libsnail_openxr_provider.so"
 bridge="$release/snail-spout-bridge"
 
 fail() {
@@ -21,7 +22,7 @@ fail() {
     exit 1
 }
 
-for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$bridge"; do
+for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$openxr" "$bridge"; do
     [ -f "$file" ] || fail "no existe $file"
 done
 
@@ -39,7 +40,7 @@ grep -aqF libnvidia-encode.so.1 "$server" || fail "snail-server no contiene el b
 echo "VA-API y NVENC presentes"
 
 echo "== glibc mínima (límite $max_glibc)"
-for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$bridge"; do
+for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$openxr" "$bridge"; do
     required="$(objdump -T "$file" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
     [ -n "$required" ] || fail "no pude leer la versión de glibc de $file"
     echo "$(basename "$file"): GLIBC_$required"
@@ -47,17 +48,20 @@ for file in "$server" "$capture" "$standable_host" "$hub" "$vrclient" "$bridge";
         || fail "$(basename "$file") necesita GLIBC_$required > $max_glibc"
 done
 
-echo "== vrclient.so"
+echo "== vrclient.so y libsnail_openxr_provider.so"
 exports="$(nm -D --defined-only "$vrclient")"
 for symbol in VRClientCoreFactory HmdSystemFactory; do
     grep -qE " T $symbol\$" <<<"$exports" || fail "vrclient.so no exporta $symbol"
 done
-# Dentro del contenedor de Steam solo se pueden dar por hechas las librerías base. La
-# ventana también carga las suyas (Wayland, X11, EGL) al abrirse: sin ellas, el daemon y
+openxr_exports="$(nm -D --defined-only "$openxr")"
+grep -qE ' T xrNegotiateLoaderRuntimeInterface$' <<<"$openxr_exports" \
+    || fail "libsnail_openxr_provider.so no exporta xrNegotiateLoaderRuntimeInterface"
+# Dentro del contenedor de Steam o de bwrap solo se pueden dar por hechas las librerías base.
+# La ventana también carga las suyas (Wayland, X11, EGL) al abrirse: sin ellas, el daemon y
 # el instalador siguen funcionando.
-for file in "$vrclient" "$hub"; do
+for file in "$vrclient" "$openxr" "$hub"; do
     extra="$(readelf -d "$file" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' \
         | grep -vE '^(libc|libm|libdl|librt|libpthread|libgcc_s|ld-linux-x86-64)\.so\.[0-9]+$' || true)"
     [ -z "$extra" ] || fail "$(basename "$file") depende de librerías inesperadas: $extra"
 done
-echo "entradas OpenVR presentes y solo librerías base"
+echo "entradas OpenVR/OpenXR presentes y solo librerías base"

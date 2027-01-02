@@ -67,7 +67,7 @@ check_installation() {
 
     local glibc needed key binary missing
     glibc=$(sx_host_glibc)
-    for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient; do
+    for key in glibc_server glibc_capture glibc_hub glibc_standable_host glibc_spout_bridge glibc_vrclient glibc_openxr; do
         needed=$(sx_release_value "$CURRENT/release-info" "$key")
         if [ -n "$needed" ] && [ -n "$glibc" ] && ! sx_version_ge "$glibc" "$needed"; then
             fail "${key#glibc_} needs glibc $needed, this system has $glibc"
@@ -75,7 +75,8 @@ check_installation() {
         fi
     done
     for binary in bin/snail-server bin/snail-capture bin/snailxr-hub \
-        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so; do
+        bin/snail-standable-host bin/snail-spout-bridge openvr/bin/linux64/vrclient.so \
+        openxr/libsnailxr_openxr.so; do
         [ -e "$CURRENT/$binary" ] || continue
         missing=$(sx_missing_libs "$CURRENT/$binary")
         if [ -n "$missing" ]; then
@@ -428,6 +429,30 @@ check_openvr() {
     fi
     if [ -n "${VR_OVERRIDE:-}" ]; then
         warn "VR_OVERRIDE is set to $VR_OVERRIDE and wins over the registration"
+    fi
+}
+
+check_openxr() {
+    section "OpenXR runtime"
+    if [ -f "$SX_OPENXR_LIB" ] && [ -f "$SX_OPENXR_MANIFEST" ]; then
+        ok "OpenXR manifest ready: $SX_OPENXR_MANIFEST (per-app via XR_RUNTIME_JSON)"
+    elif [ -f "$SX_OPENXR_LIB" ]; then
+        warn "OpenXR library exists ($SX_OPENXR_LIB) but manifest $SX_OPENXR_MANIFEST is missing"
+        fix "run install.sh again"
+    else
+        note "native OpenXR runtime is not bundled in this installation"
+    fi
+    if [ -L "$SX_OPENXR_ACTIVE" ] || [ -f "$SX_OPENXR_ACTIVE" ]; then
+        if grep -qF "libsnailxr_openxr.so" "$SX_OPENXR_ACTIVE" 2>/dev/null; then
+            ok "active user OpenXR runtime: SnailXR ($SX_OPENXR_ACTIVE)"
+        else
+            note "active user OpenXR runtime: $SX_OPENXR_ACTIVE (SnailXR OpenXR stays per-app via XR_RUNTIME_JSON)"
+        fi
+    else
+        note "no user active_runtime.json set (apps use XR_RUNTIME_JSON=$SX_OPENXR_MANIFEST or system default)"
+    fi
+    if [ -n "${XR_RUNTIME_JSON:-}" ]; then
+        note "XR_RUNTIME_JSON is set to $XR_RUNTIME_JSON"
     fi
 }
 
@@ -1267,6 +1292,7 @@ check_installation
 check_gpu
 check_encoder
 check_openvr
+check_openxr
 check_network
 check_standable
 check_uinput

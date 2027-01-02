@@ -91,6 +91,12 @@ void *HmdSystemFactory(const char *name, int *code) { if (code) *code = name ? (
 EOF
 "$cc" -std=gnu11 -O2 -fPIC -shared "$WORK/vrclient_stub.c" -o "$BIN_DIR/libsnail_vrclient.so"
 
+cat >"$WORK/openxr_stub.c" <<'EOF'
+#include <string.h>
+int xrNegotiateLoaderRuntimeInterface(const void *info, void *req) { return (info && req) ? 0 : -1; }
+EOF
+"$cc" -std=gnu11 -O2 -fPIC -shared "$WORK/openxr_stub.c" -o "$BIN_DIR/libsnail_openxr_provider.so"
+
 if [ -n "$OBS_PLUGIN_SRC" ]; then
     [ -f "$OBS_PLUGIN_SRC" ] || die "missing --obs-plugin file: $OBS_PLUGIN_SRC"
     cp "$OBS_PLUGIN_SRC" "$BIN_DIR/snailxr-source.so"
@@ -124,6 +130,7 @@ for entry in \
     openvr/bin/linux64/vrclient.so \
     openvr/bin/vrpathreg.sh \
     openvr/bin/version.txt \
+    openxr/libsnailxr_openxr.so \
     obs/snailxr-source.so \
     install.sh \
     uninstall.sh \
@@ -150,6 +157,7 @@ tar -xzf "$TARBALL" -C "$WORK" "snailxr-$VERSION/release-info"
 RELEASE_INFO="$WORK/snailxr-$VERSION/release-info"
 grep -qx "version=$VERSION" "$RELEASE_INFO" || die "release-info sin version=$VERSION"
 grep -qE '^payload=[0-9a-f]{64}$' "$RELEASE_INFO" || die "release-info sin payload SHA-256 válido"
+grep -qx 'openxr=yes' "$RELEASE_INFO" || die "release-info sin openxr=yes"
 grep -qx 'obs_plugin=yes' "$RELEASE_INFO" || die "release-info sin obs_plugin=yes"
 grep -qx 'spout_camera=yes' "$RELEASE_INFO" || die "release-info sin spout_camera=yes"
 
@@ -160,6 +168,7 @@ for key in \
     glibc_standable_host \
     glibc_hub \
     glibc_vrclient \
+    glibc_openxr \
     glibc_obs_plugin \
     glibc_spout_bridge; do
     val=$(sed -n "s/^$key=//p" "$RELEASE_INFO")
@@ -266,6 +275,8 @@ grep -qx 'GALLIUM_DRIVER=zink' <<<"$ZINK_ENV" || die "snailxr-zink no exporta GA
 grep -qx "VR_OVERRIDE=$APPDIR/usr/share/snailxr/openvr" <<<"$ZINK_ENV" || die "snailxr-zink no exporta VR_OVERRIDE"
 bash "$SCRIPT_DIR/snailxr-zink" --check >/dev/null
 
+[ -x "$APPDIR/usr/share/snailxr/openxr/libsnailxr_openxr.so" ] \
+    || die "falta openxr/libsnailxr_openxr.so ejecutable en AppDir"
 [ -x "$APPDIR/usr/share/snailxr/obs/snailxr-source.so" ] \
     || die "falta obs/snailxr-source.so ejecutable en AppDir"
 

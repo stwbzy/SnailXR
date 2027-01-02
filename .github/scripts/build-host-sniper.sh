@@ -39,7 +39,7 @@ chmod +x "$rustup_dir/rustup-init"
 "$rustup_dir/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
 
 "$CARGO_HOME/bin/cargo" build --release --locked \
-    -p snail-server -p snail-capture -p snail-vrclient -p snail-spout-bridge
+    -p snail-server -p snail-capture -p snail-vrclient -p snail-openxr-provider -p snail-spout-bridge
 # SnailXR Server vive en su propio workspace (ADR-0014).
 "$CARGO_HOME/bin/cargo" build --release --locked --manifest-path apps/snailxr-hub/Cargo.toml
 
@@ -67,5 +67,7 @@ install -m 755 "$CARGO_TARGET_DIR/release/snail-server" \
     "$CARGO_TARGET_DIR/release/snail-capture" \
     "$CARGO_TARGET_DIR/release/snail-standable-host" \
     "$CARGO_TARGET_DIR/release/snailxr-hub" \
-    "$CARGO_TARGET_DIR/release/libsnail_vrclient.so" "$obs_out/snailxr-source.so" \
+    "$CARGO_TARGET_DIR/release/libsnail_vrclient.so" \
+    "$CARGO_TARGET_DIR/release/libsnail_openxr_provider.so" \
+    "$obs_out/snailxr-source.so" \
     "$CARGO_TARGET_DIR/release/snail-spout-bridge" "$out/"
