@@ -450,3 +450,86 @@ if (gallery) {
   }
   settle(true);
 }
+
+/* ── Demo video ────────────────────────────────────────────────────────── */
+
+const demo = document.querySelector("[data-demo]");
+if (demo) {
+  const video = demo.querySelector("video");
+  const play = demo.querySelector("[data-play]");
+  const list = demo.querySelector("[data-chapters]");
+  const player = demo.querySelector(".demo-player");
+  const chapters = [...list.querySelectorAll("[data-at]")].map((button) => ({
+    button,
+    at: Number(button.dataset.at),
+  }));
+  const END = 56.3; // The last feature gives way to the closing card.
+  let pendingSeek = null;
+
+  const start = () => {
+    if (play.hidden) return;
+    const focused = document.activeElement === play;
+    play.hidden = true;
+    video.controls = true;
+    if (focused) video.focus({ preventScroll: true });
+  };
+  const run = () => {
+    start();
+    // Refused or interrupted: the player's own controls are there to retry.
+    video.play().catch(() => {});
+  };
+  const syncChapters = () => {
+    const now = video.currentTime;
+    const current = now < END ? chapters.findLast(({ at }) => now >= at) : undefined;
+    for (const { button } of chapters) {
+      if (button === current?.button) button.setAttribute("aria-current", "true");
+      else button.removeAttribute("aria-current");
+    }
+  };
+
+  video.controls = false;
+  play.hidden = false;
+  list.hidden = false;
+  play.addEventListener("click", run);
+  video.addEventListener("click", () => {
+    if (!play.hidden) run();
+  });
+  video.addEventListener("play", start);
+  video.addEventListener("loadedmetadata", () => {
+    if (pendingSeek !== null) {
+      video.currentTime = pendingSeek;
+      pendingSeek = null;
+      syncChapters();
+    }
+  });
+  video.addEventListener("timeupdate", syncChapters);
+  video.addEventListener("seeked", syncChapters);
+
+  for (const { button, at } of chapters) {
+    button.addEventListener("click", () => {
+      const target = at + 0.05;
+      if (video.readyState > 0) {
+        pendingSeek = null;
+        video.currentTime = target;
+        syncChapters();
+      } else {
+        pendingSeek = target;
+      }
+      run();
+      player.scrollIntoView({
+        block: "nearest",
+        behavior: reduced.matches ? "instant" : "smooth",
+      });
+    });
+  }
+
+  // The whole headset scene sits between the first screen and the video, so
+  // the link goes straight there instead of scrolling through it.
+  document.querySelector("[data-demo-link]")?.addEventListener("click", (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    history.pushState(null, "", "#demo");
+    demo.scrollIntoView({ behavior: "instant" });
+    play.hidden ? video.focus({ preventScroll: true }) : play.focus({ preventScroll: true });
+  });
+}

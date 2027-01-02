@@ -72,6 +72,7 @@
               <p class="hero-line">Wireless PC&nbsp;VR, from Linux to your&nbsp;Quest.</p>
               <div class="actions">
                 <a class="btn btn-primary" href="https://github.com/stwbzy/SnailXR/releases/latest" rel="noopener">Download</a>
+                <a class="more" href="#demo" data-demo-link>Watch the demo</a>
                 <a class="more" href="./guide.html">Read the setup guide</a>
               </div>
               <p class="hero-note">Free and open source. Your Steam VR games over Wi&#8209;Fi or a USB cable, without SteamVR.</p>
@@ -125,6 +126,31 @@
             </div>
           </div>
         </section>
+      </div>
+    </section>
+
+    <section class="band demo" id="demo" aria-labelledby="demo-title" data-demo>
+      <div class="container">
+        <h2 class="section-title" id="demo-title">See it working.</h2>
+        <p class="demo-lead">Eight features in one minute, <strong>recorded inside the headset.</strong></p>
+        <div class="demo-player">
+          <video controls playsinline preload="none" width="1600" height="900" poster="./assets/demo/poster.webp" aria-label="SnailXR demo, one minute, with music and on-screen text">
+            <source src="./assets/demo/demo.av1.mp4" type='video/mp4; codecs="av01.0.09M.10, mp4a.40.2"'>
+            <source src="./assets/demo/demo.mp4" type="video/mp4">
+            <a href="./assets/demo/demo.mp4">Download the demo video</a>
+          </video>
+          <button class="demo-play" type="button" data-play hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6a.8.8 0 0 0 1.22 .68l10.9-6.8a.8.8 0 0 0 0-1.36L9.22 4.52A.8.8 0 0 0 8 5.2z" fill="currentColor"/></svg><span>Play the demo</span></button>
+        </div>
+        <ul class="chapters" aria-label="Jump to a feature" data-chapters hidden>
+          <li><button class="chapter" type="button" data-at="4.4">The watch</button></li>
+          <li><button class="chapter" type="button" data-at="11.7">Control center</button></li>
+          <li><button class="chapter" type="button" data-at="16.1">Your desktop</button></li>
+          <li><button class="chapter" type="button" data-at="20.5">Keyboard</button></li>
+          <li><button class="chapter" type="button" data-at="27.8">Desktop mode</button></li>
+          <li><button class="chapter" type="button" data-at="33.7">Body tracking</button></li>
+          <li><button class="chapter" type="button" data-at="43.9">VRChat to OBS</button></li>
+          <li><button class="chapter" type="button" data-at="51.2">Your real room</button></li>
+        </ul>
       </div>
     </section>
 
