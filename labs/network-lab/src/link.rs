@@ -153,6 +153,18 @@ pub const PROFILES: &[LinkProfile] = &[
         base_delay_us: 60_000,
         ..CLEAN
     },
+    LinkProfile {
+        name: "perdida-2",
+        description: "2 % lost, one datagram at a time",
+        good_loss_ppm: 20_000,
+        ..CLEAN
+    },
+    LinkProfile {
+        name: "perdida-5",
+        description: "5 % lost, one datagram at a time",
+        good_loss_ppm: 50_000,
+        ..CLEAN
+    },
 ];
 
 const GOOD_START: RateStep = RateStep {

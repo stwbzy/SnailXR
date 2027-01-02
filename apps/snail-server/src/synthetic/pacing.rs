@@ -133,6 +133,11 @@ pub(super) fn fast_nack_enabled() -> bool {
     std::env::var("SNAILXR_FAST_NACK").is_ok_and(|value| value.trim() == "1")
 }
 
+/// `SNAILXR_REED_SOLOMON=0` keeps the XOR parity, for comparisons.
+pub(super) fn reed_solomon_enabled() -> bool {
+    std::env::var("SNAILXR_REED_SOLOMON").map_or(true, |value| value.trim() != "0")
+}
+
 pub(super) fn desktop_layer_enabled() -> bool {
     std::env::var("SNAILXR_DESKTOP_LAYER").map_or(true, |value| value.trim() != "0")
 }

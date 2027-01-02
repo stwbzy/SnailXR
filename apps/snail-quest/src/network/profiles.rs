@@ -77,8 +77,10 @@ pub(super) fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::TRACKING_V1)
             .union(CapabilityFlags::HAND_TRACKING_V1)
             .union(CapabilityFlags::USER_PRESENCE_V1)
-            // The server offers it only with `SNAILXR_FAST_NACK=1`.
+            // The server offers both only with `SNAILXR_FAST_NACK=1`.
             .union(CapabilityFlags::FAST_NACK_V1)
+            .union(CapabilityFlags::FAST_NACK_V2)
+            .union(CapabilityFlags::REED_SOLOMON_VIDEO_FEC)
             .union(CapabilityFlags::WORKSPACES_V1)
             .union(CapabilityFlags::GAMEPAD_V1)
             .union(CapabilityFlags::GAME_LAUNCHER_V1)

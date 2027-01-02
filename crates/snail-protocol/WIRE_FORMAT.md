@@ -927,6 +927,30 @@ after the battery suffix of v0.24. No capability: the negotiated minor decides.
 second field gives the latency up to the display. Both are empty when unknown,
 and encoding a non-empty one in a session below v0.31 is an error.
 
+## v0.33 Reed-Solomon parity and resend maps
+
+`REED_SOLOMON_VIDEO_FEC = 1<<37`. `VideoShard` keeps its layout; only the
+meaning of the parity shards changes, and only when both peers offer the bit
+and `INTERLEAVED_VIDEO_FEC`. With `K` data and `P` parity shards there are
+`B = min(ceil(K / 64), P)` blocks. Data shard `i` is column `i / B` of block
+`i % B`, and parity shard `j` is row `j / B` of block `j % B`. Arithmetic is in
+GF(2^8) with the polynomial `0x11d`; each parity byte is the sum of the bytes at
+the same offset of the data shards of its block, each times
+`1 / ((128 + row) xor column)`. A short last shard counts as padded with zeros.
+A block may not have more than 128 shards of either kind.
+
+`FAST_NACK_V2 = 1<<38`. Adds `VideoNackMap` (tag 61, headset → PC, UDP, best
+effort), at most two per frame:
+
+| Offset | Size | Field | Rule |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `sequence u32` | request sequence |
+| 4 | 4 | `stream_id u32` | nonzero stream generation |
+| 8 | 8 | `frame_id u64` | incomplete frame |
+| 16 | 2 | `first_shard u16` | first data shard asked for |
+| 18 | 1 | `length u8` | `1..=64` |
+| 19 | `length` | `map` | bit `b` of byte `n` is shard `first_shard + 8n + b`; the first bit is set and the last byte is nonzero |
+
 ## LAN discovery (UX-6)
 
 Discovery datagrams are not session messages: they have their own magic and

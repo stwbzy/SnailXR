@@ -96,7 +96,7 @@ const LANES: usize = 32;
 /// Adds `src`, times a factor of its own, to each of several shards: number
 /// `n` starts at `places.0 + n * places.1` in `dst`. The products of `src` are
 /// worked out once for all of them, and the loops are written so that the
-/// compiler turns them into vector instructions.
+/// compiler turns them into vector instructions; time a change on the headset.
 fn add_products(
     dst: &mut [u8],
     places: (usize, usize),
@@ -113,9 +113,11 @@ fn add_products(
         let mut powers = [[0_u8; LANES]; 8];
         powers[0][..part.len()].copy_from_slice(part);
         for bit in 1..8 {
-            for lane in 0..LANES {
-                powers[bit][lane] = double(powers[bit - 1][lane]);
+            let mut power = powers[bit - 1];
+            for lane in &mut power {
+                *lane = double(*lane);
             }
+            powers[bit] = power;
         }
         for (n, masks) in masks[..count].iter().enumerate() {
             let mut sum = [0_u8; LANES];

@@ -22,8 +22,9 @@ use snail_protocol::{
     DisconnectReason, EndpointCapabilities, Envelope, FrameFlags, HandTrackingPacket, Heartbeat,
     KeyframeReason, KeyframeRequest, Message, PairingChallenge, PairingResult, PoseFlags,
     ProtocolVersion, Sequence, ServerHello, SettingId, SettingValue, SettingsQuery, SettingsUpdate,
-    StreamReady, StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback, ViewLayout, WireList,
-    DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ, MAX_RELIABLE_MESSAGE_BYTES,
+    StreamReady, StreamStart, TelemetryQuantiles, TrackedPose, VideoFeedback, VideoNack,
+    VideoNackMap, ViewLayout, WireList, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+    MAX_NACK_MAP_BYTES, MAX_NACK_SHARDS, MAX_RELIABLE_MESSAGE_BYTES,
 };
 use snail_telemetry::{E2eLatencyHooks, E2eLatencySnapshot, LatencySummary};
 use snail_timing::{
@@ -38,7 +39,7 @@ use crate::pairing::{PairingAttempt, PairingGate, PairingHandle, PairingStop};
 use crate::remote_settings::{Outgoing, RemoteSettingsHandle};
 use crate::settings::ServerEndpoints;
 use crate::video::{
-    AssemblerConfig, AssemblyReport, CompleteSyntheticFrame, SyntheticAssembler,
+    AssemblerConfig, AssemblyReport, CompleteSyntheticFrame, NackMode, SyntheticAssembler,
     APPLICATION_DATAGRAM_BYTES,
 };
 use snail_transport::{
@@ -2360,11 +2361,13 @@ where
     let mut tracking_command_sequence = Sequence::new(0);
     let mut hand_tracking_sequence = Sequence::new(0);
     let mut video_nack_sequence = Sequence::new(0);
-    let fast_nack_negotiated = capability_negotiated(
-        session.version,
-        session.negotiated_features,
-        CapabilityFlags::FAST_NACK_V1,
-    );
+    let nack_mode = [
+        (CapabilityFlags::FAST_NACK_V2, NackMode::Map),
+        (CapabilityFlags::FAST_NACK_V1, NackMode::List),
+    ]
+    .into_iter()
+    .find(|(nack, _)| capability_negotiated(session.version, session.negotiated_features, *nack))
+    .map(|(_, mode)| mode);
     let mut sent_hands_active = false;
     video_handoff.set_hand_tracking_enabled(false);
     let hand_tracking_negotiated = capability_negotiated(
@@ -2961,13 +2964,10 @@ where
                 report,
                 active,
             )?;
-            if let Some(estimate) = fast_nack_negotiated
-                .then(|| clock_estimator.estimate())
-                .flatten()
-            {
+            if let Some((mode, estimate)) = nack_mode.zip(clock_estimator.estimate()) {
                 service_fast_nack(
                     read_clock(clock)?,
-                    estimate.best_rtt.as_nanos(),
+                    (mode, estimate.best_rtt.as_nanos()),
                     &mut video_nack_sequence,
                     config,
                     handoff,
@@ -3498,6 +3498,13 @@ fn handle_session_control(
             })?;
             if !interleaved_fec_negotiated(session.version, session.negotiated_features) {
                 assembler.disable_parity_recovery();
+            }
+            if capability_negotiated(
+                session.version,
+                session.negotiated_features,
+                CapabilityFlags::REED_SOLOMON_VIDEO_FEC,
+            ) {
+                assembler.use_reed_solomon();
             }
             video_handoff.set_negotiated_stream(
                 start.configuration.stream.width_pixels(),
@@ -4349,11 +4356,16 @@ fn deliver_assembly_update(
     )
 }
 
+fn next_sequence(sequence: &mut Sequence) -> Sequence {
+    *sequence = Sequence::new(sequence.get().wrapping_add(1));
+    *sequence
+}
+
 /// Hands over frames held behind a fast NACK and sends the next request.
 #[allow(clippy::too_many_arguments)]
 fn service_fast_nack(
     now: TimestampNs,
-    rtt_ns: u64,
+    (mode, rtt_ns): (NackMode, u64),
     sequence: &mut Sequence,
     config: NetworkWorkerConfig,
     handoff: &TrackingHandoff,
@@ -4362,7 +4374,7 @@ fn service_fast_nack(
     active: &mut ActiveSyntheticStream,
     video_handoff: &VideoHandoff,
 ) -> Result<(), NetworkWorkerError> {
-    active.assembler.set_nack_rtt(rtt_ns);
+    active.assembler.set_nack(mode, rtt_ns);
     loop {
         let before = active.assembler.report();
         let Some(update) = active
@@ -4383,22 +4395,42 @@ fn service_fast_nack(
             video_handoff,
         )?;
     }
-    while let Some((frame_id, count, shard_indices)) = active.assembler.poll_nack(now) {
-        let next = Sequence::new(sequence.get().wrapping_add(1));
-        *sequence = next;
+    while let Some((frame_id, shards)) = active.assembler.poll_nack(now) {
+        let mut map = [0; MAX_NACK_MAP_BYTES];
+        let message = match mode {
+            NackMode::List => {
+                let mut shard_indices = [0; MAX_NACK_SHARDS];
+                for (slot, shard) in shard_indices.iter_mut().zip(&shards) {
+                    *slot = *shard;
+                }
+                Message::VideoNack(VideoNack {
+                    sequence: next_sequence(sequence),
+                    stream_id: active.start.stream_id,
+                    frame_id,
+                    count: shards.len() as u8,
+                    shard_indices,
+                })
+            }
+            NackMode::Map => {
+                let Some((first_shard, length)) = VideoNackMap::fill(&shards, &mut map) else {
+                    continue;
+                };
+                Message::VideoNackMap(VideoNackMap {
+                    sequence: next_sequence(sequence),
+                    stream_id: active.start.stream_id,
+                    frame_id,
+                    first_shard,
+                    map: &map[..length],
+                })
+            }
+        };
         send_realtime(
             session,
             config.realtime_address,
             now,
             Channel::Telemetry,
-            next,
-            Message::VideoNack(snail_protocol::VideoNack {
-                sequence: next,
-                stream_id: active.start.stream_id,
-                frame_id,
-                count,
-                shard_indices,
-            }),
+            *sequence,
+            message,
             None,
         )?;
     }
@@ -4508,6 +4540,13 @@ fn handle_desktop_layer_stream(
     })?;
     if !interleaved_fec_negotiated(session.version, session.negotiated_features) {
         assembler.disable_parity_recovery();
+    }
+    if capability_negotiated(
+        session.version,
+        session.negotiated_features,
+        CapabilityFlags::REED_SOLOMON_VIDEO_FEC,
+    ) {
+        assembler.use_reed_solomon();
     }
     log::info!(
         "SnailXR desktop layer stream started: stream={} rev={} {:?} {}x{} source={}",

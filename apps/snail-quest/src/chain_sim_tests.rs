@@ -11,12 +11,14 @@ use std::collections::BinaryHeap;
 use network_lab::link::{profile, Link};
 use snail_core::{ClockDomain, DurationNs, FrameId, Pose, TimestampNs};
 use snail_protocol::{
-    encode_frame_metadata, fec, FrameFlags, FrameMetadata, Sequence, StreamId, VideoFeedback,
-    VideoShardPacket, FRAME_METADATA_LEN, MAX_VIDEO_SHARD_BYTES,
+    encode_frame_metadata, fec, fec_rs, FrameFlags, FrameMetadata, Sequence, StreamId,
+    VideoFeedback, VideoShardPacket, FRAME_METADATA_LEN, MAX_VIDEO_SHARD_BYTES,
 };
 use snail_server::{FecPolicy, LinkBrake};
 
-use crate::video::{AssemblerConfig, AssemblyUpdate, SyntheticAssembler, MAX_PCVR_FRAME_BYTES};
+use crate::video::{
+    AssemblerConfig, AssemblyUpdate, NackMode, SyntheticAssembler, MAX_PCVR_FRAME_BYTES,
+};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
@@ -35,6 +37,15 @@ const IDR_IN_FLIGHT_NS: u64 = 150 * MS;
 const REQUEST_RETRY_NS: u64 = 250 * MS;
 const MAXIMUM_INCOMPLETE_AGE_NS: u64 = 50 * MS;
 
+/// Against loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Protection {
+    Xor,
+    ReedSolomon,
+    /// And `FAST_NACK_V2`.
+    Resend,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Scenario {
     network: &'static str,
@@ -45,6 +56,7 @@ struct Scenario {
     lost_frame: Option<u64>,
     seed: u64,
     brake: bool,
+    protection: Protection,
 }
 
 /// Everything after [`LIMIT_AT_NS`].
@@ -53,6 +65,7 @@ struct Outcome {
     shown_per_second: f64,
     longest_freeze_ms: u64,
     keyframes: u64,
+    /// With parity and what is sent again.
     sent_mbps: f64,
     /// Source to shown, 95 % of the frames.
     p95_ms: u64,
@@ -71,6 +84,10 @@ enum Event {
     },
     Request {
         last_good: u64,
+    },
+    Resend {
+        frame: u64,
+        shard: u16,
     },
     Tick,
     Feedback,
@@ -185,6 +202,30 @@ fn start_of(frame: u64) -> u64 {
     5 * MS + (frame - 1) * FRAME_NS
 }
 
+fn first_shard(frame: u64, keyframe: bool) -> [u8; MAX_VIDEO_SHARD_BYTES] {
+    let mut shard = [0; MAX_VIDEO_SHARD_BYTES];
+    let metadata = FrameMetadata {
+        frame_id: FrameId::new(frame),
+        config_revision: 1,
+        source_time: TimestampNs::new(ClockDomain::Pc, start_of(frame)),
+        target_display_time: headset(start_of(frame) + LEAD_NS),
+        render_pose_time: headset(1),
+        render_pose: Pose::IDENTITY,
+        reference_space_generation: 1,
+        flags: flags_of(keyframe),
+    };
+    encode_frame_metadata(metadata, &mut shard[..FRAME_METADATA_LEN]).unwrap();
+    shard
+}
+
+fn flags_of(keyframe: bool) -> FrameFlags {
+    if keyframe {
+        FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
+    } else {
+        FrameFlags::REFERENCE_FRAME
+    }
+}
+
 fn run(scenario: Scenario) -> Outcome {
     let network = profile(scenario.network).expect("profile exists");
     let (mut down, mut up) = (
@@ -202,6 +243,12 @@ fn run(scenario: Scenario) -> Outcome {
         presentation_safety_margin: DurationNs::new(2 * MS),
     })
     .unwrap();
+    if scenario.protection != Protection::Xor {
+        assembler.use_reed_solomon();
+    }
+    let rtt_ns = 2 * network.base_delay_us * 1_000;
+    // Real parity of the metadata shard; the rest of a frame is zeros.
+    let mut parities: Vec<Vec<u8>> = vec![Vec::new(); scenario.seconds as usize * 72 + 1];
     let mut policy = FecPolicy::new();
     let frames = scenario.seconds * 72;
     let end = start_of(frames);
@@ -216,6 +263,7 @@ fn run(scenario: Scenario) -> Outcome {
     };
     // As the headset counts them: up to the newest packet it has seen.
     let (mut expected, mut received, mut feedbacks) = (0_u64, 0_u64, 0_u32);
+    let mut seen = std::collections::HashSet::new();
     let mut packets_sent = 0_u64;
     let (mut keyframes, mut bytes_after) = (0_u64, 0_u64);
 
@@ -251,7 +299,21 @@ fn run(scenario: Scenario) -> Outcome {
                 let share = encoder.next(wanted_bps as f32, limit, now);
                 let total = FRAME_METADATA_LEN + (nominal as f32 * share) as usize;
                 let data = total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
-                let parity = fec::parity_count_for(data, policy.ratio_permille());
+                let (parity, blocks) = policy
+                    .plan(scenario.protection != Protection::Xor)
+                    .for_frame(data, u16::MAX);
+                parities[frame as usize] = vec![0; usize::from(parity) * MAX_VIDEO_SHARD_BYTES];
+                let first = first_shard(frame, keyframe);
+                match blocks {
+                    Some(blocks) => fec_rs::add_to_parity(
+                        &mut parities[frame as usize],
+                        MAX_VIDEO_SHARD_BYTES,
+                        (blocks, parity),
+                        0,
+                        &first,
+                    ),
+                    None => parities[frame as usize][..first.len()].copy_from_slice(&first),
+                }
                 sent[frame as usize] = Sent {
                     keyframe,
                     total,
@@ -263,7 +325,7 @@ fn run(scenario: Scenario) -> Outcome {
                 brake.sent(1, u64::from(data + parity), total, now);
                 if now >= LIMIT_AT_NS {
                     keyframes += u64::from(keyframe);
-                    bytes_after += total as u64;
+                    bytes_after += (total + usize::from(parity) * MAX_VIDEO_SHARD_BYTES) as u64;
                 }
                 // As the server's pacer: batches of 8 over 2 ms, and none at
                 // all when that leaves less than 40 us for each.
@@ -278,7 +340,10 @@ fn run(scenario: Scenario) -> Outcome {
                     push(&mut events, at, Event::Send { frame, shard });
                 }
             }
-            Event::Send { frame, shard } => {
+            Event::Send { frame, shard } | Event::Resend { frame, shard } => {
+                if matches!(event, Event::Resend { .. }) && now >= LIMIT_AT_NS {
+                    bytes_after += MAX_VIDEO_SHARD_BYTES as u64;
+                }
                 let arrival = down
                     .send(now, MAX_VIDEO_SHARD_BYTES + 100)
                     .filter(|_| scenario.lost_frame != Some(frame));
@@ -295,27 +360,20 @@ fn run(scenario: Scenario) -> Outcome {
                     first_packet,
                 } = sent[frame as usize];
                 expected = expected.max(first_packet + u64::from(shard) + 1);
-                received += 1;
-                let flags = if keyframe {
-                    FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
+                // As the headset does: a late one and its resend count once.
+                received += u64::from(seen.insert((frame, shard)));
+                let parity_from = usize::from(shard.saturating_sub(data)) * MAX_VIDEO_SHARD_BYTES;
+                let flags = flags_of(keyframe);
+                let first;
+                let zeros = [0_u8; MAX_VIDEO_SHARD_BYTES];
+                let payload: &[u8] = if shard == 0 {
+                    first = first_shard(frame, keyframe);
+                    &first
+                } else if shard >= data {
+                    &parities[frame as usize][parity_from..][..MAX_VIDEO_SHARD_BYTES]
                 } else {
-                    FrameFlags::REFERENCE_FRAME
+                    &zeros
                 };
-                // Zeros past the metadata, so parity group 0 repeats shard 0.
-                let mut payload = [0_u8; MAX_VIDEO_SHARD_BYTES];
-                if shard == 0 || shard == data {
-                    let metadata = FrameMetadata {
-                        frame_id: FrameId::new(frame),
-                        config_revision: 1,
-                        source_time: TimestampNs::new(ClockDomain::Pc, start_of(frame)),
-                        target_display_time: headset(start_of(frame) + LEAD_NS),
-                        render_pose_time: headset(1),
-                        render_pose: Pose::IDENTITY,
-                        reference_space_generation: 1,
-                        flags,
-                    };
-                    encode_frame_metadata(metadata, &mut payload[..FRAME_METADATA_LEN]).unwrap();
-                }
                 let length = if shard + 1 == data {
                     total - usize::from(shard) * MAX_VIDEO_SHARD_BYTES
                 } else {
@@ -399,6 +457,21 @@ fn run(scenario: Scenario) -> Outcome {
                 }
             }
         }
+        if scenario.protection == Protection::Resend {
+            assembler.set_nack(NackMode::Map, rtt_ns);
+            // At most one frame per turn, like the loop of the headset.
+            update = update
+                .filter(|update| update.completed.is_some())
+                .or_else(|| assembler.take_released(headset(now), true));
+            while let Some((frame, shards)) = assembler.poll_nack(headset(now)) {
+                if let Some(at) = up.send(now, 100) {
+                    for (n, shard) in (0_u64..).zip(shards) {
+                        let frame = frame.get();
+                        push(&mut events, at + n * 4_000, Event::Resend { frame, shard });
+                    }
+                }
+            }
+        }
         let lost_reference = assembler.report().reference_loss_events > losses_before;
         let arriving = assembler.keyframe_arriving();
         if decoder.follow(now, update, lost_reference, arriving) {
@@ -440,6 +513,7 @@ fn benchmark(network: &'static str) -> Scenario {
         lost_frame: None,
         seed: 7,
         brake: true,
+        protection: Protection::Xor,
     }
 }
 
@@ -506,10 +580,40 @@ fn the_brake_stays_off_on_a_wide_network() {
     }
 }
 
+/// XOR parity shows 52, 24 and 2 images per second here.
+#[test]
+fn lost_packets_do_not_stop_the_picture() {
+    for network in ["perdida-1", "perdida-2", "perdida-5"] {
+        let outcome = run(Scenario {
+            protection: Protection::ReedSolomon,
+            keyframe_bytes: CAPPED_KEYFRAME,
+            ..benchmark(network)
+        });
+        assert!(
+            outcome.shown_per_second > 71.0 && outcome.longest_freeze_ms <= 60,
+            "{network}: {outcome:?}"
+        );
+    }
+}
+
+/// A burst longer than the parity needs the resends.
+#[test]
+fn resends_repair_bursts() {
+    let [parity, resend] = [Protection::ReedSolomon, Protection::Resend].map(|protection| {
+        run(Scenario {
+            protection,
+            keyframe_bytes: CAPPED_KEYFRAME,
+            ..benchmark("rafagas")
+        })
+    });
+    assert!(resend.shown_per_second > 70.0, "{resend:?}");
+    assert!(resend.keyframes < parity.keyframes, "{resend:?} {parity:?}");
+}
+
 #[test]
 #[ignore = "prints a table"]
 fn table() {
-    println!("network       brake  shown/s  freeze ms (mean, worst)  keyframes  sent Mbps  p95 ms");
+    println!("network       brake parity  shown/s  freeze ms (mean, worst)  keyframes  sent Mbps  p95 ms");
     let networks: Vec<String> = std::env::var("REDES").map_or_else(
         |_| {
             network_lab::link::PROFILES
@@ -520,12 +624,18 @@ fn table() {
         |names| names.split(',').map(str::to_owned).collect(),
     );
     for network in &networks {
-        for brake in [false, true] {
+        for (brake, protection) in [
+            (false, Protection::Xor),
+            (true, Protection::Xor),
+            (true, Protection::ReedSolomon),
+            (true, Protection::Resend),
+        ] {
             let runs: Vec<Outcome> = (1..=3)
                 .map(|seed| {
                     run(Scenario {
                         seed,
                         brake,
+                        protection,
                         keyframe_bytes: CAPPED_KEYFRAME,
                         seconds: 20,
                         ..benchmark(profile(network).expect("profile exists").name)
@@ -535,8 +645,9 @@ fn table() {
             let mean =
                 |of: fn(&Outcome) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
             println!(
-                "{network:<14} {:<5} {:>7.1} {:>12.0} {:>6} {:>14.1} {:>10.1} {:>7.0}",
+                "{network:<14} {:<3} {:<12} {:>7.1} {:>12.0} {:>6} {:>14.1} {:>10.1} {:>7.0}",
                 if brake { "si" } else { "no" },
+                format!("{protection:?}"),
                 mean(|one| one.shown_per_second),
                 mean(|one| one.longest_freeze_ms as f64),
                 runs.iter().map(|one| one.longest_freeze_ms).max().unwrap(),

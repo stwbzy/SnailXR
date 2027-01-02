@@ -74,7 +74,7 @@ pub use discovery::{
     BeaconConfig, BeaconReport, BeaconService, FALLBACK_SERVER_NAME, MAX_PROBE_REPLIES_PER_SECOND,
 };
 pub use events::{Event, Events, EventsSocketGuard, StreamStatus, EVENTS_SOCKET_NAME};
-pub use fec_policy::FecPolicy;
+pub use fec_policy::{FecPolicy, ParityPlan};
 pub use frame_host::{
     ten_bit_requested_from_env, DesktopHostConfig, DynamicStreamConfig, DynamicStreamController,
     FrameBudgetStats, FrameHostConfig, FrameHostReport, FrameIpcHostService, HsaaRecordAction,
@@ -90,6 +90,7 @@ pub use live_video::{
     LinkHealth, LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport,
 };
 pub use metrics::NsSummary;
+pub use nack_ring::NackRequest;
 pub use pairing_gate::{
     default_paired_headsets_path, printable as printable_name, PairingCodeNotice, PairingGate,
 };

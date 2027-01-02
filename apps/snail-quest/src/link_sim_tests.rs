@@ -18,7 +18,7 @@ use snail_protocol::{
 use snail_server::{AbrController, Arrival, FecPolicy};
 use snail_telemetry::LatencyWindow;
 
-use crate::video::{AssemblerConfig, SyntheticAssembler};
+use crate::video::{AssemblerConfig, NackMode, SyntheticAssembler};
 
 const MS: u64 = 1_000_000;
 const FRAME_NS: u64 = 1_000 * MS / 72;
@@ -345,7 +345,7 @@ fn run(scenario: Scenario) -> Outcome {
             }
         }
         if scenario.nack && matches!(event, Event::Tick | Event::Arrive { .. }) {
-            assembler.set_nack_rtt(rtt_ns);
+            assembler.set_nack(NackMode::List, rtt_ns);
             while let Some(update) = assembler.take_released(headset(now), true) {
                 if let Some(ns) = update.reassembly_ns {
                     reassembly.observe(ns as i64);
@@ -354,7 +354,10 @@ fn run(scenario: Scenario) -> Outcome {
                     latencies.push(now - start_of(done.metadata.frame_id.get()));
                 }
             }
-            while let Some((frame, count, shards)) = assembler.poll_nack(headset(now)) {
+            while let Some((frame, asked)) = assembler.poll_nack(headset(now)) {
+                let mut shards = [0; 4];
+                shards[..asked.len()].copy_from_slice(&asked);
+                let count = asked.len() as u8;
                 if let Some(at) = up.send(now, 60) {
                     push(
                         &mut events,

@@ -1,4 +1,4 @@
-//! Adaptive XOR-FEC overhead driven by headset `VideoFeedback`.
+//! Adaptive parity overhead driven by headset `VideoFeedback`.
 //!
 //! The headset reports cumulative expected/received video packet counts for
 //! the current stream generation (parity shares the video sequence space, so
@@ -7,8 +7,10 @@
 //! EWMA (fast rise on bursts, slow decay on clean intervals) and maps them to
 //! a parity ratio with [`snail_protocol::fec::ratio_for_loss`]: a 5% floor on
 //! a clean link, rising quickly when Wi-Fi starts dropping bursts, capped at 30%.
+//! Reed-Solomon parity takes the smoothed loss itself ([`ParityPlan`]).
 
 use snail_protocol::fec::{ratio_for_loss, MIN_FEC_RATIO_PERMILLE};
+use snail_protocol::{fec, fec_rs};
 use snail_protocol::{Sequence, StreamId, VideoFeedback};
 
 /// Intervals with fewer expected packets carry too little signal.
@@ -31,6 +33,33 @@ pub struct FecPolicy {
     ratio_permille: u16,
 }
 
+/// How much parity a frame gets, and of which kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParityPlan {
+    ratio_permille: u16,
+    loss_permille: u16,
+    reed_solomon: bool,
+}
+
+impl ParityPlan {
+    /// Parity shards for a frame of this size, up to `most`, and its
+    /// Reed-Solomon blocks; `None` is XOR.
+    pub fn for_frame(self, data_shards: u16, most: u16) -> (u16, Option<u16>) {
+        if !self.reed_solomon {
+            return (
+                fec::parity_count_for(data_shards, self.ratio_permille).min(most),
+                None,
+            );
+        }
+        let least = fec::parity_count_for(data_shards, MIN_FEC_RATIO_PERMILLE);
+        let parity = fec_rs::parity_count_for(data_shards, self.loss_permille, least).min(most);
+        match fec_rs::blocks(data_shards, parity) {
+            Some(blocks) => (parity, Some(blocks)),
+            None => (0, None),
+        }
+    }
+}
+
 impl Default for FecPolicy {
     fn default() -> Self {
         Self::new()
@@ -43,6 +72,15 @@ impl FecPolicy {
             baseline: None,
             loss_permille: 0,
             ratio_permille: MIN_FEC_RATIO_PERMILLE,
+        }
+    }
+
+    /// The parity for the next frame.
+    pub const fn plan(&self, reed_solomon: bool) -> ParityPlan {
+        ParityPlan {
+            ratio_permille: self.ratio_permille,
+            loss_permille: self.loss_permille,
+            reed_solomon,
         }
     }
 

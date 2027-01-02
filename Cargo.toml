@@ -61,3 +61,7 @@ unsafe_code = "forbid"
 # of the menu wait for them, and a debug APK too.
 [profile.dev.package.snail-ui]
 opt-level = 2
+
+# The parity of whole frames, in the network tests: a minute without this.
+[profile.dev.package.snail-protocol]
+opt-level = 2

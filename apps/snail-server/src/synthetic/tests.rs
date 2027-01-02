@@ -2202,6 +2202,12 @@ fn dynamic_pcvr_forwards_controller_inputs_and_udp_haptics() {
 
 #[test]
 fn compact_video_fec_sends_1420b_shards_and_recovers_shard_zero_metadata() {
+    for reed_solomon in [false, true] {
+        burst_is_recovered_with(reed_solomon);
+    }
+}
+
+fn burst_is_recovered_with(reed_solomon: bool) {
     let mut config = SyntheticServerConfig::m7(localhost(), localhost(), Duration::from_secs(1), 4);
     config.source = super::VideoSourceProfile::PcvrAvcSbs;
     let mut server = M7SyntheticServer::bind(config).unwrap();
@@ -2222,6 +2228,24 @@ fn compact_video_fec_sends_1420b_shards_and_recovers_shard_zero_metadata() {
         .checked_add(DurationNs::new(1_000_000_000))
         .unwrap();
 
+    // 5 % loss: 20 % of XOR parity => 3 parity shards for 14 data shards.
+    let mut lossy = crate::FecPolicy::new();
+    for (sequence, lost) in [(0, 0), (1, 67)] {
+        lossy.observe(snail_protocol::VideoFeedback {
+            sequence: Sequence::new(sequence),
+            stream_id: STREAM_ID,
+            observed_time: TimestampNs::new(ClockDomain::Headset, 1),
+            expected_packets: u64::from(sequence) * 1_000,
+            received_packets: u64::from(sequence) * 1_000 - lost,
+            packet_shortfall: lost,
+            duplicate_packets: 0,
+            reordered_packets: 0,
+            completed_frames: 0,
+            dropped_frames: 0,
+            maximum_sequence_gap: 0,
+        });
+    }
+
     let super::LiveSendOutcome {
         sent,
         abandoned,
@@ -2236,7 +2260,7 @@ fn compact_video_fec_sends_1420b_shards_and_recovers_shard_zero_metadata() {
             &frame,
             Sequence::new(0),
             deadline,
-            Some(200), // 20% parity => 3 parity shards for 14 data shards
+            Some(lossy.plan(reed_solomon)),
             &mailbox,
         )
         .unwrap();
@@ -2244,7 +2268,7 @@ fn compact_video_fec_sends_1420b_shards_and_recovers_shard_zero_metadata() {
     assert_eq!((abandoned, expired, revoked), (0, 0, 0));
 
     // Drop a consecutive burst of `parity_shards` shards starting at shard 0
-    // (including FrameMetadata) and verify interleaved XOR parity recovers all of them.
+    // (including FrameMetadata) and verify the parity recovers all of them.
     let mut buf = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
     let mut payload_total_len = 0_usize;
     let mut shard_bytes = 0_usize;
@@ -2277,7 +2301,30 @@ fn compact_video_fec_sends_1420b_shards_and_recovers_shard_zero_metadata() {
             shards[usize::from(pkt.shard_index)] = Some(pkt.payload.to_vec());
         }
     }
-    for missing in 0..parity_shards {
+    if reed_solomon {
+        let blocks = snail_protocol::fec_rs::blocks(data_shards, parity_shards).unwrap();
+        let mut data: Vec<u8> = shards
+            .iter()
+            .flat_map(|shard| shard.clone().unwrap_or_else(|| vec![0; shard_bytes]))
+            .collect();
+        let parity: Vec<u8> = parities.iter().flatten().flatten().copied().collect();
+        for block in 0..blocks {
+            snail_protocol::fec_rs::repair_block(
+                block,
+                (blocks, data_shards, parity_shards),
+                shard_bytes,
+                &mut data,
+                &parity,
+                |index| index >= parity_shards,
+                |_| true,
+            );
+        }
+        shards = data
+            .chunks(shard_bytes)
+            .map(|shard| Some(shard.to_vec()))
+            .collect();
+    }
+    for missing in 0..if reed_solomon { 0 } else { parity_shards } {
         assert!(shards[usize::from(missing)].is_none());
         let group = snail_protocol::fec::parity_group(missing, parity_shards);
         let mut recovered = vec![0_u8; shard_bytes];

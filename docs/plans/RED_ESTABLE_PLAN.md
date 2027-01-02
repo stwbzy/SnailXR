@@ -92,7 +92,7 @@ Nada se instala ni se sube sin permiso.
   Medir antes su coste en el PC y en el Quest. Si pasa de 0,5 ms por fotograma en el visor, se replantea.
 - Reenvío con mapa de bits en vez de 4 trozos, con segunda petición si queda tiempo.
   Encendido de fábrica solo si pasa las pruebas del visor.
-- Protocolo v0.32, negociado: un visor o servidor antiguo sigue con XOR.
+- Protocolo v0.33 (el v0.32 es ya el texto en la RV), negociado: un visor o servidor antiguo sigue con XOR.
 - **Meta:** 1 % como la base; 2 %, 50 img/s; 5 %, 36 img/s.
 
 ### RED-5 · Recuperarse sin keyframe
@@ -211,3 +211,31 @@ Simulador, 17 s tras el cambio, media de 3 semillas, con el exceso medido del co
 - Solo VA-API (Intel y AMD). NVENC y Vulkan Video no tienen un bitrate de control aparte: ahí mide y avisa, no limita.
 
 **Queda por ver en el visor:** la red del simulador es un modelo con 120 ms de cola, no una grabación.
+
+### RED-4 · Paridad y reenvío
+- **Paridad Reed-Solomon** (`fec_rs`, `REED_SOLOMON_VIDEO_FEC`): bloques intercalados de unos 64 trozos; cada trozo de
+  paridad sustituye a cualquiera de su bloque. Encendida si las dos partes la conocen; `SNAILXR_REED_SOLOMON=0` la quita
+  para comparar. Con pérdida, la cantidad se calcula para que falle uno de cada 10 000 fotogramas, no más de un 30 %.
+- **Reenvío con mapa de bits** (`VideoNackMap`, `FAST_NACK_V2`): pide solo lo que la paridad no cubre, hasta un cuarto del
+  fotograma, y una segunda vez si queda tiempo. **Apagado de fábrica** (`SNAILXR_FAST_NACK=1`) hasta la prueba en el visor.
+- **Sin biblioteca, al contrario de lo previsto.** Medido en el Quest 3S, reparar 3 trozos de 130:
+  `reed-solomon-simd` 3.1 0,94 ms (pasa del límite), `reed-solomon-erasure` 6.0 0,29 ms y arrastra más de diez
+  dependencias, propio 0,23 ms. A cambio, los tests prueban todas las formas de perder 3 de 10 trozos, 200
+  combinaciones al azar en bloques grandes y bytes fijos calculados aparte con la definición.
+- **Coste:** en el Quest, reparar 2 de 65 trozos 0,12 ms, 3 de 130 0,23, 6 de 240 0,49 y 24 de 240 1,1 (un 10 % de pérdida en
+  un fotograma de 320 kB, lo único que pasa de 0,5 ms). Solo se gasta en los fotogramas que pierden algo. En el PC,
+  crear la paridad de 130 trozos cuesta 0,19 ms, repartidos durante el envío.
+- `main` se ha unido a la rama: el v0.32 ya estaba usado.
+
+Simulador, 72 fps, 170 kB por fotograma, media de 3 semillas:
+
+| Red | XOR: img/s, parada | Reed-Solomon | Con reenvío |
+|---|---|---|---|
+| 1 % de pérdida | 52,1 · 0,64 s | 71,8 · 34 ms | 72,0 · 15 ms |
+| 2 % | 23,5 · 0,88 s | 71,9 · 38 ms | 72,0 · 15 ms |
+| 5 % | 1,7 · 2,8 s | 72,0 · 14 ms | 72,0 · 14 ms |
+| Ráfagas | 63,2 · 0,29 s | 64,5 · 0,14 s | 71,6 · 44 ms |
+| Lejos del router | 35,3 · 0,65 s | 65,3 · 0,15 s | 71,5 · 63 ms |
+
+Limpia, estrecha, con retraso o con cortes: igual que antes. Con un 5 % de pérdida se envía un 11 % más que en una red
+limpia (115 frente a 103 Mbps); con XOR eran 126, por los keyframes. Las metas se cumplen **en el simulador**; falta el visor.

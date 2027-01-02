@@ -2203,6 +2203,12 @@ fn worker_streams_from_a_v06_server_that_negotiates() {
     compact_video_session_recovers_with_fec(ProtocolVersion::new(0, 6));
 }
 
+/// The last version before Reed-Solomon parity sends XOR.
+#[test]
+fn worker_recovers_with_the_xor_parity_of_a_v032_server() {
+    compact_video_session_recovers_with_fec(ProtocolVersion::new(0, 32));
+}
+
 fn compact_video_session_recovers_with_fec(version: ProtocolVersion) {
     let server_ctl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2339,7 +2345,17 @@ fn compact_video_session_recovers_with_fec(version: ProtocolVersion) {
     for idx in 0..data_shards {
         let off = usize::from(idx) * shard_bytes;
         let end = (off + shard_bytes).min(logical.len());
-        snail_protocol::fec::xor_into(&mut parity, &logical[off..end]);
+        if version.minor >= snail_protocol::REED_SOLOMON_FEC_MINOR {
+            snail_protocol::fec_rs::add_to_parity(
+                &mut parity,
+                shard_bytes,
+                (1, parity_shards),
+                idx,
+                &logical[off..end],
+            );
+        } else {
+            snail_protocol::fec::xor_into(&mut parity, &logical[off..end]);
+        }
     }
 
     let mut datagram = [0_u8; DATAGRAM_LIMIT];

@@ -4,25 +4,29 @@ use std::collections::VecDeque;
 
 use snail_core::{ClockDomain, DurationNs, FrameId, TimestampNs};
 use snail_protocol::{
-    decode_frame_metadata, fec, FrameFlags, FrameMetadata, StreamId, VideoPacket, VideoShardPacket,
-    FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_LATE_FRAME_SHOW_NS, MAX_NACK_SHARDS,
-    MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES,
+    decode_frame_metadata, fec, fec_rs, FrameFlags, FrameMetadata, StreamId, VideoPacket,
+    VideoShardPacket, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES, MAX_LATE_FRAME_SHOW_NS,
+    MAX_NACK_SHARDS, MAX_VIDEO_DATA_BYTES, MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES,
     MAX_VIDEO_SHARDS_PER_FRAME, MAX_VIDEO_SHARD_BYTES,
 };
 
 pub(crate) const SYNTHETIC_FRAME_BYTES: usize = 4_096;
 pub(crate) const APPLICATION_DATAGRAM_BYTES: usize = LAN_DATAGRAM_BYTES;
 pub(crate) const MAX_INCOMPLETE_FRAMES: usize = 4;
-/// Fast NACK (`FAST_NACK_V1`): a frame short of at most
-/// [`MAX_NACK_SHARDS`] data shards is asked for once and waited for, holding
-/// newer finished frames so the decoder still gets them in order.
+/// Fast NACK: a frame short of a few shards is asked for and waited for,
+/// holding newer finished frames so the decoder still gets them in order. With
+/// `FAST_NACK_V1` that is [`MAX_NACK_SHARDS`] data shards, once; with
+/// `FAST_NACK_V2`, up to a quarter of the frame, twice if there is time.
 const NACK_MAX_HELD: usize = 3;
 /// Quiet time after the tail of a frame before its gaps count as lost.
 const NACK_TAIL_QUIET_NS: u64 = 500_000;
 /// Quiet time that counts as lost even when the tail never arrived.
 const NACK_QUIET_NS: u64 = 2_000_000;
-/// Longest wait for the answer (`2.5 × rtt` below this).
+/// Longest wait for the answer (`2.5 × rtt` below this), `FAST_NACK_V1`.
 const NACK_MAX_WAIT_NS: u64 = 8_000_000;
+/// Wait for the answer on top of `1.5 × rtt`, `FAST_NACK_V2`. One that cannot
+/// come in time is not asked for.
+const NACK_MAP_MARGIN_NS: u64 = 3_000_000;
 /// Time every frame gets to arrive whole, even one sent after its display time.
 const LATE_ASSEMBLY_NS: u64 = 30_000_000;
 /// A keyframe weighs several frames and nothing after it can be shown without
@@ -218,6 +222,9 @@ struct FrameSlot {
     tail_seen: bool,
     /// Set once this frame was asked for again: how long to wait for it.
     nack_until: Option<TimestampNs>,
+    nack_requests: u8,
+    /// Reed-Solomon blocks of this frame; `None` is XOR parity, or none.
+    blocks: Option<u16>,
     received_mask: [u64; FRAGMENT_MASK_WORDS],
     parity_mask: [u64; FRAGMENT_MASK_WORDS],
     received_count: usize,
@@ -240,6 +247,8 @@ impl FrameSlot {
             last_packet_at: TimestampNs::new(ClockDomain::Headset, 0),
             tail_seen: false,
             nack_until: None,
+            nack_requests: 0,
+            blocks: None,
             received_mask: [0; FRAGMENT_MASK_WORDS],
             parity_mask: [0; FRAGMENT_MASK_WORDS],
             received_count: 0,
@@ -257,6 +266,8 @@ impl FrameSlot {
         self.recovered_any_shard = false;
         self.tail_seen = false;
         self.nack_until = None;
+        self.nack_requests = 0;
+        self.blocks = None;
     }
 
     /// A keyframe whose packets keep coming (see [`KEYFRAME_ASSEMBLY_NS`]).
@@ -267,23 +278,54 @@ impl FrameSlot {
             && since(self.last_packet_at) <= KEYFRAME_QUIET_NS
     }
 
-    /// The missing data shards of a compact frame, if there are few enough
-    /// to ask for.
-    fn nack_shards(&self) -> Option<(u8, [u16; MAX_NACK_SHARDS])> {
-        let SlotKind::Compact { data_shards, .. } = self.kind else {
-            return None;
+    /// The data shards to ask for, one list per Reed-Solomon block: what its
+    /// parity cannot replace. Without blocks, all that are missing.
+    fn short_of(&self) -> impl Iterator<Item = (usize, impl Iterator<Item = u16> + '_)> + '_ {
+        let (data_shards, parity_shards) = match self.kind {
+            SlotKind::Compact {
+                data_shards,
+                parity_shards,
+                ..
+            } => (data_shards, parity_shards),
+            _ => (0, 0),
         };
-        let missing = usize::from(data_shards).saturating_sub(self.received_count);
-        if missing == 0 || missing > MAX_NACK_SHARDS {
-            return None;
-        }
-        let mut shards = [0; MAX_NACK_SHARDS];
-        let mut count = 0;
-        for index in (0..data_shards).filter(|&index| !self.has_fragment(index)) {
-            shards[count] = index;
-            count += 1;
-        }
-        Some((count as u8, shards))
+        let every = usize::from(self.blocks.unwrap_or(1));
+        (0..every as u16).map(move |block| {
+            let missing = (block..data_shards)
+                .step_by(every)
+                .filter(move |&index| !self.has_fragment(index));
+            let spare = if self.blocks.is_some() {
+                (block..parity_shards)
+                    .step_by(every)
+                    .filter(|&index| self.has_parity(index))
+                    .count()
+            } else {
+                0
+            };
+            (missing.clone().count().saturating_sub(spare), missing)
+        })
+    }
+
+    /// Whether the frame can be completed by asking for a few shards.
+    fn can_ask(&self, mode: NackMode) -> bool {
+        let SlotKind::Compact { data_shards, .. } = self.kind else {
+            return false;
+        };
+        let most = match mode {
+            NackMode::List => MAX_NACK_SHARDS,
+            NackMode::Map => (usize::from(data_shards) / 4).max(MAX_NACK_SHARDS),
+        };
+        let short: usize = self.short_of().map(|(count, _)| count).sum();
+        (1..=most).contains(&short)
+    }
+
+    fn nack_shards(&self) -> Vec<u16> {
+        let mut shards: Vec<u16> = self
+            .short_of()
+            .flat_map(|(count, missing)| missing.take(count))
+            .collect();
+        shards.sort_unstable();
+        shards
     }
 
     /// Grows the slot to hold `length` bytes, which the caller has already
@@ -316,6 +358,45 @@ impl FrameSlot {
         let word = usize::from(group) / 64;
         let bit = usize::from(group) % 64;
         self.parity_mask[word] |= 1_u64 << bit;
+    }
+
+    /// Repairs what the arrival of shard `index` (data or parity) allows, and
+    /// returns how many shards that gave.
+    fn try_recover(&mut self, index: u16) -> u64 {
+        let SlotKind::Compact {
+            payload_total_len,
+            shard_bytes,
+            data_shards,
+            parity_shards,
+            ..
+        } = self.kind
+        else {
+            return 0;
+        };
+        let Some(blocks) = self.blocks else {
+            return if parity_shards > 0 {
+                u64::from(self.try_recover_group(fec::parity_group(index, parity_shards)))
+            } else {
+                0
+            };
+        };
+        let (received, parity) = (self.received_mask, self.parity_mask);
+        let has = |mask: &[u64], index: u16| mask[usize::from(index) / 64] >> (index % 64) & 1 != 0;
+        let repaired = fec_rs::repair_block(
+            index % blocks,
+            (blocks, data_shards, parity_shards),
+            shard_bytes,
+            &mut self.bytes[..payload_total_len],
+            &self.parity_bytes,
+            |index| has(&received, index),
+            |index| has(&parity, index),
+        );
+        for &index in &repaired {
+            self.mark_fragment(index);
+        }
+        self.received_count += repaired.len();
+        self.recovered_any_shard |= !repaired.is_empty();
+        repaired.len() as u64
     }
 
     fn try_recover_group(&mut self, group: u16) -> bool {
@@ -380,6 +461,15 @@ impl FrameSlot {
     }
 }
 
+/// The message that asks for lost shards again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NackMode {
+    /// `VideoNack`, `FAST_NACK_V1`.
+    List,
+    /// `VideoNackMap`, `FAST_NACK_V2`.
+    Map,
+}
+
 #[derive(Debug)]
 pub(crate) struct VideoAssembler {
     config: AssemblerConfig,
@@ -389,8 +479,10 @@ pub(crate) struct VideoAssembler {
     report: AssemblyReport,
     /// Whether parity shards may be stored and used for recovery.
     parity_recovery: bool,
-    /// Round trip to the PC when `FAST_NACK_V1` was negotiated.
-    nack_rtt_ns: Option<u64>,
+    /// Whether that parity is Reed-Solomon.
+    reed_solomon: bool,
+    /// Round trip to the PC when fast NACK was negotiated.
+    nack: Option<(NackMode, u64)>,
     /// Newest frame any shard was seen for.
     newest_seen: FrameId,
     /// Time of the last [`Self::expire`].
@@ -452,7 +544,8 @@ impl VideoAssembler {
             reference_loss_window: ReferenceLossWindow::default(),
             report: AssemblyReport::default(),
             parity_recovery: true,
-            nack_rtt_ns: None,
+            reed_solomon: false,
+            nack: None,
             newest_seen: FrameId::new(0),
             checked_at: TimestampNs::new(ClockDomain::Headset, 0),
             held: VecDeque::with_capacity(NACK_MAX_HELD),
@@ -468,14 +561,21 @@ impl VideoAssembler {
         self.parity_recovery = false;
     }
 
-    /// Enables fast NACK with the current round-trip estimate, or updates it.
-    pub(crate) fn set_nack_rtt(&mut self, rtt_ns: u64) {
-        self.nack_rtt_ns = Some(rtt_ns);
+    /// The parity of this session is Reed-Solomon (`REED_SOLOMON_VIDEO_FEC`).
+    pub(crate) fn use_reed_solomon(&mut self) {
+        self.reed_solomon = true;
     }
 
-    fn nack_wait_ns(&self) -> Option<u64> {
-        let rtt = self.nack_rtt_ns?;
-        Some((rtt.saturating_mul(5) / 2).min(NACK_MAX_WAIT_NS))
+    /// Enables fast NACK with the current round-trip estimate, or updates it.
+    pub(crate) fn set_nack(&mut self, mode: NackMode, rtt_ns: u64) {
+        self.nack = Some((mode, rtt_ns));
+    }
+
+    fn nack_wait_ns(mode: NackMode, rtt_ns: u64) -> u64 {
+        match mode {
+            NackMode::List => (rtt_ns.saturating_mul(5) / 2).min(NACK_MAX_WAIT_NS),
+            NackMode::Map => (rtt_ns.saturating_mul(3) / 2).saturating_add(NACK_MAP_MARGIN_NS),
+        }
     }
 
     /// Until when the packets of a frame are taken: its display time, or
@@ -520,10 +620,10 @@ impl VideoAssembler {
     /// Whether newer frames must still wait for the frame in `slot`: its
     /// answer is pending, or it can still be asked for with time to spare.
     fn awaits_nack(&self, slot: &FrameSlot, now: TimestampNs) -> bool {
-        let Some(wait) = self.nack_wait_ns() else {
+        let Some((mode, rtt_ns)) = self.nack else {
             return false;
         };
-        if !slot.kind.is_active() || slot.nack_shards().is_none() {
+        if !slot.kind.is_active() {
             return false;
         }
         let Ok(deadline) =
@@ -531,37 +631,46 @@ impl VideoAssembler {
         else {
             return false;
         };
-        match slot.nack_until {
-            Some(until) => now <= until && now <= deadline,
-            None => now.as_nanos().saturating_add(wait) <= deadline.as_nanos(),
-        }
+        let answer_pending = slot.nack_until.is_some_and(|until| now <= until);
+        let most = match mode {
+            NackMode::List => 1,
+            NackMode::Map => 2,
+        };
+        let wait = Self::nack_wait_ns(mode, rtt_ns);
+        let in_time = if answer_pending {
+            now <= deadline
+        } else {
+            slot.nack_requests < most && now.as_nanos().saturating_add(wait) <= deadline.as_nanos()
+        };
+        in_time && slot.can_ask(mode)
     }
 
-    /// The next request to send, at most one per frame.
-    pub(crate) fn poll_nack(
-        &mut self,
-        now: TimestampNs,
-    ) -> Option<(FrameId, u8, [u16; MAX_NACK_SHARDS])> {
-        let wait = self.nack_wait_ns()?;
+    /// The next request to send: a frame and its shards, ascending.
+    pub(crate) fn poll_nack(&mut self, now: TimestampNs) -> Option<(FrameId, Vec<u16>)> {
+        let (mode, rtt_ns) = self.nack?;
         let index = self.slots.iter().position(|slot| {
-            if slot.nack_until.is_some() || !self.awaits_nack(slot, now) {
-                return false;
-            }
             let quiet = now
                 .as_nanos()
                 .saturating_sub(slot.last_packet_at.as_nanos());
-            self.newest_seen > slot.kind.frame_id()
-                || quiet >= NACK_QUIET_NS
-                || (slot.tail_seen && quiet >= NACK_TAIL_QUIET_NS)
+            let due = match slot.nack_until {
+                Some(until) => now > until,
+                None => {
+                    self.newest_seen > slot.kind.frame_id()
+                        || quiet >= NACK_QUIET_NS
+                        || (slot.tail_seen && quiet >= NACK_TAIL_QUIET_NS)
+                }
+            };
+            due && self.awaits_nack(slot, now)
         })?;
         let slot = &mut self.slots[index];
-        let (count, shards) = slot.nack_shards()?;
+        let wait = Self::nack_wait_ns(mode, rtt_ns);
         slot.nack_until = Some(TimestampNs::new(
             now.domain(),
             now.as_nanos().saturating_add(wait),
         ));
+        slot.nack_requests += 1;
         self.report.nack_requests = self.report.nack_requests.saturating_add(1);
-        Some((slot.kind.frame_id(), count, shards))
+        Some((slot.kind.frame_id(), slot.nack_shards()))
     }
 
     /// The oldest held frame once nothing older is being waited for. Call it
@@ -727,6 +836,9 @@ impl VideoAssembler {
                     parity_shards: packet.parity_shards,
                     group_size: packet.group_size,
                 };
+                slot.blocks = (self.reed_solomon && self.parity_recovery)
+                    .then(|| fec_rs::blocks(packet.data_shards, packet.parity_shards))
+                    .flatten();
                 slot.first_seen = now;
                 slot.received_mask = [0; FRAGMENT_MASK_WORDS];
                 slot.parity_mask = [0; FRAGMENT_MASK_WORDS];
@@ -779,7 +891,7 @@ impl VideoAssembler {
             }
             slot.parity_bytes[p_off..p_end].copy_from_slice(packet.payload);
             slot.mark_parity(group);
-            u64::from(slot.try_recover_group(group))
+            slot.try_recover(group)
         } else {
             let offset = usize::from(packet.shard_index) * shard_bytes;
             let end = offset + packet.payload.len();
@@ -798,9 +910,8 @@ impl VideoAssembler {
             slot.bytes[offset..end].copy_from_slice(packet.payload);
             slot.mark_fragment(packet.shard_index);
             slot.received_count += 1;
-            if packet.parity_shards > 0 && self.parity_recovery {
-                let group = fec::parity_group(packet.shard_index, packet.parity_shards);
-                u64::from(slot.try_recover_group(group))
+            if self.parity_recovery {
+                slot.try_recover(packet.shard_index)
             } else {
                 0
             }
@@ -1059,6 +1170,9 @@ impl VideoAssembler {
             || total_shards > MAX_ASSEMBLY_FRAGMENTS
             || packet.shard_index as usize >= total_shards
             || (packet.parity_shards == 0 && packet.group_size != 0)
+            || (packet.parity_shards > 0
+                && self.reed_solomon
+                && fec_rs::blocks(packet.data_shards, packet.parity_shards).is_none())
             || (packet.parity_shards > 0
                 && (packet.parity_shards > packet.data_shards
                     || packet.parity_shards > fec::MAX_PARITY_SHARDS_PER_FRAME
@@ -1635,8 +1749,12 @@ mod tests {
     }
 
     fn variable_assembler() -> SyntheticAssembler {
+        assembler_up_to(64 * 1024)
+    }
+
+    fn assembler_up_to(maximum_frame_bytes: usize) -> SyntheticAssembler {
         let mut config = assembler().config;
-        config.maximum_frame_bytes = 64 * 1024;
+        config.maximum_frame_bytes = maximum_frame_bytes;
         config.exact_frame_bytes = None;
         SyntheticAssembler::new(config).unwrap()
     }
@@ -1960,16 +2078,13 @@ mod tests {
     #[test]
     fn nack_holds_the_newer_frame_until_the_older_one_is_repaired() {
         let mut assembler = variable_assembler();
-        assembler.set_nack_rtt(2_000_000);
+        assembler.set_nack(NackMode::List, 2_000_000);
         let now = headset(1_000_000);
         assert_eq!(push_nack_shards(&mut assembler, 1, &[0, 2], now), None);
         // The tail arrived but has not been quiet long enough.
         assert_eq!(assembler.poll_nack(now), None);
         assert_eq!(push_nack_shards(&mut assembler, 2, &[0, 1, 2], now), None);
-        assert_eq!(
-            assembler.poll_nack(now),
-            Some((FrameId::new(1), 1, [1, 0, 0, 0]))
-        );
+        assert_eq!(assembler.poll_nack(now), Some((FrameId::new(1), vec![1])));
         assert_eq!(assembler.poll_nack(now), None, "asked only once");
         assert_eq!(released(&mut assembler, now), None);
         let later = headset(3_000_000);
@@ -1984,7 +2099,7 @@ mod tests {
     #[test]
     fn unanswered_nack_releases_the_held_frame_as_a_loss() {
         let mut assembler = variable_assembler();
-        assembler.set_nack_rtt(2_000_000);
+        assembler.set_nack(NackMode::List, 2_000_000);
         let now = headset(1_000_000);
         push_nack_shards(&mut assembler, 1, &[0, 2], now);
         push_nack_shards(&mut assembler, 2, &[0, 1, 2], now);
@@ -1997,6 +2112,119 @@ mod tests {
             push_nack_shards(&mut assembler, 1, &[1], headset(6_000_002)),
             None
         );
+    }
+
+    /// The shards of a frame of 100 data and 12 parity shards in 2 blocks,
+    /// but the lost ones.
+    fn push_reed_solomon(
+        assembler: &mut SyntheticAssembler,
+        shards: impl Iterator<Item = u16>,
+        now: TimestampNs,
+    ) -> Option<CompleteSyntheticFrame> {
+        let meta = FrameMetadata {
+            frame_id: FrameId::new(1),
+            config_revision: 1,
+            source_time: TimestampNs::new(ClockDomain::Pc, 1),
+            target_display_time: headset(100_000_000),
+            render_pose_time: headset(1_000),
+            render_pose: Pose::IDENTITY,
+            reference_space_generation: 1,
+            flags: FrameFlags::REFERENCE_FRAME,
+        };
+        let mut logical: Vec<u8> = (0..100 * MAX_VIDEO_SHARD_BYTES - 700)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        snail_protocol::encode_frame_metadata(meta, &mut logical[..FRAME_METADATA_LEN]).unwrap();
+        let mut parity = vec![0; 12 * MAX_VIDEO_SHARD_BYTES];
+        for (index, shard) in (0..).zip(logical.chunks(MAX_VIDEO_SHARD_BYTES)) {
+            fec_rs::add_to_parity(&mut parity, MAX_VIDEO_SHARD_BYTES, (2, 12), index, shard);
+        }
+        let all: Vec<&[u8]> = logical
+            .chunks(MAX_VIDEO_SHARD_BYTES)
+            .chain(parity.chunks(MAX_VIDEO_SHARD_BYTES))
+            .collect();
+        let mut completed = None;
+        for shard_index in shards {
+            let update = assembler
+                .push_shard(
+                    VideoShardPacket {
+                        sequence: Sequence::new(u32::from(shard_index)),
+                        stream_id: STREAM,
+                        frame_id: meta.frame_id,
+                        config_revision: 1,
+                        target_display_time: meta.target_display_time,
+                        flags: meta.flags,
+                        payload_total_len: logical.len() as u32,
+                        shard_bytes: MAX_VIDEO_SHARD_BYTES as u16,
+                        data_shards: 100,
+                        parity_shards: 12,
+                        group_size: fec::max_group_size(100, 12),
+                        shard_index,
+                        payload: all[usize::from(shard_index)],
+                    },
+                    now,
+                )
+                .unwrap();
+            completed = completed.or(update.completed);
+        }
+        if let Some(frame) = &completed {
+            assert_eq!(*frame.bytes, logical[FRAME_METADATA_LEN..]);
+        }
+        completed
+    }
+
+    #[test]
+    fn reed_solomon_repairs_several_losses_of_one_block() {
+        let now = headset(1_000_000);
+        // Six of the even block, which XOR parity could not repair, and the
+        // short last shard; also with everything in the opposite order.
+        let arrived = |index: &u16| ![0, 2, 12, 24, 36, 48, 99].contains(index);
+        for backwards in [false, true] {
+            let mut assembler = assembler_up_to(256 * 1024);
+            assembler.use_reed_solomon();
+            let shards = (0..112).filter(arrived);
+            let frame = if backwards {
+                push_reed_solomon(&mut assembler, shards.rev(), now)
+            } else {
+                push_reed_solomon(&mut assembler, shards, now)
+            };
+            assert!(frame.is_some());
+            // With the parity first it does not wait for the data to come.
+            let repaired = if backwards { 12 } else { 7 };
+            assert_eq!(assembler.report().fec_recovered_shards, repaired);
+        }
+    }
+
+    #[test]
+    fn a_map_asks_for_what_parity_cannot_repair_and_asks_twice() {
+        let mut assembler = assembler_up_to(256 * 1024);
+        assembler.use_reed_solomon();
+        assembler.set_nack(NackMode::Map, 2_000_000);
+        let now = headset(1_000_000);
+        // Nine even shards lost for six of parity; two odd ones it repairs.
+        let lost = [0, 2, 4, 5, 6, 8, 10, 11, 12, 14, 16];
+        let shards = (0..112).filter(|index| !lost.contains(index));
+        assert!(push_reed_solomon(&mut assembler, shards, now).is_none());
+        assert_eq!(assembler.poll_nack(now), None);
+        let asked = headset(1_500_000);
+        assert_eq!(
+            assembler.poll_nack(asked),
+            Some((FrameId::new(1), vec![0, 2, 4]))
+        );
+        // One of the three answers arrives; 1.5 round trips and 3 ms later the
+        // rest is asked for, and nothing more.
+        assert!(push_reed_solomon(&mut assembler, [2].into_iter(), headset(3_500_000)).is_none());
+        assert_eq!(assembler.poll_nack(headset(7_500_000)), None);
+        let again = headset(7_500_001);
+        assert_eq!(
+            assembler.poll_nack(again),
+            Some((FrameId::new(1), vec![0, 4]))
+        );
+        assert_eq!(assembler.poll_nack(headset(14_000_000)), None);
+        let last = headset(14_000_001);
+        assert!(push_reed_solomon(&mut assembler, [0, 4].into_iter(), last).is_some());
+        assert_eq!(assembler.report().nack_requests, 2);
+        assert_eq!(assembler.report().nack_recovered_frames, 1);
     }
 
     #[test]

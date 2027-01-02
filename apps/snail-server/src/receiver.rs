@@ -16,6 +16,7 @@ use snail_timing::{
 use snail_transport::Channel;
 
 use crate::metrics::{FixedNsSamples, NsSummary};
+use crate::nack_ring::NackRequest;
 
 /// Default number of recent samples retained by each M6 diagnostic distribution.
 pub const M6_DIAGNOSTIC_SAMPLE_CAPACITY: usize = crate::metrics::MAX_RETAINED_SAMPLES;
@@ -234,12 +235,12 @@ pub struct TrackingReceiver {
     /// Newest `BodyJoints` (`META_BODY_V1`), until the network thread consumes it.
     pending_body_joints: Option<snail_protocol::BodyJointsPacket>,
     last_body_joints_sequence: Option<Sequence>,
-    /// `VideoNack`s (`FAST_NACK_V1`) not yet answered, oldest first.
-    pending_video_nacks: VecDeque<snail_protocol::VideoNack>,
+    /// Requests for lost video shards not yet answered, oldest first.
+    pending_video_nacks: VecDeque<NackRequest>,
     report: SessionReport,
 }
 
-/// `VideoNack`s held between two passes of the network loop.
+/// Requests held between two passes of the network loop.
 const MAX_PENDING_NACKS: usize = 4;
 
 /// Fixed-capacity received uplink microphone frame (`MIC_V1`) avoiding per-packet heap allocations.
@@ -562,12 +563,24 @@ impl TrackingReceiver {
                     CapabilityFlags::FAST_NACK_V1,
                 ) =>
             {
-                // Only the newest requests can still arrive in time.
-                if self.pending_video_nacks.len() == MAX_PENDING_NACKS {
-                    self.pending_video_nacks.pop_front();
-                }
-                self.pending_video_nacks.push_back(nack);
-                DatagramOutcome::Accepted(Channel::Telemetry)
+                self.hold_nack(NackRequest {
+                    stream_id: nack.stream_id,
+                    frame_id: nack.frame_id,
+                    shards: nack.shards().to_vec(),
+                })
+            }
+            Message::VideoNackMap(nack)
+                if capability_negotiated(
+                    self.version,
+                    self.negotiated_features,
+                    CapabilityFlags::FAST_NACK_V2,
+                ) =>
+            {
+                self.hold_nack(NackRequest {
+                    stream_id: nack.stream_id,
+                    frame_id: nack.frame_id,
+                    shards: nack.shards().collect(),
+                })
             }
             _ => return Ok(self.reject()),
         };
@@ -674,8 +687,17 @@ impl TrackingReceiver {
         self.pending_body_joints.take()
     }
 
-    /// Consumes the oldest unanswered `VideoNack` (`FAST_NACK_V1`), if any.
-    pub fn take_video_nack(&mut self) -> Option<snail_protocol::VideoNack> {
+    fn hold_nack(&mut self, nack: NackRequest) -> DatagramOutcome {
+        // Only the newest requests can still arrive in time.
+        if self.pending_video_nacks.len() == MAX_PENDING_NACKS {
+            self.pending_video_nacks.pop_front();
+        }
+        self.pending_video_nacks.push_back(nack);
+        DatagramOutcome::Accepted(Channel::Telemetry)
+    }
+
+    /// Consumes the oldest unanswered request for lost video shards, if any.
+    pub fn take_video_nack(&mut self) -> Option<NackRequest> {
         self.pending_video_nacks.pop_front()
     }
 

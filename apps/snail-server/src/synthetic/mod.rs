@@ -12,12 +12,12 @@ use snail_core::{
 use snail_local_ipc::SystemMonotonicClock;
 use snail_pairing::{IssuedChallenge, Random, SystemRandom};
 use snail_protocol::{
-    decode_message, encode_frame_metadata, encode_message, fec, interleaved_fec_negotiated,
+    decode_message, encode_frame_metadata, encode_message, fec, fec_rs, interleaved_fec_negotiated,
     negotiate_version, CapabilityFlags, CodecId, CodecSet, Disconnect, DisconnectReason,
     EndpointCapabilities, Envelope, FrameFlags, FrameMetadata, HapticFeedback, Message,
     PairingResponse, ProtocolVersion, Sequence, ServerHello, StreamId, StreamProtocolConfiguration,
-    StreamStart, StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoNack,
-    VideoPacket, VideoShardPacket, ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES,
+    StreamStart, StreamStop, StreamStopReason, TelemetryQuantiles, VideoFeedback, VideoPacket,
+    VideoShardPacket, ViewLayout, FRAME_METADATA_LEN, HEADER_LEN, LAN_DATAGRAM_BYTES,
     MAX_CONTROL_PAYLOAD_BYTES, MAX_RELIABLE_MESSAGE_BYTES, MAX_VIDEO_DATA_BYTES,
     MAX_VIDEO_PACKETS_PER_FRAME, MAX_VIDEO_PAYLOAD_BYTES, MAX_VIDEO_SHARDS_PER_FRAME,
     MAX_VIDEO_SHARD_BYTES,
@@ -31,7 +31,8 @@ use snail_transport::{
 };
 
 use crate::control::{SessionSettings, SettingsReply, SettingsRequest};
-use crate::nack_ring::NackRing;
+use crate::fec_policy::ParityPlan;
+use crate::nack_ring::{NackRequest, NackRing};
 use crate::receiver::DatagramOutcome;
 use crate::{
     LiveTrackingSink, LiveVideoMailbox, LiveVideoReport, PairingGate, ReceiverConfig,
@@ -1147,7 +1148,12 @@ impl M7SyntheticServer {
             .union(CapabilityFlags::FOVEATED_ENCODING_V1)
             .union(ctrl.advertised_ten_bit_features());
         if fast_nack_enabled() {
-            features = features.union(CapabilityFlags::FAST_NACK_V1);
+            features = features
+                .union(CapabilityFlags::FAST_NACK_V1)
+                .union(CapabilityFlags::FAST_NACK_V2);
+        }
+        if reed_solomon_enabled() {
+            features = features.union(CapabilityFlags::REED_SOLOMON_VIDEO_FEC);
         }
         if self.settings.is_some() {
             features = features.union(CapabilityFlags::SETTINGS_V1);
@@ -1245,10 +1251,23 @@ impl M7SyntheticServer {
         }
         // Nothing is lost on the cable, so there is nothing to keep.
         self.keep_for_nack = !self.wired_session
+            && [CapabilityFlags::FAST_NACK_V1, CapabilityFlags::FAST_NACK_V2]
+                .into_iter()
+                .any(|nack| {
+                    snail_protocol::capability_negotiated(
+                        version,
+                        session.receiver.negotiated_features(),
+                        nack,
+                    )
+                });
+        // Interleaved parity first: v0.5 peers get data shards only (RFC-0006).
+        let parity = interleaved_fec_negotiated(version, session.receiver.negotiated_features())
+            && !self.wired_session;
+        let reed_solomon = parity
             && snail_protocol::capability_negotiated(
                 version,
                 session.receiver.negotiated_features(),
-                CapabilityFlags::FAST_NACK_V1,
+                CapabilityFlags::REED_SOLOMON_VIDEO_FEC,
             );
         let dynamic_ctrl = live.as_ref().and_then(|run| run.controller.clone());
         let desktop_session = self.desktop.is_some()
@@ -3006,14 +3025,8 @@ impl M7SyntheticServer {
                                             .receiver
                                             .negotiated_features()
                                             .contains(CapabilityFlags::COMPACT_VIDEO_FEC);
-                                        // RFC-0006: parity only for v0.6+ peers that negotiated
-                                        // interleaved groups; v0.5 peers get data shards only.
-                                        let fec_ratio_permille = interleaved_fec_negotiated(
-                                            version,
-                                            session.receiver.negotiated_features(),
-                                        )
-                                        .then(|| fec_policy.ratio_permille())
-                                        .filter(|_| !self.wired_session);
+                                        let parity_plan =
+                                            parity.then(|| fec_policy.plan(reed_solomon));
                                         let outcome = if use_compact_fec {
                                             self.send_live_frame_compact(
                                                 peer,
@@ -3022,7 +3035,7 @@ impl M7SyntheticServer {
                                                 &frame,
                                                 next_video_sequence,
                                                 deadline,
-                                                fec_ratio_permille,
+                                                parity_plan,
                                                 &run.mailbox,
                                             )?
                                         } else {
@@ -3122,12 +3135,7 @@ impl M7SyntheticServer {
                                     now.domain(),
                                     now.as_nanos().saturating_add(LAYER_SEND_DEADLINE_NS),
                                 );
-                                let fec_ratio_permille = interleaved_fec_negotiated(
-                                    version,
-                                    session.receiver.negotiated_features(),
-                                )
-                                .then(|| fec_policy.ratio_permille())
-                                .filter(|_| !self.wired_session);
+                                let parity_plan = parity.then(|| fec_policy.plan(reed_solomon));
                                 let stream_id = frame.stream_id;
                                 let outcome = self.send_compact_frame(
                                     peer,
@@ -3137,7 +3145,7 @@ impl M7SyntheticServer {
                                     &frame.bytes,
                                     next_layer_sequence,
                                     deadline,
-                                    fec_ratio_permille,
+                                    parity_plan,
                                     false,
                                     &|| {
                                         desktop
@@ -3946,7 +3954,7 @@ impl M7SyntheticServer {
         &mut self,
         peer: SocketAddr,
         session_id: SessionId,
-        nack: &VideoNack,
+        nack: &NackRequest,
     ) -> Result<(), ServerError> {
         let mut ring = std::mem::take(&mut self.nack_ring);
         let mut result = Ok(());
@@ -4081,7 +4089,7 @@ impl M7SyntheticServer {
         frame: &crate::LiveEncodedFrame,
         first_sequence: Sequence,
         deadline: TimestampNs,
-        fec_ratio_permille: Option<u16>,
+        parity_plan: Option<ParityPlan>,
         mailbox: &LiveVideoMailbox,
     ) -> Result<LiveSendOutcome, ServerError> {
         self.send_compact_frame(
@@ -4092,7 +4100,7 @@ impl M7SyntheticServer {
             &frame.bytes,
             first_sequence,
             deadline,
-            fec_ratio_permille,
+            parity_plan,
             self.keep_for_nack,
             &|| mailbox.can_send(frame),
         )
@@ -4110,7 +4118,7 @@ impl M7SyntheticServer {
         bytes: &[u8],
         first_sequence: Sequence,
         deadline: TimestampNs,
-        fec_ratio_permille: Option<u16>,
+        parity_plan: Option<ParityPlan>,
         keep_for_nack: bool,
         can_send: &dyn Fn() -> bool,
     ) -> Result<LiveSendOutcome, ServerError> {
@@ -4131,8 +4139,8 @@ impl M7SyntheticServer {
             return Err(ServerError::InvalidConfiguration("compact empty frame"));
         }
         let max_parity_for_frame = MAX_VIDEO_SHARDS_PER_FRAME.saturating_sub(data_shards);
-        let parity_shards = fec_ratio_permille.map_or(0, |ratio| {
-            fec::parity_count_for(data_shards, ratio).min(max_parity_for_frame)
+        let (parity_shards, blocks) = parity_plan.map_or((0, None), |plan| {
+            plan.for_frame(data_shards, max_parity_for_frame)
         });
         let group_size = fec::max_group_size(data_shards, parity_shards);
         let total_packets_u16 = data_shards
@@ -4173,8 +4181,8 @@ impl M7SyntheticServer {
         let mut parity_bufs = vec![0_u8; usize::from(parity_shards) * shard_bytes];
         let mut datagram = [0_u8; M7_SYNTHETIC_DATAGRAM_BYTES];
 
-        // Send all data shards first while accumulating interleaved XOR parity
-        // (`shard_idx % parity_shards`), then send parity shards. Separating
+        // Send all data shards first while accumulating their parity
+        // (`fec_rs`, or XOR for older peers), then send it. Separating
         // parity in time from the data shards it protects maximizes burst recovery.
         for shard_idx in 0..data_shards {
             if !can_send() {
@@ -4192,7 +4200,15 @@ impl M7SyntheticServer {
             let offset = usize::from(shard_idx) * shard_bytes;
             let slice_len = shard_bytes.min(payload_total_len - offset);
             copy_logical_slice(&meta_bytes, bytes, offset, &mut shard_buf[..slice_len]);
-            if parity_shards > 0 {
+            if let Some(blocks) = blocks {
+                fec_rs::add_to_parity(
+                    &mut parity_bufs,
+                    shard_bytes,
+                    (blocks, parity_shards),
+                    shard_idx,
+                    &shard_buf[..slice_len],
+                );
+            } else if parity_shards > 0 {
                 let group = fec::parity_group(shard_idx, parity_shards);
                 let p_off = usize::from(group) * shard_bytes;
                 fec::xor_into(
