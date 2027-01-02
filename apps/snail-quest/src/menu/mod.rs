@@ -5250,8 +5250,21 @@ impl MenuOverlay {
         if self.reported_refresh != Some(refresh) {
             self.reported_refresh = Some(refresh);
             self.renderer.set_display_refresh(refresh);
-            if refresh.current_hz.is_finite() && refresh.current_hz >= 45.0 {
-                let millihz = (refresh.current_hz * 1_000.0).round() as u32;
+            let max_hz = refresh
+                .supported()
+                .iter()
+                .copied()
+                .filter(|r| r.is_finite() && *r >= 45.0)
+                .fold(
+                    if refresh.current_hz.is_finite() && refresh.current_hz >= 45.0 {
+                        refresh.current_hz
+                    } else {
+                        0.0
+                    },
+                    f32::max,
+                );
+            if max_hz >= 45.0 {
+                let millihz = (max_hz * 1_000.0).round() as u32;
                 if let Some(video) = &self.video {
                     video.set_headset_refresh_millihz(millihz);
                 }

@@ -508,6 +508,11 @@ impl StreamControl for ZeroCopyStream<'_> {
         Ok(())
     }
 
+    fn note_headset_refresh_hz(&mut self, hz: u32) {
+        self.frame_host
+            .raise_headset_refresh_ceiling(hz.saturating_mul(1_000));
+    }
+
     fn restart_stream(
         &mut self,
         eye_width: u32,
@@ -535,7 +540,7 @@ impl StreamControl for ZeroCopyStream<'_> {
             codec_label(start.configuration.codec),
             eye_width,
             eye_height,
-            refresh_millihz,
+            start.configuration.stream.refresh_rate_millihz(),
             bitrate_bps / 1_000_000,
         );
         Ok(true)

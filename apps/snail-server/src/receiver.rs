@@ -809,13 +809,15 @@ impl TrackingReceiver {
             .last_reference_generation
             .is_some_and(|previous| previous != generation);
         if generation_changed {
+            // Spatial recentering (e.g. holding the Meta button) only changes
+            // the OpenXR reference-space origin — CLOCK_MONOTONIC on Quest and
+            // PC is unaffected. Keep the active clock mapping intact so
+            // tracking and video switch to the new generation immediately
+            // instead of stalling ~1 s waiting for fresh clock-sync probes.
             self.report.reference_generation_changes =
                 self.report.reference_generation_changes.saturating_add(1);
-            self.estimator.reset()?;
-            self.pending_clock = None;
             self.previous_arrival = None;
             self.previous_arrival_interval = None;
-            self.report.mapping_resets = self.report.mapping_resets.saturating_add(1);
         }
 
         if let Some(previous_arrival) = self.previous_arrival {
@@ -1379,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_change_invalidates_clock_mapping_and_keeps_only_new_pose() {
+    fn generation_change_preserves_clock_mapping_and_keeps_only_new_pose() {
         let config = ReceiverConfig {
             tracking_stale_after: DurationNs::new(100_000_000),
             mapping_max_age: DurationNs::new(2_000_000_000),
@@ -1411,14 +1413,15 @@ mod tests {
         ));
         let latest = receiver.latest().unwrap();
         assert_eq!(latest.packet.reference_space_generation, Some(2));
-        assert!(latest.mapped_observed_at.is_none());
+        assert!(latest.mapped_observed_at.is_some());
+        assert_eq!(latest.mapping_revision, mapped.mapping_revision);
         let report = receiver
             .report(TimestampNs::new(ClockDomain::Pc, 1_310))
             .unwrap();
-        assert!(!report.mapping.valid);
+        assert!(report.mapping.valid);
         assert_eq!(report.reference_generation_changes, 1);
-        assert_eq!(report.mapping_resets, 1);
-        assert_eq!(report.tracking_without_mapping, 1);
+        assert_eq!(report.mapping_resets, 0);
+        assert_eq!(report.tracking_without_mapping, 0);
     }
 
     #[test]

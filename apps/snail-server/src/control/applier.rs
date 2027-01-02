@@ -14,6 +14,11 @@ use crate::ssw_send::SswMode;
 /// Each method either applies the change or returns why it could not; on
 /// error the applier keeps the previous value.
 pub trait StreamControl {
+    /// The headset itself explicitly asked for a new display refresh rate
+    /// during a live session, confirming it supports at least `hz`.
+    fn note_headset_refresh_hz(&mut self, hz: u32) {
+        let _ = hz;
+    }
     /// New eye size, refresh, bitrate and/or codec: returns `Ok(true)` if a
     /// new `StreamStart` and IDR were emitted, or `Ok(false)` if only the
     /// preference changed while keeping the same active codec. ABR re-anchors

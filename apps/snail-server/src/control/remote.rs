@@ -300,6 +300,15 @@ fn apply_update(
     }
     let mut lines = Vec::new();
     if !known.is_empty() {
+        for change in &known {
+            if change.key == SettingKey::RefreshHz {
+                if let SettingValue::U32(hz) = change.value {
+                    if (45..=144).contains(&hz) {
+                        stream.note_headset_refresh_hz(hz);
+                    }
+                }
+            }
+        }
         let report = applier.apply(&known, stream);
         for (index, change) in changes.iter().enumerate() {
             if outcomes[index].is_some() {

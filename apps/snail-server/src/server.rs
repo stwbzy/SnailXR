@@ -882,10 +882,10 @@ mod tests {
         assert_eq!(session.receiver.tracking_reordered, 1);
         assert_eq!(session.receiver.tracking_sequence_gaps, 1);
         assert_eq!(session.receiver.reference_generation_changes, 1);
-        assert_eq!(session.receiver.mapping_resets, 1);
+        assert_eq!(session.receiver.mapping_resets, 0);
         assert_eq!(session.receiver.last_tracking_sequence, Some(4));
         assert_eq!(session.receiver.last_reference_generation, Some(2));
-        assert!(!session.receiver.mapping.valid);
+        assert!(session.receiver.mapping.valid);
         assert_eq!(session.receiver.invalid_datagrams, 2);
         assert_eq!(
             report

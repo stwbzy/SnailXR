@@ -696,6 +696,22 @@ impl DynamicStreamController {
             .map_or(requested_millihz, |cap| requested_millihz.min(cap))
     }
 
+    /// Raises the connected headset's refresh ceiling when the headset itself
+    /// explicitly switches to a higher display rate during a live session
+    /// (e.g. connecting at 72 Hz and switching to 90/120 Hz from the headset menu).
+    pub fn raise_headset_refresh_ceiling(&self, millihz: u32) {
+        if millihz == 0 {
+            return;
+        }
+        let target = millihz.clamp(30_000, 144_000);
+        let mut guard = self.inner.lock().expect("controller lock");
+        if let Some(cap) = guard.headset_refresh_ceiling_millihz.as_mut() {
+            if target > *cap {
+                *cap = target;
+            }
+        }
+    }
+
     pub fn set_bitrate_bps(&self, bitrate_bps: u32) -> Result<(), String> {
         if bitrate_bps == 0 {
             return Err("bitrate_bps must be nonzero".to_string());
@@ -1332,6 +1348,12 @@ impl FrameIpcHostService {
     /// frame. `None` lifts it.
     pub fn set_vr_fps_cap(&self, fps: Option<u16>) {
         self.controller.set_vr_fps_cap(fps);
+    }
+
+    /// Raises the active headset refresh ceiling when the headset itself
+    /// selects a higher display refresh rate live.
+    pub fn raise_headset_refresh_ceiling(&self, millihz: u32) {
+        self.controller.raise_headset_refresh_ceiling(millihz);
     }
 
     /// Binds `config.frame_socket` inside a private `0700` dir and launches the GPU + encoder worker.
@@ -2516,6 +2538,7 @@ fn run_frame_host_worker(
     let mut dropped_late_frames = 0_u64;
     let mut last_confirmed_rev: Option<u32> = None;
     let mut last_published_frame: Option<FrameId> = None;
+    let mut last_published_pose_gen: Option<snail_core::ReferenceSpaceGeneration> = None;
     let mut last_submit_at: Option<Instant> = None;
     let mut comp_state = HostCompositorState::default();
     let mut compose_errors = FrameErrorLog::default();
@@ -3380,7 +3403,7 @@ fn run_frame_host_worker(
                                 rec,
                                 &mut session,
                                 &controller,
-                                None,
+                                conn.as_ref(),
                                 dropped_late_frames,
                             );
                         }
@@ -3536,8 +3559,13 @@ fn run_frame_host_worker(
                         mailbox.ssw_active(),
                         &controller,
                     );
-                    let fb = controller.current_feedback(0, dropped_late_frames);
-                    let _ = send_feedback_with_retry(&c, fb);
+                    // When switching from Desktop to Immersive, defer initial feedback
+                    // until the immersive stream config is active (top of the loop) so
+                    // newly connected VR clients never read transient desktop dimensions.
+                    if !matches!(mode, HostMode::Desktop { .. }) {
+                        let fb = controller.current_feedback(0, dropped_late_frames);
+                        let _ = send_feedback_with_retry(&c, fb);
+                    }
                     sent_initial_pacing = false;
                     sent_optics_revision = 0;
                     last_optics_send_attempt = None;
@@ -3742,7 +3770,17 @@ fn run_frame_host_worker(
                 lookup_render_pose(&pose_history, l_msg.pose_sequence, |seq| {
                     pose_slot.head_pose_by_sequence(seq)
                 });
-            if used_fallback {
+            let stale_space_frame = lookup_res.is_some_and(|pose| {
+                last_pose_gen.is_some_and(|cur| pose.reference_space_generation != cur)
+            });
+            let lookup_res = if stale_space_frame {
+                record_admission_drop(&report, AdmissionError::SourceChanged);
+                mailbox.request_idr();
+                None
+            } else {
+                lookup_res
+            };
+            if used_fallback && !stale_space_frame {
                 if let Ok(mut guard) = report.lock() {
                     guard.pose_history_fallbacks = guard.pose_history_fallbacks.saturating_add(1);
                 }
@@ -3760,11 +3798,15 @@ fn run_frame_host_worker(
                 if last_confirmed_rev != Some(prepared.confirmed_rev) {
                     last_confirmed_rev = Some(prepared.confirmed_rev);
                     last_published_frame = None;
+                    last_published_pose_gen = None;
                     mailbox.request_idr();
                 }
                 let fid = FrameId::new(next_frame_num);
                 next_frame_num = next_frame_num.saturating_add(1);
-                let force_idr = last_published_frame.is_none() || mailbox.take_idr_request();
+                let gen_changed = last_published_pose_gen
+                    .is_some_and(|prev| prev != prepared.pose.reference_space_generation);
+                let force_idr =
+                    last_published_frame.is_none() || gen_changed || mailbox.take_idr_request();
                 let live_optics_entry = controller.headset_optics();
                 let live_optics = live_optics_entry.map(|(_, o)| o);
                 let mut params = comp_state.build_render_params(
@@ -3780,9 +3822,9 @@ fn run_frame_host_worker(
                     .replace(prepared.spatial_revision)
                     .is_some_and(|prev| prev != prepared.spatial_revision);
                 let gap_reset = inter_frame_gap_ns.is_some_and(|gap| gap > HSAA_GAP_RESET_NS);
-                params.hsaa_reset = spatial_changed || gap_reset;
+                params.hsaa_reset = spatial_changed || gap_reset || gen_changed;
                 let encode_started = Instant::now();
-                if !mailbox.ssw_active() {
+                if !mailbox.ssw_active() || gen_changed {
                     ssw.chain.clear();
                 }
                 let ssw_frame = mailbox
@@ -3907,7 +3949,10 @@ fn run_frame_host_worker(
                             config.min_send_lead_ms,
                             &report,
                         );
-                        if !published {
+                        if published {
+                            last_published_pose_gen =
+                                Some(prepared.pose.reference_space_generation);
+                        } else {
                             dropped_late_frames = dropped_late_frames.saturating_add(1);
                         }
                         crate::open_trace::mark(
@@ -4011,7 +4056,9 @@ fn run_frame_host_worker(
                     }
                 }
             } else {
-                dropped_late_frames = dropped_late_frames.saturating_add(1);
+                if !stale_space_frame {
+                    dropped_late_frames = dropped_late_frames.saturating_add(1);
+                }
                 let fb = controller.current_feedback(r_msg.image_id, dropped_late_frames);
                 let _ = send_feedback_with_retry(active_conn, fb);
             }

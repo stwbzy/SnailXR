@@ -111,11 +111,11 @@ impl RuntimeTrackingBridge {
             return;
         };
 
-        if self.last_generation != Some(generation) {
+        let generation_changed = self.last_generation != Some(generation);
+        if generation_changed {
             if self.last_generation.is_some() {
                 self.report.generation_changes = self.report.generation_changes.saturating_add(1);
             }
-            self.clear_if_active(sink);
             self.last_generation = Some(generation);
             self.last_submitted_sequence = None;
             self.last_unusable_sequence = None;
@@ -145,6 +145,9 @@ impl RuntimeTrackingBridge {
                 self.report.submitted = self.report.submitted.saturating_add(1);
             }
             TrackingSubmit::Busy => {
+                if generation_changed {
+                    self.clear_if_active(sink);
+                }
                 self.report.busy = self.report.busy.saturating_add(1);
             }
             TrackingSubmit::Unavailable => {
@@ -308,5 +311,27 @@ mod tests {
         assert_eq!(bridge.report().submitted, 1);
         bridge.end(&mut runtime);
         assert!(!runtime.report().tracking_retained);
+    }
+
+    #[test]
+    fn mapped_generation_change_updates_runtime_without_clearing() {
+        let mut bridge = RuntimeTrackingBridge::default();
+        let mut runtime = MockRuntime::default();
+        let session = SessionId::new(1);
+        bridge.begin(&mut runtime);
+        assert_eq!(bridge.report().clears, 1);
+        bridge.poll(session, Some(latest(1, 1, true)), &mut runtime);
+        assert_eq!(
+            runtime.latest().unwrap().reference_space_generation().get(),
+            1
+        );
+        bridge.poll(session, Some(latest(2, 2, true)), &mut runtime);
+        assert_eq!(runtime.latest().unwrap().sequence, 2);
+        assert_eq!(
+            runtime.latest().unwrap().reference_space_generation().get(),
+            2
+        );
+        assert_eq!(bridge.report().generation_changes, 1);
+        assert_eq!(bridge.report().clears, 1);
     }
 }

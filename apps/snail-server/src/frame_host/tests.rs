@@ -1298,7 +1298,26 @@ fn controller_negotiates_refresh_down_and_restores_on_higher_headset_limit() {
         Some(90_000)
     );
     assert_eq!(ctrl.active_config().refresh_millihz, 90_000);
-    assert_eq!(ctrl.negotiate_refresh_millihz(90_000).unwrap(), None);
+    // Live refresh rate selection from the headset itself raises the ceiling.
+    assert_eq!(
+        ctrl.negotiate_refresh_millihz(72_000).unwrap(),
+        Some(72_000)
+    );
+    ctrl.raise_headset_refresh_ceiling(120_000);
+    let (raised_cfg, _, raised_fb) = ctrl
+        .request_reconfigure_with_content(
+            1280,
+            1280,
+            120_000,
+            70_000_000,
+            FrameId::new(30),
+            false,
+            StreamContent::Immersive,
+            CodecId::AVC,
+        )
+        .unwrap();
+    assert_eq!(raised_cfg.refresh_millihz, 120_000);
+    assert_eq!(raised_fb.active_refresh_millihz, 120_000);
 }
 
 #[test]
