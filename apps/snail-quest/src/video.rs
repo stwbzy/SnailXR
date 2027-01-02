@@ -25,6 +25,11 @@ const NACK_QUIET_NS: u64 = 2_000_000;
 const NACK_MAX_WAIT_NS: u64 = 8_000_000;
 /// Time every frame gets to arrive whole, even one sent after its display time.
 const LATE_ASSEMBLY_NS: u64 = 30_000_000;
+/// A keyframe weighs several frames and nothing after it can be shown without
+/// it: it is waited for while its packets keep coming, up to this long.
+const KEYFRAME_ASSEMBLY_NS: u64 = 250_000_000;
+/// Silence that means the rest of a keyframe is not coming.
+const KEYFRAME_QUIET_NS: u64 = 60_000_000;
 pub(crate) const MAX_PCVR_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
 pub(crate) const MAX_ASSEMBLY_STORAGE_BYTES: usize = MAX_PCVR_FRAME_BYTES * MAX_INCOMPLETE_FRAMES;
 const MAX_ASSEMBLY_FRAGMENTS: usize = 4_096;
@@ -254,6 +259,14 @@ impl FrameSlot {
         self.nack_until = None;
     }
 
+    /// A keyframe whose packets keep coming (see [`KEYFRAME_ASSEMBLY_NS`]).
+    fn awaits_keyframe(&self, now: TimestampNs) -> bool {
+        let since = |then: TimestampNs| now.as_nanos().saturating_sub(then.as_nanos());
+        self.kind.flags().contains(FrameFlags::KEYFRAME)
+            && since(self.first_seen) <= KEYFRAME_ASSEMBLY_NS
+            && since(self.last_packet_at) <= KEYFRAME_QUIET_NS
+    }
+
     /// The missing data shards of a compact frame, if there are few enough
     /// to ask for.
     fn nack_shards(&self) -> Option<(u8, [u16; MAX_NACK_SHARDS])> {
@@ -380,6 +393,8 @@ pub(crate) struct VideoAssembler {
     nack_rtt_ns: Option<u64>,
     /// Newest frame any shard was seen for.
     newest_seen: FrameId,
+    /// Time of the last [`Self::expire`].
+    checked_at: TimestampNs,
     /// Finished frames waiting for an older one, ascending.
     held: VecDeque<HeldFrame>,
 }
@@ -439,6 +454,7 @@ impl VideoAssembler {
             parity_recovery: true,
             nack_rtt_ns: None,
             newest_seen: FrameId::new(0),
+            checked_at: TimestampNs::new(ClockDomain::Headset, 0),
             held: VecDeque::with_capacity(NACK_MAX_HELD),
         })
     }
@@ -486,12 +502,19 @@ impl VideoAssembler {
         ))
     }
 
-    /// First packet of `frame_id`, if it is being assembled.
-    fn first_seen(&self, frame_id: FrameId) -> Option<TimestampNs> {
+    /// Whether a keyframe is on its way: asking for another would only make
+    /// both later.
+    pub(crate) fn keyframe_arriving(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.awaits_keyframe(self.checked_at))
+    }
+
+    /// The slot where `frame_id` is being assembled.
+    fn slot_of(&self, frame_id: FrameId) -> Option<&FrameSlot> {
         self.slots
             .iter()
             .find(|slot| slot.kind.is_active() && slot.kind.frame_id() == frame_id)
-            .map(|slot| slot.first_seen)
     }
 
     /// Whether newer frames must still wait for the frame in `slot`: its
@@ -609,6 +632,7 @@ impl VideoAssembler {
         }
 
         slot.ensure_length(packet.encoded_frame_len as usize);
+        slot.last_packet_at = now;
         let offset = packet.fragment_offset as usize;
         let end = offset + packet.payload.len();
         if slot.has_fragment(packet.packet_index) {
@@ -854,8 +878,9 @@ impl VideoAssembler {
                 reassembly_ns: None,
             }));
         }
-        let deadline = self.deadline(target_display_time, self.first_seen(frame_id), now)?;
-        if now > deadline {
+        let slot = self.slot_of(frame_id);
+        let deadline = self.deadline(target_display_time, slot.map(|slot| slot.first_seen), now)?;
+        if now > deadline && !slot.is_some_and(|slot| slot.awaits_keyframe(now)) {
             self.report.late_fragments = self.report.late_fragments.saturating_add(1);
             let overrun = now
                 .checked_duration_since(deadline)
@@ -963,6 +988,7 @@ impl VideoAssembler {
 
     pub(crate) fn expire(&mut self, now: TimestampNs) -> Result<(), AssemblyError> {
         ensure_headset_time(now)?;
+        self.checked_at = now;
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
             if !slot.kind.is_active() {
@@ -973,8 +999,9 @@ impl VideoAssembler {
                 .map_err(|_| AssemblyError::NonMonotonicTime)?;
             let deadline =
                 self.deadline(slot.kind.target_display_time(), Some(slot.first_seen), now)?;
+            let expired = age > self.config.maximum_incomplete_age || now > deadline;
             let slot = &mut self.slots[index];
-            if age > self.config.maximum_incomplete_age || now > deadline {
+            if expired && !slot.awaits_keyframe(now) {
                 if is_reference(slot.kind.flags()) {
                     record_reference_loss(
                         &mut self.report,
@@ -1405,6 +1432,49 @@ mod tests {
             .unwrap();
         assert_eq!(assembler.report().incomplete_frames_expired, 1);
         assert_eq!(assembler.report().late_fragments, 0);
+    }
+
+    /// Nothing after a keyframe can be shown without it: a slow one is waited
+    /// for, one that stopped coming is not.
+    #[test]
+    fn a_keyframe_is_waited_for_while_it_keeps_coming() {
+        let mut assembler = assembler();
+        let start = 90_000_000;
+        let step = KEYFRAME_QUIET_NS;
+        let push = |assembler: &mut SyntheticAssembler, frame, index, flags, now| {
+            let payload = payload(FrameId::new(frame), index);
+            let mut packet = packet(FrameId::new(frame), index, &payload);
+            packet.metadata.flags = flags;
+            assembler.push(packet, headset(now)).unwrap()
+        };
+        let keyframe = FrameFlags::KEYFRAME;
+        for index in 0..SYNTHETIC_PACKET_COUNT {
+            let now = start + index as u64 * step;
+            let update = push(&mut assembler, 1, index, keyframe, now);
+            let last = index + 1 == SYNTHETIC_PACKET_COUNT;
+            assert_eq!(update.completed.is_some(), last, "packet {index}");
+            assert_eq!(assembler.keyframe_arriving(), !last);
+        }
+        assert_eq!(assembler.report().incomplete_frames_expired, 0);
+
+        // An ordinary frame does not get that long.
+        let late = start + KEYFRAME_ASSEMBLY_NS;
+        push(&mut assembler, 2, 0, FrameFlags::REFERENCE_FRAME, late);
+        assert!(!assembler.keyframe_arriving());
+        assembler
+            .expire(headset(late + LATE_ASSEMBLY_NS + 1))
+            .unwrap();
+        assert_eq!(assembler.report().incomplete_frames_expired, 1);
+
+        // Nor does a keyframe whose packets stop.
+        push(&mut assembler, 3, 0, keyframe, late);
+        assembler.expire(headset(late + KEYFRAME_QUIET_NS)).unwrap();
+        assert!(assembler.keyframe_arriving());
+        assembler
+            .expire(headset(late + KEYFRAME_QUIET_NS + 1))
+            .unwrap();
+        assert!(!assembler.keyframe_arriving());
+        assert_eq!(assembler.report().incomplete_frames_expired, 2);
     }
 
     #[test]

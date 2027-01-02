@@ -120,6 +120,7 @@ struct SnailVaEnc {
     uint32_t rir_flags;       /* VA_ENC_INTRA_REFRESH_ROLLING_* */
     uint32_t rir_next;        /* next column/row to refresh, in coding units */
     uint32_t max_frame_percent; /* 0 = driver default */
+    uint32_t max_keyframe_percent; /* 0 = driver default */
     uint32_t quality_level;     /* 0 = driver default */
     uint32_t num_slices;        /* >= 1 */
     uint32_t slice_rows;        /* coding unit rows per slice */
@@ -981,11 +982,17 @@ static uint32_t rir_unit(const SnailVaEnc *enc) {
 
 /* Turns the requested tuning into what this profile/entrypoint accepts.
  * Anything unsupported is left at the driver default and reported once. */
+/* HEVC keyframe cap by default, % of the average frame: about 320 kB at 100 Mbps
+ * instead of 800, as sharp as the frames around it. It costs a second pass (9 ms)
+ * that frames under the cap do not pay. AV1 hardly obeys it. */
+#define SNAIL_HEVC_KEYFRAME_PERCENT 250u
+
 static void apply_tuning(SnailVaEnc *enc) {
     const SnailVaTuning *t = &enc->tuning;
     enc->rir_frames = 0;
     enc->rir_flags = 0;
     enc->max_frame_percent = 0;
+    enc->max_keyframe_percent = 0;
     enc->quality_level = 0;
     enc->num_slices = 1;
     enc->slice_rows = 0;
@@ -1017,9 +1024,14 @@ static void apply_tuning(SnailVaEnc *enc) {
             fprintf(stderr, "snail-va: intra refresh unsupported, keeping periodic IDR\n");
         }
     }
-    if (t->max_frame_percent > 0 && enc->rc_mode != VA_RC_CQP) {
+    uint32_t keyframe_percent = t->max_keyframe_percent;
+    if (keyframe_percent == 0 && enc->codec == SNAIL_VA_CODEC_HEVC && q[1].value) {
+        keyframe_percent = SNAIL_HEVC_KEYFRAME_PERCENT;
+    }
+    if ((t->max_frame_percent > 0 || keyframe_percent > 0) && enc->rc_mode != VA_RC_CQP) {
         if (q[1].value) {
             enc->max_frame_percent = t->max_frame_percent;
+            enc->max_keyframe_percent = keyframe_percent;
         } else {
             fprintf(stderr, "snail-va: max frame size unsupported\n");
         }
@@ -2681,7 +2693,8 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
         quality.quality_level = enc->quality_level;
         submit_misc(enc, VAEncMiscParameterTypeQualityLevel, &quality, sizeof(quality));
     }
-    if (enc->max_frame_percent && enc->fps_num) {
+    /* The driver keeps the last cap, so with either one every picture has its own. */
+    if ((enc->max_frame_percent || enc->max_keyframe_percent) && enc->fps_num) {
         VAEncMiscParameterBufferMaxFrameSize cap;
         memset(&cap, 0, sizeof(cap));
 #if defined(__GNUC__) || defined(__clang__)
@@ -2692,9 +2705,8 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
-        /* The limit is for P frames; an IDR gets room to stay sharp. */
-        uint32_t percent = enc->max_frame_percent;
-        if (is_idr && percent < 1000u) percent = 1000u;
+        uint32_t percent = is_idr ? enc->max_keyframe_percent : enc->max_frame_percent;
+        if (percent == 0u) percent = 2000u; /* out of the way */
         uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));

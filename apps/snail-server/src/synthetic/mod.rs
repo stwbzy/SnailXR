@@ -2368,10 +2368,7 @@ impl M7SyntheticServer {
                         break SessionEndReason::ControlClosed;
                     }
                 }
-                if let Some(run) = live
-                    .as_ref()
-                    .filter(|_| Instant::now() >= next_link_health)
-                {
+                if let Some(run) = live.as_ref().filter(|_| Instant::now() >= next_link_health) {
                     next_link_health = Instant::now() + Duration::from_secs(1);
                     let receiver = session.receiver.report(self.clock.now()?)?;
                     run.mailbox.set_link_health(crate::LinkHealth {
@@ -3948,7 +3945,14 @@ impl M7SyntheticServer {
             .as_nanos()
             .saturating_sub(self.clock.now()?.as_nanos());
         let mut pacer = (!self.wired_session)
-            .then(|| BurstPacer::new(usize::from(count), remaining_ns, deadline))
+            .then(|| {
+                BurstPacer::new(
+                    usize::from(count),
+                    remaining_ns,
+                    deadline,
+                    frame.metadata.flags.contains(FrameFlags::KEYFRAME),
+                )
+            })
             .flatten();
         let mut sent = 0;
         let mut abandoned = 0;
@@ -4102,7 +4106,14 @@ impl M7SyntheticServer {
             .as_nanos()
             .saturating_sub(self.clock.now()?.as_nanos());
         let mut pacer = (!self.wired_session)
-            .then(|| BurstPacer::new(usize::from(total_packets_u16), remaining_ns, deadline))
+            .then(|| {
+                BurstPacer::new(
+                    usize::from(total_packets_u16),
+                    remaining_ns,
+                    deadline,
+                    metadata.flags.contains(FrameFlags::KEYFRAME),
+                )
+            })
             .flatten();
         let mut sent = 0_u64;
         let mut abandoned = 0_u64;

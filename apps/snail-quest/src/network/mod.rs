@@ -4651,7 +4651,8 @@ fn request_recovery_after_drop(
     let retry_due = active.recovery_outstanding
         && active
             .recovery_requested_at
-            .is_some_and(|requested| requested.elapsed() >= RECOVERY_REQUEST_RETRY_INTERVAL);
+            .is_some_and(|requested| requested.elapsed() >= RECOVERY_REQUEST_RETRY_INTERVAL)
+        && !active.assembler.keyframe_arriving();
     if new_drops == 0 && !retry_due {
         return Ok(());
     }

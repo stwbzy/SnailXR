@@ -1,7 +1,7 @@
 # Red estable: plan
 
 2027-01-01 · Base revisada: `main` @ `cfa1421` (0.4.1, la versión medida). Rama `feat/red-estable` (local, sin instalar).
-**Hecho: RED-1 y el simulador de RED-0. Falta medir en el visor.** El freno de emergencia está aprobado (2027-01-01).
+**Hecho: RED-1, RED-2 y el simulador de RED-0. Falta medir en el visor.** El freno de emergencia está aprobado (2027-01-01).
 Datos: `~/Documentos/SnailXR_comparativa/resultados/`, rondas 1 y 2 (HEVC, 100 Mbps, 72 Hz, `abr=off`).
 
 ## Qué falla y por qué
@@ -147,3 +147,28 @@ RAM y VRAM, vatios, CPU al límite, cable USB y el tiempo de reconexión tras ap
 `TELEM` añade `idr=(sent asked held)` y `clock=(unc slow)`. `unc=None` quiere decir que no hay reloj válido.
 
 Pendiente de RED-0, con el visor: la 0.4.1 con `abr=on` y con `SNAILXR_FAST_NACK=1`, y el motivo de cada descarte.
+
+### RED-2 · Keyframes
+- **Visor:** espera un keyframe mientras sigan llegando sus trozos (hasta 250 ms en total, o 60 ms de silencio) y
+  mientras tanto no pide otro. Antes lo tiraba a los 30-50 ms. Necesita APK.
+- **Servidor:** un keyframe se reparte en 4 ms en vez de 2, con el mismo ritmo que un fotograma normal.
+- **HEVC:** tope del 250 % solo para keyframes (`SNAILXR_ENC_MAX_KEYFRAME_PCT`; 2000 lo quita). `vq_bench`, 100 Mbps:
+  de unos 790 a 317 kB y de 10 a 19 ms de codificación, solo en ese fotograma. Calidad: 31,2 dB, como los de
+  alrededor (30,7-31,8). En AV1 el driver casi no hace caso. H.264 se queda sin tope: el resultado no era regular.
+- **Descartado:** alargar en el servidor el plazo entre keyframes cuando fallan. No ayuda con la red llena y con 1 % de
+  pérdida empeoraba. Sigue en 150 ms: quien sabe si el keyframe aún llega es el visor.
+
+Simulador, con la espera y el reparto nuevos en las dos columnas (media de 6 semillas):
+
+| Red | 1190 kB: img/s, parada | 317 kB: img/s, parada |
+|---|---|---|
+| 1 % de pérdida | 33,7 · 1,2 s | 50,7 · 0,6 s |
+| Ráfagas | 59,8 · 0,31 s | 64,9 · 0,17 s |
+| 150 Mbps y un fotograma perdido (antes 5,8 s) | 71,7 · 0,10 s | 71,7 · 0,05 s |
+| 110 Mbps | 26,7 · 4,3 s | 26,7 · 4,3 s |
+| 60 Mbps | 1,1 · 6,8 s | 1,1 · 6,8 s |
+
+La meta de 150 Mbps se cumple en el simulador. La de 110 y 60 no: se envía más de lo que cabe y la cola no se vacía
+nunca. Eso es RED-3.
+
+Para más adelante: `recover_from` (E4) evita el keyframe, pero solo existe en AV1 y pide un cambio de protocolo.

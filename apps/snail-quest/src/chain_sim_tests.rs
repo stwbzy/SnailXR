@@ -25,10 +25,12 @@ const FRAME_NS: u64 = SECOND / 72;
 const LEAD_NS: u64 = 25 * MS;
 const TICK_NS: u64 = 250_000;
 const FEEDBACK_NS: u64 = 200 * MS;
+/// HEVC at 100 Mbps with the cap of the encoder (`vq_bench`).
+const CAPPED_KEYFRAME: usize = 317_000;
 /// The networks of the benchmark change here.
 const LIMIT_AT_NS: u64 = 3 * SECOND;
 
-/// Server and headset today.
+/// As in the server and `network/mod.rs`.
 const IDR_IN_FLIGHT_NS: u64 = 150 * MS;
 const REQUEST_RETRY_NS: u64 = 250 * MS;
 const MAXIMUM_INCOMPLETE_AGE_NS: u64 = 50 * MS;
@@ -41,6 +43,7 @@ struct Scenario {
     seconds: u64,
     /// Drops this frame whole, to see whether the picture comes back.
     lost_frame: Option<u64>,
+    seed: u64,
 }
 
 /// Everything after [`LIMIT_AT_NS`].
@@ -83,7 +86,13 @@ struct Decoder {
 
 impl Decoder {
     /// True when a keyframe has to be asked for.
-    fn follow(&mut self, now: u64, update: Option<AssemblyUpdate>, lost_reference: bool) -> bool {
+    fn follow(
+        &mut self,
+        now: u64,
+        update: Option<AssemblyUpdate>,
+        lost_reference: bool,
+        keyframe_arriving: bool,
+    ) -> bool {
         let mut drops = lost_reference;
         self.awaiting_keyframe |= lost_reference;
         if let Some(frame) = update.and_then(|update| update.completed) {
@@ -105,7 +114,8 @@ impl Decoder {
                 self.shown_at.push(now);
             }
         }
-        let retry = self.outstanding && now - self.requested_at >= REQUEST_RETRY_NS;
+        let retry =
+            self.outstanding && now - self.requested_at >= REQUEST_RETRY_NS && !keyframe_arriving;
         if retry || (drops && !self.outstanding) {
             self.outstanding = true;
             self.requested_at = now;
@@ -125,7 +135,10 @@ fn start_of(frame: u64) -> u64 {
 
 fn run(scenario: Scenario) -> Outcome {
     let network = profile(scenario.network).expect("profile exists");
-    let (mut down, mut up) = (Link::new(network, 7), Link::new(network, 7 ^ 0x55));
+    let (mut down, mut up) = (
+        Link::new(network, scenario.seed),
+        Link::new(network, scenario.seed ^ 0x55),
+    );
     let stream = StreamId::new(1).unwrap();
     let mut assembler = SyntheticAssembler::new(AssemblerConfig {
         maximum_frame_bytes: MAX_PCVR_FRAME_BYTES,
@@ -190,7 +203,8 @@ fn run(scenario: Scenario) -> Outcome {
                 // As the server's pacer: batches of 8 over 2 ms, and none at
                 // all when that leaves less than 40 us for each.
                 let batches = u64::from((data + parity - 1) / 8).max(1);
-                let gap = match 2 * MS / batches {
+                let window = if keyframe { 4 * MS } else { 2 * MS };
+                let gap = match window / batches {
                     gap if gap < 40_000 => 0,
                     gap => gap.min(350_000),
                 };
@@ -292,7 +306,8 @@ fn run(scenario: Scenario) -> Outcome {
             }
         }
         let lost_reference = assembler.report().reference_loss_events > losses_before;
-        if decoder.follow(now, update, lost_reference) {
+        let arriving = assembler.keyframe_arriving();
+        if decoder.follow(now, update, lost_reference, arriving) {
             // TCP: a lost request is sent again a little later.
             let mut at = now;
             let arrival = loop {
@@ -326,6 +341,7 @@ fn benchmark(network: &'static str) -> Scenario {
         keyframe_bytes: 1_190_000,
         seconds: 10,
         lost_frame: None,
+        seed: 7,
     }
 }
 
@@ -339,31 +355,52 @@ fn a_clean_network_shows_every_frame() {
     assert_eq!(outcome.keyframes, 0, "{outcome:?}");
 }
 
+/// A network narrower than the video recovers from a loss as soon as there is
+/// room for the keyframe. It used to stay frozen for good.
+#[test]
+fn a_lost_frame_on_a_narrow_network_is_a_blink() {
+    for keyframe_bytes in [1_190_000, CAPPED_KEYFRAME] {
+        let outcome = run(Scenario {
+            lost_frame: Some(300),
+            keyframe_bytes,
+            ..benchmark("ancho-150")
+        });
+        assert!(outcome.longest_freeze_ms <= 120, "{outcome:?}");
+        assert_eq!(outcome.keyframes, 1, "{outcome:?}");
+    }
+}
+
 #[test]
 #[ignore = "prints a table"]
 fn table() {
-    println!("network     lost   shown/s  freeze ms  keyframes  sent Mbps");
-    for network in [
-        "limpia",
-        "perdida-1",
-        "rafagas",
-        "ancho-150",
-        "ancho-110",
-        "ancho-60",
-        "ancho-30",
-    ] {
-        for lost_frame in [None, Some(300)] {
-            let one = run(Scenario {
-                lost_frame,
-                ..benchmark(network)
-            });
+    println!("network     kB   lost   shown/s  freeze ms (mean)  keyframes  sent Mbps");
+    for network in ["perdida-1", "rafagas", "ancho-150", "ancho-110", "ancho-60"] {
+        for (keyframe_bytes, lost_frame) in [
+            (1_190_000, None),
+            (CAPPED_KEYFRAME, None),
+            (1_190_000, Some(300)),
+            (CAPPED_KEYFRAME, Some(300)),
+        ] {
+            let runs: Vec<Outcome> = (1..=6)
+                .map(|seed| {
+                    run(Scenario {
+                        lost_frame,
+                        keyframe_bytes,
+                        seed,
+                        ..benchmark(network)
+                    })
+                })
+                .collect();
+            let mean =
+                |of: fn(&Outcome) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
             println!(
-                "{network:<11} {:<5} {:>8.1} {:>10} {:>10} {:>10.1}",
+                "{network:<11} {:<4} {:<5} {:>8.1} {:>17.0} {:>10.1} {:>10.1}",
+                keyframe_bytes / 1_000,
                 lost_frame.is_some(),
-                one.shown_per_second,
-                one.longest_freeze_ms,
-                one.keyframes,
-                one.sent_mbps
+                mean(|one| one.shown_per_second),
+                mean(|one| one.longest_freeze_ms as f64),
+                mean(|one| one.keyframes as f64),
+                mean(|one| one.sent_mbps),
             );
         }
     }

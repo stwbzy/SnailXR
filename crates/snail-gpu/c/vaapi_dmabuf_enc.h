@@ -30,6 +30,7 @@ typedef struct SnailVaTuning {
     uint32_t quality_level;
     uint32_t slices;               /* horizontal slices per picture */
     uint32_t chroma_qp_boost;      /* QP steps U and V are finer than Y (AV1, HEVC) */
+    uint32_t max_keyframe_percent; /* IDR cap, as above; 0 = 250 on HEVC, none on the rest */
     uint32_t ref_history;          /* AV1: keep older pictures to recover from */
     uint32_t center_boost;         /* QP steps the middle of each eye is finer (HEVC, H.264) */
 } SnailVaTuning;

@@ -546,6 +546,7 @@ fn tuned_vaapi_streams_stay_valid_with_one_idr_and_three_slices() {
             quality_level: 4,
             slices: 3,
             chroma_qp_boost: 3,
+            max_keyframe_percent: 300,
             ref_history: 0,
             center_boost: 2,
         };

@@ -350,6 +350,9 @@ pub struct VaapiTuning {
     /// QP steps that U and V are quantised finer than Y (AV1 and HEVC).
     /// `SNAILXR_CHROMA=fine` asks for [`FINE_CHROMA_QP_BOOST`].
     pub chroma_qp_boost: u32,
+    /// Largest keyframe, as a percentage of the average frame budget. Zero is
+    /// 250 on HEVC and no limit on the others; 2000 is no limit in practice.
+    pub max_keyframe_percent: u32,
     /// Non-zero: AV1 keeps the last eight pictures instead of one, so
     /// [`VaapiDmaBufEncoder::recover_from`] can do without a keyframe (E4).
     pub ref_history: u32,
@@ -392,6 +395,7 @@ impl VaapiTuning {
                 }
                 steps => steps,
             },
+            max_keyframe_percent: number("SNAILXR_ENC_MAX_KEYFRAME_PCT", 120, 2_000),
             ref_history: number("SNAILXR_ENC_REF_HISTORY", 1, 1),
             center_boost: number("SNAILXR_ENC_CENTER_BOOST", 1, 12),
         }
@@ -971,6 +975,7 @@ mod tuning_tests {
                 quality_level: 7,
                 slices: 4,
                 chroma_qp_boost: 8,
+                max_keyframe_percent: 120,
                 ref_history: 1,
                 center_boost: 8,
             }

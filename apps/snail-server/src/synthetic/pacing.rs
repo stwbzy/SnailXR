@@ -67,6 +67,7 @@ impl BurstPacer {
         total_packets: usize,
         remaining_ns: u64,
         deadline: TimestampNs,
+        keyframe: bool,
     ) -> Option<Self> {
         if total_packets <= 12 {
             return None;
@@ -79,7 +80,9 @@ impl BurstPacer {
         if safe_slack_ns < 500_000 {
             return None;
         }
-        let window_ns = (safe_slack_ns / 2).min(2_000_000);
+        // A keyframe weighs about twice as much: same spacing, twice the time.
+        let longest_ns = if keyframe { 4_000_000 } else { 2_000_000 };
+        let window_ns = (safe_slack_ns / 2).min(longest_ns);
         let per_batch_us = (window_ns / batches as u64) / 1_000;
         if per_batch_us < 40 {
             return None;
