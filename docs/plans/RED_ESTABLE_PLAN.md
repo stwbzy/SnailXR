@@ -353,8 +353,15 @@ usuario vio 2 congelamientos leves, audio limpio y, en el primero, un color raro
 sale del PC es correcto (`headset-sim --lose-every 17`, 284 de 284 imágenes idénticas a las del vídeo sin pérdidas, 20 de
 ellas de recuperación).
 
-red5c (servidor y APK), sin probar en el visor:
+red5c (servidor y APK):
 - Al destaparse la red llegan varias imágenes juntas y una pisaba a la que esperaba al decodificador; eso lo vaciaba y pedía
   una completa. Ahora se queda la que esperaba, salvo que la nueva no la necesite. El simulador no modela este paso.
 - Si la respuesta es una imagen completa, no se manda otra antes de 250 ms: el visor pregunta cada 80.
 - `LINK loss:` en el registro del servidor dice por qué se respondió con cada tipo.
+
+**Tercera prueba en el visor (red5c, 00:39), con la ventana del monitor abierta:** el usuario vio 1 congelamiento leve, sin
+imagen quebrada ni colores raros, audio limpio y la ventana normal. Con 1, 2 y 5 % de pérdidas no se descartó ninguna imagen.
+Con 20 Mbps, 14 imágenes perdidas (75 en red5b), todas en el primer segundo, 7 peticiones y 2 completas; la parada duró unos
+0,8 s (calculado por los números de imagen). Es una sola pasada. Queda: las primeras imágenes de recuperación no llegan con
+la red ya atascada, y el freno se queda en 9-13 Mbps de los 20 disponibles. El color raro de red5b no volvió; causa sin
+confirmar.
