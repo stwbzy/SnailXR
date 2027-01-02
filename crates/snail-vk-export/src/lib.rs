@@ -562,7 +562,16 @@ impl VulkanExportContext {
                         .command_buffer_count(1),
                 )
             } {
-                Ok(mut v) => v.pop().unwrap(),
+                Ok(mut v) => match v.pop() {
+                    Some(cb) => cb,
+                    None => {
+                        unsafe {
+                            self.device.destroy_buffer(buffer, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err("alloc staging cmd: empty result".into());
+                    }
+                },
                 Err(e) => {
                     unsafe {
                         self.device.destroy_buffer(buffer, None);
@@ -596,7 +605,9 @@ impl VulkanExportContext {
             });
         }
 
-        let st = self.staging.as_ref().unwrap();
+        let Some(st) = self.staging.as_ref() else {
+            return Err("staging readback buffer unavailable".into());
+        };
         // SAFETY: staging buffer & sync objects are owned by `self` and waited synchronously below.
         unsafe {
             self.device
