@@ -2320,6 +2320,7 @@ where
     extensions.khr_android_create_instance = true;
     extensions.khr_vulkan_enable2 = true;
     extensions.khr_convert_timespec_time = available.khr_convert_timespec_time;
+    extensions.ext_local_floor = available.ext_local_floor;
     extensions.meta_touch_controller_plus = available.meta_touch_controller_plus;
     extensions.fb_display_refresh_rate = available.fb_display_refresh_rate;
     extensions.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
@@ -2427,7 +2428,9 @@ where
     wait_for_activity_ready(&app)?;
     let (session, mut frame_waiter, mut frame_stream) = create_session(&instance, system, &vulkan)?;
     let supported_spaces = session.enumerate_reference_spaces().unwrap_or_default();
-    let tracking_space_type = if supported_spaces.contains(&xr::ReferenceSpaceType::STAGE) {
+    let tracking_space_type = if supported_spaces.contains(&xr::ReferenceSpaceType::LOCAL_FLOOR) {
+        xr::ReferenceSpaceType::LOCAL_FLOOR
+    } else if supported_spaces.contains(&xr::ReferenceSpaceType::STAGE) {
         xr::ReferenceSpaceType::STAGE
     } else {
         xr::ReferenceSpaceType::LOCAL
@@ -2435,7 +2438,10 @@ where
     let local_space = session
         .create_reference_space(tracking_space_type, xr::Posef::IDENTITY)
         .map_err(|error| BootstrapError::new("create OpenXR tracking space", error))?;
-    log::info!("OpenXR tracking reference space: {tracking_space_type:?}");
+    log::info!(
+        "OpenXR tracking reference space: {tracking_space_type:?} (ext_local_floor={})",
+        available.ext_local_floor
+    );
     let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(|error| BootstrapError::new("create OpenXR view space", error))?;
@@ -3581,7 +3587,10 @@ where
                 for (grip, held) in grips.iter_mut().zip(held) {
                     *grip = grip.filter(|_| held);
                 }
-                let floor = if tracking_space_type == xr::ReferenceSpaceType::STAGE {
+                let floor = if matches!(
+                    tracking_space_type,
+                    xr::ReferenceSpaceType::STAGE | xr::ReferenceSpaceType::LOCAL_FLOOR
+                ) {
                     0.0
                 } else {
                     located_views[0].pose.position.y - 1.6

@@ -19,7 +19,7 @@ external() {
 names="$(
     {
         external -p snail-server -p snail-capture -p snail-vrclient \
-            -p snail-spout -p snail-spout-obs -p snail-spout-bridge \
+            -p snail-openxr-provider -p snail-spout -p snail-spout-obs -p snail-spout-bridge \
             --target x86_64-unknown-linux-gnu
         external -p snail-quest --target aarch64-linux-android
         # SnailXR Server vive en su propio workspace (ADR-0014).

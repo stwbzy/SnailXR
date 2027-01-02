@@ -181,7 +181,7 @@ pub fn install_calibration(
     target: xr::Space,
     record: CalibrationRecord,
 ) -> Result<(), ProviderTrackingError> {
-    let mut state = locked()?;
+    let mut state = try_locked()?;
     let session = state.session(session)?;
     if !matches!(
         session.lifecycle,
@@ -219,7 +219,7 @@ pub fn submit_calibrated_tracking(
     source: SourceSpaceBinding,
     tracking: RuntimeTracking,
 ) -> Result<(), ProviderTrackingError> {
-    let mut state = locked()?;
+    let mut state = try_locked()?;
     let session = state.session(session)?;
     apply_pending_revocation(session);
     session.calibration.submit(source, tracking, now()?)?;
@@ -227,7 +227,7 @@ pub fn submit_calibrated_tracking(
 }
 
 pub fn calibration_status(session: xr::Session) -> Result<CalibrationStatus, xr::Result> {
-    let mut state = locked()?;
+    let mut state = try_locked()?;
     let session = state.session(session)?;
     apply_pending_revocation(session);
     Ok(session.calibration.status())
@@ -241,7 +241,7 @@ pub fn last_view_tracking(
     base: xr::Space,
     display_time: xr::Time,
 ) -> Result<Option<CalibratedTracking>, xr::Result> {
-    let mut state = locked()?;
+    let mut state = try_locked()?;
     let session = state.session(handle)?;
     let base = space(session, base)?;
     if display_time.as_nanos() <= 0 {
@@ -257,7 +257,7 @@ pub fn last_view_tracking(
 
 /// Used by an owning composition root on disconnect, expiry or lost clock mapping.
 pub fn revoke_calibration(session: xr::Session) -> Result<(), xr::Result> {
-    let mut state = locked()?;
+    let mut state = try_locked()?;
     let session = state.session(session)?;
     CalibrationRevocation(session.calibration_revocation.clone()).revoke()?;
     apply_pending_revocation(session);
@@ -284,16 +284,10 @@ pub(super) fn head_with_provenance(
     apply_pending_revocation(session);
     if !session.remote_input {
         if session.ipc.has_pose_source() {
-            return Ok(session.ipc.latest_tracking().map(|snap| {
-                let mut head = snap.head;
-                if head.validity.position.is_valid() {
-                    for (coord, delta) in head.pose.position.iter_mut().zip(snap.space_drag_offset)
-                    {
-                        *coord += delta;
-                    }
-                }
-                (head, None, snap.sequence)
-            }));
+            return Ok(session
+                .ipc
+                .latest_tracking()
+                .map(|snap| (snap.head, None, snap.sequence)));
         }
         return Ok(Some((
             PoseSample {

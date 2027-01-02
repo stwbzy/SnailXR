@@ -913,6 +913,7 @@ dependencies = [
  "snail-local-ipc",
  "snail-runtime",
  "snail-timing",
+ "snail-vk-export",
 ]
 
 [[package]]
@@ -1052,6 +1053,14 @@ name = "snail-ui"
 version = "0.1.0"
 
 [[package]]
+name = "snail-vk-export"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "snail-local-ipc",
+]
+
+[[package]]
 name = "snail-vrclient"
 version = "0.1.0"
 dependencies = [
@@ -1062,6 +1071,7 @@ dependencies = [
  "snail-local-ipc",
  "snail-runtime",
  "snail-timing",
+ "snail-vk-export",
 ]
 
 [[package]]

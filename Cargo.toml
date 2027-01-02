@@ -29,6 +29,7 @@ members = [
     "crates/snail-ssw",
     "crates/snail-hsaa",
     "crates/snail-hsaa-kernel",
+    "crates/snail-vk-export",
     "crates/snail-vrclient",
     "apps/snail-capture",
     "apps/snail-server",

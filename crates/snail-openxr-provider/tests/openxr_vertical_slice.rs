@@ -3130,3 +3130,840 @@ fn phase2_opengl_enable_session_and_swapchains() {
     }
     reset_runtime_ipc_config();
 }
+
+#[test]
+fn multithreaded_pipelined_frames_chained_next_and_openxr_1_1_spaces() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_runtime_ipc_config();
+    configure_runtime_ipc(RuntimeIpcConfig {
+        pose_socket: None,
+        frame_socket: None,
+        allow_virtual_swapchain: true,
+        disable_auto_discovery: true,
+    });
+
+    unsafe {
+        let get_proc = negotiate_get_proc();
+        let create_instance: xr::pfn::CreateInstance =
+            load_fn(get_proc, xr::Instance::NULL, c"xrCreateInstance");
+
+        let headless_ext = xr::MND_HEADLESS_EXTENSION_NAME.as_ptr().cast::<c_char>();
+        let exts = [headless_ext];
+        let unknown_in = xr::BaseInStructure {
+            ty: xr::StructureType::from_raw(1000999001),
+            next: ptr::null(),
+        };
+        let mut unknown_out = xr::BaseOutStructure {
+            ty: xr::StructureType::from_raw(1000999002),
+            next: ptr::null_mut(),
+        };
+
+        let mut app_info = xr::ApplicationInfo {
+            application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
+            application_version: 1,
+            engine_name: [0; xr::MAX_ENGINE_NAME_SIZE],
+            engine_version: 1,
+            api_version: xr::Version::new(1, 1, 0),
+        };
+        for (dst, b) in app_info.application_name.iter_mut().zip(b"UnityPipeline\0") {
+            *dst = *b as c_char;
+        }
+        let mut instance = xr::Instance::NULL;
+        assert_eq!(
+            create_instance(
+                &xr::InstanceCreateInfo {
+                    ty: xr::InstanceCreateInfo::TYPE,
+                    next: (&unknown_in as *const xr::BaseInStructure).cast(),
+                    create_flags: xr::InstanceCreateFlags::EMPTY,
+                    application_info: app_info,
+                    enabled_api_layer_count: 0,
+                    enabled_api_layer_names: ptr::null(),
+                    enabled_extension_count: exts.len() as u32,
+                    enabled_extension_names: exts.as_ptr(),
+                },
+                &mut instance
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let get_system: xr::pfn::GetSystem = load_fn(get_proc, instance, c"xrGetSystem");
+        let get_sys_props: xr::pfn::GetSystemProperties =
+            load_fn(get_proc, instance, c"xrGetSystemProperties");
+        let create_session: xr::pfn::CreateSession =
+            load_fn(get_proc, instance, c"xrCreateSession");
+        let begin_session: xr::pfn::BeginSession = load_fn(get_proc, instance, c"xrBeginSession");
+        let create_ref_space: xr::pfn::CreateReferenceSpace =
+            load_fn(get_proc, instance, c"xrCreateReferenceSpace");
+        let locate_space: xr::pfn::LocateSpace = load_fn(get_proc, instance, c"xrLocateSpace");
+        let locate_spaces: xr::pfn::LocateSpaces = load_fn(get_proc, instance, c"xrLocateSpaces");
+        let create_sc: xr::pfn::CreateSwapchain = load_fn(get_proc, instance, c"xrCreateSwapchain");
+        let acquire_img: xr::pfn::AcquireSwapchainImage =
+            load_fn(get_proc, instance, c"xrAcquireSwapchainImage");
+        let wait_img: xr::pfn::WaitSwapchainImage =
+            load_fn(get_proc, instance, c"xrWaitSwapchainImage");
+        let release_img: xr::pfn::ReleaseSwapchainImage =
+            load_fn(get_proc, instance, c"xrReleaseSwapchainImage");
+        let wait_frame: xr::pfn::WaitFrame = load_fn(get_proc, instance, c"xrWaitFrame");
+        let begin_frame: xr::pfn::BeginFrame = load_fn(get_proc, instance, c"xrBeginFrame");
+        let end_frame: xr::pfn::EndFrame = load_fn(get_proc, instance, c"xrEndFrame");
+        let destroy_instance: xr::pfn::DestroyInstance =
+            load_fn(get_proc, instance, c"xrDestroyInstance");
+
+        let mut system_id = xr::SystemId::NULL;
+        assert_eq!(
+            get_system(
+                instance,
+                &xr::SystemGetInfo {
+                    ty: xr::SystemGetInfo::TYPE,
+                    next: (&unknown_in as *const xr::BaseInStructure).cast(),
+                    form_factor: xr::FormFactor::HEAD_MOUNTED_DISPLAY,
+                },
+                &mut system_id
+            ),
+            xr::Result::SUCCESS
+        );
+
+        // Chained unrecognized struct on XrSystemProperties (exact Unity OpenXR call).
+        let mut sys_props = xr::SystemProperties::out(ptr::null_mut()).assume_init();
+        sys_props.next = (&mut unknown_out as *mut xr::BaseOutStructure).cast();
+        assert_eq!(
+            get_sys_props(instance, system_id, &mut sys_props),
+            xr::Result::SUCCESS
+        );
+
+        // Session with unrecognized struct in `next` chain falls back to headless cleanly.
+        let mut session = xr::Session::NULL;
+        assert_eq!(
+            create_session(
+                instance,
+                &xr::SessionCreateInfo {
+                    ty: xr::SessionCreateInfo::TYPE,
+                    next: (&unknown_in as *const xr::BaseInStructure).cast(),
+                    create_flags: xr::SessionCreateFlags::EMPTY,
+                    system_id,
+                },
+                &mut session
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(
+            begin_session(
+                session,
+                &xr::SessionBeginInfo {
+                    ty: xr::SessionBeginInfo::TYPE,
+                    next: (&unknown_in as *const xr::BaseInStructure).cast(),
+                    primary_view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+
+        // OpenXR 1.1 LOCAL_FLOOR reference space + xrLocateSpaces.
+        let identity = xr::Posef {
+            orientation: xr::Quaternionf {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            position: xr::Vector3f::default(),
+        };
+        let mut floor_space = xr::Space::NULL;
+        let mut view_space = xr::Space::NULL;
+        assert_eq!(
+            create_ref_space(
+                session,
+                &xr::ReferenceSpaceCreateInfo {
+                    ty: xr::ReferenceSpaceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    reference_space_type: xr::ReferenceSpaceType::LOCAL_FLOOR,
+                    pose_in_reference_space: identity,
+                },
+                &mut floor_space
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(
+            create_ref_space(
+                session,
+                &xr::ReferenceSpaceCreateInfo {
+                    ty: xr::ReferenceSpaceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    reference_space_type: xr::ReferenceSpaceType::VIEW,
+                    pose_in_reference_space: identity,
+                },
+                &mut view_space
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let spaces = [view_space];
+        let mut loc_data = [xr::SpaceLocationData::default()];
+        let mut locs = xr::SpaceLocations {
+            ty: xr::SpaceLocations::TYPE,
+            next: ptr::null_mut(),
+            location_count: 1,
+            locations: loc_data.as_mut_ptr(),
+        };
+        assert_eq!(
+            locate_spaces(
+                session,
+                &xr::SpacesLocateInfo {
+                    ty: xr::SpacesLocateInfo::TYPE,
+                    next: ptr::null(),
+                    base_space: floor_space,
+                    time: xr::Time::from_nanos(1_000_000),
+                    space_count: 1,
+                    spaces: spaces.as_ptr(),
+                },
+                &mut locs
+            ),
+            xr::Result::SUCCESS
+        );
+        assert!(loc_data[0]
+            .location_flags
+            .contains(xr::SpaceLocationFlags::POSITION_VALID));
+
+        let mut sc = xr::Swapchain::NULL;
+        assert_eq!(
+            create_sc(
+                session,
+                &xr::SwapchainCreateInfo {
+                    ty: xr::SwapchainCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::SwapchainCreateFlags::EMPTY,
+                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                        | xr::SwapchainUsageFlags::MUTABLE_FORMAT,
+                    format: ash::vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+                    sample_count: 1,
+                    width: 1280,
+                    height: 1280,
+                    face_count: 1,
+                    array_size: 2,
+                    mip_count: 1,
+                },
+                &mut sc
+            ),
+            xr::Result::SUCCESS
+        );
+
+        // Concurrent Unity-style pipelining: main thread runs WaitFrame(N+1) + LocateSpace
+        // while render thread runs BeginFrame(N) + Acquire/Wait/Release + EndFrame(N).
+        let (tx, rx) = std::sync::mpsc::channel::<xr::Time>();
+        let session_raw = session.into_raw();
+        let sc_raw = sc.into_raw();
+        let floor_raw = floor_space.into_raw();
+        let view_raw = view_space.into_raw();
+        let render_thread = std::thread::spawn(move || {
+            let session = xr::Session::from_raw(session_raw);
+            let sc = xr::Swapchain::from_raw(sc_raw);
+            while let Ok(display_time) = rx.recv() {
+                assert_eq!(begin_frame(session, ptr::null()), xr::Result::SUCCESS);
+                let mut idx = 0_u32;
+                assert_eq!(acquire_img(sc, ptr::null(), &mut idx), xr::Result::SUCCESS);
+                assert_eq!(
+                    wait_img(
+                        sc,
+                        &xr::SwapchainImageWaitInfo {
+                            ty: xr::SwapchainImageWaitInfo::TYPE,
+                            next: ptr::null(),
+                            timeout: xr::Duration::INFINITE,
+                        }
+                    ),
+                    xr::Result::SUCCESS
+                );
+                assert_eq!(release_img(sc, ptr::null()), xr::Result::SUCCESS);
+                assert_eq!(
+                    end_frame(
+                        session,
+                        &xr::FrameEndInfo {
+                            ty: xr::FrameEndInfo::TYPE,
+                            next: ptr::null(),
+                            display_time,
+                            environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
+                            layer_count: 0,
+                            layers: ptr::null(),
+                        }
+                    ),
+                    xr::Result::SUCCESS
+                );
+            }
+        });
+
+        // Hammer concurrent LocateSpace while render thread acquires/releases swapchain images.
+        let floor_sp = xr::Space::from_raw(floor_raw);
+        let view_sp = xr::Space::from_raw(view_raw);
+        for _ in 0..8 {
+            let mut state = xr::FrameState {
+                ty: xr::FrameState::TYPE,
+                next: (&mut unknown_out as *mut xr::BaseOutStructure).cast(),
+                predicted_display_time: xr::Time::from_nanos(0),
+                predicted_display_period: xr::Duration::from_nanos(0),
+                should_render: xr::FALSE,
+            };
+            assert_eq!(
+                wait_frame(session, ptr::null(), &mut state),
+                xr::Result::SUCCESS
+            );
+            let mut loc = xr::SpaceLocation {
+                ty: xr::SpaceLocation::TYPE,
+                next: (&mut unknown_out as *mut xr::BaseOutStructure).cast(),
+                location_flags: xr::SpaceLocationFlags::EMPTY,
+                pose: identity,
+            };
+            assert_eq!(
+                locate_space(view_sp, floor_sp, state.predicted_display_time, &mut loc),
+                xr::Result::SUCCESS
+            );
+            tx.send(state.predicted_display_time).unwrap();
+        }
+        drop(tx);
+        render_thread.join().unwrap();
+
+        assert_eq!(destroy_instance(instance), xr::Result::SUCCESS);
+        let _ = unknown_in;
+    }
+    reset_runtime_ipc_config();
+}
+
+#[test]
+fn space_drag_and_meta_recenter_shift_poses_and_emit_reference_space_change() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = MockSnailServer::start(
+        "space-drag-recenter",
+        ServerFrameFeedbackMsg {
+            config_revision: 1,
+            recommended_eye_width: 1440,
+            recommended_eye_height: 1584,
+            active_refresh_millihz: 90_000,
+            released_image_id: 0,
+            dropped_late_frames: 0,
+            sharpness_mille: 0,
+            mip_lod_bias_mille: 0,
+            pace_divisor: 1,
+            jitter_mode: JitterMode::Off,
+        },
+        ServerOpticsMsg {
+            optics: HeadsetOptics::QUEST_3S_DEFAULT,
+        },
+    );
+
+    let ctrl_at = |pos: [f32; 3], buttons: u64| TouchPlusControllerState {
+        connected: true,
+        sample: tracked_sample(pos, [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3]),
+        buttons_pressed: buttons,
+        buttons_touched: buttons,
+        trigger: 0.0,
+        grip: 0.0,
+        thumbstick: [0.0, 0.0],
+    };
+
+    let publish = |seq: u32,
+                   gen: u32,
+                   head_pos: [f32; 3],
+                   left_pos: [f32; 3],
+                   left_buttons: u64,
+                   right_pos: [f32; 3]| {
+        let now_pc = SystemMonotonicClock.now().unwrap();
+        let mut update = make_pose_update(
+            77,
+            seq,
+            tracked_sample(head_pos, [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3]),
+            now_pc,
+        );
+        update.reference_space_generation = ReferenceSpaceGeneration::new(gen).unwrap();
+        server.pose_slot.try_publish_head(update).unwrap();
+        server
+            .pose_slot
+            .try_publish_controllers(ctrl_at(left_pos, left_buttons), ctrl_at(right_pos, 0))
+            .unwrap();
+    };
+
+    publish(
+        1,
+        1,
+        [0.0, 1.6, 0.0],
+        [-0.2, 1.0, -0.3],
+        0,
+        [0.2, 1.0, -0.3],
+    );
+
+    configure_runtime_ipc(RuntimeIpcConfig {
+        pose_socket: Some(server.pose_path.clone()),
+        frame_socket: None,
+        allow_virtual_swapchain: false,
+        disable_auto_discovery: true,
+    });
+
+    let get_proc = negotiate_get_proc();
+    unsafe {
+        let create_instance: xr::pfn::CreateInstance =
+            load_fn(get_proc, xr::Instance::NULL, c"xrCreateInstance");
+        let ext = xr::MND_HEADLESS_EXTENSION_NAME.as_ptr().cast::<c_char>();
+        let mut instance = xr::Instance::NULL;
+        assert_eq!(
+            create_instance(
+                &xr::InstanceCreateInfo {
+                    ty: xr::InstanceCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::InstanceCreateFlags::EMPTY,
+                    application_info: xr::ApplicationInfo {
+                        application_name: copy_fixed_str("SpaceDragRecenterTest"),
+                        application_version: 1,
+                        engine_name: copy_fixed_str("Test"),
+                        engine_version: 1,
+                        api_version: xr::Version::new(1, 1, 38),
+                    },
+                    enabled_api_layer_count: 0,
+                    enabled_api_layer_names: ptr::null(),
+                    enabled_extension_count: 1,
+                    enabled_extension_names: &ext,
+                },
+                &mut instance
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let get_system: xr::pfn::GetSystem = load_fn(get_proc, instance, c"xrGetSystem");
+        let create_session: xr::pfn::CreateSession =
+            load_fn(get_proc, instance, c"xrCreateSession");
+        let begin_session: xr::pfn::BeginSession = load_fn(get_proc, instance, c"xrBeginSession");
+        let poll_event: xr::pfn::PollEvent = load_fn(get_proc, instance, c"xrPollEvent");
+        let create_ref_space: xr::pfn::CreateReferenceSpace =
+            load_fn(get_proc, instance, c"xrCreateReferenceSpace");
+        let locate_space: xr::pfn::LocateSpace = load_fn(get_proc, instance, c"xrLocateSpace");
+        let locate_views: xr::pfn::LocateViews = load_fn(get_proc, instance, c"xrLocateViews");
+        let str_to_path: xr::pfn::StringToPath = load_fn(get_proc, instance, c"xrStringToPath");
+        let create_set: xr::pfn::CreateActionSet =
+            load_fn(get_proc, instance, c"xrCreateActionSet");
+        let create_act: xr::pfn::CreateAction = load_fn(get_proc, instance, c"xrCreateAction");
+        let create_act_space: xr::pfn::CreateActionSpace =
+            load_fn(get_proc, instance, c"xrCreateActionSpace");
+        let suggest: xr::pfn::SuggestInteractionProfileBindings =
+            load_fn(get_proc, instance, c"xrSuggestInteractionProfileBindings");
+        let attach: xr::pfn::AttachSessionActionSets =
+            load_fn(get_proc, instance, c"xrAttachSessionActionSets");
+        let sync: xr::pfn::SyncActions = load_fn(get_proc, instance, c"xrSyncActions");
+        let get_bool: xr::pfn::GetActionStateBoolean =
+            load_fn(get_proc, instance, c"xrGetActionStateBoolean");
+        let destroy_session: xr::pfn::DestroySession =
+            load_fn(get_proc, instance, c"xrDestroySession");
+        let destroy_instance: xr::pfn::DestroyInstance =
+            load_fn(get_proc, instance, c"xrDestroyInstance");
+
+        let mut sys = xr::SystemId::NULL;
+        assert_eq!(
+            get_system(
+                instance,
+                &xr::SystemGetInfo {
+                    ty: xr::SystemGetInfo::TYPE,
+                    next: ptr::null(),
+                    form_factor: xr::FormFactor::HEAD_MOUNTED_DISPLAY,
+                },
+                &mut sys
+            ),
+            xr::Result::SUCCESS
+        );
+        let mut session = xr::Session::NULL;
+        assert_eq!(
+            create_session(
+                instance,
+                &xr::SessionCreateInfo {
+                    ty: xr::SessionCreateInfo::TYPE,
+                    next: ptr::null(),
+                    create_flags: xr::SessionCreateFlags::EMPTY,
+                    system_id: sys,
+                },
+                &mut session
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let mut set = xr::ActionSet::NULL;
+        assert_eq!(
+            create_set(
+                instance,
+                &xr::ActionSetCreateInfo {
+                    ty: xr::ActionSetCreateInfo::TYPE,
+                    next: ptr::null(),
+                    action_set_name: copy_fixed_str("drag_test"),
+                    localized_action_set_name: copy_fixed_str("Drag Test"),
+                    priority: 0,
+                },
+                &mut set
+            ),
+            xr::Result::SUCCESS
+        );
+        let left_hand = string_to_path(str_to_path, instance, "/user/hand/left");
+        let right_hand = string_to_path(str_to_path, instance, "/user/hand/right");
+        let hands = [left_hand, right_hand];
+        let mut grip_act = xr::Action::NULL;
+        let mut menu_act = xr::Action::NULL;
+        assert_eq!(
+            create_act(
+                set,
+                &xr::ActionCreateInfo {
+                    ty: xr::ActionCreateInfo::TYPE,
+                    next: ptr::null(),
+                    action_name: copy_fixed_str("grip"),
+                    action_type: xr::ActionType::POSE_INPUT,
+                    count_subaction_paths: 2,
+                    subaction_paths: hands.as_ptr(),
+                    localized_action_name: copy_fixed_str("Grip"),
+                },
+                &mut grip_act
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(
+            create_act(
+                set,
+                &xr::ActionCreateInfo {
+                    ty: xr::ActionCreateInfo::TYPE,
+                    next: ptr::null(),
+                    action_name: copy_fixed_str("menu"),
+                    action_type: xr::ActionType::BOOLEAN_INPUT,
+                    count_subaction_paths: 0,
+                    subaction_paths: ptr::null(),
+                    localized_action_name: copy_fixed_str("Menu"),
+                },
+                &mut menu_act
+            ),
+            xr::Result::SUCCESS
+        );
+        let bindings = [
+            xr::ActionSuggestedBinding {
+                action: grip_act,
+                binding: string_to_path(str_to_path, instance, "/user/hand/left/input/grip/pose"),
+            },
+            xr::ActionSuggestedBinding {
+                action: grip_act,
+                binding: string_to_path(str_to_path, instance, "/user/hand/right/input/grip/pose"),
+            },
+            xr::ActionSuggestedBinding {
+                action: menu_act,
+                binding: string_to_path(str_to_path, instance, "/user/hand/left/input/menu/click"),
+            },
+        ];
+        assert_eq!(
+            suggest(
+                instance,
+                &xr::InteractionProfileSuggestedBinding {
+                    ty: xr::InteractionProfileSuggestedBinding::TYPE,
+                    next: ptr::null(),
+                    interaction_profile: string_to_path(
+                        str_to_path,
+                        instance,
+                        "/interaction_profiles/oculus/touch_controller",
+                    ),
+                    count_suggested_bindings: bindings.len() as u32,
+                    suggested_bindings: bindings.as_ptr(),
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(
+            attach(
+                session,
+                &xr::SessionActionSetsAttachInfo {
+                    ty: xr::SessionActionSetsAttachInfo::TYPE,
+                    next: ptr::null(),
+                    count_action_sets: 1,
+                    action_sets: &set,
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(
+            begin_session(
+                session,
+                &xr::SessionBeginInfo {
+                    ty: xr::SessionBeginInfo::TYPE,
+                    next: ptr::null(),
+                    primary_view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+
+        let make_ref = |kind: xr::ReferenceSpaceType| {
+            let mut sp = xr::Space::NULL;
+            assert_eq!(
+                create_ref_space(
+                    session,
+                    &xr::ReferenceSpaceCreateInfo {
+                        ty: xr::ReferenceSpaceCreateInfo::TYPE,
+                        next: ptr::null(),
+                        reference_space_type: kind,
+                        pose_in_reference_space: identity_xr_pose(),
+                    },
+                    &mut sp
+                ),
+                xr::Result::SUCCESS
+            );
+            sp
+        };
+        let stage_space = make_ref(xr::ReferenceSpaceType::STAGE);
+        let floor_space = make_ref(xr::ReferenceSpaceType::LOCAL_FLOOR);
+        let view_space = make_ref(xr::ReferenceSpaceType::VIEW);
+
+        let make_grip_space = |sub: xr::Path| {
+            let mut sp = xr::Space::NULL;
+            assert_eq!(
+                create_act_space(
+                    session,
+                    &xr::ActionSpaceCreateInfo {
+                        ty: xr::ActionSpaceCreateInfo::TYPE,
+                        next: ptr::null(),
+                        action: grip_act,
+                        subaction_path: sub,
+                        pose_in_action_space: identity_xr_pose(),
+                    },
+                    &mut sp
+                ),
+                xr::Result::SUCCESS
+            );
+            sp
+        };
+        let left_grip = make_grip_space(left_hand);
+        let right_grip = make_grip_space(right_hand);
+
+        // Drain initial session/profile events.
+        let mut ev = xr::EventDataBuffer {
+            ty: xr::EventDataBuffer::TYPE,
+            next: ptr::null(),
+            varying: [0; 4000],
+        };
+        loop {
+            ev.ty = xr::EventDataBuffer::TYPE;
+            ev.next = ptr::null();
+            if poll_event(instance, &mut ev) != xr::Result::SUCCESS {
+                break;
+            }
+        }
+
+        let wait_pos = |sp: xr::Space, base: xr::Space, expected: [f32; 3]| -> [f32; 3] {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut last = [0.0_f32; 3];
+            while Instant::now() < deadline {
+                let mut loc = xr::SpaceLocation {
+                    ty: xr::SpaceLocation::TYPE,
+                    next: ptr::null_mut(),
+                    location_flags: xr::SpaceLocationFlags::EMPTY,
+                    pose: identity_xr_pose(),
+                };
+                assert_eq!(
+                    locate_space(sp, base, xr::Time::from_nanos(1_000_000), &mut loc),
+                    xr::Result::SUCCESS
+                );
+                last = [
+                    loc.pose.position.x,
+                    loc.pose.position.y,
+                    loc.pose.position.z,
+                ];
+                if (0..3).all(|i| (last[i] - expected[i]).abs() < 1e-3) {
+                    return last;
+                }
+                thread::sleep(Duration::from_millis(3));
+            }
+            last
+        };
+
+        let p0 = wait_pos(view_space, floor_space, [0.0, 1.6, 0.0]);
+        assert!((p0[1] - 1.6).abs() < 1e-3, "initial head: {p0:?}");
+
+        // 1. Anchor Space Drag while holding left SPACE_DRAG_HOLD, then drag hand by (+0.5, +0.2, 0.0).
+        let hold = snail_local_ipc::touch_plus_buttons::SPACE_DRAG_HOLD;
+        publish(
+            2,
+            1,
+            [0.0, 1.6, 0.0],
+            [-0.2, 1.0, -0.3],
+            hold,
+            [0.2, 1.0, -0.3],
+        );
+        thread::sleep(Duration::from_millis(15));
+        publish(
+            3,
+            1,
+            [0.0, 1.6, 0.0],
+            [0.3, 1.2, -0.3],
+            hold,
+            [0.2, 1.0, -0.3],
+        );
+
+        // Head shifts by (-0.5, -0.2, 0.0) in STAGE / LOCAL_FLOOR.
+        let dragged_head = wait_pos(view_space, floor_space, [-0.5, 1.4, 0.0]);
+        assert!(
+            (dragged_head[0] - -0.5).abs() < 1e-3 && (dragged_head[1] - 1.4).abs() < 1e-3,
+            "dragged head: {dragged_head:?}"
+        );
+        // Right controller shifts by the exact same offset (-0.5, -0.2, 0.0).
+        let dragged_right = wait_pos(right_grip, stage_space, [-0.3, 0.8, -0.3]);
+        assert!(
+            (dragged_right[0] - -0.3).abs() < 1e-3 && (dragged_right[1] - 0.8).abs() < 1e-3,
+            "dragged right grip: {dragged_right:?}"
+        );
+        // Left controller relative to VIEW cancels the world offset!
+        let left_in_view = wait_pos(left_grip, view_space, [0.3, -0.4, -0.3]);
+        assert!(
+            (left_in_view[0] - 0.3).abs() < 1e-3 && (left_in_view[1] - -0.4).abs() < 1e-3,
+            "left in view: {left_in_view:?}"
+        );
+        // Views also reflect the dragged head position.
+        let mut view_state = xr::ViewState {
+            ty: xr::ViewState::TYPE,
+            next: ptr::null_mut(),
+            view_state_flags: xr::ViewStateFlags::EMPTY,
+        };
+        let mut views = [xr::View {
+            ty: xr::View::TYPE,
+            next: ptr::null_mut(),
+            pose: identity_xr_pose(),
+            fov: xr::Fovf::default(),
+        }; 2];
+        let mut view_count = 0_u32;
+        assert_eq!(
+            locate_views(
+                session,
+                &xr::ViewLocateInfo {
+                    ty: xr::ViewLocateInfo::TYPE,
+                    next: ptr::null(),
+                    view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                    display_time: xr::Time::from_nanos(1_000_000),
+                    space: stage_space,
+                },
+                &mut view_state,
+                2,
+                &mut view_count,
+                views.as_mut_ptr()
+            ),
+            xr::Result::SUCCESS
+        );
+        let mid_x = 0.5 * (views[0].pose.position.x + views[1].pose.position.x);
+        let mid_y = 0.5 * (views[0].pose.position.y + views[1].pose.position.y);
+        assert!((mid_x - -0.5).abs() < 1e-3 && (mid_y - 1.4).abs() < 1e-3);
+
+        // Synthetic SPACE_DRAG_HOLD must not trigger menu action.
+        let active = xr::ActiveActionSet {
+            action_set: set,
+            subaction_path: xr::Path::NULL,
+        };
+        assert_eq!(
+            sync(
+                session,
+                &xr::ActionsSyncInfo {
+                    ty: xr::ActionsSyncInfo::TYPE,
+                    next: ptr::null(),
+                    count_active_action_sets: 1,
+                    active_action_sets: &active,
+                }
+            ),
+            xr::Result::SUCCESS
+        );
+        let mut menu_state = xr::ActionStateBoolean {
+            ty: xr::ActionStateBoolean::TYPE,
+            next: ptr::null_mut(),
+            current_state: xr::TRUE,
+            changed_since_last_sync: xr::FALSE,
+            last_change_time: xr::Time::from_nanos(0),
+            is_active: xr::FALSE,
+        };
+        assert_eq!(
+            get_bool(
+                session,
+                &xr::ActionStateGetInfo {
+                    ty: xr::ActionStateGetInfo::TYPE,
+                    next: ptr::null(),
+                    action: menu_act,
+                    subaction_path: xr::Path::NULL,
+                },
+                &mut menu_state
+            ),
+            xr::Result::SUCCESS
+        );
+        assert_eq!(menu_state.current_state, xr::FALSE);
+
+        // 2. Release keeps offset; SPACE_DRAG_RESET zeroes it back to origin.
+        publish(4, 1, [0.0, 1.6, 0.0], [0.3, 1.2, -0.3], 0, [0.2, 1.0, -0.3]);
+        thread::sleep(Duration::from_millis(15));
+        let kept = wait_pos(view_space, floor_space, [-0.5, 1.4, 0.0]);
+        assert!(
+            (kept[0] - -0.5).abs() < 1e-3,
+            "kept after release: {kept:?}"
+        );
+
+        let reset = snail_local_ipc::touch_plus_buttons::SPACE_DRAG_RESET;
+        publish(
+            5,
+            1,
+            [0.0, 1.6, 0.0],
+            [0.3, 1.2, -0.3],
+            reset,
+            [0.2, 1.0, -0.3],
+        );
+        let after_reset = wait_pos(view_space, floor_space, [0.0, 1.6, 0.0]);
+        assert!(
+            (after_reset[0] - 0.0).abs() < 1e-3 && (after_reset[1] - 1.6).abs() < 1e-3,
+            "after reset: {after_reset:?}"
+        );
+
+        // 3. Drag again, then simulate Meta recenter (generation 1 -> 2):
+        //    offset clears automatically AND xrPollEvent delivers ReferenceSpaceChangePending.
+        publish(
+            6,
+            1,
+            [0.0, 1.6, 0.0],
+            [0.0, 1.0, 0.0],
+            hold,
+            [0.2, 1.0, -0.3],
+        );
+        thread::sleep(Duration::from_millis(15));
+        publish(
+            7,
+            1,
+            [0.0, 1.6, 0.0],
+            [0.0, 0.5, 0.0],
+            hold,
+            [0.2, 1.0, -0.3],
+        );
+        let dragged_up = wait_pos(view_space, floor_space, [0.0, 2.1, 0.0]);
+        assert!(
+            (dragged_up[1] - 2.1).abs() < 1e-3,
+            "dragged up: {dragged_up:?}"
+        );
+
+        publish(8, 2, [0.0, 1.65, 0.0], [0.0, 0.5, 0.0], 0, [0.2, 1.0, -0.3]);
+        let recentered = wait_pos(view_space, floor_space, [0.0, 1.65, 0.0]);
+        assert!(
+            (recentered[1] - 1.65).abs() < 1e-3,
+            "recenter must clear space drag and apply new origin: {recentered:?}"
+        );
+
+        let mut changed_spaces = Vec::new();
+        loop {
+            ev.ty = xr::EventDataBuffer::TYPE;
+            ev.next = ptr::null();
+            if poll_event(instance, &mut ev) != xr::Result::SUCCESS {
+                break;
+            }
+            if ev.ty == xr::EventDataReferenceSpaceChangePending::TYPE {
+                let change = &*(&ev as *const xr::EventDataBuffer)
+                    .cast::<xr::EventDataReferenceSpaceChangePending>();
+                assert_eq!(change.session, session);
+                assert_eq!(change.pose_valid, xr::FALSE);
+                assert!(change.change_time.as_nanos() > 0);
+                changed_spaces.push(change.reference_space_type);
+            }
+        }
+        assert!(
+            changed_spaces.contains(&xr::ReferenceSpaceType::STAGE)
+                && changed_spaces.contains(&xr::ReferenceSpaceType::LOCAL_FLOOR),
+            "expected ReferenceSpaceChangePending for STAGE and LOCAL_FLOOR, got {changed_spaces:?}"
+        );
+
+        assert_eq!(destroy_session(session), xr::Result::SUCCESS);
+        assert_eq!(destroy_instance(instance), xr::Result::SUCCESS);
+    }
+    reset_runtime_ipc_config();
+}

@@ -17,6 +17,7 @@ snail-hsaa = { path = "../snail-hsaa" }
 snail-local-ipc = { path = "../snail-local-ipc" }
 snail-runtime = { path = "../snail-runtime" }
 snail-timing = { path = "../snail-timing" }
+snail-vk-export = { path = "../snail-vk-export" }
 
 [lints.rust]
 unsafe_code = "allow"

@@ -1,0 +1,13 @@
+[package]
+name = "snail-vk-export"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared borrowed-Vulkan DMA-BUF and SYNC_FD export pool for SnailXR OpenVR and OpenXR runtimes."
+
+[dependencies]
+ash = "0.38.0"
+snail-local-ipc = { path = "../snail-local-ipc" }
+
+[lints.rust]
+unsafe_code = "allow"

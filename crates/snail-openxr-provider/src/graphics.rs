@@ -3,29 +3,17 @@
 //! borrowed lab GPU fallback, and virtual `memfd` headless test swapchains).
 
 use std::ffi::{c_char, CStr, CString};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use ash::vk;
 use snail_local_ipc::{RegisterImageMsg, UnregisterImageMsg};
+use snail_vk_export::{
+    bytes_per_pixel, enumerate_device_extensions, required_device_extensions, CopyExportRequest,
+    DmabufImage, ExportOutcome, ExportPoolKind, SrcLayoutMode, VulkanExportContext,
+    DRM_FORMAT_MOD_LINEAR, REQUIRED_INSTANCE_EXTENSIONS,
+};
 
 use super::*;
-
-const DRM_FORMAT_MOD_LINEAR: u64 = 0;
-const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
-const MAX_COPY_EXPORT_SLOTS: usize = 8;
-
-/// Required Vulkan instance extensions advertised via `XR_KHR_vulkan_enable` / `enable2`.
-pub(crate) const REQUIRED_INSTANCE_EXTENSIONS: &str =
-    "VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities";
-
-/// Required Vulkan device extensions on native Linux (zero-copy DMA-BUF + DRM modifiers + sync_fd).
-/// `VK_EXT_image_drm_format_modifier` requires `VK_KHR_image_format_list` on Vulkan 1.1.
-pub(crate) const REQUIRED_DEVICE_EXTENSIONS_NATIVE: &str =
-    "VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_KHR_image_format_list VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore_fd";
-
-/// Proton/Wine-safe device extensions (`winevulkan.dll` rejects Linux-only DMA-BUF/DRM names).
-pub(crate) const REQUIRED_DEVICE_EXTENSIONS_PROTON: &str =
-    "VK_KHR_external_memory_fd VK_KHR_external_semaphore_fd";
 
 pub(crate) const SUPPORTED_SWAPCHAIN_FORMATS: [i64; 8] = [
     vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
@@ -38,32 +26,11 @@ pub(crate) const SUPPORTED_SWAPCHAIN_FORMATS: [i64; 8] = [
     vk::Format::D32_SFLOAT_S8_UINT.as_raw() as i64,
 ];
 
-fn is_proton_environment() -> bool {
-    std::env::var_os("PROTON_VR_RUNTIME").is_some()
-        || std::env::var_os("WINELOADERNOEXEC").is_some()
-        || std::env::var_os("WINEPREFIX").is_some()
-}
-
-pub(crate) fn required_device_extensions() -> &'static str {
-    if is_proton_environment() {
-        REQUIRED_DEVICE_EXTENSIONS_PROTON
-    } else {
-        REQUIRED_DEVICE_EXTENSIONS_NATIVE
-    }
-}
-
 fn is_depth_format(fmt: vk::Format) -> bool {
     matches!(
         fmt,
         vk::Format::D32_SFLOAT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
     )
-}
-
-fn bytes_per_pixel(fmt: vk::Format) -> u32 {
-    match fmt {
-        vk::Format::R16G16B16A16_SFLOAT => 8,
-        _ => 4,
-    }
 }
 
 fn vk_sample_count(count: u32) -> Option<vk::SampleCountFlags> {
@@ -75,14 +42,7 @@ fn vk_sample_count(count: u32) -> Option<vk::SampleCountFlags> {
     }
 }
 
-pub(crate) struct DmabufSwapchainImage {
-    pub image: vk::Image,
-    pub memory: vk::DeviceMemory,
-    pub image_id: u64,
-    pub cmd: vk::CommandBuffer,
-    pub fence: vk::Fence,
-    pub sync_sem: vk::Semaphore,
-}
+pub(crate) type DmabufSwapchainImage = DmabufImage;
 
 pub(crate) struct VirtualSwapchainImage {
     pub handle: u64,
@@ -151,66 +111,13 @@ pub(crate) struct SwapchainData {
     pub order: ImageOrder,
 }
 
-struct CopyExportSlot {
-    image_id: u64,
-    width: u32,
-    height: u32,
-    format: vk::Format,
-    last_used_tick: u64,
-    owner_eye: u8,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    sync_sem: vk::Semaphore,
-}
-
-pub(crate) struct CopyExportOutcome {
-    pub image_id: u64,
-    pub register: Option<(RegisterImageMsg, OwnedFd)>,
-    pub unregisters: Vec<UnregisterImageMsg>,
-    pub sync_fd: Option<OwnedFd>,
-}
+pub(crate) type CopyExportOutcome = ExportOutcome;
 
 /// Session-scoped borrowed Vulkan context for DMA-BUF swapchain allocation,
-/// `SYNC_FD` handoff, and multiview/MSAA copy-resolve export to `frame.sock`.
+/// `SYNC_FD` handoff, and multiview/MSAA/overlay copy-resolve export to `frame.sock`,
+/// backed by the shared `snail-vk-export` pool.
 pub(crate) struct VulkanSwapchainContext {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    physical: vk::PhysicalDevice,
-    device: ash::Device,
-    queue: vk::Queue,
-    mem_props: vk::PhysicalDeviceMemoryProperties,
-    ext_mem_fd: ash::khr::external_memory_fd::Device,
-    ext_sem_fd: ash::khr::external_semaphore_fd::Device,
-    ext_mod: ash::ext::image_drm_format_modifier::Device,
-    has_dmabuf_ext: bool,
-    has_drm_mod_ext: bool,
-    has_sync_fd_ext: bool,
-    cmd_pool: vk::CommandPool,
-    copy_slots: Vec<CopyExportSlot>,
-    copy_tick: u64,
-}
-
-impl Drop for VulkanSwapchainContext {
-    fn drop(&mut self) {
-        for slot in self.copy_slots.drain(..) {
-            // SAFETY: session teardown waits each owned fence before freeing GPU objects.
-            unsafe {
-                let _ = self
-                    .device
-                    .wait_for_fences(&[slot.fence], true, 500_000_000);
-                self.device.destroy_fence(slot.fence, None);
-                self.device.destroy_semaphore(slot.sync_sem, None);
-                self.device.destroy_image(slot.image, None);
-                self.device.free_memory(slot.memory, None);
-            }
-        }
-        // SAFETY: `cmd_pool` was created by this context on borrowed `self.device`.
-        unsafe {
-            self.device.destroy_command_pool(self.cmd_pool, None);
-        }
-    }
+    inner: VulkanExportContext,
 }
 
 impl VulkanSwapchainContext {
@@ -223,186 +130,28 @@ impl VulkanSwapchainContext {
         queue_family_index: u32,
         queue_index: u32,
     ) -> Result<Self, String> {
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
-        let instance = unsafe { ash::Instance::load(entry.static_fn(), vk_instance) };
-        let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_device) };
-        let queue = unsafe { device.get_device_queue(queue_family_index, queue_index) };
-        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
-
-        let exts = enumerate_device_extensions(&instance, physical);
-        let has_dmabuf_ext = exts.iter().any(|e| e == "VK_EXT_external_memory_dma_buf")
-            && unsafe {
-                instance
-                    .get_device_proc_addr(device.handle(), c"vkGetMemoryFdKHR".as_ptr())
-                    .is_some()
-            };
-        let has_drm_mod_ext = exts.iter().any(|e| e == "VK_EXT_image_drm_format_modifier")
-            && unsafe {
-                instance
-                    .get_device_proc_addr(
-                        device.handle(),
-                        c"vkGetImageDrmFormatModifierPropertiesEXT".as_ptr(),
-                    )
-                    .is_some()
-            };
-        let has_sync_fd_ext = exts.iter().any(|e| e == "VK_KHR_external_semaphore_fd")
-            && unsafe {
-                instance
-                    .get_device_proc_addr(device.handle(), c"vkGetSemaphoreFdKHR".as_ptr())
-                    .is_some()
-            };
-
-        let ext_mem_fd = ash::khr::external_memory_fd::Device::new(&instance, &device);
-        let ext_sem_fd = ash::khr::external_semaphore_fd::Device::new(&instance, &device);
-        let ext_mod = ash::ext::image_drm_format_modifier::Device::new(&instance, &device);
-
-        let cmd_pool = unsafe {
-            device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                    .queue_family_index(queue_family_index),
-                None,
+        let inner = unsafe {
+            VulkanExportContext::from_queue_index(
+                vk_instance,
+                physical,
+                vk_device,
+                queue_family_index,
+                queue_index,
             )
-        }
-        .map_err(|e| format!("create Vulkan cmd pool: {e:?}"))?;
-
-        Ok(Self {
-            _entry: entry,
-            instance,
-            physical,
-            device,
-            queue,
-            mem_props,
-            ext_mem_fd,
-            ext_sem_fd,
-            ext_mod,
-            has_dmabuf_ext,
-            has_drm_mod_ext,
-            has_sync_fd_ext,
-            cmd_pool,
-            copy_slots: Vec::with_capacity(MAX_COPY_EXPORT_SLOTS),
-            copy_tick: 0,
-        })
+        }?;
+        Ok(Self { inner })
     }
 
     pub(crate) fn has_dmabuf_ext(&self) -> bool {
-        self.has_dmabuf_ext
+        self.inner.has_dmabuf_ext()
     }
 
     pub(crate) fn registered_pool_image_ids(&self) -> Vec<u64> {
-        self.copy_slots.iter().map(|s| s.image_id).collect()
+        self.inner.registered_slot_image_ids()
     }
 
     pub(crate) fn is_fence_busy(&self, fence: vk::Fence) -> bool {
-        // SAFETY: `fence` belongs to a live swapchain image created on `self.device`.
-        !unsafe { self.device.get_fence_status(fence) }.unwrap_or(true)
-    }
-
-    fn find_memory_type(&self, type_bits: u32) -> Option<u32> {
-        (0..self.mem_props.memory_type_count)
-            .find(|&idx| {
-                type_bits & (1 << idx) != 0
-                    && self.mem_props.memory_types[idx as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .or_else(|| {
-                (0..self.mem_props.memory_type_count).find(|&idx| type_bits & (1 << idx) != 0)
-            })
-    }
-
-    fn candidate_single_plane_modifiers(
-        &self,
-        format: vk::Format,
-        wanted_features: vk::FormatFeatureFlags,
-    ) -> Vec<u64> {
-        if !self.has_drm_mod_ext {
-            return Vec::new();
-        }
-        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
-        let mut props2 = vk::FormatProperties2::default().push_next(&mut mod_list);
-        // SAFETY: first call queries `drm_format_modifier_count`.
-        unsafe {
-            self.instance.get_physical_device_format_properties2(
-                self.physical,
-                format,
-                &mut props2,
-            );
-        }
-        let count = mod_list.drm_format_modifier_count as usize;
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut entries = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
-            .drm_format_modifier_properties(&mut entries);
-        let mut props2 = vk::FormatProperties2::default().push_next(&mut mod_list);
-        // SAFETY: `entries` matches queried modifier count.
-        unsafe {
-            self.instance.get_physical_device_format_properties2(
-                self.physical,
-                format,
-                &mut props2,
-            );
-        }
-        let mut out: Vec<u64> = entries
-            .into_iter()
-            .filter(|m| {
-                m.drm_format_modifier_plane_count == 1
-                    && m.drm_format_modifier_tiling_features
-                        .contains(wanted_features)
-            })
-            .map(|m| m.drm_format_modifier)
-            .collect();
-        // Prefer tiled modifiers over LINEAR (0) for GPU bandwidth, keeping LINEAR fallback.
-        out.sort_by_key(|&m| u8::from(m == DRM_FORMAT_MOD_LINEAR));
-        out
-    }
-
-    fn alloc_sync_primitives(
-        &self,
-    ) -> Result<(vk::CommandBuffer, vk::Fence, vk::Semaphore), String> {
-        // SAFETY: allocating per-image command buffer, signaled fence, and exportable semaphore.
-        let cmd = unsafe {
-            self.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.cmd_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-        }
-        .map_err(|e| format!("alloc cmd buffer: {e:?}"))?[0];
-
-        let fence = match unsafe {
-            self.device.create_fence(
-                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-                None,
-            )
-        } {
-            Ok(f) => f,
-            Err(e) => {
-                unsafe { self.device.free_command_buffers(self.cmd_pool, &[cmd]) };
-                return Err(format!("create fence: {e:?}"));
-            }
-        };
-
-        let mut export_sem = vk::ExportSemaphoreCreateInfo::default()
-            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        let mut sem_info = vk::SemaphoreCreateInfo::default();
-        if self.has_sync_fd_ext {
-            sem_info = sem_info.push_next(&mut export_sem);
-        }
-        let sync_sem = match unsafe { self.device.create_semaphore(&sem_info, None) } {
-            Ok(s) => s,
-            Err(e) => {
-                unsafe {
-                    self.device.destroy_fence(fence, None);
-                    self.device.free_command_buffers(self.cmd_pool, &[cmd]);
-                }
-                return Err(format!("create semaphore: {e:?}"));
-            }
-        };
-        Ok((cmd, fence, sync_sem))
+        self.inner.is_fence_busy(fence)
     }
 
     /// Allocates a single-layer, single-sample DMA-BUF-exportable color `VkImage`
@@ -415,177 +164,20 @@ impl VulkanSwapchainContext {
         format: vk::Format,
         vk_usage: vk::ImageUsageFlags,
     ) -> Result<(DmabufSwapchainImage, RegisterImageMsg, OwnedFd), String> {
-        let wanted_features =
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
-        let mods = self.candidate_single_plane_modifiers(format, wanted_features);
-        let use_mod_list = !mods.is_empty();
-
-        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let mut mod_list_info =
-            vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
-
         let usage = vk_usage
             | vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST;
-        let mut info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(if use_mod_list {
-                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
-            } else {
-                vk::ImageTiling::OPTIMAL
-            })
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut ext_mem);
-        if use_mod_list {
-            info = info.push_next(&mut mod_list_info);
-        }
-
-        // SAFETY: `info` and chained structs stay alive during `create_image`.
-        let image = unsafe { self.device.create_image(&info, None) }
-            .map_err(|e| format!("create DMA-BUF swapchain VkImage: {e:?}"))?;
-        let req = unsafe { self.device.get_image_memory_requirements(image) };
-        let Some(mem_type) = self.find_memory_type(req.memory_type_bits) else {
-            unsafe { self.device.destroy_image(image, None) };
-            return Err("no suitable Vulkan memory type for DMA-BUF swapchain".into());
-        };
-
-        let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type)
-            .push_next(&mut export_alloc)
-            .push_next(&mut dedicated);
-
-        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
-            Ok(mem) => mem,
-            Err(e) => {
-                unsafe { self.device.destroy_image(image, None) };
-                return Err(format!("allocate DMA-BUF swapchain memory: {e:?}"));
-            }
-        };
-
-        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
-            unsafe {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
-            }
-            return Err(format!("bind DMA-BUF swapchain image: {e:?}"));
-        }
-
-        let free_img_mem = || unsafe {
-            self.device.destroy_image(image, None);
-            self.device.free_memory(memory, None);
-        };
-
-        let drm_modifier = if use_mod_list {
-            let mut mod_props = vk::ImageDrmFormatModifierPropertiesEXT::default();
-            if let Err(e) = unsafe {
-                self.ext_mod
-                    .get_image_drm_format_modifier_properties(image, &mut mod_props)
-            } {
-                free_img_mem();
-                return Err(format!("query drm modifier: {e:?}"));
-            }
-            mod_props.drm_format_modifier
-        } else {
-            DRM_FORMAT_MOD_INVALID
-        };
-
-        let bpp = bytes_per_pixel(format);
-        let layout = if use_mod_list {
-            unsafe {
-                self.device.get_image_subresource_layout(
-                    image,
-                    vk::ImageSubresource {
-                        aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
-                        mip_level: 0,
-                        array_layer: 0,
-                    },
-                )
-            }
-        } else {
-            vk::SubresourceLayout {
-                offset: 0,
-                size: req.size,
-                row_pitch: u64::from(width) * u64::from(bpp),
-                array_pitch: 0,
-                depth_pitch: 0,
-            }
-        };
-
-        let raw_fd = match unsafe {
-            self.ext_mem_fd.get_memory_fd(
-                &vk::MemoryGetFdInfoKHR::default()
-                    .memory(memory)
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
-            )
-        } {
-            Ok(fd) if fd >= 0 => fd,
-            Ok(_) => {
-                free_img_mem();
-                return Err("get_memory_fd returned negative fd".into());
-            }
-            Err(e) => {
-                free_img_mem();
-                return Err(format!("get_memory_fd DMA_BUF: {e:?}"));
-            }
-        };
-        // SAFETY: Vulkan returned a fresh caller-owned DMA-BUF fd.
-        let dmabuf_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        let (cmd, fence, sync_sem) = match self.alloc_sync_primitives() {
-            Ok(p) => p,
-            Err(e) => {
-                free_img_mem();
-                return Err(e);
-            }
-        };
-
-        let reg = RegisterImageMsg {
-            image_id,
-            width,
-            height,
-            vk_format: format.as_raw() as u32,
-            sample_count: 1,
-            drm_modifier,
-            plane_count: 1,
-            offsets: [layout.offset as u32, 0, 0, 0],
-            strides: [(layout.row_pitch as u32).max(width * bpp), 0, 0, 0],
-            mem_size: req.size,
-        };
-
-        Ok((
-            DmabufSwapchainImage {
-                image,
-                memory,
-                image_id,
-                cmd,
-                fence,
-                sync_sem,
-            },
-            reg,
-            dmabuf_fd,
-        ))
+        let wanted_features =
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        self.inner
+            .create_dmabuf_image(image_id, width, height, format, usage, wanted_features)
     }
 
     /// Allocates a standard Vulkan swapchain image (for multiview `array_size == 2`,
-    /// MSAA `sample_count > 1`, depth formats, or non-DMA-BUF fallback).
+    /// MSAA `sample_count > 1`, depth formats, mutable formats, or non-DMA-BUF fallback).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_standard_vk_image(
         &self,
         width: u32,
@@ -594,68 +186,25 @@ impl VulkanSwapchainContext {
         sample_count: vk::SampleCountFlags,
         format: vk::Format,
         vk_usage: vk::ImageUsageFlags,
+        mutable_format: bool,
     ) -> Result<(vk::Image, vk::DeviceMemory), String> {
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(array_size)
-            .samples(sample_count)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk_usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: valid `vk::ImageCreateInfo` on borrowed `self.device`.
-        let image = unsafe { self.device.create_image(&info, None) }
-            .map_err(|e| format!("create standard swapchain VkImage: {e:?}"))?;
-        let req = unsafe { self.device.get_image_memory_requirements(image) };
-        let Some(mem_type) = self.find_memory_type(req.memory_type_bits) else {
-            unsafe { self.device.destroy_image(image, None) };
-            return Err("no suitable Vulkan memory type".into());
-        };
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type);
-        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
-            Ok(mem) => mem,
-            Err(e) => {
-                unsafe { self.device.destroy_image(image, None) };
-                return Err(format!("allocate standard swapchain memory: {e:?}"));
-            }
-        };
-        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
-            unsafe {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
-            }
-            return Err(format!("bind standard swapchain image: {e:?}"));
-        }
-        Ok((image, memory))
+        self.inner.create_standard_image(
+            width,
+            height,
+            array_size,
+            sample_count,
+            format,
+            vk_usage,
+            mutable_format,
+        )
     }
 
     pub(crate) fn destroy_dmabuf_image(&self, img: DmabufSwapchainImage) {
-        // SAFETY: wait owned fence cleanly before destroying GPU objects.
-        unsafe {
-            let _ = self.device.wait_for_fences(&[img.fence], true, 500_000_000);
-            self.device.destroy_fence(img.fence, None);
-            self.device.destroy_semaphore(img.sync_sem, None);
-            self.device.free_command_buffers(self.cmd_pool, &[img.cmd]);
-            self.device.destroy_image(img.image, None);
-            self.device.free_memory(img.memory, None);
-        }
+        self.inner.destroy_dmabuf_image(img);
     }
 
     pub(crate) fn destroy_standard_image(&self, image: vk::Image, memory: vk::DeviceMemory) {
-        // SAFETY: app guarantees no active GPU work after releasing swapchain leases.
-        unsafe {
-            self.device.destroy_image(image, None);
-            self.device.free_memory(memory, None);
-        }
+        self.inner.destroy_standard_image(image, memory);
     }
 
     /// Zero-copy handoff for a released `DirectDmabuf` swapchain image:
@@ -665,84 +214,11 @@ impl VulkanSwapchainContext {
         &self,
         img: &DmabufSwapchainImage,
     ) -> Result<Option<OwnedFd>, String> {
-        // SAFETY: app released the swapchain image and owns queue synchronization during `xrEndFrame`.
-        unsafe {
-            self.device
-                .wait_for_fences(&[img.fence], true, 500_000_000)
-                .map_err(|e| format!("wait direct fence: {e:?}"))?;
-            self.device
-                .reset_fences(&[img.fence])
-                .map_err(|e| format!("reset direct fence: {e:?}"))?;
-            self.device
-                .reset_command_buffer(img.cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset direct cmd: {e:?}"))?;
-            self.device
-                .begin_command_buffer(
-                    img.cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| format!("begin direct cmd: {e:?}"))?;
-
-            let sub = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            let barrier = vk::ImageMemoryBarrier::default()
-                .image(img.image)
-                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                )
-                .dst_access_mask(vk::AccessFlags::empty())
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .subresource_range(sub);
-            self.device.cmd_pipeline_barrier(
-                img.cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-            self.device
-                .end_command_buffer(img.cmd)
-                .map_err(|e| format!("end direct cmd: {e:?}"))?;
-
-            let cmds = [img.cmd];
-            let sems = [img.sync_sem];
-            let mut submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            if self.has_sync_fd_ext {
-                submit = submit.signal_semaphores(&sems);
-            }
-            self.device
-                .queue_submit(self.queue, &[submit], img.fence)
-                .map_err(|e| format!("submit direct barrier: {e:?}"))?;
-
-            if self.has_sync_fd_ext {
-                let fd_info = vk::SemaphoreGetFdInfoKHR::default()
-                    .semaphore(img.sync_sem)
-                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-                let raw = self
-                    .ext_sem_fd
-                    .get_semaphore_fd(&fd_info)
-                    .map_err(|e| format!("get direct sync_fd: {e:?}"))?;
-                if raw >= 0 {
-                    return Ok(Some(OwnedFd::from_raw_fd(raw)));
-                }
-            }
-            self.device
-                .wait_for_fences(&[img.fence], true, 500_000_000)
-                .map_err(|e| format!("wait direct fence fallback: {e:?}"))?;
-            Ok(None)
-        }
+        self.inner.export_direct_dmabuf_sync(img)
     }
 
-    /// Copies or resolves one eye layer from a multiview (`array_size == 2`) or MSAA
-    /// (`sample_count > 1`) swapchain image into a single-layer DMA-BUF export pool slot.
+    /// Copies or resolves one eye or quad overlay layer from a standard Vulkan swapchain
+    /// image into a single-layer DMA-BUF export pool slot.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn export_copy_layer(
         &mut self,
@@ -755,261 +231,26 @@ impl VulkanSwapchainContext {
         format: vk::Format,
         alloc_id: impl FnOnce() -> u64,
     ) -> Result<CopyExportOutcome, String> {
-        self.copy_tick = self.copy_tick.wrapping_add(1).max(1);
-        let tick = self.copy_tick;
-
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, s) in self.copy_slots.iter().enumerate() {
-            if s.width == width && s.height == height && s.format == format {
-                let signaled = unsafe { self.device.get_fence_status(s.fence) }.unwrap_or(false);
-                if signaled && s.owner_eye == eye {
-                    best = Some((idx, s.last_used_tick));
-                    break;
-                }
-                if best.is_none_or(|(_, old_t)| s.last_used_tick < old_t)
-                    && s.owner_eye != (eye ^ 1)
-                {
-                    best = Some((idx, s.last_used_tick));
-                }
-            }
-        }
-
-        let (slot_idx, register, unregisters) = if let Some((idx, _)) = best {
-            let slot = &mut self.copy_slots[idx];
-            unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, 500_000_000)
-                    .map_err(|e| format!("wait copy slot fence: {e:?}"))?;
-            }
-            slot.last_used_tick = tick;
-            slot.owner_eye = eye;
-            (idx, None, Vec::new())
-        } else {
-            let mut unregisters = Vec::new();
-            if self.copy_slots.len() >= MAX_COPY_EXPORT_SLOTS {
-                let lru = self
-                    .copy_slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.last_used_tick)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let old = self.copy_slots.swap_remove(lru);
-                unregisters.push(UnregisterImageMsg {
-                    image_id: old.image_id,
-                });
-                unsafe {
-                    let _ = self.device.wait_for_fences(&[old.fence], true, 500_000_000);
-                    self.device.destroy_fence(old.fence, None);
-                    self.device.destroy_semaphore(old.sync_sem, None);
-                    self.device.free_command_buffers(self.cmd_pool, &[old.cmd]);
-                    self.device.destroy_image(old.image, None);
-                    self.device.free_memory(old.memory, None);
-                }
-            }
-            let image_id = alloc_id();
-            let (dmabuf_img, reg, fd) = self.create_dmabuf_swapchain_image(
-                image_id,
-                width,
-                height,
-                format,
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            )?;
-            let idx = self.copy_slots.len();
-            self.copy_slots.push(CopyExportSlot {
-                image_id,
-                width,
-                height,
-                format,
-                last_used_tick: tick,
-                owner_eye: eye,
-                image: dmabuf_img.image,
-                memory: dmabuf_img.memory,
-                cmd: dmabuf_img.cmd,
-                fence: dmabuf_img.fence,
-                sync_sem: dmabuf_img.sync_sem,
-            });
-            (idx, Some((reg, fd)), unregisters)
-        };
-
-        let slot = &self.copy_slots[slot_idx];
-        // SAFETY: `slot.fence` was waited above; recording single-eye GPU copy/resolve.
-        unsafe {
-            self.device
-                .reset_fences(&[slot.fence])
-                .map_err(|e| format!("reset copy fence: {e:?}"))?;
-            self.device
-                .reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset copy cmd: {e:?}"))?;
-            self.device
-                .begin_command_buffer(
-                    slot.cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| format!("begin copy cmd: {e:?}"))?;
-
-            let dst_sub = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            let src_sub = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .base_array_layer(src_array_layer)
-                .layer_count(1);
-            let pre_barriers = [
-                vk::ImageMemoryBarrier::default()
-                    .image(src_image)
-                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(src_sub),
-                vk::ImageMemoryBarrier::default()
-                    .image(slot.image)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(dst_sub),
-            ];
-            self.device.cmd_pipeline_barrier(
-                slot.cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &pre_barriers,
-            );
-
-            let src_layers = vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .mip_level(0)
-                .base_array_layer(src_array_layer)
-                .layer_count(1);
-            let dst_layers = vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .mip_level(0)
-                .base_array_layer(0)
-                .layer_count(1);
-            let extent = vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            };
-            if sample_count > 1 {
-                let region = vk::ImageResolve::default()
-                    .src_subresource(src_layers)
-                    .dst_subresource(dst_layers)
-                    .extent(extent);
-                self.device.cmd_resolve_image(
-                    slot.cmd,
-                    src_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    slot.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
-            } else {
-                let region = vk::ImageCopy::default()
-                    .src_subresource(src_layers)
-                    .dst_subresource(dst_layers)
-                    .extent(extent);
-                self.device.cmd_copy_image(
-                    slot.cmd,
-                    src_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    slot.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
-            }
-
-            let src_restore = vk::ImageMemoryBarrier::default()
-                .image(src_image)
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .subresource_range(src_sub);
-            self.device.cmd_pipeline_barrier(
-                slot.cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[src_restore],
-            );
-            let dst_ready = vk::ImageMemoryBarrier::default()
-                .image(slot.image)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::empty())
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .subresource_range(dst_sub);
-            self.device.cmd_pipeline_barrier(
-                slot.cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[dst_ready],
-            );
-            self.device
-                .end_command_buffer(slot.cmd)
-                .map_err(|e| format!("end copy cmd: {e:?}"))?;
-
-            let cmds = [slot.cmd];
-            let sems = [slot.sync_sem];
-            let mut submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            if self.has_sync_fd_ext {
-                submit = submit.signal_semaphores(&sems);
-            }
-            self.device
-                .queue_submit(self.queue, &[submit], slot.fence)
-                .map_err(|e| format!("submit copy cmd: {e:?}"))?;
-
-            let sync_fd = if self.has_sync_fd_ext {
-                let fd_info = vk::SemaphoreGetFdInfoKHR::default()
-                    .semaphore(slot.sync_sem)
-                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-                let raw = self
-                    .ext_sem_fd
-                    .get_semaphore_fd(&fd_info)
-                    .map_err(|e| format!("get copy sync_fd: {e:?}"))?;
-                if raw >= 0 {
-                    Some(OwnedFd::from_raw_fd(raw))
+        let is_overlay = eye >= 2;
+        self.inner.export_copy(
+            CopyExportRequest {
+                pool: if is_overlay {
+                    ExportPoolKind::Aux
                 } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if sync_fd.is_none() {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, 500_000_000)
-                    .map_err(|e| format!("wait copy fence fallback: {e:?}"))?;
-            }
-
-            Ok(CopyExportOutcome {
-                image_id: slot.image_id,
-                register,
-                unregisters,
-                sync_fd,
-            })
-        }
+                    ExportPoolKind::Main
+                },
+                owner_key: u64::from(eye),
+                src_image,
+                src_array_layer,
+                src_layout: SrcLayoutMode::ColorAttachment,
+                width,
+                height,
+                sample_count,
+                format,
+                wait_sync: is_overlay,
+            },
+            alloc_id,
+        )
     }
 }
 
@@ -1062,39 +303,17 @@ pub(crate) fn release_swapchain_resources(
     }
 }
 
-fn enumerate_device_extensions(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-) -> Vec<String> {
-    // SAFETY: `physical` belongs to live `instance`.
-    unsafe { instance.enumerate_device_extension_properties(physical) }
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| {
-            // SAFETY: Vulkan guarantees NUL-terminated ASCII extension names.
-            unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }
-                .to_str()
-                .ok()
-                .map(str::to_owned)
-        })
-        .collect()
-}
-
 fn select_physical_device(
     vk_instance: xr::platform::VkInstance,
 ) -> Result<vk::PhysicalDevice, xr::Result> {
-    // SAFETY: keep dynamically loaded Vulkan loader live for this call.
-    let entry = unsafe { ash::Entry::load() }.map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
+    let raw_inst = vk::Instance::from_raw(vk_instance as u64);
     // SAFETY: Khronos contract guarantees `vk_instance` is a live `VkInstance`.
-    let loaded = unsafe {
-        ash::Instance::load(
-            entry.static_fn(),
-            vk::Instance::from_raw(vk_instance as u64),
-        )
-    };
-    if let Ok(pd) = snail_gpu::select_hardware(&loaded) {
+    if let Some(pd) = unsafe { snail_vk_export::select_physical_device(raw_inst) } {
         return Ok(pd);
     }
+    // Fallback for software/CPU Vulkan adapters (e.g. Lavapipe in headless CI).
+    let entry = unsafe { ash::Entry::load() }.map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
+    let loaded = unsafe { ash::Instance::load(entry.static_fn(), raw_inst) };
     let devices = unsafe { loaded.enumerate_physical_devices() }
         .map_err(|_| xr::Result::ERROR_GRAPHICS_DEVICE_INVALID)?;
     devices
@@ -1137,7 +356,7 @@ fn fill_graphics_requirements(
     }
     // SAFETY: writable, initialized graphics requirements output follows valid usage.
     let output = unsafe { &mut *output };
-    if output.ty != xr::GraphicsRequirementsVulkanKHR::TYPE || !output.next.is_null() {
+    if output.ty != xr::GraphicsRequirementsVulkanKHR::TYPE {
         return Err(xr::Result::ERROR_VALIDATION_FAILURE);
     }
     output.min_api_version_supported = xr::Version::new(1, 1, 0);
@@ -1244,9 +463,7 @@ pub(super) unsafe extern "system" fn graphics_device2(
     }
     // SAFETY: caller provides initialized `XrVulkanGraphicsDeviceGetInfoKHR`.
     let get_info = unsafe { &*get_info };
-    if get_info.ty != xr::VulkanGraphicsDeviceGetInfoKHR::TYPE
-        || !get_info.next.is_null()
-        || get_info.vulkan_instance.is_null()
+    if get_info.ty != xr::VulkanGraphicsDeviceGetInfoKHR::TYPE || get_info.vulkan_instance.is_null()
     {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
@@ -1276,7 +493,6 @@ pub(super) unsafe extern "system" fn create_vulkan_instance(
     // SAFETY: caller supplies initialized `XrVulkanInstanceCreateInfoKHR`.
     let info = unsafe { &*create_info };
     if info.ty != xr::VulkanInstanceCreateInfoKHR::TYPE
-        || !info.next.is_null()
         || !info.create_flags.is_empty()
         || info.vulkan_create_info.is_null()
     {
@@ -1393,7 +609,6 @@ pub(super) unsafe extern "system" fn create_vulkan_device(
     // SAFETY: caller supplies initialized `XrVulkanDeviceCreateInfoKHR`.
     let info = unsafe { &*create_info };
     if info.ty != xr::VulkanDeviceCreateInfoKHR::TYPE
-        || !info.next.is_null()
         || !info.create_flags.is_empty()
         || info.vulkan_physical_device.is_null()
         || info.vulkan_create_info.is_null()
@@ -1548,7 +763,7 @@ pub(super) unsafe extern "system" fn create_swapchain(
     }
     // SAFETY: caller provides initialized readable creation input.
     let info = unsafe { &*info };
-    if info.ty != xr::SwapchainCreateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::SwapchainCreateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let Some(vk_samples) = vk_sample_count(info.sample_count) else {
@@ -1597,6 +812,9 @@ pub(super) unsafe extern "system" fn create_swapchain(
     };
 
     let vk_usage = map_vk_usage(info.usage_flags, is_depth);
+    let mutable_format = info
+        .usage_flags
+        .contains(xr::SwapchainUsageFlags::MUTABLE_FORMAT);
 
     // Choose backing strategy:
     // 1. OpenGL (`XR_KHR_opengl_enable`)
@@ -1689,6 +907,7 @@ pub(super) unsafe extern "system" fn create_swapchain(
             } else {
                 let mut direct_dmabuf: Option<SwapchainBacking> = None;
                 if !is_depth
+                    && !mutable_format
                     && session.ipc.has_frame_sink()
                     && info.array_size == 1
                     && info.sample_count == 1
@@ -1786,6 +1005,7 @@ pub(super) unsafe extern "system" fn create_swapchain(
                             vk_samples,
                             vk_format,
                             vk_usage,
+                            mutable_format,
                         ) {
                             Ok(pair) => created.push(pair),
                             Err(_) => {
@@ -1897,7 +1117,7 @@ pub(super) unsafe extern "system" fn swapchain_images(
         for (index, img) in images.iter().enumerate() {
             // SAFETY: OpenGL binding requires `XrSwapchainImageOpenGLKHR`.
             let target = unsafe { &mut *output.cast::<xr::SwapchainImageOpenGLKHR>().add(index) };
-            if target.ty != xr::SwapchainImageOpenGLKHR::TYPE || !target.next.is_null() {
+            if target.ty != xr::SwapchainImageOpenGLKHR::TYPE {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             }
             target.image = img.gl_texture;
@@ -1918,7 +1138,7 @@ pub(super) unsafe extern "system" fn swapchain_images(
     for (index, raw_image) in raw_handles.into_iter().enumerate() {
         // SAFETY: Vulkan binding requires `XrSwapchainImageVulkanKHR` (alias of `Vulkan2KHR`).
         let target = unsafe { &mut *output.cast::<xr::SwapchainImageVulkanKHR>().add(index) };
-        if target.ty != xr::SwapchainImageVulkanKHR::TYPE || !target.next.is_null() {
+        if target.ty != xr::SwapchainImageVulkanKHR::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         target.image = raw_image;
@@ -1937,7 +1157,7 @@ pub(super) unsafe extern "system" fn acquire_image(
     if !info.is_null() {
         // SAFETY: nonnull optional acquire input is readable.
         let info = unsafe { &*info };
-        if info.ty != xr::SwapchainImageAcquireInfo::TYPE || !info.next.is_null() {
+        if info.ty != xr::SwapchainImageAcquireInfo::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
     }
@@ -2003,10 +1223,7 @@ pub(super) unsafe extern "system" fn wait_image(
     }
     // SAFETY: caller provides readable wait parameters.
     let info = unsafe { &*info };
-    if info.ty != xr::SwapchainImageWaitInfo::TYPE
-        || !info.next.is_null()
-        || info.timeout.as_nanos() < 0
-    {
+    if info.ty != xr::SwapchainImageWaitInfo::TYPE || info.timeout.as_nanos() < 0 {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let mut state = xr_try!(locked());
@@ -2026,7 +1243,7 @@ pub(super) unsafe extern "system" fn release_image(
     if !info.is_null() {
         // SAFETY: nonnull optional release input is readable.
         let info = unsafe { &*info };
-        if info.ty != xr::SwapchainImageReleaseInfo::TYPE || !info.next.is_null() {
+        if info.ty != xr::SwapchainImageReleaseInfo::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
     }

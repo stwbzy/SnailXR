@@ -21,23 +21,30 @@ pub(super) unsafe extern "system" fn wait_frame(
     if !info.is_null() {
         // SAFETY: nonnull optional wait input points to an initialized structure.
         let info = unsafe { &*info };
-        if info.ty != xr::FrameWaitInfo::TYPE || !info.next.is_null() {
+        if info.ty != xr::FrameWaitInfo::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
     }
     // SAFETY: output storage is valid for this entire synchronous call.
     let output = unsafe { &mut *output };
-    if output.ty != xr::FrameState::TYPE || !output.next.is_null() {
+    if output.ty != xr::FrameState::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let mut state = xr_try!(locked());
+    // Per OpenXR §10.3: pipelining `xrWaitFrame` while a prior frame is between
+    // `xrBeginFrame` and `xrEndFrame` is valid. Only block if another `xrWaitFrame`
+    // is already sleeping or has not yet been consumed by `xrBeginFrame`.
+    loop {
+        let session = xr_try!(state.session(handle));
+        if !session.running {
+            return xr::Result::ERROR_SESSION_NOT_RUNNING;
+        }
+        if !session.frame_waiting && !session.frame_waited {
+            break;
+        }
+        state = xr_try!(wait_frame_state_timeout(state, Duration::from_millis(50)));
+    }
     let session = xr_try!(state.session(handle));
-    if !session.running {
-        return xr::Result::ERROR_SESSION_NOT_RUNNING;
-    }
-    if session.phase != FramePhase::Idle {
-        return xr::Result::ERROR_CALL_ORDER_INVALID;
-    }
     let (period, refresh_period_ns, pace_divisor) =
         if session.ipc.has_frame_sink() || session.ipc.feedback().has_live_feedback() {
             let (refresh_ns, divisor) = session.ipc.feedback().refresh_period_and_divisor();
@@ -78,7 +85,7 @@ pub(super) unsafe extern "system" fn wait_frame(
         }
         delay.min(period)
     };
-    session.phase = FramePhase::Waiting;
+    session.frame_waiting = true;
     drop(state);
     // WaitFrame is the sole intentional pacer. Neither provider state nor GPU
     // queue mutex is held while sleeping; submission/encoding never waits here.
@@ -87,11 +94,10 @@ pub(super) unsafe extern "system" fn wait_frame(
     }
     let mut state = xr_try!(locked());
     let session = xr_try!(state.session(handle));
+    session.frame_waiting = false;
     if !session.running {
+        notify_frame_state();
         return xr::Result::ERROR_SESSION_NOT_RUNNING;
-    }
-    if session.phase != FramePhase::Waiting {
-        return xr::Result::ERROR_CALL_ORDER_INVALID;
     }
     let wake_u64 = xr_try!(now()).as_nanos();
     session.phase_pacer.record_wake(wake_u64);
@@ -101,7 +107,8 @@ pub(super) unsafe extern "system" fn wait_frame(
         .map(|value| value.max(previous.saturating_add(period)))
         .ok_or(xr::Result::ERROR_RUNTIME_FAILURE));
     session.last_prediction = prediction;
-    session.phase = FramePhase::Waited;
+    session.frame_waited = true;
+    notify_frame_state();
     output.predicted_display_time = xr::Time::from_nanos(prediction);
     output.predicted_display_period = xr::Duration::from_nanos(period);
     output.should_render =
@@ -120,7 +127,7 @@ pub(super) unsafe extern "system" fn begin_frame(
     if !info.is_null() {
         // SAFETY: nonnull optional begin input points to initialized storage.
         let info = unsafe { &*info };
-        if info.ty != xr::FrameBeginInfo::TYPE || !info.next.is_null() {
+        if info.ty != xr::FrameBeginInfo::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
     }
@@ -130,12 +137,19 @@ pub(super) unsafe extern "system" fn begin_frame(
     if !session.running {
         return xr::Result::ERROR_SESSION_NOT_RUNNING;
     }
-    if session.phase != FramePhase::Waited {
+    if !session.frame_waited {
         return xr::Result::ERROR_CALL_ORDER_INVALID;
     }
+    session.frame_waited = false;
+    let discarded = session.frame_begun;
+    session.frame_begun = true;
     session.frame_begin_ns = begin_ns;
-    session.phase = FramePhase::Begun;
-    xr::Result::SUCCESS
+    notify_frame_state();
+    if discarded {
+        xr::Result::FRAME_DISCARDED
+    } else {
+        xr::Result::SUCCESS
+    }
 }
 
 fn fov_valid(fov: xr::Fovf) -> bool {
@@ -286,7 +300,9 @@ fn quad_space_transform(
     let (mode, base_xf) = match space {
         AnySpace::Reference(ref_space) => {
             let mode = match ref_space.kind {
-                xr::ReferenceSpaceType::STAGE => OVERLAY_TRANSFORM_ABSOLUTE_STANDING,
+                xr::ReferenceSpaceType::STAGE | xr::ReferenceSpaceType::LOCAL_FLOOR => {
+                    OVERLAY_TRANSFORM_ABSOLUTE_STANDING
+                }
                 xr::ReferenceSpaceType::LOCAL => OVERLAY_TRANSFORM_ABSOLUTE_SEATED,
                 xr::ReferenceSpaceType::VIEW => OVERLAY_TRANSFORM_HEAD_RELATIVE,
                 _ => return Err(xr::Result::ERROR_LAYER_INVALID),
@@ -470,9 +486,10 @@ fn submit_ipc_eye(
             SwapchainBacking::DirectDmabuf { images } => {
                 let img = &images[eye.image_idx];
                 let sync_fd = if let Some(vk_ctx) = session.vk_export.as_ref() {
-                    vk_ctx
-                        .export_direct_dmabuf_sync(img)
-                        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?
+                    vk_ctx.export_direct_dmabuf_sync(img).map_err(|e| {
+                        eprintln!("snail-openxr-provider: export_direct_dmabuf_sync failed: {e}");
+                        xr::Result::ERROR_RUNTIME_FAILURE
+                    })?
                 } else {
                     None
                 };
@@ -528,7 +545,10 @@ fn submit_ipc_eye(
                             next_id
                         },
                     )
-                    .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?
+                    .map_err(|e| {
+                        eprintln!("snail-openxr-provider: export_copy_layer failed: {e}");
+                        xr::Result::ERROR_RUNTIME_FAILURE
+                    })?
             };
             if allocated {
                 session.next_ipc_image_id = next_id.checked_add(1).unwrap_or(1);
@@ -737,7 +757,7 @@ pub(super) unsafe extern "system" fn end_frame(
     }
     // SAFETY: initialized frame-end input remains readable throughout this call.
     let info = unsafe { &*info };
-    if info.ty != xr::FrameEndInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::FrameEndInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if info.display_time.as_nanos() <= 0 {
@@ -756,12 +776,12 @@ pub(super) unsafe extern "system" fn end_frame(
         if !session.running {
             return xr::Result::ERROR_SESSION_NOT_RUNNING;
         }
-        if session.phase != FramePhase::Begun {
+        if !session.frame_begun {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
         }
         if info.layer_count == 0 {
             let _ = submit_ipc_quad_layers(session, &[]);
-            session.phase = FramePhase::Idle;
+            session.frame_begun = false;
             state.report.frames_ended = state.report.frames_ended.saturating_add(1);
             return xr::Result::SUCCESS;
         }
@@ -791,7 +811,7 @@ pub(super) unsafe extern "system" fn end_frame(
     if extracted.projection.is_none() {
         let session = xr_try!(state.session(handle));
         quad_submitted = xr_try!(submit_ipc_quad_layers(session, &extracted.quads));
-        session.phase = FramePhase::Idle;
+        session.frame_begun = false;
         state.report.frames_ended = state.report.frames_ended.saturating_add(1);
         state.report.quad_layers_submitted = state
             .report
@@ -852,8 +872,11 @@ pub(super) unsafe extern "system" fn end_frame(
             Ok(SubmitResult::Submitted) => captured = 2,
             Ok(SubmitResult::WouldBlock) => capture_drop = true,
             Err(_) => {
-                session.phase = FramePhase::Idle;
+                session.frame_begun = false;
+                session.frame_waited = false;
+                session.frame_waiting = false;
                 session.running = false;
+                notify_frame_state();
                 return xr::Result::ERROR_SESSION_LOST;
             }
         }
@@ -878,7 +901,7 @@ pub(super) unsafe extern "system" fn end_frame(
         quad_submitted = xr_try!(submit_ipc_quad_layers(session, &extracted.quads));
     }
 
-    session.phase = FramePhase::Idle;
+    session.frame_begun = false;
     state.next_frame = FrameId::new(next);
     state.report.last_frame_id = Some(frame_id);
     state.report.frames_ended = state.report.frames_ended.saturating_add(1);

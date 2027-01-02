@@ -7,6 +7,7 @@ use snail_core::{
 mod calibration;
 mod drs;
 mod rigid;
+mod space_drag;
 
 pub use calibration::{
     head_reference_pose, AppAnchor, AppSpaceBinding, CalibratedTracking, CalibrationError,
@@ -17,6 +18,7 @@ pub use drs::{
     DynamicRenderTargetSink, NoopRenderTargetSink, RenderTargetGeometry, RenderTimingFeedback,
 };
 pub use rigid::{RigidTransform, TransformError};
+pub use space_drag::{SpaceDrag, SpaceKey};
 
 /// One receiver-validated tracking update for a PC runtime adapter.
 ///

@@ -327,7 +327,9 @@ pub(crate) fn parse_binding_path(
 
     let component = match (profile, hand, suffix) {
         // Common poses and haptics across all three profiles.
-        (_, _, "/input/grip/pose") => InputComponent::GripPose,
+        (_, _, "/input/grip/pose" | "/input/grip_surface/pose" | "/input/palm_ext/pose") => {
+            InputComponent::GripPose
+        }
         (_, _, "/input/aim/pose") => InputComponent::AimPose,
         (_, _, "/output/haptic") => InputComponent::HapticOutput,
 
@@ -782,17 +784,9 @@ pub(crate) fn locate_action_space_in_stage(
             if let Ok(base_xf) = RigidTransform::from_pose(base_sample.pose) {
                 if let Ok(composed) = base_xf.compose(action_space.pose_in_action_space) {
                     if let Ok(pose) = composed.to_pose() {
-                        let mut position = pose.position;
-                        if base_sample.validity.position.is_valid() {
-                            for (coord, delta) in
-                                position.iter_mut().zip(tracking.space_drag_offset)
-                            {
-                                *coord += delta;
-                            }
-                        }
                         return Some(PoseSample {
                             pose: Pose {
-                                position,
+                                position: pose.position,
                                 orientation: pose.orientation,
                                 linear_velocity: base_sample.pose.linear_velocity,
                                 angular_velocity: base_sample.pose.angular_velocity,
@@ -866,7 +860,7 @@ pub(super) unsafe extern "system" fn create_action_set(
     }
     // SAFETY: caller supplies initialized `XrActionSetCreateInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::ActionSetCreateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::ActionSetCreateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let name = xr_try!(c_char_buf_to_string(&info.action_set_name));
@@ -956,7 +950,7 @@ pub(super) unsafe extern "system" fn create_action(
     }
     // SAFETY: caller supplies initialized `XrActionCreateInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::ActionCreateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::ActionCreateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if !matches!(
@@ -1074,7 +1068,6 @@ pub(super) unsafe extern "system" fn suggest_interaction_profile_bindings(
     // SAFETY: caller provides initialized `XrInteractionProfileSuggestedBinding`.
     let suggested = unsafe { &*suggested };
     if suggested.ty != xr::InteractionProfileSuggestedBinding::TYPE
-        || !suggested.next.is_null()
         || (suggested.count_suggested_bindings > 0 && suggested.suggested_bindings.is_null())
     {
         return xr::Result::ERROR_VALIDATION_FAILURE;
@@ -1133,7 +1126,6 @@ pub(super) unsafe extern "system" fn attach_session_action_sets(
     // SAFETY: caller provides initialized `XrSessionActionSetsAttachInfo`.
     let info = unsafe { &*info };
     if info.ty != xr::SessionActionSetsAttachInfo::TYPE
-        || !info.next.is_null()
         || info.count_action_sets == 0
         || info.action_sets.is_null()
     {
@@ -1193,7 +1185,7 @@ pub(super) unsafe extern "system" fn get_current_interaction_profile(
     }
     // SAFETY: caller owns writable initialized `XrInteractionProfileState`.
     let output = unsafe { &mut *output };
-    if output.ty != xr::InteractionProfileState::TYPE || !output.next.is_null() {
+    if output.ty != xr::InteractionProfileState::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let mut state = xr_try!(locked());
@@ -1231,7 +1223,6 @@ pub(super) unsafe extern "system" fn sync_actions(
     // SAFETY: caller supplies initialized `XrActionsSyncInfo`.
     let info = unsafe { &*info };
     if info.ty != xr::ActionsSyncInfo::TYPE
-        || !info.next.is_null()
         || (info.count_active_action_sets > 0 && info.active_action_sets.is_null())
     {
         return xr::Result::ERROR_VALIDATION_FAILURE;
@@ -1471,11 +1462,7 @@ pub(super) unsafe extern "system" fn get_action_state_boolean(
     }
     // SAFETY: caller supplies initialized input and writable output structs.
     let (info, output) = unsafe { (&*info, &mut *output) };
-    if info.ty != xr::ActionStateGetInfo::TYPE
-        || !info.next.is_null()
-        || output.ty != xr::ActionStateBoolean::TYPE
-        || !output.next.is_null()
-    {
+    if info.ty != xr::ActionStateGetInfo::TYPE || output.ty != xr::ActionStateBoolean::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -1545,11 +1532,7 @@ pub(super) unsafe extern "system" fn get_action_state_float(
     }
     // SAFETY: caller supplies initialized input and writable output structs.
     let (info, output) = unsafe { (&*info, &mut *output) };
-    if info.ty != xr::ActionStateGetInfo::TYPE
-        || !info.next.is_null()
-        || output.ty != xr::ActionStateFloat::TYPE
-        || !output.next.is_null()
-    {
+    if info.ty != xr::ActionStateGetInfo::TYPE || output.ty != xr::ActionStateFloat::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -1621,11 +1604,7 @@ pub(super) unsafe extern "system" fn get_action_state_vector2f(
     }
     // SAFETY: caller supplies initialized input and writable output structs.
     let (info, output) = unsafe { (&*info, &mut *output) };
-    if info.ty != xr::ActionStateGetInfo::TYPE
-        || !info.next.is_null()
-        || output.ty != xr::ActionStateVector2f::TYPE
-        || !output.next.is_null()
-    {
+    if info.ty != xr::ActionStateGetInfo::TYPE || output.ty != xr::ActionStateVector2f::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -1703,11 +1682,7 @@ pub(super) unsafe extern "system" fn get_action_state_pose(
     }
     // SAFETY: caller supplies initialized input and writable output structs.
     let (info, output) = unsafe { (&*info, &mut *output) };
-    if info.ty != xr::ActionStateGetInfo::TYPE
-        || !info.next.is_null()
-        || output.ty != xr::ActionStatePose::TYPE
-        || !output.next.is_null()
-    {
+    if info.ty != xr::ActionStateGetInfo::TYPE || output.ty != xr::ActionStatePose::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -1764,7 +1739,7 @@ pub(super) unsafe extern "system" fn create_action_space(
     }
     // SAFETY: caller supplies initialized `XrActionSpaceCreateInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::ActionSpaceCreateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::ActionSpaceCreateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if !valid_pose(info.pose_in_action_space) {
@@ -1832,7 +1807,7 @@ pub(super) unsafe extern "system" fn enumerate_bound_sources_for_action(
     }
     // SAFETY: caller supplies initialized `XrBoundSourcesForActionEnumerateInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::BoundSourcesForActionEnumerateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::BoundSourcesForActionEnumerateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -1880,10 +1855,7 @@ pub(super) unsafe extern "system" fn get_input_source_localized_name(
     }
     // SAFETY: caller supplies initialized `XrInputSourceLocalizedNameGetInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::InputSourceLocalizedNameGetInfo::TYPE
-        || !info.next.is_null()
-        || info.which_components.is_empty()
-    {
+    if info.ty != xr::InputSourceLocalizedNameGetInfo::TYPE || info.which_components.is_empty() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let state = xr_try!(locked());
@@ -2017,11 +1989,7 @@ pub(super) unsafe extern "system" fn apply_haptic_feedback(
     }
     // SAFETY: caller supplies initialized `XrHapticActionInfo` and `XrHapticBaseHeader`.
     let (info, header) = unsafe { (&*info, &*feedback) };
-    if info.ty != xr::HapticActionInfo::TYPE
-        || !info.next.is_null()
-        || header.ty != xr::HapticVibration::TYPE
-        || !header.next.is_null()
-    {
+    if info.ty != xr::HapticActionInfo::TYPE || header.ty != xr::HapticVibration::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     // SAFETY: checked `HAPTIC_VIBRATION` structure type guarantees valid `XrHapticVibration`.
@@ -2053,7 +2021,7 @@ pub(super) unsafe extern "system" fn stop_haptic_feedback(
     }
     // SAFETY: caller supplies initialized `XrHapticActionInfo`.
     let info = unsafe { &*info };
-    if info.ty != xr::HapticActionInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::HapticActionInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     dispatch_haptics(handle, info, 0.0, 0.0, 0.0)

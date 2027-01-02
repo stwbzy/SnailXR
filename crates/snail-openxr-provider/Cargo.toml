@@ -17,6 +17,7 @@ snail-runtime = { path = "../snail-runtime" }
 snail-timing = { path = "../snail-timing" }
 snail-local-ipc = { path = "../snail-local-ipc" }
 snail-gpu = { path = "../snail-gpu" }
+snail-vk-export = { path = "../snail-vk-export" }
 
 [lints.rust]
 unsafe_code = "allow"

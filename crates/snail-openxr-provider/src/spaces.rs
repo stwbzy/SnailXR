@@ -80,7 +80,9 @@ fn reference_space_origin(
             .map(|head| RigidTransform::from_pose(head.pose)?.compose(local_offset))
             .transpose()
             .map_err(|_| xr::Result::ERROR_POSE_INVALID),
-        xr::ReferenceSpaceType::STAGE => Ok(Some(local_offset)),
+        xr::ReferenceSpaceType::STAGE | xr::ReferenceSpaceType::LOCAL_FLOOR => {
+            Ok(Some(local_offset))
+        }
         xr::ReferenceSpaceType::LOCAL => {
             if live_stage_coords {
                 let stage_from_local = RigidTransform::new(
@@ -188,6 +190,7 @@ pub(super) unsafe extern "system" fn reference_spaces(
                 xr::ReferenceSpaceType::VIEW,
                 xr::ReferenceSpaceType::LOCAL,
                 xr::ReferenceSpaceType::STAGE,
+                xr::ReferenceSpaceType::LOCAL_FLOOR,
             ],
             capacity,
             count,
@@ -217,7 +220,9 @@ pub(super) unsafe extern "system" fn reference_space_bounds_rect(
             }
             xr::Result::SUCCESS
         }
-        xr::ReferenceSpaceType::LOCAL | xr::ReferenceSpaceType::VIEW => {
+        xr::ReferenceSpaceType::LOCAL
+        | xr::ReferenceSpaceType::VIEW
+        | xr::ReferenceSpaceType::LOCAL_FLOOR => {
             // SAFETY: caller owns writable `Extent2Df`.
             unsafe {
                 *bounds = xr::Extent2Df {
@@ -241,7 +246,7 @@ pub(super) unsafe extern "system" fn create_space(
     }
     // SAFETY: the creation input is initialized/readable during this call.
     let info = unsafe { &*info };
-    if info.ty != xr::ReferenceSpaceCreateInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::ReferenceSpaceCreateInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if !matches!(
@@ -249,6 +254,7 @@ pub(super) unsafe extern "system" fn create_space(
         xr::ReferenceSpaceType::LOCAL
             | xr::ReferenceSpaceType::STAGE
             | xr::ReferenceSpaceType::VIEW
+            | xr::ReferenceSpaceType::LOCAL_FLOOR
     ) {
         return xr::Result::ERROR_REFERENCE_SPACE_UNSUPPORTED;
     }
@@ -374,17 +380,21 @@ pub(super) unsafe extern "system" fn locate_space(
     if output.ty != xr::SpaceLocation::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let velocity_out: Option<&mut xr::SpaceVelocity> = if output.next.is_null() {
-        None
-    } else {
-        // SAFETY: validate optional `XrSpaceVelocity` chained in `output.next`.
-        let header = unsafe { &*output.next.cast::<xr::BaseOutStructure>() };
-        if header.ty != xr::SpaceVelocity::TYPE || !header.next.is_null() {
-            return xr::Result::ERROR_VALIDATION_FAILURE;
+    let mut velocity_out: Option<&mut xr::SpaceVelocity> = None;
+    let mut cursor = output.next;
+    for _ in 0..32 {
+        if cursor.is_null() {
+            break;
         }
-        // SAFETY: checked `SPACE_VELOCITY` tag guarantees writable `XrSpaceVelocity`.
-        Some(unsafe { &mut *output.next.cast::<xr::SpaceVelocity>() })
-    };
+        // SAFETY: OpenXR `next` chain nodes start with `XrBaseOutStructure`.
+        let header = unsafe { &*cursor.cast::<xr::BaseOutStructure>() };
+        if header.ty == xr::SpaceVelocity::TYPE {
+            // SAFETY: checked `SPACE_VELOCITY` tag guarantees writable `XrSpaceVelocity`.
+            velocity_out = Some(unsafe { &mut *cursor.cast::<xr::SpaceVelocity>() });
+            break;
+        }
+        cursor = header.next.cast();
+    }
 
     let mut state = xr_try!(locked());
     let State {
@@ -479,6 +489,168 @@ pub(super) unsafe extern "system" fn locate_space(
     xr::Result::SUCCESS
 }
 
+pub(super) unsafe extern "system" fn locate_spaces(
+    handle: xr::Session,
+    locate_info: *const xr::SpacesLocateInfo,
+    space_locations: *mut xr::SpaceLocations,
+) -> xr::Result {
+    if locate_info.is_null() || space_locations.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    // SAFETY: caller supplies initialized locate input and writable output structs.
+    let (info, out) = unsafe { (&*locate_info, &mut *space_locations) };
+    if info.ty != xr::SpacesLocateInfo::TYPE || out.ty != xr::SpaceLocations::TYPE {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    if info.time.as_nanos() <= 0 {
+        return xr::Result::ERROR_TIME_INVALID;
+    }
+    let count = info.space_count as usize;
+    if count == 0
+        || info.spaces.is_null()
+        || out.locations.is_null()
+        || out.location_count < info.space_count
+    {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+
+    // Optional OpenXR 1.1 `XrSpaceVelocities` chained on `space_locations.next`.
+    let mut velocities_out: Option<&mut xr::SpaceVelocities> = None;
+    let mut cursor = out.next;
+    for _ in 0..32 {
+        if cursor.is_null() {
+            break;
+        }
+        // SAFETY: OpenXR `next` chain nodes start with `XrBaseOutStructure`.
+        let header = unsafe { &*cursor.cast::<xr::BaseOutStructure>() };
+        if header.ty == xr::SpaceVelocities::TYPE {
+            // SAFETY: checked `SPACE_VELOCITIES` tag guarantees writable `XrSpaceVelocities`.
+            let v = unsafe { &mut *cursor.cast::<xr::SpaceVelocities>() };
+            if v.velocities.is_null() || v.velocity_count < info.space_count {
+                return xr::Result::ERROR_VALIDATION_FAILURE;
+            }
+            velocities_out = Some(v);
+            break;
+        }
+        cursor = header.next.cast();
+    }
+
+    let mut state = xr_try!(locked());
+    let State {
+        instance: Some(ref inst),
+        session: Some(ref mut session),
+        ..
+    } = *state
+    else {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    };
+    if session.handle != handle.into_raw() {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    }
+    let base_kind = xr_try!(resolve_any_space(session, info.base_space));
+    let mut source_kinds = Vec::with_capacity(count);
+    let mut needs_head = matches!(
+        base_kind,
+        AnySpace::Reference(SpaceData {
+            kind: xr::ReferenceSpaceType::VIEW,
+            ..
+        })
+    );
+    for i in 0..count {
+        // SAFETY: bounded by `info.space_count`.
+        let sp = unsafe { *info.spaces.add(i) };
+        let kind = xr_try!(resolve_any_space(session, sp));
+        if matches!(
+            kind,
+            AnySpace::Reference(SpaceData {
+                kind: xr::ReferenceSpaceType::VIEW,
+                ..
+            })
+        ) {
+            needs_head = true;
+        }
+        source_kinds.push(kind);
+    }
+
+    let head = if needs_head {
+        xr_try!(tracking::head_pose_in_world(session, info.time))
+    } else {
+        None
+    };
+    let live_stage_coords = session.ipc.has_pose_source() && !session.remote_input;
+    let (base_xf, base_flags, _) = xr_try!(evaluate_any_space(
+        &inst.actions,
+        session,
+        base_kind,
+        live_stage_coords,
+        head
+    ));
+
+    for (i, source_kind) in source_kinds.into_iter().enumerate() {
+        let (source_xf, source_flags, source_sample) = xr_try!(evaluate_any_space(
+            &inst.actions,
+            session,
+            source_kind,
+            live_stage_coords,
+            head
+        ));
+        // SAFETY: checked `out.location_count >= info.space_count`.
+        let loc = unsafe { &mut *out.locations.add(i) };
+        if let (Some(source_xf), Some(base_xf)) = (source_xf, base_xf) {
+            loc.location_flags = source_flags & base_flags;
+            let relative = xr_try!(base_xf
+                .inverse()
+                .and_then(|inv| inv.compose(source_xf))
+                .map_err(|_| xr::Result::ERROR_POSE_INVALID));
+            loc.pose = xr_try!(native_pose(relative));
+            if let Some(ref mut vels) = velocities_out {
+                // SAFETY: checked `v.velocity_count >= info.space_count`.
+                let vel = unsafe { &mut *vels.velocities.add(i) };
+                vel.velocity_flags = xr::SpaceVelocityFlags::EMPTY;
+                vel.linear_velocity = xr::Vector3f::default();
+                vel.angular_velocity = xr::Vector3f::default();
+                if let (Some(sample), Ok(base_pose)) = (source_sample, base_xf.to_pose()) {
+                    if sample.validity.linear_velocity_valid {
+                        let lv = rotate_vec_by_quat_inv(
+                            base_pose.orientation,
+                            sample.pose.linear_velocity,
+                        );
+                        vel.linear_velocity = xr::Vector3f {
+                            x: lv[0],
+                            y: lv[1],
+                            z: lv[2],
+                        };
+                        vel.velocity_flags |= xr::SpaceVelocityFlags::LINEAR_VALID;
+                    }
+                    if sample.validity.angular_velocity_valid {
+                        let av = rotate_vec_by_quat_inv(
+                            base_pose.orientation,
+                            sample.pose.angular_velocity,
+                        );
+                        vel.angular_velocity = xr::Vector3f {
+                            x: av[0],
+                            y: av[1],
+                            z: av[2],
+                        };
+                        vel.velocity_flags |= xr::SpaceVelocityFlags::ANGULAR_VALID;
+                    }
+                }
+            }
+        } else {
+            loc.location_flags = xr::SpaceLocationFlags::EMPTY;
+            loc.pose = identity_pose([0.0; 3]);
+            if let Some(ref mut vels) = velocities_out {
+                // SAFETY: checked `v.velocity_count >= info.space_count`.
+                let vel = unsafe { &mut *vels.velocities.add(i) };
+                vel.velocity_flags = xr::SpaceVelocityFlags::EMPTY;
+                vel.linear_velocity = xr::Vector3f::default();
+                vel.angular_velocity = xr::Vector3f::default();
+            }
+        }
+    }
+    xr::Result::SUCCESS
+}
+
 pub(super) unsafe extern "system" fn locate_views(
     handle: xr::Session,
     info: *const xr::ViewLocateInfo,
@@ -505,11 +677,7 @@ pub(super) unsafe extern "system" fn locate_views(
     session.last_view_tracking = None;
     // SAFETY: initialized locate input and output headers are valid ABI storage.
     let (info, output) = unsafe { (&*info, &mut *output) };
-    if info.ty != xr::ViewLocateInfo::TYPE
-        || !info.next.is_null()
-        || output.ty != xr::ViewState::TYPE
-        || !output.next.is_null()
-    {
+    if info.ty != xr::ViewLocateInfo::TYPE || output.ty != xr::ViewState::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if info.view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO {
@@ -559,7 +727,7 @@ pub(super) unsafe extern "system" fn locate_views(
     for index in 0..2 {
         // SAFETY: capacity contains both initialized view headers.
         let view = unsafe { &mut *views.add(index) };
-        if view.ty != xr::View::TYPE || !view.next.is_null() {
+        if view.ty != xr::View::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         view.pose = if let (Some(head), Some(base)) = (head, base_xf) {

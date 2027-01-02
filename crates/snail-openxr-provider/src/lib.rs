@@ -17,7 +17,6 @@ mod graphics;
 mod ipc_bridge;
 mod lifecycle;
 mod sessions;
-mod space_drag;
 mod spaces;
 mod tracking;
 
@@ -34,8 +33,7 @@ use std::ffi::{c_char, CStr};
 use std::mem::{size_of, transmute_copy};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use ash::{vk, vk::Handle as VkHandle};
 use openxr_sys::{self as xr, Handle};
@@ -59,7 +57,7 @@ const SYSTEM: u64 = 1;
 const PERIOD: i64 = 11_111_111;
 const MAX_SPACES: usize = 8;
 const MAX_SWAPCHAINS: usize = 8;
-const MAX_EVENTS: usize = 16;
+const MAX_EVENTS: usize = 32;
 
 const EXTENSIONS: [(&[u8], u32); 9] = [
     (xr::MND_HEADLESS_EXTENSION_NAME, 3),
@@ -119,14 +117,6 @@ pub(crate) struct SpaceData {
     pub pose_in_reference_space: RigidTransform,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum FramePhase {
-    Idle,
-    Waiting,
-    Waited,
-    Begun,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum QueuedEvent {
@@ -143,16 +133,16 @@ pub(crate) enum QueuedEvent {
         from_hz: f32,
         to_hz: f32,
     },
+    ReferenceSpaceChangePending {
+        session: u64,
+        reference_space_type: xr::ReferenceSpaceType,
+        change_time: i64,
+    },
     #[allow(dead_code)]
     VisibilityMaskChanged {
         session: u64,
         view_configuration_type: xr::ViewConfigurationType,
         view_index: u32,
-    },
-    ReferenceSpaceChangePending {
-        session: u64,
-        reference_space_type: xr::ReferenceSpaceType,
-        change_time: i64,
     },
 }
 
@@ -162,8 +152,8 @@ impl QueuedEvent {
             Self::SessionStateChanged { session, .. }
             | Self::InteractionProfileChanged { session }
             | Self::DisplayRefreshRateChanged { session, .. }
-            | Self::VisibilityMaskChanged { session, .. }
-            | Self::ReferenceSpaceChangePending { session, .. } => session,
+            | Self::ReferenceSpaceChangePending { session, .. }
+            | Self::VisibilityMaskChanged { session, .. } => session,
         }
     }
 }
@@ -180,9 +170,12 @@ pub(crate) struct SessionData {
     // One historical successful LOCAL view query, not another tracking queue.
     pub last_view_tracking: Option<(u64, i64, snail_runtime::CalibratedTracking)>,
     pub last_live_pose_seq: u32,
+    pub last_space_key: Option<snail_runtime::SpaceKey>,
     pub lifecycle: xr::SessionState,
     pub running: bool,
-    pub phase: FramePhase,
+    pub frame_waiting: bool,
+    pub frame_waited: bool,
+    pub frame_begun: bool,
     pub last_prediction: i64,
     pub frame_begin_ns: i64,
     pub phase_pacer: snail_timing::PhaseSyncPacer,
@@ -346,25 +339,37 @@ impl State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static FRAME_CV: Condvar = Condvar::new();
+
+/// Acquires runtime state, serializing concurrent multi-threaded OpenXR calls
+/// (e.g. Unity main thread polling actions/spaces alongside render thread frame calls).
 pub(crate) fn locked() -> Result<MutexGuard<'static, State>, xr::Result> {
-    const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+    STATE
+        .get_or_init(|| Mutex::new(State::default()))
+        .lock()
+        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
+}
 
-    let mutex = STATE.get_or_init(|| Mutex::new(State::default()));
-    let deadline = Instant::now() + LOCK_TIMEOUT;
+/// Nonblocking lock acquisition for host-local calibration control APIs (RFC-0004).
+pub(crate) fn try_locked() -> Result<MutexGuard<'static, State>, xr::Result> {
+    STATE
+        .get_or_init(|| Mutex::new(State::default()))
+        .try_lock()
+        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
+}
 
-    loop {
-        match mutex.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {}
-        }
+pub(crate) fn notify_frame_state() {
+    FRAME_CV.notify_all();
+}
 
-        if Instant::now() >= deadline {
-            return Err(xr::Result::ERROR_RUNTIME_FAILURE);
-        }
-
-        std::thread::yield_now();
-    }
+pub(crate) fn wait_frame_state_timeout(
+    guard: MutexGuard<'static, State>,
+    timeout: std::time::Duration,
+) -> Result<MutexGuard<'static, State>, xr::Result> {
+    FRAME_CV
+        .wait_timeout(guard, timeout)
+        .map(|(g, _)| g)
+        .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)
 }
 
 /// Provider diagnostics; never a headset pose or frame channel.
@@ -579,6 +584,7 @@ unsafe extern "system" fn get_proc(
         }
         b"xrDestroySpace" => command!(destroy_space, DestroySpace),
         b"xrLocateSpace" => command!(locate_space, LocateSpace),
+        b"xrLocateSpaces" => command!(locate_spaces, LocateSpaces),
         b"xrLocateViews" => command!(locate_views, LocateViews),
 
         // Frame Loop
@@ -762,8 +768,7 @@ unsafe extern "system" fn create_instance(
     // SAFETY: caller owns initialized instance creation input during this call.
     let info = unsafe { &*info };
     if info.ty != xr::InstanceCreateInfo::TYPE
-        || !info.next.is_null()
-        || info.enabled_extension_count > 16
+        || info.enabled_extension_count > 64
         || info.enabled_extension_count > 0 && info.enabled_extension_names.is_null()
     {
         return xr::Result::ERROR_VALIDATION_FAILURE;
@@ -833,6 +838,7 @@ unsafe extern "system" fn destroy_instance(instance: xr::Instance) -> xr::Result
     state.session = None;
     state.instance = None;
     state.events.clear();
+    notify_frame_state();
     xr::Result::SUCCESS
 }
 
@@ -921,7 +927,7 @@ unsafe extern "system" fn get_system(
     }
     // SAFETY: readable system request and writable ID output follow valid usage.
     let info = unsafe { &*info };
-    if info.ty != xr::SystemGetInfo::TYPE || !info.next.is_null() {
+    if info.ty != xr::SystemGetInfo::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     if info.form_factor != xr::FormFactor::HEAD_MOUNTED_DISPLAY {
@@ -1088,7 +1094,7 @@ unsafe extern "system" fn view_descriptions(
     for index in 0..2 {
         // SAFETY: capacity includes both view structures throughout this call.
         let view = unsafe { &mut *views.add(index) };
-        if view.ty != xr::ViewConfigurationView::TYPE || !view.next.is_null() {
+        if view.ty != xr::ViewConfigurationView::TYPE {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         view.recommended_image_rect_width = rec_w;

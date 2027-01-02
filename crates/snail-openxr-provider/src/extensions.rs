@@ -95,7 +95,7 @@ pub(super) unsafe extern "system" fn get_visibility_mask(
     }
     // SAFETY: caller owns writable `XrVisibilityMaskKHR` for this call.
     let mask = unsafe { &mut *visibility_mask };
-    if mask.ty != xr::VisibilityMaskKHR::TYPE || !mask.next.is_null() {
+    if mask.ty != xr::VisibilityMaskKHR::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let mut state = xr_try!(locked());
@@ -152,7 +152,7 @@ pub(super) unsafe extern "system" fn opengl_graphics_requirements(
     }
     // SAFETY: caller provides writable `XrGraphicsRequirementsOpenGLKHR`.
     let output = unsafe { &mut *output };
-    if output.ty != xr::GraphicsRequirementsOpenGLKHR::TYPE || !output.next.is_null() {
+    if output.ty != xr::GraphicsRequirementsOpenGLKHR::TYPE {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     output.min_api_version_supported = xr::Version::new(4, 3, 0);

@@ -14,15 +14,14 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use snail_core::{HeadsetOptics, PoseSample};
+use snail_core::{HeadsetOptics, PoseSample, SessionId};
 use snail_local_ipc::{
     create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, FrameIpcClient, FrameServerMessage,
     HandPoseSnapshot, HapticPulseCmd, OverlayLayerMsg, PoseCursor, PoseReplyState, PoseV2Client,
     PoseV2Reply, PoseV3Reply, PoseV4Reply, RegisterImageMsg, ServerFrameFeedbackMsg,
     ServerOpticsMsg, ServerPacingMsg, SubmitEyeMsg, TouchPlusControllerState, UnregisterImageMsg,
 };
-
-use crate::space_drag::SpaceDrag;
+use snail_runtime::{SpaceDrag, SpaceKey};
 
 const MAX_HAPTIC_QUEUE: usize = 16;
 const MAX_FRAME_QUEUE: usize = 24;
@@ -172,14 +171,17 @@ pub(crate) fn resolve_runtime_ipc(is_graphical: bool) -> ResolvedIpcConfig {
     }
 }
 
-/// Newest live tracking snapshot pulled from `pose.sock` (Canal A).
+/// Newest live tracking snapshot pulled from `pose.sock` (Canal A), with
+/// `SPACE_DRAG_V1` translation and `world_y_offset_m` applied and synthetic
+/// space-drag button bits stripped so games never see them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LiveTrackingSnapshot {
+    pub session_id: SessionId,
+    pub reference_space_generation: u32,
     pub head: PoseSample,
     pub sequence: u32,
     pub left: TouchPlusControllerState,
     pub right: TouchPlusControllerState,
-    pub space_drag_offset: [f32; 3],
     #[allow(dead_code)]
     pub pose_time_pc_ns: u64,
 }
@@ -196,6 +198,7 @@ pub(crate) struct LiveOpticsAndFeedback {
     right_fov_bits: [AtomicU32; 4],
     optics_received: AtomicBool,
     feedback_received: AtomicBool,
+    feedback_count: AtomicU32,
     pose_connected: AtomicBool,
     frame_connected: AtomicBool,
     frames_submitted: AtomicU64,
@@ -245,6 +248,7 @@ impl Default for LiveOpticsAndFeedback {
             right_fov_bits: defaults.right_fov_rad.map(|v| AtomicU32::new(v.to_bits())),
             optics_received: AtomicBool::new(false),
             feedback_received: AtomicBool::new(false),
+            feedback_count: AtomicU32::new(0),
             pose_connected: AtomicBool::new(false),
             frame_connected: AtomicBool::new(false),
             frames_submitted: AtomicU64::new(0),
@@ -276,6 +280,11 @@ impl LiveOpticsAndFeedback {
         self.pace_divisor
             .store(msg.effective_pace_divisor(), Ordering::Release);
         self.feedback_received.store(true, Ordering::Release);
+        self.feedback_count.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn feedback_count(&self) -> u32 {
+        self.feedback_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn apply_optics(&self, msg: ServerOpticsMsg) {
@@ -736,6 +745,21 @@ fn exchange_pose(
     }
 }
 
+fn translate_sample(sample: &mut PoseSample, offset: [f32; 3]) {
+    if !sample.validity.position.is_valid() || offset == [0.0; 3] {
+        return;
+    }
+    for (pos, delta) in sample.pose.position.iter_mut().zip(offset) {
+        *pos += delta;
+    }
+}
+
+fn strip_space_drag_bits(mut ctrl: TouchPlusControllerState) -> TouchPlusControllerState {
+    ctrl.buttons_pressed &= !touch_plus_buttons::SPACE_DRAG_MASK;
+    ctrl.buttons_touched &= !touch_plus_buttons::SPACE_DRAG_MASK;
+    ctrl
+}
+
 fn apply_pose_reply(
     latest: &Mutex<Option<LiveTrackingSnapshot>>,
     space_drag: &mut SpaceDrag,
@@ -745,35 +769,56 @@ fn apply_pose_reply(
     let v2 = reply.v3.v2;
     match v2.head.state {
         PoseReplyState::Updated(update) | PoseReplyState::Unchanged(update) => {
-            let mut left = v2.left;
-            let hold =
-                left.connected && (left.buttons_pressed & touch_plus_buttons::SPACE_DRAG_HOLD != 0);
-            let reset = left.connected
-                && (left.buttons_pressed & touch_plus_buttons::SPACE_DRAG_RESET != 0);
-            let left_raw = (left.connected && left.sample.validity.position.is_tracked())
-                .then_some(left.sample.pose.position);
-            let key = Some((update.session_id, update.reference_space_generation));
-            let (space_drag_offset, reset_edge) = space_drag.update(key, hold, reset, left_raw);
+            let key: SpaceKey = (update.session_id, update.reference_space_generation.get());
+            let left_raw = v2.left;
+            let hold = left_raw.connected
+                && (left_raw.buttons_pressed & touch_plus_buttons::SPACE_DRAG_HOLD) != 0;
+            let reset = left_raw.connected
+                && (left_raw.buttons_pressed & touch_plus_buttons::SPACE_DRAG_RESET) != 0;
+            let left_pos = (left_raw.connected && left_raw.sample.validity.position.is_tracked())
+                .then_some(left_raw.sample.pose.position);
+            let (drag_offset, reset_edge) =
+                space_drag.update_with_reset_edge(Some(key), hold, reset, left_pos);
             if reset_edge {
                 space_drag_reset_seq.fetch_add(1, Ordering::AcqRel);
             }
-            left.buttons_pressed &= !touch_plus_buttons::SPACE_DRAG_MASK;
+            let world_y = if reply.v3.body.world_y_offset_m.is_finite() {
+                reply.v3.body.world_y_offset_m
+            } else {
+                0.0
+            };
+            let total_offset = [drag_offset[0], drag_offset[1] + world_y, drag_offset[2]];
+
+            let mut head = update.head;
+            translate_sample(&mut head, total_offset);
+            let mut left = strip_space_drag_bits(left_raw);
             if hold || reset {
                 left.buttons_pressed &= !touch_plus_buttons::MENU;
             }
+            if left.connected {
+                translate_sample(&mut left.sample, total_offset);
+            }
+            let mut right = strip_space_drag_bits(v2.right);
+            if right.connected {
+                translate_sample(&mut right.sample, total_offset);
+            }
+
             if let Ok(mut guard) = latest.lock() {
                 *guard = Some(LiveTrackingSnapshot {
-                    head: update.head,
+                    session_id: update.session_id,
+                    reference_space_generation: update.reference_space_generation.get(),
+                    head,
                     sequence: update.sequence,
                     left,
-                    right: v2.right,
-                    space_drag_offset,
+                    right,
                     pose_time_pc_ns: update.pose_time_pc.as_nanos(),
                 });
             }
         }
         PoseReplyState::Invalidated(_) | PoseReplyState::NoSample => {
-            space_drag.clear();
+            // Freeze/keep any accumulated space-drag offset across brief tracking dropouts
+            // while releasing the active hold so re-acquisition re-anchors without jumping.
+            space_drag.update(None, false, false, None);
             if let Ok(mut guard) = latest.lock() {
                 *guard = None;
             }
@@ -792,11 +837,11 @@ fn run_pose_worker(
 ) {
     let mut client: Option<PoseV2Client> = None;
     let mut cursor = PoseCursor::EMPTY;
-    let mut space_drag = SpaceDrag::default();
     let mut next_connect = Instant::now();
     let mut probe_proto = PoseProto::V4;
     let mut conn_proto = PoseProto::V4;
     let mut conn_answered = false;
+    let mut space_drag = SpaceDrag::default();
 
     while !stop.load(Ordering::Acquire) {
         if client.is_none() {
