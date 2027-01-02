@@ -827,13 +827,24 @@ impl VideoHandoff {
     }
 
     fn try_publish(&self, frame: CompleteSyntheticFrame) -> VideoPublishOutcome {
+        self.try_publish_behind(frame, false)
+    }
+
+    /// With `keep_queued` a frame the decoder has not taken yet stays, and
+    /// `frame` is the one lost: nothing the decoder has or will have breaks.
+    fn try_publish_behind(
+        &self,
+        frame: CompleteSyntheticFrame,
+        keep_queued: bool,
+    ) -> VideoPublishOutcome {
         match self.shared.slot.try_lock() {
             Ok(mut slot) => {
                 let generation = self.shared.generation.load(Ordering::Acquire);
                 let incoming_keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
                 if slot.as_ref().is_some_and(|existing| {
                     existing.generation == generation
-                        && existing.frame.metadata.flags.contains(FrameFlags::KEYFRAME)
+                        && (keep_queued
+                            || existing.frame.metadata.flags.contains(FrameFlags::KEYFRAME))
                 }) && !incoming_keyframe
                 {
                     // FX-2: never let a dependent P-frame overwrite an unread
@@ -1973,6 +1984,9 @@ struct ActiveSyntheticStream {
     /// The PC may answer a loss with a frame that predicts from
     /// `last_good_frame`, so the decoder keeps its pictures after one.
     frame_recovery: bool,
+    /// The `last_good_frame` of the last request: what recovers predicts from
+    /// this frame or an older one.
+    recovery_base: FrameId,
     next_recovery_sequence: Sequence,
     packet_tracker: VideoPacketTracker,
     next_feedback_sequence: Sequence,
@@ -2957,6 +2971,10 @@ where
             }
             let sink_recovery = video_handoff.take_decoder_recovery_requests();
             if config.avc_fixture_sink && sink_recovery > 0 {
+                log::info!(
+                    "the decoder lost its pictures after frame {}",
+                    active.last_good_frame.get()
+                );
                 active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(sink_recovery);
@@ -3546,6 +3564,7 @@ fn handle_session_control(
                         session.negotiated_features,
                         CapabilityFlags::FRAME_RECOVERY_V1,
                     ),
+                recovery_base: FrameId::new(0),
                 next_recovery_sequence: Sequence::new(2),
                 packet_tracker: VideoPacketTracker::default(),
                 next_feedback_sequence: Sequence::new(0),
@@ -4330,21 +4349,29 @@ fn deliver_assembly_update(
             }
         } else {
             let frame_id = frame.metadata.frame_id;
-            let outcome = video_handoff.try_publish(frame);
+            // Frames come together when a full network empties. In a recovery
+            // session only one that needs nothing queued takes another's place.
+            let keep_queued = active.frame_recovery
+                && !(stands_alone && active.last_good_frame > active.recovery_base);
+            let outcome = video_handoff.try_publish_behind(frame, keep_queued);
             let published_ok = matches!(
                 outcome,
                 VideoPublishOutcome::Published | VideoPublishOutcome::Replaced
             );
-            if config.avc_fixture_sink && !is_keyframe && outcome != VideoPublishOutcome::Published
+            let took_its_place =
+                active.frame_recovery && stands_alone && outcome == VideoPublishOutcome::Replaced;
+            if config.avc_fixture_sink
+                && !is_keyframe
+                && outcome != VideoPublishOutcome::Published
+                && !took_its_place
             {
                 if outcome == VideoPublishOutcome::Replaced {
                     video_handoff.request_decoder_flush();
+                    active.forget_last_good();
                 }
-                active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(1);
             } else if config.avc_fixture_sink && is_keyframe && !published_ok {
-                active.forget_last_good();
                 active.awaiting_independent_frame = true;
                 continuity_losses = continuity_losses.saturating_add(1);
             } else {
@@ -4764,6 +4791,7 @@ fn request_recovery_after_drop(
         handoff,
     )?;
     active.next_recovery_sequence = active.next_recovery_sequence.next();
+    active.recovery_base = active.last_good_frame;
     let requested_at = Instant::now();
     if !active.recovery_outstanding {
         active.recovery_first_requested_at = Some(requested_at);

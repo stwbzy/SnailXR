@@ -183,6 +183,9 @@ pub struct SimConfig {
     pub decode_ms: u64,
     pub record_path: Option<PathBuf>,
     pub record_before_keyframe: bool,
+    /// Treats a few frames as lost every this many, and records the stream with
+    /// them too, to compare what both decode to.
+    pub lose_every: u64,
     pub verify_ffprobe: bool,
     pub csv_path: Option<PathBuf>,
     pub preview: bool,
@@ -236,6 +239,7 @@ impl Default for SimConfig {
             decode_ms: 0,
             record_path: None,
             record_before_keyframe: false,
+            lose_every: 0,
             verify_ffprobe: false,
             csv_path: None,
             preview: false,
@@ -642,6 +646,10 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     let mut last_seen_frame = FrameId::new(0);
     let mut decodable = false;
     let mut no_recorder = None;
+    let mut whole = match (&cfg.record_path, cfg.lose_every) {
+        (Some(path), 1..) => Some(WholeRecord::create(path)?),
+        _ => None,
+    };
 
     let mut recenter_done = false;
     let mut initial_settings_sent = false;
@@ -1301,9 +1309,31 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                             &mut tx_buf,
                         );
                     }
-                    if let Some(frame) = completed {
+                    let lost = completed.as_ref().is_some_and(|frame| {
+                        if let Some(whole) = whole.as_mut() {
+                            whole.write(frame);
+                        }
+                        cfg.lose_every != 0 && pretend_lost(frame, cfg.lose_every)
+                    });
+                    if lost || (cfg.lose_every != 0 && !decodable && completed.is_some()) {
+                        maybe_request_keyframe(
+                            &mut tcp,
+                            negotiated_version,
+                            session_id,
+                            active_stream_id,
+                            last_good_frame,
+                            &mut ctrl_sequence,
+                            &mut last_keyframe_req_at,
+                            &mut keyframe_requests_sent,
+                            &mut tx_buf,
+                        );
+                    }
+                    if let Some(frame) = completed.filter(|_| !lost) {
                         decodable = follows_chain(&frame, decodable, last_seen_frame);
                         last_seen_frame = frame.frame_id;
+                        if let Some(whole) = whole.as_mut().filter(|_| decodable) {
+                            whole.decodable(&frame);
+                        }
                         if decodable {
                             last_good_frame = frame.frame_id;
                         }
@@ -1692,6 +1722,53 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
 
     verify_expectations(&report, &cfg.expectations)?;
     Ok(report)
+}
+
+/// One to six frames in a row, longer each time; never a keyframe.
+fn pretend_lost(frame: &CompletedFrame, every: u64) -> bool {
+    let id = frame.frame_id.get();
+    !frame.flags.contains(FrameFlags::KEYFRAME) && id >= every && id % every <= (id / every) % 6
+}
+
+/// The stream without the pretended losses, and next to it the numbers of its
+/// pictures that the other recording has (from 0).
+struct WholeRecord {
+    stream: std::fs::File,
+    kept: std::fs::File,
+    frames: u64,
+}
+
+impl WholeRecord {
+    fn create(path: &std::path::Path) -> Result<Self, String> {
+        let open = |ending: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(ending);
+            std::fs::File::create(name).map_err(|error| error.to_string())
+        };
+        Ok(Self {
+            stream: open(".whole")?,
+            kept: open(".kept")?,
+            frames: 0,
+        })
+    }
+
+    fn write(&mut self, frame: &CompletedFrame) {
+        use std::io::Write;
+        if self.frames == 0 && !frame.flags.contains(FrameFlags::KEYFRAME) {
+            return;
+        }
+        self.frames += 1;
+        let _ = self.stream.write_all(&[0x12, 0x00]);
+        let _ = self.stream.write_all(&frame.payload);
+    }
+
+    fn decodable(&mut self, frame: &CompletedFrame) {
+        use std::io::Write;
+        if let Some(number) = self.frames.checked_sub(1) {
+            let recovery = frame.flags.contains(FrameFlags::RECOVERY);
+            let _ = writeln!(self.kept, "{number} {}", u8::from(recovery));
+        }
+    }
 }
 
 /// Whether a decoder that skips nothing but losses can decode this frame: the

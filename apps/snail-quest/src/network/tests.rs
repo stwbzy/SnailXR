@@ -175,6 +175,7 @@ fn frame_loss_sends_one_coalesced_keyframe_request() {
         last_good_frame: FrameId::new(2),
         awaiting_independent_frame: false,
         frame_recovery: false,
+        recovery_base: FrameId::new(0),
         next_recovery_sequence: Sequence::new(2),
         packet_tracker: VideoPacketTracker::default(),
         next_feedback_sequence: Sequence::new(0),
@@ -283,6 +284,78 @@ fn frame_loss_sends_one_coalesced_keyframe_request() {
     }
     assert!(!active.stands_alone(FrameFlags::RECOVERY));
     assert!(active.stands_alone(FrameFlags::KEYFRAME));
+
+    // Frames that come together: the decoder is never emptied, and the one it
+    // has not taken yet only gives way to one that does not need it.
+    let config = NetworkWorkerConfig {
+        avc_fixture_sink: true,
+        ..config
+    };
+    let video = VideoHandoff::new();
+    video.begin_generation();
+    let plain = FrameFlags::REFERENCE_FRAME;
+    let recovery = plain.union(FrameFlags::RECOVERY);
+    active.recovery_outstanding = false;
+    active.recovery_requested_at = None;
+    active.awaiting_independent_frame = false;
+    // Id, flags, whether the decoder is ready after it; then the last good
+    // frame, the one waiting for the decoder, and whether the chain is broken.
+    for (id, flags, taken, last_good, queued, broken) in [
+        (10, FrameFlags::KEYFRAME, true, 10, None, false),
+        (11, plain, false, 11, Some(11), false),
+        (12, plain, true, 11, None, true),
+        (13, plain, false, 11, None, true),
+        (14, recovery, false, 14, Some(14), false),
+        (15, recovery, false, 15, Some(15), false),
+        (16, plain, false, 15, Some(15), true),
+        (17, recovery, true, 15, None, true),
+    ] {
+        let update = crate::video::AssemblyUpdate {
+            completed: Some(CompleteSyntheticFrame {
+                metadata: snail_protocol::FrameMetadata {
+                    frame_id: FrameId::new(id),
+                    config_revision: 1,
+                    source_time: TimestampNs::new(ClockDomain::Pc, id),
+                    target_display_time: TimestampNs::new(ClockDomain::Headset, 100 + id),
+                    render_pose_time: TimestampNs::new(ClockDomain::Headset, 90 + id),
+                    render_pose: Pose::IDENTITY,
+                    reference_space_generation: 1,
+                    flags,
+                },
+                bytes: vec![id as u8; 16].into_boxed_slice(),
+            }),
+            disposition: crate::video::FragmentDisposition::Accepted,
+            reassembly_ns: None,
+        };
+        let before = crate::video::AssemblyReport {
+            last_completed_frame_id: Some(id - 1),
+            ..active.assembler.report()
+        };
+        deliver_assembly_update(
+            update,
+            before,
+            TimestampNs::new(ClockDomain::Headset, 2),
+            config,
+            &handoff,
+            &mut session,
+            &mut report,
+            &mut active,
+            &video,
+        )
+        .unwrap();
+        let waiting = taken.then(|| video.try_take()).flatten();
+        let waiting = waiting.map(|frame| frame.metadata.frame_id.get());
+        assert_eq!(active.last_good_frame.get(), last_good, "frame {id}");
+        assert_eq!(active.awaiting_independent_frame, broken, "frame {id}");
+        if let Some(queued) = queued {
+            let slot = video.shared.slot.lock().unwrap();
+            let waiting = slot.as_ref().map(|slot| slot.frame.metadata.frame_id.get());
+            assert_eq!(waiting, Some(queued), "frame {id}");
+        } else if taken {
+            assert_eq!(waiting, Some(last_good), "frame {id}");
+        }
+        assert_eq!(video.decoder_flush_epoch(), 0, "frame {id}");
+    }
 }
 
 #[test]

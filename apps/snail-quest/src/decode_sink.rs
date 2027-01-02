@@ -307,7 +307,7 @@ fn input_metadata_with_policy(
         || m.source_time.domain() != ClockDomain::Pc
         || m.target_display_time.domain() != ClockDomain::Headset
         || (crate::video::too_late_to_show(m.target_display_time, now)
-            && !(allow_late_keyframe && is_keyframe))
+            && !(allow_late_keyframe && (is_keyframe || m.flags.contains(FrameFlags::RECOVERY))))
         || frame.bytes.is_empty()
         || frame.bytes.len() > max_input_bytes
     {

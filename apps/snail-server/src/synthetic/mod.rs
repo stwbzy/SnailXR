@@ -62,6 +62,9 @@ const LIVE_IDR_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(150);
 /// The same for a frame that recovers without being a keyframe: it is light and
 /// the headset asks again after 80 ms.
 const RECOVERY_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(60);
+/// And for a keyframe when the headset asks every 80 ms: no more keyframes than
+/// when it asked every 250 ms.
+const KEYFRAME_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(250);
 
 /// What settings 24 and 38 look like to a headset that cannot feed the Meta
 /// source.
@@ -2314,7 +2317,12 @@ impl M7SyntheticServer {
                                         if idr_already_in_flight(
                                             last_idr_sent,
                                             request.last_good_frame,
-                                            LIVE_IDR_IN_FLIGHT_WINDOW,
+                                            if frame_recovery && request.last_good_frame.get() != 0
+                                            {
+                                                KEYFRAME_IN_FLIGHT_WINDOW
+                                            } else {
+                                                LIVE_IDR_IN_FLIGHT_WINDOW
+                                            },
                                         ) || (request.last_good_frame.get() != 0
                                             && idr_already_in_flight(
                                                 last_recovery_sent,
@@ -2328,8 +2336,14 @@ impl M7SyntheticServer {
                                         } else if frame_recovery
                                             && request.last_good_frame.get() != 0
                                         {
+                                            eprintln!(
+                                                "LINK loss: last good frame {}, next {}",
+                                                request.last_good_frame.get(),
+                                                next_frame_id.get()
+                                            );
                                             run.mailbox.request_recovery(request.last_good_frame);
                                         } else {
+                                            eprintln!("LINK loss: no good frame, keyframe");
                                             run.mailbox.request_idr();
                                             record_keyframe_request(
                                                 self.config.impairment,

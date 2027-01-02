@@ -5196,6 +5196,7 @@ impl LossAnswer {
             return Answer::None;
         };
         if !recover_from(last_good) {
+            eprintln!("LINK loss: frame {} is too old, keyframe", last_good.get());
             return Answer::Keyframe;
         }
         self.0 = (left > 1).then(|| (last_good, left - 1));

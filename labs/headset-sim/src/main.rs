@@ -374,6 +374,11 @@ fn run_sim_cli(args: &[String]) -> Result<(), String> {
                 cfg.record_path = Some(PathBuf::from(next_arg(args, &mut i, "--record")?))
             }
             "--record-before-keyframe" => cfg.record_before_keyframe = true,
+            "--lose-every" => {
+                cfg.lose_every = next_arg(args, &mut i, "--lose-every")?
+                    .parse()
+                    .map_err(|e| format!("invalid --lose-every: {e}"))?
+            }
             "--verify-ffprobe" => cfg.verify_ffprobe = true,
             "--csv" => cfg.csv_path = Some(PathBuf::from(next_arg(args, &mut i, "--csv")?)),
             "--preview" => cfg.preview = true,

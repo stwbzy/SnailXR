@@ -346,3 +346,15 @@ simulador no pasa por ahí. El usuario vio 1 congelamiento fuerte, que también 
 Corregido (red5b, solo cambia el servidor). `headset-sim` ya negocia la recuperación. Con el servidor y el codificador reales,
 AV1, 8 % de pérdidas y 11 s: 24-26 imágenes de recuperación y 2-3 completas (antes 0 y 38). Lo recibido se decodifica entero
 con dav1d, sin errores.
+
+**Segunda prueba en el visor (red5b, 00:19):** la recuperación ya actúa. Con un 5 % de pérdidas, 2 fallos arreglados sin
+imagen completa. Con 20 Mbps y la ventana del monitor abierta, 75 imágenes perdidas en 6 s, 33 peticiones y 13 completas. El
+usuario vio 2 congelamientos leves, audio limpio y, en el primero, un color raro. Causa del color sin confirmar: el vídeo que
+sale del PC es correcto (`headset-sim --lose-every 17`, 284 de 284 imágenes idénticas a las del vídeo sin pérdidas, 20 de
+ellas de recuperación).
+
+red5c (servidor y APK), sin probar en el visor:
+- Al destaparse la red llegan varias imágenes juntas y una pisaba a la que esperaba al decodificador; eso lo vaciaba y pedía
+  una completa. Ahora se queda la que esperaba, salvo que la nueva no la necesite. El simulador no modela este paso.
+- Si la respuesta es una imagen completa, no se manda otra antes de 250 ms: el visor pregunta cada 80.
+- `LINK loss:` en el registro del servidor dice por qué se respondió con cada tipo.

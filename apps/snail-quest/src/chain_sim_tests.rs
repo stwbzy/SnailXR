@@ -582,6 +582,8 @@ fn run(scenario: Scenario) -> Outcome {
                 let in_flight = last_keyframe.is_some_and(|(id, at)| {
                     let window = if sent[id as usize].recovery {
                         RECOVERY_IN_FLIGHT_NS
+                    } else if matches!(scenario.recovery, Recovery::LastGood(_)) {
+                        REQUEST_RETRY_NS
                     } else {
                         IDR_IN_FLIGHT_NS
                     };
